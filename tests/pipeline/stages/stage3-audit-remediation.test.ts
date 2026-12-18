@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec, type SandboxExecutor } from '../../../src/spec/index.js';
-import { RunLedger } from '../../../src/workspace/index.js';
+import { RunLedger, type WorkspaceGitRepo } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, structuredGateFailure, writeTargetFile } from '../../helpers/stage3-harness.js';
 import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
@@ -278,9 +278,10 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
   });
 
   it.for([
-    { fault: 'independently passing edits fail together', combined: true },
-    { fault: 'a scoped resolver produces no verified candidate', combined: false },
-  ])('retains the first verified repair when $fault', async ({ combined }, { onTestFinished }) => {
+    { fault: 'independently passing edits fail together', at: 'gates' },
+    { fault: 'a scoped resolver produces no verified candidate', at: 'resolver' },
+    { fault: 'Git rejects the combination with a merge conflict', at: 'merge' },
+  ] as const)('retains the first verified repair when $fault', async ({ at: faultAt }, { onTestFinished }) => {
     const resources = createTestResources();
     onTestFinished(() => resources.cleanup());
     const root = await resources.directory('memory', 'combined-audit');
@@ -301,6 +302,10 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
       },
     }));
     const diagnostic = 'alpha and beta repairs cannot coexist';
+    const fileAt = async (repo: WorkspaceGitRepo, tree: string, file: string) => {
+      const entry = (await repo.readTreeEntries(tree)).get(file);
+      return entry && repo.readBlob(entry.oid);
+    };
     const findings = edits.map(edit => edit.finding);
     const audit = { ...passingTaskAudit, coverage: { checkedFiles: edits.map(edit => edit.file), checkedSymbols: ['core_fn'] } };
     let repairCheckpoint: ReturnType<RunLedger['getUnitWip']>;
@@ -365,7 +370,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             && req.prompt.resolverProfile === 'scoped' && req.prompt.dynamicSuffix.includes(edit.finding.id),
           respond: async (req: ScriptedAgentRequest) => {
             expect(await repairedFiles(req.cwd)).toEqual([]);
-            if (!combined && edit === edits[1]) {
+            if (faultAt === 'resolver' && edit === edits[1]) {
               return { status: 'failed', summary: 'no candidate', resolvedFindingIds: [], unresolvedFindingIds: [edit.finding.id] };
             }
             await writeWorkspaceFile(req.cwd, edit.file, edit.repaired);
@@ -379,7 +384,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
         {
           label: 'test for incompatible edits', repeat: true,
           when: req => req.command === 'mock-unit-test',
-          respond: async req => (await repairedFiles(req.cwd)).length === 2
+          respond: async req => faultAt === 'gates' && (await repairedFiles(req.cwd)).length === 2
             ? structuredGateFailure({ id: 'combined-test', filePath: edits[1]!.file, message: diagnostic })
             : commandResult(cargoTestReport(2)),
         },
@@ -390,6 +395,20 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
       ...workspace.runtimeOptions,
       runId, backend: script.backend, sandbox: script.sandbox,
       sourceIndexService: fixtureSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      createGitRepo(options) {
+        const repo = workspace.createGitRepo(options);
+        if (faultAt !== 'merge') return repo;
+        const merge = repo.mergeTrees.bind(repo);
+        repo.mergeTrees = async (base, ours, theirs) => {
+          const [alpha, beta] = edits;
+          if (await fileAt(repo, ours, alpha!.file) === alpha!.repaired
+              && await fileAt(repo, theirs, beta!.file) === beta!.repaired) {
+            return { clean: false, conflictedPaths: [beta!.file] };
+          }
+          return merge(base, ours, theirs);
+        };
+        return repo;
+      },
     });
     await expect(runtime.run({ until: 'unit:core' })).rejects.toThrow(/blocked on structural completeness/);
 
@@ -405,23 +424,30 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     expect(ledger.getUnit('core')).toMatchObject({ status: 'blocked' });
     expect(ledger.getUnit('core')?.cert).toBeUndefined();
     const repo = workspace.createGitRepo({ targetRoot: targetDir, stateDir, runId });
-    const at = async (tree: string, file: string) => repo.readBlob((await repo.readTreeEntries(tree)).get(file)!.oid);
     const tests = ledger.listGateResults({ scopeId: 'core' }).filter(gate => gate.gateName === 'unit-test:core');
     expect(tests).toContainEqual(expect.objectContaining({ passed: true, treeOid: retained?.candidateTree }));
     for (const edit of edits) {
-      expect(await at(wip!.treeOid, edit.file)).toBe(retained?.findingIds.includes(edit.finding.id) ? edit.repaired : edit.initial);
+      expect(await fileAt(repo, wip!.treeOid, edit.file)).toBe(retained?.findingIds.includes(edit.finding.id) ? edit.repaired : edit.initial);
     }
-    if (combined) {
-      expect(rejected).toMatchObject({ candidateTree: expect.any(String), failure: expect.stringContaining('unit-test:core') });
+    if (faultAt !== 'resolver') {
+      expect(rejected).toMatchObject({ candidateTree: expect.any(String) });
       expect(tests).toContainEqual(expect.objectContaining({ passed: true, treeOid: rejected?.candidateTree }));
+      for (const edit of edits) {
+        expect(await fileAt(repo, rejected!.candidateTree!, edit.file)).toBe(rejected?.findingIds.includes(edit.finding.id) ? edit.repaired : edit.initial);
+      }
+    }
+    if (faultAt === 'gates') {
+      expect(rejected?.failure).toContain('unit-test:core');
       const failed = tests.find(gate => !gate.passed);
       expect(failed).toMatchObject({
         treeOid: expect.any(String), findings: [expect.objectContaining({ message: diagnostic })],
       });
       for (const edit of edits) {
-        expect(await at(failed!.treeOid, edit.file)).toBe(edit.repaired);
-        expect(await at(rejected!.candidateTree!, edit.file)).toBe(rejected?.findingIds.includes(edit.finding.id) ? edit.repaired : edit.initial);
+        expect(await fileAt(repo, failed!.treeOid, edit.file)).toBe(edit.repaired);
       }
+    } else if (faultAt === 'merge') {
+      expect(rejected?.failure).toBe(edits[1]!.file);
+      expect(tests.filter(gate => !gate.passed)).toEqual([]);
     } else {
       expect(rejected?.candidateTree).toBeUndefined();
       expect(rejected?.failure).toBe('Resolver produced no verified candidate');

@@ -208,7 +208,7 @@ export function buildStage5DiffConfirmationPromptSections(input: {
       'Required output contract:',
       '- Emit an explicit `verdicts` entry (`{ findingId, status: "confirmed-fixed" | "incomplete" | "invalid", evidence }`) for EVERY open finding ID listed below. Any omitted finding ID fails closed and stays open.',
       '- Inspect all added production files and modified manifests, and list them in `coverage.checkedFiles` using repository-relative paths.',
-      '- Use `"confirmed-fixed"` only after a promoted change. Use `"invalid"` ONLY for findings explicitly contested in Resolver Feedback below, with concrete live-code `evidence` (for `unwired-integration` / `missing-export`, cite the exact live target file path or `::` symbol).',
+      '- Use `"confirmed-fixed"` only after a promoted change that touches the finding\'s target or repair paths, when specified. Use `"invalid"` ONLY for findings explicitly contested in Resolver Feedback below, with concrete live-code `evidence` (for `unwired-integration` / `missing-export`, cite the exact live target file path or `::` symbol).',
       '- Emit entries in `findings` ONLY for concrete regressions newly introduced by the promoted diff below (unlinked pre-existing discoveries are dropped during inner confirmation).',
     ].join('\n'),
     'Open Blocking Findings Requiring Verdict': openFindings.map(formatOpenFindingLine).join('\n'),
@@ -296,7 +296,9 @@ export function applyStage5DiffConfirmationGuardrails(
       continue;
     }
     if (verdict.status === 'confirmed-fixed') {
-      if (changedFiles.size === 0 || !verdict.evidence.trim()) {
+      const findingHasPath = Boolean(finding.filePath) || effectiveRepairPaths(finding).length > 0;
+      if (changedFiles.size === 0 || !verdict.evidence.trim()
+        || (findingHasPath && !findingIntersectsChangedFiles(finding, changedFiles))) {
         remainingOpenFindings.push(finding);
         continue;
       }

@@ -282,7 +282,7 @@ describe('Declarative Language Pack Registry', () => {
       logger,
     );
     expect(await readFile(join(tsDir, 'package.json'), 'utf-8')).toContain('"workspaces"');
-    expect(await readFile(join(tsDir, 'packages/cli/package.json'), 'utf-8')).toContain('"@sample-ts/core": "workspace:*"');
+    expect(await readFile(join(tsDir, 'packages/cli/package.json'), 'utf-8')).toContain('"@sample-ts/core": "*"');
 
     const tsSingleDir = join(tempDir, 'ts-single');
     await mkdir(tsSingleDir, { recursive: true });

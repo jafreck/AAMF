@@ -1,7 +1,7 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SandboxPolicyError,
   SandboxService,
@@ -9,6 +9,7 @@ import {
   buildMacSeatbeltProfile,
 } from '../../src/workspace/index.js';
 import { createTestResources } from '../helpers/test-resources.js';
+import { awaitSignal } from '../helpers/test-signals.js';
 
 const resources = createTestResources();
 
@@ -315,16 +316,30 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
     expect(echoRes.exitCode).toBe(0);
     expect(echoRes.stdout).toBe('HELLO-STDIN');
 
-    // timeout
-    const timeoutRes = await sandbox.exec({
+    const ready = Promise.withResolvers<void>();
+    const deadlineAbort = new AbortController();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const running = sandbox.exec({
       command: process.execPath,
-      args: ['-e', 'setTimeout(() => {}, 10000)'],
+      args: ['-e', 'console.log("ready"); setInterval(() => {}, 60000)'],
       cwd: work,
       profile: 'offline-verify',
       writableRoots: [work],
       timeoutMs: 150,
+      signal: deadlineAbort.signal,
+      onOutputChunk: () => ready.resolve(),
     });
-    expect(timeoutRes.timedOut).toBe(true);
+    try {
+      await awaitSignal(ready.promise, 'the sandboxed process to report readiness');
+      await vi.advanceTimersByTimeAsync(150);
+      expect(await awaitSignal(running, 'the sandboxed process to exit on its deadline')).toMatchObject({
+        timedOut: true, timeoutAxis: 'total',
+      });
+    } finally {
+      vi.useRealTimers();
+      deadlineAbort.abort();
+      await running;
+    }
 
     // pre-aborted signal
     const ac = new AbortController();

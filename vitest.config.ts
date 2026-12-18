@@ -3,14 +3,17 @@ import { matchesGlob } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 const native = [
-  'tests/agents/{provider-usage,timeouts-and-422}.test.ts',
+  'tests/agents/{backends-and-launcher,provider-usage,timeouts-and-422}.test.ts',
   'tests/analysis/{source-index,target-index}.test.ts',
+  'tests/languages/{language-packs,scaffold-toolchains}.test.ts',
   'tests/observability/{recorded-projections,revision-invalidation,visualizer,visualizer-browser}.test.ts',
   'tests/pipeline/chaos-pipeline.test.ts',
   'tests/pipeline/runtime/{checkpoint-adapter,end-to-end-flow,lifecycle-and-error-policy,native-adopt-and-retry,preflight,runtime-failures,stage3-wip-resume,state-recovery}.test.ts',
   'tests/pipeline/stages/{chaos-pipeline-stage4,stage3-audit-remediation}.test.ts',
   'tests/scripts/generate-demo.test.ts',
+  'tests/spec/showcase-fixtures.test.ts',
   'tests/util/process-util.test.ts',
+  'tests/verification/resolved-dependencies.test.ts',
   'tests/workspace/{candidate,chaos-acceptance,confinement-matrix,git-repo,git-workspace-conformance,merge-queue,run-ledger,run-lock,sandbox,state-recovery,telemetry-fencing}.test.ts',
 ];
 const contracts = [
