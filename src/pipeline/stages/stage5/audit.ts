@@ -7,7 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map } from '@cadre-dev/framework/flow';
-import type { AuditorFindingVerdict, AuditorOutput } from '../../../agents/index.js';
+import type { AuditorOutput } from '../../../agents/index.js';
 import { buildUnitPrefix } from '../../../agents/unit-prefix.js';
 import type {
   GateFinding,
@@ -18,44 +18,24 @@ import type {
 import type { OperatorWaiver } from '../../../spec/schema.js';
 import {
   auditFindingToWaiverTarget,
-  enforcePositiveEvidence,
   findMatchingObligationWaiver,
   findingIdentityKey,
   uniqueFindingId,
 } from '../../../verification/index.js';
+import { enforcePositiveEvidence } from '../../../verification/gate-runner.js';
 import { isBlockingFinding } from '../../../policy/repair.js';
-import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { recordGateDispositionToLedger, runRecordedGate } from '../../../verification/workspace/ledger.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { runCadreFlowUnwrapped, runWithSpan } from '../../runtime/context.js';
+import { buildStage5AuditShardPromptSections, discoveryEvidenceError } from './audit-prompts.js';
 import {
-  applyStage5DiffConfirmationGuardrails,
-  buildStage5AuditShardPromptSections,
-  buildStage5DiffConfirmationPromptSections,
-  discoveryEvidenceError,
-  runStage5DiffConfirmation,
-  type ApplyStage5DiffConfirmationGuardrailsInput,
-  type ApplyStage5DiffConfirmationGuardrailsResult,
-  type RunStage5DiffConfirmationInput,
-  type RunStage5DiffConfirmationResult,
-} from './audit-prompts.js';
-import {
-  MAX_SHARD_OBLIGATIONS_IN_PROMPT,
-  buildStage5CrossUnitAuditShards,
-  collectStage5UnitAuditFiles,
   collectStage5VerdictObligations,
-  createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
-  hydrateStage5AuditState,
   makeShardEvidence,
-  serializeStage5AuditState,
-  type BuildStage5ShardsOptions,
   type Stage5AuditShardEvidence,
-  type Stage5AuditShardKind,
   type Stage5AuditShardState,
   type Stage5CrossUnitAuditShard,
   type Stage5CrossUnitAuditState,
-  type Stage5ShardPlanInput,
 } from './audit-shards.js';
 import {
   buildStage5ObligationVerdictItem,
@@ -68,32 +48,32 @@ import { createSourceParityEvidenceCheck, sourceParityWitnessVerdict } from './s
 export { runStage5ObligationVerdicts, type Stage5ObligationVerdictItem } from './audit-verdicts.js';
 
 export {
-  MAX_SHARD_OBLIGATIONS_IN_PROMPT,
   applyStage5DiffConfirmationGuardrails,
   buildStage5AuditShardPromptSections,
-  buildStage5CrossUnitAuditShards,
   buildStage5DiffConfirmationPromptSections,
+  runStage5DiffConfirmation,
+  type ApplyStage5DiffConfirmationGuardrailsInput,
+  type ApplyStage5DiffConfirmationGuardrailsResult,
+  type RunStage5DiffConfirmationInput,
+  type RunStage5DiffConfirmationResult,
+} from './audit-prompts.js';
+export {
+  MAX_SHARD_OBLIGATIONS_IN_PROMPT,
+  buildStage5CrossUnitAuditShards,
   collectStage5VerdictObligations,
   collectStage5UnitAuditFiles,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
   hydrateStage5AuditState,
-  runStage5DiffConfirmation,
   serializeStage5AuditState,
-};
-export type {
-  ApplyStage5DiffConfirmationGuardrailsInput,
-  ApplyStage5DiffConfirmationGuardrailsResult,
-  BuildStage5ShardsOptions,
-  RunStage5DiffConfirmationInput,
-  RunStage5DiffConfirmationResult,
-  Stage5AuditShardEvidence,
-  Stage5AuditShardKind,
-  Stage5AuditShardState,
-  Stage5CrossUnitAuditShard,
-  Stage5CrossUnitAuditState,
-  Stage5ShardPlanInput,
-};
+  type BuildStage5ShardsOptions,
+  type Stage5AuditShardEvidence,
+  type Stage5AuditShardKind,
+  type Stage5AuditShardState,
+  type Stage5CrossUnitAuditShard,
+  type Stage5CrossUnitAuditState,
+  type Stage5ShardPlanInput,
+} from './audit-shards.js';
 
 const SEVERITY_RANK: Readonly<Record<GateFinding['severity'], number>> = {
   critical: 3,
@@ -146,13 +126,6 @@ interface ShardExecutionOutcome {
   readonly evidence: Stage5AuditShardEvidence;
 }
 
-function readStringArrayEvidence(evidence: Record<string, unknown> | undefined, key: string): string[] {
-  const raw = evidence?.[key];
-  return Array.isArray(raw)
-    ? raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    : [];
-}
-
 async function launchShardDiscovery(
   env: ShardRunContext,
   shard: Stage5CrossUnitAuditShard,
@@ -181,33 +154,10 @@ async function launchShardDiscovery(
   );
 }
 
-function mergeShardAuditorOutputs(outputs: readonly AuditorOutput[], state: Stage5AuditShardState, discover: boolean): AuditorOutput {
-  const checkedFiles = new Set(discover ? [] : state.lastCheckedFiles);
-  const checkedSymbols = new Set(discover ? [] : state.lastCheckedSymbols);
-  const findings: GateFinding[] = [];
-  const verdicts: AuditorFindingVerdict[] = [];
-  const summaries: string[] = [];
-  let status: AuditorOutput['status'] = 'completed';
-
-  for (const out of outputs) {
-    if (out.status !== 'completed' && status === 'completed') status = out.status;
-    if (out.summary.trim()) summaries.push(out.summary.trim());
-    for (const cf of out.coverage.checkedFiles) checkedFiles.add(cf);
-    for (const cs of out.coverage.checkedSymbols) checkedSymbols.add(cs);
-    findings.push(...out.findings);
-    if (out.verdicts) verdicts.push(...out.verdicts);
-  }
-
+function shardCoverage(outputs: readonly AuditorOutput[], prior?: Stage5AuditShardState) {
   return {
-    status,
-    summary: summaries.join(' | ') || 'Stage 5 shard audit',
-    outputFiles: [],
-    coverage: {
-      checkedFiles: [...checkedFiles],
-      checkedSymbols: [...checkedSymbols],
-    },
-    findings,
-    ...(verdicts.length > 0 ? { verdicts } : {}),
+    checkedFiles: [...new Set([...(prior?.lastCheckedFiles ?? []), ...outputs.flatMap(o => o.coverage.checkedFiles)])],
+    checkedSymbols: [...new Set([...(prior?.lastCheckedSymbols ?? []), ...outputs.flatMap(o => o.coverage.checkedSymbols)])],
   };
 }
 
@@ -255,73 +205,51 @@ function evaluateShardOutput(
     }
   }
 
-  const obligationFindingIds = new Set(verdictOutputs.flatMap((out) => out.findings.map((f) => f.id)));
-  const effectiveOutput = mergeShardAuditorOutputs([
-    ...verdictOutputs,
-    ...(discoveryOutput ? [{ ...discoveryOutput, verdicts: undefined }] : []),
-  ], st, discover);
+  const obligationFindings = verdictOutputs.flatMap(out => out.findings);
+  const reports = discoveryOutput ? [...verdictOutputs, discoveryOutput] : verdictOutputs;
+  const findings = [...obligationFindings, ...(discoveryOutput?.findings ?? [])];
+  const prior = discover ? undefined : st;
+  const { checkedFiles, checkedSymbols } = shardCoverage(reports, prior);
   const auditorInvocationFailed = errors.length > 0;
+  const shardGate = auditState.shards.length === 1 ? gateName : `${gateName}:${shard.id}`;
   const errorFinding: GateFinding | undefined = auditorInvocationFailed ? {
-    id: auditState.shards.length === 1 ? `${gateName}:error` : `${gateName}:${shard.id}:error`,
+    id: `${shardGate}:error`,
     severity: 'critical',
     category: 'audit-error',
     message: errors.join('; '),
     ...(shard.targetPath ? { filePath: shard.targetPath } : {}),
   } : undefined;
 
-  const rawShardGate = auditorOutputToGateResult(
-    auditState.shards.length === 1 ? gateName : `${gateName}:${shard.id}`,
-    3,
-    treeOid,
-    shardDurationMs,
-    effectiveOutput,
-  );
-
-  const unwaivedFindings = rawShardGate.findings.filter(isUnwaived);
-  const waivedCount = rawShardGate.findings.length - unwaivedFindings.length;
+  const unwaivedFindings = findings.filter(isUnwaived);
+  const waivedCount = findings.length - unwaivedFindings.length;
   if (waivedCount > 0) {
     ctx.logger.info(
       `Stage 5 cross-unit audit shard "${shard.id}" (${scopeLabel}) waived ${waivedCount} finding(s) via policy.waivers`,
     );
   }
 
-  const blockingUnwaived = unwaivedFindings.filter(isBlockingFinding);
+  const blocked = unwaivedFindings.some(isBlockingFinding);
   const retainedDiscovery = st.discoveryPassesRun > 0 && (st.discoveryPassed ?? st.lastPassed);
-  const passedBeforeEvidence =
-    !auditorInvocationFailed
-    && (discover || retainedDiscovery)
-    && effectiveOutput.status === 'completed'
-    && !effectiveOutput.verdicts?.some(verdict => verdict.status === 'incomplete')
-    && (rawShardGate.findings.length === 0 ? rawShardGate.passed : blockingUnwaived.length === 0);
-
-  const checkedFiles = readStringArrayEvidence(rawShardGate.evidence, 'checkedFiles');
-  const checkedSymbols = readStringArrayEvidence(rawShardGate.evidence, 'checkedSymbols');
-
+  const complete = !auditorInvocationFailed && reports.every(out => out.status === 'completed');
+  const passed = complete && (discover || retainedDiscovery) && !blocked
+    && !verdictOutputs.some(out => out.verdicts?.some(v => v.status === 'incomplete'));
   const enforcedShard = enforcePositiveEvidence(
     {
-      ...rawShardGate,
-      passed: passedBeforeEvidence,
+      gateName: shardGate, tier: 3, treeOid, durationMs: shardDurationMs, passed,
       findings: [...unwaivedFindings, ...(errorFinding ? [errorFinding] : [])],
-      evidence: {
-        ...(rawShardGate.evidence ?? {}),
-        gateKind: 'semantic-audit',
-        status: passedBeforeEvidence ? 'passed' : 'failed',
-        checkedFiles,
-        checkedSymbols,
-      },
+      evidence: { gateKind: 'semantic-audit', status: passed ? 'passed' : 'failed', checkedFiles, checkedSymbols },
     },
     { expectedTreeOid: treeOid, gateKind: 'semantic-audit', waivers },
   );
 
   st.lastPassed = enforcedShard.passed;
-  st.pendingConfirmation = !auditorInvocationFailed
-    && effectiveOutput.status === 'completed'
-    && blockingUnwaived.length > 0;
-  if (discoveryOutput || verdictOutputs.length > 0) {
-    const seamCoverage = mergeShardAuditorOutputs([
+  st.pendingConfirmation = complete && blocked;
+  if (reports.length) {
+    // A focused parity review must not expand the discovery shard's invalidation set.
+    const seamCoverage = shardCoverage([
       ...(discoveryOutput ? [discoveryOutput] : []),
       ...verdictOutputs.filter((out) => !out.verdicts?.some((v) => auditState.sourceParityScopes.has(v.findingId))),
-    ], st, discover).coverage;
+    ], prior);
     st.lastCheckedFiles = seamCoverage.checkedFiles;
     st.lastCheckedSymbols = seamCoverage.checkedSymbols;
   }
@@ -334,7 +262,7 @@ function evaluateShardOutput(
     findings: enforcedShard.findings,
     checkedFiles,
     checkedSymbols,
-    obligationFindingIds,
+    obligationFindingIds: new Set(obligationFindings.map(f => f.id)),
     evidence: makeShardEvidence(shard, {
       skippedClean: !discover,
       discoveryPass: discover ? effectivePass : st.discoveryPassesRun,

@@ -106,7 +106,7 @@ export function citesCheckedPath(evidence: string, file: string): boolean {
   return new RegExp(`(?<![\\w./-])${escaped}(?![\\w/-]|\\.\\w)`).test(evidence);
 }
 
-function indexAnswers(
+export function indexAuditAnswers(
   audit: Pick<AuditorOutput, 'findings' | 'verdicts'>,
   assigned: readonly Pick<GateFinding, 'id'>[],
 ) {
@@ -128,7 +128,7 @@ export function auditAssignmentError(
   audit: Pick<AuditorOutput, 'findings' | 'verdicts'>,
   assigned: readonly Pick<GateFinding, 'id'>[],
 ): string | undefined {
-  const answers = indexAnswers(audit, assigned);
+  const answers = indexAuditAnswers(audit, assigned);
   return typeof answers === 'string' ? answers : undefined;
 }
 
@@ -138,7 +138,7 @@ export function reconcileAuditVerdicts(
   audit: Pick<AuditorOutput, 'status' | 'findings' | 'coverage' | 'verdicts'>,
   files: readonly string[],
 ) {
-  const answers = indexAnswers(audit, prior);
+  const answers = indexAuditAnswers(audit, prior);
   const checked = new Set(audit.coverage.checkedFiles);
   const canClose = typeof answers !== 'string' && auditorReportsNoBlockers(audit);
   const byId = new Map(reported.map(f => [f.id, f]));

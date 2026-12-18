@@ -164,10 +164,15 @@ describe('capability import boundaries', () => {
     const stage3 = join(src, 'pipeline/stages/stage3');
     const stage5 = join(src, 'pipeline/stages/stage5');
     const read = async (path: string): Promise<ModuleReference[]> => references(path, await readFile(path, 'utf8'));
-    const diagnostics = 'verification/workspace/diagnostics.ts';
-    for (const path of [join(stage3, 'audit.ts'), join(stage5, 'audit.ts')]) {
-      expect(await read(path)).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['auditorOutputToGateResult']) }));
-    }
+    expect(await read(join(stage3, 'audit.ts'))).toContainEqual(expect.objectContaining({
+      kind: 'import', target: 'verification/workspace/diagnostics.ts', names: expect.arrayContaining(['auditorOutputToGateResult']),
+    }));
+    expect(await read(join(stage5, 'audit.ts'))).toContainEqual(expect.objectContaining({
+      kind: 'import', target: 'verification/gate-runner.ts', names: expect.arrayContaining(['enforcePositiveEvidence']),
+    }));
+    expect(await read(join(stage5, 'audit-verdicts.ts'))).toContainEqual(expect.objectContaining({
+      kind: 'import', target: 'verification/unit-audit.ts', names: expect.arrayContaining(['indexAuditAnswers']),
+    }));
     for (const path of [join(stage3, 'task-audit.ts'), join(stage3, 'certification-audit.ts')]) {
       expect(await read(path)).toContainEqual(expect.objectContaining({
         kind: 'import', target: 'pipeline/stages/stage3/audit.ts', names: expect.arrayContaining(['runStage3Audits']),

@@ -21,14 +21,11 @@ import { RemediationBatchSchema, type RemediationBatch, type Stage5AuditShardSna
 import {
   buildDiagnosticPack,
   evaluateObligationClosure,
-  formatObligationClosureReason,
-  openAuditDebtUnits,
 } from '../../../verification/index.js';
 import { authoredDeltaFromDiffs, normalizeRepoRelativePath } from '../../../workspace/paths.js';
 import { publish } from '../../../workspace/publication-gateway.js';
 import {
   flushStageCheckpointMetadata,
-  hasBehavioralOracleOnTree,
   hasColdCertificationOnTree,
   prepareStageCheckpointForResume,
   readIntegrationTip,
@@ -44,7 +41,7 @@ import {
   runStage5AuditConvergenceLoop,
   stage5ScopeFlowId,
 } from './convergence-loop.js';
-import { restoreObligationSnapshot, settleRemainingObligations } from './obligations.js';
+import { requireClosedObligations, restoreObligationSnapshot, settleRemainingObligations } from './obligations.js';
 import type { Stage4SourceParityScopes } from './source-parity.js';
 
 export type FinalizationRole = 'e2e-tester' | 'doc-writer';
@@ -326,32 +323,9 @@ export async function runGuardedStage5Finalization(input: {
           });
           if (!preFinalClosure.closed) {
             mutatedObligationsInFinal = true;
-            await settleRemainingObligations(
-              ctx,
-              finalTree,
-              hasBehavioralOracleOnTree(ctx, generation, finalTree),
-              finalAuditShards,
-              { reverifyIds: new Set(preFinalClosure.mismatchedTreeIds) },
-            );
+            await settleRemainingObligations(ctx, finalTree, finalAuditShards, new Set(preFinalClosure.mismatchedTreeIds));
           }
-          const finalObligations = ctx.obligationLedger.list();
-          const finalClosure = evaluateObligationClosure({
-            obligations: finalObligations,
-            expectedTreeOid: finalTree,
-            unitCertificates: unitCerts,
-            safePoints: safePointsBeforeFinal,
-          });
-          if (!finalClosure.closed) {
-            throw new Error(
-              `Stage 5 Obligation Ledger not closed before safe/final: ${formatObligationClosureReason(finalClosure)}`,
-            );
-          }
-          const finalUnsettledUnits = openAuditDebtUnits(unitCerts, finalObligations, finalTree);
-          if (finalUnsettledUnits.length > 0) {
-            throw new Error(
-              `Stage 5 cannot certify safe/final while provisional unit(s) carry unwaived open audit debt: ${finalUnsettledUnits.join(', ')}`,
-            );
-          }
+          requireClosedObligations(ctx, 'final', finalTree, unitCerts);
         }
         if (failingTest) {
           const changes = await ctx.gitRepo.diffTrees(failingTest.treeOid, finalTree);

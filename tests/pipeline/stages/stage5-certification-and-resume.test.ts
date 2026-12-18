@@ -1561,7 +1561,6 @@ describe('Stage 5 cold certification and resume', () => {
           gitRepo: { readTreeEntries: async () => new Map() },
         } as unknown as PipelineContext,
         fakeTree,
-        false,
         [{
           shardId: 'workspace-seam', discoveryPassesRun: 1, lastPassed: true, lastCheckedFiles: ['Cargo.toml'], lastCheckedSymbols: [],
           obligationVerdicts: Object.fromEntries(obLedger.list().map((o) => [

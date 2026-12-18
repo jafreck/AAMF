@@ -11,7 +11,6 @@ import type {
   FrozenPlan,
   ObligationRecord,
   Stage5AuditShardSnapshot,
-  Stage5ObligationVerdictEvidence,
   TaskSpec,
 } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole, type MigrationSpec } from '../../../spec/schema.js';
@@ -76,16 +75,7 @@ export interface Stage5CrossUnitAuditShard {
   readonly mappedSourceRefs?: readonly string[];
 }
 
-export interface Stage5AuditShardState {
-  discoveryPassesRun: number;
-  lastAuditedTree?: string;
-  lastPassed: boolean;
-  discoveryPassed?: boolean;
-  pendingConfirmation?: boolean;
-  obligationVerdicts?: Record<string, Stage5ObligationVerdictEvidence>;
-  lastCheckedFiles: readonly string[];
-  lastCheckedSymbols: readonly string[];
-}
+export type Stage5AuditShardState = Omit<Stage5AuditShardSnapshot, 'shardId' | 'assignedFiles'>;
 
 export interface Stage5CrossUnitAuditState {
   readonly shards: readonly Stage5CrossUnitAuditShard[];
@@ -544,47 +534,23 @@ export function createStage5CrossUnitAuditState(input: {
 }
 
 export function serializeStage5AuditState(state: Stage5CrossUnitAuditState): Stage5AuditShardSnapshot[] {
-  const snapshots: Stage5AuditShardSnapshot[] = [];
-  for (const shard of state.shards) {
-    const st = state.shardStates.get(shard.id);
-    if (!st) continue;
-    snapshots.push({
-      shardId: shard.id,
-      ...(shard.assignedFiles ? { assignedFiles: [...shard.assignedFiles] } : {}),
-      discoveryPassesRun: st.discoveryPassesRun,
-      ...(st.lastAuditedTree !== undefined ? { lastAuditedTree: st.lastAuditedTree } : {}),
-      lastPassed: st.lastPassed,
-      ...(st.discoveryPassed !== undefined ? { discoveryPassed: st.discoveryPassed } : {}),
-      ...(st.pendingConfirmation ? { pendingConfirmation: true } : {}),
-      ...(st.obligationVerdicts ? { obligationVerdicts: { ...st.obligationVerdicts } } : {}),
-      lastCheckedFiles: [...st.lastCheckedFiles],
-      lastCheckedSymbols: [...st.lastCheckedSymbols],
-    });
-  }
-  return snapshots;
+  return state.shards.map(({ id, assignedFiles }) => {
+    const result = state.shardStates.get(id);
+    if (!result) throw new Error(`Missing audit state for shard "${id}"`);
+    return { shardId: id, ...(assignedFiles && { assignedFiles: [...assignedFiles] }), ...structuredClone(result) };
+  });
 }
 
 export function hydrateStage5AuditState(
   state: Stage5CrossUnitAuditState,
   snapshots: readonly Stage5AuditShardSnapshot[],
 ): void {
-  const byId = new Map(snapshots.map((snap) => [snap.shardId, snap]));
-  for (const shard of state.shards) {
-    const snap = byId.get(shard.id);
-    const st = state.shardStates.get(shard.id);
-    if (!snap || !st) continue;
-    if (
-      snap.assignedFiles?.length !== shard.assignedFiles?.length
-      || snap.assignedFiles?.some((file, i) => normalizeGitPath(file) !== normalizeGitPath(shard.assignedFiles?.[i] ?? ''))
-    ) continue;
-    st.discoveryPassesRun = snap.discoveryPassesRun;
-    st.lastAuditedTree = snap.lastAuditedTree;
-    st.lastPassed = snap.lastPassed;
-    st.discoveryPassed = snap.discoveryPassed;
-    st.pendingConfirmation = snap.pendingConfirmation;
-    st.obligationVerdicts = snap.obligationVerdicts ? { ...snap.obligationVerdicts } : undefined;
-    st.lastCheckedFiles = [...snap.lastCheckedFiles];
-    st.lastCheckedSymbols = [...snap.lastCheckedSymbols];
+  const current = new Map(state.shards.map(shard => [shard.id, shard]));
+  for (const { shardId, assignedFiles, ...result } of snapshots) {
+    const shard = current.get(shardId);
+    if (!shard || assignedFiles?.length !== shard.assignedFiles?.length
+      || assignedFiles?.some((file, i) => normalizeGitPath(file) !== normalizeGitPath(shard.assignedFiles?.[i] ?? ''))) continue;
+    state.shardStates.set(shardId, structuredClone(result));
   }
 }
 

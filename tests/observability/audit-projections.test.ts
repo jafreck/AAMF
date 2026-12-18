@@ -8,7 +8,7 @@ import { ReportGenerator } from '../../src/observability/report.js';
 import { createWaitingSnapshot } from '../../src/observability/visualizer-server.js';
 import { renderMigrationVisualizerHtml } from '../../src/observability/visualizer-html.js';
 import type { TaskProgressEntry } from '../../src/observability/progress-types.js';
-import { computeObligationClosure, ObligationLedger, openAuditDebtUnits } from '../../src/verification/obligation-ledger.js';
+import { computeObligationClosure, evaluateAuditDebt, ObligationLedger } from '../../src/verification/obligation-ledger.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 import { RunLedger } from '../../src/workspace/run-ledger.js';
 
@@ -95,8 +95,10 @@ describe('audit observability projections', () => {
     const retired = ledger.list().filter((r) => r.id.includes(':task:'));
     expect(computeObligationClosure(retired, 'final', [cert]).closed).toBe(true);
     expect(ledger.assertClosed('final', [cert]).mismatchedTreeIds).toEqual(['audit-debt:u:genuine']);
-    expect(openAuditDebtUnits([cert], retired, 'final')).toEqual([]);
-    expect(openAuditDebtUnits([cert], ledger.list(), 'final')).toEqual(['u']);
+    expect(evaluateAuditDebt([cert], retired, 'final').openAuditDebtUnits).toEqual([]);
+    expect(evaluateAuditDebt([cert], ledger.list(), 'final')).toEqual({
+      openAuditDebtUnits: ['u'], settledAuditDebtIds: ['audit-debt:u:task:t:f'],
+    });
     expect(computeObligationClosure(retired, 'final', new Map([['u', 'wrong']])).closed).toBe(false);
   });
 });
