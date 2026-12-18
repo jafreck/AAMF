@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { cargoTestReport } from '../../helpers/test-reports.js';
@@ -16,8 +17,13 @@ import {
 import { convergenceWaiverOptions, runWarmDeterministicGates } from '../../../src/verification/workspace/gates.js';
 import { runVerificationInLease } from '../../../src/pipeline/convergence/helpers.js';
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
+import { buildStage5ObligationVerdictItem } from '../../../src/pipeline/stages/stage5/audit-verdicts.js';
+import { registerStage4SourceParity } from '../../../src/pipeline/stages/stage5/source-parity.js';
+import { resolveTargetLanguagePack } from '../../../src/languages/index.js';
 import { Stage5FlowStateSchema, type GateFinding } from '../../../src/spec/index.js';
-import { RunLedger } from '../../../src/workspace/index.js';
+import { GitWorkspaceRepo, RunLedger, type PromoteRequest } from '../../../src/workspace/index.js';
+import { makeMinimalSpec, makePlan } from '../../helpers/shard-audit-fixtures.js';
+import { createTestResources } from '../../helpers/test-resources.js';
 import {
   PUBLIC_BOUNDARY_TWO_UNITS,
   SIMPLE_TWO_UNITS,
@@ -123,6 +129,173 @@ describe('Stage 5 certification contracts', () => {
 });
 
 describe('Stage 5 cold certification and resume', () => {
+  it('uses the last cut of each exact owner even when a later nested unit publication already contains the edit', async () => {
+    const resources = createTestResources();
+    const root = await resources.directory('disk', 'parity-owning-cuts');
+    const stateDir = join(root, 'state');
+    const files = join(root, 'files');
+    const gitRepo = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir, runId: 'parity-owning-cuts' });
+    const ledger = new RunLedger(':memory:');
+    const frozenPlan = makePlan([
+      { id: 'a', name: 'A', targetPath: 'crates/a', sourceFiles: ['a.c'], dependsOn: [] },
+      { id: 'b', name: 'B', targetPath: 'crates/a/nested', sourceFiles: ['b.c'], dependsOn: ['a'] },
+    ]);
+    const publish = async (parent: string, kind: PromoteRequest['kind'], unitId?: string, cut?: string) => gitRepo.promote(ledger, {
+      expectedParentCommit: parent, resultTreeOid: await gitRepo.writeTreeFromDir(files), kind,
+      generation: 0, planHash: frozenPlan.planHash,
+      ...(unitId ? { unitId } : {}),
+      ...(cut ? { safePoint: { name: cut, kind: 'cut' } } : {}),
+      ...(kind === 'unit-publish' ? { unitVersionRefs: [{ unitId: unitId!, version: 1 }] } : {}),
+    });
+    try {
+      const { commitOid, treeOid } = await gitRepo.initRun(ledger, { planHash: frozenPlan.planHash });
+      await gitRepo.recordSafePoint(ledger, { commitOid, treeOid, name: 'skeleton', kind: 'stage', generation: 0, unitCerts: [] });
+      for (const { id, targetPath } of frozenPlan.units) {
+        ledger.upsertUnit(0, { unitId: id, targetPath, status: 'pending' });
+      }
+      await writeTargetFile(files, 'crates/a/changed.rs', 'before\n');
+      await writeTargetFile(files, 'crates/a/deleted.rs', 'obsolete\n');
+      const a = await publish(commitOid, 'unit-publish', 'a', 'cut-1');
+      await writeTargetFile(files, 'crates/a/changed.rs', 'after\n');
+      await rm(join(files, 'crates/a/deleted.rs'));
+      await writeTargetFile(files, 'crates/a/added.rs', 'new\n');
+      await writeTargetFile(files, 'Cargo.toml', '# workspace before latest cut\n');
+      const evolution = await publish(a.commitOid, 'api-evolution', 'a');
+      await writeTargetFile(files, 'crates/a/nested/kept.rs', 'only added at the nested unit cut\n');
+      await writeTargetFile(files, 'crates/a/nested/changed.rs', 'nested before\n');
+      const b = await publish(evolution.commitOid, 'unit-publish', 'b', 'cut-2');
+      await writeTargetFile(files, 'crates/a/nested/changed.rs', 'nested after\n');
+      await writeTargetFile(files, 'Cargo.toml', '# workspace after latest cut\n');
+      const oracle = await publish(b.commitOid, 'stage');
+      await gitRepo.recordSafePoint(ledger, {
+        commitOid: oracle.commitOid, treeOid: oracle.treeOid, name: 'oracle', kind: 'stage', generation: 0, unitCerts: [],
+      });
+
+      const context = {
+        gitRepo, ledger, frozenPlan, spec: makeMinimalSpec(), languagePack: resolveTargetLanguagePack('rust'),
+        getGeneration: () => 0, obligationLedger: ledger.obligationStore(),
+      };
+      const scopes = await registerStage4SourceParity(context, oracle.commitOid);
+      expect([...scopes.values()].map(({ path, unitId, publication }) => [path, unitId, publication.commitOid])).toEqual([
+        ['Cargo.toml', undefined, b.commitOid],
+        ['crates/a/added.rs', 'a', a.commitOid],
+        ['crates/a/changed.rs', 'a', a.commitOid],
+        ['crates/a/deleted.rs', 'a', a.commitOid],
+        ['crates/a/nested/changed.rs', 'b', b.commitOid],
+      ]);
+      const [id, scope] = [...scopes].find(([, scope]) => scope.path === 'crates/a/changed.rs')!;
+      const item = await buildStage5ObligationVerdictItem(context, context.obligationLedger.get(id)!, undefined,
+        { scope, treeOid: oracle.treeOid });
+      expect(item.parityPatches).toEqual([expect.objectContaining({ before: a.treeOid, after: oracle.treeOid })]);
+      expect([...await registerStage4SourceParity(context, oracle.commitOid)]).toEqual([...scopes]);
+    } finally {
+      ledger.close();
+      await resources.cleanup();
+    }
+  });
+
+  it.each(['restored', 'mismatched', 'unmapped'] as const)('certifies only mapped, matching bytes for a %s binary asset', async (mode) => {
+    const sourcePath = 'fixture.bin';
+    const targetPath = 'crates/u1/assets/copied.bin';
+    const sourceBytes = Buffer.from('binary\0declared asset payload');
+    const wrongBytes = Buffer.from('binary\0incorrect asset payload');
+    const sha256 = createHash('sha256').update(sourceBytes).digest('hex');
+    const leaf = 'crates/u1/src/impl_u1.rs';
+    const ws = await harness.setupWorkspace({
+      label: `binary-parity-${mode}`, units: SIMPLE_TWO_UNITS,
+      sourceExtra: { assets: mode === 'unmapped' ? [] : [{ path: sourcePath, targetPath, role: 'deliverable' }] },
+    });
+    await writeFile(join(ws.sourceDir, sourcePath), sourceBytes);
+    const seed = join(ws.root, 'seed');
+    await mkdir(dirname(join(seed, targetPath)), { recursive: true });
+    await writeFile(join(seed, targetPath), Buffer.from('binary\0broken initial asset'));
+    const oracle = async (req: { command: string; cwd: string }) => {
+      if (req.command === 'verify-oracle' && !(await readFile(join(req.cwd, leaf), 'utf8')).includes('FIXED')) {
+        return { exitCode: 1, stdout: '', stderr: `[ORACLE FAIL] ${leaf}:1: exercised behavior`, durationMs: 1, timedOut: false };
+      }
+      return undefined;
+    };
+    const staged = await ws.makeRuntime({
+      resolver: async (req) => {
+        await writeTargetFile(req.cwd, leaf, 'pub fn run_u1() -> i32 { /* FIXED */ 2 }\n');
+        await writeFile(join(req.cwd, targetPath), mode === 'restored' ? sourceBytes : wrongBytes);
+        return makeResolverOk('Repair the exercised behavior and replace the asset');
+      },
+    }, oracle, {
+      createGitRepo: (options) => {
+        const git = harness.fakeWs.createGitRepo(options);
+        const init = git.initRun.bind(git);
+        git.initRun = async (ledger, input) => init(ledger, { ...input, initialTreeOid: await git.writeTreeFromDir(seed) });
+        return git;
+      },
+    }).run({ until: 'oracle' });
+    expect(staged.stage4?.operatorOraclePassed).toBe(true);
+
+    let binaryReviews = 0;
+    const verification = ws.makeRuntime({
+      auditor: async (req) => {
+        const assignments = extractSourceParityAssignments(req.prompt);
+        if (!assignments.length) {
+          const ids = extractStage5ObligationIds(req.prompt);
+          return ids.length ? makeStage5ObligationVerdictResponse(ids, 'Cargo.toml') : makePassingAudit(['Cargo.toml']);
+        }
+        for (const { path, patchPaths } of assignments) {
+          if (path !== targetPath) continue;
+          binaryReviews++;
+          expect(req.prompt).toContain(`Host binary comparison (review tree ${staged.stage4!.oracleTree})`);
+          expect(req.prompt).toContain(`"sourceSha256":"${sha256}"`);
+          expect(req.prompt).not.toContain('asset payload');
+          expect(patchPaths).toHaveLength(0);
+          expect(await readFile(join(req.cwd, path))).toEqual(mode === 'restored' ? sourceBytes : wrongBytes);
+        }
+        return makeConfirmAudit(assignments.map(({ id, path, sourceRef }) => ({
+          findingId: id, status: 'confirmed-fixed',
+          evidence: `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: ${path === targetPath
+            ? `Declared source and target bytes match at \`${sha256}\`.`
+            : 'Changed behavior matches the mapped source.'}`,
+        })), { files: assignments.map(({ path }) => path) });
+      },
+    }, oracle).resume({ until: 'verified' });
+    if (mode === 'mismatched') {
+      await expect(verification).rejects.toThrow('Missing or mismatched binary source-parity evidence');
+    } else if (mode === 'unmapped') {
+      await expect(verification).rejects.toThrow('binary diff has no unique declared deliverable mapping');
+    } else {
+      await expect(verification).resolves.toMatchObject({ stage5: { verifiedTree: staged.stage4!.oracleTree } });
+    }
+    if (mode === 'mismatched') expect(binaryReviews).toBeGreaterThan(0);
+    else expect(binaryReviews).toBe(mode === 'restored' ? 1 : 0);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      const ob = ledger.listObligations().find(({ kind, subject }) => kind === 'stage4-source-parity' && subject === targetPath);
+      if (mode !== 'restored') {
+        expect(ledger.getSafePoint('verified')).toBeUndefined();
+        expect(ob?.status).toBe('open');
+      } else {
+        expect(ob).toMatchObject({
+          status: 'discharged', evidenceTreeOid: staged.stage4!.oracleTree,
+          witness: { kind: 'auditor-verdict', sourceParity: {
+            obligationId: ob?.id, reviewedTreeOid: staged.stage4!.oracleTree,
+            binaryAssets: [{
+              path: targetPath, sourcePath, sourceSha256: sha256,
+              reviewed: { sha256, oid: expect.stringMatching(/^[0-9a-f]{40}$/), mode: '100644' },
+              comparisons: [{
+                before: { mode: '100644', oid: expect.stringMatching(/^[0-9a-f]{40}$/) },
+                after: { mode: '100644' }, afterTreeOid: staged.stage4!.oracleTree,
+              }],
+            }],
+          } },
+        });
+        if (ob?.witness?.kind !== 'auditor-verdict') throw new Error('Missing binary auditor witness');
+        const [binary] = ob.witness.sourceParity!.binaryAssets!;
+        expect(binary?.reviewed?.oid).toBe(binary?.comparisons[0]?.after?.oid);
+        expect(binary?.reviewed?.oid).not.toBe(binary?.comparisons[0]?.before?.oid);
+      }
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('reviews complete over-budget Stage 4 patches for certified leaves and rechecks only affected verdicts', async () => {
     const ws = await harness.setupWorkspace({ label: 'stage4-source-parity', units: SIMPLE_TWO_UNITS });
     const leaf = 'crates/u1/src/impl_u1.rs';

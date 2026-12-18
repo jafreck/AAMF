@@ -61,9 +61,12 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     expect(completePatch).not.toContain('unrelated');
     expect((await stat(output)).mode & 0o222).toBe(0);
 
-    await writeFile(join(source, file), Buffer.from([0, 1, 2]));
+    const bytes = Buffer.from([0, 1, 2]);
+    await writeFile(join(source, file), bytes);
     const binary = await repo.writeTreeFromDir(source);
     await expect(repo.writeTextTreePatch(after, binary, file, join(root, 'opaque.patch'))).rejects.toThrow('binary diff');
+    const { oid } = (await repo.readTreeEntries(binary)).get(file)!;
+    expect(await repo.digestBlob(oid)).toBe(createHash('sha256').update(bytes).digest('hex'));
   });
 
   it('snapshots only exact requested refs and rejects broken or invalid refs', async () => {
@@ -951,3 +954,4 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     expect(ledger.getHead()).toBe(promoted.commitOid);
   });
 });
+import { createHash } from 'node:crypto';

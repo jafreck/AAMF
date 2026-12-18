@@ -579,72 +579,41 @@ function auditShardObligationPriority(ob: ObligationRecord): number {
   }
 }
 
-export function collectStage5AuditShardObligations(
-  allObligations: readonly ObligationRecord[],
-  shard: Stage5CrossUnitAuditShard,
-  options?: { readonly expectedTreeOid?: string },
-): readonly ObligationRecord[] {
-  const routedIds = new Set(shard.routedObligations.map((ob) => ob.id));
-  const expectedTreeOid = options?.expectedTreeOid;
-  const relevant = allObligations.filter((ob) => {
-    if (ob.kind === 'stage4-source-parity') return false;
-    const needsAudit =
-      ob.status === 'open'
-      || (
-        expectedTreeOid !== undefined
-        && ob.status === 'discharged'
-        && ob.evidenceTreeOid !== expectedTreeOid
-        && STAGE5_REVERIFIABLE_OBLIGATION_KINDS.has(ob.kind)
-      );
-    return needsAudit && (ob.kind !== 'audit-debt' || routedIds.has(ob.id));
-  });
-
-  let scoped: ObligationRecord[];
-  if (shard.unitId) {
-    scoped = relevant.filter(
-      (ob) =>
-        ob.unitId === shard.unitId
-        || ob.kind === 'build-profile'
-        || (ob.kind === 'boundary-contract' && ob.unitId === undefined),
-    );
-  } else if (shard.kind === 'workspace-seam' && !shard.watchedPaths.includes('*')) {
-    scoped = relevant.filter((ob) => ob.unitId === undefined || routedIds.has(ob.id));
-  } else {
-    scoped = relevant;
-  }
-
-  return scoped.sort(
-    (a, b) => auditShardObligationPriority(a) - auditShardObligationPriority(b) || a.id.localeCompare(b.id),
-  );
-}
-
-export function partitionStage5AuditShardObligations(
-  allObligations: readonly ObligationRecord[],
-  shard: Stage5CrossUnitAuditShard,
-  options?: { readonly expectedTreeOid?: string; readonly maxPerBatch?: number },
-): readonly (readonly ObligationRecord[])[] {
-  const all = collectStage5AuditShardObligations(allObligations, shard, options);
-  return chunkItems(all, options?.maxPerBatch ?? MAX_SHARD_OBLIGATIONS_IN_PROMPT);
-}
-
 export function collectStage5VerdictObligations(
   obligations: ReadonlyMap<string, ObligationRecord>,
-  shard: Stage5CrossUnitAuditShard,
+  shards: readonly Stage5CrossUnitAuditShard[],
   treeOid: string,
-): readonly ObligationRecord[] {
-  const regular = collectStage5AuditShardObligations([
-    ...obligations.values(),
-    ...shard.routedObligations.filter((ob) => !obligations.has(ob.id)),
-  ], shard, { expectedTreeOid: treeOid });
-  // Keep the parity owner stable across live file inventories, including deletions.
-  return shard.kind === 'workspace' || shard.kind === 'workspace-seam'
-    ? [...regular, ...[...obligations.values()].filter((ob) => ob.kind === 'stage4-source-parity').sort((a, b) => a.id.localeCompare(b.id))]
-    : regular;
-}
-
-export function selectStage5AuditShardObligations(
-  allObligations: readonly ObligationRecord[],
-  shard: Stage5CrossUnitAuditShard,
-): readonly ObligationRecord[] {
-  return partitionStage5AuditShardObligations(allObligations, shard)[0] ?? [];
+): ReadonlyMap<string, readonly ObligationRecord[]> {
+  const workspace = shards.find((shard) => shard.kind === 'workspace' || shard.kind === 'workspace-seam');
+  if (!workspace) throw new Error('Missing Stage 5 workspace audit shard');
+  const byShard = new Map(shards.map((shard) => [shard.id, [] as ObligationRecord[]]));
+  const byUnit = new Map<string, string>();
+  const routed = new Map<string, string>();
+  const records = new Map(obligations);
+  for (const shard of shards) {
+    // The first sub-shard already owns unit-wide integration checks.
+    if (shard.unitId && !byUnit.has(shard.unitId)) byUnit.set(shard.unitId, shard.id);
+    for (const ob of shard.routedObligations) {
+      if (routed.has(ob.id)) throw new Error(`Stage 5 obligation ${ob.id} has multiple explicit routes`);
+      routed.set(ob.id, shard.id);
+      if (!records.has(ob.id)) records.set(ob.id, ob);
+    }
+  }
+  for (const ob of records.values()) {
+    if (ob.kind === 'stage4-source-parity') {
+      // Keep the parity owner stable across live file inventories, including deletions.
+      byShard.get(workspace.id)!.push(ob);
+      continue;
+    }
+    const explicit = routed.get(ob.id);
+    const needsAudit = ob.status === 'open' || (ob.status === 'discharged'
+      && ob.evidenceTreeOid !== treeOid && STAGE5_REVERIFIABLE_OBLIGATION_KINDS.has(ob.kind));
+    if (!needsAudit || (ob.kind === 'audit-debt' && !explicit)) continue;
+    const unitOwner = ob.unitId && ob.kind !== 'build-profile' ? byUnit.get(ob.unitId) : undefined;
+    byShard.get(explicit ?? unitOwner ?? workspace.id)!.push(ob);
+  }
+  for (const assigned of byShard.values()) {
+    assigned.sort((a, b) => auditShardObligationPriority(a) - auditShardObligationPriority(b) || a.id.localeCompare(b.id));
+  }
+  return byShard;
 }

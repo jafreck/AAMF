@@ -4,11 +4,10 @@ import {
   buildStage5CrossUnitAuditShards,
   buildStage4WorkspaceUnitPrefix,
   collectStage5UnitAuditFiles,
+  collectStage5VerdictObligations,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
   hydrateStage5AuditState,
-  partitionStage5AuditShardObligations,
-  selectStage5AuditShardObligations,
   serializeStage5AuditState,
   type PipelineContext,
 } from '../../../src/pipeline/index.js';
@@ -421,7 +420,7 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
     }));
   });
 
-  it('routes provisional and out-of-unit debt to its owning shard and bounds the inventory', () => {
+  it('routes provisional and out-of-unit debt to one owning shard without dropping obligations', () => {
     const spec = makeMinimalSpec();
     const units: CompilationUnitSpec[] = [
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['src/leaf_a.c'], dependsOn: [] },
@@ -461,15 +460,14 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
 
     const debt = allObs.filter((ob) => ob.kind === 'audit-debt');
     const shards = buildStage5CrossUnitAuditShards(makePlan(units), spec, debt);
-    const apiShard = shards.find((s) => s.id === 'public-boundary:api')!;
-    const workspaceSeamShard = shards.find((s) => s.id === 'workspace-seam')!;
-    expect(selectStage5AuditShardObligations(allObs, apiShard).map((o) => o.id)).toEqual([
+    const records = (obs: readonly ObligationRecord[]) => new Map(obs.map((ob) => [ob.id, ob]));
+    const assignments = collectStage5VerdictObligations(records(allObs), shards, 'target');
+    expect(assignments.get('public-boundary:api')?.map((o) => o.id)).toEqual([
       'routed-audit:api:abi',
-      'build-profile:default',
       'audit-debt:api:historical',
     ]);
     // workspace-seam sees routed leaf-a + workspace-level open obligations in priority order (never api's or discharged)
-    expect(selectStage5AuditShardObligations(allObs, workspaceSeamShard).map((o) => o.id)).toEqual([
+    expect(assignments.get('workspace-seam')?.map((o) => o.id)).toEqual([
       'routed-audit:leaf-a:edge',
       'build-profile:default',
       'entry-point:src/main.c',
@@ -485,10 +483,10 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
     expect(fallbackWsShard?.kind).toBe('workspace-seam');
     expect(fallbackWsShard?.watchedPaths).toEqual(['*']);
     expect(
-      selectStage5AuditShardObligations(allObs, fallbackWsShard!).map((o) => o.id),
+      collectStage5VerdictObligations(records(allObs), [fallbackWsShard!], 'target').get('workspace-seam')?.map((o) => o.id),
     ).toContain('audit-debt:engine:historical');
 
-    // Priority cap check: >60 bulk audit-debt + non-code-asset items MUST NOT crowd out routed-audit or build-profile
+    // Bulk obligations do not crowd out routed audit debt and global build profiles.
     const mixedManyObs: ObligationRecord[] = [
       ...Array.from({ length: 80 }, (_, i) => ({
         id: `audit-debt:api:item-${String(i).padStart(3, '0')}`,
@@ -509,26 +507,21 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
       { id: 'boundary-contract:api', kind: 'boundary-contract', unitId: 'api', subject: 'C ABI', status: 'open' },
     ];
     const bulkShards = buildStage5CrossUnitAuditShards(makePlan(units), spec, mixedManyObs.filter((ob) => ob.kind === 'audit-debt'));
-    const cappedApi = selectStage5AuditShardObligations(mixedManyObs, bulkShards.find((s) => s.unitId === 'api')!);
-    expect(cappedApi).toHaveLength(60);
-    expect(cappedApi.slice(0, 3).map((o) => o.id)).toEqual([
+    const bulkAssignments = collectStage5VerdictObligations(records(mixedManyObs), bulkShards, 'target');
+    const api = bulkAssignments.get('public-boundary:api')!;
+    expect(api).toHaveLength(82);
+    expect(api.slice(0, 2).map((o) => o.id)).toEqual([
       'routed-audit:api:abi',
       'boundary-contract:api',
-      'build-profile:default',
     ]);
-    const cappedWs = selectStage5AuditShardObligations(mixedManyObs, workspaceSeamShard);
-    expect(cappedWs).toHaveLength(60);
-    expect(cappedWs.slice(0, 2).map((o) => o.id)).toEqual([
+    const workspace = bulkAssignments.get('workspace-seam')!;
+    expect(workspace).toHaveLength(82);
+    expect(workspace.slice(0, 2).map((o) => o.id)).toEqual([
       'routed-audit:leaf-a:edge',
       'build-profile:default',
     ]);
 
-    // Partitioning preserves ALL >60 obligations across consecutive batches with zero silent drops
-    const wsBatches = partitionStage5AuditShardObligations(mixedManyObs, workspaceSeamShard);
-    expect(wsBatches).toHaveLength(2);
-    expect(wsBatches[0]).toHaveLength(60);
-    expect(wsBatches[1]).toHaveLength(22);
-    expect(wsBatches.flat().map((o) => o.id)).toContain('non-code-asset:asset-079');
+    expect([...bulkAssignments.values()].flat().map((ob) => ob.id).sort()).toEqual(mixedManyObs.map((ob) => ob.id).sort());
 
     // buildStage4WorkspaceUnitPrefix builds compact run-invariant Layer 2 without sourceFiles bloat
     const wsPrefix = buildStage4WorkspaceUnitPrefix({

@@ -43,15 +43,12 @@ import {
 import {
   MAX_SHARD_OBLIGATIONS_IN_PROMPT,
   buildStage5CrossUnitAuditShards,
-  collectStage5AuditShardObligations,
   collectStage5UnitAuditFiles,
   collectStage5VerdictObligations,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
   hydrateStage5AuditState,
   makeShardEvidence,
-  partitionStage5AuditShardObligations,
-  selectStage5AuditShardObligations,
   serializeStage5AuditState,
   type BuildStage5ShardsOptions,
   type Stage5AuditShardEvidence,
@@ -77,14 +74,12 @@ export {
   buildStage5AuditShardPromptSections,
   buildStage5CrossUnitAuditShards,
   buildStage5DiffConfirmationPromptSections,
-  collectStage5AuditShardObligations,
+  collectStage5VerdictObligations,
   collectStage5UnitAuditFiles,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
   hydrateStage5AuditState,
-  partitionStage5AuditShardObligations,
   runStage5DiffConfirmation,
-  selectStage5AuditShardObligations,
   serializeStage5AuditState,
 };
 export type {
@@ -466,6 +461,7 @@ export async function runShardedCrossUnitAudit(input: RunShardedCrossUnitAuditIn
     if (obligations.get(id)?.kind !== 'stage4-source-parity') throw new Error(`Missing Stage 4 source-parity obligation ${id}`);
   }
   const checkParityEvidence = createSourceParityEvidenceCheck(ctx, treeOid);
+  const obligationsByShard = collectStage5VerdictObligations(obligations, auditState.shards, treeOid);
 
   const planned: PlannedShard[] = await Promise.all(
     auditState.shards.map(async (shard) => {
@@ -478,7 +474,7 @@ export async function runShardedCrossUnitAudit(input: RunShardedCrossUnitAuditIn
         || (!alreadyDiscovered && didChangesInvalidateShard(shard, changedFiles, auditState.allUnitTargetPaths, state.lastCheckedFiles))
       );
       const verdictItems: Stage5ObligationVerdictItem[] = [];
-      for (const ob of collectStage5VerdictObligations(obligations, shard, treeOid)) {
+      for (const ob of obligationsByShard.get(shard.id)!) {
         const priorVerdict = state.obligationVerdicts?.[ob.id];
         if (ob.kind === 'stage4-source-parity') {
           const candidates = [priorVerdict, sourceParityWitnessVerdict(ob)];

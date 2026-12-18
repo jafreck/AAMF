@@ -532,9 +532,7 @@ export async function runStage5AuditConvergenceLoop(
                     const effectivePreRoundTree = preRoundTree ?? activeTree;
                     const feedbackForConfirm = [...resolverFeedback];
                     const records = new Map(ctx.obligationLedger.list().map((ob) => [ob.id, ob]));
-                    const obligationsByShard = new Map(auditState.shards.map((shard) =>
-                      [shard.id, collectStage5VerdictObligations(records, shard, activeTree)],
-                    ));
+                    const obligationsByShard = collectStage5VerdictObligations(records, auditState.shards, activeTree);
                     const openIds = new Set(openFindings.map((f) => f.id));
                     const obligationIds = new Set([...obligationsByShard.values()].flatMap((obs) =>
                       obs.filter((ob) => openIds.has(ob.id)).map((ob) => ob.id),

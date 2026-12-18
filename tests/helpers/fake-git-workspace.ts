@@ -19,6 +19,7 @@ import {
 } from '../../src/spec/contracts.js';
 import { asRunId, type RunId } from '../../src/spec/ids.js';
 import { isPathInsideRoot } from '../../src/util/fs.js';
+import { BinaryTreePatchError } from '../../src/workspace/git-repo.js';
 import {
   diffTreeEntriesInMemory,
   type AcquireWorktreeOptions,
@@ -637,8 +638,12 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     for (const oid of [entry.oldOid, entry.newOid]) {
       const blob = this.store.blobs.get(oid);
       if (!blob) continue;
-      if (blob.includes(0)) throw new Error('binary diff has no inspectable text patch');
-      decoder.decode(blob);
+      if (blob.includes(0)) throw new BinaryTreePatchError('binary diff has no inspectable text patch');
+      try {
+        decoder.decode(blob);
+      } catch {
+        throw new BinaryTreePatchError('patch is not valid UTF-8');
+      }
     }
     const patch = await this.diffTreesPatch(
       baseTree, targetTree, [`:(top,literal)${path}`, `:(top,literal,exclude)${path}/`], Number.MAX_SAFE_INTEGER,
@@ -646,6 +651,10 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     await writeFile(outputPath, patch, { flag: 'wx', mode: 0o600 });
     await chmod(outputPath, 0o400);
     return true;
+  }
+
+  async digestBlob(blobOid: string): Promise<string> {
+    return createHash('sha256').update(await this.readBlobBytes(blobOid)).digest('hex');
   }
 
   async readCommitPatch(ref: string): Promise<string | undefined> {

@@ -658,6 +658,73 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     expect(calls).toEqual(['discovery', 'verdict', 'verdict', 'verdict']);
   });
 
+  it('launches one verdict per exact obligation across split shards and leaves discovery and explicit routes intact', async () => {
+    const spec = makeMinimalSpec({ buildProfiles: [{ name: 'default', defines: [] }] });
+    const plan = makePlan([
+      { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: [], dependsOn: [], isPublicBoundary: true },
+      { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: [], dependsOn: ['api'] },
+    ]);
+    const files = ['a', 'b', 'c'].map((name) => ({ path: `crates/api/${name}/lib.rs`, estimatedLines: 16_000 }));
+    const routed: ObligationRecord = {
+      id: 'routed-audit:api:evidence', kind: 'audit-debt', status: 'open', unitId: 'api',
+      subject: `${files[1]!.path}: Check exact routed evidence`,
+    };
+    const records: ObligationRecord[] = [
+      { id: 'build-profile:default', kind: 'build-profile', status: 'open', subject: 'default' },
+      { id: 'boundary-contract:workspace', kind: 'boundary-contract', status: 'open', subject: 'workspace contract' },
+      { id: 'boundary-contract:api', kind: 'boundary-contract', status: 'open', subject: 'unit contract', unitId: 'api' },
+      { id: 'entry-point:leaf', kind: 'entry-point', status: 'open', subject: 'src/leaf.c', unitId: 'leaf' },
+      ...Array.from({ length: 60 }, (_, i): ObligationRecord => ({
+        id: `non-code-asset:${i}`, kind: 'non-code-asset', status: 'open', subject: `asset-${i}`,
+      })),
+    ];
+    const auditState = createStage5CrossUnitAuditState({
+      plan, spec, routedAuditObs: [routed], unitAuditFiles: new Map([['api', files]]),
+    });
+    const discovery: string[] = [];
+    const assigned: string[][] = [];
+    const treeOid = 'e'.repeat(40);
+    const ctx = makeDirectAuditContext({
+      spec,
+      obligations: () => records,
+      onLaunch: async ({ prompt }) => {
+        const headers = JSON.parse(prompt) as Record<string, string>;
+        const isDiscovery = headers['Cross-Unit Final Audit Scope'] !== undefined;
+        const ids = [...(headers['Assigned Obligation Records']?.matchAll(/^- `([^`\n]+)` \(/gm) ?? [])].map((m) => m[1]!);
+        const file = 'Cargo.toml';
+        if (isDiscovery) {
+          expect(ids).toEqual([]);
+          discovery.push(headers['Cross-Unit Final Audit Scope']!);
+        } else {
+          assigned.push(ids);
+        }
+        return { ok: true, output: {
+          status: 'completed', summary: 'Test audit', findings: [],
+          coverage: { checkedFiles: [file, ...files.map(({ path }) => path)], checkedSymbols: [] },
+          ...(isDiscovery ? {} : { verdicts: ids.map((findingId) => ({
+            findingId, status: 'confirmed-fixed', evidence: `Verified ${file}`,
+          })) }),
+        } };
+      },
+    });
+    const inputs = { ctx, auditState, commitOid: 'a'.repeat(40), treeOid, scopeLabel: 'verified', operatorOraclePassed: true };
+    await expect(runShardedCrossUnitAudit({ ...inputs, attempt: 1 })).resolves.toMatchObject({ passed: true });
+    expect(new Set(discovery).size).toBe(4);
+    expect(discovery).toHaveLength(4);
+    expect(assigned.map((ids) => ids.length).sort((a, b) => a - b)).toEqual([1, 1, 3, 60]);
+    expect(assigned.flat().sort()).toEqual([...records, routed].map(({ id }) => id).sort());
+    const snapshots = serializeStage5AuditState(auditState);
+    const owners = new Map(snapshots.flatMap((snap) => Object.keys(snap.obligationVerdicts ?? {}).map((id) => [id, snap.shardId])));
+    expect(owners.get(routed.id)).toBe(auditState.shards.find((shard) => shard.assignedFiles?.includes(files[1]!.path))?.id);
+    expect(owners.get('boundary-contract:api')).toBe('public-boundary:api:s1');
+    for (const id of ['build-profile:default', 'boundary-contract:workspace', 'entry-point:leaf']) {
+      expect(owners.get(id)).toBe('workspace-seam');
+    }
+    await expect(runShardedCrossUnitAudit({ ...inputs, attempt: 2 })).resolves.toMatchObject({ passed: true });
+    expect(discovery).toHaveLength(4);
+    expect(assigned).toHaveLength(4);
+  });
+
   it('keeps actionable discovery findings when a routed verdict is missing, and routes exact-ID incomplete verdicts to repair', async () => {
     const spec = makeMinimalSpec();
     const routed: ObligationRecord = {

@@ -189,10 +189,28 @@ export const CommandObligationWitnessSchema = z.object({
   passed: z.literal(true),
 }).strict();
 
+const ParityBlobIdentitySchema = z.object({
+  oid: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+  mode: z.enum(['100644', '100755']),
+}).strict();
+const Sha256DigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
 const Stage4SourceParityEvidenceSchema = z.object({
   obligationId: z.string().min(1),
   reviewedTreeOid: z.string().min(1),
   checkedPaths: z.array(z.string().min(1)).min(1),
+  binaryAssets: z.array(z.object({
+    path: z.string().min(1),
+    sourcePath: z.string().min(1),
+    sourceSha256: Sha256DigestSchema,
+    reviewed: ParityBlobIdentitySchema.extend({ sha256: Sha256DigestSchema }).nullable(),
+    comparisons: z.array(z.object({
+      beforeTreeOid: z.string().min(1),
+      afterTreeOid: z.string().min(1),
+      before: ParityBlobIdentitySchema.nullable(),
+      after: ParityBlobIdentitySchema.nullable(),
+    }).strict()).min(1),
+  }).strict()).min(1).optional(),
 }).strict();
 
 export const AuditorVerdictObligationWitnessSchema = z.object({
