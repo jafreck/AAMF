@@ -69,7 +69,7 @@ describe('audit observability projections', () => {
       ledger.initRun({ runId: 'ob', planHash: 'p', activeCommit: 'c', status: 'completed' });
       ledger.upsertObligation(0, obligations.get('source')!);
       {
-        const report = await new ReportGenerator().generate({ projectName: 'p', ledger, finalTreeOid: 'final' });
+        const report = await new ReportGenerator().generate({ projectName: 'p', ledger, finalTreeOid: 'final', verificationProfileId: 'v1' });
         expect(report.report.obligations.closure).toMatchObject({ closed: false, mismatchedTreeIds: ['source'] });
       }
       expect(computeObligationClosure(obligations.list())).toEqual(obligations.assertClosed());

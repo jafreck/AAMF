@@ -1,6 +1,6 @@
-import { parse as parseToml } from '@iarna/toml';
+import { parse as parseToml } from 'smol-toml';
 import { SaxesParser } from 'saxes';
-import type { LanguageManifestFormat, ManifestDependency, ManifestDependencyEvidence } from './types.js';
+import type { LanguageManifestFormat, ManifestDependency, ManifestDependencyEvidence, ManifestReading } from './types.js';
 
 class InvalidManifest extends Error {}
 
@@ -15,23 +15,47 @@ const keys = (value: unknown, label: string): [string, unknown][] =>
   value === undefined ? [] : Object.entries(record(value, label));
 const text = (value: unknown, label: string): string =>
   typeof value === 'string' && value.trim() ? value : invalid(`${label} must be a non-empty string`);
-const evidence = (parse: (content: string) => ManifestDependency[]) =>
-  (content: string): ManifestDependencyEvidence => {
-    try {
-      return { status: 'available', dependencies: parse(content) };
-    } catch (error) {
-      if (!(error instanceof InvalidManifest)) throw error;
-      return { status: 'unavailable', reason: error.message };
-    }
-  };
-
-function cargoDependencies(content: string): ManifestDependency[] {
-  let doc: Record<string, unknown>;
+function evidence(parse: () => ManifestDependency[]): ManifestDependencyEvidence {
   try {
-    doc = parseToml(content);
-  } catch {
-    return invalid('invalid Cargo TOML syntax');
+    return { status: 'available', dependencies: parse() };
+  } catch (error) {
+    if (!(error instanceof InvalidManifest)) throw error;
+    return { status: 'unavailable', reason: error.message };
   }
+}
+const dependencyReader = (parse: (content: string) => ManifestDependency[]) =>
+  (content: string): ManifestReading => ({ dependencies: evidence(() => parse(content)) });
+
+const CARGO_PACKAGE_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const PACKAGE_JSON_NAME_RE = /^(@[A-Za-z0-9][A-Za-z0-9._-]*\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PYTHON_PACKAGE_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+
+/** Parse a TOML manifest into its document tree, or `undefined` when the syntax is invalid. */
+export function parseTomlManifest(content: string): Record<string, unknown> | undefined {
+  try {
+    return parseToml(content);
+  } catch {
+    return undefined;
+  }
+}
+
+function tableString(doc: Record<string, unknown> | undefined, table: string, key: string, pattern: RegExp): string | undefined {
+  const scope = doc?.[table];
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return undefined;
+  const value = (scope as Record<string, unknown>)[key];
+  return typeof value === 'string' && pattern.test(value) ? value : undefined;
+}
+
+function readCargoManifest(content: string): ManifestReading {
+  const doc = parseTomlManifest(content);
+  const packageName = tableString(doc, 'package', 'name', CARGO_PACKAGE_NAME_RE);
+  return {
+    ...(packageName ? { packageName } : {}),
+    dependencies: evidence(() => cargoDependencies(doc ?? invalid('invalid Cargo TOML syntax'))),
+  };
+}
+
+function cargoDependencies(doc: Record<string, unknown>): ManifestDependency[] {
   const dependencies: ManifestDependency[] = [];
   function collect(scope: unknown, section: string, replacement = false): void {
     for (const [key, spec] of keys(scope, section)) {
@@ -75,14 +99,30 @@ function cargoDependencies(content: string): ManifestDependency[] {
   return dependencies;
 }
 
-function packageJsonDependencies(content: string): ManifestDependency[] {
+function readPackageJsonManifest(content: string): ManifestReading {
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);
   } catch {
-    return invalid('invalid package.json syntax');
+    parsed = undefined;
   }
-  const doc = record(parsed, 'package.json');
+  const doc = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  const name = doc?.['name'];
+  return {
+    ...(typeof name === 'string' && PACKAGE_JSON_NAME_RE.test(name) ? { packageName: name } : {}),
+    dependencies: evidence(() => packageJsonDependencies(parsed === undefined ? invalid('invalid package.json syntax') : record(parsed, 'package.json'))),
+  };
+}
+
+function readPyprojectManifest(content: string): ManifestReading {
+  const packageName = tableString(parseTomlManifest(content), 'project', 'name', PYTHON_PACKAGE_NAME_RE);
+  return {
+    ...(packageName ? { packageName } : {}),
+    dependencies: { status: 'unavailable', reason: "no dependency parser for 'pyproject.toml'" },
+  };
+}
+
+function packageJsonDependencies(doc: Record<string, unknown>): ManifestDependency[] {
   const dependencies: ManifestDependency[] = [];
   for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
     for (const [declared, rawSpec] of keys(doc[section], section)) {
@@ -311,37 +351,38 @@ function mavenDependencies(content: string): ManifestDependency[] {
 export const cargoManifest: LanguageManifestFormat = {
   name: 'Cargo.toml',
   generatedLockfiles: ['Cargo.lock'],
-  dependencyEvidence: evidence(cargoDependencies),
+  read: readCargoManifest,
 };
 
 export const packageJsonManifest: LanguageManifestFormat = {
   name: 'package.json',
   generatedLockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'],
-  dependencyEvidence: evidence(packageJsonDependencies),
+  read: readPackageJsonManifest,
 };
 
 export const goManifest: LanguageManifestFormat = {
   name: 'go.mod',
   generatedLockfiles: ['go.sum'],
-  dependencyEvidence: evidence((content) => goDependencies(content, false)),
+  read: dependencyReader((content) => goDependencies(content, false)),
 };
 
 export const goWorkspaceManifest: LanguageManifestFormat = {
   name: 'go.work',
-  dependencyEvidence: evidence((content) => goDependencies(content, true)),
+  read: dependencyReader((content) => goDependencies(content, true)),
 };
 
 export const pythonManifest: LanguageManifestFormat = {
   name: 'pyproject.toml',
   generatedLockfiles: ['poetry.lock', 'uv.lock'],
+  read: readPyprojectManifest,
 };
 
 export const msbuildManifest: LanguageManifestFormat = {
   name: 'MSBuild project',
-  dependencyEvidence: evidence(msbuildDependencies),
+  read: dependencyReader(msbuildDependencies),
 };
 
 export const mavenManifest: LanguageManifestFormat = {
   name: 'pom.xml',
-  dependencyEvidence: evidence(mavenDependencies),
+  read: dependencyReader(mavenDependencies),
 };

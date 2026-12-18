@@ -45,7 +45,7 @@ function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateN
 const isNonEmptyStrings = (v: unknown): boolean =>
   Array.isArray(v) && v.some((item) => typeof item === 'string' && item.trim().length > 0);
 
-/** Reject passing `GateResult`s lacking tree binding, positive test counts, or non-empty audit coverage. */
+/** Reject passing `GateResult`s lacking tree binding, a verified failure-free consistent test report, or exact audit coverage. */
 export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvidencePolicy): GateResult {
   const added: GateFinding[] = [];
   const ev = result.evidence ?? {};
@@ -54,21 +54,29 @@ export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvid
   if (!result.treeOid || result.treeOid !== policy.expectedTreeOid) {
     added.push({ id: `positive-evidence:tree-mismatch:${result.gateName}`, severity: 'critical', category: 'tree-oid-mismatch', message: `Gate '${result.gateName}' reported treeOid '${result.treeOid}', expected '${policy.expectedTreeOid}'` });
   }
-  if (result.passed && kind === 'test' && !hasZeroTestWaiver(policy.waivers, result.gateName, policy.waiverScope, policy.waiverScopes)) {
-    const discovered = ev['testsDiscovered'];
-    const passed = ev['testsPassed'];
-    const reportStatus = ev['testEvidenceStatus'];
-    if (reportStatus !== undefined && reportStatus !== 'verified') {
+  if (result.passed && kind === 'test') {
+    const counts = ['testsDiscovered', 'testsPassed', 'testsFailed', 'testsSkipped'] as const;
+    const [discovered, passed, failed, skipped] = counts.map((key) => ev[key]);
+    const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+    const reportStatus = ev['testEvidenceStatus'] ?? 'missing';
+    const waived = hasZeroTestWaiver(policy.waivers, result.gateName, policy.waiverScope, policy.waiverScopes);
+    if (failed !== undefined && (!isCount(failed) || failed > 0)) {
+      added.push({ id: `positive-evidence:tests-failed:${result.gateName}`, severity: 'critical', category: 'test-failure', message: `Executable test gate '${result.gateName}' claimed pass with testsFailed=${JSON.stringify(failed)}` });
+    }
+    if (reportStatus !== 'verified') {
       const status = typeof reportStatus === 'string' ? reportStatus : 'invalid';
       const runner = typeof ev['testRunner'] === 'string' ? ev['testRunner'] : 'unsupported';
       const instructions = typeof ev['testEvidenceInstructions'] === 'string' ? ev['testEvidenceInstructions']
         : 'Configure a matching target.commands.testRunner or unitTestRunner and emit its report.';
       added.push({ id: `positive-evidence:test-report:${result.gateName}`, severity: 'critical', category: 'test-report-unavailable', message: `Executable test gate '${result.gateName}' has ${status} structured evidence for runner '${runner}'. ${instructions}` });
+    } else if (!(isCount(discovered) && isCount(passed) && isCount(failed) && isCount(skipped)
+        && discovered === passed + failed + skipped)) {
+      added.push({ id: `positive-evidence:inconsistent-test-counts:${result.gateName}`, severity: 'critical', category: 'inconsistent-test-counts', message: `Executable test gate '${result.gateName}' reported inconsistent counts: discovered=${String(discovered)}, passed=${String(passed)}, failed=${String(failed)}, skipped=${String(skipped)}` });
     }
-    if (typeof discovered !== 'number' || !Number.isSafeInteger(discovered) || discovered <= 0) {
+    if (!waived && !(isCount(discovered) && discovered > 0)) {
       added.push({ id: `positive-evidence:zero-tests-discovered:${result.gateName}`, severity: 'critical', category: 'zero-tests-discovered', message: `Executable test gate '${result.gateName}' claimed pass with testsDiscovered=${String(discovered)}` });
     }
-    if (typeof passed !== 'number' || !Number.isSafeInteger(passed) || passed <= 0 || (typeof discovered === 'number' && passed > discovered)) {
+    if (!waived && (!isCount(passed) || passed <= 0 || (isCount(discovered) && passed > discovered))) {
       added.push({ id: `positive-evidence:zero-tests-passed:${result.gateName}`, severity: 'critical', category: 'zero-tests-passed', message: `Executable test gate '${result.gateName}' claimed pass with testsPassed=${String(passed)}` });
     }
   }

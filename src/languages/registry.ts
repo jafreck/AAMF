@@ -26,7 +26,6 @@ import {
 } from './test-policy.js';
 import { resolveLanguageMetadata } from './metadata.js';
 import { BUILT_IN_SCAFFOLDERS, scaffoldGeneric } from './scaffolders.js';
-import { BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS } from './unit-manifest.js';
 import type {
   LanguageModuleSyncFn,
   LanguageManifestWiringFn,
@@ -48,10 +47,19 @@ const BUILT_IN_MANIFEST_WIRING: Readonly<Record<string, LanguageManifestWiringFn
   javascript: mergeJsManifestWiring,
 };
 
+// Cargo global options that consume the following token as their value.
+const CARGO_GLOBAL_VALUE_OPTION = String.raw`(?:--(?:color|config)|-[CZ])\s+(?:"[^"]*"|'[^']*'|\S+)`;
+const CARGO_GLOBAL_FLAG = String.raw`-[^\s=-][^\s]*|--[^\s=]+(?:=\S+)?`;
+const CARGO_OFFLINE_SEGMENT_RE = new RegExp(
+  // Optional leading env assignments (e.g. `RUSTFLAGS="-D warnings" cargo test ...`),
+  // an optional `+toolchain` override, and global options before the subcommand.
+  String.raw`^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)`
+  + String.raw`(cargo(?:\s+\+[\w.-]+)?(?:\s+(?:${CARGO_GLOBAL_VALUE_OPTION}|${CARGO_GLOBAL_FLAG}))*\s+(?:build|test|clippy|check)(?:\s.*)?)$`,
+);
+
 function appendOfflineToCargoSegment(segment: string): string {
   if (/(?:^|\s)--offline(?:\s|$)/.test(segment)) return segment;
-  // Match optional leading env assignments (e.g. `RUSTFLAGS="-D warnings" cargo test ...`)
-  const cargoMatch = /^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(cargo\s+(?:\+[\w.-]+\s+)?(?:build|test|clippy|check)\b.*)$/.exec(segment);
+  const cargoMatch = CARGO_OFFLINE_SEGMENT_RE.exec(segment);
   if (!cargoMatch) return segment;
   const prefix = cargoMatch[1]!;
   const cargoCmd = cargoMatch[2]!;
@@ -108,7 +116,6 @@ export function resolveTargetLanguagePack(
     ...metadata,
     scaffold: BUILT_IN_SCAFFOLDERS[metadata.id] ?? scaffoldGeneric,
     syncModuleTree: BUILT_IN_MODULE_SYNCS[metadata.id],
-    resolveUnitPackageName: BUILT_IN_UNIT_PACKAGE_NAME_RESOLVERS[metadata.id],
     relaxDeadCodeLintCommand: BUILT_IN_DEAD_CODE_LINT_RELAXERS[metadata.id],
     scopeUnitLintCommand: BUILT_IN_UNIT_LINT_SCOPERS[metadata.id],
     mergeBarrelWiring: BUILT_IN_BARREL_WIRING_MERGERS[metadata.id],

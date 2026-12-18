@@ -440,14 +440,14 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
 
     const treeOid = 'a'.repeat(40);
     const baseGates = [
-      { gateName: 'test', tier: 3 as const, passed: true, treeOid, durationMs: 10, findings: [], evidence: { gateKind: 'test', testsDiscovered: 5, testsPassed: 5 } },
+      { gateName: 'test', tier: 3 as const, passed: true, treeOid, durationMs: 10, findings: [], evidence: { gateKind: 'test', testsDiscovered: 5, testsPassed: 5, verificationProfileId: 'v1' } },
       { gateName: 'audit', tier: 3 as const, passed: true, treeOid, durationMs: 10, findings: [], evidence: { gateKind: 'semantic-audit', checkedFiles: ['a.rs'], checkedSymbols: ['f'] } },
     ];
     const closedObligations = { total: 1, discharged: 1, waived: 0, unverified: 0, open: 0, closed: true, openIds: [], unverifiedIds: [], mismatchedTreeIds: [] };
 
     // Without differential oracle, provisional unit debt forces 'unverified'
     const blockedAssurance = explainAssuranceLevel({
-      finalTreeOid: treeOid,
+      finalTreeOid: treeOid, verificationProfileId: 'v1',
       gateResults: baseGates,
       obligationClosure: closedObligations,
       operatorOraclePassed: false,
@@ -458,10 +458,10 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
 
     // A passing differential suite is not proof that outstanding audit debt was resolved.
     const passedAssurance = explainAssuranceLevel({
-      finalTreeOid: treeOid,
+      finalTreeOid: treeOid, verificationProfileId: 'v1',
       gateResults: [...baseGates, {
         gateName: 'oracle-verify', tier: 3, passed: true, treeOid, durationMs: 1, findings: [],
-        evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'] },
+        evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['differential'], verificationProfileId: 'v1' },
       }],
       obligationClosure: closedObligations,
       operatorOraclePassed: true,
@@ -608,6 +608,11 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       'RUSTFLAGS="-D warnings" cargo build --workspace --offline && RUST_LOG=info cargo test --offline -- --nocapture',
     );
     expect(applyOfflineVerifyFlag('rust', 'cargo test --offline', true)).toBe('cargo test --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo +stable -q --color always test -p core', true))
+      .toBe('cargo +stable -q --color always test -p core --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo --locked -Z unstable-options build', true))
+      .toBe('cargo --locked -Z unstable-options build --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo run -- test', true)).toBe('cargo run -- test');
     expect(applyOfflineVerifyFlag('go', 'go test ./...', true)).toBe('go test ./...');
   });
 

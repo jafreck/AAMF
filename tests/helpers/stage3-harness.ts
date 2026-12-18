@@ -247,6 +247,11 @@ export function createFakeSourceIndex(
   };
 }
 
+export function structuredGateFailure(finding: { readonly id: string; readonly filePath: string; readonly line?: number; readonly category?: string; readonly message: string }): SandboxExecResult {
+  const report = { findings: [{ severity: 'critical', category: 'diagnostic', ...finding }] };
+  return { exitCode: 1, stdout: `AAMF_GATE_FINDINGS_V1 ${JSON.stringify(report)}\n`, stderr: finding.message, durationMs: 2, timedOut: false };
+}
+
 export const implDone = (taskId: string | undefined, files: string[], summary = 'ok') => ({
   status: 'completed',
   summary,

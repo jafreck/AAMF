@@ -415,13 +415,15 @@ export class OracleRunner {
 // ─── Assurance Level Classification ──────────────────────────────────────────
 
 export interface AssuranceLevelInput {
-  readonly verificationProfileId?: string;
+  readonly verificationProfileId: string;
   readonly finalTreeOid: string;
   readonly gateResults: readonly GateResult[];
   readonly obligationClosure: ClosureReport;
   readonly operatorOraclePassed?: boolean;
   /** Number of provisional units with unwaived open audit debt. */
   readonly openAuditDebtUnits?: readonly string[];
+  /** Settled audit-debt obligation IDs; each explicitly supersedes the audit finding whose ID it ends with. */
+  readonly settledAuditDebtIds?: readonly string[];
 }
 
 export interface AssuranceLevelExplanation {
@@ -438,6 +440,52 @@ export function isPassingBehavioralOracle(
     && evidence?.['gateKind'] === 'oracle'
     && evidence['mode'] === 'full' && Array.isArray(commands)
     && (commands.includes('verify') || commands.includes('differential'));
+}
+
+const auditShardId = (r: GateResult): unknown => r.evidence?.['shardId'];
+
+function failedAuditShardIds(r: GateResult): readonly string[] {
+  const shards = r.evidence?.['shards'];
+  if (!Array.isArray(shards)) return [];
+  return shards.flatMap((s: unknown) => {
+    const shard = s as { readonly id?: unknown; readonly passed?: unknown };
+    return shard.passed === false && typeof shard.id === 'string' ? [shard.id] : [];
+  });
+}
+
+function passedAuditShardIds(r: GateResult): ReadonlySet<string> {
+  const shards = r.evidence?.['shards'];
+  if (!Array.isArray(shards)) return new Set();
+  return new Set(shards.flatMap((s: unknown) => {
+    const shard = s as { readonly id?: unknown; readonly passed?: unknown };
+    return shard.passed === true && typeof shard.id === 'string' ? [shard.id] : [];
+  }));
+}
+
+/** A later passing audit supersedes a failure only for the same gate, shard, and audit scope. */
+function supersedesAuditFailure(failed: GateResult, later: GateResult): boolean {
+  if (!later.passed || later.deferred || later.evidence?.['gateKind'] !== 'semantic-audit') return false;
+  if (later.gateName !== failed.gateName) return false;
+  if (later.evidence['auditScope'] !== failed.evidence?.['auditScope']) return false;
+  if (auditShardId(later) !== auditShardId(failed)) return false;
+  const passedShards = passedAuditShardIds(later);
+  return failedAuditShardIds(failed).every((id) => passedShards.has(id));
+}
+
+/** Every blocking finding of the failure was routed into audit-debt for the same subject that is now settled. */
+function settledByAuditDebt(failed: GateResult, settledIds: readonly string[]): boolean {
+  const blocking = failed.findings.filter((f) => f.severity !== 'minor');
+  if (blocking.length === 0) return false;
+  const [kind, subject] = failed.gateName.split(':');
+  const covers = (id: string, findingId: string): boolean => {
+    if (kind === 'task-audit') return id.startsWith('audit-debt:') && id.endsWith(`:task:${subject}:${findingId}`);
+    if (kind === 'unit-audit') {
+      return id === `audit-debt:${subject}:${findingId}`
+        || (id.startsWith('routed-audit:') && id.endsWith(`:${findingId}`));
+    }
+    return false;
+  };
+  return blocking.every((f) => settledIds.some((id) => covers(id, f.id)));
 }
 
 export function formatObligationClosureReason(closure: ClosureReport): string {
@@ -466,38 +514,31 @@ export function explainAssuranceLevel(input: AssuranceLevelInput): AssuranceLeve
   const finalResults = input.gateResults.filter((r) => r.treeOid === input.finalTreeOid);
   const isCompleteAudit = (r: GateResult): boolean =>
     r.evidence?.['gateKind'] === 'semantic-audit' && r.evidence['auditScope'] === undefined;
-  const hasPassingKind = (kind: string): boolean =>
-    finalResults.some((r) => r.passed && !r.deferred && (kind === 'semantic-audit' ? isCompleteAudit(r) : r.evidence?.['gateKind'] === kind));
-  const lastPassingOracle = finalResults.findLastIndex((r) =>
-    isPassingBehavioralOracle(r) && (!input.verificationProfileId || r.evidence?.['verificationProfileId'] === input.verificationProfileId),
-  );
+  const isCurrentProfile = (r: GateResult): boolean => r.evidence?.['verificationProfileId'] === input.verificationProfileId;
+  const hasPassingTest = finalResults.some((r) =>
+    r.passed && !r.deferred && r.evidence?.['gateKind'] === 'test' && isCurrentProfile(r));
+  const hasPassingAudit = finalResults.some((r) => r.passed && !r.deferred && isCompleteAudit(r));
+  const lastPassingOracle = finalResults.findLastIndex((r) => isPassingBehavioralOracle(r) && isCurrentProfile(r));
   const operatorOracleOnFinal = input.operatorOraclePassed !== false && lastPassingOracle >= 0;
 
   const debtUnits = input.openAuditDebtUnits ?? [];
   const debtSettled = debtUnits.length === 0;
 
-  // The ledger is chronological. An older pass cannot clear a newer rejection.
-  const lastPassingAudit = finalResults.findLastIndex((r) =>
-    r.passed && !r.deferred && isCompleteAudit(r),
-  );
+  // The ledger is chronological. Only a later pass for the same audit scope supersedes a rejection.
   const failedOnFinal = finalResults.filter((r, index) => {
     if (r.passed) return false;
     if (index < lastPassingOracle && r.evidence?.['gateKind'] === 'oracle'
       && r.findings.length && r.findings.every((f) => f.category === 'oracle-mutation-invalid')
       && r.evidence['verificationProfileId'] === finalResults[lastPassingOracle]?.evidence?.['verificationProfileId']) return false;
-    if (
-      r.evidence?.['gateKind'] === 'semantic-audit'
-      && debtSettled
-      && index < lastPassingAudit
-    ) {
-      return false;
-    }
+    if (r.evidence?.['gateKind'] === 'semantic-audit'
+      && (finalResults.slice(index + 1).some((later) => supersedesAuditFailure(r, later))
+        || settledByAuditDebt(r, input.settledAuditDebtIds ?? []))) return false;
     return true;
   });
   if (failedOnFinal.length > 0) reasons.push(`failed gate(s) on final tree: ${failedOnFinal.map((g) => g.gateName).join(', ')}`);
 
-  if (!hasPassingKind('test')) reasons.push('no passing executable test gate bound to finalTreeOid');
-  if (!hasPassingKind('semantic-audit')) reasons.push('no passing semantic audit gate bound to finalTreeOid');
+  if (!hasPassingTest) reasons.push('no passing executable test gate bound to finalTreeOid for the current verification profile');
+  if (!hasPassingAudit) reasons.push('no passing semantic audit gate bound to finalTreeOid');
 
   if (!debtSettled) {
     reasons.push(
