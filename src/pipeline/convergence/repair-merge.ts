@@ -18,19 +18,22 @@ import { ensureDir } from '../../util/fs.js';
 import { bestEffortCleanup, formatErrorMessage } from '../../util/error-policy.js';
 import { buildDiagnosticPack, runRecordedGateExecution } from '../../verification/index.js';
 import type { TreeDiffEntry, WorktreeLease } from '../../workspace/index.js';
-import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicGates, snapshotWithManifestAwareLockfiles, type SnapshotLockfileOptions } from './policy.js';
-import { runVerificationInLease } from './helpers.js';
+import { convergenceWaiverOptions, runConvergenceGates, runWarmDeterministicGates } from '../../verification/workspace/gates.js';
+import { isEditableManifestPath, snapshotWithManifestAwareLockfiles } from '../../workspace/manifests.js';
+import type { SnapshotLockfileOptions } from '../../workspace/lockfiles.js';
+import { runFullVerification, runVerificationInLease } from './helpers.js';
+import { getMigrationPolicy } from '../../policy/index.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { publish } from '../../workspace/publication-gateway.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, type RemediationKind, type RemediationStage } from './repair-planning.js';
 
-export const MAX_MERGE_RESOLUTION_ATTEMPTS = 2;
 const MAX_INLINE_MERGE_PATCH_CHARS = 12_000;
 const MAX_FULL_MERGE_PATCH_CHARS = 256 * 1024;
 
 export interface CandidateVerificationResult {
+  readonly coverage: 'manifest-only' | 'candidate';
   readonly treeOid: string;
   readonly passed: boolean;
   readonly results: readonly GateResult[];
@@ -62,13 +65,39 @@ export async function verifyRepairCandidate(
       changedManifestPaths,
       promoteCacheSeed: true,
     });
-    return { ...result, treeOid };
+    return { ...result, treeOid, coverage: 'candidate' };
   }
   const waiver = convergenceWaiverOptions(stage);
   const result = await runRecordedGateExecution(ctx, ctx.getGeneration(),
     { stage, kind: 'stage', id: scopeLabel, treeOid },
-    () => runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, waiver.waiverScopes, true));
-  return { ...result, treeOid };
+    () => runWarmDeterministicGates(ctx, lease, treeOid, label, changedManifestPaths, waiver.waiverScope, true));
+  return { ...result, treeOid, coverage: 'candidate' };
+}
+
+export async function verifyWorkspaceRepair(
+  ctx: RemediationExecutionContext,
+  stage: RemediationStage,
+  mode: 'manifest-only' | 'cold',
+  scopeLabel: string,
+  baseCommit: string,
+  treeOid: string,
+  changedManifestPaths: readonly string[],
+  parentSpanId?: string,
+): Promise<CandidateVerificationResult> {
+  if (mode === 'cold') {
+    const checkpoint = await ctx.gitRepo.createLocalCheckpointCommit(baseCommit, treeOid, 'aamf: cold repair candidate');
+    const result = await runFullVerification(ctx, checkpoint, treeOid, scopeLabel, { stage, warmCache: false, parentSpanId });
+    return { ...result, treeOid, coverage: 'candidate' };
+  }
+  const result = await runRecordedGateExecution(ctx, ctx.getGeneration(),
+    { stage, kind: 'stage', id: scopeLabel, treeOid },
+    async () => {
+      const { passed, results, executionResults } = await runConvergenceGates(ctx, treeOid, [], {
+        changedManifestPaths, failFast: true, assertTreeUnchanged: () => Promise.resolve(), includeExecutionResults: true,
+      });
+      return { passed, results: executionResults ?? results };
+    });
+  return { treeOid, passed: result.passed, results: result.results, coverage: 'manifest-only' };
 }
 
 export interface RepairPromotionInput {
@@ -87,31 +116,34 @@ export function repairPromotionKey(opId: string): string | undefined {
   return suffix && suffix.index > 0 ? opId.slice(0, suffix.index) : undefined;
 }
 
-/** Sole integration authority for verified repair candidates; workers and merge reconciliation never promote. */
+/** Publish admitted repair candidates after workers and merge reconciliation finish. */
 export class RepairPromotionCoordinator {
   constructor(private readonly ctx: LedgerContext & RunPlanContext & SessionContext & {
     readonly gitRepo: Pick<WorkspaceGitRepo, 'diffTrees' | 'promote'>;
   }) {}
 
   async promote(input: RepairPromotionInput): Promise<{ commitOid: string; treeOid: string; modifiedFiles: string[] }> {
-    if (!input.verification.passed || input.verification.treeOid !== input.resultTree) {
+    if (!input.verification.passed || input.verification.treeOid !== input.resultTree
+      || input.verification.results.some((gate) => !gate.passed || gate.treeOid !== input.resultTree)) {
       throw new Error(`Cannot promote repair ${input.operationKey}: verification did not pass on tree ${input.resultTree}`);
     }
     const diffs = input.diffs ?? await this.ctx.gitRepo.diffTrees(input.baseTree, input.resultTree);
-    const promoted = await publish(this.ctx.gitRepo, this.ctx.ledger, {
-      type: 'verified', verification: input.verification, request: {
-        // Aborted SQLite intents retain their IDs; a retry shares the logical key, not the intent ID.
-        opId: `${input.operationKey}:attempt:${randomUUID()}`,
-        generation: this.ctx.getGeneration(),
-        planHash: this.ctx.getRunPlanHash(),
-        kind: 'repair',
-        expectedParentCommit: input.baseCommit,
-        resultTreeOid: input.resultTree,
-        authoredDelta: authoredDeltaFromDiffs(diffs),
-        ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
-        subject: input.subject,
-      },
-    });
+    const request = {
+      // Aborted SQLite intents retain their IDs; a retry shares the logical key, not the intent ID.
+      opId: `${input.operationKey}:attempt:${randomUUID()}`,
+      generation: this.ctx.getGeneration(),
+      planHash: this.ctx.getRunPlanHash(),
+      kind: 'repair' as const,
+      expectedParentCommit: input.baseCommit,
+      resultTreeOid: input.resultTree,
+      authoredDelta: authoredDeltaFromDiffs(diffs),
+      ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
+      subject: input.subject,
+    };
+    const promoted = await publish(this.ctx.gitRepo, this.ctx.ledger,
+      input.verification.coverage === 'candidate' && input.verification.results.length > 0
+        ? { type: 'verified', verification: input.verification, request }
+        : { type: 'administrative', purpose: 'repair-input', request });
     return { commitOid: promoted.commitOid, treeOid: promoted.treeOid, modifiedFiles: diffs.map((d) => d.path) };
   }
 }
@@ -211,7 +243,7 @@ export async function listChangedManifestPaths(
  *      in-lease verification before promotion.
  *   3. On `git merge-tree` conflict OR post-merge verification failure, NEVER
  *      silently discards the worker's work — launches a bounded Merge-Resolution
- *      `resolver` agent (up to `MAX_MERGE_RESOLUTION_ATTEMPTS = 2`) with the
+ *      `resolver` agent (bounded by policy) with the
  *      candidate diff patch, conflict/gate diagnostics, assigned findings, and
  *      `Upstream Source Context`, verifies inside the lease, and returns the
  *      reconciled tree preserving BOTH workers' edits for the coordinator.
@@ -397,6 +429,8 @@ export async function mergeCandidateWithResolution(
     extraPaths: [...(extraContextPaths ?? []), ...candidateAuthoredPaths],
   });
   const mergeSpanKind = stage === 4 ? 'stage4-merge-resolve' : 'stage5-merge-resolve';
+  const { repair } = getMigrationPolicy(ctx);
+  const maxMergeAttempts = repair.convergence.mergeRetries;
 
   let totalDurationMs = 0;
   let totalCostUsd = 0;
@@ -406,14 +440,14 @@ export async function mergeCandidateWithResolution(
       : `Post-merge verification failed (${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ') || 'unknown'})`;
 
   ctx.logger.warn(
-    `Stage ${stage} (${scopeLabel}, round ${round}) candidate "${label}" hit ${trigger === 'merge-conflict' ? `3-way merge conflict (${conflictedPaths.join(', ') || 'unknown paths'})` : `post-merge verification failure [${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ')}]`}; launching bounded merge-resolution agent (up to ${MAX_MERGE_RESOLUTION_ATTEMPTS} attempt(s))`,
+    `Stage ${stage} (${scopeLabel}, round ${round}) candidate "${label}" hit ${trigger === 'merge-conflict' ? `3-way merge conflict (${conflictedPaths.join(', ') || 'unknown paths'})` : `post-merge verification failure [${(latestVerify?.results ?? []).filter((r) => !r.passed).map((r) => r.gateName).join(', ')}]`}; launching bounded merge-resolution agent (up to ${maxMergeAttempts} attempt(s))`,
   );
 
   const accumulatedMergeVerifyFindings: GateFinding[] = [];
   try {
     for (
       let mergeAttempt = 1;
-      mergeAttempt <= MAX_MERGE_RESOLUTION_ATTEMPTS && !ctx.signal?.aborted;
+      mergeAttempt <= maxMergeAttempts && !ctx.signal?.aborted;
       mergeAttempt++
     ) {
       if (latestVerify) {
@@ -435,7 +469,7 @@ export async function mergeCandidateWithResolution(
           : `Post-merge verification failed on gate(s): ${failedGatesNow.join(', ') || 'unknown'}. The worktree currently holds the merged candidate code.`;
 
       const contractLines = [
-        `You are executing in **Stage ${stage} Merge-Resolution Mode** (attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) for candidate \`${label}\` (\`${candidateId}\`).`,
+        `You are executing in **Stage ${stage} Merge-Resolution Mode** (attempt ${mergeAttempt}/${maxMergeAttempts}) for candidate \`${label}\` (\`${candidateId}\`).`,
         '**CRITICAL CONTRACT — PRESERVE ALREADY-LANDED CHANGES**: The current worktree contains already-verified changes from earlier parallel workers in `mergedTree`. You MUST **preserve ALL already-landed changes** while integrating this worker\'s verified fix from the Candidate Diff below.',
         `Reason reconciliation is required: ${reasonSummary}`,
         '**NEVER revert earlier sibling fixes, NEVER weaken assertions, and NEVER emit `apiChangeRequest`.**',
@@ -502,7 +536,7 @@ export async function mergeCandidateWithResolution(
           stage,
           kind: mergeSpanKind,
           ...(parentSpanId ? { parentSpanId } : {}),
-          label: `Stage ${stage} merge-resolve ${label} (${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS})`,
+          label: `Stage ${stage} merge-resolve ${label} (${mergeAttempt}/${maxMergeAttempts})`,
           meta: {
             round,
             attempt: mergeAttempt,
@@ -534,15 +568,12 @@ export async function mergeCandidateWithResolution(
       totalDurationMs += resolved.invocation.durationMs;
       totalCostUsd += resolved.invocation.costUsd;
 
-      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-        throw cancelledError(resolved.error);
-      }
-      const canPreservePartial =
-        !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
-      if (!resolved.ok && !canPreservePartial) {
+      const decision = repair.disposition({ ...resolved, mode: 'workspace', cancelled: ctx.signal?.aborted });
+      if (decision === 'cancelled') throw cancelledError(resolved.ok ? undefined : resolved.error);
+      if (!resolved.ok && decision !== 'candidate') {
         lastError = `Merge-resolution agent failed: ${resolved.error}`;
         ctx.logger.warn(
-          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) failed: ${resolved.error}`,
+          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${maxMergeAttempts}) failed: ${resolved.error}`,
         );
         continue;
       }
@@ -563,7 +594,7 @@ export async function mergeCandidateWithResolution(
       if (snap.treeOid === mergedTree) {
         lastError = 'Merge-resolution agent produced zero promotable edits relative to mergedTree';
         ctx.logger.warn(
-          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) made zero edits; keeping earlier edits`,
+          `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${maxMergeAttempts}) made zero edits; keeping earlier edits`,
         );
         continue;
       }
@@ -571,7 +602,7 @@ export async function mergeCandidateWithResolution(
       const preservationError = await assertPreservedEdits(snap.treeOid);
       if (preservationError) {
         lastError = preservationError;
-        ctx.logger.warn(`Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) rejected: ${preservationError}`);
+        ctx.logger.warn(`Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${maxMergeAttempts}) rejected: ${preservationError}`);
         await ctx.gitRepo.materializeTreeToDir(proposedTree ?? mergedTree, checkLease!.path);
         continue;
       }
@@ -584,7 +615,7 @@ export async function mergeCandidateWithResolution(
         if (violation) {
           lastError = violation;
           ctx.logger.warn(
-            `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) rejected: ${violation}`,
+            `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${maxMergeAttempts}) rejected: ${violation}`,
           );
           break;
         }
@@ -603,7 +634,7 @@ export async function mergeCandidateWithResolution(
       latestVerify = recheck;
       if (recheck.passed) {
         ctx.logger.info(
-          `Stage ${stage} merge-resolution (${label}) succeeded on attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}; verified reconciled tree`,
+          `Stage ${stage} merge-resolution (${label}) succeeded on attempt ${mergeAttempt}/${maxMergeAttempts}; verified reconciled tree`,
         );
         return verifiedTree(
           snap.treeOid,
@@ -621,7 +652,7 @@ export async function mergeCandidateWithResolution(
         .join(', ');
       lastError = `Post-reconciliation verification failed [${failedNames || 'unknown'}]`;
       ctx.logger.warn(
-        `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) still failed verification [${failedNames}]`,
+        `Stage ${stage} merge-resolution (${label}, attempt ${mergeAttempt}/${maxMergeAttempts}) still failed verification [${failedNames}]`,
       );
     }
 

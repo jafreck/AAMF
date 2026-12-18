@@ -8,7 +8,6 @@ import {
   GateRunner,
   buildUnitAuditShards,
   filterCausalReauditFindings,
-  isBlockingFinding,
   partitionSinglePassUnitAuditFiles,
   reconcileAuditVerdicts,
   routeAuditFindings,
@@ -16,6 +15,7 @@ import {
   type ChangedDiffInfo,
   type UnitAuditShard,
 } from '../../../verification/index.js';
+import { isBlockingFinding } from '../../../policy/repair.js';
 import { CandidateWorkspace } from '../../../workspace/index.js';
 import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { Stage3WorkerPool } from './ready-units.js';
@@ -464,22 +464,21 @@ async function runShardedUnitAuditSweepImpl(
   }
 
   ctx.obligationLedger.edit(generation, draft => {
-  for (const { evaluated } of evaluatedShards) {
-    for (const outFinding of evaluated.outOfUnitFindings) {
-      if (outFinding.finding.severity === 'minor') continue;
-      const obId = `routed-audit:${outFinding.target}:${outFinding.owningUnitId ?? 'stage4'}:${outFinding.finding.id}`;
-      if (!draft.get(obId)) {
-        draft.seed([
-          {
+    for (const { evaluated } of evaluatedShards) {
+      for (const outFinding of evaluated.outOfUnitFindings) {
+        if (outFinding.finding.severity === 'minor') continue;
+        const scope = outFinding.target === 'owning-unit' ? `owning-unit:${outFinding.owningUnitId}` : 'workspace';
+        const obId = `routed-audit:${scope}:${outFinding.finding.id}`;
+        if (!draft.get(obId)) {
+          draft.seed([{
             id: obId,
             kind: 'audit-debt',
             subject: `${outFinding.finding.filePath ?? 'workspace'}: ${outFinding.finding.message}`,
             ...(outFinding.owningUnitId ? { unitId: outFinding.owningUnitId } : {}),
-          },
-        ]);
+          }]);
+        }
       }
     }
-  }
   });
   for (const { evaluated } of evaluatedShards) {
     if (evaluated.apiChangeRequest) apiChangeRequests.push(evaluated.apiChangeRequest);

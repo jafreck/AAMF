@@ -244,8 +244,6 @@ export interface RemediationExecutionContext
     RunPlanContext,
     PolicyContext {}
 
-export interface Stage4WaveContext extends RemediationExecutionContext {}
-
 export interface UnitAuditSweepContext
   extends UnitTargetContext,
     AgentDispatchContext,

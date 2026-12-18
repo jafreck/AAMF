@@ -48,7 +48,6 @@ export interface VerificationCommand {
   /** Task lint is opt-in only for packs that can actually scope it to this unit. */
   readonly requireUnitScope?: boolean;
   readonly waiverScope?: string;
-  readonly waiverScopes?: readonly string[];
   readonly command?: string;
   readonly packageName?: string;
   readonly testProbe?: { readonly kind: 'serial' } | { readonly kind: 'scoped'; readonly allowedWritePaths: readonly string[] };
@@ -76,7 +75,6 @@ export interface UnitCommandInput {
 export interface WorkspaceGateOptions {
   readonly operation?: 'scaffold' | 'convergence' | 'adopt';
   readonly waiverScope?: string;
-  readonly waiverScopes?: readonly string[];
   readonly tiers?: Partial<Record<'build' | 'lint' | 'test', GateTier>>;
 }
 
@@ -155,7 +153,6 @@ export class VerificationService {
         waiverScope: kind === 'test'
           ? input.waiverScope ?? (scope.kind === 'task' ? scope.taskId : scope.kind === 'unit' ? scope.unit.id : scope.operation)
           : undefined,
-        waiverScopes: kind === 'test' ? input.waiverScopes : undefined,
       }),
       command,
     };
@@ -238,7 +235,6 @@ export class VerificationService {
         scope: { kind: 'workspace', operation }, kind, name: `${label}-${kind}`, tier: options?.tiers?.[kind] ?? 3,
         treeOid, worktreePath: lease.path, env, cacheDir: lease.cacheDir,
         waiverScope: options?.waiverScope ?? (operation === 'adopt' ? 'adopt' : options?.operation === 'convergence' ? 'convergence' : ''),
-        waiverScopes: options?.waiverScopes,
       };
       if (kind === 'build') {
         steps.push(...this.profileBuilds(input));
@@ -415,18 +411,18 @@ export async function runConvergenceGates(
   return { ...summary, executionResults: [...manifest.results, ...summary.results] };
 }
 
-export function convergenceWaiverOptions(stage: 4 | 5): { readonly waiverScope: string; readonly waiverScopes?: readonly string[] } {
-  return stage === 5 ? { waiverScope: 'stage5', waiverScopes: ['stage4'] } : { waiverScope: 'stage4' };
+export function convergenceWaiverOptions(stage: 4 | 5): { readonly waiverScope: string } {
+  return { waiverScope: `stage${stage}` };
 }
 
 /** Warm gates used for convergence-wave merges and remediation promotion. */
 export async function runWarmDeterministicGates(
   ctx: ConvergenceGateContext, lease: WorktreeLease, treeOid: string, scopeLabel: string,
-  changedManifestPaths?: readonly string[], waiverScope?: string, waiverScopes?: readonly string[],
+  changedManifestPaths?: readonly string[], waiverScope?: string,
   includeExecutionResults?: boolean,
 ) {
   const gateEnv = Object.keys(lease.env).length > 0 ? lease.env : undefined;
-  const steps = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope, waiverScopes });
+  const steps = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, { waiverScope });
   return runConvergenceGates(ctx, treeOid, steps, {
     changedManifestPaths, failFast: true, assertTreeUnchanged: workspaceTreeGuard(ctx, lease, treeOid), includeExecutionResults,
   });

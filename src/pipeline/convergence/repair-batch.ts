@@ -1,7 +1,9 @@
 import { launchStageAgent, runWithSpan } from '../runtime/context.js';
 import type { RemediationExecutionContext, RunPlanContext } from '../runtime/capabilities.js';
 import { randomUUID } from 'node:crypto';
-import { defineFlow, map, step } from '@cadre-dev/framework/flow';
+import { defineFlow, step } from '@cadre-dev/framework/flow';
+import pLimit from 'p-limit';
+import { getMigrationPolicy } from '../../policy/index.js';
 import type { GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
 import { ReceiptValidationError, type TreeDiffEntry, type WorktreeLease } from '../../workspace/index.js';
@@ -10,8 +12,8 @@ import type { Logger } from '../../logging/logger.js';
 import { resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
-import { buildDeterministicRemediationBatch, buildRemediationSourceContext, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
-import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
+import { buildDeterministicRemediationBatch, buildRemediationSourceContext, collectVerificationRepairFindings, formatRawFindingBlock, MAX_FINDING_HISTORY_ENTRIES, MAX_GATE_ERROR_CHARS, resolveSourceRefSnippetsSection, siblingOwnedEdits, type RemediationContext, type NewRemediationBatch } from './repair-planning.js';
+import { listChangedManifestPaths, mergeCandidateWithResolution, RepairPromotionCoordinator, repairPromotionKey, snapshotRepairCandidate, verifyRepairCandidate, verifyWorkspaceRepair, type CandidateVerificationResult } from './repair-merge.js';
 import { runRepairWorker, type RepairWorkerInput, type WorkPackageWorkerOutcome } from './repair-worker.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
 
@@ -19,6 +21,27 @@ export function startRemediationBatch(input: NewRemediationBatch): Promise<Execu
   const batch = buildDeterministicRemediationBatch(input);
   input.onPersist(batch);
   return executeRemediationBatch(input, batch);
+}
+
+export async function repairFailedColdVerification(input: RemediationContext & {
+  readonly globalRound: number;
+  readonly initialResults: readonly GateResult[];
+  readonly activeBatch?: RemediationBatch;
+  readonly maxAttempts: number;
+  readonly promptSections: Readonly<Record<string, string>>;
+}): Promise<ExecuteRemediationBatchResult> {
+  if (input.activeBatch) {
+    const resumed = await resumeRemediationBatch(input, input.activeBatch);
+    if (!resumed) throw new Error(`Cold repair ${input.activeBatch.batchId} no longer owns the integration tip`);
+    return resumed;
+  }
+  return startRemediationBatch({
+    ...input,
+    blockingFindings: collectVerificationRepairFindings(input.initialResults),
+    verification: 'cold',
+    forceSerial: true,
+    oracleCommandOutput: formatFullStage4Diagnostics(input.initialResults, MAX_GATE_ERROR_CHARS),
+  });
 }
 
 export async function resumeRemediationBatch(
@@ -120,22 +143,13 @@ export interface ExecuteRemediationBatchResult {
 
 /**
  * Execute all `pending` Work Packages in `batch`:
- *   - Concurrently in isolated warm CoW worktrees via Cadre `map` when `>= 2`
- *     pending groups exist and `spec.agents.concurrency >= 2`, followed by
- *     serialized merge-and-promote via `mergeCandidateWithResolution` (never
- *     silently discarding valid work on merge conflict or post-merge regression).
- *   - Sequentially when only 1 pending group exists or `concurrency === 1`.
- *
- * - Stage 4 (`kind: 'oracle'`): verifies Tier 0 manifest policy checks + warm
- *   deterministic gates (`build`, `lint`, `test`) before promoting.
- * - Stage 5 (`kind: 'audit'`):
- *   - Parallel waves (`concurrency >= 2`, `>= 2` pending groups): workers and
- *     staged 3-way merges verify Tier 0 policy guards + `build`, `lint`, `test`,
- *     then run a single uncontended full verification (`build`, `lint`, `test`,
- *     `oracle`) once at wave end (with bounded post-wave repair retries) before
- *     promoting to `integration`.
- *   - Sequential mode (`concurrency === 1` or single pending group): verifies
- *     full warm verification (`runVerificationInLease`) per WP before promoting.
+ *   - Parallel batches run bounded workers from a common tree and drain in
+ *     package order, including when resuming with only one pending package.
+ *   - Serial batches run each package from the latest promoted tree.
+ *   - Admission is selected by the batch: normal Stage 4 packages require
+ *     deterministic gates, Stage 5 audit waves defer the oracle until the merged
+ *     tree is ready, and explicit modes cover manifest-only recovery or full
+ *     cold certification.
  *
  * Captures lightweight resolver bailout rationale from `unresolvedFindingIds`
  * so Stage 5 can forward it to the next regular audit sweep.
@@ -146,10 +160,18 @@ async function executeRemediationBatch(
   recoveredPackageIds: readonly string[] = [],
 ): Promise<ExecuteRemediationBatchResult> {
   const { ctx, stage, parentSpanId, scopeLabel } = input;
+  const scopedWave = batch.packages.some((pkg) => pkg.ownership !== undefined);
   return runWithSpan(ctx, {
-    stage, generation: ctx.getGeneration(), kind: `stage${stage}-repair-wave`,
+    stage, generation: ctx.getGeneration(), kind: scopedWave ? 'stage4-wave' : `stage${stage}-repair-wave`,
     parentSpanId, previousSpanId: batch.executionSpanId,
-    label: `Stage ${stage} repair batch`, meta: { batchId: batch.batchId, scopeLabel, round: batch.sourceRound },
+    label: `Stage ${stage} repair batch`, meta: {
+      batchId: batch.batchId, scopeLabel, round: batch.sourceRound,
+      ...(scopedWave ? {
+        clusterCount: batch.packages.length,
+        verifiedTree: batch.preBatchTree,
+        packages: batch.packages.map(pkg => ({ id: pkg.id, status: pkg.status })),
+      } : {}),
+    },
   }, async (spanId, outcome) => {
     const executionBatch = { ...batch, executionSpanId: spanId || undefined };
     input.onPersist(executionBatch);
@@ -184,14 +206,16 @@ async function executeRemediationBatchImpl(
   const resolverSpanKind = stage === 4 ? 'stage4-resolver' : 'stage5-resolver';
   const generation = ctx.getGeneration();
   const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
+  const { repair } = getMigrationPolicy(ctx);
+  const maxGateRetries = repair.convergence.packageGateRetries;
   const mutablePackages: RemediationPackage[] = [...batch.packages];
   const collectedResolverFeedback: Stage5ResolverFeedback[] = [];
   const promotion = new RepairPromotionCoordinator(ctx);
 
   let activeCommit = batch.lastPromotedCommit;
   let activeTree = batch.lastPromotedTree;
-  let promotedCount = recoveredPackageIds.length;
-  let failedCount = 0;
+  let promotedCount = mutablePackages.filter(({ status }) => status === 'promoted').length;
+  let failedCount = mutablePackages.filter(({ status }) => status === 'failed').length;
 
   const snapshotBatch = (): RemediationBatch => ({
     ...batch,
@@ -255,11 +279,11 @@ async function executeRemediationBatchImpl(
     .filter((idx) => idx >= 0);
 
   const workerConcurrency = Math.min(
-    pendingIndices.length,
+    mutablePackages.length,
     ctx.spec.agents.concurrency,
     stage === 4 ? ctx.spec.verification.stage4ParallelWidth : ctx.spec.agents.concurrency,
   );
-  const runInParallel = !input.forceSerial && workerConcurrency >= 2;
+  const runInParallel = !batch.forceSerial && workerConcurrency >= 2;
   // Parallel Stage 5 waves run deterministic gates (build/lint/test) in workers
   // and during staged merges, then run a single uncontended oracle once at wave
   // end before promoting so parallel workers never oversubscribe CPU on oracle runs.
@@ -272,14 +296,22 @@ async function executeRemediationBatchImpl(
     changedManifestPaths: readonly string[],
     pkgId: string,
     suffix: string,
-  ): Promise<CandidateVerificationResult> => verifyRepairCandidate(
-    ctx, stage, scopeLabel, lease, treeOid, changedManifestPaths,
-    `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`, verifyCandidateOracle,
-  );
+    baseCommit = activeCommit,
+  ): Promise<CandidateVerificationResult> => batch.verification
+    ? verifyWorkspaceRepair(ctx, stage, batch.verification, scopeLabel, baseCommit, treeOid, changedManifestPaths, parentSpanId)
+    : verifyRepairCandidate(ctx, stage, scopeLabel, lease, treeOid, changedManifestPaths,
+      `${stageTag}-wp-r${globalRound}-${pkgId}${suffix}`, verifyCandidateOracle);
 
   const totalPackages = mutablePackages.length;
+  const scopedWave = batch.packages.some((pkg) => pkg.ownership !== undefined);
 
-  const workerInput: RepairWorkerInput = { ...input, batch: snapshotBatch(), deferOracleToWaveEnd, verifyTreeInLease };
+  const workerInput: RepairWorkerInput = {
+    ...input, batch: snapshotBatch(), deferOracleToWaveEnd, verifyTreeInLease,
+    persistOwnershipReport: (wpIdx, findings) => {
+      mutablePackages[wpIdx] = { ...mutablePackages[wpIdx]!, ownershipBlocked: [...findings] };
+      persistProgress();
+    },
+  };
 
   if (recoveredPackageIds.length > 0) {
     for (const pkg of mutablePackages.filter((p: RemediationPackage) => recoveredPackageIds.includes(p.id) && !input.findingHistory[p.findingIds[0]!]?.some((a) => a.round === globalRound && a.workPackageId === p.id && a.outcome === 'promoted'))) {
@@ -319,7 +351,7 @@ async function executeRemediationBatchImpl(
       const modifiedFiles = candidate.modifiedFiles ?? promoted.modifiedFiles;
       promotedCount += 1;
       captureResolverBailoutFeedback(candidate.pkg, candidate.unresolvedFindingIds ?? [], candidate.summary, candidate.notes);
-      mutablePackages[candidate.wpIdx] = { ...candidate.pkg, status: 'promoted', commitOid: activeCommit, modifiedFiles: [...modifiedFiles] };
+      mutablePackages[candidate.wpIdx] = { ...mutablePackages[candidate.wpIdx]!, status: 'promoted', commitOid: activeCommit, modifiedFiles: [...modifiedFiles] };
       recordAttemptHistory(candidate.pkg, 'promoted', candidate.summary, modifiedFiles);
     }
     persistProgress();
@@ -329,7 +361,7 @@ async function executeRemediationBatchImpl(
   const recordNonCandidateOutcome = (outcome: Exclude<WorkPackageWorkerOutcome, { status: 'candidate' }>): void => {
     const { wpIdx, pkg } = outcome;
     if (outcome.status === 'agent-failed') {
-      mutablePackages[wpIdx] = { ...pkg, status: 'failed', failureReason: outcome.reason };
+      mutablePackages[wpIdx] = { ...mutablePackages[wpIdx]!, status: 'failed', failureReason: outcome.reason };
       failedCount += 1;
       recordAttemptHistory(pkg, 'agent-failed', outcome.reason, [], outcome.reason);
       persistProgress();
@@ -340,7 +372,7 @@ async function executeRemediationBatchImpl(
     }
     if (outcome.status === 'no-edits') {
       captureResolverBailoutFeedback(pkg, outcome.unresolvedFindingIds, outcome.summary, outcome.notes);
-      mutablePackages[wpIdx] = { ...pkg, status: 'failed', failureReason: outcome.reason };
+      mutablePackages[wpIdx] = { ...mutablePackages[wpIdx]!, status: 'failed', failureReason: outcome.reason };
       failedCount += 1;
       recordAttemptHistory(pkg, 'no-edits', outcome.summary || outcome.reason, [], outcome.reason);
       persistProgress();
@@ -350,7 +382,7 @@ async function executeRemediationBatchImpl(
       return;
     }
     mutablePackages[wpIdx] = {
-      ...pkg,
+      ...mutablePackages[wpIdx]!,
       status: 'failed',
       modifiedFiles: [...outcome.attemptedFiles],
       failureReason: outcome.reason,
@@ -370,36 +402,16 @@ async function executeRemediationBatchImpl(
       `Stage ${stage} ${kind} remediation batch ${batch.batchId}: executing ${pendingIndices.length} connected-component group(s) concurrently in isolated warm CoW worktrees (concurrency=${workerConcurrency})`,
     );
 
-    const parallelFlow = defineFlow<RemediationExecutionContext>(
-      `${stageTag}-remediation-parallel-${batch.batchId}`,
-      [
-        map<RemediationExecutionContext, unknown, WorkPackageWorkerOutcome>({
-          id: 'remediation-parallel-workers',
-          items: pendingIndices,
-          concurrency: workerConcurrency,
-          do: async (_execCtx, idx) =>
-            runRepairWorker(workerInput, idx as number, batchBaseCommit, batchBaseTree),
-        }),
-      ],
-      `Stage ${stage} parallel CoW remediation workers`,
-    );
-
-    const flowRes = await runCadreFlowUnwrapped(parallelFlow, ctx, {
-      concurrentNodes: true,
-      concurrency: workerConcurrency,
-      cancelMessage: `Stage ${stage} remediation batch (${scopeLabel}) cancelled`,
-    });
-
-    const workerOutcomes = (
-      (flowRes.outputs['remediation-parallel-workers'] as WorkPackageWorkerOutcome[] | undefined) ?? []
-    ).sort((a, b) => a.wpIdx - b.wpIdx);
+    const limit = pLimit(workerConcurrency);
+    const workers = pendingIndices.map((idx) => limit(() => runRepairWorker(workerInput, idx, batchBaseCommit, batchBaseTree))
+      .then((outcome) => ({ outcome } as const), (error: unknown) => ({ error } as const)));
 
     let checkLease: WorktreeLease | undefined;
     let lastCheckLeaseBuildPassed = false;
     const getCheckLease = async (): Promise<WorktreeLease> => {
       if (!checkLease) {
         checkLease = await ctx.worktreePool.acquire(batchBaseCommit, {
-          leaseId: `${stageTag}-batch-merge-${scopeLabel}-r${globalRound}-${randomUUID().slice(0, 6)}`,
+          leaseId: `${scopedWave ? 'stage4-wave-check' : `${stageTag}-batch-merge`}-${scopeLabel}-r${globalRound}-${randomUUID().slice(0, 6)}`,
           ...(ctx.languagePack.cacheSeed
             ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey }
             : {}),
@@ -421,95 +433,137 @@ async function executeRemediationBatchImpl(
     }
     const stagedOutcomes: StagedWaveOutcome[] = [];
 
-    try {
-      for (const outcome of workerOutcomes) {
-        if (outcome.status !== 'candidate') {
-          recordNonCandidateOutcome(outcome);
-          continue;
-        }
-        const { wpIdx, pkg, assignedFindings } = outcome;
-        const mergeOutcome = await mergeCandidateWithResolution({
-          ctx,
-          stage,
-          kind,
-          label: pkg.title,
-          candidateId: pkg.id,
-          scopeLabel,
-          round: globalRound,
-          baseTree: batchBaseTree,
-          mergedCommit: activeCommit,
-          mergedTree: deferOracleToWaveEnd ? stagedTree : activeTree,
-          candidateTree: outcome.candidateTreeOid,
-          preVerifiedCheck: outcome.verifyCheck,
-          getCheckLease,
-          verifyInLease: (lease, treeOid, changedManifestPaths, suffix) =>
-            verifyTreeInLease(lease, treeOid, changedManifestPaths, pkg.id, suffix),
-          lockfileOptions: {
-            expectedPaths: pkg.affectedPaths,
-            findings: assignedFindings,
-          },
-          assignedFindings,
-          targetUnitIds: pkg.targetUnits,
-          extraContextPaths: pkg.affectedPaths,
-          ...(roundDiagDir ? { diagDir: roundDiagDir, extraReadOnlyDirs: [roundDiagDir] } : {}),
-          ...(parentSpanId ? { parentSpanId } : {}),
-          oracleInVerification: verifyCandidateOracle,
-        });
+    const mergeReadyPackages = async (mergeSpanId: string, setResult: Parameters<Parameters<typeof runWithSpan>[2]>[1]): Promise<void> => {
+      const outcomes: Array<{
+        clusterId: string; clusterIndex: number; label: string; status: string;
+        error?: string; lintRescued?: boolean; mergeResolved?: boolean; invocationId?: string;
+      }> = [];
+      try {
+        for (const worker of workers) {
+          const settled = await worker;
+          if ('error' in settled) throw settled.error;
+          const { outcome } = settled;
+          const cancelMessage = scopedWave ? 'Stage 4 parallel wave cancelled' : `Stage ${stage} remediation batch (${scopeLabel}) cancelled`;
+          if (ctx.signal?.aborted) throw new Error(cancelMessage);
+          const cluster = { clusterId: outcome.pkg.id, clusterIndex: outcome.wpIdx, label: outcome.pkg.title, invocationId: outcome.invocationId };
+          if (outcome.status !== 'candidate') {
+            outcomes.push({ ...cluster, status: outcome.status === 'gate-failed' ? 'conflicted' : outcome.status === 'agent-failed' ? 'failed' : 'no-edits', error: outcome.reason });
+            recordNonCandidateOutcome(outcome);
+            continue;
+          }
+          const { wpIdx, pkg, assignedFindings } = outcome;
+          const mergeOutcome = await mergeCandidateWithResolution({
+            ctx,
+            stage,
+            kind,
+            label: pkg.title,
+            candidateId: pkg.id,
+            scopeLabel,
+            round: globalRound,
+            baseTree: batchBaseTree,
+            mergedCommit: activeCommit,
+            mergedTree: deferOracleToWaveEnd ? stagedTree : activeTree,
+            candidateTree: outcome.candidateTreeOid,
+            preVerifiedCheck: outcome.verifyCheck,
+            getCheckLease,
+            verifyInLease: (lease, treeOid, changedManifestPaths, suffix) =>
+              verifyTreeInLease(lease, treeOid, changedManifestPaths, pkg.id, suffix),
+            lockfileOptions: {
+              expectedPaths: pkg.affectedPaths,
+              findings: assignedFindings,
+            },
+            assignedFindings,
+            targetUnitIds: pkg.targetUnits,
+            extraContextPaths: pkg.affectedPaths,
+            ...(roundDiagDir ? { diagDir: roundDiagDir, extraReadOnlyDirs: [roundDiagDir] } : {}),
+            parentSpanId: mergeSpanId || parentSpanId,
+            cancelMessage,
+            ...(pkg.ownership ? {
+              extraContractLines: [`Do not edit sibling-owned paths: ${pkg.ownership.siblingPaths.join(', ')}`],
+              validateResolvedPaths: (paths: readonly string[]) => {
+                const violations = siblingOwnedEdits(pkg, paths);
+                return violations.length ? `Merge-resolution changed sibling-owned path(s): ${violations.join(', ')}` : undefined;
+              },
+            } : {}),
+            oracleInVerification: verifyCandidateOracle,
+          });
 
-        if (mergeOutcome.status === 'merged') {
-          const buildGate = mergeOutcome.verify.results.find((r) => r.evidence?.['gateKind'] === 'build');
-          lastCheckLeaseBuildPassed = !buildGate || buildGate.passed;
-          if (deferOracleToWaveEnd) {
-            stagedTree = mergeOutcome.treeOid;
-            stagedOutcomes.push({
+          if (mergeOutcome.status === 'merged') {
+            outcomes.push({ ...cluster, status: 'merged', lintRescued: mergeOutcome.resolvedByAgent && mergeOutcome.initialFailureWasLintOnly, mergeResolved: mergeOutcome.resolvedByAgent });
+            const buildGate = mergeOutcome.verify.results.find((r) => r.evidence?.['gateKind'] === 'build');
+            lastCheckLeaseBuildPassed = !buildGate || buildGate.passed;
+            if (deferOracleToWaveEnd) {
+              stagedTree = mergeOutcome.treeOid;
+              stagedOutcomes.push({
+                wpIdx,
+                pkg,
+                assignedFindings,
+                summary: outcome.summary,
+                ...(outcome.notes ? { notes: outcome.notes } : {}),
+                unresolvedFindingIds: outcome.unresolvedFindingIds,
+                modifiedFiles: mergeOutcome.modifiedFiles,
+                resolvedByAgent: mergeOutcome.resolvedByAgent,
+              });
+              ctx.logger.info(
+                `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) staged for end-of-wave oracle verification${mergeOutcome.resolvedByAgent ? ' via merge-resolution' : ''} (${mergeOutcome.modifiedFiles.length} file(s))`,
+              );
+            } else {
+              await promotePackages([{ wpIdx, pkg, modifiedFiles: mergeOutcome.modifiedFiles, summary: outcome.summary, notes: outcome.notes, unresolvedFindingIds: outcome.unresolvedFindingIds }], mergeOutcome.treeOid, mergeOutcome.verify, false, mergeOutcome.diffs);
+              ctx.logger.info(
+                `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) promoted${mergeOutcome.resolvedByAgent ? ' via merge-resolution' : ''} (${mergeOutcome.modifiedFiles.length} file(s), commit ${activeCommit.slice(0, 12)})`,
+              );
+            }
+          } else if (mergeOutcome.status === 'no-edits') {
+            outcomes.push({ ...cluster, status: 'no-edits' });
+            recordNonCandidateOutcome({
               wpIdx,
               pkg,
               assignedFindings,
+              status: 'no-edits',
+              reason: 'Candidate edits already subsumed by mergedTree',
               summary: outcome.summary,
               ...(outcome.notes ? { notes: outcome.notes } : {}),
               unresolvedFindingIds: outcome.unresolvedFindingIds,
-              modifiedFiles: mergeOutcome.modifiedFiles,
-              resolvedByAgent: mergeOutcome.resolvedByAgent,
             });
-            ctx.logger.info(
-              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) staged for end-of-wave oracle verification${mergeOutcome.resolvedByAgent ? ' via merge-resolution' : ''} (${mergeOutcome.modifiedFiles.length} file(s))`,
-            );
           } else {
-            await promotePackages([{ wpIdx, pkg, modifiedFiles: mergeOutcome.modifiedFiles, summary: outcome.summary, notes: outcome.notes, unresolvedFindingIds: outcome.unresolvedFindingIds }], mergeOutcome.treeOid, mergeOutcome.verify, false, mergeOutcome.diffs);
-            ctx.logger.info(
-              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) promoted${mergeOutcome.resolvedByAgent ? ' via merge-resolution' : ''} (${mergeOutcome.modifiedFiles.length} file(s), commit ${activeCommit.slice(0, 12)})`,
+            outcomes.push({ ...cluster, status: mergeOutcome.status, error: mergeOutcome.error });
+            const attemptedFiles = (
+              await ctx.gitRepo.diffTrees(batchBaseTree, outcome.candidateTreeOid)
+            ).map((d) => d.path);
+            mutablePackages[wpIdx] = {
+              ...mutablePackages[wpIdx]!,
+              status: 'failed',
+              modifiedFiles: attemptedFiles,
+              failureReason: mergeOutcome.error,
+            };
+            failedCount += 1;
+            recordAttemptHistory(pkg, 'gate-failed', outcome.summary, attemptedFiles, mergeOutcome.error);
+            persistProgress();
+            ctx.logger.warn(
+              `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) failed merge reconciliation: ${mergeOutcome.error}`,
             );
           }
-        } else if (mergeOutcome.status === 'no-edits') {
-          recordNonCandidateOutcome({
-            wpIdx,
-            pkg,
-            assignedFindings,
-            status: 'no-edits',
-            reason: 'Candidate edits already subsumed by mergedTree',
-            summary: outcome.summary,
-            ...(outcome.notes ? { notes: outcome.notes } : {}),
-            unresolvedFindingIds: outcome.unresolvedFindingIds,
-          });
-        } else {
-          const attemptedFiles = (
-            await ctx.gitRepo.diffTrees(batchBaseTree, outcome.candidateTreeOid)
-          ).map((d) => d.path);
-          mutablePackages[wpIdx] = {
-            ...pkg,
-            status: 'failed',
-            modifiedFiles: attemptedFiles,
-            failureReason: mergeOutcome.error,
-          };
-          failedCount += 1;
-          recordAttemptHistory(pkg, 'gate-failed', outcome.summary, attemptedFiles, mergeOutcome.error);
-          persistProgress();
-          ctx.logger.warn(
-            `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) failed merge reconciliation: ${mergeOutcome.error}`,
-          );
         }
+      } finally {
+        setResult({ meta: {
+          outcomes,
+          promotedCount: outcomes.filter((entry) => entry.status === 'merged').length,
+          skippedCount: outcomes.filter((entry) => entry.status === 'conflicted' || entry.status === 'regressed').length,
+          noEditCount: outcomes.filter((entry) => entry.status === 'no-edits').length,
+          ownershipBlockedCount: mutablePackages.reduce((total, pkg) => total + (pkg.ownershipBlocked?.length ?? 0), 0),
+        } });
       }
+    };
 
+    try {
+      if (scopedWave) {
+        await runWithSpan(ctx, {
+          stage, kind: 'stage4-wave-merge', parentSpanId, label: 'Serialized 3-way merge & verification',
+          meta: { round: globalRound, clusterCount: totalPackages },
+        }, mergeReadyPackages);
+      } else {
+        await mergeReadyPackages('', () => undefined);
+      }
       if (deferOracleToWaveEnd && stagedOutcomes.length > 0 && stagedTree !== batchBaseTree) {
         const waveLease = await getCheckLease();
         await ctx.gitRepo.materializeTreeToDir(stagedTree, waveLease.path);
@@ -559,7 +613,7 @@ async function executeRemediationBatchImpl(
 
         for (
           let retryIdx = 0;
-          !waveVerify.passed && retryIdx < MAX_WP_GATE_RETRIES;
+          !waveVerify.passed && retryIdx < maxGateRetries;
           retryIdx++
         ) {
           accumulatedWaveVerifyFindings.push(
@@ -570,7 +624,7 @@ async function executeRemediationBatchImpl(
             .map((r) => r.gateName)
             .join(', ');
           ctx.logger.warn(
-            `Stage ${stage} end-of-wave verification (r${globalRound}) failed gate(s) [${failedNames}]; launching post-wave repair resolver ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}`,
+            `Stage ${stage} end-of-wave verification (r${globalRound}) failed gate(s) [${failedNames}]; launching post-wave repair resolver ${retryIdx + 1}/${maxGateRetries}`,
           );
 
           const gateErrorOutput = formatFullStage4Diagnostics(
@@ -592,7 +646,7 @@ async function executeRemediationBatchImpl(
           );
           const waveExtraSections: Record<string, string> = {
             [`Stage ${stage} Post-Wave Verification & Oracle Repair`]: [
-              `The combined Stage ${stage} remediation wave (round ${globalRound}, ${stagedOutcomes.length} merged Work Package(s)) failed end-of-wave verification gate(s): ${failedNames || 'unknown'} (repair attempt ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}).`,
+              `The combined Stage ${stage} remediation wave (round ${globalRound}, ${stagedOutcomes.length} merged Work Package(s)) failed end-of-wave verification gate(s): ${failedNames || 'unknown'} (repair attempt ${retryIdx + 1}/${maxGateRetries}).`,
               'Fix the verification/oracle failures in-place **while preserving all merged Work Package fixes listed below** — never revert the parity fixes or weaken assertions just to make verification green.',
               '**Do NOT emit `apiChangeRequest`.**',
             ].join('\n'),
@@ -634,7 +688,7 @@ async function executeRemediationBatchImpl(
               stage,
               kind: resolverSpanKind,
               ...(parentSpanId ? { parentSpanId } : {}),
-              label: `Stage ${stage} post-wave oracle repair (${retryIdx + 1}/${MAX_WP_GATE_RETRIES})`,
+              label: `Stage ${stage} post-wave oracle repair (${retryIdx + 1}/${maxGateRetries})`,
               meta: {
                 round: globalRound,
                 attempt: globalRound,
@@ -658,10 +712,11 @@ async function executeRemediationBatchImpl(
               });
             },
           );
-          if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-            throw new Error(`Stage ${stage} post-wave repair (${scopeLabel}) cancelled: ${repaired.error}`);
+          const decision = repair.disposition({ ...repaired, mode: 'workspace', cancelled: ctx.signal?.aborted });
+          if (decision === 'cancelled') {
+            throw new Error(`Stage ${stage} post-wave repair (${scopeLabel}) cancelled`);
           }
-          if (!repaired.ok && (repaired.errorKind !== 'semantic' || !repaired.output)) continue;
+          if (decision !== 'candidate') continue;
           const snap = await snapshotRepairCandidate(ctx, batchBaseTree, waveLease, {
             expectedPaths: mergedAffectedPaths,
             findings: [...mergedFindings, ...accumulatedWaveVerifyFindings],
@@ -730,6 +785,7 @@ async function executeRemediationBatchImpl(
         );
       }
     } finally {
+      await Promise.all(workers);
       if (checkLease) {
         await checkLease.release();
       }
@@ -747,6 +803,7 @@ async function executeRemediationBatchImpl(
             return 'failed';
           }
           const { pkg } = outcome;
+          if (!outcome.verifyCheck) throw new Error(`Missing serial verification for ${pkg.id}`);
           await promotePackages([{ wpIdx, pkg, summary: outcome.summary, notes: outcome.notes, unresolvedFindingIds: outcome.unresolvedFindingIds }], outcome.candidateTreeOid, outcome.verifyCheck, false);
           ctx.logger.info(
             `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) promoted (${mutablePackages[wpIdx]!.modifiedFiles?.length ?? 0} file(s), commit ${activeCommit.slice(0, 12)})`,

@@ -1,6 +1,6 @@
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
+import { getMigrationPolicy, isBlockingFinding } from '../../../policy/index.js';
 import { asTaskId, asTreeOid, resolvePolicySpec, type GateResult } from '../../../spec/index.js';
 import {
   GateRunner,
@@ -8,7 +8,6 @@ import {
   evaluateTaskRisk,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
-  isBlockingFinding,
   recordGateResultsToLedger,
   verifyPlaceholderWitnesses,
   withVerificationTree,

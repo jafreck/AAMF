@@ -208,7 +208,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     expect(routed.inUnitFindings.map((f) => f.id)).toEqual(['f-in']);
     expect(routed.outOfUnitFindings).toEqual([
       { finding: findings[1], target: 'owning-unit', owningUnitId: 'vfs' },
-      { finding: findings[2], target: 'stage4-external' },
+      { finding: findings[2], target: 'workspace' },
     ]);
 
     // Causal re-audit: retain F_0 items + causally linked regressions, drop unlinked nitpicks

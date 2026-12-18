@@ -1,14 +1,15 @@
 import type { PlanReadContext, RemediationExecutionContext } from '../runtime/capabilities.js';
+import type { ResolverOutput } from '../../agents/index.js';
 import { readFile } from 'node:fs/promises';
 import { posix, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import type { CompilationUnitSpec, FrozenPlan, GateFinding, RemediationBatch, RemediationFindingAttempt, RemediationPackage } from '../../spec/contracts.js';
+import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationPackage, Stage4OwnershipBlockedFinding } from '../../spec/contracts.js';
+import { computeFindingId } from '../../verification/diagnostic-pack.js';
 import type { SourceGraphSnapshot } from '../../analysis/source-index.js';
 import type { MigrationSpec } from '../../spec/schema.js';
-import { buildConflictComponents, effectiveRepairPaths, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath } from '../../workspace/paths.js';
+import { buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath } from '../../workspace/paths.js';
 
 export const MAX_WORK_PACKAGES_PER_BATCH = 5;
-export const MAX_WP_GATE_RETRIES = 2;
 export const MAX_FINDING_HISTORY_ENTRIES = 5;
 
 const SEVERITY_RANK: Readonly<Record<GateFinding['severity'], number>> = {
@@ -27,6 +28,26 @@ const WORKSPACE_BUCKET = '<workspace>';
 
 export type RemediationStage = 4 | 5;
 export type RemediationKind = 'oracle' | 'audit';
+
+export function siblingOwnedEdits(pkg: RemediationPackage, paths: readonly string[]): string[] {
+  const siblings = pkg.ownership?.siblingPaths ?? [];
+  return paths.filter((path) => siblings.some((prefix) => isPathInsidePrefix(path, prefix))).sort();
+}
+
+export function collectVerificationRepairFindings(results: readonly GateResult[]): GateFinding[] {
+  const findings = results.filter((gate) => !gate.passed).flatMap((gate) => gate.findings.length
+    ? gate.findings.map((finding) => ({ finding, gateName: gate.gateName }))
+    : [{ gateName: gate.gateName, finding: {
+        id: `${gate.gateName}:fallback`, severity: 'critical' as const, category: 'verification-failure',
+        message: `Verification gate ${gate.gateName} failed`,
+      } }]);
+  const counts = new Map<string, number>();
+  for (const { finding } of findings) counts.set(finding.id, (counts.get(finding.id) ?? 0) + 1);
+  return [...new Map(findings.map(({ finding, gateName }) => {
+    const id = (counts.get(finding.id) ?? 0) > 1 ? computeFindingId(gateName, finding) : finding.id;
+    return [id, { ...finding, id }];
+  })).values()];
+}
 
 export interface BuildSourceContextOptions {
   readonly targetUnitIds?: readonly string[];
@@ -557,10 +578,9 @@ export interface RemediationContext {
   readonly treeOid: string;
   readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
   readonly onPersist: (batch: RemediationBatch) => void;
+  readonly validateOwnershipReport?: (pkg: RemediationPackage, output: ResolverOutput) => readonly Stage4OwnershipBlockedFinding[];
   readonly parentSpanId?: string;
   readonly roundLabel?: string;
-  readonly pendingOwnershipHandoffSection?: string;
-  readonly forceSerial?: boolean;
   readonly roundDiagDir?: string;
   readonly diagLogPath?: string;
   readonly failureSummaryPath?: string;
@@ -571,6 +591,11 @@ export interface RemediationContext {
 export interface NewRemediationBatch extends RemediationContext {
   readonly globalRound: number;
   readonly blockingFindings: readonly GateFinding[];
+  readonly workspacePackages?: readonly RemediationPackage[];
+  readonly forceSerial?: boolean;
+  readonly verification?: RemediationBatch['verification'];
+  readonly maxAttempts?: number;
+  readonly promptSections?: Readonly<Record<string, string>>;
 }
 
 export function buildRemediationSourceContext(
@@ -605,7 +630,7 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
   const kind = stage === 4 ? 'oracle' : 'audit';
   const stageTag = `stage${stage}`;
   const verificationHint = defaultVerificationHint(ctx);
-  const batchId = `${stageTag}-batch-${scopeLabel}-r${globalRound}`;
+  const batchId = `${stageTag}-batch-${scopeLabel}${input.verification === 'cold' ? '-cold' : ''}-r${globalRound}`;
 
   const effectiveMaxGroups = input.forceSerial
     ? 1
@@ -619,7 +644,7 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
     },
   });
 
-  const packages = groups.map((group, idx) =>
+  const packages = input.workspacePackages ?? groups.map((group, idx) =>
     makeDeterministicPackage(`wp-${idx + 1}`, group, verificationHint, findingHistory),
   );
 
@@ -629,12 +654,16 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
 
   return {
     batchId,
+    verification: input.verification,
+    maxAttempts: input.maxAttempts,
+    forceSerial: input.forceSerial,
+    promptSections: input.promptSections ? { ...input.promptSections } : undefined,
     sourceRound: globalRound,
     preBatchCommit: commitOid,
     preBatchTree: treeOid,
     lastPromotedCommit: commitOid,
     lastPromotedTree: treeOid,
-    packages,
+    packages: [...packages],
     findings: [...blockingFindings],
   };
 }
