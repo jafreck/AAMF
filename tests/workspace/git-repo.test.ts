@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -121,6 +121,12 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       await repo.materializeTreeToDir(nextTree, lease.path);
       expect(await readFile(keep, 'utf8')).toBe('same');
       await expect(stat(join(lease.path, 'keep-spare'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const marker = join(lease.path, 'leave-on-error');
+      await writeFile(marker, 'unmodified');
+      await expect(repo.materializeTreeToDir(nextTree, lease.path, '1'.repeat(baseTree.length)))
+        .rejects.toThrow(/not a tree object|bad object/i);
+      expect(await readFile(marker, 'utf8')).toBe('unmodified');
     } finally {
       await lease.release();
     }
@@ -137,6 +143,28 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       await next.release();
     }
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'does not treat an unreadable tracked file as a dirty baseline',
+    async () => {
+      const root = await makeTempDir('unreadable-baseline');
+      const targetRoot = join(root, 'target');
+      const stateDir = join(root, 'state');
+      const checkout = join(root, 'checkout');
+      const path = join(checkout, 'tracked');
+      const repo = new GitWorkspaceRepo({ targetRoot, stateDir, runId: 'unreadable-test' });
+      await mkdir(checkout);
+      await writeFile(path, 'tracked data');
+      const tree = await repo.writeTreeFromDir(checkout);
+      await chmod(path, 0o000);
+      try {
+        await expect(repo.materializeTreeToDir(tree, checkout, tree)).rejects.toThrow(/permission denied/i);
+        expect((await stat(path)).mode & 0o777).toBe(0);
+      } finally {
+        await chmod(path, 0o600);
+      }
+    },
+  );
 
   it('releases real leases when checkout fails or is cancelled before handoff', async () => {
     const root = await makeTempDir('cancel-tree-lease');

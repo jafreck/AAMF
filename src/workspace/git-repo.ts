@@ -704,7 +704,7 @@ export class GitWorkspaceRepo {
     if (options?.stdin !== undefined) child.child.stdin?.end(options.stdin, 'utf-8');
     const { stdout, stderr } = await child;
     if (options?.rejectStderr && stderr.toString().trim()) {
-      throw new Error(`Git ${args[1]}: ${stderr.toString().trim()}`);
+      throw new Error(`Git reported a diagnostic: ${stderr.toString().trim()}`);
     }
     return stdout;
   }
