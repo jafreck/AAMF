@@ -21,6 +21,8 @@ import {
   writeTargetFile,
 } from '../../helpers/chaos-pipeline-harness.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
+import { makeSourceParityFixtureAudit } from '../../helpers/source-parity-fixtures.js';
+import { extractStage5ObligationIds } from '../../helpers/stage4-5-harness.js';
 import { createTestResources } from '../../helpers/test-resources.js';
 
 const resources = createTestResources();
@@ -327,6 +329,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           };
         },
         auditor: async (req) => {
+          const focused = await makeSourceParityFixtureAudit(req.prompt, req.readableRoots);
+          if (focused) return { json: focused };
+
           // Leave contested parity debt on Stage 3 unit gate so Stage 4 sees open audit-debt!
           if (req.unitId === 'u1') {
             return {
@@ -348,17 +353,20 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               },
             };
           }
+          const debtId = 'audit-debt:u1:parity:crates/u1/src/core.rs:edge_case';
+          const obligationIds = extractStage5ObligationIds(req.prompt);
+          expect(obligationIds.filter((id) => id !== debtId)).toEqual([]);
           return {
             json: {
               status: 'completed',
               summary: 'stage4 cross-unit audit clean',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
-              verdicts: [{
-                findingId: 'audit-debt:u1:parity:crates/u1/src/core.rs:edge_case',
+              verdicts: obligationIds.map((findingId) => ({
+                findingId,
                 status: 'confirmed-fixed',
                 evidence: 'Verified edge case in crates/u1/src/core.rs::core_fn',
-              }],
+              })),
               findings: [],
             },
           };

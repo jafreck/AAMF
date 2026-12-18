@@ -114,8 +114,8 @@ export async function createMigrationFixture(
         };
       });
     },
-    audit(stage: 3 | 5, count = 1) {
-      script.agent('auditor', { stage }, () => ({
+    audit(stage: 3 | 5, count = 1, selector: Pick<AgentSelector, 'scope'> = {}) {
+      script.agent('auditor', { stage, ...selector }, () => ({
         output: { ...baseOutput, outputFiles: [], coverage: { checkedFiles: [targetFile, testFile], checkedSymbols: ['increment'] }, findings: [] },
       }), count);
     },
