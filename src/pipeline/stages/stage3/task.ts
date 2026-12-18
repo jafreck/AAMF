@@ -5,7 +5,6 @@ import { asTaskId, asTreeOid } from '../../../spec/index.js';
 import { wireUnitCandidate } from '../../units/wiring.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import { type TaskRetryKind } from '../../../policy/index.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
 import { prepareVerificationTree } from '../../../verification/workspace/prepare.js';
 import { isPathInsidePrefix, overlayScopedDelta } from '../../../workspace/paths.js';
 import {
@@ -347,9 +346,6 @@ async function verifyTaskCandidate(
     auditOutcome = await evaluateAndRunTaskAudit({
       input, sourceCtx, state, prepared, attempt, generation, verificationTreeOid,
       allResults: detOutcome.allResults,
-      verificationTreeOid: detOutcome.verificationTreeOid,
-      attempt,
-      generation,
     });
     if (auditOutcome.skipTempWiringRestore) restorePure = false;
     if (auditOutcome.kind === 'retry') return 'retry';
