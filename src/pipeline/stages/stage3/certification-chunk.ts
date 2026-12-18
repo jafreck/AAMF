@@ -75,6 +75,7 @@ export async function resolveAuditFindingChunk(
     },
   });
   const resolved = await new UnitRepairEngine(ctx).launch({
+    subjectTree: baseTreeOid,
     unitId: unit.id,
     generation,
     prompt: resolverPrompt,
@@ -235,6 +236,7 @@ export async function resolveAuditFindingChunk(
       },
     });
     const repaired = await new UnitRepairEngine(ctx).launch({
+      subjectTree: finalized.treeOid,
       unitId: unit.id,
       generation,
       prompt: repairPrompt,

@@ -153,7 +153,7 @@ function seedLedgerWithGates(
 }
 
 describe('ledger-backed reports', () => {
-  it('classifies all 4 AssuranceLevels and explicitly reports unverified build profiles, cost, cache hit rate, and parallel width', async () => {
+  it('classifies all 4 AssuranceLevels and reports unverified build profiles, cost, cache coverage, and parallel width', async () => {
     const dir = await makeTempDir('reports');
     const treeOid = 'a'.repeat(40);
     const generator = new ReportGenerator();
@@ -189,7 +189,7 @@ describe('ledger-backed reports', () => {
       expect(res1.report.cost.cachedTokens).toBe(2000);
       expect(res1.report.cost.cacheWriteTokens).toBe(100);
       expect(res1.report.cost.usageCoverage).toEqual({ complete: 1, partial: 1, unavailable: 0, unknown: 0 });
-      expect(res1.report.cost.cacheHitRate).toBe(0.5);
+      expect(res1.report.cost.providerCache.readFraction).toBeNull();
       expect(res1.report.cost.totalInvocations).toBe(2);
       expect(res1.report.cost.byRole['architect']?.invocations).toBe(1);
       expect(res1.report.cost.byStage[3]?.invocations).toBe(1);
@@ -198,7 +198,7 @@ describe('ledger-backed reports', () => {
       expect(res1.report.execution.rebaseRetries).toBe(2);
       expect(res1.report.execution.discardedCandidates).toBe(1);
       expect(res1.markdown).toContain('`differentially-verified`');
-      expect(res1.markdown).toContain('50.0% prompt cache hit rate');
+      expect(res1.markdown).toContain('First-call reads unavailable');
       expect(res1.markdown).toContain('**Estimated Cost**');
       expect(res1.markdown).toContain('1 complete, 1 partial');
       const inspect = formatInspectCost(ledger1.getCostSummary());
@@ -372,7 +372,7 @@ describe('ledger-backed reports', () => {
         finalTreeOid: 'f'.repeat(40),
       });
       expect(resWithGit.report.finalTreeOid).toBe('f'.repeat(40));
-      expect(resWithGit.report.cost.cacheHitRate).toBe(0);
+      expect(resWithGit.report.cost.providerCache.readFraction).toBeNull();
       expect(resWithGit.report.obligations.closure.closed).toBe(false);
       expect(resWithGit.report.obligations.closure.mismatchedTreeIds).toContain('ob-discharged-missing-tree');
       expect(resWithGit.report.assuranceReasons.some((r) => r.includes('stale/mismatched tree evidence'))).toBe(true);

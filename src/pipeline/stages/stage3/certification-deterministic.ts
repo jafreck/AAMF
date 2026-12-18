@@ -215,6 +215,7 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
         },
       });
       const resolved = await new UnitRepairEngine(ctx).launch({
+        subjectTree: runtime.activeTreeOid,
         unitId: unit.id,
         generation,
         prompt: resolverPrompt,

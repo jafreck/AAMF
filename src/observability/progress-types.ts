@@ -395,7 +395,7 @@ export interface ProgressSnapshot {
   readonly usageCoverage: UsageCoverage;
   readonly costBasis: 'estimated';
   readonly outputTokens: number;
-  readonly cacheHitRate: number;
+  readonly cacheReadFraction: number | null;
   readonly costUsd: number;
   readonly mergeQueueWaitMs: number;
   readonly rebaseRetries: number;

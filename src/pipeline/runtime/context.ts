@@ -17,7 +17,7 @@ import type { ActivePlanBinding, ExcludeMatcher, MergeQueue, RunLedger, SpanStat
 import type { Stage0Output, Stage1Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 import type { VerificationService } from '../../verification/workspace/gates.js';
 import type { MigrationPolicy } from '../../policy/index.js';
-import type { SignalContext } from './capabilities.js';
+import type { GitTreeContext, SignalContext } from './capabilities.js';
 
 export async function runCadreFlowUnwrapped<TContext extends SignalContext>(
   flow: FlowDefinition<TContext>,
@@ -136,7 +136,7 @@ export interface PipelineContext extends RunServices, RunIdentity, PipelineStage
 
 export type SpanContext = Pick<RunServices, 'withSpan'>;
 
-export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpServers'>,
+export interface StageAgentContext extends GitTreeContext, Pick<RunIdentity, 'signal' | 'getMcpServers'>,
   Pick<RunServices, 'withSpan' | 'getActivity'> {
   readonly launcher: Pick<AgentLauncher, 'launch'>;
   readonly sourceIndex?: Pick<SourceIndexResult, 'snapshotRoot'>;
@@ -144,7 +144,8 @@ export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpS
 
 type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
   'role' | 'stage' | 'generation' | 'scope' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'modelAttempt' | 'retryKind' | 'readOnlyDirs'
-> & {
+  | 'retryCause'
+> & (R extends 'architect' ? { readonly subjectTree?: never } : { readonly subjectTree: string }) & {
   readonly workspace: R extends 'architect' | 'auditor'
     ? string
     : { readonly path: string; readonly cacheDir?: string; readonly writablePaths?: readonly string[]; readonly env: Readonly<Record<string, string | undefined>> };
@@ -162,6 +163,7 @@ export function launchStageAgent<R extends AgentRole>(
     cwd: typeof workspace === 'string' ? workspace : workspace.path,
     ...(typeof workspace === 'string' ? { writableDirs: [] } : {
       writableDirs: [...(workspace.writablePaths ?? [workspace.path]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
+      readWorkspaceTree: () => ctx.gitRepo.writeTreeFromDir(workspace.path, ctx.excludeMatcher),
     }),
     extraEnv: {
       ...(typeof workspace !== 'string' ? workspace.env : {}),
@@ -170,6 +172,14 @@ export function launchStageAgent<R extends AgentRole>(
     readOnlyDirs: [...(ctx.sourceIndex?.snapshotRoot ? [ctx.sourceIndex.snapshotRoot] : []), ...(readOnlyDirs ?? [])],
     mcpServers: ctx.getMcpServers(),
     signal: ctx.signal,
+  }).then(result => {
+    // These stages run domain repair loops. A failed transport isn't a new
+    // candidate or a finding to feed into another round.
+    if (!result.ok && request.role !== 'auditor' && request.role !== 'implementer'
+      && result.errorKind !== 'schema' && result.errorKind !== 'semantic' && result.errorKind !== 'cancelled') {
+      throw new Error(`Stage ${request.stage} ${request.role} failed (${result.errorKind}): ${result.error}`);
+    }
+    return result;
   });
   const activity = ctx.getActivity?.();
   if (activity?.stage === request.stage && activity.generation === request.generation

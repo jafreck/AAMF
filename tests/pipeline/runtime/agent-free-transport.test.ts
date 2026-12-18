@@ -7,6 +7,31 @@ import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import { barrier, processResult } from '../../helpers/scripted-migration-io.js';
 import { createMigrationFixture } from '../../helpers/migration-fixture.js';
 
+it.each([
+  { kind: 'transport', edited: false, dispatches: 5 },
+  { kind: 'transport', edited: true, dispatches: 1 },
+  { kind: 'malformed-request', edited: false, dispatches: 1 },
+] as const)('stops a $kind writer after $dispatches dispatches (edited: $edited)', async ({ kind, edited, dispatches }) => {
+  const h = await createMemoryMigrationHarness(createMigrationFixture);
+  try {
+    h.architect();
+    h.script.agent('implementer', { stage: 3, attempt: 1 }, () => ({
+      raw: '', failureKind: kind, result: { exitCode: 1, stderr: 'failed provider call' },
+      edits: edited ? [{ path: h.targetFile, content: 'partial edit' }] : [],
+    }), dispatches);
+    const run = h.runtime().run({ until: 'unit:core' });
+    const ended = run.then(() => true, () => true);
+    while (!await Promise.race([ended, h.clock.whenSleeping().then(() => false)])) h.clock.advance(120_000);
+    await expect(run).rejects.toThrow(`implementer failed (${kind})`);
+    const rows = h.read(ledger => ledger.listInvocations().filter(row => row.role === 'implementer'));
+    expect(rows.map(row => row.transportRetries)).toEqual(Array.from({ length: dispatches }, (_, n) => n));
+    expect(new Set(rows.map(row => row.attemptId)).size).toBe(1);
+    expect(rows[0]?.dispatch?.subjectTree).toBeTruthy();
+    expect(rows.every(row => row.measurement?.failureKind === kind && row.status === 'failed')).toBe(true);
+    h.assertComplete();
+  } finally { await h.close(); }
+});
+
 it('feeds recorded-format Claude envelopes through real dispatch, retry, usage and proposal validation', async () => {
   const h = await createMemoryMigrationHarness(createMigrationFixture);
   let calls = 0;
@@ -20,6 +45,8 @@ it('feeds recorded-format Claude envelopes through real dispatch, retry, usage a
           expect(request.command).toBe('claude');
           expect(request.args).toEqual(expect.arrayContaining(['--output-format', 'json', '--strict-mcp-config']));
           expect(request.writableRoots).toEqual([]);
+          expect(request.stdin).toBeTruthy();
+          expect(request.progressTimeoutMs).toBeUndefined();
           if (++calls === 1) return processResult(JSON.stringify({
             type: 'result', is_error: true, result: '503 connection reset', usage: { input_tokens: 80, output_tokens: 20 },
           }), 1);
@@ -39,9 +66,17 @@ it('feeds recorded-format Claude envelopes through real dispatch, retry, usage a
     await expect(run).resolves.toMatchObject({ status: 'stopped' });
     const invocations = h.read(ledger => ledger.listInvocations()).sort((a, b) => a.transportRetries - b.transportRetries);
     expect(invocations).toMatchObject([
-      { status: 'failed', attempt: 1, transportRetries: 0, inputTokens: 80 },
-      { status: 'ok', attempt: 1, transportRetries: 1, inputTokens: 235, cachedTokens: 30, cacheWriteTokens: 5, outputTokens: 10 },
+      { status: 'failed', attempt: 1, transportRetries: 0, inputTokens: 80,
+        dispatch: { backend: 'claude-code', job: 'architect' },
+        measurement: { failureKind: 'transport', counters: { read: false, write: false } } },
+      { status: 'ok', attempt: 1, transportRetries: 1, inputTokens: 235, cachedTokens: 30, cacheWriteTokens: 5, outputTokens: 10,
+        dispatch: { previousInvocationId: invocations[0]!.id, retryCause: 'transport', backoffMs: 1000 },
+        measurement: { counters: { read: true, write: true } } },
     ]);
+    expect(invocations[1]!.dispatch?.rendered).toEqual(invocations[0]!.dispatch?.rendered);
+    expect(h.read(ledger => ledger.getCostSummary()).providerCache).toMatchObject({
+      readFraction: 30 / 235, readReceipts: 1, readWriteReceipts: 1, freshInputTokens: 200,
+    });
     expect(h.read(ledger => ledger.getSafePoint('plan'))).toBeDefined();
     h.assertComplete();
   } finally { await h.close(); }

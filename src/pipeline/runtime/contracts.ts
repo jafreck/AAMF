@@ -191,7 +191,10 @@ export const ObservabilityReportSchema: z.ZodType<ObservabilityReport> = z.objec
     cachedTokens: z.number(),
     cacheWriteTokens: z.number(),
     outputTokens: z.number(),
-    cacheHitRate: z.number(),
+    providerCache: z.object({
+      readReceipts: z.number(), inputTokens: z.number(), readTokens: z.number(), readFraction: z.number().nullable(),
+      readWriteReceipts: z.number(), freshInputTokens: z.number(), cacheWriteCostUsd: z.number(),
+    }),
     totalInvocations: z.number(),
     byRole: z.record(z.string(), CostBreakdownSchema),
     byStage: z.record(z.string(), CostBreakdownSchema),

@@ -10,7 +10,7 @@
  *
  * Measures & asserts:
  *   - Billed cost (USD),
- *   - Prefix cache hit rate (`cachedTokens / inputTokens`) AND exact
+ *   - Synthetic cache counts (never provider hits) AND exact
  *     `layer1Sha256` & `layer2Sha256` reuse across tasks within each unit,
  *   - Wall time to first verified unit (`cut-1`),
  *   - Merge-queue wait, rebase retries, discarded candidates,
@@ -426,7 +426,8 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
 
     const report = res.stage5!.report;
     expect(report.cost.costUsd).toBeGreaterThan(0);
-    expect(report.cost.cacheHitRate).toBeGreaterThan(0.5);
+    expect(report.cost.providerCache.readFraction).toBeNull();
+    expect(report.cost.cachedTokens / report.cost.inputTokens).toBeGreaterThan(0.5);
     expect(report.execution.mergeQueueWaitMs).toBeGreaterThanOrEqual(0);
     expect(report.execution.discardedCandidates).toBeGreaterThanOrEqual(0);
     expect(report.execution.effectiveParallelWidth).toBeGreaterThanOrEqual(1);
@@ -437,7 +438,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       readonly mode: 'every-task' | 'risk-gated';
       readonly planHash: string;
       readonly costUsd: number;
-      readonly cacheHitRate: number;
+      readonly syntheticReadFraction: number;
       readonly wallTimeToFirstUnitMs: number;
       readonly totalWallMs: number;
       readonly mergeQueueWaitMs: number;
@@ -814,7 +815,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         mode: auditMode,
         planHash: res.stage2!.plan.planHash,
         costUsd: report.cost.costUsd,
-        cacheHitRate: report.cost.cacheHitRate,
+        syntheticReadFraction: report.cost.cachedTokens / report.cost.inputTokens,
         wallTimeToFirstUnitMs,
         totalWallMs,
         mergeQueueWaitMs: report.execution.mergeQueueWaitMs,
@@ -868,7 +869,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     // 5. Prefix cache reuse: within every multi-task unit (`compress`, `decompress`),
     //    ALL tasks share the EXACT same layer1Sha256 and layer2Sha256!
     for (const run of [everyTask, riskGated]) {
-      expect(run.cacheHitRate).toBeGreaterThan(0.6);
+      expect(run.syntheticReadFraction).toBeGreaterThan(0.6);
       expect(run.wallTimeToFirstUnitMs).toBeGreaterThanOrEqual(0);
       expect(run.wallTimeToFirstUnitMs).toBeLessThanOrEqual(run.totalWallMs + 50);
       expect(run.mergeQueueWaitMs).toBeGreaterThanOrEqual(0);

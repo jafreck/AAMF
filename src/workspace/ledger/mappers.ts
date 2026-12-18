@@ -6,6 +6,8 @@
 
 import { z } from 'zod';
 import {
+  InvocationDispatchSchema,
+  InvocationMeasurementSchema,
   InvocationUsageByModelSchema,
   InvocationUsageStatusSchema,
   ObligationWitnessSchema,
@@ -93,6 +95,12 @@ export function computeDurationMs(startedAt: string, endedAt: string): number {
 
 export function decodeInvocationMetering(row: RawRow): InvocationMetering {
   return {
+    ...(row['dispatch_json'] != null ? {
+      dispatch: parseJsonWithSchema(str(row['dispatch_json']), InvocationDispatchSchema, 'invocations.dispatch_json'),
+    } : {}),
+    ...(row['measurement_json'] != null ? {
+      measurement: parseJsonWithSchema(str(row['measurement_json']), InvocationMeasurementSchema, 'invocations.measurement_json'),
+    } : {}),
     ...(row['status'] === 'pending' ? { pending: true } : {}),
     ...(row['requested_model'] != null ? { requestedModel: str(row['requested_model']) } : {}),
     ...(row['cache_write_tokens'] != null ? { cacheWriteTokens: num(row['cache_write_tokens']) } : {}),

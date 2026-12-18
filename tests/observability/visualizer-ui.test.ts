@@ -90,7 +90,7 @@ function makeRichSnapshot(): ProgressSnapshot {
     invocations: 35,
     usageCoverage: { complete: 32, partial: 1, unavailable: 2, unknown: 0 },
     cacheWriteTokens: 1234,
-    cacheHitRate: 0.94,
+    cacheReadFraction: 0.94,
     costUsd: 21.25,
     units: [
       { unitId: 'btree', name: 'B-Tree Engine', targetPath: 'crates/btree', dependsOn: [], status: 'certified', totalTasks: 1, completedTasks: 1 },

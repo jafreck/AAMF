@@ -346,7 +346,7 @@ export type InvocationLedgerRow = Readonly<Omit<InvocationRecord, 'status' | 'du
 
 export type InvocationMetering = Pick<
   InvocationLedgerRow,
-  'requestedModel' | 'cacheWriteTokens' | 'usageStatus' | 'usageByModel' | 'pending'
+  'requestedModel' | 'cacheWriteTokens' | 'usageStatus' | 'usageByModel' | 'pending' | 'dispatch' | 'measurement'
 >;
 
 export interface FlowSnapshotRow {
@@ -381,6 +381,15 @@ export function emptyUsageCoverage(): UsageCoverage {
 export interface CostSummary extends CostBreakdown {
   readonly costBasis: 'estimated';
   readonly usageCoverage: UsageCoverage;
+  readonly providerCache: {
+    readonly readReceipts: number;
+    readonly inputTokens: number;
+    readonly readTokens: number;
+    readonly readFraction: number | null;
+    readonly readWriteReceipts: number;
+    readonly freshInputTokens: number;
+    readonly cacheWriteCostUsd: number;
+  };
   /** Model invocation counts indicate participation; a mixed invocation appears under each contributing model. */
   readonly byModel: Record<string, CostBreakdown>;
   readonly byRole: Record<string, CostBreakdown>;
@@ -398,6 +407,7 @@ export function summarizeInvocationCosts(invocations: readonly InvocationLedgerR
     invocations: 0,
   });
   const total = empty();
+  const cache = { readReceipts: 0, inputTokens: 0, readTokens: 0, readWriteReceipts: 0, freshInputTokens: 0, cacheWriteCostUsd: 0 };
   const usageCoverage = emptyUsageCoverage();
   const byModel: Record<string, ReturnType<typeof empty>> = Object.create(null) as Record<string, ReturnType<typeof empty>>;
   const byRole: Record<string, ReturnType<typeof empty>> = {};
@@ -421,6 +431,17 @@ export function summarizeInvocationCosts(invocations: readonly InvocationLedgerR
 
   for (const inv of invocations) {
     add(total, inv);
+    if (inv.dispatch && inv.dispatch.backend !== 'replay' && inv.usageStatus === 'complete'
+      && inv.measurement?.counters.input && inv.measurement.counters.read && !inv.pending) {
+      cache.readReceipts++;
+      cache.inputTokens += inv.inputTokens;
+      cache.readTokens += inv.cachedTokens;
+      if (inv.measurement.counters.write) {
+        cache.readWriteReceipts++;
+        cache.freshInputTokens += inv.inputTokens - inv.cachedTokens - (inv.cacheWriteTokens ?? 0);
+        cache.cacheWriteCostUsd += inv.measurement.cacheWriteCostUsd ?? 0;
+      }
+    }
     if (inv.pending) usageCoverage.pending = (usageCoverage.pending ?? 0) + 1;
     else usageCoverage[inv.usageStatus ?? 'unknown']++;
     const models = Object.entries(inv.usageByModel ?? {});
@@ -443,7 +464,8 @@ export function summarizeInvocationCosts(invocations: readonly InvocationLedgerR
     add(byStage[inv.stage] ??= empty(), inv);
   }
 
-  return { ...total, costBasis: 'estimated', usageCoverage, byModel, byRole, byStage };
+  const providerCache = { ...cache, readFraction: cache.inputTokens ? cache.readTokens / cache.inputTokens : null };
+  return { ...total, costBasis: 'estimated', usageCoverage, providerCache, byModel, byRole, byStage };
 }
 
 export interface FailureSummary {

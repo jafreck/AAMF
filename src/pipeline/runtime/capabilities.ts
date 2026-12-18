@@ -170,7 +170,7 @@ export interface UnitTargetContext extends GitTreeContext, LanguagePackContext {
 
 export interface UnitEditFinalizeContext extends GitTreeContext, LanguagePackContext, LoggerContext {}
 
-export interface UnitResolverLaunchContext extends SignalContext, SpanLifecycleContext {
+export interface UnitResolverLaunchContext extends GitTreeContext, SignalContext, SpanLifecycleContext {
   readonly launcher: Pick<AgentLauncher, 'launch'>;
   readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
   getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;

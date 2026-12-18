@@ -1096,7 +1096,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(progressJson.cachedTokens).toBe(finalCost.cachedTokens);
     expect(progressJson.outputTokens).toBe(finalCost.outputTokens);
     expect(progressJson.costUsd).toBeCloseTo(finalCost.costUsd, 6);
-    expect(progressJson.cacheHitRate).toBeCloseTo(finalCost.cachedTokens / finalCost.inputTokens, 4);
+    expect(progressJson.cacheReadFraction).toBe(finalCost.providerCache.readFraction);
     expect(progressJson.unitsCertified).toBe(2);
     expect(progressJson.unitsTotal).toBe(2);
     expect(progressJson.tasksCompleted).toBe(progressJson.tasksTotal);
