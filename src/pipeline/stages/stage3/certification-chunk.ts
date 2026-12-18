@@ -34,16 +34,16 @@ export async function resolveAuditFindingChunk(
   chunkFindings: readonly GateFinding[],
   round: number,
   chunkLabel: string,
-  allowConstraintRetry = true,
-  isolated = false,
-  baseTreeOid = runtime.activeTreeOid,
+  baseTreeOid: string,
   isolatedLease?: WorktreeLease,
+  allowConstraintRetry = true,
 ): Promise<ChunkResolutionOutcome> {
   const {
     ctx, unit, generation, wiringOptions, ensureLease, releaseLease, acquireOrYieldSlot,
     schedulePriorities, apiEvolutionNotes, runDeterministicGates,
   } = runtime;
   const policyEngine = ctx.migrationPolicy;
+  const isolated = isolatedLease !== undefined;
 
   if (!isolated) {
     await acquireOrYieldSlot(
@@ -185,7 +185,7 @@ export async function resolveAuditFindingChunk(
       ctx.logger.info(
         `Unit "${unit.id}" retrying audit resolver chunk${chunkLabel} once with API Evolution Constraints injected`,
       );
-      return resolveAuditFindingChunk(runtime, chunkFindings, round, chunkLabel, false);
+      return resolveAuditFindingChunk(runtime, chunkFindings, round, chunkLabel, runtime.activeTreeOid, undefined, false);
     }
     return { status: 'skipped' };
   }

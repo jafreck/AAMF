@@ -3,7 +3,6 @@ import { isPathInsidePrefix, normalizeRepoRelativePath, normalizeUnitTargetPath 
 
 export type UnitMode = 'stateful-unit-branch' | 'wide-unit';
 export type UnitTransition = 'spine' | 'leaves' | 'integrate' | 'certify';
-export type UnitPhase = UnitTransition | 'publish';
 export type UnitResumeAction = 'rebase-and-health' | 'health' | 'skip';
 
 export type UnitAuditRoundEntryDecision =
@@ -31,10 +30,6 @@ export type StepBPostRebaseHealthDecision =
   | { readonly kind: 'retry-merge' }
   | { readonly kind: 'stop-drain' }
   | { readonly kind: 'readapt' };
-
-export function resolveUnitMode(scheduled: UnitMode, loaded?: UnitMode): UnitMode {
-  return loaded ?? scheduled;
-}
 
 export function unitResumeAction(input: {
   readonly liveTip: string;
@@ -166,7 +161,6 @@ export function decideStepBPostRebaseHealth(input: {
 }
 
 export const unitPolicy = {
-  resolveMode: resolveUnitMode,
   resume: unitResumeAction,
   transitions: unitTransitions,
   skipWideIntegration: canSkipWideIntegration,

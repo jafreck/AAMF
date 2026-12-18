@@ -4,14 +4,12 @@
  */
 
 import {
-  FlowExecutionError, FlowRunner, PriorityWorkerPool, defineFlow, fanOut, planDag, step,
-  type FlowDefinition,
-  type FlowFanOutJob,
-  type FlowRunnerOptions,
+  PriorityWorkerPool, defineFlow, fanOut, type FlowFanOutJob,
   type PriorityWorkerLease as CadrePriorityWorkerLease,
 } from '@cadre-dev/framework/flow';
-import { compareWorkPriority, type Stage3SchedulePriorities, type UnitPriorityInfo, type WorkPriorityKey } from '../../../analysis/migration-scheduling.js';
+import { compareWorkPriority, type Stage3SchedulePriorities, type WorkPriorityKey } from '../../../analysis/migration-scheduling.js';
 import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../../../spec/index.js';
+import { runCadreFlowUnwrapped } from '../../runtime/context.js';
 
 export interface ReadyUnitOptions {
   readonly concurrency: number;
@@ -27,32 +25,31 @@ export function createStage3WorkerPool(capacity: number): Stage3WorkerPool {
   return new PriorityWorkerPool<WorkPriorityKey>({ capacity, compare: compareWorkPriority });
 }
 
-export function runReadyUnits<TUnitOut>(
-  plan: FrozenPlan,
-  runUnit: (unit: CompilationUnitSpec, priority: UnitPriorityInfo) => Promise<TUnitOut>,
-  options: ReadyUnitOptions,
-): Promise<Map<string, TUnitOut>> {
-  const priorities = options.schedulePriorities.unitPriorities;
-  const priorityById = new Map(priorities.map((p) => [p.unitId, p]));
-  const ranks = new Map(priorities.map((p, idx) => [p.unitId, idx]));
-  return runReadyDag(plan.units, (unit) => {
-    const priority = priorityById.get(unit.id);
-    if (!priority) throw new Error(`Missing Stage 3 schedule info for unit "${unit.id}"`);
-    return runUnit(unit, priority);
-  }, {
-    ...options,
-    flowName: 'Stage 3 ready-unit flow',
-    completed: options.preCompletedUnitIds,
-    compare: (a, b) => ranks.get(a.id)! - ranks.get(b.id)!,
-  });
+// Cadre requires single path segments; encode the full durable ID losslessly.
+const jobKey = (id: string): string => `job-${Buffer.from(id, 'utf16le').toString('base64url')}`;
+
+function requireEntry<T>(entries: ReadonlyMap<string, T>, id: string, label: string): T {
+  const entry = entries.get(id);
+  if (entry === undefined) throw new Error(`Missing ${label} for "${id}"`);
+  return entry;
 }
 
-interface Stage3DagOptions<T> {
-  readonly flowName: string;
-  readonly concurrency: number;
-  readonly signal?: AbortSignal;
-  readonly completed?: ReadonlySet<string>;
-  readonly compare?: (left: T, right: T) => number;
+export async function runReadyUnits<TUnitOut>(
+  plan: FrozenPlan,
+  runUnit: (unit: CompilationUnitSpec) => Promise<TUnitOut>,
+  { schedulePriorities, preCompletedUnitIds, concurrency, signal }: ReadyUnitOptions,
+): Promise<Map<string, TUnitOut>> {
+  const units = new Map(plan.units.map(unit => [unit.id, unit]));
+  const ranks = new Map(schedulePriorities.unitPriorities.map(({ unitId }, rank) => [unitId, rank]));
+  const jobs = plan.units.filter(unit => !preCompletedUnitIds?.has(unit.id)).map(unit => ({
+    key: jobKey(unit.id),
+    payload: unit.id,
+    priority: requireEntry(ranks, unit.id, 'Stage 3 unit priority'),
+    dependsOn: [...new Set(unit.dependsOn.filter(dep => !preCompletedUnitIds?.has(dep)).map(jobKey))],
+  }));
+  return runStage3FanOut(jobs, id => runUnit(requireEntry(units, id, 'planned unit')), {
+    flowName: 'Stage 3 ready-unit flow', concurrency, signal,
+  });
 }
 
 interface UnitTaskDagOptions {
@@ -71,15 +68,9 @@ export async function runUnitTaskDag(
   { unitId, signal, completed, admission }: UnitTaskDagOptions,
 ): Promise<void> {
   const flowName = admission ? `Unit "${unitId}" Step B` : `Unit "${unitId}" task DAG`;
-  // Cadre needs single path segments; encode the entire durable ID without losing separators.
-  const jobKey = (taskId: string): string => `task-${Buffer.from(taskId, 'utf16le').toString('base64url')}`;
   const pending = tasks.filter(task => !completed.has(task.id));
   const pendingById = new Map(pending.map(task => [task.id, task]));
-  const requireTask = (taskId: string): TaskSpec => {
-    const task = pendingById.get(taskId);
-    if (!task) throw new Error(`${flowName} has no pending task "${taskId}"`);
-    return task;
-  };
+  const requireTask = (taskId: string): TaskSpec => requireEntry(pendingById, taskId, 'pending task');
   // The frozen plan and UnitBranch WIP already record the manifest and completed tasks.
   await runStage3FanOut(pending.map(task => ({
     key: jobKey(task.id),
@@ -96,98 +87,40 @@ export async function runUnitTaskDag(
   });
 }
 
-export async function runStage3FanOut<T>(
+export async function runStage3FanOut<T extends string | number, TResult>(
   jobs: readonly FlowFanOutJob<T>[],
-  run: (payload: T, signal: AbortSignal) => Promise<void>,
+  run: (payload: T, signal: AbortSignal) => Promise<TResult>,
   options: {
     readonly flowName: string;
     readonly signal?: AbortSignal;
+    readonly concurrency?: number;
     readonly cancelMessage?: string;
     readonly admission?: {
       readonly workerPool: Stage3WorkerPool;
       readonly getPriority: (payload: T) => WorkPriorityKey;
     };
   },
-): Promise<void> {
-  const { flowName, signal, admission, cancelMessage } = options;
+): Promise<Map<T, TResult>> {
+  const { flowName, signal, admission, concurrency = 1, cancelMessage = `${flowName} aborted` } = options;
   const jobsByKey = new Map(jobs.map(job => [job.key, job]));
-  const flow = defineFlow('aamf-stage3-task-dag', [
-    fanOut<Record<string, never>, T>({
-      id: 'tasks',
+  const results = new Map<T, TResult>();
+  const flow = defineFlow('aamf-stage3-work', [
+    fanOut<{ readonly signal?: AbortSignal }, T>({
+      id: 'jobs',
       expand: () => jobs,
-      run: ({ signal: jobSignal }, { payload }) => run(payload, jobSignal),
+      run: async ({ signal: jobSignal }, { payload }) => {
+        results.set(payload, await run(payload, jobSignal));
+      },
     }),
   ]);
-  await runStage3Dag(flow, {}, {
-    concurrentNodes: true,
-    signal,
-    ...(admission ? {
-      workerPool: admission.workerPool,
-      admissionPriority: (node): WorkPriorityKey => {
-        const job = jobsByKey.get(node.id);
-        if (!job) throw new Error(`${flowName} has no job "${node.id}"`);
-        return admission.getPriority(job.payload);
-      },
-    } : { concurrency: 1 }),
-  }, flowName, cancelMessage);
-}
-
-async function runReadyDag<T extends { readonly id: string; readonly dependsOn: readonly string[] }, U>(
-  work: readonly T[],
-  run: (item: T) => Promise<U>,
-  options: Stage3DagOptions<T>,
-): Promise<Map<string, U>> {
-  const { completed, flowName, compare } = options;
-  const eligibleIds = completed?.size
-    ? new Set(planDag({
-        label: flowName, nodes: work, completed,
-      }).readyOrder)
-    : undefined;
-  const eligible = eligibleIds ? work.filter((item) => eligibleIds.has(item.id)) : work;
-  const nodeIds = new Map(work.map((item, index) => [item.id, `work-${index}`]));
-  const items = new Map(eligible.map((item) => [nodeIds.get(item.id)!, item]));
-  const results = new Map<string, U>();
-  const flow = defineFlow('aamf-stage3-dag', eligible.map((item) => step({
-    id: nodeIds.get(item.id)!,
-    dependsOn: item.dependsOn.flatMap((dep) => {
-      if (completed?.has(dep)) return [];
-      const id = nodeIds.get(dep);
-      if (!id) throw new Error(`${flowName} has unknown prerequisite "${dep}" for "${item.id}"`);
-      return [id];
-    }),
-    run: async () => { results.set(item.id, await run(item)); },
-  })));
-
-  try {
-    await runStage3Dag(flow, {}, {
-      concurrentNodes: true,
-      concurrency: options.concurrency,
-      signal: options.signal,
-      readyNodeComparator: compare && ((a, b) => compare(items.get(a.id)!, items.get(b.id)!)),
-    }, flowName);
-  } catch (error) {
-    if (options.signal?.aborted) throw new Error(`${flowName} aborted`);
-    throw error;
+  const outcome = await runCadreFlowUnwrapped(flow, { signal }, {
+    concurrentNodes: true, concurrency, cancelMessage,
+    workerPool: admission?.workerPool,
+    admissionPriority: admission && (node =>
+      admission.getPriority(requireEntry(jobsByKey, node.id, `${flowName} job`).payload)),
+  });
+  if (outcome.status !== 'completed') {
+    throw outcome.error ?? new Error(`${flowName} ended with status "${outcome.status}"`);
   }
   return results;
-}
-
-async function runStage3Dag<TContext>(
-  flow: FlowDefinition<TContext>,
-  context: TContext,
-  options: FlowRunnerOptions<TContext>,
-  flowName: string,
-  cancelMessage = `${flowName} aborted`,
-): Promise<void> {
-  try {
-    const outcome = await new FlowRunner<TContext>().run(flow, context, options);
-    if (outcome.status === 'cancelled') throw new Error(cancelMessage, { cause: outcome.error });
-    if (outcome.status !== 'completed') {
-      throw outcome.error ?? new Error(`${flowName} ended with status "${outcome.status}"`);
-    }
-    if (options.signal?.aborted) throw new Error(cancelMessage);
-  } catch (error) {
-    if (error instanceof FlowExecutionError && error.cause instanceof Error) throw error.cause;
-    throw error;
-  }
 }

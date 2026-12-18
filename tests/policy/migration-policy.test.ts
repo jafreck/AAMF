@@ -32,7 +32,6 @@ describe('migration policy', () => {
   });
 
   it('chooses unit transitions and resume work independently of the stage', () => {
-    expect(migrationPolicy.unit.resolveMode('wide-unit', 'stateful-unit-branch')).toBe('stateful-unit-branch');
     expect(migrationPolicy.unit.transitions({ mode: 'wide-unit', tasks: plan.tasks, completedTasks: new Set(['a']), spineDone: false, integrateDone: false })).toEqual(['spine', 'leaves', 'integrate', 'certify']);
     expect(migrationPolicy.unit.transitions({ mode: 'stateful-unit-branch', tasks: [task('a', 'a')], completedTasks: new Set(['a']), spineDone: false, integrateDone: false })).toEqual(['certify']);
     expect(migrationPolicy.unit.resume({ liveTip: 'new', forkCommit: 'old', completedTaskCount: 0, spineDone: false, integrateDone: false })).toBe('rebase-and-health');

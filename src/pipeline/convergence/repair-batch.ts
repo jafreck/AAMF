@@ -1,4 +1,4 @@
-import { defineFlow, fanOut, type FlowFanOutJob } from '@cadre-dev/framework/flow';
+import { defineFlow, fanOut, step, type FlowExecutionContext, type FlowFanOutJob } from '@cadre-dev/framework/flow';
 import type {
   GateResult, RemediationBatch, RemediationFindingAttempt, RemediationPackage, Stage5ResolverFeedback,
 } from '../../spec/contracts.js';
@@ -6,8 +6,8 @@ import type { Logger } from '../../logging/logger.js';
 import { UnrecordedPublicationError, type RunLedger, type TreeDiffEntry, type WorkspaceGitRepo } from '../../workspace/index.js';
 import { normalizeUniqueRepoPrefixes, overlayScopedDelta } from '../../workspace/paths.js';
 import type { RunPlanContext } from '../runtime/capabilities.js';
-import { runWithSpan } from '../runtime/context.js';
-import { isOracleGateRow, runCadreFlowUnwrapped } from './helpers.js';
+import { runCadreFlowUnwrapped, runWithSpan } from '../runtime/context.js';
+import { isOracleGateRow } from './helpers.js';
 import {
   probeStage5RepairDeterministicGates, RepairPromotionCoordinator, verifyMergedRepair, type CandidateVerificationResult,
 } from './repair-merge.js';
@@ -291,6 +291,7 @@ async function executeRemediationBatchImpl(
   const concurrency = Math.min(ctx.spec.agents.concurrency, stage === 4 ? ctx.spec.verification.stage4ParallelWidth : ctx.spec.agents.concurrency);
   const workerInput = { ...input, findingHistory: { ...findingHistory } };
   const pending = packages.flatMap((pkg, index) => pkg.status === 'pending' ? [{ id: pkg.id, index }] : []);
+  const flowId = `stage${stage}-repair-batch`;
 
   const outcomes: { clusterId: string; status: string; invocationId: string; error?: string }[] = [];
   const verifyCandidate = async (nextTree: string, signal = ctx.signal) => {
@@ -343,18 +344,18 @@ async function executeRemediationBatchImpl(
     return next;
   };
 
-  const admitStage5 = async (staged: readonly StagedRepair[], stagedTree: string) => {
-    const combined = await verifyCandidate(stagedTree);
+  const admitStage5 = async (staged: readonly StagedRepair[], stagedTree: string, signal: AbortSignal) => {
+    const combined = await verifyCandidate(stagedTree, signal);
     if (staged.length > 1 && batch.verification !== 'cold' && !combined.verification.passed
       && combined.verification.results.some((gate) => !gate.passed && !isOracleGateRow(gate))) {
       // Check each delta on the same baseline. Oracle failures on the overlay
       // aren't package evidence, and a cold baseline may already be red.
       const retained: StagedRepair[] = [];
       for (const repair of staged) {
-        cancelled();
+        cancelled(signal);
         const key = remediationPackageKey(batch.batchId, packages[repair.index]!.id);
-        const failures = await probeStage5RepairDeterministicGates(ctx, scopeLabel, key, baseCommit, baseTree, repair.outcome.treeOid);
-        cancelled();
+        const failures = await probeStage5RepairDeterministicGates({ ...ctx, signal }, scopeLabel, key, baseCommit, baseTree, repair.outcome.treeOid);
+        cancelled(signal);
         if (failures.length > 0) {
           failPackageVerification(repair, repair.outcome.treeOid, failures);
           persist();
@@ -366,17 +367,16 @@ async function executeRemediationBatchImpl(
       if (retained.length < staged.length) {
         let retainedTree = baseTree;
         for (const repair of retained) retainedTree = await overlay(retainedTree, repair);
-        await admit(retained, retainedTree, await verifyCandidate(retainedTree));
+        await admit(retained, retainedTree, await verifyCandidate(retainedTree, signal));
         return;
       }
     }
     await admit(staged, stagedTree, combined);
   };
 
-  const workerOutcomes = new Map<number, WorkPackageWorkerOutcome>();
-  const collect = (index: number): StagedRepair | undefined => {
+  const collect = (execution: FlowExecutionContext<typeof ctx>, index: number): StagedRepair | undefined => {
     const pkg = packages[index]!;
-    const outcome = workerOutcomes.get(index);
+    const outcome = execution.getExecutionOutput<WorkPackageWorkerOutcome>(`${flowId}/repairs/resolve-${pkg.id}`);
     if (!outcome) throw new Error(`Missing resolver outcome for ${batch.batchId}/${pkg.id}`);
     if (outcome.scopeRequests.size > 0) {
       const requests = new Map(Object.entries(pkg.scopeRequests ?? {}));
@@ -407,50 +407,53 @@ async function executeRemediationBatchImpl(
         priority: -1,
       }];
     });
-    const flow = defineFlow(`stage${stage}-repair-batch`, [
+    const flow = defineFlow(flowId, [
       fanOut<typeof ctx, RepairJob>({
         id: 'repairs',
         expand: () => jobs,
-        run: async ({ signal }, { payload: { index, kind } }) => {
+        run: async (execution, { payload: { index, kind } }) => {
+          const { signal } = execution;
           cancelled(signal);
           if (kind === 'resolve') {
-            const outcome = await runRepairWorker({ ...workerInput, ctx: { ...ctx, signal } }, batch, index, baseCommit, baseTree);
-            workerOutcomes.set(index, outcome);
-            return;
+            return runRepairWorker({ ...workerInput, ctx: { ...ctx, signal } }, batch, index, baseCommit, baseTree);
           }
-          const repair = collect(index);
+          const repair = collect(execution, index);
           if (!repair) return;
           const next = await overlay(treeOid, repair);
           await admit([repair], next, await verifyCandidate(next, signal));
         },
       }),
+      ...(stage === 5 ? [step<typeof ctx>({
+        id: 'admit-combined',
+        dependsOn: ['repairs'],
+        run: async (execution) => {
+          let stagedTree = treeOid;
+          const staged: StagedRepair[] = [];
+          for (const { index } of pending) {
+            cancelled(execution.signal);
+            const repair = collect(execution, index);
+            if (!repair) continue;
+            stagedTree = await overlay(stagedTree, repair);
+            staged.push(repair);
+          }
+          if (staged.length > 0) await admitStage5(staged, stagedTree, execution.signal);
+        },
+      })] : []),
     ]);
     // The active batch in run.db already freezes the package identities and their dispositions.
     await runCadreFlowUnwrapped(flow, ctx, { concurrentNodes: true, concurrency, cancelMessage });
   };
 
-  if (pending.length > 0) {
-    if (stage === 4) {
-      await runWithSpan(ctx, {
-        stage, kind: 'stage4-wave-merge', parentSpanId, label: 'Ordered repair overlay and verification',
-        meta: { round, clusterCount: packages.length },
-      }, async (_span, result) => {
-        try { await runPackages(); }
-        finally { result({ meta: { outcomes } }); }
-      });
-    } else {
-      await runPackages();
-      let stagedTree = treeOid;
-      const staged: StagedRepair[] = [];
-      for (const { index } of pending) {
-        cancelled();
-        const repair = collect(index);
-        if (!repair) continue;
-        stagedTree = await overlay(stagedTree, repair);
-        staged.push(repair);
-      }
-      if (staged.length > 0) await admitStage5(staged, stagedTree);
-    }
+  if (stage === 4 && pending.length > 0) {
+    await runWithSpan(ctx, {
+      stage, kind: 'stage4-wave-merge', parentSpanId, label: 'Ordered repair overlay and verification',
+      meta: { round, clusterCount: packages.length },
+    }, async (_span, result) => {
+      try { await runPackages(); }
+      finally { result({ meta: { outcomes } }); }
+    });
+  } else if (pending.length > 0) {
+    await runPackages();
   }
   return {
     batch: snapshot(),

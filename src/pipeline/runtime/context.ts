@@ -1,3 +1,4 @@
+import { FlowExecutionError, FlowRunner, type FlowDefinition, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import type {
   ArchitectureProposal,
   ProposalBoundaryReview,
@@ -20,6 +21,22 @@ import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRep
 import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 import type { VerificationService } from '../../verification/workspace/gates.js';
 import type { MigrationPolicy } from '../../policy/index.js';
+import type { SignalContext } from './capabilities.js';
+
+export async function runCadreFlowUnwrapped<TContext extends SignalContext>(
+  flow: FlowDefinition<TContext>,
+  ctx: TContext,
+  { cancelMessage, ...options }: FlowRunnerOptions<TContext> & { readonly cancelMessage: string },
+) {
+  try {
+    const result = await new FlowRunner<TContext>().run(flow, ctx, { ...options, signal: ctx.signal });
+    if (result.status === 'cancelled' || ctx.signal?.aborted) throw result.error ?? new Error(cancelMessage);
+    return result;
+  } catch (error) {
+    if (error instanceof FlowExecutionError && error.cause instanceof Error) throw error.cause;
+    throw error;
+  }
+}
 
 export interface IntegrationInput { readonly commitOid: string; readonly treeOid: string }
 export interface WorkspaceStageInput { readonly integration: IntegrationInput; readonly plan?: FrozenPlan }

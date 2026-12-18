@@ -4,7 +4,6 @@
  *   - Cadre `flow_snapshots` checkpoint hydration/resume/flush
  *     (`hydrateStageFlowState`, `prepareStageCheckpointForResume`, `flushStageCheckpointMetadata`)
  *   - Shared failure-signature stall evaluation (`evaluateFailureSignatureProgress`)
- *   - Unwrapped Cadre `FlowRunner` execution (`runCadreFlowUnwrapped`)
  *   - Shared verification, cold certification, gate recording, and rollback
  *     (`runVerificationInLease`, `runFullVerification`, `hasColdCertificationOnTree`,
  *      `rollbackIntegrationToTree`)
@@ -12,7 +11,7 @@
  * @module pipeline/convergence/helpers
  */
 
-import { runWithSpan } from '../runtime/context.js';
+import { runCadreFlowUnwrapped, runWithSpan } from '../runtime/context.js';
 import type {
   CacheKeyContext,
   ConvergenceRollbackContext,
@@ -29,8 +28,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { z } from 'zod';
 import type { Logger } from '../../logging/logger.js';
-import {
-  FlowExecutionError, FlowRunner, type FlowCheckpointSnapshot, type FlowDefinition, type FlowExecutionContext, type FlowRunResult, type FlowRunnerOptions, } from '@cadre-dev/framework/flow';
+import type { FlowCheckpointSnapshot, FlowDefinition, FlowExecutionContext } from '@cadre-dev/framework/flow';
 import type { ConvergenceFailureSignature, GateResult } from '../../spec/contracts.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import {
@@ -439,34 +437,6 @@ export function evaluateFailureSignatureProgress(input: {
     consecutiveSameFailureWithEdits: nextSame,
     progressed,
   };
-}
-
-/**
- * Execute a Cadre flow, unwrapping `FlowExecutionError` causes and throwing a
- * clean cancellation error when cancelled or aborted.
- */
-export async function runCadreFlowUnwrapped<TCtx extends SignalContext>(
-  flow: FlowDefinition<TCtx>,
-  ctx: TCtx,
-  options: FlowRunnerOptions<TCtx> & { readonly cancelMessage: string },
-): Promise<FlowRunResult<TCtx>> {
-  const { cancelMessage, ...runOpts } = options;
-  const runner = new FlowRunner<TCtx>();
-  try {
-    const res = await runner.run(flow, ctx, { ...runOpts, signal: ctx.signal });
-    if (res.status === 'cancelled' || ctx.signal?.aborted) {
-      if (res.error) {
-        throw res.error.cause instanceof Error ? res.error.cause : res.error;
-      }
-      throw new Error(cancelMessage);
-    }
-    return res;
-  } catch (err) {
-    if (err instanceof FlowExecutionError && err.cause instanceof Error) {
-      throw err.cause;
-    }
-    throw err;
-  }
 }
 
 /**

@@ -31,10 +31,10 @@ import {
   hasBehavioralOracleOnTree,
   hasColdCertificationOnTree,
   readIntegrationTip,
-  runCadreFlowUnwrapped,
   verificationProfileId,
 } from '../../convergence/helpers.js';
 import {
+  runCadreFlowUnwrapped,
   runWithSpan,
   type PipelineContext,
   type WorkspaceStageInput,

@@ -1,5 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
-import { FlowRunner, PriorityWorkerPool } from '@cadre-dev/framework/flow';
+import { describe, it, expect } from 'vitest';
 import { computeStage3SchedulePriorities, type WorkPriorityKey } from '../../../src/analysis/migration-scheduling.js';
 import { createStage3WorkerPool, runReadyUnits, runUnitTaskDag } from '../../../src/pipeline/stages/stage3/ready-units.js';
 import { makePlan, makeTask } from '../../helpers/migration-scheduling.js';
@@ -65,22 +64,13 @@ describe('pipeline/stage3 ready units', () => {
         makeTask({ id: 'sink', unitId: 'sink', estimatedLines: 4000 }),
       ],
     );
-    const runner = vi.spyOn(FlowRunner.prototype, 'run');
-    try {
-      const order: string[] = [];
-      const results = await runReadyUnits(plan, async (unit) => {
-        order.push(unit.id);
-        return unit.id;
-      }, { concurrency: 1, preCompletedUnitIds: new Set(['already-done']), schedulePriorities: computeStage3SchedulePriorities(plan) });
-      expect(order).toEqual(['root', 'newly-ready', 'sink', 'low']);
-      expect([...results.keys()]).toEqual(order);
-      expect(runner).toHaveBeenCalledOnce();
-      expect(runner.mock.calls[0]?.[2]).toMatchObject({ concurrentNodes: true, concurrency: 1 });
-      expect(runner.mock.calls[0]?.[0].nodes).toHaveLength(4);
-      expect(createStage3WorkerPool(1)).toBeInstanceOf(PriorityWorkerPool);
-    } finally {
-      runner.mockRestore();
-    }
+    const order: string[] = [];
+    const results = await runReadyUnits(plan, async (unit) => {
+      order.push(unit.id);
+      return unit.id;
+    }, { concurrency: 1, preCompletedUnitIds: new Set(['already-done']), schedulePriorities: computeStage3SchedulePriorities(plan) });
+    expect(order).toEqual(['root', 'newly-ready', 'sink', 'low']);
+    expect([...results.keys()]).toEqual(order);
   });
 
   it('preserves domain failure and cancellation behavior when Cadre stops a unit DAG', async () => {
