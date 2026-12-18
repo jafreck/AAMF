@@ -126,6 +126,7 @@ export interface MergeTreesResult {
 }
 
 export interface PromoteRequest {
+  readonly finalization?: import('../ledger/types.js').CommitPublicationInput['finalization'];
   readonly opId?: string;
   readonly generation: number;
   readonly planHash: string;

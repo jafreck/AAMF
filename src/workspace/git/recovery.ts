@@ -58,6 +58,13 @@ export async function verifyIntegrityOp(host: GitRecoveryHost, ledger: RunLedger
   if (!pins.some(pin => pin.holder === HEAD_PIN_HOLDER && pin.oid === head)) {
     throw new ObjectIntegrityError(`Run head ${head} is not held by the head pin`, [head]);
   }
+  const finalization = ledger.getFinalization(ledger.getRunMeta()!.generation);
+  if (finalization) {
+    const required = [finalization.commitOid, ...(finalization.failingTest ? [finalization.failingTest.commitOid] : [])];
+    const missing = required.filter(oid => !pins.some(pin =>
+      pin.holder === 'finalization' && pin.generation === finalization.generation && pin.oid === oid));
+    if (missing.length) throw new ObjectIntegrityError('Private finalization revision lacks its ledger pins', missing);
+  }
   const unretainedWip = ledger.listUnretainedUnitWipCommits();
   if (unretainedWip.length > 0) {
     throw new ObjectIntegrityError(`Unit WIP commits without matching ledger pins: ${unretainedWip.join(', ')}`, unretainedWip);

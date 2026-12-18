@@ -24,7 +24,7 @@ import type {
   UnitRevision,
 } from '../spec/contracts.js';
 import { asTaskId, asTreeOid, type RunId } from '../spec/ids.js';
-import { LedgerValidationError, parseJsonWithSchema } from './ledger-schemas.js';
+import { LedgerValidationError, parseJsonWithSchema, type FinalizationRevision } from './ledger-schemas.js';
 import {
   clearPlanProjectionsOp,
   deleteObligationOp,
@@ -66,6 +66,11 @@ import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapV
 import { readCostRollup } from './ledger/view-queries.js';
 import { decideRemediation, openRemediation, priorRemediationDecisions, readRemediation } from './ledger/remediation.js';
 import { createObligationStore } from './ledger/obligation-store.js';
+import {
+  acceptFinalizationOp, advanceFinalizationOp, checkpointFinalizationRoleOp, closeFinalizationOp,
+  getFinalizationRow, openFinalizationOp, prepareFinalizationOp,
+  type FinalizationBase,
+} from './ledger/finalization.js';
 import { confirmExport, listExports, recordExportRequest, type ExportConfirmation, type ExportRequestFact } from './ledger/exports.js';
 import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitRevisionInput } from './ledger/unit-wip.js';
 import {
@@ -131,6 +136,7 @@ import {
   type ListSafePointsFilter,
   type ListSpansFilter,
   type ListInvocationsFilter,
+  type FinalizationAcceptance,
   type ListAttemptsFilter,
   type ListGateResultsFilter,
   type LedgerPage,
@@ -313,16 +319,61 @@ export class RunLedger {
 
   /** Accept a prepared, pinned publication with one compare-and-swap transaction. */
   commitPublication(expectedGeneration: number, input: CommitPublicationInput): { readonly safePoint?: SafePointRecord } {
-    return this.withImmediateTx(expectedGeneration, meta => commitPublicationOp(this.db, meta, input));
+    return this.withImmediateTx(expectedGeneration, meta => {
+      if (input.finalization?.kind === 'private') {
+        advanceFinalizationOp(this.db, meta, input.finalization, input.commitOid, input.receipt);
+        return {};
+      }
+      if (input.finalization) return { safePoint: acceptFinalizationOp(this.db, meta, input.finalization, input) };
+      if ((input.receipt.kind === 'stage' || input.receipt.kind === 'repair') && getFinalizationRow(this.db, expectedGeneration)) {
+        throw new Error('Stage 5 finalization requires an explicit private publication scope');
+      }
+      return commitPublicationOp(this.db, meta, input);
+    });
   }
 
-  openRemediationBatch(generation: number, stage: 4 | 5, scope: string, batch: RemediationBatch): void {
-    this.withImmediateTx(generation, meta => openRemediation(this.db, meta, stage, scope, batch));
+  openFinalization(generation: number, base: FinalizationBase): FinalizationRevision {
+    return this.withImmediateTx(generation, meta => openFinalizationOp(this.db, meta, base));
+  }
+
+  getFinalization(generation: number): FinalizationRevision | undefined {
+    return getFinalizationRow(this.db, generation);
+  }
+
+  listFinalizationReceipts(id: string) {
+    return getCommittedReceiptRows(this.db, undefined, id);
+  }
+
+  checkpointFinalizationRole(revision: FinalizationRevision, failingTest?: FinalizationRevision['failingTest']): void {
+    this.withImmediateTx(revision.generation, meta => checkpointFinalizationRoleOp(this.db, meta, revision, failingTest));
+  }
+
+  discardFinalization(generation: number, id: string, flowIds: readonly string[]): void {
+    this.withImmediateTx(generation, () => closeFinalizationOp(this.db, generation, id, flowIds));
+  }
+
+  prepareFinalization(revision: FinalizationRevision, prepared: NonNullable<FinalizationRevision['prepared']>): void {
+    this.withImmediateTx(revision.generation, meta => prepareFinalizationOp(this.db, meta, revision, prepared));
+  }
+
+  acceptUnchangedFinalization(acceptance: FinalizationAcceptance): SafePointRecord {
+    return this.withImmediateTx(acceptance.revision.generation, meta => acceptFinalizationOp(this.db, meta, acceptance));
+  }
+
+  private repairRevision(generation: number, expectedId?: string) {
+    const revision = getFinalizationRow(this.db, generation);
+    if (revision?.id !== expectedId) throw new Error('Stale finalization repair scope');
+    return revision;
+  }
+
+  openRemediationBatch(generation: number, stage: 4 | 5, scope: string, batch: RemediationBatch, finalizationId?: string): void {
+    this.withImmediateTx(generation, meta => openRemediation(this.db, meta, stage, scope, batch, this.repairRevision(generation, finalizationId)));
   }
 
   rejectRemediationPackages(generation: number, batchId: string, decisions: readonly RemediationDecision[],
-    combined?: RemediationBatch['combinedVerificationFailure']): void {
-    this.withImmediateTx(generation, meta => decideRemediation(this.db, meta, batchId, decisions, combined));
+    combined?: RemediationBatch['combinedVerificationFailure'], finalizationId?: string): void {
+    this.withImmediateTx(generation, meta => decideRemediation(this.db, meta, batchId, decisions, combined, undefined,
+      this.repairRevision(generation, finalizationId)));
   }
 
   getRemediationBatch(generation: number, batchId: string) {

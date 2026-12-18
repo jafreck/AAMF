@@ -134,8 +134,8 @@ export async function createMigrationFixture(
         }, findings: [] },
       }), count);
     },
-    finalize(options: { readonly artifacts?: boolean; readonly failDocs?: boolean; readonly beforeDocs?: () => Promise<void> } = {}) {
-      script.agent('e2e-tester', { stage: 5 }, () => ({
+    finalize(options: { readonly artifacts?: boolean; readonly docsOnly?: boolean; readonly failDocs?: boolean; readonly beforeDocs?: () => Promise<void> } = {}) {
+      if (!options.docsOnly) script.agent('e2e-tester', { stage: 5 }, () => ({
         output: { ...baseOutput, outputFiles: options.artifacts ? [e2eFile] : [], },
         edits: options.artifacts ? [{ path: e2eFile, content: 'import { increment } from "./increment";\nexport const matches = increment(41) === 42;\n' }] : [],
       }));

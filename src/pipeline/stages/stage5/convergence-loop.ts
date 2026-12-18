@@ -117,6 +117,12 @@ export async function runStage5AuditConvergenceLoop(
   options: Stage5AuditConvergenceOptions,
 ): Promise<Stage5AuditConvergenceResult> {
   const { ctx, scopeLabel, parentSpanId, auditFailurePrefix, verifyFailurePrefix, stallPrefix } = options;
+  if ((scopeLabel === 'final') !== Boolean(ctx.finalization)) throw new Error('Invalid Stage 5 publication scope');
+  const readTip = async () => {
+    if (!ctx.finalization) return readIntegrationTip(ctx);
+    const revision = ctx.finalization.read();
+    return { activeCommit: revision.commitOid, activeTree: revision.treeOid };
+  };
 
   const rounds = new ConvergenceRounds(ctx, scopeLabel, parentSpanId);
   const { priorRounds, maxAttempts } = rounds;
@@ -171,6 +177,7 @@ export async function runStage5AuditConvergenceLoop(
   const resumedBatch = flowState.activeBatch
     ? await activeRemediationBatch(ctx, 5, scopeLabel, flowState.activeBatch, activeCommit, activeTree) : undefined;
   if (flowState.activeBatch ? !resumedBatch : (flowState.discoveryPass > 0 || flowState.converged) && flowState.checkpointTree !== activeTree) {
+    if (ctx.finalization) throw new Error('Stage 5 final audit checkpoint does not match the private revision');
     ctx.logger.warn(`Stage 5 (${scopeLabel}): integration changed since the last checkpoint; restarting discovery`);
     ctx.ledger.deleteFlowSnapshot(generation, flowId);
     flowState = createDefaultStage5FlowState();
@@ -192,7 +199,7 @@ export async function runStage5AuditConvergenceLoop(
   let combinedFailureBatchId = flowState.combinedFailureBatchId;
   const repairState = (id: string) => {
     const state = ctx.ledger.getRemediationBatch(generation, id);
-    if (state?.stage !== 5 || state.scope !== scopeLabel || state.planHash !== ctx.getRunPlanHash()) {
+    if (state?.stage !== 5 || state.scope !== scopeLabel || state.planHash !== ctx.getRunPlanHash() || state.finalizationId !== ctx.finalization?.id) {
       throw new Error(`Missing Stage 5 (${scopeLabel}) repair ${id}`);
     }
     return state;
@@ -290,7 +297,7 @@ export async function runStage5AuditConvergenceLoop(
             persistState(undefined, false);
             return { resumed: false };
           }
-          ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+          ({ activeCommit, activeTree } = await readTip());
           const batchPreTree = preRoundTree ?? activeBatch.preBatchTree;
           const resumed = await resumeRemediationBatch(
             {
@@ -331,7 +338,7 @@ export async function runStage5AuditConvergenceLoop(
             name: `Stage 5 (${scopeLabel}): Sharded Seam Discovery`,
             run: async (execCtx) => {
               currentExecCtx = execCtx;
-              ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+              ({ activeCommit, activeTree } = await readTip());
 
               if (hasBlockingFindings(openFindings) || !needsDiscovery()) {
                 return { skipped: true, discoveryPass, openFindings: openFindings.length };
@@ -429,7 +436,7 @@ export async function runStage5AuditConvergenceLoop(
             run: async (execCtx) => {
               currentExecCtx = execCtx;
               if (rounds.sessionAttempt >= maxAttempts) return { skipped: true };
-              ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+              ({ activeCommit, activeTree } = await readTip());
 
               const action = ctx.migrationPolicy.repair.selectAudit({
                 openBlockingFindings: hasBlockingFindings(openFindings),
@@ -509,7 +516,7 @@ export async function runStage5AuditConvergenceLoop(
                   return { skipped: true };
                 }
 
-                ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+                ({ activeCommit, activeTree } = await readTip());
                 const effectivePreRoundTree = preRoundTree ?? activeTree;
                 const feedbackForConfirm = lastBatchId ? repairState(lastBatchId).decisions.flatMap(d => d.feedback ?? []) : [];
                 const records = new Map(ctx.obligationLedger.list().map((ob) => [ob.id, ob]));
@@ -673,7 +680,7 @@ export async function runStage5AuditConvergenceLoop(
         dependsOn: [`stage5-convergence-loop-${scopeLabel}`],
         run: async (execCtx) => {
           currentExecCtx = execCtx;
-          ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+          ({ activeCommit, activeTree } = await readTip());
 
           if (hasBlockingFindings(openFindings)) {
             const pack = buildDiagnosticPack([makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings)]);

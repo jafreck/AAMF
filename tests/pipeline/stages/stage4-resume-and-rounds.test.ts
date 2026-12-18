@@ -302,7 +302,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     }
   });
 
-  it('rolls back integration to safe/verified when finalization fails and does not inflate priorVerifiedRounds on resume', async () => {
+  it('keeps integration at safe/verified when finalization fails and does not inflate priorVerifiedRounds on resume', async () => {
     const root = await makeTempDir('stage4-finalization-rollback');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -399,13 +399,14 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     );
     expect(resolverAttemptCount).toBe(3);
 
-    // Integration tip MUST have been rolled back to the exact certified safe/verified tree!
+    // Integration must still be the exact certified safe/verified commit.
     const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-finalization-rollback' });
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
       const verifiedSp = ledgerCheck.getSafePoint('verified');
       expect(verifiedSp).toBeDefined();
       const tipCommit = ledgerCheck.getHead();
+      expect(tipCommit).toBe(verifiedSp!.commitOid);
       const tipTree = await gitRepo.getCommitTree(tipCommit);
       expect(tipTree).toBe(verifiedSp!.treeOid);
       const entries = await gitRepo.readTreeEntries(tipTree);

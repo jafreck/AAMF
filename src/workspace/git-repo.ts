@@ -325,6 +325,7 @@ export class GitWorkspaceRepo {
       readonly treeOid: string;
       readonly unitCerts: readonly UnitCertificate[];
       readonly createdAt?: string;
+      readonly finalization?: import('./ledger/types.js').FinalizationAcceptance;
     },
   ): Promise<SafePointRecord> {
     return recordSafePointOp(this.storeHost(), ledger, input);

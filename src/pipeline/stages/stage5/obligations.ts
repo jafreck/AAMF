@@ -156,24 +156,3 @@ export function requireClosedObligations(
     throw new Error(`Stage 5 cannot certify safe/${boundary} while provisional unit(s) carry unwaived open audit debt: ${unsettled.join(', ')}`);
   }
 }
-
-export function restoreObligationSnapshot(
-  ctx: PipelineContext,
-  generation: number,
-  snapshot: readonly ObligationRecord[],
-): void {
-  ctx.obligationLedger.edit(generation, draft => {
-    for (const orig of snapshot) {
-      if (orig.status === 'open') {
-        draft.reopen(orig.id);
-      } else if (orig.status === 'discharged' && orig.evidenceTreeOid) {
-        draft.discharge(orig.id, orig.evidenceTreeOid, orig.witness ?? orig.evidence);
-      } else if (orig.status === 'unverified' && orig.evidence) {
-        draft.markUnverified(orig.id, orig.evidence);
-      } else if (orig.status === 'waived') {
-        const waiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, orig);
-        if (waiver) draft.waive(orig.id, waiver);
-      }
-    }
-  });
-}

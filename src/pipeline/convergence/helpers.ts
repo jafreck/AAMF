@@ -4,9 +4,7 @@
  *   - Cadre `flow_snapshots` checkpoint hydration/resume/flush
  *     (`hydrateStageFlowState`, `prepareStageCheckpointForResume`, `flushStageCheckpointMetadata`)
  *   - Shared failure-signature stall evaluation (`evaluateFailureSignatureProgress`)
- *   - Shared verification, cold certification, gate recording, and rollback
- *     (`runVerificationInLease`, `runFullVerification`, `hasColdCertificationOnTree`,
- *      `rollbackIntegrationToTree`)
+ *   - Shared verification, cold certification, and gate recording
  *
  * @module pipeline/convergence/helpers
  */
@@ -14,7 +12,6 @@
 import { runCadreFlowUnwrapped, runWithSpan } from '../runtime/context.js';
 import type {
   CacheKeyContext,
-  ConvergenceRollbackContext,
   ConvergenceRoundContext,
   ConvergenceVerificationContext,
   GenerationContext,
@@ -41,8 +38,6 @@ import { runRecordedGateExecution } from '../../verification/workspace/ledger.js
 import { unavailableCertificationEvidence, verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from '../../verification/workspace/gates.js';
-import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
-import { publish } from '../../workspace/publication-gateway.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
 
 export type Stage4FailureSignature = ConvergenceFailureSignature;
@@ -644,6 +639,14 @@ export function hasColdCertificationOnTree(
   generation: number,
   treeOid: string,
 ): boolean {
+  return coldCertificationId(ctx, generation, treeOid) !== undefined;
+}
+
+export function coldCertificationId(
+  ctx: SpecContext & LedgerContext,
+  generation: number,
+  treeOid: string,
+): string | undefined {
   const requiredKinds: string[] = [];
   if (ctx.spec.target.commands.build) requiredKinds.push('build');
   if (ctx.spec.target.commands.lint) requiredKinds.push('lint');
@@ -656,10 +659,10 @@ export function hasColdCertificationOnTree(
   const profileId = verificationProfileId(ctx.spec);
   const executions = ctx.ledger.getVerificationSourceGenerations(generation, treeOid)
     .flatMap(source => ctx.ledger.listVerifications(source, treeOid)).filter(row =>
-    row.cold && row.status === 'passed' && row.profileId === profileId,
+    row.cold && row.status === 'passed' && row.profileId === profileId && row.verificationTreeOid === treeOid,
   );
   const gates = ctx.ledger.listEffectiveGateResults(generation, treeOid);
-  return executions.some(execution => {
+  return executions.find(execution => {
     const executionGates = gates.filter(gate => gate.verificationId === execution.id && gate.passed && !gate.deferred);
     return executionGates.some(gate => gate.gateName === SOURCE_POLICY_GATE
       && gate.evidence?.['sourcePolicyVersion'] === SOURCE_POLICY_PROTOCOL && gate.evidence['sourcePolicyScope'] === 'workspace')
@@ -669,63 +672,5 @@ export function hasColdCertificationOnTree(
         return gateName === dependencyGraphGateKind && evidence['verificationProfileId'] === profileId
           && (evidence['dependencyGraphStatus'] === 'verified' || evidence['dependencyGraphStatus'] === 'waived');
       }));
-  });
-}
-
-/**
- * Promote an append-only rollback commit restoring `baseTree` on `integration`
- * without honoring `ctx.signal`, ensuring cancellation or failure never leaves
- * an unverified tree at `integration` tip.
- */
-export async function rollbackIntegrationToTree(
-  ctx: ConvergenceRollbackContext,
-  baseTree: string,
-  scopeLabel: string,
-  options?: {
-    readonly stage?: 4 | 5;
-    readonly clearScopeState?: boolean;
-    readonly throwOnFailure?: boolean;
-  },
-): Promise<{ readonly commitOid: string; readonly treeOid: string } | undefined> {
-  const stage = options?.stage ?? 5;
-  const clearScopeState = options?.clearScopeState ?? true;
-  const throwOnFailure = options?.throwOnFailure ?? true;
-  try {
-    if (clearScopeState) {
-      const gen = ctx.getGeneration();
-      if (stage === 4) {
-        ctx.ledger.deleteFlowSnapshot(gen, 'aamf-migration/stage4');
-      } else {
-        ctx.ledger.deleteFlowSnapshot(gen, `aamf-migration/stage5/${scopeLabel}`);
-      }
-    }
-    const currentCommit = ctx.ledger.getHead();
-    const currentTree = await ctx.gitRepo.getCommitTree(currentCommit);
-    if (currentTree === baseTree) {
-      return { commitOid: currentCommit, treeOid: currentTree };
-    }
-    const diffs = await ctx.gitRepo.diffTrees(currentTree, baseTree);
-    const promoted = await publish(ctx.gitRepo, ctx.ledger, {
-      type: 'administrative', purpose: 'rollback', request: {
-        generation: ctx.getGeneration(),
-        planHash: ctx.getRunPlanHash(),
-        kind: 'repair',
-        expectedParentCommit: currentCommit,
-        resultTreeOid: baseTree,
-        authoredDelta: authoredDeltaFromDiffs(diffs),
-        subject: `aamf: rollback failed stage${stage} ${scopeLabel}`,
-      },
-    });
-    ctx.logger.warn(
-      `Stage ${stage} rolled back unverified ${scopeLabel} edits on integration to prior verified tree ${baseTree.slice(0, 12)}`,
-    );
-    return { commitOid: promoted.commitOid, treeOid: promoted.treeOid };
-  } catch (rollbackErr) {
-    const message = `Stage ${stage} failed to roll back unverified ${scopeLabel} edits to ${baseTree.slice(0, 12)}: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`;
-    ctx.logger.warn(message);
-    if (throwOnFailure) {
-      throw new Error(message, { cause: rollbackErr });
-    }
-    return undefined;
-  }
+  })?.id;
 }

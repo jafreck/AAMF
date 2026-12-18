@@ -38,7 +38,7 @@ export function startRemediationBatch(input: NewRemediationBatch): Promise<Execu
   const batch = buildDeterministicRemediationBatch(input);
   // A fresh execution can reuse a display round, particularly in finalization.
   batch.batchId += `-${randomUUID()}`;
-  input.ctx.ledger.openRemediationBatch(input.ctx.getGeneration(), input.stage, input.scopeLabel, batch);
+  input.ctx.ledger.openRemediationBatch(input.ctx.getGeneration(), input.stage, input.scopeLabel, batch, input.ctx.finalization?.id);
   return executeRemediationBatch(input, batch);
 }
 
@@ -120,9 +120,11 @@ export async function activeRemediationBatch(
   treeOid: string,
 ): Promise<RemediationBatch | undefined> {
   const meta = ctx.ledger.getRunMeta();
-  if (!meta || meta.generation !== ctx.getGeneration() || meta.planHash !== ctx.getRunPlanHash() || meta.activeCommit !== commitOid) return undefined;
+  if (!meta || meta.generation !== ctx.getGeneration() || meta.planHash !== ctx.getRunPlanHash()
+    || (ctx.finalization?.read().commitOid ?? meta.activeCommit) !== commitOid) return undefined;
   const state = ctx.ledger.getRemediationBatch(meta.generation, reference.batchId);
-  if (!state || state.stage !== stage || state.scope !== scope || state.planHash !== meta.planHash) return undefined;
+  if (!state || state.stage !== stage || state.scope !== scope || state.planHash !== meta.planHash
+    || state.finalizationId !== ctx.finalization?.id) return undefined;
   const { batch } = state;
   if (batch.lastPromotedCommit !== commitOid || batch.lastPromotedTree !== treeOid
     || await ctx.gitRepo.getCommitTree(commitOid) !== treeOid
@@ -221,7 +223,7 @@ async function executeRemediationBatchImpl(
     };
   };
   const reject = (decisions: RemediationDecision[], combined?: RemediationBatch['combinedVerificationFailure']) =>
-    ctx.ledger.rejectRemediationPackages(ctx.getGeneration(), batch.batchId, decisions, combined);
+    ctx.ledger.rejectRemediationPackages(ctx.getGeneration(), batch.batchId, decisions, combined, ctx.finalization?.id);
 
   const promote = async (staged: readonly StagedRepair[], nextTree: string, diffs: readonly TreeDiffEntry[], verification: CandidateVerificationResult) => {
     const ids = staged.map(({ index }) => packages[index]!.id);
@@ -243,7 +245,7 @@ async function executeRemediationBatchImpl(
     treeOid = result.treeOid;
   };
 
-  // Workers see the pinned reproducer. Publication is still fenced against the real integration tip.
+  // Workers see the pinned reproducer. Publication is fenced against the current scope's tip.
   const baseCommit = batch.failingTest?.commitOid ?? commitOid;
   const baseTree = batch.failingTest?.treeOid ?? treeOid;
   const concurrency = Math.min(ctx.spec.agents.concurrency, stage === 4 ? ctx.spec.verification.stage4ParallelWidth : ctx.spec.agents.concurrency);

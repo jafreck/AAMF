@@ -120,6 +120,7 @@ export interface PipelineStageState {
 }
 
 export interface RunIdentity {
+  readonly finalization?: import('./capabilities.js').FinalizationScope;
   readonly runId: string;
   readonly stateDir: string;
   readonly signal?: AbortSignal;

@@ -452,10 +452,8 @@ describe('agent-free production migration', () => {
     const before = h.read(ledger => ledger.listInvocations().map(invocation => invocation.id));
     const stage = Object.values(STAGE_NODE_IDS).indexOf(node);
     const isUncommitted = phase === 'beforeCommit';
-    const repeated = node === STAGE_NODE_IDS.stage1 && isUncommitted ? ['architect']
-      : node === STAGE_NODE_IDS.stage5 && isUncommitted ? ['e2e-tester', 'doc-writer'] : [];
+    const repeated = node === STAGE_NODE_IDS.stage1 && isUncommitted ? ['architect'] : [];
     if (repeated.includes('architect')) h.architect();
-    if (repeated.includes('e2e-tester')) h.finalize();
     const previousCalls = h.script.agentCalls.length;
     h.fault.write = undefined;
     await expect(h.runtime().resume()).resolves.toMatchObject({ status: 'completed', stage5: { assuranceLevel: 'differentially-verified' } });
@@ -548,7 +546,7 @@ describe('agent-free production migration', () => {
     h.assertComplete();
   });
 
-  it('resumes a finalization rollback, then verifies and publishes real E2E and docs edits', async () => {
+  it('retries rejected private finalization, then verifies and publishes real E2E and docs edits', async () => {
     const h = await setup();
     h.architect();
     h.implement();
@@ -560,9 +558,8 @@ describe('agent-free production migration', () => {
     const verified = h.read(ledger => ledger.getSafePoint('verified'));
     if (!verified) throw new Error('Missing verified tree');
     expect(h.read(ledger => ledger.getSafePoint('final'))).toBeUndefined();
-    const rolledBack = await repo.getCommitTree(h.read(ledger => ledger.getHead()));
-    expect(rolledBack).toBe(verified.treeOid);
-    expect((await repo.readTreeEntries(rolledBack)).has(h.e2eFile)).toBe(false);
+    expect(h.read(ledger => ledger.getHead())).toBe(verified.commitOid);
+    expect((await repo.readTreeEntries(verified.treeOid)).has(h.e2eFile)).toBe(false);
     h.finalize({ artifacts: true });
     h.audit(5);
     await expect(h.runtime().resume()).resolves.toMatchObject({ status: 'completed' });

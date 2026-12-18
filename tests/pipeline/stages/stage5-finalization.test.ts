@@ -20,7 +20,62 @@ afterAll(async () => {
   await harness.cleanup();
 });
 
-describe('Stage 5 final verification and rollback', () => {
+describe('Stage 5 private finalization', () => {
+
+  it.each(['interrupt', 'stale'] as const)('publishes tentative witnesses only with the final tree: %s', async mode => {
+    const ws = await harness.setupWorkspace({
+      label: `tentative-${mode}`,
+      sourceExtra: { buildProfiles: [{ name: 'host', platform: process.platform }] },
+    });
+    const obligationId = 'build-profile:host';
+    const stop = new AbortController();
+    const runtime = ws.makeRuntime({
+      auditor: async req => {
+        const ids = extractStage5ObligationIds(req.prompt);
+        const files = ['crates/app/src/impl_app.rs'];
+        return ids.length ? makeConfirmAudit(ids.map(findingId => ({
+          findingId, status: 'confirmed-fixed', evidence: 'Verified crates/app/src/impl_app.rs',
+        })), { files }) : makePassingAudit();
+      },
+    }, undefined, {
+      createGitRepo: options => {
+        const repo = harness.fakeWs.createGitRepo(options);
+        const promote = repo.promote.bind(repo);
+        repo.promote = (ledger, request) => {
+          if (request.finalization?.kind === 'accept') {
+            const verified = ledger.getSafePoint('verified')!;
+            expect(ledger.getHead()).toBe(verified.commitOid);
+            expect(ledger.getObligation(obligationId)?.evidenceTreeOid).toBe(verified.treeOid);
+            const prepared = ledger.getFinalization(verified.generation)!.prepared!;
+            expect(prepared.decisions.find(ob => ob.id === obligationId)?.evidenceTreeOid).toBe(request.resultTreeOid);
+            expect(request.resultTreeOid).not.toBe(verified.treeOid);
+            if (mode === 'interrupt') stop.abort(new Error('stopped before final acceptance'));
+            else ledger.upsertObligation(verified.generation, { id: 'concurrent', kind: 'entry-point', subject: 'other', status: 'open' });
+          }
+          return promote(ledger, request);
+        };
+        return repo;
+      },
+    });
+    await expect(runtime.run({ signal: stop.signal })).rejects.toThrow(mode === 'interrupt' ? /stopped before final acceptance|cancelled/ : /Stale Stage 5 finalization/);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      const verified = ledger.getSafePoint('verified')!;
+      expect(ledger.getHead()).toBe(verified.commitOid);
+      expect(ledger.getSafePoint('final')).toBeUndefined();
+      expect(ledger.getObligation(obligationId)?.evidenceTreeOid).toBe(verified.treeOid);
+      if (mode === 'stale') {
+        await expect(ws.makeRuntime().resume()).rejects.toThrow(/finalization base changed/);
+      } else {
+        const result = await ws.makeRuntime().resume();
+        expect(result.stage5?.verifiedCommit).toBe(verified.commitOid);
+        expect(ledger.getObligation(obligationId)?.evidenceTreeOid).toBe(result.stage5?.finalTree);
+        expect(ledger.listInvocations().filter(inv => inv.role === 'doc-writer')).toHaveLength(1);
+      }
+    } finally {
+      ledger.close();
+    }
+  });
 
   it.each(['e2e-tester', 'doc-writer'] as const)('rejects even a declared production edit by %s before publication', async role => {
     const ws = await harness.setupWorkspace({ label: `out-of-scope-${role}`, maxFinalRetries: 0 });
@@ -43,18 +98,23 @@ describe('Stage 5 final verification and rollback', () => {
     }
   });
 
-  it.each(['repair', 'weaken', 'not reproduced'])('holds an E2E defect off integration until cold verification: %s', async mode => {
+  it.each(['repair', 'resume', 'weaken', 'not reproduced'])('holds an E2E defect off integration until cold verification: %s', async mode => {
     const ws = await harness.setupWorkspace({ label: `e2e-defect-${mode.replace(' ', '-')}`, maxFinalRetries: 1 });
     const test = 'tests/account.rs';
     const assertion = '#[test] fn account() { assert_eq!(app::run_app(), 2); }\n';
     const app = 'crates/app/src/impl_app.rs';
     let reproduced = 0;
     let repairs = 0;
+    const stop = new AbortController();
     const runtime = ws.makeRuntime({
       'e2e-tester': async req => {
         await writeTargetFile(req.cwd, test, assertion);
         return { json: { status: 'failed', summary: 'Test failed', notes: 'Account returns 1 instead of 2', outputFiles: [test] } };
       },
+      ...(mode === 'resume' ? { 'doc-writer': async () => {
+        stop.abort(new Error('cancel after private repair'));
+        throw new Error('cancel after private repair');
+      } } : {}),
       resolver: async req => {
         repairs++;
         expect(req.prompt).toContain('Account returns 1 instead of 2');
@@ -83,7 +143,20 @@ describe('Stage 5 final verification and rollback', () => {
       ].map(event => JSON.stringify(event)).join('\n');
       return { exitCode: 1, stdout, stderr: 'account: expected 2', durationMs: 1, timedOut: false };
     });
-    if (mode === 'repair') await expect(runtime.run()).resolves.toMatchObject({ status: 'completed' });
+    if (mode === 'resume') {
+      await expect(runtime.run({ signal: stop.signal })).rejects.toThrow();
+      const interrupted = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+      try {
+        const verified = interrupted.getSafePoint('verified')!;
+        expect(interrupted.getHead()).toBe(verified.commitOid);
+        expect(interrupted.getFinalization(verified.generation)).toMatchObject({
+          phase: 'doc-writer', failingTest: { paths: [test] },
+        });
+      } finally {
+        interrupted.close();
+      }
+      await expect(ws.makeRuntime().resume()).resolves.toMatchObject({ status: 'completed' });
+    } else if (mode === 'repair') await expect(runtime.run()).resolves.toMatchObject({ status: 'completed' });
     else await expect(runtime.run()).rejects.toThrow(mode === 'weaken' ? /Out-of-scope write/ : /not reproduced/);
     expect(reproduced).toBe(mode === 'not reproduced' ? 0 : 1);
     expect(repairs).toBe(reproduced);
@@ -91,7 +164,8 @@ describe('Stage 5 final verification and rollback', () => {
     const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${ws.spec.projectName}` });
     try {
       const final = ledger.getSafePoint('final');
-      if (mode === 'repair') {
+      if (mode === 'repair' || mode === 'resume') {
+        expect(ledger.listInvocations().filter(inv => inv.role === 'e2e-tester')).toHaveLength(1);
         const entries = await repo.readTreeEntries(final!.treeOid);
         expect(await repo.readBlob(entries.get(test)!.oid)).toBe(assertion);
         expect(await repo.readBlob(entries.get(app)!.oid)).toContain('{ 2 }');
@@ -164,7 +238,7 @@ describe('Stage 5 final verification and rollback', () => {
     expect(repairs).toBe(1);
   });
 
-  it('resets invalidated shards on verified -> final while skipping clean shards, handles finalization cold-repair, and rolls back integration to safe/verified on finalization failure', async () => {
+  it('resets invalidated shards on verified -> final while skipping clean shards and keeps failed edits private', async () => {
     // Part A: verified -> final resets invalidated app shard to Sweep 1 discovery while untouched core shard stays skipped!
     const wsFinal = await harness.setupWorkspace({ label: 'final-shard-reset', maxFinalRetries: 2 });
     const finalAppPrompts: string[] = [];
@@ -212,7 +286,7 @@ describe('Stage 5 final verification and rollback', () => {
     expect(finalAppPrompts).toHaveLength(1);
     expect(finalAppPrompts[0]).not.toContain('Re-Audit Causal Scope');
 
-    // Part B: Post-safe/verified finalization failure rolls back integration cleanly to safe/verified!
+    // Part B: Post-safe/verified finalization failure leaves the verified commit untouched.
     const wsRollback = await harness.setupWorkspace({ label: 'finalization-rollback', maxFinalRetries: 0 });
     await expect(
       wsRollback
@@ -248,43 +322,51 @@ describe('Stage 5 final verification and rollback', () => {
       runId: 'run-finalization-rollback',
     });
     const tipTree = await gitRepo.getCommitTree(ledger.getHead());
-    // Integration tip must be rolled back exactly to safe/verified tree!
+    expect(ledger.getHead()).toBe(verifiedSp!.commitOid);
     expect(tipTree).toBe(verifiedSp!.treeOid);
     ledger.close();
   });
 
-  it('reports both the finalization error and the failure to roll back unverified edits', async () => {
-    const ws = await harness.setupWorkspace({ label: 'finalization-rollback-error', maxFinalRetries: 0 });
+  it('keeps E2E edits pinned outside integration during docs and never publishes a compensating commit', async () => {
+    const ws = await harness.setupWorkspace({ label: 'private-docs-error', maxFinalRetries: 0 });
     const editedPath = 'crates/core/tests/e2e_dirty.rs';
     const runtime = ws.makeRuntime({
       'e2e-tester': async (req) => {
         await writeTargetFile(req.cwd, editedPath, 'pub fn dirty_finalization_edit() {}\n');
         return { json: { status: 'completed', summary: 'Wrote e2e file', outputFiles: [editedPath], } };
       },
-      'doc-writer': async () => { throw new Error('simulated docs crash'); },
-    }, undefined, {
-      createGitRepo: (options) => {
-        const repo = harness.fakeWs.createGitRepo(options);
-        const promote = repo.promote.bind(repo);
-        repo.promote = (ledger, request) => {
-          if (request.subject === 'aamf: rollback failed stage5 final') throw new Error('simulated rollback refusal');
-          return promote(ledger, request);
-        };
-        return repo;
+      'doc-writer': async req => {
+        expect(await readFile(join(req.cwd, editedPath), 'utf8')).toContain('dirty_finalization_edit');
+        const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+        try {
+          const verified = ledger.getSafePoint('verified')!;
+          const revision = ledger.getFinalization(verified.generation)!;
+          expect(ledger.getHead()).toBe(verified.commitOid);
+          expect(revision.treeOid).not.toBe(verified.treeOid);
+          expect(ledger.listObjectPins()).toContainEqual({
+            generation: verified.generation, oid: revision.commitOid, holder: 'finalization',
+          });
+          expect(ledger.getReceipt(revision.commitOid)).toBeUndefined();
+        } finally {
+          ledger.close();
+        }
+        throw new Error('simulated docs crash');
       },
     });
 
-    await expect(runtime.run()).rejects.toThrow(/simulated docs crash; .*simulated rollback refusal/);
+    await expect(runtime.run()).rejects.toThrow(/simulated docs crash/);
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
     try {
-      expect(ledger.getSafePoint('verified')).toBeDefined();
+      const verified = ledger.getSafePoint('verified')!;
+      expect(ledger.getHead()).toBe(verified.commitOid);
+      expect(ledger.getFinalization(verified.generation)).toBeUndefined();
       expect(ledger.getSafePoint('final')).toBeUndefined();
     } finally {
       ledger.close();
     }
   });
 
-  it('re-verifies tree-bound Stage 5 obligations onto finalTree when finalization mutates the tree, and rolls back if a deliverable asset disappears', async () => {
+  it('re-verifies tree-bound Stage 5 obligations onto finalTree when finalization mutates the tree and rejects missing deliverables', async () => {
     // Part A: valid finalization advancing finalTree !== verifiedTree keeps differentially-verified with fresh finalTree witnesses
     const deliverableTarget = 'crates/app/assets/manifest.dat';
     const wsAdvance = await harness.setupWorkspace({
@@ -434,7 +516,7 @@ describe('Stage 5 final verification and rollback', () => {
       const verifiedSp = ledgerB.getSafePoint('verified');
       expect(verifiedSp).toBeDefined();
       expect(ledgerB.getSafePoint('final')).toBeUndefined();
-      // Obligation restored cleanly to safe/verified tree after rollback!
+      // The rejected attempt never changed the verified obligation.
       const restoredAsset = ledgerB.listObligations().find((o) => o.id === 'non-code-asset:assets/manifest.dat');
       expect(restoredAsset?.status).toBe('discharged');
       expect(restoredAsset?.evidenceTreeOid).toBe(verifiedSp!.treeOid);

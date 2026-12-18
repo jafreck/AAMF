@@ -107,6 +107,7 @@ export async function promoteOp(
   const opId = request.opId ?? randomUUID();
   const existing = ledger.getIntent(opId);
   if (existing) {
+    if (request.finalization) throw new Error(`Duplicate finalization operation ${opId}`);
     if (
       existing.generation !== request.generation
       || existing.kind !== request.kind
@@ -132,7 +133,9 @@ export async function promoteOp(
   if (generation !== undefined && generation !== request.generation) {
     throw new StaleGenerationError(request.generation, generation);
   }
-  const head = ledger.getHead();
+  const head = request.finalization?.kind === 'private'
+    ? ledger.getFinalization(request.generation)?.commitOid
+    : ledger.getHead();
   if (head !== request.expectedParentCommit) {
     throw new CasConflictError('run head', request.expectedParentCommit, head);
   }
@@ -157,10 +160,12 @@ export async function promoteOp(
     unitId: request.unitId,
   };
   await host.faultInjector?.beforeCommit?.(hookContext);
+  if (request.finalization?.kind === 'accept') request.finalization.signal?.throwIfAborted();
 
   const { safePoint } = ledger.commitPublication(request.generation, {
     commitOid,
     receipt,
+    ...(request.finalization ? { finalization: request.finalization } : {}),
     ...(request.expectedUnitTips ? { expectedUnitTips: request.expectedUnitTips } : {}),
     unitVersions: (request.unitVersionRefs ?? []).map(update => ({
       unitId: update.unitId,
@@ -193,6 +198,7 @@ export async function recordSafePointOp(
     readonly treeOid: string;
     readonly unitCerts: readonly UnitCertificate[];
     readonly createdAt?: string;
+    readonly finalization?: import('../ledger/types.js').FinalizationAcceptance;
   },
 ): Promise<SafePointRecord> {
   await host.ensureRepository();
@@ -211,6 +217,17 @@ export async function recordSafePointOp(
     );
   }
   await assertOnRunLine(host, ledger, `Safe point ${input.name}`, input.commitOid);
+  if (input.finalization) {
+    const { revision } = input.finalization;
+    if (input.name !== 'final' || input.generation !== revision.generation
+      || input.commitOid !== revision.verifiedCommit || input.treeOid !== revision.treeOid) {
+      throw new Error('Invalid unchanged finalization');
+    }
+    input.finalization.signal?.throwIfAborted();
+    const point = ledger.acceptUnchangedFinalization(input.finalization);
+    await host.faultInjector?.afterSafePoint?.(point);
+    return point;
+  }
   const record: SafePointRecord = {
     name: input.name,
     generation: input.generation,

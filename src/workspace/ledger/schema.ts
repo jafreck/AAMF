@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS run_meta (
 
 CREATE TABLE IF NOT EXISTS intents (
   op_id TEXT PRIMARY KEY,
+  finalization_id TEXT,
   generation INTEGER NOT NULL,
   kind TEXT NOT NULL,
   task_id TEXT,
@@ -68,13 +69,16 @@ CREATE TABLE IF NOT EXISTS intents (
   candidate_tree TEXT,
   result_tree TEXT NOT NULL,
   receipt_json TEXT NOT NULL,
-  commit_oid TEXT NOT NULL UNIQUE,
+  commit_oid TEXT NOT NULL,
   created_at TEXT NOT NULL,
   committed_at TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_public_commit ON intents(commit_oid) WHERE finalization_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_private_commit ON intents(finalization_id, commit_oid) WHERE finalization_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS remediation_batches (
   generation INTEGER NOT NULL,
   batch_id TEXT NOT NULL,
+  finalization_id TEXT,
   previous_batch_id TEXT,
   plan_hash TEXT NOT NULL,
   stage INTEGER NOT NULL CHECK(stage IN (4, 5)),
@@ -116,6 +120,10 @@ CREATE TABLE IF NOT EXISTS object_pins (
   PRIMARY KEY(holder, oid)
 );
 CREATE INDEX IF NOT EXISTS idx_object_pins_oid ON object_pins(oid);
+CREATE TABLE IF NOT EXISTS finalization_revisions (
+  generation INTEGER PRIMARY KEY,
+  revision_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS exports (
   id INTEGER PRIMARY KEY,
   generation INTEGER NOT NULL,

@@ -11,7 +11,10 @@ import { z } from 'zod';
 import {
   AssuranceLevelSchema,
   GateFindingSchema,
+  GateResultSchema,
+  ObligationRecordSchema,
   ObligationWitnessSchema,
+  RemediationBatchSchema,
 } from '../spec/contracts.js';
 
 export class LedgerValidationError extends Error {
@@ -59,6 +62,26 @@ export function parseScalarWithSchema<T>(
 }
 
 export const StringArraySchema = z.array(z.string());
+export const FinalizationRevisionSchema = z.strictObject({
+  id: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  verifiedCommit: z.string().min(1),
+  verifiedTree: z.string().min(1),
+  profileId: z.string().min(1),
+  baseDigest: z.string().min(1),
+  commitOid: z.string().min(1),
+  treeOid: z.string().min(1),
+  phase: z.enum(['e2e-tester', 'doc-writer', 'audit']),
+  awaitingVerification: z.boolean(),
+  failingTest: RemediationBatchSchema.shape.failingTest,
+  prepared: z.strictObject({
+    verificationId: z.string().min(1),
+    audit: GateResultSchema.optional(),
+    decisions: z.array(ObligationRecordSchema),
+  }).optional(),
+});
+export type FinalizationRevision = z.infer<typeof FinalizationRevisionSchema>;
+
 export const Stage5AssuranceReceiptSchema = z.object({
   assuranceLevel: AssuranceLevelSchema,
   assuranceReasons: StringArraySchema,

@@ -3,25 +3,29 @@ import {
   CombinedRemediationVerificationFailureSchema, RemediationDecisionSchema, RemediationPlanSchema,
   type PromotionReceipt, type RemediationBatch, type RemediationDecision,
 } from '../../spec/contracts.js';
-import { parseJsonWithSchema } from '../ledger-schemas.js';
+import { parseJsonWithSchema, type FinalizationRevision } from '../ledger-schemas.js';
 import { isPathInsidePrefix } from '../paths.js';
 import { str } from './mappers.js';
 import type { LedgerSql } from './sql.js';
 import { stringifyStructuredFacts } from './structured-json.js';
 import { LedgerFactError, type RunMetaRow } from './types.js';
 
-export function openRemediation(db: LedgerSql, meta: RunMetaRow, stage: 4 | 5, scope: string, batch: RemediationBatch) {
-  if (meta.activeCommit !== batch.preBatchCommit) throw new LedgerFactError(`Stale repair baseline for ${batch.batchId}`);
+export function openRemediation(db: LedgerSql, meta: RunMetaRow, stage: 4 | 5, scope: string, batch: RemediationBatch,
+  revision?: FinalizationRevision) {
+  if ((revision?.commitOid ?? meta.activeCommit) !== batch.preBatchCommit || (revision && (stage !== 5
+    || scope !== (revision.phase === 'audit' ? 'final' : `final-${revision.phase}`) || revision.prepared))) {
+    throw new LedgerFactError(`Stale repair baseline for ${batch.batchId}`);
+  }
   if (batch.previousBatchId && !db.prepare(`SELECT 1 FROM remediation_batches
-    WHERE generation = ? AND batch_id = ? AND plan_hash = ? AND stage = ? AND scope = ?`)
-    .get(meta.generation, batch.previousBatchId, meta.planHash, stage, scope)) {
+    WHERE generation = ? AND batch_id = ? AND plan_hash = ? AND stage = ? AND scope = ? AND finalization_id IS ?`)
+    .get(meta.generation, batch.previousBatchId, meta.planHash, stage, scope, revision?.id ?? null)) {
     throw new LedgerFactError(`Foreign remediation predecessor ${batch.previousBatchId}`);
   }
   const packages = batch.packages.map(({ id, title, targetUnits, affectedPaths, findingIds }) =>
     ({ id, title, targetUnits, affectedPaths, findingIds }));
   const { lastPromotedCommit: _commit, lastPromotedTree: _tree, ...plan } = batch;
-  db.prepare(`INSERT INTO remediation_batches (generation, batch_id, previous_batch_id, plan_hash, stage, scope, plan_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(meta.generation, batch.batchId, batch.previousBatchId ?? null, meta.planHash, stage, scope,
+  db.prepare(`INSERT INTO remediation_batches (generation, batch_id, previous_batch_id, plan_hash, stage, scope, finalization_id, plan_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(meta.generation, batch.batchId, batch.previousBatchId ?? null, meta.planHash, stage, scope, revision?.id ?? null,
       stringifyStructuredFacts(RemediationPlanSchema.parse({ ...plan, packages })));
 }
 
@@ -75,13 +79,15 @@ export function readRemediation(db: LedgerSql, generation: number, batchId: stri
     combinedVerificationFailure: row['combined_failure_json'] == null ? undefined : parseJsonWithSchema(
       str(row['combined_failure_json']), CombinedRemediationVerificationFailureSchema, 'remediation_batches.combined_failure_json'),
   };
-  return { stage: Number(row['stage']), scope: str(row['scope']), planHash: str(row['plan_hash']), batch, decisions };
+  const finalizationId = row['finalization_id'] == null ? undefined : str(row['finalization_id']);
+  return { stage: Number(row['stage']), scope: str(row['scope']), planHash: str(row['plan_hash']), finalizationId, batch, decisions };
 }
 
 export function decideRemediation(db: LedgerSql, meta: RunMetaRow, batchId: string, decisions: readonly RemediationDecision[],
-  combined?: RemediationBatch['combinedVerificationFailure'], receipt?: PromotionReceipt) {
+  combined?: RemediationBatch['combinedVerificationFailure'], receipt?: PromotionReceipt, revision?: FinalizationRevision) {
   const state = readRemediation(db, meta.generation, batchId);
-  if (!state || state.planHash !== meta.planHash || state.batch.lastPromotedCommit !== meta.activeCommit
+  if (!state || state.planHash !== meta.planHash || state.finalizationId !== revision?.id
+    || state.batch.lastPromotedCommit !== (revision?.commitOid ?? meta.activeCommit)
     || (receipt && (receipt.kind !== 'repair' || receipt.planHash !== meta.planHash))) {
     throw new LedgerFactError(`Stale or foreign remediation ${batchId}`);
   }

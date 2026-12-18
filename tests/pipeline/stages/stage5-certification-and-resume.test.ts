@@ -97,9 +97,9 @@ describe('Stage 5 certification contracts', () => {
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
     ledger.initRun({ runId: 'run-atomic', planHash: 'plan-hash', activeCommit: 'c'.repeat(40) });
     const tree = 'b'.repeat(40);
-    const record = (checks: readonly [string, boolean][]) => {
+    const record = (checks: readonly [string, boolean][], verificationTreeOid?: string) => {
       const id = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: tree,
-        cold: true, profileId: verificationProfileId(ws.spec), spanId: null });
+        verificationTreeOid, cold: true, profileId: verificationProfileId(ws.spec), spanId: null });
       ledger.endVerification(0, id, checks.every(([, passed]) => passed), checks.map(([kind, passed]) => ({
         id: `${id}:${kind}`, stage: 4, scopeKind: 'stage', scopeId: 'oracle',
         gateName: kind === 'source-policy' ? kind : `oracle-${kind}`,
@@ -114,6 +114,8 @@ describe('Stage 5 certification contracts', () => {
     const fakeCtx = { spec: ws.spec, ledger };
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
     record([['build', true], ['lint', true], ['test', true], ['oracle', true]]);
+    expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
+    record([['build', true], ['lint', true], ['test', true], ['oracle', true], ['source-policy', true]], 'c'.repeat(40));
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
     record([['build', true], ['lint', true], ['test', true], ['oracle', true], ['source-policy', true]]);
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(true);

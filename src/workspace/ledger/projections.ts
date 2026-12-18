@@ -44,12 +44,12 @@ const INTENT_COLUMNS = `op_id, generation, kind, task_id, unit_id, expected_pare
   candidate_tree, result_tree, receipt_json, commit_oid, created_at, committed_at`;
 
 export function getIntentRow(db: LedgerSql, opId: string): IntentRow | undefined {
-  const row = db.prepare(`SELECT ${INTENT_COLUMNS} FROM intents WHERE op_id = ?`).get(opId) as RawRow | undefined;
+  const row = db.prepare(`SELECT ${INTENT_COLUMNS} FROM intents WHERE finalization_id IS NULL AND op_id = ?`).get(opId) as RawRow | undefined;
   return row ? mapIntent(row) : undefined;
 }
 
 export function getIntentByCommitRow(db: LedgerSql, commitOid: string): IntentRow | undefined {
-  const row = db.prepare(`SELECT ${INTENT_COLUMNS} FROM intents WHERE commit_oid = ?`).get(commitOid) as RawRow | undefined;
+  const row = db.prepare(`SELECT ${INTENT_COLUMNS} FROM intents WHERE finalization_id IS NULL AND commit_oid = ?`).get(commitOid) as RawRow | undefined;
   return row ? mapIntent(row) : undefined;
 }
 
@@ -75,22 +75,11 @@ export function listReceiptsSinceRows(
 export function getCommittedReceiptRows(
   db: LedgerSql,
   generation?: number,
+  finalizationId?: string,
 ): Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> {
-  const rows = (
-    generation !== undefined
-      ? db
-          .prepare(
-            `SELECT commit_oid, receipt_json FROM intents
-             WHERE generation = ? ORDER BY committed_at ASC, rowid ASC`,
-          )
-          .all(generation)
-      : db
-          .prepare(
-            `SELECT commit_oid, receipt_json FROM intents
-             ORDER BY committed_at ASC, rowid ASC`,
-          )
-          .all()
-  ) as RawRow[];
+  const rows = db.prepare(`SELECT commit_oid, receipt_json FROM intents WHERE finalization_id IS ?
+    ${generation === undefined ? '' : 'AND generation = ?'} ORDER BY rowid`)
+    .all(finalizationId ?? null, ...(generation === undefined ? [] : [generation]));
   return rows.map((row) => ({
     commitOid: str(row['commit_oid']),
     receipt: parseJsonWithSchema(
@@ -380,9 +369,12 @@ function replayApiEvolutionReceipt(
   }
 }
 
-function insertIntentRow(db: LedgerSql, parsed: PromotionReceipt, commitOid: string): void {
+export function recordPublicationReceipt(
+  db: LedgerSql, meta: RunMetaRow, parsed: PromotionReceipt, commitOid: string,
+  privateRevision?: import('../ledger-schemas.js').FinalizationRevision,
+): void {
   db.prepare(
-    `INSERT INTO intents (${INTENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO intents (${INTENT_COLUMNS}, finalization_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     parsed.opId,
     parsed.generation,
@@ -396,7 +388,9 @@ function insertIntentRow(db: LedgerSql, parsed: PromotionReceipt, commitOid: str
     commitOid,
     parsed.timestamp,
     parsed.timestamp,
+    privateRevision?.id ?? null,
   );
+  if (parsed.remediation) decideRemediation(db, meta, parsed.remediation.batchId, parsed.remediation.packages, undefined, parsed, privateRevision);
 }
 
 function applyPublication(
@@ -409,8 +403,7 @@ function applyPublication(
     throw new LedgerFactError(`Publication ${parsed.opId} does not match the active run and generation`);
   }
   const now = parsed.timestamp;
-  insertIntentRow(db, parsed, commitOid);
-  if (parsed.remediation) decideRemediation(db, meta, parsed.remediation.batchId, parsed.remediation.packages, undefined, parsed);
+  recordPublicationReceipt(db, meta, parsed, commitOid);
 
   if (parsed.kind === 'task' && parsed.taskId) {
     const candidateTree = parsed.candidateTreeOid;
@@ -474,6 +467,7 @@ export function bumpGenerationOp(
   releaseGenerationObjectsOp(db);
   db.prepare('DELETE FROM flow_snapshots').run();
   db.prepare('DELETE FROM unit_wip').run();
+  db.prepare('DELETE FROM finalization_revisions').run();
   const stages = STAGE_KEYS.filter(stage => options?.preservedStages?.includes(stage));
   const lastPreservedStage = STAGE_KEYS.findLastIndex(stage => stages.includes(stage));
   db.prepare(`UPDATE run_control SET current_stage = ?,

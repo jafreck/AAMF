@@ -22,7 +22,7 @@ export type PublicationOperation =
   | {
       // These are intermediate pipeline inputs or history operations, not certification.
       readonly type: 'administrative';
-      readonly purpose: 'stage-input' | 'repair-input' | 'rollback' | 'rewind' | 'retained-task';
+      readonly purpose: 'stage-input' | 'repair-input' | 'rewind' | 'retained-task';
       readonly request: Omit<Request<'stage' | 'repair' | 'rewind' | 'task'>, 'gateEvidence'>;
     };
 
@@ -39,7 +39,7 @@ function assertOperation(operation: PublicationOperation): void {
     return;
   }
   if (operation.type === 'administrative') {
-    const kinds = { 'stage-input': 'stage', 'repair-input': 'repair', rollback: 'repair', rewind: 'rewind', 'retained-task': 'task' } as const;
+    const kinds = { 'stage-input': 'stage', 'repair-input': 'repair', rewind: 'rewind', 'retained-task': 'task' } as const;
     if (kinds[operation.purpose] !== request.kind || 'gateEvidence' in request) {
       throw new Error(`Invalid administrative publication: ${operation.purpose}/${request.kind}`);
     }
