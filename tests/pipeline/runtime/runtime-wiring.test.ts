@@ -291,6 +291,7 @@ describe('Runtime seam and retry context', () => {
     };
 
     const recordedModels: Array<{ role: AgentRole; unitId?: string; attempt: number; model: string; effort?: string }> = [];
+    const heavyPrompts: string[] = [];
     let heavyImplCalls = 0;
     let heavyAuditCalls = 0;
     let restoredProgressOnResume = false;
@@ -334,6 +335,7 @@ describe('Runtime seam and retry context', () => {
           if (req.role === 'implementer') {
             const uid = req.unitId ?? 'base';
             if (uid === 'heavy') {
+              heavyPrompts.push(req.prompt);
               heavyImplCalls += 1;
               if (heavyImplCalls === 1) {
                 const progress = (await projectRunState(spec.pipeline.stateDir))!;
@@ -344,7 +346,8 @@ describe('Runtime seam and retry context', () => {
             await writeTargetFile(
               req.cwd,
               outRel,
-              `pub fn ${uid}_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() { assert_eq!(${uid}_fn(1), 2); }\n`,
+              `pub fn ${uid}_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() { assert_eq!(${uid}_fn(1), 2); }\n`
+                + (uid === 'heavy' ? `// heavy candidate ${heavyImplCalls}\n` : ''),
             );
             return {
               json: {
@@ -419,5 +422,23 @@ describe('Runtime seam and retry context', () => {
       [2, 'balanced-m', 'max'],
       [3, 'frontier-m', 'max'],
     ]);
+    const [first, localized, broader] = heavyPrompts;
+    expect(first).toContain('Unit Spine & Sibling Target Context');
+    expect(first).not.toContain('Current Candidate Diff');
+    for (const prompt of [localized, broader]) {
+      expect(prompt).toContain('Current Candidate Diff');
+      expect(prompt).toContain('Retry Diagnostics');
+      expect(prompt).toContain('Acceptance Criteria');
+      expect(prompt).toContain('Structural Wiring & Public Boundary Contract');
+      expect(prompt).toContain('Assigned Source Coverage');
+      expect(prompt).toContain('- `src/heavy.c`\n  1-290: unavailable');
+      expect(prompt).not.toContain('Unit Spine & Sibling Target Context');
+      expect(prompt).not.toContain('Dependency Declarations (optional)');
+    }
+    expect(localized).toContain('+// heavy candidate 1');
+    expect(localized).toContain('test t ... FAILED');
+    expect(broader).toContain('+// heavy candidate 2');
+    expect(broader).not.toContain('+// heavy candidate 1');
+    expect(broader).toContain('issue 3');
   });
 });
