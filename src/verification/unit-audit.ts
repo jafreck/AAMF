@@ -21,6 +21,7 @@ import type { AuditorOutput } from '../agents/role-schemas.js';
 import { isModuleEntryFile, isProtectedManifestFilename } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isManifestPath, type ManifestPack } from '../workspace/manifests.js';
+import { isBlockingFinding } from '../policy/repair.js';
 import type {
   CompilationUnitSpec,
   GateFinding,
@@ -449,10 +450,6 @@ export function auditFindingToWaiverTarget(
     findingId: finding.id,
     findingCategory: finding.category,
   };
-}
-
-export function isBlockingFinding(finding: GateFinding): boolean {
-  return finding.severity === 'critical' || finding.severity === 'major';
 }
 
 /**

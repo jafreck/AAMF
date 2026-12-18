@@ -4,9 +4,9 @@
  * @module pipeline/stages/stage5/cold-repair
  */
 
-import { buildDiagnosticPack, isBlockingFinding } from '../../../verification/index.js';
+import { buildDiagnosticPack } from '../../../verification/index.js';
 import type { GateFinding, GateResult, RemediationBatch, Stage5InvalidFinding } from '../../../spec/contracts.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
+import { getMigrationPolicy, isBlockingFinding } from '../../../policy/index.js';
 import { hasBehavioralOracleOnTree, hasColdCertificationOnTree, runFullVerification, type ConvergenceRounds } from '../../convergence/helpers.js';
 import { repairFailedColdVerification } from '../../convergence/repair-batch.js';
 import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';

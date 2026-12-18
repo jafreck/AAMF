@@ -12,14 +12,13 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { cargoTestReport } from '../../helpers/test-reports.js';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
+import { auditBurndown } from '../../../src/policy/index.js';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
   MAX_SOURCE_REF_LINES_TOTAL,
-  MAX_STAGE5_ZERO_BURNDOWN_ROUNDS,
   STAGE5_STATE_METADATA_KEY,
   applyStage5DiffConfirmationGuardrails,
   buildStage5DiffConfirmationPromptSections,
-  evaluateStage5BurndownProgress,
   hasColdCertificationOnTree,
   verificationProfileId,
   parseSourceRef,
@@ -313,7 +312,6 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
   });
 
   it('tracks net burn-down over (openBlockingCount, openCriticalCount) and catches 5->5->5 churn after 3 consecutive zero-burn-down rounds', () => {
-    expect(MAX_STAGE5_ZERO_BURNDOWN_ROUNDS).toBe(3);
     const makeFindings = (crit: number, maj: number): GateFinding[] => [
       ...Array.from({ length: crit }, (_, i) => ({
         id: `c-${i}`,
@@ -330,7 +328,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     ];
 
     // Churn 5 -> 5 -> 5 (same 2 critical + 3 major) stalls on 3rd zero-burn-down round
-    const r1 = evaluateStage5BurndownProgress({
+    const r1 = auditBurndown({
       openFindings: makeFindings(2, 3),
       previousOpenBlockingCount: 5,
       previousOpenCriticalCount: 2,
@@ -338,7 +336,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     });
     expect(r1).toMatchObject({ burnedDown: false, consecutiveZeroBurndownRounds: 1, stalled: false });
 
-    const r2 = evaluateStage5BurndownProgress({
+    const r2 = auditBurndown({
       openFindings: makeFindings(2, 3),
       previousOpenBlockingCount: r1.openBlockingCount,
       previousOpenCriticalCount: r1.openCriticalCount,
@@ -346,7 +344,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     });
     expect(r2).toMatchObject({ burnedDown: false, consecutiveZeroBurndownRounds: 2, stalled: false });
 
-    const r3 = evaluateStage5BurndownProgress({
+    const r3 = auditBurndown({
       openFindings: makeFindings(2, 3),
       previousOpenBlockingCount: r2.openBlockingCount,
       previousOpenCriticalCount: r2.openCriticalCount,
@@ -355,7 +353,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     expect(r3).toMatchObject({ burnedDown: false, consecutiveZeroBurndownRounds: 3, stalled: true });
 
     // Severity burn-down (5 blocking, 2->1 critical) resets stall counter to 0
-    const sevProgress = evaluateStage5BurndownProgress({
+    const sevProgress = auditBurndown({
       openFindings: makeFindings(1, 4),
       previousOpenBlockingCount: 5,
       previousOpenCriticalCount: 2,
@@ -363,7 +361,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     });
     expect(sevProgress).toMatchObject({ burnedDown: true, consecutiveZeroBurndownRounds: 0, stalled: false });
 
-    const oscillating = evaluateStage5BurndownProgress({
+    const oscillating = auditBurndown({
       openFindings: makeFindings(0, 5),
       previousOpenBlockingCount: 4,
       previousOpenCriticalCount: 1,

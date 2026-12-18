@@ -72,8 +72,12 @@ function shouldPreservePartialRepair(result: {
   return mode === 'unit' || result.output.apiChangeRequest !== undefined || (result.output.resolvedFindingIds?.length ?? 0) > 0;
 }
 
+export function isBlockingFinding(finding: Pick<GateFinding, 'severity'>): boolean {
+  return finding.severity === 'critical' || finding.severity === 'major';
+}
+
 export function hasBlockingFindings(findings: readonly GateFinding[]): boolean {
-  return findings.some((finding) => finding.severity === 'critical' || finding.severity === 'major');
+  return findings.some(isBlockingFinding);
 }
 
 export function resolverDisposition(input: {
@@ -104,7 +108,7 @@ export interface AuditBurndownInput {
 }
 
 export function auditBurndown(input: AuditBurndownInput) {
-  const openBlockingCount = input.openFindings.filter((finding) => finding.severity === 'critical' || finding.severity === 'major').length;
+  const openBlockingCount = input.openFindings.filter(isBlockingFinding).length;
   const openCriticalCount = input.openFindings.filter((finding) => finding.severity === 'critical').length;
   const threshold = input.maxZeroBurndownRounds ?? MAX_AUDIT_BURNDOWN_ROUNDS;
   const burnedDown = !input.noEdits && (input.previousOpenBlockingCount === undefined

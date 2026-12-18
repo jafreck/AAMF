@@ -22,9 +22,9 @@ import {
   enforcePositiveEvidence,
   findMatchingObligationWaiver,
   findingIdentityKey,
-  isBlockingFinding,
   uniqueFindingId,
 } from '../../../verification/index.js';
+import { isBlockingFinding } from '../../../policy/repair.js';
 import {
   effectiveRepairPaths,
   isPathInsidePrefix,

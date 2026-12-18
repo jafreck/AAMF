@@ -143,22 +143,13 @@ export interface ExecuteRemediationBatchResult {
 
 /**
  * Execute all `pending` Work Packages in `batch`:
- *   - Concurrently in isolated warm CoW worktrees via Cadre `map` when `>= 2`
- *     pending groups exist and `spec.agents.concurrency >= 2`, followed by
- *     serialized merge-and-promote via `mergeCandidateWithResolution` (never
- *     silently discarding valid work on merge conflict or post-merge regression).
- *   - Sequentially when only 1 pending group exists or `concurrency === 1`.
- *
- * - Stage 4 (`kind: 'oracle'`): verifies Tier 0 manifest policy checks + warm
- *   deterministic gates (`build`, `lint`, `test`) before promoting.
- * - Stage 5 (`kind: 'audit'`):
- *   - Parallel waves (`concurrency >= 2`, `>= 2` pending groups): workers and
- *     staged 3-way merges verify Tier 0 policy guards + `build`, `lint`, `test`,
- *     then run a single uncontended full verification (`build`, `lint`, `test`,
- *     `oracle`) once at wave end (with bounded post-wave repair retries) before
- *     promoting to `integration`.
- *   - Sequential mode (`concurrency === 1` or single pending group): verifies
- *     full warm verification (`runVerificationInLease`) per WP before promoting.
+ *   - Parallel batches run bounded workers from a common tree and drain in
+ *     package order, including when resuming with only one pending package.
+ *   - Serial batches run each package from the latest promoted tree.
+ *   - Admission is selected by the batch: normal Stage 4 packages require
+ *     deterministic gates, Stage 5 audit waves defer the oracle until the merged
+ *     tree is ready, and explicit modes cover manifest-only recovery or full
+ *     cold certification.
  *
  * Captures lightweight resolver bailout rationale from `unresolvedFindingIds`
  * so Stage 5 can forward it to the next regular audit sweep.
@@ -175,7 +166,11 @@ async function executeRemediationBatch(
     parentSpanId, previousSpanId: batch.executionSpanId,
     label: `Stage ${stage} repair batch`, meta: {
       batchId: batch.batchId, scopeLabel, round: batch.sourceRound,
-      ...(scopedWave ? { clusterCount: batch.packages.length, verifiedTree: batch.preBatchTree } : {}),
+      ...(scopedWave ? {
+        clusterCount: batch.packages.length,
+        verifiedTree: batch.preBatchTree,
+        packages: batch.packages.map(pkg => ({ id: pkg.id, status: pkg.status })),
+      } : {}),
     },
   }, async (spanId, outcome) => {
     const executionBatch = { ...batch, executionSpanId: spanId || undefined };

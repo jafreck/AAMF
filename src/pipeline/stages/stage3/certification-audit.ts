@@ -8,7 +8,6 @@ import {
   GateRunner,
   buildUnitAuditShards,
   filterCausalReauditFindings,
-  isBlockingFinding,
   partitionSinglePassUnitAuditFiles,
   reconcileAuditVerdicts,
   routeAuditFindings,
@@ -16,6 +15,7 @@ import {
   type ChangedDiffInfo,
   type UnitAuditShard,
 } from '../../../verification/index.js';
+import { isBlockingFinding } from '../../../policy/repair.js';
 import { CandidateWorkspace } from '../../../workspace/index.js';
 import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import type { Stage3WorkerPool } from './ready-units.js';
