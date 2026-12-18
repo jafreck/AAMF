@@ -5,7 +5,7 @@
 
 import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
-import type { GateFindingSeverity, GateResult, GateTier } from '../spec/contracts.js';
+import type { GateFinding, GateFindingSeverity, GateResult, GateTier } from '../spec/contracts.js';
 
 export interface DiagnosticPackOptions {
   readonly unifiedDiff?: string;
@@ -54,8 +54,8 @@ const SEVERITY_RANK: Readonly<Record<GateFindingSeverity, number>> = { critical:
 export const normalizeDiagnosticMessage = (message: string): string =>
   stripVTControlCharacters(message).replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
 
-export function computeFindingId(gateName: string, category: string, filePath: string | undefined, message: string): string {
-  const payload = `${gateName}\0${category}\0${filePath ?? ''}\0${normalizeDiagnosticMessage(message)}`;
+export function computeFindingId(gateName: string, finding: Pick<GateFinding, 'id' | 'category' | 'filePath' | 'line'>): string {
+  const payload = JSON.stringify([gateName, finding.id, finding.category, finding.filePath ?? null, finding.line ?? null]);
   return createHash('sha256').update(payload).digest('hex').slice(0, 12);
 }
 
@@ -111,7 +111,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
     for (const finding of rawList) {
       totalRawFindings++;
       const normMsg = normalizeDiagnosticMessage(finding.message);
-      const id = computeFindingId(gate.gateName, finding.category, finding.filePath, normMsg);
+      const id = computeFindingId(gate.gateName, finding);
       const findingRepairPaths =
         'repairPaths' in finding && Array.isArray(finding.repairPaths) && finding.repairPaths.length > 0
           ? [...new Set(finding.repairPaths)].sort()

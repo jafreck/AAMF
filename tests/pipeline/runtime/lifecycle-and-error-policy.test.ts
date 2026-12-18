@@ -13,6 +13,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import type { SourceIndexResult } from '../../../src/analysis/index.js';
 import { formatRunResult } from '../../../src/index.js';
 import { resolveTargetLanguagePack } from '../../../src/languages/registry.js';
@@ -399,7 +400,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
           confined: false,
           exec: vi.fn(async () => ({
             exitCode: 0,
-            stdout: 'test result: ok. 1 passed; 0 failed; 0 ignored;\n',
+            stdout: cargoTestReport(1),
             stderr: '',
             durationMs: 1,
             timedOut: false,

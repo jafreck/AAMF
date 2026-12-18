@@ -15,6 +15,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -218,7 +219,7 @@ function createMockSandbox(
       if (req.command.includes('mock-test') || /\bcargo\s+test\b/.test(req.command)) {
         return {
           exitCode: 0,
-          stdout: 'running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;\n',
+          stdout: cargoTestReport(2),
           stderr: '',
           durationMs: 1,
           timedOut: false,
@@ -1734,8 +1735,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [
                 { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
-                // Unlinked new finding WITHOUT causedByChange -> host MUST drop!
-                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'major', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
+                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'minor', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
               ],
             },
           };

@@ -123,7 +123,6 @@ describe('AAMF v2 Domain Contracts & PromotionReceiptSchema', () => {
       estimatedLines: 220,
       acceptanceCriteria: ['All bitstream unit tests pass'],
       touchesPublicApi: false,
-      touchesConcurrencyOrUnsafe: true,
       fanOut: 4,
     });
 

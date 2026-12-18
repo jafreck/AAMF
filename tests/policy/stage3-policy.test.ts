@@ -168,7 +168,7 @@ describe('stage 3 task policy', () => {
       hasTaskLint: true,
       hasTaskBuild: true,
       remainingFailedResults: [
-        gate('task-lint:t1', { evidence: { gateKind: 'lint', diagnosticPaths: ['crates/u/src/other.rs'] } }),
+        gate('task-lint:t1', { evidence: { gateKind: 'lint' }, findings: [{ id: 'lint', severity: 'critical', category: 'lint', message: 'failed', filePath: 'crates/u/src/other.rs' }] }),
       ],
       allowedWritePaths: ['crates/u/src/leaf.rs'],
       hasPriorLeafWiringDeltas: false,
@@ -187,7 +187,7 @@ describe('stage 3 task policy', () => {
       hasTaskLint: true,
       hasTaskBuild: true,
       remainingFailedResults: [
-        gate('task-lint:t1', { evidence: { gateKind: 'lint', diagnosticPaths: ['crates/u/src/leaf.rs'] } }),
+        gate('task-lint:t1', { evidence: { gateKind: 'lint' }, findings: [{ id: 'lint', severity: 'critical', category: 'lint', message: 'failed', filePath: 'crates/u/src/leaf.rs' }] }),
       ],
       allowedWritePaths: ['crates/u/src/leaf.rs'],
       hasPriorLeafWiringDeltas: false,
@@ -203,7 +203,7 @@ describe('stage 3 task policy', () => {
       hasTaskLint: false,
       hasTaskBuild: true,
       remainingFailedResults: [
-        gate('task-build:t1', { evidence: { gateKind: 'build', diagnosticPaths: ['crates/u/src/spine.rs'] } }),
+        gate('task-build:t1', { evidence: { gateKind: 'build' }, findings: [{ id: 'build', severity: 'critical', category: 'build', message: 'failed', filePath: 'crates/u/src/spine.rs' }] }),
       ],
       allowedWritePaths: ['crates/u/src/leaf.rs'],
       hasPriorLeafWiringDeltas: false,

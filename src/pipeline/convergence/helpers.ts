@@ -36,7 +36,7 @@ import type { MigrationSpec } from '../../spec/schema.js';
 import {
   buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, type BoundGateStep, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
-import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
+import { isPureTimeoutOracleFailure } from '../../verification/workspace/diagnostics.js';
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
 import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
@@ -319,14 +319,8 @@ export function computeStage4FailureSignature(
   const uniqueFindings = new Set<string>();
   const gateParts = failed
     .map((r) => {
-      const rawStreams = extractGateRawStreams(r)
-        .map(
-          (s) =>
-            `${s.label}\0${normalizeStage4DiagnosticText(s.stderr)}\0${normalizeStage4DiagnosticText(s.stdout)}`,
-        )
-        .join('\0');
       const normalizedFindings = r.findings
-        .map((f) => `${f.category}:${f.id}:${normalizeStage4DiagnosticText(f.message)}`)
+        .map((f) => JSON.stringify([f.category, f.id, f.severity, f.filePath ?? null, f.line ?? null, [...(f.repairPaths ?? [])].sort()]))
         .sort();
       if (normalizedFindings.length === 0) {
         uniqueFindings.add(`${r.gateName}:<no-findings>`);
@@ -334,7 +328,7 @@ export function computeStage4FailureSignature(
         for (const item of normalizedFindings) uniqueFindings.add(`${r.gateName}:${item}`);
       }
       const outputHash = createHash('sha256')
-        .update(`${normalizedFindings.join('\n')}\0${rawStreams}`)
+        .update(JSON.stringify(normalizedFindings))
         .digest('hex')
         .slice(0, 12);
       return `${r.gateName}#${r.findings.length}#${outputHash}`;
@@ -345,6 +339,8 @@ export function computeStage4FailureSignature(
     failedGateCount: failed.length,
     totalUniqueFindings: uniqueFindings.size,
     signature,
+    ...(failed.some((gate) => gate.findings.length === 0 || gate.evidence?.['opaqueFailure'] === true)
+      ? { hasOpaqueFailure: true } : {}),
   };
 }
 
@@ -383,7 +379,9 @@ export function evaluateFailureSignatureProgress(input: {
   let nextSame = input.consecutiveSameFailureWithEdits;
   let progressed = false;
 
-  if (previousFailureSig) {
+  if (currentSig.hasOpaqueFailure || previousFailureSig?.hasOpaqueFailure) {
+    nextSame = 0;
+  } else if (previousFailureSig) {
     if (currentSig.signature === previousFailureSig.signature) {
       nextSame += 1;
       logger.warn(

@@ -134,10 +134,10 @@ describe('capability import boundaries', () => {
     const paths = await import('../../src/workspace/paths.js');
     const runtime = await import('../../src/pipeline/runtime/context.js');
     expect(pipeline).toMatchObject({
-      boundLine: diagnostics.boundLine, deriveGenericFamilyStem: diagnostics.deriveGenericFamilyStem,
+      boundLine: diagnostics.boundLine,
       extractGateRawStreams: diagnostics.extractGateRawStreams, extractStage4FailureItems: diagnostics.extractStage4FailureItems,
       formatFullStage4Diagnostics: diagnostics.formatFullStage4Diagnostics, isPureTimeoutOracleFailure: diagnostics.isPureTimeoutOracleFailure,
-      normalizeStage4DiagnosticText: diagnostics.normalizeStage4DiagnosticText, buildStage4DeterministicGateSteps: gates.buildStage4DeterministicGateSteps,
+      buildStage4DeterministicGateSteps: gates.buildStage4DeterministicGateSteps,
       normalizeRepoRelativePath: paths.normalizeRepoRelativePath, matchPathToCompilationUnit: paths.matchPathToCompilationUnit,
       runWarmDeterministicGates: gates.runWarmDeterministicGates,
     });
@@ -171,7 +171,7 @@ describe('capability import boundaries', () => {
     const stage4Refs = await read(join(stage4, 'index.ts'));
     const waveRefs = await read(join(stage4, 'waves.ts'));
     const diagnostics = 'verification/workspace/diagnostics.ts';
-    expect(stage4Refs).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['extractStage4FailureItems', 'formatFullStage4Diagnostics']) }));
+    expect(stage4Refs).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['formatFullStage4Diagnostics']) }));
     expect(waveRefs).toContainEqual(expect.objectContaining({ kind: 'import', target: diagnostics, names: expect.arrayContaining(['boundLine', 'extractStage4FailureItems']) }));
     expect(waveRefs.filter((ref) => ref.kind === 'export' && (ref.target === diagnostics || ref.target === 'workspace/paths.ts' || ref.target === 'verification/workspace/gates.ts'))).toEqual([]);
     for (const path of [join(stage3, 'task.ts'), join(stage3, 'certification.ts'), join(stage5, 'audit.ts')]) {

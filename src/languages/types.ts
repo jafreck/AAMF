@@ -48,27 +48,26 @@ export interface LanguageApiSyntax {
   readonly returnTypeContinuation?: string;
 }
 
-export interface LanguageRiskSyntax {
-  readonly externalAbi?: RegExp;
-  readonly abiRepresentation?: RegExp;
-  readonly ffiContext?: RegExp;
-  readonly concurrencyUnsafeOrPlatform?: RegExp;
-}
-
 export interface LanguageManifestFormat {
   readonly name: string;
   readonly generatedLockfiles?: readonly string[];
-  readonly declaresExternalTarget?: (content: string) => boolean;
-  readonly externalDependencies?: (content: string) => readonly ManifestDependency[];
-  /** False rules out a dependency; undefined leaves malformed input to the conservative text scan. */
-  readonly declaresDependency?: (content: string, name: string) => boolean | undefined;
+  readonly dependencyEvidence?: (content: string) => ManifestDependencyEvidence;
 }
 
-export interface ManifestDependency {
+export type ManifestDependencyEvidence =
+  | { readonly status: 'available'; readonly dependencies: readonly ManifestDependency[] }
+  | { readonly status: 'unavailable'; readonly reason: string }
+  | { readonly status: 'not-applicable' };
+
+export type ManifestDependency = {
   readonly name: string;
+  readonly aliases?: readonly string[];
   readonly line?: number;
   readonly detail: string;
-}
+} & (
+  | { readonly source: 'local'; readonly localPath: string }
+  | { readonly source: 'external' | 'workspace' | 'workspace-candidate' }
+);
 
 export interface TestCounts {
   readonly testsDiscovered: number;
@@ -82,14 +81,17 @@ export interface TestFailure {
   readonly reason: string;
 }
 
+export interface TestReport extends TestCounts {
+  readonly passedTestNames?: readonly string[];
+}
+
 export interface LanguageTestOutput {
   readonly id: string;
-  /** Detect explicitly marked or reserved output before pack-preferred reporters. */
-  readonly detectFirst?: boolean;
-  readonly parseCounts: (combinedOutput: string) => TestCounts | undefined;
-  /** Less-specific summaries, considered only when no structured report matched. */
-  readonly parseFallbackCounts?: (combinedOutput: string) => TestCounts | undefined;
-  readonly passingNames?: (stdout: string) => readonly string[];
+  /** Runner-owned report files, or structured stdout when omitted. */
+  readonly files?: string | RegExp;
+  readonly prepare?: (command: string) => string;
+  readonly reportInstructions?: string;
+  readonly parseReport?: (reports: readonly string[], executionId: string) => TestReport | undefined;
   readonly parseFailure?: (line: string) => TestFailure | undefined;
   readonly isSummary?: (line: string) => boolean;
 }
@@ -99,10 +101,12 @@ export interface LanguageDefaultCommands {
   readonly build?: string;
   /** Workspace-wide test command. */
   readonly test?: string;
+  readonly testRunner?: string;
   /** Compilation-unit-scoped build command (supports `{unit}` placeholder). */
   readonly unitBuild?: string;
   /** Compilation-unit-scoped test command (supports `{unit}` placeholder). */
   readonly unitTest?: string;
+  readonly unitTestRunner?: string;
   /** Optional deterministic boundary/export verification command for public-boundary units (supports `{unit}`). */
   readonly unitBoundaryCheck?: string;
   /** Workspace-wide strict lint command. */
@@ -127,8 +131,6 @@ export interface LanguagePolicyPatterns {
   readonly stubPatterns?: readonly string[];
   /** Regex patterns detecting FFI or native library bindings in target code. */
   readonly ffiPatterns?: readonly string[];
-  /** Regex patterns matching source symbol names/signatures for concurrency and unsafe-code scoring. */
-  readonly sourceConcurrencyPatterns?: readonly string[];
   /** Manifest section/element key inspected when scanning for prohibited dependencies. */
   readonly prohibitedDepsManifestKey?: string;
 }
@@ -343,15 +345,11 @@ export interface LanguagePackMetadata {
   readonly buildProfileDirective?: RegExp;
   readonly defaultSourceExcludes?: readonly string[];
   readonly apiSyntax?: LanguageApiSyntax;
-  /** Recognize a declared symbol from one line of changed code or Git hunk context. */
-  readonly extractDeclarationSymbol?: (line: string) => string | undefined;
-  readonly riskSyntax?: LanguageRiskSyntax;
   readonly manifestFormats?: readonly LanguageManifestFormat[];
   readonly testOutputs?: readonly LanguageTestOutput[];
+  readonly defaultTestRunner?: string;
   readonly testPathPatterns?: readonly RegExp[];
   readonly lintSuppression?: RegExp;
-  readonly pureModuleDeclaration?: RegExp;
-  readonly moduleReferencePattern?: (escapedStem: string) => RegExp;
   /** Home-relative directories searched after PATH for missing toolchain binaries. */
   readonly toolchainBinDirs?: readonly string[];
   /** Heavy dependency/build/cache directory names excluded from workspace tree snapshots. */

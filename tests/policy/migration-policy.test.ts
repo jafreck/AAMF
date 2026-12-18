@@ -24,7 +24,7 @@ const receipt = (id: string, overrides: Partial<PromotionReceipt> = {}): Promoti
 
 describe('migration policy', () => {
   it('selects workspace and audit repair without stage orchestration', () => {
-    const base = { deterministicGatesPassing: true, forceSerial: false, ownershipHandoff: false, waveWidth: 3, clusterCount: 2, dominantGlobalBlocker: false };
+    const base = { deterministicGatesPassing: true, forceSerial: false, ownershipHandoff: false, waveWidth: 3, clusterCount: 2, hasUnscopedFailure: false };
     expect(migrationPolicy.repair.selectWorkspace({ ...base, deterministicGatesPassing: false })).toEqual({ strategy: 'serial', forceSerial: true });
     expect(migrationPolicy.repair.selectWorkspace(base)).toEqual({ strategy: 'wave', forceSerial: false });
     expect(migrationPolicy.repair.selectWorkspace({ ...base, ownershipHandoff: true })).toEqual({ strategy: 'batch', forceSerial: true });

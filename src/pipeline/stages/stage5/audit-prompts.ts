@@ -37,7 +37,7 @@ import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import {
   formatBoundedList,
-  isLiveProductionFile,
+  isAuditCandidateFile,
   type Stage5CrossUnitAuditShard,
 } from './audit-shards.js';
 
@@ -441,7 +441,7 @@ export async function runStage5DiffConfirmation(
         .filter((d) =>
           d.status !== 'D'
           && (isEditableManifestPath(d.path, ctx.languagePack)
-            || (d.status === 'A' && isLiveProductionFile(d.path, ctx.languagePack))),
+            || (d.status === 'A' && isAuditCandidateFile(d.path, ctx.languagePack))),
         )
         .map((d) => d.path);
       let diffPatch = '';

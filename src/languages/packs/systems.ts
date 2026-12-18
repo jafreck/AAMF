@@ -2,19 +2,9 @@ import type { LanguagePackMetadata } from '../types.js';
 import { preprocessorDirective, rustApiSyntax } from '../api-syntax.js';
 import { cargoTestOutput } from '../test-reporters.js';
 import { cargoManifest } from '../manifest-formats.js';
-import { cFamilyDeclarationSymbol, rustDeclarationSymbol, sourceSymbolTerms } from '../symbol-patterns.js';
 
-const nativeConcurrency = sourceSymbolTerms('mutex', 'rwlock', 'spinlock', 'condvar', 'atomic', 'pthread',
-  'thread', 'semaphore', 'futex', 'asm', 'volatile', 'mmap', 'ioctl', 'syscall', 'sigaction', 'lock_guard');
 const cFamilySyntax = {
   buildProfileDirective: preprocessorDirective,
-  extractDeclarationSymbol: cFamilyDeclarationSymbol,
-  policyPatterns: { sourceConcurrencyPatterns: [nativeConcurrency] },
-  riskSyntax: {
-    externalAbi: /__declspec\s*\(\s*dllexport/i,
-    ffiContext: /\b(?:c_void|c_char|c_int|HRESULT|GUID|IUnknown)\b/,
-    concurrencyUnsafeOrPlatform: /\b(?:pthread_|syscall\b)/,
-  },
 } satisfies Partial<LanguagePackMetadata>;
 
 /** Systems-oriented built-in Language Pack metadata (Rust, C++, C, Zig, Objective-C). */
@@ -31,19 +21,11 @@ export const SYSTEMS_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
     unitRootBarrels: ['lib.rs', 'main.rs', 'src/lib.rs', 'src/main.rs'],
     moduleEntryNames: ['mod.rs'],
     apiSyntax: rustApiSyntax,
-    extractDeclarationSymbol: rustDeclarationSymbol,
     buildProfileDirective: /^\s*#\[\s*cfg\s*\(.*\)\]/,
-    riskSyntax: {
-      externalAbi: /#\[repr\s*\([^)]*\b(?:C|packed|align)\b|\bpub\s+extern\b|#\[(?:no_mangle|export_name)\b/i,
-      abiRepresentation: /#\[repr\s*\(\s*(?:u8|i8|u16|i16|u32|i32|u64|i64|usize|isize|transparent)\b/,
-      ffiContext: /#\[(?:no_mangle|export_name)\b|\b(?:unsafe\b|extern\s+"[^"]+"|pub\s+extern\b|c_void\b|c_char\b|c_int\b)/,
-      concurrencyUnsafeOrPlatform: /#\[cfg\s*\(\s*(?:target_|unix\b|windows\b|macos\b|linux\b)|\b(?:unsafe\b|extern\s+"[^"]+"|std::sync::(?:Mutex|RwLock|Condvar|Barrier|atomic::|mpsc::)|Atomic(?:Bool|I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|Ptr)|std::thread|tokio::spawn|libc::)/,
-    },
     testOutputs: [cargoTestOutput],
+    defaultTestRunner: 'cargo',
     toolchainBinDirs: ['.cargo/bin'],
     lintSuppression: /^\s*(?:#!?\[(?:cfg_attr\([^)]*,\s*)?(?:allow|expect)\s*\(|\/\/\s*clippy::)/i,
-    pureModuleDeclaration: /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;$/,
-    moduleReferencePattern: (stem) => new RegExp(`\\bmod\\s+${stem}\\b|\\buse\\s+(?:crate|self|super)::${stem}(?:::|\\b)`),
     excludedDirs: [],
     buildOutputMarkers: [{ dir: 'target', markerFiles: ['Cargo.toml'] }],
     targetIndexExcludeGlobs: ['target/**'],
@@ -93,8 +75,6 @@ target/
       stripPaths: ['.cargo-lock'],
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [nativeConcurrency, sourceSymbolTerms('Mutex', 'RwLock', 'Condvar', 'AtomicBool',
-        'AtomicUsize', 'channel', 'mpsc', 'async', 'await', 'spawn', 'unsafe', 'extern', 'transmute', 'raw_ptr')],
       stubPatterns: [
         '\\btodo!\\s*\\(',
         '\\bunimplemented!\\s*\\(',
@@ -204,7 +184,6 @@ core`,
   },
   {
     id: 'zig',
-    riskSyntax: { externalAbi: /@export\b/i },
     aliases: [],
     sourceExtension: '.zig',
     usesSrcSubdir: true,
@@ -243,7 +222,6 @@ zig-cache/
       lockfiles: ['build.zig.zon', 'build.zig'],
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [nativeConcurrency, sourceSymbolTerms('Mutex', 'Thread', 'async', 'await', 'extern')],
       stubPatterns: [
         '@panic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
       ],

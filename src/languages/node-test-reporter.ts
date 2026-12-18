@@ -1,12 +1,15 @@
 import type { LanguageTestOutput } from './types.js';
 
-export const NODE_TEST_EVIDENCE_MARKER = 'AAMF_NODE_TESTS';
+const MARKER = 'AAMF_NODE_TESTS_V1 ';
+export const TEST_EXECUTION_ENV = 'AAMF_TEST_EXECUTION_ID';
 export const NODE_TEST_REPORTER_PATH = 'aamf-node-test-reporter.mjs';
 
 // Node's aggregate includes file-load results; only file-scoped summaries describe real test cases.
-export const NODE_TEST_REPORTER = `import { tap } from "node:test/reporters";
+export const NODE_TEST_REPORTER = `import { randomUUID } from "node:crypto";
+import { tap } from "node:test/reporters";
 
 export default async function* report(source) {
+  const executionId = process.env.${TEST_EXECUTION_ENV};
   const totals = { tests: 0, passed: 0, failed: 0, skipped: 0 };
   async function* countTestFiles() {
     for await (const event of source) {
@@ -21,35 +24,36 @@ export default async function* report(source) {
     }
   }
   yield* tap(countTestFiles());
-  yield \`${NODE_TEST_EVIDENCE_MARKER} \${totals.tests} \${totals.passed} \${totals.failed} \${totals.skipped}\\n\`;
+  if (executionId) {
+    yield ${JSON.stringify(MARKER)} + JSON.stringify({ executionId, reportId: randomUUID(), ...totals }) + "\\n";
+  }
 }
 `;
 
 export const nodeTestOutput: LanguageTestOutput = {
   id: 'node',
-  detectFirst: true,
-  parseCounts(out) {
-    let matched = false;
-    let discovered = 0, passed = 0, failed = 0, skipped = 0;
-    const summary = new RegExp(`^${NODE_TEST_EVIDENCE_MARKER} (\\d+) (\\d+) (\\d+) (\\d+)\\r?$`, 'gm');
-    for (const match of out.matchAll(summary)) {
-      const tests = Number(match[1]);
-      const ok = Number(match[2]);
-      const errors = Number(match[3]);
-      const ignored = Number(match[4]);
-      if (![tests, ok, errors, ignored].every(Number.isSafeInteger) || tests !== ok + errors + ignored) continue;
-      matched = true;
-      discovered += tests;
-      passed += ok;
-      failed += errors;
-      skipped += ignored;
+  reportInstructions: `Run Node with the scaffolded ${NODE_TEST_REPORTER_PATH} reporter and preserve its stdout.`,
+  parseReport([stdout], executionId) {
+    let testsDiscovered = 0, testsPassed = 0, testsFailed = 0, testsSkipped = 0;
+    const seen = new Set<string>();
+    for (const line of stdout?.split(/\r?\n/) ?? []) {
+      if (!line.startsWith(MARKER)) continue;
+      const report = JSON.parse(line.slice(MARKER.length)) as Record<string, unknown> | null;
+      if (!report || report['executionId'] !== executionId) return undefined;
+      const { reportId, tests, passed, failed, skipped } = report;
+      if (typeof reportId !== 'string' || !reportId || seen.has(reportId)
+          || !isCount(tests) || !isCount(passed) || !isCount(failed) || !isCount(skipped)
+          || tests !== passed + failed + skipped) return undefined;
+      seen.add(reportId);
+      testsDiscovered += tests;
+      testsPassed += passed;
+      testsFailed += failed;
+      testsSkipped += skipped;
     }
-    if (matched) {
-      return { testsDiscovered: discovered, testsPassed: passed, testsFailed: failed, testsSkipped: skipped };
-    }
-    // Native aggregate counters can credit files that never registered a test.
-    return /^TAP version 13\r?$/m.test(out)
-      || /^\u2139 tests \d+\r?\n\u2139 suites \d+\r?\n\u2139 pass \d+\r?\n\u2139 fail \d+\r?\n\u2139 cancelled \d+\r?\n\u2139 skipped \d+\r?\n\u2139 todo \d+\r?$/m.test(out)
-      ? { testsDiscovered: 0, testsPassed: 0, testsFailed: 0, testsSkipped: 0 } : undefined;
+    return seen.size ? { testsDiscovered, testsPassed, testsFailed, testsSkipped } : undefined;
   },
 };
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}

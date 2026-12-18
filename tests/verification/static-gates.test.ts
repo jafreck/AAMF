@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
 import {
   classifyUnifiedDiff,
+  externalDepsGuardGate,
   ownedPathGuardGate,
   prohibitedDepsGate,
   stubAndFfiPolicyGate,
@@ -269,11 +270,39 @@ describe('prohibitedDepsGate', () => {
       languagePack: TS_PACK,
       manifests: [
         { path: 'tsconfig.json', content: '{"compilerOptions":{"types":["legacy"]}}' },
-        { path: 'package.json', content: '{"devDependencies":{"legacy":"1"}}' },
-        { path: 'malformed.json', content: '{"dependencies":{"legacy":' },
+        { path: 'package.json', content: '{"description":"legacy","devDependencies":{"alias":"npm:legacy@1"}}' },
+        { path: 'sub/package.json', content: '{"dependencies":{"legacy":' },
       ],
     });
-    expect(result.findings.map((finding) => finding.filePath)).toEqual(['package.json', 'malformed.json']);
+    expect(result.findings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ filePath: 'package.json', category: 'prohibited-dependency' }),
+      expect.objectContaining({ filePath: 'sub/package.json', category: 'manifest-dependency-evidence-unavailable' }),
+    ]));
+    expect(result.findings).toHaveLength(2);
+  });
+
+  it('finds decoded Cargo and Maven names without mistaking metadata for a declaration', async () => {
+    const res = await prohibitedDepsGate.run({
+      treeOid: TREE_OID,
+      prohibitedDependencies: ['unrelated', 'legacy', 'old-lib'],
+      manifests: [
+        {
+          path: 'Cargo.toml',
+          content: '[package]\ndescription = "unrelated"\n[target.\'cfg(unix)\'.\'dev-dependencies\']\nlegacy_alias = { package = "le\\u0067acy", version = "1" }',
+        },
+        {
+          path: 'pom.xml',
+          content: `<project xmlns="http://maven.apache.org/POM/4.0.0">
+            <artifactId>unrelated</artifactId>
+            <dependencies><dependency><groupId>com.example</groupId><artifactId>old-&#108;ib</artifactId></dependency></dependencies>
+          </project>`,
+        },
+      ],
+    });
+    expect(res.findings.map((finding) => finding.id)).toEqual([
+      'prohibited-dep:Cargo.toml:legacy',
+      'prohibited-dep:pom.xml:old-lib',
+    ]);
   });
   it('detects prohibited dependencies across Cargo.toml, package.json, and .csproj', async () => {
     const res = await prohibitedDepsGate.run({
@@ -319,6 +348,104 @@ describe('prohibitedDepsGate', () => {
 
     expect(res.passed).toBe(true);
     expect(res.findings).toHaveLength(0);
+  });
+});
+
+describe('externalDepsGuardGate', () => {
+  it('fails closed on unsupported or malformed manifests without treating tsconfig as a dependency manifest', async () => {
+    const result = await externalDepsGuardGate.run({
+      treeOid: TREE_OID,
+      allowExternalDependencies: false,
+      manifests: [
+        { path: 'tsconfig.json', content: '{"compilerOptions":{"types":["legacy"]}}' },
+        { path: 'deno.json', content: '{"imports":{"legacy":"npm:legacy@1"}}' },
+        { path: 'package.json', content: '{"dependencies": []}' },
+        { path: 'Cargo.toml', content: '[dependencies]\nserde = { version = "1.0"' },
+        { path: 'go.mod', content: 'module example.com/m\nrequire (\n example.com/u v1.0.0' },
+        { path: 'Core.csproj', content: '<Project><PackageReference Include="$(ComputedRef)" /></Project>' },
+      ],
+    });
+    expect(result.passed).toBe(false);
+    expect(result.findings.map(({ category }) => category)).toEqual(Array(5).fill('manifest-dependency-evidence-unavailable'));
+    expect(result.evidence).toMatchObject({
+      nonDependencyManifests: ['tsconfig.json'],
+      unavailableManifests: ['deno.json', 'package.json', 'Cargo.toml', 'go.mod', 'Core.csproj'].map((path) => ({ path })),
+      violations: 0,
+    });
+  });
+
+  it('uses parsed source kinds and does not mistake aliases or arbitrary strings for local dependencies', async () => {
+    const result = await externalDepsGuardGate.run({
+      treeOid: TREE_OID,
+      allowExternalDependencies: false,
+      workspacePackageNames: ['workspace-js', 'workspace-rs'],
+      manifests: [
+        {
+          path: 'Cargo.toml',
+          content: `[dependencies]
+            workspace-rs = { version = "1", features = ["path = 'not-a-source'"] }
+            local = { "path" = "./local" }
+            [workspace.dependencies]
+            workspace_external = { package = "real-external", version = "2" }`,
+        },
+        {
+          path: 'package.json',
+          content: '{"dependencies":{"workspace-js":"^1.0.0","local":"file:./local","alias":"npm:@scope/actual@2"}}',
+        },
+        {
+          path: 'go.mod',
+          content: `module example.com/m
+            require ( // a block comment is not a dependency
+              "example.com/local" v1.0.0 // indirect
+              example.com/old v1.0.0
+            )
+            replace example.com/local => ./local
+            replace example.com/old v1.0.0 => example.com/actual v1.2.3`,
+        },
+        {
+          path: 'src/Core.csproj',
+          content: `<Project>
+            <PropertyGroup><Example>Unrelated</Example></PropertyGroup>
+            <ItemGroup><PackageReference Include="Pa&#99;kage" /><PackageReference Update="NotADeclaration" /></ItemGroup>
+          </Project>`,
+        },
+      ],
+    });
+    expect(result.findings.map((finding) => finding.id)).toEqual([
+      'external-dep:Cargo.toml:workspace-rs',
+      'external-dep:Cargo.toml:real-external',
+      'external-dep:package.json:@scope/actual',
+      'external-dep:go.mod:example.com/actual',
+      'external-dep:src/Core.csproj:Package',
+    ]);
+  });
+
+  it('only treats relative path dependencies inside the candidate repository as workspace-local', async () => {
+    const result = await externalDepsGuardGate.run({
+      treeOid: TREE_OID,
+      allowExternalDependencies: false,
+      manifests: [
+        {
+          path: 'crates/core/Cargo.toml',
+          content: `[dependencies]
+            local = { path = "../shared" }
+            escape = { path = "../../../outside" }
+            absolute = { path = 'C:\\outside' }`,
+        },
+        {
+          path: 'b/site/package.json',
+          content: '{"dependencies":{"internal":"file:%2e%2e/%2e%2e/shared","escape":"file:%2e%2e/%2e%2e/%2e%2e/outside"}}',
+        },
+        {
+          path: 'modules/go.work',
+          content: 'go 1.24.0\nuse ./local\nuse ../../outside\nreplace example.com/u => /outside\n',
+        },
+      ],
+    });
+    expect(result.findings.map(({ id }) => id.split(':').at(-1))).toEqual([
+      'escape', 'absolute', 'escape', '../../outside', 'example.com/u',
+    ]);
+    expect(result.findings.every(({ message }) => message.includes('path does not resolve inside the candidate repository'))).toBe(true);
   });
 });
 

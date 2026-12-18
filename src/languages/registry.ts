@@ -51,7 +51,7 @@ const BUILT_IN_MANIFEST_WIRING: Readonly<Record<string, LanguageManifestWiringFn
 function appendOfflineToCargoSegment(segment: string): string {
   if (/(?:^|\s)--offline(?:\s|$)/.test(segment)) return segment;
   // Match optional leading env assignments (e.g. `RUSTFLAGS="-D warnings" cargo test ...`)
-  const cargoMatch = /^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(cargo\s+(?:build|test|clippy|check)\b.*)$/.exec(segment);
+  const cargoMatch = /^(\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)*)(cargo\s+(?:\+[\w.-]+\s+)?(?:build|test|clippy|check)\b.*)$/.exec(segment);
   if (!cargoMatch) return segment;
   const prefix = cargoMatch[1]!;
   const cargoCmd = cargoMatch[2]!;

@@ -13,6 +13,7 @@ import { formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../src/ve
 import { recordGateDispositionToLedger, runRecordedGate } from '../../src/verification/workspace/ledger.js';
 import { RunLedger } from '../../src/workspace/run-ledger.js';
 import { GateRunner } from '../../src/verification/gate-runner.js';
+import { cargoTestReport } from '../helpers/test-reports.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
 import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/units/branch.js';
 import { IntegrationCursor, stageInput } from '../../src/pipeline/runtime/context.js';
@@ -127,7 +128,7 @@ describe('shared workspace services', () => {
       projectName: 'verification-service', source: { path: '/source', language: 'c' },
       target: { outputPath: '/target', language: 'rust', commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitTest: 'mock-unit {unit}' } },
     });
-    const sandbox = { confined: true, exec: vi.fn(async () => ({ exitCode: 0, stdout: 'test result: ok. 1 passed', stderr: '', durationMs: 0, timedOut: false })) };
+    const sandbox = { confined: true, exec: vi.fn(async () => ({ exitCode: 0, stdout: cargoTestReport(1), stderr: '', durationMs: 0, timedOut: false })) };
     const service = new VerificationService({ spec, sandbox, languagePack: resolveTargetLanguagePack('rust') });
     const unit = { id: 'u', name: 'Unit', targetPath: 'crates/u', sourceFiles: [], dependsOn: [] };
     const common = { kind: 'test' as const, tier: 2 as const, treeOid: 'tree', worktreePath: '/target', packageName: 'actual-package' };

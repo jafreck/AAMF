@@ -243,7 +243,7 @@ async function runShardedUnitAuditSweepImpl(
             `Audit compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` — shard ${shard.label} on pinned tree ${treeOid}.`,
             `Inspect ONLY files inside \`${unit.targetPath}\` (assigned shard files: ${shard.files.join(', ') || unit.targetPath}).`,
             isReaudit
-              ? 'Re-audit ONLY the frozen finding queue F_0 below. Return one verdict per assigned ID. Cite the exact checked repair file in evidence for confirmed-fixed or invalid. Report a new finding ONLY with a concrete `causedByChange` referencing a file/symbol modified by the resolver.'
+              ? 'Re-audit the frozen finding queue F_0. Return one verdict per assigned ID. Cite the exact checked repair file in evidence. For a newly introduced regression, set `causedByChange` to the exact changed target `filePath` and, when available, the new-side changed `line`. Do not report unrelated observations.'
               : 'Sweep 1: inspect EVERY assigned shard file and list all of them in `coverage.checkedFiles`; report EVERY genuine critical/major defect in this shard together in one complete batch.',
           ].join('\n'),
       ...buildUnitStructuralGuidance(unit),

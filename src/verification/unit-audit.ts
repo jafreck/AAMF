@@ -18,7 +18,6 @@
 
 import { basename, dirname } from 'node:path';
 import type { AuditorOutput } from '../agents/role-schemas.js';
-import { declarationSymbolExtractor, type DeclarationSymbolPack } from '../languages/diff-syntax.js';
 import { isModuleEntryFile, isProtectedManifestFilename } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isManifestPath, type ManifestPack } from '../workspace/manifests.js';
@@ -140,7 +139,6 @@ export function partitionUnitAuditRepairs(
 
 export interface ChangedDiffInfo {
   readonly changedFiles: ReadonlySet<string>;
-  readonly changedSymbolsByFile: ReadonlyMap<string, ReadonlySet<string>>;
   readonly changedLinesByFile: ReadonlyMap<string, readonly (readonly [number, number])[]>;
 }
 
@@ -169,25 +167,22 @@ function patchPath(raw: string, prefix: string): string | undefined {
 }
 
 /**
- * Deterministically parse a unified git diff patch into changed files,
- * changed symbol identifiers (from hunk headers and added/removed declarations),
- * and changed new-file line ranges `[startLine, endLine]` per file.
+ * Parse Git patch paths and new-side added lines; hunk context is not a change.
  */
-export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPack): ChangedDiffInfo {
+export function extractChangedDiffInfo(patch: string): ChangedDiffInfo {
   const changedFiles = new Set<string>();
-  const changedSymbolsByFile = new Map<string, Set<string>>();
-  const rangesMap = new Map<string, Array<readonly [number, number]>>();
+  const rangesMap = new Map<string, Array<[number, number]>>();
   let oldFile: string | undefined;
   let newFile: string | undefined;
-  let oldExtractor: DeclarationSymbolPack['extractDeclarationSymbol'];
-  let newExtractor: DeclarationSymbolPack['extractDeclarationSymbol'];
   let remainingOld = 0;
   let remainingNew = 0;
-  const recordSymbol = (file: string | undefined, symbol: string | undefined) => {
-    if (!file || !symbol) return;
-    const names = changedSymbolsByFile.get(file);
-    if (names) names.add(symbol);
-    else changedSymbolsByFile.set(file, new Set([symbol]));
+  let nextNewLine = 0;
+  const recordAddedLine = (file: string, line: number) => {
+    const ranges = rangesMap.get(file);
+    const last = ranges?.at(-1);
+    if (last && last[1] + 1 === line) last[1] = line;
+    else if (ranges) ranges.push([line, line]);
+    else rangesMap.set(file, [[line, line]]);
   };
 
   for (const line of patch.split(/\r?\n/)) {
@@ -204,30 +199,20 @@ export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPa
     if (hunk) {
       remainingOld = Number(hunk[1] ?? 1);
       remainingNew = Number(hunk[3] ?? 1);
-      oldExtractor = oldFile ? declarationSymbolExtractor(oldFile, pack) : undefined;
-      newExtractor = newFile ? declarationSymbolExtractor(newFile, pack) : undefined;
-      const currentFile = newFile ?? oldFile;
-      if (currentFile) {
-        const start = Number(hunk[2]);
-        const end = remainingNew > 0 ? start + remainingNew - 1 : start;
-        const list = rangesMap.get(currentFile);
-        if (list) list.push([start, end]);
-        else rangesMap.set(currentFile, [[start, end]]);
-      }
-      const contextExtractor = oldFile ? oldExtractor : newExtractor;
-      recordSymbol(oldFile ?? newFile, contextExtractor?.(hunk[4]!.trim()));
+      nextNewLine = Number(hunk[2]);
       continue;
     }
     if (remainingOld > 0 || remainingNew > 0) {
       if (line.startsWith('-') && remainingOld > 0) {
         remainingOld--;
-        recordSymbol(oldFile, oldExtractor?.(line.slice(1)));
       } else if (line.startsWith('+') && remainingNew > 0) {
         remainingNew--;
-        recordSymbol(newFile, newExtractor?.(line.slice(1)));
+        if (newFile) recordAddedLine(newFile, nextNewLine);
+        nextNewLine++;
       } else if (line.startsWith(' ')) {
         remainingOld--;
         remainingNew--;
+        nextNewLine++;
       }
       continue;
     }
@@ -238,37 +223,7 @@ export function extractChangedDiffInfo(patch: string, pack?: DeclarationSymbolPa
     if (file) changedFiles.add(file);
   }
 
-  return { changedFiles, changedSymbolsByFile, changedLinesByFile: rangesMap };
-}
-
-function lineNearChangedHunk(
-  line: number,
-  ranges: readonly (readonly [number, number])[],
-  tolerance = 25,
-): boolean {
-  return ranges.some(([start, end]) => line >= start - tolerance && line <= end + tolerance);
-}
-
-function linkContainsSymbol(link: string, symbol: string): boolean {
-  if (symbol.length < 2) return false;
-  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?:^|[^A-Za-z0-9_])${escaped}(?:$|[^A-Za-z0-9_])`).test(link);
-}
-
-function matchesChangedSymbol(
-  link: string, changedFiles: ReadonlySet<string>, symbolsByFile: ReadonlyMap<string, ReadonlySet<string>>,
-): boolean {
-  const qualifier = /^(.+?)(?:::|#)(.+)$/.exec(link);
-  if (qualifier) {
-    const path = normalizeRelPath(qualifier[1]!);
-    if (changedFiles.has(path) || /[/.]/.test(path)) {
-      const candidates = changedFiles.has(path) ? [path] : [...changedFiles].filter((file) => file.endsWith(`/${path}`));
-      const names = candidates.length === 1 ? symbolsByFile.get(candidates[0]!) : undefined;
-      return names !== undefined && [...names].some((name) => linkContainsSymbol(qualifier[2]!, name));
-    }
-  }
-  const files = [...symbolsByFile.values()].filter((names) => [...names].some((name) => linkContainsSymbol(link, name)));
-  return files.length === 1;
+  return { changedFiles, changedLinesByFile: rangesMap };
 }
 
 function isPathInsideUnit(filePath: string, unitTargetPath: string): boolean {
@@ -419,22 +374,17 @@ export function routeAuditFindings(
 /**
  * Host-enforced causal re-audit filter:
  * - Any finding whose `id` is in the frozen Sweep 1 queue `F_0` is retained.
- * - Any NEW finding (not in `F_0`) is retained ONLY if it supplies a concrete
- *   `causedByChange` link referencing a symbol or file/hunk actually modified by
- *   the retry/resolver diff — never via a bare non-empty string on a modified file.
- * - Unlinked pre-existing findings surfaced on re-audit are mechanically dropped.
+ * - Verify references to the exact changed path and, when cited, changed line.
+ * - Missing evidence cannot silently dismiss a blocking finding.
  */
 export function filterCausalReauditFindings(
   findings: readonly GateFinding[],
   frozenQueueIds: ReadonlySet<string>,
   resolverChangedFiles: ReadonlySet<string>,
-  diffInfo?: Pick<ChangedDiffInfo, 'changedSymbolsByFile' | 'changedLinesByFile'>,
+  diffInfo?: Pick<ChangedDiffInfo, 'changedLinesByFile'>,
 ): CausalReauditFilterResult {
-  const changedLinesByFile = diffInfo?.changedLinesByFile;
-  const normalizedChanged = new Set([...resolverChangedFiles].map(normalizeRelPath));
   const retainedFindings: GateFinding[] = [];
   const droppedUnlinkedFindings: GateFinding[] = [];
-  const hasDiffLineEvidence = changedLinesByFile !== undefined && changedLinesByFile.size > 0;
 
   for (const finding of findings) {
     if (frozenQueueIds.has(finding.id)) {
@@ -442,52 +392,17 @@ export function filterCausalReauditFindings(
       continue;
     }
 
-    const link = finding.causedByChange?.trim();
-    if (!link) {
-      droppedUnlinkedFindings.push(finding);
-      continue;
-    }
-
-    const linkNorm = normalizeRelPath(link);
-    const rawPathPart = link.split('::')[0]!.split('#')[0]!.replace(/:\d+.*$/, '').trim();
-    const linkPathPart = rawPathPart.length > 0 ? normalizeRelPath(rawPathPart) : '';
-    const hasValidPathPart = linkPathPart.length > 0 && linkPathPart !== '.';
-    const matchesSymbol = diffInfo && matchesChangedSymbol(link, normalizedChanged, diffInfo.changedSymbolsByFile);
-    const matchesFileLink = [...normalizedChanged].some((changed) => {
-      const changedBase = changed.split('/').pop() ?? changed;
-      return (
-        linkNorm === changed
-        || linkNorm.startsWith(`${changed}::`)
-        || linkNorm.startsWith(`${changed}#`)
-        || linkNorm.startsWith(`${changed}:`)
-        || linkNorm.includes(`/${changed}`)
-        || (hasValidPathPart && (changed === linkPathPart || changed.endsWith(`/${linkPathPart}`)))
-        || (hasValidPathPart && linkPathPart === changedBase && link.includes('::'))
-      );
-    });
-
-    if (matchesSymbol) {
+    const link = finding.causedByChange;
+    if (link && resolverChangedFiles.has(link.filePath)
+      && (link.line === undefined || diffInfo?.changedLinesByFile.get(link.filePath)
+        ?.some(([start, end]) => link.line! >= start && link.line! <= end))) {
       retainedFindings.push(finding);
-      continue;
-    }
-
-    if (!matchesFileLink) {
+    } else if (isBlockingFinding(finding)) {
+      const { causedByChange: _unverified, ...rest } = finding;
+      retainedFindings.push({ ...rest, message: `Unverified causal evidence: ${finding.message}` });
+    } else {
       droppedUnlinkedFindings.push(finding);
-      continue;
     }
-    if (!hasDiffLineEvidence) {
-      retainedFindings.push(finding);
-      continue;
-    }
-
-    const ranges = finding.filePath !== undefined
-      ? changedLinesByFile.get(normalizeRelPath(finding.filePath))
-      : undefined;
-    // Cross-file or unlocated findings with diff evidence still require a symbol/hunk qualifier.
-    const linkedToChange = ranges && ranges.length > 0 && finding.line !== undefined
-      ? lineNearChangedHunk(finding.line, ranges)
-      : link.includes('::') || link.includes('#') || /:\d+/.test(link);
-    (linkedToChange ? retainedFindings : droppedUnlinkedFindings).push(finding);
   }
 
   return { retainedFindings, droppedUnlinkedFindings };

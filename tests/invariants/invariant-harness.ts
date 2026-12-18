@@ -30,6 +30,7 @@ import {
 import type { WorkspaceGitRepo } from '../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../helpers/memory-workspace-fs.js';
+import { writeVitestTestReport } from '../helpers/test-reports.js';
 
 export interface SourceFileSpec {
   readonly path: string;
@@ -246,7 +247,8 @@ export function createInvariantSandbox(behavior: SandboxBehavior): SandboxExecut
       }
 
       if (req.command.includes('mock-test')) {
-        return { exitCode: 0, stdout: ' Tests  4 passed (4)\n', stderr: '', durationMs: 1, timedOut: false };
+        await writeVitestTestReport(req.env?.['AAMF_TEST_REPORT_DIR'], 4);
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false };
       }
 
       return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };

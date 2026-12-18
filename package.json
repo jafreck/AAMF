@@ -26,12 +26,14 @@
   },
   "dependencies": {
     "@cadre-dev/framework": "0.11.0",
+    "@iarna/toml": "^2.2.5",
     "@jafreck/lore": "0.8.1",
     "chalk": "^6.0.1",
     "commander": "^15.1.0",
     "date-fns": "^4.4.0",
     "elkjs": "^0.12.2",
     "p-limit": "^7.3.3",
+    "saxes": "^6.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

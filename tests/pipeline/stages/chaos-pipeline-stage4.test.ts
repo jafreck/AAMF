@@ -274,7 +274,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
         evidence: { stderr: 'missing 40 symbols' },
       },
     ]);
-    expect(sigA.signature).not.toBe(sigB.signature);
+    expect(sigA.signature).toBe(sigB.signature);
 
     // 6a: Multi-round iterative convergence (>3 rounds) with:
     // - Open audit-debt fed into Stage 4 resolver prompt
@@ -600,9 +600,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
     }
   });
 
-  it('6c. Stage 4 failure signature normalizes volatile paths/PIDs/timestamps and tolerates multi-step cross-crate repairs', async () => {
+  it('6c. Stage 4 failure signature ignores diagnostic prose and tolerates multi-step cross-crate repairs', async () => {
     const { computeStage4FailureSignature } = await import('../../../src/pipeline/index.js');
-    // 6c: Volatile path/PID/timestamp/duration normalization in computeStage4FailureSignature
+    // Recorded identities, not diagnostic text, determine the failure signature.
     {
       const sigLease1 = computeStage4FailureSignature([
         {
@@ -773,7 +773,11 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           }),
           async (req) => {
             if (req.command === 'verify-oracle') {
-              return { exitCode: 1, stdout: '', stderr: 'permanent link error: capi_export_fn', durationMs: 1, timedOut: false };
+              return {
+                exitCode: 1,
+                stdout: 'AAMF_ORACLE_FINDINGS_V1 {"findings":[{"id":"capi-link","severity":"critical","category":"link","message":"permanent link error: capi_export_fn"}]}',
+                stderr: '', durationMs: 1, timedOut: false,
+              };
             }
             return undefined;
           },

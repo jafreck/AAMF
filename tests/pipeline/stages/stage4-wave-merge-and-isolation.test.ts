@@ -4,7 +4,8 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { AamfRuntime, filterFindingsForCluster, partitionStage4FailureClusters, resolveClusterPathBoundaries } from '../../../src/pipeline/index.js';
 import { isPureTimeoutOracleFailure } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
-import { parseMigrationSpec, type CompilationUnitSpec, type GateResult } from '../../../src/spec/index.js';
+import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding, type GateResult } from '../../../src/spec/index.js';
+import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
 import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
 const { DISK_ROOT, fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-wave-merge-and-isolation');
@@ -45,7 +46,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
     const handler = makeStandardAgentHandler(units, {
       resolver: async (req) => {
         if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
-          if (req.prompt.includes('`alpha`')) {
+          if (req.prompt.includes('`paths:["verification/alpha.json"]`')) {
             // Cluster 1 -> merged cleanly
             await writeTargetFile(
               req.cwd,
@@ -62,7 +63,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
               },
             };
           }
-          if (req.prompt.includes('`beta`')) {
+          if (req.prompt.includes('`paths:["verification/beta.json"]`')) {
             // Cluster 2 -> edits same line in impl_u1.rs -> conflicted on 3-way merge
             await writeTargetFile(
               req.cwd,
@@ -79,7 +80,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
               },
             };
           }
-          if (req.prompt.includes('`gamma`')) {
+          if (req.prompt.includes('`unit:u2`')) {
             // Cluster 3 -> disjoint file but fails deterministic tests -> regressed
             await writeTargetFile(
               req.cwd,
@@ -149,13 +150,14 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       }
       if (req.command === 'verify-oracle') {
         const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-        const failures: string[] = [];
-        if (!u1.includes('ALPHA_FIXED')) failures.push('  [TCL FAIL] alpha1.test (errors=1/2): ! alpha err');
-        if (!u1.includes('BETA_FIXED')) failures.push('  [TCL FAIL] beta1.test (errors=1/2): ! beta err');
-        if (!u1.includes('GAMMA_FIXED')) failures.push('  [TCL FAIL] gamma1.test (errors=1/2): ! gamma err');
-        if (!u1.includes('DELTA_FIXED')) failures.push('  [TCL FAIL] delta1.test (errors=1/2): ! delta err');
+        const failures: GateFinding[] = [];
+        // Alpha and beta have disjoint claims but intentionally edit the same unclaimed file.
+        if (!u1.includes('ALPHA_FIXED')) failures.push(oracleFinding('alpha1', 'verification/alpha.json', 'alpha err'));
+        if (!u1.includes('BETA_FIXED')) failures.push(oracleFinding('beta1', 'verification/beta.json', 'beta err'));
+        if (!u1.includes('GAMMA_FIXED')) failures.push(oracleFinding('gamma1', 'crates/u2/src/impl_u2.rs', 'gamma err'));
+        if (!u1.includes('DELTA_FIXED')) failures.push(oracleFinding('delta1', 'verification/delta.json', 'delta err'));
         if (failures.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: failures.join('\n'), durationMs: 1, timedOut: false };
+          return oracleFailure(failures);
         }
         return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
       }
@@ -210,16 +212,16 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       const outcomes = mergeMeta['outcomes'] as Array<{ label: string; status: string }>;
       expect(outcomes).toHaveLength(4);
       const statusByLabel = new Map(outcomes.map((o) => [o.label, o.status]));
-      expect(statusByLabel.get('alpha')).toBe('merged');
-      expect(statusByLabel.get('beta')).toBe('conflicted');
-      expect(statusByLabel.get('gamma')).toBe('regressed');
-      expect(statusByLabel.get('delta')).toBe('no-edits');
+      expect(statusByLabel.get('paths:["verification/alpha.json"]')).toBe('merged');
+      expect(statusByLabel.get('paths:["verification/beta.json"]')).toBe('conflicted');
+      expect(statusByLabel.get('u2')).toBe('regressed');
+      expect(statusByLabel.get('paths:["verification/delta.json"]')).toBe('no-edits');
     } finally {
       ledger.close();
     }
   });
 
-  it('enforces sibling-unit path isolation, rejects non-conflicting same-file overlaps, and scopes worker prompts to cluster findings', async () => {
+  it('enforces sibling-unit path isolation, merges non-conflicting shared-file edits, and scopes worker prompts to cluster findings', async () => {
     // Unit-level checks for path boundaries & finding filtering
     const sampleUnits: CompilationUnitSpec[] = [
       { id: 'capi', name: 'CAPI', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: ['engine'] },
@@ -403,21 +405,21 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
           const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
           const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
           const shared = await readFile(join(req.cwd, 'shared.txt'), 'utf-8').catch(() => '');
-          const lines: string[] = [];
+          const findings: GateFinding[] = [];
           if (!u1.includes('U1_CLEAN')) {
-            lines.push(
-              '  [ORACLE FAIL] crates/u1/src/impl_u1.rs:1: u1 finding 1',
-              '  [ORACLE FAIL] crates/u1/src/impl_u1.rs:2: u1 finding 2',
+            findings.push(
+              oracleFinding('u1-1', 'crates/u1/src/impl_u1.rs', 'u1 finding 1'),
+              oracleFinding('u1-2', 'crates/u1/src/impl_u1.rs', 'u1 finding 2'),
             );
           }
           if (!u2.includes('U2_CLEAN')) {
-            lines.push('  [ORACLE FAIL] crates/u2/src/impl_u2.rs:1: u2 finding 1');
+            findings.push(oracleFinding('u2-1', 'crates/u2/src/impl_u2.rs', 'u2 finding 1'));
           }
           if (!shared.includes('GAMMA_CLEAN')) {
-            lines.push('  [ORACLE FAIL] gamma.spec: gamma finding 1');
+            findings.push(oracleFinding('gamma-1', 'verification/gamma.json', 'gamma finding 1'));
           }
-          if (lines.length > 0) {
-            return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+          if (findings.length > 0) {
+            return oracleFailure(findings);
           }
           return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
         }
@@ -445,7 +447,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       expect(byLabel.get('u1')?.status).toBe('merged');
       expect(byLabel.get('u2')?.status).toBe('conflicted');
       expect(byLabel.get('u2')?.error).toContain('Out-of-scope sibling path');
-      expect(byLabel.get('gamma')?.status).toBe('merged');
+      expect(byLabel.get('paths:["verification/gamma.json"]')?.status).toBe('merged');
     } finally {
       ledger.close();
     }
@@ -459,11 +461,12 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
       passed: false,
       treeOid: 'a'.repeat(40),
       durationMs: 42_000,
-      findings: [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'timeout' }],
+      findings: [{ id: 'o1', severity: 'critical', category: 'oracle-command-timeout', message: 'timeout' }],
       evidence: { gateKind: 'oracle', stderr: '  [TCL FAIL] sort3.test (errors=1/0): timed out after 40000ms' },
     };
     const mixedGate: GateResult = {
       ...pureTimeoutGate,
+      findings: [...pureTimeoutGate.findings, { id: 'mismatch', severity: 'critical', category: 'oracle', message: 'mismatch' }],
       evidence: {
         gateKind: 'oracle',
         stderr: [
@@ -474,6 +477,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
     };
     expect(isPureTimeoutOracleFailure(pureTimeoutGate)).toBe(true);
     expect(isPureTimeoutOracleFailure(mixedGate)).toBe(false);
+    expect(isPureTimeoutOracleFailure({ ...pureTimeoutGate, findings: [mixedGate.findings[1]!] })).toBe(false);
 
     // Part A: Transient pure-timeout oracle failure recovers via single retry with zero resolver calls
     {
@@ -519,7 +523,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
               stdout: '',
               stderr: '  [TCL FAIL] sort3.test (errors=1/0): timed out after 40000ms',
               durationMs: 100,
-              timedOut: false,
+              timedOut: true,
             };
           }
           return { exitCode: 0, stdout: 'oracle passed on retry\n', stderr: '', durationMs: 100, timedOut: false };
@@ -579,7 +583,7 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
 
       const handler = makeStandardAgentHandler(units, {
         resolver: async (req) => {
-          if (req.prompt.includes('`alpha`')) {
+          if (req.prompt.includes('`unit:u1`')) {
             await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n');
             return { json: { status: 'completed', summary: 'fast cluster 0', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/u1/src/impl_u1.rs'] } };
           }
@@ -606,10 +610,20 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         if (req.command === 'verify-oracle') {
           const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
           const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-          const missing: string[] = [];
-          if (!u1.includes('ALPHA_FIXED')) missing.push('  [TCL FAIL] alpha1.test: a1', '  [TCL FAIL] alpha2.test: a2');
-          if (!u2.includes('BETA_FIXED')) missing.push('  [TCL FAIL] beta1.test: b1', '  [TCL FAIL] beta2.test: b2');
-          if (missing.length > 0) return { exitCode: 1, stdout: '', stderr: missing.join('\n'), durationMs: 1, timedOut: false };
+          const missing: GateFinding[] = [];
+          if (!u1.includes('ALPHA_FIXED')) {
+            missing.push(
+              oracleFinding('alpha1', 'crates/u1/src/impl_u1.rs', 'a1'),
+              oracleFinding('alpha2', 'crates/u1/src/impl_u1.rs', 'a2'),
+            );
+          }
+          if (!u2.includes('BETA_FIXED')) {
+            missing.push(
+              oracleFinding('beta1', 'crates/u2/src/impl_u2.rs', 'b1'),
+              oracleFinding('beta2', 'crates/u2/src/impl_u2.rs', 'b2'),
+            );
+          }
+          if (missing.length > 0) return oracleFailure(missing);
           return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
         }
         return undefined;
@@ -759,19 +773,21 @@ describe('Stage 4: Wave Telemetry Spans, Path Isolation & Pipelined Merges', () 
         if (req.command === 'verify-oracle') {
           const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
           const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-          const lines: string[] = [];
+          const findings: GateFinding[] = [];
           if (!u1.includes('U1_ALL_16_FIXED')) {
             for (let i = 1; i <= 260; i++) {
-              lines.push(`  [ORACLE FAIL] crates/u1/src/impl_u1.rs:${i}: u1 defect #${i} U1_FIX_HINT_${i}`);
+              const path = 'crates/u1/src/impl_u1.rs';
+              findings.push({ ...oracleFinding(`u1-${i}`, path, `u1 defect #${i} U1_FIX_HINT_${i}`), filePath: path, line: i });
             }
           }
           if (!u2.includes('U2_ALL_16_FIXED')) {
             for (let i = 1; i <= 16; i++) {
-              lines.push(`  [ORACLE FAIL] crates/u2/src/impl_u2.rs:${i}: u2 defect #${i} U2_FIX_HINT_${i}`);
+              const path = 'crates/u2/src/impl_u2.rs';
+              findings.push({ ...oracleFinding(`u2-${i}`, path, `u2 defect #${i} U2_FIX_HINT_${i}`), filePath: path, line: i });
             }
           }
-          if (lines.length > 0) {
-            return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+          if (findings.length > 0) {
+            return oracleFailure(findings);
           }
           return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
         }

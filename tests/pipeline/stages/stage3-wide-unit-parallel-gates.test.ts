@@ -8,6 +8,7 @@ import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { FakeWorktreePool } from '../../helpers/fake-git-workspace.js';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, runWideUnitScenario, cleanup } = createStage3Harness('stage3-wide-unit-parallel-gates');
@@ -753,13 +754,13 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
             : { exitCode: 138, stdout: '', stderr: "process didn't exit successfully (signal: 10, SIGBUS)", durationMs: 2, timedOut: false };
         }
         if (bRs.includes('INTRA_LEAF_RACE_B')) {
-          if (isSerial) return { exitCode: 0, stdout: 'test result: ok. 3 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+          if (isSerial) return { exitCode: 0, stdout: cargoTestReport(3), stderr: '', durationMs: 2, timedOut: false };
           return { exitCode: req.command.includes('--lib -- b::') ? 101 : 138, stdout: 'leaf b parallel race failure\n', stderr: 'signal: 10, SIGBUS', durationMs: 2, timedOut: false };
         }
         if (libRs.includes('UNLOCKED_SPINE_WRITE_WATCH') && aRs.includes('CROSS_MODULE_RACE_A') && !isSerial && !isScoped) {
           return { exitCode: 138, stdout: '', stderr: "process didn't exit successfully (signal: 10, SIGBUS)", durationMs: 2, timedOut: false };
         }
-        return { exitCode: 0, stdout: 'test result: ok. 4 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+        return { exitCode: 0, stdout: cargoTestReport(4), stderr: '', durationMs: 2, timedOut: false };
       },
     });
 
@@ -832,7 +833,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
           if (libRs.includes('BASE_LINT_AND_RACE') && (aRs.includes('CROSS_RACE_AND_BASE_LINT') || bRs.includes('CROSS_RACE_AND_OWN_LINT')) && !isProbe) {
             return { exitCode: 138, stdout: '', stderr: 'signal: 10, SIGBUS', durationMs: 2, timedOut: false };
           }
-          return { exitCode: 0, stdout: 'test result: ok. 3 passed; 0 failed; 0 ignored;\n', stderr: '', durationMs: 2, timedOut: false };
+          return { exitCode: 0, stdout: cargoTestReport(3), stderr: '', durationMs: 2, timedOut: false };
         }
         if (req.command.includes('cargo clippy')) {
           if (bRs.includes('CROSS_RACE_AND_OWN_LINT')) {

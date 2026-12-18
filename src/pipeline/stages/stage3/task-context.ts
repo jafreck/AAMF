@@ -11,8 +11,6 @@ import {
   type TaskContextPacket,
 } from '../../../agents/index.js';
 import { normalizeSourcePath, sliceTaskContext } from '../../../analysis/index.js';
-import { isModuleEntryFile } from '../../../languages/metadata.js';
-import type { LanguagePackMetadata } from '../../../languages/types.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import type {
   AuthoredDelta,
@@ -25,7 +23,7 @@ import type {
   TreeOid,
 } from '../../../spec/index.js';
 import { isBlockingFinding } from '../../../verification/index.js';
-import { isPathInsidePrefix } from '../../../workspace/paths.js';
+import { isPathInsidePrefix, normalizeGitPath } from '../../../workspace/paths.js';
 import { readContainedEvidence } from '../../../logging/diagnostic-file.js';
 import { ensureDir } from '../../../util/fs.js';
 import { formatErrorMessage, requireWorkspaceRestore } from '../../../util/error-policy.js';
@@ -126,40 +124,13 @@ export interface PreLaunchWiringHandle {
 export function isUnmergedLeafSelfReference(
   req: ApiChangeRequest,
   allowedWritePaths: readonly string[],
-  pack: LanguagePackMetadata,
 ): string | undefined {
-  const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  for (const rawPath of allowedWritePaths) {
-    const np = normPath(rawPath);
-    const file = basename(np);
-    const stem = file.slice(0, file.length - extname(file).length);
-    if (!file || !stem) continue;
-
-    const pathRe = new RegExp(`(?:^|[^A-Za-z0-9_./-])${esc(np)}(?:$|[^A-Za-z0-9_./-])`);
-    if (pathRe.test(req.proposedApi)) {
-      return `Step B local spine request referenced the requesting leaf's own unmerged file "${np}" in proposedApi. Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
+  for (const path of req.referencedTargetPaths ?? []) {
+    if (path === '.' || normalizeGitPath(path) !== path) {
+      return `Step B local spine request included a noncanonical target path "${path}".`;
     }
-    const directionalWireFileRe = new RegExp(
-      `\\b(?:wire|wiring|import|re-?export|register|include|declare)\\b[^\\n]{0,40}${esc(np)}(?:$|[^A-Za-z0-9_./-])`,
-      'i',
-    );
-    if (directionalWireFileRe.test(req.reason)) {
-      return `Step B local spine request asked the spine to wire/import the requesting leaf's own unmerged file "${np}". Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
-    }
-    if (!isModuleEntryFile(file, pack) && stem.length >= 2) {
-      const codeImportRe = pack.moduleReferencePattern?.(esc(stem));
-      if (codeImportRe && (codeImportRe.test(req.proposedApi) || codeImportRe.test(req.reason))) {
-        return `Step B local spine request asked the spine to import/wire the requesting leaf's own unmerged module "${stem}" ("${np}"). Keep spine requests strictly limited to shared spine types, traits, helpers, or visibility.`;
-      }
-      if (file.includes('.')) {
-        const directionalWireBaseRe = new RegExp(
-          `\\b(?:wire|wiring|import|re-?export|register|include|declare)\\b[^\\n]{0,40}(?:^|[^A-Za-z0-9_./-])${esc(file)}(?:$|[^A-Za-z0-9_./-])`,
-          'i',
-        );
-        if (directionalWireBaseRe.test(req.reason)) {
-          return `Step B local spine request asked the spine to wire/import the requesting leaf's own unmerged file "${np}". Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
-        }
-      }
+    if (allowedWritePaths.some((owned) => isPathInsidePrefix(path, owned))) {
+      return `Step B local spine request referenced the requesting leaf's own unmerged file "${path}". Leaf files do not exist in the spine checkout yet; final leaf-to-spine wiring happens in Step C.`;
     }
   }
   return undefined;

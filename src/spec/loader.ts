@@ -19,7 +19,7 @@ import {
   type TargetCommands,
 } from './schema.js';
 
-const COMMAND_KEYS = ['build', 'test', 'unitBuild', 'unitTest', 'unitBoundaryCheck', 'lint', 'format'] as const;
+const COMMAND_KEYS = ['build', 'test', 'testRunner', 'unitBuild', 'unitTest', 'unitTestRunner', 'unitBoundaryCheck', 'lint', 'format'] as const;
 
 /**
  * Fill omitted command fields from the resolved Language Pack's `defaultCommands`

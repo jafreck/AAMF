@@ -1,8 +1,8 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
 import { AamfRuntime, areDeterministicGatesPassing, buildStage4FailureManifestJson, formatStage4FailureSummaryMarkdown, partitionStage4FailureClusters } from '../../../src/pipeline/index.js';
-import { deriveGenericFamilyStem } from '../../../src/verification/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateResult } from '../../../src/spec/index.js';
 import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
@@ -13,18 +13,7 @@ afterAll(async () => {
 });
 
 describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', () => {
-  it('derives generic subsystem/family stems without domain hardcoding', () => {
-    expect(deriveGenericFamilyStem('alter2.test')).toBe('alter');
-    expect(deriveGenericFamilyStem('fts3aa.test')).toBe('fts3');
-    expect(deriveGenericFamilyStem('fts5simple.test')).toBe('fts5');
-    expect(deriveGenericFamilyStem('window1.test')).toBe('window');
-    expect(deriveGenericFamilyStem('json101.test')).toBe('json');
-    expect(deriveGenericFamilyStem('crates/parser/src/expr.rs')).toBe('parser');
-    expect(deriveGenericFamilyStem('test_lexer_numbers.py')).toBe('lexer');
-    expect(deriveGenericFamilyStem('http2client_test.go')).toBe('http2');
-  });
-
-  it('detects dominant global blockers (>60% same normalized reason) and falls back to serial', () => {
+  it('keeps unscoped findings serial without treating repeated diagnostic prose as a blocker identity', () => {
     const oracleGate: GateResult = {
       gateName: 'verified-oracle',
       tier: 3,
@@ -55,15 +44,15 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
       maxClusters: 3,
     });
     expect(partition.clusters).toEqual([]);
-    expect(partition.fallbackReason).toBe('dominant-global-blocker');
-    expect(partition.dominantBlocker?.count).toBe(4);
-    expect(partition.dominantBlocker?.ratio).toBeCloseTo(0.8, 2);
+    expect(partition.fallbackReason).toBe('unscoped-finding');
+    expect(partition.totalItems).toBe(1);
 
     const md = formatStage4FailureSummaryMarkdown(partition, [oracleGate]);
-    expect(md).toContain('Dominant global blocker detected');
+    expect(md).toContain('**unscoped** (1): o1');
+    expect(md).not.toContain('Dominant global blocker');
   });
 
-  it('canonicalizes detailed and overflow timeout reasons so 45/45 timeouts across 5 families trigger dominant-global-blocker serial fallback', () => {
+  it('does not turn detailed or overflow timeout prose into findings', () => {
     const familyNames = ['alpha', 'beta', 'gamma', 'delta', 'epsilon'];
     const detailedLines: string[] = [];
     const overflowSubjects: string[] = [];
@@ -99,19 +88,13 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
       results: [oracleGate],
       maxClusters: 4,
     });
-    expect(partition.totalItems).toBe(45);
-    expect(partition.families).toHaveLength(5);
+    expect(partition.totalItems).toBe(1);
+    expect(partition.families).toHaveLength(1);
     expect(partition.clusters).toEqual([]);
-    expect(partition.fallbackReason).toBe('dominant-global-blocker');
-    expect(partition.dominantBlocker).toEqual({
-      reason: 'timed out',
-      count: 45,
-      totalReasoned: 45,
-      ratio: 1,
-    });
+    expect(partition.fallbackReason).toBe('unscoped-finding');
   });
 
-  it('unifies btree.test and btree01.test..btree03.test into a single unit:btree family when unit id "btree" exists', () => {
+  it('groups structured findings by the owner of the repair path', () => {
     const units: CompilationUnitSpec[] = [
       { id: 'btree', name: 'BTree', targetPath: 'crates/btree', sourceFiles: ['src/btree.c'], dependsOn: [] },
     ];
@@ -121,7 +104,9 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
       passed: false,
       treeOid: 'e'.repeat(40),
       durationMs: 12,
-      findings: [{ id: 'o-btree', severity: 'critical', category: 'oracle', message: 'btree failures' }],
+      findings: Array.from({ length: 4 }, (_, n) => ({
+        id: `o-btree-${n}`, severity: 'critical', category: 'oracle', message: 'mismatch', repairPaths: [`crates/btree/src/f${n}.rs`],
+      })),
       evidence: {
         gateKind: 'oracle',
         stderr: [
@@ -148,19 +133,21 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
   });
 
   it('falls back to serial when fewer than 4 items, fewer than 2 families, or width < 2', () => {
-    const makeGate = (stderr: string): GateResult => ({
+    const makeGate = (paths: readonly string[]): GateResult => ({
       gateName: 'verified-oracle',
       tier: 3,
       passed: false,
       treeOid: 'b'.repeat(40),
       durationMs: 5,
-      findings: [{ id: 'f1', severity: 'critical', category: 'oracle', message: 'failed' }],
-      evidence: { gateKind: 'oracle', stderr },
+      findings: paths.map((path, n) => ({
+        id: `f-${n}`, severity: 'critical', category: 'oracle', message: 'failed', repairPaths: [path],
+      })),
+      evidence: { gateKind: 'oracle' },
     });
 
     const tooFew = partitionStage4FailureClusters({
       results: [
-        makeGate('[TEST FAIL] alpha1.test: mismatch A\n[TEST FAIL] beta1.test: mismatch B\n[TEST FAIL] gamma1.test: mismatch C'),
+        makeGate(['alpha.rs', 'beta.rs', 'gamma.rs']),
       ],
       maxClusters: 3,
     });
@@ -169,12 +156,7 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
 
     const oneFamily = partitionStage4FailureClusters({
       results: [
-        makeGate([
-          '[TEST FAIL] parser1.test: bad token 1',
-          '[TEST FAIL] parser2.test: bad token 2',
-          '[TEST FAIL] parser3.test: bad token 3',
-          '[TEST FAIL] parser4.test: bad token 4',
-        ].join('\n')),
+        makeGate(['parser.rs', 'parser.rs', 'parser.rs', 'parser.rs']),
       ],
       maxClusters: 3,
     });
@@ -183,12 +165,7 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
 
     const widthOne = partitionStage4FailureClusters({
       results: [
-        makeGate([
-          'FAILED alpha_a.spec: err a',
-          'FAILED alpha_b.spec: err b',
-          'FAILED beta_a.spec: err c',
-          'FAILED beta_b.spec: err d',
-        ].join('\n')),
+        makeGate(['alpha.rs', 'alpha.rs', 'beta.rs', 'beta.rs']),
       ],
       maxClusters: 1,
     });
@@ -196,7 +173,7 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
     expect(widthOne.fallbackReason).toBe('width-below-two');
   });
 
-  it('partitions multi-family failures (including overflow grouped lists) into balanced disjoint clusters', () => {
+  it('partitions explicit disjoint footprints without counting extra failures mentioned in logs', () => {
     const units: CompilationUnitSpec[] = [
       { id: 'parser', name: 'Parser', targetPath: 'crates/parser', sourceFiles: ['src/p.c'], dependsOn: [] },
       { id: 'storage', name: 'Storage', targetPath: 'crates/storage', sourceFiles: ['src/s.c'], dependsOn: [] },
@@ -207,7 +184,10 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
       passed: false,
       treeOid: 'c'.repeat(40),
       durationMs: 20,
-      findings: [{ id: 'o1', severity: 'critical', category: 'oracle', message: 'multi-family diff' }],
+      findings: ['parser', 'storage'].flatMap((unit) => [0, 1].map((n) => ({
+        id: `${unit}-${n}`, severity: 'critical' as const, category: 'oracle', message: 'same diagnostic wording',
+        repairPaths: [`crates/${unit}/src/f${n}.rs`],
+      }))),
       evidence: {
         gateKind: 'oracle',
         stderr: [
@@ -231,9 +211,8 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
     });
 
     expect(partition.fallbackReason).toBeUndefined();
-    expect(partition.clusters).toHaveLength(3);
-    // Overflow subjects fts5ab.test, fts5ac.test, window2.test were captured without distorting global blocker
-    expect(partition.totalItems).toBe(9);
+    expect(partition.clusters).toHaveLength(2);
+    expect(partition.totalItems).toBe(4);
     // Clusters are strictly disjoint by family
     const seenFamilies = new Set<string>();
     for (const c of partition.clusters) {
@@ -244,13 +223,13 @@ describe('Stage 4: Failure Clustering, Manifest Formatting & Serial Fallback', (
       }
     }
     expect(seenFamilies.has('unit:storage')).toBe(true);
-    expect(seenFamilies.has('fts5')).toBe(true);
+    expect(seenFamilies.has('unit:parser')).toBe(true);
 
     const md = formatStage4FailureSummaryMarkdown(partition, [oracleGate]);
     expect(md).toContain('## Failures by Family');
     expect(md).toContain('## Planned Parallel Wave Clusters');
     const json = buildStage4FailureManifestJson(partition, [oracleGate]);
-    expect(json['totalItems']).toBe(9);
+    expect(json['totalItems']).toBe(4);
     expect(Array.isArray(json['clusters'])).toBe(true);
   });
 
@@ -460,18 +439,12 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
         return { exitCode: 1, stdout: '', stderr: 'error[E0425]: cannot find value `x`', durationMs: 1, timedOut: false };
       }
       if (req.command === 'verify-oracle' && !fixed) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: [
-            '  [TCL FAIL] alpha1.test (errors=1/2): ! alpha-1.1 failed',
-            '  [TCL FAIL] alpha2.test (errors=1/2): ! alpha-2.1 failed',
-            '  [TCL FAIL] beta1.test (errors=1/2): ! beta-1.1 failed',
-            '  [TCL FAIL] beta2.test (errors=1/2): ! beta-2.1 failed',
-          ].join('\n'),
-          durationMs: 1,
-          timedOut: false,
-        };
+        return oracleFailure([
+          oracleFinding('alpha1', 'verification/alpha.json', 'alpha-1.1 failed'),
+          oracleFinding('alpha2', 'verification/alpha.json', 'alpha-2.1 failed'),
+          oracleFinding('beta1', 'verification/beta.json', 'beta-1.1 failed'),
+          oracleFinding('beta2', 'verification/beta.json', 'beta-2.1 failed'),
+        ]);
       }
       return undefined;
     });
@@ -603,13 +576,7 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       if (req.command === 'verify-oracle') {
         const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
         if (!u1.includes('SINGLE_ORACLE_FIXED')) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: '  [TCL FAIL] sort3.test (errors=1/1): ! sort3-1.1 wrong order',
-            durationMs: 1,
-            timedOut: false,
-          };
+          return oracleFailure([oracleFinding('sort3', 'crates/u1/src/impl_u1.rs', 'sort3-1.1 wrong order')]);
         }
         return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
       }

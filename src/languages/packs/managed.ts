@@ -1,6 +1,5 @@
 import type { LanguagePackMetadata } from '../types.js';
 import { managedApiSyntax, preprocessorDirective } from '../api-syntax.js';
-import { managedDeclarationSymbol, sourceSymbolTerms } from '../symbol-patterns.js';
 import { dotnetTestOutput } from '../test-reporters.js';
 
 /** Managed-runtime and functional built-in Language Pack metadata (C#, Java, Kotlin, Scala, Elixir, Haskell, Dart). */
@@ -8,15 +7,11 @@ export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
   {
     id: 'csharp',
     apiSyntax: managedApiSyntax,
-    extractDeclarationSymbol: managedDeclarationSymbol,
     buildProfileDirective: preprocessorDirective,
     testOutputs: [dotnetTestOutput],
+    defaultTestRunner: 'dotnet',
     testPathPatterns: [/Tests?\.cs$/],
     lintSuppression: /^\s*#pragma\s+warning\s+disable\b/i,
-    riskSyntax: {
-      ffiContext: /\b(?:HRESULT|GUID|IUnknown)\b/,
-      concurrencyUnsafeOrPlatform: /\b(?:unsafe\b|DllImport\b|LibraryImport\b|Marshal\.)/,
-    },
     aliases: ['c#', 'cs'],
     sourceExtension: '.cs',
     usesSrcSubdir: false,
@@ -80,8 +75,6 @@ publish/`,
       lockfiles: ['packages.lock.json', 'Directory.Packages.props'],
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [sourceSymbolTerms('async', 'await', 'unsafe', 'extern', 'volatile', 'Thread',
-        'Mutex', 'Semaphore', 'Interlocked', 'DllImport', 'LibraryImport')],
       stubPatterns: [
         '\\bthrow\\s+new\\s+NotImplementedException\\b',
       ],
@@ -96,7 +89,6 @@ publish/`,
   {
     id: 'java',
     apiSyntax: managedApiSyntax,
-    extractDeclarationSymbol: managedDeclarationSymbol,
     testPathPatterns: [/Tests?\.java$/],
     aliases: [],
     sourceExtension: '.java',
@@ -160,8 +152,6 @@ release.properties
       unitTest: 'mvn -B -pl {unit} test',
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [sourceSymbolTerms('synchronized', 'volatile', 'Thread', 'Executor',
-        'Semaphore', 'concurrent', 'Unsafe')],
       stubPatterns: [
         '\\bthrow\\s+new\\s+UnsupportedOperationException\\b',
       ],
@@ -220,7 +210,6 @@ out/
       unitTest: './gradlew :{unit}:test',
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [sourceSymbolTerms('suspend', 'CoroutineScope', 'Mutex', 'withContext', 'launch', 'async', 'await')],
       stubPatterns: [
         '\\bTODO\\s*\\(',
       ],

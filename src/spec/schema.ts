@@ -78,8 +78,12 @@ export type SourceSpec = z.infer<typeof SourceSpecSchema>;
 export const TargetCommandsSchema = z.object({
   build: z.string().min(1).optional(),
   test: z.string().min(1).optional(),
+  /** Explicit structured evidence adapter for the workspace test command. */
+  testRunner: z.string().min(1).optional(),
   unitBuild: z.string().min(1).optional(),
   unitTest: z.string().min(1).optional(),
+  /** Override the workspace adapter for unit-scoped test commands. */
+  unitTestRunner: z.string().min(1).optional(),
   /** Optional deterministic boundary/export verification command run on public-boundary units (supports `{unit}`). */
   unitBoundaryCheck: z.string().min(1).optional(),
   lint: z.string().min(1).optional(),
@@ -408,7 +412,6 @@ const LanguagePolicyRegexSchema = z.string().min(1).refine((value) => {
 export const LanguagePolicyPatternsSchema = z.object({
   stubPatterns: z.array(LanguagePolicyRegexSchema).optional(),
   ffiPatterns: z.array(LanguagePolicyRegexSchema).optional(),
-  sourceConcurrencyPatterns: z.array(LanguagePolicyRegexSchema).optional(),
   prohibitedDepsManifestKey: z.string().min(1).optional(),
 }).strict();
 

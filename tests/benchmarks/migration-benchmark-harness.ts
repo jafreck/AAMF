@@ -36,6 +36,7 @@ import {
 import { RunLedger } from '../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../helpers/memory-workspace-fs.js';
+import { writeVitestTestReport } from '../helpers/test-reports.js';
 
 export interface BenchmarkSourceFile {
   readonly path: string;
@@ -478,9 +479,10 @@ function createBenchmarkSandbox(
       }
 
       if (req.command.includes('mock-test')) {
+        await writeVitestTestReport(req.env?.['AAMF_TEST_REPORT_DIR'], 6);
         const elapsed = Math.max(1, Math.round(performance.now() - start));
         metricsAccumulator.verificationOverheadMs += elapsed;
-        return { exitCode: 0, stdout: ' Tests  6 passed (6)\n', stderr: '', durationMs: elapsed, timedOut: false };
+        return { exitCode: 0, stdout: '', stderr: '', durationMs: elapsed, timedOut: false };
       }
 
       const elapsed = Math.max(1, Math.round(performance.now() - start));

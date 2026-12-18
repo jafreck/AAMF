@@ -5,8 +5,7 @@
 
 import { posix } from 'node:path';
 import { ambiguousMultilineSyntax, isLintSuppression, isTestFilePath, unambiguousLineComment, type DiffSyntaxPack } from '../languages/diff-syntax.js';
-import { resolveManifestFormat } from '../languages/metadata.js';
-import { findManifestDependencyLine } from '../languages/manifest-policy.js';
+import { readManifestDependencyEvidence, resolveLocalManifestDependency } from '../languages/manifest-policy.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isProtectedManifest } from '../workspace/manifests.js';
 import type {
@@ -279,8 +278,36 @@ export interface ProhibitedDepsInput {
   readonly treeOid: string;
   readonly manifests: readonly ManifestFileContent[];
   readonly prohibitedDependencies: readonly string[];
-  readonly languagePack?: Pick<LanguagePackMetadata, 'id' | 'policyPatterns' | 'manifestFormats'>;
+  readonly languagePack?: Pick<LanguagePackMetadata, 'manifestFormats'>;
   readonly waivers?: readonly OperatorWaiver[];
+}
+
+function manifestDependencyPolicyInputs(
+  gateName: string, manifests: readonly ManifestFileContent[], languagePack?: Pick<LanguagePackMetadata, 'manifestFormats'>,
+) {
+  const results = manifests.map((manifest) => ({
+    path: normalizeRepoPath(manifest.path),
+    manifestPath: manifest.path,
+    result: readManifestDependencyEvidence(manifest.path, manifest.content, languagePack),
+  }));
+  const available = results.flatMap(({ path, manifestPath, result }) =>
+    result.status === 'available' ? [{ path, manifestPath, dependencies: result.dependencies }] : []);
+  const unavailable = results.flatMap(({ path, result }) => result.status === 'unavailable' ? [{ path, reason: result.reason }] : []);
+  const findings: GateFinding[] = unavailable.map(({ path, reason }) => ({
+    id: `${gateName}:unavailable:${path}`,
+    severity: 'critical',
+    category: 'manifest-dependency-evidence-unavailable',
+    message: `Dependency policy evidence unavailable for manifest '${path}': ${reason}`,
+    filePath: path,
+  }));
+  return {
+    available, findings,
+    evidence: {
+      manifestsScanned: available.length,
+      nonDependencyManifests: results.filter(({ result }) => result.status === 'not-applicable').map(({ path }) => path),
+      unavailableManifests: unavailable,
+    },
+  };
 }
 
 export const prohibitedDepsGate: VerificationGate<ProhibitedDepsInput> = {
@@ -288,24 +315,31 @@ export const prohibitedDepsGate: VerificationGate<ProhibitedDepsInput> = {
   tier: 0,
   async run(input: ProhibitedDepsInput): Promise<GateResult> {
     const start = Date.now();
-    const findings: GateFinding[] = [];
-    for (const manifest of input.manifests) {
-      const normPath = normalizeRepoPath(manifest.path);
+    if (input.prohibitedDependencies.length === 0) {
+      return staticResult('prohibited-deps', input.treeOid, start, [], { enforced: false, manifestsScanned: 0, prohibitedCount: 0 });
+    }
+    const { available, findings, evidence } = manifestDependencyPolicyInputs('prohibited-dep', input.manifests, input.languagePack);
+    for (const { path, dependencies } of available) {
+      const byName = new Map<string, number | undefined>();
+      for (const dependency of dependencies) {
+        for (const name of [dependency.name, ...(dependency.aliases ?? [])]) byName.set(name.toLowerCase(), dependency.line);
+      }
       for (const dep of input.prohibitedDependencies) {
-        const line = findManifestDependencyLine(normPath, manifest.content, dep, input.languagePack);
-        if (line === undefined || hasMatchingWaiver(input.waivers, [dep, `dep:${dep}`, `${normPath}:${dep}`])) continue;
+        const key = dep.toLowerCase();
+        if (!byName.has(key) || hasMatchingWaiver(input.waivers, [dep, `dep:${dep}`, `${path}:${dep}`])) continue;
+        const line = byName.get(key);
         findings.push({
-          id: `prohibited-dep:${normPath}:${dep}`,
+          id: `prohibited-dep:${path}:${dep}`,
           severity: 'critical',
           category: 'prohibited-dependency',
-          message: `Prohibited dependency '${dep}' found in manifest '${normPath}'`,
-          filePath: normPath,
-          line,
-          suggestedFix: `Remove '${dep}' from '${normPath}' or use an allowed native implementation`,
+          message: `Prohibited dependency '${dep}' found in manifest '${path}'`,
+          filePath: path,
+          ...(line !== undefined ? { line } : {}),
+          suggestedFix: `Remove '${dep}' from '${path}' or use an allowed native implementation`,
         });
       }
     }
-    return staticResult('prohibited-deps', input.treeOid, start, findings, { manifestsScanned: input.manifests.length, prohibitedCount: input.prohibitedDependencies.length });
+    return staticResult('prohibited-deps', input.treeOid, start, findings, { ...evidence, enforced: true, prohibitedCount: input.prohibitedDependencies.length });
   },
 };
 
@@ -458,22 +492,21 @@ export const externalDepsGuardGate: VerificationGate<ExternalDepsGuardInput> = {
     if (input.allowExternalDependencies) {
       return staticResult('external-deps-guard', input.treeOid, start, [], {
         enforced: false,
-        manifestsScanned: input.manifests.length,
+        manifestsScanned: 0,
       });
     }
 
-    const allowedSet = new Set(
-      [...(input.allowedDependencies ?? []), ...(input.workspacePackageNames ?? [])].map((d) =>
-        d.toLowerCase(),
-      ),
-    );
-    const findings: GateFinding[] = [];
+    const allowedSet = new Set((input.allowedDependencies ?? []).map((name) => name.toLowerCase()));
+    const workspaceNames = new Set((input.workspacePackageNames ?? []).map((name) => name.toLowerCase()));
+    const { available, findings, evidence } = manifestDependencyPolicyInputs('external-dep', input.manifests, input.languagePack);
+    let violations = 0;
 
-    for (const manifest of input.manifests) {
-      const normPath = normalizeRepoPath(manifest.path);
-      const format = resolveManifestFormat(normPath, input.languagePack);
-      for (const dep of format?.externalDependencies?.(manifest.content) ?? []) {
-        if (allowedSet.has(dep.name.toLowerCase())) continue;
+    for (const { path, manifestPath, dependencies } of available) {
+      const reported = new Set<string>();
+      for (const dep of dependencies) {
+        if (dep.source === 'workspace' || (dep.source === 'local' && resolveLocalManifestDependency(manifestPath, dep.localPath) !== undefined)) continue;
+        const name = dep.name.toLowerCase();
+        if (allowedSet.has(name) || reported.has(name) || (dep.source === 'workspace-candidate' && workspaceNames.has(name))) continue;
         if (
           hasMatchingWaiver(input.waivers, [
             dep.name,
@@ -484,22 +517,24 @@ export const externalDepsGuardGate: VerificationGate<ExternalDepsGuardInput> = {
         ) {
           continue;
         }
+        reported.add(name);
+        violations++;
         findings.push({
-          id: `external-dep:${normPath}:${dep.name}`,
+          id: `external-dep:${path}:${dep.name}`,
           severity: 'critical',
           category: 'external-dependency-forbidden',
-          message: `External non-workspace dependency '${dep.name}' in '${normPath}' is forbidden by policy.allowExternalDependencies=false (${dep.detail})`,
-          filePath: normPath,
+          message: `External non-workspace dependency '${dep.name}' in '${path}' is forbidden by policy.allowExternalDependencies=false (${dep.detail}${dep.source === 'local' ? '; path does not resolve inside the candidate repository' : ''})`,
+          filePath: path,
           ...(dep.line !== undefined ? { line: dep.line } : {}),
-          suggestedFix: `Remove external dependency '${dep.name}' from '${normPath}' and use the standard library or a workspace-local dependency instead.`,
+          suggestedFix: `Remove external dependency '${dep.name}' from '${path}' and use the standard library or a workspace-local dependency instead.`,
         });
       }
     }
 
     return staticResult('external-deps-guard', input.treeOid, start, findings, {
+      ...evidence,
       enforced: true,
-      manifestsScanned: input.manifests.length,
-      violations: findings.length,
+      violations,
     });
   },
 };

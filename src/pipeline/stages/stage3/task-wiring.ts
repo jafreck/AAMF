@@ -4,7 +4,7 @@ import type { DeclarativeWiringDelta, GateResult } from '../../../spec/index.js'
 import type { GateRunner } from '../../../verification/index.js';
 import { runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
-import { isPathInsidePrefix } from '../../../workspace/paths.js';
+import { effectiveRepairPaths, isPathInsidePrefix } from '../../../workspace/paths.js';
 import { normPath, withCandidateVerificationTree } from './shared.js';
 import type { RunTaskOnBranchInput } from './task-context.js';
 
@@ -116,8 +116,7 @@ export function extractGateCommandOutput(result: GateResult | undefined): string
 }
 
 export function diagnosticPaths(result: GateResult): string[] {
-  const paths = result.evidence?.['diagnosticPaths'];
-  return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
+  return result.findings.flatMap(effectiveRepairPaths);
 }
 
 const baselineProbes = new WeakMap<object, Map<string, Promise<GateResult>>>();

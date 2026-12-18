@@ -44,9 +44,9 @@ describe('Language Pack capability conformance', () => {
       manifestFormats: [{
         name: 'Toy.toml',
         generatedLockfiles: ['Toy.lock'],
-        externalDependencies: (content) => content === 'fetch external'
-          ? [{ name: 'external', detail: 'fetch', line: 1 }]
-          : [],
+        dependencyEvidence: (content) => content === 'fetch external'
+          ? { status: 'available', dependencies: [{ name: 'external', detail: 'fetch', line: 1, source: 'external' }] }
+          : { status: 'unavailable', reason: 'Unsupported Toy.toml syntax' },
       }],
       testPathPatterns: [/\.check\.toy$/],
       lintSuppression: /^\s*skip-lint:/,

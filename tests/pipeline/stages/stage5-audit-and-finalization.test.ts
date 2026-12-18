@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
@@ -65,7 +66,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
       const runtime = ws.makeRuntime(undefined, async (req) => {
         if (req.command !== 'mock-test') return undefined;
         zeroTestCalls++;
-        return { exitCode: 0, stdout: 'running 0 tests\ntest result: ok. 0 passed; 0 failed;', stderr: '', durationMs: 1, timedOut: false };
+        return { exitCode: 0, stdout: cargoTestReport(0), stderr: '', durationMs: 1, timedOut: false };
       }, {
         recipe: {
           id: 'test-stage5-waiver',
@@ -514,7 +515,8 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
       const version = req.cwd.includes('final-doc-writer') ? 'docs' : 'cold';
       const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf8').catch(() => '');
       if (!lock || (version === 'docs' && lock !== 'docs')) {
-        return { exitCode: 1, stdout: '', stderr: 'Cargo.lock needs updating', durationMs: 1, timedOut: false };
+        const findings = [{ id: 'lock', severity: 'critical', category: 'lockfile', message: 'Lockfile needs updating', repairPaths: ['Cargo.lock'] }];
+        return { exitCode: 1, stdout: `AAMF_GATE_FINDINGS_V1 ${JSON.stringify({ findings })}`, stderr: '', durationMs: 1, timedOut: false };
       }
       return undefined;
     }).resume({ fromSafePoint: 'oracle' });

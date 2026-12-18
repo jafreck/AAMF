@@ -1,152 +1,347 @@
-import type { LanguageManifestFormat, ManifestDependency } from './types.js';
+import { parse as parseToml } from '@iarna/toml';
+import { SaxesParser } from 'saxes';
+import type { LanguageManifestFormat, ManifestDependency, ManifestDependencyEvidence } from './types.js';
 
-interface CargoDep {
-  readonly name: string;
-  readonly line: number;
-  readonly details: string[];
-  packageName?: string;
-  local?: boolean;
+class InvalidManifest extends Error {}
+
+function invalid(reason: string): never {
+  throw new InvalidManifest(reason);
 }
-
-const unquoteKey = (raw: string): string => raw.trim().replace(/^["']|["']$/g, '');
-const firstQuotedString = (value: string): string | undefined => {
-  const match = /^(?:"([^"]+)"|'([^']+)')/.exec(value);
-  return match?.[1] ?? match?.[2];
-};
-
-function scanCargoDependencies(content: string): ManifestDependency[] {
-  const deps = new Map<string, CargoDep>();
-  const ensure = (name: string, line: number, workspace: boolean): CargoDep => {
-    const key = `${workspace ? 'ws' : 'dep'}:${name}`;
-    const prior = deps.get(key);
-    if (prior) return prior;
-    const dep: CargoDep = { name, line, details: [] };
-    deps.set(key, dep);
-    return dep;
+const record = (value: unknown, label: string): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date)
+    ? value as Record<string, unknown>
+    : invalid(`${label} must be a table/object`);
+const keys = (value: unknown, label: string): [string, unknown][] =>
+  value === undefined ? [] : Object.entries(record(value, label));
+const text = (value: unknown, label: string): string =>
+  typeof value === 'string' && value.trim() ? value : invalid(`${label} must be a non-empty string`);
+const evidence = (parse: (content: string) => ManifestDependency[]) =>
+  (content: string): ManifestDependencyEvidence => {
+    try {
+      return { status: 'available', dependencies: parse(content) };
+    } catch (error) {
+      if (!(error instanceof InvalidManifest)) throw error;
+      return { status: 'unavailable', reason: error.message };
+    }
   };
-  let section: { workspace: boolean; subtable?: string } | undefined;
-  for (const [index, raw] of content.split(/\r?\n/).entries()) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const header = /^\[([^\]]+)\]/.exec(line)?.[1]?.trim();
-    if (header !== undefined) {
-      const workspace = /^workspace\.dependencies(?:\.(.+))?$/.exec(header);
-      const local = /^(?:target\.(?:'[^']*'|"[^"]*"|[^.]+)\.)?(?:dev-|build-)?dependencies(?:\.(.+))?$/.exec(header);
-      const sub = (workspace ?? local)?.[1];
-      const subtable = sub ? unquoteKey(sub.split('.')[0]!) : undefined;
-      section = workspace || local ? { workspace: Boolean(workspace), subtable } : undefined;
-      if (section && subtable) ensure(subtable, index + 1, section.workspace);
-      continue;
-    }
 
-    const eq = line.indexOf('=');
-    if (!section || eq <= 0) continue;
-    const lhs = line.slice(0, eq).trim();
-    const rhs = line.slice(eq + 1).trim();
-    const dot = lhs.indexOf('.');
-    const name = section.subtable ?? unquoteKey(dot > 0 ? lhs.slice(0, dot) : lhs);
-    if (!name) continue;
-    const field = section.subtable ? unquoteKey(lhs) : dot > 0 ? unquoteKey(lhs.slice(dot + 1)) : undefined;
-    const dep = ensure(name, index + 1, section.workspace);
-    if (field !== undefined) {
-      if (field === 'path' && firstQuotedString(rhs) !== undefined) dep.local = true;
-      if (!section.workspace && field === 'workspace' && /^true\b/.test(rhs)) dep.local = true;
-      if (field === 'package') dep.packageName = firstQuotedString(rhs) ?? dep.packageName;
-      dep.details.push(`${field} = ${rhs}`);
-    } else {
-      if (/\bpath\s*=\s*["'][^"']+["']/.test(rhs) || (!section.workspace && /\bworkspace\s*=\s*true\b/.test(rhs))) dep.local = true;
-      const pkg = /(?:^|[\s,{])(?:"package"|'package'|package)\s*=\s*/.exec(rhs);
-      if (pkg) dep.packageName = firstQuotedString(rhs.slice(pkg.index + pkg[0].length)) ?? dep.packageName;
-      dep.details.push(rhs);
+function cargoDependencies(content: string): ManifestDependency[] {
+  let doc: Record<string, unknown>;
+  try {
+    doc = parseToml(content);
+  } catch {
+    return invalid('invalid Cargo TOML syntax');
+  }
+  const dependencies: ManifestDependency[] = [];
+  function collect(scope: unknown, section: string, replacement = false): void {
+    for (const [key, spec] of keys(scope, section)) {
+      const declared = replacement ? key.slice(0, key.lastIndexOf(':')) : key;
+      const label = `${section}.${key}`;
+      if (!declared) invalid(`invalid dependency name or replacement key in ${label}`);
+      if (typeof spec === 'string') {
+        dependencies.push({ name: declared, detail: `${label}: ${text(spec, label)}`, source: 'external' });
+        continue;
+      }
+      const fields = record(spec, label);
+      const name = fields['package'] === undefined ? declared : text(fields['package'], `${label}.package`);
+      const path = fields['path'] === undefined ? undefined : text(fields['path'], `${label}.path`);
+      const git = fields['git'] === undefined ? undefined : text(fields['git'], `${label}.git`);
+      const version = fields['version'] === undefined ? undefined : text(fields['version'], `${label}.version`);
+      const registry = fields['registry'] === undefined ? undefined : text(fields['registry'], `${label}.registry`);
+      const workspace = fields['workspace'];
+      if (workspace !== undefined && (workspace !== true || path || git || version || registry
+        || section === 'workspace.dependencies' || section.startsWith('patch.') || replacement)) {
+        invalid(`invalid inherited dependency in ${label}`);
+      }
+      if (path && git) invalid(`conflicting path and git sources in ${label}`);
+      if (workspace !== true && !path && !git && !version) invalid(`missing dependency source in ${label}`);
+      dependencies.push({
+        name, ...(name !== declared ? { aliases: [declared] } : {}),
+        detail: `${label}: ${path ?? git ?? version ?? 'workspace inheritance'}`,
+        ...(path ? { source: 'local', localPath: path } : { source: workspace === true ? 'workspace' : 'external' }),
+      });
     }
   }
-  return [...deps.values()].filter((dep) => !dep.local).map((dep) => ({
-    name: dep.packageName ?? dep.name, line: dep.line, detail: dep.details.join(', ') || '(empty dependency table)',
-  }));
+
+  const tables = ['dependencies', 'dev-dependencies', 'build-dependencies', 'dev_dependencies', 'build_dependencies'];
+  for (const table of tables) collect(doc[table], table);
+  for (const [target, definition] of keys(doc['target'], 'target')) {
+    const targetConfig = record(definition, `target.${target}`);
+    for (const table of tables) collect(targetConfig[table], `target.${target}.${table}`);
+  }
+  if (doc['workspace'] !== undefined) collect(record(doc['workspace'], 'workspace')['dependencies'], 'workspace.dependencies');
+  for (const [registry, patches] of keys(doc['patch'], 'patch')) collect(patches, `patch.${registry}`);
+  collect(doc['replace'], 'replace', true);
+  return dependencies;
 }
 
-const packageJsonDependencySections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
-
-export function declaresJsonDependency(content: string, name: string): boolean | undefined {
+function packageJsonDependencies(content: string): ManifestDependency[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return undefined;
+  } catch {
+    return invalid('invalid package.json syntax');
   }
-  if (!parsed || typeof parsed !== 'object') return false;
-  const lower = name.toLowerCase();
-  return packageJsonDependencySections.some((section) => {
-    const block: unknown = Reflect.get(parsed, section);
-    return !!block && typeof block === 'object' && Object.keys(block).some((key) => key.toLowerCase() === lower);
+  const doc = record(parsed, 'package.json');
+  const dependencies: ManifestDependency[] = [];
+  for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+    for (const [declared, rawSpec] of keys(doc[section], section)) {
+      const spec = text(rawSpec, `${section}.${declared}`);
+      if (!declared.trim()) invalid(`empty dependency name in ${section}`);
+      const workspace = spec.startsWith('workspace:');
+      const alias = /^(?:npm:((?:@[^/@\s]+\/)?[^/@\s:]+)(?:@.+)?|workspace:((?:@[^/@\s]+\/)?[^/@\s:]+)@.+)$/.exec(spec);
+      if ((spec.startsWith('npm:') && !alias) || spec === 'workspace:') invalid(`invalid dependency specifier in ${section}.${declared}`);
+      const name = alias?.[1] ?? alias?.[2] ?? declared;
+      const pathProtocol = /^(?:file|link|portal):/.exec(spec)?.[0];
+      const pathSpec = spec.slice(pathProtocol?.length ?? (workspace ? 'workspace:'.length : 0));
+      const local = pathProtocol !== undefined || /^(?:\.{1,2}(?:$|[/\\])|[/\\~]|[A-Za-z]:[/\\])/.test(pathSpec);
+      let localPath = pathSpec;
+      if (local) {
+        try {
+          localPath = decodeURIComponent(pathSpec);
+        } catch {
+          invalid(`invalid encoding in ${section}.${declared} path`);
+        }
+        if (!localPath.trim()) invalid(`empty local dependency path in ${section}.${declared}`);
+      }
+      const workspaceCandidate = !alias && /^(?:[~^<>=*v\d]|[xX]$)[\w.+~^<>=*| -]*$/.test(spec);
+      dependencies.push({
+        name, ...(name !== declared ? { aliases: [declared] } : {}),
+        detail: `${section}: ${spec}`,
+        ...(local ? { source: 'local', localPath } : { source: workspace ? 'workspace' : workspaceCandidate ? 'workspace-candidate' : 'external' }),
+      });
+    }
+  }
+  return dependencies;
+}
+
+// Go module files have line-oriented directive productions with optional parenthesized blocks.
+function goTokens(raw: string, line: number): string[] {
+  const tokens: string[] = [];
+  const token = /[ \t]*(\/\/.*|=>|[()[\],]|"(?:[^"\\]|\\.)*"|[^\s()[\],"`]+)?/y;
+  while (token.lastIndex < raw.length) {
+    const match = token.exec(raw);
+    if (!match?.[0]) invalid(`invalid Go module token at line ${line}`);
+    const value = match[1];
+    if (value === undefined || value.startsWith('//')) break;
+    if (!value.startsWith('"')) {
+      tokens.push(value);
+      continue;
+    }
+    try {
+      tokens.push(JSON.parse(value) as string);
+    } catch {
+      invalid(`unsupported or invalid quoted Go module token at line ${line}`);
+    }
+  }
+  return tokens;
+}
+
+function goDependencies(content: string, workspace: boolean): ManifestDependency[] {
+  const requirements: { name: string; version: string; line: number }[] = [];
+  const replacements = new Map<string, ManifestDependency>();
+  const dependencies: ManifestDependency[] = [];
+  const moduleDirectives = ['module', 'require', 'exclude', 'retract', 'tool', 'ignore'];
+  const blockDirectives = ['require', 'exclude', 'replace', 'retract', 'godebug', 'use', 'tool', 'ignore'];
+  const permitted = new Set(['go', 'toolchain', 'godebug', 'replace', ...(workspace ? ['use'] : moduleDirectives)]);
+  const version = (value: string | undefined) => !!value && /^v\d[^\s()[\],]*$/.test(value);
+  const moduleName = (value: string | undefined) => !!value && /^[\w.+~/-]+$/.test(value) && !value.includes('//');
+  let block: string | undefined;
+  for (const [index, raw] of content.split(/\r?\n/).entries()) {
+    const line = index + 1;
+    const tokens = goTokens(raw, line);
+    if (tokens.length === 0) continue;
+    if (block && tokens.length === 1 && tokens[0] === ')') {
+      block = undefined;
+      continue;
+    }
+    const directive = block ?? tokens.shift()!;
+    if (!permitted.has(directive)) invalid(`unsupported Go module directive '${directive}' at line ${line}`);
+    if (!block && tokens.length === 1 && tokens[0] === '(' && blockDirectives.includes(directive)) {
+      block = directive;
+      continue;
+    }
+    const [name, first] = tokens;
+    const bad = () => invalid(`invalid Go '${directive}' directive at line ${line}`);
+    switch (directive) {
+      case 'require':
+      case 'exclude':
+        if (tokens.length !== 2 || !name || !moduleName(name) || !first || !version(first)) bad();
+        if (directive === 'require' && name && first) requirements.push({ name, version: first, line });
+        break;
+      case 'replace': {
+        const arrow = tokens.indexOf('=>');
+        const oldVersion = arrow === 2 ? first : undefined;
+        const target = tokens[arrow + 1];
+        const targetVersion = tokens[arrow + 2];
+        const local = target !== undefined && /^(?:\.{1,2}(?:$|[/\\])|[/\\]|[A-Za-z]:[/\\])/.test(target);
+        if (!name || !moduleName(name) || (arrow !== 1 && arrow !== 2) || (arrow === 2 && !version(oldVersion))
+          || !target || (local ? tokens.length !== arrow + 2 : tokens.length !== arrow + 3 || !moduleName(target) || !version(targetVersion))) {
+          invalid(`invalid Go replace directive at line ${line}`);
+        }
+        const replacement: ManifestDependency = {
+          name: local ? name : target, ...(local || target === name ? {} : { aliases: [name] }),
+          line, detail: `replace ${name} => ${target}${targetVersion ? ` ${targetVersion}` : ''}`,
+          ...(local ? { source: 'local', localPath: target } : { source: 'external' }),
+        };
+        const key = `${name} ${oldVersion ?? ''}`;
+        if (replacements.has(key)) invalid(`duplicate Go replace directive at line ${line}`);
+        replacements.set(key, replacement);
+        break;
+      }
+      case 'retract':
+        if (!(tokens.length === 1 && version(name)) && !(tokens.length === 5 && name === '['
+          && version(first) && tokens[2] === ',' && version(tokens[3]) && tokens[4] === ']')) bad();
+        break;
+      case 'module':
+      case 'tool':
+        if (tokens.length !== 1 || !moduleName(name)) bad();
+        break;
+      case 'go':
+        if (tokens.length !== 1 || !name || !/^\d+\.\d+(?:\.\d+)?(?:[a-z]+\d+)?$/.test(name)) bad();
+        break;
+      case 'godebug':
+        if (tokens.length !== 1 || !name || !name.includes('=')) bad();
+        break;
+      case 'use':
+        if (tokens.length !== 1 || !name || /^[()[\],]$/.test(name)) {
+          invalid(`invalid Go use directive at line ${line}`);
+        }
+        dependencies.push({ name, line, detail: `use ${name}`, source: 'local', localPath: name });
+        break;
+      default:
+        if (tokens.length !== 1 || !name || /^[()[\],]$/.test(name)) bad();
+    }
+  }
+  if (block) invalid(`unterminated Go '${block}' block`);
+  const used = new Set<ManifestDependency>();
+  for (const { name, version: required, line } of requirements) {
+    const replacement = replacements.get(`${name} ${required}`) ?? replacements.get(`${name} `);
+    if (replacement) used.add(replacement);
+    dependencies.push(replacement ?? { name, detail: required, line, source: 'external' });
+  }
+  for (const replacement of replacements.values()) if (!used.has(replacement)) dependencies.push(replacement);
+  return dependencies;
+}
+
+interface XmlElement {
+  readonly name: string;
+  readonly namespace: string;
+  readonly attributes: ReadonlyMap<string, string>;
+  readonly children: XmlElement[];
+  readonly line: number;
+  text: string;
+}
+
+function xmlProject(content: string, format: string): XmlElement {
+  let root: XmlElement | undefined;
+  let line = 1;
+  const stack: XmlElement[] = [];
+  const parser = new SaxesParser({ xmlns: true });
+  parser.on('error', () => invalid(`invalid ${format} XML at line ${parser.line}`));
+  parser.on('doctype', () => invalid(`${format} DOCTYPE is unsupported`));
+  parser.on('opentagstart', () => { line = parser.line; });
+  parser.on('opentag', (tag) => {
+    const attributes = new Map(Object.values(tag.attributes).filter((attr) => !attr.uri)
+      .map((attr) => [attr.local.toLowerCase(), attr.value]));
+    const element = { name: tag.local.toLowerCase(), namespace: tag.uri, attributes, children: [], line, text: '' };
+    const parent = stack.at(-1);
+    if (parent) parent.children.push(element);
+    else root = element;
+    stack.push(element);
   });
+  parser.on('closetag', () => { stack.pop(); });
+  const addText = (value: string) => {
+    const current = stack.at(-1);
+    if (current) current.text += value;
+  };
+  parser.on('text', addText);
+  parser.on('cdata', addText);
+  parser.write(content).close();
+  return root?.name === 'project' ? root : invalid(`${format} requires a Project root`);
 }
 
-function scanPackageJsonDependencies(content: string): ManifestDependency[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch (error) {
-    // The build reports malformed JSON. Do not mask errors in the scanner itself.
-    if (!(error instanceof SyntaxError)) throw error;
-    return [];
-  }
-  if (!parsed || typeof parsed !== 'object') return [];
-  const detected: ManifestDependency[] = [];
-  for (const section of packageJsonDependencySections) {
-    const block: unknown = Reflect.get(parsed, section);
-    if (!block || typeof block !== 'object') continue;
-    for (const [name, rawSpec] of Object.entries(block)) {
-      const spec = typeof rawSpec === 'string' ? rawSpec : JSON.stringify(rawSpec ?? '');
-      if (!/^(?:workspace|file|link):/.test(spec)) detected.push({ name, detail: `${section}: "${spec}"` });
+const xmlChildren = (element: XmlElement, filter?: string): XmlElement[] =>
+  element.children.filter((child) => child.namespace === element.namespace && (filter === undefined || child.name === filter));
+
+function msbuildDependencies(content: string): ManifestDependency[] {
+  const root = xmlProject(content, 'MSBuild project');
+  const pending = xmlChildren(root).reverse();
+  const dependencies: ManifestDependency[] = [];
+  while (pending.length > 0) {
+    const element = pending.pop()!;
+    const tag = element.name;
+    if (tag === 'import') invalid(`MSBuild imports at line ${element.line} require project evaluation`);
+    if (tag !== 'packagereference' && tag !== 'packagedownload' && tag !== 'globalpackagereference') {
+      pending.push(...xmlChildren(element).reverse());
+      continue;
     }
+    const include = element.attributes.get('include');
+    if (include === undefined && (element.attributes.has('update') || element.attributes.has('remove'))) continue;
+    const names = text(include, `PackageReference at line ${element.line}`).split(';').map((name) => name.trim());
+    if (names.some((name) => !/^[\w.-]+$/.test(name))) invalid(`non-literal or invalid package reference at line ${element.line}`);
+    for (const name of names) dependencies.push({ name, line: element.line, detail: 'MSBuild package reference', source: 'external' });
   }
-  return detected;
+  return dependencies;
 }
 
-function scanGoDependencies(content: string): ManifestDependency[] {
-  const detected: ManifestDependency[] = [];
-  let inRequireBlock = false;
-  for (const [index, raw] of content.split(/\r?\n/).entries()) {
-    const line = raw.trim();
-    if (!line || line.startsWith('//')) continue;
-    if (/^require\s*\($/.test(line)) {
-      inRequireBlock = true;
-      continue;
-    }
-    if (inRequireBlock && line === ')') {
-      inRequireBlock = false;
-      continue;
-    }
-    const match = /^require\s+(\S+)\s+(\S+)/.exec(line) ?? (inRequireBlock ? /^(\S+)\s+(\S+)/.exec(line) : null);
-    if (match) detected.push({ name: match[1]!, line: index + 1, detail: match[2]! });
+function mavenDependencies(content: string): ManifestDependency[] {
+  const root = xmlProject(content, 'Maven POM');
+  const value = (element: XmlElement, name: string) => xmlChildren(element, name)[0]?.text.trim();
+  const profiles = xmlChildren(root, 'profiles').flatMap((element) => xmlChildren(element, 'profile'));
+  const dependencies: ManifestDependency[] = [];
+  function add(dependency: XmlElement, detail: string): void {
+    const name = text(value(dependency, 'artifactid'), `artifactId at line ${dependency.line}`);
+    const group = text(value(dependency, 'groupid'), `groupId at line ${dependency.line}`);
+    if (name.includes('${') || group.includes('${')) invalid(`non-literal Maven dependency coordinates at line ${dependency.line}`);
+    dependencies.push({ name: `${group}:${name}`, aliases: [name], detail, line: dependency.line, source: 'external' });
   }
-  return detected;
+  for (const parent of xmlChildren(root, 'parent')) add(parent, 'Maven parent POM');
+  for (const project of [root, ...profiles]) {
+    for (const scope of [project, ...xmlChildren(project, 'dependencymanagement')]) {
+      for (const dependency of xmlChildren(scope, 'dependencies').flatMap((element) => xmlChildren(element, 'dependency'))) {
+        if (scope !== project && value(dependency, 'scope') !== 'import') continue; // Only imported BOMs resolve a package here.
+        add(dependency, 'Maven dependency');
+      }
+    }
+  }
+  return dependencies;
 }
 
 export const cargoManifest: LanguageManifestFormat = {
   name: 'Cargo.toml',
   generatedLockfiles: ['Cargo.lock'],
-  externalDependencies: scanCargoDependencies,
-  declaresExternalTarget: (content) => /\b(?:cdylib|staticlib)\b|\[\[\s*bin\s*\]\]/.test(content),
+  dependencyEvidence: evidence(cargoDependencies),
 };
 
 export const packageJsonManifest: LanguageManifestFormat = {
   name: 'package.json',
   generatedLockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'],
-  externalDependencies: scanPackageJsonDependencies,
-  declaresExternalTarget: (content) => /"bin"\s*:/.test(content),
-  declaresDependency: declaresJsonDependency,
+  dependencyEvidence: evidence(packageJsonDependencies),
 };
 
 export const goManifest: LanguageManifestFormat = {
   name: 'go.mod',
   generatedLockfiles: ['go.sum'],
-  externalDependencies: scanGoDependencies,
+  dependencyEvidence: evidence((content) => goDependencies(content, false)),
+};
+
+export const goWorkspaceManifest: LanguageManifestFormat = {
+  name: 'go.work',
+  dependencyEvidence: evidence((content) => goDependencies(content, true)),
 };
 
 export const pythonManifest: LanguageManifestFormat = {
   name: 'pyproject.toml',
   generatedLockfiles: ['poetry.lock', 'uv.lock'],
+};
+
+export const msbuildManifest: LanguageManifestFormat = {
+  name: 'MSBuild project',
+  dependencyEvidence: evidence(msbuildDependencies),
+};
+
+export const mavenManifest: LanguageManifestFormat = {
+  name: 'pom.xml',
+  dependencyEvidence: evidence(mavenDependencies),
 };

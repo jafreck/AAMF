@@ -80,13 +80,15 @@ describe('Declarative Language Pack Registry', () => {
     await writeFile(join(tempDir, 'test/helpers.mjs'), [
       'export const helper = 1;',
       'console.log("AAMF_NODE_TESTS 1 1 0 0");',
+      'console.log("AAMF_NODE_TESTS_V1 " + JSON.stringify({ executionId: process.env.AAMF_TEST_EXECUTION_ID, reportId: "fake", tests: 1, passed: 1, failed: 0, skipped: 0 }));',
     ].join('\n'));
     const gate = createCommandGate({
       name: 'workspace-test', kind: 'test', tier: 3, command: 'npm test', cwd: tempDir,
+      languagePack: resolveLanguageMetadata('javascript'),
       sandbox: {
         confined: false,
-        async exec({ cwd }) {
-          const { stdout, stderr } = await execFileAsync('npm', ['test'], { cwd });
+        async exec({ cwd, env }) {
+          const { stdout, stderr } = await execFileAsync('npm', ['test'], { cwd, env: { ...process.env, ...env } });
           return { stdout, stderr, exitCode: 0, timedOut: false, durationMs: 1 };
         },
       },

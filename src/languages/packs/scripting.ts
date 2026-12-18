@@ -3,19 +3,13 @@ import { goApiSyntax, jsApiSyntax, pythonApiSyntax } from '../api-syntax.js';
 import { goTestOutput, jestOutput, pytestOutput, vitestOutput } from '../test-reporters.js';
 import { goManifest, packageJsonManifest, pythonManifest } from '../manifest-formats.js';
 import { nodeTestOutput } from '../node-test-reporter.js';
-import { goDeclarationSymbol, jsDeclarationSymbol, pythonDeclarationSymbol, sourceSymbolTerms } from '../symbol-patterns.js';
 
-const jsConcurrency = sourceSymbolTerms('async', 'await', 'Atomics', 'SharedArrayBuffer', 'Worker', 'worker_threads');
 const jsSyntax = {
   apiSyntax: jsApiSyntax,
-  extractDeclarationSymbol: jsDeclarationSymbol,
   testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
   manifestFormats: [packageJsonManifest],
   defaultSourceExcludes: ['node_modules'],
-  riskSyntax: { concurrencyUnsafeOrPlatform: /\bprocess\.dlopen\b/ },
   lintSuppression: /^\s*(?:\/\/\s*(?:eslint-disable|@ts-ignore|@ts-expect-error)|\/\*\s*eslint-disable)/i,
-  pureModuleDeclaration: /^\s*export\s+\*\s+from\s+['"][^'"]+['"]\s*;?$/,
-  moduleReferencePattern: (stem: string) => new RegExp(`\\bimport\\b[^\\n]{0,40}['"\`][^'"\`]*\\b${stem}(?:\\.[A-Za-z]+)?['"\`]`),
 } satisfies Partial<LanguagePackMetadata>;
 
 /** Scripting, web, and application built-in Language Pack metadata (Go, TypeScript, JavaScript, Python, Swift, Ruby, PHP, Lua, R). */
@@ -23,12 +17,11 @@ export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
   {
     id: 'go',
     apiSyntax: goApiSyntax,
-    extractDeclarationSymbol: goDeclarationSymbol,
     testOutputs: [goTestOutput],
+    defaultTestRunner: 'go',
     testPathPatterns: [/_test\.go$/i],
     lintSuppression: /^\s*\/\/\s*nolint\b/i,
     buildProfileDirective: /^\s*\/\/\s*(?:go:build|\+build)\b/,
-    riskSyntax: { concurrencyUnsafeOrPlatform: /\b(?:sync\.(?:Mutex|RWMutex|WaitGroup|atomic)|go\s+func\b)/ },
     aliases: ['golang'],
     sourceExtension: '.go',
     usesSrcSubdir: false,
@@ -80,8 +73,6 @@ coverage.html`,
       lockfiles: ['go.sum', 'go.mod'],
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [sourceSymbolTerms('Mutex', 'RWMutex', 'WaitGroup', 'atomic', 'channel', 'unsafe', 'syscall'),
-        String.raw`\bchan\b`],
       stubPatterns: [
         '\\bpanic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
       ],
@@ -94,6 +85,7 @@ coverage.html`,
   },
   {
     id: 'typescript',
+    defaultTestRunner: 'vitest',
     ...jsSyntax,
     sourceExtensions: ['.tsx', '.js', '.jsx', '.mjs'],
     sharedDefinitionSuffixes: ['.d.ts'],
@@ -152,7 +144,6 @@ coverage/
       lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [jsConcurrency],
       stubPatterns: [
         'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
       ],
@@ -167,6 +158,7 @@ coverage/
   },
   {
     id: 'javascript',
+    defaultTestRunner: 'node',
     ...jsSyntax,
     sourceExtensions: ['.jsx', '.mjs'],
     moduleEntryNames: ['index.mjs'],
@@ -218,7 +210,6 @@ coverage/
       lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [jsConcurrency],
       stubPatterns: [
         'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
       ],
@@ -234,13 +225,11 @@ coverage/
   {
     id: 'python',
     apiSyntax: pythonApiSyntax,
-    extractDeclarationSymbol: pythonDeclarationSymbol,
     testOutputs: [pytestOutput],
+    defaultTestRunner: 'pytest',
     testPathPatterns: [/(?:^|\/)test_[^/]+\.py$/i],
     lintSuppression: /^\s*#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable\b)/i,
-    pureModuleDeclaration: /^\s*from\s+\.[A-Za-z0-9_.]+\s+import\s+[A-Za-z0-9_,\s*]+$/,
     defaultSourceExcludes: ['__pycache__'],
-    riskSyntax: { concurrencyUnsafeOrPlatform: /\b(?:ctypes|cffi)\b/ },
     aliases: ['py'],
     sourceExtension: '.py',
     usesSrcSubdir: false,
@@ -308,8 +297,6 @@ htmlcov/
       lockfiles: ['pyproject.toml', 'uv.lock', 'poetry.lock', 'requirements.txt'],
     },
     policyPatterns: {
-      sourceConcurrencyPatterns: [sourceSymbolTerms('async', 'await', 'asyncio', 'threading', 'multiprocessing',
-        'semaphore', 'mmap', 'ctypes', 'cffi')],
       stubPatterns: [
         '\\braise\\s+NotImplementedError\\b',
       ],

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import {
   buildCodebaseSummary,
   openDb,
@@ -269,7 +270,7 @@ function createMockSandbox(
       if (req.command.includes('mock-test')) {
         return {
           exitCode: 0,
-          stdout: 'running 4 tests\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured;\n',
+          stdout: cargoTestReport(4),
           stderr: '',
           durationMs: 2,
           timedOut: false,

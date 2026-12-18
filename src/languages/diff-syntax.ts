@@ -34,14 +34,3 @@ export function isCommentOnlyLine(line: string): boolean {
   if (trimmed === '*' || trimmed.startsWith('* ') || trimmed.startsWith('*\t') || trimmed === '*/') return true;
   return trimmed.startsWith('#') && !/^#(?:!|\[|[A-Za-z])/.test(trimmed);
 }
-
-export type DeclarationSymbolPack = SourceFilePack & Pick<LanguagePackMetadata, 'extractDeclarationSymbol'>;
-
-export function declarationSymbolExtractor(path: string, pack?: DeclarationSymbolPack): DeclarationSymbolPack['extractDeclarationSymbol'] {
-  if (pack && isPackSourceFile(pack, path)) return pack.extractDeclarationSymbol;
-  const extractors = new Set(getSourceFilePacks(path).flatMap((candidate) =>
-    candidate.extractDeclarationSymbol ? [candidate.extractDeclarationSymbol] : [],
-  ));
-  // Shared suffixes are usable only when the packs agree on the parser.
-  return extractors.size === 1 ? extractors.values().next().value : undefined;
-}

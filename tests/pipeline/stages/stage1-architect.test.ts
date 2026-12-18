@@ -8,6 +8,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { findStronglyConnectedComponents } from '@jafreck/lore';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import {
   buildInitialObligations,
   type SourceGraphSnapshot,
@@ -122,7 +123,7 @@ function createMockSandbox(
       if (req.command.includes('test')) {
         return {
           exitCode: 0,
-          stdout: 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n',
+          stdout: cargoTestReport(2),
           stderr: '',
           durationMs: 1,
           timedOut: false,

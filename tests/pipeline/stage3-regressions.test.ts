@@ -664,7 +664,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                 findings: [
                   {
                     id: 'parity:crates/core/src/core.rs:brand_new_unlinked',
-                    severity: 'critical',
+                    severity: 'minor',
                     category: 'parity',
                     message: 'Unlinked brand-new nitpick not in F_0 and with no causedByChange',
                     filePath: 'crates/core/src/core.rs',
@@ -769,7 +769,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
                     message: 'Contested static edge case',
                     filePath: 'crates/core/src/core.rs',
                     repairPaths: ['crates/core/src/core.rs'],
-                    ...(taskAuditCalls > 1 ? { causedByChange: 'crates/core/src/core.rs' } : {}),
+                    ...(taskAuditCalls > 1 ? { causedByChange: { filePath: 'crates/core/src/core.rs' } } : {}),
                   },
                 ],
               },

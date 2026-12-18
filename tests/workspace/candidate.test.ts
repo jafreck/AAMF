@@ -300,11 +300,12 @@ describe('CandidateWorkspace', () => {
     const finding = { id: 'lock', severity: 'critical' as const, category: 'lock', message: 'Regenerate Cargo.lock' };
     await set('Cargo.lock', 'explicit root refresh');
     const unscoped = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path, { findings: [finding] });
-    expect(unscoped.revertedLockfiles).toEqual([]);
-    expect(await readFile(join(path, 'Cargo.lock'), 'utf8')).toBe('explicit root refresh');
+    expect(unscoped.revertedLockfiles).toEqual(['Cargo.lock']);
+    expect(await readFile(join(path, 'Cargo.lock'), 'utf8')).toBe('root base');
+    await set('Cargo.lock', 'outside the lease');
     await set('crates/a/Cargo.lock', 'explicitly owned');
     const scoped = await snapshotWithManifestAwareLockfiles({ gitRepo: git, languagePack: rust }, base, path, {
-      ownedPaths: ['crates/a'], findings: [finding],
+      ownedPaths: ['crates/a'], findings: [{ ...finding, repairPaths: ['crates/a/Cargo.lock'] }],
     });
     expect(scoped.revertedLockfiles).toEqual(['Cargo.lock', 'crates/b/Cargo.lock']);
     expect(await readFile(join(path, 'crates/a/Cargo.lock'), 'utf8')).toBe('explicitly owned');

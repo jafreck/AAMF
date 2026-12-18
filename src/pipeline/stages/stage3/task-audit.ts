@@ -10,7 +10,6 @@ import {
   filterCausalReauditFindings,
   isBlockingFinding,
   recordGateResultsToLedger,
-  resolveUnitPublicBoundaryPaths,
   withVerificationTree,
   type ChangedDiffInfo,
 } from '../../../verification/index.js';
@@ -115,7 +114,7 @@ export async function handleImplementerApiChangeRequest(
   const policyEngine = getMigrationPolicy(ctx);
   const selfRefError =
     !sourceCtx.ownsFullUnit && req.targetUnit === unit.id
-      ? isUnmergedLeafSelfReference(req, allowedWritePaths, ctx.languagePack)
+      ? isUnmergedLeafSelfReference(req, allowedWritePaths)
       : undefined;
   const budgetCheck = selfRefError
     ? { allowed: false, reason: selfRefError }
@@ -214,12 +213,11 @@ export async function evaluateAndRunTaskAudit(params: {
     formatAuditResult,
   } = params;
   const { ctx, plan, unit, task, worktreePath, allowedWritePaths, apiBudget } = input;
-  const { candidateTreeOid, diffs, authoredDelta, manifests, unifiedDiff } = prepared;
+  const { candidateTreeOid, diffs, authoredDelta, unifiedDiff } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
   const policyEngine = getMigrationPolicy(ctx);
   const recordedScope = taskVerificationScope(ctx, unit.id, task.id);
 
-  const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests, ctx.languagePack);
   const risk = evaluateTaskRisk({
     planHash: plan.planHash,
     treeOid: candidateTreeOid,
@@ -227,10 +225,7 @@ export async function evaluateAndRunTaskAudit(params: {
     auditMode: ctx.spec.verification.auditMode,
     sampleRate: ctx.spec.verification.sampleRate,
     authoredDelta,
-    unifiedDiff,
-    languagePack: ctx.languagePack,
-    publicBoundaryPaths,
-    preferLiveDiffForConcurrency: true,
+    publicBoundaryPaths: unit.isPublicBoundary || unit.externalContract ? [unit.targetPath] : [],
   });
 
   if (!risk.requiresImmediateAudit) {
@@ -246,7 +241,6 @@ export async function evaluateAndRunTaskAudit(params: {
       evidence: {
         gateKind: 'semantic-audit',
         status: 'deferred',
-        riskScore: risk.riskScore,
         sampleHashValue: risk.sampleHashValue,
       },
     }, verificationTreeOid);
@@ -271,7 +265,7 @@ export async function evaluateAndRunTaskAudit(params: {
   }
   if (isTaskReaudit) {
     auditExtraSections['Task Re-Audit Scope'] =
-      'Re-audit ONLY the frozen finding queue F_0 below. Verify whether each finding in F_0 has been resolved. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified in the implementer retry diff — unlinked pre-existing findings are dropped by the host.';
+      'Re-audit the frozen finding queue F_0. For a newly introduced regression, set `causedByChange` to the exact changed target `filePath` and, when available, the new-side changed `line`. Do not report unrelated observations.';
     auditExtraSections['Prior Task Audit Findings (Frozen Queue F_0)'] = state.frozenTaskAuditQueue!
       .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
       .join('\n');
@@ -329,7 +323,7 @@ export async function evaluateAndRunTaskAudit(params: {
           );
         }
       }
-      const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch, ctx.languagePack) : undefined;
+      const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
       const retryChangedFiles = new Set<string>(
         retryDiffs.length > 0 ? retryDiffs.map((d) => d.path) : [...authoredDelta.added, ...authoredDelta.modified],
       );
@@ -367,7 +361,7 @@ export async function evaluateAndRunTaskAudit(params: {
   const auditorApiReq = auditRes.ok ? auditRes.output.apiChangeRequest : undefined;
   const auditorSelfRefErr =
     auditorApiReq && !sourceCtx.ownsFullUnit && auditorApiReq.targetUnit === unit.id
-      ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths, ctx.languagePack)
+      ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths)
       : undefined;
   const auditorApiDecision = policyEngine.task.decideAuditorApiRequest({
     ...(auditorApiReq ? { request: auditorApiReq } : {}),

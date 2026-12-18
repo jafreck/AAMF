@@ -129,6 +129,9 @@ export class VerificationService {
     const gate = createCommandGate({
       name: input.name, tier: input.tier, kind, command,
       languagePack: this.ctx.languagePack,
+      testRunner: scope.kind === 'workspace'
+        ? commands.testRunner
+        : commands.unitTestRunner ?? commands.testRunner,
       cwd: input.worktreePath, sandbox: this.ctx.sandbox,
       writableRoots: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
       ...(input.env ? { env: input.env } : {}),

@@ -4,6 +4,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { parseMigrationSpec, type SandboxExecRequest, type SandboxExecResult } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-certification');
@@ -182,7 +183,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
         if (concurrency === 2) return {
           status: 'completed', summary: 'new regression', passed: false, coverage,
           findings: [{ id: 'regression', severity: 'major', category: 'missing-export', message: 'new regression',
-            filePath: files[0], repairPaths: [files[0]], causedByChange: `${files[0]}:1`, line: 1 }],
+            filePath: files[0], repairPaths: [files[0]], causedByChange: { filePath: files[0]! }, line: 1 }],
         };
         return {
           status: 'completed', summary: 'fixed', passed: true, coverage, findings: [],
@@ -681,7 +682,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                   findings: [
                     {
                       id: 'unlinked:preexisting:noise',
-                      severity: 'major',
+                      severity: 'minor',
                       category: 'style',
                       message: 'unlinked pre-existing finding without causedByChange',
                       filePath: 'crates/core/src/mod_13.rs',
@@ -699,7 +700,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
           if (req.command.includes('test')) {
             return {
               exitCode: 0,
-              stdout: 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n',
+              stdout: cargoTestReport(2),
               stderr: '',
               durationMs: 2,
               timedOut: false,
