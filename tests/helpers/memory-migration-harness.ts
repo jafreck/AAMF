@@ -156,8 +156,7 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
     faultInjector: {
       async afterSafePoint(point) { script.trace.record('git.safe-point', point); await fault.git?.afterSafePoint?.(point); },
       async afterUnitWip(point) { script.trace.record('git.unit-wip', point); await fault.git?.afterUnitWip?.(point); },
-      async afterIntent(point) { script.trace.record('git.intent', point); await fault.git?.afterIntent?.(point); },
-      async afterGitCas(point) { script.trace.record('git.cas', point); await fault.git?.afterGitCas?.(point); },
+      async beforeCommit(point) { script.trace.record('git.before-commit', point); await fault.git?.beforeCommit?.(point); },
       async afterProjection(point) { script.trace.record('git.projection', point); await fault.git?.afterProjection?.(point); },
       async afterRecoveryIntent(point) { script.trace.record('git.recovery-intent', point); await fault.git?.afterRecoveryIntent?.(point); },
       async afterFence(point) { script.trace.record('git.fence', point); await fault.git?.afterFence?.(point); },

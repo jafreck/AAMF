@@ -24,7 +24,7 @@ import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { parseStopBoundary, type Stage3Output } from '../../runtime/contracts.js';
 import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, type UnitExecutionMode, } from '../../../analysis/index.js';
 import { type FrozenPlan, type PromotionReceipt, type UnitCertificate } from '../../../spec/index.js';
-import { SandboxService } from '../../../workspace/index.js';
+import { SandboxService, UnrecordedPublicationError } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
@@ -40,19 +40,17 @@ async function cleanupPublishedUnitWip(ctx: PipelineContext, unitId: string, gen
   const cert = ctx.ledger.getUnit(unitId)?.cert;
   let published = cert?.treeOid === wip.treeOid;
   if (!published && cert?.commitOid) {
-    try {
-      published = matches(await ctx.gitRepo.readReceipt(cert.commitOid));
-    } catch {
-      // Certificates without a Git receipt can still match the legacy tree fallback.
-    }
+    const receipt = ctx.ledger.getReceipt(cert.commitOid);
+    published = receipt !== undefined && matches(receipt);
   }
   if (!published) {
-    const tip = await ctx.gitRepo.getTipCommit();
+    const tip = ctx.ledger.getHead();
     try {
-      const receipts = await ctx.gitRepo.listReceiptsSince(wip.state.forkCommit, tip);
+      const receipts = ctx.ledger.listReceiptsSince(wip.state.forkCommit, tip);
       published = receipts.some((entry) => matches(entry.receipt));
-    } catch {
-      return;
+    } catch (error) {
+      if (error instanceof UnrecordedPublicationError) return;
+      throw error;
     }
   }
   if (published) await ctx.gitRepo.clearUnitWip(unitId, generation, ctx.ledger, wip.commitOid);
@@ -116,7 +114,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
   });
 
-  const baselineCommit = await ctx.gitRepo.getTipCommit();
+  const baselineCommit = ctx.ledger.getHead();
 
   // Start advisory target index (non-blocking if unavailable)
   if (ctx.targetIndex) {
@@ -157,7 +155,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
   for (const unit of effectivePlan.units) {
     const row = ctx.ledger.getUnit(unit.id);
     if (row?.cert && (row.status === 'certified' || row.status === 'provisional')) {
-      const refCommit = await ctx.gitRepo.getUnitTip(unit.id);
+      const refCommit = ctx.ledger.getUnitTip(unit.id);
       if (refCommit || row.certCommit) {
         await cleanupPublishedUnitWip(ctx, unit.id, ctx.getGeneration());
         const cert = row.cert;

@@ -228,7 +228,7 @@ async function recoverImplementerTrailer(
     const error = new Error(`Task "${task.id}" implementer protocol recovery failed on tree ${tree}: ${reason}`);
     await bestEffortCleanup(`pin unverified task "${task.id}" after trailer recovery failure`, async () => {
       const ownedTree = await overlayScopedDelta(ctx.gitRepo, wiring.preLaunchWiredTreeOid, tree, wiring.preWireTreeOid, allowedWritePaths);
-      await ctx.gitRepo.pinAttemptTree(task.id, ownedTree);
+      await ctx.gitRepo.pinAttemptTree(ctx.ledger, task.id, ownedTree);
     }, ctx.logger);
     return error;
   };
@@ -519,7 +519,7 @@ export async function finalizeVerifiedTask(input: {
   });
   await bestEffortCleanup(
     `clear attempt ref for task ${taskId}`,
-    () => ctx.gitRepo.clearAttemptRef(taskId),
+    () => ctx.gitRepo.clearAttemptRef(ctx.ledger, taskId),
     ctx.logger,
   );
   ctx.logger.info(

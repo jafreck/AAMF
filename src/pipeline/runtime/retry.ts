@@ -12,9 +12,7 @@ import { bestEffortCleanup } from '../../util/error-policy.js';
 import type { ObligationRecord } from '../../spec/contracts.js';
 import { ObligationLedger } from '../../verification/obligation-ledger.js';
 import type { RecoveryIntent, TreeEntry } from '../../workspace/index.js';
-import { publish } from '../../workspace/publication-gateway.js';
 import { runStage3 } from '../stages/stage3/index.js';
-import { collectActiveLineReceipts } from './checkpoint-adapter.js';
 import type { PipelineContext } from './context.js';
 import { hydratePersistedState } from './recovery.js';
 import { withRuntimeSession, type RuntimeResourceOptions } from './session.js';
@@ -122,7 +120,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
       taskGuidanceOverrides: options.guidance ? { [targetId]: options.guidance } : undefined,
     },
     async ({ resources, session }) => {
-      await resources.gitRepo.reconcile(resources.ledger);
+      await resources.gitRepo.verifyIntegrity(resources.ledger);
       await resources.worktreePool.cleanupOrphans();
       await hydratePersistedState(resources.ctx, { flowId });
 
@@ -132,7 +130,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
       }
 
       const taskById = new Map(plan.tasks.map((t) => [t.id, t]));
-      const { receipts } = await collectActiveLineReceipts(resources.gitRepo);
+      const { receipts } = resources.ledger.listActiveLineReceipts();
       const policy = getMigrationPolicy(resources.ctx);
       const invalidation = policy.retry.invalidation(plan, targetId, receipts);
       const invalidatedTasks = invalidation.tasks;
@@ -173,7 +171,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
           }
         });
         await runStage3(resources.ctx);
-        const tip = await resources.gitRepo.getTipCommit();
+        const tip = resources.ledger.getHead();
         const tree = await resources.gitRepo.getCommitTree(tip);
         session.end('completed');
         return {
@@ -256,86 +254,34 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
         .filter((u) => u.cert !== undefined && !invalidatedUnits.has(u.unitId))
         .map((u) => u.cert!);
 
-      const tipCommit = await resources.gitRepo.getTipCommit();
-      let nextGen: number;
-      let rewindCommit: string | undefined;
-      let recoveryId: string | undefined;
-      if (resources.gitRepo.beginRecovery && resources.gitRepo.finishRecovery) {
-        const recoveryRecord = await resources.gitRepo.beginRecovery(resources.ledger, {
-          id: `retry:${targetId}:${resources.ctx.getGeneration()}:${tipCommit}`,
-          kind: 'retry',
-          target: targetId,
-          reason: `surgical retry of ${targetId}`,
-          oldTip: tipCommit,
-          oldGeneration: resources.ctx.getGeneration(),
-          targetCommit: cleanAncestor,
-          treeOid: reconstructedTree,
-          preservedUnitCerts,
-          invalidatedUnits: [...invalidatedUnits],
-          preservedTasks: [...preservedTasks].sort().flatMap((taskId) => {
-            const task = taskById.get(taskId);
-            return task
-              ? [{ taskId, unitId: task.unitId, ownedPaths: task.ownedPaths, dependsOn: task.dependsOn }]
-              : [];
-          }),
-        });
-        const finished = await resources.gitRepo.finishRecovery(resources.ledger, recoveryRecord);
-        nextGen = finished.generation!;
-        rewindCommit = finished.commitOid;
-        recoveryId = finished.id;
-      } else {
-        nextGen = resources.ledger.bumpGeneration(tipCommit, `surgical retry of ${targetId}`, {
-          preservedUnitCerts,
-          preservedTaskIds: preservedTasks,
-        });
-        await bestEffortCleanup(
-          'clear unit WIP refs after generation bump',
-          () => resources.gitRepo.pruneRetiredUnitWipRefs(nextGen),
-          logger,
-        );
-      }
+      const tipCommit = resources.ledger.getHead();
+      const recoveryRecord = await resources.gitRepo.beginRecovery(resources.ledger, {
+        id: `retry:${targetId}:${resources.ctx.getGeneration()}:${tipCommit}`,
+        kind: 'retry',
+        target: targetId,
+        reason: `surgical retry of ${targetId}`,
+        oldTip: tipCommit,
+        oldGeneration: resources.ctx.getGeneration(),
+        targetCommit: cleanAncestor,
+        treeOid: reconstructedTree,
+        preservedUnitCerts,
+        invalidatedUnits: [...invalidatedUnits],
+        preservedTasks: [...preservedTasks].sort().flatMap((taskId) => {
+          const task = taskById.get(taskId);
+          return task
+            ? [{ taskId, unitId: task.unitId, ownedPaths: task.ownedPaths, dependsOn: task.dependsOn }]
+            : [];
+        }),
+      });
+      const finished = await resources.gitRepo.finishRecovery(resources.ledger, recoveryRecord);
+      const nextGen = finished.generation!;
+      const recoveryId = finished.id;
 
       cleanupRetryObligations(resources.ctx, invalidatedUnits, recoveryId);
 
-      const rewindPromoted = rewindCommit
-        ? { commitOid: rewindCommit }
-        : await publish(resources.gitRepo, resources.ledger, {
-          type: 'administrative', purpose: 'rewind', request: {
-            generation: nextGen,
-            planHash: resources.ctx.getRunPlanHash(),
-            kind: 'rewind',
-            expectedParentCommit: tipCommit,
-            resultTreeOid: reconstructedTree,
-            prerequisiteReceipts: [cleanAncestor],
-            subject: `aamf: surgical retry baseline for ${targetId}`,
-          },
-          });
-
-      let currentParent = rewindPromoted.commitOid;
-      for (const preservedId of rewindCommit ? [] : [...preservedTasks].sort()) {
-        const tSpec = taskById.get(preservedId);
-        if (!tSpec) continue;
-        const promotedPreserved = await publish(resources.gitRepo, resources.ledger, {
-          type: 'administrative', purpose: 'retained-task', request: {
-            generation: nextGen,
-            planHash: resources.ctx.getRunPlanHash(),
-            kind: 'task',
-            taskId: preservedId,
-            unitId: tSpec.unitId,
-            expectedParentCommit: currentParent,
-            candidateTreeOid: reconstructedTree,
-            resultTreeOid: reconstructedTree,
-            prerequisiteReceipts: [rewindPromoted.commitOid],
-            subject: `aamf: preserve reusable task ${preservedId}`,
-            taskBinding: { ownedPaths: [...tSpec.ownedPaths], dependsOn: [...tSpec.dependsOn] },
-          },
-        });
-        currentParent = promotedPreserved.commitOid;
-      }
-
       await runStage3(resources.ctx);
 
-      const finalTip = await resources.gitRepo.getTipCommit();
+      const finalTip = resources.ledger.getHead();
       const finalTree = await resources.gitRepo.getCommitTree(finalTip);
       session.end('completed');
       return {

@@ -20,6 +20,7 @@ import {
 import {
   GitWorkspaceRepo,
   RunLedger,
+  StaleGenerationError,
   type CostSummary,
 } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
@@ -51,7 +52,7 @@ afterEach(async () => {
 });
 
 describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => {
-  it('1. Stage 3 crash after Git CAS before SQLite projection -> resume() reconciles without re-running integrated tasks & preserves operator checkout', async () => {
+  it('1. Stage 3 crash after pinning before the ledger commit -> resume() discards the orphan candidate without re-running completed tasks & preserves operator checkout', async () => {
     const root = await makeTempDir('cas-crash');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -102,6 +103,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
 
     const implCounts = new Map<string, number>();
     let crashedTaskId: string | undefined;
+    let crashedPublication: { opId: string; commitOid: string } | undefined;
 
     const handler = makeStandardAgentHandler(units, {
       implementer: async (req) => {
@@ -131,30 +133,35 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
       backend: new MockBackendAdapter(),
       sourceIndexService,
       faultInjector: {
-        afterGitCas(ctx) {
+        beforeCommit(ctx) {
           if (ctx.kind === 'unit-publish' && !crashedTaskId) {
             crashedTaskId = ctx.unitId;
-            throw new Error(`CRASH_AFTER_GIT_CAS:${ctx.unitId}`);
+            crashedPublication = { opId: ctx.opId, commitOid: ctx.commitOid };
+            throw new Error(`CRASH_BEFORE_LEDGER_COMMIT:${ctx.unitId}`);
           }
         },
       },
     });
 
-    await expect(crashingRuntime.run()).rejects.toThrow(/CRASH_AFTER_GIT_CAS/);
+    await expect(crashingRuntime.run()).rejects.toThrow(/CRASH_BEFORE_LEDGER_COMMIT/);
     expect(crashedTaskId).toBeDefined();
     const crashedUnitTaskId = `${crashedTaskId!}-t01`;
     expect(implCounts.get(crashedUnitTaskId)).toBe(1);
 
-    // Verify SQLite has NOT yet marked crashed unit's task integrated (pending intent still open)
+    // The pinned candidate was never accepted: run.db head, intents and unit tips are unchanged.
     const ledgerMid = new RunLedger(join(stateDir, 'run.db'));
     try {
       expect(ledgerMid.getTask(crashedUnitTaskId)?.status).not.toBe('integrated');
-      expect(ledgerMid.getPendingIntents().length).toBeGreaterThan(0);
+      expect(ledgerMid.getHead()).not.toBe(crashedPublication!.commitOid);
+      expect(ledgerMid.getIntent(crashedPublication!.opId)).toBeUndefined();
+      expect(ledgerMid.getUnitTip(crashedTaskId!)).toBeUndefined();
     } finally {
       ledgerMid.close();
     }
+    const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-chaos-cas' });
+    expect((await repo.listPinRefs()).has(crashedPublication!.commitOid)).toBe(true);
 
-    // Resume without fault injector -> reconciles Git receipt and skips re-running crashed unit!
+    // Resume without fault injector: the orphan candidate is swept, the unit is republished from run.db state.
     const resumedRuntime = new AamfRuntime(spec, {
       runId: 'run-chaos-cas',
       sandbox: createMockSandbox(handler),
@@ -165,8 +172,21 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     const resumed = await resumedRuntime.resume();
     expect(resumed.status).toBe('completed');
     expect(resumed.stage5?.assuranceLevel).toBe('differentially-verified');
-    // Crucial invariant: crashed unit was reconciled from Git CAS receipt and NEVER re-executed!
+    // Completed task work survives in the unit WIP checkpoint, so the implementer is not re-run.
     expect(implCounts.get(crashedUnitTaskId)).toBe(1);
+    const ledgerAfter = new RunLedger(join(stateDir, 'run.db'));
+    try {
+      expect(ledgerAfter.getTask(crashedUnitTaskId)?.status).toBe('integrated');
+      expect(ledgerAfter.getUnitTip(crashedTaskId!)).toBeDefined();
+      // The crashed operation was never accepted. (A same-second republish of the identical tree may reuse the OID.)
+      expect(ledgerAfter.getIntent(crashedPublication!.opId)).toBeUndefined();
+      expect(ledgerAfter.listActiveLineReceipts().receipts.map(r => r.receipt.opId)).not.toContain(crashedPublication!.opId);
+      // Session-start integrity sweep leaves exactly the run.db-held objects pinned.
+      await repo.verifyIntegrity(ledgerAfter);
+      expect([...await repo.listPinRefs()].sort()).toEqual([...new Set(ledgerAfter.listObjectPins().map(pin => pin.oid))].sort());
+    } finally {
+      ledgerAfter.close();
+    }
 
     // Operator checkout remained 100% untouched across crash + resume
     expect(await gitIn(targetDir, ['rev-parse', 'HEAD'])).toBe(opHeadBefore);
@@ -175,7 +195,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     expect(await readFile(join(targetDir, 'untracked.txt'), 'utf-8')).toBe('precious\n');
   });
 
-  it('2. Stage 3 rewind from cut-1 fences delayed gen-0 worker (StaleGenerationError) & async TargetIndexService job, preserves spend history, converges to safe/final', async () => {
+  it('2. Stage 3 rewind from cut-1 fences delayed gen-0 worker & async TargetIndexService job, preserves spend history, converges to safe/final', async () => {
     const root = await makeTempDir('rewind-fence');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -245,7 +265,9 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     // Step 2: Start an async gen-0 TargetIndexService job that pauses mid-flight before swap,
     //         and capture a gen-0 parent commit for a delayed gen-0 worker promotion attempt.
     const repoSnap = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-chaos-rewind' });
-    const gen0Tip = await repoSnap.getTipCommit();
+    const gen0Reader = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    const gen0Tip = gen0Reader.getHead();
+    gen0Reader.close();
     const gen0Tree = await repoSnap.getCommitTree(gen0Tip);
 
     const idxBuildStarted = deferred();
@@ -350,8 +372,14 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     expect(u1Gen1Calls).toBe(0);
     expect(u2Gen1Calls).toBe(1);
 
-    // Delayed gen-0 worker was fenced with StaleGenerationError
-    expect(staleWorkerError).toMatchObject({ message: expect.stringMatching(/Stale (run ledger owner|generation)/i) });
+    // Delayed gen-0 worker is fenced by generation before its stale head is considered
+    expect(staleWorkerError).toBeInstanceOf(StaleGenerationError);
+    const fenceReader = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(fenceReader.getCommittedReceipts().some(({ receipt }) => receipt.planHash === 'stale-plan')).toBe(false);
+    } finally {
+      fenceReader.close();
+    }
 
     // Delayed gen-0 TargetIndexService job was discarded as stale and never wrote live DB
     expect(staleIndexResult?.status).toBe('discarded-stale');

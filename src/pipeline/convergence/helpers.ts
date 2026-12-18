@@ -119,7 +119,7 @@ function countPriorStageRounds(ctx: LedgerContext & GenerationContext, stage: 4 
 }
 
 export async function readIntegrationTip(ctx: GitTipContext) {
-  const activeCommit = await ctx.gitRepo.getTipCommit();
+  const activeCommit = ctx.ledger.getHead();
   return { activeCommit, activeTree: await ctx.gitRepo.getCommitTree(activeCommit) };
 }
 
@@ -730,7 +730,7 @@ export async function rollbackIntegrationToTree(
         ctx.ledger.deleteFlowSnapshot(gen, `aamf-migration/stage5/${scopeLabel}`);
       }
     }
-    const currentCommit = await ctx.gitRepo.getTipCommit();
+    const currentCommit = ctx.ledger.getHead();
     const currentTree = await ctx.gitRepo.getCommitTree(currentCommit);
     if (currentTree === baseTree) {
       return { commitOid: currentCommit, treeOid: currentTree };

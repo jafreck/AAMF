@@ -1,4 +1,5 @@
 // Usage after npm run build: node scripts/probe-git-publish.mjs [compiled dist directory]
+// Counts Git processes for an uncontended unit publish, session-start integrity verification, and an export.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -32,7 +33,7 @@ async function measure(name, operation) {
   const starts = lines.filter(({ event }) => event === 'start');
   const byCommand = {};
   for (const { argv } of starts) {
-    const command = argv.find((arg, index) => index > 0 && !arg.startsWith('-'));
+    const command = argv.find((arg, index) => index > 0 && !arg.startsWith('-') && argv[index - 1] !== '-c');
     byCommand[command] = (byCommand[command] ?? 0) + 1;
   }
   console.log(JSON.stringify({ operation: name, gitProcesses: starts.length, byCommand, elapsedMs }));
@@ -41,11 +42,12 @@ async function measure(name, operation) {
 
 try {
   const gitDir = await repo.ensureRepository();
-  const init = await repo.initIntegration({ planHash });
   ledger = new RunLedger(join(stateDir, 'run.db'));
-  ledger.initRun({ runId, planHash, activeCommit: init.commitOid });
+  const init = await repo.initRun(ledger, { planHash });
   const dependsOn = ['core', 'formats', 'transport'];
-  for (const id of dependsOn) await repo.updateUnitRef(id, init.commitOid, 1);
+  for (const id of dependsOn) {
+    ledger.upsertUnit(0, { unitId: id, targetPath: id, status: 'certified', unitVersion: 1, unitCommit: init.commitOid });
+  }
   await writeFile(join(source, 'app', 'unit.txt'), 'published file\n');
   const treeOid = await repo.writeTreeFromDir(source);
   const dependencies = () => readUnitDependencyVersions({ gitRepo: repo, ledger }, { dependsOn }, init.commitOid);
@@ -70,16 +72,14 @@ try {
   }));
   assert.equal(result.status, 'merged');
 
-  // Use a fresh reader to measure recovery history without commit-message cache hits.
+  // Session start: a fresh repo handle validates every ledger-held object and sweeps orphan pins.
   delete process.env.GIT_TRACE2_EVENT;
-  const tip = await repo.getTipCommit();
-  const later = await repo.promote(ledger, {
-    generation: 0, planHash, kind: 'stage', expectedParentCommit: tip, resultTreeOid: treeOid,
-  });
   const reader = new GitWorkspaceRepo({ targetRoot, stateDir, runId });
   await reader.ensureRepository();
-  const receipts = await measure('two-receipts', () => reader.listReceiptsSince(init.commitOid, later.commitOid));
-  assert.deepEqual(receipts.map(({ commitOid }) => commitOid), [tip, later.commitOid]);
+  await measure('verify-integrity', () => reader.verifyIntegrity(ledger));
+  const head = ledger.getHead();
+  await measure('export', () => reader.exportRef({ ref: 'refs/heads/probe-export', commitOid: head }));
+  assert.equal(await reader.getRef('refs/heads/probe-export'), head);
 } finally {
   if (initialTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
   else process.env.GIT_TRACE2_EVENT = initialTrace;

@@ -37,8 +37,6 @@ export interface RunMetaRow {
   readonly updatedAt: string;
 }
 
-export type IntentState = 'pending' | 'committed' | 'aborted';
-
 export interface IntentRow {
   readonly opId: string;
   readonly generation: number;
@@ -49,10 +47,9 @@ export interface IntentRow {
   readonly candidateTree?: string;
   readonly resultTree: string;
   readonly receipt: PromotionReceipt;
-  readonly state: IntentState;
-  readonly commitOid?: string;
+  readonly commitOid: string;
   readonly createdAt: string;
-  readonly committedAt?: string;
+  readonly committedAt: string;
 }
 
 export interface UnitRow {
@@ -455,22 +452,31 @@ export interface FailureSummary {
   readonly unsettledInvocations: (Omit<InvocationLedgerRow, 'status' | 'error'> & { readonly status: 'unsettled' })[];
 }
 
-export interface PendingIntentInput {
-  readonly opId: string;
-  readonly kind: PromotionKind;
-  readonly taskId?: string;
-  readonly unitId?: string;
-  readonly expectedParent: string;
-  readonly candidateTree?: string;
-  readonly resultTree: string;
-  readonly receipt: PromotionReceipt;
-  readonly createdAt?: string;
+export interface UnitVersionBinding {
+  readonly unitId: string;
+  readonly version: number;
+  readonly commitOid: string;
 }
 
+/**
+ * One accepted publication. The ledger compares the head and dependency tips
+ * and applies every effect in a single transaction.
+ */
 export interface CommitPublicationInput {
-  readonly opId: string;
   readonly commitOid: string;
-  readonly receipt?: PromotionReceipt;
+  readonly receipt: PromotionReceipt;
+  /** Dependency vector the candidate was verified against (unit id to unit tip). */
+  readonly expectedUnitTips?: Readonly<Record<string, string>>;
+  readonly unitVersions?: readonly UnitVersionBinding[];
+  readonly safePoint?: { readonly name: string; readonly kind: 'cut' | 'adopted' };
+}
+
+/** A ledger fact that keeps a Git object reachable through its pin ref. */
+export interface ObjectPin {
+  readonly holder: string;
+  readonly oid: string;
+  /** Generation-scoped pins are released when the generation changes. */
+  readonly generation?: number;
 }
 
 export interface UpsertUnitInput {
@@ -586,11 +592,38 @@ export interface RecoveryIntent {
   readonly commitOid?: string;
 }
 
-export interface PromotionCut {
-  readonly opId: string;
-  readonly generation: number;
-  readonly name: string;
-  readonly unitCerts: readonly UnitCertificate[];
-  readonly state: 'pending' | 'done';
-}
 export class LedgerFactError extends Error {}
+
+/** A compare-and-swap precondition no longer holds; the caller may recompose and retry. */
+export class CasConflictError extends Error {
+  readonly subject: string;
+  readonly expected: string;
+  readonly actual?: string;
+
+  constructor(subject: string, expected: string, actual?: string) {
+    super(`CAS conflict on ${subject}: expected ${expected || '(none)'}${actual ? `, actual is ${actual}` : ''}`);
+    this.name = 'CasConflictError';
+    this.subject = subject;
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+/** Unit versions are immutable: a version can name only one commit. */
+export class UnitVersionConflictError extends Error {
+  constructor(unitId: string, version: number, expected: string, actual: string) {
+    super(`Unit version ${unitId}@v${version} is already ${actual}, cannot rebind it to ${expected}`);
+    this.name = 'UnitVersionConflictError';
+  }
+}
+
+/** The requested commit is not on the publication line recorded in the ledger. */
+export class UnrecordedPublicationError extends Error {
+  readonly commitOid: string;
+
+  constructor(commitOid: string, message: string) {
+    super(message);
+    this.name = 'UnrecordedPublicationError';
+    this.commitOid = commitOid;
+  }
+}

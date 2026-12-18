@@ -12,7 +12,6 @@ import {
 import {
   DEFAULT_FLOW_ID,
   LedgerCheckpointAdapter,
-  collectActiveLineReceipts,
 } from '../../../src/pipeline/index.js';
 import type { UnitCertificate } from '../../../src/spec/contracts.js';
 
@@ -40,14 +39,8 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
     const stateDir = join(root, 'state');
 
     const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-cp-1' });
-    const init = await gitRepo.initIntegration({ planHash: 'plan-h1', generation: 0 });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({
-      runId: 'run-cp-1',
-      planHash: 'plan-h1',
-      activeCommit: init.commitOid,
-      generation: 0,
-    });
+    const init = await gitRepo.initRun(ledger, { planHash: 'plan-h1', generation: 0 });
 
     try {
       let workerGen = 0;
@@ -86,7 +79,7 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
     }
   });
 
-  it('collects active-line Git receipts and clears them cleanly on safe-point rewind', async () => {
+  it('collects active-line ledger receipts and clears them cleanly on safe-point rewind', async () => {
     const root = await makeTempDir('git-receipts');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -94,14 +87,8 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
     await mkdir(workDir, { recursive: true });
 
     const gitRepo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-cp-2' });
-    const init = await gitRepo.initIntegration({ planHash: 'plan-h2', generation: 0 });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({
-      runId: 'run-cp-2',
-      planHash: 'plan-h2',
-      activeCommit: init.commitOid,
-      generation: 0,
-    });
+    const init = await gitRepo.initRun(ledger, { planHash: 'plan-h2', generation: 0 });
 
     try {
       await writeFile(join(workDir, 'a.ts'), 'export const a = 1;\n');
@@ -132,9 +119,8 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
       };
       await gitRepo.recordUnitCertificate(ledger, { generation: 0, cert });
 
-      const active = await collectActiveLineReceipts(gitRepo);
+      const active = ledger.listActiveLineReceipts();
       expect(active.receipts.map((r) => `${r.receipt.kind}:${r.receipt.unitId ?? 'root'}`)).toEqual([
-        'stage:root',
         'unit-publish:u1',
       ]);
 
@@ -148,8 +134,9 @@ describe('pipeline/checkpoint-adapter (LedgerCheckpointAdapter)', () => {
       });
       await gitRepo.rewindToSafePoint(ledger, 'skeleton');
 
-      const afterRewind = await collectActiveLineReceipts(gitRepo);
+      const afterRewind = ledger.listActiveLineReceipts();
       expect(afterRewind.receipts.some((r) => r.receipt.kind === 'unit-publish')).toBe(false);
+      expect(afterRewind.rewoundSafePointCommit).toBe(init.commitOid);
     } finally {
       ledger.close();
     }

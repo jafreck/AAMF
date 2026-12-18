@@ -1,7 +1,7 @@
 /**
  * Stage 0: SCIP-Only Source Indexing, Obligation Seeding & Frozen Golden Baseline.
  *
- * Produces restart safe point `init` (`refs/aamf/runs/<id>/safe/init`).
+ * Produces restart safe point `init` recorded in run.db.
  *
  * @module pipeline/stages/stage0
  */
@@ -33,7 +33,7 @@ function registerLoopbackMcpPort(sandbox: PipelineContext['sandbox'], mcpUrl: st
  * 2. Seeds source, build profile, asset and entry point obligations in SQLite.
  * 3. Captures and freezes golden baseline outside agent write grants when
  *    `spec.oracle.captureCommand` is configured, pinning baseline ref in Git.
- * 4. Records restart safe point `init` (`refs/aamf/runs/<id>/safe/init`).
+ * 4. Records restart safe point `init` in run.db.
  */
 export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
   return runWithSpan(
@@ -121,7 +121,7 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
             }
 
             const baselineTreeOid = await ctx.gitRepo.writeTreeFromDir(oracleBaselineDir);
-            oracleBaselineRef = await ctx.gitRepo.storeBaseline('oracle-golden', baselineTreeOid);
+            oracleBaselineRef = await ctx.gitRepo.storeBaseline(ctx.ledger, 'oracle-golden', baselineTreeOid);
             if (ctx.sandbox instanceof SandboxService) {
               ctx.sandbox.freezeOracleBaseline(oracleBaselineDir);
             }
@@ -135,7 +135,7 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
         );
       }
 
-      const tipCommit = await ctx.gitRepo.getTipCommit();
+      const tipCommit = ctx.ledger.getHead();
       const tipTreeOid = await ctx.gitRepo.getCommitTree(tipCommit);
 
       const safePoint = await ctx.gitRepo.recordSafePoint(ctx.ledger, {

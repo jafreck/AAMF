@@ -102,10 +102,11 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
 
     const firstRun = await rt.run({ until: 'unit:base' });
     expect(firstRun.status).toBe('stopped');
-    const integrationTip = await targetGitRepo!.getTipCommit();
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     let skeletonCommit: string;
+    let integrationTip: string;
     try {
+      integrationTip = ledger.getHead();
       skeletonCommit = ledger.getSafePoint('skeleton')!.commitOid;
       const base = firstRun.stage3?.certifiedUnits.find((certificate) => certificate.unitId === 'base');
       expect(base?.checks).toEqual(expect.arrayContaining([expect.objectContaining({ gateName: 'source-policy', passed: true })]));
@@ -301,9 +302,14 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     });
     await expect(rt1.run({ until: 'unit:core' })).rejects.toThrow(/simulated crash/);
 
-    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-stateful' });
-    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeDefined();
-    expect(await gitRepo.getRef(gitRepo.attemptRef(firstTaskId))).toBeUndefined();
+    const crashed = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(crashed.getUnitWip('core', 0)?.commitOid).toBeDefined();
+      expect(crashed.listObjectPins().some(pin => pin.holder === 'wip:core')).toBe(true);
+      expect(crashed.listObjectPins().some(pin => pin.holder === `attempt:${firstTaskId}`)).toBe(false);
+    } finally {
+      crashed.close();
+    }
 
     // Run 2 (resume): t01 MUST be skipped completely (no re-impl, no re-audit, no failed attempt resurrection!)
     crashSecondTask = false;
@@ -322,8 +328,8 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     expect(run2Executed.filter((e) => e.includes(firstTaskId))).toEqual([]);
     const observer = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     expect(observer.getUnitWip('core', 0)).toBeUndefined();
+    expect(observer.listObjectPins().some(pin => pin.holder === 'wip:core')).toBe(false);
     observer.close();
-    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeDefined();
   });
 
   it.concurrent('invalidates unpublished unit WIP on retry() so operator guidance re-executes the target task', async () => {

@@ -5,6 +5,7 @@
  * @module workspace/ledger/entities
  */
 
+import { HEAD_PIN_HOLDER, recordUnitVersionOp, retainObjectsOp } from './objects.js';
 import type { SQLInputValue } from 'node:sqlite';
 import { namedMutation, type LedgerSql } from './sql.js';
 import {
@@ -71,6 +72,7 @@ export function initRunOp(
     `INSERT INTO run_meta (run_id, generation, plan_hash, status, active_commit, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
   ).run(runId, generation, input.planHash, status, input.activeCommit, now, now);
+  retainObjectsOp(db, HEAD_PIN_HOLDER, [input.activeCommit]);
   return {
     runId,
     generation,
@@ -145,6 +147,7 @@ const setUnitCertificate = namedMutation<{
 
 export function recordUnitCertificateOp(db: LedgerSql, expectedGeneration: number, cert: UnitCertificate): void {
   const parsed = UnitCertificateSchema.parse(cert);
+  recordUnitVersionOp(db, { unitId: parsed.unitId, version: parsed.unitVersion, commitOid: parsed.commitOid });
   setUnitCertificate(db, {
     unitId: parsed.unitId, generation: expectedGeneration, status: parsed.status, version: parsed.unitVersion,
     commitOid: parsed.commitOid, treeOid: parsed.treeOid, json: stringifyStructuredFacts(parsed),

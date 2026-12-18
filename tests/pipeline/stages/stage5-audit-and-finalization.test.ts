@@ -73,7 +73,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
             step<PipelineContext>({
               id: 'check-waiver',
               run: async ({ context: ctx }) => {
-                const commit = await ctx.gitRepo.getTipCommit();
+                const commit = ctx.ledger.getHead();
                 const tree = await ctx.gitRepo.getCommitTree(commit);
                 const lease = await ctx.worktreePool.acquire(commit);
                 try {
@@ -757,12 +757,9 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     expect(sawGateFailedHistory).toBe(true);
 
     // Verify no promoted commit on integration ever contained ORACLE_BROKEN!
-    const gitRepo = harness.fakeWs.createGitRepo({
-      targetRoot: ws.targetDir,
-      stateDir: ws.stateDir,
-      runId: 'run-verify-before-promote',
-    });
-    const finalTip = await gitRepo.getTipCommit();
+    const headLedger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    const finalTip = headLedger.getHead();
+    headLedger.close();
     expect(finalTip).toBe(result.stage5?.finalCommit);
   });
 
@@ -1198,7 +1195,9 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
       stateDir: wsFail.stateDir,
       runId: 'run-cold-cert-unrepairable',
     });
-    const tipCommit = await gitRepo.getTipCommit();
+    const headLedger = new RunLedger(join(wsFail.stateDir, 'run.db'), { readOnly: true });
+    const tipCommit = headLedger.getHead();
+    headLedger.close();
     const tipTree = await gitRepo.getCommitTree(tipCommit);
     const entries = await gitRepo.readTreeEntries(tipTree);
     const coreEntry = entries.get('crates/core/src/impl_core.rs');
@@ -1446,7 +1445,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
       stateDir: wsRollback.stateDir,
       runId: 'run-finalization-rollback',
     });
-    const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
+    const tipTree = await gitRepo.getCommitTree(ledger.getHead());
     // Integration tip must be rolled back exactly to safe/verified tree!
     expect(tipTree).toBe(verifiedSp!.treeOid);
     ledger.close();

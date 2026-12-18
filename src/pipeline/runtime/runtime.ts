@@ -25,6 +25,7 @@ import {
 import { readOperationalLedger } from '../../workspace/ledger/reader.js';
 import { DEFAULT_PIPELINE_RECIPE, STAGE_NODE_IDS, type PipelineRecipe } from '../flow.js';
 import { executeAdoptOperation, type AdoptOptions, type AdoptResult } from './adopt.js';
+import { executeExportOperation, type ExportOperationResult, type ExportOptions } from './export.js';
 import type { PipelineContext } from './context.js';
 import type { RuntimeRunResult, RuntimeRunStatus, StopBoundary } from './contracts.js';
 import { runPreflight } from './preflight.js';
@@ -195,6 +196,7 @@ export class AamfRuntime {
           if (opts.fromSafePoint) throw new Error('Cannot rewind before run initialization');
           await this.initializeRun(resources, runId);
         }
+        await resources.gitRepo.verifyIntegrity(resources.ledger);
         if (opts.fromSafePoint) {
           await resources.gitRepo.rewindToSafePoint(
             resources.ledger,
@@ -204,7 +206,6 @@ export class AamfRuntime {
           await resources.worktreePool.cleanupOrphans();
           this.seedRewindFlowSnapshot(resources.ledger, resources.ctx, opts.fromSafePoint);
         } else {
-          await resources.gitRepo.reconcile(resources.ledger);
           await resources.worktreePool.cleanupOrphans();
         }
 
@@ -264,6 +265,22 @@ export class AamfRuntime {
       dbPath: this.dbPath,
       logger: this.logger,
       runtimeOptions: this.options,
+      options: opts,
+    });
+  }
+
+  /**
+   * Point an operator ref at a checkpoint recorded in run.db. Run state is unchanged.
+   */
+  async export(source: string, opts: ExportOptions): Promise<ExportOperationResult> {
+    const runId = await this.requireExistingRunId();
+    return executeExportOperation({
+      runId,
+      spec: this.spec,
+      stateDir: this.stateDir,
+      dbPath: this.dbPath,
+      runtimeOptions: this.options,
+      source,
       options: opts,
     });
   }
@@ -371,8 +388,7 @@ export class AamfRuntime {
 
   private async initializeRun(resources: OpenedRuntimeResources, runId: string): Promise<void> {
     const planHash = computeSpecPlanHash(this.spec, runId);
-    const init = await resources.gitRepo.initIntegration({ planHash, generation: 0 });
-    resources.ledger.initRun({ runId, planHash, activeCommit: init.commitOid });
+    await resources.gitRepo.initRun(resources.ledger, { planHash, generation: 0 });
   }
 
   private async resolveOrCreateRunId(): Promise<string> {

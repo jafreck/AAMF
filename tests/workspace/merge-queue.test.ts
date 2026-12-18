@@ -78,6 +78,11 @@ afterEach(async () => {
   }
 });
 
+/** Unit tips live on registered `units` rows; publications only advance tips of known units. */
+function registerUnits(ledger: RunLedger, ...unitIds: string[]): void {
+  for (const unitId of unitIds) ledger.upsertUnit(0, { unitId, targetPath: `packages/${unitId}`, status: 'pending' });
+}
+
 async function createHarness(
   label: string,
   languagePack: LanguagePack = TEST_LANG_PACK,
@@ -87,9 +92,8 @@ async function createHarness(
   const targetDir = join(root, 'target');
   const stateDir = join(root, 'state');
   const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-mq' });
-  const init = await repo.initIntegration({ planHash: 'plan-mq' });
   const ledger = new RunLedger(join(stateDir, 'run.db'));
-  ledger.initRun({ runId: 'run-mq', planHash: 'plan-mq', activeCommit: init.commitOid });
+  const init = await repo.initRun(ledger, { planHash: 'plan-mq' });
   const gitDir = await repo.getGitDir();
   const pool = new WorktreePool({ gitDir, stateDir, runId: 'run-mq' });
   const published: string[] = [];
@@ -127,7 +131,7 @@ describe('MergeQueue & WorktreePool', () => {
         },
       });
       expect(result).toMatchObject({ status: 'rejected', reason: /prepared publication tree/ });
-      expect(await repo.getTipCommit()).toBe(init.commitOid);
+      expect(ledger.getHead()).toBe(init.commitOid);
     } finally {
       ledger.close();
     }
@@ -136,6 +140,7 @@ describe('MergeQueue & WorktreePool', () => {
   it('publishes concurrent disjoint unit branches via submitUnitBranch with automatic rebase and safe cuts', async () => {
     const { repo, ledger, pool, queue, init, published } = await createHarness('concurrent-units');
     try {
+      registerUnits(ledger, 'u-a', 'u-b');
       const seedLease = await pool.acquire(init.commitOid);
       await writeFile(join(seedLease.path, 'package.json'), '{"name":"demo"}\n');
       const baseTree = await repo.writeTreeFromDir(seedLease.path);
@@ -204,14 +209,17 @@ describe('MergeQueue & WorktreePool', () => {
       expect(published).toHaveLength(2);
       expect(recordedCuts).toEqual(['cut-1', 'cut-2']);
 
-      const finalTip = await repo.getTipCommit();
-      const finalReceipt = await repo.readReceipt(finalTip);
+      const finalTip = ledger.getHead();
+      const finalReceipt = ledger.getReceipt(finalTip)!;
       expect(finalReceipt.gateEvidence.some(gate => gate.treeOid === finalReceipt.resultTreeOid)).toBe(true);
       const entries = await repo.readTreeEntries(await repo.getCommitTree(finalTip));
       expect(entries.has('packages/u-a/src/a.ts')).toBe(true);
       expect(entries.has('packages/u-b/src/b.ts')).toBe(true);
-      expect(await repo.getRef(repo.unitRef('u-a'))).toBeDefined();
-      expect(await repo.getRef(repo.unitRef('u-b'))).toBeDefined();
+      expect(ledger.getUnitTips(['u-a', 'u-b'])).toEqual({
+        'u-a': resA.status === 'merged' ? resA.commitOid : undefined,
+        'u-b': resB.status === 'merged' ? resB.commitOid : undefined,
+      });
+      expect(ledger.listSafePoints().map((point) => point.name).sort()).toEqual(['cut-1', 'cut-2']);
       expect(queue.getMetrics().mergedCount).toBe(2);
     } finally {
       ledger.close();
@@ -326,7 +334,7 @@ describe('MergeQueue & WorktreePool', () => {
         }),
       ).rejects.toThrow(PreimageConflictError);
 
-      const lValid = await pool.acquire(await repo.getTipCommit());
+      const lValid = await pool.acquire(ledger.getHead());
       await writeFile(join(lValid.path, 'packages/u1/src/extra.ts'), 'export const e = 1;\n');
       const validTree = await repo.writeTreeFromDir(lValid.path);
       await lValid.release();
@@ -334,7 +342,7 @@ describe('MergeQueue & WorktreePool', () => {
         generation: 0,
         planHash: 'plan-mq',
         unitId: 'u1',
-        baseCommit: await repo.getTipCommit(),
+        baseCommit: ledger.getHead(),
         authoredTreeOid: validTree,
         ownedUnitPaths: ['packages/u1'],
         pinnedDependencyVersions: {},
@@ -352,8 +360,12 @@ describe('MergeQueue & WorktreePool', () => {
   it('allocates all target and co-evolved unit versions before atomically publishing integration', async () => {
     const { repo, ledger, pool, queue, init } = await createHarness('atomic-unit-versions');
     try {
-      await repo.updateUnitRef('shared', init.commitOid, 1);
-      const lease = await pool.acquire(init.commitOid);
+      const sharedV1 = await repo.promote(ledger, {
+        generation: 0, planHash: 'plan-mq', kind: 'stage',
+        expectedParentCommit: init.commitOid, resultTreeOid: init.treeOid,
+        unitVersionRefs: [{ unitId: 'shared', version: 1 }],
+      });
+      const lease = await pool.acquire(sharedV1.commitOid);
       await mkdir(join(lease.path, 'packages/consumer/src'), { recursive: true });
       await writeFile(join(lease.path, 'packages/consumer/src/index.ts'), 'export const value = 1;\n');
       const tree = await repo.writeTreeFromDir(lease.path);
@@ -364,7 +376,7 @@ describe('MergeQueue & WorktreePool', () => {
         planHash: 'plan-mq',
         kind: 'api-evolution',
         unitId: 'consumer',
-        baseCommit: init.commitOid,
+        baseCommit: sharedV1.commitOid,
         authoredTreeOid: tree,
         ownedUnitPaths: ['packages/consumer'],
         pinnedDependencyVersions: {},
@@ -387,32 +399,46 @@ describe('MergeQueue & WorktreePool', () => {
       expect(result.receipt.unitMeta?.upgradedDependents).toEqual([
         { unitId: 'shared', coEvolved: true, unitVersion: 2 },
       ]);
-      expect(await repo.getRef(repo.unitVersionRef('shared', 1))).toBe(init.commitOid);
-      expect(await repo.getRef(repo.unitVersionRef('shared', 2))).toBe(result.commitOid);
-      expect(await repo.getRef(repo.unitVersionRef('consumer', 1))).toBe(result.commitOid);
+      expect(ledger.listUnitVersions()).toEqual([
+        { unitId: 'consumer', version: 1, commitOid: result.commitOid },
+        { unitId: 'shared', version: 1, commitOid: sharedV1.commitOid },
+        { unitId: 'shared', version: 2, commitOid: result.commitOid },
+      ]);
     } finally {
       ledger.close();
     }
   });
 
-  it('does not advance integration when an immutable version ref conflicts at publication', async () => {
-    const { repo, ledger, pool, queue, init } = await createHarness('version-ref-conflict');
+  it('recomposes and retries when a concurrent publication wins the head CAS after the candidate is pinned', async () => {
+    const { repo, ledger, pool, queue, init } = await createHarness('head-cas-retry');
     try {
       const lease = await pool.acquire(init.commitOid);
       await mkdir(join(lease.path, 'packages/consumer/src'), { recursive: true });
       await writeFile(join(lease.path, 'packages/consumer/src/index.ts'), 'export const value = 2;\n');
       const tree = await repo.writeTreeFromDir(lease.path);
+      await rm(join(lease.path, 'packages'), { recursive: true });
+      await writeFile(join(lease.path, 'README.md'), 'racing\n');
+      const racingTree = await repo.writeTreeFromDir(lease.path);
       await lease.release();
+
+      let racing: { commitOid: string } | undefined;
+      let losingCommit: string | undefined;
       repo.setFaultInjector({
-        afterIntent: async ({ opId }) => {
-          if (opId === 'conflicting-version') {
-            await repo.updateUnitRef('consumer', init.commitOid, 1);
-          }
+        beforeCommit: async ({ opId, commitOid }) => {
+          if (opId !== 'cas-loser' || racing) return;
+          losingCommit = commitOid;
+          // Another writer claims both the head and consumer@v1 inside the commit window.
+          racing = await repo.promote(ledger, {
+            generation: 0, planHash: 'plan-mq', kind: 'stage',
+            expectedParentCommit: init.commitOid, resultTreeOid: racingTree,
+            unitVersionRefs: [{ unitId: 'consumer', version: 1 }],
+          });
         },
       });
 
-      await expect(queue.submitUnitBranch({
-        opId: 'conflicting-version',
+      const reverified: string[] = [];
+      const result = await queue.submitUnitBranch({
+        opId: 'cas-loser',
         generation: 0,
         planHash: 'plan-mq',
         unitId: 'consumer',
@@ -422,9 +448,27 @@ describe('MergeQueue & WorktreePool', () => {
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
         initialGateResults: [passingGate(tree)],
-      })).rejects.toThrow('Immutable Git ref');
-      expect(await repo.getTipCommit()).toBe(init.commitOid);
-      expect(ledger.getIntent('conflicting-version')?.state).toBe('aborted');
+        reverifyAfterRebase: async ({ treeOid, baseCommit }) => {
+          reverified.push(baseCommit);
+          return { passed: true, gateResults: [passingGate(treeOid, 'reverify')] };
+        },
+      });
+
+      expect(result).toMatchObject({ status: 'merged', rebaseAttempts: 1 });
+      if (result.status !== 'merged' || !racing || !losingCommit) throw new Error('expected a lost CAS followed by a merge');
+      expect(reverified).toEqual([racing.commitOid]);
+      expect(ledger.getHead()).toBe(result.commitOid);
+      expect(await repo.getCommitParents(result.commitOid)).toEqual([racing.commitOid]);
+      expect(ledger.getReceipt(losingCommit)).toBeUndefined();
+      expect(ledger.getIntent('cas-loser')?.commitOid).toBe(result.commitOid);
+      expect(ledger.listUnitVersions('consumer')).toEqual([
+        { unitId: 'consumer', version: 1, commitOid: racing.commitOid },
+        { unitId: 'consumer', version: 2, commitOid: result.commitOid },
+      ]);
+      const entries = await repo.readTreeEntries(result.treeOid);
+      expect(entries.has('README.md') && entries.has('packages/consumer/src/index.ts')).toBe(true);
+      expect(queue.getMetrics()).toMatchObject({ rebaseRetries: 1, discardedCandidates: 1, mergedCount: 1 });
+      expect((await repo.verifyIntegrity(ledger)).sweptPins).toContain(losingCommit);
     } finally {
       repo.setFaultInjector();
       ledger.close();
@@ -434,6 +478,7 @@ describe('MergeQueue & WorktreePool', () => {
   it('re-verifies outside writerLock when upstream dependency evolved in flight and handles deletion + max rebase exhaustion', async () => {
     const { repo, ledger, pool, queue, init } = await createHarness('dep-evolution-rebase', TEST_LANG_PACK, 2);
     try {
+      registerUnits(ledger, 'core', 'app');
       const seed = await pool.acquire(init.commitOid);
       await mkdir(join(seed.path, 'packages/core/src'), { recursive: true });
       await mkdir(join(seed.path, 'packages/app/src'), { recursive: true });
@@ -534,12 +579,13 @@ describe('MergeQueue & WorktreePool', () => {
           const snapshot = currentCore;
           if (!publishedDuringRead) {
             publishedDuringRead = true;
+            const unitVersion = ledger.nextUnitVersion('core');
             const updated = await repo.promote(ledger, {
               generation: 0, planHash: 'plan-mq', kind: 'api-evolution', unitId: 'core',
               expectedParentCommit: coreV2.commitOid, resultTreeOid: coreV2.treeOid,
-              unitMeta: { unitVersion: 3, status: 'certified', evidenceClass: 'unit-tests-only', dependencyVersions: {}, prerequisiteContracts: {} },
+              unitVersionRefs: [{ unitId: 'core', version: unitVersion }],
+              unitMeta: { unitVersion, status: 'certified', evidenceClass: 'unit-tests-only', dependencyVersions: {}, prerequisiteContracts: {} },
             });
-            await repo.updateUnitRef('core', updated.commitOid, 3);
             currentCore = updated.commitOid;
           }
           return { core: snapshot };
@@ -567,7 +613,7 @@ describe('MergeQueue & WorktreePool', () => {
       expect(sawStaleUpstream).toEqual(['core']);
       expect(sawChangelog).toContain('packages/core/src/api.ts');
 
-      const tipNow = await repo.getTipCommit();
+      const tipNow = ledger.getHead();
       const lFail = await pool.acquire(tipNow);
       await writeFile(join(lFail.path, 'packages/app/src/fail.ts'), 'export const bad = 1;\n');
       const failTree = await repo.writeTreeFromDir(lFail.path);

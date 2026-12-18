@@ -113,7 +113,8 @@ export interface SpanLifecycleContext {
 }
 
 export interface GitTipContext {
-  readonly gitRepo: Pick<WorkspaceGitRepo, 'getTipCommit' | 'getCommitTree'>;
+  readonly gitRepo: Pick<WorkspaceGitRepo, 'getCommitTree'>;
+  readonly ledger: Pick<RunLedger, 'getHead'>;
 }
 
 export interface GitRepoContext {

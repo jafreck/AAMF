@@ -3,7 +3,7 @@
  * (`safe/verified` -> `safe/final`).
  *
  * Hydrates durably from SQLite (`safe_points`, `gate_results`, and Cadre
- * `flow_snapshots`) + Git `integration` tip — never reads `ctx.stage4`.
+ * `flow_snapshots`) + the run.db head — never reads `ctx.stage4`.
  *
  * @module pipeline/stages/stage5
  */

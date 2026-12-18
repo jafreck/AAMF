@@ -332,7 +332,7 @@ export async function evaluateAndRunTaskAudit(params: {
     });
     const auditInfrastructureFailure = async (reason: string): Promise<never> => {
       await bestEffortObservability(`pin unverified task "${task.id}" after auditor failure`,
-        () => ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid), ctx.logger);
+        () => ctx.gitRepo.pinAttemptTree(ctx.ledger, task.id, candidateTreeOid), ctx.logger);
       throw new Error(`Task "${task.id}" auditor infrastructure failure on ${verificationTreeOid}: ${reason}`);
     };
     let auditRes = await launchAudit();
@@ -513,7 +513,7 @@ export async function evaluateAndRunTaskAudit(params: {
   ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts} failed task-audit: ${pack.summary}`);
   await bestEffortObservability(
     `pin attempt tree for task ${task.id}`,
-    () => ctx.gitRepo.pinAttemptTree(task.id, effectiveCandidateTreeOid),
+    () => ctx.gitRepo.pinAttemptTree(ctx.ledger, task.id, effectiveCandidateTreeOid),
     ctx.logger,
   );
   const attemptId = ctx.getActivity?.()?.attemptId;

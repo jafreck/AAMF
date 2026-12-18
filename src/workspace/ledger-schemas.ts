@@ -72,8 +72,6 @@ export const JsonRecordSchema = z.record(z.string(), z.unknown());
 export const UnitCertificateListSchema = z.array(UnitCertificateSchema);
 export const GateFindingListSchema = z.array(GateFindingSchema);
 
-export const IntentStateSchema = z.enum(['pending', 'committed', 'aborted']);
-export const PromotionCutStateSchema = z.enum(['pending', 'done']);
 export const RecoveryIntentKindSchema = z.enum(['rewind', 'retry']);
 export const RecoveryIntentStateSchema = z.enum(['pending', 'fenced', 'promoted', 'done']);
 

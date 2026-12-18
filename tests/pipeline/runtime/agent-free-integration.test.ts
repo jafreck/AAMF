@@ -35,7 +35,7 @@ function installGoodResponses(h: Harness) {
 
 async function finalBytes(h: Harness): Promise<string> {
   const repo = h.repo();
-  const commit = await repo.getTipCommit();
+  const commit = h.read(ledger => ledger.getHead());
   const file = (await repo.readTreeEntries(await repo.getCommitTree(commit))).get(h.targetFile);
   if (!file) throw new Error(`Missing published fixture ${h.targetFile}`);
   return repo.readBlob(file.oid);
@@ -281,13 +281,12 @@ describe('agent-free production migration', () => {
     const interrupted = h.runtime().run({ signal: stop.signal });
     try {
       await Promise.race([pauseAt.reached, interrupted.then(() => { throw new Error('Missing in-flight implementer'); })]);
-      const repo = h.repo();
-      const tip = await repo.getTipCommit();
+      const tip = h.read(ledger => ledger.getHead());
       const edits = h.script.trace.events.filter(event => event.kind === 'agent.edit');
       expect(edits).toHaveLength(boundary === 'after edit' ? 1 : 0);
       stop.abort(new Error('interrupt writable agent'));
       await expect(interrupted).rejects.toThrow();
-      expect(await repo.getTipCommit()).toBe(tip);
+      expect(h.read(ledger => ledger.getHead())).toBe(tip);
       expect(h.read(ledger => ledger.listTasks().map(task => task.status))).not.toContain('integrated');
       h.implement();
       h.audit(3);
@@ -436,7 +435,7 @@ describe('agent-free production migration', () => {
     const verified = h.read(ledger => ledger.getSafePoint('verified'));
     if (!verified) throw new Error('Missing verified tree');
     expect(h.read(ledger => ledger.getSafePoint('final'))).toBeUndefined();
-    const rolledBack = await repo.getCommitTree(await repo.getTipCommit());
+    const rolledBack = await repo.getCommitTree(h.read(ledger => ledger.getHead()));
     expect(rolledBack).toBe(verified.treeOid);
     expect((await repo.readTreeEntries(rolledBack)).has(h.e2eFile)).toBe(false);
     h.finalize({ artifacts: true });
@@ -506,7 +505,7 @@ describe('agent-free production migration', () => {
     h.audit(3);
     await h.runtime().run({ until: 'unit:core' });
     const repo = h.repo();
-    const tip = await repo.getTipCommit();
+    const tip = h.read(ledger => ledger.getHead());
     const file = 'operator-review.md';
     const patch = `--- /dev/null\n+++ b/${file}\n@@ -0,0 +1 @@\n+Reviewed by the operator.\n`;
     let input = patch;
@@ -528,7 +527,7 @@ describe('agent-free production migration', () => {
     await expect(h.runtime().adopt(patch)).rejects.toThrow(/preimage differs|does not apply/);
     await expect(h.runtime().adopt(patch.replaceAll(file, 'second-review.md'), { safePointName: 'adopted-review' }))
       .rejects.toThrow(/safe point "adopted-review" already exists/i);
-    expect(await repo.getTipCommit()).toBe(adopted.commitOid);
+    expect(h.read(ledger => ledger.getHead())).toBe(adopted.commitOid);
     expect(h.read(ledger => ledger.listSafePoints().filter(point => point.kind === 'adopted'))).toHaveLength(1);
     h.assertComplete();
   });

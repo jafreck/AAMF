@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 10;
+export const RUN_LEDGER_SCHEMA_VERSION = 11;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -42,10 +42,6 @@ CREATE TABLE IF NOT EXISTS generation_changes (
   recorded_at TEXT NOT NULL,
   CHECK((recovery_id IS NULL) <> (reason IS NULL))
 );
-CREATE TABLE IF NOT EXISTS promotion_cuts (
-  op_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, name TEXT NOT NULL UNIQUE,
-  certs_json TEXT NOT NULL, state TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS stage_outputs (
   flow_id TEXT NOT NULL, stage_id TEXT NOT NULL, generation INTEGER NOT NULL,
   output_json TEXT NOT NULL, PRIMARY KEY(flow_id, stage_id)
@@ -71,11 +67,23 @@ CREATE TABLE IF NOT EXISTS intents (
   candidate_tree TEXT,
   result_tree TEXT NOT NULL,
   receipt_json TEXT NOT NULL,
-  state TEXT NOT NULL CHECK(state IN ('pending','committed','aborted')),
-  commit_oid TEXT,
+  commit_oid TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL,
-  committed_at TEXT
+  committed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS unit_versions (
+  unit_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK(version >= 1),
+  commit_oid TEXT NOT NULL,
+  PRIMARY KEY(unit_id, version)
+);
+CREATE TABLE IF NOT EXISTS object_pins (
+  holder TEXT NOT NULL,
+  oid TEXT NOT NULL,
+  generation INTEGER,
+  PRIMARY KEY(holder, oid)
+);
+CREATE INDEX IF NOT EXISTS idx_object_pins_oid ON object_pins(oid);
 
 CREATE TABLE IF NOT EXISTS units (
   unit_id TEXT PRIMARY KEY,

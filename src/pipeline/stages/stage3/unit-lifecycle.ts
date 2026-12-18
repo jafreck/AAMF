@@ -110,11 +110,9 @@ export async function readUnitDependencyVersions(
   fallbackCommit: string,
 ): Promise<Record<string, string>> {
   const versions: Record<string, string> = {};
-  const tips = await ctx.gitRepo.getUnitTips(unit.dependsOn);
   for (const depId of unit.dependsOn) {
-    const unitTip = tips.get(depId);
     const ledgerRow = ctx.ledger.getUnit(depId);
-    versions[depId] = unitTip ?? ledgerRow?.unitCommit ?? ledgerRow?.certCommit ?? fallbackCommit;
+    versions[depId] = ledgerRow?.unitCommit ?? ledgerRow?.certCommit ?? fallbackCommit;
   }
   return versions;
 }
@@ -131,13 +129,13 @@ export function backfillDependencyVersions(
 }
 
 export async function rebaseUnitWorktreeOntoFreshTip(
-  ctx: GitRepoContext,
+  ctx: GitRepoContext & LedgerContext,
   unit: CompilationUnitSpec,
   previousBaseTreeOid: string,
   currentUnitTreeOid: string,
   worktreePath: string,
 ): Promise<{ readonly newBaseCommit: string; readonly newBaseTreeOid: string; readonly rebasedTreeOid: string }> {
-  const newBaseCommit = await ctx.gitRepo.getTipCommit();
+  const newBaseCommit = ctx.ledger.getHead();
   const newBaseTreeOid = await ctx.gitRepo.getCommitTree(newBaseCommit);
   const rebasedTreeOid = await overlayScopedDelta(
     ctx.gitRepo,
@@ -325,13 +323,13 @@ export async function recoverLoadedUnitWip(
   for (const completedId of completedTaskSet) {
     await bestEffortCleanup(
       `clear attempt ref for recovered task ${completedId}`,
-      () => ctx.gitRepo.clearAttemptRef(completedId),
+      () => ctx.gitRepo.clearAttemptRef(ctx.ledger, completedId),
       ctx.logger,
     );
   }
 
   state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit, branch.forkCommit);
-  const initialLiveTip = await ctx.gitRepo.getTipCommit();
+  const initialLiveTip = ctx.ledger.getHead();
   const resumeAction = policy.unit.resume({
     liveTip: initialLiveTip,
     forkCommit: branch.forkCommit,
@@ -365,7 +363,7 @@ export async function recoverLoadedUnitWip(
 
   await acquireOrYieldUnitSlot(resumePriority, releaseUnitLease);
   const lease = await ensureUnitLease();
-  const liveTip = await ctx.gitRepo.getTipCommit();
+  const liveTip = ctx.ledger.getHead();
   const currentResumeAction = policy.unit.resume({
     liveTip,
     forkCommit: branch.forkCommit,

@@ -21,12 +21,12 @@ const pause = async (event: { opId?: string; commitOid?: string }) => {
   });
 };
 const fixture = await createMigrationFixture(root, 'typescript', action === 'interrupt');
-const finalRoleRepair = cut === 'stage5.final-role-repair.after-git-cas';
-const repairStage = cut === 'stage4.serial-repair.after-git-cas' ? 4 : cut === 'stage5.cold-repair.after-git-cas' || finalRoleRepair ? 5 : undefined;
+const finalRoleRepair = cut === 'stage5.final-role-repair.after-commit';
+const repairStage = cut === 'stage4.serial-repair.after-commit' ? 4 : cut === 'stage5.cold-repair.after-commit' || finalRoleRepair ? 5 : undefined;
 const repairScope = repairStage === 4 ? 'stage4-oracle-cold-' : finalRoleRepair ? 'stage5-final-doc-writer-cold-' : 'stage5-verified-cold-';
 if (action === 'resume') {
   if (cut === 'rewind.after-fence') fixture.implement();
-  if (cut === 'unit.after-task-wip' || cut === 'unit.after-intent') fixture.audit(3);
+  if (cut === 'unit.after-task-wip' || cut === 'unit.before-commit') fixture.audit(3);
   if (cut === 'rewind.after-fence') fixture.audit(3);
   if (cut !== 'stage5.after-verified') fixture.audit(5, cut === 'stage5.before-doc-writer' ? 2 : 1);
   if (finalRoleRepair) fixture.script.agent('e2e-tester', { stage: 5 }, () => ({
@@ -56,12 +56,13 @@ if (action === 'resume') {
   if (finalRoleRepair) fixture.finalize({ artifacts: true });
 }
 const faults: FaultInjector = {
-  async afterIntent(event) { if (cut === 'unit.after-intent' && event.kind === 'unit-publish') await pause(event); },
-  async afterGitCas(event) {
-    if ((cut === 'unit.after-git-cas' && event.kind === 'unit-publish') || (cut === 'adopt.after-git-cas' && event.kind === 'adopt')) await pause(event);
+  async beforeCommit(event) {
+    if ((cut === 'unit.before-commit' && event.kind === 'unit-publish') || (cut === 'adopt.before-commit' && event.kind === 'adopt')) await pause(event);
+  },
+  async afterProjection(event) {
+    if (cut === 'unit.after-projection' && event.kind === 'unit-publish') await pause(event);
     if (repairStage && event.kind === 'repair' && event.opId.startsWith(`remediation:stage${repairStage}-batch-`)) await pause(event);
   },
-  async afterProjection(event) { if (cut === 'unit.after-projection' && event.kind === 'unit-publish') await pause(event); },
   async afterUnitWip(event) {
     if (cut === 'unit.after-task-wip' && event.state.completedTaskIds.length > 0) await pause({ commitOid: event.commitOid });
   },
@@ -91,7 +92,7 @@ if (action === 'interrupt') {
   if (cut === 'rewind.after-fence') {
     await runtime.run({ until: 'skeleton' });
     await runtime.resume({ fromSafePoint: 'skeleton', until: 'skeleton' });
-  } else if (cut === 'adopt.after-git-cas') {
+  } else if (cut === 'adopt.before-commit') {
     await runtime.run({ until: 'unit:core' });
     await runtime.adopt('--- /dev/null\n+++ b/operator-adopted.txt\n@@ -0,0 +1 @@\n+operator approval\n', { safePointName: 'native-adopt' });
   } else if (repairStage === 5 && !finalRoleRepair) {

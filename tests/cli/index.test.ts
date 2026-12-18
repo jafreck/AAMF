@@ -25,6 +25,7 @@ import type {
   RetryResult,
   RuntimeRunResult,
 } from '../../src/pipeline/index.js';
+import { parseExportSource } from '../../src/pipeline/index.js';
 import * as visualizer from '../../src/observability/visualizer-server.js';
 import { asRunId, asUnitId, parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
 import type { CostSummary } from '../../src/workspace/index.js';
@@ -83,6 +84,12 @@ function makeHarness(overrides: {
       treeOid: 'd'.repeat(40),
       authoredDelta: { added: ['src/new.rs'], modified: ['src/lib.rs'], deleted: [] },
       gateResults: [],
+    }),
+    export: vi.fn<CliRuntimeHandle['export']>().mockResolvedValue({
+      source: 'head',
+      ref: 'refs/heads/migrated',
+      commitOid: 'e'.repeat(40),
+      changed: true,
     }),
     inspect: vi.fn<CliRuntimeHandle['inspect']>().mockResolvedValue({
       meta: {
@@ -177,10 +184,10 @@ function makeHarness(overrides: {
 }
 
 describe('AAMF v2 CLI (src/index.ts)', () => {
-  it('lists all 7 commands in help output', () => {
+  it('lists all 8 commands in help output', () => {
     const { cli } = makeHarness();
     const help = cli.helpInformation();
-    for (const cmd of ['preflight', 'run', 'resume', 'retry', 'adopt', 'inspect', 'visualize']) {
+    for (const cmd of ['preflight', 'run', 'resume', 'retry', 'adopt', 'export', 'inspect', 'visualize']) {
       expect(help).toContain(cmd);
     }
   });
@@ -520,6 +527,48 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
     expect(h.stdoutLines.join('\n')).toContain('Adopted changes at safe point "adopted-42"');
     expect(h.stdoutLines.join('\n')).toContain('Files changed: 3');
     expect(h.exitCodes).toEqual([]);
+  });
+
+  it('dispatches export with the default head source, --ref and --expect', async () => {
+    const h = makeHarness();
+    await h.cli.parseAsync(['export', '-c', 'cfg.json', '--ref', 'refs/heads/migrated'], { from: 'user' });
+    expect(h.runtime.export).toHaveBeenCalledWith('head', { ref: 'refs/heads/migrated' });
+    expect(h.stdoutLines.join('\n')).toContain('Exported head to refs/heads/migrated.');
+    expect(h.exitCodes).toEqual([]);
+
+    const expected = '1'.repeat(40);
+    const cas = makeHarness({
+      runtime: {
+        export: vi.fn<CliRuntimeHandle['export']>().mockResolvedValue({
+          source: 'unit:core@v2',
+          ref: 'refs/heads/core',
+          commitOid: expected,
+          changed: false,
+        }),
+      },
+    });
+    await cas.cli.parseAsync(
+      ['export', 'unit:core@v2', '-c', 'cfg.json', '--ref', 'refs/heads/core', '--expect', expected],
+      { from: 'user' },
+    );
+    expect(cas.runtime.export).toHaveBeenCalledWith('unit:core@v2', { ref: 'refs/heads/core', expectedOld: expected });
+    expect(cas.stdoutLines.join('\n')).toContain('refs/heads/core already points at unit:core@v2.');
+  });
+
+  it('rejects export without --ref', async () => {
+    const h = makeHarness();
+    await expect(h.cli.parseAsync(['export', 'head', '-c', 'cfg.json'], { from: 'user' })).rejects.toThrow(/--ref/);
+    expect(h.runtime.export).not.toHaveBeenCalled();
+  });
+
+  it('parses export sources head, safe:<name>, unit:<id> and unit:<id>@v<N>', () => {
+    expect(parseExportSource('head')).toEqual({ kind: 'head' });
+    expect(parseExportSource('safe:skeleton')).toEqual({ kind: 'safe-point', name: 'skeleton' });
+    expect(parseExportSource('unit:core')).toEqual({ kind: 'unit', unitId: 'core' });
+    expect(parseExportSource('unit:core@v3')).toEqual({ kind: 'unit', unitId: 'core', version: 3 });
+    for (const bad of ['', 'safe:', 'unit:', 'unit:core@3', 'unit:core@vX', 'tip']) {
+      expect(() => parseExportSource(bad)).toThrow(/Invalid export source/);
+    }
   });
 
   it('dispatches inspect for all 7 views (formatted and --json) and defaults to overview', async () => {

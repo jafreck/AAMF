@@ -1,13 +1,12 @@
 export const nativeMigrationCuts = [
-  'unit.after-intent',
-  'unit.after-git-cas',
+  'unit.before-commit',
   'unit.after-projection',
   'unit.after-task-wip',
   'rewind.after-fence',
-  'adopt.after-git-cas',
-  'stage4.serial-repair.after-git-cas',
-  'stage5.cold-repair.after-git-cas',
-  'stage5.final-role-repair.after-git-cas',
+  'adopt.before-commit',
+  'stage4.serial-repair.after-commit',
+  'stage5.cold-repair.after-commit',
+  'stage5.final-role-repair.after-commit',
   'stage5.after-verified',
   'stage5.before-doc-writer',
 ] as const;

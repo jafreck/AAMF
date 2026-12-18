@@ -599,9 +599,9 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
         }
         if (req.taskId === 'integrate:gc') {
           const wipRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId });
-          const wipCommit =
-            (await wipRepo.getRef(wipRepo.unitWipRef('gc', 1)))
-            ?? (await wipRepo.getRef(wipRepo.unitWipRef('gc', 0)));
+          const wipLedger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+          const wipCommit = (wipLedger.getUnitWip('gc', 1) ?? wipLedger.getUnitWip('gc', 0))?.commitOid;
+          wipLedger.close();
           if (wipCommit) {
             const entries = await wipRepo.readTreeEntries(await wipRepo.getCommitTree(wipCommit));
             const libEntry = entries.get('crates/gc/src/lib.rs');
@@ -879,9 +879,8 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     await writeTargetFile(targetDir, 'README.md', 'init\n');
 
     const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-backcompat' });
-    const init = await repo.initIntegration({ planHash: 'plan-abc' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({ runId: 'run-wip-backcompat', planHash: 'plan-abc', activeCommit: init.commitOid });
+    const init = await repo.initRun(ledger, { planHash: 'plan-abc' });
     const saved = await repo.saveUnitWip({
       ledger,
       expectedOldCommit: '',

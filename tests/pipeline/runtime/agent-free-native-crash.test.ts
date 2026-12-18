@@ -63,18 +63,19 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
     if (!mid.meta) throw new Error('Missing durable run metadata at the crash cut');
     const git = new GitWorkspaceRepo({ targetRoot, stateDir, runId: mid.meta.runId });
     expect(mid.owner).toMatchObject({ pid: interrupted.child.pid, exitStatus: 'running' });
-    const tip = await git.getTipCommit();
+    const tip = mid.meta.activeCommit;
     switch (boundary) {
-      case 'unit.after-intent':
-        expect(mid.intent?.state).toBe('pending');
-        expect(tip).toBe(mid.meta.activeCommit);
+      case 'unit.before-commit':
+        // The candidate is pinned in Git but run.db never accepted it.
+        expect(await git.listPinRefs()).toContain(cut.commitOid);
+        expect(mid.intent).toBeUndefined();
+        expect(tip).not.toBe(cut.commitOid);
         expect(mid.integrated).toHaveLength(0);
         break;
-      case 'unit.after-git-cas':
       case 'unit.after-projection':
         expect(tip).toBe(cut.commitOid);
-        expect(mid.intent?.state).toBe(boundary === 'unit.after-git-cas' ? 'pending' : 'committed');
-        expect(mid.integrated).toHaveLength(boundary === 'unit.after-git-cas' ? 0 : 1);
+        expect(mid.intent).toMatchObject({ commitOid: cut.commitOid });
+        expect(mid.integrated).toHaveLength(1);
         break;
       case 'unit.after-task-wip': {
         const generation = mid.meta.generation;
@@ -87,17 +88,18 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
         expect(mid.recovery).toMatchObject({ id: cut.opId, state: 'fenced', generation: 1 });
         expect(tip).toBe(mid.recovery?.oldTip);
         break;
-      case 'adopt.after-git-cas':
-        expect(tip).toBe(cut.commitOid);
-        expect(mid.intent).toMatchObject({ state: 'pending', kind: 'adopt' });
+      case 'adopt.before-commit':
+        expect(await git.listPinRefs()).toContain(cut.commitOid);
+        expect(tip).not.toBe(cut.commitOid);
+        expect(mid.intent).toBeUndefined();
         expect(mid.adopted).toBeUndefined();
         break;
-      case 'stage4.serial-repair.after-git-cas':
-      case 'stage5.cold-repair.after-git-cas':
-      case 'stage5.final-role-repair.after-git-cas':
+      case 'stage4.serial-repair.after-commit':
+      case 'stage5.cold-repair.after-commit':
+      case 'stage5.final-role-repair.after-commit':
         expect(tip).toBe(cut.commitOid);
-        expect(mid.intent).toMatchObject({ state: 'pending', kind: 'repair' });
-        if (boundary === 'stage5.final-role-repair.after-git-cas') expect(mid.verified).toBeDefined();
+        expect(mid.intent).toMatchObject({ kind: 'repair', commitOid: cut.commitOid });
+        if (boundary === 'stage5.final-role-repair.after-commit') expect(mid.verified).toBeDefined();
         else expect(mid.verified).toBeUndefined();
         break;
       case 'stage5.after-verified':
@@ -132,28 +134,27 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
       oldOwner: ledger.getSession(mid.owner!.sessionId),
       final: ledger.getSafePoint('final'),
     }));
-    if (boundary === 'unit.after-git-cas' || boundary === 'unit.after-projection' || boundary === 'adopt.after-git-cas') {
-      expect(end.intent).toMatchObject({ state: 'committed', commitOid: cut.commitOid });
-    }
-    if (boundary === 'adopt.after-git-cas') {
-      expect(end.adopted).toMatchObject({ kind: 'adopted', commitOid: cut.commitOid });
-      expect([...await git.readTreeEntries(end.final!.treeOid)].map(([path]) => path)).toContain('operator-adopted.txt');
+    if (boundary === 'unit.after-projection') expect(end.intent).toMatchObject({ commitOid: cut.commitOid });
+    if (boundary === 'adopt.before-commit') {
+      // An unaccepted adoption is never reconstructed from Git on resume.
+      expect(end.adopted).toBeUndefined();
+      expect([...await git.readTreeEntries(end.final!.treeOid)].map(([path]) => path)).not.toContain('operator-adopted.txt');
     }
     if (boundary === 'rewind.after-fence') expect(end.recovery).toMatchObject({ state: 'done', generation: 1 });
     if (boundary === 'stage5.after-verified') expect(end.audited).toHaveLength(1);
-    if (boundary === 'stage4.serial-repair.after-git-cas' || boundary === 'stage5.cold-repair.after-git-cas' || boundary === 'stage5.final-role-repair.after-git-cas') {
-      expect(end.intent).toMatchObject({ state: 'committed', commitOid: cut.commitOid });
+    if (boundary === 'stage4.serial-repair.after-commit' || boundary === 'stage5.cold-repair.after-commit' || boundary === 'stage5.final-role-repair.after-commit') {
+      expect(end.intent).toMatchObject({ commitOid: cut.commitOid });
       expect(end.repairs).toHaveLength(1);
       expect(end.repairReceipts).toHaveLength(1);
       const { commitOid, receipt } = end.repairReceipts[0]!;
       expect(commitOid).toBe(cut.commitOid);
-      if (boundary !== 'stage4.serial-repair.after-git-cas') {
+      if (boundary !== 'stage4.serial-repair.after-commit') {
         expect(receipt.gateEvidence).toEqual(expect.arrayContaining([
           expect.objectContaining({ passed: true, treeOid: receipt.resultTreeOid, evidence: expect.objectContaining({ gateKind: 'oracle' }) }),
         ]));
         expect(end.audited).toHaveLength(2); // Initial discovery, then re-audit of the repaired tree.
       }
-      if (boundary === 'stage5.final-role-repair.after-git-cas') expect(end.docs.map(({ status }) => status)).toEqual(['ok']);
+      if (boundary === 'stage5.final-role-repair.after-commit') expect(end.docs.map(({ status }) => status)).toEqual(['ok']);
     }
     if (boundary === 'stage5.before-doc-writer') {
       const files = await git.readTreeEntries(end.final!.treeOid);
@@ -166,7 +167,7 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
     expect(end.final?.commitOid).toBe(end.meta?.activeCommit);
     const snapshot = await projectRunState(stateDir);
     expect(snapshot).toMatchObject({ runStatus: 'completed' });
-    if (boundary === 'unit.after-git-cas' && snapshot) {
+    if (boundary === 'unit.before-commit' && snapshot) {
       const html = await exportRecordedVisualization(snapshot, stateDir);
       expect(html).toContain(mid.meta.runId);
       expect(html).toContain('"runStatus":"completed"');

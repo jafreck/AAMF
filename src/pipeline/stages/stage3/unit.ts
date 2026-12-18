@@ -205,7 +205,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
 
         if (!baseInitialized) {
           const rawPinned = await readUnitDependencyVersions(ctx, unit, '');
-          branch.setForkCommit(await ctx.gitRepo.getTipCommit());
+          branch.setForkCommit(ctx.ledger.getHead());
           branch.setForkTree(await ctx.gitRepo.getCommitTree(branch.forkCommit));
           state.pinnedDependencyVersions = backfillDependencyVersions(rawPinned, branch.forkCommit);
           state.currentUnitCommit = branch.forkCommit;

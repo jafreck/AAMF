@@ -34,7 +34,6 @@ async function fixture(obligations: readonly ObligationRecord[], initial: readon
   };
   const gitRepo = {
     ensureRepository: vi.fn(async () => undefined),
-    getTipCommit: vi.fn(async () => safePoint.commitOid),
     getCommitTree: vi.fn(async () => safePoint.treeOid),
     recordSafePoint: vi.fn(async () => safePoint),
   };

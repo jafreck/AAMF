@@ -55,6 +55,15 @@ afterEach(async () => {
   await cleanup();
 });
 
+function readHead(stateDir: string): string {
+  const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+  try {
+    return ledger.getHead();
+  } finally {
+    ledger.close();
+  }
+}
+
 // ─── 8 Core Invariants ───────────────────────────────────────────────────────
 
 describe('8 core migration invariants', () => {
@@ -79,7 +88,7 @@ describe('8 core migration invariants', () => {
       authorEmail: refFix.spec.target.git.authorEmail,
       autoInit: false,
     });
-    const refFinalCommit = await refGit.getTipCommit();
+    const refFinalCommit = readHead(refFix.stateDir);
     const refFinalTree = await refGit.getCommitTree(refFinalCommit);
     const refFiles = await readTreeSnapshot(refGit, refFinalTree);
 
@@ -125,7 +134,7 @@ describe('8 core migration invariants', () => {
       authorEmail: crashFix.spec.target.git.authorEmail,
       autoInit: false,
     });
-    const resumedFinalCommit = await crashGit.getTipCommit();
+    const resumedFinalCommit = readHead(crashFix.stateDir);
     const resumedFinalTree = await crashGit.getCommitTree(resumedFinalCommit);
     const resumedFiles = await readTreeSnapshot(crashGit, resumedFinalTree);
 
@@ -149,14 +158,8 @@ describe('8 core migration invariants', () => {
       autoInit: true,
     });
     await gitRepo.ensureRepository();
-    const init = await gitRepo.initIntegration({ planHash: 'plan-inv2', generation: 1 });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({
-      runId: 'inv2-run',
-      planHash: 'plan-inv2',
-      generation: 1,
-      activeCommit: init.commitOid,
-    });
+    const init = await gitRepo.initRun(ledger, { planHash: 'plan-inv2', generation: 1 });
     const pool = fakeWs.createWorktreePool({
       gitDir: await gitRepo.getGitDir(),
       stateDir,
@@ -251,15 +254,8 @@ describe('8 core migration invariants', () => {
       autoInit: true,
     });
     await gitRepo.ensureRepository();
-    const init = await gitRepo.initIntegration({ planHash: 'plan-inv3', generation: 1 });
-
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({
-      runId: 'inv3-run',
-      planHash: 'plan-inv3',
-      generation: 1,
-      activeCommit: init.commitOid,
-    });
+    const init = await gitRepo.initRun(ledger, { planHash: 'plan-inv3', generation: 1 });
     await gitRepo.recordSafePoint(ledger, {
       generation: 1,
       name: 'skeleton',
@@ -293,7 +289,7 @@ describe('8 core migration invariants', () => {
     // Operator rewinds to `skeleton` -> bumps generation to 2
     const rewound = await gitRepo.rewindToSafePoint(ledger, 'skeleton', 'operator rewind');
     expect(rewound.generation).toBe(2);
-    const tipBeforeStale = await gitRepo.getTipCommit();
+    const tipBeforeStale = ledger.getHead();
 
     const mergeQueue = new MergeQueue({ gitRepo, ledger, worktreePool: pool });
 
@@ -310,7 +306,7 @@ describe('8 core migration invariants', () => {
       }),
     ).rejects.toThrow(StaleGenerationError);
 
-    expect(await gitRepo.getTipCommit()).toBe(tipBeforeStale);
+    expect(ledger.getHead()).toBe(tipBeforeStale);
     expect(ledger.getRunMeta()?.generation).toBe(2);
     expect(ledger.listSafePoints({ generation: 2 }).filter((sp) => sp.kind === 'cut')).toHaveLength(0);
     await lease.release();
@@ -347,16 +343,8 @@ describe('8 core migration invariants', () => {
       .listInvocations()
       .filter((inv) => inv.unitId === 'core');
     const coreCostBeforeResume = coreInvocationsBeforeResume.reduce((acc, r) => acc + r.costUsd, 0);
-    const midGit = fakeWs.createGitRepo({
-      targetRoot: fix.targetDir,
-      stateDir: fix.stateDir,
-      runId: res1.runId,
-      authorName: fix.spec.target.git.authorName,
-      authorEmail: fix.spec.target.git.authorEmail,
-      autoInit: false,
-    });
-    const midTip = await midGit.getTipCommit();
-    const coreReceipt = await midGit.readReceipt(midTip);
+    const midTip = ledgerMid.getHead();
+    const coreReceipt = ledgerMid.getReceipt(midTip)!;
     expect(coreReceipt.unitId).toBe('core');
     ledgerMid.close();
 
@@ -595,7 +583,7 @@ describe('8 core migration invariants', () => {
       authorEmail: fix.spec.target.git.authorEmail,
       autoInit: false,
     });
-    const finalTreeOid = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
+    const finalTreeOid = await gitRepo.getCommitTree(verifyLedger.getHead());
     const closedObs = verifyLedger
       .listObligations()
       .filter((o) => o.id.startsWith('ob:contract:'));
@@ -671,7 +659,7 @@ describe('8 core migration invariants', () => {
         authorEmail: fix.spec.target.git.authorEmail,
         autoInit: false,
       });
-      const commitOid = await gitRepo.getTipCommit();
+      const commitOid = readHead(fix.stateDir);
       const treeOid = await gitRepo.getCommitTree(commitOid);
       const files = await readTreeSnapshot(gitRepo, treeOid);
 
@@ -726,7 +714,7 @@ describe('8 core migration invariants', () => {
         authorEmail: fix.spec.target.git.authorEmail,
         autoInit: false,
       });
-      const tipCommit = await gitRepo.getTipCommit();
+      const tipCommit = ledger.getHead();
       const tipTree = await gitRepo.getCommitTree(tipCommit);
       const generator = new ReportGenerator();
       const { report } = await generator.generate({

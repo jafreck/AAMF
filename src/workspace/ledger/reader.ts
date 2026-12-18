@@ -21,6 +21,9 @@ interface OperationalLedgerReads {
   listTasks(): TaskRow[];
   listObligations(): ObligationRecord[];
   listSafePoints(): SafePointRecord[];
+  getSafePoint(name: string): SafePointRecord | undefined;
+  getUnitTip(unitId: string): string | undefined;
+  getUnitVersion(unitId: string, version: number): string | undefined;
   getCostSummary(): CostSummary;
   getFailures(): FailureSummary;
 }

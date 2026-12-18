@@ -69,27 +69,30 @@ import { readCostRollup } from './ledger/view-queries.js';
 import { createObligationStore } from './ledger/obligation-store.js';
 import { clearUnitWipOp, getUnitWipRow, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
 import {
-  abortIntentOp,
   beginRecoveryOp,
   bumpGenerationOp,
   commitPublicationOp,
-  discardPromotionCutOp,
   fenceRecoveryOp,
-  finishPromotionCutOp,
   getCommittedReceiptRows,
+  getIntentByCommitRow,
   getIntentRow,
-  getPendingIntentRows,
   getRecoveryRow,
   getVerificationSourceGenerationsOp,
   listGenerationChangesOp,
-  listPromotionCutRows,
+  listActiveLineReceiptRows,
+  listReceiptsSinceRows,
   listRecoveryRows,
-  recordPendingIntentOp,
-  replayCommittedReceiptOp,
-  reservePromotionCutOp,
   reuseVerifiedSafePointOp,
   updateRecoveryOp,
 } from './ledger/projections.js';
+import {
+  getUnitVersionRow,
+  listObjectPinRows,
+  listUnitVersionRows,
+  nextUnitVersionRow,
+  releaseObjectsOp,
+  retainObjectsOp,
+} from './ledger/objects.js';
 import {
   RUN_LEDGER_SCHEMA_VERSION,
   UninitializedLedgerSchemaError,
@@ -113,6 +116,9 @@ import {
   writeInvocationOp,
 } from './ledger/telemetry.js';
 import {
+  CasConflictError,
+  UnitVersionConflictError,
+  UnrecordedPublicationError,
   StaleGenerationError,
   LedgerFactError,
   emptyUsageCoverage,
@@ -132,7 +138,6 @@ import {
   type GateResultRow,
   type GateResultSummaryRow,
   type IntentRow,
-  type IntentState,
   type InvocationLedgerRow,
   type InvocationMetering,
   type ListSafePointsFilter,
@@ -142,8 +147,8 @@ import {
   type ListGateResultsFilter,
   type LedgerPage,
   type MergeMetricsSnapshot,
-  type PendingIntentInput,
-  type PromotionCut,
+  type ObjectPin,
+  type UnitVersionBinding,
   type RecordAttemptInput,
   type RecordGateDispositionInput,
   type RecordGateResultInput,
@@ -165,59 +170,18 @@ import {
 } from './ledger/types.js';
 
 export {
-  LedgerValidationError,
-  RUN_LEDGER_SCHEMA_VERSION,
-  StaleGenerationError,
-  UninitializedLedgerSchemaError,
-  UnsupportedLedgerSchemaError,
-  decodeInvocationMetering,
-  emptyUsageCoverage,
-  summarizeInvocationCosts,
+  CasConflictError, UnitVersionConflictError, UnrecordedPublicationError, LedgerValidationError,
+  RUN_LEDGER_SCHEMA_VERSION, StaleGenerationError, UninitializedLedgerSchemaError, UnsupportedLedgerSchemaError,
+  decodeInvocationMetering, emptyUsageCoverage, summarizeInvocationCosts,
 };
 export type {
-  ActivitySpanRow,
-  AttemptRow,
-  BumpGenerationOptions,
-  CommitPublicationInput,
-  CostBreakdown,
-  CostSummary,
-  EndSessionInput,
-  EndSpanInput,
-  FailureSummary,
-  FlowSnapshotRow,
-  FlowStatusSummary,
-  GateResultRow,
-  GateResultSummaryRow,
-  IntentRow,
-  IntentState,
-  InvocationLedgerRow,
-  InvocationMetering,
-  ListSafePointsFilter,
-  ListSpansFilter,
-  ListInvocationsFilter,
-  ListAttemptsFilter,
-  ListGateResultsFilter,
-  MergeMetricsSnapshot,
-  PendingIntentInput,
-  PromotionCut,
-  RecordAttemptInput,
-  RecordGateDispositionInput,
-  RecordGateResultInput,
-  RecordInvocationInput,
-  RecoveryIntent,
-  RunMetaRow,
-  RunSessionRow,
-  SessionCommand,
-  SessionExitStatus,
-  SpanStatus,
-  StartSessionInput,
-  StartSpanInput,
-  TaskRow,
-  UnitRow,
-  UpsertTaskInput,
-  UpsertUnitInput,
-  UsageCoverage,
-  VerificationExecution,
+  ActivitySpanRow, AttemptRow, BumpGenerationOptions, CommitPublicationInput, CostBreakdown, CostSummary,
+  EndSessionInput, EndSpanInput, FailureSummary, FlowSnapshotRow, FlowStatusSummary, GateResultRow,
+  GateResultSummaryRow, IntentRow, InvocationLedgerRow, InvocationMetering, ListSafePointsFilter, ListSpansFilter,
+  ListInvocationsFilter, ListAttemptsFilter, ListGateResultsFilter, MergeMetricsSnapshot, ObjectPin,
+  UnitVersionBinding, RecordAttemptInput, RecordGateDispositionInput, RecordGateResultInput, RecordInvocationInput,
+  RecoveryIntent, RunMetaRow, RunSessionRow, SessionCommand, SessionExitStatus, SpanStatus, StartSessionInput,
+  StartSpanInput, TaskRow, UnitRow, UpsertTaskInput, UpsertUnitInput, UsageCoverage, VerificationExecution,
 };
 
 /** A durable frozen-plan binding and the source fingerprint it was planned against. */
@@ -346,31 +310,83 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, (meta) => updateRunStatusOp(this.db, meta.runId, status));
   }
 
-  // ─── Intents, Recovery, Promotion Cuts & Receipts ────────────────────────
+  // ─── Run Head, Publications & Receipts ───────────────────────────────────
 
-  recordPendingIntent(expectedGeneration: number, input: PendingIntentInput): void {
-    this.withImmediateTx(expectedGeneration, meta => recordPendingIntentOp(this.db, meta, input));
+  /** The accepted run head. Git branches never decide where the run is. */
+  getHead(): string {
+    const meta = readRunMetaRow(this.db);
+    if (!meta) throw new Error('Run ledger is not initialized');
+    return meta.activeCommit;
   }
 
-  commitPublication(expectedGeneration: number, input: CommitPublicationInput): void {
-    this.withImmediateTx(expectedGeneration, meta => commitPublicationOp(this.db, meta, input));
-  }
-
-  abortIntent(expectedGeneration: number, opId: string): void {
-    this.withImmediateTx(expectedGeneration, () => abortIntentOp(this.db, opId));
+  /** Accept a prepared, pinned publication with one compare-and-swap transaction. */
+  commitPublication(expectedGeneration: number, input: CommitPublicationInput): { readonly safePoint?: SafePointRecord } {
+    return this.withImmediateTx(expectedGeneration, meta => commitPublicationOp(this.db, meta, input));
   }
 
   getIntent(opId: string): IntentRow | undefined {
     return getIntentRow(this.db, opId);
   }
 
-  getPendingIntents(): IntentRow[] {
-    return getPendingIntentRows(this.db);
+  getReceipt(commitOid: string): PromotionReceipt | undefined {
+    return getIntentByCommitRow(this.db, commitOid)?.receipt;
+  }
+
+  listReceiptsSince(fromCommit: string, toCommit: string): Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> {
+    return listReceiptsSinceRows(this.db, fromCommit, toCommit);
+  }
+
+  /** Receipts on the active line, oldest first, back to the latest rewind or the run root. */
+  listActiveLineReceipts(): ReturnType<typeof listActiveLineReceiptRows> {
+    return listActiveLineReceiptRows(this.db);
   }
 
   getCommittedReceipts(generation?: number): Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> {
     return getCommittedReceiptRows(this.db, generation);
   }
+
+  getUnitTip(unitId: string): string | undefined {
+    return getUnitRow(this.db, unitId)?.unitCommit;
+  }
+
+  getUnitTips(unitIds: readonly string[]): Record<string, string> {
+    const tips: Record<string, string> = {};
+    for (const unitId of unitIds) {
+      const tip = getUnitRow(this.db, unitId)?.unitCommit;
+      if (tip) tips[unitId] = tip;
+    }
+    return tips;
+  }
+
+  nextUnitVersion(unitId: string): number {
+    return nextUnitVersionRow(this.db, unitId);
+  }
+
+  getUnitVersion(unitId: string, version: number): string | undefined {
+    return getUnitVersionRow(this.db, unitId, version);
+  }
+
+  listUnitVersions(unitId?: string): UnitVersionBinding[] {
+    return listUnitVersionRows(this.db, unitId);
+  }
+
+  // ─── Object Retention ────────────────────────────────────────────────────
+
+  /** Record that `holder` keeps `oid` reachable. Generation-scoped holders are released on fence. */
+  retainObject(expectedGeneration: number | undefined, holder: string, oid: string, scope: 'run' | 'generation'): void {
+    this.withImmediateTx(expectedGeneration, meta =>
+      retainObjectsOp(this.db, holder, [oid], scope === 'generation' ? meta.generation : undefined));
+  }
+
+  releaseObject(expectedGeneration: number | undefined, holder: string): void {
+    this.withImmediateTx(expectedGeneration, () => releaseObjectsOp(this.db, holder));
+  }
+
+  listObjectPins(): ObjectPin[] {
+    return listObjectPinRows(this.db);
+  }
+
+  // ─── Recovery ────────────────────────────────────────────────────────────
 
   getRecovery(): RecoveryIntent | undefined {
     return getRecoveryRow(this.db);
@@ -415,27 +431,6 @@ export class RunLedger {
       for (const id of retired) deleteObligationOp(this.db, id);
       return true;
     });
-  }
-
-  reservePromotionCut(expectedGeneration: number, opId: string, name: string, unitCerts: readonly UnitCertificate[]): PromotionCut {
-    return this.withImmediateTx(expectedGeneration, () =>
-      reservePromotionCutOp(this.db, expectedGeneration, opId, name, unitCerts));
-  }
-
-  listPromotionCuts(generation: number): PromotionCut[] {
-    return listPromotionCutRows(this.db, generation);
-  }
-
-  finishPromotionCut(expectedGeneration: number, opId: string): void {
-    this.withImmediateTx(expectedGeneration, () => finishPromotionCutOp(this.db, opId));
-  }
-
-  discardPromotionCut(expectedGeneration: number, opId: string): void {
-    this.withImmediateTx(expectedGeneration, () => discardPromotionCutOp(this.db, opId));
-  }
-
-  replayCommittedReceipt(receipt: PromotionReceipt, commitOid: string): void {
-    this.withImmediateTx(undefined, (meta) => replayCommittedReceiptOp(this.db, meta, receipt, commitOid));
   }
 
   bumpGeneration(newActiveCommit: string, reason: string, options?: BumpGenerationOptions): number {

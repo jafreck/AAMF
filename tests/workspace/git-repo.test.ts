@@ -7,10 +7,11 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CasConflictError,
+  ExportConflictError,
   GitWorkspaceRepo,
-  LedgerDivergenceError,
-  ReceiptValidationError,
+  ObjectIntegrityError,
   RunLedger,
+  UnrecordedPublicationError,
   WorktreePool,
 } from '../../src/workspace/index.js';
 import { acquireWorktreeAtTree } from '../../src/workspace/worktree-pool.js';
@@ -19,6 +20,18 @@ import type { UnitCertificate } from '../../src/spec/contracts.js';
 const execFileAsync = promisify(execFile);
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'git-repo');
 const createdDirs: string[] = [];
+const openLedgers: RunLedger[] = [];
+
+async function initRun(repo: GitWorkspaceRepo, planHash = 'plan'): Promise<{
+  readonly ledger: RunLedger;
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly created: boolean;
+}> {
+  const ledger = new RunLedger(join(repo.stateDir, 'run.db'));
+  openLedgers.push(ledger);
+  return { ledger, ...await repo.initRun(ledger, { planHash }) };
+}
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -45,6 +58,7 @@ async function gitIn(cwd: string, args: string[]): Promise<string> {
 }
 
 afterEach(async () => {
+  while (openLedgers.length > 0) openLedgers.pop()!.close();
   while (createdDirs.length > 0) {
     const dir = createdDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -56,19 +70,19 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     const root = await makeTempDir('exact-refs');
     const targetRoot = join(root, 'target');
     const repo = new GitWorkspaceRepo({ targetRoot, stateDir: join(root, 'state'), runId: 'ref-test' });
-    const { commitOid } = await repo.initIntegration({ planHash: 'plan' });
-    const present = repo.unitRef('unit/with-slash');
-    const dangling = repo.unitRef('dangling');
+    const { commitOid } = await initRun(repo);
+    const present = 'refs/heads/unit/with-slash';
+    const dangling = 'refs/heads/dangling';
     await gitIn(targetRoot, ['update-ref', present, commitOid]);
-    await gitIn(targetRoot, ['update-ref', `${repo.unitRef('absent')}/descendant`, commitOid]);
+    await gitIn(targetRoot, ['update-ref', 'refs/heads/absent/descendant', commitOid]);
     await gitIn(targetRoot, ['pack-refs', '--all']);
-    expect(await repo.getUnitTips(['unit/with-slash', 'absent'])).toEqual(new Map([['unit/with-slash', commitOid]]));
-    expect(await repo.getRef(repo.unitRef('absent'))).toBeUndefined();
+    expect(await repo.getRef(present)).toBe(commitOid);
+    expect(await repo.getRef('refs/heads/absent')).toBeUndefined();
     await expect(repo.getRef(present + '^{tree}')).rejects.toThrow('Invalid Git ref name');
     const gitDir = await repo.ensureRepository();
     await mkdir(join(gitDir, dangling, '..'), { recursive: true });
     await writeFile(join(gitDir, dangling), `${'1'.repeat(commitOid.length)}\n`);
-    await expect(repo.getUnitTips(['unit/with-slash', 'dangling'])).rejects.toThrow(/object|ref/i);
+    await expect(repo.getRef(dangling)).rejects.toThrow(/object|ref/i);
     await writeFile(join(gitDir, dangling), 'not an oid\n');
     await expect(repo.getRef(dangling)).rejects.toThrow(/broken ref/i);
   });
@@ -85,7 +99,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     await writeFile(join(source, 'delete'), 'old');
     const repo = new GitWorkspaceRepo({ targetRoot, stateDir, runId: 'delta-test' });
     const gitDir = await repo.ensureRepository();
-    const init = await repo.initIntegration({ planHash: 'plan' });
+    const init = await initRun(repo);
     const baseTree = await repo.writeTreeFromDir(source);
     const baseCommit = await repo.createLocalCheckpointCommit(init.commitOid, baseTree, 'base');
     await writeFile(join(source, 'change'), 'after');
@@ -174,7 +188,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     const root = await makeTempDir('cancel-tree-lease');
     const stateDir = join(root, 'state');
     const repo = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir, runId: 'cancel-test' });
-    const { treeOid, commitOid } = await repo.initIntegration({ planHash: 'plan' });
+    const { treeOid, commitOid } = await initRun(repo);
     const gitDir = await repo.ensureRepository();
     const pool = new WorktreePool({ gitDir, stateDir, runId: 'cancel-test', checkoutStrategy: 'git-worktree' });
     const input = { baseCommit: commitOid, treeOid };
@@ -198,7 +212,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     const stateDir = join(root, 'state');
     const git = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir, runId: 'warm-test' });
     const gitDir = await git.ensureRepository();
-    const base = await git.initIntegration({ planHash: 'plan' });
+    const base = await initRun(git);
     const source = join(root, 'source');
     await mkdir(source);
     await writeFile(join(source, 'tracked'), 'exact target\n');
@@ -263,8 +277,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
-      const init = await repo.initIntegration({ planHash: 'plan-iso' });
-      ledger.initRun({ runId: 'run-iso', planHash: 'plan-iso', activeCommit: init.commitOid });
+      const init = await repo.initRun(ledger, { planHash: 'plan-iso' });
 
       // Promote a task tree built in an isolated directory
       await writeFile(join(workDir, 'migrated.ts'), 'export const x = 1;\n');
@@ -304,7 +317,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         treeOid: tree1,
         unitCerts: [cert],
       });
-      await repo.storeBaseline('oracle-v1', tree1);
+      const baseline = await repo.storeBaseline(ledger, 'oracle-v1', tree1);
 
       // Verify operator checkout is 100% untouched!
       expect((await gitIn(targetDir, ['rev-parse', 'HEAD'])).trim()).toBe(headBefore);
@@ -313,22 +326,24 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       expect(await readFile(join(targetDir, 'README.md'), 'utf-8')).toBe('dirty operator edit\n');
       expect(await readFile(join(targetDir, 'untracked.notes'), 'utf-8')).toBe('do not touch\n');
 
-      // Verify run-scoped refs exist
-      expect(await repo.getRef(repo.integrationRef)).toBe(res1.commitOid);
-      expect(await repo.getRef(repo.safePointRef('cut-u1'))).toBe(res1.commitOid);
+      // Run state lives in run.db; Git holds only OID-keyed pin refs for retained objects.
+      expect(ledger.getHead()).toBe(res1.commitOid);
+      expect(ledger.getSafePoint('cut-u1')?.commitOid).toBe(res1.commitOid);
       expect(ledger.getUnit('U1')?.cert?.commitOid).toBe(res1.commitOid);
-      expect(await repo.getRef(repo.baselineRef('oracle-v1'))).toBeDefined();
+      expect(ledger.listObjectPins()).toContainEqual({ holder: 'baseline:oracle-v1', oid: baseline });
+      expect(await repo.getCommitTree(baseline)).toBe(tree1);
+      const refs = (await gitIn(targetDir, ['for-each-ref', '--format=%(refname)'])).trim().split('\n');
+      expect(refs.filter(ref => !ref.startsWith(`${repo.pinNamespace}/`))).toEqual(['refs/heads/main']);
+      await repo.verifyIntegrity(ledger);
+      expect(await repo.listPinRefs()).toEqual(new Set([res1.commitOid, baseline]));
 
-      // Verify receipt round-trip
-      const readBack = await repo.readReceipt(res1.commitOid);
-      expect(readBack).toEqual(res1.receipt);
-      const history = await repo.listReceiptsSince(init.commitOid, res1.commitOid);
+      // Receipts are recorded in run.db
+      expect(ledger.getReceipt(res1.commitOid)).toEqual(res1.receipt);
+      const history = ledger.listReceiptsSince(init.commitOid, res1.commitOid);
       expect(history).toHaveLength(1);
       expect(history[0]?.receipt.taskId).toBe('T1');
       const noReceipt = await repo.createLocalCheckpointCommit(res1.commitOid, tree1, 'not a promotion receipt');
-      await expect(repo.listReceiptsSince(init.commitOid, noReceipt)).rejects.toMatchObject({
-        name: ReceiptValidationError.name, commitOid: noReceipt,
-      });
+      expect(() => ledger.listReceiptsSince(init.commitOid, noReceipt)).toThrow(UnrecordedPublicationError);
     } finally {
       ledger.close();
     }
@@ -345,12 +360,14 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       autoInit: true,
     });
 
-    const init = await repo.initIntegration({ planHash: 'plan-auto' });
+    const init = await initRun(repo, 'plan-auto');
     expect(init.created).toBe(true);
-    expect(await repo.getTipCommit()).toBe(init.commitOid);
+    expect(init.ledger.getHead()).toBe(init.commitOid);
+    expect(await repo.initRun(init.ledger, { planHash: 'plan-auto' }))
+      .toEqual({ commitOid: init.commitOid, treeOid: init.treeOid, created: false });
   });
 
-  it('detects CAS conflict when integration ref moves concurrently and aborts pending intent', async () => {
+  it('rejects stale publications with CasConflictError and leaves the run head unchanged', async () => {
     const root = await makeTempDir('cas');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -360,142 +377,144 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     await mkdir(w2, { recursive: true });
 
     const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-cas' });
-    const ledger = new RunLedger(join(stateDir, 'run.db'));
-    try {
-      const init = await repo.initIntegration({ planHash: 'plan-cas' });
-      ledger.initRun({ runId: 'run-cas', planHash: 'plan-cas', activeCommit: init.commitOid });
+    const { ledger, ...init } = await initRun(repo, 'plan-cas');
+    await writeFile(join(w1, 'a.ts'), 'a\n');
+    await writeFile(join(w2, 'b.ts'), 'b\n');
+    const t1 = await repo.writeTreeFromDir(w1);
+    const t2 = await repo.writeTreeFromDir(w2);
+    const request = { generation: 0, planHash: 'plan-cas', kind: 'unit-publish' as const };
+    for (const unitId of ['U1', 'U2', 'U3']) ledger.upsertUnit(0, { unitId, targetPath: unitId, status: 'pending' });
 
-      await writeFile(join(w1, 'a.ts'), 'a\n');
-      await writeFile(join(w2, 'b.ts'), 'b\n');
-      const t1 = await repo.writeTreeFromDir(w1);
-      const t2 = await repo.writeTreeFromDir(w2);
+    const first = await repo.promote(ledger, {
+      ...request,
+      opId: 'op-u1',
+      unitId: 'U1',
+      expectedParentCommit: init.commitOid,
+      resultTreeOid: t1,
+      unitVersionRefs: [{ unitId: 'U1', version: 1 }],
+    });
+    expect(ledger.getUnitTip('U1')).toBe(first.commitOid);
 
-      // First promotion succeeds from init.commitOid
-      await repo.promote(ledger, {
-        generation: 0,
-        planHash: 'plan-cas',
-        kind: 'task',
-        taskId: 'T1',
-        expectedParentCommit: init.commitOid,
-        resultTreeOid: t1,
-      });
+    // Stale expected parent.
+    await expect(repo.promote(ledger, {
+      ...request,
+      opId: 'op-stale-parent',
+      unitId: 'U2',
+      expectedParentCommit: init.commitOid,
+      resultTreeOid: t2,
+    })).rejects.toThrow(CasConflictError);
+    expect(ledger.getHead()).toBe(first.commitOid);
+    expect(ledger.getIntent('op-stale-parent')).toBeUndefined();
 
-      // Second promotion still using stale parent init.commitOid fails with CasConflictError
-      await expect(
-        repo.promote(ledger, {
-          generation: 0,
-          planHash: 'plan-cas',
-          kind: 'task',
-          taskId: 'T2',
-          expectedParentCommit: init.commitOid,
-          resultTreeOid: t2,
-        }),
-      ).rejects.toThrow(CasConflictError);
+    // Stale dependency tips are rejected inside the acceptance transaction.
+    await expect(repo.promote(ledger, {
+      ...request,
+      opId: 'op-stale-tips',
+      unitId: 'U2',
+      expectedParentCommit: first.commitOid,
+      resultTreeOid: t2,
+      expectedUnitTips: { U1: init.commitOid },
+    })).rejects.toThrow(CasConflictError);
+    expect(ledger.getHead()).toBe(first.commitOid);
+    expect(ledger.getIntent('op-stale-tips')).toBeUndefined();
+    expect(ledger.getUnitTip('U2')).toBeUndefined();
 
-      // No dangling pending intents left behind
-      expect(ledger.getPendingIntents()).toHaveLength(0);
-    } finally {
-      ledger.close();
-    }
+    // The head moves between pinning and the ledger transaction.
+    const racer = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-cas' });
+    let raced: string | undefined;
+    repo.setFaultInjector({
+      beforeCommit: async () => {
+        raced = (await racer.promote(ledger, {
+          ...request,
+          opId: 'op-racer',
+          unitId: 'U3',
+          expectedParentCommit: first.commitOid,
+          resultTreeOid: t1,
+        })).commitOid;
+      },
+    });
+    await expect(repo.promote(ledger, {
+      ...request,
+      opId: 'op-raced',
+      unitId: 'U2',
+      expectedParentCommit: first.commitOid,
+      resultTreeOid: t2,
+      expectedUnitTips: { U1: first.commitOid },
+    })).rejects.toThrow(CasConflictError);
+    expect(ledger.getHead()).toBe(raced);
+    expect(ledger.getIntent('op-raced')).toBeUndefined();
   });
 
-  it('reconciles crashes after Step 1 (abort) and Step 2 (replay), and fails closed on divergence', async () => {
-    const root = await makeTempDir('reconcile');
-    const targetDir = join(root, 'target');
-    const stateDir = join(root, 'state');
+  it('does not accept a publication interrupted before the ledger commit and sweeps its orphan pin', async () => {
+    const root = await makeTempDir('orphan-pin');
     const workDir = join(root, 'work');
     await mkdir(workDir, { recursive: true });
+    const repo = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir: join(root, 'state'), runId: 'run-orphan' });
+    const { ledger, ...init } = await initRun(repo, 'plan-orphan');
+    await writeFile(join(workDir, 'a.ts'), 'export const a = 1;\n');
+    const tree = await repo.writeTreeFromDir(workDir);
+    const request = {
+      opId: 'op-1',
+      generation: 0,
+      planHash: 'plan-orphan',
+      kind: 'task' as const,
+      taskId: 'T1',
+      expectedParentCommit: init.commitOid,
+      resultTreeOid: tree,
+    };
 
-    const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-rec' });
-    const ledger = new RunLedger(join(stateDir, 'run.db'));
-    try {
-      const init = await repo.initIntegration({ planHash: 'plan-rec' });
-      ledger.initRun({ runId: 'run-rec', planHash: 'plan-rec', activeCommit: init.commitOid });
+    let orphan: string | undefined;
+    repo.setFaultInjector({
+      beforeCommit: ({ commitOid }) => {
+        orphan = commitOid;
+        throw new Error('CRASH_BEFORE_COMMIT');
+      },
+    });
+    await expect(repo.promote(ledger, request)).rejects.toThrow('CRASH_BEFORE_COMMIT');
+    repo.setFaultInjector(undefined);
+    expect(ledger.getHead()).toBe(init.commitOid);
+    expect(ledger.getIntent('op-1')).toBeUndefined();
+    expect(await repo.listPinRefs()).toContain(orphan);
 
-      await writeFile(join(workDir, 'a.ts'), 'export const a = 1;\n');
-      const tree1 = await repo.writeTreeFromDir(workDir);
+    const integrity = await repo.verifyIntegrity(ledger);
+    expect(integrity).toEqual({ head: init.commitOid, sweptPins: [orphan] });
+    expect(await repo.listPinRefs()).toEqual(new Set([init.commitOid]));
+    expect(ledger.getHead()).toBe(init.commitOid);
 
-      // Crash 1: after Step 1 (pending intent written, Git NOT updated)
-      repo.setFaultInjector({
-        afterIntent: () => {
-          throw new Error('CRASH_AFTER_INTENT');
-        },
-      });
-      await expect(
-        repo.promote(ledger, {
-          generation: 0,
-          planHash: 'plan-rec',
-          kind: 'task',
-          taskId: 'T1',
-          expectedParentCommit: init.commitOid,
-          resultTreeOid: tree1,
-        }),
-      ).rejects.toThrow('CRASH_AFTER_INTENT');
+    const accepted = await repo.promote(ledger, request);
+    expect(ledger.getHead()).toBe(accepted.commitOid);
+    expect(ledger.getIntent('op-1')?.commitOid).toBe(accepted.commitOid);
+    expect((await repo.verifyIntegrity(ledger)).sweptPins).toEqual([init.commitOid]);
+    expect(await repo.listPinRefs()).toEqual(new Set([accepted.commitOid]));
+  });
 
-      expect(ledger.getPendingIntents()).toHaveLength(1);
-      repo.setFaultInjector(undefined);
-      const rec1 = await repo.reconcile(ledger);
-      expect(rec1.status).toBe('clean');
-      expect(rec1.abortedIntents).toHaveLength(1);
-      expect(ledger.getPendingIntents()).toHaveLength(0);
+  it('fails integrity verification when a ledger-held object is unpinned or missing', async () => {
+    const root = await makeTempDir('integrity');
+    const targetRoot = join(root, 'target');
+    const workDir = join(root, 'work');
+    await mkdir(workDir, { recursive: true });
+    const repo = new GitWorkspaceRepo({ targetRoot, stateDir: join(root, 'state'), runId: 'run-integrity' });
+    const { ledger } = await initRun(repo, 'plan-integrity');
+    await writeFile(join(workDir, 'a.ts'), 'a\n');
+    const tree = await repo.writeTreeFromDir(workDir);
+    const baseline = await repo.storeBaseline(ledger, 'oracle', tree);
+    await repo.verifyIntegrity(ledger);
 
-      // Crash 2: after Step 2 (Git CAS succeeded, SQLite projection NOT run)
-      ledger.upsertTask(0, {
-        taskId: 'T1',
-        unitId: 'U1',
-        ownedPaths: ['a.ts'],
-        dependsOn: [],
-        status: 'pending',
-      });
-      repo.setFaultInjector({
-        afterGitCas: () => {
-          throw new Error('CRASH_AFTER_GIT_CAS');
-        },
-      });
-      await expect(
-        repo.promote(ledger, {
-          generation: 0,
-          planHash: 'plan-rec',
-          kind: 'task',
-          taskId: 'T1',
-          unitId: 'U1',
-          expectedParentCommit: init.commitOid,
-          resultTreeOid: tree1,
-        }),
-      ).rejects.toThrow('CRASH_AFTER_GIT_CAS');
+    // Missing pin ref for a ledger-held object.
+    await repo.deletePinRefs([baseline]);
+    const unpinned = await repo.verifyIntegrity(ledger).catch((err: unknown) => err);
+    expect(unpinned).toBeInstanceOf(ObjectIntegrityError);
+    expect((unpinned as ObjectIntegrityError).oids).toEqual([baseline]);
+    await repo.pinObjects([baseline]);
+    await repo.verifyIntegrity(ledger);
 
-      expect(ledger.getRunMeta()?.activeCommit).toBe(init.commitOid);
-      repo.setFaultInjector(undefined);
-
-      const rec2 = await repo.reconcile(ledger);
-      expect(rec2.status).toBe('replayed');
-      expect(rec2.replayedCommits).toHaveLength(1);
-      expect(ledger.getRunMeta()?.activeCommit).toBe(rec2.tipCommit);
-      expect(ledger.getTask('T1')?.status).toBe('integrated');
-      expect(ledger.getTask('T1')?.integratedCommit).toBe(rec2.tipCommit);
-
-      // Divergence: manually force-move integration ref to an unrelated commit without valid receipt
-      const gitDir = await repo.getGitDir();
-      const emptyTree = await repo.getEmptyTreeOid();
-      const rogueCommit = (
-        await execFileAsync('git', [`--git-dir=${gitDir}`, 'commit-tree', emptyTree, '-m', 'rogue commit'], {
-          env: {
-            ...process.env,
-            GIT_AUTHOR_NAME: 'Rogue',
-            GIT_AUTHOR_EMAIL: 'rogue@invalid',
-            GIT_COMMITTER_NAME: 'Rogue',
-            GIT_COMMITTER_EMAIL: 'rogue@invalid',
-          },
-          encoding: 'utf-8',
-        })
-      ).stdout.trim();
-      await execFileAsync('git', [`--git-dir=${gitDir}`, 'update-ref', repo.integrationRef, rogueCommit]);
-
-      await expect(repo.readReceipt(rogueCommit)).rejects.toThrow(ReceiptValidationError);
-      await expect(repo.reconcile(ledger)).rejects.toThrow(LedgerDivergenceError);
-    } finally {
-      ledger.close();
-    }
+    // Missing object referenced by the ledger.
+    const gitDir = await repo.getGitDir();
+    await rm(join(gitDir, 'objects', baseline.slice(0, 2), baseline.slice(2)));
+    expect(await repo.missingObjects([baseline, ledger.getHead()])).toEqual([baseline]);
+    const missing = await repo.verifyIntegrity(ledger).catch((err: unknown) => err);
+    expect(missing).toBeInstanceOf(ObjectIntegrityError);
+    expect((missing as ObjectIntegrityError).oids).toEqual([baseline]);
   });
 
   it('supports writeTreeFromDir exclusions, diffTrees, materializeTreeToDir, and rewindToSafePoint', async () => {
@@ -509,8 +528,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-tree' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
-      const init = await repo.initIntegration({ planHash: 'plan-tree' });
-      ledger.initRun({ runId: 'run-tree', planHash: 'plan-tree', activeCommit: init.commitOid });
+      const init = await repo.initRun(ledger, { planHash: 'plan-tree' });
 
       await writeFile(join(srcDir, 'a.ts'), 'v1\n');
       await writeFile(join(srcDir, 'node_modules', 'ignored.js'), 'ignore\n');
@@ -562,7 +580,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     }
   });
 
-  it('pins and clears run-scoped attempt trees and removes stale attempt refs on rewindToSafePoint', async () => {
+  it('pins and clears ledger-held attempt trees and releases them on rewindToSafePoint', async () => {
     const root = await makeTempDir('attempt-refs');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -576,8 +594,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
-      const init = await repo.initIntegration({ planHash: 'plan-att' });
-      ledger.initRun({ runId: 'run-attempts', planHash: 'plan-att', activeCommit: init.commitOid });
+      const init = await repo.initRun(ledger, { planHash: 'plan-att' });
       await repo.recordSafePoint(ledger, {
         generation: 0,
         name: 'sp-init',
@@ -590,33 +607,37 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       await writeFile(join(workDir, 'part.rs'), 'pub fn part() -> i32 { 7 }\n');
       const attemptTree = await repo.writeTreeFromDir(workDir);
 
-      // Pin attempt tree with task ID containing characters requiring ref sanitization
+      const attemptPins = () => ledger.listObjectPins().filter(pin => pin.holder.startsWith('attempt:'));
+
+      // Task IDs need no ref sanitization: the holder lives in run.db and the ref is keyed by OID.
       const taskId = 'unit/a:task..1';
-      const pinnedCommit = await repo.pinAttemptTree(taskId, attemptTree);
-      expect(repo.attemptRef(taskId)).toMatch(/^refs\/aamf\/runs\/run-attempts\/attempts-encoded\/[a-f0-9]{64}$/);
-      expect(await repo.getRef(repo.attemptRef(taskId))).toBe(pinnedCommit);
+      const pinnedCommit = await repo.pinAttemptTree(ledger, taskId, attemptTree);
+      expect(attemptPins()).toEqual([{ holder: `attempt:${taskId}`, oid: pinnedCommit, generation: 0 }]);
+      expect(await repo.listPinRefs()).toContain(pinnedCommit);
       expect(await repo.getCommitTree(pinnedCommit)).toBe(attemptTree);
 
-      // Clear single attempt ref (and verify idempotent second call)
-      await repo.clearAttemptRef(taskId);
-      expect(await repo.getRef(repo.attemptRef(taskId))).toBeUndefined();
-      await repo.clearAttemptRef(taskId);
+      // Clear single attempt hold (and verify idempotent second call)
+      await repo.clearAttemptRef(ledger, taskId);
+      expect(attemptPins()).toEqual([]);
+      await repo.clearAttemptRef(ledger, taskId);
+      expect((await repo.verifyIntegrity(ledger)).sweptPins).toEqual([pinnedCommit]);
 
-      // Re-pin two tasks and verify rewindToSafePoint cleans up stale attempt refs
-      await repo.pinAttemptTree('task-1', attemptTree);
-      await repo.pinAttemptTree('task-2', attemptTree);
-      expect(await repo.getRef(repo.attemptRef('task-1'))).toBeDefined();
-      expect(await repo.getRef(repo.attemptRef('task-2'))).toBeDefined();
+      // Re-pin two tasks and verify rewindToSafePoint releases generation-scoped attempt holds
+      const task1 = await repo.pinAttemptTree(ledger, 'task-1', attemptTree);
+      const task2 = await repo.pinAttemptTree(ledger, 'task-2', attemptTree);
+      expect(attemptPins().map(pin => pin.holder)).toEqual(['attempt:task-1', 'attempt:task-2']);
 
       await repo.rewindToSafePoint(ledger, 'sp-init');
-      expect(await repo.getRef(repo.attemptRef('task-1'))).toBeUndefined();
-      expect(await repo.getRef(repo.attemptRef('task-2'))).toBeUndefined();
+      expect(attemptPins()).toEqual([]);
+      expect((await repo.verifyIntegrity(ledger)).sweptPins).toEqual(expect.arrayContaining([task1, task2]));
+      const pinRefs = await repo.listPinRefs();
+      expect(pinRefs.has(task1) || pinRefs.has(task2)).toBe(false);
     } finally {
       ledger.close();
     }
   });
 
-  it('persists generation-scoped unit WIP refs with injective encoding, CAS fencing, and rewind cleanup', async () => {
+  it('persists generation-scoped unit WIP checkpoints with CAS fencing and rewind cleanup', async () => {
     const dir = await makeTempDir('unit-wip-refs');
     const targetRoot = join(dir, 'target');
     const stateDir = join(dir, 'state');
@@ -630,8 +651,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         stateDir,
         runId: 'run-wip',
       });
-      const init = await repo.initIntegration({ planHash: 'plan-wip' });
-      ledger.initRun({ runId: 'run-wip', planHash: 'plan-wip', activeCommit: init.commitOid });
+      const init = await repo.initRun(ledger, { planHash: 'plan-wip' });
       await repo.recordSafePoint(ledger, {
         generation: 0,
         name: 'sp-init',
@@ -640,10 +660,6 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         treeOid: init.treeOid,
         unitCerts: [],
       });
-
-      // Injective ref encoding: unit IDs that sanitize identically must not collide
-      expect(repo.unitWipRef('a/b', 0)).not.toBe(repo.unitWipRef('a_b', 0));
-      expect(repo.unitWipRef('a/b', 0)).not.toBe(repo.unitWipRef('a/b', 1));
 
       await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 1 }\n');
       const wipTree1 = await repo.writeTreeFromDir(workDir);
@@ -685,13 +701,19 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
           shardReceipts: [], groups: [{ id: 'group', findingIds: [], repairPaths: ['mod1.rs'], status: 'pending' as const,
             candidateTree: detachedAuditTree }] },
       };
-      repo.setFaultInjector({ afterUnitWipPin: () => { throw new Error('interrupted after Git retention'); } });
+      let anchor: string | undefined;
+      repo.setFaultInjector({
+        afterUnitWipPin: ({ commitOid }) => {
+          anchor = commitOid;
+          throw new Error('interrupted after Git retention');
+        },
+      });
       await expect(repo.saveUnitWip({
         ledger, treeOid: newTree, expectedOldCommit: saved1.commitOid,
         state: nextState,
       })).rejects.toThrow('interrupted after Git retention');
-      const anchor = await repo.getRef(repo.unitWipRef('a/b', 0));
       expect(anchor).not.toBe(saved1.commitOid);
+      expect(await repo.listPinRefs()).toContain(anchor);
       expect(await repo.isAncestor(saved1.commitOid, anchor!)).toBe(true);
       await gitIn(targetRoot, [`--git-dir=${await repo.getGitDir()}`, 'gc', '--prune=now']);
       expect((await gitIn(targetRoot, [`--git-dir=${await repo.getGitDir()}`, 'cat-file', '-t', detachedAuditTree])).trim()).toBe('tree');
@@ -716,12 +738,15 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         }),
       ).rejects.toThrow(/Stale unit WIP writer/);
 
-      // Ledger cursor retirement leaves objects retained until generation retirement.
+      const wipPins = () => ledger.listObjectPins().filter(pin => pin.holder.startsWith('wip:'));
+      expect(wipPins()).toEqual([{ holder: 'wip:a/b', oid: resumed.commitOid, generation: 0 }]);
+
+      // Clearing with a stale expected checkpoint is a no-op; the matching clear releases the hold.
       await repo.clearUnitWip('a/b', 0, ledger, saved1.commitOid);
       expect(ledger.getUnitWip('a/b', 0)).toEqual(resumed);
       await repo.clearUnitWip('a/b', 0, ledger, resumed.commitOid);
       expect(ledger.getUnitWip('a/b', 0)).toBeUndefined();
-      expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBeDefined();
+      expect(wipPins()).toEqual([]);
 
       await repo.saveUnitWip({
         ledger,
@@ -729,10 +754,11 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         expectedOldCommit: '',
         state: { ...saved1.state, unitId: 'a_b' },
       });
-      expect(await repo.getRef(repo.unitWipRef('a_b', 0))).toBeDefined();
+      expect(wipPins().map(pin => pin.holder)).toEqual(['wip:a_b']);
 
       await repo.rewindToSafePoint(ledger, 'sp-init');
-      expect(await repo.getRef(repo.unitWipRef('a_b', 0))).toBeUndefined();
+      expect(wipPins()).toEqual([]);
+      expect(ledger.getUnitWip('a_b', 0)).toBeUndefined();
     } finally {
       ledger.close();
     }
@@ -836,5 +862,55 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     expect(binConflictRes.clean).toBe(false);
     expect(binConflictRes.treeOid).toBeUndefined();
     expect(binConflictRes.conflictedPaths).toEqual(['blob.bin']);
+  });
+
+  it('exports recorded commits to operator refs with expected-old compare-and-swap', async () => {
+    const root = await makeTempDir('export');
+    const targetRoot = join(root, 'target');
+    const workDir = join(root, 'work');
+    await mkdir(workDir, { recursive: true });
+    await mkdir(targetRoot, { recursive: true });
+    await gitIn(targetRoot, ['init', '--initial-branch=main']);
+    await gitIn(targetRoot, ['commit', '--allow-empty', '-m', 'operator base']);
+    const operatorHead = (await gitIn(targetRoot, ['rev-parse', 'HEAD'])).trim();
+    const repo = new GitWorkspaceRepo({ targetRoot, stateDir: join(root, 'state'), runId: 'run-export' });
+    const { ledger, ...init } = await initRun(repo, 'plan-export');
+    await writeFile(join(workDir, 'a.ts'), 'a\n');
+    const promoted = await repo.promote(ledger, {
+      generation: 0,
+      planHash: 'plan-export',
+      kind: 'task',
+      taskId: 'T1',
+      expectedParentCommit: init.commitOid,
+      resultTreeOid: await repo.writeTreeFromDir(workDir),
+    });
+
+    expect(await repo.exportRef({ ref: 'refs/heads/port', commitOid: init.commitOid }))
+      .toEqual({ ref: 'refs/heads/port', commitOid: init.commitOid, changed: true });
+
+    // Idempotent re-export of the same commit needs no expectation.
+    expect(await repo.exportRef({ ref: 'refs/heads/port', commitOid: init.commitOid }))
+      .toEqual({ ref: 'refs/heads/port', commitOid: init.commitOid, previous: init.commitOid, changed: false });
+
+    // Expected-old mismatch fails and leaves the ref unchanged.
+    await expect(repo.exportRef({ ref: 'refs/heads/port', commitOid: promoted.commitOid }))
+      .rejects.toThrow(ExportConflictError);
+    await expect(repo.exportRef({ ref: 'refs/heads/port', commitOid: promoted.commitOid, expectedOld: promoted.commitOid }))
+      .rejects.toMatchObject({ name: 'ExportConflictError', expected: promoted.commitOid, actual: init.commitOid });
+    expect(await repo.getRef('refs/heads/port')).toBe(init.commitOid);
+
+    expect(await repo.exportRef({ ref: 'refs/heads/port', commitOid: promoted.commitOid, expectedOld: init.commitOid }))
+      .toEqual({ ref: 'refs/heads/port', commitOid: promoted.commitOid, previous: init.commitOid, changed: true });
+    expect(await repo.getRef('refs/heads/port')).toBe(promoted.commitOid);
+
+    // The AAMF namespace and checked-out branches are never export targets.
+    await expect(repo.exportRef({ ref: `${repo.pinNamespace}/${promoted.commitOid}`, commitOid: promoted.commitOid }))
+      .rejects.toThrow(/AAMF namespace/);
+    await expect(repo.exportRef({ ref: 'refs/aamf/other', commitOid: promoted.commitOid }))
+      .rejects.toThrow(/AAMF namespace/);
+    await expect(repo.exportRef({ ref: 'refs/heads/main', commitOid: promoted.commitOid, expectedOld: operatorHead }))
+      .rejects.toThrow(/checked out/);
+    expect((await gitIn(targetRoot, ['rev-parse', 'refs/heads/main'])).trim()).toBe(operatorHead);
+    expect(ledger.getHead()).toBe(promoted.commitOid);
   });
 });

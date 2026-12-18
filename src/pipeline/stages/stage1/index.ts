@@ -4,7 +4,7 @@
  *
  * Produces validated `ArchitectureProposal`, `architecture.md`, `patterns.md`,
  * `charter.md`, and restart safe point `plan`
- * (`refs/aamf/runs/<id>/safe/plan`).
+ * recorded in run.db.
  *
  * @module pipeline/stages/stage1
  */
@@ -607,11 +607,11 @@ export async function runStage1(ctx: PipelineContext, input?: import('../../runt
         writeJson(join(planDir, 'architect-output.json'), finalArchitectOutput),
       ]);
 
-      // Pin plan artifacts as a Git baseline ref without mutating integration files
+      // Pin plan artifacts as a baseline object without mutating the run head
       const planTreeOid = await ctx.gitRepo.writeTreeFromDir(planDir);
-      await ctx.gitRepo.storeBaseline('plan', planTreeOid);
+      await ctx.gitRepo.storeBaseline(ctx.ledger, 'plan', planTreeOid);
 
-      const tipCommit = await ctx.gitRepo.getTipCommit();
+      const tipCommit = ctx.ledger.getHead();
       const tipTreeOid = await ctx.gitRepo.getCommitTree(tipCommit);
 
       const safePoint = await ctx.gitRepo.recordSafePoint(ctx.ledger, {

@@ -145,7 +145,7 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     const run = async (): Promise<{ readonly treeOid: string; readonly epoch: number }> => {
       const localQueue = await ensureStepBQueue();
       const preRebaseDeps = await readUnitDependencyVersions(ctx, unit, '');
-      const liveTip = await ctx.gitRepo.getTipCommit();
+      const liveTip = ctx.ledger.getHead();
       const liveTipTree = await ctx.gitRepo.getCommitTree(liveTip);
       const res = await localQueue.rebaseOntoFreshTip({
         newBaseCommit: liveTip,

@@ -6,11 +6,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ActiveRunLockError,
+  CasConflictError,
   LedgerValidationError,
   RunLedger,
   RunLock,
   RunLockSet,
   StaleGenerationError,
+  UnitVersionConflictError,
+  UnrecordedPublicationError,
   canonicalizeTargetPath,
   inspectRunLock,
   resolveCanonicalTargetLockPath,
@@ -73,6 +76,11 @@ function makeCert(unitId: string, generation: number, commitOid: string, treeOid
     ],
     certifiedAt: new Date().toISOString(),
   };
+}
+
+/** Hold `oid` in run.db so a generation change may make it the head. */
+function retain(ledger: RunLedger, oid: string): void {
+  ledger.retainObject(undefined, `baseline:${oid}`, oid, 'run');
 }
 
 afterEach(async () => {
@@ -160,6 +168,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       expect(row).not.toHaveProperty('pending');
       expect(ledger.getTokenBudgetUsage()).toEqual({ totalTokens: 75, incompleteInvocations: 0 });
 
+      retain(ledger, '2'.repeat(40));
       ledger.bumpGeneration('2'.repeat(40), 'rewind');
       ledger.beginInvocation({ ...draft, id: 'lost', generation: 1 });
       ledger.recordInvocation({ ...draft, id: 'partial', generation: 1, usageStatus: 'partial', inputTokens: 19 });
@@ -222,6 +231,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     const ledger = new RunLedger(join(dir, 'run.db'));
     try {
       ledger.initRun({ runId: 'run-fence', planHash: 'plan-1', activeCommit: '1'.repeat(40) });
+      retain(ledger, '2'.repeat(40));
       const nextGen = ledger.bumpGeneration('2'.repeat(40), 'test-rewind');
       expect(nextGen).toBe(1);
 
@@ -230,26 +240,13 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       const cert = makeCert('unit-a', staleGen, '3'.repeat(40), '4'.repeat(40));
 
       expect(() =>
-        ledger.recordPendingIntent(staleGen, {
-          opId: receipt.opId,
-          kind: 'task',
-          taskId: 't1',
-          unitId: 'unit-a',
-          expectedParent: '1'.repeat(40),
-          resultTree: '2'.repeat(40),
-          receipt,
-        }),
-      ).toThrow(StaleGenerationError);
-
-      expect(() =>
         ledger.commitPublication(staleGen, {
-          opId: receipt.opId,
           commitOid: '5'.repeat(40),
           receipt,
         }),
       ).toThrow(StaleGenerationError);
-
-      expect(() => ledger.abortIntent(staleGen, receipt.opId)).toThrow(StaleGenerationError);
+      expect(() => ledger.retainObject(staleGen, 'baseline:x', '5'.repeat(40), 'run')).toThrow(StaleGenerationError);
+      expect(() => ledger.releaseObject(staleGen, 'baseline:x')).toThrow(StaleGenerationError);
 
       expect(() =>
         ledger.upsertUnit(staleGen, {
@@ -325,7 +322,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       const c1 = '1'.repeat(40);
       const c2 = '2'.repeat(40);
       const t1 = 'a'.repeat(40);
-      const t2 = 'b'.repeat(40);
 
       ledger.initRun({ runId: 'run-rewind', planHash: 'plan-1', activeCommit: c0 });
 
@@ -361,18 +357,6 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         createdAt: new Date().toISOString(),
       });
       ledger.saveFlowSnapshot(0, 'pipeline-main', { phase: 4, cursor: 'A1' });
-
-      // Pending intent that will be aborted by rewind
-      const pendingReceipt = makeReceipt({ opId: 'op-pending', runId: 'run-rewind', taskId: 'A2', expectedParentCommit: c2, resultTreeOid: t2 });
-      ledger.recordPendingIntent(0, {
-        opId: 'op-pending',
-        kind: 'task',
-        taskId: 'A2',
-        unitId: 'unit-a',
-        expectedParent: c2,
-        resultTree: t2,
-        receipt: pendingReceipt,
-      });
 
       // Record spend in generation 0
       ledger.recordInvocation({
@@ -411,14 +395,14 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         error: 'timeout',
       });
 
+      retain(ledger, c1);
       const gen1 = ledger.bumpGeneration(c1, 'rewind to cut-unit-b', {
         preservedUnitCerts: [certB],
       });
       expect(gen1).toBe(1);
 
-      // Flow snapshot cleared, pending intent aborted
+      // Flow snapshot cleared
       expect(ledger.getFlowSnapshot('pipeline-main')).toBeUndefined();
-      expect(ledger.getPendingIntents()).toHaveLength(0);
 
       // Unit B preserved as certified; Unit A reset to pending
       expect(ledger.getUnit('unit-b')?.status).toBe('certified');
@@ -501,22 +485,12 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
 
       const receipt = makeReceipt({ opId: 'op-c1', runId: 'run-q', taskId: 'T2', unitId: 'u1', expectedParentCommit: c0, resultTreeOid: t1 });
-      ledger.recordPendingIntent(0, {
-        opId: 'op-c1',
-        kind: 'task',
-        taskId: 'T2',
-        unitId: 'u1',
-        expectedParent: c0,
-        resultTree: t1,
-        receipt,
-      });
-      expect(ledger.getPendingIntents()).toHaveLength(1);
-      ledger.commitPublication(0, { opId: 'op-c1', commitOid: c1, receipt });
+      ledger.commitPublication(0, { commitOid: c1, receipt });
       const revision = ledger.getRevision();
-      ledger.commitPublication(0, { opId: 'op-c1', commitOid: c1, receipt });
-      expect(() => ledger.commitPublication(0, { opId: 'op-c1', commitOid: c0, receipt })).toThrow(/already committed/);
+      ledger.commitPublication(0, { commitOid: c1, receipt });
+      expect(() => ledger.commitPublication(0, { commitOid: c0, receipt })).toThrow(/already committed/);
       expect(ledger.getRevision()).toEqual(revision);
-      expect(ledger.getPendingIntents()).toHaveLength(0);
+      expect(ledger.getIntent('op-c1')?.commitOid).toBe(c1);
       expect(ledger.getCommittedReceipts()).toHaveLength(1);
       expect(ledger.getCommittedReceipts()[0]?.commitOid).toBe(c1);
 
@@ -889,6 +863,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
 
       // bumpGeneration interrupts running spans from older generations and resets wip_completed
+      retain(ledger, c1);
       const nextGen = ledger.bumpGeneration(c1, 'rewind', {
         preservedTaskIds: new Set(['T2']),
       });
@@ -956,11 +931,12 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
       expect(ledger.getTask('T1')).toMatchObject({ status: 'integrated', wipCompleted: false });
 
-      // replayCommittedReceipt clears wip_completed as well
+      // Accepting a publication clears wip_completed as well
       ledger.markTaskWipCompleted(0, 'T1', 'u1', true);
       expect(ledger.getTask('T1')?.wipCompleted).toBe(true);
-      ledger.replayCommittedReceipt(
-        {
+      ledger.commitPublication(0, {
+        commitOid: c1,
+        receipt: {
           version: 1,
           opId: 'op-unit-pub-1',
           runId: 'run-reg-1',
@@ -976,8 +952,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
           gateEvidence: [],
           timestamp: '2026-12-14T10:00:00.000Z',
         },
-        c1,
-      );
+      });
       expect(ledger.getTask('T1')).toMatchObject({ status: 'integrated', wipCompleted: false });
 
       // Crashed span with started_at > last_heartbeat_at is clamped to started_at (no timestamp inversion)
@@ -1027,6 +1002,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
 
       // bumpGeneration resets terminal 'completed' status to 'stopped' without manual updateRunStatus
       ledger.startSession({ sessionId: 'ses-rewind', generation: 0, pid: process.pid, hostname: 'h-reg', command: 'retry' });
+      retain(ledger, c0);
       const gen1 = ledger.bumpGeneration(c0, 'rewind from completed');
       expect(gen1).toBe(1);
       expect(ledger.getRunMeta()?.status).toBe('stopped');
@@ -1216,6 +1192,148 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
   });
 });
 
+describe('RunLedger publication authority', () => {
+  const oid = (digit: string): string => digit.repeat(40);
+
+  async function openRun(label: string): Promise<RunLedger> {
+    const ledger = new RunLedger(join(await makeTempDir(label), 'run.db'));
+    ledger.initRun({ runId: 'run-1', planHash: 'plan-hash-abc', activeCommit: oid('0') });
+    return ledger;
+  }
+
+  function publish(ledger: RunLedger, parent: string, commitOid: string, overrides: Partial<PromotionReceipt> = {}) {
+    const receipt = makeReceipt({ expectedParentCommit: parent, ...overrides });
+    ledger.commitPublication(0, { commitOid, receipt });
+    return receipt;
+  }
+
+  it('rejects a stale expected head without recording the publication', async () => {
+    const ledger = await openRun('head-cas');
+    try {
+      publish(ledger, oid('0'), oid('1'));
+      const revision = ledger.getRevision();
+      const stale = makeReceipt({ expectedParentCommit: oid('0') });
+      expect(() => ledger.commitPublication(0, { commitOid: oid('2'), receipt: stale })).toThrow(CasConflictError);
+      expect(() => ledger.commitPublication(0, { commitOid: oid('2'), receipt: stale })).toThrow(
+        expect.objectContaining({ subject: 'run head', expected: oid('0'), actual: oid('1') }),
+      );
+      expect(ledger.getHead()).toBe(oid('1'));
+      expect(ledger.getIntent(stale.opId)).toBeUndefined();
+      expect(ledger.getRevision()).toEqual(revision);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('rejects a publication whose verified dependency tips moved', async () => {
+    const ledger = await openRun('unit-tip-cas');
+    try {
+      ledger.upsertUnit(0, { unitId: 'dep', targetPath: 'src/dep', status: 'certified', unitCommit: oid('a') });
+      const moved = makeReceipt({ expectedParentCommit: oid('0') });
+      expect(() => ledger.commitPublication(0, {
+        commitOid: oid('1'), receipt: moved, expectedUnitTips: { dep: oid('b') },
+      })).toThrow(expect.objectContaining({ name: 'CasConflictError', subject: 'unit dep', expected: oid('b'), actual: oid('a') }));
+      expect(() => ledger.commitPublication(0, {
+        commitOid: oid('1'), receipt: moved, expectedUnitTips: { ghost: oid('a') },
+      })).toThrow(CasConflictError);
+      expect(ledger.getHead()).toBe(oid('0'));
+      expect(ledger.getIntent(moved.opId)).toBeUndefined();
+
+      ledger.commitPublication(0, { commitOid: oid('1'), receipt: moved, expectedUnitTips: { dep: oid('a') } });
+      expect(ledger.getHead()).toBe(oid('1'));
+      expect(ledger.getUnitTips(['dep', 'ghost'])).toEqual({ dep: oid('a') });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('binds each unit version to one commit and rolls back a conflicting publication', async () => {
+    const ledger = await openRun('unit-version');
+    try {
+      ledger.commitPublication(0, {
+        commitOid: oid('1'),
+        receipt: makeReceipt({ expectedParentCommit: oid('0') }),
+        unitVersions: [{ unitId: 'u', version: 1, commitOid: oid('1') }],
+      });
+      expect(ledger.getUnitVersion('u', 1)).toBe(oid('1'));
+      expect(ledger.nextUnitVersion('u')).toBe(2);
+
+      const conflicting = makeReceipt({ expectedParentCommit: oid('1') });
+      expect(() => ledger.commitPublication(0, {
+        commitOid: oid('2'),
+        receipt: conflicting,
+        unitVersions: [{ unitId: 'u', version: 2, commitOid: oid('2') }, { unitId: 'u', version: 1, commitOid: oid('2') }],
+      })).toThrow(UnitVersionConflictError);
+      expect(ledger.getHead()).toBe(oid('1'));
+      expect(ledger.getIntent(conflicting.opId)).toBeUndefined();
+      expect(ledger.listUnitVersions('u')).toEqual([{ unitId: 'u', version: 1, commitOid: oid('1') }]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('retains objects per holder and releases generation-scoped holders on a generation change', async () => {
+    const ledger = await openRun('object-pins');
+    try {
+      ledger.retainObject(0, 'baseline:src', oid('b'), 'run');
+      ledger.retainObject(0, 'attempt:T1', oid('c'), 'generation');
+      ledger.retainObject(0, 'attempt:T1', oid('d'), 'generation');
+      ledger.retainObject(0, 'baseline:old', oid('e'), 'run');
+      expect(ledger.listObjectPins()).toEqual([
+        { holder: 'attempt:T1', oid: oid('d'), generation: 0 },
+        { holder: 'baseline:old', oid: oid('e') },
+        { holder: 'baseline:src', oid: oid('b') },
+        { holder: 'head', oid: oid('0') },
+      ]);
+      ledger.releaseObject(0, 'baseline:old');
+      expect(ledger.listObjectPins().map((pin) => pin.holder)).toEqual(['attempt:T1', 'baseline:src', 'head']);
+
+      expect(ledger.bumpGeneration(oid('b'), 'rewind to baseline')).toBe(1);
+      expect(ledger.getHead()).toBe(oid('b'));
+      expect(ledger.listObjectPins()).toEqual([
+        { holder: 'baseline:src', oid: oid('b') },
+        { holder: 'head', oid: oid('b') },
+      ]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('refuses a generation change to a head that run.db does not retain', async () => {
+    const ledger = await openRun('unretained-head');
+    try {
+      const pins = ledger.listObjectPins();
+      expect(() => ledger.bumpGeneration(oid('e'), 'rewind')).toThrow(/not a retained object/);
+      expect(ledger.getRunMeta()).toMatchObject({ generation: 0, activeCommit: oid('0') });
+      expect(ledger.listGenerationChanges()).toEqual([]);
+      expect(ledger.listObjectPins()).toEqual(pins);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('lists receipts on the active line back to the latest rewind', async () => {
+    const ledger = await openRun('active-line');
+    try {
+      publish(ledger, oid('0'), oid('1'));
+      publish(ledger, oid('1'), oid('2'));
+      expect(ledger.listActiveLineReceipts()).toEqual({
+        receipts: [expect.objectContaining({ commitOid: oid('1') }), expect.objectContaining({ commitOid: oid('2') })],
+      });
+      expect(ledger.listReceiptsSince(oid('1'), oid('2')).map((r) => r.commitOid)).toEqual([oid('2')]);
+      expect(() => ledger.listReceiptsSince(oid('f'), oid('2'))).toThrow(UnrecordedPublicationError);
+
+      publish(ledger, oid('2'), oid('3'), { kind: 'rewind', prerequisiteReceipts: [oid('1')] });
+      publish(ledger, oid('3'), oid('4'));
+      const activeLine = ledger.listActiveLineReceipts();
+      expect(activeLine.rewoundSafePointCommit).toBe(oid('1'));
+      expect(activeLine.receipts.map((r) => r.commitOid)).toEqual([oid('4')]);
+    } finally {
+      ledger.close();
+    }
+  });
+});
+
 describe('RunLock & RunLockSet', () => {
   it('acquires exclusive state and target locks, blocks active holders, and recovers stale PID locks', async () => {
     const dir = await makeTempDir('locks');
@@ -1375,15 +1493,6 @@ describe('RunLedger schema validation on durable JSON columns', () => {
         rawDb.prepare('UPDATE recovery_intents SET data_json = ? WHERE id = ?').run('{broken', 'active');
         expect(() => ledger.getRecovery()).toThrow(LedgerValidationError);
         rawDb.exec('UPDATE run_control SET active_recovery_id = NULL WHERE singleton = 1; DELETE FROM recovery_intents');
-
-        // 2. promotion_cuts.certs_json & state
-        rawDb.prepare('INSERT INTO promotion_cuts (op_id, generation, name, certs_json, state) VALUES (?, ?, ?, ?, ?)')
-          .run('cut-bad-certs', 0, 'cut-1', JSON.stringify([{ bad: true }]), 'pending');
-        expect(() => ledger.listPromotionCuts(0)).toThrow(LedgerValidationError);
-        rawDb.prepare('UPDATE promotion_cuts SET certs_json = ?, state = ? WHERE op_id = ?')
-          .run('[]', 'unknown-state', 'cut-bad-certs');
-        expect(() => ledger.listPromotionCuts(0)).toThrow(LedgerValidationError);
-        rawDb.prepare('DELETE FROM promotion_cuts').run();
 
         // 3. tasks.owned_paths_json & depends_on_json
         rawDb.prepare(

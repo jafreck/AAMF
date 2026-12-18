@@ -111,7 +111,10 @@ npx aamf adopt <ref-or-patch> -c migration.config.json [--message "<msg>"]
 # 6. Inspect progress, failures, or cost
 npx aamf inspect [overview|safe-points|units|tasks|obligations|cost|failures] -c migration.config.json [--json]
 
-# 7. In a separate terminal, watch live or historical progress, or export the dashboard
+# 7. Export the run head, a safe point, or a unit version to a branch you choose
+npx aamf export [head|safe:<name>|unit:<id>[@vN]] -c migration.config.json --ref refs/heads/<branch> [--expect <oid>]
+
+# 8. In a separate terminal, watch live or historical progress, or export the dashboard
 npx aamf visualize -c migration.config.json [--plan .aamf/plan/frozen-plan.json] [--port 4173] [--host 127.0.0.1] [--open] [--output dashboard.html]
 ```
 
