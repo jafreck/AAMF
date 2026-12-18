@@ -9,7 +9,7 @@ import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { FakeWorktreePool } from '../../helpers/fake-git-workspace.js';
 import { cargoTestReport } from '../../helpers/test-reports.js';
-import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, structuredGateFailure, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, runWideUnitScenario, cleanup } = createStage3Harness('stage3-wide-unit-parallel-gates');
 
@@ -570,7 +570,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
               || existsSync(join(req.cwd, 'crates/wide/src/c.rs'));
             // Simulate pre-existing spine lint debt after spine merges (visible during Step B leaves + base probe)
             if (libRs.includes('PREEXISTING_SPINE_LINT') && (hasLeaf || seenClippyCommands.length > 1)) {
-              return { exitCode: 1, stdout: '', stderr: 'error: clippy::style in pre-existing spine', durationMs: 2, timedOut: false };
+              return structuredGateFailure({ id: 'clippy-style', filePath: 'crates/wide/src/lib.rs', line: 3, message: 'clippy::style in pre-existing spine' });
             }
           }
           return undefined;
@@ -837,13 +837,13 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
         }
         if (req.command.includes('cargo clippy')) {
           if (bRs.includes('CROSS_RACE_AND_OWN_LINT')) {
-            return { exitCode: 101, stdout: '', stderr: 'error: LEAF_B_OWN_CLIPPY_ERROR', durationMs: 2, timedOut: false };
+            return structuredGateFailure({ id: 'leaf-b', filePath: 'crates/gc/src/b.rs', line: 1, message: 'LEAF_B_OWN_CLIPPY_ERROR' });
           }
           if (libRs.includes('BASE_LINT_AND_RACE') && !bRs.includes('CLEAN_B') && leafACalls === 1 && leafBCalls === 0) {
             if (mutateBaseline && aRs === '') {
               await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', 'pub struct MutatedBaseline;\n');
             }
-            return { exitCode: 101, stdout: '', stderr: 'error: pre-existing base spine clippy debt', durationMs: 2, timedOut: false };
+            return structuredGateFailure({ id: 'base-debt', filePath: 'crates/gc/src/lib.rs', line: 2, message: 'pre-existing base spine clippy debt' });
           }
           return { exitCode: 0, stdout: '', stderr: '', durationMs: 2, timedOut: false };
         }
@@ -859,6 +859,39 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     expect(leafACalls).toBe(1);
     expect(leafBCalls).toBe(2);
     expect(leafBSawOwnLintError).toBe(true);
+  });
+
+  it.concurrent('rejects unit certification when a unit gate command mutates the executable tree', async () => {
+    let integratedBuilds = 0;
+    const run = runWideUnitScenario({
+      label: 'mutating-unit-build',
+      async onImplementer(req) {
+        if (req.taskId === 'spine:gc') {
+          await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', 'pub struct Spine;\n#[test] fn t() {}\n');
+          return implDone(req.taskId, ['crates/gc/src/lib.rs'], 'spine');
+        }
+        if (req.taskId === 'integrate:gc') {
+          await writeTargetFile(req.cwd, 'crates/gc/src/lib.rs', '// INTEGRATED\npub struct Spine;\n#[test] fn t() {}\n');
+          return implDone(req.taskId, ['crates/gc/src/lib.rs'], 'integrate');
+        }
+        const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
+        await writeTargetFile(req.cwd, `crates/gc/src/${stem}.rs`, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
+        return implDone(req.taskId, [`crates/gc/src/${stem}.rs`], stem);
+      },
+      async onExec(req) {
+        const libRs = await readFile(join(req.cwd, 'crates/gc/src/lib.rs'), 'utf-8').catch(() => '');
+        if (!libRs.includes('INTEGRATED')) return undefined;
+        if (req.command.includes('mock-build') && ++integratedBuilds === 2) {
+          await writeTargetFile(req.cwd, 'crates/gc/src/generated.rs', 'pub fn generated() {}\n');
+        }
+        if (req.command.includes('mock-test') && !existsSync(join(req.cwd, 'crates/gc/src/generated.rs')) && integratedBuilds >= 2) {
+          return { exitCode: 101, stdout: '', stderr: 'needs generated.rs', durationMs: 2, timedOut: false };
+        }
+        return undefined;
+      },
+    });
+
+    await expect(run).rejects.toThrow(/after gate 'unit-build:gc'.*crates\/gc\/src\/generated\.rs/);
   });
 
   it.concurrent('loads pre-PR-421 unit-wip commits without parallelTestRaceNotes cleanly on resume', async () => {

@@ -883,7 +883,9 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     for (const run of [everyTask, riskGated, sampledRun]) {
       expect(run.lowRiskCaughtAtTaskGate).toBe(true);
       expect(run.escapedDefects).toEqual([]);
-      expect(run.deferredTaskGates).toHaveLength(0);
+      // Only symbol coverage is deferred: no target symbol observation exists for candidate trees.
+      expect(run.deferredTaskGates.filter((g) => g.gateName !== 'symbol-coverage')).toHaveLength(0);
+      expect(run.deferredTaskGates.every((g) => g.deferralReason?.startsWith('Symbol coverage unverified'))).toBe(true);
     }
 
     // 5. Prefix cache reuse: within every multi-task unit (`compress`, `decompress`),
