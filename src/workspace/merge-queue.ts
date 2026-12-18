@@ -222,8 +222,8 @@ export class MergeQueue {
         const freshDeps: Record<string, string> = { ...verifiedDeps, ...currentUpstreamTips };
 
         if (candidate.reverifyAfterRebase) {
-          const lease = await acquireWorktreeAtTree(this.worktreePool, this.gitRepo, {
-            baseCommit: tipCommit, baseTreeOid: tipTreeOid, treeOid: resultTreeOid,
+          const lease = await acquireWorktreeAtTree(this.worktreePool, {
+            baseCommit: tipCommit, treeOid: resultTreeOid,
             options: { cacheSeed: this.languagePack?.cacheSeed, cacheKey: candidate.cacheKey },
             signal: candidate.signal,
           });
@@ -273,7 +273,7 @@ export class MergeQueue {
       }
 
       let publicationVerification = verifiedCandidate;
-      const prepared = await this.prepareComposedUnitTree(candidate, tipCommit, tipTreeOid, resultTreeOid);
+      const prepared = await this.prepareComposedUnitTree(candidate, tipCommit, resultTreeOid);
       if (prepared) {
         allGateResults = [...allGateResults, ...prepared.gateResults];
         const verifiedPreparedTree = prepared.resolvedTreeOid && prepared.gateResults.every(gate =>
@@ -528,10 +528,10 @@ export class MergeQueue {
     return { pureTreeOid, initialGateResults: gates, verified };
   }
 
-  private async prepareComposedUnitTree(candidate: UnitBranchMergeCandidate, tipCommit: string, tipTreeOid: string, treeOid: string) {
+  private async prepareComposedUnitTree(candidate: UnitBranchMergeCandidate, tipCommit: string, treeOid: string) {
     if (!candidate.prepareComposedTree) return;
-    const lease = await acquireWorktreeAtTree(this.worktreePool, this.gitRepo, {
-      baseCommit: tipCommit, baseTreeOid: tipTreeOid, treeOid,
+    const lease = await acquireWorktreeAtTree(this.worktreePool, {
+      baseCommit: tipCommit, treeOid,
       options: { cacheSeed: this.languagePack?.cacheSeed, cacheKey: candidate.cacheKey },
       signal: candidate.signal,
     });
