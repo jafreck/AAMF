@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createMigrationFixture, sourceMcp, writeFixture } from '../../helpers/migration-fixture.js';
 import { barrier } from '../../helpers/scripted-migration-io.js';
 import { DEFAULT_FLOW_ID, STAGE_NODE_IDS } from '../../../src/pipeline/flow.js';
+import { deferredTaskAuditPaths, uncoveredDeferredAuditPaths } from '../../../src/pipeline/stages/stage3/deferred-audit.js';
 
 type Harness = Awaited<ReturnType<typeof createMemoryMigrationHarness<Awaited<ReturnType<typeof createMigrationFixture>>>>>;
 let harness: Harness | undefined;
@@ -189,6 +190,25 @@ describe('agent-free production migration', () => {
     expect(h.read(ledger => ledger.listGateResults().flatMap(gate => gate.findings))).toContainEqual(
       expect.objectContaining({ id: expect.stringContaining('audit-incomplete-shard-coverage') }),
     );
+    h.assertComplete();
+  });
+
+  it('only credits deferred audit evidence for the active generation and matching final file bytes', async () => {
+    const h = await setup();
+    h.architect();
+    h.implement();
+    h.audit(3);
+    const result = await h.runtime().run({ until: 'unit:core' });
+    const cert = result.stage3!.certifiedUnits.find(unit => unit.unitId === 'core')!;
+    const required = h.read(ledger => deferredTaskAuditPaths({ ledger, getGeneration: () => result.generation }, 'core'));
+    const laterGeneration = result.generation + 1;
+    expect(required).toEqual(new Set([h.targetFile, h.testFile]));
+    expect(h.read(ledger => deferredTaskAuditPaths({ ledger, getGeneration: () => laterGeneration }, 'core'))).toEqual(new Set());
+    const entries = new Map(await h.repo().readTreeEntries(cert.treeOid));
+    expect(uncoveredDeferredAuditPaths(result.generation, required, entries, cert.checks)).toEqual([]);
+    expect(uncoveredDeferredAuditPaths(laterGeneration, required, entries, cert.checks)).toEqual([...required]);
+    entries.set(h.targetFile, entries.get(h.testFile)!);
+    expect(uncoveredDeferredAuditPaths(result.generation, required, entries, cert.checks)).toEqual([h.targetFile]);
     h.assertComplete();
   });
 

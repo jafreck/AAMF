@@ -532,6 +532,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
           id: 'compress',
           name: 'Compressor',
           targetPath: 'crates/compress',
+          isPublicBoundary: true,
           sourceFiles: ['lib/compress/zstd_cctx.c', 'lib/compress/zstd_fast.c', 'lib/compress/zstd_opt.c'],
           dependsOn: ['common'],
         },

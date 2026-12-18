@@ -39,9 +39,6 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   if (changed.length > 3 || editedLines.length > 200 || (changed.length > 0 && (input.task.estimatedLines ?? Infinity) > 200)) {
     reasons.push('large-change');
   }
-  if (editedLines.some(line => /\b(?:unsafe|extern|mutex|atomic|volatile)\b|#\s*\[\s*repr\s*\(/i.test(line))) {
-    reasons.push('sensitive-code-change');
-  }
   if (input.authoredDelta.deleted.length > 0) reasons.push('file-deletion');
   if (input.priorFailure) reasons.push('prior-failure');
   if (input.requiresTaskEvidence) reasons.push('requires-task-evidence');

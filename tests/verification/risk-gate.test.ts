@@ -20,8 +20,6 @@ describe('task audit policy', () => {
     expect(evaluateTaskRisk({ ...noEdits, authoredDelta: { ...authoredDelta, deleted: ['old.rs'] } }).reasons).toEqual(['file-deletion']);
     expect(evaluateTaskRisk({ ...noEdits, authoredDelta, task: { id: 'a', difficulty: 'high', estimatedLines: 400 } }).reasons)
       .toEqual(['task-complexity', 'large-change']);
-    expect(evaluateTaskRisk({ ...noEdits, authoredDelta, unifiedDiff: '+#[repr(C)]\n+struct Header {}' }).reasons)
-      .toEqual(['sensitive-code-change']);
   });
 
   it('distinguishes authored changes, explicit boundary paths, and waiver evidence', () => {

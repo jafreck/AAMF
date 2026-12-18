@@ -19,6 +19,8 @@ import {
 } from '../../../verification/index.js';
 import { CandidateWorkspace } from '../../../workspace/index.js';
 import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
+import { workspaceTreeGuard } from '../../../verification/workspace/gates.js';
+import { deferredAuditFileIdentity, deferredTaskAuditPaths } from './deferred-audit.js';
 import type { Stage3WorkerPool } from './ready-units.js';
 import { buildUnitStructuralGuidance, candidateTextReadOptions, normPath } from './shared.js';
 
@@ -119,17 +121,12 @@ async function runShardedUnitAuditSweepImpl(
 ): Promise<AuditSweepResult> {
   const generation = ctx.getGeneration();
   const auditFiles = await collectUnitAuditFiles(ctx, unit, worktreePath, treeOid, plan.units);
-  const requiredDeferredPaths = new Set(ctx.ledger.listGateResults({ unitId: unit.id, stage: 3, passed: false })
-    .filter(result => result.deferred && result.gateName.startsWith('task-audit:'))
-    .flatMap(result => {
-      const paths = result.evidence?.['requiredDownstreamFiles'];
-      return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
-    }));
-  if (requiredDeferredPaths.size > 0) {
+  const requiredDeferredPaths = deferredTaskAuditPaths(ctx, unit.id);
+  const deferredTreeEntries = requiredDeferredPaths.size > 0 ? await ctx.gitRepo.readTreeEntries(treeOid) : undefined;
+  if (deferredTreeEntries) {
     const assigned = new Set(auditFiles.map(file => file.path));
-    const entries = await ctx.gitRepo.readTreeEntries(treeOid);
     for (const path of requiredDeferredPaths) {
-      if (entries.has(path) && !assigned.has(path)) {
+      if (deferredTreeEntries.has(path) && !assigned.has(path)) {
         throw new Error(`Deferred task audit requires downstream coverage of "${path}" on ${treeOid}, but this file cannot be audited`);
       }
     }
@@ -223,7 +220,7 @@ async function runShardedUnitAuditSweepImpl(
         ...[...(options.resolverChangedFiles ?? [])].map(normPath),
       ];
       const matched = shards.filter((shard) =>
-        shard.files.some((f) => {
+        deferredFilesFor(shard).length > 0 || shard.files.some((f) => {
           const nf = normPath(f);
           return relevant.some(
             (rel) => nf === rel || isPathInsidePrefix(nf, rel) || isPathInsidePrefix(rel, nf),
@@ -319,9 +316,13 @@ async function runShardedUnitAuditSweepImpl(
         },
         async () => {
           const recorded = await runRecordedGateExecution(ctx, generation, { stage: 3, kind: 'unit', id: unit.id, treeOid }, async () => {
+            const assertTree = deferredFilesFor(shard).length > 0
+              ? workspaceTreeGuard(ctx, { path: worktreePath }, treeOid) : undefined;
+            await assertTree?.();
             const launched = await launchStageAgent(ctx, {
               role: 'auditor', stage: 3, generation, scope: gateName, prompt, workspace: worktreePath, unitId: unit.id, attempt: shardAttempt,
             });
+            await assertTree?.(gateName);
             const evaluated = await evaluateShardOutcome({ shard, gateName, launched, durationMs: Date.now() - auditStart });
             return { evaluated, passed: evaluated.gateResults.every(result => result.passed), results: evaluated.gateResults };
           });
@@ -398,7 +399,12 @@ async function runShardedUnitAuditSweepImpl(
       ? reconcileAuditVerdicts(assigned.filter((f) => f.category !== 'audit-error'), effectiveInUnit, auditOutput)
       : [...effectiveInUnit];
     const checkedFiles = new Set(auditOutput.coverage.checkedFiles);
-    const omittedDeferredFiles = deferredFilesFor(shard).filter(file => !checkedFiles.has(file));
+    const assignedDeferredFiles = deferredFilesFor(shard);
+    const omittedDeferredFiles = assignedDeferredFiles.filter(file => !checkedFiles.has(file));
+    const deferredCoverage = Object.fromEntries(assignedDeferredFiles.flatMap(file => {
+      const entry = deferredTreeEntries?.get(file);
+      return entry && checkedFiles.has(file) ? [[file, deferredAuditFileIdentity(entry)]] : [];
+    }));
     if (omittedDeferredFiles.length > 0) {
       effectiveFindings.push({
         id: `positive-evidence:audit-incomplete-shard-coverage:${gateName}`,
@@ -430,6 +436,9 @@ async function runShardedUnitAuditSweepImpl(
           passed: auditOutput.status === 'completed' && blockingInUnit.length === 0
             && !auditOutput.verdicts?.some(verdict => verdict.status === 'incomplete'),
           findings: [...effectiveFindings],
+          ...(assignedDeferredFiles.length > 0 ? { evidence: {
+            ...rawResult.evidence, deferredCoverage, deferredCoverageGeneration: generation,
+          } } : {}),
         }),
       },
     ]);
