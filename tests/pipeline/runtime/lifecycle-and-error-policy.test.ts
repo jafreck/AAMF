@@ -625,7 +625,7 @@ describe('unified run() and resume() lifecycle parity', () => {
             run: async () => ({
               safePointCommit: 'a'.repeat(40),
               safePointTree: 'b'.repeat(40),
-              fingerprint: 'fp-partial',
+              fingerprint: 'fp',
               obligationsSeeded: 0,
             }),
           }),
