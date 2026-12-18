@@ -131,7 +131,7 @@ export interface GitTreeHost {
   getEmptyTreeOid(): Promise<string>;
   runGit(
     args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+    options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
   ): Promise<string>;
   runGitBuffer(args: readonly string[]): Promise<Buffer>;
 }
@@ -268,28 +268,141 @@ export async function materializeTreeToDirOp(
   host: GitTreeHost,
   treeOid: string,
   dir: string,
+  previousTreeOid?: string,
 ): Promise<void> {
   await host.ensureRepository();
   const absDir = resolve(dir);
   await mkdir(absDir, { recursive: true });
-
-  for (const entry of await readdir(absDir)) {
-    if (entry === '.git') continue;
-    await rm(join(absDir, entry), { recursive: true, force: true });
-  }
-
-  const emptyOid = await host.getEmptyTreeOid();
-  if (treeOid === emptyOid) return;
+  if (!(await lstat(absDir)).isDirectory()) throw new Error(`Not a private checkout directory: ${absDir}`);
 
   const tmpIndex = join(host.stateDir, 'git-tmp', `index-${randomUUID()}`);
   await ensureDir(dirname(tmpIndex));
   try {
     const env = { GIT_INDEX_FILE: tmpIndex };
+    if (previousTreeOid !== undefined) {
+      if (await tryIncrementalMaterialization(host, absDir, previousTreeOid, treeOid, env)) return;
+      await rm(tmpIndex, { force: true });
+    }
+
+    for (const entry of await readdir(absDir)) {
+      if (entry === '.git') continue;
+      await rm(join(absDir, entry), { recursive: true, force: true });
+    }
+
+    if (treeOid === await host.getEmptyTreeOid()) return;
     await host.runGit(['read-tree', treeOid], { env });
     await host.runGit(['checkout-index', '-a', '-f', `--prefix=${absDir}${sep}`], { env });
   } finally {
     await bestEffortCleanup(`remove temporary git index ${tmpIndex}`, () => rm(tmpIndex, { force: true }));
+    await bestEffortCleanup(`remove temporary git index lock ${tmpIndex}`, () => rm(`${tmpIndex}.lock`, { force: true }));
   }
+}
+
+async function tryIncrementalMaterialization(
+  host: GitTreeHost,
+  dir: string,
+  previous: string,
+  target: string,
+  env: Record<string, string>,
+): Promise<boolean> {
+  const oldEntries = await readTreeEntriesOp(host, previous);
+  const nextEntries = previous === target ? oldEntries : await readTreeEntriesOp(host, target);
+  const paths = new Set([...oldEntries.keys(), ...nextEntries.keys()]);
+  // Do not preserve files with checkout conversions or submodule directories. Git's
+  // stat refresh compares normalized files and clean does not enter tracked gitlinks.
+  // Its line-oriented refresh status also cannot encode names containing a newline.
+  for (const entries of [oldEntries, nextEntries]) {
+    for (const [path, entry] of entries) {
+      if ((entry.mode !== '100644' && entry.mode !== '100755')
+        || path.split('/').at(-1)?.toLowerCase() === '.gitattributes'
+        || path.includes('\n')) return false;
+    }
+  }
+  const casePaths = new Map<string, string>();
+  for (const path of paths) {
+    let prefix = '';
+    for (const segment of path.split('/')) {
+      prefix += `/${segment}`;
+      const key = prefix.normalize('NFC').toLowerCase();
+      const existing = casePaths.get(key);
+      if (existing !== undefined && existing !== prefix) return false;
+      casePaths.set(key, prefix);
+    }
+  }
+  const config = ['-c', 'core.bare=false', '-c', 'core.sparseCheckout=false', '-c', 'core.fsmonitor=false',
+    '-c', 'core.fileMode=true', '-c', 'core.ignoreStat=false', '-c', 'core.splitIndex=false',
+    '-c', 'core.untrackedCache=false', '-c', 'core.trustctime=true', '-c', 'core.checkStat=default',
+    '-c', 'submodule.recurse=false'];
+  const run = (args: readonly string[], stdin?: string) =>
+    host.runGit(['-C', dir, `--work-tree=${dir}`, ...config, ...args], {
+      env, rejectStderr: true, ...(stdin === undefined ? {} : { stdin }),
+    });
+  const autocrlf = (await run(['config', '--type=bool-or-str', '--default=false', '--get', 'core.autocrlf'])).trim().toLowerCase();
+  if (autocrlf === 'true' || autocrlf === 'input') return false;
+  if (autocrlf !== 'false') throw new Error(`Invalid Git core.autocrlf setting: ${JSON.stringify(autocrlf)}`);
+  // Seed a new index instead of trusting HEAD, the lease's index/stat flags, or an absent index.
+  await run(['read-tree', previous]);
+  if (paths.size && await run(['check-attr', '--cached', '--all', '-z', '--stdin'], `${[...paths].join('\0')}\0`)) {
+    return false;
+  }
+  await run(['clean', '-ffdx']);
+  try {
+    await run(['update-index', '--refresh']);
+  } catch (error) {
+    if (await isDirtyRefresh(error, dir, oldEntries, run)) return false;
+    throw error;
+  }
+  if (previous !== target) await run(['read-tree', '-m', '-u', previous, target]);
+  return true;
+}
+
+async function isDirtyRefresh(
+  error: unknown,
+  dir: string,
+  entries: ReadonlyMap<string, TreeEntry>,
+  run: (args: readonly string[]) => Promise<string>,
+): Promise<boolean> {
+  if (!error || typeof error !== 'object') return false;
+  const result = error as { code?: number; stdout?: string; stderr?: string };
+  if (result.code !== 1 || result.stderr !== '' || !result.stdout?.endsWith('\n')) return false;
+  const suffix = ': needs update';
+  const paths = result.stdout.slice(0, -1).split('\n').map(line => line.endsWith(suffix) ? line.slice(0, -suffix.length) : '');
+  if (paths.some(path => !entries.has(path))) return false;
+
+  // Git can report stat/read failures as "modified" with the same status as a dirty file.
+  // Corroborate every reported path, and do not follow a replacement symlink.
+  const regular = new Map<string, string>();
+  for (const path of paths) {
+    const segments = path.split('/');
+    let statPath = dir;
+    for (const [index, segment] of segments.entries()) {
+      statPath = join(statPath, segment);
+      let info;
+      try {
+        info = await lstat(statPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') break;
+        throw err;
+      }
+      if (index < segments.length - 1) {
+        if (!info.isDirectory()) break;
+      } else if (info.isFile()) {
+        regular.set(path, info.mode & 0o100 ? '100755' : '100644');
+      }
+    }
+  }
+  const files = [...regular];
+  for (let offset = 0; offset < files.length; offset += 32) {
+    const batch = files.slice(offset, offset + 32);
+    const hashes = (await run(['hash-object', '--no-filters', '--', ...batch.map(([path]) => path)])).trim().split('\n');
+    if (hashes.length !== batch.length || !batch.every(([path, mode], index) => {
+      const entry = entries.get(path)!;
+      const oid = hashes[index]!;
+      return oid.length === entry.oid.length && /^[0-9a-f]+$/.test(oid) && (entry.oid !== oid || entry.mode !== mode);
+    })) return false;
+  }
+  return true;
 }
 
 export async function diffTreesOp(
