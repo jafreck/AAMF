@@ -196,6 +196,11 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
           status: 'in-progress',
           ...(existingUnitRow?.unitVersion ? { unitVersion: existingUnitRow.unitVersion } : {}),
           ...(existingUnitRow?.unitCommit ? { unitCommit: existingUnitRow.unitCommit } : {}),
+          execution: {
+            mode: effectiveMode,
+            maxParallelWidth: modeDecision.maxParallelWidth,
+            zeroSpine: effectiveZeroSpine,
+          },
         });
 
         if (!baseInitialized) {

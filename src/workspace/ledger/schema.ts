@@ -87,7 +87,12 @@ CREATE TABLE IF NOT EXISTS units (
   unit_commit TEXT,
   cert_commit TEXT,
   cert_tree TEXT,
-  cert_json TEXT
+  cert_json TEXT,
+  execution_mode TEXT CHECK(execution_mode IN ('stateful-unit-branch', 'wide-unit')),
+  execution_max_parallel_width INTEGER,
+  execution_zero_spine INTEGER NOT NULL DEFAULT 0,
+  CHECK((execution_mode IS NULL) = (execution_max_parallel_width IS NULL)),
+  CHECK(execution_zero_spine = 0 OR execution_mode = 'wide-unit')
 );
 
 CREATE TABLE IF NOT EXISTS tasks (

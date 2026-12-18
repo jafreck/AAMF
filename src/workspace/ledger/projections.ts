@@ -632,7 +632,8 @@ export function bumpGenerationOp(
   const allUnits = db.prepare('SELECT unit_id FROM units').all() as RawRow[];
   const resetUnitStmt = db.prepare(
     `UPDATE units
-     SET generation = ?, status = 'pending', unit_version = 0, unit_commit = NULL, cert_commit = NULL, cert_tree = NULL, cert_json = NULL
+     SET generation = ?, status = 'pending', unit_version = 0, unit_commit = NULL, cert_commit = NULL, cert_tree = NULL, cert_json = NULL,
+       execution_mode = NULL, execution_max_parallel_width = NULL, execution_zero_spine = 0
      WHERE unit_id = ?`,
   );
   const restoreUnitStmt = db.prepare(

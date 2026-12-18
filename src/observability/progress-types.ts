@@ -14,6 +14,12 @@ export interface ProgressWideUnitThresholds {
   readonly zeroSpineMinEstimatedLines?: number;
 }
 
+export interface ProgressUnitExecution {
+  readonly mode: 'stateful-unit-branch' | 'wide-unit';
+  readonly maxParallelWidth: number;
+  readonly zeroSpine?: boolean;
+}
+
 export interface ProgressTaskNodeTelemetry {
   readonly durationMs?: number;
   readonly computeMs?: number;
@@ -401,6 +407,11 @@ export interface ProgressSnapshot {
   readonly wideUnit?: ProgressWideUnitThresholds;
   /** Authoritative status of synthetic wide-unit lifecycle steps (`spine:<unit>`, `integrate:<unit>`), kept out of `tasks` so `tasksTotal` reflects planned tasks only. */
   readonly lifecycleTasks?: Readonly<Record<string, TaskProgressStatus>>;
+  /**
+   * Stage 3 execution modes recorded by the scheduler in `run.db`, keyed by unit. Present on recorded-run
+   * projections: the graph then renders only these modes and never infers readiness. Plan previews omit it.
+   */
+  readonly unitExecutions?: Readonly<Record<string, ProgressUnitExecution>>;
   readonly stage4?: Stage4ProgressView;
   readonly stage5?: Stage4ProgressView;
   readonly unitTelemetry?: Readonly<Record<string, ProgressUnitNodeTelemetry>>;

@@ -11,6 +11,7 @@ import {
   type WideUnitModeThresholds,
 } from "../../analysis/index.js";
 import type {
+  ProgressSnapshot,
   TaskProgressEntry,
   UnitProgressEntry,
 } from "../progress-types.js";
@@ -19,6 +20,7 @@ import {
   type TaskNodeKind,
   type TaskVisualState,
   type UnitExecutionModeVisual,
+  type UnitExecutionView,
 } from "./types.js";
 
 export function getTaskNodeKind(taskId: string): TaskNodeKind {
@@ -101,6 +103,52 @@ export function inferUnitExecutionModeDecisions(
   })), units.map((u) => u.unitId), thresholds);
 }
 
+export interface UnitExecutionProjection {
+  /** True when modes come from run.db; the graph then must not infer readiness. */
+  readonly recorded: boolean;
+  readonly byUnit: ReadonlyMap<string, UnitExecutionView>;
+}
+
+/**
+ * Resolve unit execution modes for a snapshot: recorded runs project the
+ * scheduler's recorded selections exactly, while plan previews classify the
+ * frozen plan hypothetically.
+ */
+export function resolveSnapshotUnitExecutions(snapshot: ProgressSnapshot): UnitExecutionProjection {
+  const recorded = snapshot.unitExecutions;
+  if (recorded) {
+    return {
+      recorded: true,
+      byUnit: new Map(snapshot.units.map((u): [string, UnitExecutionView] => {
+        const execution = Object.hasOwn(recorded, u.unitId) ? recorded[u.unitId] : undefined;
+        return [u.unitId, execution
+          ? { mode: execution.mode, maxParallelWidth: execution.maxParallelWidth, ...(execution.zeroSpine ? { zeroSpine: true } : {}) }
+          : { mode: 'unrecorded' }];
+      })),
+    };
+  }
+  const decisions = inferUnitExecutionModeDecisions(
+    snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit,
+  );
+  const views = decisionViews(decisions);
+  return {
+    recorded: false,
+    byUnit: new Map(snapshot.units.map((u): [string, UnitExecutionView] => [
+      u.unitId, views.get(u.unitId) ?? { mode: 'stateful-unit-branch' },
+    ])),
+  };
+}
+
+function decisionViews(decisions: ReadonlyMap<string, UnitExecutionModeDecision>): ReadonlyMap<string, UnitExecutionView> {
+  return new Map([...decisions].map(([id, d]): [string, UnitExecutionView] => [id, {
+    mode: d.mode, maxParallelWidth: d.maxParallelWidth, ...(d.zeroSpine ? { zeroSpine: true } : {}),
+  }]));
+}
+
+function executionModes(executions: ReadonlyMap<string, UnitExecutionView>): ReadonlyMap<string, UnitExecutionModeVisual> {
+  return new Map([...executions].map(([id, e]) => [id, e.mode]));
+}
+
 /**
  * Materialize wide-unit lifecycle nodes (`spine:<unitId>` and
  * `integrate:<unitId>`) and wire their dependencies so:
@@ -111,14 +159,14 @@ export function inferUnitExecutionModeDecisions(
 export function augmentWideUnitLifecycleTasks(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[],
-  unitModes?: ReadonlyMap<string, UnitExecutionModeVisual>,
+  unitExecutions?: ReadonlyMap<string, UnitExecutionView>,
   lifecycleStatuses?: Readonly<Record<string, TaskProgressEntry['status']>>,
   thresholds?: WideUnitModeThresholds,
 ): readonly TaskProgressEntry[] {
   if (units.length === 0 || tasks.length === 0) return tasks;
 
-  const decisions = inferUnitExecutionModeDecisions(tasks, units, thresholds);
-  const modes = unitModes ?? new Map([...decisions].map(([id, d]) => [id, d.mode]));
+  const executions = unitExecutions ?? decisionViews(inferUnitExecutionModeDecisions(tasks, units, thresholds));
+  const modes = executionModes(executions);
   const taskById = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
   const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
   const { leavesByUnit } = groupLeafTasksByUnit(tasks, units);
@@ -167,13 +215,13 @@ export function augmentWideUnitLifecycleTasks(
     spineDeps.delete(spineId);
 
     const spineStatus: TaskProgressEntry['status'] = lifecycleStatuses?.[spineId] ?? existingSpine?.status
-      ?? (decisions.get(unit.unitId)?.zeroSpine ? 'integrated' : 'pending');
+      ?? (executions.get(unit.unitId)?.zeroSpine ? 'integrated' : 'pending');
 
     result.push(
       buildLifecycleEntry({
         taskId: spineId,
         unitId: unit.unitId,
-        defaultName: decisions.get(unit.unitId)?.zeroSpine ? 'No LLM Spine' : 'JIT Unit Spine',
+        defaultName: executions.get(unit.unitId)?.zeroSpine ? 'No LLM Spine' : 'JIT Unit Spine',
         defaultLines: 200,
         dependsOn: [...spineDeps].sort(cmp),
         status: spineStatus,
@@ -230,10 +278,16 @@ export interface ResolvedTaskStateInfo {
 }
 
 
+/**
+ * With `recorded`, pending tasks whose recorded dependencies are settled stay
+ * `pending`: readiness and queue position belong to the scheduler, which does
+ * not record them, so only plan previews show hypothetical readiness.
+ */
 export function resolveEffectiveTaskStateDetails(
   tasks: readonly TaskProgressEntry[],
   units: readonly UnitProgressEntry[] = [],
   unitModes?: ReadonlyMap<string, UnitExecutionModeVisual>,
+  recorded = false,
 ): ReadonlyMap<string, ResolvedTaskStateInfo> {
   const byId = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
   const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
@@ -327,6 +381,10 @@ export function resolveEffectiveTaskStateDetails(
       return finish({ state: 'pending', waitReason: `Waiting on task(s): ${incompleteDeps.sort(cmp).join(', ')}` });
     }
 
+    if (recorded) {
+      return finish({ state: 'pending', waitReason: 'Not started; scheduler readiness is not recorded' });
+    }
+
     if (units.length > 0) {
       const unitMode = modes.get(entry.unitId) ?? 'stateful-unit-branch';
       const activeInUnit = runningByUnit.get(entry.unitId) ?? [];
@@ -355,9 +413,9 @@ export function resolveEffectiveTaskStates(
   units: readonly UnitProgressEntry[] = [],
   thresholds?: WideUnitModeThresholds,
 ): ReadonlyMap<string, TaskVisualState> {
-  const unitModes = inferUnitExecutionModes(tasks, units, thresholds);
-  const effectiveTasks = augmentWideUnitLifecycleTasks(tasks, units, unitModes, undefined, thresholds);
-  const details = resolveEffectiveTaskStateDetails(effectiveTasks, units, unitModes);
+  const executions = decisionViews(inferUnitExecutionModeDecisions(tasks, units, thresholds));
+  const effectiveTasks = augmentWideUnitLifecycleTasks(tasks, units, executions, undefined, thresholds);
+  const details = resolveEffectiveTaskStateDetails(effectiveTasks, units, executionModes(executions));
   return new Map([...details.entries()].map(([id, info]) => [id, info.state]));
 }
 

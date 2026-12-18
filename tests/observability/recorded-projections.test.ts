@@ -414,3 +414,59 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it('projects recorded unit execution modes exactly and never infers live readiness', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aamf-recorded-execution-'));
+  const ledger = new RunLedger(join(dir, 'run.db'));
+  const task = plan.tasks[0]!;
+  const siblings: FrozenPlan = {
+    ...plan,
+    units: [
+      ...plan.units,
+      { id: 'serial', name: 'Serial', targetPath: 'serial', sourceFiles: [], dependsOn: [] },
+      { id: 'idle', name: 'Idle', targetPath: 'idle', sourceFiles: [], dependsOn: [] },
+    ],
+    tasks: [
+      { ...task, id: 'a', ownedPaths: ['pkg/a'] },
+      { ...task, id: 'b', ownedPaths: ['pkg/b'] },
+      { ...task, id: 'd', unitId: 'serial', ownedPaths: ['serial/d'] },
+      { ...task, id: 'e', unitId: 'serial', ownedPaths: ['serial/e'] },
+      { ...task, id: 'c', unitId: 'idle', ownedPaths: ['idle/c'] },
+    ],
+  };
+  try {
+    ledger.initRun({ runId: 'modes', activeCommit: 'commit', planHash: 'hash' });
+    ledger.bindFrozenPlan(0, siblings, 'fingerprint');
+    ledger.upsertUnit(0, {
+      unitId: 'unit', targetPath: 'pkg', status: 'in_progress',
+      execution: { mode: 'wide-unit', maxParallelWidth: 2, zeroSpine: false },
+    });
+    ledger.upsertUnit(0, { unitId: 'unit', targetPath: 'pkg', status: 'in_progress' });
+    ledger.upsertUnit(0, {
+      unitId: 'serial', targetPath: 'serial', status: 'in_progress',
+      execution: { mode: 'stateful-unit-branch', maxParallelWidth: 1, zeroSpine: false },
+    });
+    ledger.startSpan({ generation: 0, stage: 3, kind: 'task', unitId: 'unit', taskId: 'a' });
+    ledger.startSpan({ generation: 0, stage: 3, kind: 'task', unitId: 'serial', taskId: 'd' });
+
+    const snapshot = (await projectRunState(dir))!;
+    expect(snapshot.unitExecutions).toEqual({
+      unit: { mode: 'wide-unit', maxParallelWidth: 2 },
+      serial: { mode: 'stateful-unit-branch', maxParallelWidth: 1 },
+    });
+    const { taskLayout, unitLayout } = await buildVisualizerPayload(snapshot);
+    const nodes = new Map(taskLayout.nodes.map((n) => [n.taskId, n]));
+    expect(nodes.has('spine:unit')).toBe(true);
+    expect(nodes.has('integrate:unit')).toBe(true);
+    expect(nodes.has('spine:idle')).toBe(false);
+    expect(nodes.has('spine:serial')).toBe(false);
+    expect(nodes.get('b')).toMatchObject({ state: 'pending', waitReason: 'Waiting on task(s): spine:unit' });
+    expect(nodes.get('e')).toMatchObject({ state: 'pending', waitReason: 'Not started; scheduler readiness is not recorded' });
+    expect(nodes.get('c')).toMatchObject({ state: 'pending', waitReason: 'Not started; scheduler readiness is not recorded' });
+    expect(unitLayout.nodes.find((n) => n.unitId === 'idle')?.executionMode).toBe('unrecorded');
+    expect(unitLayout.nodes.find((n) => n.unitId === 'unit')?.executionMode).toBe('wide-unit');
+  } finally {
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

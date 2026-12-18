@@ -79,6 +79,12 @@ export function computeTaskFooterText(node: TaskGraphNode): string {
   return fb.join(' · ');
 }
 
+function executionModeTag(mode: UnitGraphNode['executionMode']): string {
+  if (mode === 'wide-unit') return 'wide';
+  if (mode === 'unrecorded') return 'mode unrecorded';
+  return 'serial';
+}
+
 export function computeUnitCardTexts(node: UnitGraphNode): UnitCardTexts {
   const total = Math.max(0, node.totalTasks || 0);
   const completed = Math.min(total, Math.max(0, node.completedTasks || 0));
@@ -88,7 +94,7 @@ export function computeUnitCardTexts(node: UnitGraphNode): UnitCardTexts {
       ? Math.min(total, Math.max(0, node.publishedTasks))
       : Math.max(0, completed - wipCount);
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
-  const modeTag = node.executionMode === 'wide-unit' ? 'wide' : 'serial';
+  const modeTag = executionModeTag(node.executionMode);
   const progressText =
     wipCount > 0
       ? `${completed}/${total} (${pct}%) · +${wipCount} WIP`
@@ -158,7 +164,7 @@ export function buildClientGraphSvg(
         + taskLayout.groups
           .map((g) => {
             const sty = getStyle(config.unitStyles, g.state);
-            const modeTag = g.executionMode === 'wide-unit' ? 'wide' : 'serial';
+            const modeTag = executionModeTag(g.executionMode);
             const maxChars = Math.max(16, Math.floor((g.width - 290) / 7.2));
             const title = esc(trunc(`${g.name} (${g.unitId})`, maxChars));
             const rp = [`${g.completedTasks}/${g.totalTasks}`];
@@ -469,7 +475,7 @@ export function patchGraphSvgInPlace(
         }
         const rp = [`${g.completedTasks}/${g.totalTasks}`];
         if ((g.wipCompletedTasks ?? 0) > 0) rp.push(`+${g.wipCompletedTasks} WIP`);
-        rp.push(g.executionMode === 'wide-unit' ? 'wide' : 'serial');
+        rp.push(executionModeTag(g.executionMode));
         if ((g.activeWallMs ?? 0) > 0) rp.push(fmtCompact(g.activeWallMs ?? 0));
         if ((g.costUsd ?? 0) > 0) rp.push(fmtCost(g.costUsd ?? 0));
         const metaEl = el.querySelector('.dag-group-meta');
