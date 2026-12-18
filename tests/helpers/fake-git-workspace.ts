@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
+import { chmod, lstat, readdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { createTwoFilesPatch } from 'diff';
 import pLimit from 'p-limit';
@@ -19,6 +19,7 @@ import {
 } from '../../src/spec/contracts.js';
 import { asRunId, type RunId } from '../../src/spec/ids.js';
 import { isPathInsideRoot } from '../../src/util/fs.js';
+import { BinaryTreePatchError } from '../../src/workspace/git-repo.js';
 import {
   diffTreeEntriesInMemory,
   type AcquireWorktreeOptions,
@@ -602,10 +603,14 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     await this.ensureRepository();
     if (baseTree === targetTree) return '';
     const diffs = await this.diffTrees(baseTree, targetTree);
-    const filter = paths && paths.length > 0 ? new Set(paths) : undefined;
+    const filter = paths && paths.length > 0 ? paths.filter((p) => !p.startsWith(':(top,literal,exclude)'))
+      .map((p) => p.replace(/^:\(top,literal\)/, '')) : undefined;
+    const excluded = paths?.filter((p) => p.startsWith(':(top,literal,exclude)'))
+      .map((p) => p.slice(':(top,literal,exclude)'.length));
     const chunks: string[] = [];
     for (const d of diffs) {
-      if (filter && !filter.has(d.path) && ![...filter].some((p) => d.path.startsWith(`${p}/`))) {
+      if (excluded?.some((p) => d.path.startsWith(p))
+        || (filter && !filter.some((p) => d.path === p || d.path.startsWith(`${p}/`)))) {
         continue;
       }
       const oldText = d.status === 'A' ? '' : (this.store.blobs.get(d.oldOid)?.toString('utf-8') ?? '');
@@ -624,6 +629,32 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     const out = chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
     if (out.length <= maxChars) return out;
     return `${out.slice(0, maxChars)}\n... [truncated ${out.length - maxChars} chars]`;
+  }
+
+  async writeTextTreePatch(baseTree: string, targetTree: string, path: string, outputPath: string): Promise<boolean> {
+    const entry = (await this.diffTrees(baseTree, targetTree)).find((diff) => diff.path === path);
+    if (!entry) return false;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    for (const oid of [entry.oldOid, entry.newOid]) {
+      const blob = this.store.blobs.get(oid);
+      if (!blob) continue;
+      if (blob.includes(0)) throw new BinaryTreePatchError('binary diff has no inspectable text patch');
+      try {
+        decoder.decode(blob);
+      } catch {
+        throw new BinaryTreePatchError('patch is not valid UTF-8');
+      }
+    }
+    const patch = await this.diffTreesPatch(
+      baseTree, targetTree, [`:(top,literal)${path}`, `:(top,literal,exclude)${path}/`], Number.MAX_SAFE_INTEGER,
+    );
+    await writeFile(outputPath, patch, { flag: 'wx', mode: 0o600 });
+    await chmod(outputPath, 0o400);
+    return true;
+  }
+
+  async digestBlob(blobOid: string): Promise<string> {
+    return createHash('sha256').update(await this.readBlobBytes(blobOid)).digest('hex');
   }
 
   async readCommitPatch(ref: string): Promise<string | undefined> {

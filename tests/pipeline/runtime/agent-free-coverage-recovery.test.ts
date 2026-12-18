@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 import { createMemoryMigrationHarness } from '../../helpers/memory-migration-harness.js';
 import { writeFixture } from '../../helpers/migration-fixture.js';
 import { barrier, processResult } from '../../helpers/scripted-migration-io.js';
+import { extractStage5ObligationIds } from '../../helpers/stage4-5-harness.js';
 import {
   apiBytes, auditReply, complete, exposeStage5Audits, extraUnitPath, failedOracle, fixedVerdicts,
   pathFinding, readFixtureFile, recoveryFixture, recoverySandbox, repairMarker, resolverComplete,
@@ -290,12 +291,15 @@ it.each(['deliverable removed', 'behavior regressed'] as const)('36: %s in final
   const h = await setup({ deliverable });
   const e2e = 'import { increment } from "./increment";\nexport const matches = increment(41) === 42;\n';
   try {
-    const backend = exposeStage5Audits(h.script, async (_request, cwd) => {
+    const backend = exposeStage5Audits(h.script, async (request, cwd) => {
       const files = [h.targetFile, h.testFile];
       for (const path of [deliverable, h.e2eFile, h.docsFile]) {
         if (await access(join(cwd, path)).then(() => true, () => false)) files.push(path);
       }
-      return auditReply(files);
+      const ids = extractStage5ObligationIds(request.prompt.combinedPrompt);
+      return auditReply(files, [], { verdicts: ids.map((findingId) => ({
+        findingId, status: 'confirmed-fixed', evidence: `Checked ${findingId} in ${h.targetFile}`,
+      })) });
     });
     await expect(h.runtime({ backend }).run({ until: 'verified' })).resolves.toMatchObject({ status: 'stopped' });
     const verified = h.read(ledger => ledger.getSafePoint('verified'))!;

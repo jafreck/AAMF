@@ -47,6 +47,7 @@ import {
 } from './convergence-loop.js';
 import { runGuardedStage5Finalization } from './finalization.js';
 import { settleRemainingObligations } from './obligations.js';
+import { createSourceParityEvidenceCheck, registerStage4SourceParity, sourceParityWitnessVerdict } from './source-parity.js';
 
 export {
   STAGE5_STATE_METADATA_KEY,
@@ -95,6 +96,8 @@ async function runStage5Impl(
   let { activeCommit: verifiedCommit, activeTree: verifiedTree } = input?.integration
     ? { activeCommit: input.integration.commitOid, activeTree: input.integration.treeOid }
     : await readIntegrationTip(ctx);
+  const sourceParityScopes = await registerStage4SourceParity(ctx, verifiedCommit);
+  const checkParityEvidence = createSourceParityEvidenceCheck(ctx, verifiedTree);
 
   const existingVerifiedSp = ctx.ledger.getSafePoint('verified');
   const rewoundToVerified =
@@ -105,7 +108,10 @@ async function runStage5Impl(
     existingVerifiedSp !== undefined
     && existingVerifiedSp.treeOid === verifiedTree
     && (existingVerifiedSp.generation === generation || rewoundToVerified)
-    && hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, verifiedTree);
+    && hasColdCertificationOnTree(ctx, existingVerifiedSp.generation, verifiedTree)
+    && (await Promise.all(ctx.obligationLedger.list({ kind: 'stage4-source-parity' }).map(async (ob) =>
+      ob.evidenceTreeOid === verifiedTree && await checkParityEvidence(ob, sourceParityWitnessVerdict(ob), sourceParityScopes.get(ob.id)),
+    ))).every(Boolean);
 
   let verifiedAuditShards: readonly Stage5AuditShardSnapshot[] = [];
   let unitCerts: UnitCertificate[] = ctx.ledger
@@ -172,6 +178,7 @@ async function runStage5Impl(
             scopeLabel: 'verified',
             initialCommit: verifiedCommit,
             initialTree: verifiedTree,
+            sourceParityScopes,
             parentSpanId: stageSpanId,
             auditFailurePrefix: 'Stage 5 cross-unit audit failed before safe/verified',
             verifyFailurePrefix: 'Stage 5 cold-cache verification failed before safe/verified',
@@ -253,6 +260,7 @@ async function runStage5Impl(
                   verifiedCommit,
                   verifiedTree,
                   verifiedAuditShards,
+                  sourceParityScopes,
                   unitCerts,
                   stageSpanId,
                 });

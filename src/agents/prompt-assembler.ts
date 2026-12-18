@@ -76,6 +76,8 @@ export interface TaskContextPacket {
   readonly sourceCoverage?: readonly { readonly filePath: string; readonly startLine: number; readonly endLine: number; readonly status: 'inline' | 'retrieval-required' | 'unavailable'; readonly indexUnavailable?: boolean; readonly chunks?: readonly { readonly id: string; readonly startLine: number; readonly endLine: number }[] }[];
   readonly targetFiles?: readonly string[];
   readonly obligations?: readonly ObligationRecord[];
+  /** Assigned evidence records that must be packaged, never silently truncated. */
+  readonly requiredSections?: Readonly<Record<string, string>>;
   readonly extraSections?: Readonly<Record<string, string>>;
 }
 
@@ -445,13 +447,14 @@ function compileLayer3(
   const assignment = [
     ...(coverage?.length ? [compileAssignedCoverage(coverage)] : []),
     ...Object.entries(request.jobDirectives ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
+    ...Object.entries(request.taskContext?.requiredSections ?? {}).map(([title, text]) => `### ${title}\n\n${text}`),
   ].join('\n\n');
   if (request.implementerRetryDiff !== undefined) {
     return compileImplementerRetryContext(spec, request, request.implementerRetryDiff, assignment, maxBytes);
   }
   const assignmentBytes = Buffer.byteLength(assignment, 'utf-8');
   if (assignmentBytes > maxBytes) {
-    throw new RangeError(`Assigned source coverage and job directives require ${assignmentBytes} Layer 3 bytes, exceeding the ${maxBytes}-byte budget`);
+    throw new RangeError(`Prompt assignment requires ${assignmentBytes} Layer 3 bytes, exceeding the ${maxBytes}-byte budget`);
   }
   const optionalBudget = maxBytes - (assignment ? assignmentBytes + 2 : 0);
   if (optionalBudget <= 0) return assignment;

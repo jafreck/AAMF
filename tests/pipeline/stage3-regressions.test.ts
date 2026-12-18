@@ -92,7 +92,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
     expect(cert?.openAuditDebt?.map((f) => f.id)).toEqual(['parity:crates/core/src/core.rs:core_fn']);
   });
 
-  it('Issue 7 & 13: minor out-of-unit findings are ignored, major routed-audit findings discharge on Stage 4 cross-unit audit (built-and-audited), and cycleBreaks pass ArchitectOutputSchema', async () => {
+  it('Issue 7 & 13: ignores minor out-of-unit findings, discharges major routed findings with Stage 5 verdicts, and parses architect cycle breaks', async () => {
     // Issue 13 schema check
     const parsedArch = ArchitectOutputSchema.safeParse({
       status: 'completed',
@@ -127,7 +127,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
     });
 
-    let stage4AuditSawRouted = false;
+    let stage5VerdictSawRouted = false;
     const rt = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-issue7',
@@ -154,7 +154,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
         if (req.role === 'auditor') {
           if (req.unitId === 'core') {
             // Emit one minor and one major out-of-unit finding -> unit certifies cleanly,
-            // only the major finding is routed to Stage 4!
+            // Only the major finding is routed to Stage 5.
             return {
               json: {
                 status: 'completed',
@@ -168,14 +168,23 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               },
             };
           }
-          stage4AuditSawRouted =
-            req.prompt.includes('Routed Out-of-Unit Findings Requiring Verification')
+          if (req.prompt.includes('Cross-Unit Final Audit Scope')) {
+            expect(req.prompt).not.toContain('check root license');
+            return {
+              json: {
+                status: 'completed', summary: 'Stage 5 discovery passed', outputFiles: [], findings: [],
+                coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+              },
+            };
+          }
+          stage5VerdictSawRouted =
+            req.prompt.includes('Focused Obligation Verdict Scope')
             && req.prompt.includes('check root license')
             && !req.prompt.includes('minor typo');
           return {
             json: {
               status: 'completed',
-              summary: 'stage4 cross-unit audit verified routed finding',
+              summary: 'Stage 5 focused verdict verified the routed finding',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/core/src/core.rs', 'LICENSE.md'], checkedSymbols: ['core_fn'] },
               verdicts: [{
@@ -193,7 +202,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
 
     const res = await rt.run({ until: 'verified' });
     expect(res.status).toBe('stopped');
-    expect(stage4AuditSawRouted).toBe(true);
+    expect(stage5VerdictSawRouted).toBe(true);
     expect(res.stage5?.assuranceLevel).toBe('built-and-audited');
   });
 

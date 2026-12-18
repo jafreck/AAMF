@@ -4,12 +4,14 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { RunLedger } from '../../../src/workspace/index.js';
 import {
   createStage45Harness,
+  extractStage5ObligationIds,
   isStage5AuditRequest,
   isStage5ConfirmationRequest,
   makeConfirmAudit,
   makeFailingAudit,
   makePassingAudit,
   makeResolverOk,
+  makeStage5ObligationVerdictResponse,
   writeTargetFile,
 } from '../../helpers/stage4-5-harness.js';
 
@@ -213,14 +215,17 @@ describe('Stage 5 final verification and rollback', () => {
       },
     });
 
-    const auditWithDeliverable = async () =>
-      makePassingAudit([
+    const auditWithDeliverable = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      const ids = extractStage5ObligationIds(req.prompt);
+      if (ids.length > 0) return makeStage5ObligationVerdictResponse(ids, 'crates/app/src/impl_app.rs');
+      return makePassingAudit([
         'crates/core/src/impl_core.rs',
         'crates/core/src/lib.rs',
         'crates/app/src/impl_app.rs',
         'crates/app/src/lib.rs',
         deliverableTarget,
       ]);
+    };
 
     const advanceRes = await wsAdvance
       .makeRuntime({

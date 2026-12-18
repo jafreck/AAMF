@@ -8,6 +8,7 @@ import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { MergeQueue } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { FakeWorktreePool } from '../../helpers/fake-git-workspace.js';
+import { makeApiEvolutionFixtureAudit } from '../../helpers/source-parity-fixtures.js';
 import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-scheduling-and-leases');
@@ -680,6 +681,10 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
             return { status: 'completed', summary: 'resolved', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
+            const parity = await makeApiEvolutionFixtureAudit(req, {
+              'crates/core/src/core.rs': 'pub fn core_helper() -> i32 { 1 }',
+            });
+            if (parity) return parity;
             const uid = req.unitId ?? 'wide';
             return {
               status: 'completed',

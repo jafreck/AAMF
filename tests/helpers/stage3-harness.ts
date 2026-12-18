@@ -71,6 +71,7 @@ export interface MockReq {
   readonly unitId?: string;
   readonly attempt: number;
   readonly prompt: string;
+  readonly readableRoots?: readonly string[];
 }
 
 export const passingTaskAudit = {
@@ -94,6 +95,7 @@ export function createMockSandbox(
           ...(unitId ? { unitId } : {}),
           attempt: Number(attemptStr ?? '1'),
           prompt: req.stdin ?? '',
+          readableRoots: req.readableRoots,
         });
         return {
           exitCode: 0,
@@ -137,6 +139,7 @@ export function createFailCapableMockSandbox(
           ...(unitId ? { unitId } : {}),
           attempt: Number(attemptStr ?? '1'),
           prompt: req.stdin ?? '',
+          readableRoots: req.readableRoots,
         });
         if (res.fail) {
           return { exitCode: 1, stdout: '', stderr: res.fail, durationMs: 5, timedOut: false };
