@@ -1086,7 +1086,7 @@ export class FakeWorktreePool implements WorkspaceWorktreePool {
     this.activeLeases.add(leaseId);
 
     try {
-      await this.store.materializeTree(commit.treeOid, checkoutPath);
+      await this.store.materializeTree(options?.initialTreeOid ?? commit.treeOid, checkoutPath);
       await mem.writeFile(join(checkoutPath, '.git'), `gitdir: ${join(this.gitDir, 'worktrees', leaseId)}\n`);
 
       const env: Record<string, string> = {};

@@ -132,13 +132,17 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     }
 
     await expect(stat(lease.leaseRoot)).rejects.toMatchObject({ code: 'ENOENT' });
-    const next = await acquireWorktreeAtTree(pool, repo, {
-      baseCommit, baseTreeOid: baseTree, treeOid: nextTree, options: { cacheSeed },
+    const next = await acquireWorktreeAtTree(pool, {
+      baseCommit, treeOid: nextTree, options: { cacheSeed },
     });
     try {
       expect(next.path).not.toBe(lease.path);
       expect(await readdir(next.cacheDir!)).toEqual([]);
       expect(await repo.writeTreeFromDir(next.path)).toBe(nextTree);
+      expect((await gitIn(next.path, ['rev-parse', 'HEAD'])).trim()).toBe(baseCommit);
+      expect((await gitIn(next.path, ['write-tree'])).trim()).toBe(nextTree);
+      expect((await gitIn(next.path, ['diff', '--cached', '--name-only'])).trim().split('\n').sort())
+        .toEqual(['add', 'change', 'delete']);
     } finally {
       await next.release();
     }
@@ -173,16 +177,17 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     const { treeOid, commitOid } = await repo.initIntegration({ planHash: 'plan' });
     const gitDir = await repo.ensureRepository();
     const pool = new WorktreePool({ gitDir, stateDir, runId: 'cancel-test', checkoutStrategy: 'git-worktree' });
-    const input = { baseCommit: commitOid, baseTreeOid: treeOid, treeOid };
+    const input = { baseCommit: commitOid, treeOid };
     const signal = new AbortController();
     const cancellation = new Error('test cancellation');
-    await expect(acquireWorktreeAtTree(pool, {
-      async materializeTreeToDir(tree, path, base) {
-        await repo.materializeTreeToDir(tree, path, base);
+    await expect(acquireWorktreeAtTree({
+      async acquire(base, options) {
+        const lease = await pool.acquire(base, options);
         signal.abort(cancellation);
+        return lease;
       },
     }, { ...input, signal: signal.signal })).rejects.toBe(cancellation);
-    await expect(acquireWorktreeAtTree(pool, repo, { ...input, treeOid: '1'.repeat(treeOid.length) })).rejects.toThrow();
+    await expect(acquireWorktreeAtTree(pool, { ...input, treeOid: '1'.repeat(treeOid.length) })).rejects.toThrow();
     expect(await readdir(pool.runWorktreesDir)).toEqual([]);
     expect(await gitIn(join(root, 'target'), ['worktree', 'list', '--porcelain'])).not.toContain(pool.runWorktreesDir);
     expect(await readdir(join(stateDir, 'git-tmp'))).toEqual([]);
@@ -215,7 +220,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       await first.release();
     }
 
-    const next = await acquireWorktreeAtTree(pool, git, { baseCommit: commit, baseTreeOid: treeOid, treeOid });
+    const next = await acquireWorktreeAtTree(pool, { baseCommit: commit, treeOid });
     try {
       expect(next.path).not.toBe(first.path);
       expect((await stat(seedFile)).ino).toBe(seedInode);
