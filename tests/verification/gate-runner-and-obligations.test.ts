@@ -47,7 +47,7 @@ describe('enforcePositiveEvidence', () => {
       treeOid: TREE_OID,
       durationMs: 50,
       findings: [],
-      evidence: { gateKind: 'test', testsDiscovered: 0, testsPassed: 0 },
+      evidence: { gateKind: 'test', testEvidenceStatus: 'verified', testsDiscovered: 0, testsPassed: 0, testsFailed: 0, testsSkipped: 0 },
     };
 
     const rejected = enforcePositiveEvidence(zeroDiscovered, { expectedTreeOid: TREE_OID });
@@ -60,6 +60,22 @@ describe('enforcePositiveEvidence', () => {
       waivers: [{ id: 'W-ZERO', scope: 'zero-tests:unit-tests', reason: 'Header-only type crate' }],
     });
     expect(waived.passed).toBe(true);
+  });
+
+  it.each([
+    ['missing report', {}, 'test-report-unavailable'],
+    ['reported failures', { testEvidenceStatus: 'verified', testsDiscovered: 2, testsPassed: 1, testsFailed: 1, testsSkipped: 0 }, 'test-failure'],
+    ['inconsistent counts', { testEvidenceStatus: 'verified', testsDiscovered: 3, testsPassed: 1, testsFailed: 0, testsSkipped: 0 }, 'inconsistent-test-counts'],
+  ] as const)('rejects passing test gates with %s even under a zero-test waiver', (_label, counts, category) => {
+    const result: GateResult = {
+      gateName: 'unit-tests', tier: 2, passed: true, treeOid: TREE_OID, durationMs: 1, findings: [],
+      evidence: { gateKind: 'test', testsDiscovered: 1, testsPassed: 1, ...counts },
+    };
+    const enforced = enforcePositiveEvidence(result, {
+      expectedTreeOid: TREE_OID, waivers: [{ id: 'W', scope: 'zero-tests:unit-tests', reason: 'waived' }],
+    });
+    expect(enforced.passed).toBe(false);
+    expect(enforced.findings.map((f) => f.category)).toEqual([category]);
   });
 
   it('rejects semantic audit gates with empty coverage or not-checked status', () => {
