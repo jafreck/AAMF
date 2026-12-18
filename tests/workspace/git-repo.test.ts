@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -11,7 +11,9 @@ import {
   LedgerDivergenceError,
   ReceiptValidationError,
   RunLedger,
+  WorktreePool,
 } from '../../src/workspace/index.js';
+import { acquireWorktreeAtTree } from '../../src/workspace/worktree-pool.js';
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 
 const execFileAsync = promisify(execFile);
@@ -50,6 +52,180 @@ afterEach(async () => {
 });
 
 describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
+  it('snapshots only exact requested refs and rejects broken or invalid refs', async () => {
+    const root = await makeTempDir('exact-refs');
+    const targetRoot = join(root, 'target');
+    const repo = new GitWorkspaceRepo({ targetRoot, stateDir: join(root, 'state'), runId: 'ref-test' });
+    const { commitOid } = await repo.initIntegration({ planHash: 'plan' });
+    const present = repo.unitRef('unit/with-slash');
+    const dangling = repo.unitRef('dangling');
+    await gitIn(targetRoot, ['update-ref', present, commitOid]);
+    await gitIn(targetRoot, ['update-ref', `${repo.unitRef('absent')}/descendant`, commitOid]);
+    await gitIn(targetRoot, ['pack-refs', '--all']);
+    expect(await repo.getUnitTips(['unit/with-slash', 'absent'])).toEqual(new Map([['unit/with-slash', commitOid]]));
+    expect(await repo.getRef(repo.unitRef('absent'))).toBeUndefined();
+    await expect(repo.getRef(present + '^{tree}')).rejects.toThrow('Invalid Git ref name');
+    const gitDir = await repo.ensureRepository();
+    await mkdir(join(gitDir, dangling, '..'), { recursive: true });
+    await writeFile(join(gitDir, dangling), `${'1'.repeat(commitOid.length)}\n`);
+    await expect(repo.getUnitTips(['unit/with-slash', 'dangling'])).rejects.toThrow(/object|ref/i);
+    await writeFile(join(gitDir, dangling), 'not an oid\n');
+    await expect(repo.getRef(dangling)).rejects.toThrow(/broken ref/i);
+  });
+
+  it('switches real lease trees incrementally without trusting the lease index or retaining output', async () => {
+    const root = await makeTempDir('incremental-lease');
+    const targetRoot = join(root, 'target');
+    const stateDir = join(root, 'state');
+    const source = join(root, 'source');
+    await mkdir(source);
+    await writeFile(join(source, '.gitignore'), 'build/\n');
+    await writeFile(join(source, 'keep'), 'same');
+    await writeFile(join(source, 'change'), 'before');
+    await writeFile(join(source, 'delete'), 'old');
+    const repo = new GitWorkspaceRepo({ targetRoot, stateDir, runId: 'delta-test' });
+    const gitDir = await repo.ensureRepository();
+    const init = await repo.initIntegration({ planHash: 'plan' });
+    const baseTree = await repo.writeTreeFromDir(source);
+    const baseCommit = await repo.createLocalCheckpointCommit(init.commitOid, baseTree, 'base');
+    await writeFile(join(source, 'change'), 'after');
+    await rm(join(source, 'delete'));
+    await writeFile(join(source, 'add'), 'new');
+    const nextTree = await repo.writeTreeFromDir(source);
+    const pool = new WorktreePool({ gitDir, stateDir, runId: 'delta-test' });
+    const cacheSeed = { envVar: 'BUILD_CACHE', seedSubdir: 'tool', lockfiles: [] };
+    const lease = await pool.acquire(baseCommit, { cacheSeed });
+    try {
+      const keep = join(lease.path, 'keep');
+      const timestamp = new Date('2000-01-01T00:00:00Z');
+      await utimes(keep, timestamp, timestamp);
+      const adminDir = (await gitIn(lease.path, ['rev-parse', '--absolute-git-dir'])).trim();
+      await rm(join(adminDir, 'index'), { force: true });
+      await mkdir(join(lease.path, 'build'));
+      await writeFile(join(lease.path, 'build', 'ignored'), 'private output');
+      await writeFile(join(lease.path, 'untracked'), 'private output');
+      await gitIn(lease.path, ['init', 'embedded']);
+      await writeFile(join(lease.cacheDir!, 'cache'), 'explicitly private');
+
+      await repo.materializeTreeToDir(nextTree, lease.path, baseTree);
+      expect((await stat(keep)).mtimeMs).toBe(timestamp.getTime());
+      await expect(stat(join(adminDir, 'index'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await readdir(lease.path)).sort()).toEqual(['.git', '.gitignore', 'add', 'change', 'keep']);
+      expect(await readFile(join(lease.path, 'change'), 'utf8')).toBe('after');
+      expect(await readFile(join(lease.cacheDir!, 'cache'), 'utf8')).toBe('explicitly private');
+      expect((await gitIn(lease.path, ['rev-parse', 'HEAD'])).trim()).toBe(baseCommit);
+
+      await writeFile(keep, 'dirt');
+      await utimes(keep, timestamp, timestamp);
+      await mkdir(join(lease.path, 'keep-spare'));
+      await repo.materializeTreeToDir(nextTree, lease.path);
+      expect(await readFile(keep, 'utf8')).toBe('same');
+      await expect(stat(join(lease.path, 'keep-spare'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const marker = join(lease.path, 'leave-on-error');
+      await writeFile(marker, 'unmodified');
+      await expect(repo.materializeTreeToDir(nextTree, lease.path, '1'.repeat(baseTree.length)))
+        .rejects.toThrow(/not a tree object|bad object/i);
+      expect(await readFile(marker, 'utf8')).toBe('unmodified');
+    } finally {
+      await lease.release();
+    }
+
+    await expect(stat(lease.leaseRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+    const next = await acquireWorktreeAtTree(pool, repo, {
+      baseCommit, baseTreeOid: baseTree, treeOid: nextTree, options: { cacheSeed },
+    });
+    try {
+      expect(next.path).not.toBe(lease.path);
+      expect(await readdir(next.cacheDir!)).toEqual([]);
+      expect(await repo.writeTreeFromDir(next.path)).toBe(nextTree);
+    } finally {
+      await next.release();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'does not treat an unreadable tracked file as a dirty baseline',
+    async () => {
+      const root = await makeTempDir('unreadable-baseline');
+      const targetRoot = join(root, 'target');
+      const stateDir = join(root, 'state');
+      const checkout = join(root, 'checkout');
+      const path = join(checkout, 'tracked');
+      const repo = new GitWorkspaceRepo({ targetRoot, stateDir, runId: 'unreadable-test' });
+      await mkdir(checkout);
+      await writeFile(path, 'tracked data');
+      const tree = await repo.writeTreeFromDir(checkout);
+      await chmod(path, 0o000);
+      try {
+        await expect(repo.materializeTreeToDir(tree, checkout, tree)).rejects.toThrow(/permission denied/i);
+        expect((await stat(path)).mode & 0o777).toBe(0);
+      } finally {
+        await chmod(path, 0o600);
+      }
+    },
+  );
+
+  it('releases real leases when checkout fails or is cancelled before handoff', async () => {
+    const root = await makeTempDir('cancel-tree-lease');
+    const stateDir = join(root, 'state');
+    const repo = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir, runId: 'cancel-test' });
+    const { treeOid, commitOid } = await repo.initIntegration({ planHash: 'plan' });
+    const gitDir = await repo.ensureRepository();
+    const pool = new WorktreePool({ gitDir, stateDir, runId: 'cancel-test', checkoutStrategy: 'git-worktree' });
+    const input = { baseCommit: commitOid, baseTreeOid: treeOid, treeOid };
+    const signal = new AbortController();
+    const cancellation = new Error('test cancellation');
+    await expect(acquireWorktreeAtTree(pool, {
+      async materializeTreeToDir(tree, path, base) {
+        await repo.materializeTreeToDir(tree, path, base);
+        signal.abort(cancellation);
+      },
+    }, { ...input, signal: signal.signal })).rejects.toBe(cancellation);
+    await expect(acquireWorktreeAtTree(pool, repo, { ...input, treeOid: '1'.repeat(treeOid.length) })).rejects.toThrow();
+    expect(await readdir(pool.runWorktreesDir)).toEqual([]);
+    expect(await gitIn(join(root, 'target'), ['worktree', 'list', '--porcelain'])).not.toContain(pool.runWorktreesDir);
+    expect(await readdir(join(stateDir, 'git-tmp'))).toEqual([]);
+  });
+
+  it('uses a warm Cadre commit seed without carrying checkout hooks or prior lease output into a prepared lease', async () => {
+    const root = await makeTempDir('warm-commit-seed');
+    const stateDir = join(root, 'state');
+    const git = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir, runId: 'warm-test' });
+    const gitDir = await git.ensureRepository();
+    const base = await git.initIntegration({ planHash: 'plan' });
+    const source = join(root, 'source');
+    await mkdir(source);
+    await writeFile(join(source, 'tracked'), 'exact target\n');
+    await writeFile(join(source, '.gitignore'), 'hook-output\nlease-output\n');
+    const treeOid = await git.writeTreeFromDir(source);
+    const commit = await git.createLocalCheckpointCommit(base.commitOid, treeOid, 'exact-tree checkout');
+    await writeFile(join(gitDir, 'hooks', 'post-checkout'), '#!/bin/sh\nprintf marker > hook-output\n', { mode: 0o700 });
+    const pool = new WorktreePool({ gitDir, stateDir, runId: 'warm-test' });
+    const first = await pool.acquire(commit);
+    const seedFile = join(stateDir, 'checkout-seeds', 'commits', commit, 'tracked');
+    let seedInode: number;
+    try {
+      seedInode = (await stat(seedFile)).ino;
+      expect((await gitIn(first.path, ['rev-parse', 'HEAD', 'HEAD^'])).trim().split('\n')).toEqual([commit, base.commitOid]);
+      expect(await gitIn(first.path, ['status', '--porcelain'])).toBe('');
+      await writeFile(join(first.path, 'tracked'), 'edit in private lease\n');
+      await writeFile(join(first.path, 'lease-output'), 'private output');
+    } finally {
+      await first.release();
+    }
+
+    const next = await acquireWorktreeAtTree(pool, git, { baseCommit: commit, baseTreeOid: treeOid, treeOid });
+    try {
+      expect(next.path).not.toBe(first.path);
+      expect((await stat(seedFile)).ino).toBe(seedInode);
+      expect(await readFile(seedFile, 'utf8')).toBe('exact target\n');
+      expect(await git.writeTreeFromDir(next.path)).toBe(treeOid);
+    } finally {
+      await next.release();
+    }
+  });
+
   it('auto-initializes target repo without touching pre-existing dirty/staged/untracked operator files', async () => {
     const root = await makeTempDir('operator-isolation');
     const targetDir = join(root, 'target');
@@ -135,7 +311,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       // Verify run-scoped refs exist
       expect(await repo.getRef(repo.integrationRef)).toBe(res1.commitOid);
       expect(await repo.getRef(repo.safePointRef('cut-u1'))).toBe(res1.commitOid);
-      expect(await repo.getRef(repo.unitCertRef('U1'))).toBe(res1.commitOid);
+      expect(ledger.getUnit('U1')?.cert?.commitOid).toBe(res1.commitOid);
       expect(await repo.getRef(repo.baselineRef('oracle-v1'))).toBeDefined();
 
       // Verify receipt round-trip
@@ -144,6 +320,10 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       const history = await repo.listReceiptsSince(init.commitOid, res1.commitOid);
       expect(history).toHaveLength(1);
       expect(history[0]?.receipt.taskId).toBe('T1');
+      const noReceipt = await repo.createLocalCheckpointCommit(res1.commitOid, tree1, 'not a promotion receipt');
+      await expect(repo.listReceiptsSince(init.commitOid, noReceipt)).rejects.toMatchObject({
+        name: ReceiptValidationError.name, commitOid: noReceipt,
+      });
     } finally {
       ledger.close();
     }
@@ -464,6 +644,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       const wipTree1 = await repo.writeTreeFromDir(workDir);
 
       const saved1 = await repo.saveUnitWip({
+        ledger,
         treeOid: wipTree1,
         expectedOldCommit: '',
         state: {
@@ -484,29 +665,61 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         },
       });
 
-      const loaded1 = await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' });
+      const loaded1 = await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' }, ledger);
       expect(loaded1?.commitOid).toBe(saved1.commitOid);
       expect(loaded1?.treeOid).toBe(wipTree1);
       expect(loaded1?.state.completedTaskIds).toEqual(['t01']);
 
-      // Wrong generation or planHash fails safe to undefined
-      expect(await repo.loadUnitWip('a/b', { generation: 1, planHash: 'plan-wip' })).toBeUndefined();
-      expect(await repo.loadUnitWip('a/b', { generation: 0, planHash: 'other-plan' })).toBeUndefined();
+      await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 42 }\n');
+      const detachedAuditTree = await repo.writeTreeFromDir(workDir);
+      await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 2 }\n');
+      const newTree = await repo.writeTreeFromDir(workDir);
+      const nextState = {
+        ...saved1.state, completedTaskIds: ['t01', 't02'],
+        auditWip: { checkpointTree: newTree, waveBaseTree: wipTree1, round: 1, frozenFindings: [], remainingFindings: [],
+          shardReceipts: [], groups: [{ id: 'group', findingIds: [], repairPaths: ['mod1.rs'], status: 'pending' as const,
+            candidateTree: detachedAuditTree }] },
+      };
+      repo.setFaultInjector({ afterUnitWipPin: () => { throw new Error('interrupted after Git retention'); } });
+      await expect(repo.saveUnitWip({
+        ledger, treeOid: newTree, expectedOldCommit: saved1.commitOid,
+        state: nextState,
+      })).rejects.toThrow('interrupted after Git retention');
+      const anchor = await repo.getRef(repo.unitWipRef('a/b', 0));
+      expect(anchor).not.toBe(saved1.commitOid);
+      expect(await repo.isAncestor(saved1.commitOid, anchor!)).toBe(true);
+      await gitIn(targetRoot, [`--git-dir=${await repo.getGitDir()}`, 'gc', '--prune=now']);
+      expect((await gitIn(targetRoot, [`--git-dir=${await repo.getGitDir()}`, 'cat-file', '-t', detachedAuditTree])).trim()).toBe('tree');
+      expect(await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' }, ledger)).toEqual(saved1);
+      repo.setFaultInjector();
+      const resumed = await repo.saveUnitWip({
+        ledger, treeOid: newTree, expectedOldCommit: saved1.commitOid,
+        state: nextState,
+      });
+      expect(ledger.getUnitWip('a/b', 0)).toEqual(resumed);
 
-      // Stale CAS expectedOldCommit is rejected with CasConflictError
+      expect(await repo.loadUnitWip('a/b', { generation: 1, planHash: 'plan-wip' }, ledger)).toBeUndefined();
+      await expect(repo.loadUnitWip('a/b', { generation: 0, planHash: 'other-plan' }, ledger)).rejects.toThrow(/binding mismatch/);
+
+      // Stale expected checkpoint cannot replace committed WIP.
       await expect(
         repo.saveUnitWip({
+          ledger,
           treeOid: wipTree1,
           expectedOldCommit: '',
           state: { ...saved1.state, completedTaskIds: ['t01', 't02'] },
         }),
-      ).rejects.toThrow(CasConflictError);
+      ).rejects.toThrow(/Stale unit WIP writer/);
 
-      // clearUnitWip removes single ref; rewindToSafePoint cleans all remaining WIP refs
-      await repo.clearUnitWip('a/b', 0, saved1.commitOid);
-      expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBeUndefined();
+      // Ledger cursor retirement leaves objects retained until generation retirement.
+      await repo.clearUnitWip('a/b', 0, ledger, saved1.commitOid);
+      expect(ledger.getUnitWip('a/b', 0)).toEqual(resumed);
+      await repo.clearUnitWip('a/b', 0, ledger, resumed.commitOid);
+      expect(ledger.getUnitWip('a/b', 0)).toBeUndefined();
+      expect(await repo.getRef(repo.unitWipRef('a/b', 0))).toBeDefined();
 
       await repo.saveUnitWip({
+        ledger,
         treeOid: wipTree1,
         expectedOldCommit: '',
         state: { ...saved1.state, unitId: 'a_b' },

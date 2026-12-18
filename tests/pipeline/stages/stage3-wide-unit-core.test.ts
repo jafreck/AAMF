@@ -228,11 +228,9 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
     });
     await expect(rt1.run({ until: 'unit:vm' })).rejects.toThrow(/simulated wide-leaf crash/);
 
-    const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-wide' });
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
-    const planHash = ledgerCheck.getRunMeta()!.planHash;
+    const loadedWip = ledgerCheck.getUnitWip('vm', 0);
     ledgerCheck.close();
-    const loadedWip = await gitRepo.loadUnitWip('vm', { generation: 0, planHash });
     expect(loadedWip?.state.spineDone).toBe(true);
     expect(loadedWip?.state.completedTaskIds).toEqual([completedLeaf1Id]);
     expect(loadedWip?.state.wiringDeltas.map((w) => w.taskId)).toEqual([completedLeaf1Id]);
@@ -252,7 +250,9 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
     expect(run2Tasks).not.toContain(completedLeaf1Id);
     expect(run2Tasks).toContain('integrate:vm');
     expect(integrateSawLeaf1Wiring).toBe(true);
-    expect(await gitRepo.getRef(gitRepo.unitWipRef('vm', 0))).toBeUndefined();
+    const observer = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    expect(observer.getUnitWip('vm', 0)).toBeUndefined();
+    observer.close();
   });
 
   it.concurrent('runs Step C syncModuleTree even when collectedLeafWiringEntries is empty', async () => {

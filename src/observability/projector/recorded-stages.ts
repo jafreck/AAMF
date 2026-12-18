@@ -96,13 +96,40 @@ const mergeOutcomesSchema = z.array(z.object({
   status: z.enum(['merged', 'conflicted', 'regressed', 'no-edits', 'failed', 'completed']),
 }));
 
+const wavePackagesSchema = z.array(z.object({
+  id: z.string(),
+  status: z.enum(['pending', 'promoted', 'failed']),
+}));
+
 function waveSummary(wave: ActivitySpanRow, spans: readonly ActivitySpanRow[], invocations: readonly InvocationLedgerRow[]): Stage4WaveSummary {
-  const children = spans.filter(span => span.parentSpanId === wave.spanId);
-  const merge = children.findLast(span => span.kind === 'stage4-wave-merge');
-  const outcomes = new Map(merge?.meta?.['outcomes'] !== undefined
-    ? mergeOutcomesSchema.parse(merge.meta['outcomes']).map(outcome => [outcome.clusterId, outcome.status])
-    : []);
-  const workers = children.filter(span => span.kind === 'stage4-wave-worker').map(worker => {
+  const spansById = new Map(spans.map(span => [span.spanId, span]));
+  const chain: ActivitySpanRow[] = [];
+  for (let attempt: ActivitySpanRow | undefined = wave; attempt; attempt = spansById.get(attempt.previousSpanId ?? '')) {
+    chain.unshift(attempt);
+  }
+  const outcomes = new Map<string, Stage4WaveWorkerStatus>();
+  const workerByCluster = new Map<string, ActivitySpanRow>();
+  let merge: ActivitySpanRow | undefined;
+  for (const attempt of chain) {
+    const children = spans.filter(span => span.parentSpanId === attempt.spanId);
+    for (const child of children.filter(span => span.kind === 'stage4-wave-worker')) {
+      const clusterId = stringField(child, 'clusterId') ?? child.spanId;
+      workerByCluster.set(clusterId, child);
+      outcomes.delete(clusterId);
+    }
+    const attemptMerge = children.findLast(span => span.kind === 'stage4-wave-merge');
+    if (attemptMerge) {
+      merge = attemptMerge;
+      for (const entry of mergeOutcomesSchema.parse(attemptMerge.meta?.['outcomes'] ?? [])) {
+        outcomes.set(entry.clusterId, entry.status);
+      }
+    }
+    for (const pkg of wavePackagesSchema.parse(attempt.meta?.['packages'] ?? [])) {
+      if (pkg.status === 'promoted') outcomes.set(pkg.id, 'merged');
+      if (pkg.status === 'failed' && !outcomes.has(pkg.id)) outcomes.set(pkg.id, 'failed');
+    }
+  }
+  const workers = [...workerByCluster.values()].map(worker => {
     const inv = invocations.findLast(row => row.spanId === worker.spanId);
     const clusterId = stringField(worker, 'clusterId') ?? worker.spanId;
     const status: Stage4WaveWorkerStatus = outcomes.get(clusterId)
@@ -117,12 +144,13 @@ function waveSummary(wave: ActivitySpanRow, spans: readonly ActivitySpanRow[], i
       costUsd: inv?.costUsd, startedAt: worker.startedAt, completedAt: worker.endedAt,
       error: inv?.error,
     };
-  });
+  }).sort((a, b) => a.clusterIndex - b.clusterIndex);
   return {
     id: wave.spanId,
-    clusterCount: workers.length, runningCount: 0,
-    promotedCount: merge ? numberField(merge, 'promotedCount') ?? 0 : 0,
-    skippedCount: merge ? numberField(merge, 'skippedCount') ?? 0 : 0,
+    clusterCount: numberField(wave, 'clusterCount') ?? workers.length,
+    runningCount: workers.filter(worker => worker.status === 'running').length,
+    promotedCount: [...outcomes.values()].filter(status => status === 'merged').length,
+    skippedCount: [...outcomes.values()].filter(status => status === 'conflicted' || status === 'regressed').length,
     mergeStatus: merge?.status === 'ok' ? 'completed' : merge?.status === 'failed' ? 'failed' : 'pending',
     workers,
   };

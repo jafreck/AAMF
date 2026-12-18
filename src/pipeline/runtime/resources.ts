@@ -31,7 +31,6 @@ import {
 import { fileExists } from '../../util/fs.js';
 import {
   BASELINE_MANIFEST_FILENAME,
-  ObligationLedger,
   OracleRunner,
 } from '../../verification/index.js';
 import { VerificationService } from '../../verification/workspace/gates.js';
@@ -149,7 +148,6 @@ export async function openRuntimeResources(
     : new GitWorkspaceRepo(gitRepoOpts);
   const ledger = new RunLedger(dbPath, {
     ...runtimeOptions.ledger,
-    onWarn: (msg) => logger.warn(msg),
   });
   let targetIndex: RunTargetIndex | undefined;
   let owned = false;
@@ -250,10 +248,7 @@ export async function openRuntimeResources(
       spec.verification.commandTimeoutMs,
     );
 
-    const obligationLedger = new ObligationLedger({
-      waivers: spec.policy.waivers,
-      initialRecords: ledger.listObligations(),
-    });
+    const obligationLedger = ledger.obligationStore({ waivers: spec.policy.waivers });
 
     const registerLoopbackPort = (url: string | null | undefined): void => {
       if (!url || !(sandbox instanceof SandboxService)) return;

@@ -328,7 +328,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-stepb-drain' });
     try {
       const planHash = ledger.getRunMeta()!.planHash;
-      const wip = await gitRepo.loadUnitWip('wide', { generation: 0, planHash });
+      const wip = await gitRepo.loadUnitWip('wide', { generation: 0, planHash }, ledger);
       expect(wip).toBeDefined();
       expect(wip!.state.completedTaskIds).toContain(leaf2TaskId);
       const wipEntries = await gitRepo.readTreeEntries(wip!.treeOid);
@@ -872,7 +872,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     await expect(run).rejects.toThrow(/after gate 'unit-build:gc'.*crates\/gc\/src\/generated\.rs/);
   });
 
-  it.concurrent('loads pre-PR-421 unit-wip commits without parallelTestRaceNotes cleanly on resume', async () => {
+  it.concurrent('loads unit WIP without optional parallel test race notes', async () => {
     const root = await makeTempDir('wip-resume-backcompat');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -880,7 +880,11 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
 
     const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wip-backcompat' });
     const init = await repo.initIntegration({ planHash: 'plan-abc' });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    ledger.initRun({ runId: 'run-wip-backcompat', planHash: 'plan-abc', activeCommit: init.commitOid });
     const saved = await repo.saveUnitWip({
+      ledger,
+      expectedOldCommit: '',
       state: {
         version: 1,
         runId: 'run-wip-backcompat',
@@ -899,7 +903,8 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
       },
       treeOid: init.treeOid,
     });
-    const loaded = await repo.loadUnitWip('clr-gc', { generation: 0, planHash: 'plan-abc' });
+    const loaded = await repo.loadUnitWip('clr-gc', { generation: 0, planHash: 'plan-abc' }, ledger);
+    ledger.close();
     expect(loaded?.commitOid).toBe(saved.commitOid);
     expect(loaded?.state.completedTaskIds).toEqual(['leaf-1', 'leaf-2']);
     expect(loaded?.state.parallelTestRaceNotes).toBeUndefined();

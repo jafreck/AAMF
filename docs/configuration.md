@@ -171,7 +171,7 @@ Declared `deliverable` assets are copied only when `targetPath` is set; existing
 
 ### Convergence and certification
 
-- `maxConvergenceRounds` applies independently to Stage 4 oracle convergence and the Stage 5 `verified` and `final` audit loops. Set it to `1` for an initial pass without a repair round. A plain resume preserves committed repairs and pending work but starts a new round budget. Stage 4 starts a fresh stall window; `stage4ParallelWidth: 1` serializes both waves and repair batches.
+- `maxConvergenceRounds` applies independently to Stage 4 oracle convergence and the Stage 5 `verified` and `final` audit loops. Set it to `1` for an initial pass without a repair round. A plain resume preserves committed repairs and pending work but starts a new round budget. `stage4ParallelWidth: 1` disables ownership-scoped waves and executes repair packages serially; it does not change the verification policy. Stage 4 uses a single full-workspace repair when deterministic gates are already red or a verified ownership handoff requires cross-boundary changes.
 - Convergence stall detection compares failure identities built from structured findings (category, ID, severity, location, repair paths) and each failed gate's exit status. Finding messages and raw stdout/stderr never count as progress, and repair scope comes only from structured findings. An unchanged opaque failure (same gate and exit status) counts toward the stall limit.
 - A passing cold verification is reused only under the same verification profile, which covers host platform, target language/framework and commands, Language Pack and build profiles, `offlineVerify`, `commandTimeoutMs`, `policy`, and the whole `oracle` section including `timeoutMs`. Loop budgets, audit sampling, parallel width, and agent settings are deliberately excluded because they don't change what a verification run reports.
 - `maxFinalRetries: 0` allows one attempt each for E2E and documentation, with no retry or post-edit repair. It does not disable parity repairs. If you previously relied on `maxFinalRetries` to set the round limit, set `maxConvergenceRounds` explicitly. Remove `pipeline.polish` and any `agents.byRole.refactorer` override; neither is supported.
@@ -224,7 +224,7 @@ Before `run.db` exists, the visualizer waits for a run; it does not treat `progr
 
 Live bootstrap reads the current graph and SQL rollups, not the full execution history. Timeline, history, rounds, and inspector activity load scoped pages at a committed revision; all-run totals are independent of page size. Select an entity to inspect the recorded details.
 
-If the run changes while loading more rows, the browser refreshes rather than combining pages from different revisions. This release requires the version 7 `run.db` layout; start new runs in a fresh state directory rather than upgrading an older run in place.
+If the run changes while loading more rows, the browser refreshes rather than combining pages from different revisions. This release requires the version 10 `run.db` layout; start new runs in a fresh state directory rather than upgrading an older run in place.
 
 `--output` embeds structured graph, convergence, timeline, history and inspector data in one HTML file, collecting scoped pages at one committed revision. It omits migration-log records and transcript contents. Export fails if the run changes while data is collected or if the HTML would exceed 50 MiB; retry when the run is paused or complete, or use the live visualizer.
 

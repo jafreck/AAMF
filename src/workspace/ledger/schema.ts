@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 9;
+export const RUN_LEDGER_SCHEMA_VERSION = 10;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -140,6 +140,13 @@ CREATE TABLE IF NOT EXISTS safe_points (
   current_record INTEGER NOT NULL CHECK(current_record IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_current_safe_point ON safe_points(name) WHERE current_record = 1;
+CREATE TABLE IF NOT EXISTS unit_wip (
+  unit_id TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  commit_oid TEXT NOT NULL,
+  tree_oid TEXT NOT NULL,
+  state_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS verification_reuses (
   generation INTEGER NOT NULL,
   tree_oid TEXT NOT NULL,

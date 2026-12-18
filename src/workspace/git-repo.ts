@@ -21,6 +21,7 @@ import type {
 } from '../spec/contracts.js';
 import { asRunId, type RunId } from '../spec/ids.js';
 import { ensureDir } from '../util/fs.js';
+import { readRefs } from './git/ref-reads.js';
 import {
   clearAllAttemptRefsOp,
   initIntegrationOp,
@@ -51,8 +52,7 @@ import {
 } from './git/receipts.js';
 import {
   beginRecoveryOp,
-  clearAllUnitWipRefsOp,
-  clearUnitWipOp,
+  pruneRetiredUnitWipRefsOp,
   finishRecoveryOp,
   loadUnitWipOp,
   reconcileOp,
@@ -61,6 +61,7 @@ import {
   type GitReconcileHost,
 } from './git/reconcile.js';
 import {
+  MAX_TREE_CACHE,
   buildTreeFromEntriesOp,
   compareGitTreePaths,
   diffTreeEntriesInMemory,
@@ -111,7 +112,6 @@ export type WorkspaceGitRepo = Pick<
   | 'setFaultInjector'
   | 'integrationRef'
   | 'safePointRef'
-  | 'unitCertRef'
   | 'unitRef'
   | 'unitVersionRef'
   | 'nextUnitVersion'
@@ -131,6 +131,7 @@ export type WorkspaceGitRepo = Pick<
   | 'reconcile'
   | 'recordSafePoint'
   | 'getUnitTip'
+  | 'getUnitTips'
   | 'updateUnitRef'
   | 'createLocalCheckpointCommit'
   | 'recordUnitCertificate'
@@ -141,7 +142,7 @@ export type WorkspaceGitRepo = Pick<
   | 'saveUnitWip'
   | 'loadUnitWip'
   | 'clearUnitWip'
-  | 'clearAllUnitWipRefs'
+  | 'pruneRetiredUnitWipRefs'
   | 'rewindToSafePoint'
   | 'readReceipt'
   | 'listReceiptsSince'
@@ -179,6 +180,7 @@ export class GitWorkspaceRepo {
   private readonly treeEntriesCache = new Map<string, ReadonlyMap<string, TreeEntry>>();
   private readonly entriesToTreeCache = new Map<string, string>();
   private readonly blobCache = new Map<string, Buffer>();
+  private readonly materializedTrees = new Map<string, string>();
 
   constructor(options: GitWorkspaceRepoOptions) {
     this.targetRoot = resolve(options.targetRoot);
@@ -204,10 +206,6 @@ export class GitWorkspaceRepo {
 
   safePointRef(name: string): string {
     return refPath(`${this.runRefPrefix}/safe`, name);
-  }
-
-  unitCertRef(unitId: string): string {
-    return refPath(`${this.runRefPrefix}/certs`, unitId);
   }
 
   unitRef(unitId: string): string {
@@ -286,18 +284,7 @@ export class GitWorkspaceRepo {
   }
 
   async getRef(ref: string): Promise<string | undefined> {
-    await this.ensureRepository();
-    await this.runGit(['check-ref-format', ref]);
-    try {
-      await this.runGit(['show-ref', '--verify', '--quiet', ref]);
-    } catch (err) {
-      const exec = err as { code?: number | string; stderr?: string };
-      if (exec.code === 1 && !(exec.stderr ?? '').trim()) return undefined;
-      throw err;
-    }
-    const oid = (await this.runGit(['rev-parse', '--verify', ref])).trim();
-    if (!oid) throw new Error(`Git returned an empty OID for existing ref ${ref}`);
-    return oid;
+    return (await this.readRefs([ref])).get(ref);
   }
 
   async getTipCommit(): Promise<string> {
@@ -372,6 +359,12 @@ export class GitWorkspaceRepo {
     return this.getRef(this.unitRef(unitId));
   }
 
+  async getUnitTips(unitIds: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    const refs = new Map(unitIds.map(unitId => [this.unitRef(unitId), unitId]));
+    const tips = await this.readRefs([...refs.keys()]);
+    return new Map([...tips].map(([ref, oid]) => [refs.get(ref)!, oid]));
+  }
+
   async updateUnitRef(
     unitId: string,
     commitOid: string,
@@ -424,9 +417,10 @@ export class GitWorkspaceRepo {
   }
 
   async saveUnitWip(input: {
+    readonly ledger: RunLedger;
     readonly state: UnitWipState;
     readonly treeOid: string;
-    readonly expectedOldCommit?: string;
+    readonly expectedOldCommit: string;
     readonly parentCommits?: readonly string[];
     readonly subject?: string;
   }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
@@ -436,16 +430,18 @@ export class GitWorkspaceRepo {
   async loadUnitWip(
     unitId: string,
     expected: { readonly generation: number; readonly planHash: string },
+    ledger: RunLedger,
   ): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState } | undefined> {
-    return loadUnitWipOp(this.reconcileHost(), unitId, expected);
+    return loadUnitWipOp(this.reconcileHost(), unitId, expected, ledger);
   }
 
-  async clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): Promise<void> {
-    return clearUnitWipOp(this.reconcileHost(), unitId, generation, expectedOldCommit);
+  clearUnitWip(unitId: string, generation: number, ledger: RunLedger, expectedOldCommit?: string): Promise<void> {
+    ledger.clearUnitWip(unitId, generation, expectedOldCommit);
+    return Promise.resolve();
   }
 
-  async clearAllUnitWipRefs(): Promise<void> {
-    return clearAllUnitWipRefsOp(this.reconcileHost());
+  async pruneRetiredUnitWipRefs(activeGeneration: number): Promise<void> {
+    return pruneRetiredUnitWipRefsOp(this.reconcileHost(), activeGeneration);
   }
 
   async rewindToSafePoint(
@@ -497,8 +493,12 @@ export class GitWorkspaceRepo {
     return buildTreeFromEntriesOp(this.treeHost(), entries);
   }
 
-  async materializeTreeToDir(treeOid: string, dir: string): Promise<void> {
-    return materializeTreeToDirOp(this.treeHost(), treeOid, dir);
+  async materializeTreeToDir(treeOid: string, dir: string, baseTreeHint?: string): Promise<void> {
+    const path = resolve(dir);
+    const previousTree = baseTreeHint ?? this.materializedTrees.get(path);
+    this.materializedTrees.delete(path);
+    await materializeTreeToDirOp(this.treeHost(), treeOid, path, previousTree);
+    setBounded(this.materializedTrees, path, treeOid, MAX_TREE_CACHE);
   }
 
   async diffTrees(baseTree: string, targetTree: string): Promise<TreeDiffEntry[]> {
@@ -567,7 +567,6 @@ export class GitWorkspaceRepo {
       integrationRef: this.integrationRef,
       faultInjector: this.faultInjector,
       safePointRef: (name) => this.safePointRef(name),
-      unitCertRef: (unitId) => this.unitCertRef(unitId),
       unitRef: (unitId) => this.unitRef(unitId),
       baselineRef: (name) => this.baselineRef(name),
       attemptRef: (taskId) => this.attemptRef(taskId),
@@ -593,7 +592,6 @@ export class GitWorkspaceRepo {
       getCommitParents: (oid) => this.getCommitParents(oid),
       listReceiptsSince: (a, b) => this.listReceiptsSince(a, b),
       listCommitsSince: async (from, to) => (await this.runGit(['rev-list', '--reverse', `${from}..${to}`])).trim().split('\n').filter(Boolean),
-      readCommitMessage: (oid) => this.readCommitMessage(oid),
       promote: (ledger, req) => this.promote(ledger, req),
       recordSafePoint: (ledger, input) => this.recordSafePoint(ledger, input),
       clearAllAttemptRefs: () => this.clearAllAttemptRefs(),
@@ -667,9 +665,13 @@ export class GitWorkspaceRepo {
     }
   }
 
+  private readRefs(refs: readonly string[]): Promise<ReadonlyMap<string, string>> {
+    return readRefs((args) => this.runGit(args, { rejectStderr: true }), refs);
+  }
+
   private async runGit(
     args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+    options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
   ): Promise<string> {
     const gitDir = await this.ensureRepository();
     return this.runGitRaw([`--git-dir=${gitDir}`, ...args], options);
@@ -677,12 +679,12 @@ export class GitWorkspaceRepo {
 
   private runGitRaw(
     args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+    options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
   ): Promise<string>;
   private runGitRaw(args: readonly string[], options: undefined, encoding: 'buffer'): Promise<Buffer>;
   private async runGitRaw(
     args: readonly string[],
-    options?: { readonly stdin?: string; readonly env?: Record<string, string> },
+    options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
     encoding: 'utf-8' | 'buffer' = 'utf-8',
   ): Promise<string | Buffer> {
     const env: NodeJS.ProcessEnv = {
@@ -695,7 +697,10 @@ export class GitWorkspaceRepo {
     };
     const child = execFileAsync('git', [...args], { env, maxBuffer: MAX_GIT_BUFFER, encoding });
     if (options?.stdin !== undefined) child.child.stdin?.end(options.stdin, 'utf-8');
-    const { stdout } = await child;
+    const { stdout, stderr } = await child;
+    if (options?.rejectStderr && stderr.toString().trim()) {
+      throw new Error(`Git reported a diagnostic: ${stderr.toString().trim()}`);
+    }
     return stdout;
   }
 }

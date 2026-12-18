@@ -320,8 +320,10 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     expect(resumed.status).toBe('stopped');
     expect(secondTaskSawVerifiedFirstFile).toBe(true);
     expect(run2Executed.filter((e) => e.includes(firstTaskId))).toEqual([]);
-    // WIP ref is cleaned up after unit publication
-    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeUndefined();
+    const observer = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    expect(observer.getUnitWip('core', 0)).toBeUndefined();
+    observer.close();
+    expect(await gitRepo.getRef(gitRepo.unitWipRef('core', 0))).toBeDefined();
   });
 
   it.concurrent('invalidates unpublished unit WIP on retry() so operator guidance re-executes the target task', async () => {

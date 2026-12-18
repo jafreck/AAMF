@@ -30,7 +30,6 @@ export interface GitPromoteHost {
   readonly integrationRef: string;
   readonly faultInjector?: FaultInjector;
   safePointRef(name: string): string;
-  unitCertRef(unitId: string): string;
   unitRef(unitId: string): string;
   baselineRef(name: string): string;
   attemptRef(taskId: string): string;
@@ -205,13 +204,17 @@ export async function promoteOp(
   );
 
   try {
-    const versionRefCommands: string[] = [];
+    const publicationRefs: string[] = [];
     for (const update of request.unitVersionRefs ?? []) {
-      versionRefCommands.push(...await host.versionRefCommands(update.unitId, update.version, update.commitOid ?? commitOid));
+      const target = update.commitOid ?? commitOid;
+      publicationRefs.push(...await host.versionRefCommands(update.unitId, update.version, target));
+      if (request.kind === 'unit-publish' || request.kind === 'api-evolution') {
+        publicationRefs.push(`update ${host.unitRef(update.unitId)} ${target}`);
+      }
     }
     await host.updateRefsBatch([
       `update ${host.integrationRef} ${commitOid} ${request.expectedParentCommit}`,
-      ...versionRefCommands,
+      ...publicationRefs,
     ]);
   } catch (err) {
     try {
@@ -338,7 +341,6 @@ export async function recordUnitCertificateOp(
 ): Promise<void> {
   await host.ensureRepository();
   await host.updateRefsBatch([
-    `update ${host.unitCertRef(input.cert.unitId)} ${input.cert.commitOid}`,
     `update ${host.unitRef(input.cert.unitId)} ${input.cert.commitOid}`,
     ...(await host.versionRefCommands(input.cert.unitId, input.cert.unitVersion, input.cert.commitOid)),
   ]);

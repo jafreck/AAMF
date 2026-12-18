@@ -21,6 +21,7 @@ import { auditorReportsNoBlockers, type AuditorOutput } from '../agents/role-sch
 import { isModuleEntryFile, isProtectedManifestFilename } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isManifestPath, type ManifestPack } from '../workspace/manifests.js';
+import { isBlockingFinding } from '../policy/repair.js';
 import type {
   CompilationUnitSpec,
   GateFinding,
@@ -73,11 +74,12 @@ export interface BuildUnitAuditShardsOptions {
   readonly maxFilesPerShard?: number;
 }
 
-export interface RoutedOutOfUnitFinding {
+export type RoutedOutOfUnitFinding = {
   readonly finding: GateFinding;
-  readonly target: 'owning-unit' | 'stage4-external';
-  readonly owningUnitId?: string;
-}
+} & (
+  | { readonly target: 'owning-unit'; readonly owningUnitId: string }
+  | { readonly target: 'workspace'; readonly owningUnitId?: never }
+);
 
 export interface AuditFindingRoutingResult {
   readonly inUnitFindings: readonly GateFinding[];
@@ -387,7 +389,10 @@ export function routeAuditFindings(
     if (inside.length > 0) inUnitFindings.push({ ...finding, repairPaths: inside });
     for (const path of outside) {
       const owner = ownerFor(path);
-      outOfUnitFindings.push({ finding: finding.repairPaths?.length ? { ...finding, repairPaths: [path] } : finding, target: owner ? 'owning-unit' : 'stage4-external', ...(owner ? { owningUnitId: owner.id } : {}) });
+      const routed = finding.repairPaths?.length ? { ...finding, repairPaths: [path] } : finding;
+      outOfUnitFindings.push(owner
+        ? { finding: routed, target: 'owning-unit', owningUnitId: owner.id }
+        : { finding: routed, target: 'workspace' });
     }
   }
 
@@ -445,10 +450,6 @@ export function auditFindingToWaiverTarget(
     findingId: finding.id,
     findingCategory: finding.category,
   };
-}
-
-export function isBlockingFinding(finding: GateFinding): boolean {
-  return finding.severity === 'critical' || finding.severity === 'major';
 }
 
 /**

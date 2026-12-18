@@ -22,7 +22,7 @@ import type {
   TaskSpec,
   TreeOid,
 } from '../../../spec/index.js';
-import { isBlockingFinding } from '../../../verification/index.js';
+import { isBlockingFinding } from '../../../policy/repair.js';
 import { isPathInsidePrefix, normalizeGitPath } from '../../../workspace/paths.js';
 import { readContainedEvidence } from '../../../logging/diagnostic-file.js';
 import { ensureDir } from '../../../util/fs.js';

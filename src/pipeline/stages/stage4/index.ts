@@ -6,8 +6,8 @@
  *   1. `stage4-materialize-assets`: materialize missing `deliverable` assets.
  *   2. `stage4-resume-active-batch`: drain any interrupted flat remediation batch.
  *   3. `stage4-convergence-loop`: discrete `stage4-verify`, `stage4-cold-certify`,
- *      and `stage4-remediate` steps (serial resolver, disjoint parallel wave, or
- *      `$0` connected-component parallel CoW remediation batch).
+ *      and `stage4-remediate` steps (one durable batch, with full-workspace or
+ *      disjoint package assignments selected from the current failure evidence).
  *   4. `stage4-record-safe-oracle`: clear transient state and record `safe/oracle`.
  *
  * @module pipeline/stages/stage4
@@ -19,8 +19,6 @@ import { join } from 'node:path';
 import { defineFlow, step, type FlowExecutionContext } from '@cadre-dev/framework/flow';
 import {
   Stage4FlowStateSchema,
-  type GateFinding,
-  type GateResult,
   type Stage4FlowState,
   type UnitCertificate,
 } from '../../../spec/contracts.js';
@@ -31,14 +29,16 @@ import {
 } from '../../../verification/workspace/diagnostics.js';
 import { materializeDeclaredAssets } from '../../../workspace/assets.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { publish } from '../../../workspace/publication-gateway.js';
 import {
   ConvergenceRounds,
   flushStageCheckpointMetadata,
   prepareStageCheckpointForResume,
   readIntegrationTip,
-  resolveConvergenceCacheKey,
 } from '../../convergence/helpers.js';
-import { resumeRemediationBatch } from '../../convergence/remediation.js';
+import { resumeRemediationBatch } from '../../convergence/repair-batch.js';
+import { getMigrationPolicy } from '../../../policy/index.js';
+import { ownershipReportValidator, recordOwnershipHandoff } from './wave-packages.js';
 import {
   IntegrationCursor,
   runWithSpan,
@@ -63,17 +63,6 @@ export { reconcileStage4PendingHandoff, type ReconcileStage4PendingHandoffResult
 
 export const STAGE4_FLOW_ID = 'aamf-migration/stage4';
 export const STAGE4_STATE_METADATA_KEY = 'stage4State';
-
-function collectOracleRemediationFindings(
-  failedOracleGates: readonly GateResult[],
-): GateFinding[] {
-  return failedOracleGates.flatMap((g) => g.findings.length > 0 ? [...g.findings] : [{
-    id: `${g.gateName}:failed`,
-    severity: 'critical' as const,
-    category: 'oracle-failure',
-    message: `Oracle gate ${g.gateName} failed`,
-  }]);
-}
 
 function createDefaultStage4FlowState(): Stage4FlowState {
   return Stage4FlowStateSchema.parse({});
@@ -103,9 +92,8 @@ async function runStage4Impl(
   const runPlanHash = ctx.getRunPlanHash();
   const rounds = new ConvergenceRounds(ctx, scopeLabel, stageSpanId);
   const { maxAttempts } = rounds;
-  const cacheKey = resolveConvergenceCacheKey(ctx);
   const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
-  const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', randomUUID().slice(0, 8));
+  const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', `g${generation}`, scopeLabel);
   const integration = new IntegrationCursor(async () => {
     const tip = await readIntegrationTip(ctx);
     return { commitOid: tip.activeCommit, treeOid: tip.activeTree };
@@ -192,14 +180,16 @@ async function runStage4Impl(
               const nextTree = await ctx.gitRepo.writeTreeFromDir(assetLease.path, ctx.excludeMatcher);
               if (nextTree !== activeTree) {
                 const diffs = await ctx.gitRepo.diffTrees(activeTree, nextTree);
-                const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-                  generation,
-                  planHash: runPlanHash,
-                  kind: 'stage',
-                  expectedParentCommit: activeCommit,
-                  resultTreeOid: nextTree,
-                  authoredDelta: authoredDeltaFromDiffs(diffs),
-                  subject: 'aamf: materialize declared source assets',
+                const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+                  type: 'administrative', purpose: 'stage-input', request: {
+                    generation,
+                    planHash: runPlanHash,
+                    kind: 'stage',
+                    expectedParentCommit: activeCommit,
+                    resultTreeOid: nextTree,
+                    authoredDelta: authoredDeltaFromDiffs(diffs),
+                    subject: 'aamf: materialize declared source assets',
+                  },
                 });
                 integration.advance(promoted.commitOid, promoted.treeOid);
                 ctx.logger.info(
@@ -224,14 +214,12 @@ async function runStage4Impl(
           holder.flowState = {
             ...holder.flowState,
             activeBatch: undefined,
-            previousFailureSig: undefined,
-            consecutiveSameFailureWithEdits: 0,
-            consecutiveZeroEditRounds: 0,
             converged: false,
           };
           let resumed = false;
-          if (batch?.packages.some((pkg) => pkg.status === 'pending')) {
+          if (batch) {
             const { activeCommit, activeTree } = await currentTip();
+            const roundDiagDir = join(stage4DiagRoot, `round-${batch.sourceRound}`);
             const result = await resumeRemediationBatch(
               {
                 ctx,
@@ -241,12 +229,26 @@ async function runStage4Impl(
                 treeOid: activeTree,
                 findingHistory: holder.flowState.findingHistory,
                 onPersist: (updated) => checkpointState(execCtx, updated),
+                validateOwnershipReport: ownershipReportValidator(ctx),
+                roundDiagDir,
+                diagLogPath: join(roundDiagDir, 'verification-output.log'),
+                failureSummaryPath: join(roundDiagDir, 'failure-summary.md'),
+                failureManifestPath: join(roundDiagDir, 'failure-clusters.json'),
                 parentSpanId: stageSpanId,
               },
               batch,
             );
             resumed = result !== undefined;
-            if (result?.promotedCount) integration.advance(result.commitOid, result.treeOid);
+            if (result) {
+              recordOwnershipHandoff(ctx, holder, scopeLabel, result.batch);
+              if (result.promotedCount > 0) integration.advance(result.commitOid, result.treeOid);
+              const progress = getMigrationPolicy(ctx).repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0);
+              holder.flowState = {
+                ...holder.flowState,
+                consecutiveZeroEditRounds: progress.consecutiveZeroEditRounds,
+                forceSerialNextRound: result.promotedCount === 0 && batch.packages.some((pkg) => pkg.ownership !== undefined),
+              };
+            }
           }
           checkpointState(execCtx);
           return { resumed };
@@ -257,16 +259,13 @@ async function runStage4Impl(
         ctx,
         scopeLabel,
         generation,
-        runPlanHash,
         rounds,
-        cacheKey,
         hasCacheSeed,
         stage4DiagRoot,
         integration,
         currentTip,
         holder,
         checkpointState,
-        collectOracleFindings: collectOracleRemediationFindings,
         writeRoundDiagnostics: async ({
           diagLogPath,
           failureSummaryPath,
@@ -329,21 +328,17 @@ async function runStage4Impl(
     'Stage 4 checkpointed Cadre oracle convergence flow',
   );
 
-  try {
-    await rounds.run(stage4Flow, `Stage 4 verification (${scopeLabel}) cancelled`);
-  } finally {
-    await bestEffortCleanup(
-      'remove Stage 4 diagnostics directory',
-      () => rm(stage4DiagRoot, { recursive: true, force: true }),
-      ctx.logger,
-    );
-  }
-
+  await rounds.run(stage4Flow, `Stage 4 verification (${scopeLabel}) cancelled`);
   if (!stage4Output) {
     throw new Error(`Stage 4 functional/oracle verification failed after ${maxAttempts} attempt(s)`);
   }
 
   ctx.ledger.deleteFlowSnapshot(generation, STAGE4_FLOW_ID);
+  await bestEffortCleanup(
+    'remove Stage 4 diagnostics directory',
+    () => rm(stage4DiagRoot, { recursive: true, force: true }),
+    ctx.logger,
+  );
   ctx.stage4 = stage4Output;
   return stage4Output;
 }

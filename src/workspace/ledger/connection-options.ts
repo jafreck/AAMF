@@ -27,7 +27,6 @@ export function flowCheckpointTarget(flowId: string, snapshot: unknown): LedgerW
 
 export interface RunLedgerOptions {
   readonly readOnly?: boolean;
-  readonly onWarn?: (message: string) => void;
   readonly openConnection?: OpenLedgerConnection;
   readonly onWrite?: (point: LedgerWritePoint) => void;
 }

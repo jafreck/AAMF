@@ -397,23 +397,34 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
       { id: 'u1', name: 'Core', targetPath: 'crates/u1', sourceFiles: ['src/core.c'], dependsOn: [] },
     ];
 
-    let sawWavePrompt = false;
-    let sawSerialFailureSummaryPointer = false;
     let serialResolverCalls = 0;
 
     const handler = makeStandardAgentHandler(units, {
       resolver: async (req) => {
         serialResolverCalls += 1;
-        if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
-          sawWavePrompt = true;
-        }
-        if (
-          req.prompt.includes('failure-summary.md')
-          && req.prompt.includes('failure-clusters.json')
-          && req.prompt.includes('targeted repro')
-        ) {
-          sawSerialFailureSummaryPointer = true;
-        }
+        expect(req.prompt).not.toContain('Stage 4 Parallel Wave Assignment');
+        expect(req.prompt).toContain('targeted repro');
+        const summaryPath = /`([^`]*failure-summary\.md)`/.exec(req.prompt)?.[1];
+        const manifestPath = /`([^`]*failure-clusters\.json)`/.exec(req.prompt)?.[1];
+        const logPath = /`([^`]*verification-output\.log)`/.exec(req.prompt)?.[1];
+        expect(summaryPath).toBeDefined();
+        expect(manifestPath).toBeDefined();
+        expect(logPath).toBeDefined();
+        const [summary, manifest, log] = await Promise.all([
+          readFile(summaryPath!, 'utf8'),
+          readFile(manifestPath!, 'utf8'),
+          readFile(logPath!, 'utf8'),
+        ]);
+        expect(summary).toMatch(/Failed gates.*-build/);
+        expect(JSON.parse(manifest)).toMatchObject({
+          failedGates: expect.arrayContaining([
+            expect.objectContaining({ gateName: expect.stringMatching(/-build$/) }),
+            expect.objectContaining({ gateName: 'oracle-verify' }),
+          ]),
+        });
+        expect(log).toContain('cannot find value `x`');
+        expect(log).toContain('alpha-1.1 failed');
+        expect(log).toContain('beta-1.1 failed');
         await writeTargetFile(
           req.cwd,
           'crates/u1/src/impl_u1.rs',
@@ -457,8 +468,6 @@ describe.concurrent('Stage 4 warm verification, cold certification, and parallel
 
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('stopped');
-    expect(sawWavePrompt).toBe(false);
-    expect(sawSerialFailureSummaryPointer).toBe(true);
     expect(serialResolverCalls).toBe(1);
   });
 

@@ -160,7 +160,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         generation: 0,
         planHash: 'plan-toctou',
         unitId: 'core',
-        unitVersion: 1,
         baseCommit: init.commitOid,
         authoredTreeOid: coreV1Tree,
         ownedUnitPaths: ['crates/core'],
@@ -187,7 +186,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         planHash: 'plan-toctou',
         kind: 'api-evolution',
         unitId: 'core',
-        unitVersion: 2,
         baseCommit: coreV1.commitOid,
         authoredTreeOid: coreV2Tree,
         ownedUnitPaths: ['crates/core'],
@@ -207,7 +205,6 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         generation: 0,
         planHash: 'plan-toctou',
         unitId: 'app',
-        unitVersion: 1,
         baseCommit: coreV1.commitOid,
         authoredTreeOid: appTree,
         ownedUnitPaths: ['crates/app'],
@@ -598,6 +595,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         await wipLease.release();
 
         await gitRepo.saveUnitWip({
+          ledger,
           state: {
             version: 1,
             runId: `run-${opts.label}`,

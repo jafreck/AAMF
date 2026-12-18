@@ -1,175 +1,17 @@
 /**
- * Stage 5 bounded in-lease cold-cache verification repair helper.
+ * Stage 5 cold certification and the follow-up audit of any repaired tree.
  *
  * @module pipeline/stages/stage5/cold-repair
  */
 
-import { randomUUID } from 'node:crypto';
-import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
-import { buildDiagnosticPack, isBlockingFinding } from '../../../verification/index.js';
-import { formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
-import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
-import type { GateFinding, GateResult, Stage5InvalidFinding } from '../../../spec/contracts.js';
-import {
-  hasBehavioralOracleOnTree,
-  hasColdCertificationOnTree,
-  runFullVerification,
-  type ConvergenceRounds,
-  type FullVerifyOutcome,
-} from '../../convergence/helpers.js';
+import { buildDiagnosticPack } from '../../../verification/index.js';
+import type { GateFinding, GateResult, RemediationBatch, Stage5InvalidFinding } from '../../../spec/contracts.js';
+import { getMigrationPolicy, isBlockingFinding } from '../../../policy/index.js';
+import { hasBehavioralOracleOnTree, hasColdCertificationOnTree, runFullVerification, type ConvergenceRounds } from '../../convergence/helpers.js';
+import { repairFailedColdVerification } from '../../convergence/repair-batch.js';
 import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
-import { snapshotWithManifestAwareLockfiles } from '../../convergence/policy.js';
-import { buildSourceContextSection } from '../../convergence/remediation.js';
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
-import {
-  runShardedCrossUnitAudit,
-  synthesizeStage5PassingAuditGateResult,
-  type Stage5CrossUnitAuditState,
-} from './audit.js';
-
-const MAX_STAGE5_COLD_REPAIR_ATTEMPTS = 2;
-export const MAX_STAGE5_REPAIR_DIAG_CHARS = 16_000;
-
-/**
- * Bounded in-lease cold-cache verification repair when cold certification fails
- * after a warm pass. A separate unseeded checkout verifies the exact candidate
- * before promotion, without the resolver's build artifacts.
- */
-export async function runInLeaseColdRepair(input: {
-  readonly ctx: PipelineContext;
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly scopeLabel: string;
-  readonly round: number;
-  readonly initialVerify: FullVerifyOutcome;
-  readonly parentSpanId?: string;
-}): Promise<
-  | { readonly repaired: true; readonly commitOid: string; readonly treeOid: string }
-  | { readonly repaired: false }
-> {
-  const { ctx, commitOid, treeOid, scopeLabel, round, initialVerify, parentSpanId } = input;
-  const generation = ctx.getGeneration();
-  const runPlanHash = ctx.getRunPlanHash();
-  const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
-
-  const lease = await ctx.worktreePool.acquire(commitOid, {
-    leaseId: `stage5-cold-repair-${scopeLabel}-r${round}-${randomUUID().slice(0, 6)}`,
-  });
-
-  let currentVerify = initialVerify;
-  let lastTree = treeOid;
-
-  try {
-    for (
-      let attempt = 1;
-      attempt <= MAX_STAGE5_COLD_REPAIR_ATTEMPTS && !ctx.signal?.aborted;
-      attempt++
-    ) {
-      const pack = buildDiagnosticPack(currentVerify.results);
-      const fullDiag = formatFullStage4Diagnostics(currentVerify.results, MAX_STAGE5_REPAIR_DIAG_CHARS);
-      const sourceContext = buildSourceContextSection(ctx, {
-        findings: currentVerify.results.flatMap((r) => r.findings),
-      });
-      const extraSections: Record<string, string> = {
-        'Stage 5 Cold-Cache Certification Repair': [
-          `Mandatory cold-cache verification (${scopeLabel}) failed after a warm-cache pass (attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS}).`,
-          'Preserve all cross-unit audit fixes and behavioral parity.',
-        ].join('\n'),
-      };
-      if (sourceContext) extraSections['Upstream Source Context'] = sourceContext;
-
-      const prompt = await ctx.promptAssembler.assemble({
-        role: 'resolver',
-        resolverProfile: 'local',
-        ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-        taskContext: { extraSections },
-        diagnosticPack: {
-          attempt,
-          reason: `Stage 5 cold-cache verification (${scopeLabel}) failed (attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS})`,
-          commandOutput: fullDiag || pack.commandOutput || pack.summary,
-          findings: pack.findings,
-        },
-      });
-
-      const resolved = await runWithSpan(
-        ctx,
-        {
-          stage: 5,
-          kind: 'stage5-resolver',
-          ...(parentSpanId ? { parentSpanId } : {}),
-          label: `Stage 5 cold repair ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS}`,
-          meta: { scopeLabel, round, attempt, coldRepair: true },
-        },
-        async () => {
-          return launchStageAgent(ctx, {
-            role: 'resolver',
-            stage: 5,
-            generation,
-            prompt,
-            workspace: { path: lease.path, env: lease.env },
-            attempt,
-            retryKind: 'localized-fix',
-          });
-        },
-      );
-
-      if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-        throw new Error(`Stage 5 cold-cache repair (${scopeLabel}) cancelled: ${resolved.error}`);
-      }
-      if (!resolved.ok && !(resolved.errorKind === 'semantic' && resolved.output)) {
-        ctx.logger.warn(
-          `Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} failed: ${resolved.error}`,
-        );
-        continue;
-      }
-
-      const snap = await snapshotWithManifestAwareLockfiles(ctx, treeOid, lease.path, {
-        findings: currentVerify.results.flatMap((g) => g.findings),
-      });
-      if (snap.treeOid === treeOid || snap.treeOid === lastTree) {
-        ctx.logger.warn(
-          `Stage 5 cold-cache repair attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS} produced zero new edits`,
-        );
-        break;
-      }
-      lastTree = snap.treeOid;
-
-      const checkpoint = await ctx.gitRepo.createLocalCheckpointCommit(
-        commitOid,
-        snap.treeOid,
-        `aamf: stage5 cold repair candidate ${attempt}`,
-      );
-      const coldRecheck = await runFullVerification(ctx, checkpoint, snap.treeOid, scopeLabel, {
-        stage: 5,
-        warmCache: false,
-        parentSpanId,
-      });
-
-      if (coldRecheck.passed) {
-        const diffs = await ctx.gitRepo.diffTrees(treeOid, snap.treeOid);
-        const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-          generation,
-          planHash: runPlanHash,
-          kind: 'repair',
-          expectedParentCommit: commitOid,
-          resultTreeOid: snap.treeOid,
-          authoredDelta: authoredDeltaFromDiffs(diffs),
-          subject: `aamf: stage5 cold-certify repair attempt ${attempt}`,
-        });
-        ctx.logger.info(
-          `Stage 5 cold-cache repair (${scopeLabel}) passed cold verification and promoted commit ${promoted.commitOid.slice(0, 12)}`,
-        );
-        return { repaired: true, commitOid: promoted.commitOid, treeOid: promoted.treeOid };
-      }
-
-      currentVerify = coldRecheck;
-    }
-
-    return { repaired: false };
-  } finally {
-    await lease.release();
-  }
-}
+import type { PipelineContext } from '../../runtime/context.js';
+import { runShardedCrossUnitAudit, synthesizeStage5PassingAuditGateResult, type Stage5CrossUnitAuditState } from './audit.js';
 
 export async function runStage5ColdCertification(input: {
   readonly ctx: PipelineContext;
@@ -178,6 +20,8 @@ export async function runStage5ColdCertification(input: {
   readonly activeCommit: string;
   readonly activeTree: string;
   readonly rounds: ConvergenceRounds;
+  readonly activeBatch?: RemediationBatch;
+  readonly onPersist: (batch?: RemediationBatch) => void;
   readonly auditState: Stage5CrossUnitAuditState;
   readonly discoveryPass: number;
   readonly maxDiscoveryPasses: number;
@@ -217,40 +61,31 @@ export async function runStage5ColdCertification(input: {
   } = input;
   let { activeCommit, activeTree, auditState } = input;
 
-  if (!hasColdCertificationOnTree(ctx, generation, activeTree)) {
-    ctx.logger.info(
-      `Stage 5 (${scopeLabel}) all discovery passes and burn-down converged with 0 open blocking findings; running mandatory cold-cache verification on tree ${activeTree.slice(0, 12)}`,
-    );
-    const coldVerify = await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
-      stage: 5,
-      warmCache: false,
-      ...(parentSpanId ? { parentSpanId } : {}),
+  const activeBatch = input.activeBatch;
+  if (activeBatch || !hasColdCertificationOnTree(ctx, generation, activeTree)) {
+    const coldVerify = activeBatch ? undefined : await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
+      stage: 5, warmCache: false, parentSpanId,
     });
-
-    if (!coldVerify.passed) {
-      const coldPack = buildDiagnosticPack(coldVerify.results);
-      if (rounds.sessionAttempt >= rounds.maxAttempts) {
-        throw new Error(
-          `${verifyFailurePrefix} after ${rounds.maxAttempts} attempt(s) (${rounds.label}): ${coldPack.summary}`,
-        );
+    if (activeBatch || !coldVerify?.passed) {
+      const coldPack = buildDiagnosticPack(coldVerify?.results ?? []);
+      if (!activeBatch && rounds.sessionAttempt >= rounds.maxAttempts) {
+        throw new Error(`${verifyFailurePrefix} after ${rounds.maxAttempts} attempt(s) (${rounds.label}): ${coldPack.summary}`);
       }
-      ctx.logger.warn(
-        `Stage 5 cold-cache verification (${scopeLabel}) failed (${rounds.label}); running bounded in-lease cold repair`,
-      );
-      const preRepairTree = activeTree;
-      const repairRes = await runInLeaseColdRepair({
-        ctx,
-        commitOid: activeCommit,
-        treeOid: activeTree,
-        scopeLabel,
-        round: Math.max(1, rounds.globalRound),
-        initialVerify: coldVerify,
-        ...(parentSpanId ? { parentSpanId } : {}),
+      const preRepairTree = activeBatch?.preBatchTree ?? activeTree;
+      const repairRes = await repairFailedColdVerification({
+        ctx, stage: 5, commitOid: activeCommit, treeOid: activeTree, scopeLabel,
+        globalRound: Math.max(1, rounds.globalRound),
+        initialResults: coldVerify?.results ?? [],
+        activeBatch,
+        maxAttempts: getMigrationPolicy(ctx).repair.convergence.coldAttempts,
+        findingHistory: {}, onPersist: input.onPersist, parentSpanId,
+        promptSections: {
+          'Stage 5 Cold-Cache Certification Repair': 'Fix the cold-verification failure while preserving all cross-unit audit fixes and behavioral parity.',
+        },
       });
-      if (!repairRes.repaired) {
-        throw new Error(
-          `${verifyFailurePrefix} (${rounds.label}): cold-cache verification failed and could not be repaired in-lease: ${coldPack.summary}`,
-        );
+      if (repairRes.promotedCount === 0) {
+        input.onPersist();
+        throw new Error(`${verifyFailurePrefix} (${rounds.label}): cold-cache verification failed and could not be repaired in-lease: ${repairRes.batch.packages.map((pkg) => pkg.failureReason).join('; ')}`);
       }
       activeCommit = repairRes.commitOid;
       activeTree = repairRes.treeOid;

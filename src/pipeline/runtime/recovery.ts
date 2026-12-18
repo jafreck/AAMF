@@ -1,16 +1,12 @@
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { z } from 'zod';
 import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
-import { STAGE_NODE_IDS } from '../stages/ids.js';
+import { STAGE_NODE_IDS } from '../../spec/stage-ids.js';
 import { hasColdCertificationOnTree } from '../convergence/helpers.js';
 import {
-  ArchitectureProposalSchema,
-  ProposalBoundaryReviewSchema,
   SourceIndexService,
   type SourceIndexResult,
 } from '../../analysis/index.js';
-import { ArchitectOutputSchema } from '../../agents/role-schemas.js';
 import { registerUnitPrefixesForPlan } from '../../agents/unit-prefix.js';
 import { fileExists } from '../../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../../verification/index.js';
@@ -38,29 +34,10 @@ export interface HydratePersistedStateOptions {
 
 const withinStageLimit = (limit: number | undefined, stage: number): boolean => limit === undefined || limit >= stage;
 
-async function readTextIfExists(path: string, enabled = true): Promise<string | undefined> {
-  return enabled && (await fileExists(path)) ? readFile(path, 'utf-8') : undefined;
-}
-
 function validateValue<T>(value: unknown, schema: z.ZodType<T>, artifact: string): T {
   const checked = schema.safeParse(value);
   if (!checked.success) throw new RecoveryValidationError(artifact, checked.error.message, { cause: checked.error });
   return checked.data;
-}
-
-function validateJsonText<T>(raw: string | undefined, schema: z.ZodType<T>, artifact: string): T | undefined {
-  if (raw === undefined) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new RecoveryValidationError(
-      artifact,
-      `malformed JSON (${err instanceof Error ? err.message : String(err)})`,
-      { cause: err },
-    );
-  }
-  return validateValue(parsed, schema, artifact);
 }
 
 // ─── Phase 1: Read ───────────────────────────────────────────────────────────
@@ -70,39 +47,15 @@ async function readPersistedRecoveryInputs(
   options?: HydratePersistedStateOptions,
 ) {
   const limit = options?.completedStageLimit;
-  const planDir = join(ctx.stateDir, 'plan');
   const oracleDir = join(ctx.stateDir, 'oracle-baseline');
-  const readStage1 = withinStageLimit(limit, 1);
   const readStage2 = withinStageLimit(limit, 2);
-
-  const [proposalRaw, patternsMd, charterMd, architectOutputRaw, boundaryReviewRaw, hasOracleBaseline] =
-    await Promise.all([
-      readTextIfExists(join(planDir, 'architecture-proposal.json'), readStage1),
-      readTextIfExists(join(planDir, 'patterns.md'), readStage1),
-      readTextIfExists(join(planDir, 'charter.md'), readStage1),
-      readTextIfExists(join(planDir, 'architect-output.json'), readStage1),
-      readTextIfExists(join(planDir, 'boundary-review.json'), readStage1),
-      fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME)),
-    ]);
-
-  const durableStageOutputs: Record<string, unknown> = {};
-  if (options?.flowId) {
-    Object.assign(durableStageOutputs, ctx.ledger.getStageOutputs(options.flowId, ctx.getGeneration()));
-    const snapshot = ctx.ledger.getFlowSnapshot(options.flowId);
-    const parsedSnap = snapshot ? FlowSnapshotPayloadSchema.safeParse(snapshot.snapshot) : undefined;
-    if (parsedSnap?.success) {
-      for (const id of parsedSnap.data.completedExecutionIds ?? []) {
-        if (!id.startsWith(`${options.flowId}/`)) continue;
-        const key = id.slice(options.flowId.length + 1);
-        const value = parsedSnap.data.executionOutputs?.[id] ?? parsedSnap.data.outputs?.[key];
-        if (value !== undefined && durableStageOutputs[key] === undefined) durableStageOutputs[key] = value;
-      }
-    }
-  }
+  const hasOracleBaseline = await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME));
+  const durableStageOutputs = options?.flowId
+    ? ctx.ledger.getStageOutputs(options.flowId, ctx.getGeneration())
+    : {};
 
   return {
-    limit, oracleDir, hasOracleBaseline, planDir,
-    disk: { proposalRaw, patternsMd, charterMd, architectOutputRaw, boundaryReviewRaw },
+    limit, oracleDir, hasOracleBaseline,
     durableStageOutputs,
     planBinding: readStage2 ? ctx.ledger.getActivePlanBinding() : undefined,
     safePoints: {
@@ -128,18 +81,11 @@ function validateStageOutput<T>(
 }
 
 function validatePersistedRecoveryInputs(raw: Awaited<ReturnType<typeof readPersistedRecoveryInputs>>) {
-  const { limit, planDir, disk, durableStageOutputs } = raw;
+  const { limit, durableStageOutputs } = raw;
   return {
     limit,
     oracleDir: raw.oracleDir,
     hasOracleBaseline: raw.hasOracleBaseline,
-    disk: {
-      proposal: validateJsonText(disk.proposalRaw, ArchitectureProposalSchema, join(planDir, 'architecture-proposal.json')),
-      patternsMd: disk.patternsMd,
-      charterMd: disk.charterMd,
-      architectOutput: validateJsonText(disk.architectOutputRaw, ArchitectOutputSchema, join(planDir, 'architect-output.json')),
-      boundaryReview: validateJsonText(disk.boundaryReviewRaw, ProposalBoundaryReviewSchema, join(planDir, 'boundary-review.json')),
-    },
     stages: {
       stage0: validateStageOutput(durableStageOutputs, 0, STAGE_NODE_IDS.stage0, Stage0OutputSchema, limit),
       stage1: validateStageOutput(durableStageOutputs, 1, STAGE_NODE_IDS.stage1, Stage1OutputSchema, limit),
@@ -190,7 +136,7 @@ async function reconcilePersistedRecoveryState(
   ctx: PipelineContext,
   validated: ReturnType<typeof validatePersistedRecoveryInputs>,
 ): Promise<void> {
-  const { limit, disk, stages, safePoints, planBinding } = validated;
+  const { stages, safePoints, planBinding } = validated;
 
   if (stages.stage2 && stages.stage2.plan.planHash !== planBinding?.plan.planHash) {
     throw new RecoveryValidationError(
@@ -200,12 +146,10 @@ async function reconcilePersistedRecoveryState(
     );
   }
 
-  // Durable SQLite stage outputs take authority when present; disk plan artifacts fill in when absent.
-  assignIfDefined(ctx, 'proposal', stages.stage1?.proposal ?? disk.proposal);
-  assignIfDefined(ctx, 'patternsMd', stages.stage1?.patternsMd ?? disk.patternsMd);
-  assignIfDefined(ctx, 'charterMd', stages.stage1?.charterMd ?? disk.charterMd);
-  assignIfDefined(ctx, 'architectOutput', disk.architectOutput);
-  assignIfDefined(ctx, 'boundaryReview', stages.stage1?.boundaryReview ?? disk.boundaryReview);
+  assignIfDefined(ctx, 'proposal', stages.stage1?.proposal);
+  assignIfDefined(ctx, 'patternsMd', stages.stage1?.patternsMd);
+  assignIfDefined(ctx, 'charterMd', stages.stage1?.charterMd);
+  assignIfDefined(ctx, 'boundaryReview', stages.stage1?.boundaryReview);
   assignIfDefined(ctx, 'frozenPlan', planBinding?.plan);
   assignIfDefined(ctx, 'cacheKey', stages.stage2?.cacheKey);
   assignIfDefined(ctx, 'stage0', stages.stage0);
@@ -242,63 +186,17 @@ async function reconcilePersistedRecoveryState(
     }
   }
 
-  if (!ctx.stage0 && safePoints.init && ctx.sourceIndex && withinStageLimit(limit, 0)) {
-    ctx.stage0 = {
-      safePointCommit: safePoints.init.commitOid,
-      safePointTree: safePoints.init.treeOid,
-      fingerprint: ctx.sourceIndex.fingerprint,
-      obligationsSeeded: ctx.ledger.listObligations().length,
-      ...(ctx.oracleBaselineDir ? { oracleBaselineDir: ctx.oracleBaselineDir } : {}),
-    };
-  }
-  if (!ctx.stage1 && safePoints.plan && ctx.proposal && ctx.patternsMd !== undefined && ctx.charterMd !== undefined && withinStageLimit(limit, 1)) {
-    ctx.stage1 = {
-      safePointCommit: safePoints.plan.commitOid,
-      safePointTree: safePoints.plan.treeOid,
-      proposal: ctx.proposal,
-      patternsMd: ctx.patternsMd,
-      charterMd: ctx.charterMd,
-      ...(ctx.boundaryReview ? { boundaryReview: ctx.boundaryReview } : {}),
-      repairRounds: 0,
-      unitCount: ctx.proposal.units.length,
-    };
-  }
-  if (!ctx.stage2 && safePoints.skeleton && ctx.frozenPlan && withinStageLimit(limit, 2)) {
-    ctx.stage2 = {
-      safePointCommit: safePoints.skeleton.commitOid,
-      safePointTree: safePoints.skeleton.treeOid,
-      plan: ctx.frozenPlan,
-      cacheSeedPromoted: false,
-    };
-  }
 }
 
 // ─── Phase 4: Derive Projections ─────────────────────────────────────────────
 
-async function restoreRecoveredWork(ctx: PipelineContext): Promise<void> {
+function restoreRecoveredWork(ctx: PipelineContext): void {
   if (ctx.frozenPlan) {
     registerUnitPrefixesForPlan(ctx.promptAssembler, ctx.frozenPlan, {
       charterMd: ctx.charterMd,
       patternsMd: ctx.patternsMd,
       fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
     });
-  }
-
-  if (ctx.frozenPlan) {
-    const generation = ctx.getGeneration();
-    const planHash = ctx.getRunPlanHash();
-    const planTaskIds = new Set(ctx.frozenPlan.tasks.map((t) => t.id));
-    for (const unit of ctx.frozenPlan.units) {
-      const unitRow = ctx.ledger.getUnit(unit.id);
-      if (unitRow?.cert && (unitRow.status === 'certified' || unitRow.status === 'provisional')) continue;
-      const wip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash });
-      if (!wip) continue;
-      for (const completedId of wip.state.completedTaskIds) {
-        if (planTaskIds.has(completedId)) {
-          ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
-        }
-      }
-    }
   }
 
 }
@@ -311,7 +209,7 @@ export async function hydratePersistedState(
   const raw = await readPersistedRecoveryInputs(ctx, options);
   const validated = validatePersistedRecoveryInputs(raw);
   await reconcilePersistedRecoveryState(ctx, validated);
-  await restoreRecoveredWork(ctx);
+  restoreRecoveredWork(ctx);
 }
 
 export function stageIndexForSafePoint(name: string): number {
@@ -367,10 +265,7 @@ export function prepareOrdinaryResumeCheckpoint(
     return;
   }
 
-  const parsedSnap = FlowSnapshotPayloadSchema.safeParse(existingSnap.snapshot);
-  if (!parsedSnap.success) return;
-
-  const snap = parsedSnap.data as FlowCheckpointSnapshot<PipelineContext> & { error?: unknown };
+  const snap = FlowSnapshotPayloadSchema.parse(existingSnap.snapshot) as FlowCheckpointSnapshot<PipelineContext> & { error?: unknown };
   const originalIds = Array.isArray(snap.completedExecutionIds) ? snap.completedExecutionIds : [];
   let updatedIds = [...originalIds];
 

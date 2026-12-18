@@ -18,7 +18,7 @@ import type { SourceIndexResult } from '../../../src/analysis/index.js';
 import { formatRunResult } from '../../../src/index.js';
 import { resolveTargetLanguagePack } from '../../../src/languages/registry.js';
 import { AamfRuntime, type PipelineContext, type PipelineRecipe } from '../../../src/pipeline/index.js';
-import { STAGE_NODE_IDS } from '../../../src/pipeline/stages/ids.js';
+import { STAGE_NODE_IDS } from '../../../src/spec/stage-ids.js';
 import { runTaskOnUnitBranch } from '../../../src/pipeline/stages/stage3/task.js';
 import { ApiEvolutionBudget, type ApiEvolutionCoordinator } from '../../../src/pipeline/units/api-evolution.js';
 import { runBoundedUnitResolver } from '../../../src/pipeline/units/repair.js';
@@ -31,7 +31,7 @@ import {
   requireWorkspaceRestore,
 } from '../../../src/util/error-policy.js';
 import { fileExists } from '../../../src/util/fs.js';
-import { GitWorkspaceRepo, ReceiptValidationError, RunLedger } from '../../../src/workspace/index.js';
+import { GitWorkspaceRepo, RunLedger } from '../../../src/workspace/index.js';
 
 const tempDirs: string[] = [];
 
@@ -537,7 +537,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
 });
 
 describe('corrupt unit WIP ref surfacing', () => {
-  it('surfaces ReceiptValidationError from GitWorkspaceRepo.loadUnitWip when a WIP ref exists with corrupt payload', async () => {
+  it('rejects WIP recovery when Git does not retain the ledger checkpoint', async () => {
     const root = await makeTempDir('corrupt-wip');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -546,11 +546,17 @@ describe('corrupt unit WIP ref surfacing', () => {
 
     const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-corrupt-wip' });
     const init = await repo.initIntegration({ planHash: 'plan-1', generation: 0 });
+    const ledger = new RunLedger(join(stateDir, 'run.db'));
+    ledger.initRun({ runId: 'run-corrupt-wip', planHash: 'plan-1', activeCommit: init.commitOid });
 
     // Missing ref returns undefined
-    expect(await repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' })).toBeUndefined();
+    expect(await repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' }, ledger)).toBeUndefined();
 
-    // Point the unit WIP ref at the init commit (which has a promotion receipt, not a unit WIP marker)
+    await repo.saveUnitWip({ ledger, expectedOldCommit: '', treeOid: init.treeOid, state: {
+      version: 1, unitId: 'core', runId: 'run-corrupt-wip', planHash: 'plan-1', generation: 0, mode: 'stateful-unit-branch',
+      forkCommit: init.commitOid, forkTreeOid: init.treeOid, completedTaskIds: [], spineDone: false, integrateDone: false,
+      wiringDeltas: [], dischargedObligationIds: [], updatedAt: new Date().toISOString(),
+    } });
     const wipRef = repo.unitWipRef('core', 0);
     const gitDir = await repo.getGitDir();
     const { execFile } = await import('node:child_process');
@@ -558,8 +564,9 @@ describe('corrupt unit WIP ref surfacing', () => {
     await promisify(execFile)('git', [`--git-dir=${gitDir}`, 'update-ref', wipRef, init.commitOid]);
 
     await expect(
-      repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' }),
-    ).rejects.toThrow(ReceiptValidationError);
+      repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' }, ledger),
+    ).rejects.toThrow(/not backed by its pinned Git history/);
+    ledger.close();
   });
 });
 

@@ -41,25 +41,18 @@ import {
 } from '../../runtime/context.js';
 import { parseStopBoundary, type Stage5Output } from '../../runtime/contracts.js';
 import {
-  MAX_STAGE5_ZERO_BURNDOWN_ROUNDS,
   STAGE5_STATE_METADATA_KEY,
-  evaluateStage5BurndownProgress,
   runStage5AuditConvergenceLoop,
   stage5ScopeFlowId,
-  type EvaluateStage5BurndownInput,
-  type EvaluateStage5BurndownResult,
 } from './convergence-loop.js';
 import { runGuardedStage5Finalization } from './finalization.js';
 import { settleRemainingObligations } from './obligations.js';
 
 export {
-  MAX_STAGE5_ZERO_BURNDOWN_ROUNDS,
   STAGE5_STATE_METADATA_KEY,
-  evaluateStage5BurndownProgress,
   settleRemainingObligations,
   stage5ScopeFlowId,
 };
-export type { EvaluateStage5BurndownInput, EvaluateStage5BurndownResult };
 
 export const STAGE5_TOP_FLOW_ID = 'aamf-migration/stage5';
 
@@ -166,11 +159,13 @@ async function runStage5Impl(
           const provisional = new Set(
             unitCerts.flatMap((cert) => (cert.openAuditDebt ?? []).map((f) => `audit-debt:${cert.unitId}:${f.id}`)),
           );
-          for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt' })) {
-            if (ob.status !== 'open' && (provisional.has(ob.id) || ob.id.startsWith('routed-audit:'))) {
-              ctx.ledger.upsertObligation(generation, ctx.obligationLedger.reopen(ob.id));
+          ctx.obligationLedger.edit(generation, draft => {
+            for (const ob of draft.list({ kind: 'audit-debt' })) {
+              if (ob.status !== 'open' && (provisional.has(ob.id) || ob.id.startsWith('routed-audit:'))) {
+                draft.reopen(ob.id);
+              }
             }
-          }
+          });
 
           const verifiedConvergence = await runStage5AuditConvergenceLoop({
             ctx,

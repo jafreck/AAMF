@@ -365,8 +365,8 @@ for (const backend of BACKENDS) {
           dischargedObligationIds: [],
           updatedAt: new Date().toISOString(),
         };
-        const savedWip = await repo.saveUnitWip({ state: wipState, treeOid: t2, expectedOldCommit: '' });
-        const loadedWip = await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' });
+        const savedWip = await repo.saveUnitWip({ ledger, state: wipState, treeOid: t2, expectedOldCommit: '' });
+        const loadedWip = await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger);
         expect(loadedWip?.commitOid).toBe(savedWip.commitOid);
         expect(loadedWip?.treeOid).toBe(t2);
         expect(loadedWip?.state.completedTaskIds).toEqual(['T2']);
@@ -407,7 +407,7 @@ for (const backend of BACKENDS) {
         expect(rewound.generation).toBe(1);
         expect(rewound.treeOid).toBe(t1);
         expect(await repo.getRef(repo.attemptRef('T2'))).toBeUndefined();
-        expect(await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' })).toBeUndefined();
+        expect(await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger)).toBeUndefined();
 
         // Rogue commit fails closed with ReceiptValidationError + LedgerDivergenceError
         const rogue = await forceRogueIntegrationCommit();
@@ -474,7 +474,7 @@ for (const backend of BACKENDS) {
         for (const [unitId, commit] of [['a/b', first.commitOid], ['a_b', second.commitOid]] as const) {
           expect(await repo.getUnitTip(unitId)).toBe(commit);
           expect(await repo.getRef(repo.unitVersionRef(unitId, 1))).toBe(commit);
-          expect(await repo.getRef(repo.unitCertRef(unitId))).toBe(commit);
+          expect(ledger.getUnit(unitId)?.cert?.commitOid).toBe(commit);
           expect(await repo.getRef(repo.attemptRef(unitId))).toBeUndefined();
         }
         expect(await repo.getRef(repo.unitVersionRef('a/b', 2))).toBe(third.commitOid);

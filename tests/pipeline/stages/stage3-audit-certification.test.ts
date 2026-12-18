@@ -116,7 +116,9 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
     await expect(runtime().run({ until: 'unit:app' })).rejects.toThrow('interrupted after audit checkpoint');
     expect(evolutionCalls).toBe(afterPromotion ? 1 : 0);
     const repo = fakeWs.createGitRepo({ targetRoot, stateDir, runId });
-    const saved = await repo.loadUnitWip('app', { generation: 0, planHash: checkpointPlanHash! });
+    const observer = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    const saved = await repo.loadUnitWip('app', { generation: 0, planHash: checkpointPlanHash! }, observer);
+    observer.close();
     expect(saved?.state.auditWip?.pendingApiChangeRequests).toEqual([request]);
     expect(saved?.state.auditWip?.remainingFindings).toEqual([]);
     const emittedSweeps = [...sweeps];

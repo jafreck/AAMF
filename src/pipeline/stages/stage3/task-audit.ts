@@ -1,7 +1,7 @@
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import { usableAuditOutput } from '../../../agents/launcher.js';
 import { STAGE3_MAX_DYNAMIC_BYTES, type ApiChangeRequest, type AuditorOutput } from '../../../agents/index.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
+import { getMigrationPolicy, isBlockingFinding } from '../../../policy/index.js';
 import { asTaskId, asTreeOid, resolvePolicySpec, type GateResult } from '../../../spec/index.js';
 import {
   GateRunner,
@@ -9,7 +9,6 @@ import {
   evaluateTaskRisk,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
-  isBlockingFinding,
   recordGateResultsToLedger,
   verifyPlaceholderWitnesses,
   withVerificationTree,
@@ -489,10 +488,11 @@ export async function evaluateAndRunTaskAudit(params: {
   }
 
   if (auditDecision.kind === 'defer-audit' && placeholders.length === 0) {
-    for (const f of auditDecision.blockingFindings) {
+    ctx.obligationLedger.edit(generation, draft => {
+      for (const f of auditDecision.blockingFindings) {
       const obId = `audit-debt:${unit.id}:task:${task.id}:${f.id}`;
-      if (!ctx.obligationLedger.get(obId)) {
-        const seeded = ctx.obligationLedger.seed([
+      if (!draft.get(obId)) {
+        draft.seed([
           {
             id: obId,
             kind: 'audit-debt',
@@ -501,9 +501,9 @@ export async function evaluateAndRunTaskAudit(params: {
             unitId: unit.id,
           },
         ]);
-        for (const rec of seeded) ctx.ledger.upsertObligation(generation, rec);
       }
-    }
+      }
+    });
     ctx.logger.warn(
       `Task "${task.id}" deterministic gates passed; deferring ${auditDecision.blockingFindings.length} contested task-audit finding(s) to unit "${unit.id}" Unit Gate as tracked audit-debt after ${state.taskAuditFailures} audit sweep(s)`,
     );

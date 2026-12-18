@@ -15,7 +15,7 @@ import type {
 import type { LanguagePack } from '../../languages/types.js';
 import type { Logger } from '../../logging/logger.js';
 import type { AgentRole, FrozenPlan, MigrationSpec, SandboxExecutor } from '../../spec/index.js';
-import type { ObligationLedger, OracleRunner } from '../../verification/index.js';
+import type { ObligationStore, OracleRunner } from '../../verification/index.js';
 import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRepo, WorkspaceWorktreePool } from '../../workspace/index.js';
 import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 import type { VerificationService } from '../../verification/workspace/gates.js';
@@ -76,7 +76,7 @@ export interface RunServices {
   readonly launcher: AgentLauncher;
   readonly languagePack: LanguagePack;
   readonly oracleRunner: OracleRunner;
-  readonly obligationLedger: ObligationLedger;
+  readonly obligationLedger: ObligationStore;
   readonly logger: Logger;
   readonly verification?: VerificationService;
   readonly migrationPolicy?: MigrationPolicy;

@@ -563,11 +563,12 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
     const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-legacy-fts5' });
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
     const planHash = ledgerCheck.getRunMeta()!.planHash;
-    ledgerCheck.close();
-    const existingWip = await gitRepo.loadUnitWip('fts5', { generation: 0, planHash });
+    ledgerCheck.startSession({ sessionId: 'inject-wiring-wip', generation: 0, pid: process.pid, hostname: 'fixture', command: 'retry' });
+    const existingWip = await gitRepo.loadUnitWip('fts5', { generation: 0, planHash }, ledgerCheck);
     expect(existingWip).toBeDefined();
     expect(existingWip!.state.mode).toBe('wide-unit');
     await gitRepo.saveUnitWip({
+      ledger: ledgerCheck,
       state: {
         ...existingWip!.state,
         wiringDeltas: [
@@ -580,6 +581,7 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
       expectedOldCommit: existingWip!.commitOid,
       subject: 'inject legacy #396 overlapping fts5 wiringDeltas',
     });
+    ledgerCheck.close();
 
     // Run 2: resume cleanly replays legacy exports through mergeRustBarrelWiring without duplicates!
     crashOnDriver = false;

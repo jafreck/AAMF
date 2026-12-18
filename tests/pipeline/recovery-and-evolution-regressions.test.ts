@@ -41,7 +41,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         generation: 0,
         planHash: 'plan-i34',
         unitId: 'core',
-        unitVersion: 1,
         baseCommit: init.commitOid,
         authoredTreeOid: coreTree,
         ownedUnitPaths: ['crates/core'],
@@ -83,7 +82,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           generation: 0,
           planHash: 'plan-i34',
           unitId: 'app',
-          unitVersion: 1,
           baseCommit: corePub.commitOid,
           authoredTreeOid: appTree,
           ownedUnitPaths: ['crates/app'],
@@ -112,16 +110,16 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       expect(appRow?.cert?.evidenceClass).toBe('unit-oracle');
       expect(appRow?.cert?.openAuditDebt?.map((d) => d.id)).toEqual(['debt-1']);
       expect(await repo.getUnitTip('app')).toBe(recon.tipCommit);
-      expect(await repo.getRef(repo.unitCertRef('app'))).toBe(recon.tipCommit);
+      expect(appRow?.cert?.commitOid).toBe(recon.tipCommit);
       expect(ledger.listObligations({ unitId: 'app' }).some((o) => o.id === 'audit-debt:app:debt-1' && o.status === 'open')).toBe(true);
 
       // A rewind resets live refs without deleting immutable publication history.
       await repo.rewindToSafePoint(ledger, 'cut-1', 'test rewind');
       expect(await repo.getUnitTip('app')).toBeUndefined();
-      expect(await repo.getRef(repo.unitCertRef('app'))).toBeUndefined();
+      expect(ledger.getUnit('app')?.cert).toBeUndefined();
       expect(await repo.getRef(repo.unitVersionRef('app', 1))).toBe(recon.tipCommit);
       expect(await repo.getUnitTip('core')).toBe(corePub.commitOid);
-      expect(await repo.getRef(repo.unitCertRef('core'))).toBe(corePub.commitOid);
+      expect(ledger.getUnit('core')?.cert?.commitOid).toBe(corePub.commitOid);
     } finally {
       ledger.close();
     }
@@ -151,7 +149,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         generation: 0,
         planHash: 'plan-i3-evo',
         unitId: 'core',
-        unitVersion: 1,
         baseCommit: init.commitOid,
         authoredTreeOid: v1Tree,
         ownedUnitPaths: ['crates/core', 'crates/dep'],
@@ -199,12 +196,11 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           planHash: 'plan-i3-evo',
           kind: 'api-evolution',
           unitId: 'core',
-          unitVersion: 2,
           baseCommit: pub1.commitOid,
           authoredTreeOid: v2Tree,
           ownedUnitPaths: ['crates/core', 'crates/dep'],
           pinnedDependencyVersions: {},
-          additionalUnitRefUpdates: [{ unitId: 'dep', version: 2 }],
+          additionalUnitRefUpdates: [{ unitId: 'dep' }],
           getCurrentUpstreamTips: async () => ({}),
           initialGateResults: [{ gateName: 'api-evo-build:core', tier: 2, passed: true, treeOid: v2Tree, durationMs: 1, findings: [] }],
           buildUnitMeta: () => ({
@@ -228,7 +224,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       expect(ledger.getUnit('dep')?.cert?.dependencyVersions['core']).toBe(recon.tipCommit);
       expect(await repo.getUnitTip('core')).toBe(recon.tipCommit);
       expect(await repo.getUnitTip('dep')).toBe(recon.tipCommit);
-      expect(await repo.getRef(repo.unitCertRef('dep'))).toBe(recon.tipCommit);
+      expect(ledger.getUnit('dep')?.cert?.commitOid).toBe(recon.tipCommit);
     } finally {
       ledger.close();
     }
@@ -671,7 +667,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       const ledger = new RunLedger(join(stateDir, 'run.db'));
       ledger.startSession({ sessionId: 'fixture-external-promotion', generation: ledger.getRunMeta()!.generation, pid: process.pid, hostname: 'fixture', command: 'retry' });
       const runMeta = ledger.getRunMeta()!;
-      const savedWipBefore = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
+      const savedWipBefore = ledger.getUnitWip('wide', runMeta.generation);
       expect(savedWipBefore).toBeDefined();
       const origForkCommit = savedWipBefore!.state.forkCommit;
 
@@ -696,6 +692,11 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         advancedTipCommit = promoted.commitOid;
       }
       ledger.close();
+      const readWip = () => {
+        const reader = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+        try { return reader.getUnitWip('wide', runMeta.generation); }
+        finally { reader.close(); }
+      };
 
       // Run 2 (resume): wide WIP fails build until repaired; inspect saved WIP right after repair (before Step B leaf b runs)!
       let repairResolverCalls = 0;
@@ -726,7 +727,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
             if (req.role === 'implementer') {
               // Capture the persisted unit-wip BEFORE leaf b merges so we prove zero temp-wiring leakage!
               if (!wipAfterRepairLib && req.prompt.includes('src/b.c')) {
-                const wipNow = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
+                const wipNow = readWip();
                 if (wipNow) {
                   const entries = await gitRepo.readTreeEntries(wipNow.treeOid);
                   wipAfterRepairLib = await gitRepo.readBlob(entries.get('crates/wide/src/lib.rs')!.oid);
@@ -765,7 +766,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
 
       if (opts.failRepair) {
         await expect(rt2.resume({ until: 'unit:wide' })).rejects.toThrow(/WIP health repair failed/);
-        const wipStillOld = await gitRepo.loadUnitWip('wide', { generation: runMeta.generation, planHash: runMeta.planHash });
+        const wipStillOld = readWip();
         return {
           repairResolverCalls,
           wipForkAfterFail: wipStillOld!.state.forkCommit,

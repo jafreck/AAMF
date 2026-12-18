@@ -11,7 +11,7 @@ import {
   step,
   type FlowExecutionContext,
 } from '@cadre-dev/framework/flow';
-import { getMigrationPolicy, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
+import { getMigrationPolicy, hasBlockingFindings, isBlockingFinding, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
 import {
   Stage5FlowStateSchema,
   type GateFinding,
@@ -26,7 +26,6 @@ import {
 import {
   buildDiagnosticPack,
   findMatchingObligationWaiver,
-  isBlockingFinding,
 } from '../../../verification/index.js';
 import {
   ConvergenceRounds,
@@ -40,7 +39,7 @@ import {
   recoverRemediationBatchFence,
   resumeRemediationBatch,
   startRemediationBatch,
-} from '../../convergence/remediation.js';
+} from '../../convergence/repair-batch.js';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import {
   collectStage4DiffHotspotFiles,
@@ -56,32 +55,9 @@ import {
 import { runStage5ColdCertification } from './cold-repair.js';
 
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
-export const MAX_STAGE5_ZERO_BURNDOWN_ROUNDS = MAX_AUDIT_BURNDOWN_ROUNDS;
 
 export function stage5ScopeFlowId(scopeLabel: string): string {
   return `aamf-migration/stage5/${scopeLabel}`;
-}
-
-export interface EvaluateStage5BurndownInput {
-  readonly openFindings: readonly GateFinding[];
-  readonly previousOpenBlockingCount?: number;
-  readonly previousOpenCriticalCount?: number;
-  readonly consecutiveZeroBurndownRounds: number;
-  readonly maxZeroBurndownRounds?: number;
-}
-
-export interface EvaluateStage5BurndownResult {
-  readonly openBlockingCount: number;
-  readonly openCriticalCount: number;
-  readonly burnedDown: boolean;
-  readonly consecutiveZeroBurndownRounds: number;
-  readonly stalled: boolean;
-}
-
-export function evaluateStage5BurndownProgress(
-  input: EvaluateStage5BurndownInput,
-): EvaluateStage5BurndownResult {
-  return getMigrationPolicy({}).repair.auditBurndown(input);
 }
 
 export interface Stage5AuditConvergenceOptions {
@@ -102,10 +78,6 @@ export interface Stage5AuditConvergenceResult {
   readonly treeOid: string;
   readonly auditResult: GateResult;
   readonly auditShards: readonly Stage5AuditShardSnapshot[];
-}
-
-function hasOpenBlockingFindings(findings: readonly GateFinding[]): boolean {
-  return findings.some(isBlockingFinding);
 }
 
 function countCriticalFindings(findings: readonly GateFinding[]): number {
@@ -208,6 +180,8 @@ export async function runStage5AuditConvergenceLoop(
     hydrateStage5AuditState(auditState, flowState.auditShards);
   }
 
+  let pendingColdBatch = flowState.activeBatch?.verification === 'cold' ? flowState.activeBatch : undefined;
+
   const findingHistory: Record<string, RemediationFindingAttempt[]> = {};
   for (const [fid, attempts] of Object.entries(flowState.findingHistory)) {
     findingHistory[fid] = [...attempts];
@@ -251,7 +225,7 @@ export async function runStage5AuditConvergenceLoop(
     }
   }
 
-  const buildFlowStateSnapshot = (batchToSave?: RemediationBatch): Stage5FlowState =>
+  const buildFlowStateSnapshot = (batchToSave = pendingColdBatch): Stage5FlowState =>
     Stage5FlowStateSchema.parse({
       checkpointTree: batchToSave?.lastPromotedTree ?? activeTree,
       auditShards: serializeStage5AuditState(auditState),
@@ -305,6 +279,7 @@ export async function runStage5AuditConvergenceLoop(
         run: async (execCtx) => {
           currentExecCtx = execCtx;
           const activeBatch = flowState.activeBatch;
+          if (pendingColdBatch) return { resumed: false };
           if (!activeBatch) {
             persistState(undefined, false);
             return { resumed: false };
@@ -352,7 +327,7 @@ export async function runStage5AuditConvergenceLoop(
               currentExecCtx = execCtx;
               ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
 
-              if (discoveryPass >= 1 && hasOpenBlockingFindings(openFindings)) {
+              if (discoveryPass >= 1 && hasBlockingFindings(openFindings)) {
                 return { skipped: true, discoveryPass, openFindings: openFindings.length };
               }
 
@@ -465,7 +440,7 @@ export async function runStage5AuditConvergenceLoop(
             name: `Stage 5 (${scopeLabel}): Inner Burn-Down Loop`,
             dependsOn: ['stage5-discover'],
             maxIterations: maxAttempts,
-            while: () => hasOpenBlockingFindings(openFindings) && rounds.sessionAttempt < maxAttempts,
+            while: () => hasBlockingFindings(openFindings) && rounds.sessionAttempt < maxAttempts,
             do: [
               step<PipelineContext>({
                 id: 'stage5-remediate',
@@ -475,7 +450,7 @@ export async function runStage5AuditConvergenceLoop(
                   ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
 
                   const action = getMigrationPolicy(ctx).repair.selectAudit({
-                    openBlockingFindings: hasOpenBlockingFindings(openFindings),
+                    openBlockingFindings: hasBlockingFindings(openFindings),
                     needsConfirmation,
                   });
                   if (action === 'skip') return { skipped: true };
@@ -517,12 +492,15 @@ export async function runStage5AuditConvergenceLoop(
                   }
 
                   needsConfirmation = false;
-                  consecutiveZeroBurndownRounds += 1;
+                  const burndown = getMigrationPolicy(ctx).repair.auditBurndown({
+                    openFindings, consecutiveZeroBurndownRounds, noEdits: true,
+                  });
+                  consecutiveZeroBurndownRounds = burndown.consecutiveZeroBurndownRounds;
                   persistState();
                   ctx.logger.warn(
-                    `Stage 5 remediation batch ${batchRes.batch.batchId} (${rounds.label}) promoted 0 items without resolver feedback — zero-burn-down ${consecutiveZeroBurndownRounds}/${MAX_STAGE5_ZERO_BURNDOWN_ROUNDS}`,
+                    `Stage 5 remediation batch ${batchRes.batch.batchId} (${rounds.label}) promoted 0 items without resolver feedback — zero-burn-down ${consecutiveZeroBurndownRounds}/${MAX_AUDIT_BURNDOWN_ROUNDS}`,
                   );
-                  if (consecutiveZeroBurndownRounds >= MAX_STAGE5_ZERO_BURNDOWN_ROUNDS) {
+                  if (burndown.stalled) {
                     const pack = buildDiagnosticPack([
                       makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
                     ]);
@@ -543,7 +521,7 @@ export async function runStage5AuditConvergenceLoop(
                 run: async (execCtx) => {
                   currentExecCtx = execCtx;
                   try {
-                    if (!needsConfirmation || !hasOpenBlockingFindings(openFindings)) {
+                    if (!needsConfirmation || !hasBlockingFindings(openFindings)) {
                       return { skipped: true };
                     }
 
@@ -673,7 +651,7 @@ export async function runStage5AuditConvergenceLoop(
           currentExecCtx = execCtx;
           ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
 
-          if (hasOpenBlockingFindings(openFindings)) {
+          if (hasBlockingFindings(openFindings)) {
             const pack = buildDiagnosticPack([makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings)]);
             throw new Error(
               priorRounds > 0
@@ -692,6 +670,11 @@ export async function runStage5AuditConvergenceLoop(
             activeCommit,
             activeTree,
             rounds,
+            activeBatch: pendingColdBatch,
+            onPersist: (batch) => {
+              pendingColdBatch = batch;
+              persistState();
+            },
             auditState,
             discoveryPass,
             maxDiscoveryPasses,
@@ -718,6 +701,7 @@ export async function runStage5AuditConvergenceLoop(
               previousOpenBlockingCount = openFindings.length;
               previousOpenCriticalCount = countCriticalFindings(openFindings);
               consecutiveZeroBurndownRounds = 0;
+              pendingColdBatch = undefined;
               persistState();
             },
           });
@@ -726,6 +710,7 @@ export async function runStage5AuditConvergenceLoop(
           activeTree = cert.treeOid;
           auditResult = cert.auditGate;
           lastAuditedTree = activeTree;
+          pendingColdBatch = undefined;
           flowState = { ...flowState, converged: true };
           persistState(undefined, false);
           return { converged: true };

@@ -136,7 +136,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     currentUnitCommit: loadedWip ? loadedWip.commitOid : '',
     currentUnitTreeOid: loadedWip ? loadedWip.treeOid : '',
   };
-  const branch = new UnitBranch(ctx.gitRepo, unit.id, effectiveMode, loadedWip, {
+  const branch = new UnitBranch({ saveUnitWip: input => ctx.gitRepo.saveUnitWip({ ...input, ledger: ctx.ledger }) }, unit.id, effectiveMode, loadedWip, {
     runId: ctx.runId,
     generation,
     planHash: runPlanHash,

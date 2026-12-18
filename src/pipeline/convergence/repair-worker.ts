@@ -1,30 +1,32 @@
 import { launchStageAgent, runWithSpan } from '../runtime/context.js';
 import { randomUUID } from 'node:crypto';
-import type { GateFinding, RemediationBatch, RemediationPackage } from '../../spec/contracts.js';
+import type { GateFinding, RemediationBatch, RemediationPackage, Stage4OwnershipBlockedFinding } from '../../spec/contracts.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { resolveConvergenceCacheKey } from './helpers.js';
-import type { SnapshotLockfileOptions } from './policy.js';
+import type { SnapshotLockfileOptions } from '../../workspace/lockfiles.js';
+import { getMigrationPolicy } from '../../policy/index.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
-import { buildRemediationSourceContext, formatFindingHistorySection, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, MAX_WP_GATE_RETRIES, resolveSourceRefSnippetsSection, type RemediationContext } from './repair-planning.js';
+import { buildRemediationSourceContext, formatFindingHistorySection, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, resolveSourceRefSnippetsSection, siblingOwnedEdits, type RemediationContext } from './repair-planning.js';
 import { snapshotRepairCandidate, type CandidateVerificationResult } from './repair-merge.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
 
 export interface RepairWorkerInput extends RemediationContext {
   readonly batch: RemediationBatch;
   readonly deferOracleToWaveEnd: boolean;
-  readonly verifyTreeInLease: (lease: WorktreeLease, treeOid: string, changedManifestPaths: readonly string[], pkgId: string, suffix: string) => Promise<CandidateVerificationResult>;
+  readonly verifyTreeInLease: (lease: WorktreeLease, treeOid: string, changedManifestPaths: readonly string[], pkgId: string, suffix: string, baseCommit: string) => Promise<CandidateVerificationResult>;
+  readonly persistOwnershipReport: (wpIdx: number, findings: readonly Stage4OwnershipBlockedFinding[]) => void;
 }
 
-export type WorkPackageWorkerOutcome =
+export type WorkPackageWorkerOutcome = { readonly invocationId?: string } & (
   | {
       readonly wpIdx: number;
       readonly pkg: RemediationPackage;
       readonly assignedFindings: readonly GateFinding[];
       readonly status: 'candidate';
       readonly candidateTreeOid: string;
-      readonly verifyCheck: CandidateVerificationResult;
+      readonly verifyCheck?: CandidateVerificationResult;
       readonly summary: string;
       readonly notes?: string;
       readonly unresolvedFindingIds: readonly string[];
@@ -54,10 +56,10 @@ export type WorkPackageWorkerOutcome =
       readonly assignedFindings: readonly GateFinding[];
       readonly status: 'agent-failed';
       readonly reason: string;
-    };
+    });
 
 export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, baseCommit: string, baseTree: string): Promise<WorkPackageWorkerOutcome> {
-  const { ctx, stage, scopeLabel, batch, findingHistory, parentSpanId, roundLabel, pendingOwnershipHandoffSection, roundDiagDir, diagLogPath, failureSummaryPath, failureManifestPath, oracleCommandOutput, verifyTreeInLease, deferOracleToWaveEnd } = input;
+  const { ctx, stage, scopeLabel, batch, findingHistory, parentSpanId, roundLabel, roundDiagDir, diagLogPath, failureSummaryPath, failureManifestPath, oracleCommandOutput, verifyTreeInLease, deferOracleToWaveEnd } = input;
   const globalRound = batch.sourceRound;
   const kind = stage === 4 ? 'oracle' : 'audit';
   const stageTag = `stage${stage}`;
@@ -71,6 +73,14 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
   const packageAttempt = 1 + new Set(pkg.findingIds.flatMap(id =>
     (findingHistory[id] ?? []).filter(entry => entry.workPackageId === pkg.id).map(entry => entry.round),
   )).size;
+  const { repair } = getMigrationPolicy(ctx);
+  const cold = batch.verification === 'cold';
+  const resolverProfile = pkg.ownership ? 'wave' : cold ? 'local' : 'workspace';
+  const findingLabel = batch.verification ? 'Assigned Verification Findings'
+    : kind === 'oracle' ? 'Assigned Oracle Failure Items' : 'Assigned Raw Audit Findings';
+  const disposition = (result: Awaited<ReturnType<typeof launchStageAgent<'resolver'>>>) => repair.disposition({
+    ...result, mode: 'workspace', cancelled: ctx.signal?.aborted,
+  });
   if (ctx.signal?.aborted) {
     throw new Error(
       `Stage ${stage} remediation batch (${scopeLabel}) cancelled before ${pkg.id}`,
@@ -81,7 +91,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
     ctx,
     {
       stage,
-      kind: resolverSpanKind,
+      kind: pkg.ownership ? 'stage4-wave-worker' : resolverSpanKind,
       ...(parentSpanId ? { parentSpanId } : {}),
       label: `Stage ${stage} WP ${wpIdx + 1}/${totalPackages}: ${pkg.title}`,
       meta: {
@@ -94,12 +104,13 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
         totalWorkPackages: totalPackages,
         title: pkg.title,
         findingIds: [...pkg.findingIds],
+        ...(pkg.ownership ? { clusterId: pkg.id, clusterIndex: wpIdx, targetUnits: pkg.targetUnits, itemCount: pkg.ownership.itemCount, families: pkg.ownership.families } : {}),
       },
     },
     async (): Promise<WorkPackageWorkerOutcome> => {
       const lease = await ctx.worktreePool.acquire(baseCommit, {
         leaseId: `${stageTag}-wp-${scopeLabel}-r${globalRound}-${pkg.id}-${randomUUID().slice(0, 6)}`,
-        ...(ctx.languagePack.cacheSeed
+        ...(ctx.languagePack.cacheSeed && batch.verification !== 'cold'
           ? { cacheSeed: ctx.languagePack.cacheSeed, cacheKey }
           : {}),
       });
@@ -139,9 +150,29 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
 
         const rawFindingLines = assignedFindings.map(formatRawFindingBlock);
 
+        const jobDirectives: Record<string, string> = pkg.ownership ? {
+          'Stage 4 Parallel Wave Repair Contract': [
+            `Primary owned path(s) for this cluster: ${pkg.affectedPaths.map((path) => `\`${path}\``).join(', ')}`,
+            `**Sibling-cluster owned path(s) — DO NOT EDIT:** ${pkg.ownership.siblingPaths.map((path) => `\`${path}\``).join(', ')}`,
+            ...(ctx.spec.target.commands.lint ? [`Before finishing, run workspace lint (\`${ctx.spec.target.commands.lint}\`).`] : []),
+          ].join('\n'),
+        } : {
+          [`Stage ${stage} ${cold ? 'Cold Verification Repair' : 'Full-Workspace Architectural Remediation'}`]: [
+            '**Cross-unit refactoring of internal traits, locking/ownership seams, and shared helpers is explicitly authorized.**',
+            'Do NOT bolt on per-callsite band-aid caches, snapshots, stubs, test-specific special cases, or suppressions when refactoring the shared internal seam solves the defect class cleanly.',
+            ...(kind === 'audit'
+              ? [
+                  'If an assigned audit finding is already fixed, factually false, out of scope, or contradicts active policy, do NOT apply a harmful workaround — leave it unedited (or fix other assigned findings), list its ID in `unresolvedFindingIds`, and explain your concrete rationale in `summary` / `notes` so the auditor re-evaluates it on the next sweep.',
+                ]
+              : []),
+            'Ensure workspace build, lint, and tests pass cleanly before finishing.',
+          ].join('\n'),
+        };
         const extraSections: Record<string, string> = {
-          [kind === 'oracle' ? 'Assigned Oracle Failure Items' : 'Assigned Raw Audit Findings']:
-            rawFindingLines.join('\n'),
+          ...(pkg.ownership ? { 'Stage 4 Parallel Wave Assignment': pkg.designBrief }
+            : { [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n') }),
+          [findingLabel]: rawFindingLines.join('\n'),
+          ...batch.promptSections,
         };
         if (sourceContextSection) {
           extraSections['Upstream Source Context'] = sourceContextSection;
@@ -150,67 +181,68 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           extraSections['Upstream Source Reference Snippets'] = sourceRefSnippetsSection;
         }
         if (kind === 'oracle' && diagLogPath && failureSummaryPath && failureManifestPath) {
-          extraSections['Full Untruncated Verification Log & Failure Map'] = [
+          jobDirectives['Full Untruncated Verification Log & Failure Map'] = [
             `- Grouped failure summary: \`${failureSummaryPath}\` (structured JSON: \`${failureManifestPath}\`)`,
             `- Full untruncated verification/oracle log: \`${diagLogPath}\``,
+            '- Use the grouped failures to select a fast targeted repro (one test or filtered case) while iterating, then run the full suite.',
           ].join('\n');
-        }
-        if (pendingOwnershipHandoffSection) {
-          extraSections['Ownership-Blocked Findings From Prior Parallel Wave'] =
-            pendingOwnershipHandoffSection;
         }
         if (historySection) {
           extraSections['Prior Remediation Attempt History'] = historySection;
         }
 
-        const prompt = await ctx.promptAssembler.assemble({
-          role: 'resolver',
-          resolverProfile: kind === 'oracle' && pkg.findingIds.length === 1 && pkg.targetUnits.length <= 1
-            && pkg.affectedPaths.length <= 2 ? 'local' : 'workspace',
-          jobDirectives: {
-            [`Stage ${stage} Full-Workspace Architectural Remediation`]: `Repair the assigned root cause across affected units; preserve unrelated fixes.`,
-            [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n'),
-          },
-          ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-          taskContext: { extraSections },
-          diagnosticPack: {
-            attempt: globalRound,
-            reason: `Stage ${stage} ${kind} remediation Work Package ${pkg.id}: ${pkg.title}${roundLabel ? ` (${roundLabel})` : ''}`,
-            ...(kind === 'oracle' && oracleCommandOutput
-              ? { commandOutput: oracleCommandOutput }
-              : {}),
-            findings: assignedFindings,
-          },
-        });
-
-        const resolved = await launchStageAgent(ctx, {
-          role: 'resolver',
-          stage,
-          generation,
-          scope: `${scopeLabel}:round-${globalRound}:${pkg.id}`,
-          prompt,
-          workspace: lease,
-          readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
-          attempt: globalRound,
-          modelAttempt: packageAttempt,
-        });
-
-        if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-          throw new Error(`Stage ${stage} remediation WP ${pkg.id} cancelled: ${resolved.error}`);
+        const dispatch = async (localAttempt: number) => {
+          const attempt = cold ? localAttempt : globalRound;
+          const prompt = await ctx.promptAssembler.assemble({
+            role: 'resolver',
+            resolverProfile,
+            jobDirectives,
+            ...(workspaceUnit ? { unit: workspaceUnit } : {}),
+            taskContext: { extraSections },
+            diagnosticPack: {
+              attempt,
+              reason: `Stage ${stage} ${batch.verification ? 'verification' : kind} remediation Work Package ${pkg.id}: ${pkg.title}${roundLabel ? ` (${roundLabel})` : ''}`,
+              ...(oracleCommandOutput ? { commandOutput: oracleCommandOutput } : {}),
+              findings: assignedFindings,
+            },
+          });
+          return launchStageAgent(ctx, {
+            role: 'resolver',
+            stage,
+            generation,
+            scope: `${scopeLabel}:round-${globalRound}:${pkg.id}`,
+            prompt,
+            workspace: lease,
+            readOnlyDirs: roundDiagDir ? [roundDiagDir] : [],
+            attempt,
+            modelAttempt: packageAttempt + localAttempt - 1,
+            ...(cold ? { retryKind: 'localized-fix' as const } : {}),
+          });
+        };
+        let attemptsUsed = 1;
+        let resolved = await dispatch(attemptsUsed);
+        let decision = disposition(resolved);
+        while (cold && decision === 'skip' && attemptsUsed < (batch.maxAttempts ?? 1)) {
+          resolved = await dispatch(++attemptsUsed);
+          decision = disposition(resolved);
         }
-        const canPreservePartial =
-          !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
-        if (!resolved.ok && !canPreservePartial) {
+        if (decision === 'cancelled') {
+          throw new Error(`Stage ${stage} remediation WP ${pkg.id} cancelled`);
+        }
+        if (!resolved.ok && decision !== 'candidate') {
           return {
             wpIdx,
             pkg,
             assignedFindings,
+            invocationId: resolved.invocation.id,
             status: 'agent-failed',
             reason: resolved.error,
           };
         }
 
         const initialOutput = resolved.ok ? resolved.output : resolved.output!;
+        const reported = input.validateOwnershipReport?.(pkg, initialOutput);
+        if (reported?.length) input.persistOwnershipReport(wpIdx, reported);
         let resolverSummary = initialOutput.summary;
         let resolverNotes = initialOutput.notes;
         let resolverUnresolved = [...initialOutput.unresolvedFindingIds];
@@ -227,6 +259,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           wpIdx,
           pkg,
           assignedFindings,
+          invocationId: resolved.invocation.id,
           status: 'no-edits',
           reason:
             revertedLockfiles.length > 0
@@ -241,21 +274,37 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           return makeNoEdit('Resolver produced zero file edits', snap.revertedLockfiles);
         }
 
+        if (pkg.ownership) {
+          const diffs = await ctx.gitRepo.diffTrees(baseTree, snap.treeOid);
+          const violations = siblingOwnedEdits(pkg, diffs.map(({ path }) => path));
+          if (violations.length > 0) return {
+            wpIdx, pkg, assignedFindings, invocationId: resolved.invocation.id, status: 'gate-failed', reason: `Out-of-scope sibling path(s): ${violations.join(', ')}`,
+            summary: resolverSummary, attemptedFiles: diffs.map(({ path }) => path),
+          };
+          // A scoped worker's snapshot is verified only after the ordered merge.
+          return {
+            wpIdx, pkg, assignedFindings, invocationId: resolved.invocation.id, status: 'candidate', candidateTreeOid: snap.treeOid,
+            summary: resolverSummary, notes: resolverNotes, unresolvedFindingIds: resolverUnresolved,
+          };
+        }
+
         let verifyCheck = await verifyTreeInLease(
           lease,
           snap.treeOid,
           snap.changedManifestPaths,
           pkg.id,
           '',
+          baseCommit,
         );
         if (ctx.signal?.aborted) {
           throw new Error(`Stage ${stage} remediation WP ${pkg.id} cancelled during gate verification`);
         }
 
         const retryVerifyFindings: GateFinding[] = [];
+        const maxGateRetries = batch.maxAttempts === undefined ? repair.convergence.packageGateRetries : batch.maxAttempts - attemptsUsed;
         for (
           let retryIdx = 0;
-          !verifyCheck.passed && retryIdx < MAX_WP_GATE_RETRIES;
+          !verifyCheck.passed && retryIdx < maxGateRetries;
           retryIdx++
         ) {
           retryVerifyFindings.push(
@@ -266,7 +315,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
             .map((r) => r.gateName)
             .join(', ');
           ctx.logger.warn(
-            `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) failed verification gate(s) [${failedNames}]; running in-lease repair retry ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}`,
+            `Stage ${stage} remediation WP ${wpIdx + 1}/${totalPackages} (${pkg.id}) failed verification gate(s) [${failedNames}]; running in-lease repair retry ${retryIdx + 1}/${maxGateRetries}`,
           );
           const gateErrorOutput = formatFullStage4Diagnostics(
             verifyCheck.results,
@@ -274,29 +323,20 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           );
           const gatePack = buildDiagnosticPack(verifyCheck.results);
 
-          const retryExtraSections: Record<string, string> = {
-            [`Stage ${stage} Work Package Gate Repair Retry`]: [
-              `Your edits for Work Package \`${pkg.id}\` (**${pkg.title}**) failed verification gate(s): ${failedNames || 'unknown'} (retry ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}).`,
-              `Fix the policy, build, lint, test${kind === 'audit' && !deferOracleToWaveEnd ? ', or oracle' : ''} errors in-place **while preserving the full architectural remediation described below** — never revert the audit/oracle fix or weaken assertions just to make verification green.`,
-            ].join('\n'),
-            [kind === 'oracle' ? 'Assigned Oracle Failure Items' : 'Assigned Raw Audit Findings']:
-              rawFindingLines.join('\n'),
-          };
-          if (sourceContextSection) {
-            retryExtraSections['Upstream Source Context'] = sourceContextSection;
-          }
-          if (sourceRefSnippetsSection) {
-            retryExtraSections['Upstream Source Reference Snippets'] = sourceRefSnippetsSection;
-          }
-
           const retryPrompt = await ctx.promptAssembler.assemble({
             role: 'resolver',
             resolverProfile: 'local',
-            jobDirectives: { [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n') },
+            jobDirectives: {
+              ...jobDirectives,
+              [`Stage ${stage} Work Package Gate Repair Retry`]: [
+                `Your edits for Work Package \`${pkg.id}\` (**${pkg.title}**) failed verification gate(s): ${failedNames || 'unknown'} (retry ${retryIdx + 1}/${maxGateRetries}).`,
+                `Fix the policy, build, lint, test${kind === 'audit' && !deferOracleToWaveEnd ? ', or oracle' : ''} errors in-place **while preserving the full architectural remediation described below** — never revert the audit/oracle fix or weaken assertions just to make verification green.`,
+              ].join('\n'),
+            },
             ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-            taskContext: { extraSections: retryExtraSections },
+            taskContext: { extraSections },
             diagnosticPack: {
-              attempt: retryIdx + 1,
+              attempt: cold ? attemptsUsed + retryIdx + 1 : retryIdx + 1,
               reason: `Stage ${stage} WP ${pkg.id} verification failure (${failedNames})`,
               commandOutput: gateErrorOutput || gatePack.summary,
               findings: gatePack.findings.map((f) => ({
@@ -319,28 +359,32 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
             prompt: retryPrompt,
             workspace: lease,
             readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
-            attempt: retryIdx + 1,
+            attempt: cold ? attemptsUsed + retryIdx + 1 : retryIdx + 1,
+            modelAttempt: packageAttempt + attemptsUsed + retryIdx,
             retryKind: 'localized-fix',
           });
-          if (!repaired.ok && (repaired.errorKind === 'cancelled' || ctx.signal?.aborted)) {
-            throw new Error(`Stage ${stage} remediation WP ${pkg.id} retry cancelled: ${repaired.error}`);
+          const retryDecision = disposition(repaired);
+          if (retryDecision === 'cancelled') {
+            throw new Error(`Stage ${stage} remediation WP ${pkg.id} retry cancelled`);
           }
-          if (repaired.ok || (repaired.errorKind === 'semantic' && repaired.output)) {
+          if (retryDecision === 'candidate') {
             const repairOut = repaired.ok ? repaired.output : repaired.output!;
             resolverSummary = repairOut.summary;
             resolverNotes = repairOut.notes;
             resolverUnresolved = [...repairOut.unresolvedFindingIds];
+            const previousTree = snap.treeOid;
             snap = await snapshotRepairCandidate(ctx, baseTree, lease, {
               ...lockfileOpts,
               findings: [...assignedFindings, ...retryVerifyFindings],
             });
-            if (snap.treeOid === baseTree) break;
+            if (snap.treeOid === baseTree || (cold && snap.treeOid === previousTree)) break;
             verifyCheck = await verifyTreeInLease(
               lease,
               snap.treeOid,
               snap.changedManifestPaths,
               pkg.id,
               `-retry${retryIdx + 1}`,
+              baseCommit,
             );
             if (ctx.signal?.aborted) {
               throw new Error(`Stage ${stage} remediation WP ${pkg.id} cancelled during retry gate verification`);
@@ -374,7 +418,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           };
         }
 
-        if (lease.cacheDir && ctx.languagePack.cacheSeed) {
+        if (batch.verification === undefined && lease.cacheDir && ctx.languagePack.cacheSeed) {
           await bestEffortCleanup(
             `promote Stage ${stage} worker cache seed`,
             () => ctx.worktreePool.promoteSeed(lease.cacheDir!, cacheKey, ctx.languagePack.cacheSeed!),

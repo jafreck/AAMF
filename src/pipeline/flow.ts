@@ -16,9 +16,9 @@ import { runStage4 } from './stages/stage4/index.js';
 import { runStage5 } from './stages/stage5/index.js';
 import { stageInput, type PipelineContext } from './runtime/context.js';
 import { parseStopBoundary, type Stage1Output, type StopBoundary } from './runtime/contracts.js';
-import { STAGE_NODE_IDS } from './stages/ids.js';
+import { STAGE_NODE_IDS } from '../spec/stage-ids.js';
 import { readIntegrationTip } from './convergence/helpers.js';
-export { STAGE_NODE_IDS } from './stages/ids.js';
+export { STAGE_NODE_IDS };
 
 export const DEFAULT_FLOW_ID = 'aamf-migration';
 

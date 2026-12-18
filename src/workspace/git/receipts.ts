@@ -10,7 +10,6 @@ import type { RunId } from '../../spec/ids.js';
 import {
   PromotionReceiptSchema,
   UnitCertificateSchema,
-  UnitWipStateSchema,
   type AuthoredDelta,
   type GateResult,
   type PromotionKind,
@@ -23,8 +22,6 @@ import {
 
 export const RECEIPT_BEGIN = '---AAMF-RECEIPT-BEGIN---';
 export const RECEIPT_END = '---AAMF-RECEIPT-END---';
-export const UNIT_WIP_BEGIN = '---AAMF-UNIT-WIP-BEGIN---';
-export const UNIT_WIP_END = '---AAMF-UNIT-WIP-END---';
 export const ZERO_OID_SHA1 = '0'.repeat(40);
 
 export function unitCertificateFromPublication(receipt: PromotionReceipt, commitOid: string): UnitCertificate | undefined {
@@ -94,6 +91,7 @@ export class ImmutableRefConflictError extends Error {
 }
 
 export interface FaultInjector {
+  afterUnitWipPin?: (point: { readonly commitOid: string; readonly generation: number }) => Promise<void> | void;
   afterSafePoint?: (point: SafePointRecord) => Promise<void> | void;
   afterUnitWip?: (point: { readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }) => Promise<void> | void;
   afterRecoveryIntent?: (ctx: { readonly id: string; readonly kind: 'rewind' | 'retry' }) => Promise<void> | void;
@@ -280,22 +278,6 @@ export function extractReceiptFromMessage(commitOid: string, message: string): P
   );
 }
 
-export function formatUnitWipCommitMessage(subject: string, state: UnitWipState): string {
-  const firstLine = subject.replace(/[\r\n]+/g, ' ').trim() || `aamf: unit-wip ${state.unitId}`;
-  return `${firstLine}\n\n${UNIT_WIP_BEGIN}\n${canonicalJson(state)}\n${UNIT_WIP_END}\n`;
-}
-
-export function extractUnitWipFromMessage(commitOid: string, message: string): UnitWipState {
-  return extractEmbeddedMarkerJson(
-    commitOid,
-    message,
-    UNIT_WIP_BEGIN,
-    UNIT_WIP_END,
-    'unit WIP',
-    UnitWipStateSchema,
-  );
-}
-
 export async function listReceiptsSinceOp(
   runGit: (args: readonly string[]) => Promise<string>,
   readReceipt: (commitOid: string) => Promise<PromotionReceipt>,
@@ -303,11 +285,28 @@ export async function listReceiptsSinceOp(
   toCommit: string,
 ): Promise<Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }>> {
   if (fromCommit === toCommit) return [];
-  const raw = (await runGit(['rev-list', '--reverse', `${fromCommit}..${toCommit}`])).trim();
-  if (raw.length === 0) return [];
+  const range = `${fromCommit}..${toCommit}`;
+  let raw: string;
+  try {
+    raw = await runGit(['log', '--reverse', '--no-notes', '--no-show-signature', '-z', '--format=%H%x00%B', range, '--']);
+  } catch (err) {
+    // Do not impose a new total-size limit on histories whose individual receipts fit.
+    if ((err as { code?: string }).code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw err;
+    const revs = (await runGit(['rev-list', '--reverse', range, '--'])).trim();
+    const entries = [];
+    for (const commitOid of revs ? revs.split('\n') : []) {
+      entries.push({ commitOid, receipt: await readReceipt(commitOid) });
+    }
+    return entries;
+  }
+  if (raw === '') return [];
+  const fields = raw.split('\0');
+  if (fields.pop() !== '' || fields.length % 2 !== 0) throw new Error('Malformed Git receipt log');
   const out: Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> = [];
-  for (const commitOid of raw.split('\n')) {
-    out.push({ commitOid, receipt: await readReceipt(commitOid) });
+  for (let i = 0; i < fields.length; i += 2) {
+    const commitOid = fields[i]!;
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commitOid)) throw new Error('Malformed commit OID in Git receipt log');
+    out.push({ commitOid, receipt: extractReceiptFromMessage(commitOid, fields[i + 1]!) });
   }
   return out;
 }

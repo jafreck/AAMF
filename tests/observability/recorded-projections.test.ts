@@ -341,7 +341,7 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
       spanId: verify, gateName: 'oracle', passed: false, findings: [],
     }]);
     ledger.endSpan(verify, { status: 'failed' });
-    const wave = span(4, 'stage4-wave', round);
+    const wave = span(4, 'stage4-wave', round, { clusterCount: 2 });
     const worker = span(4, 'stage4-wave-worker', wave, { clusterId: 'cluster', families: ['symbol'], targetUnits: ['u'], itemCount: 1 });
     const merge = span(4, 'stage4-wave-merge', wave);
     const result = {
@@ -357,8 +357,8 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
       id: 'candidate-build', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'candidate',
       spanId: merge, gateName: 'build', passed: true, findings: [],
     }]);
-    ledger.endSpan(merge, { status: 'ok', meta: { promotedCount: 1, outcomes: [{ clusterId: 'cluster', status: 'merged' }] } });
-    ledger.endSpan(wave, { status: 'ok' });
+    ledger.endSpan(merge, { status: 'failed' });
+    ledger.endSpan(wave, { status: 'failed' }); // The CAS succeeded before telemetry settlement.
       ledger.recordGateDisposition(0, {
         id: 'gate', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'tree', spanId: round,
         sourceGateId: 'gate-execution', decisionKind: 'deferral',
@@ -366,6 +366,20 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
       });
     ledger.endSpan(round, { status: 'ok' });
     ledger.endSpan(stage4, { status: 'ok' });
+    const resumedStage = span(4, 'stage');
+    const resumedWave = ledger.startSpan({
+      sessionId: 'owner', generation: 0, stage: 4, kind: 'stage4-wave', parentSpanId: resumedStage,
+      previousSpanId: wave, meta: { clusterCount: 2 },
+    });
+    const remaining = span(4, 'stage4-wave-worker', resumedWave, { clusterId: 'remaining', clusterIndex: 1 });
+    ledger.endSpan(remaining, { status: 'ok' });
+    const resumedMerge = span(4, 'stage4-wave-merge', resumedWave);
+    ledger.endSpan(resumedMerge, { status: 'ok', meta: { outcomes: [{ clusterId: 'remaining', status: 'merged' }] } });
+    ledger.endSpan(resumedWave, {
+      status: 'ok',
+      meta: { packages: [{ id: 'cluster', status: 'promoted' }, { id: 'remaining', status: 'promoted' }] },
+    });
+    ledger.endSpan(resumedStage, { status: 'ok' });
     ledger.recordSafePoint(0, {
       name: 'oracle', kind: 'stage', commitOid: 'commit', treeOid: 'tree', generation: 0,
       unitCerts: [], createdAt: '2026-01-01T00:00:00.000Z',
@@ -389,7 +403,13 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     expect(snapshot.stage4?.rounds).toMatchObject([{
       id: round, superseded: true, verificationIds: [verification, repairCheck], treeOid: 'tree', passed: false,
       gates: [{ id: 'gate-execution', deferred: false }, { id: 'candidate-build', deferred: false }, { id: 'gate', deferred: true }],
-      wave: { id: wave, workers: [{ invocationId: 'wave-dispatch', clusterId: 'cluster', status: 'merged' }] },
+      wave: {
+        id: resumedWave, clusterCount: 2, promotedCount: 2, runningCount: 0, mergeStatus: 'completed',
+        workers: [
+          { invocationId: 'wave-dispatch', clusterId: 'cluster', status: 'merged' },
+          { clusterId: 'remaining', status: 'merged' },
+        ],
+      },
     }]);
     expect(snapshot.stage5?.rounds).toMatchObject([{ id: audit, workPackageBatches: [{ id: batch, workPackages: [{ workPackageId: 'wp', status: 'failed' }] }] }]);
     const stage4Html = renderStage4PanelContentHtml(snapshot.stage4!, 4);

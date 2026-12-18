@@ -179,7 +179,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
               outputFiles: [],
               coverage: { checkedFiles: ['crates/core/src/core.rs', 'LICENSE.md'], checkedSymbols: ['core_fn'] },
               verdicts: [{
-                findingId: /`(routed-audit:[^`]+)`/.exec(req.prompt)?.[1],
+                findingId: /`(routed-audit:workspace:[^`]+)`/.exec(req.prompt)?.[1],
                 status: 'confirmed-fixed',
                 evidence: 'Verified upstream license in LICENSE.md',
               }],

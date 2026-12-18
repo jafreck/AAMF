@@ -22,9 +22,9 @@ import {
   enforcePositiveEvidence,
   findMatchingObligationWaiver,
   findingIdentityKey,
-  isBlockingFinding,
   uniqueFindingId,
 } from '../../../verification/index.js';
+import { isBlockingFinding } from '../../../policy/repair.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
 import { recordGateDispositionToLedger, runRecordedGate } from '../../../verification/workspace/ledger.js';
 import { runCadreFlowUnwrapped } from '../../convergence/helpers.js';
