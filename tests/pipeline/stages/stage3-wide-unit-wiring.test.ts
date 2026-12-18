@@ -1,11 +1,12 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { parseMigrationSpec } from '../../../src/spec/index.js';
+import { parseMigrationSpec, type GateFinding, type GateResult } from '../../../src/spec/index.js';
+import { matchesBaselineFailure } from '../../../src/pipeline/stages/stage3/task-wiring.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../../src/languages/index.js';
 import { AamfRuntime, sanitizeStepBLeafWiringDelta } from '../../../src/pipeline/index.js';
-import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, structuredGateFailure, writeTargetFile } from '../../helpers/stage3-harness.js';
 import { replayDependencyGraphCommand, replayWorkspaceDependencyGraph } from '../../helpers/dependency-graphs.js';
 import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 
@@ -216,6 +217,23 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
     } finally {
       ledger.close();
     }
+  });
+
+  it.concurrent('matches a baseline failure only by exact structured diagnostic identity', () => {
+    const failed = (...findings: GateFinding[]): GateResult => ({ gateName: 'g', tier: 1, passed: false, treeOid: 't', durationMs: 0, findings });
+    const diag = (id: string, overrides: Partial<GateFinding> = {}): GateFinding => ({
+      id, severity: 'critical', category: 'E0425', message: 'cannot find value `x`', filePath: 'crates/u/src/lib.rs', line: 3, ...overrides,
+    });
+    const baseline = failed(diag('base:1'), diag('base:2', { filePath: 'crates/u/src/spine.rs' }));
+
+    expect(matchesBaselineFailure(failed(diag('cand:1')), baseline)).toBe(true);
+    expect(matchesBaselineFailure(failed(diag('cand:1', { line: 9 })), baseline)).toBe(false);
+    expect(matchesBaselineFailure(failed(diag('cand:1', { category: 'E0308' })), baseline)).toBe(false);
+    expect(matchesBaselineFailure(failed(diag('cand:1', { message: 'mismatched types' })), baseline)).toBe(false);
+    expect(matchesBaselineFailure(failed(diag('cand:1'), diag('cand:2', { line: 9 })), baseline)).toBe(false);
+    const opaque = diag('cmd', { filePath: undefined, line: undefined, message: 'build exited 1' });
+    expect(matchesBaselineFailure(failed(opaque), failed(opaque))).toBe(false);
+    expect(matchesBaselineFailure(failed(diag('cand:1')), { ...baseline, passed: true })).toBe(false);
   });
 
   it.concurrent('sanitizeStepBLeafWiringDelta strips exports, scopes modules to owned existing files, skips TS/JS modules, and preserves manifestDeps', () => {
@@ -694,7 +712,7 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
           if (poisonArmed && req.command.includes('mock-unit-build') && req.cwd.includes('leaf-')) {
             const cargo = await readFile(join(req.cwd, 'crates/engine/Cargo.toml'), 'utf-8').catch(() => '');
             if (cargo.includes('poisoned-dep')) {
-              return { exitCode: 1, stdout: '', stderr: 'error[E0252]: pre-existing host wiring failure', durationMs: 2, timedOut: false };
+              return structuredGateFailure({ id: 'E0252', category: 'E0252', filePath: 'crates/engine/Cargo.toml', message: 'pre-existing host wiring failure' });
             }
           }
           return undefined;

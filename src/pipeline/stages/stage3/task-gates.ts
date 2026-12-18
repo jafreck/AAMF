@@ -16,6 +16,7 @@ import {
   GateRunner,
   bindGate,
   buildDiagnosticPack,
+  deferUnverifiedSymbolCoverage,
   recordGateResultsToLedger,
   symbolCoverageGate,
   type BoundGateStep,
@@ -29,6 +30,7 @@ import { withCandidateVerificationTree } from './shared.js';
 import type { RunTaskOnBranchInput, TaskAttemptState, TaskSourceContext } from './task-context.js';
 import {
   diagnosticPaths,
+  matchesBaselineFailure,
   probeFailedTaskTest,
   probeUnitBaseline,
   sanitizeStepBLeafWiringDelta,
@@ -211,7 +213,6 @@ export async function runTaskDeterministicGates(params: {
       {
         treeOid: candidateTreeOid,
         assignedSymbols: task.symbolNames,
-        mappedSymbols: new Set(task.symbolNames),
         waivers: policy.waivers,
         allowEmptyAssigned: task.symbolNames.length === 0,
       },
@@ -241,7 +242,7 @@ export async function runTaskDeterministicGates(params: {
   };
   const summary = await runRecordedGateExecution(ctx, generation, recordedScope,
     () => runner.runAll(candidateTreeOid, steps.map((step) => withCandidateVerificationTree(step, verificationTreeOid))));
-  const allResults: GateResult[] = [...summary.results];
+  const allResults: GateResult[] = summary.results.map(deferUnverifiedSymbolCoverage);
 
   const failedTestIdx = allResults.findIndex((r) => !r.passed && r.gateName === `task-test:${task.id}`);
   if (failedTestIdx >= 0 && test) {
@@ -301,13 +302,10 @@ export async function runTaskDeterministicGates(params: {
       verificationTreeOid = candidateTreeOid;
     }
     verificationTreeOid = await prepareVerificationTree(ctx, checkout, verificationTreeOid);
-    const lintPaths = diagnosticPaths(remainingFailedResults[0]!);
-    const baselineLintPaths = diagnosticPaths(lintProbe);
     if (
-      !lintProbe.passed
-      && !ctx.signal?.aborted
+      !ctx.signal?.aborted
       && !lintProbe.evidence?.['timedOut']
-      && (lintPaths.length === 0 || baselineLintPaths.length === 0 || lintPaths.some((path) => baselineLintPaths.includes(path)))
+      && matchesBaselineFailure(remainingFailedResults[0]!, lintProbe)
     ) {
       ctx.logger.info(
         `Step B leaf "${task.id}" deferred task-lint to Unit Gate due to pre-existing sibling/spine lint debt on base tree ${state.checkpointTreeOid.slice(0, 12)}`,
@@ -351,7 +349,6 @@ export async function runTaskDeterministicGates(params: {
 
   if (failDecision.shouldProbeBaselineBuild) {
     const failedBuild = remainingFailedResults.find((r) => r.gateName === `task-build:${task.id}`);
-    const failurePaths = failedBuild ? diagnosticPaths(failedBuild) : [];
     const probeGate = verification.command({
       ...common, kind: 'build', name: `base-wiring-probe:${task.id}`, treeOid: state.checkpointTreeOid,
     })!;
@@ -367,12 +364,8 @@ export async function runTaskDeterministicGates(params: {
       step: probeGate,
     }));
     const probePaths = diagnosticPaths(probeResult);
-    if (
-      !probeResult.passed
-      && !probeResult.evidence?.['timedOut']
-      && (failurePaths.length === 0 || probePaths.length === 0 || failurePaths.some((path) => probePaths.includes(path)))
-    ) {
-      if (input.onBaselineRepair && probePaths.length > 0) {
+    if (failedBuild && !probeResult.evidence?.['timedOut'] && matchesBaselineFailure(failedBuild, probeResult)) {
+      if (input.onBaselineRepair) {
         const repaired = await input.onBaselineRepair(key, probeResult, probePaths);
         if (repaired && repaired !== state.checkpointTreeOid) {
           state.lastValidAttemptTreeOid = await overlayScopedDelta(

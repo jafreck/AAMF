@@ -608,6 +608,11 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       'RUSTFLAGS="-D warnings" cargo build --workspace --offline && RUST_LOG=info cargo test --offline -- --nocapture',
     );
     expect(applyOfflineVerifyFlag('rust', 'cargo test --offline', true)).toBe('cargo test --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo +stable -q --color always test -p core', true))
+      .toBe('cargo +stable -q --color always test -p core --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo --locked -Z unstable-options build', true))
+      .toBe('cargo --locked -Z unstable-options build --offline');
+    expect(applyOfflineVerifyFlag('rust', 'cargo run -- test', true)).toBe('cargo run -- test');
     expect(applyOfflineVerifyFlag('go', 'go test ./...', true)).toBe('go test ./...');
   });
 

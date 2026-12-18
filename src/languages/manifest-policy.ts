@@ -23,7 +23,7 @@ export function readManifestDependencyEvidence(
     ?? (base === 'pom.xml' ? mavenManifest : undefined)
     ?? (base === 'go.work' ? goWorkspaceManifest : undefined)
     ?? (msbuildProjects.has(extension) ? msbuildManifest : undefined);
-  if (format?.dependencyEvidence) return format.dependencyEvidence(content);
+  if (format?.read) return format.read(content).dependencies;
   if (base === 'tsconfig.json' || extension === '.sln' || base === 'go.work.sum'
     || generatedLockfileNames(pack).some((name) => name.toLowerCase() === base)) {
     return { status: 'not-applicable' };

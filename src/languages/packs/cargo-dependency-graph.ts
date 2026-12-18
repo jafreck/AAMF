@@ -1,6 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { basename, isAbsolute, relative, sep } from 'node:path';
-import { parse as parseToml } from '@iarna/toml';
+import { parse as parseToml } from 'smol-toml';
 import { z } from 'zod';
 import { findCargoSubcommand, parseSimpleShellCommand } from '../lint-policy.js';
 import type { LanguageDependencyGraphProvider, ResolvedDependencyNode } from '../types.js';

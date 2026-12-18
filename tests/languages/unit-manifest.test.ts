@@ -1,9 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   isShellSafePackageName,
-  parseCargoPackageName,
-  parsePackageJsonName,
-  parsePyprojectPackageName,
+  readUnitManifestPackageName,
   resolveTargetLanguagePack,
   type LanguagePackOverrides,
   type UnitManifestReader,
@@ -16,6 +14,12 @@ function createMemoryReader(files: Record<string, string>): UnitManifestReader {
     },
   };
 }
+
+const manifestName = (language: string, file: string) => (content: string) =>
+  readUnitManifestPackageName(resolveTargetLanguagePack(language), createMemoryReader({ [file]: content }));
+const parseCargoPackageName = manifestName('rust', 'Cargo.toml');
+const parsePackageJsonName = manifestName('typescript', 'package.json');
+const parsePyprojectPackageName = manifestName('python', 'pyproject.toml');
 
 describe('isShellSafePackageName', () => {
   it('accepts valid unscoped and scoped package names', () => {
@@ -61,13 +65,13 @@ describe('isShellSafePackageName', () => {
   });
 });
 
-describe('parseCargoPackageName', () => {
-  it('parses double-quoted and single-quoted [package].name with optional inline comments and CRLF', () => {
-    expect(parseCargoPackageName('[package]\nname = "sqlite-core"\nversion = "0.1.0"\n')).toBe('sqlite-core');
-    expect(parseCargoPackageName('[package] # crate header\r\nname = \'core_pkg\' # inline comment\r\n')).toBe('core_pkg');
+describe('parseCargoPackageName', async () => {
+  it('parses double-quoted and single-quoted [package].name with optional inline comments and CRLF', async () => {
+    expect(await parseCargoPackageName('[package]\nname = "sqlite-core"\nversion = "0.1.0"\n')).toBe('sqlite-core');
+    expect(await parseCargoPackageName('[package] # crate header\r\nname = \'core_pkg\' # inline comment\r\n')).toBe('core_pkg');
   });
 
-  it('ignores [lib], [[bin]], [workspace.package], [package.metadata], and [dependencies] name entries', () => {
+  it('ignores [lib], [[bin]], [workspace.package], [package.metadata], and [dependencies] name entries', async () => {
     const libBeforePackage = `
 [lib]
 name = "sqlite_core"
@@ -76,7 +80,7 @@ name = "sqlite_core"
 name = "core"
 version = "0.1.0"
 `;
-    expect(parseCargoPackageName(libBeforePackage)).toBe('core');
+    expect(await parseCargoPackageName(libBeforePackage)).toBe('core');
 
     const libAfterPackage = `
 [package]
@@ -89,7 +93,7 @@ name = "sqlite_core"
 [[bin]]
 name = "sqlite-cli"
 `;
-    expect(parseCargoPackageName(libAfterPackage)).toBe('core');
+    expect(await parseCargoPackageName(libAfterPackage)).toBe('core');
 
     const noPackageName = `
 [workspace.package]
@@ -113,10 +117,10 @@ name = "my-bin"
 [dependencies]
 name = "dep-name"
 `;
-    expect(parseCargoPackageName(noPackageName)).toBeUndefined();
+    expect(await parseCargoPackageName(noPackageName)).toBeUndefined();
   });
 
-  it('ignores section headers and spoofed names inside multi-line TOML basic and literal strings', () => {
+  it('ignores section headers and spoofed names inside multi-line TOML basic and literal strings', async () => {
     const wipInBasicDescription = `
 [package]
 description = """
@@ -124,7 +128,7 @@ description = """
 """
 name = "real-pkg"
 `;
-    expect(parseCargoPackageName(wipInBasicDescription)).toBe('real-pkg');
+    expect(await parseCargoPackageName(wipInBasicDescription)).toBe('real-pkg');
 
     const wipInLiteralDescription = `
 [package]
@@ -133,7 +137,7 @@ description = '''
 '''
 name = "real-pkg"
 `;
-    expect(parseCargoPackageName(wipInLiteralDescription)).toBe('real-pkg');
+    expect(await parseCargoPackageName(wipInLiteralDescription)).toBe('real-pkg');
 
     const spoofedBasicInEarlierTable = `
 [workspace.metadata]
@@ -146,7 +150,7 @@ name = "spoofed"
 [package]
 name = "real-pkg"
 `;
-    expect(parseCargoPackageName(spoofedBasicInEarlierTable)).toBe('real-pkg');
+    expect(await parseCargoPackageName(spoofedBasicInEarlierTable)).toBe('real-pkg');
 
     const spoofedLiteralInEarlierTable = `
 [workspace.metadata]
@@ -158,7 +162,7 @@ name = "spoofed"
 [package]
 name = "real-pkg"
 `;
-    expect(parseCargoPackageName(spoofedLiteralInEarlierTable)).toBe('real-pkg');
+    expect(await parseCargoPackageName(spoofedLiteralInEarlierTable)).toBe('real-pkg');
 
     const singleLineQuotesAndComments = `
 [package]
@@ -168,7 +172,7 @@ note3 = "escaped \\"\\"\\"" # """ comment
 note4 = """inline""" # ''' comment
 name = "real-pkg"
 `;
-    expect(parseCargoPackageName(singleLineQuotesAndComments)).toBe('real-pkg');
+    expect(await parseCargoPackageName(singleLineQuotesAndComments)).toBe('real-pkg');
 
     const extraTrailingQuotes = `
 [package]
@@ -178,37 +182,44 @@ note2 = '''
 ends with five single quotes'''''
 name = "real-pkg"
 `;
-    expect(parseCargoPackageName(extraTrailingQuotes)).toBe('real-pkg');
+    expect(await parseCargoPackageName(extraTrailingQuotes)).toBe('real-pkg');
   });
 
-  it('rejects invalid or shell-unsafe Cargo package names', () => {
-    expect(parseCargoPackageName('[package]\nname = "123-starts-with-digit"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "bad; rm -rf /"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "bad$(whoami)"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "has spaces"\n')).toBeUndefined();
-    expect(parseCargoPackageName('[package]\nname = "escaped\\"quote"\n')).toBeUndefined();
+  it('reads quoted, dotted, and spaced TOML keys structurally', async () => {
+    expect(await parseCargoPackageName('[package]\n"name" = "quoted"\n')).toBe('quoted');
+    expect(await parseCargoPackageName('package.name = "dotted"\n')).toBe('dotted');
+    expect(await parseCargoPackageName('[ package ]\nname = "spaced"\n')).toBe('spaced');
+    expect(await parsePyprojectPackageName('project = { name = "inline-py" }\n')).toBe('inline-py');
+  });
+
+  it('rejects invalid or shell-unsafe Cargo package names', async () => {
+    expect(await parseCargoPackageName('[package]\nname = "123-starts-with-digit"\n')).toBeUndefined();
+    expect(await parseCargoPackageName('[package]\nname = "bad; rm -rf /"\n')).toBeUndefined();
+    expect(await parseCargoPackageName('[package]\nname = "bad$(whoami)"\n')).toBeUndefined();
+    expect(await parseCargoPackageName('[package]\nname = "has spaces"\n')).toBeUndefined();
+    expect(await parseCargoPackageName('[package]\nname = "escaped\\"quote"\n')).toBeUndefined();
   });
 });
 
-describe('parsePackageJsonName', () => {
-  it('parses scoped and unscoped package names and rejects invalid JSON or unsafe names', () => {
-    expect(parsePackageJsonName('{"name": "@proj/core", "version": "1.0.0"}')).toBe('@proj/core');
-    expect(parsePackageJsonName('{"name": "my-pkg"}')).toBe('my-pkg');
-    expect(parsePackageJsonName('{invalid json')).toBeUndefined();
-    expect(parsePackageJsonName('["not-an-object"]')).toBeUndefined();
-    expect(parsePackageJsonName('{"name": "bad; echo pwn"}')).toBeUndefined();
-    expect(parsePackageJsonName('{"version": "1.0.0"}')).toBeUndefined();
+describe('parsePackageJsonName', async () => {
+  it('parses scoped and unscoped package names and rejects invalid JSON or unsafe names', async () => {
+    expect(await parsePackageJsonName('{"name": "@proj/core", "version": "1.0.0"}')).toBe('@proj/core');
+    expect(await parsePackageJsonName('{"name": "my-pkg"}')).toBe('my-pkg');
+    expect(await parsePackageJsonName('{invalid json')).toBeUndefined();
+    expect(await parsePackageJsonName('["not-an-object"]')).toBeUndefined();
+    expect(await parsePackageJsonName('{"name": "bad; echo pwn"}')).toBeUndefined();
+    expect(await parsePackageJsonName('{"version": "1.0.0"}')).toBeUndefined();
   });
 
-  it('rejects CLI-flag-like names and dot path segments', () => {
+  it('rejects CLI-flag-like names and dot path segments', async () => {
     for (const unsafe of ['--ignore-scripts', '-w', '.', '..', 'foo..bar', '@../pkg', '@scope/..', '@scope/-flag']) {
-      expect(parsePackageJsonName(JSON.stringify({ name: unsafe }))).toBeUndefined();
+      expect(await parsePackageJsonName(JSON.stringify({ name: unsafe }))).toBeUndefined();
     }
   });
 });
 
-describe('parsePyprojectPackageName', () => {
-  it('parses PEP 621 [project].name and ignores other TOML tables and multiline strings', () => {
+describe('parsePyprojectPackageName', async () => {
+  it('parses PEP 621 [project].name and ignores other TOML tables and multiline strings', async () => {
     const content = `
 [build-system]
 requires = ["setuptools>=68"]
@@ -227,54 +238,42 @@ version = "0.1.0"
 [project.urls]
 name = "ignored-url-name"
 `;
-    expect(parsePyprojectPackageName(content)).toBe('sqlite-core');
-    expect(parsePyprojectPackageName('[project]\nname = "zope.interface"\n')).toBe('zope.interface');
-    expect(parsePyprojectPackageName('[project]\nname = "a"\n')).toBe('a');
+    expect(await parsePyprojectPackageName(content)).toBe('sqlite-core');
+    expect(await parsePyprojectPackageName('[project]\nname = "zope.interface"\n')).toBe('zope.interface');
+    expect(await parsePyprojectPackageName('[project]\nname = "a"\n')).toBe('a');
   });
 
-  it('rejects invalid or shell-unsafe Python package names', () => {
+  it('rejects invalid or shell-unsafe Python package names', async () => {
     for (const unsafe of ['-flag', '.hidden', 'foo..bar', 'bad; rm -rf /', 'trailing-']) {
-      expect(parsePyprojectPackageName(`[project]\nname = "${unsafe}"\n`)).toBeUndefined();
+      expect(await parsePyprojectPackageName(`[project]\nname = "${unsafe}"\n`)).toBeUndefined();
     }
   });
 });
 
-describe('LanguagePack resolveUnitPackageName wiring', () => {
-  it('wires built-in resolvers for rust, typescript, javascript, and python (including aliases)', async () => {
-    const rustPack = resolveTargetLanguagePack('rs');
-    expect(rustPack.resolveUnitPackageName).toBeDefined();
-    expect(await rustPack.resolveUnitPackageName!(createMemoryReader({
+describe('readUnitManifestPackageName', () => {
+  it('reads package names through each pack manifest format, including aliases', async () => {
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('rs'), createMemoryReader({
       'Cargo.toml': '[package]\nname = "demo-rs"\n',
     }))).toBe('demo-rs');
-    expect(await rustPack.resolveUnitPackageName!(createMemoryReader({}))).toBeUndefined();
-
-    const tsPack = resolveTargetLanguagePack('ts');
-    expect(tsPack.resolveUnitPackageName).toBeDefined();
-    expect(await tsPack.resolveUnitPackageName!(createMemoryReader({
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('ts'), createMemoryReader({
       'package.json': '{"name":"@demo/ts"}',
     }))).toBe('@demo/ts');
-
-    const jsPack = resolveTargetLanguagePack('js');
-    expect(jsPack.resolveUnitPackageName).toBeDefined();
-    expect(await jsPack.resolveUnitPackageName!(createMemoryReader({
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('js'), createMemoryReader({
       'package.json': '{"name":"demo-js"}',
     }))).toBe('demo-js');
-    expect(await jsPack.resolveUnitPackageName!(createMemoryReader({}))).toBeUndefined();
-
-    const pyPack = resolveTargetLanguagePack('py');
-    expect(pyPack.resolveUnitPackageName).toBeDefined();
-    expect(await pyPack.resolveUnitPackageName!(createMemoryReader({
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('py'), createMemoryReader({
       'pyproject.toml': '[project]\nname = "demo-py"\n',
     }))).toBe('demo-py');
-    expect(await pyPack.resolveUnitPackageName!(createMemoryReader({}))).toBeUndefined();
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('rs'), createMemoryReader({}))).toBeUndefined();
   });
 
-  it('leaves resolveUnitPackageName undefined for packs without manifest package-name resolvers', () => {
+  it('resolves nothing for packs without package-name manifests', async () => {
     const customPacks: LanguagePackOverrides = {
       nim: { sourceExtension: '.nim', manifestNames: ['project.nimble'] },
     };
-    expect(resolveTargetLanguagePack('go').resolveUnitPackageName).toBeUndefined();
-    expect(resolveTargetLanguagePack('nim', customPacks).resolveUnitPackageName).toBeUndefined();
-    expect(resolveTargetLanguagePack('unknown-lang').resolveUnitPackageName).toBeUndefined();
+    const reader = createMemoryReader({ 'go.mod': 'module example.com/demo\n', 'project.nimble': 'name = "x"' });
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('go'), reader)).toBeUndefined();
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('nim', customPacks), reader)).toBeUndefined();
+    expect(await readUnitManifestPackageName(resolveTargetLanguagePack('unknown-lang'), reader)).toBeUndefined();
   });
 });
