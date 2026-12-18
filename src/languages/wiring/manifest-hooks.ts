@@ -1,6 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Logger } from '../../logging/logger.js';
+import { parseTomlManifest } from '../manifest-formats.js';
 import type { ManifestWiringInput } from '../types.js';
 
 const CARGO_DEP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -203,27 +204,14 @@ function parseTomlInlineTable(raw: string): Map<string, TomlInlineValue> | undef
   return fields;
 }
 
-function extractCargoDependenciesSection(cargo: string): string {
-  const lines = cargo.split(/\r?\n/);
-  const sectionLines: string[] = [];
-  let inDeps = false;
-  for (const line of lines) {
-    if (/^[ \t]*\[dependencies\][ \t]*(?:#.*)?$/.test(line)) {
-      inDeps = true;
-      continue;
-    }
-    if (inDeps) {
-      if (/^[ \t]*\[/.test(line)) {
-        inDeps = false;
-        continue;
-      }
-      sectionLines.push(line);
-    }
-  }
-  return sectionLines.join('\n');
+function tomlTableKeys(doc: Record<string, unknown>, table: string): ReadonlySet<string> {
+  const scope = doc[table];
+  return new Set(scope && typeof scope === 'object' && !Array.isArray(scope) ? Object.keys(scope) : []);
 }
 
-function mergeCargoFeatures(cargo: string, entries: Readonly<Record<string, unknown>>, logger?: Logger): string {
+function mergeCargoFeatures(
+  cargo: string, declaredFeatures: ReadonlySet<string>, entries: Readonly<Record<string, unknown>>, logger?: Logger,
+): string {
   if (Object.keys(entries).length === 0) return cargo;
   if (!entries['features'] || typeof entries['features'] !== 'object' || Array.isArray(entries['features'])) {
     logger?.warn('Manifest wiring (rust): only a features object is supported');
@@ -238,9 +226,7 @@ function mergeCargoFeatures(cargo: string, entries: Readonly<Record<string, unkn
       logger?.warn(`Manifest wiring (rust): invalid feature "${name}"`);
       continue;
     }
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const section = cargo.match(/^[ \t]*\[features\][ \t]*(?:#[^\r\n]*)?\r?\n([\s\S]*?)(?=^[ \t]*\[|$(?![\s\S]))/m)?.[1] ?? '';
-    if (new RegExp(`^[ \\t]*["']?${escaped}["']?[ \\t]*=`, 'm').test(section)) continue;
+    if (declaredFeatures.has(name)) continue;
     additions.push(`${name} = [${values.map((v) => JSON.stringify(v)).join(', ')}]`);
   }
   if (additions.length === 0) return cargo;
@@ -257,11 +243,13 @@ export async function mergeCargoManifestWiring(input: ManifestWiringInput): Prom
   const cargoPath = join(unitRoot, 'Cargo.toml');
   try {
     const original = await readFile(cargoPath, 'utf-8');
-    let cargo = original;
-    if (Object.keys(dependencies).length > 0 && !CARGO_DEPS_HEADER_RE.test(cargo)) {
-      cargo = `${cargo.trimEnd()}\n\n[dependencies]\n`;
+    const doc = parseTomlManifest(original);
+    if (!doc) {
+      logger?.warn('Manifest wiring (rust): skipping Cargo.toml with invalid TOML syntax');
+      return;
     }
-    const depsSection = extractCargoDependenciesSection(cargo);
+    const declaredDependencies = tomlTableKeys(doc, 'dependencies');
+    let cargo = original;
     const disallowedCargoNames = disallowedWorkspaceDepNames
       ? new Set(disallowedWorkspaceDepNames.map(normalizeCargoDepName))
       : undefined;
@@ -282,12 +270,7 @@ export async function mergeCargoManifestWiring(input: ManifestWiringInput): Prom
         continue;
       }
 
-      const esc = dep.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const inDepsSectionRe = new RegExp(`^[ \\t]*["']?${esc}["']?[ \\t]*(?:=|\\.)`, 'm');
-      const subtableRe = new RegExp(`^[ \\t]*\\[dependencies\\.["']?${esc}["']?(?:\\]|\\.)`, 'm');
-      if (inDepsSectionRe.test(depsSection) || subtableRe.test(cargo)) {
-        continue;
-      }
+      if (declaredDependencies.has(dep)) continue;
 
       if (trimmed.startsWith('{')) {
         const parsed = parseTomlInlineTable(trimmed);
@@ -350,10 +333,17 @@ export async function mergeCargoManifestWiring(input: ManifestWiringInput): Prom
       }
     }
     if (additions.length > 0) {
-      cargo = cargo.replace(CARGO_DEPS_HEADER_RE, (match) => `${match}\n${additions.join('\n')}`);
+      cargo = CARGO_DEPS_HEADER_RE.test(cargo)
+        ? cargo.replace(CARGO_DEPS_HEADER_RE, (match) => `${match}\n${additions.join('\n')}`)
+        : `${cargo.trimEnd()}\n\n[dependencies]\n${additions.join('\n')}\n`;
     }
-    const next = mergeCargoFeatures(additions.length > 0 ? cargo : original, entries, logger);
-    if (next !== original) await writeFile(cargoPath, next, 'utf-8');
+    const next = mergeCargoFeatures(cargo, tomlTableKeys(doc, 'features'), entries, logger);
+    if (next === original) return;
+    if (!parseTomlManifest(next)) {
+      logger?.warn('Manifest wiring (rust): Cargo.toml layout cannot be extended structurally; skipping manifest wiring');
+      return;
+    }
+    await writeFile(cargoPath, next, 'utf-8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { parse as parseToml } from '@iarna/toml';
+import { parse as parseToml } from 'smol-toml';
 import { readManifestDependencyEvidence, resolveLocalManifestDependency } from '../../src/languages/manifest-policy.js';
 import type { SandboxExecRequest, SandboxExecResult } from '../../src/spec/contracts.js';
 

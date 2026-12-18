@@ -40,7 +40,13 @@ export interface LanguagePromptHints {
 export interface LanguageManifestFormat {
   readonly name: string;
   readonly generatedLockfiles?: readonly string[];
-  readonly dependencyEvidence?: (content: string) => ManifestDependencyEvidence;
+  /** Structurally parse the manifest once, yielding its declared package name and dependencies. */
+  readonly read?: (content: string) => ManifestReading;
+}
+
+export interface ManifestReading {
+  readonly packageName?: string;
+  readonly dependencies: ManifestDependencyEvidence;
 }
 
 export type ManifestDependencyEvidence =
@@ -236,14 +242,6 @@ export interface UnitManifestReader {
 }
 
 /**
- * Language-specific resolver that extracts a compilation unit's package name
- * from manifest files inside the unit's directory.
- */
-export type LanguageUnitPackageNameFn = (
-  reader: UnitManifestReader,
-) => Promise<string | undefined>;
-
-/**
  * Language-specific hook that relaxes dead-code lint diagnostics in `command`
  * while compilation units are still incomplete during bottom-up migration.
  * Returns `undefined` when `command` is unrecognized, unsafe to rewrite, or
@@ -415,7 +413,6 @@ export interface LanguagePackMetadata {
 export interface LanguagePack extends LanguagePackMetadata {
   readonly scaffold?: LanguageScaffoldFn;
   readonly syncModuleTree?: LanguageModuleSyncFn;
-  readonly resolveUnitPackageName?: LanguageUnitPackageNameFn;
   readonly relaxDeadCodeLintCommand?: LanguageRelaxDeadCodeLintFn;
   readonly scopeUnitLintCommand?: LanguageScopeUnitLintFn;
   readonly mergeBarrelWiring?: LanguageBarrelWiringMergeFn;
