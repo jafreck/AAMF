@@ -30,7 +30,7 @@ import { formatErrorMessage, requireWorkspaceRestore } from '../../../util/error
 import {
   buildUnitStructuralGuidance,
   normPath,
-  readTargetApiSignaturesForPrefixes,
+  readTargetContextForPrefixes,
 } from './shared.js';
 
 export class StepBDrainStopError extends Error {
@@ -323,9 +323,9 @@ export async function assembleImplementerPrompt(
     attemptExtraSections['Prior Attempt Materialized'] =
       `Your previous failed attempt's files (${state.priorAttemptFiles.join(', ')}) are already materialized in the worktree. Edit them directly in-place to resolve the DiagnosticPack findings instead of rewriting from scratch.`;
   }
-  let unitInternalSigs: string | undefined;
+  let unitTargetContext: string | undefined;
   try {
-    unitInternalSigs = await readTargetApiSignaturesForPrefixes(
+    unitTargetContext = await readTargetContextForPrefixes(
       ctx,
       state.checkpointTreeOid,
       [unit.targetPath],
@@ -337,11 +337,11 @@ export async function assembleImplementerPrompt(
     );
   } catch (sigErr) {
     ctx.logger.debug(
-      `Optional unit internal API signature extraction failed for task "${task.id}": ${formatErrorMessage(sigErr)}`,
+      `Could not read optional target context for task "${task.id}": ${formatErrorMessage(sigErr)}`,
     );
   }
-  if (unitInternalSigs) {
-    attemptExtraSections['Live Compiled Unit Spine & Sibling APIs'] = unitInternalSigs;
+  if (unitTargetContext) {
+    attemptExtraSections['Unit Spine & Sibling Target Context'] = unitTargetContext;
   }
 
   return ctx.promptAssembler.assemble({

@@ -27,6 +27,8 @@ import {
 } from './chaos-pipeline-harness.js';
 import { createKeyedFakeWorkspace } from './fake-git-workspace.js';
 import { newMemoryWorkspaceRoot } from './memory-workspace-fs.js';
+import { replayDependencyGraphCommand, replayWorkspaceDependencyGraph } from './dependency-graphs.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from './source-policy.js';
 
 export { writeTargetFile, type AgentHandlerContext, type AgentHandlerResponse };
 
@@ -269,7 +271,7 @@ export function createStage45Harness(scratchSubdir: string) {
         target: {
           outputPath: targetDir,
           language: 'rust',
-          commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+          commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', dependencyGraph: replayDependencyGraphCommand },
         },
         ...(options.withOracle !== false
           ? { oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' } }
@@ -281,7 +283,7 @@ export function createStage45Harness(scratchSubdir: string) {
           ...(options.maxFinalRetries !== undefined ? { maxFinalRetries: options.maxFinalRetries } : {}),
           stage4ParallelWidth: options.stage4ParallelWidth ?? 1,
         },
-        ...(options.policy ? { policy: options.policy } : {}),
+        policy: { sourcePolicyCommand: replaySourcePolicyCommand, ...options.policy },
         agents: {
           runtime: 'replay',
           concurrency: options.concurrency ?? Math.max(2, options.stage4ParallelWidth ?? 1),
@@ -326,7 +328,8 @@ export function createStage45Harness(scratchSubdir: string) {
       return new AamfRuntime(makeSpec(), {
         ...fakeWs.runtimeOptions,
         runId: `run-${options.label}`,
-        sandbox: createMockSandbox(handler, onOfflineExec),
+        sandbox: createMockSandbox(handler, async (req) =>
+          replaySourcePolicy(req) ?? await onOfflineExec?.(req) ?? await replayWorkspaceDependencyGraph(req, units.map(unit => unit.targetPath))),
         backend: new MockBackendAdapter(),
         sourceIndexService,
         ...(extraOpts?.logger ? { logger: extraOpts.logger } : {}),

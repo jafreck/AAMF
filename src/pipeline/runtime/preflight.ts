@@ -321,6 +321,8 @@ export async function runPreflight(
     ['build', spec.target.commands.build],
     ['test', spec.target.commands.test],
     ['lint', spec.target.commands.lint],
+    ['source-policy', spec.policy.sourcePolicyCommand],
+    ['dependency-graph', spec.target.commands.dependencyGraph],
   ] as const;
 
   const missingBins: string[] = [];
@@ -357,6 +359,24 @@ export async function runPreflight(
           ? `Target toolchain (${pack.id}) verified: ${verifiedBins.join(', ')}`
           : `Target language pack (${pack.id}) resolved (no build/test commands configured)`,
       details: { languagePack: pack.id, verifiedBins },
+    });
+  }
+
+  if (!spec.policy.sourcePolicyCommand) {
+    checks.push({
+      name: 'source-policy-evidence',
+      ok: true,
+      severity: 'warning',
+      message: 'No policy.sourcePolicyCommand configured. Certification requires analyzer coverage or an explicit source-policy-unavailable waiver for each unavailable rule.',
+    });
+  }
+  if ((!spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length > 0)
+    && !spec.target.commands.dependencyGraph && !pack.dependencyGraphProvider) {
+    checks.push({
+      name: 'resolved-dependency-evidence',
+      ok: true,
+      severity: 'warning',
+      message: 'This pack has no resolved dependency provider. Certification requires target.commands.dependencyGraph or an explicit resolved-dependencies waiver.',
     });
   }
 

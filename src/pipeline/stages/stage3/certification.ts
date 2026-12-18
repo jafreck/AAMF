@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
@@ -15,19 +15,19 @@ import {
 } from '../../../spec/index.js';
 import {
   GateRunner,
-  bindGate,
   extractChangedDiffInfo,
-  stubAndFfiPolicyGate,
   type BoundGateStep,
   withVerificationTree,
 } from '../../../verification/index.js';
 import { auditorOutputToGateResult } from '../../../verification/workspace/diagnostics.js';
+import { bindResolvedDependencyGate } from '../../../verification/resolved-dependencies.js';
+import { bindSourcePolicyGate } from '../../../verification/source-policy.js';
 import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
 import { withPreparedVerificationTree } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
-import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
+import { isPathInsidePrefix } from '../../../workspace/paths.js';
+import { verificationProfileId } from '../../convergence/helpers.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
-import { candidateTextReadOptions } from './shared.js';
 import {
   NON_CODE_AUDIT_CATEGORIES,
   runShardedUnitAuditSweep,
@@ -80,14 +80,6 @@ async function runUnitDeterministicGatesImpl(
   const unitPkg = await verification.resolvePackageName(unit, worktreePath, (p) => candidate.readUnitFile(unit.targetPath, p));
   const manifests = await candidate.readManifests(ctx.languagePack);
 
-  const entries = await candidate.entries();
-  const unitFilePaths = [...entries.keys()].filter((p) =>
-    matchPathToCompilationUnit(p, ctx.frozenPlan?.units ?? [unit])?.id === unit.id);
-  const unitFiles = (await Promise.all(unitFilePaths.map(async (path) => {
-    const content = await candidate.read(path, 'pure', candidateTextReadOptions(ctx, path));
-    return content === undefined ? [] : [{ path, content }];
-  }))).flat();
-
   const steps: BoundGateStep[] = [
     {
       name: `unit-placeholders:${unit.id}`,
@@ -118,11 +110,6 @@ async function runUnitDeterministicGatesImpl(
       },
     },
     ...manifestPolicyGates(ctx, treeOid, manifests, workspacePackageNames),
-    bindGate(
-      stubAndFfiPolicyGate,
-      { treeOid, files: unitFiles, languagePack: ctx.languagePack, policy },
-      { gateKind: 'static' },
-    ),
   ];
 
   const common = { scope: { kind: 'unit', unit }, tier: 2, treeOid, worktreePath, env, cacheDir, packageName: unitPkg } as const;
@@ -136,6 +123,10 @@ async function runUnitDeterministicGatesImpl(
   if (test) steps.push(test);
   const lint = verification.command({ ...common, kind: 'lint', name: `unit-lint:${unit.id}` });
   if (lint) steps.push(lint);
+  const commands = [build, boundaryCheck, test, lint].flatMap(step => step ? [step.command] : []);
+  const profileId = verificationProfileId(ctx.spec, commands);
+  steps.push(bindSourcePolicyGate(ctx, { leaseRoot: dirname(worktreePath) }, treeOid, { unit, verificationTreeOid, profileId, commands }));
+  steps.push(...bindResolvedDependencyGate({ ctx, treeOid, verificationTreeOid, profileId, worktreePath, env, commands }));
 
   const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
   const assertTreeUnchanged = workspaceTreeGuard(ctx, { path: worktreePath }, verificationTreeOid);
@@ -184,7 +175,7 @@ async function runUnitDeterministicGatesImpl(
 
   const runner = new GateRunner({ waivers: policy.waivers, assertTreeUnchanged });
   const summary = await runRecordedGateExecution(ctx, ctx.getGeneration(),
-    { stage: 3, kind: 'unit', id: unit.id, treeOid, verificationTreeOid }, () => runner.runAll(treeOid, steps),
+    { stage: 3, kind: 'unit', id: unit.id, treeOid, verificationTreeOid, profileId }, () => runner.runAll(treeOid, steps),
     outcome => outcome.results.map(result => withVerificationTree(result, verificationTreeOid)));
   const slicePassed = hasSliceOracle && summary.results.some((r) => r.gateName === `oracle-slice:${unit.id}` && r.passed);
   const unitOraclePassed = hasUnitOracle && summary.results.some((r) => r.gateName === `oracle-unit:${unit.id}` && r.passed);

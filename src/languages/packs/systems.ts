@@ -1,7 +1,8 @@
 import type { LanguagePackMetadata } from '../types.js';
-import { preprocessorDirective, rustApiSyntax } from '../api-syntax.js';
+import { preprocessorDirective } from '../build-directives.js';
 import { cargoTestOutput } from '../test-reporters.js';
 import { cargoManifest } from '../manifest-formats.js';
+import { cargoDependencyGraph } from './cargo-dependency-graph.js';
 
 const cFamilySyntax = {
   buildProfileDirective: preprocessorDirective,
@@ -20,12 +21,11 @@ export const SYSTEMS_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
     manifestExtensions: [],
     unitRootBarrels: ['lib.rs', 'main.rs', 'src/lib.rs', 'src/main.rs'],
     moduleEntryNames: ['mod.rs'],
-    apiSyntax: rustApiSyntax,
     buildProfileDirective: /^\s*#\[\s*cfg\s*\(.*\)\]/,
     testOutputs: [cargoTestOutput],
     defaultTestRunner: 'cargo',
+    dependencyGraphProvider: cargoDependencyGraph,
     toolchainBinDirs: ['.cargo/bin'],
-    lintSuppression: /^\s*(?:#!?\[(?:cfg_attr\([^)]*,\s*)?(?:allow|expect)\s*\(|\/\/\s*clippy::)/i,
     excludedDirs: [],
     buildOutputMarkers: [{ dir: 'target', markerFiles: ['Cargo.toml'] }],
     targetIndexExcludeGlobs: ['target/**'],
@@ -73,20 +73,6 @@ target/
       seedSubdir: 'cargo-target-seed',
       lockfiles: ['Cargo.lock', 'Cargo.toml'],
       stripPaths: ['.cargo-lock'],
-    },
-    policyPatterns: {
-      stubPatterns: [
-        '\\btodo!\\s*\\(',
-        '\\bunimplemented!\\s*\\(',
-        '\\bpanic!\\s*\\(\\s*"[^"]*not\\s+implemented',
-      ],
-      ffiPatterns: [
-        '\\bextern\\s+"C"',
-        '\\b#\\[link\\s*\\(',
-        '\\blibloading\\b',
-        '\\bunsafe\\s+extern\\b',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {
@@ -220,16 +206,6 @@ zig-cache/
       envVar: 'ZIG_GLOBAL_CACHE_DIR',
       seedSubdir: 'zig-global-cache',
       lockfiles: ['build.zig.zon', 'build.zig'],
-    },
-    policyPatterns: {
-      stubPatterns: [
-        '@panic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
-      ],
-      ffiPatterns: [
-        '@cImport\\s*\\(',
-        '\\bextern\\s+"c"',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {

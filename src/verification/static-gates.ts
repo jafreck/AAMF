@@ -4,7 +4,6 @@
  */
 
 import { posix } from 'node:path';
-import { ambiguousMultilineSyntax, isLintSuppression, isTestFilePath, unambiguousLineComment, type DiffSyntaxPack } from '../languages/diff-syntax.js';
 import { readManifestDependencyEvidence, resolveLocalManifestDependency } from '../languages/manifest-policy.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { isProtectedManifest } from '../workspace/manifests.js';
@@ -15,181 +14,11 @@ import type {
   TaskSpec,
   VerificationGate,
 } from '../spec/contracts.js';
-import type { OperatorWaiver, ResolvedPolicySpec } from '../spec/schema.js';
+import type { OperatorWaiver } from '../spec/schema.js';
 
 export { isProtectedManifest } from '../workspace/manifests.js';
-export { isTestFilePath } from '../languages/diff-syntax.js';
-
-// ─── Generic Semantic Diff Classifier (~90 LoC, fail-closed) ─────────────────
-
-export type DiffClass =
-  | 'whitespace-only'
-  | 'comment-only'
-  | 'lint-attr-only'
-  | 'test-only'
-  | 'production-or-unknown';
-
-export interface ClassifyDiffOptions {
-  readonly strictLintPolicy?: boolean;
-  readonly testPathPatterns?: readonly RegExp[];
-  readonly languagePack?: DiffSyntaxPack;
-}
-
-export interface LintSuppressionHit {
-  readonly filePath: string;
-  readonly line: string;
-  readonly isTestFile: boolean;
-}
-
-export interface ClassifiedDiffHunk {
-  readonly header: string;
-  readonly classification: DiffClass;
-  readonly addedLines: number;
-  readonly removedLines: number;
-}
-
-export interface ClassifiedDiffFile {
-  readonly path: string;
-  readonly isTestFile: boolean;
-  readonly classification: DiffClass;
-  readonly hunks: readonly ClassifiedDiffHunk[];
-}
-
-export interface DiffClassificationResult {
-  readonly overall: DiffClass;
-  readonly files: readonly ClassifiedDiffFile[];
-  readonly addedLintSuppressions: readonly LintSuppressionHit[];
-  readonly rejectedLintSuppressions: readonly LintSuppressionHit[];
-  readonly lintPolicyViolated: boolean;
-  readonly hasProductionChanges: boolean;
-  readonly hasTestChanges: boolean;
-}
-
-const CLASS_RANK: Readonly<Record<DiffClass, number>> = {
-  'whitespace-only': 0,
-  'comment-only': 1,
-  'test-only': 2,
-  'lint-attr-only': 3,
-  'production-or-unknown': 4,
-};
-
-const maxClass = (a: DiffClass, b: DiffClass): DiffClass => (CLASS_RANK[a] >= CLASS_RANK[b] ? a : b);
 const normalizeRepoPath = (raw: string): string =>
   posix.normalize(raw.replaceAll('\\', '/').replace(/^(?:a|b)\//, '').replace(/^\.\//, ''));
-
-function isWhitespaceOnly(removed: readonly string[], added: readonly string[]): boolean {
-  const r = removed.filter((l) => l.trim().length > 0);
-  const a = added.filter((l) => l.trim().length > 0);
-  return r.length === a.length && r.every((line, i) => line.trim() === a[i]!.trim());
-}
-
-/** Compact, fail-closed unified diff classifier. Any ambiguity classifies as `'production-or-unknown'`. */
-export function classifyUnifiedDiff(unifiedDiff: string, opts?: ClassifyDiffOptions): DiffClassificationResult {
-  if (!unifiedDiff.trim()) {
-    return { overall: 'whitespace-only', files: [], addedLintSuppressions: [], rejectedLintSuppressions: [], lintPolicyViolated: false, hasProductionChanges: false, hasTestChanges: false };
-  }
-  const files: ClassifiedDiffFile[] = [];
-  const addedLintSuppressions: LintSuppressionHit[] = [];
-  let curPath: string | undefined;
-  let curHunks: ClassifiedDiffHunk[] = [];
-  let curClass: DiffClass = 'whitespace-only';
-  let curAmbiguous = false;
-  let seenHunk = false;
-  let hunkHeader: string | undefined;
-  let added: string[] = [];
-  let removed: string[] = [];
-  let ctx: string[] = [];
-
-  const flushHunk = (): void => {
-    if (!hunkHeader) return;
-    const filePath = curPath ?? '';
-    const isTest = isTestFilePath(filePath, opts?.testPathPatterns, opts?.languagePack);
-    const isSuppression = (line: string) => isLintSuppression(line, filePath, opts?.languagePack);
-    for (const line of added) {
-      if (isSuppression(line)) addedLintSuppressions.push({ filePath, line: line.trim(), isTestFile: isTest });
-    }
-    const changed = [...removed, ...added];
-    const ambiguous = !filePath || filePath === '/dev/null' || [...changed, ...ctx].some((l) => ambiguousMultilineSyntax.test(l));
-    let cls: DiffClass = 'production-or-unknown';
-    if (!ambiguous || isTest) {
-      if (isWhitespaceOnly(removed, added)) cls = 'whitespace-only';
-      else if (changed.every((l) => !l.trim() || isSuppression(l))) cls = 'lint-attr-only';
-      else if (!ambiguous && changed.every((l) => !l.trim() || unambiguousLineComment.test(l))) cls = 'comment-only';
-      else if (isTest && filePath && filePath !== '/dev/null') cls = 'test-only';
-    }
-    curHunks.push({ header: hunkHeader, classification: cls, addedLines: added.length, removedLines: removed.length });
-    curClass = maxClass(curClass, cls);
-    hunkHeader = undefined;
-    added = [];
-    removed = [];
-    ctx = [];
-  };
-
-  const flushFile = (): void => {
-    flushHunk();
-    if (curPath === undefined && curHunks.length === 0) return;
-    const path = curPath ?? '<unknown>';
-    const isTest = isTestFilePath(path, opts?.testPathPatterns, opts?.languagePack);
-    files.push({ path, isTestFile: isTest, classification: curAmbiguous || curHunks.length === 0 ? 'production-or-unknown' : curClass, hunks: curHunks });
-    curPath = undefined;
-    curHunks = [];
-    curClass = 'whitespace-only';
-    curAmbiguous = false;
-  };
-
-  for (const line of unifiedDiff.split(/\r?\n/)) {
-    if (line.startsWith('diff --git ')) {
-      flushFile();
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      curPath = m?.[2] ? normalizeRepoPath(m[2]) : undefined;
-      if (!curPath) curAmbiguous = true;
-    } else if (line.startsWith('+++ ')) {
-      const raw = line.slice(4).split('\t')[0]!.trim();
-      if (raw !== '/dev/null') curPath = normalizeRepoPath(raw);
-      else if (!curPath) curAmbiguous = true;
-    } else if (line.startsWith('--- ')) {
-      const raw = line.slice(4).split('\t')[0]!.trim();
-      if (!curPath && raw !== '/dev/null') curPath = normalizeRepoPath(raw);
-    } else if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
-      curAmbiguous = true;
-    } else if (line.startsWith('@@ ')) {
-      flushHunk();
-      seenHunk = true;
-      hunkHeader = line;
-    } else if (hunkHeader) {
-      if (line.startsWith('+')) added.push(line.slice(1));
-      else if (line.startsWith('-')) removed.push(line.slice(1));
-      else if (line.startsWith(' ')) ctx.push(line.slice(1));
-      else if (line.length > 0 && !line.startsWith('\\ No newline')) curAmbiguous = true;
-    }
-  }
-  flushFile();
-
-  if (!seenHunk || files.length === 0) {
-    return {
-      overall: 'production-or-unknown',
-      files: files.length > 0 ? files : [{ path: '<unknown>', isTestFile: false, classification: 'production-or-unknown', hunks: [] }],
-      addedLintSuppressions,
-      rejectedLintSuppressions: [],
-      lintPolicyViolated: false,
-      hasProductionChanges: true,
-      hasTestChanges: false,
-    };
-  }
-
-  const overall = files.reduce<DiffClass>((acc, f) => maxClass(acc, f.classification), 'whitespace-only');
-  const rejectedLintSuppressions = opts?.strictLintPolicy ? addedLintSuppressions.filter((h) => !h.isTestFile) : [];
-  const lintPolicyViolated = rejectedLintSuppressions.length > 0;
-  return {
-    overall,
-    files,
-    addedLintSuppressions,
-    rejectedLintSuppressions,
-    lintPolicyViolated,
-    hasProductionChanges: files.some((f) => !f.isTestFile && (f.classification === 'production-or-unknown' || (lintPolicyViolated && f.classification === 'lint-attr-only'))),
-    hasTestChanges: files.some((f) => f.isTestFile && f.classification === 'test-only'),
-  };
-}
 
 // ─── Shared Static-Gate Helpers ──────────────────────────────────────────────
 
@@ -227,10 +56,8 @@ export interface OwnedPathGuardInput {
   readonly treeOid: string;
   readonly task: Pick<TaskSpec, 'id' | 'ownedPaths'>;
   readonly authoredDelta: AuthoredDelta;
-  readonly languagePack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions' | 'unitRootBarrels'> & DiffSyntaxPack;
+  readonly languagePack: Pick<LanguagePackMetadata, 'manifestNames' | 'manifestExtensions' | 'unitRootBarrels'>;
   readonly declaredRepairPaths?: readonly string[];
-  readonly unifiedDiff?: string;
-  readonly strictLintPolicy?: boolean;
 }
 
 export const ownedPathGuardGate: VerificationGate<OwnedPathGuardInput> = {
@@ -254,12 +81,6 @@ export const ownedPathGuardGate: VerificationGate<OwnedPathGuardInput> = {
         findings.push({ id: `owned-path:barrel:${filePath}`, severity: 'critical', category: 'protected-barrel-edit', message: `Direct edit to shared unit root barrel '${filePath}' is forbidden; use declarative wiring`, filePath });
       } else if (!allowedPaths.some((a) => matchesOwnedPath(filePath, a))) {
         findings.push({ id: `owned-path:unowned:${filePath}`, severity: 'critical', category: 'unowned-path-edit', message: `Task '${input.task.id}' modified unowned path '${filePath}' outside declared ownership`, filePath });
-      }
-    }
-
-    if (input.unifiedDiff && (input.strictLintPolicy ?? true)) {
-      for (const hit of classifyUnifiedDiff(input.unifiedDiff, { strictLintPolicy: true, languagePack: input.languagePack }).rejectedLintSuppressions) {
-        findings.push({ id: `owned-path:lint-suppress:${hit.filePath}:${hit.line}`, severity: 'critical', category: 'prohibited-lint-suppression', message: `Strict lint policy forbids adding lint suppression '${hit.line}' in production file '${hit.filePath}'`, filePath: hit.filePath });
       }
     }
 
@@ -340,83 +161,6 @@ export const prohibitedDepsGate: VerificationGate<ProhibitedDepsInput> = {
       }
     }
     return staticResult('prohibited-deps', input.treeOid, start, findings, { ...evidence, enforced: true, prohibitedCount: input.prohibitedDependencies.length });
-  },
-};
-
-// ─── Gate 3: Stub & FFI Policy Scanner ───────────────────────────────────────
-
-export interface AuthoredFileContent {
-  readonly path: string;
-  readonly content: string;
-}
-
-export interface StubAndFfiPolicyInput {
-  readonly treeOid: string;
-  readonly files: readonly AuthoredFileContent[];
-  readonly languagePack: Pick<LanguagePackMetadata, 'id' | 'policyPatterns'>;
-  readonly policy: Pick<ResolvedPolicySpec, 'ffi' | 'waivers'>;
-  readonly internalFfiAllowedPaths?: readonly string[];
-  readonly publicBoundaryPaths?: readonly string[];
-  readonly allowTrackedStubs?: boolean;
-  readonly ownedStubPaths?: readonly string[];
-}
-
-function compilePatterns(patterns: readonly string[] | undefined, category: string, findings: GateFinding[]): RegExp[] {
-  const compiled: RegExp[] = [];
-  for (const raw of patterns ?? []) {
-    try {
-      compiled.push(new RegExp(raw));
-    } catch (err) {
-      findings.push({ id: `policy-pattern:invalid:${category}:${raw}`, severity: 'critical', category: 'invalid-policy-pattern', message: `Invalid ${category} regex '${raw}': ${err instanceof Error ? err.message : String(err)}` });
-    }
-  }
-  return compiled;
-}
-
-export const stubAndFfiPolicyGate: VerificationGate<StubAndFfiPolicyInput> = {
-  name: 'stub-and-ffi-policy',
-  tier: 0,
-  async run(input: StubAndFfiPolicyInput): Promise<GateResult> {
-    const start = Date.now();
-    const findings: GateFinding[] = [];
-    const stubRegexes = compilePatterns(input.languagePack.policyPatterns?.stubPatterns, 'stub', findings);
-    const ffiRegexes = compilePatterns(input.languagePack.policyPatterns?.ffiPatterns, 'ffi', findings);
-    let stubHits = 0;
-    let ffiHits = 0;
-
-    for (const file of input.files) {
-      const normPath = normalizeRepoPath(file.path);
-      const lines = file.content.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
-        const trimmed = line.trim();
-        if (trimmed.startsWith('//') || (trimmed.startsWith('#') && !trimmed.startsWith('#[') && !trimmed.startsWith('#!'))) continue;
-
-        for (const stubRe of stubRegexes) {
-          if (!stubRe.test(line)) continue;
-          stubHits++;
-          const tracked = input.allowTrackedStubs === true && (input.ownedStubPaths?.some((p) => matchesOwnedPath(normPath, p)) ?? false);
-          if (!tracked && !hasMatchingWaiver(input.policy.waivers, [normPath, `stub:${normPath}`, 'stub:*'])) {
-            findings.push({ id: `stub:${normPath}:${i + 1}`, severity: 'critical', category: 'unowned-stub', message: `Unowned placeholder/stub matched '${stubRe.source}' in '${normPath}'`, filePath: normPath, line: i + 1 });
-          }
-          break;
-        }
-
-        for (const ffiRe of ffiRegexes) {
-          if (!ffiRe.test(line)) continue;
-          ffiHits++;
-          if (input.policy.ffi === 'allow') break;
-          const forbidden = input.policy.ffi === 'forbid'
-            || (input.publicBoundaryPaths?.some((p) => matchesOwnedPath(normPath, p)) ?? false)
-            || (input.internalFfiAllowedPaths !== undefined && !input.internalFfiAllowedPaths.some((p) => matchesOwnedPath(normPath, p)));
-          if (forbidden && !hasMatchingWaiver(input.policy.waivers, [normPath, `ffi:${normPath}`, 'ffi:*'])) {
-            findings.push({ id: `ffi:${normPath}:${i + 1}`, severity: 'critical', category: 'prohibited-ffi', message: `FFI construct matching '${ffiRe.source}' in '${normPath}' violates ffi='${input.policy.ffi}' policy`, filePath: normPath, line: i + 1 });
-          }
-          break;
-        }
-      }
-    }
-    return staticResult('stub-and-ffi-policy', input.treeOid, start, findings, { filesScanned: input.files.length, ffiPolicy: input.policy.ffi, stubHits, ffiHits });
   },
 };
 

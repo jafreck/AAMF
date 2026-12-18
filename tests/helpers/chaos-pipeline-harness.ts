@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import { isMemoryPath } from './memory-workspace-fs.js';
 import { cargoTestReport } from './test-reports.js';
+import { registerReplaySourcePolicy } from './source-policy.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -199,7 +200,7 @@ export function createMockSandbox(
   onAgent: (ctx: AgentHandlerContext) => Promise<AgentHandlerResponse>,
   onOfflineExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
 ): SandboxExecutor {
-  return {
+  return registerReplaySourcePolicy({
     confined: true,
     async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
       const start = Date.now();
@@ -268,7 +269,7 @@ export function createMockSandbox(
 
       return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 2, timedOut: false };
     },
-  };
+  });
 }
 
 export function makeStandardAgentHandler(

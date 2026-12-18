@@ -57,8 +57,8 @@ export interface UnitPrefixInput {
   readonly patternsMd?: string;
   /** Cross-Cutting Contract Charter (`charter.md`) produced in Stage 1. */
   readonly charterMd?: string;
-  /** Compact live public API signatures extracted from compiled upstream prerequisite units. */
-  readonly upstreamApiSignatures?: string;
+  /** Selected exact-tree indexed signatures or literal excerpts for upstream units. */
+  readonly upstreamTargetContext?: string;
 }
 
 export interface SourceSnippet {
@@ -247,8 +247,8 @@ function compileLayer2(unit?: UnitPrefixInput): CachedLayer {
     sections.push(`## Shared Patterns (patterns.md)\n\n${unit.patternsMd.trim()}`);
   }
 
-  if (unit.upstreamApiSignatures && unit.upstreamApiSignatures.trim().length > 0) {
-    sections.push(`## Live Compiled Upstream Unit APIs\n\n${unit.upstreamApiSignatures.trim()}`);
+  if (unit.upstreamTargetContext && unit.upstreamTargetContext.trim().length > 0) {
+    sections.push(`## Upstream Target Context\n\n${unit.upstreamTargetContext.trim()}`);
   }
 
   const text = sections.join('\n\n');
@@ -498,7 +498,7 @@ function computeUnitFingerprint(unit: UnitPrefixInput): string {
       crossUnitContracts: unit.crossUnitContracts ?? '',
       charterMd: unit.charterMd ?? '',
       patternsMd: unit.patternsMd ?? '',
-      upstreamApiSignatures: unit.upstreamApiSignatures ?? '',
+      upstreamTargetContext: unit.upstreamTargetContext ?? '',
     }),
   );
 }

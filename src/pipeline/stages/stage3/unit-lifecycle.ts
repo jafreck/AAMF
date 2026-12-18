@@ -6,7 +6,7 @@ import type {
   LoggerContext,
   PlanReadContext,
   SpecContext,
-  UnitTargetSignatureContext,
+  UnitTargetContext,
 } from '../../runtime/capabilities.js';
 import type { PromptAssembler } from '../../../agents/index.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
@@ -33,7 +33,7 @@ import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortCleanup, formatErrorMessage } from '../../../util/error-policy.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
-import { readTargetApiSignaturesForPrefixes } from './shared.js';
+import { readTargetContextForPrefixes } from './shared.js';
 
 export type LoadedUnitWip = {
   readonly commitOid: string;
@@ -86,7 +86,7 @@ export interface UnitExecutionHandle {
     subject: string,
     overrides?: Parameters<UnitBranch['save']>[2],
   ) => Promise<string>;
-  readonly refreshUpstreamLayer2Signatures: (treeOid: string) => Promise<void>;
+  readonly refreshUpstreamTargetContext: (treeOid: string) => Promise<void>;
   readonly onUnitRebased: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
 }
 
@@ -149,8 +149,8 @@ export async function rebaseUnitWorktreeOntoFreshTip(
   return { newBaseCommit, newBaseTreeOid, rebasedTreeOid };
 }
 
-export async function refreshUnitUpstreamLayer2Signatures(
-  ctx: UnitTargetSignatureContext & LoggerContext & PlanReadContext & {
+export async function refreshUnitUpstreamTargetContext(
+  ctx: UnitTargetContext & LoggerContext & PlanReadContext & {
     readonly promptAssembler: PromptAssembler;
     readonly charterMd?: string;
     readonly patternsMd?: string;
@@ -164,18 +164,17 @@ export async function refreshUnitUpstreamLayer2Signatures(
     .map((depId) => plan.units.find((u) => u.id === depId)?.targetPath)
     .filter((p): p is string => Boolean(p));
   if (upstreamPaths.length === 0) return;
-  let sigs: string | undefined;
+  let upstreamContext: string | undefined;
   try {
-    sigs = await readTargetApiSignaturesForPrefixes(ctx, treeOid, upstreamPaths, {
+    upstreamContext = await readTargetContextForPrefixes(ctx, treeOid, upstreamPaths, {
       maxBytes: 16 * 1024,
       includePackageInternal: false,
     });
   } catch (err) {
     ctx.logger.debug(
-      `Optional upstream Layer 2 signature extraction failed for unit "${unit.id}": ${formatErrorMessage(err)}`,
+      `Could not read optional upstream target context for unit "${unit.id}": ${formatErrorMessage(err)}`,
     );
   }
-  if (!sigs) return;
   registerUnitPrefixesForPlan(
     ctx.promptAssembler,
     {
@@ -187,7 +186,7 @@ export async function refreshUnitUpstreamLayer2Signatures(
       charterMd: ctx.charterMd,
       patternsMd: ctx.patternsMd,
       fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
-      upstreamApiSignaturesByUnit: new Map([[unit.id, sigs]]),
+      ...(upstreamContext ? { upstreamTargetContextByUnit: new Map([[unit.id, upstreamContext]]) } : {}),
     },
   );
 }
@@ -303,7 +302,7 @@ export async function recoverLoadedUnitWip(
   const {
     ctx, unit, generation, effectiveMode, unitTasks, branch, state, wiringOptions,
     schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease, ensureUnitLease,
-    persistWipCheckpoint, refreshUpstreamLayer2Signatures,
+    persistWipCheckpoint, refreshUpstreamTargetContext,
   } = handle;
   const policy = getMigrationPolicy(ctx);
   const completedTaskSet = branch.completedTaskIds;
@@ -406,7 +405,7 @@ export async function recoverLoadedUnitWip(
       state.currentUnitTreeOid,
       health.repaired ? `aamf: unit-wip ${unit.id} rebase and repair on resume` : `aamf: unit-wip ${unit.id} rebase on resume`,
     );
-    await refreshUpstreamLayer2Signatures(state.currentUnitTreeOid);
+    await refreshUpstreamTargetContext(state.currentUnitTreeOid);
     return;
   }
 

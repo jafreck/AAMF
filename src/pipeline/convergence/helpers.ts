@@ -37,6 +37,8 @@ import {
   buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, type BoundGateStep, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
 import { isPureTimeoutOracleFailure } from '../../verification/workspace/diagnostics.js';
+import { bindResolvedDependencyGate, dependencyGraphGateKind, requiresResolvedDependencies } from '../../verification/resolved-dependencies.js';
+import { bindSourcePolicyGate, SOURCE_POLICY_GATE, SOURCE_POLICY_PROTOCOL } from '../../verification/source-policy.js';
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
 import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
@@ -65,12 +67,11 @@ export function isOracleGateRow(row: {
   return isOracleGateName(row.gateName);
 }
 
-export function verificationProfileId(spec: MigrationSpec): string {
-  const { build, lint, test } = spec.target.commands;
-  const { captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand } = spec.oracle;
+export function verificationProfileId(spec: MigrationSpec, unitCommands?: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify([
-    'deliverable-tree-guard-v2', build, lint, test, spec.verification.offlineVerify, spec.policy,
-    captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand,
+    'deterministic-migration-evidence-v1', SOURCE_POLICY_PROTOCOL, process.platform, process.arch,
+    spec.target.language, spec.target.framework, spec.target.commands, unitCommands, spec.languages, spec.source.buildProfiles,
+    spec.verification.offlineVerify, spec.verification.commandTimeoutMs, spec.policy, spec.oracle,
   ])).digest('hex');
 }
 
@@ -481,12 +482,20 @@ async function verifyInLease(
   options?: Parameters<typeof runVerificationInLease>[4],
 ): Promise<FullVerifyOutcome> {
   const warmCache = options?.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
+  const cold = options?.freshCheckout === true && !warmCache;
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
   const assertTreeUnchanged = workspaceTreeGuard(ctx, lease, treeOid);
+  const profileId = verificationProfileId(ctx.spec);
 
-  const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, convergenceWaiverOptions(stage));
+  const workspace = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, convergenceWaiverOptions(stage));
+  const commands = workspace.map((step) => step.command);
+  const steps: BoundGateStep[] = [...workspace];
+  if (cold) {
+    steps.push(bindSourcePolicyGate(ctx, lease, treeOid, { profileId, commands }));
+    steps.push(...bindResolvedDependencyGate({ ctx, treeOid, profileId, worktreePath: lease.path, env: gateEnv, commands }));
+  }
 
   if (hasConfiguredOracle(ctx)) {
     const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
@@ -533,10 +542,9 @@ async function verifyInLease(
     });
   }
 
-  const profileId = verificationProfileId(ctx.spec);
   const summary = await runRecordedGateExecution(
     ctx, ctx.getGeneration(),
-    { stage, kind: 'stage', id: scopeLabel, treeOid, profileId, cold: options?.freshCheckout === true && !warmCache },
+    { stage, kind: 'stage', id: scopeLabel, treeOid, profileId, cold },
     () => runConvergenceGates(ctx, treeOid, steps, {
       failFast: false, changedManifestPaths: options?.changedManifestPaths, assertTreeUnchanged, includeExecutionResults: true,
     }),
@@ -640,6 +648,7 @@ export function hasColdCertificationOnTree(
   if (ctx.spec.target.commands.build) requiredKinds.push('build');
   if (ctx.spec.target.commands.lint) requiredKinds.push('lint');
   if (ctx.spec.target.commands.test) requiredKinds.push('test');
+  if (requiresResolvedDependencies(ctx.spec.policy)) requiredKinds.push(dependencyGraphGateKind);
   if (hasConfiguredOracle(ctx)) {
     requiredKinds.push('oracle');
   }
@@ -650,9 +659,17 @@ export function hasColdCertificationOnTree(
     row.cold && row.status === 'passed' && row.profileId === profileId,
   );
   const gates = ctx.ledger.listEffectiveGateResults(generation, treeOid);
-  return executions.some(execution => requiredKinds.every(kind => gates.some(gate =>
-    gate.verificationId === execution.id && gate.passed && !gate.deferred && gate.evidence?.['gateKind'] === kind,
-  )));
+  return executions.some(execution => {
+    const executionGates = gates.filter(gate => gate.verificationId === execution.id && gate.passed && !gate.deferred);
+    return executionGates.some(gate => gate.gateName === SOURCE_POLICY_GATE
+      && gate.evidence?.['sourcePolicyVersion'] === SOURCE_POLICY_PROTOCOL && gate.evidence['sourcePolicyScope'] === 'workspace')
+      && requiredKinds.every(kind => executionGates.some(({ gateName, evidence }) => {
+        if (evidence?.['gateKind'] !== kind) return false;
+        if (kind !== dependencyGraphGateKind) return true;
+        return gateName === dependencyGraphGateKind && evidence['verificationProfileId'] === profileId
+          && (evidence['dependencyGraphStatus'] === 'verified' || evidence['dependencyGraphStatus'] === 'waived');
+      }));
+  });
 }
 
 /**

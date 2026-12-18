@@ -1,11 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
 import {
-  classifyUnifiedDiff,
   externalDepsGuardGate,
   ownedPathGuardGate,
   prohibitedDepsGate,
-  stubAndFfiPolicyGate,
   symbolCoverageGate,
 } from '../../src/verification/static-gates.js';
 
@@ -13,179 +11,6 @@ const TREE_OID = 'a'.repeat(40);
 const RUST_PACK = resolveLanguageMetadata('rust');
 const TS_PACK = resolveLanguageMetadata('typescript');
 const CSHARP_PACK = resolveLanguageMetadata('csharp');
-
-describe('classifyUnifiedDiff (fail-closed generic diff classifier)', () => {
-  it('uses secondary source syntax and distinguishes test suppressions from production suppressions', () => {
-    const diff = ['tools/loader.py', 'tools/test_loader.py'].map((path) =>
-      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+# noqa: F401\n`,
-    ).join('');
-    const result = classifyUnifiedDiff(diff, { strictLintPolicy: true, languagePack: RUST_PACK });
-    expect(result.addedLintSuppressions).toMatchObject([
-      { filePath: 'tools/loader.py', isTestFile: false },
-      { filePath: 'tools/test_loader.py', isTestFile: true },
-    ]);
-    expect(result.rejectedLintSuppressions.map((hit) => hit.filePath)).toEqual(['tools/loader.py']);
-  });
-  it('classifies empty or pure whitespace/indentation edits as whitespace-only', () => {
-    expect(classifyUnifiedDiff('').overall).toBe('whitespace-only');
-
-    const diff = [
-      'diff --git a/src/foo.rs b/src/foo.rs',
-      '--- a/src/foo.rs',
-      '+++ b/src/foo.rs',
-      '@@ -1,3 +1,4 @@',
-      ' fn foo() {',
-      '-  let x = 1;',
-      '+    let x = 1;',
-      '+',
-      ' }',
-    ].join('\n');
-
-    const result = classifyUnifiedDiff(diff);
-    expect(result.overall).toBe('whitespace-only');
-    expect(result.hasProductionChanges).toBe(false);
-    expect(result.hasTestChanges).toBe(false);
-  });
-
-  it('classifies pure single-line comments as comment-only', () => {
-    const diff = [
-      'diff --git a/src/foo.rs b/src/foo.rs',
-      '--- a/src/foo.rs',
-      '+++ b/src/foo.rs',
-      '@@ -1,2 +1,4 @@',
-      ' fn foo() {}',
-      '+// Explain invariant',
-      '+// Second line',
-    ].join('\n');
-
-    const result = classifyUnifiedDiff(diff);
-    expect(result.overall).toBe('comment-only');
-    expect(result.hasProductionChanges).toBe(false);
-  });
-
-  it('classifies lint-suppression edits as lint-attr-only and flags strict lint violations on production code', () => {
-    const rustLintDiff = [
-      'diff --git a/crates/core/src/parser.rs b/crates/core/src/parser.rs',
-      '--- a/crates/core/src/parser.rs',
-      '+++ b/crates/core/src/parser.rs',
-      '@@ -1,2 +1,3 @@',
-      '+#[allow(dead_code)]',
-      ' fn parse() {}',
-    ].join('\n');
-
-    const relaxed = classifyUnifiedDiff(rustLintDiff, { strictLintPolicy: false });
-    expect(relaxed.overall).toBe('lint-attr-only');
-    expect(relaxed.addedLintSuppressions).toHaveLength(1);
-    expect(relaxed.lintPolicyViolated).toBe(false);
-
-    const strict = classifyUnifiedDiff(rustLintDiff, { strictLintPolicy: true });
-    expect(strict.overall).toBe('lint-attr-only');
-    expect(strict.lintPolicyViolated).toBe(true);
-    expect(strict.rejectedLintSuppressions).toHaveLength(1);
-    expect(strict.hasProductionChanges).toBe(true);
-
-    const jsLintDiff = [
-      'diff --git a/src/app.ts b/src/app.ts',
-      '--- a/src/app.ts',
-      '+++ b/src/app.ts',
-      '@@ -1,1 +1,2 @@',
-      '+// eslint-disable-next-line @typescript-eslint/no-explicit-any',
-      ' export const x = 1;',
-    ].join('\n');
-    expect(classifyUnifiedDiff(jsLintDiff, { strictLintPolicy: true }).lintPolicyViolated).toBe(true);
-
-    const pyLintDiff = [
-      'diff --git a/pkg/mod.py b/pkg/mod.py',
-      '--- a/pkg/mod.py',
-      '+++ b/pkg/mod.py',
-      '@@ -1,1 +1,2 @@',
-      '+# noqa: F401',
-      ' x = 1',
-    ].join('\n');
-    expect(classifyUnifiedDiff(pyLintDiff, { strictLintPolicy: true }).lintPolicyViolated).toBe(true);
-  });
-
-  it('classifies changes strictly in test files as test-only', () => {
-    const diff = [
-      'diff --git a/tests/parser.test.ts b/tests/parser.test.ts',
-      '--- a/tests/parser.test.ts',
-      '+++ b/tests/parser.test.ts',
-      '@@ -1,2 +1,5 @@',
-      '+it("parses input", () => {',
-      '+  expect(parse("a")).toBe(1);',
-      '+});',
-    ].join('\n');
-
-    const result = classifyUnifiedDiff(diff);
-    expect(result.overall).toBe('test-only');
-    expect(result.hasTestChanges).toBe(true);
-    expect(result.hasProductionChanges).toBe(false);
-  });
-
-  it('classifies production code edits as production-or-unknown', () => {
-    const diff = [
-      'diff --git a/crates/core/src/math.rs b/crates/core/src/math.rs',
-      '--- a/crates/core/src/math.rs',
-      '+++ b/crates/core/src/math.rs',
-      '@@ -1,3 +1,3 @@',
-      ' pub fn add(a: i32, b: i32) -> i32 {',
-      '-    a - b',
-      '+    a + b',
-      ' }',
-    ].join('\n');
-
-    const result = classifyUnifiedDiff(diff);
-    expect(result.overall).toBe('production-or-unknown');
-    expect(result.hasProductionChanges).toBe(true);
-  });
-
-  it('fails closed as production-or-unknown on block comments, multiline strings, preprocessor directives, binary patches, and malformed diffs', () => {
-    // Block comment ambiguity in hunk/context
-    const blockCommentDiff = [
-      'diff --git a/src/lib.c b/src/lib.c',
-      '--- a/src/lib.c',
-      '+++ b/src/lib.c',
-      '@@ -1,2 +1,3 @@',
-      ' /* start comment',
-      '+// looks like single line comment inside block',
-      ' */',
-    ].join('\n');
-    expect(classifyUnifiedDiff(blockCommentDiff).overall).toBe('production-or-unknown');
-
-    // Multiline triple-quoted string ambiguity
-    const multilineStringDiff = [
-      'diff --git a/src/mod.py b/src/mod.py',
-      '--- a/src/mod.py',
-      '+++ b/src/mod.py',
-      '@@ -1,2 +1,3 @@',
-      ' s = """',
-      '+# not a real comment inside multiline string',
-      ' """',
-    ].join('\n');
-    expect(classifyUnifiedDiff(multilineStringDiff).overall).toBe('production-or-unknown');
-
-    // C preprocessor directive starting with '#' is NOT a comment
-    const preprocessorDiff = [
-      'diff --git a/src/mod.c b/src/mod.c',
-      '--- a/src/mod.c',
-      '+++ b/src/mod.c',
-      '@@ -1,1 +1,2 @@',
-      '+#define FAST_PATH 1',
-      ' int main() { return 0; }',
-    ].join('\n');
-    expect(classifyUnifiedDiff(preprocessorDiff).overall).toBe('production-or-unknown');
-
-    // Binary patch
-    const binaryDiff = [
-      'diff --git a/assets/blob.bin b/assets/blob.bin',
-      'Binary files a/assets/blob.bin and b/assets/blob.bin differ',
-    ].join('\n');
-    expect(classifyUnifiedDiff(binaryDiff).overall).toBe('production-or-unknown');
-
-    // Unrecognized / malformed non-empty diff
-    expect(classifyUnifiedDiff('not a valid unified diff at all').overall).toBe('production-or-unknown');
-  });
-});
 
 describe('ownedPathGuardGate', () => {
   it('passes when all authored files are inside ownedPaths or declaredRepairPaths', async () => {
@@ -226,7 +51,7 @@ describe('ownedPathGuardGate', () => {
     expect(categories).toContain('unsafe-path');
   });
 
-  it('blocks manifest extensions (e.g. .csproj) and strict lint suppression additions', async () => {
+  it('blocks manifest extensions (e.g. .csproj)', async () => {
     const csharpRes = await ownedPathGuardGate.run({
       treeOid: TREE_OID,
       task: { id: 'task-cs', ownedPaths: ['src/Core'] },
@@ -240,25 +65,6 @@ describe('ownedPathGuardGate', () => {
     expect(csharpRes.passed).toBe(false);
     expect(csharpRes.findings[0]?.category).toBe('protected-manifest-edit');
 
-    const lintDiff = [
-      'diff --git a/crates/core/src/parser.rs b/crates/core/src/parser.rs',
-      '--- a/crates/core/src/parser.rs',
-      '+++ b/crates/core/src/parser.rs',
-      '@@ -1,1 +1,2 @@',
-      '+#[allow(unused_variables)]',
-      ' pub fn parse() {}',
-    ].join('\n');
-
-    const lintRes = await ownedPathGuardGate.run({
-      treeOid: TREE_OID,
-      task: { id: 'task-lint', ownedPaths: ['crates/core/src/parser.rs'] },
-      authoredDelta: { added: [], modified: ['crates/core/src/parser.rs'], deleted: [] },
-      languagePack: RUST_PACK,
-      unifiedDiff: lintDiff,
-      strictLintPolicy: true,
-    });
-    expect(lintRes.passed).toBe(false);
-    expect(lintRes.findings[0]?.category).toBe('prohibited-lint-suppression');
   });
 });
 
@@ -446,76 +252,6 @@ describe('externalDepsGuardGate', () => {
       'escape', 'absolute', 'escape', '../../outside', 'example.com/u',
     ]);
     expect(result.findings.every(({ message }) => message.includes('path does not resolve inside the candidate repository'))).toBe(true);
-  });
-});
-
-describe('stubAndFfiPolicyGate', () => {
-  it('rejects unowned stubs and prohibited FFI when ffi=forbid', async () => {
-    const res = await stubAndFfiPolicyGate.run({
-      treeOid: TREE_OID,
-      languagePack: RUST_PACK,
-      policy: { ffi: 'forbid', waivers: [] },
-      files: [
-        {
-          path: 'crates/core/src/decoder.rs',
-          content: [
-            '// todo!() in a comment should be ignored',
-            'extern "C" { fn legacy_decode(); }',
-            'pub fn decode() { todo!("finish me") }',
-          ].join('\n'),
-        },
-      ],
-    });
-
-    expect(res.passed).toBe(false);
-    expect(res.findings.map((f) => f.category)).toEqual(['prohibited-ffi', 'unowned-stub']);
-  });
-
-  it('enforces ffi=allow-internal on public boundary vs internal modules and respects operator waivers', async () => {
-    const res = await stubAndFfiPolicyGate.run({
-      treeOid: TREE_OID,
-      languagePack: RUST_PACK,
-      policy: {
-        ffi: 'allow-internal',
-        waivers: [{ id: 'W-STUB', scope: 'stub:crates/core/src/waived.rs', reason: 'Deferred optional codec' }],
-      },
-      internalFfiAllowedPaths: ['crates/core/src/internal'],
-      publicBoundaryPaths: ['crates/core/src/public_api.rs'],
-      files: [
-        {
-          path: 'crates/core/src/internal/sys.rs',
-          content: 'extern "C" { fn native_call(); }',
-        },
-        {
-          path: 'crates/core/src/waived.rs',
-          content: 'pub fn opt() { unimplemented!() }',
-        },
-        {
-          path: 'crates/core/src/public_api.rs',
-          content: 'extern "C" { fn leaked_ffi(); }',
-        },
-      ],
-    });
-
-    expect(res.passed).toBe(false);
-    expect(res.findings).toHaveLength(1);
-    expect(res.findings[0]?.filePath).toBe('crates/core/src/public_api.rs');
-    expect(res.findings[0]?.category).toBe('prohibited-ffi');
-  });
-
-  it('allows FFI under ffi=allow and works with TypeScript policy patterns', async () => {
-    const res = await stubAndFfiPolicyGate.run({
-      treeOid: TREE_OID,
-      languagePack: TS_PACK,
-      policy: { ffi: 'allow', waivers: [] },
-      files: [
-        {
-          path: 'packages/core/src/native.ts',
-          content: 'import ffi from "ffi-napi";\nexport const ok = 42;\n',
-        },
-      ],
-    });
-    expect(res.passed).toBe(true);
   });
 });
 

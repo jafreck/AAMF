@@ -37,7 +37,6 @@ import {
   type GateFinding,
   type RemediationBatch,
 } from '../../../src/spec/index.js';
-import { isTestFilePath } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
 import {
@@ -216,8 +215,6 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
     expect(sourceSection).toContain('`src/beta.c`');
     expect(sourceSection).toContain('u1 exports alpha');
 
-    expect(isTestFilePath('crates/u1/tests/integration.rs')).toBe(true);
-    expect(isTestFilePath('crates/u1/src/core.rs')).toBe(false);
 
     const spec = parseMigrationSpec({
       projectName: 'shard-serde',
@@ -986,12 +983,14 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
   it.each(['crates/core/src/impl_core.rs', 'Cargo.lock'])('does not certify a lease whose build modifies %s', async (path) => {
     const label = `verify-drift-${path === 'Cargo.lock' ? 'lock' : 'source'}`;
     const ws = await harness.setupWorkspace({ label });
+    let mutated = false;
     let laterVerificationRan = false;
     const result = ws.makeRuntime({}, async (req) => {
       if (req.cwd.includes('stage4-oracle-')) {
         if (req.command === 'mock-build') {
           await writeTargetFile(req.cwd, path, '// modified during verification\n');
-        } else {
+          mutated = true;
+        } else if (mutated) {
           laterVerificationRan = true;
         }
       }

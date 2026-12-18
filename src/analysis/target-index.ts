@@ -13,12 +13,13 @@
 import { access, copyFile, mkdir, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import pLimit from 'p-limit';
-import { IndexBuilder, LoreHttpServer, type IndexExecutionOptions } from '@jafreck/lore';
+import { IndexBuilder, LoreHttpServer, listSymbols, openReadOnly, type IndexExecutionOptions } from '@jafreck/lore';
 import { getTargetIndexExcludeGlobs } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 import type { Logger } from '../logging/logger.js';
 import { GitWorkspaceRepo, type WorkspaceGitRepo } from '../workspace/git-repo.js';
-import { normalizeRepoRelativePath } from '../workspace/paths.js';
+import { normalizeGitPath, normalizeRepoRelativePath } from '../workspace/paths.js';
+import type { TargetContextSection } from './target-context.js';
 
 export interface TargetIndexBuilder {
   build(): Promise<void>;
@@ -152,7 +153,7 @@ export class TargetIndexService {
   private hasLiveDb = false;
   private lastIndexedGeneration: number | null = null;
   private lastCommitOid: string | null = null;
-  private lastTreeOid: string | null = null;
+  private liveContext: { readonly generation: number; readonly treeOid: string } | null = null;
   private discardedStaleCount = 0;
   private appliedUpdateCount = 0;
   private closed = false;
@@ -220,6 +221,40 @@ export class TargetIndexService {
       discardedStaleCount: this.discardedStaleCount,
       appliedUpdateCount: this.appliedUpdateCount,
     };
+  }
+
+  /** Do not use records from an older tree or from an index update still in flight. */
+  async readIndexedSignatures(
+    treeOid: string, paths: readonly string[], includeInternal: boolean,
+  ): Promise<ReadonlyMap<string, readonly TargetContextSection[]>> {
+    const current = () => !this.closed && this.liveContext?.treeOid === treeOid
+      && this.liveContext.generation === this.getCurrentGeneration();
+    if (!current()) return new Map();
+    return this.limit(() => {
+      const sections = new Map<string, TargetContextSection[]>();
+      if (!current()) return sections;
+      const db = openReadOnly(this.dbPath, { consumer: 'AAMF target prompt context' });
+      try {
+        for (const path of paths) {
+          const absolute = resolve(this.snapshotRoot, path);
+          const rows = [absolute, path].flatMap((key) => listSymbols(db, { pathPrefix: key, limit: 32 }))
+            .filter((row) => (row.file_path === absolute || row.file_path === path) && row.signature?.trim()
+              && row.start_line > 0 && (includeInternal || row.is_exported === 1))
+            .sort((a, b) => a.start_line - b.start_line || a.id - b.id);
+          const seen = new Set<number>();
+          const items: TargetContextSection[] = [];
+          for (const row of rows) {
+            if (seen.has(row.id)) continue;
+            seen.add(row.id);
+            items.push({ path, firstLine: row.start_line, kind: 'indexed signature', lines: row.signature!.split(/\r?\n/) });
+          }
+          if (items.length) sections.set(path, items);
+        }
+        return sections;
+      } finally {
+        db.close();
+      }
+    });
   }
 
   /**
@@ -297,7 +332,7 @@ export class TargetIndexService {
       this.hasLiveDb = false;
       this.lastIndexedGeneration = null;
       this.lastCommitOid = null;
-      this.lastTreeOid = null;
+      this.liveContext = null;
       await rm(this.snapshotRoot, { recursive: true, force: true });
     });
   }
@@ -354,22 +389,24 @@ export class TargetIndexService {
     const stagingPath = `${this.dbPath}.gen-${batch.generation}-${++this.stagingCounter}.tmp`;
     await removeTriplet(stagingPath);
 
-    const canIncremental = !batch.forceRebuild && this.hasLiveDb && this.lastIndexedGeneration === batch.generation
+    const liveContext = this.liveContext;
+    let canIncremental = !batch.forceRebuild && liveContext?.generation === batch.generation
       && (await pathExists(this.dbPath));
-    if (canIncremental) await copyFile(this.dbPath, stagingPath);
 
     try {
       const treeOid = await this.gitRepo.getCommitTree(batch.commitOid);
-      if (canIncremental && this.lastTreeOid && this.lastTreeOid !== treeOid) {
-        for (const diff of await this.gitRepo.diffTrees(this.lastTreeOid, treeOid)) {
-          const normalized = normalizeRepoRelativePath(diff.path);
-          if (normalized) files.add(normalized);
+      if (canIncremental && liveContext && liveContext.treeOid !== treeOid) {
+        const changes = await this.gitRepo.diffTrees(liveContext.treeOid, treeOid);
+        if (changes.length === 0) canIncremental = false;
+        for (const diff of changes) {
+          const path = normalizeGitPath(diff.path);
+          if (path === undefined || path === '.') canIncremental = false;
+          else files.add(path);
         }
       }
       if (canIncremental && files.size === 0) {
         await removeTriplet(stagingPath);
         this.lastCommitOid = batch.commitOid;
-        this.lastTreeOid = treeOid;
         return { status: 'skipped-empty', generation: batch.generation, commitOid: batch.commitOid, filesIndexed: [], advisoryOnly: true };
       }
       if (!isCurrent()) {
@@ -377,6 +414,7 @@ export class TargetIndexService {
         this.discardedStaleCount += 1;
         return staleResult(batch.generation, batch.commitOid);
       }
+      if (canIncremental) await copyFile(this.dbPath, stagingPath);
       await this.gitRepo.materializeTreeToDir(treeOid, this.snapshotRoot);
       const builder = await this.builderFactory(stagingPath, this.snapshotRoot, {
         excludeGlobs: this.excludeGlobs,
@@ -402,6 +440,7 @@ export class TargetIndexService {
       const stagingExists = await pathExists(stagingPath);
       if (stagingExists) {
         await this.stopServer();
+        this.liveContext = null;
         await rename(stagingPath, this.dbPath);
         await Promise.all([
           rm(`${this.dbPath}-wal`, { force: true }), rm(`${this.dbPath}-shm`, { force: true }),
@@ -412,7 +451,7 @@ export class TargetIndexService {
       this.hasLiveDb = true;
       this.lastIndexedGeneration = batch.generation;
       this.lastCommitOid = batch.commitOid;
-      this.lastTreeOid = treeOid;
+      if (stagingExists) this.liveContext = { treeOid, generation: batch.generation };
       this.appliedUpdateCount += 1;
 
       if (this.startMcpServer && (stagingExists || !this.server)) {

@@ -89,6 +89,29 @@ export interface CausalReauditFilterResult {
   readonly droppedUnlinkedFindings: readonly GateFinding[];
 }
 
+export function verifyPlaceholderWitnesses(
+  placeholders: readonly Pick<ObligationRecord, 'id'>[],
+  authored: ReadonlySet<string>,
+  audit: Pick<AuditorOutput, 'status' | 'passed' | 'coverage' | 'placeholderWitnesses'> | undefined,
+): { readonly witnesses: NonNullable<AuditorOutput['placeholderWitnesses']>; readonly findings: GateFinding[] } {
+  const reported = audit?.status === 'completed' && audit.passed ? audit.placeholderWitnesses ?? [] : [];
+  const checked = new Set(audit?.coverage.checkedFiles);
+  const witnesses: NonNullable<AuditorOutput['placeholderWitnesses']> = [];
+  const findings: GateFinding[] = [];
+  for (const placeholder of placeholders) {
+    const matches = reported.filter((witness) => witness.obligationId === placeholder.id);
+    if (matches.length === 1 && checked.has(matches[0]!.targetPath) && authored.has(matches[0]!.targetPath)) {
+      witnesses.push(matches[0]!);
+    } else {
+      findings.push({
+        id: `placeholder-witness:${placeholder.id}`, severity: 'critical', category: 'unverified-placeholder',
+        message: `No passing auditor witness for placeholder '${placeholder.id}' on a checked, changed target file`,
+      });
+    }
+  }
+  return { witnesses, findings };
+}
+
 export function reconcileAuditVerdicts(
   prior: readonly GateFinding[],
   reported: readonly GateFinding[],

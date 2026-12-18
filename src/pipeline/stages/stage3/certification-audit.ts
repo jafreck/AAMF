@@ -1,6 +1,6 @@
 import { basename, dirname } from 'node:path';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
-import type { UnitAuditSweepContext, UnitTargetSignatureContext } from '../../runtime/capabilities.js';
+import type { UnitAuditSweepContext, UnitTargetContext } from '../../runtime/capabilities.js';
 import type { Stage3SchedulePriorities } from '../../../analysis/index.js';
 import type { ApiChangeRequest, AuditorOutput } from '../../../agents/index.js';
 import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult } from '../../../spec/index.js';
@@ -65,7 +65,7 @@ export interface AuditSweepResult {
 }
 
 export async function collectUnitAuditFiles(
-  ctx: UnitTargetSignatureContext,
+  ctx: UnitTargetContext,
   unit: CompilationUnitSpec,
   worktreePath: string,
   treeOid: string,

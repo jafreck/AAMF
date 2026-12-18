@@ -12,7 +12,7 @@ import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGa
 import type { OperatorWaiver } from '../spec/schema.js';
 import { readStructuredGateFindings } from './structured-findings.js';
 
-export type VerificationGateKind = 'static' | 'build' | 'lint' | 'test' | 'semantic-audit' | 'oracle' | 'contract-witness';
+export type VerificationGateKind = 'static' | 'build' | 'lint' | 'test' | 'semantic-audit' | 'oracle' | 'contract-witness' | 'resolved-dependencies';
 
 export interface PositiveEvidencePolicy {
   readonly expectedTreeOid: string;

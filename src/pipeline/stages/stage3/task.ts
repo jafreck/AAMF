@@ -195,7 +195,7 @@ async function executeTaskAttempt(
       input,
       state,
       prepared: validated.prepared,
-      dischargedPlaceholders: launched.output.dischargedPlaceholders,
+      dischargedObligationIds: verifyOutcome.dischargedObligationIds,
       attempt,
       audited: verifyOutcome.audited,
       taskAuditPassedCleanly: verifyOutcome.taskAuditPassedCleanly,
@@ -275,6 +275,7 @@ async function verifyTaskCandidate(params: {
       readonly kind: 'accept';
       readonly audited: boolean;
       readonly taskAuditPassedCleanly: boolean;
+      readonly dischargedObligationIds: readonly string[];
       readonly deferredParallelTestRaceNote?: string;
     }
   | { readonly kind: 'retry' }
@@ -358,6 +359,7 @@ async function verifyTaskCandidate(params: {
       kind: 'accept',
       audited: auditOutcome.audited,
       taskAuditPassedCleanly: auditOutcome.taskAuditPassedCleanly,
+      dischargedObligationIds: auditOutcome.dischargedObligationIds,
       ...(detOutcome.deferredParallelTestRaceNote !== undefined
         ? { deferredParallelTestRaceNote: detOutcome.deferredParallelTestRaceNote }
         : {}),
@@ -388,25 +390,15 @@ async function buildAcceptedTaskResult(params: {
   readonly input: RunTaskOnBranchInput;
   readonly state: TaskAttemptState;
   readonly prepared: PreparedTaskCandidate;
-  readonly dischargedPlaceholders: readonly string[];
+  readonly dischargedObligationIds: readonly string[];
   readonly attempt: number;
   readonly audited: boolean;
   readonly taskAuditPassedCleanly: boolean;
   readonly deferredParallelTestRaceNote?: string;
 }): Promise<RunTaskOnBranchResult> {
-  const { input, state, prepared, dischargedPlaceholders, attempt, audited, taskAuditPassedCleanly, deferredParallelTestRaceNote } = params;
-  const { ctx, unit, task } = input;
+  const { input, state, prepared, dischargedObligationIds, attempt, audited, taskAuditPassedCleanly, deferredParallelTestRaceNote } = params;
+  const { ctx } = input;
   const { candidateTreeOid, authoredDelta, candidateEntries, effectiveWiringDelta } = prepared;
-
-  const dischargedObligationIds: string[] = [];
-  for (const ob of ctx.obligationLedger.list({ kind: 'skeleton-placeholder', status: 'open', unitId: unit.id })) {
-    const matchesExplicit = dischargedPlaceholders.some(
-      (p) => ob.id === p || ob.subject === p || ob.subject.endsWith(`:${p}`),
-    );
-    if (matchesExplicit || ob.ownerTaskId === task.id) {
-      dischargedObligationIds.push(ob.id);
-    }
-  }
 
   let auditedFileBlobs: Record<string, string> | undefined;
   if (taskAuditPassedCleanly) {

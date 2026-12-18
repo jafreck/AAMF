@@ -189,7 +189,8 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
     }
 
     const pack = buildDiagnosticPack(det.failedResults);
-    lastDetError = pack.summary;
+    const sourcePolicyError = pack.findings.find(finding => finding.category === 'source-policy-unavailable');
+    lastDetError = sourcePolicyError ? `${pack.summary}: ${sourcePolicyError.message}` : pack.summary;
     if (attempt >= maxDeterministicAttempts) break;
 
     for (let constraintRetry = 0; constraintRetry < 2; constraintRetry++) {

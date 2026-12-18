@@ -110,7 +110,7 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     ctx, plan, unit, generation, effectiveMode, unitTasks, unitTaskIdSet, branch, state,
     wiringOptions, apiEvolution, unitApiBudget, workspacePackageNames, workerPool,
     schedulePriorities, ensureBaseInitialized, releaseUnitLease, releaseUnitSlot,
-    withTempUnitLease, persistWipCheckpoint, refreshUpstreamLayer2Signatures,
+    withTempUnitLease, persistWipCheckpoint, refreshUpstreamTargetContext,
   } = handle;
   const policyEngine = getMigrationPolicy(ctx);
   const completedTaskSet = branch.completedTaskIds;
@@ -175,7 +175,7 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
           branch.setForkCommit(newBaseCommit);
           branch.setForkTree(newBaseTreeOid);
           state.pinnedDependencyVersions = backfillDependencyVersions(preRebaseDeps, branch.forkCommit);
-          await refreshUpstreamLayer2Signatures(health.treeOid);
+          await refreshUpstreamTargetContext(health.treeOid);
           return { treeOid: health.treeOid, commitOid: savedCommit };
         },
       });

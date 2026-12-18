@@ -83,7 +83,7 @@ export function registerUnitPrefixesForPlan(
     readonly charterMd?: string;
     readonly patternsMd?: string;
     readonly fallbackCycleBreaks?: readonly CycleBreak[];
-    readonly upstreamApiSignaturesByUnit?: ReadonlyMap<string, string>;
+    readonly upstreamTargetContextByUnit?: ReadonlyMap<string, string>;
   } = {},
 ): void {
   for (const unit of plan.units) {
@@ -92,13 +92,13 @@ export function registerUnitPrefixesForPlan(
       plan,
       options.fallbackCycleBreaks,
     );
-    const upstreamApiSignatures = options.upstreamApiSignaturesByUnit?.get(unit.id);
+    const upstreamTargetContext = options.upstreamTargetContextByUnit?.get(unit.id);
     promptAssembler.registerUnitPrefix(unit.id, {
       architecture: `Unit \`${unit.id}\` (${unit.name}) at \`${unit.targetPath}\`\nDepends on: ${unit.dependsOn.join(', ') || 'none'}`,
       ...(crossUnitContracts ? { crossUnitContracts } : {}),
       charterMd: options.charterMd,
       patternsMd: options.patternsMd,
-      ...(upstreamApiSignatures ? { upstreamApiSignatures } : {}),
+      ...(upstreamTargetContext ? { upstreamTargetContext } : {}),
     });
   }
 }

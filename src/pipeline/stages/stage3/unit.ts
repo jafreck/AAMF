@@ -21,7 +21,7 @@ import {
   readUnitDependencyVersions,
   rebaseUnitWorktreeOntoFreshTip,
   recoverLoadedUnitWip,
-  refreshUnitUpstreamLayer2Signatures,
+  refreshUnitUpstreamTargetContext,
   type LoadedUnitWip,
   type UnitExecutionHandle,
 } from './unit-lifecycle.js';
@@ -150,8 +150,8 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     return branch.save(treeOid, subject, overrides);
   };
 
-  const refreshUpstreamLayer2Signatures = (treeOid: string) =>
-    refreshUnitUpstreamLayer2Signatures(ctx, plan, unit, treeOid);
+  const refreshUpstreamTargetContext = (treeOid: string) =>
+    refreshUnitUpstreamTargetContext(ctx, plan, unit, treeOid);
 
   let unitLease: WorktreeLease | undefined;
   let unitSlot: Stage3WorkerLease | undefined;
@@ -207,7 +207,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
           state.currentUnitTreeOid = branch.forkTreeOid;
           baseInitialized = true;
         }
-        await refreshUpstreamLayer2Signatures(state.currentUnitTreeOid);
+        await refreshUpstreamTargetContext(state.currentUnitTreeOid);
       })();
     }
     return baseInitPromise;
@@ -276,7 +276,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     state.currentUnitCommit = branch.checkpoint.commit !== undefined
       ? await persistWipCheckpoint(state.currentUnitTreeOid, `aamf: unit-wip ${unit.id} rebase on api evolution`)
       : rebased.newBaseCommit;
-    await refreshUpstreamLayer2Signatures(state.currentUnitTreeOid);
+    await refreshUpstreamTargetContext(state.currentUnitTreeOid);
     return { rebasedTreeOid: state.currentUnitTreeOid };
   };
 
@@ -297,7 +297,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     releaseUnitSlot,
     withTempUnitLease,
     persistWipCheckpoint,
-    refreshUpstreamLayer2Signatures,
+    refreshUpstreamTargetContext,
     onUnitRebased,
   };
 }

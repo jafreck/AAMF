@@ -13,6 +13,7 @@ import type {
   ArchitectureProposal,
   SourceIndexResult,
 } from '../../analysis/index.js';
+import type { TargetIndexService } from '../../analysis/target-index.js';
 import type {
   AgentLauncher,
   McpServerConfig,
@@ -169,7 +170,9 @@ export interface MergeQueueContext {
 
 // ─── Composed helper capability contracts ────────────────────────────────────
 
-export interface UnitTargetSignatureContext extends GitTreeContext, LanguagePackContext {}
+export interface UnitTargetContext extends GitTreeContext, LanguagePackContext {
+  readonly targetIndex?: Pick<TargetIndexService, 'readIndexedSignatures'>;
+}
 
 export interface UnitEditFinalizeContext extends GitTreeContext, LanguagePackContext, LoggerContext {}
 
@@ -244,7 +247,7 @@ export interface RemediationExecutionContext
 export interface Stage4WaveContext extends RemediationExecutionContext {}
 
 export interface UnitAuditSweepContext
-  extends UnitTargetSignatureContext,
+  extends UnitTargetContext,
     AgentDispatchContext,
     LedgerContext,
     ObligationContext,

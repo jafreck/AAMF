@@ -4,10 +4,9 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec, type TaskSpec } from '../../src/spec/index.js';
-import { resolveTargetLanguagePack } from '../../src/languages/index.js';
+import { renderTargetContext } from '../../src/analysis/target-context.js';
 import {
   extractSourceGraphSnapshot,
-  extractTargetApiSignatures,
   sliceTaskContext,
   type SourceGraphSnapshot,
 } from '../../src/analysis/index.js';
@@ -50,27 +49,14 @@ function seedContextDb(dbPath: string): void {
 }
 
 describe('analysis/context-slicer', () => {
-  it('uses the supplied pack syntax and does not infer a built-in syntax for unknown files', () => {
-    const pack = {
-      ...resolveTargetLanguagePack('toy', { toy: { sourceExtension: '.toy', sourceExtensions: ['toyinc'] } }),
-      apiSyntax: { declaration: /^\s*expose\s+/ },
-    };
-    const files = [
-      { path: 'src/thing.toyinc', content: 'expose count(n = 10 // 2)\npub fn wrong() {}' },
-      { path: 'src/other.unknown', content: 'pub fn also_wrong() {}' },
-    ];
-    expect(extractTargetApiSignatures(files)).toBe('');
-    expect(extractTargetApiSignatures(files, { languagePack: pack })).toBe('### `src/thing.toyinc`\n- `expose count(n = 10 // 2)`');
-  });
-
-  it('uses the file language for comments and does not join declarations across quoted parentheses', () => {
-    const result = extractTargetApiSignatures([
-      { path: 'api.py', content: 'def divide(n=10 // 2): # retain the default' },
-      { path: 'api.tsx', content: "export const prefix = 'https://example.test/(  draft'\nexport const next = `http://next` // strip this" },
-    ]);
-    expect(result).toContain('- `def divide(n=10 // 2):`');
-    expect(result).toContain("- `export const prefix = 'https://example.test/(  draft'`\n- `` export const next = `http://next` ``");
-    expect(result).not.toContain('strip this');
+  it('renders literal target excerpts with exact line numbers and a UTF-8 byte budget', () => {
+    const result = renderTargetContext('tree-123', [
+      { path: 'api.toy', firstLine: 3, kind: 'source', lines: ['def divide(n=10 // 2): # retain the default', 'é'.repeat(100)] },
+    ], 200);
+    expect(result).toContain('Target tree tree-123');
+    expect(result).toContain('"api.toy":3 (source)\n    3: def divide(n=10 // 2): # retain the default');
+    expect(result).toContain('Additional target context omitted.');
+    expect(Buffer.byteLength(result!)).toBeLessThanOrEqual(200);
   });
   let workDir: string;
   let graph: SourceGraphSnapshot;
@@ -320,42 +306,4 @@ describe('analysis/context-slicer', () => {
     expect(unindexed.assignedSourceCoverage[0]!.indexUnavailable).toBe(true);
   });
 
-  it('extracts public and optional package-internal target API signatures deterministically, skipping scoped #[cfg(test)] and joining multiline signatures', () => {
-    const files = [
-      {
-        path: 'crates/core/src/lib.rs',
-        content: [
-          '#[cfg(test)]',
-          'mod external_tests;',
-          'pub struct Engine {',
-          '    pub id: u32,',
-          '}',
-          'pub(crate) fn internal_helper() -> bool { true }',
-          'pub fn run_engine(',
-          '    e: &Engine, // target engine',
-          '    flags: u32,',
-          ')',
-          '-> usize {',
-          '    0',
-          '}',
-          '#[cfg(test)]',
-          'mod tests {',
-          '    pub fn test_only_helper() { let _ = "{"; }',
-          '}',
-          'pub fn after_tests() -> bool { true }',
-        ].join('\n'),
-      },
-    ];
-    const pubOnly = extractTargetApiSignatures(files);
-    expect(pubOnly).toContain('pub struct Engine');
-    expect(pubOnly).toContain('pub fn run_engine( e: &Engine, flags: u32, ) -> usize');
-    expect(pubOnly).toContain('pub fn after_tests() -> bool { true }');
-    expect(pubOnly).not.toContain('internal_helper');
-    expect(pubOnly).not.toContain('test_only_helper');
-    expect(pubOnly).not.toContain('external_tests');
-
-    const withInternal = extractTargetApiSignatures(files, { includePackageInternal: true });
-    expect(withInternal).toContain('pub(crate) fn internal_helper() -> bool { true }');
-    expect(withInternal).not.toContain('test_only_helper');
-  });
 });

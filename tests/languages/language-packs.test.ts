@@ -347,7 +347,7 @@ describe('Declarative Language Pack Registry', () => {
     expect(await readFile(join(tempDir, 'src', 'lib.rs'), 'utf-8')).toContain('pub mod codec;');
   });
 
-  it('provides v2 defaultCommands, cacheSeed, and valid policyPatterns across built-in packs', () => {
+  it('provides default commands and cache seeds across built-in packs', () => {
     const rust = resolveTargetLanguagePack('rs');
     expect(rust.defaultCommands).toEqual({
       build: 'cargo build --workspace',
@@ -363,11 +363,7 @@ describe('Declarative Language Pack Registry', () => {
       lockfiles: ['Cargo.lock', 'Cargo.toml'],
       stripPaths: ['.cargo-lock'],
     });
-    expect(rust.policyPatterns?.prohibitedDepsManifestKey).toBe('dependencies');
-    expect(rust.policyPatterns?.stubPatterns?.some(p => new RegExp(p).test('todo!("pending")'))).toBe(true);
-    expect(rust.policyPatterns?.ffiPatterns?.some(p => new RegExp(p).test('extern "C" fn foo()'))).toBe(true);
-
-    // Verify all primary built-in packs expose unit-templated defaultCommands and compilable regexes
+    // Verify all primary built-in packs expose unit-templated default commands.
     for (const id of ['rust', 'typescript', 'javascript', 'python', 'go', 'csharp', 'java', 'kotlin']) {
       const pack = resolveLanguageMetadata(id);
       expect(pack.defaultCommands?.build).toBeTruthy();
@@ -375,12 +371,6 @@ describe('Declarative Language Pack Registry', () => {
       expect(pack.defaultCommands?.unitBuild).toContain('{unit}');
       expect(pack.defaultCommands?.unitTest).toContain('{unit}');
 
-      for (const pat of pack.policyPatterns?.stubPatterns ?? []) {
-        expect(() => new RegExp(pat)).not.toThrow();
-      }
-      for (const pat of pack.policyPatterns?.ffiPatterns ?? []) {
-        expect(() => new RegExp(pat)).not.toThrow();
-      }
     }
 
     expect(resolveLanguageMetadata('go').cacheSeed?.envVar).toBe('GOCACHE');
@@ -389,17 +379,14 @@ describe('Declarative Language Pack Registry', () => {
     expect(resolveLanguageMetadata('csharp').cacheSeed?.envVar).toBe('NUGET_PACKAGES');
     expect(resolveLanguageMetadata('zig').cacheSeed?.envVar).toBe('ZIG_GLOBAL_CACHE_DIR');
 
-    // Partial override merges defaultCommands and policyPatterns onto built-in pack
+    // Partial override merges default commands onto the built-in pack.
     const mergedRust = resolveLanguageMetadata('rust', {
       rust: {
         defaultCommands: { test: 'cargo nextest run --workspace' },
-        policyPatterns: { prohibitedDepsManifestKey: 'workspace.dependencies' },
       },
     });
     expect(mergedRust.defaultCommands?.build).toBe('cargo build --workspace');
     expect(mergedRust.defaultCommands?.test).toBe('cargo nextest run --workspace');
-    expect(mergedRust.policyPatterns?.prohibitedDepsManifestKey).toBe('workspace.dependencies');
-    expect(mergedRust.policyPatterns?.stubPatterns).toEqual(rust.policyPatterns?.stubPatterns);
 
     expect(isExcludedManagedDir('target', new Set(['Cargo.toml']))).toBe(true);
     expect(isExcludedManagedDir('target', new Set(['README.md']))).toBe(false);

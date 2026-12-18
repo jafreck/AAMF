@@ -86,6 +86,8 @@ export const TargetCommandsSchema = z.object({
   unitTestRunner: z.string().min(1).optional(),
   /** Optional deterministic boundary/export verification command run on public-boundary units (supports `{unit}`). */
   unitBoundaryCheck: z.string().min(1).optional(),
+  /** Offline analyzer emitting a complete candidate-bound resolved dependency graph on stdout. */
+  dependencyGraph: z.string().trim().min(1).optional(),
   lint: z.string().min(1).optional(),
   format: z.string().min(1).optional(),
 }).strict();
@@ -161,6 +163,8 @@ export const PolicySpecSchema = z.object({
   nonFunctionalRequirements: z.array(z.string().min(1)).default([]),
   waivers: z.array(OperatorWaiverSchema).default([]),
   strictDeadCodeLint: z.boolean().default(true),
+  /** Sandboxed executable that accepts a source policy request on stdin and emits a report on stdout. */
+  sourcePolicyCommand: z.string().trim().min(1).optional(),
 }).strict();
 
 export type PolicySpec = z.infer<typeof PolicySpecSchema>;
@@ -399,22 +403,6 @@ export const LanguageCacheSeedSchema = z.object({
   stripPaths: z.array(z.string().min(1)).optional(),
 }).strict();
 
-const LanguagePolicyRegexSchema = z.string().min(1).refine((value) => {
-  try {
-    new RegExp(value);
-    return true;
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return false;
-  }
-}, 'Invalid regular expression');
-
-export const LanguagePolicyPatternsSchema = z.object({
-  stubPatterns: z.array(LanguagePolicyRegexSchema).optional(),
-  ffiPatterns: z.array(LanguagePolicyRegexSchema).optional(),
-  prohibitedDepsManifestKey: z.string().min(1).optional(),
-}).strict();
-
 /**
  * Declarative language pack override or custom language pack declared under
  * `languages.<id>` in a migration spec.
@@ -440,7 +428,6 @@ export const LanguagePackOverrideSchema = z.object({
   promptHints: LanguagePromptHintsSchema.optional(),
   defaultCommands: TargetCommandsSchema.optional(),
   cacheSeed: LanguageCacheSeedSchema.optional(),
-  policyPatterns: LanguagePolicyPatternsSchema.optional(),
 }).strict();
 
 export type LanguagePackOverrideSpec = z.infer<typeof LanguagePackOverrideSchema>;

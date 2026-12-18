@@ -218,8 +218,8 @@ export class VerificationService {
     };
   }
 
-  workspace(lease: WorktreeLease, treeOid: string, label: string, env?: Readonly<Record<string, string | undefined>>, options?: WorkspaceGateOptions): BoundGateStep[] {
-    const steps: BoundGateStep[] = [];
+  workspace(lease: WorktreeLease, treeOid: string, label: string, env?: Readonly<Record<string, string | undefined>>, options?: WorkspaceGateOptions): BoundVerificationCommand[] {
+    const steps: BoundVerificationCommand[] = [];
     const operation = options?.operation ?? (label === 'adopt' ? 'adopt' : 'convergence');
     for (const kind of ['build', 'lint', 'test'] as const) {
       const step = this.command({

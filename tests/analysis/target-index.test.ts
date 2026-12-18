@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { openReadOnly } from '@jafreck/lore';
+import { openDb, openReadOnly } from '@jafreck/lore';
 import {
   TargetIndexService,
   type TargetIndexBuilderFactory,
@@ -235,7 +235,9 @@ describe('analysis/target-index', () => {
     const svc = new TargetIndexService({
       dbPath,
       targetRoot: workDir,
-      gitRepo: mockGit,
+      gitRepo: { ...mockGit, diffTrees: async () => [{
+        path: 'a.rs', status: 'M', oldMode: '100644', newMode: '100644', oldOid: 'before', newOid: 'after',
+      }] },
       getCurrentGeneration: () => 5,
       startMcpServer: false,
       builderFactory,
@@ -477,5 +479,43 @@ describe('analysis/target-index', () => {
         expect((db.prepare('SELECT source FROM effective_files WHERE path = ?').get(join(roots[0]!, 'kept.ts')) as { source: string }).source).toContain('changed');
       } finally { db.close(); }
     } finally { await svc.close(); }
+  });
+  it('only serves real indexed signatures for the matching tree and current generation', async () => {
+    let generation = 1;
+    let writeIndex = true;
+    const svc = new TargetIndexService({
+      dbPath: join(workDir, 'prompt-context.db'), targetRoot: workDir, gitRepo: mockGit,
+      getCurrentGeneration: () => generation, startMcpServer: false,
+      builderFactory: async (path, root) => {
+        const build = async () => {
+          if (!writeIndex) return;
+          const db = openDb(path);
+          try {
+            db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 0)").run();
+            const file = db.prepare("INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, 'main', 'go', 10, 'baseline', 0)")
+              .run(join(root, 'api.go')).lastInsertRowid;
+            db.prepare("INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation) VALUES (?, 'Run', 'function', 2, 4, 'func Run()', 1, 'baseline', 0)")
+              .run(file);
+          } finally {
+            db.close();
+          }
+        };
+        return { build, update: build };
+      },
+    });
+    try {
+      await svc.scheduleUpdate({ generation, commitOid: 'tree-1', changedFiles: [], forceRebuild: true });
+      expect((await svc.readIndexedSignatures('tree-1', ['api.go'], false)).get('api.go')).toEqual([
+        { path: 'api.go', firstLine: 3, kind: 'indexed signature', lines: ['func Run()'] },
+      ]);
+      expect((await svc.readIndexedSignatures('tree-2', ['api.go'], false)).size).toBe(0);
+      writeIndex = false;
+      await svc.scheduleUpdate({ generation, commitOid: 'tree-2', changedFiles: [] });
+      expect((await svc.readIndexedSignatures('tree-2', ['api.go'], false)).size).toBe(0);
+      generation++;
+      expect((await svc.readIndexedSignatures('tree-1', ['api.go'], false)).size).toBe(0);
+    } finally {
+      await svc.close();
+    }
   });
 });

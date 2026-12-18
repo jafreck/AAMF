@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import { cargoTestReport } from './test-reports.js';
+import { registerReplaySourcePolicy } from './source-policy.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -102,7 +103,7 @@ export function createMockSandbox(
   onAgent: (req: MockReq) => Promise<Record<string, unknown>>,
   onExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
 ): SandboxExecutor {
-  return {
+  return registerReplaySourcePolicy({
     confined: true,
     async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
       if (req.profile === 'online-agent' && req.command === 'mock-agent') {
@@ -138,14 +139,14 @@ export function createMockSandbox(
       }
       return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 2, timedOut: false };
     },
-  };
+  });
 }
 
 export function createFailCapableMockSandbox(
   onAgent: (req: MockReq) => Promise<{ json?: Record<string, unknown>; fail?: string }>,
   onExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
 ): SandboxExecutor {
-  return {
+  return registerReplaySourcePolicy({
     confined: true,
     async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
       if (req.profile === 'online-agent' && req.command === 'mock-agent') {
@@ -184,7 +185,7 @@ export function createFailCapableMockSandbox(
       }
       return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 2, timedOut: false };
     },
-  };
+  });
 }
 
 export function createFakeSourceIndex(

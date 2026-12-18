@@ -1,26 +1,22 @@
 import type { LanguagePackMetadata } from '../types.js';
-import { goApiSyntax, jsApiSyntax, pythonApiSyntax } from '../api-syntax.js';
 import { goTestOutput, jestOutput, pytestOutput, vitestOutput } from '../test-reporters.js';
 import { goManifest, packageJsonManifest, pythonManifest } from '../manifest-formats.js';
 import { nodeTestOutput } from '../node-test-reporter.js';
+import { javascriptSourceDirectives } from './javascript-source-policy.js';
 
 const jsSyntax = {
-  apiSyntax: jsApiSyntax,
+  sourceDirectiveAnalyzer: javascriptSourceDirectives,
   testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
   manifestFormats: [packageJsonManifest],
   defaultSourceExcludes: ['node_modules'],
-  lintSuppression: /^\s*(?:\/\/\s*(?:eslint-disable|@ts-ignore|@ts-expect-error)|\/\*\s*eslint-disable)/i,
 } satisfies Partial<LanguagePackMetadata>;
 
 /** Scripting, web, and application built-in Language Pack metadata (Go, TypeScript, JavaScript, Python, Swift, Ruby, PHP, Lua, R). */
 export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
   {
     id: 'go',
-    apiSyntax: goApiSyntax,
     testOutputs: [goTestOutput],
     defaultTestRunner: 'go',
-    testPathPatterns: [/_test\.go$/i],
-    lintSuppression: /^\s*\/\/\s*nolint\b/i,
     buildProfileDirective: /^\s*\/\/\s*(?:go:build|\+build)\b/,
     aliases: ['golang'],
     sourceExtension: '.go',
@@ -71,16 +67,6 @@ coverage.html`,
       envVar: 'GOCACHE',
       seedSubdir: 'go-build-cache',
       lockfiles: ['go.sum', 'go.mod'],
-    },
-    policyPatterns: {
-      stubPatterns: [
-        '\\bpanic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
-      ],
-      ffiPatterns: [
-        'import\\s+"C"',
-        '\\bC\\.',
-      ],
-      prohibitedDepsManifestKey: 'require',
     },
   },
   {
@@ -143,18 +129,6 @@ coverage/
       seedSubdir: 'npm-cache',
       lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
     },
-    policyPatterns: {
-      stubPatterns: [
-        'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
-      ],
-      ffiPatterns: [
-        '\\bffi-napi\\b',
-        '\\bkoffi\\b',
-        '\\bnode-gyp\\b',
-        '\\bprocess\\.dlopen\\b',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
-    },
   },
   {
     id: 'javascript',
@@ -209,26 +183,11 @@ coverage/
       seedSubdir: 'npm-cache',
       lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
     },
-    policyPatterns: {
-      stubPatterns: [
-        'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
-      ],
-      ffiPatterns: [
-        '\\bffi-napi\\b',
-        '\\bkoffi\\b',
-        '\\bnode-gyp\\b',
-        '\\bprocess\\.dlopen\\b',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
-    },
   },
   {
     id: 'python',
-    apiSyntax: pythonApiSyntax,
     testOutputs: [pytestOutput],
     defaultTestRunner: 'pytest',
-    testPathPatterns: [/(?:^|\/)test_[^/]+\.py$/i],
-    lintSuppression: /^\s*#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable\b)/i,
     defaultSourceExcludes: ['__pycache__'],
     aliases: ['py'],
     sourceExtension: '.py',
@@ -295,19 +254,6 @@ htmlcov/
       envVar: 'PIP_CACHE_DIR',
       seedSubdir: 'pip-cache',
       lockfiles: ['pyproject.toml', 'uv.lock', 'poetry.lock', 'requirements.txt'],
-    },
-    policyPatterns: {
-      stubPatterns: [
-        '\\braise\\s+NotImplementedError\\b',
-      ],
-      ffiPatterns: [
-        '\\bimport\\s+ctypes\\b',
-        '\\bfrom\\s+ctypes\\b',
-        '\\bimport\\s+cffi\\b',
-        '\\bfrom\\s+cffi\\b',
-        '\\bcdll\\.LoadLibrary\\b',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {

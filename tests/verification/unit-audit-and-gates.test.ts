@@ -15,6 +15,7 @@ import {
   reconcileAuditVerdicts,
   routeAuditFindings,
   uniqueFindingId,
+  verifyPlaceholderWitnesses,
 } from '../../src/verification/index.js';
 import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
 import {
@@ -40,6 +41,26 @@ function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>):
 }
 
 describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Flag & Critical-Path Scheduling', () => {
+  it('only credits tracked placeholders with a unique passing auditor witness on an exact changed and checked path', () => {
+    const pending = [{ id: 'stub-1' }, { id: 'stub-2' }];
+    const authored = new Set(['units/core/src/impl.rs']);
+    const audit = {
+      status: 'completed' as const, passed: true,
+      coverage: { checkedFiles: ['units/core/src/impl.rs', 'units/core/src/untouched.rs'], checkedSymbols: [] },
+      placeholderWitnesses: [
+        { obligationId: 'stub-1', targetPath: 'units/core/src/impl.rs' },
+        { obligationId: 'stub-2', targetPath: 'units/core/src/untouched.rs' },
+      ],
+    };
+    const result = verifyPlaceholderWitnesses(pending, authored, audit);
+    expect(result.witnesses).toEqual([audit.placeholderWitnesses[0]]);
+    expect(result.findings).toMatchObject([{ id: 'placeholder-witness:stub-2', severity: 'critical' }]);
+    expect(verifyPlaceholderWitnesses(pending, authored, {
+      ...audit, placeholderWitnesses: [...audit.placeholderWitnesses, audit.placeholderWitnesses[0]!],
+    }).witnesses).toEqual([]);
+    expect(verifyPlaceholderWitnesses(pending, authored, { ...audit, passed: false }).witnesses).toEqual([]);
+  });
+
   it('groups repair footprints, keeps ancestor/barrel barriers, and requires explicit evidenced closure', () => {
     const finding = (id: string, path?: string): GateFinding => ({ id, severity: 'major', category: 'parity', message: id, ...(path ? { filePath: 'crates/core/src/symptom.rs', repairPaths: [path] } : {}) });
     const groups = partitionUnitAuditRepairs([

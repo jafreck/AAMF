@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import { cargoTestReport } from './test-reports.js';
+import { registerReplaySourcePolicy } from './source-policy.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -142,7 +143,7 @@ export function createMockSandbox(
   onAgent: (ctx: Stage4WaveAgentContext) => Promise<{ readonly json: Record<string, unknown> }>,
   onOfflineExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
 ): SandboxExecutor {
-  return {
+  return registerReplaySourcePolicy({
     confined: true,
     async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
       const start = Date.now();
@@ -197,7 +198,7 @@ export function createMockSandbox(
       }
       return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
     },
-  };
+  });
 }
 
 export function makeStandardAgentHandler(

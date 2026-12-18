@@ -64,7 +64,11 @@ describe('pipeline/preflight (runPreflight)', () => {
       'scip-indexer',
       'agent-backend',
       'target-toolchain',
+      'source-policy-evidence',
     ]);
+    expect(report.checks.at(-1)).toMatchObject({
+      severity: 'warning', message: expect.stringContaining('Certification requires analyzer coverage'),
+    });
   });
 
   it('fails closed when confinement is enabled and host OS confinement is unavailable', async () => {
