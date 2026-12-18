@@ -60,8 +60,14 @@ export function computeTopologyHash(snapshot: ProgressSnapshot): string {
     )
     .sort()
     .join('|');
+  const executionSig = snapshot.unitExecutions
+    ? Object.entries(snapshot.unitExecutions)
+      .map(([unitId, e]) => `${unitId}:${e.mode}:${e.maxParallelWidth}:${e.zeroSpine ? 1 : 0}`)
+      .sort()
+      .join('|')
+    : 'inferred';
   return createHash('sha256')
-    .update(`${GRAPH_LAYOUT_VERSION}#${unitSig}#${taskSig}#${JSON.stringify(snapshot.wideUnitThresholds ?? snapshot.wideUnit ?? {})}`)
+    .update(`${GRAPH_LAYOUT_VERSION}#${unitSig}#${taskSig}#${JSON.stringify(snapshot.wideUnitThresholds ?? snapshot.wideUnit ?? {})}#${executionSig}`)
     .digest('hex')
     .slice(0, 16);
 }
