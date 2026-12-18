@@ -86,8 +86,8 @@ function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): Frozen
  * with unit-scoped Git branches, two-tier
  * concurrency, per-unit API evolution, and sharded causal unit certification.
  */
-export async function runStage3(ctx: PipelineContext, input?: import('../../runtime/context.js').Stage3Input): Promise<Stage3Output> {
-  const plan = input?.plan ?? ctx.frozenPlan;
+export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
+  const { frozenPlan: plan } = ctx;
   if (!plan) throw new Error('Stage 3 requires Stage 2 frozenPlan');
   return runWithSpan(
     ctx,
@@ -111,7 +111,6 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
   registerUnitPrefixesForPlan(ctx.promptAssembler, plan, {
     charterMd: ctx.charterMd,
     patternsMd: ctx.patternsMd,
-    fallbackCycleBreaks: ctx.proposal?.cycleBreaks,
   });
 
   const baselineCommit = ctx.ledger.getHead();
@@ -258,7 +257,6 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
       concurrency: unitAdmissionConcurrency,
       signal: ctx.signal,
       preCompletedUnitIds,
-      wideUnitThresholds: ctx.spec.pipeline.wideUnit,
       schedulePriorities,
     },
   );

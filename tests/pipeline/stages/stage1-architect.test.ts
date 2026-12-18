@@ -145,7 +145,7 @@ function createInMemorySourceIndex(
         id: idx + 1,
         path: f.path,
         branch: spec.source.branch,
-        language: spec.source.language,
+        language: spec.source.language[0],
         size_bytes: Math.max(64, f.lines * 30),
         last_hash: `h${idx + 1}`,
         source: '',
@@ -361,7 +361,7 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
       source: { path: join(root, 'src'), language: 'c' },
       target: { outputPath: join(root, 'out'), language: 'rust' },
       agents: { runtime: 'replay', concurrency: 4 },
-      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+      pipeline: { stateDir: join(root, 'state') },
     });
     await mkdir(spec.source.path, { recursive: true });
 
@@ -408,7 +408,7 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
       source: { path: join(root, 'src'), language: 'c' },
       target: { outputPath: join(root, 'out'), language: 'rust' },
       agents: { runtime: 'replay', concurrency: 16 },
-      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+      pipeline: { stateDir: join(root, 'state') },
     });
     await mkdir(spec.source.path, { recursive: true });
 
@@ -477,10 +477,10 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test', unitBoundaryCheck: 'mock-boundary-check {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const cycleBreakContract = 'SEAM_CONTRACT_ALPHA_BETA_CALLBACK_TRAIT';

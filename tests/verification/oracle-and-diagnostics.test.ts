@@ -497,7 +497,8 @@ describe('buildDiagnosticPack', () => {
     expect(lintFinding?.line).toBe(12);
 
     const oracleFallback = pack.findings.find((f) => f.gateName === 'oracle-verify');
-    expect(oracleFallback?.message).toContain('line 1 mismatch');
+    expect(oracleFallback?.message).toBe("Gate 'oracle-verify' failed without a structured finding");
+    expect(pack.commandOutput).toContain('line 1 mismatch');
 
     expect(pack.diffExcerpts).toHaveLength(1);
     expect(pack.diffExcerpts[0]?.filePath).toBe('crates/core/src/a.rs');

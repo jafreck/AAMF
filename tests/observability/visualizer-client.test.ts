@@ -49,7 +49,7 @@ import type { VisualizerConfig, VisualizerPayload } from '../../visualizer/src/t
 
 function makeSnapshot(overrides: Partial<ProgressSnapshot> = {}): ProgressSnapshot {
   return {
-    ...createWaitingSnapshot('demo-migration', () => Date.parse('2026-12-17T00:00:00.000Z')),
+    ...createWaitingSnapshot('demo-migration', '2026-12-17T00:00:00.000Z'),
     runId: 'run-client-1',
     generation: 1,
     runStatus: 'running',

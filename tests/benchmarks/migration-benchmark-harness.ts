@@ -122,7 +122,7 @@ function createFakeSourceIndexService(
         for (const fs of fileSpecs) {
           const lines = Math.max(8, fs.estimatedLines ?? 24);
           const fileId = Number(
-            insFile.run(fs.path, spec.source.branch, spec.source.language, lines * 32).lastInsertRowid,
+            insFile.run(fs.path, spec.source.branch, spec.source.language[0], lines * 32).lastInsertRowid,
           );
           const symId = Number(
             insSym.run(fileId, fs.symbolName, lines, `fn ${fs.symbolName}(x: number): number`).lastInsertRowid,
@@ -572,7 +572,6 @@ export async function runMigrationBenchmarkScenario(
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
         maxTaskRetries: 2,
         maxUnitRetries: 2,
@@ -582,7 +581,6 @@ export async function runMigrationBenchmarkScenario(
         stateDir,
         coalesceSmallTasks: false,
         ...(scenario.wideUnit ? { wideUnit: scenario.wideUnit } : {}),
-        confinement: { enabled: false },
       },
     });
 

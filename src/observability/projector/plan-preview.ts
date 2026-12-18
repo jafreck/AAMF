@@ -4,7 +4,6 @@ import type { PlanPreviewFile, PlanWideUnitOptions } from './types.js';
 export function buildPlanPreviewSnapshot(
   planObj: PlanPreviewFile,
   projectName: string,
-  nowIso: string = new Date().toISOString(),
   wideUnitOptions?: PlanWideUnitOptions,
 ): ProgressSnapshot {
   const wideUnitThresholds = wideUnitOptions?.wideUnitThresholds ?? wideUnitOptions?.wideUnit ?? wideUnitOptions;
@@ -52,8 +51,7 @@ export function buildPlanPreviewSnapshot(
     stageLabel: hasTasks
       ? 'Plan Preview — Frozen Task DAG (Ready to Start)'
       : 'Plan Preview — Architecture Proposal',
-    startedAt: nowIso,
-    updatedAt: planObj.createdAt ?? nowIso,
+    updatedAt: planObj.createdAt,
     wallTimeMs: 0,
     activeWallTimeMs: 0,
     calendarSpanMs: 0,
@@ -96,17 +94,16 @@ export function buildPlanPreviewSnapshot(
 
 export function createWaitingSnapshot(
   projectName = 'migration',
-  now: () => number = () => Date.now(),
+  recordedAt?: string,
 ): ProgressSnapshot {
-  const iso = new Date(now()).toISOString();
   return {
     projectName,
     runId: 'waiting',
     runStatus: 'waiting',
     currentStage: 0,
     stageLabel: 'Waiting for migration run to start',
-    startedAt: iso,
-    updatedAt: iso,
+    startedAt: recordedAt,
+    updatedAt: recordedAt,
     wallTimeMs: 0,
     activeWorkers: 0,
     tasksTotal: 0,

@@ -34,7 +34,7 @@ type Options = {
 
 export function coverageHarness(options: Options) {
   return createMemoryMigrationHarness(async root => {
-    const h = await createMigrationFixture(root, 'typescript', false, 'every-task');
+    const h = await createMigrationFixture(root, 'typescript', false, 1);
     for (const file of options.files) {
       await writeFixture(h.sourcePath, file.path,
         `def ${file.symbolName}(x):\n${'    # source fixture\n'.repeat((file.estimatedLines ?? 2) - 2)}    return x\n`);

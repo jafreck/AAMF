@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { resolveTargetLanguagePack } from '../../../src/languages/registry.js';
+import { resolveLanguagePack } from '../../../src/languages/metadata.js';
 import { Logger } from '../../../src/logging/logger.js';
 import { type CompilationUnitSpec } from '../../../src/spec/index.js';
 import {
@@ -32,7 +32,7 @@ describe('Runtime boundaries and declarative wiring', () => {
 
   it('resolves unit package names from Cargo.toml, guards traversal, and falls back cleanly', async () => {
     const dir = await makeTempDir('resolve-pkg');
-    const rustPack = resolveTargetLanguagePack('rust');
+    const rustPack = resolveLanguagePack('rust');
     const unit: CompilationUnitSpec = {
       id: 'u-core',
       name: 'Core',
@@ -57,7 +57,7 @@ describe('Runtime boundaries and declarative wiring', () => {
     const emptyDelta = { added: [], modified: [], deleted: [] };
 
     // 1. Rust pack: writes to active src/lib.rs (not root lib.rs), normalizes `pub mod ...;` input, deduplicates, updates Cargo.toml
-    const rustPack = resolveTargetLanguagePack('rust');
+    const rustPack = resolveLanguagePack('rust');
     await writeTargetFile(dir, 'crates/r1/Cargo.toml', '[package]\nname = "r1"\nversion = "0.1.0"\n');
     await writeTargetFile(dir, 'crates/r1/src/lib.rs', '// crate root\n');
     await applyDeclarativeWiring(
@@ -104,7 +104,7 @@ describe('Runtime boundaries and declarative wiring', () => {
     );
 
     // 2. TypeScript pack: updates unit barrel & package.json
-    const tsPack = resolveTargetLanguagePack('typescript');
+    const tsPack = resolveLanguagePack('typescript');
     await writeTargetFile(dir, join('packages/ts1', tsPack.unitRootBarrels[0]!), '// header');
     await writeTargetFile(dir, 'packages/ts1/package.json', JSON.stringify({ name: 'ts1' }));
     await applyDeclarativeWiring(
@@ -137,7 +137,7 @@ describe('Runtime boundaries and declarative wiring', () => {
     );
 
     // 3. Python pack (built-in Python barrel merger)
-    const pyPack = resolveTargetLanguagePack('python');
+    const pyPack = resolveLanguagePack('python');
     await applyDeclarativeWiring(
       dir,
       { modules: ['utils'], exports: ['from .utils import helper'] },
@@ -154,8 +154,8 @@ describe('Runtime boundaries and declarative wiring', () => {
   it('safely wires Rust TOML inline tables, strips outer quotes, scopes duplicate/header matching, and enforces manifestDeps injection & DAG guards', async () => {
     const dir = await makeTempDir('wiring-safe-manifest');
     const emptyDelta = { added: [], modified: [], deleted: [] };
-    const rustPack = resolveTargetLanguagePack('rust');
-    const tsPack = resolveTargetLanguagePack('typescript');
+    const rustPack = resolveLanguagePack('rust');
+    const tsPack = resolveLanguagePack('typescript');
     const warnings: string[] = [];
     const logger = new Logger({ logDir: join(dir, 'logs'), level: 'debug', console: false });
     vi.spyOn(logger, 'warn').mockImplementation((msg: string) => {

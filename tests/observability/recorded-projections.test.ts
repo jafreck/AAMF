@@ -275,20 +275,30 @@ it('binds multiple physical retries to one task attempt while rejecting mismatch
       ...activity, spanId: attemptId, attemptId, attempt: 1, role: 'implementer', model: 'test',
       inputTokens: 0, cachedTokens: 0, outputTokens: 0, costUsd: 0, durationMs: 1, transportRetries: 0, status: 'failed',
     } as const;
-    ledger.beginInvocation({ ...invoke, id: 'physical-1' });
-    ledger.recordInvocation({ ...invoke, id: 'physical-1' });
+    const registeredAt = '2026-01-01T00:00:00.010Z';
+    const completedAt = '2026-01-01T00:00:00.035Z';
+    ledger.beginInvocation({ ...invoke, id: 'physical-1', createdAt: registeredAt });
+    ledger.recordInvocation({ ...invoke, id: 'physical-1', createdAt: completedAt });
     ledger.beginInvocation({ ...invoke, id: 'physical-2', transportRetries: 1 });
     ledger.recordInvocation({ ...invoke, id: 'physical-2', transportRetries: 1, status: 'ok' });
-    const before = ledger.getRevision();
-    expect(() => ledger.beginInvocation({ ...invoke, id: 'invalid', attemptId: 'missing' })).toThrow(/open attempt/);
-    expect(ledger.getRevision()).toEqual(before);
+    const revision = ledger.getRevision();
     const detail = await loadEntityInspection(dir, 'task', 'task');
     expect(detail).toMatchObject({
-      runId: 'run', revision: before?.revision, title: 'Recorded Task', status: 'unknown',
+      runId: 'run', revision: revision?.revision, title: 'Recorded Task', status: 'unknown',
       invocations: [{ id: 'physical-2', attemptId }, { id: 'physical-1', attemptId }],
       attempts: [{ attemptId, status: 'unknown' }],
     });
-    expect(detail.trace.find(item => item.id === 'physical-1')?.parentSpanId).toBe(attemptId);
+    expect(detail.trace.find(item => item.id === 'physical-1')).toMatchObject({
+      parentSpanId: attemptId, timestamp: registeredAt, endedAt: completedAt,
+    });
+    ledger.endSpan(task, { status: 'ok', endedAt: completedAt });
+    expect((await projectRunState(dir))?.tasks).toMatchObject([{ taskId: 'task', status: 'prepared' }]);
+    expect(await loadEntityInspection(dir, 'unit', 'unit')).toMatchObject({
+      tasks: [{ taskId: 'task', status: 'prepared' }],
+    });
+    const before = ledger.getRevision();
+    expect(() => ledger.beginInvocation({ ...invoke, id: 'invalid', attemptId: 'missing' })).toThrow(/open attempt/);
+    expect(ledger.getRevision()).toEqual(before);
   } finally {
     ledger.close();
     await rm(dir, { recursive: true, force: true });
@@ -358,6 +368,7 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
       id: 'candidate-build', stage: 4, sessionId: 'owner', scopeKind: 'stage', scopeId: 'oracle', treeOid: 'candidate',
       spanId: merge, gateName: 'build', passed: true, findings: [],
     }]);
+    expect((await projectRunState(dir))?.stage4?.rounds.at(-1)?.wave?.mergeStatus).toBe('merging');
     ledger.endSpan(merge, { status: 'failed' });
     ledger.endSpan(wave, { status: 'failed' }); // The CAS succeeded before telemetry settlement.
       ledger.recordGateDisposition(0, {
@@ -370,16 +381,13 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
     const resumedStage = span(4, 'stage');
     const resumedWave = ledger.startSpan({
       sessionId: 'owner', generation: 0, stage: 4, kind: 'stage4-wave', parentSpanId: resumedStage,
-      previousSpanId: wave, meta: { clusterCount: 2 },
+      previousSpanId: wave, meta: { clusterCount: 2, outcomes: [{ clusterId: 'cluster', status: 'merged' }] },
     });
     const remaining = span(4, 'stage4-wave-worker', resumedWave, { clusterId: 'remaining', clusterIndex: 1 });
     ledger.endSpan(remaining, { status: 'ok' });
     const resumedMerge = span(4, 'stage4-wave-merge', resumedWave);
     ledger.endSpan(resumedMerge, { status: 'ok', meta: { outcomes: [{ clusterId: 'remaining', status: 'merged' }] } });
-    ledger.endSpan(resumedWave, {
-      status: 'ok',
-      meta: { packages: [{ id: 'cluster', status: 'promoted' }, { id: 'remaining', status: 'promoted' }] },
-    });
+    ledger.endSpan(resumedWave, { status: 'ok' });
     ledger.endSpan(resumedStage, { status: 'ok' });
     ledger.recordSafePoint(0, {
       name: 'oracle', kind: 'stage', commitOid: 'commit', treeOid: 'tree', generation: 0,

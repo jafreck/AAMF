@@ -34,9 +34,9 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
       policy: { sourcePolicyCommand: replaySourcePolicyCommand },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
     });
 
     let targetGitRepo: ReturnType<typeof fakeWs.createGitRepo> | undefined;
@@ -146,8 +146,8 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxUnitRetries: 1 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxUnitRetries: 1 },
     });
 
     const rt = new AamfRuntime(spec, {
@@ -222,8 +222,8 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
-      verification: { auditMode: 'every-task', sampleRate: 1, maxTaskRetries: 3 },
+      pipeline: { stateDir, coalesceSmallTasks: false },
+      verification: { sampleRate: 1, maxTaskRetries: 3 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -357,8 +357,8 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      pipeline: { stateDir, coalesceSmallTasks: false },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -458,9 +458,8 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -602,13 +601,12 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
-      verification: { auditMode: 'every-task', sampleRate: 1 },
+      verification: { sampleRate: 1 },
       agents: { runtime: 'replay', concurrency: 3 },
       pipeline: {
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
     });
 

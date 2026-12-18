@@ -56,7 +56,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
 
     expect(spec.projectName).toBe('tiny-calc');
     expect(spec.source.path).toBe(resolve(workDir, './src'));
-    expect(spec.source.language).toBe('c');
+    expect(spec.source.language).toEqual(['c']);
     expect(spec.source.include).toEqual(['**/*']);
     expect(spec.source.exclude).toEqual(
       expect.arrayContaining(['**/node_modules', '**/node_modules/**', '**/.git', '**/.git/**']),
@@ -77,7 +77,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     expect(spec.target.git).toEqual({
       authorName: 'AAMF Migration Bot',
       authorEmail: 'aamf@local.invalid',
-      autoInit: true,
     });
 
     expect(spec.policy).toEqual({
@@ -92,7 +91,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     expect(resolvePolicySpec(spec.policy).ffi).toBe('forbid');
 
     expect(spec.verification).toEqual({
-      auditMode: 'risk-gated',
       sampleRate: 0.15,
       maxTaskRetries: 3,
       maxUnitRetries: 2,
@@ -120,7 +118,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       assignedSourceInlineBytes: 12_288,
       assignedSourceChunkLines: 300,
       wideUnit: { minParallelWidth: 3, minEstimatedLines: 10_000 },
-      confinement: { enabled: true },
     });
 
     expect(spec.guidance).toEqual([]);
@@ -151,8 +148,7 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       projectName: 'zstd-rust-v2',
       source: {
         path: '../legacy/zstd',
-        language: 'c',
-        languages: ['c', 'cpp'],
+        language: ['c', 'cpp'],
         branch: 'release',
         exclude: ['tests/fuzz', './contrib/', 'vendor/**', 'tests/fuzz'],
         include: ['lib/**/*.{c,h}'],
@@ -174,7 +170,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
         git: {
           authorName: 'Release Bot',
           authorEmail: 'bot@example.com',
-          autoInit: false,
         },
       },
       policy: {
@@ -194,7 +189,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
         strictDeadCodeLint: false,
       },
       verification: {
-        auditMode: 'every-task',
         sampleRate: 1,
         maxTaskRetries: 4,
         maxUnitRetries: 3,
@@ -239,7 +233,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
       },
       pipeline: {
         stateDir: './state-dir',
-        confinement: { enabled: false },
       },
       guidance: 'Preserve exact wire-format frame headers.',
     };
@@ -258,7 +251,8 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     expect(spec.target.outputPath).toBe(resolve(workDir, './target-rust'));
     expect(spec.target.commands.test).toBe('cargo nextest run --workspace');
     expect(spec.target.commands.build).toBe('cargo build --workspace');
-    expect(spec.target.git.autoInit).toBe(false);
+    expect(spec.source.language).toEqual(['c', 'cpp']);
+    expect(spec.target.git.authorName).toBe('Release Bot');
 
     expect(resolvePolicySpec(spec.policy)).toMatchObject({
       style: 'safe-bindings',
@@ -285,22 +279,20 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
     expect(spec.agents.tokenBudget).toBe(2_000_000);
 
     expect(spec.pipeline.stateDir).toBe(resolve(workDir, './state-dir'));
-    expect(spec.pipeline.confinement.enabled).toBe(false);
     expect(spec.guidance).toEqual(['Preserve exact wire-format frame headers.']);
   });
 
-  it('derives FFI policy defaults per migration style and respects explicit overrides', () => {
+  it('derives FFI policy from migration style and rejects a conflicting override', () => {
     const strangler = MigrationSpecSchema.parse({
       ...minimalConfig,
       policy: { style: 'incremental-strangler' },
     });
     expect(resolvePolicySpec(strangler.policy).ffi).toBe('allow');
 
-    const explicit = MigrationSpecSchema.parse({
+    expect(() => MigrationSpecSchema.parse({
       ...minimalConfig,
       policy: { style: 'safe-bindings', ffi: 'forbid' },
-    });
-    expect(resolvePolicySpec(explicit.policy).ffi).toBe('forbid');
+    })).toThrow(/ffi/);
   });
 
   it('hydrates commands from custom language packs and built-in overrides', () => {

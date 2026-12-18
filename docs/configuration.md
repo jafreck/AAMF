@@ -61,13 +61,11 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
     },
     "git": {
       "authorName": "AAMF Migration Bot",
-      "authorEmail": "aamf@local.invalid",
-      "autoInit": true
+      "authorEmail": "aamf@local.invalid"
     }
   },
   "policy": {
     "style": "native-rewrite",
-    "ffi": "forbid",
     "apiCompatibility": "idiomatic",
     "prohibitedDependencies": ["libc"],
     "nonFunctionalRequirements": ["No panics on untrusted input"],
@@ -77,7 +75,6 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
     ]
   },
   "verification": {
-    "auditMode": "risk-gated",
     "sampleRate": 0.15,
     "maxTaskRetries": 3,
     "maxUnitRetries": 2,
@@ -108,8 +105,7 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
     "tokenBudget": 2000000
   },
   "pipeline": {
-    "stateDir": ".aamf",
-    "confinement": { "enabled": true }
+    "stateDir": ".aamf"
   }
 }
 ```
@@ -118,16 +114,18 @@ Only `projectName`, `source.{path,language}`, and `target.{outputPath,language}`
 
 | Section | Key Fields & Defaults |
 |---------|-----------------------|
-| `source` | `path`, `language`, optional `languages`, `branch` (`"main"`), `include` (`["**/*"]`), `exclude`, `entryPoints`, `buildProfiles`, `assets` (with explicit `role`: `deliverable` \| `fixture` \| `schema` \| `reference`) |
-| `target` | `outputPath`, `language`, optional `framework`, `commands.{build,test,unitBuild,unitTest,unitBoundaryCheck,lint,format}` (hydrated from Language Pack), mandatory `git.{authorName,authorEmail,autoInit}` |
-| `policy` | `style` (`native-rewrite` \| `idiomatic-redesign` \| `safe-bindings` \| `incremental-strangler` \| `framework-upgrade`), `ffi` (`forbid` \| `allow-internal` \| `allow`), `apiCompatibility` (`idiomatic` \| `strict` \| `contract-defined`), `prohibitedDependencies`, `allowedDependencies`, `allowExternalDependencies` (`true`), `nonFunctionalRequirements`, `waivers`, `strictDeadCodeLint` (`true`) |
-| `verification` | `auditMode` (`risk-gated` \| `every-task`), `sampleRate` (`0.15`), `maxTaskRetries` (`3`), `maxUnitRetries` (`2`), `maxAuditRounds` (`2`), `maxFinalRetries` (`3` retries per Stage 5 finalization role and its post-edit checks), `maxConvergenceRounds` (`15` rounds per oracle or parity loop, including the first round; independent of finalization retries), `stage4ParallelWidth` (`3`), optional `maxApiEvolutionsPerUnit`, `offlineVerify` (`false`), `commandTimeoutMs` (`300000`) |
+| `source` | `path`, `language` (string or ordered nonempty array, primary first), `branch` (`"main"`), `include` (`["**/*"]`), `exclude`, `entryPoints`, `buildProfiles`, `assets` (with explicit `role`: `deliverable` \| `fixture` \| `schema` \| `reference`) |
+| `target` | `outputPath`, `language`, optional `framework`, `commands.{build,test,unitBuild,unitTest,unitBoundaryCheck,lint,format}` (hydrated from Language Pack unless configured), `git.{authorName,authorEmail}` |
+| `policy` | `style` (`native-rewrite` \| `idiomatic-redesign` \| `safe-bindings` \| `incremental-strangler` \| `framework-upgrade`), `apiCompatibility` (`idiomatic` \| `strict` \| `contract-defined`), `prohibitedDependencies`, `allowedDependencies`, `allowExternalDependencies` (`true`), `nonFunctionalRequirements`, `waivers`, `strictDeadCodeLint` (`true`) |
+| `verification` | `sampleRate` (`0.15` of otherwise deferred tasks; `1` audits all tasks), `maxTaskRetries` (`3`), `maxUnitRetries` (`2`), `maxAuditRounds` (`2`), `maxFinalRetries` (`3` retries per Stage 5 finalization role and its post-edit checks), `maxConvergenceRounds` (`15` rounds per oracle or parity loop, including the first round; independent of finalization retries), `stage4ParallelWidth` (`3`), optional `maxApiEvolutionsPerUnit`, `offlineVerify` (`false`), `commandTimeoutMs` (`300000`) |
 | `oracle` | Optional `captureCommand`, `verifyCommand`, `differentialCommand`, `unitCommand`, `sliceCommands` (per-unit progressive slices), `policyCommand`, `mutationCommand`, `timeoutMs` |
-| `agents` | `runtime` (`copilot` \| `claude-code` \| `replay`), `cliCommand`, `concurrency` (`4`), `timeoutMs` (`600000`), optional `inactivityTimeoutMs` / `progressTimeoutMs` / `totalBudgetTimeoutMs`, `tiers.{fast,balanced,frontier}`, `byRole`, `retryEscalation`, `costOverrides`, `tokenBudget`, `replayDir` |
-| `pipeline` | `stateDir` (`".aamf"`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `assignedSourceInlineBytes` (`12288`), `assignedSourceChunkLines` (`300`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}`, `confinement.enabled` (`true`) |
+| `agents` | `runtime` (`copilot` \| `claude-code` \| `replay`), `cliCommand`, `concurrency` (`4`), `timeoutMs` (`600000` hard wall-clock limit), optional `inactivityTimeoutMs` / `progressTimeoutMs`, `tiers.{fast,balanced,frontier}`, `byRole`, `retryEscalation`, `costOverrides`, `tokenBudget`, `replayDir` |
+| `pipeline` | `stateDir` (`".aamf"`), `maxLinesPerTask` (`1500`), `coalesceSmallTasks` (`true`), `assignedSourceInlineBytes` (`12288`), `assignedSourceChunkLines` (`300`), `wideUnit.{minParallelWidth: 3, minEstimatedLines: 10000}` |
 | `languages` | Optional custom or overridden declarative Language Pack entries keyed by language ID (`aliases`, `sourceExtension`, `defaultCommands`, `cacheSeed`, `promptHints`, `scaffoldCommand`, `gitignore`, etc.) |
 
 Use `sourceExtension` for generated target paths and `sourceExtensions` for additional recognized suffixes. Use `unitRootBarrels` for protected paths relative to a unit, and `moduleEntryNames` for entry basenames that can occur in nested modules. `promptHints.spineVisibility` and `promptHints.testRaceRepair` supply wide-unit guidance when the toolchain needs it. Tool report and manifest parsers are implemented in a code-backed [Language Pack](architecture.md#shared-services).
+
+Git and OS-level subprocess confinement are mandatory. The runtime can initialize target Git without modifying operator files; preflight does not initialize it. The migration style determines native delegation: `safe-bindings` allows internal FFI only, `incremental-strangler` allows it, and other styles forbid it.
 
 ### Agent runtime and routing
 
@@ -137,7 +135,8 @@ Use `sourceExtension` for generated target paths and `sourceExtensions` for addi
 
 ### Structured verification evidence
 
-- Test commands use the Language Pack's selected reporter unless `target.commands.testRunner` or `unitTestRunner` overrides it. Supported adapters include `node`, `cargo`, `go`, `vitest`, `jest`, `pytest`, and `dotnet`. For commands using a different tool than the pack's default, select the matching adapter explicitly. Plain human-readable summaries never count as a passing test result. Unsupported or incomplete reports fail test verification unless explicitly waived.
+- Test commands use the Language Pack's selected reporter unless `target.commands.testRunner` or `unitTestRunner` overrides it. Supported adapters include `node`, `cargo`, `go`, `vitest`, `jest`, `pytest`, and `dotnet`. For commands using a different tool than the pack's default, select the matching adapter explicitly. A passing test gate requires a complete structured report. An exact `zero-tests:<scope>` waiver can accept a verified empty suite only. For workspace convergence the scopes are `stage4` and `stage5`, independently; unscoped gates use their gate name.
+- Any planned public boundary or external contract requires an explicit `target.commands.unitBoundaryCheck`. It receives `AAMF_UNIT_ID`, `AAMF_UNIT_PACKAGE`, and `AAMF_UNIT_PATH` and can use the `{unit}` selector. An ordinary unit build cannot supply this witness.
 - Direct command adapters can add structured output flags for supported tools. Shell wrappers must emit the chosen report themselves; file reporters write under `AAMF_TEST_REPORT_DIR`. Cargo commands are not rewritten to enable unstable behavior. For Cargo libtest evidence, configure a toolchain and command that emits libtest JSON, for example `cargo +nightly test --workspace -- -Z unstable-options --format json`; keep the unit selector in the corresponding unit command. AAMF does not enable `RUSTC_BOOTSTRAP`.
 - A verification command can emit a single stdout line starting with `AAMF_GATE_FINDINGS_V1 ` followed by `{"findings":[...]}`. Use `AAMF_ORACLE_FINDINGS_V1 ` for an oracle command. Each finding has a stable `id`, `severity`, `category`, and `message`. Include exact repo-relative `repairPaths` (or `filePath` for a single-file fix) to scope routing. Logs and summary wording do not grant repair scope. A failed gate without structured locations stays unscoped; an explicit lockfile repair must name the exact path.
 - Dependency policy reads parsed manifest declarations before build and verifies resolved direct and transitive dependencies before certification when `policy.allowExternalDependencies` is false or `policy.prohibitedDependencies` is nonempty. The Cargo provider requires a tracked `Cargo.lock` and corroborates `cargo metadata --locked --offline` against it. Other build roots or unsupported command profiles require `target.commands.dependencyGraph`.
@@ -165,7 +164,7 @@ Direct Cargo verification prepares the root workspace lockfile offline. If you w
 
 Claude Code forwards configured reasoning effort exactly through `--effort`. It does not support `none` or `minimal` effort or a non-default `context` override.
 
-Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Set `agents.allowGenericReplayFallback` to `true` to also try role, attempt, and prompt-hash fixtures for a task. A fixture that reports another task ID is rejected.
+Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Role-wide fixtures are only for invocations without a task ID. A fixture that reports another task ID is rejected.
 
 Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
 

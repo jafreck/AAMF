@@ -397,7 +397,7 @@ export class AgentLauncher {
       : dedupeStrings([...(req.readOnlyDirs ?? []), this.spec.agents.replayDir]);
 
     const effectiveTotalTimeoutMs =
-      req.totalTimeoutMs ?? req.timeoutMs ?? this.spec.agents.totalBudgetTimeoutMs ?? this.spec.agents.timeoutMs;
+      req.totalTimeoutMs ?? req.timeoutMs ?? this.spec.agents.timeoutMs;
     const dispatchOptions = {
       writableRoots,
       readableRoots,
@@ -467,7 +467,6 @@ export class AgentLauncher {
           attempt: semanticAttempt,
           dispatch: { stage: req.stage, generation: req.generation, sessionId, scope: req.scope, transportRetries },
           replayDir: this.spec.agents.replayDir,
-          allowGenericReplayFallback: this.spec.agents.allowGenericReplayFallback,
           extraEnv: req.extraEnv,
         });
         const execute = async (receipt?: CopilotUsageReceipt) => {

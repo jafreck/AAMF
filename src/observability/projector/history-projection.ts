@@ -72,13 +72,13 @@ export async function loadTimelinePayload(
   page?: ReadPage,
   complete = false,
 ): Promise<TimelinePayload> {
-  const { availability, data } = readDashboardLedger(join(stateDir, 'run.db'), reader => reader.timeline(page, complete));
+  const { availability, data } = readDashboardLedger(join(stateDir, 'run.db'), reader => reader.timeline(page, complete), options.openLedgerConnection);
   throwIfLedgerFailed(availability);
   if (!data) readCursor(page, undefined, timelineCursorScope);
 
   const dataset = data?.facts;
   if (!dataset) {
-    const snapshot = data?.owner && projectOpening(data.marker, data.owner, options);
+    const snapshot = data?.owner && projectOpening(data.marker, data.owner);
     return {
       runId: snapshot?.runId ?? 'waiting',
       revision: data?.marker.revision,
@@ -99,8 +99,8 @@ export async function loadTimelinePayload(
   }
 
   const sessionProj = projectSessions({
-    rawSessions: dataset.sessions, meta: dataset.meta, activity: dataset.sessionActivity,
-    indexOffset: dataset.indexOffset, precedingSessions: dataset.precedingSessions, totals: dataset.sessionTotals,
+    rawSessions: dataset.sessions, workBySession: dataset.sessionWork,
+    indexOffset: dataset.indexOffset, precedingSessions: dataset.precedingSessions,
   });
   const spansByUnit = new Map(dataset.spans.map(section => [section.unitId, section]));
   const units: TimelineUnitRow[] = dataset.units.map(u => {
@@ -127,9 +127,9 @@ export async function loadTimelinePayload(
     nextCursor: dataset.nextCursor,
     totals: dataset.totals,
     generation: dataset.meta.generation,
-    activeWallTimeMs: sessionProj.activeWallTimeMs,
-    calendarSpanMs: sessionProj.calendarSpanMs,
-    pausedTimeMs: sessionProj.pausedTimeMs,
+    activeWallTimeMs: dataset.sessionTotals.activeWallTimeMs,
+    calendarSpanMs: dataset.sessionTotals.calendarSpanMs,
+    pausedTimeMs: dataset.sessionTotals.pausedTimeMs,
     totalComputeMs: dataset.cost.durationMs,
     totalGateMs: dataset.stageActivity.totalGateMs,
     sessions: sessionProj.sessions,
@@ -152,13 +152,13 @@ export async function loadHistoryPayload(
   options: ProjectRunStateOptions = {},
   page?: ReadPage,
 ): Promise<HistoryPayload> {
-  const { availability, data } = readDashboardLedger(join(stateDir, 'run.db'), reader => reader.history(page));
+  const { availability, data } = readDashboardLedger(join(stateDir, 'run.db'), reader => reader.history(page), options.openLedgerConnection);
   throwIfLedgerFailed(availability);
   if (!data) readCursor(page, undefined, historyCursorScope);
 
   const dataset = data?.facts;
   if (!dataset) {
-    const snapshot = data?.owner && projectOpening(data.marker, data.owner, options);
+    const snapshot = data?.owner && projectOpening(data.marker, data.owner);
     return {
       runId: snapshot?.runId ?? 'waiting',
       revision: data?.marker.revision,
@@ -213,7 +213,7 @@ export async function loadHistoryPayload(
     recoveries: dataset.recoveries,
     generations: dataset.generations,
     sessions: projectSessions({
-      rawSessions: dataset.sessions, meta: dataset.meta, activity: dataset.sessionActivity,
+      rawSessions: dataset.sessions, workBySession: dataset.sessionWork,
       indexOffset: dataset.indexOffset, precedingSessions: dataset.precedingSessions,
     }).sessions,
     safePoints: dataset.safePoints,

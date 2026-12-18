@@ -54,11 +54,10 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0 },
+        verification: { sampleRate: 0 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: {
           stateDir,
-          confinement: { enabled: false },
         },
       });
 
@@ -103,7 +102,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
       oracle: { captureCommand: 'capture-oracle', differentialCommand: 'compare', mutationCommand: 'mutate' },
       verification: { sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
     const handler = makeStandardAgentHandler([
       { id: 'u1', name: 'S', targetPath: 'crates/u1', sourceFiles: ['src/s.c'], dependsOn: [] },
@@ -158,9 +157,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           language: 'rust',
           commands: { build: 'mock-build', test: 'mock-test' },
         },
-        verification: { auditMode: 'risk-gated', sampleRate: 0 },
+        verification: { sampleRate: 0 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -198,11 +197,10 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           language: 'rust',
           commands: { build: 'mock-build', test: 'mock-test' },
         },
-        verification: { auditMode: 'risk-gated', sampleRate: 0 },
+        verification: { sampleRate: 0 },
         agents: { runtime: 'replay', concurrency: 1 },
         pipeline: {
           stateDir,
-          confinement: { enabled: false },
         },
       });
 
@@ -295,9 +293,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1, maxConvergenceRounds: 8 },
+        verification: { sampleRate: 0, maxAuditRounds: 1, maxConvergenceRounds: 8 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -523,9 +521,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 15 },
+        verification: { sampleRate: 0, maxConvergenceRounds: 15 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -635,9 +633,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 10 },
+        verification: { sampleRate: 0, maxConvergenceRounds: 10 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -711,9 +709,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 10 },
+        verification: { sampleRate: 0, maxConvergenceRounds: 10 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir: stateDirS, confinement: { enabled: false } },
+        pipeline: { stateDir: stateDirS },
       });
       let unchangedEditCalls = 0;
       const runtimeS = new AamfRuntime(specS, {
@@ -778,9 +776,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 1 },
+        verification: { sampleRate: 0, maxConvergenceRounds: 1 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [
@@ -840,9 +838,9 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
           commands: { build: 'mock-build', test: 'mock-test' },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'companion-verify', differentialCommand: 'diff-verify' },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3 },
+        verification: { sampleRate: 0, maxConvergenceRounds: 3 },
         agents: { runtime: 'replay', concurrency: 1 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [

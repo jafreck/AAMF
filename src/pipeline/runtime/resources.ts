@@ -20,7 +20,7 @@ import {
   type AgentLauncherOptions,
   type McpServerConfig,
 } from '../../agents/index.js';
-import { resolveTargetLanguagePack } from '../../languages/registry.js';
+import { resolveLanguagePack } from '../../languages/metadata.js';
 import type { Logger } from '../../logging/logger.js';
 import { migrationPolicy, type MigrationPolicy } from '../../policy/index.js';
 import type { MigrationSpec, SandboxExecutor } from '../../spec/index.js';
@@ -131,7 +131,7 @@ export async function openRuntimeResources(
   input: OpenResourcesInput,
 ): Promise<OpenedRuntimeResources> {
   const { runId, spec, stateDir, dbPath, logger, runtimeOptions } = input;
-  const languagePack = resolveTargetLanguagePack(spec.target.language, spec.languages);
+  const languagePack = resolveLanguagePack(spec.target.language, spec.languages);
   const excludeMatcher = createLanguageExcludeMatcher(languagePack);
 
   const gitRepoOpts: GitWorkspaceRepoOptions = {
@@ -140,7 +140,6 @@ export async function openRuntimeResources(
     runId,
     authorName: spec.target.git.authorName,
     authorEmail: spec.target.git.authorEmail,
-    autoInit: spec.target.git.autoInit,
     ...(runtimeOptions.faultInjector ? { faultInjector: runtimeOptions.faultInjector } : {}),
   };
   const gitRepo = runtimeOptions.createGitRepo
@@ -197,7 +196,6 @@ export async function openRuntimeResources(
     const sandbox: SandboxExecutor =
       runtimeOptions.sandbox
       ?? new SandboxService({
-        confinementEnabled: spec.pipeline.confinement.enabled,
         protectedRoots: {
           operatorRoot: resolve(spec.target.outputPath),
           gitDir,

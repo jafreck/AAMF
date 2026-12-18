@@ -19,7 +19,7 @@ import { runVerificationInLease } from '../../../src/pipeline/convergence/helper
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import { buildStage5ObligationVerdictItem } from '../../../src/pipeline/stages/stage5/audit-verdicts.js';
 import { registerStage4SourceParity } from '../../../src/pipeline/stages/stage5/source-parity.js';
-import { resolveTargetLanguagePack } from '../../../src/languages/index.js';
+import { resolveLanguagePack } from '../../../src/languages/index.js';
 import { Stage5FlowStateSchema, type GateFinding } from '../../../src/spec/index.js';
 import { GitWorkspaceRepo, RunLedger, type PromoteRequest } from '../../../src/workspace/index.js';
 import { makeMinimalSpec, makePlan } from '../../helpers/shard-audit-fixtures.js';
@@ -49,7 +49,7 @@ afterAll(async () => {
 
 describe('Stage 5 certification contracts', () => {
   it('honors only the Stage 5 scope during full and warm Stage 5 verification', async () => {
-    for (const [label, scope, passed] of [['primary', 'stage5', true], ['stage4-only', 'zero-tests:stage4', false]] as const) {
+    for (const [label, scope, passed] of [['primary', 'zero-tests:stage5', true], ['stage4-only', 'zero-tests:stage4', false]] as const) {
       const ws = await harness.setupWorkspace({
         label: `stage5-waiver-${label}`, withOracle: false,
         policy: { waivers: [{ id: 'w', scope, reason: 'known empty workspace suite' }] },
@@ -172,7 +172,7 @@ describe('Stage 5 cold certification and resume', () => {
       });
 
       const context = {
-        gitRepo, ledger, frozenPlan, spec: makeMinimalSpec(), languagePack: resolveTargetLanguagePack('rust'),
+        gitRepo, ledger, frozenPlan, spec: makeMinimalSpec(), languagePack: resolveLanguagePack('rust'),
         getGeneration: () => 0, obligationLedger: ledger.obligationStore(),
       };
       const scopes = await registerStage4SourceParity(context, oracle.commitOid);
@@ -713,7 +713,7 @@ describe('Stage 5 cold certification and resume', () => {
     try {
       const repairs = ledger.getCommittedReceipts().filter(({ receipt }) => receipt.kind === 'repair').map(({ receipt }) => receipt);
       expect(repairs).toHaveLength(1);
-      expect(repairs[0]?.repairPackageFiles).toEqual({ 'wp-1': [paths[0]], 'wp-2': [paths[1]] });
+      expect(repairs[0]?.remediation?.packageFiles).toEqual({ 'wp-1': [paths[0]], 'wp-2': [paths[1]] });
     } finally {
       ledger.close();
     }

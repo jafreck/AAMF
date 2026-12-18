@@ -116,7 +116,7 @@ export function createFakeSourceIndexService(
         const symByName = new Map<string, { id: number; fileId: number }>();
         for (const fs of fileSpecs) {
           const fileId = Number(
-            insFile.run(fs.path, spec.source.branch, spec.source.language).lastInsertRowid,
+            insFile.run(fs.path, spec.source.branch, spec.source.language[0]).lastInsertRowid,
           );
           const symId = Number(
             insSym.run(fileId, fs.symbolName, `fn ${fs.symbolName}(x: number): number`).lastInsertRowid,
@@ -438,13 +438,12 @@ export function createInvariantHarness() {
         ? { oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' } }
         : {}),
       verification: {
-        auditMode: options?.auditMode ?? 'risk-gated',
-        sampleRate: 0,
+        sampleRate: options?.auditMode === 'every-task' ? 1 : 0,
         maxTaskRetries: options?.maxTaskRetries ?? 1,
         maxUnitRetries: options?.maxUnitRetries ?? 1,
       },
       agents: { runtime: 'replay', concurrency: options?.concurrency ?? 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

@@ -46,7 +46,6 @@ export {
   CycleBreakSchema,
   ProposedUnitSchema,
   SubmoduleSplitSchema,
-  buildFreezePlanOptions,
   computeOversizedUnitSccs,
   freezeExecutablePlan,
   validateArchitectureProposal,

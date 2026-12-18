@@ -1331,9 +1331,9 @@ describe('RunLedger schema validation on durable JSON columns', () => {
 
         // 5. invocations.usage_by_model_json
         rawDb.prepare(
-          `INSERT INTO invocations (id, generation, stage, role, model, attempt, input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms, transport_retries, status, created_at, usage_status, usage_by_model_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run('inv-bad', 0, 3, 'implementer', 'sonnet', 1, 10, 0, 5, 0.01, 100, 0, 'ok', now, 'complete', JSON.stringify({ sonnet: { input: -5 } }));
+          `INSERT INTO invocations (id, generation, stage, role, model, attempt, input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms, transport_retries, status, registered_at, created_at, usage_status, usage_by_model_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run('inv-bad', 0, 3, 'implementer', 'sonnet', 1, 10, 0, 5, 0.01, 100, 0, 'ok', now, now, 'complete', JSON.stringify({ sonnet: { input: -5 } }));
         expect(() => ledger.listInvocations()).toThrow(LedgerValidationError);
         rawDb.prepare('DELETE FROM invocations').run();
 

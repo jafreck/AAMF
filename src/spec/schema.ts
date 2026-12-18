@@ -54,9 +54,9 @@ export function resolveSourceAssetRole(asset: SourceAsset): SourceAssetRole {
 
 export const SourceSpecSchema = z.object({
   path: z.string().min(1),
-  language: z.string().min(1),
-  /** Optional explicit Lore language list for multi-language source repos (e.g. `['cpp', 'c']`). */
-  languages: z.array(z.string().min(1)).min(1).optional(),
+  /** One source language or an ordered list, with the primary language first. */
+  language: z.union([z.string().trim().min(1), z.tuple([z.string().trim().min(1)], z.string().trim().min(1))])
+    .transform((value): [string, ...string[]] => typeof value === 'string' ? [value] : value),
   /** Source branch identity recorded in Lore fingerprints. */
   branch: z.string().min(1).default('main'),
   /** Root-relative globs excluded from source scanning and SCIP indexing. */
@@ -98,7 +98,6 @@ export type TargetCommands = z.infer<typeof TargetCommandsSchema>;
 export const TargetGitSchema = z.object({
   authorName: z.string().min(1).default('AAMF Migration Bot'),
   authorEmail: z.string().min(1).default('aamf@local.invalid'),
-  autoInit: z.boolean().default(true),
 }).strict();
 
 export type TargetGit = z.infer<typeof TargetGitSchema>;
@@ -149,12 +148,6 @@ export type OperatorWaiver = z.infer<typeof OperatorWaiverSchema>;
 
 export const PolicySpecSchema = z.object({
   style: MigrationStyleSchema.default('native-rewrite'),
-  /**
-   * Policy for FFI/native delegation. When omitted, resolves to
-   * `'allow-internal'` for `safe-bindings`, `'allow'` for
-   * `incremental-strangler`, and `'forbid'` otherwise.
-   */
-  ffi: FfiPolicySchema.optional(),
   apiCompatibility: ApiCompatibilitySchema.default('idiomatic'),
   prohibitedDependencies: z.array(z.string().min(1)).default([]),
   allowedDependencies: z.array(z.string().min(1)).optional(),
@@ -182,8 +175,7 @@ export interface ResolvedPolicySpec {
 }
 
 /**
- * Resolve effective policy defaults (notably deriving `ffi` from `style` when
- * not explicitly specified).
+ * Resolve native delegation rules from the migration style.
  */
 export function resolvePolicySpec(policy: PolicySpec): ResolvedPolicySpec {
   const defaultFfi: FfiPolicy = policy.style === 'safe-bindings'
@@ -193,7 +185,7 @@ export function resolvePolicySpec(policy: PolicySpec): ResolvedPolicySpec {
       : 'forbid';
   return {
     style: policy.style,
-    ffi: policy.ffi ?? defaultFfi,
+    ffi: defaultFfi,
     apiCompatibility: policy.apiCompatibility,
     prohibitedDependencies: policy.prohibitedDependencies,
     ...(policy.allowedDependencies !== undefined ? { allowedDependencies: policy.allowedDependencies } : {}),
@@ -206,12 +198,8 @@ export function resolvePolicySpec(policy: PolicySpec): ResolvedPolicySpec {
 
 // ─── Verification & Oracle Sections ──────────────────────────────────────────
 
-export const AuditModeSchema = z.enum(['risk-gated', 'every-task']);
-
-export type AuditMode = z.infer<typeof AuditModeSchema>;
-
 export const VerificationSpecSchema = z.object({
-  auditMode: AuditModeSchema.default('risk-gated'),
+  /** Fraction of otherwise low-risk tasks audited immediately; 1 audits every task. */
   sampleRate: z.number().min(0).max(1).default(0.15),
   maxTaskRetries: z.number().int().min(0).max(20).default(3),
   maxUnitRetries: z.number().int().min(0).max(20).default(2),
@@ -328,20 +316,18 @@ export const AgentsSpecSchema = z.object({
   runtime: AgentRuntimeSchema.default('copilot'),
   cliCommand: z.string().min(1).optional(),
   concurrency: z.number().int().min(1).default(4),
+  /** Hard wall-clock timeout per physical agent attempt. */
   timeoutMs: z.number().int().min(1).default(600_000),
   /** Monotonic inactivity timeout (ms); resets on stdout/stderr/tool streaming output. */
   inactivityTimeoutMs: z.number().int().min(1).optional(),
   /** Monotonic progress timeout (ms); resets on meaningful progress events. */
   progressTimeoutMs: z.number().int().min(1).optional(),
-  /** Hard total wall-clock budget timeout (ms); defaults to `timeoutMs`. */
-  totalBudgetTimeoutMs: z.number().int().min(1).optional(),
   tiers: ModelTiersSchema.prefault({}),
   byRole: z.partialRecord(AgentRoleSchema, RoleModelOverrideSchema).optional(),
   retryEscalation: RetryEscalationSchema.optional(),
   costOverrides: z.record(z.string().min(1), ModelCostOverrideSchema).optional(),
   tokenBudget: z.number().int().positive().optional(),
   replayDir: z.string().min(1).optional(),
-  allowGenericReplayFallback: z.boolean().optional(),
 }).strict().superRefine((agents, ctx) => {
   if (agents.runtime !== 'claude-code') return;
   const check = (profile: { effort?: EffortLevel; context?: string | null }, path: string[]): void => {
@@ -372,9 +358,6 @@ export const PipelineSpecSchema = z.object({
   assignedSourceChunkLines: z.number().int().min(1).default(300),
   /** Thresholds for automatically selecting wide-unit JIT-spine + parallel leaf mode. */
   wideUnit: WideUnitThresholdsSchema.prefault({}),
-  confinement: z.object({
-    enabled: z.boolean().default(true),
-  }).strict().prefault({}),
 }).strict();
 
 export type PipelineSpec = z.infer<typeof PipelineSpecSchema>;

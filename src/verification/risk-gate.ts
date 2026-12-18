@@ -1,13 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { AuthoredDelta, GateResult, TaskSpec, VerificationGate } from '../spec/contracts.js';
-import type { AuditMode } from '../spec/schema.js';
 import { isPathInsidePrefix } from '../workspace/paths.js';
 
 export interface RiskEvaluationInput {
   readonly planHash: string;
   readonly treeOid?: string;
   readonly task: Pick<TaskSpec, 'id'> & Partial<Pick<TaskSpec, 'difficulty' | 'estimatedLines'>>;
-  readonly auditMode: AuditMode;
   readonly sampleRate: number;
   readonly authoredDelta: AuthoredDelta;
   readonly unifiedDiff?: string;
@@ -34,7 +32,6 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
   const reasons: string[] = [];
   const changed = [...input.authoredDelta.added, ...input.authoredDelta.modified, ...input.authoredDelta.deleted];
   const editedLines = input.unifiedDiff?.split('\n').filter(line => /^[+-](?![+-])/.test(line)) ?? [];
-  if (input.auditMode === 'every-task') reasons.push('audit-mode:every-task');
   if (changed.length > 0 && input.task.difficulty !== 'low') reasons.push('task-complexity');
   if (changed.length > 3 || editedLines.length > 200 || (changed.length > 0 && (input.task.estimatedLines ?? Infinity) > 200)) {
     reasons.push('large-change');
@@ -49,7 +46,7 @@ export function evaluateTaskRisk(input: RiskEvaluationInput): RiskDecision {
 
   const sampleHashValue = computeDeterministicSampleValue(input.planHash, input.task.id);
   const sampledForBenchmark = reasons.length === 0 && sampleHashValue < input.sampleRate;
-  if (sampledForBenchmark) reasons.push('benchmark-sample');
+  if (sampledForBenchmark) reasons.push('low-risk-sample');
   return {
     requiresImmediateAudit: reasons.length > 0,
     reasons,

@@ -14,6 +14,7 @@ import {
   computeCacheSeedKey,
   hashLockfiles,
 } from '../../src/workspace/index.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import type { LanguagePack } from '../../src/languages/types.js';
 import type { GateResult } from '../../src/spec/contracts.js';
 import { createTestResources } from '../helpers/test-resources.js';
@@ -23,18 +24,8 @@ const resources = createTestResources();
 const makeTempDir = (label: string) =>
   resources.directory('disk', `merge-queue-${label}`);
 
-const TEST_LANG_PACK: LanguagePack = {
-  id: 'typescript',
-  aliases: ['ts'],
-  sourceExtension: '.ts',
-  usesSrcSubdir: true,
-  estimatedLinesPerStub: 5,
-  manifestNames: ['package.json'],
-  manifestExtensions: [],
-  unitRootBarrels: ['src/index.ts'],
-  excludedDirs: ['node_modules'],
-  buildOutputMarkers: [],
-  targetIndexExcludeGlobs: [],
+const TEST_LANG_PACK = {
+  ...resolveLanguagePack('typescript'),
   cacheSeed: {
     envVar: 'TEST_BUILD_CACHE',
     seedSubdir: 'ts-cache',

@@ -2,7 +2,7 @@ import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import type { GateResult, SandboxExecRequest, SandboxExecutor } from '../../src/spec/contracts.js';
 import {
   bindGate,
@@ -145,7 +145,7 @@ describe('createCommandGate test evidence', () => {
     });
     const gate = createCommandGate({
       name: 'test', tier: 1, kind: 'test', command: 'run-workspace-tests', cwd: '/w', sandbox,
-      languagePack: resolveLanguageMetadata('javascript'),
+      languagePack: resolveLanguagePack('javascript'),
     });
     const result = await gate.run({ treeOid: TREE_OID });
     expect(result.evidence).toMatchObject({
@@ -216,7 +216,7 @@ describe('createCommandGate test evidence', () => {
     const { sandbox, requests } = makeMockSandbox(() => ({ exitCode: 0, stdout: events }));
     const gate = createCommandGate({
       name: 'test', tier: 1, kind: 'test', command: 'go test ./...', cwd: '/w', sandbox,
-      languagePack: resolveLanguageMetadata('go'),
+      languagePack: resolveLanguagePack('go'),
     });
     const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID })]);
     expect(summary.passed).toBe(ran);
@@ -287,7 +287,7 @@ describe('createCommandGate test evidence', () => {
     };
     const gate = createCommandGate({
       name: 'test', tier: 1, kind: 'test', command: 'dotnet test', cwd: process.cwd(), sandbox,
-      languagePack: resolveLanguageMetadata('csharp'),
+      languagePack: resolveLanguagePack('csharp'),
     });
     const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID })]);
     expect(summary).toMatchObject({

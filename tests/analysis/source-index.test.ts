@@ -77,8 +77,7 @@ describe('analysis/source-index', () => {
       projectName: 'demo-c-to-rust',
       source: {
         path: join(workDir, 'src'),
-        language: 'c',
-        languages: ['C', 'cpp'],
+        language: ['C', 'cpp'],
         entryPoints: ['src/app/main.c'],
       },
       target: { outputPath: join(workDir, 'out'), language: 'rust' },
@@ -131,7 +130,7 @@ describe('analysis/source-index', () => {
     }
   });
 
-  it('extracts symbolMetricsById from effective_symbol_metrics and falls back gracefully when view is absent', () => {
+  it('extracts branch symbol metrics and rejects an index missing the effective metrics view', () => {
     const sourceRoot = join(workDir, 'repo-metrics');
     const dbPath = join(workDir, 'kb-metrics.db');
     seedLoreDb(dbPath, sourceRoot);
@@ -162,12 +161,11 @@ describe('analysis/source-index', () => {
       rdb.close();
     }
 
-    // Drop effective_symbol_metrics view on an open DB handle to verify graceful empty-map fallback
     const wdb2 = openDb(dbPath);
     try {
       wdb2.exec('DROP VIEW IF EXISTS effective_symbol_metrics');
-      const snapshot = extractSourceGraphSnapshot(wdb2, { branch: 'main', rootDir: sourceRoot });
-      expect(snapshot.symbolMetricsById.size).toBe(0);
+      expect(() => extractSourceGraphSnapshot(wdb2, { branch: 'main', rootDir: sourceRoot }))
+        .toThrow(/effective_symbol_metrics/);
     } finally {
       wdb2.close();
     }

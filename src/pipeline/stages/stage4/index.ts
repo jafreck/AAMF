@@ -30,7 +30,6 @@ import {
   readIntegrationTip,
 } from '../../convergence/helpers.js';
 import { resumeRemediationBatch } from '../../convergence/repair-batch.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import {
   IntegrationCursor,
   runWithSpan,
@@ -208,7 +207,7 @@ async function runStage4Impl(
             resumed = result !== undefined;
             if (result) {
               if (result.promotedCount > 0) integration.advance(result.commitOid, result.treeOid);
-              const progress = getMigrationPolicy(ctx).repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0 || result.expandedScope);
+              const progress = ctx.migrationPolicy.repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0 || result.expandedScope);
               holder.flowState = {
                 ...holder.flowState,
                 consecutiveZeroEditRounds: progress.consecutiveZeroEditRounds,

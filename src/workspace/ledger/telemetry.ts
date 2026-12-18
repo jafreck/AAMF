@@ -49,9 +49,9 @@ export function writeInvocationOp(
       `INSERT INTO invocations (
          id, generation, stage, role, task_id, unit_id, model, attempt,
          input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms,
-         transport_retries, status, error, session_id, dispatched_at, started_at, created_at, requested_model,
+         transport_retries, status, error, session_id, dispatched_at, started_at, registered_at, created_at, requested_model,
          cache_write_tokens, usage_status, usage_by_model_json, transcript_path, span_id, attempt_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          model = excluded.model, requested_model = COALESCE(excluded.requested_model, invocations.requested_model),
          input_tokens = excluded.input_tokens, cached_tokens = excluded.cached_tokens,
@@ -89,6 +89,7 @@ export function writeInvocationOp(
       input.sessionId ?? null,
       dispatchedAt,
       input.startedAt ?? null,
+      createdAt,
       createdAt,
       input.requestedModel ?? null,
       input.cacheWriteTokens ?? null,
@@ -159,7 +160,10 @@ function startSessionOp(
   previousSessionId?: string,
 ): RunSessionRow {
   const startedAt = input.startedAt ?? new Date().toISOString();
+  let pauseBeforeMs: number | undefined;
   if (previousSessionId !== undefined) {
+    const previousEnd = optStr(db.prepare('SELECT ended_at FROM run_sessions WHERE session_id = ?').get(previousSessionId)?.['ended_at']);
+    if (previousEnd !== undefined) pauseBeforeMs = computeDurationMs(previousEnd, startedAt) || undefined;
     db.prepare(
       `UPDATE run_sessions SET exit_status = 'interrupted', interrupted_at = ?,
        exit_reason = 'Ownership handed off before terminal persistence'
@@ -170,9 +174,9 @@ function startSessionOp(
   db.prepare(
     `INSERT INTO run_sessions (
        session_id, generation, pid, hostname, command, from_safe_point,
-       started_at, ended_at, exit_status, exit_reason, previous_session_id, configuration_json,
+       started_at, ended_at, exit_status, exit_reason, previous_session_id, pause_before_ms, configuration_json,
        merge_wait_ms, rebase_retries, discarded_candidates
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'running', NULL, ?, ?, 0, 0, 0)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'running', NULL, ?, ?, ?, 0, 0, 0)`,
   ).run(
     input.sessionId,
     input.generation,
@@ -182,6 +186,7 @@ function startSessionOp(
     input.fromSafePoint ?? null,
     startedAt,
     previousSessionId ?? null,
+    pauseBeforeMs ?? null,
     input.configuration === undefined ? null : JSON.stringify(input.configuration),
   );
   return {
@@ -192,6 +197,7 @@ function startSessionOp(
     command: input.command,
     ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
     startedAt,
+    ...(pauseBeforeMs !== undefined ? { pauseBeforeMs } : {}),
     ...(previousSessionId !== undefined ? { previousSessionId } : {}),
     ...(input.configuration !== undefined ? { configuration: input.configuration } : {}),
     exitStatus: 'running',
@@ -234,34 +240,19 @@ export function interruptExecutionOp(
 
 export function endSessionOp(db: LedgerSql, sessionId: string, input: EndSessionInput): void {
   const endedAt = input.endedAt ?? new Date().toISOString();
-  if (input.mergeMetrics) {
-    db.prepare(
-      `UPDATE run_sessions
-       SET exit_status = ?,
-           exit_reason = ?,
-           ended_at = ?,
-           merge_wait_ms = ?,
-           rebase_retries = ?,
-           discarded_candidates = ?
-       WHERE session_id = ?`,
-    ).run(
-      input.status,
-      input.reason ?? null,
-      endedAt,
-      Math.max(0, Math.round(input.mergeMetrics.mergeQueueWaitMs)),
-      Math.max(0, Math.round(input.mergeMetrics.rebaseRetries)),
-      Math.max(0, Math.round(input.mergeMetrics.discardedCandidates)),
-      sessionId,
-    );
-  } else {
-    db.prepare(
-      `UPDATE run_sessions
-       SET exit_status = ?,
-           exit_reason = ?,
-           ended_at = ?
-       WHERE session_id = ?`,
-    ).run(input.status, input.reason ?? null, endedAt, sessionId);
-  }
+  const row = db.prepare('SELECT started_at FROM run_sessions WHERE session_id = ?').get(sessionId);
+  if (!row) throw new LedgerFactError(`Cannot end unknown session ${sessionId}`);
+  const { mergeMetrics } = input;
+  db.prepare(`UPDATE run_sessions SET exit_status = ?, exit_reason = ?, ended_at = ?, duration_ms = ?,
+    merge_wait_ms = COALESCE(?, merge_wait_ms), rebase_retries = COALESCE(?, rebase_retries),
+    discarded_candidates = COALESCE(?, discarded_candidates)
+    WHERE session_id = ?`).run(
+    input.status, input.reason ?? null, endedAt, computeDurationMs(str(row['started_at']), endedAt),
+    mergeMetrics ? Math.max(0, Math.round(mergeMetrics.mergeQueueWaitMs)) : null,
+    mergeMetrics ? Math.max(0, Math.round(mergeMetrics.rebaseRetries)) : null,
+    mergeMetrics ? Math.max(0, Math.round(mergeMetrics.discardedCandidates)) : null,
+    sessionId,
+  );
   interruptExecutionOp(db, 'session_id = ?', sessionId, endedAt);
 }
 

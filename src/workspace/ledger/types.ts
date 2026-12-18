@@ -92,6 +92,8 @@ export interface RunSessionRow {
   readonly fromSafePoint?: string;
   readonly startedAt: string;
   readonly endedAt?: string;
+  readonly durationMs?: number;
+  readonly pauseBeforeMs?: number;
   readonly interruptedAt?: string;
   readonly previousSessionId?: string;
   readonly configuration?: RecordedRunConfiguration;
@@ -333,6 +335,7 @@ export type InvocationLedgerRow = Readonly<Omit<InvocationRecord, 'status' | 'du
   durationMs?: number;
   pending?: true;
   sessionId?: string;
+  registeredAt: string;
   dispatchedAt?: string;
   startedAt?: string;
   interruptedAt?: string;

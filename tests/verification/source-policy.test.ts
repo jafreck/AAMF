@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import type { SandboxExecRequest } from '../../src/spec/contracts.js';
 import { parseMigrationSpec, type MigrationSpec } from '../../src/spec/index.js';
 import { bindSourcePolicyGate, type SourcePolicyReport, type SourcePolicyRequest } from '../../src/verification/source-policy.js';
@@ -55,7 +55,7 @@ function fixture(options?: {
   return {
     exec, gitRepo,
     run: (scoped = false) => bindSourcePolicyGate({
-      spec, languagePack: resolveLanguageMetadata('typescript'), sandbox: { confined: true, exec }, gitRepo,
+      spec, languagePack: resolveLanguagePack('typescript'), sandbox: { confined: true, exec }, gitRepo,
       frozenPlan: { units: [unit, internalUnit] },
     }, { leaseRoot: '.source-policy-fixture-unused' }, TREE, {
       ...(scoped ? { unit } : {}), verificationTreeOid: options?.verificationTreeOid,
@@ -127,18 +127,18 @@ describe('source policy evidence', () => {
         findings: c.rule === 'ffi' ? c.coveredPaths.map(path => ({ id: path, path, message: 'Observed native bridge' })) : [],
       })),
     });
-    const execute = async (ffi: 'allow-internal' | 'forbid') => {
-      const result = await fixture({ files, alterReport, policy: { ffi, strictDeadCodeLint: false } }).run();
+    const execute = async (style: 'safe-bindings' | 'native-rewrite') => {
+      const result = await fixture({ files, alterReport, policy: { style, strictDeadCodeLint: false } }).run();
       expect(result.passed).toBe(false);
       return [...new Set(result.findings.map(f => f.filePath))].sort((a, b) => (a ?? '').localeCompare(b ?? ''));
     };
-    expect(await execute('allow-internal')).toEqual(['packages/api/public.rs', 'unassigned.rs']);
-    expect(await execute('forbid')).toEqual(Object.keys(files).sort((a, b) => a.localeCompare(b)));
+    expect(await execute('safe-bindings')).toEqual(['packages/api/public.rs', 'unassigned.rs']);
+    expect(await execute('native-rewrite')).toEqual(Object.keys(files).sort((a, b) => a.localeCompare(b)));
   });
 
   it('requires structured evidence without an analyzer and makes unavailable waivers rule-specific', async () => {
     const files = { 'src/generated.rs': 'include!(...)' };
-    const base = { ffi: 'allow', strictDeadCodeLint: false } as const;
+    const base = { style: 'incremental-strangler', strictDeadCodeLint: false } as const;
     const generic = { id: 'generic', scope: '*', reason: 'Unrelated' };
     const scoped = { id: 'stub-exception', scope: 'source-policy-unavailable:stub', reason: 'No adapter targets this language' };
     const missing = await fixture({ files, operator: false, policy: { ...base, waivers: [generic] } }).run();

@@ -32,7 +32,7 @@ export async function exportRecordedVisualization(snapshot: ProgressSnapshot, st
       requireRevision(current);
     };
     checkRevision();
-    const { snapshot: graph, ledger } = await projectRunStateWithAvailability(stateDir, { fallbackProjectName: snapshot.projectName });
+    const { snapshot: graph, ledger } = await projectRunStateWithAvailability(stateDir);
     if (ledger.state === 'unreadable' || ledger.state === 'unsupported') throw ledger.error;
     requireRevision(graph);
     if (!graph) throw changed();

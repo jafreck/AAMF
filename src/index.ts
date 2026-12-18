@@ -517,7 +517,7 @@ export function createCli(deps: CliDependencies = {}): Command {
                 ? await loadPlanSnapshot(planPath, projectName, wideUnitThresholds)
                 : await loadSnapshotFromPlanFile(planPath, projectName))
             : (stateDir
-                ? await loadSnapshotFromStateDir(stateDir, projectName, {
+                ? await loadSnapshotFromStateDir(stateDir, {
                     ...(spec ? { maxConvergenceRounds: spec.verification.maxConvergenceRounds } : {}),
                     ...(wideUnitThresholds ? { wideUnitThresholds } : {}),
                   })

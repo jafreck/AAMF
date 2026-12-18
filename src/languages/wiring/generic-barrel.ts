@@ -1,5 +1,5 @@
 import { posix } from 'node:path';
-import type { LanguagePack, ModulePathCandidates } from '../types.js';
+import type { LanguageBarrelWiringMergeFn, ModulePathCandidates } from '../types.js';
 
 export function appendLines(existingContent: string, linesToAppend: readonly string[]): string {
   if (linesToAppend.length === 0) return existingContent;
@@ -10,6 +10,22 @@ export function appendLines(existingContent: string, linesToAppend: readonly str
 export function normalizeGenericLine(line: string): string {
   return line.trim().replace(/\s+/g, ' ');
 }
+
+export const mergeGenericBarrelWiring: LanguageBarrelWiringMergeFn = ({ existingContent, modules, exports }) => {
+  const seen = new Set(existingContent.split(/\r?\n/).map(normalizeGenericLine));
+  const lines: string[] = [];
+  for (const entry of exports) {
+    const normalized = normalizeGenericLine(entry);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    lines.push(entry.trim());
+  }
+  return {
+    content: appendLines(existingContent, lines),
+    changed: lines.length > 0,
+    warnings: modules.length > 0 ? [`Module declarations are unsupported: ${modules.join(', ')}`] : [],
+  };
+};
 
 export function normalizeCandidatePath(p: string): string {
   return posix.normalize(p.replaceAll('\\', '/')).replace(/^\.\//, '').replace(/\/+$/, '');
@@ -113,20 +129,4 @@ export function resolveGenericModuleCandidates(
     dirs.push(normalizeCandidatePath(joinBase(relMod)));
   }
   return { exact, dirs };
-}
-
-/**
- * Resolve candidate owned file/directory paths for a raw module reference via
- * `pack.resolveModuleCandidates` when registered, falling back to
- * `resolveGenericModuleCandidates`.
- */
-export function resolveModuleCandidatesForPack(
-  pack: Pick<LanguagePack, 'sourceExtension' | 'resolveModuleCandidates'>,
-  rawModule: string,
-  prefixBases: readonly string[],
-): ModulePathCandidates | undefined {
-  if (pack.resolveModuleCandidates) {
-    return pack.resolveModuleCandidates(rawModule, prefixBases);
-  }
-  return resolveGenericModuleCandidates(pack.sourceExtension, rawModule, prefixBases);
 }

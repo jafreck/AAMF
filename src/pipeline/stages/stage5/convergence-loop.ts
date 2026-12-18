@@ -11,7 +11,7 @@ import {
   step,
   type FlowExecutionContext,
 } from '@cadre-dev/framework/flow';
-import { getMigrationPolicy, hasBlockingFindings, isBlockingFinding, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
+import { hasBlockingFindings, isBlockingFinding, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
 import {
   Stage5FlowStateSchema,
   type GateFinding,
@@ -191,9 +191,7 @@ export async function runStage5AuditConvergenceLoop(
   let openFindings: GateFinding[] = [...flowState.openFindings];
   let invalidFindings: Stage5InvalidFinding[] = [...flowState.invalidFindings];
   let discoveryPass = flowState.discoveryPass;
-  let discoveryDone = flowState.discoveryDone;
-  let pass1StartTree: string | undefined = flowState.pass1StartTree;
-  let pass1PromotedEdits = flowState.pass1PromotedEdits;
+  let lastDiscoveryTree = flowState.lastDiscoveryTree;
   let preRoundTree: string | undefined = flowState.preRoundTree;
   let needsConfirmation = flowState.needsConfirmation;
   let combinedVerificationFailure = flowState.combinedVerificationFailure;
@@ -236,9 +234,7 @@ export async function runStage5AuditConvergenceLoop(
       openFindings,
       invalidFindings,
       discoveryPass,
-      discoveryDone,
-      ...(pass1StartTree ? { pass1StartTree } : {}),
-      pass1PromotedEdits,
+      lastDiscoveryTree,
       ...(preRoundTree ? { preRoundTree } : {}),
       needsConfirmation,
       confirmationCheckedFiles: [...confirmationCheckedFiles],
@@ -270,10 +266,8 @@ export async function runStage5AuditConvergenceLoop(
     });
   };
 
-  const persistBatch = (batch: RemediationBatch): void => {
-    if (discoveryPass === 1 && batch.lastPromotedTree !== batch.preBatchTree) pass1PromotedEdits = true;
-    persistState(batch);
-  };
+  const needsDiscovery = (): boolean => discoveryPass < maxDiscoveryPasses
+    && (lastDiscoveryTree !== activeTree || !allShardsPassed(auditState));
 
   const updateCombinedVerificationFailure = (batch: RemediationBatch): void => {
     if (batch.combinedVerificationFailure || batch.lastPromotedTree !== batch.preBatchTree) {
@@ -305,7 +299,7 @@ export async function runStage5AuditConvergenceLoop(
               commitOid: activeCommit,
               treeOid: activeTree,
               findingHistory,
-              onPersist: persistBatch,
+              onPersist: persistState,
               parentSpanId,
             },
             activeBatch,
@@ -317,7 +311,6 @@ export async function runStage5AuditConvergenceLoop(
             activeTree = resumed.treeOid;
             resolverFeedback.push(...resumed.resolverFeedback);
             const promoted = resumed.promotedCount > 0 || activeTree !== batchPreTree;
-            if (discoveryPass === 1 && promoted) pass1PromotedEdits = true;
             if (promoted || resumed.resolverFeedback.length > 0) needsConfirmation = true;
           }
           persistState(undefined, false);
@@ -326,11 +319,12 @@ export async function runStage5AuditConvergenceLoop(
       }),
 
       loop<PipelineContext>({
-        id: `stage5-discovery-loop-${scopeLabel}`,
-        name: `Stage 5 (${scopeLabel}): Outer Discovery Loop`,
+        id: `stage5-convergence-loop-${scopeLabel}`,
+        name: `Stage 5 (${scopeLabel}): Audit and Repair`,
         dependsOn: ['stage5-resume-active-batch'],
-        maxIterations: maxDiscoveryPasses,
-        until: () => discoveryDone,
+        maxIterations: maxAttempts + 1,
+        until: () => pendingColdBatch !== undefined
+          || (hasBlockingFindings(openFindings) ? rounds.sessionAttempt >= maxAttempts : !needsDiscovery()),
         do: [
           step<PipelineContext>({
             id: 'stage5-discover',
@@ -339,21 +333,11 @@ export async function runStage5AuditConvergenceLoop(
               currentExecCtx = execCtx;
               ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
 
-              if (discoveryPass >= 1 && hasBlockingFindings(openFindings)) {
+              if (hasBlockingFindings(openFindings) || !needsDiscovery()) {
                 return { skipped: true, discoveryPass, openFindings: openFindings.length };
               }
 
-              const targetPass = discoveryPass === 0 ? 1 : 2;
-              if (
-                targetPass > maxDiscoveryPasses
-                || (targetPass === 2 && !pass1PromotedEdits && allShardsPassed(auditState))
-              ) {
-                discoveryDone = true;
-                persistState(undefined, false);
-                return { skipped: true, discoveryDone: true };
-              }
-
-              if (targetPass === 1) pass1StartTree = activeTree;
+              const targetPass = discoveryPass + 1;
               await refreshShardMembership();
               rounds.begin(targetPass);
               const discoverRoundSpanId = rounds.spanId;
@@ -384,9 +368,7 @@ export async function runStage5AuditConvergenceLoop(
                       attempt: Math.max(1, rounds.globalRound),
                       discoveryPass: targetPass,
                       ...(targetPass === 2 && invalidFindings.length > 0 ? { invalidFindings } : {}),
-                      ...(targetPass === 2
-                        ? { onlyInvalidatedSinceTree: pass1StartTree ?? options.initialTree }
-                        : {}),
+                      onlyInvalidatedSinceTree: lastDiscoveryTree,
                       ...(auditSpanId ? { auditSpanId } : {}),
                     });
                     return out;
@@ -416,6 +398,7 @@ export async function runStage5AuditConvergenceLoop(
                 }
 
                 discoveryPass = targetPass;
+                lastDiscoveryTree = activeTree;
                 lastAuditedTree = activeTree;
                 auditResult = res;
                 openFindings = actionableBlocking;
@@ -424,14 +407,6 @@ export async function runStage5AuditConvergenceLoop(
                 previousOpenBlockingCount = openFindings.length;
                 previousOpenCriticalCount = countCriticalFindings(openFindings);
                 consecutiveZeroBurndownRounds = 0;
-
-                if (openFindings.length === 0) {
-                  if (discoveryPass >= maxDiscoveryPasses || (!pass1PromotedEdits && allShardsPassed(auditState))) {
-                    discoveryDone = true;
-                  }
-                } else {
-                  discoveryDone = false;
-                }
 
                 persistState(undefined, false);
 
@@ -447,259 +422,247 @@ export async function runStage5AuditConvergenceLoop(
             },
           }),
 
-          loop<PipelineContext>({
-            id: `stage5-burndown-loop-${scopeLabel}`,
-            name: `Stage 5 (${scopeLabel}): Inner Burn-Down Loop`,
+          step<PipelineContext>({
+            id: 'stage5-remediate',
+            name: `Stage 5 (${scopeLabel}): Deterministic Partition & Verify-Before-Promote Remediation`,
             dependsOn: ['stage5-discover'],
-            maxIterations: maxAttempts,
-            while: () => hasBlockingFindings(openFindings) && rounds.sessionAttempt < maxAttempts,
-            do: [
-              step<PipelineContext>({
-                id: 'stage5-remediate',
-                name: `Stage 5 (${scopeLabel}): Deterministic Partition & Verify-Before-Promote Remediation`,
-                run: async (execCtx) => {
-                  currentExecCtx = execCtx;
-                  ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+            run: async (execCtx) => {
+              currentExecCtx = execCtx;
+              if (rounds.sessionAttempt >= maxAttempts) return { skipped: true };
+              ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
 
-                  const action = getMigrationPolicy(ctx).repair.selectAudit({
-                    openBlockingFindings: hasBlockingFindings(openFindings),
-                    needsConfirmation,
-                  });
-                  if (action === 'skip') return { skipped: true };
+              const action = ctx.migrationPolicy.repair.selectAudit({
+                openBlockingFindings: hasBlockingFindings(openFindings),
+                needsConfirmation,
+              });
+              if (action === 'skip') return { skipped: true };
 
-                  rounds.begin();
-                  if (action === 'confirm') return { skippedForConfirmation: true };
+              rounds.begin();
+              if (action === 'confirm') return { skippedForConfirmation: true };
 
-                  preRoundTree = activeTree;
-                  const batchRes = await startRemediationBatch({
-                    ctx,
-                    stage: 5,
-                    scopeLabel,
-                    commitOid: activeCommit,
-                    treeOid: activeTree,
-                    globalRound: rounds.globalRound,
-                    blockingFindings: [
-                      ...(combinedVerificationFailure?.findings ?? []),
-                      ...openFindings.filter(isBlockingFinding),
-                    ],
-                    findingHistory,
-                    onPersist: persistBatch,
-                    parentSpanId: rounds.spanId,
-                  });
-                  activeCommit = batchRes.commitOid;
-                  activeTree = batchRes.treeOid;
-                  updateCombinedVerificationFailure(batchRes.batch);
-                  if (batchRes.promotedCount > 0) {
-                    if (discoveryPass === 1) pass1PromotedEdits = true;
-                    resolverFeedback = [...batchRes.resolverFeedback];
-                    needsConfirmation = true;
-                    persistState(undefined, false);
-                    return { promotedCount: batchRes.promotedCount };
-                  }
+              preRoundTree = activeTree;
+              const batchRes = await startRemediationBatch({
+                ctx,
+                stage: 5,
+                scopeLabel,
+                commitOid: activeCommit,
+                treeOid: activeTree,
+                globalRound: rounds.globalRound,
+                blockingFindings: [
+                  ...(combinedVerificationFailure?.findings ?? []),
+                  ...openFindings.filter(isBlockingFinding),
+                ],
+                findingHistory,
+                onPersist: persistState,
+                parentSpanId: rounds.spanId,
+              });
+              activeCommit = batchRes.commitOid;
+              activeTree = batchRes.treeOid;
+              updateCombinedVerificationFailure(batchRes.batch);
+              if (batchRes.promotedCount > 0) {
+                resolverFeedback = [...batchRes.resolverFeedback];
+                needsConfirmation = true;
+                persistState(undefined, false);
+                return { promotedCount: batchRes.promotedCount };
+              }
 
-                  if (batchRes.resolverFeedback.length > 0) {
-                    resolverFeedback = [...batchRes.resolverFeedback];
-                    needsConfirmation = true;
-                    persistState(undefined, false);
-                    ctx.logger.info(
-                      `Stage 5 remediation batch ${batchRes.batch.batchId} (${rounds.label}) promoted 0 edits with resolver feedback for ${batchRes.resolverFeedback.reduce((n, f) => n + f.findingIds.length, 0)} contested finding(s); forcing diff-anchored confirmation`,
-                    );
-                    return { promotedCount: 0, forcedConfirmation: true };
-                  }
+              if (batchRes.resolverFeedback.length > 0) {
+                resolverFeedback = [...batchRes.resolverFeedback];
+                needsConfirmation = true;
+                persistState(undefined, false);
+                ctx.logger.info(
+                  `Stage 5 remediation batch ${batchRes.batch.batchId} (${rounds.label}) promoted 0 edits with resolver feedback for ${batchRes.resolverFeedback.reduce((n, f) => n + f.findingIds.length, 0)} contested finding(s); forcing diff-anchored confirmation`,
+                );
+                return { promotedCount: 0, forcedConfirmation: true };
+              }
 
-                  needsConfirmation = false;
-                  const burndown = getMigrationPolicy(ctx).repair.auditBurndown({
-                    openFindings, consecutiveZeroBurndownRounds, noEdits: true,
-                  });
-                  consecutiveZeroBurndownRounds = burndown.consecutiveZeroBurndownRounds;
-                  persistState();
-                  ctx.logger.warn(
-                    `Stage 5 remediation batch ${batchRes.batch.batchId} (${rounds.label}) promoted 0 items without resolver feedback — zero-burn-down ${consecutiveZeroBurndownRounds}/${MAX_AUDIT_BURNDOWN_ROUNDS}`,
+              needsConfirmation = false;
+              const burndown = ctx.migrationPolicy.repair.auditBurndown({
+                openFindings, consecutiveZeroBurndownRounds, noEdits: true,
+              });
+              consecutiveZeroBurndownRounds = burndown.consecutiveZeroBurndownRounds;
+              persistState();
+              ctx.logger.warn(
+                `Stage 5 remediation batch ${batchRes.batch.batchId} (${rounds.label}) promoted 0 items without resolver feedback — zero-burn-down ${consecutiveZeroBurndownRounds}/${MAX_AUDIT_BURNDOWN_ROUNDS}`,
+              );
+              if (burndown.stalled) {
+                const pack = buildDiagnosticPack([
+                  makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
+                ]);
+                rounds.end('failed', 'zero-burn-down stall');
+                throw new Error(
+                  `${stallPrefix} after ${consecutiveZeroBurndownRounds} consecutive zero-burn-down round(s) (${rounds.label}): ${pack.summary}`,
+                );
+              }
+              rounds.end('ok');
+              return { promotedCount: 0 };
+            },
+          }),
+
+          step<PipelineContext>({
+            id: 'stage5-confirm',
+            name: `Stage 5 (${scopeLabel}): Diff-Anchored Confirmation`,
+            dependsOn: ['stage5-remediate'],
+            run: async (execCtx) => {
+              currentExecCtx = execCtx;
+              try {
+                if (!needsConfirmation || !hasBlockingFindings(openFindings)) {
+                  return { skipped: true };
+                }
+
+                ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
+                const effectivePreRoundTree = preRoundTree ?? activeTree;
+                const feedbackForConfirm = [...resolverFeedback];
+                const records = new Map(ctx.obligationLedger.list().map((ob) => [ob.id, ob]));
+                const obligationsByShard = collectStage5VerdictObligations(records, auditState.shards, activeTree);
+                const openIds = new Set(openFindings.map((f) => f.id));
+                const obligationIds = new Set([...obligationsByShard.values()].flatMap((obs) =>
+                  obs.filter((ob) => openIds.has(ob.id)).map((ob) => ob.id),
+                ));
+                const parityItems = await Promise.all([...obligationsByShard].flatMap(([shardId, obligations]) =>
+                  obligations.filter((ob) => ob.kind === 'stage4-source-parity' && openIds.has(ob.id))
+                    .map((ob) => buildStage5ObligationVerdictItem(
+                      ctx, ob, auditState.shardStates.get(shardId)?.obligationVerdicts?.[ob.id],
+                      { scope: options.sourceParityScopes.get(ob.id), treeOid: activeTree },
+                    )),
+                ));
+
+                const confirmRes = await runStage5DiffConfirmation({
+                  ctx,
+                  commitOid: activeCommit,
+                  treeOid: activeTree,
+                  preRoundTree: effectivePreRoundTree,
+                  scopeLabel,
+                  round: Math.max(1, rounds.globalRound),
+                  openFindings,
+                  obligationIds,
+                  parityItems,
+                  operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
+                  ...(feedbackForConfirm.length > 0 ? { resolverFeedback: feedbackForConfirm } : {}),
+                  parentSpanId: rounds.spanId,
+                });
+
+                if (ctx.signal?.aborted) {
+                  throw new Error(`Stage 5 diff-anchored confirmation (${scopeLabel}) cancelled (${rounds.label})`);
+                }
+                if (!confirmRes.ok) {
+                  throw new Error(
+                    `${auditFailurePrefix}: ${confirmRes.errorMessage ?? 'Diff-anchored confirmation failed'}`,
                   );
-                  if (burndown.stalled) {
-                    const pack = buildDiagnosticPack([
-                      makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
-                    ]);
-                    rounds.end('failed', 'zero-burn-down stall');
-                    throw new Error(
-                      `${stallPrefix} after ${consecutiveZeroBurndownRounds} consecutive zero-burn-down round(s) (${rounds.label}): ${pack.summary}`,
-                    );
-                  }
-                  rounds.end('ok');
-                  return { promotedCount: 0 };
-                },
-              }),
+                }
 
-              step<PipelineContext>({
-                id: 'stage5-confirm',
-                name: `Stage 5 (${scopeLabel}): Diff-Anchored Confirmation`,
-                dependsOn: ['stage5-remediate'],
-                run: async (execCtx) => {
-                  currentExecCtx = execCtx;
-                  try {
-                    if (!needsConfirmation || !hasBlockingFindings(openFindings)) {
-                      return { skipped: true };
+                resolverFeedback = [];
+                needsConfirmation = false;
+                preRoundTree = activeTree;
+                lastAuditedTree = activeTree;
+                const fixedIds = new Set(confirmRes.confirmedFixedIds);
+                for (const [shardId, obligations] of obligationsByShard) {
+                  const st = auditState.shardStates.get(shardId)!;
+                  for (const ob of obligations) {
+                    if (ob.kind === 'stage4-source-parity') {
+                      const verdict = confirmRes.parityVerdicts?.get(ob.id);
+                      if (verdict) st.obligationVerdicts = { ...st.obligationVerdicts, [ob.id]: verdict };
+                      continue;
                     }
+                    const evidence = confirmRes.resolvedEvidence?.get(ob.id);
+                    if (evidence) {
+                      st.obligationVerdicts = {
+                        ...st.obligationVerdicts,
+                        [ob.id]: { treeOid: activeTree, status: fixedIds.has(ob.id) ? 'confirmed-fixed' : 'invalid', evidence },
+                      };
+                    }
+                  }
+                }
+                for (const cf of confirmRes.checkedFiles) confirmationCheckedFiles.add(cf);
+                for (const cs of confirmRes.checkedSymbols) confirmationCheckedSymbols.add(cs);
 
-                    ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
-                    const effectivePreRoundTree = preRoundTree ?? activeTree;
-                    const feedbackForConfirm = [...resolverFeedback];
-                    const records = new Map(ctx.obligationLedger.list().map((ob) => [ob.id, ob]));
-                    const obligationsByShard = collectStage5VerdictObligations(records, auditState.shards, activeTree);
-                    const openIds = new Set(openFindings.map((f) => f.id));
-                    const obligationIds = new Set([...obligationsByShard.values()].flatMap((obs) =>
-                      obs.filter((ob) => openIds.has(ob.id)).map((ob) => ob.id),
-                    ));
-                    const parityItems = await Promise.all([...obligationsByShard].flatMap(([shardId, obligations]) =>
-                      obligations.filter((ob) => ob.kind === 'stage4-source-parity' && openIds.has(ob.id))
-                        .map((ob) => buildStage5ObligationVerdictItem(
-                          ctx, ob, auditState.shardStates.get(shardId)?.obligationVerdicts?.[ob.id],
-                          { scope: options.sourceParityScopes.get(ob.id), treeOid: activeTree },
-                        )),
-                    ));
+                if (confirmRes.newlyInvalidFindings.length > 0) {
+                  const existingInvalidIds = new Set(invalidFindings.map((i) => i.findingId));
+                  for (const inv of confirmRes.newlyInvalidFindings) {
+                    if (!existingInvalidIds.has(inv.findingId)) {
+                      existingInvalidIds.add(inv.findingId);
+                      invalidFindings.push(inv);
+                    }
+                  }
+                }
 
-                    const confirmRes = await runStage5DiffConfirmation({
-                      ctx,
-                      commitOid: activeCommit,
-                      treeOid: activeTree,
-                      preRoundTree: effectivePreRoundTree,
-                      scopeLabel,
-                      round: Math.max(1, rounds.globalRound),
-                      openFindings,
-                      obligationIds,
-                      parityItems,
+                openFindings = [...confirmRes.remainingOpenFindings];
+                if (!hasBlockingFindings(openFindings)) {
+                  combinedVerificationFailure = undefined;
+                  for (const st of auditState.shardStates.values()) {
+                    if (st.pendingConfirmation) {
+                      st.lastPassed = true;
+                      st.discoveryPassed = true;
+                      st.pendingConfirmation = false;
+                    }
+                  }
+                  // The last permitted discovery pass can still promote edits. Refresh
+                  // stale obligation evidence without reopening seam discovery.
+                  const parityOnly = discoveryPass < maxDiscoveryPasses;
+                  const hasStaleVerdicts = [...obligationsByShard].some(([shardId, obligations]) => {
+                    const st = auditState.shardStates.get(shardId)!;
+                    return obligations.some((ob) => (!parityOnly || ob.kind === 'stage4-source-parity')
+                      && st.obligationVerdicts?.[ob.id]?.treeOid !== activeTree
+                      && !findMatchingObligationWaiver(ctx.spec.policy.waivers, ob));
+                  });
+                  if (hasStaleVerdicts) {
+                    const refreshed = await runShardedCrossUnitAudit({
+                      ctx, commitOid: activeCommit, treeOid: activeTree, scopeLabel, auditState,
                       operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
-                      ...(feedbackForConfirm.length > 0 ? { resolverFeedback: feedbackForConfirm } : {}),
-                      parentSpanId: rounds.spanId,
+                      attempt: Math.max(1, rounds.globalRound), discoveryPass, verdictsOnly: true, parityOnly,
+                      ...(rounds.spanId ? { auditSpanId: rounds.spanId } : {}),
                     });
-
-                    if (ctx.signal?.aborted) {
-                      throw new Error(`Stage 5 diff-anchored confirmation (${scopeLabel}) cancelled (${rounds.label})`);
+                    openFindings = refreshed.findings.filter((f) => f.category !== 'audit-error' && isBlockingFinding(f));
+                    if (!refreshed.passed && openFindings.length === 0) {
+                      const pack = buildDiagnosticPack([refreshed]);
+                      throw new Error(`${auditFailurePrefix}: ${pack.summary}`);
                     }
-                    if (!confirmRes.ok) {
-                      throw new Error(
-                        `${auditFailurePrefix}: ${confirmRes.errorMessage ?? 'Diff-anchored confirmation failed'}`,
-                      );
-                    }
-
-                    resolverFeedback = [];
-                    needsConfirmation = false;
-                    preRoundTree = activeTree;
-                    lastAuditedTree = activeTree;
-                    const fixedIds = new Set(confirmRes.confirmedFixedIds);
-                    for (const [shardId, obligations] of obligationsByShard) {
-                      const st = auditState.shardStates.get(shardId)!;
-                      for (const ob of obligations) {
-                        if (ob.kind === 'stage4-source-parity') {
-                          const verdict = confirmRes.parityVerdicts?.get(ob.id);
-                          if (verdict) st.obligationVerdicts = { ...st.obligationVerdicts, [ob.id]: verdict };
-                          continue;
-                        }
-                        const evidence = confirmRes.resolvedEvidence?.get(ob.id);
-                        if (evidence) {
-                          st.obligationVerdicts = {
-                            ...st.obligationVerdicts,
-                            [ob.id]: { treeOid: activeTree, status: fixedIds.has(ob.id) ? 'confirmed-fixed' : 'invalid', evidence },
-                          };
-                        }
-                      }
-                    }
-                    for (const cf of confirmRes.checkedFiles) confirmationCheckedFiles.add(cf);
-                    for (const cs of confirmRes.checkedSymbols) confirmationCheckedSymbols.add(cs);
-
-                    if (confirmRes.newlyInvalidFindings.length > 0) {
-                      const existingInvalidIds = new Set(invalidFindings.map((i) => i.findingId));
-                      for (const inv of confirmRes.newlyInvalidFindings) {
-                        if (!existingInvalidIds.has(inv.findingId)) {
-                          existingInvalidIds.add(inv.findingId);
-                          invalidFindings.push(inv);
-                        }
-                      }
-                    }
-
-                    openFindings = [...confirmRes.remainingOpenFindings];
-                    if (!hasBlockingFindings(openFindings)) {
-                      combinedVerificationFailure = undefined;
-                      for (const st of auditState.shardStates.values()) {
-                        if (st.pendingConfirmation) {
-                          st.lastPassed = true;
-                          st.discoveryPassed = true;
-                          st.pendingConfirmation = false;
-                        }
-                      }
-                      // The last permitted discovery pass can still promote edits. Refresh
-                      // stale obligation evidence without reopening seam discovery.
-                      const parityOnly = discoveryPass < maxDiscoveryPasses;
-                      const hasStaleVerdicts = [...obligationsByShard].some(([shardId, obligations]) => {
-                        const st = auditState.shardStates.get(shardId)!;
-                        return obligations.some((ob) => (!parityOnly || ob.kind === 'stage4-source-parity')
-                          && st.obligationVerdicts?.[ob.id]?.treeOid !== activeTree
-                          && !findMatchingObligationWaiver(ctx.spec.policy.waivers, ob));
-                      });
-                      if (hasStaleVerdicts) {
-                        const refreshed = await runShardedCrossUnitAudit({
-                          ctx, commitOid: activeCommit, treeOid: activeTree, scopeLabel, auditState,
-                          operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
-                          attempt: Math.max(1, rounds.globalRound), discoveryPass, verdictsOnly: true, parityOnly,
-                          ...(rounds.spanId ? { auditSpanId: rounds.spanId } : {}),
-                        });
-                        openFindings = refreshed.findings.filter((f) => f.category !== 'audit-error' && isBlockingFinding(f));
-                        if (!refreshed.passed && openFindings.length === 0) {
-                          const pack = buildDiagnosticPack([refreshed]);
-                          throw new Error(`${auditFailurePrefix}: ${pack.summary}`);
-                        }
-                      }
-                    }
-
-                    const burndown = getMigrationPolicy(ctx).repair.auditBurndown({
-                      openFindings,
-                      ...(previousOpenBlockingCount !== undefined ? { previousOpenBlockingCount } : {}),
-                      ...(previousOpenCriticalCount !== undefined ? { previousOpenCriticalCount } : {}),
-                      consecutiveZeroBurndownRounds,
-                    });
-                    if (burndown.burnedDown) {
-                      previousOpenBlockingCount = burndown.openBlockingCount;
-                      previousOpenCriticalCount = burndown.openCriticalCount;
-                    }
-                    consecutiveZeroBurndownRounds = burndown.consecutiveZeroBurndownRounds;
-
-                    if (openFindings.length > 0) {
-                      const failedGate = makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings);
-                      auditResult = failedGate;
-                      recordGateDispositionToLedger(ctx, generation, 'stage', scopeLabel, {
-                        ...failedGate, evidence: { ...failedGate.evidence, confirmationGateReceiptId: confirmRes.gateReceiptId },
-                      },
-                        'assurance', 'Cross-unit audit confirmation left unresolved findings', 5);
-                    } else {
-                      discoveryDone =
-                        discoveryPass >= maxDiscoveryPasses
-                        || (!pass1PromotedEdits && allShardsPassed(auditState));
-                    }
-
-                    persistState(undefined, false);
-
-                    if (burndown.stalled) {
-                      persistState();
-                      const pack = buildDiagnosticPack([
-                        makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
-                      ]);
-                      throw new Error(
-                        `${stallPrefix} after ${consecutiveZeroBurndownRounds} consecutive zero-burn-down round(s) (${rounds.label}): ${pack.summary}`,
-                      );
-                    }
-
-                    return {
-                      remainingOpen: openFindings.length,
-                      confirmedFixed: confirmRes.confirmedFixedIds.length,
-                      invalidClosed: confirmRes.newlyInvalidFindings.length,
-                      regressionsAdded: confirmRes.newlyAddedRegressions.length,
-                    };
-                  } finally {
-                    rounds.end(ctx.signal?.aborted ? 'cancelled' : 'ok');
                   }
-                },
-              }),
-            ],
+                }
+
+                const burndown = ctx.migrationPolicy.repair.auditBurndown({
+                  openFindings,
+                  ...(previousOpenBlockingCount !== undefined ? { previousOpenBlockingCount } : {}),
+                  ...(previousOpenCriticalCount !== undefined ? { previousOpenCriticalCount } : {}),
+                  consecutiveZeroBurndownRounds,
+                });
+                if (burndown.burnedDown) {
+                  previousOpenBlockingCount = burndown.openBlockingCount;
+                  previousOpenCriticalCount = burndown.openCriticalCount;
+                }
+                consecutiveZeroBurndownRounds = burndown.consecutiveZeroBurndownRounds;
+
+                if (openFindings.length > 0) {
+                  const failedGate = makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings);
+                  auditResult = failedGate;
+                  recordGateDispositionToLedger(ctx, generation, 'stage', scopeLabel, {
+                    ...failedGate, evidence: { ...failedGate.evidence, confirmationGateReceiptId: confirmRes.gateReceiptId },
+                  },
+                    'assurance', 'Cross-unit audit confirmation left unresolved findings', 5);
+                }
+
+                persistState(undefined, false);
+
+                if (burndown.stalled) {
+                  persistState();
+                  const pack = buildDiagnosticPack([
+                    makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
+                  ]);
+                  throw new Error(
+                    `${stallPrefix} after ${consecutiveZeroBurndownRounds} consecutive zero-burn-down round(s) (${rounds.label}): ${pack.summary}`,
+                  );
+                }
+
+                return {
+                  remainingOpen: openFindings.length,
+                  confirmedFixed: confirmRes.confirmedFixedIds.length,
+                  invalidClosed: confirmRes.newlyInvalidFindings.length,
+                  regressionsAdded: confirmRes.newlyAddedRegressions.length,
+                };
+              } finally {
+                rounds.end(ctx.signal?.aborted ? 'cancelled' : 'ok');
+              }
+            },
           }),
         ],
       }),
@@ -707,7 +670,7 @@ export async function runStage5AuditConvergenceLoop(
       step<PipelineContext>({
         id: 'stage5-cold-certify',
         name: `Stage 5 (${scopeLabel}): Cold Certification & Positive Evidence Synthesis`,
-        dependsOn: [`stage5-discovery-loop-${scopeLabel}`],
+        dependsOn: [`stage5-convergence-loop-${scopeLabel}`],
         run: async (execCtx) => {
           currentExecCtx = execCtx;
           ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
@@ -720,7 +683,7 @@ export async function runStage5AuditConvergenceLoop(
                 : `${auditFailurePrefix} after ${maxAttempts} attempt(s): ${pack.summary}`,
             );
           }
-          if (!allShardsPassed(auditState)) {
+          if (!pendingColdBatch && !allShardsPassed(auditState)) {
             throw new Error(`${auditFailurePrefix}: one or more cross-unit audit shards did not complete cleanly`);
           }
 
@@ -757,7 +720,7 @@ export async function runStage5AuditConvergenceLoop(
               auditResult = postRepairAudit;
               lastAuditedTree = treeOid;
               preRoundTree = treeOid;
-              discoveryDone = false;
+              lastDiscoveryTree = undefined;
               openFindings = remaining;
               previousOpenBlockingCount = openFindings.length;
               previousOpenCriticalCount = countCriticalFindings(openFindings);
@@ -770,6 +733,7 @@ export async function runStage5AuditConvergenceLoop(
           activeCommit = cert.commitOid;
           activeTree = cert.treeOid;
           auditResult = cert.auditGate;
+          lastDiscoveryTree = activeTree;
           lastAuditedTree = activeTree;
           pendingColdBatch = undefined;
           flowState = { ...flowState, converged: true };
@@ -778,7 +742,7 @@ export async function runStage5AuditConvergenceLoop(
         },
       }),
     ],
-    `Stage 5 nested Cadre discovery & burn-down audit convergence flow (${scopeLabel})`,
+    `Stage 5 Cadre audit convergence flow (${scopeLabel})`,
   );
 
   await rounds.run(stage5ConvergenceFlow, `Stage 5 cross-unit audit (${scopeLabel}) cancelled`);

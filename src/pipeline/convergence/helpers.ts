@@ -75,7 +75,7 @@ export function isOracleGateRow(row: {
  * and `oracle.timeoutMs`). A passing cold execution is reused only under an
  * identical ID.
  *
- * Deliberately excluded: loop budgets and scheduling (`auditMode`,
+ * Deliberately excluded: loop budgets and scheduling (
  * `sampleRate`, retry/round limits, `stage4ParallelWidth`,
  * `maxApiEvolutionsPerUnit`) and agent/model settings, which decide whether
  * verification runs, not what it reports; and warm-cache environment, which
@@ -155,9 +155,9 @@ export class ConvergenceRounds {
       : `round ${this.globalRound}/${this.maxAttempts}`;
   }
 
-  begin(discoveryPass?: 1 | 2): void {
-    // Pass 2 checks invalidated seams in the current round, not a new repair attempt.
-    if (discoveryPass !== 2) this.attempts++;
+  begin(discoveryPass?: number): void {
+    // Rediscovering invalidated shards verifies the current repair round.
+    if (discoveryPass === undefined || discoveryPass === 1) this.attempts++;
     if (this.scope === 'final') return;
     this.activeSpan = this.ctx.startSpan?.({
       stage: this.stage,

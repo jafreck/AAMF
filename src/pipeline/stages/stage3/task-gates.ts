@@ -2,7 +2,6 @@ import { join } from 'node:path';
 import { UnitRepairEngine } from '../../units/repair.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import { applyDeclarativeWiring, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import {
   asTaskId,
   asTreeOid,
@@ -201,7 +200,7 @@ export async function runTaskDeterministicGates(params: {
   const checkout = { path: worktreePath, env, cacheDir };
   const { candidate, candidateTreeOid, manifests, unifiedDiff, unitPkg } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const verification = params.verification ?? verificationService(ctx);
   let verificationTreeOid = params.initialVerificationTreeOid;
   let deferredParallelTestRaceNote: string | undefined;

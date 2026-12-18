@@ -1,4 +1,3 @@
-import { getMigrationPolicy } from '../../../policy/index.js';
 import type { GateFinding, GateResult, UnitAuditWip } from '../../../spec/index.js';
 import {
   buildDiagnosticPack,
@@ -278,7 +277,7 @@ export async function finalizeUnitCertification(
   latestAuditResults: readonly GateResult[],
 ): Promise<UnitGateOutcome> {
   const { ctx, unit, generation } = runtime;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const certStatus = determineUnitCertificationStatus({
     deterministicPassed: true,
     remainingAuditFindings: remainingFindings,

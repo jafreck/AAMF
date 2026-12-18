@@ -56,7 +56,6 @@ export const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
 
 export interface ProjectRunStateOptions {
   readonly openLedgerConnection?: OpenLedgerConnection;
-  readonly fallbackProjectName?: string;
   readonly maxConvergenceRounds?: number;
   readonly wideUnitThresholds?: WideUnitModeThresholds;
   readonly wideUnit?: WideUnitModeThresholds;

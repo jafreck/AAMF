@@ -473,12 +473,11 @@ interface ValidatedStage1Tuple {
  *    and validated proposal to state artifacts +
  *    Git baseline ref, and records restart safe point `plan`.
  */
-export async function runStage1(ctx: PipelineContext, input?: import('../../runtime/context.js').Stage1Input): Promise<Stage1Output> {
-  const sourceIndex = input?.sourceIndex ?? ctx.sourceIndex;
+export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
+  const { sourceIndex } = ctx;
   if (!sourceIndex) {
     throw new Error('Stage 1 requires Stage 0 sourceIndex');
   }
-  if (input) ctx.sourceIndex = sourceIndex;
 
   return runWithSpan(
     ctx,

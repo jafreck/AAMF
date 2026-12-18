@@ -9,7 +9,7 @@ import type { VisualizerConfig } from '../../visualizer/src/types.js';
 
 function makeRichSnapshot(): ProgressSnapshot {
   return {
-    ...createWaitingSnapshot('sqlite-rust', () => Date.parse('2026-12-14T18:00:00.000Z')),
+    ...createWaitingSnapshot('sqlite-rust', '2026-12-14T18:00:00.000Z'),
     runId: 'run-rich-1',
     generation: 2,
     runStatus: 'running',

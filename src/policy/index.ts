@@ -21,7 +21,3 @@ export const migrationPolicy: MigrationPolicy = {
   task: taskPolicy,
   unit: unitPolicy,
 };
-
-export function getMigrationPolicy(ctx: { readonly migrationPolicy?: MigrationPolicy }): MigrationPolicy {
-  return ctx.migrationPolicy ?? migrationPolicy;
-}

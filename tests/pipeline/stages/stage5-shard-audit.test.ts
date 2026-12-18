@@ -66,18 +66,17 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
+        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBoundaryCheck: 'mock-boundary-check {unit}' },
       },
       oracle: { verifyCommand: 'verify-oracle' },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
         maxConvergenceRounds: 4,
         stage4ParallelWidth: 1,
         // 4 units (< 10) -> auto freezeAfterSweeps === 1
       },
       agents: { runtime: 'replay', concurrency: 4 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const shardAuditCalls = new Map<string, number>();
@@ -312,7 +311,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     }
   });
 
-  it('recovers from a single transient shard error during Pass 1 discovery and burns down Pass 2 findings cleanly', async () => {
+  it('rechecks invalidated shards on the second discovery pass and retries a transient auditor error', async () => {
     const root = await makeTempDir('e2e-transient-and-pass2');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -343,13 +342,12 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
         maxConvergenceRounds: 5,
         stage4ParallelWidth: 1,
       },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     let engineAuditorInvocations = 0;
@@ -449,7 +447,6 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
             },
           };
         }
-        // Pass 2 discovery finds 1 exposed structural export defect
         return {
           json: {
             status: 'completed',
@@ -505,7 +502,6 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     const res = await runtime.run({ until: 'verified' });
     expect(res.status).toBe('stopped');
     expect(workspaceAuditorInvocations).toBe(1);
-    // 1 transient failure + 1 retry (Pass 1) + Pass 2 = 3 discovery launches; 2 confirmations
     expect(engineAuditorInvocations).toBe(3);
     expect(confirmInvocations).toBe(2);
     expect(resolverPrompts).toHaveLength(2);

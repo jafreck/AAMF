@@ -153,6 +153,10 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
       },
     },
     preflight: {
+      sandbox: {
+        confined: true,
+        preflightCheck: async () => ({ ok: true, confined: true, mechanism: 'sandbox-exec', platform: process.platform }),
+      },
       whichFn: binary => fault.which ? fault.which(binary) : Promise.resolve(`/fixture/bin/${binary}`),
       async checkGit(binary, path) { script.trace.record('preflight.git', { binary, path }); },
     },

@@ -38,8 +38,8 @@ describe('Stage 3 certification and retained work', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { maxTaskRetries: 0, auditMode: 'risk-gated', sampleRate: 0 },
+      pipeline: { stateDir },
+      verification: { maxTaskRetries: 0, sampleRate: 0 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -224,8 +224,8 @@ describe('Stage 3 certification and retained work', () => {
         commands: { build: 'mock-workspace-build', test: 'mock-test', unitBuild: 'mock-unit-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 3 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxTaskRetries: 3 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -380,8 +380,8 @@ describe('Stage 3 certification and retained work', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let unitAuditCalls = 0;
@@ -494,9 +494,8 @@ describe('Stage 3 certification and retained work', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
         maxTaskRetries: 0,
         maxUnitRetries: 0,
@@ -627,8 +626,8 @@ describe('Stage 3 certification and retained work', () => {
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxUnitRetries: 3 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxUnitRetries: 3 },
     });
 
     let unitAuditCalls = 0;

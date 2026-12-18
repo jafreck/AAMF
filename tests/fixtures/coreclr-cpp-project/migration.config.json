@@ -15,9 +15,8 @@
   ],
   "source": {
     "path": "./runtime-src/runtime",
-    "language": "cpp",
+    "language": ["cpp", "c"],
     "branch": "aamf-coreclr-fixture",
-    "languages": ["cpp", "c"],
     "includePatterns": [
       "src/coreclr/**/*.{c,cc,cpp,cxx,h,hh,hpp,hxx,inl}"
     ],
@@ -78,10 +77,7 @@
     "unitBuildCommand": "cargo build -p {unit}",
     "unitTestCommand": "cargo test -p {unit}",
     "formatCommand": "cargo fmt --all",
-    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings",
-    "git": {
-      "autoInit": true
-    }
+    "lintCommand": "cargo clippy --workspace --all-targets -- -D warnings"
   },
   "agent": {
     "runtime": "copilot",

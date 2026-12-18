@@ -6,7 +6,7 @@
 
 import { buildDiagnosticPack } from '../../../verification/index.js';
 import type { GateFinding, GateResult, RemediationBatch, Stage5InvalidFinding } from '../../../spec/contracts.js';
-import { getMigrationPolicy, isBlockingFinding } from '../../../policy/index.js';
+import { isBlockingFinding } from '../../../policy/index.js';
 import { hasBehavioralOracleOnTree, hasColdCertificationOnTree, runFullVerification, type ConvergenceRounds } from '../../convergence/helpers.js';
 import { repairFailedColdVerification } from '../../convergence/repair-batch.js';
 import { recordGateDispositionToLedger } from '../../../verification/workspace/ledger.js';
@@ -78,7 +78,7 @@ export async function runStage5ColdCertification(input: {
         globalRound: Math.max(1, rounds.globalRound),
         initialResults: coldVerify?.results ?? [],
         activeBatch,
-        maxAttempts: getMigrationPolicy(ctx).repair.convergence.coldAttempts,
+        maxAttempts: ctx.migrationPolicy.repair.convergence.coldAttempts,
         findingHistory: {}, onPersist: input.onPersist, parentSpanId,
       });
       if (repairRes.promotedCount === 0) {

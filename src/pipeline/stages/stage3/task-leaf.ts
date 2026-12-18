@@ -5,7 +5,6 @@ import { UnitRepairEngine } from '../../units/repair.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
 import { buildUnitWiringDepConstraints, type DeclarativeWiringOptions } from '../../../languages/wiring.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import {
   asTreeOid,
   type CompilationUnitSpec,
@@ -76,7 +75,7 @@ export async function runAndMergeStepBLeafWithDriver(
     workspacePackageNames, getPriorLeafWiringDeltas, rebaseUnitStepB,
     evolveLocalSpine, onPersistLeafMerge, onPersistBaselineRepair, shouldStop,
   } = input;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
   const wiringOptions = buildUnitWiringDepConstraints(plan, unit);
   const maxEpochRetries = apiBudget.maxEvolutions + 2;
   const tip = localQueue.getTip();

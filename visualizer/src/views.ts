@@ -243,7 +243,7 @@ export function renderHeaderAndRail(state: VisualizerState): void {
     const reason = byId('run-banner-reason');
     if (reason) reason.textContent = s.runStatusReason ?? '';
     const time = byId('run-banner-time');
-    if (time) time.textContent = meta.showBanner ? `Last activity: ${fmtTimeShort(s.updatedAt)}` : '';
+    if (time) time.textContent = meta.showBanner && s.updatedAt ? `Last activity: ${fmtTimeShort(s.updatedAt)}` : '';
     const jumpBtn = byId('jump-to-failure-btn');
     if (jumpBtn) jumpBtn.classList.toggle('hidden', runStatus !== 'failed');
   }

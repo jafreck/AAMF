@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { awaitSignal } from '../helpers/test-signals.js';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import { MergeQueue, RunLedger } from '../../src/workspace/index.js';
-import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import { AamfRuntime, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
 import { MockAdapter, createFailCapableMockSandbox as createMockSandbox, createFakeSourceIndex, createStage3Harness, writeTargetFile } from '../helpers/stage3-harness.js';
 
@@ -251,8 +251,8 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxAuditRounds: 1 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxAuditRounds: 1 },
     });
 
     let appPassAudit = false;
@@ -348,8 +348,8 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
     });
 
     let appAttempts = 0;
@@ -460,8 +460,8 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build -p {unit}', unitTest: 'mock-test -p {unit}' },
       },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      pipeline: { stateDir },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
     });
 
     const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -609,9 +609,8 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           stateDir,
           coalesceSmallTasks: false,
           wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-          confinement: { enabled: false },
         },
-        verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+        verification: { sampleRate: 0, maxTaskRetries: 1 },
       });
 
       const sourceIndexService = createFakeSourceIndex(sourceDir, [
@@ -692,7 +691,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         const tip = ledger.getHead();
         const l = await pool.acquire(tip);
         await writeTargetFile(l.path, 'crates/core/src/core.rs', '// CORE_V2_ON_INTEGRATION\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-        const nextTree = await gitRepo.writeTreeFromDir(l.path, createLanguageExcludeMatcher(resolveTargetLanguagePack('rust')));
+        const nextTree = await gitRepo.writeTreeFromDir(l.path, createLanguageExcludeMatcher(resolveLanguagePack('rust')));
         await l.release();
         const promoted = await gitRepo.promote(ledger, {
           generation: runMeta.generation,

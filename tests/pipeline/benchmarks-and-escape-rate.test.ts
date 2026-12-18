@@ -42,7 +42,6 @@ import type {
 import {
   parseMigrationSpec,
   type AgentRole,
-  type AuditMode,
   type CompilationUnitSpec,
   type MigrationSpec,
   type SandboxExecRequest,
@@ -107,7 +106,7 @@ function createFakeSourceIndexService(
         const symByName = new Map<string, { id: number; fileId: number }>();
         for (const fs of fileSpecs) {
           const fileId = Number(
-            insFile.run(fs.path, spec.source.branch, spec.source.language).lastInsertRowid,
+            insFile.run(fs.path, spec.source.branch, spec.source.language[0]).lastInsertRowid,
           );
           const symId = Number(
             insSym.run(fileId, fs.symbolName, `fn ${fs.symbolName}(x)`, fs.exported === false ? 0 : 1).lastInsertRowid,
@@ -305,9 +304,9 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
         },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const sourceIndexService = createFakeSourceIndexService(sourceDir, [
@@ -433,7 +432,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
 
   it('benchmarks multi-unit cyclic migrations and keeps deferred defects in unit review', async () => {
     interface ZstdRunMetrics {
-      readonly mode: AuditMode;
+      readonly mode: 'every-task' | 'risk-gated';
       readonly planHash: string;
       readonly costUsd: number;
       readonly cacheHitRate: number;
@@ -455,7 +454,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
       readonly taskIdsByUnit: Readonly<Record<string, readonly string[]>>;
     }
 
-    async function runZstdScenario(auditMode: AuditMode, sampleRate: number): Promise<ZstdRunMetrics> {
+    async function runZstdScenario(auditMode: ZstdRunMetrics['mode'], sampleRate: number): Promise<ZstdRunMetrics> {
       const root = await makeTempDir(`zstd-${auditMode}`);
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
@@ -493,17 +492,17 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             test: 'mock-test',
             unitBuild: 'mock-build -p {unit}',
             unitTest: 'mock-test -p {unit}',
+            unitBoundaryCheck: 'mock-boundary-check {unit}',
           },
         },
         oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
         verification: {
-          auditMode,
-          sampleRate,
+          sampleRate: auditMode === 'every-task' ? 1 : sampleRate,
           maxTaskRetries: 2,
           maxUnitRetries: 2,
         },
         agents: { runtime: 'replay', concurrency: 4 },
-        pipeline: { stateDir, confinement: { enabled: false } },
+        pipeline: { stateDir },
       });
 
       const units: CompilationUnitSpec[] = [

@@ -5,7 +5,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect, it, type TestContext } from 'vitest';
-import { listBuiltInLanguageIds, resolveTargetLanguagePack, scaffoldGeneric } from '../../src/languages/index.js';
+import { listBuiltInLanguageIds, resolveLanguagePack, scaffoldGeneric } from '../../src/languages/index.js';
 import { Logger } from '../../src/logging/logger.js';
 import type { CompilationUnitSpec } from '../../src/spec/contracts.js';
 
@@ -37,7 +37,7 @@ async function scaffoldFixture(language: string, layout: Layout, targetFramework
   const root = join(scratch, 'project');
   await mkdir(root);
   const logger = new Logger({ logDir: join(scratch, 'logs'), level: 'error', console: false });
-  const pack = resolveTargetLanguagePack(language);
+  const pack = resolveLanguagePack(language);
   const units = plans[layout];
   const scaffold = async () => {
     if (!pack.scaffold) throw new Error(`Missing scaffolder for ${language}`);

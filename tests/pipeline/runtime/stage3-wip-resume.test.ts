@@ -57,7 +57,7 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
     ledger.close();
 
     const spec = parseMigrationSpec({ projectName: 'wip-resume', source: { path: source, language: 'c' },
-      target: { outputPath: target, language: 'rust' }, pipeline: { stateDir: state, confinement: { enabled: false } }, agents: { runtime: 'replay' } });
+      target: { outputPath: target, language: 'rust' }, pipeline: { stateDir: state }, agents: { runtime: 'replay' } });
     const sourceIndexService = { index: async () => ({
       dbPath: '', fingerprint: 'fake', summary: {} as SourceIndexResult['summary'],
       graph: { branch: 'main', rootDir: source, files: [], symbols: [], callEdges: [], typeRefs: [], relationships: [],

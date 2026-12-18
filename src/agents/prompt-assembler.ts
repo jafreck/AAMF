@@ -29,7 +29,7 @@ import {
   type MigrationSpec,
   type SourceBuildProfile,
 } from '../spec/schema.js';
-import { resolveLanguageMetadata } from '../languages/metadata.js';
+import { resolveLanguagePack } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import { dirname, join } from 'node:path';
 import { resolveTemplatePath } from './roles.js';
@@ -181,11 +181,11 @@ function compilePolicySection(spec: MigrationSpec): string {
 
 function compileLanguageHintsSection(spec: MigrationSpec, pack: LanguagePackMetadata): string {
   const sourceLanguages = [...new Set(
-    (spec.source.languages ?? [spec.source.language]).map((l) => l.trim()).filter(Boolean),
+    spec.source.language,
   )];
   const sourceLangLabel = sourceLanguages.length > 1
-    ? `${spec.source.language} (polyglot: ${sourceLanguages.join(', ')})`
-    : spec.source.language;
+    ? `${spec.source.language[0]} (polyglot: ${sourceLanguages.join(', ')})`
+    : spec.source.language[0];
   const lines: string[] = [
     '## Target Language Conventions',
     `- **Source Language**: ${sourceLangLabel}`,
@@ -587,7 +587,7 @@ export class PromptAssembler {
 
   constructor(spec: MigrationSpec, options: PromptAssemblerOptions = {}) {
     this.spec = spec;
-    this.languagePack = resolveLanguageMetadata(spec.target.language, spec.languages);
+    this.languagePack = resolveLanguagePack(spec.target.language, spec.languages);
     this.templateRoot = options.templateRoot;
     this.defaultMaxDynamicBytes = options.maxDynamicBytes ?? DEFAULT_MAX_DYNAMIC_BYTES;
   }

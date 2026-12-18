@@ -318,9 +318,9 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
         language: 'rust',
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxFinalRetries: 3, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxFinalRetries: 3, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -447,9 +447,9 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 2 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

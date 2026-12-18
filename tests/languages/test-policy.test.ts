@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildRustScopedTestCommand,
   buildRustSerialTestCommand,
-  resolveTargetLanguagePack,
+  resolveLanguagePack,
 } from '../../src/languages/index.js';
 
 describe('Language Pack test policy', () => {
@@ -117,12 +117,12 @@ describe('Language Pack test policy', () => {
   });
 
   it('wires Rust test-policy hooks in registry and leaves non-Rust packs undefined', () => {
-    const rustPack = resolveTargetLanguagePack('rs');
+    const rustPack = resolveLanguagePack('rs');
     expect(rustPack.buildSerialTestCommand).toBe(buildRustSerialTestCommand);
     expect(rustPack.buildScopedTestCommand).toBe(buildRustScopedTestCommand);
 
     for (const lang of ['typescript', 'python', 'go', 'csharp']) {
-      const pack = resolveTargetLanguagePack(lang);
+      const pack = resolveLanguagePack(lang);
       expect(pack.buildSerialTestCommand).toBeUndefined();
       expect(pack.buildScopedTestCommand).toBeUndefined();
     }

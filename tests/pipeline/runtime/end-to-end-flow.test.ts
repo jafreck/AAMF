@@ -89,7 +89,7 @@ function createFakeSourceIndexService(
 
         const symByName = new Map<string, { id: number; fileId: number }>();
         for (const fs of fileSpecs) {
-          const fileId = Number(insFile.run(fs.path, spec.source.branch, spec.source.language).lastInsertRowid);
+          const fileId = Number(insFile.run(fs.path, spec.source.branch, spec.source.language[0]).lastInsertRowid);
           const symId = Number(insSym.run(fileId, fs.symbolName, `int ${fs.symbolName}(int x)`).lastInsertRowid);
           symByName.set(fs.symbolName, { id: symId, fileId });
         }
@@ -301,7 +301,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         verifyCommand: 'verify-oracle',
       },
       verification: {
-        auditMode: 'risk-gated',
         sampleRate: 0,
       },
       agents: {
@@ -310,7 +309,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
       },
     });
 
@@ -598,7 +596,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         },
       },
       agents: { runtime: 'replay' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const rolesInvoked: string[] = [];
@@ -661,9 +659,9 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           unitTest: 'mock-test -p {unit}',
         },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
       agents: { runtime: 'replay' },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     let architectCalls = 0;
@@ -805,9 +803,9 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         },
       },
       policy: { prohibitedDependencies: ['banned-crate'], sourcePolicyCommand: replaySourcePolicyCommand },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 2 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const implementerPrompts: Record<string, string[]> = {};
@@ -964,9 +962,9 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           unitTest: 'mock-test -p {unit}',
         },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     let failSecondTaskInB = true;

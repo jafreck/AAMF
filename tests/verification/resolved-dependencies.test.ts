@@ -4,7 +4,7 @@ import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import { hasColdCertificationOnTree, verificationProfileId } from '../../src/pipeline/convergence/helpers.js';
 import type { GateResult, SandboxExecRequest } from '../../src/spec/contracts.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
@@ -54,7 +54,7 @@ async function setup(options: { policy?: Record<string, unknown>; language?: str
   ]);
   const gitRepo = { readTreeEntries: vi.fn(async () => entries), readBlob: vi.fn(async () => lock) };
   const exec = vi.fn(async (_req: SandboxExecRequest) => ok(cargoReport(root)));
-  const ctx = { spec, languagePack: resolveTargetLanguagePack(spec.target.language), gitRepo, sandbox: { exec, confined: true } };
+  const ctx = { spec, languagePack: resolveLanguagePack(spec.target.language), gitRepo, sandbox: { exec, confined: true } };
   return {
     ctx, root, exec, entries, gitRepo, spec,
     steps: (verificationTreeOid?: string) =>

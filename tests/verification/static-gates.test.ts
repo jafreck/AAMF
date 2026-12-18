@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveLanguageMetadata } from '../../src/languages/metadata.js';
+import { resolveLanguagePack } from '../../src/languages/metadata.js';
 import {
   externalDepsGuardGate,
   ownedPathGuardGate,
@@ -9,9 +9,9 @@ import {
 } from '../../src/verification/static-gates.js';
 
 const TREE_OID = 'a'.repeat(40);
-const RUST_PACK = resolveLanguageMetadata('rust');
-const TS_PACK = resolveLanguageMetadata('typescript');
-const CSHARP_PACK = resolveLanguageMetadata('csharp');
+const RUST_PACK = resolveLanguagePack('rust');
+const TS_PACK = resolveLanguagePack('typescript');
+const CSHARP_PACK = resolveLanguagePack('csharp');
 
 describe('ownedPathGuardGate', () => {
   it('passes when all authored files are inside ownedPaths or declaredRepairPaths', async () => {

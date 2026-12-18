@@ -117,9 +117,9 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 4, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -267,9 +267,9 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
         language: 'rust',
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const baseHandlerA = makeStandardAgentHandler(units, {
@@ -326,9 +326,9 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
         language: 'rust',
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 1, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 1, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir: stateDirB, confinement: { enabled: false } },
+      pipeline: { stateDir: stateDirB },
     });
     const handlerB = makeStandardAgentHandler(units, {
       auditor: async (req) => {
@@ -405,9 +405,9 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -605,9 +605,9 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
         language: 'rust',
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 3, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [
@@ -766,9 +766,9 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
         commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test' },
       },
       oracle: { captureCommand: 'capture-oracle', verifyCommand: 'verify-oracle' },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 1 },
+      verification: { sampleRate: 0, maxConvergenceRounds: 5, stage4ParallelWidth: 1 },
       agents: { runtime: 'replay', concurrency: 1 },
-      pipeline: { stateDir, confinement: { enabled: false } },
+      pipeline: { stateDir },
     });
 
     const units: CompilationUnitSpec[] = [

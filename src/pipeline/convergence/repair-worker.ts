@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
-import { getMigrationPolicy } from '../../policy/index.js';
 import type { RemediationBatch } from '../../spec/contracts.js';
 import { launchStageAgent, runWithSpan } from '../runtime/context.js';
 import { resolveConvergenceCacheKey } from './helpers.js';
@@ -109,7 +108,7 @@ export async function runRepairWorker(
         modelAttempt,
         ...(cold ? { retryKind: 'localized-fix' as const } : {}),
       });
-      const disposition = getMigrationPolicy(ctx).repair.disposition({ ...resolved, mode: 'workspace', cancelled: ctx.signal?.aborted });
+      const disposition = ctx.migrationPolicy.repair.disposition({ ...resolved, mode: 'workspace', cancelled: ctx.signal?.aborted });
       if (disposition === 'cancelled') throw new Error(cancelMessage);
       const output = resolved.output;
       const report: ResolverReport = {

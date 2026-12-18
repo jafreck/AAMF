@@ -24,7 +24,7 @@ async function harness() {
   await mkdir(source, { recursive: true });
   await mkdir(target, { recursive: true });
   const spec = parseMigrationSpec({ projectName: 'state-recovery', source: { path: source, language: 'c' },
-    target: { outputPath: target, language: 'rust' }, pipeline: { stateDir: state, confinement: { enabled: false } }, agents: { runtime: 'replay' } });
+    target: { outputPath: target, language: 'rust' }, pipeline: { stateDir: state }, agents: { runtime: 'replay' } });
   return { root, source, target, state, spec };
 }
 

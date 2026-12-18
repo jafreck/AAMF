@@ -46,9 +46,8 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const events: string[] = [];
@@ -377,9 +376,9 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
         language: 'rust',
         commands: { build: 'mock-build', test: 'mock-test' },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0 },
+      verification: { sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 3 },
-      pipeline: { stateDir, coalesceSmallTasks: false, confinement: { enabled: false } },
+      pipeline: { stateDir, coalesceSmallTasks: false },
     });
 
     const seenTaskIds: string[] = [];
@@ -458,13 +457,12 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
           lint: 'cargo clippy --workspace --all-targets -- -D warnings',
         },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: {
         stateDir,
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
-        confinement: { enabled: false },
       },
     });
 

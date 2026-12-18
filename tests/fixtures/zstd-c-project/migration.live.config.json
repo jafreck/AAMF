@@ -10,9 +10,8 @@
   ],
   "source": {
     "path": "./zstd-src/zstd-1.6.0",
-    "language": "c",
+    "language": ["c", "cpp"],
     "branch": "main",
-    "languages": ["c", "cpp"],
     "includePatterns": [
       "lib/**/*.{c,h}",
       "programs/**/*.{c,h}"
@@ -74,10 +73,7 @@
     "buildCommand": "cargo build",
     "testCommand": "cargo test",
     "unitBuildCommand": "cargo build -p {unit}",
-    "unitTestCommand": "cargo test -p {unit}",
-    "git": {
-      "autoInit": true
-    }
+    "unitTestCommand": "cargo test -p {unit}"
   },
   "oracle": {
     "policyCommand": "node ../../verify-zstd-rust.mjs --policy",

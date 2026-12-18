@@ -18,10 +18,8 @@ import {
   listBuiltInLanguageIds,
   normalizeLanguageId,
   renderGitignoreForLanguage,
-  resolveLanguageMetadata,
-  resolveTargetLanguagePack,
+  resolveLanguagePack,
   scaffoldGeneric,
-  syncTargetModuleTree,
   type LanguagePackOverrides,
   type ScaffoldResult,
 } from '../../src/languages/index.js';
@@ -48,7 +46,7 @@ describe('Declarative Language Pack Registry', () => {
       { id: 'core', name: 'Core', targetPath: 'packages/core', sourceFiles: [], dependsOn: [] },
       { id: 'cli', name: 'CLI', targetPath: 'packages/cli', sourceFiles: [], dependsOn: ['core'] },
     ];
-    const scaffold = resolveTargetLanguagePack('js').scaffold!;
+    const scaffold = resolveLanguagePack('js').scaffold!;
     const options = { outputPath: tempDir, targetLanguage: 'js', projectName: 'demo', compilationUnits };
     await scaffold(options, { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 }, logger);
     const rootPackagePath = join(tempDir, 'package.json');
@@ -84,7 +82,7 @@ describe('Declarative Language Pack Registry', () => {
     ].join('\n'));
     const gate = createCommandGate({
       name: 'workspace-test', kind: 'test', tier: 3, command: 'npm test', cwd: tempDir,
-      languagePack: resolveLanguageMetadata('javascript'),
+      languagePack: resolveLanguagePack('javascript'),
       sandbox: {
         confined: false,
         async exec({ cwd, env }) {
@@ -166,7 +164,7 @@ describe('Declarative Language Pack Registry', () => {
 
     expect(normalizeLanguageId('nimlang', customPacks)).toBe('nim');
 
-    const pack = resolveLanguageMetadata('nimlang', customPacks);
+    const pack = resolveLanguagePack('nimlang', customPacks);
     expect(pack.id).toBe('nim');
     expect(pack.sourceExtension).toBe('.nim');
     expect(pack.usesSrcSubdir).toBe(true);
@@ -208,7 +206,7 @@ describe('Declarative Language Pack Registry', () => {
         promptHints: { idiomsNote: 'Prefer zero-copy slices.' },
       },
     };
-    const rust = resolveLanguageMetadata('rs', customPacks);
+    const rust = resolveLanguagePack('rs', customPacks);
     expect(rust.id).toBe('rust');
     expect(rust.sourceExtension).toBe('.rs');
     expect(rust.estimatedLinesPerStub).toBe(7);
@@ -233,7 +231,7 @@ describe('Declarative Language Pack Registry', () => {
     const pyDir = join(tempDir, 'py');
     await mkdir(pyDir, { recursive: true });
     const pyRes: ScaffoldResult = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
-    await resolveTargetLanguagePack('py').scaffold!(
+    await resolveLanguagePack('py').scaffold!(
       { outputPath: pyDir, targetLanguage: 'py', projectName: 'sample-py', compilationUnits: units },
       pyRes,
       logger,
@@ -247,7 +245,7 @@ describe('Declarative Language Pack Registry', () => {
     const rsDir = join(tempDir, 'rs');
     await mkdir(rsDir, { recursive: true });
     const rsRes: ScaffoldResult = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
-    await resolveTargetLanguagePack('rust').scaffold!(
+    await resolveLanguagePack('rust').scaffold!(
       { outputPath: rsDir, targetLanguage: 'rust', projectName: 'sample-rs', compilationUnits: units },
       rsRes,
       logger,
@@ -256,7 +254,7 @@ describe('Declarative Language Pack Registry', () => {
     expect(await readFile(join(rsDir, 'packages/cli/Cargo.toml'), 'utf-8')).toContain('core = { path = "../core" }');
     // Re-running is idempotent
     const rsRes2: ScaffoldResult = { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 };
-    await resolveTargetLanguagePack('rust').scaffold!(
+    await resolveLanguagePack('rust').scaffold!(
       { outputPath: rsDir, targetLanguage: 'rust', projectName: 'sample-rs', compilationUnits: units },
       rsRes2,
       logger,
@@ -266,7 +264,7 @@ describe('Declarative Language Pack Registry', () => {
 
     const rsSingleDir = join(tempDir, 'rs-single');
     await mkdir(rsSingleDir, { recursive: true });
-    await resolveTargetLanguagePack('rust').scaffold!(
+    await resolveLanguagePack('rust').scaffold!(
       { outputPath: rsSingleDir, targetLanguage: 'rust', projectName: 'single-rs', compilationUnits: singleRoot },
       { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
       logger,
@@ -276,7 +274,7 @@ describe('Declarative Language Pack Registry', () => {
     // TypeScript workspace + single-root
     const tsDir = join(tempDir, 'ts');
     await mkdir(tsDir, { recursive: true });
-    await resolveTargetLanguagePack('typescript').scaffold!(
+    await resolveLanguagePack('typescript').scaffold!(
       { outputPath: tsDir, targetLanguage: 'typescript', projectName: 'sample-ts', compilationUnits: units },
       { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
       logger,
@@ -286,7 +284,7 @@ describe('Declarative Language Pack Registry', () => {
 
     const tsSingleDir = join(tempDir, 'ts-single');
     await mkdir(tsSingleDir, { recursive: true });
-    await resolveTargetLanguagePack('typescript').scaffold!(
+    await resolveLanguagePack('typescript').scaffold!(
       { outputPath: tsSingleDir, targetLanguage: 'typescript', projectName: 'single-ts', compilationUnits: singleRoot },
       { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
       logger,
@@ -296,7 +294,7 @@ describe('Declarative Language Pack Registry', () => {
     // Go
     const goDir = join(tempDir, 'go');
     await mkdir(goDir, { recursive: true });
-    await resolveTargetLanguagePack('go').scaffold!(
+    await resolveLanguagePack('go').scaffold!(
       { outputPath: goDir, targetLanguage: 'go', projectName: 'sample-go', compilationUnits: units },
       { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
       logger,
@@ -306,7 +304,7 @@ describe('Declarative Language Pack Registry', () => {
     // C#
     const csDir = join(tempDir, 'cs');
     await mkdir(csDir, { recursive: true });
-    await resolveTargetLanguagePack('csharp').scaffold!(
+    await resolveLanguagePack('csharp').scaffold!(
       { outputPath: csDir, targetLanguage: 'csharp', projectName: 'SampleCs', compilationUnits: units },
       { filesCreated: 0, dirsCreated: 0, filesSkipped: 0 },
       logger,
@@ -325,22 +323,15 @@ describe('Declarative Language Pack Registry', () => {
     expect(await readFile(join(genDir, 'packages/cli/README.md'), 'utf-8')).toContain('- core');
   });
 
-  it('dispatches syncTargetModuleTree through the Language Pack hook', async () => {
-    // Non-Rust language has no module sync hook -> no-op
-    expect(resolveTargetLanguagePack('go').syncModuleTree).toBeUndefined();
-    expect(await syncTargetModuleTree('go', tempDir, logger)).toEqual({
-      cratesScanned: 0,
-      filesUpdated: [],
-      declarationsAdded: 0,
-    });
+  it('resolves module sync for the Rust alias and leaves it unsupported for Go', async () => {
+    expect(resolveLanguagePack('go').syncModuleTree).toBeUndefined();
 
-    // Rust alias 'rs' dispatches to syncRustModuleTree
     await mkdir(join(tempDir, 'src'), { recursive: true });
     await writeFile(join(tempDir, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n', 'utf-8');
     await writeFile(join(tempDir, 'src', 'lib.rs'), '//! Demo\n', 'utf-8');
     await writeFile(join(tempDir, 'src', 'codec.rs'), 'pub fn encode() {}\n', 'utf-8');
 
-    const synced = await syncTargetModuleTree('rs', tempDir, logger, {
+    const synced = await resolveLanguagePack('rs').syncModuleTree!(tempDir, logger, {
       onlyFiles: [join(tempDir, 'src', 'codec.rs')],
     });
     expect(synced.declarationsAdded).toBe(1);
@@ -348,7 +339,7 @@ describe('Declarative Language Pack Registry', () => {
   });
 
   it('provides default commands and cache seeds across built-in packs', () => {
-    const rust = resolveTargetLanguagePack('rs');
+    const rust = resolveLanguagePack('rs');
     expect(rust.defaultCommands).toEqual({
       build: 'cargo build --workspace',
       test: 'cargo test --workspace',
@@ -365,7 +356,7 @@ describe('Declarative Language Pack Registry', () => {
     });
     // Verify all primary built-in packs expose unit-templated default commands.
     for (const id of ['rust', 'typescript', 'javascript', 'python', 'go', 'csharp', 'java', 'kotlin']) {
-      const pack = resolveLanguageMetadata(id);
+      const pack = resolveLanguagePack(id);
       expect(pack.defaultCommands?.build).toBeTruthy();
       expect(pack.defaultCommands?.test).toBeTruthy();
       expect(pack.defaultCommands?.unitBuild).toContain('{unit}');
@@ -373,14 +364,14 @@ describe('Declarative Language Pack Registry', () => {
 
     }
 
-    expect(resolveLanguageMetadata('go').cacheSeed?.envVar).toBe('GOCACHE');
-    expect(resolveLanguageMetadata('typescript').cacheSeed?.envVar).toBe('NPM_CONFIG_CACHE');
-    expect(resolveLanguageMetadata('python').cacheSeed?.envVar).toBe('PIP_CACHE_DIR');
-    expect(resolveLanguageMetadata('csharp').cacheSeed?.envVar).toBe('NUGET_PACKAGES');
-    expect(resolveLanguageMetadata('zig').cacheSeed?.envVar).toBe('ZIG_GLOBAL_CACHE_DIR');
+    expect(resolveLanguagePack('go').cacheSeed?.envVar).toBe('GOCACHE');
+    expect(resolveLanguagePack('typescript').cacheSeed?.envVar).toBe('NPM_CONFIG_CACHE');
+    expect(resolveLanguagePack('python').cacheSeed?.envVar).toBe('PIP_CACHE_DIR');
+    expect(resolveLanguagePack('csharp').cacheSeed?.envVar).toBe('NUGET_PACKAGES');
+    expect(resolveLanguagePack('zig').cacheSeed?.envVar).toBe('ZIG_GLOBAL_CACHE_DIR');
 
     // Partial override merges default commands onto the built-in pack.
-    const mergedRust = resolveLanguageMetadata('rust', {
+    const mergedRust = resolveLanguagePack('rust', {
       rust: {
         defaultCommands: { test: 'cargo nextest run --workspace' },
       },

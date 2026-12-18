@@ -38,4 +38,4 @@ export {
 } from './decomposer/types.js';
 export { validateArchitectureProposal } from './decomposer/proposal-validation.js';
 export { computeOversizedUnitSccs } from './decomposer/task-splitting.js';
-export { buildFreezePlanOptions, freezeExecutablePlan } from './decomposer/plan-freezer.js';
+export { freezeExecutablePlan } from './decomposer/plan-freezer.js';

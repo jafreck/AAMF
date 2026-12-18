@@ -10,7 +10,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getSourceFilePacks, resolveLanguageMetadata } from '../languages/metadata.js';
+import { getSourceFilePacks, resolveLanguagePack } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 import type { SymbolRow } from '@jafreck/lore';
 import type { CompilationUnitSpec, MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
@@ -136,7 +136,7 @@ function extractPreprocessorHints(
 ): PreprocessorProfileHint[] {
   if (declared.length === 0) return [];
   const indexedDirective = indexedLanguage
-    ? resolveLanguageMetadata(indexedLanguage, customPacks).buildProfileDirective
+    ? resolveLanguagePack(indexedLanguage, customPacks).buildProfileDirective
     : undefined;
   const directives = indexedDirective ? [indexedDirective] : getSourceFilePacks(filePath)
     .flatMap((pack) => pack.buildProfileDirective ? [pack.buildProfileDirective] : []);

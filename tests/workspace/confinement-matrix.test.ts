@@ -337,7 +337,7 @@ describe('workspace/confinement-matrix (real OS confinement across Copilot, Clau
             ...(entry.cliCommand ? { cliCommand: entry.cliCommand } : {}),
             ...(entry.runtime === 'replay' ? { replayDir } : {}),
           },
-          pipeline: { stateDir, confinement: { enabled: true } },
+          pipeline: { stateDir },
         });
 
         const recording = new RecordingSandbox(realSandbox);

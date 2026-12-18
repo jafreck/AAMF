@@ -2,8 +2,7 @@
   "projectName": "joltphysics-to-rust",
   "source": {
     "path": "./jolt-src/JoltPhysics-5.7.0",
-    "language": "cpp",
-    "languages": ["cpp"],
+    "language": ["cpp"],
     "branch": "v5.7.0",
     "include": [
       "Jolt/**/*.{cpp,h,inl}"
@@ -89,14 +88,10 @@
       "unitTest": "cargo test -p {unit}",
       "lint": "cargo clippy --workspace --all-targets -- -D warnings",
       "format": "cargo fmt --all"
-    },
-    "git": {
-      "autoInit": true
     }
   },
   "policy": {
     "style": "native-rewrite",
-    "ffi": "forbid",
     "apiCompatibility": "idiomatic",
     "prohibitedDependencies": [
       "oxijolt",
@@ -143,7 +138,6 @@
     "strictDeadCodeLint": true
   },
   "verification": {
-    "auditMode": "risk-gated",
     "sampleRate": 0.2,
     "maxTaskRetries": 4,
     "maxUnitRetries": 3,
@@ -214,9 +208,6 @@
     "wideUnit": {
       "minParallelWidth": 3,
       "minEstimatedLines": 8000
-    },
-    "confinement": {
-      "enabled": true
     }
   },
   "guidance": [

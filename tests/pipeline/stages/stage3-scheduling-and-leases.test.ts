@@ -49,11 +49,10 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 3000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     let maxObservedTasksRunning = 0;
@@ -191,11 +190,10 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 3000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     const launchEvents: string[] = [];
@@ -361,11 +359,10 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 2000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 1 },
+      verification: { sampleRate: 0, maxTaskRetries: 1 },
     });
 
     let activeWorktrees = 0;
@@ -572,11 +569,10 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: {
         stateDir,
-        confinement: { enabled: false },
         coalesceSmallTasks: false,
         wideUnit: { minParallelWidth: 3, minEstimatedLines: 1000 },
       },
-      verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 2 },
+      verification: { sampleRate: 0, maxTaskRetries: 2 },
     });
 
     let w1Calls = 0;

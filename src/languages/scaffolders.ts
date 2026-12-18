@@ -13,7 +13,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import type { CompilationUnitSpec } from '../spec/contracts.js';
 import type { Logger } from '../logging/logger.js';
 import { fileExists } from '../util/fs.js';
-import type { LanguageScaffoldFn, ScaffoldOptions, ScaffoldResult } from './types.js';
+import type { ScaffoldOptions, ScaffoldResult } from './types.js';
 
 const BASE_TS_COMPILER_OPTIONS = {
   target: 'ES2022',
@@ -31,10 +31,8 @@ export async function scaffoldRust(
   logger: Logger,
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
-  const packageNames = buildRustPackageNameMap(compilationUnits, projectName);
-
-  const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
-  const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
+  const { rootUnits, subUnits } = partitionScaffoldUnits(compilationUnits);
+  const packageNames = allocatePackageNames(rootUnits, subUnits, u => resolveRustPackageName(u, projectName), normalizeCargoPackageKey);
 
   if (subUnits.length === 0) {
     const unit = rootUnits[0];
@@ -232,11 +230,10 @@ export async function scaffoldTypeScript(
   logger: Logger,
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
-  const packageNames = buildNpmPackageNameMap(compilationUnits, projectName);
+  const { rootUnits, subUnits } = partitionScaffoldUnits(compilationUnits);
+  const packageNames = allocatePackageNames(rootUnits, subUnits, u => resolveNpmPackageName(u, projectName));
   const rootPkgName = sanitizeNpmNameSegment(projectName, 'project');
 
-  const rootUnits = compilationUnits.filter(u => isRootTargetPath(u.targetPath));
-  const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
   const writeEntry = async (dir: string) => {
     await mkdirSafe(join(dir, 'src'), result);
     await writeFileSafe(join(dir, 'src', 'index.ts'), 'export {};\n', result);
@@ -371,15 +368,15 @@ export async function scaffoldTypeScript(
   }
 }
 
-async function scaffoldJavaScript(
+export async function scaffoldJavaScript(
   options: ScaffoldOptions,
   result: ScaffoldResult,
   logger: Logger,
 ): Promise<void> {
   const { outputPath, compilationUnits, projectName } = options;
-  const names = buildNpmPackageNameMap(compilationUnits, projectName);
-  const rootUnit = compilationUnits.find(u => isRootTargetPath(u.targetPath));
-  const subUnits = compilationUnits.filter(u => !isRootTargetPath(u.targetPath));
+  const { rootUnits, subUnits } = partitionScaffoldUnits(compilationUnits);
+  const names = allocatePackageNames(rootUnits, subUnits, u => resolveNpmPackageName(u, projectName));
+  const [rootUnit] = rootUnits;
   if (!rootUnit && subUnits.length === 0) return;
 
   const workspaces = [...new Set(subUnits.map(u => normalizeTargetPath(u.targetPath)))];
@@ -499,15 +496,6 @@ ${unit.sourceFiles.length} source file(s) assigned to this unit.
   }
 }
 
-export const BUILT_IN_SCAFFOLDERS: Readonly<Record<string, LanguageScaffoldFn>> = {
-  rust: scaffoldRust,
-  csharp: scaffoldCSharp,
-  go: scaffoldGo,
-  typescript: scaffoldTypeScript,
-  javascript: scaffoldJavaScript,
-  python: scaffoldPython,
-};
-
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function normalizeTargetPath(targetPath: string): string {
@@ -543,25 +531,30 @@ function normalizeCargoPackageKey(name: string): string {
   return name.replace(/-/g, '_').toLowerCase();
 }
 
-function buildRustPackageNameMap(
-  compilationUnits: readonly CompilationUnitSpec[],
-  projectName: string,
+function partitionScaffoldUnits(units: readonly CompilationUnitSpec[]) {
+  const rootUnits: CompilationUnitSpec[] = [];
+  const subUnits: CompilationUnitSpec[] = [];
+  for (const unit of units) (isRootTargetPath(unit.targetPath) ? rootUnits : subUnits).push(unit);
+  return { rootUnits, subUnits };
+}
+
+function allocatePackageNames(
+  rootUnits: readonly CompilationUnitSpec[],
+  subUnits: readonly CompilationUnitSpec[],
+  baseName: (unit: CompilationUnitSpec) => string,
+  key: (name: string) => string = name => name,
 ): Map<string, string> {
   const used = new Set<string>();
   const names = new Map<string, string>();
-  const ordered = [
-    ...compilationUnits.filter(u => isRootTargetPath(u.targetPath)),
-    ...compilationUnits.filter(u => !isRootTargetPath(u.targetPath)),
-  ];
-  for (const unit of ordered) {
-    const base = resolveRustPackageName(unit, projectName);
+  for (const unit of [...rootUnits, ...subUnits]) {
+    const base = baseName(unit);
     let candidate = base;
     let suffix = 2;
-    while (used.has(normalizeCargoPackageKey(candidate))) {
+    while (used.has(key(candidate))) {
       candidate = `${base}-${suffix}`;
       suffix++;
     }
-    used.add(normalizeCargoPackageKey(candidate));
+    used.add(key(candidate));
     names.set(unit.id, candidate);
   }
   return names;
@@ -586,30 +579,6 @@ function resolveNpmPackageName(unit: CompilationUnitSpec, projectName: string): 
   return isRootTargetPath(unit.targetPath)
     ? scope
     : `@${scope}/${sanitizeNpmNameSegment(unit.id, 'pkg')}`;
-}
-
-function buildNpmPackageNameMap(
-  compilationUnits: readonly CompilationUnitSpec[],
-  projectName: string,
-): Map<string, string> {
-  const used = new Set<string>();
-  const names = new Map<string, string>();
-  const ordered = [
-    ...compilationUnits.filter(u => isRootTargetPath(u.targetPath)),
-    ...compilationUnits.filter(u => !isRootTargetPath(u.targetPath)),
-  ];
-  for (const unit of ordered) {
-    const base = resolveNpmPackageName(unit, projectName);
-    let candidate = base;
-    let suffix = 2;
-    while (used.has(candidate)) {
-      candidate = `${base}-${suffix}`;
-      suffix++;
-    }
-    used.add(candidate);
-    names.set(unit.id, candidate);
-  }
-  return names;
 }
 
 function resolveUnitName(targetPath: string, projectName: string): string {

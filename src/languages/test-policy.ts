@@ -7,7 +7,6 @@
 
 import { posix } from 'node:path';
 import { findCargoSubcommand, parseSimpleShellCommand } from './lint-policy.js';
-import type { LanguageBuildScopedTestFn, LanguageBuildSerialTestFn } from './types.js';
 
 const RUST_MODULE_SEGMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RUST_UNESCAPABLE_KEYWORDS = new Set(['crate', 'self', 'Self', 'super']);
@@ -102,11 +101,3 @@ export function buildRustScopedTestCommand(
   }
   return `${trimmed}${libPart} -- ${filterSuffix}`;
 }
-
-export const BUILT_IN_SERIAL_TEST_BUILDERS: Readonly<Record<string, LanguageBuildSerialTestFn>> = {
-  rust: buildRustSerialTestCommand,
-};
-
-export const BUILT_IN_SCOPED_TEST_BUILDERS: Readonly<Record<string, LanguageBuildScopedTestFn>> = {
-  rust: buildRustScopedTestCommand,
-};

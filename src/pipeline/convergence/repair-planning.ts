@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult, RemediationBatch, RemediationFinding, RemediationFindingAttempt, RemediationPackage } from '../../spec/contracts.js';
-import { buildDiagnosticPack, computeFindingId } from '../../verification/diagnostic-pack.js';
+import { buildDiagnosticPack, computeFindingId, failedGateFindings } from '../../verification/diagnostic-pack.js';
 import type { SourceGraphSnapshot } from '../../analysis/source-index.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import { buildConflictComponents, isPathInsidePrefix, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath, normalizeUniqueRepoPrefixes, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath } from '../../workspace/paths.js';
@@ -63,13 +63,7 @@ function verificationDiagnostic(gate: GateResult, finding: GateFinding): NonNull
 }
 
 export function collectVerificationRepairFindings(results: readonly GateResult[]): RemediationFinding[] {
-  const findings = results.filter((gate) => !gate.passed).flatMap((gate) => {
-    const items: readonly GateFinding[] = gate.findings.length > 0 ? gate.findings : [{
-      id: `${gate.gateName}:fallback`, severity: 'critical', category: 'gate-failure',
-      message: `Gate '${gate.gateName}' failed without a structured finding`,
-    }];
-    return items.map((finding) => ({ gate, finding }));
-  });
+  const findings = results.flatMap((gate) => failedGateFindings(gate).map((finding) => ({ gate, finding })));
   const counts = new Map<string, number>();
   for (const { finding } of findings) counts.set(finding.id, (counts.get(finding.id) ?? 0) + 1);
   const unique = new Map<string, RemediationFinding>();

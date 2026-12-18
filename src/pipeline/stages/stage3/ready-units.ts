@@ -7,18 +7,14 @@ import {
   FlowExecutionError, FlowRunner, PriorityWorkerPool, defineFlow, planDag, step,
   type PriorityWorkerLease as CadrePriorityWorkerLease,
 } from '@cadre-dev/framework/flow';
-import {
-  compareWorkPriority, computeUnitPriorities,
-  type Stage3SchedulePriorities, type UnitPriorityInfo, type WideUnitModeThresholds, type WorkPriorityKey,
-} from '../../../analysis/migration-scheduling.js';
-import type { CompilationUnitSpec, FrozenPlan } from '../../../spec/index.js';
+import { compareWorkPriority, type Stage3SchedulePriorities, type UnitPriorityInfo, type WorkPriorityKey } from '../../../analysis/migration-scheduling.js';
+import type { CompilationUnitSpec, FrozenPlan, TaskSpec } from '../../../spec/index.js';
 
 export interface ReadyUnitOptions {
   readonly concurrency: number;
   readonly signal?: AbortSignal;
   readonly preCompletedUnitIds?: ReadonlySet<string>;
-  readonly wideUnitThresholds?: WideUnitModeThresholds;
-  readonly schedulePriorities?: Stage3SchedulePriorities;
+  readonly schedulePriorities: Stage3SchedulePriorities;
 }
 
 export type Stage3WorkerPool = PriorityWorkerPool<WorkPriorityKey>;
@@ -28,38 +24,71 @@ export function createStage3WorkerPool(capacity: number): Stage3WorkerPool {
   return new PriorityWorkerPool<WorkPriorityKey>({ capacity, compare: compareWorkPriority });
 }
 
-export async function runReadyUnits<TUnitOut>(
+export function runReadyUnits<TUnitOut>(
   plan: FrozenPlan,
   runUnit: (unit: CompilationUnitSpec, priority: UnitPriorityInfo) => Promise<TUnitOut>,
   options: ReadyUnitOptions,
 ): Promise<Map<string, TUnitOut>> {
-  const priorities = options.schedulePriorities?.unitPriorities
-    ?? computeUnitPriorities(plan, options.wideUnitThresholds);
+  const priorities = options.schedulePriorities.unitPriorities;
   const priorityById = new Map(priorities.map((p) => [p.unitId, p]));
-  const preCompleted = options.preCompletedUnitIds ?? new Set<string>();
-  const eligibleIds = preCompleted.size > 0
+  const ranks = new Map(priorities.map((p, idx) => [p.unitId, idx]));
+  return runReadyDag(plan.units, (unit) => {
+    const priority = priorityById.get(unit.id);
+    if (!priority) throw new Error(`Missing Stage 3 schedule info for unit "${unit.id}"`);
+    return runUnit(unit, priority);
+  }, {
+    ...options,
+    flowName: 'Stage 3 ready-unit flow',
+    completed: options.preCompletedUnitIds,
+    compare: (a, b) => ranks.get(a.id)! - ranks.get(b.id)!,
+  });
+}
+
+interface Stage3DagOptions<T> {
+  readonly flowName: string;
+  readonly concurrency: number;
+  readonly signal?: AbortSignal;
+  readonly completed?: ReadonlySet<string>;
+  readonly compare?: (left: T, right: T) => number;
+}
+
+export async function runUnitTaskDag(
+  tasks: readonly TaskSpec[],
+  run: (task: TaskSpec) => Promise<void>,
+  options: Stage3DagOptions<TaskSpec>,
+): Promise<void> {
+  const taskIds = new Set(tasks.map(task => task.id));
+  const work = tasks.map(task => ({ id: task.id, dependsOn: task.dependsOn.filter(dep => taskIds.has(dep)), task }));
+  const { compare } = options;
+  await runReadyDag(work, ({ task }) => run(task), {
+    ...options, compare: compare && ((left, right) => compare(left.task, right.task)),
+  });
+}
+
+async function runReadyDag<T extends { readonly id: string; readonly dependsOn: readonly string[] }, U>(
+  work: readonly T[],
+  run: (item: T) => Promise<U>,
+  options: Stage3DagOptions<T>,
+): Promise<Map<string, U>> {
+  const { completed, flowName, compare } = options;
+  const eligibleIds = completed?.size
     ? new Set(planDag({
-        label: 'Unit DAG',
-        nodes: plan.units.map((unit) => ({ id: unit.id, dependsOn: unit.dependsOn })),
-        completed: preCompleted,
+        label: flowName, nodes: work, completed,
       }).readyOrder)
     : undefined;
-  const eligible = eligibleIds ? plan.units.filter((unit) => eligibleIds.has(unit.id)) : plan.units;
-  const nodeIds = new Map(eligible.map((u, idx) => [u.id, `unit-${idx}`]));
-  const ranks = new Map(priorities.map((p, idx) => [p.unitId, idx]));
-  const nodeUnits = new Map(eligible.map((u) => [nodeIds.get(u.id)!, u]));
-  const results = new Map<string, TUnitOut>();
-  const flow = defineFlow('aamf-stage3-unit-dag', eligible.map((unit) => step({
-    id: nodeIds.get(unit.id)!,
-    dependsOn: unit.dependsOn.flatMap((dep) => {
+  const eligible = eligibleIds ? work.filter((item) => eligibleIds.has(item.id)) : work;
+  const nodeIds = new Map(work.map((item, index) => [item.id, `work-${index}`]));
+  const items = new Map(eligible.map((item) => [nodeIds.get(item.id)!, item]));
+  const results = new Map<string, U>();
+  const flow = defineFlow('aamf-stage3-dag', eligible.map((item) => step({
+    id: nodeIds.get(item.id)!,
+    dependsOn: item.dependsOn.flatMap((dep) => {
+      if (completed?.has(dep)) return [];
       const id = nodeIds.get(dep);
-      return id ? [id] : [];
+      if (!id) throw new Error(`${flowName} has unknown prerequisite "${dep}" for "${item.id}"`);
+      return [id];
     }),
-    run: async () => {
-      const info = priorityById.get(unit.id);
-      if (!info) throw new Error(`Missing Stage 3 schedule info for unit "${unit.id}"`);
-      results.set(unit.id, await runUnit(unit, info));
-    },
+    run: async () => { results.set(item.id, await run(item)); },
   })));
 
   try {
@@ -67,20 +96,14 @@ export async function runReadyUnits<TUnitOut>(
       concurrentNodes: true,
       concurrency: options.concurrency,
       signal: options.signal,
-      readyNodeComparator: (a, b) => {
-        const aUnit = nodeUnits.get(a.id)!;
-        const bUnit = nodeUnits.get(b.id)!;
-        const aRank = ranks.get(aUnit.id) ?? Number.POSITIVE_INFINITY;
-        const bRank = ranks.get(bUnit.id) ?? Number.POSITIVE_INFINITY;
-        return aRank === bRank ? 0 : aRank < bRank ? -1 : 1;
-      },
+      readyNodeComparator: compare && ((a, b) => compare(items.get(a.id)!, items.get(b.id)!)),
     });
-    if (outcome.status === 'cancelled' || options.signal?.aborted) throw new Error('Stage 3 ready-unit flow aborted');
+    if (outcome.status === 'cancelled' || options.signal?.aborted) throw new Error(`${flowName} aborted`);
     if (outcome.status !== 'completed') {
-      throw outcome.error?.cause instanceof Error ? outcome.error.cause : (outcome.error ?? new Error(`Stage 3 ready-unit flow ended with status "${outcome.status}"`));
+      throw outcome.error?.cause instanceof Error ? outcome.error.cause : (outcome.error ?? new Error(`${flowName} ended with status "${outcome.status}"`));
     }
   } catch (error) {
-    if (options.signal?.aborted) throw new Error('Stage 3 ready-unit flow aborted');
+    if (options.signal?.aborted) throw new Error(`${flowName} aborted`);
     if (error instanceof FlowExecutionError && error.cause instanceof Error) throw error.cause;
     throw error;
   }

@@ -44,7 +44,7 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       projectName: 'http422-demo',
       source: { path: './src', language: 'c' },
       target: { outputPath: './out', language: 'rust' },
-      agents: { runtime: 'copilot', inactivityTimeoutMs: 30_000, totalBudgetTimeoutMs: 120_000 },
+      agents: { runtime: 'copilot', inactivityTimeoutMs: 30_000, timeoutMs: 120_000 },
     });
     const assembler = new PromptAssembler(spec);
     const prompt = await assembler.assemble({ role: 'implementer' });

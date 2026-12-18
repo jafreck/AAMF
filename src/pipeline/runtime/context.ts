@@ -21,9 +21,6 @@ import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Outp
 import type { VerificationService } from '../../verification/workspace/gates.js';
 import type { MigrationPolicy } from '../../policy/index.js';
 
-export interface Stage1Input { readonly sourceIndex: SourceIndexResult }
-export interface Stage2Input extends Stage1Input { readonly proposal: ArchitectureProposal }
-export interface Stage3Input { readonly plan: FrozenPlan }
 export interface IntegrationInput { readonly commitOid: string; readonly treeOid: string }
 export interface WorkspaceStageInput { readonly integration: IntegrationInput; readonly plan?: FrozenPlan }
 
@@ -55,13 +52,6 @@ export class IntegrationCursor {
   }
 }
 
-/** Hydrated state is only a resume fallback; the flow passes these inputs explicitly. */
-export function stageInput<T>(input: T | undefined, fallback: T | undefined, stage: string): T {
-  if (input !== undefined) return input;
-  if (fallback !== undefined) return fallback;
-  throw new Error(`${stage} requires its explicit upstream input`);
-}
-
 export type RunTargetIndex = Pick<TargetIndexService, 'start' | 'close' | 'mcpUrl' | 'scheduleUpdate'>
   & Partial<Pick<TargetIndexService, 'readIndexedSignatures'>>;
 
@@ -79,7 +69,7 @@ export interface RunServices {
   readonly obligationLedger: ObligationStore;
   readonly logger: Logger;
   readonly verification?: VerificationService;
-  readonly migrationPolicy?: MigrationPolicy;
+  readonly migrationPolicy: MigrationPolicy;
   readonly targetIndex?: RunTargetIndex;
   readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
   readonly excludeMatcher: ExcludeMatcher;

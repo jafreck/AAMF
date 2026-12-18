@@ -1,7 +1,6 @@
 import { join } from 'node:path';
 import { UnitRepairEngine } from '../../units/repair.js';
 import type { ApiChangeRequest } from '../../../agents/index.js';
-import { getMigrationPolicy } from '../../../policy/index.js';
 import type { EvidenceClass, GateFinding, GateResult } from '../../../spec/index.js';
 import { buildDiagnosticPack } from '../../../verification/index.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
@@ -44,7 +43,7 @@ export async function resolveAuditFindingChunk(
     ctx, unit, generation, wiringOptions, ensureLease, releaseLease, acquireOrYieldSlot,
     schedulePriorities, apiEvolutionNotes, runDeterministicGates,
   } = runtime;
-  const policyEngine = getMigrationPolicy(ctx);
+  const policyEngine = ctx.migrationPolicy;
 
   if (!isolated) {
     await acquireOrYieldSlot(

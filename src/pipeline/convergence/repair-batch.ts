@@ -9,7 +9,7 @@ import type { RunPlanContext } from '../runtime/capabilities.js';
 import { runWithSpan } from '../runtime/context.js';
 import { isOracleGateRow } from './helpers.js';
 import {
-  probeStage5RepairDeterministicGates, RepairPromotionCoordinator, repairPromotionKey, verifyMergedRepair, type CandidateVerificationResult,
+  probeStage5RepairDeterministicGates, RepairPromotionCoordinator, verifyMergedRepair, type CandidateVerificationResult,
 } from './repair-merge.js';
 import {
   buildDeterministicRemediationBatch, collectVerificationRepairFindings, MAX_FINDING_HISTORY_ENTRIES, unownedRepairPaths,
@@ -120,24 +120,14 @@ export async function recoverRemediationBatchFence(
       || receipt.planHash !== ctx.getRunPlanHash()
       || receipt.expectedParentCommit !== parent
       || await ctx.gitRepo.getCommitTree(landedCommit) !== receipt.resultTreeOid) return undefined;
-    const pending = packages.filter((p) => p.status === 'pending');
-    const operationKey = repairPromotionKey(receipt.opId);
-    if (!operationKey) return undefined;
-    const individual = pending.find((p) => operationKey === remediationPackageKey(batch.batchId, p.id));
-    const prefix = `remediation:${batch.batchId}:wave:`;
-    const waveIds = operationKey.startsWith(prefix) ? operationKey.slice(prefix.length).split(',') : [];
-    const wave = waveIds.length > 0 && waveIds.every((id) => pending.some((p) => p.id === id))
-      && new Set(waveIds).size === waveIds.length ? pending.filter((p) => waveIds.includes(p.id)) : [];
-    if (!individual && wave.length === 0) return undefined;
-    const packageFiles = receipt.repairPackageFiles;
-    if (!individual && (!packageFiles || Object.keys(packageFiles).length !== wave.length)) return undefined;
-    for (const pkg of individual ? [individual] : wave) {
-      const modifiedFiles = individual
-        ? [...receipt.authoredDelta.added, ...receipt.authoredDelta.modified, ...receipt.authoredDelta.deleted]
-        : packageFiles && Object.hasOwn(packageFiles, pkg.id) ? packageFiles[pkg.id] : undefined;
-      if (!modifiedFiles) return undefined;
-      packages[packages.indexOf(pkg)] = { ...pkg, status: 'promoted', commitOid: landedCommit, modifiedFiles };
-      recoveredPackageIds.push(pkg.id);
+    if (receipt.remediation?.batchId !== batch.batchId) return undefined;
+    const packageFiles = Object.entries(receipt.remediation.packageFiles);
+    if (packageFiles.length === 0) return undefined;
+    for (const [id, modifiedFiles] of packageFiles) {
+      const index = packages.findIndex(pkg => pkg.id === id && pkg.status === 'pending');
+      if (index < 0) return undefined;
+      packages[index] = { ...packages[index]!, status: 'promoted', commitOid: landedCommit, modifiedFiles };
+      recoveredPackageIds.push(id);
     }
     gateEvidence.push(...receipt.gateEvidence);
     parent = landedCommit;
@@ -168,7 +158,9 @@ async function executeRemediationBatch(
     parentSpanId, previousSpanId: batch.executionSpanId,
     label: `Stage ${stage} repair batch`, meta: {
       batchId: batch.batchId, scopeLabel, round: batch.sourceRound, clusterCount: batch.packages.length, verifiedTree: batch.preBatchTree,
-      packages: batch.packages.map(({ id, status }) => ({ id, status })),
+      ...(stage === 4 ? { outcomes: batch.packages.flatMap(pkg => pkg.status === 'pending' ? [] : [{
+        clusterId: pkg.id, status: pkg.status === 'promoted' ? 'merged' : 'failed',
+      }]) } : {}),
     },
   }, async (spanId, outcome) => {
     const executionBatch = { ...batch, executionSpanId: spanId || undefined };
@@ -176,7 +168,6 @@ async function executeRemediationBatch(
     const result = await executeRemediationBatchImpl({ ...input, parentSpanId: spanId || parentSpanId }, executionBatch, recoveredPackageIds);
     outcome({ meta: {
       promotedCount: result.promotedCount, failedCount: result.failedCount,
-      packages: result.batch.packages.map(({ id, status }) => ({ id, status })),
     } });
     return result;
   });
@@ -278,7 +269,10 @@ async function executeRemediationBatchImpl(
       subject: `aamf: stage${stage} remediation ${ids.join(', ').slice(0, 60)} (round ${round})`,
       diffs,
       verification,
-      ...(combined ? { repairPackageFiles: Object.fromEntries(staged.map(({ index, outcome }) => [packages[index]!.id, outcome.modifiedFiles])) } : {}),
+      remediation: {
+        batchId: batch.batchId,
+        packageFiles: Object.fromEntries(staged.map(({ index, outcome }) => [packages[index]!.id, [...outcome.modifiedFiles]])),
+      },
     });
     commitOid = result.commitOid;
     treeOid = result.treeOid;

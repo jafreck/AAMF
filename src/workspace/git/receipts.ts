@@ -140,7 +140,7 @@ export interface PromoteRequest {
   readonly authoredDelta?: AuthoredDelta;
   readonly wiringPaths?: readonly string[];
   readonly gateEvidence?: readonly GateResult[];
-  readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
+  readonly remediation?: PromotionReceipt['remediation'];
   readonly unitMeta?: ReceiptUnitMetadata;
   readonly unitVersionRefs?: readonly { readonly unitId: string; readonly version: number; readonly commitOid?: string }[];
   /** Dependency tips the candidate was verified against; compared in the acceptance transaction. */

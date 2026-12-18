@@ -109,12 +109,7 @@ export interface RepairPromotionInput {
   readonly subject: string;
   readonly diffs?: readonly TreeDiffEntry[];
   readonly verification: CandidateVerificationResult;
-  readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
-}
-
-export function repairPromotionKey(opId: string): string | undefined {
-  const suffix = /:attempt:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.exec(opId);
-  return suffix && suffix.index > 0 ? opId.slice(0, suffix.index) : undefined;
+  readonly remediation?: import('../../spec/contracts.js').PromotionReceipt['remediation'];
 }
 
 export class RepairPromotionCoordinator {
@@ -137,7 +132,7 @@ export class RepairPromotionCoordinator {
       expectedParentCommit: input.baseCommit,
       resultTreeOid: input.resultTree,
       authoredDelta: authoredDeltaFromDiffs(diffs),
-      ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
+      ...(input.remediation ? { remediation: input.remediation } : {}),
       subject: input.subject,
     };
     const promoted = await publish(this.ctx.gitRepo, this.ctx.ledger,

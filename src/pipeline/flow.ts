@@ -14,8 +14,8 @@ import { runStage2 } from './stages/stage2/index.js';
 import { runStage3 } from './stages/stage3/index.js';
 import { runStage4 } from './stages/stage4/index.js';
 import { runStage5 } from './stages/stage5/index.js';
-import { stageInput, type PipelineContext } from './runtime/context.js';
-import { parseStopBoundary, type Stage1Output, type StopBoundary } from './runtime/contracts.js';
+import type { PipelineContext } from './runtime/context.js';
+import { parseStopBoundary, type StopBoundary } from './runtime/contracts.js';
 import { STAGE_NODE_IDS } from '../spec/stage-ids.js';
 import { readIntegrationTip } from './convergence/helpers.js';
 export { STAGE_NODE_IDS };
@@ -49,9 +49,7 @@ export function createDefaultMigrationFlow(
       name: 'Stage 1: Architect & Propose',
       description: 'Architecture proposal, deterministic SCIP graph validation, and bounded repair',
       dependsOn: [STAGE_NODE_IDS.stage0],
-      run: async (execCtx) => runStage1(execCtx.context, {
-        sourceIndex: stageInput(execCtx.context.sourceIndex, undefined, 'Stage 1'),
-      }),
+      run: async (execCtx) => runStage1(execCtx.context),
     }),
   ];
 
@@ -62,10 +60,7 @@ export function createDefaultMigrationFlow(
         name: 'Stage 2: Scaffold & Freeze DAG',
         description: 'Target scaffolding, boundary compilation, cache seed promotion, and one-shot DAG freeze',
         dependsOn: [STAGE_NODE_IDS.stage1],
-        run: async (execCtx) => runStage2(execCtx.context, {
-          sourceIndex: stageInput(execCtx.context.sourceIndex, undefined, 'Stage 2'),
-          proposal: stageInput(execCtx.getStepOutput<Stage1Output>(STAGE_NODE_IDS.stage1)?.proposal, execCtx.context.proposal, 'Stage 2'),
-        }),
+        run: async (execCtx) => runStage2(execCtx.context),
       }),
     );
   }
@@ -77,9 +72,7 @@ export function createDefaultMigrationFlow(
         name: 'Stage 3: Ready-DAG Build',
         description: 'Concurrent Ready-DAG task execution, optimistic merge queue, unit gates, and safe cuts',
         dependsOn: [STAGE_NODE_IDS.stage2],
-        run: async (execCtx) => runStage3(execCtx.context, {
-          plan: stageInput(execCtx.context.frozenPlan, undefined, 'Stage 3'),
-        }),
+        run: async (execCtx) => runStage3(execCtx.context),
       }),
     );
   }

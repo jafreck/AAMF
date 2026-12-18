@@ -242,7 +242,7 @@ export interface Stage4WaveSummary {
   readonly runningCount: number;
   readonly promotedCount: number;
   readonly skippedCount: number;
-  readonly mergeStatus: 'pending' | 'merging' | 'completed' | 'failed';
+  readonly mergeStatus: 'pending' | 'merging' | 'completed' | 'failed' | 'interrupted' | 'cancelled';
   readonly workers: readonly Stage4WaveWorkerSummary[];
 }
 
@@ -362,8 +362,8 @@ export interface ProgressSnapshot {
   readonly ledgerDegradation?: LedgerDegradation;
   readonly currentStage: number;
   readonly stageLabel: string;
-  readonly startedAt: string;
-  readonly updatedAt: string;
+  readonly startedAt?: string;
+  readonly updatedAt?: string;
   readonly wallTimeMs: number;
   readonly activeWallTimeMs?: number;
   readonly calendarSpanMs?: number;
