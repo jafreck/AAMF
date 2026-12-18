@@ -395,7 +395,6 @@ export const ConvergenceFailureSignatureSchema = z.object({
   failedGateCount: z.number().int().nonnegative(),
   totalUniqueFindings: z.number().int().nonnegative(),
   signature: z.string().min(1),
-  hasOpaqueFailure: z.boolean().optional(),
 }).strict();
 
 export type ConvergenceFailureSignature = z.infer<typeof ConvergenceFailureSignatureSchema>;
