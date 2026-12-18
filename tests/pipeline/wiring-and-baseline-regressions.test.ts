@@ -362,7 +362,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
     let appTaskAuditCalls = 0;
     let attempt3SawPriorFiles = false;
     let attempt3SawChangelog = false;
-    let attempt3SawPriorSection = false;
+    let attempt3CandidateDiff: string | undefined;
     let attempt4SawRejectedNote = false;
 
     const rt = new AamfRuntime(spec, {
@@ -416,8 +416,8 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
               if (helperTxt.includes('PRESERVED_HELPER_V1') && appTxt.includes('ATT2_NEEDS_CORE_EXT') && coreTxt.includes('core_ext')) {
                 attempt3SawPriorFiles = true;
               }
-              if (req.prompt.includes('core_ext')) attempt3SawChangelog = true;
-              if (req.prompt.includes('Prior Attempt Materialized')) attempt3SawPriorSection = true;
+              attempt3SawChangelog = req.prompt.split('### API Evolution Diff')[1]?.includes('+pub fn core_ext()') ?? false;
+              attempt3CandidateDiff = req.prompt.split('### Current Candidate Diff')[1]?.split('## Retry Diagnostics')[0];
               // Modify app.rs ONLY — helper.rs must STILL be in final merged tree (proves checkpointTreeOid stayed pre-task base!)
               await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// ATT3_USES_CORE_EXT\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               return { json: { status: 'completed', summary: 'att3', taskId: req.taskId, } };
@@ -481,7 +481,10 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
     expect(appTaskAuditCalls).toBe(2);
     expect(attempt3SawPriorFiles).toBe(true);
     expect(attempt3SawChangelog).toBe(true);
-    expect(attempt3SawPriorSection).toBe(true);
+    expect(attempt3CandidateDiff).toContain('+// PRESERVED_HELPER_V1');
+    expect(attempt3CandidateDiff).toContain('+// ATT2_NEEDS_CORE_EXT');
+    expect(attempt3CandidateDiff).not.toContain('BUILD_FAIL_ATT1');
+    expect(attempt3CandidateDiff).not.toContain('core_ext()');
     const appCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'app');
     const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-auditor-preserve' });
     const appEntries = await gitRepo.readTreeEntries(appCert!.treeOid);

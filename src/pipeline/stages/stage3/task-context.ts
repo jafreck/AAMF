@@ -72,7 +72,6 @@ export interface RunTaskOnBranchInput {
   /** Optional already-materialized rebased tree for Step B leaf re-adaptation. */
   readonly initialMaterialized?: {
     readonly treeOid: string;
-    readonly files: readonly string[];
     readonly diagnosticPack: PromptDiagnosticPack;
   };
 }
@@ -96,13 +95,13 @@ export interface TaskAttemptState {
   lastAuditedTreeOid?: string;
   frozenTaskAuditQueue?: GateFinding[];
   diagnosticPack?: PromptDiagnosticPack;
+  baselineRepairDiagnostics?: PromptDiagnosticPack;
   lastError: string;
   nonSemanticRetriesUsed: number;
   lastFailureWasLocalized: boolean;
   taskAuditFailures: number;
   totalTaskAudits: number;
   effectiveMaxAttempts: number;
-  readonly priorAttemptFiles: string[];
 }
 
 export interface TaskSourceContext {
@@ -152,14 +151,15 @@ export async function hydratePersistedFailedAttempt(
 
   try {
     const treeEntries = await ctx.gitRepo.readTreeEntries(latestAttempt.authoredTree);
+    let restoredAnyFile = false;
     for (const [relPath, entry] of treeEntries) {
       if (!allowedWritePaths.some((p) => isPathInsidePrefix(relPath, p))) continue;
       const absPath = join(worktreePath, relPath);
       await ensureDir(dirname(absPath));
       await writeFile(absPath, await ctx.gitRepo.readBlob(entry.oid), 'utf-8');
-      state.priorAttemptFiles.push(relPath);
+      restoredAnyFile = true;
     }
-    if (state.priorAttemptFiles.length === 0) return;
+    if (!restoredAnyFile) return;
 
     const hydratedTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
     state.lastValidAttemptTreeOid = hydratedTreeOid;
@@ -202,7 +202,6 @@ export async function hydratePersistedFailedAttempt(
       + (state.frozenTaskAuditQueue ? ` with ${state.frozenTaskAuditQueue.length} frozen task-audit finding(s)` : ''),
     );
   } catch (hydrationErr) {
-    state.priorAttemptFiles.length = 0;
     state.lastValidAttemptTreeOid = undefined;
     state.lastAuditedTreeOid = undefined;
     state.frozenTaskAuditQueue = undefined;
@@ -317,13 +316,37 @@ export async function assembleImplementerPrompt(
   input: RunTaskOnBranchInput,
   sourceCtx: TaskSourceContext,
   state: TaskAttemptState,
+  attempt: number,
 ): Promise<ReturnType<PipelineContext['promptAssembler']['assemble']>> {
-  const { ctx, unit, task, allowedWritePaths } = input;
-  const attemptExtraSections: Record<string, string> = { ...sourceCtx.baseExtraSections };
-  if (state.priorAttemptFiles.length > 0) {
-    attemptExtraSections['Prior Attempt Materialized'] =
-      `Your previous failed attempt's files (${state.priorAttemptFiles.join(', ')}) are already materialized in the worktree. Edit them directly in-place to resolve the DiagnosticPack findings instead of rewriting from scratch.`;
+  const { ctx, unit, task, allowedWritePaths, worktreePath } = input;
+  const taskContract = {
+    task,
+    sourceFiles: [...sourceCtx.sourceFiles],
+    sourceCoverage: [...sourceCtx.sourceCoverage],
+    targetFiles: [...allowedWritePaths],
+  };
+  const diagnostics = state.baselineRepairDiagnostics ?? state.diagnosticPack;
+  if (attempt > 1 || diagnostics !== undefined) {
+    // Snapshot the checkout before Step B seeds files or adds temporary wiring.
+    const materializedTreeOid = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
+    const diff = allowedWritePaths.length > 0
+      ? await ctx.gitRepo.diffTreesPatch(state.checkpointTreeOid, materializedTreeOid, allowedWritePaths)
+      : '';
+    return ctx.promptAssembler.assemble({
+      role: 'implementer',
+      unitId: unit.id,
+      maxDynamicBytes: STAGE3_MAX_DYNAMIC_BYTES,
+      taskContext: {
+        ...taskContract,
+        obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
+        extraSections: sourceCtx.baseExtraSections,
+      },
+      implementerRetryDiff: diff,
+      diagnosticPack: diagnostics,
+    });
   }
+
+  const attemptExtraSections: Record<string, string> = { ...sourceCtx.baseExtraSections };
   let unitTargetContext: string | undefined;
   try {
     unitTargetContext = await readTargetContextForPrefixes(
@@ -350,15 +373,11 @@ export async function assembleImplementerPrompt(
     unitId: unit.id,
     maxDynamicBytes: STAGE3_MAX_DYNAMIC_BYTES,
     taskContext: {
-      task,
-      sourceFiles: [...sourceCtx.sourceFiles],
-      sourceCoverage: [...sourceCtx.sourceCoverage],
+      ...taskContract,
       symbolSignatures: [...sourceCtx.symbolSignatures],
-      targetFiles: [...allowedWritePaths],
       obligations: ctx.obligationLedger.list({ ownerTaskId: task.id, status: 'open' }),
       extraSections: attemptExtraSections,
     },
-    diagnosticPack: state.diagnosticPack,
   });
 }
 

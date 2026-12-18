@@ -319,7 +319,6 @@ async function rebaseAndVerifyStaleLeaf(params: {
     passed: false,
     readaptMaterialized: {
       treeOid: rebasedLeafTreeOid,
-      files: [...activeLeafRes.authoredDelta.added, ...activeLeafRes.authoredDelta.modified],
       diagnosticPack: {
         attempt: 1,
         reason: `Unit "${unit.id}" rebased onto evolved upstream API while leaf "${task.id}" was in flight; adapt your already-materialized files to pass build/test: ${failPack.summary}`,
