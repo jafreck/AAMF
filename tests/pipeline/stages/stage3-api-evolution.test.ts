@@ -143,9 +143,10 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
     const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-toctou' });
-    const init = await repo.initIntegration({ planHash: 'plan-toctou' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({ runId: 'run-toctou', planHash: 'plan-toctou', activeCommit: init.commitOid });
+    const init = await repo.initRun(ledger, { planHash: 'plan-toctou' });
+    ledger.upsertUnit(0, { unitId: 'core', targetPath: 'crates/core', status: 'pending' });
+    ledger.upsertUnit(0, { unitId: 'app', targetPath: 'crates/app', status: 'pending' });
     const gitDir = await repo.getGitDir();
     const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: 'run-toctou' });
     const queue = new MergeQueue({ gitRepo: repo, ledger, worktreePool: pool });
@@ -209,7 +210,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         authoredTreeOid: appTree,
         ownedUnitPaths: ['crates/app'],
         pinnedDependencyVersions: { core: coreV1.commitOid },
-        getCurrentUpstreamTips: async () => ({ core: (await repo.getUnitTip('core'))! }),
+        getCurrentUpstreamTips: async () => ({ core: ledger.getUnitTip('core')! }),
         initialGateResults: [{ gateName: 'unit-build:app', tier: 2, passed: true, treeOid: appTree, durationMs: 1, findings: [] }],
         reverifyAfterRebase: async (ctx) => {
           sawStaleUpstreams = ctx.staleUpstreamUnits;
@@ -440,7 +441,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     ledger.startSession({ sessionId: 'fixture-api-evolution', generation: ledger.getRunMeta()!.generation, pid: process.pid, hostname: 'fixture', command: 'retry' });
     try {
-      const tip = await gitRepo.getTipCommit();
+      const tip = ledger.getHead();
       const tipTree = await gitRepo.getCommitTree(tip);
       const evoDir = join(gitRepo.workspaceRoot, 'evo-tmp');
       await gitRepo.materializeTreeToDir(tipTree, evoDir);
@@ -452,20 +453,20 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
       const evolvedTree = await gitRepo.writeTreeFromDir(evoDir);
       const planHash = ledger.getRunMeta()!.planHash;
       const prevCore = ledger.getUnit('core')!.cert!;
-      const promoted = await gitRepo.promote(ledger, {
+      await gitRepo.promote(ledger, {
         generation: 0,
         planHash,
         kind: 'api-evolution',
         unitId: 'core',
         expectedParentCommit: tip,
         resultTreeOid: evolvedTree,
+        unitVersionRefs: [{ unitId: 'core', version: 2 }],
         subject: 'aamf: api-evolution core@v2 (fast)',
         unitMeta: {
           status: prevCore.status, unitVersion: 2, dependencyVersions: prevCore.dependencyVersions,
           evidenceClass: prevCore.evidenceClass, prerequisiteContracts: prevCore.prerequisiteContracts,
         },
       });
-      await gitRepo.updateUnitRef('core', promoted.commitOid, 2);
     } finally {
       ledger.close();
     }
@@ -538,9 +539,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
       const pack = resolveTargetLanguagePack('rust');
       const excludeMatcher = createLanguageExcludeMatcher(pack);
       const gitRepo = fakeWs.createGitRepo({ targetRoot: sTarget, stateDir: sState, runId: `run-${opts.label}` });
-      const init = await gitRepo.initIntegration({ planHash: 'plan-wip-evo' });
       const ledger = new RunLedger(join(sState, 'run.db'));
-      ledger.initRun({ runId: `run-${opts.label}`, planHash: 'plan-wip-evo', activeCommit: init.commitOid });
+      const init = await gitRepo.initRun(ledger, { planHash: 'plan-wip-evo' });
       const gitDir = await gitRepo.getGitDir();
       const pool = fakeWs.createWorktreePool({ gitDir, stateDir: sState, runId: `run-${opts.label}` });
       const mergeQueue = new MergeQueue({ gitRepo, ledger, worktreePool: pool, languagePack: pack });
@@ -565,8 +565,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           unitId: 'core',
           expectedParentCommit: init.commitOid,
           resultTreeOid: baseTree,
+          unitVersionRefs: [{ unitId: 'core', version: 1 }],
         });
-        await gitRepo.updateUnitRef('core', coreBase.commitOid, 1);
         ledger.recordUnitCertificate(0, {
           unitId: 'core',
           generation: 0,
@@ -725,7 +725,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           proposedApi: 'fn query_ex(&self) -> i32',
         });
 
-        const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
+        const tipTree = await gitRepo.getCommitTree(ledger.getHead());
         const tipEntries = await gitRepo.readTreeEntries(tipTree);
         return {
           result,

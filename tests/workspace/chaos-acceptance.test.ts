@@ -3,8 +3,8 @@
  *
  * Proves that under interleaved Unit A (`A1 -> A2` ordered shared-file edit)
  * and Unit B (`B1` independent task) with injected crashes at:
- *   1. After SQLite pending intent (`afterIntent`),
- *   2. After Git CAS before SQLite projection (`afterGitCas`),
+ *   1. After the candidate commit is pinned, before the run.db transaction (`beforeCommit`),
+ *   2. After the run.db transaction, before projection hooks finish (`afterProjection`),
  *   3. Mid-Unit-Gate (after `A2` merged onto integration tip, before Unit A certified),
  *   4. During `--from-safe-point` rewind while a delayed old-generation worker
  *      attempts to publish,
@@ -135,7 +135,7 @@ afterEach(async () => {
 });
 
 describe('Slice 1 Chaos-First Acceptance Test', () => {
-  it('converges byte-identically under crashes at Step 1, Step 2, mid-Unit-Gate, and rewind with stale worker', async () => {
+  it('converges byte-identically under crashes before and after the ledger commit, mid-Unit-Gate, and rewind with stale worker', async () => {
     const planHash = 'plan-chaos-v1';
 
     // ─── 1. Run uninterrupted reference pipeline to compute canonical tree ───
@@ -145,9 +145,8 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       stateDir: join(refRoot, 'state'),
       runId: 'run-ref',
     });
-    const refInit = await refRepo.initIntegration({ planHash });
     const refLedger = new RunLedger(join(refRoot, 'state', 'run.db'));
-    refLedger.initRun({ runId: 'run-ref', planHash, activeCommit: refInit.commitOid });
+    const refInit = await refRepo.initRun(refLedger, { planHash });
     const refPool = new WorktreePool({
       gitDir: await refRepo.getGitDir(),
       stateDir: join(refRoot, 'state'),
@@ -245,8 +244,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
 
     // Initialize run
     let stack = await openStack();
-    const init = await stack.repo.initIntegration({ planHash });
-    stack.ledger.initRun({ runId: 'run-chaos', planHash, activeCommit: init.commitOid });
+    const init = await stack.repo.initRun(stack.ledger, { planHash });
     stack.ledger.upsertUnit(0, { unitId: 'unit-b', targetPath: 'src/unit_b', status: 'pending' });
     stack.ledger.upsertUnit(0, { unitId: 'unit-a', targetPath: 'src/unit_a', status: 'pending' });
     stack.ledger.upsertTask(0, {
@@ -271,15 +269,15 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       status: 'pending',
     });
 
-    // ─── CRASH 1: After SQLite pending intent during Unit B ───
+    // ─── CRASH 1: After pinning the Unit B commit, before the run.db transaction ───
     const b1LeaseCrash = await stack.pool.acquire(init.commitOid);
     await authorB1(b1LeaseCrash.path);
     const b1AuthoredTree = await stack.repo.writeTreeFromDir(b1LeaseCrash.path);
     await b1LeaseCrash.release();
 
     stack.repo.setFaultInjector({
-      afterIntent: () => {
-        throw new Error('INJECTED_CRASH_AFTER_INTENT');
+      beforeCommit: () => {
+        throw new Error('INJECTED_CRASH_BEFORE_COMMIT');
       },
     });
     await expect(
@@ -294,14 +292,14 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
         getCurrentUpstreamTips: async () => ({}),
         initialGateResults: [okGate(b1AuthoredTree, 'verify-b1')],
       }),
-    ).rejects.toThrow('INJECTED_CRASH_AFTER_INTENT');
+    ).rejects.toThrow('INJECTED_CRASH_BEFORE_COMMIT');
     stack.ledger.close();
 
-    // Restart & reconcile Crash 1
+    // Restart Crash 1: the pinned candidate was never accepted; its orphan pin is swept.
     stack = await openStack();
-    const rec1 = await stack.repo.reconcile(stack.ledger);
-    expect(rec1.status).toBe('clean');
-    expect(rec1.abortedIntents).toHaveLength(1);
+    const rec1 = await stack.repo.verifyIntegrity(stack.ledger);
+    expect(rec1.head).toBe(init.commitOid);
+    expect(rec1.sweptPins).toHaveLength(1);
     expect(stack.ledger.getUnit('unit-b')?.status).toBe('pending');
 
     // Publish Unit B cleanly, certify Unit B, and record safe/cut-unit-b
@@ -356,8 +354,8 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
       status: 'ok',
     });
 
-    // ─── CRASH 2: After Git CAS before SQLite projection during Unit A ───
-    const aBaseCommit = await stack.repo.getTipCommit();
+    // ─── CRASH 2: After the run.db transaction accepts Unit A, before projection hooks finish ───
+    const aBaseCommit = stack.ledger.getHead();
     const aLease = await stack.pool.acquire(aBaseCommit);
     await authorA1(aLease.path);
     await authorA2(aLease.path);
@@ -367,8 +365,8 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     execCounts.A1 += 1;
     execCounts.A2 += 1;
     stack.repo.setFaultInjector({
-      afterGitCas: () => {
-        throw new Error('INJECTED_CRASH_AFTER_GIT_CAS');
+      afterProjection: () => {
+        throw new Error('INJECTED_CRASH_AFTER_PROJECTION');
       },
     });
     await expect(
@@ -390,33 +388,32 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
           prerequisiteContracts: {},
         }),
       }),
-    ).rejects.toThrow('INJECTED_CRASH_AFTER_GIT_CAS');
+    ).rejects.toThrow('INJECTED_CRASH_AFTER_PROJECTION');
     stack.ledger.close();
 
-    // Restart & reconcile Crash 2: Unit A must be replayed into SQLite with its certificate!
+    // Restart Crash 2: Unit A and its certificate were accepted atomically.
     stack = await openStack();
-    const rec2 = await stack.repo.reconcile(stack.ledger);
-    expect(rec2.status).toBe('replayed');
-    expect(rec2.replayedCommits).toHaveLength(1);
+    const rec2 = await stack.repo.verifyIntegrity(stack.ledger);
+    expect(rec2.head).not.toBe(aBaseCommit);
     expect(stack.ledger.getUnit('unit-a')?.status).toBe('certified');
-    expect(stack.ledger.getUnit('unit-a')?.cert?.commitOid).toBe(rec2.tipCommit);
+    expect(stack.ledger.getUnit('unit-a')?.cert?.commitOid).toBe(rec2.head);
 
     // Prepare a delayed old-generation (gen 0) worker snapshot BEFORE rewind
-    const delayedStaleBase = await stack.repo.getTipCommit();
+    const delayedStaleBase = stack.ledger.getHead();
     const delayedStaleLease = await stack.pool.acquire(delayedStaleBase);
     await writeFile(join(delayedStaleLease.path, 'src', 'unit_a', 'stale.ts'), 'export const stale = true;\n');
     const delayedStaleTree = await stack.repo.writeTreeFromDir(delayedStaleLease.path);
     await delayedStaleLease.release();
 
     // Verify zero Unit A bytes on safe/cut-unit-b!
-    const safeCutBRef = await stack.repo.getRef(stack.repo.safePointRef('cut-unit-b'));
+    const safeCutBRef = stack.ledger.getSafePoint('cut-unit-b')?.commitOid;
     expect(safeCutBRef).toBeDefined();
     const safeCutBEntries = await stack.repo.readTreeEntries(await stack.repo.getCommitTree(safeCutBRef!));
     expect([...safeCutBEntries.keys()]).toEqual(['src/unit_b/mod.ts']);
 
     // ─── CRASH 3: During `--from-safe-point cut-unit-b` rewind while delayed Gen-0 worker tries to publish ───
     stack.repo.setFaultInjector({
-      afterGitCas: () => {
+      beforeCommit: () => {
         throw new Error('INJECTED_CRASH_DURING_REWIND_CAS');
       },
     });
@@ -425,8 +422,8 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     ).rejects.toThrow('INJECTED_CRASH_DURING_REWIND_CAS');
 
     // Generation is ALREADY bumped to 1 in SQLite -> delayed Gen-0 worker MUST fail with StaleGenerationError
-    const gitTipBeforeStale = await stack.repo.getTipCommit();
-    const activeBeforeStale = stack.ledger.getRunMeta()!.activeCommit;
+    const activeBeforeStale = stack.ledger.getHead();
+    expect(activeBeforeStale).toBe(delayedStaleBase);
     await expect(
       stack.queue.submitUnitBranch({
         generation: 0, // stale!
@@ -440,19 +437,19 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
         initialGateResults: [okGate(delayedStaleTree, 'verify-a-stale')],
       }),
     ).rejects.toThrow(StaleGenerationError);
-    expect(await stack.repo.getTipCommit()).toBe(gitTipBeforeStale);
-    expect(stack.ledger.getRunMeta()!.activeCommit).toBe(activeBeforeStale);
+    expect(stack.ledger.getHead()).toBe(activeBeforeStale);
     stack.ledger.close();
 
-    // Restart & reconcile Crash 3 (replays the rewind commit cleanly into SQLite!)
+    // Restart Crash 3: session-start integrity verification finishes the fenced rewind.
     stack = await openStack();
-    const rec4 = await stack.repo.reconcile(stack.ledger);
-    expect(rec4.status).toBe('replayed');
+    const rec4 = await stack.repo.verifyIntegrity(stack.ledger);
+    expect(stack.ledger.getRecovery()?.state).toBe('done');
     const metaGen1 = stack.ledger.getRunMeta()!;
     expect(metaGen1.generation).toBe(1);
-    expect(metaGen1.activeCommit).toBe(rec4.tipCommit);
+    expect(metaGen1.activeCommit).toBe(rec4.head);
+    expect(rec4.head).not.toBe(activeBeforeStale);
 
-    // Delayed Gen-0 worker STILL fails with StaleGenerationError even after reconcile!
+    // Delayed Gen-0 worker STILL fails with StaleGenerationError after recovery!
     await expect(
       stack.queue.submitUnitBranch({
         generation: 0,
@@ -463,7 +460,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
         ownedUnitPaths: ['src/unit_a'],
         pinnedDependencyVersions: {},
         getCurrentUpstreamTips: async () => ({}),
-        initialGateResults: [okGate(delayedStaleTree, 'verify-a-stale-after-reconcile')],
+        initialGateResults: [okGate(delayedStaleTree, 'verify-a-stale-after-recovery')],
       }),
     ).rejects.toThrow(StaleGenerationError);
 
@@ -477,14 +474,14 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     expect(stack.ledger.getUnit('unit-a')?.status).toBe('pending');
     expect(execCounts.B1).toBe(1); // ZERO re-execution of already-certified Unit B!
 
-    const tipGen1 = await stack.repo.getTipCommit();
+    const tipGen1 = stack.ledger.getHead();
     const aGen1Lease = await stack.pool.acquire(tipGen1);
     await authorA1(aGen1Lease.path);
     await authorA2(aGen1Lease.path);
     const aGen1Tree = await stack.repo.writeTreeFromDir(aGen1Lease.path);
     await aGen1Lease.release();
 
-    const aGen1Version = await stack.repo.nextUnitVersion('unit-a');
+    const aGen1Version = stack.ledger.nextUnitVersion('unit-a');
     const aGen1Res = await stack.queue.submitUnitBranch({
       generation: 1,
       planHash,
@@ -503,7 +500,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
     expect(aGen1Res.status).toBe('merged');
 
     // Certify Unit A and record safe/cut-unit-a
-    const finalTip = await stack.repo.getTipCommit();
+    const finalTip = stack.ledger.getHead();
     const finalTreeOid = await stack.repo.getCommitTree(finalTip);
     const certA = makeUnitCert('unit-a', 1, planHash, finalTip, finalTreeOid, aGen1Version);
     await stack.repo.recordUnitCertificate(stack.ledger, { generation: 1, cert: certA });
@@ -528,7 +525,7 @@ describe('Slice 1 Chaos-First Acceptance Test', () => {
 
     // (b) Zero uncertified bytes on safe/cut-unit-b (still holds only Unit B)
     const finalCutBTree = await stack.repo.getCommitTree(
-      (await stack.repo.getRef(stack.repo.safePointRef('cut-unit-b')))!,
+      stack.ledger.getSafePoint('cut-unit-b')!.commitOid,
     );
     const finalCutBEntries = await stack.repo.readTreeEntries(finalCutBTree);
     expect([...finalCutBEntries.keys()]).toEqual(['src/unit_b/mod.ts']);

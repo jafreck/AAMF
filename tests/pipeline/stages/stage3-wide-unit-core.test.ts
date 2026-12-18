@@ -661,9 +661,9 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               if (req.prompt.includes('SPINE_V2') && spineRs.includes('SPINE_V2')) leafASawSpineChangelog = true;
               // Verify persisted WIP tree did not leak temporary wiring into Git while pre-wiring exposed `a` to leaf A
               const wipRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-wide-spine-evo' });
-              const wipCommit =
-                (await wipRepo.getRef(wipRepo.unitWipRef('wide', 1)))
-                ?? (await wipRepo.getRef(wipRepo.unitWipRef('wide', 0)));
+              const wipLedger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+              const wipCommit = (wipLedger.getUnitWip('wide', 1) ?? wipLedger.getUnitWip('wide', 0))?.commitOid;
+              wipLedger.close();
               const wipTree = wipCommit ? await wipRepo.getCommitTree(wipCommit) : undefined;
               const wipEntries = wipTree ? await wipRepo.readTreeEntries(wipTree) : undefined;
               const wipLibEntry = wipEntries?.get('crates/wide/src/lib.rs');

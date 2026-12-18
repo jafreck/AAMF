@@ -545,27 +545,30 @@ describe('corrupt unit WIP ref surfacing', () => {
     await mkdir(stateDir, { recursive: true });
 
     const repo = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-corrupt-wip' });
-    const init = await repo.initIntegration({ planHash: 'plan-1', generation: 0 });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({ runId: 'run-corrupt-wip', planHash: 'plan-1', activeCommit: init.commitOid });
+    const init = await repo.initRun(ledger, { planHash: 'plan-1', generation: 0 });
 
-    // Missing ref returns undefined
+    // No ledger checkpoint returns undefined
     expect(await repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' }, ledger)).toBeUndefined();
 
-    await repo.saveUnitWip({ ledger, expectedOldCommit: '', treeOid: init.treeOid, state: {
+    const wipDir = join(root, 'wip');
+    await mkdir(wipDir, { recursive: true });
+    await writeFile(join(wipDir, 'lib.rs'), 'pub fn wip() {}\n');
+    const wipTree = await repo.writeTreeFromDir(wipDir);
+    const saved = await repo.saveUnitWip({ ledger, expectedOldCommit: '', treeOid: wipTree, state: {
       version: 1, unitId: 'core', runId: 'run-corrupt-wip', planHash: 'plan-1', generation: 0, mode: 'stateful-unit-branch',
       forkCommit: init.commitOid, forkTreeOid: init.treeOid, completedTaskIds: [], spineDone: false, integrateDone: false,
       wiringDeltas: [], dischargedObligationIds: [], updatedAt: new Date().toISOString(),
     } });
-    const wipRef = repo.unitWipRef('core', 0);
-    const gitDir = await repo.getGitDir();
-    const { execFile } = await import('node:child_process');
-    const { promisify } = await import('node:util');
-    await promisify(execFile)('git', [`--git-dir=${gitDir}`, 'update-ref', wipRef, init.commitOid]);
+    expect(ledger.listObjectPins()).toContainEqual(expect.objectContaining({ holder: 'wip:core', oid: saved.commitOid }));
+    expect(await repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' }, ledger)).toMatchObject({ commitOid: saved.commitOid });
 
-    await expect(
-      repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' }, ledger),
-    ).rejects.toThrow(/not backed by its pinned Git history/);
+    await repo.deletePinRefs([saved.commitOid]);
+    await expect(repo.verifyIntegrity(ledger)).rejects.toMatchObject({
+      name: 'ObjectIntegrityError',
+      message: expect.stringContaining('run.db holds objects without pin refs'),
+      oids: [saved.commitOid],
+    });
     ledger.close();
   });
 });

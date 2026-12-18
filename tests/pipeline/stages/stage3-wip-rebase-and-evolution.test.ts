@@ -109,7 +109,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       const planHash = ledger.getRunMeta()!.planHash;
       ledger.startSession({ sessionId: 'wip-rebase-seed', generation: 0, pid: process.pid, hostname: 'fixture', command: 'retry' });
       const resumedTask = ledger.listTasks().find((t) => t.unitId === 'resumed')!;
-      const forkCommit = await gitRepo.getTipCommit();
+      const forkCommit = ledger.getHead();
       const forkTreeOid = await gitRepo.getCommitTree(forkCommit);
       const seedDir = join(gitRepo.workspaceRoot, 'seed-wip');
       await gitRepo.materializeTreeToDir(forkTreeOid, seedDir);
@@ -330,7 +330,9 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
       expect(publishRebaseResolverCalled).toBe(true);
 
       // Verify the final published integration tree contains the adapted `resumed` code
-      const finalTip = await gitRepo.getTipCommit();
+      const finalLedger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+      const finalTip = finalLedger.getHead();
+      finalLedger.close();
       const finalTree = await gitRepo.getCommitTree(finalTip);
       const verifyDir = join(gitRepo.workspaceRoot, 'verify-final');
       await gitRepo.materializeTreeToDir(finalTree, verifyDir);

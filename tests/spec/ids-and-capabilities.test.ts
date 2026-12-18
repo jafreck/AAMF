@@ -83,10 +83,8 @@ describe('branded domain identities', () => {
 describe('narrow capability contexts', () => {
   it('allows calling pipeline helpers with minimal capability stubs instead of a full PipelineContext', async () => {
     const gitTipCtx: GitTipContext = {
-      gitRepo: {
-        getTipCommit: vi.fn(async () => 'commit-tip-1'),
-        getCommitTree: vi.fn(async () => 'tree-tip-1'),
-      },
+      gitRepo: { getCommitTree: vi.fn(async () => 'tree-tip-1') },
+      ledger: { getHead: vi.fn(() => 'commit-tip-1') },
     };
     expect(await readIntegrationTip(gitTipCtx)).toEqual({
       activeCommit: 'commit-tip-1',

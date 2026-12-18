@@ -6,8 +6,7 @@ import pLimit from 'p-limit';
 import { getMigrationPolicy } from '../../policy/index.js';
 import type { GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationFindingAttemptOutcome, RemediationPackage, Stage5ResolverFeedback } from '../../spec/contracts.js';
 import { buildDiagnosticPack } from '../../verification/index.js';
-import { ReceiptValidationError, type TreeDiffEntry, type WorktreeLease } from '../../workspace/index.js';
-import type { GitReceiptReader } from '../../workspace/git-repo.js';
+import { UnrecordedPublicationError, type RunLedger, type TreeDiffEntry, type WorkspaceGitRepo, type WorktreeLease } from '../../workspace/index.js';
 import type { Logger } from '../../logging/logger.js';
 import { resolveConvergenceCacheKey, runCadreFlowUnwrapped } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
@@ -73,11 +72,12 @@ function remediationWaveKey(batchId: string, packageIds: readonly string[]): str
 }
 
 export interface RemediationFenceContext extends RunPlanContext {
-  readonly gitRepo: GitReceiptReader;
+  readonly gitRepo: Pick<WorkspaceGitRepo, 'getCommitTree' | 'isAncestor'>;
+  readonly ledger: Pick<RunLedger, 'listReceiptsSince'>;
   readonly logger: Pick<Logger, 'info'>;
 }
 
-/** Git is authoritative: recognize only this batch's own promotions beyond its checkpoint fence. */
+/** run.db is authoritative: recognize only this batch's own recorded promotions beyond its checkpoint fence. */
 export async function recoverRemediationBatchFence(
   ctx: RemediationFenceContext,
   batch: RemediationBatch,
@@ -88,11 +88,11 @@ export async function recoverRemediationBatchFence(
   if (batch.lastPromotedCommit !== commitOid && !await ctx.gitRepo.isAncestor(batch.lastPromotedCommit, commitOid)) return undefined;
   if (await ctx.gitRepo.getCommitTree(batch.lastPromotedCommit) !== batch.lastPromotedTree) return undefined;
   if (batch.lastPromotedCommit === commitOid) return { batch, recoveredPackageIds: [], gateEvidence: [] };
-  let receipts: Awaited<ReturnType<GitReceiptReader['listReceiptsSince']>>;
+  let receipts: ReturnType<RunLedger['listReceiptsSince']>;
   try {
-    receipts = await ctx.gitRepo.listReceiptsSince(batch.lastPromotedCommit, commitOid);
+    receipts = ctx.ledger.listReceiptsSince(batch.lastPromotedCommit, commitOid);
   } catch (err) {
-    if (err instanceof ReceiptValidationError) return undefined;
+    if (err instanceof UnrecordedPublicationError) return undefined;
     throw err;
   }
   if (receipts.length === 0) return undefined;

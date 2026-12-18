@@ -405,7 +405,7 @@ export async function runTaskDeterministicGates(params: {
   state.lastFailureWasLocalized = failDecision.isLocalizedFailure;
   await bestEffortObservability(
     `pin attempt tree for task ${task.id}`,
-    () => ctx.gitRepo.pinAttemptTree(task.id, candidateTreeOid),
+    () => ctx.gitRepo.pinAttemptTree(ctx.ledger, task.id, candidateTreeOid),
     ctx.logger,
   );
   const attemptId = ctx.getActivity?.()?.attemptId;

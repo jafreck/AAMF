@@ -23,10 +23,8 @@ import {
 import { RunIdSchema, TaskIdSchema, TreeOidSchema, UnitIdSchema } from '../../spec/ids.js';
 import {
   GateFindingListSchema,
-  IntentStateSchema,
   JsonRecordSchema,
   PersistedObligationEvidenceSchema,
-  PromotionCutStateSchema,
   StringArraySchema,
   UnitCertificateListSchema,
   parseJsonWithSchema,
@@ -40,7 +38,6 @@ import type {
   IntentRow,
   InvocationLedgerRow,
   InvocationMetering,
-  PromotionCut,
   RunMetaRow,
   RunSessionRow,
   SessionCommand,
@@ -168,8 +165,6 @@ export function mapIntent(row: RawRow): IntentRow {
   const taskId = optStr(row['task_id']);
   const unitId = optStr(row['unit_id']);
   const candidateTree = optStr(row['candidate_tree']);
-  const commitOid = optStr(row['commit_oid']);
-  const committedAt = optStr(row['committed_at']);
   return {
     opId,
     generation: num(row['generation']),
@@ -184,29 +179,9 @@ export function mapIntent(row: RawRow): IntentRow {
       PromotionReceiptSchema,
       `intents.receipt_json (${opId})`,
     ),
-    state: parseScalarWithSchema(row['state'], IntentStateSchema, `intents.state (${opId})`),
-    ...(commitOid !== undefined ? { commitOid } : {}),
+    commitOid: str(row['commit_oid']),
     createdAt: str(row['created_at']),
-    ...(committedAt !== undefined ? { committedAt } : {}),
-  };
-}
-
-export function mapPromotionCut(row: RawRow): PromotionCut {
-  const opId = str(row['op_id']);
-  return {
-    opId,
-    generation: num(row['generation']),
-    name: str(row['name']),
-    unitCerts: parseJsonWithSchema(
-      str(row['certs_json']),
-      UnitCertificateListSchema,
-      `promotion_cuts.certs_json (${opId})`,
-    ),
-    state: parseScalarWithSchema(
-      row['state'],
-      PromotionCutStateSchema,
-      `promotion_cuts.state (${opId})`,
-    ),
+    committedAt: str(row['committed_at']),
   };
 }
 

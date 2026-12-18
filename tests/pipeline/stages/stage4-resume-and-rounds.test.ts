@@ -441,7 +441,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     try {
       const verifiedSp = ledgerCheck.getSafePoint('verified');
       expect(verifiedSp).toBeDefined();
-      const tipCommit = await gitRepo.getTipCommit();
+      const tipCommit = ledgerCheck.getHead();
       const tipTree = await gitRepo.getCommitTree(tipCommit);
       expect(tipTree).toBe(verifiedSp!.treeOid);
       const entries = await gitRepo.readTreeEntries(tipTree);

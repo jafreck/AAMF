@@ -866,7 +866,9 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     });
 
     const git = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-edge-s4' });
-    const tip = await git.getTipCommit();
+    const headReader = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    const tip = headReader.getHead();
+    headReader.close();
     const tipTree = await git.getCommitTree(tip);
     const manifestEntry = (await git.readTreeEntries(tipTree)).get('crates/u1/Cargo.toml')!;
     expect(manifestEntry).toBeDefined();
@@ -1208,6 +1210,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
     let persistedTaskId = '';
     let persistedTree = '';
+    let attemptPin: string | undefined;
     try {
       const tasks = ledgerCheck.listTasks();
       expect(tasks).toHaveLength(1);
@@ -1219,10 +1222,12 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       expect(latest?.diagnostic?.['ownedPaths']).toContain('crates/core/src/core.rs');
       expect(latest?.diagnostic).not.toHaveProperty('commandOutput');
       expect(await readFile(join(stateDir, latest!.diagnosticPath!), 'utf8')).toContain('left: 1000, right: 2');
+      attemptPin = ledgerCheck.listObjectPins().find((pin) => pin.holder === `attempt:${persistedTaskId}`)?.oid;
     } finally {
       ledgerCheck.close();
     }
-    expect(await gitRepo.getRef(gitRepo.attemptRef(persistedTaskId))).toBeDefined();
+    expect(attemptPin).toBeDefined();
+    expect((await gitRepo.listPinRefs()).has(attemptPin!)).toBe(true);
 
     // Run 2 (resume): verify owned file from persisted tree is materialized before the implementer writes,
     // INFO log reports resuming from persisted failed attempt tree, and pinned ref is cleared on merge!
@@ -1283,7 +1288,12 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     expect(resumeImplementerPrompt).toContain('Prior Attempt Materialized');
     expect(resumeImplementerPrompt).toContain('left: 1000, right: 2');
     expect(infoLogs.some((m) => m.includes(`Resuming task "${persistedTaskId}" from persisted failed attempt tree (${persistedTree.slice(0, 12)})`))).toBe(true);
-    expect(await gitRepo.getRef(gitRepo.attemptRef(persistedTaskId))).toBeUndefined();
+    const ledgerAfter = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(ledgerAfter.listObjectPins().some((pin) => pin.holder === `attempt:${persistedTaskId}`)).toBe(false);
+    } finally {
+      ledgerAfter.close();
+    }
   });
 
   it('routes localized attempt-2 fix to balanced model, escalates attempt-3 back to frontier, and injects Stage 2 pre-sliced Lore boundary context', async () => {

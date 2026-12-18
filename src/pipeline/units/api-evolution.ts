@@ -134,13 +134,13 @@ export class ApiEvolutionCoordinator {
       for (let outerAttempt = 1; outerAttempt <= maxOuterCompatRetries; outerAttempt++) {
         const existingRow = this.ctx.ledger.getUnit(targetUnit.id);
 
-        const baseCommit = await this.ctx.gitRepo.getTipCommit();
+        const baseCommit = this.ctx.ledger.getHead();
         const baseTreeOid = await this.ctx.gitRepo.getCommitTree(baseCommit);
 
         // Snapshot pinned upstream dependency tips immediately alongside baseCommit (zero TOCTOU!)
         const pinnedUpstreams: Record<string, string> = {};
         for (const depId of targetUnit.dependsOn) {
-          const tip = await this.ctx.gitRepo.getUnitTip(depId);
+          const tip = this.ctx.ledger.getUnitTip(depId);
           if (tip) pinnedUpstreams[depId] = tip;
         }
 
@@ -491,7 +491,7 @@ export class ApiEvolutionCoordinator {
             getCurrentUpstreamTips: async () => {
               const tips: Record<string, string> = {};
               for (const depId of targetUnit.dependsOn) {
-                const tip = await this.ctx.gitRepo.getUnitTip(depId);
+                const tip = this.ctx.ledger.getUnitTip(depId);
                 if (tip) tips[depId] = tip;
               }
               return tips;

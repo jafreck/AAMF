@@ -1,6 +1,10 @@
 /**
- * Integration initialization, atomic 4-step promotion, safe-point recording,
- * unit ref updates, and pinned baseline/attempt ref management.
+ * Prepare, pin, commit: publication, run initialization, safe points, and
+ * ledger-held baseline/attempt objects.
+ *
+ * Git stores immutable objects only. A publication becomes part of the run
+ * when one `run.db` transaction accepts it; there is no moving Git ref to
+ * reconcile.
  *
  * @module workspace/git/promote
  */
@@ -13,42 +17,33 @@ import {
   type SafePointRecord,
   type UnitCertificate,
 } from '../../spec/contracts.js';
-import { bestEffortCleanup } from '../../util/error-policy.js';
 import type { RunLedger } from '../run-ledger.js';
+import { CasConflictError, StaleGenerationError } from '../ledger/types.js';
 import {
-  CasConflictError,
-  ZERO_OID_SHA1,
-  formatReceiptCommitMessage,
+  commitSubject,
   type FaultInjector,
   type PromoteRequest,
   type PromoteResult,
 } from './receipts.js';
 
-export interface GitPromoteHost {
+/** Fixed timestamp for content-addressed wrapper commits so equal trees yield equal commits. */
+export const WRAPPER_COMMIT_TIMESTAMP = '2000-01-01T00:00:00.000Z';
+
+export interface GitStoreHost {
   readonly runId: string;
-  readonly runRefPrefix: string;
-  readonly integrationRef: string;
   readonly faultInjector?: FaultInjector;
-  safePointRef(name: string): string;
-  unitRef(unitId: string): string;
-  baselineRef(name: string): string;
-  attemptRef(taskId: string): string;
   ensureRepository(): Promise<string>;
   getEmptyTreeOid(): Promise<string>;
-  getRef(ref: string): Promise<string | undefined>;
-  getTipCommit(): Promise<string>;
   getCommitTree(commitOid: string): Promise<string>;
   isAncestor(ancestorCommit: string, descendantCommit: string): Promise<boolean>;
-  readReceipt(commitOid: string): Promise<PromotionReceipt>;
   commitTree(treeOid: string, parents: readonly string[], message: string, isoTimestamp: string): Promise<string>;
-  updateRefCas(ref: string, newOid: string, expectedOldOid: string): Promise<void>;
-  updateRefsBatch(commands: readonly string[]): Promise<void>;
-  versionRefCommands(unitId: string, version: number, commitOid: string): Promise<string[]>;
-  listRefs(prefixes: readonly string[]): Promise<string[]>;
+  /** Make objects durable and reachable before `run.db` refers to them. */
+  pinObjects(oids: readonly string[]): Promise<void>;
 }
 
-export async function initIntegrationOp(
-  host: GitPromoteHost,
+export async function initRunOp(
+  host: GitStoreHost,
+  ledger: RunLedger,
   options: {
     readonly planHash: string;
     readonly generation?: number;
@@ -56,95 +51,28 @@ export async function initIntegrationOp(
   },
 ): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly created: boolean }> {
   await host.ensureRepository();
-  const existing = await host.getRef(host.integrationRef);
-  if (existing) {
-    const treeOid = await host.getCommitTree(existing);
-    return { commitOid: existing, treeOid, created: false };
+  const meta = ledger.getRunMeta();
+  if (meta) {
+    if (meta.runId !== host.runId) throw new Error(`Ledger belongs to run ${meta.runId}, not ${host.runId}`);
+    return { commitOid: meta.activeCommit, treeOid: await host.getCommitTree(meta.activeCommit), created: false };
   }
-
   const treeOid = options.initialTreeOid ?? (await host.getEmptyTreeOid());
-  const generation = options.generation ?? 0;
-  const receipt: PromotionReceipt = PromotionReceiptSchema.parse({
-    version: 1,
-    opId: `init-${host.runId}`,
+  const commitOid = await host.commitTree(treeOid, [], `aamf: init run ${host.runId}\n`, new Date().toISOString());
+  await host.pinObjects([commitOid]);
+  ledger.initRun({
     runId: host.runId,
-    generation,
     planHash: options.planHash,
-    kind: 'stage',
-    expectedParentCommit: ZERO_OID_SHA1,
-    resultTreeOid: treeOid,
-    prerequisiteReceipts: [],
-    authoredDelta: { added: [], modified: [], deleted: [] },
-    wiringPaths: [],
-    gateEvidence: [],
-    timestamp: new Date().toISOString(),
+    activeCommit: commitOid,
+    ...(options.generation !== undefined ? { generation: options.generation } : {}),
   });
-
-  const commitOid = await host.commitTree(
-    treeOid,
-    [],
-    formatReceiptCommitMessage('aamf: init integration', receipt),
-    receipt.timestamp,
-  );
-  await host.updateRefCas(host.integrationRef, commitOid, '');
   return { commitOid, treeOid, created: true };
 }
 
-export async function promoteOp(
-  host: GitPromoteHost,
-  ledger: RunLedger,
-  request: PromoteRequest,
-): Promise<PromoteResult> {
-  await host.ensureRepository();
-  const opId = request.opId ?? randomUUID();
-  const existing = ledger.getIntent(opId);
-  if (existing?.state === 'committed' && existing.commitOid) {
-    if (
-      existing.receipt.generation !== request.generation
-      || existing.receipt.expectedParentCommit !== request.expectedParentCommit
-      || existing.receipt.resultTreeOid !== request.resultTreeOid
-    ) {
-      throw new Error(`Promotion operation ${opId} was already committed with a different request`);
-    }
-    const tip = await host.getTipCommit();
-    if (tip !== existing.commitOid && !(await host.isAncestor(existing.commitOid, tip))) {
-      throw new Error(`Promotion operation ${opId} is committed but integration is at ${tip}`);
-    }
-    return { commitOid: existing.commitOid, treeOid: existing.resultTree, receipt: existing.receipt };
-  }
-  if (
-    existing
-    && (existing.generation !== request.generation
-      || existing.kind !== request.kind
-      || existing.taskId !== request.taskId
-      || existing.unitId !== request.unitId)
-  ) {
-    throw new Error(`Promotion operation ${opId} already exists (${existing.state}) with a different request`);
-  }
-  if (existing?.state === 'pending') {
-    const tip = await host.getTipCommit();
-    const tipReceipt = await host.readReceipt(tip);
-    if (tipReceipt.opId === opId) {
-      if (
-        tipReceipt.expectedParentCommit !== request.expectedParentCommit
-        || tipReceipt.resultTreeOid !== request.resultTreeOid
-      ) {
-        throw new Error(`Promotion operation ${opId} already landed in Git with a different request`);
-      }
-      ledger.replayCommittedReceipt(tipReceipt, tip);
-      return { commitOid: tip, treeOid: tipReceipt.resultTreeOid, receipt: tipReceipt };
-    }
-  }
-  const samePending =
-    existing?.state === 'pending'
-    && existing.expectedParent === request.expectedParentCommit
-    && existing.resultTree === request.resultTreeOid
-    && existing.candidateTree === request.candidateTreeOid;
-  const timestamp = samePending ? existing.receipt.timestamp : new Date().toISOString();
-  const receipt: PromotionReceipt = PromotionReceiptSchema.parse({
+function buildReceipt(runId: string, opId: string, request: PromoteRequest): PromotionReceipt {
+  return PromotionReceiptSchema.parse({
     version: 1,
     opId,
-    runId: host.runId,
+    runId,
     generation: request.generation,
     planHash: request.planHash,
     kind: request.kind,
@@ -160,76 +88,61 @@ export async function promoteOp(
     gateEvidence: [...(request.gateEvidence ?? [])],
     ...(request.repairPackageFiles ? { repairPackageFiles: request.repairPackageFiles } : {}),
     ...(request.unitMeta !== undefined ? { unitMeta: request.unitMeta } : {}),
-    timestamp,
+    timestamp: new Date().toISOString(),
   });
+}
 
-  ledger.recordPendingIntent(request.generation, {
-    opId,
-    kind: request.kind,
-    taskId: request.taskId,
-    unitId: request.unitId,
-    expectedParent: request.expectedParentCommit,
-    candidateTree: request.candidateTreeOid,
-    resultTree: request.resultTreeOid,
-    receipt,
-    createdAt: timestamp,
-  });
-
-  try {
-    await host.faultInjector?.afterIntent?.({
-      opId,
-      generation: request.generation,
-      kind: request.kind,
-      taskId: request.taskId,
-      unitId: request.unitId,
-    });
-  } catch (error) {
+/**
+ * Publish a verified result: build and pin the commit outside the ledger,
+ * then accept it with one compare-and-swap transaction in `run.db`.
+ */
+export async function promoteOp(
+  host: GitStoreHost,
+  ledger: RunLedger,
+  request: PromoteRequest,
+): Promise<PromoteResult> {
+  await host.ensureRepository();
+  const opId = request.opId ?? randomUUID();
+  const existing = ledger.getIntent(opId);
+  if (existing) {
     if (
-      error instanceof Error
-      && (error.name === 'WipDependentsChangedError' || error.message.startsWith('wip-dependents-changed:'))
+      existing.generation !== request.generation
+      || existing.kind !== request.kind
+      || existing.taskId !== request.taskId
+      || existing.unitId !== request.unitId
+      || existing.expectedParent !== request.expectedParentCommit
+      || existing.resultTree !== request.resultTreeOid
     ) {
-      ledger.abortIntent(request.generation, opId);
+      throw new Error(`Promotion operation ${opId} was already committed with a different request`);
     }
-    throw error;
+    const safePoint = request.safePoint ? ledger.getSafePoint(request.safePoint.name) : undefined;
+    return {
+      commitOid: existing.commitOid,
+      treeOid: existing.resultTree,
+      receipt: existing.receipt,
+      ...(safePoint?.commitOid === existing.commitOid ? { safePoint } : {}),
+    };
+  }
+  const generation = ledger.getRunMeta()?.generation;
+  if (generation !== undefined && generation !== request.generation) {
+    throw new StaleGenerationError(request.generation, generation);
+  }
+  const head = ledger.getHead();
+  if (head !== request.expectedParentCommit) {
+    throw new CasConflictError('run head', request.expectedParentCommit, head);
   }
 
-  const subject =
-    request.subject
-    ?? (request.taskId ? `aamf: ${request.kind} ${request.taskId}` : `aamf: ${request.kind}`);
+  const receipt = buildReceipt(host.runId, opId, request);
+  const fallback = request.taskId ? `aamf: ${request.kind} ${request.taskId}` : `aamf: ${request.kind}`;
   const commitOid = await host.commitTree(
     request.resultTreeOid,
     [request.expectedParentCommit],
-    formatReceiptCommitMessage(subject, receipt),
-    timestamp,
+    `${commitSubject(request.subject, fallback)}\n`,
+    receipt.timestamp,
   );
+  await host.pinObjects([commitOid]);
 
-  try {
-    const publicationRefs: string[] = [];
-    for (const update of request.unitVersionRefs ?? []) {
-      const target = update.commitOid ?? commitOid;
-      publicationRefs.push(...await host.versionRefCommands(update.unitId, update.version, target));
-      if (request.kind === 'unit-publish' || request.kind === 'api-evolution') {
-        publicationRefs.push(`update ${host.unitRef(update.unitId)} ${target}`);
-      }
-    }
-    await host.updateRefsBatch([
-      `update ${host.integrationRef} ${commitOid} ${request.expectedParentCommit}`,
-      ...publicationRefs,
-    ]);
-  } catch (err) {
-    try {
-      ledger.abortIntent(request.generation, opId);
-    } catch {
-      // Ignore if generation already advanced concurrently.
-    }
-    const currentTip = await host.getTipCommit();
-    if (currentTip !== request.expectedParentCommit) {
-      throw new CasConflictError(host.integrationRef, request.expectedParentCommit, currentTip);
-    }
-    throw err;
-  }
-
-  await host.faultInjector?.afterGitCas?.({
+  const hookContext = {
     opId,
     generation: request.generation,
     kind: request.kind,
@@ -237,29 +150,35 @@ export async function promoteOp(
     treeOid: request.resultTreeOid,
     taskId: request.taskId,
     unitId: request.unitId,
-  });
+  };
+  await host.faultInjector?.beforeCommit?.(hookContext);
 
-  ledger.commitPublication(request.generation, {
-    opId,
+  const { safePoint } = ledger.commitPublication(request.generation, {
     commitOid,
     receipt,
+    ...(request.expectedUnitTips ? { expectedUnitTips: request.expectedUnitTips } : {}),
+    unitVersions: (request.unitVersionRefs ?? []).map(update => ({
+      unitId: update.unitId,
+      version: update.version,
+      commitOid: update.commitOid ?? commitOid,
+    })),
+    ...(request.safePoint ? { safePoint: request.safePoint } : {}),
   });
 
-  await host.faultInjector?.afterProjection?.({
-    opId,
-    generation: request.generation,
-    kind: request.kind,
-    commitOid,
-    treeOid: request.resultTreeOid,
-    taskId: request.taskId,
-    unitId: request.unitId,
-  });
+  await host.faultInjector?.afterProjection?.(hookContext);
+  if (safePoint) await host.faultInjector?.afterSafePoint?.(safePoint);
+  return { commitOid, treeOid: request.resultTreeOid, receipt, ...(safePoint ? { safePoint } : {}) };
+}
 
-  return { commitOid, treeOid: request.resultTreeOid, receipt };
+async function assertOnRunLine(host: GitStoreHost, ledger: RunLedger, label: string, commitOid: string): Promise<void> {
+  const head = ledger.getHead();
+  if (!(await host.isAncestor(commitOid, head))) {
+    throw new Error(`${label} commit ${commitOid} is not on the accepted run line at ${head}`);
+  }
 }
 
 export async function recordSafePointOp(
-  host: GitPromoteHost,
+  host: GitStoreHost,
   ledger: RunLedger,
   input: {
     readonly generation: number;
@@ -286,6 +205,7 @@ export async function recordSafePointOp(
       `Safe point ${input.name} tree mismatch: commit ${input.commitOid} has tree ${actualTree}, expected ${input.treeOid}`,
     );
   }
+  await assertOnRunLine(host, ledger, `Safe point ${input.name}`, input.commitOid);
   const record: SafePointRecord = {
     name: input.name,
     generation: input.generation,
@@ -295,61 +215,49 @@ export async function recordSafePointOp(
     unitCerts: [...input.unitCerts],
     createdAt: input.createdAt ?? new Date().toISOString(),
   };
-  const ref = host.safePointRef(input.name);
-  if ((await host.getRef(ref)) !== input.commitOid) await host.updateRefsBatch([`update ${ref} ${input.commitOid}`]);
   ledger.recordSafePoint(input.generation, record);
   await host.faultInjector?.afterSafePoint?.(record);
   return record;
 }
 
-export async function updateUnitRefOp(
-  host: GitPromoteHost,
-  unitId: string,
-  commitOid: string,
-  version: number,
-  expectedOldOid?: string,
-): Promise<void> {
-  await host.ensureRepository();
-  const uRef = host.unitRef(unitId);
-  const versionCommands = await host.versionRefCommands(unitId, version, commitOid);
-  if (expectedOldOid !== undefined) {
-    const oldArg = expectedOldOid.length > 0 ? expectedOldOid : ZERO_OID_SHA1;
-    try {
-      await host.updateRefsBatch([`update ${uRef} ${commitOid} ${oldArg}`, ...versionCommands]);
-    } catch (err) {
-      const actualTip = await host.getRef(uRef);
-      const stderr = (err as { stderr?: string }).stderr ?? (err as Error).message;
-      if (
-        stderr.includes('cannot lock ref')
-        || stderr.includes('is at')
-        || stderr.includes('expected')
-        || actualTip !== expectedOldOid
-      ) {
-        throw new CasConflictError(uRef, expectedOldOid, actualTip);
-      }
-      throw err;
-    }
-    return;
-  }
-  await host.updateRefsBatch([`update ${uRef} ${commitOid}`, ...versionCommands]);
-}
-
 export async function recordUnitCertificateOp(
-  host: GitPromoteHost,
+  host: GitStoreHost,
   ledger: RunLedger,
   input: { readonly generation: number; readonly cert: UnitCertificate },
 ): Promise<void> {
   await host.ensureRepository();
-  await host.updateRefsBatch([
-    `update ${host.unitRef(input.cert.unitId)} ${input.cert.commitOid}`,
-    ...(await host.versionRefCommands(input.cert.unitId, input.cert.unitVersion, input.cert.commitOid)),
-  ]);
+  const actualTree = await host.getCommitTree(input.cert.commitOid);
+  if (actualTree !== input.cert.treeOid) {
+    throw new Error(`Unit certificate ${input.cert.unitId}@v${input.cert.unitVersion} tree does not match ${input.cert.commitOid}`);
+  }
+  await assertOnRunLine(host, ledger, `Unit certificate ${input.cert.unitId}`, input.cert.commitOid);
   ledger.recordUnitCertificate(input.generation, input.cert);
 }
 
-export async function clearAllAttemptRefsOp(host: GitPromoteHost): Promise<void> {
+export function baselinePinHolder(name: string): string {
+  return `baseline:${name}`;
+}
+
+export function attemptPinHolder(taskId: string): string {
+  return `attempt:${taskId}`;
+}
+
+/** Store a run-scoped baseline tree and return its wrapper commit. */
+export async function storeBaselineOp(host: GitStoreHost, ledger: RunLedger, name: string, treeOid: string): Promise<string> {
   await host.ensureRepository();
-  const prefixes = [`${host.runRefPrefix}/attempts`, `${host.runRefPrefix}/attempts-encoded`];
-  const deletes = (await host.listRefs(prefixes)).map(ref => `delete ${ref}`);
-  await bestEffortCleanup('clear all attempt refs', () => host.updateRefsBatch(deletes));
+  const commitOid = await host.commitTree(treeOid, [], `aamf: baseline ${name}\n`, WRAPPER_COMMIT_TIMESTAMP);
+  await host.pinObjects([commitOid]);
+  ledger.retainObject(undefined, baselinePinHolder(name), commitOid, 'run');
+  return commitOid;
+}
+
+/** Keep an attempt tree reachable for the current generation and return its wrapper commit. */
+export async function pinAttemptTreeOp(host: GitStoreHost, ledger: RunLedger, taskId: string, treeOid: string): Promise<string> {
+  await host.ensureRepository();
+  const generation = ledger.getRunMeta()?.generation;
+  if (generation === undefined) throw new Error('Cannot pin an attempt tree before the run is initialized');
+  const commitOid = await host.commitTree(treeOid, [], `aamf: attempt ${taskId}\n`, WRAPPER_COMMIT_TIMESTAMP);
+  await host.pinObjects([commitOid]);
+  ledger.retainObject(generation, attemptPinHolder(taskId), commitOid, 'generation');
+  return commitOid;
 }

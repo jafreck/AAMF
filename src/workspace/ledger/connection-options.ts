@@ -10,7 +10,7 @@ export type LedgerWriteTarget =
 export interface LedgerWritePoint {
   readonly phase: 'beforeBegin' | 'beforeCommit' | 'afterCommit' | 'afterRollback';
   readonly visibility: 'facts' | 'checkpoint';
-  readonly authority: 'claim' | 'owner';
+  readonly authority: 'claim' | 'owner' | 'export';
   readonly sessionId?: string;
   readonly target?: LedgerWriteTarget;
 }

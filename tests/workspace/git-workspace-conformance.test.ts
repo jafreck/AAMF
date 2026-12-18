@@ -7,19 +7,17 @@
  * on this suite to guarantee the fake never drifts from real Git semantics.
  */
 
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, lstat, mkdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { UnitCertificate, UnitWipState } from '../../src/spec/contracts.js';
 import {
   CasConflictError,
+  ExportConflictError,
   GitWorkspaceRepo,
-  LedgerDivergenceError,
-  ReceiptValidationError,
+  ObjectIntegrityError,
   RunLedger,
   WorktreePool,
   type WorkspaceCacheSeedSpec,
@@ -28,10 +26,13 @@ import {
 } from '../../src/workspace/index.js';
 import { FakeGitStore, FakeGitWorkspaceRepo, FakeWorktreePool } from '../helpers/fake-git-workspace.js';
 
-const execFileAsync = promisify(execFile);
 const diskLstat = lstat;
 const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'conformance');
 const createdDirs: string[] = [];
+
+function pinRow(ledger: RunLedger, holder: string) {
+  return ledger.listObjectPins().filter((pin) => pin.holder === holder);
+}
 
 async function makeTempDir(label: string): Promise<string> {
   const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
@@ -54,10 +55,11 @@ interface ConformanceBackend {
     readonly runId: string;
     readonly autoInit?: boolean;
   }): Promise<{
-    readonly repo: WorkspaceGitRepo;
+    readonly repo: WorkspaceGitRepo & Pick<GitWorkspaceRepo, 'listPinRefs'>;
     readonly pool: WorkspaceWorktreePool;
     readonly workspaceRoot: string;
-    readonly forceRogueIntegrationCommit: () => Promise<string>;
+    /** Simulate repository corruption by dropping one object. */
+    readonly deleteObject: (oid: string) => Promise<void>;
   }>;
 }
 
@@ -72,25 +74,8 @@ const BACKENDS: readonly ConformanceBackend[] = [
         repo,
         pool,
         workspaceRoot: dirname(targetRoot),
-        async forceRogueIntegrationCommit() {
-          const empty = await repo.getEmptyTreeOid();
-          const { stdout } = await execFileAsync(
-            'git',
-            [`--git-dir=${gitDir}`, 'commit-tree', empty, '-m', 'rogue'],
-            {
-              env: {
-                ...process.env,
-                GIT_AUTHOR_NAME: 'Rogue',
-                GIT_AUTHOR_EMAIL: 'rogue@invalid',
-                GIT_COMMITTER_NAME: 'Rogue',
-                GIT_COMMITTER_EMAIL: 'rogue@invalid',
-              },
-              encoding: 'utf-8',
-            },
-          );
-          const rogue = stdout.trim();
-          await execFileAsync('git', [`--git-dir=${gitDir}`, 'update-ref', repo.integrationRef, rogue]);
-          return rogue;
+        async deleteObject(oid) {
+          await rm(join(gitDir, 'objects', oid.slice(0, 2), oid.slice(2)));
         },
       };
     },
@@ -106,11 +91,8 @@ const BACKENDS: readonly ConformanceBackend[] = [
         repo,
         pool,
         workspaceRoot: store.workspaceRoot,
-        async forceRogueIntegrationCommit() {
-          const empty = await repo.getEmptyTreeOid();
-          const rogue = repo.putRawCommit({ treeOid: empty, parents: [], message: 'rogue\n' });
-          repo.forceSetRef(repo.integrationRef, rogue);
-          return rogue;
+        async deleteObject(oid) {
+          repo.deleteObject(oid);
         },
       };
     },
@@ -189,7 +171,9 @@ for (const backend of BACKENDS) {
       await mkdir(content, { recursive: true });
       await writeFile(join(content, 'change.txt'), 'previous\n');
       await writeFile(join(content, 'remove.txt'), 'delete this\n');
-      const base = await repo.initIntegration({ planHash: 'patch-fixture', initialTreeOid: await repo.writeTreeFromDir(content) });
+      const ledger = new RunLedger(join(root, 'run.db'));
+      const base = await repo.initRun(ledger, { planHash: 'patch-fixture', initialTreeOid: await repo.writeTreeFromDir(content) });
+      ledger.close();
       await writeFile(join(content, 'change.txt'), 'next');
       await writeFile(join(content, 'add.txt'), 'add this\n');
       await rm(join(content, 'remove.txt'));
@@ -265,23 +249,23 @@ for (const backend of BACKENDS) {
       expect(badMerge.conflictedPaths).toContain('shared.txt');
     });
 
-    it('enforces 4-step promote CAS, crash reconcile, WIP/attempt refs, unit certs, and rewindToSafePoint', async () => {
+    it('accepts publications through run.db with head CAS, object pins, WIP, export, orphan sweep, and rewind', async () => {
       const root = await makeTempDir('protocol');
       const stateDir = join(root, 'state');
-      const { repo, forceRogueIntegrationCommit } = await backend.create({
+      const { repo, deleteObject } = await backend.create({
         targetRoot: join(root, 'target'),
         stateDir,
         runId: 'run-conf-proto',
       });
       const ledger = new RunLedger(join(stateDir, 'run.db'));
+      const heldOids = () => new Set(ledger.listObjectPins().map((pin) => pin.oid));
       try {
-        const init = await repo.initIntegration({ planHash: 'plan-c' });
+        const init = await repo.initRun(ledger, { planHash: 'plan-c' });
         expect(init.created).toBe(true);
-        const initAgain = await repo.initIntegration({ planHash: 'plan-c' });
-        expect(initAgain.created).toBe(false);
-        expect(initAgain.commitOid).toBe(init.commitOid);
-
-        ledger.initRun({ runId: 'run-conf-proto', planHash: 'plan-c', activeCommit: init.commitOid });
+        expect(await repo.initRun(ledger, { planHash: 'plan-c' })).toEqual({ ...init, created: false });
+        expect(ledger.getHead()).toBe(init.commitOid);
+        expect(ledger.listObjectPins()).toEqual([{ holder: 'head', oid: init.commitOid }]);
+        expect(await repo.listPinRefs()).toEqual(new Set([init.commitOid]));
 
         const w1 = join(root, 'w1');
         const w2 = join(root, 'w2');
@@ -302,26 +286,29 @@ for (const backend of BACKENDS) {
           resultTreeOid: t1,
           authoredDelta: { added: ['a.ts'], modified: [], deleted: [] },
         });
-        expect(await repo.isAncestor(init.commitOid, p1.commitOid)).toBe(true);
-        expect(await repo.readReceipt(p1.commitOid)).toEqual(p1.receipt);
-        expect((await repo.listReceiptsSince(init.commitOid, p1.commitOid)).map((r) => r.commitOid)).toEqual([
-          p1.commitOid,
-        ]);
+        expect(await repo.getCommitParents(p1.commitOid)).toEqual([init.commitOid]);
+        expect(ledger.getHead()).toBe(p1.commitOid);
+        expect(ledger.getReceipt(p1.commitOid)).toEqual(p1.receipt);
+        expect(ledger.getIntent(p1.receipt.opId)?.commitOid).toBe(p1.commitOid);
+        expect(ledger.listReceiptsSince(init.commitOid, p1.commitOid).map((r) => r.commitOid)).toEqual([p1.commitOid]);
+        expect(pinRow(ledger, 'head')).toEqual([{ holder: 'head', oid: p1.commitOid }]);
+        expect((await repo.listPinRefs()).has(p1.commitOid)).toBe(true);
 
-        // CAS conflict on stale parent
-        await expect(
-          repo.promote(ledger, {
-            generation: 0,
-            planHash: 'plan-c',
-            kind: 'task',
-            taskId: 'T2',
-            expectedParentCommit: init.commitOid,
-            resultTreeOid: t2,
-          }),
-        ).rejects.toThrow(CasConflictError);
-        expect(ledger.getPendingIntents()).toHaveLength(0);
+        // Stale head is rejected before any commit is built or accepted.
+        const staleRequest = {
+          generation: 0,
+          planHash: 'plan-c',
+          kind: 'task' as const,
+          taskId: 'T2',
+          expectedParentCommit: init.commitOid,
+          resultTreeOid: t2,
+        };
+        await expect(repo.promote(ledger, staleRequest)).rejects.toThrow(CasConflictError);
+        await expect(repo.promote(ledger, staleRequest)).rejects.toMatchObject({
+          subject: 'run head', expected: init.commitOid, actual: p1.commitOid,
+        });
+        expect(ledger.getHead()).toBe(p1.commitOid);
 
-        // Safe point, unit cert, attempt ref, WIP ref
         const cert: UnitCertificate = {
           unitId: 'U1',
           generation: 0,
@@ -345,10 +332,23 @@ for (const backend of BACKENDS) {
           treeOid: t1,
           unitCerts: [cert],
         });
-        expect(await repo.getUnitTip('U1')).toBe(p1.commitOid);
-        expect(await repo.getRef(repo.unitVersionRef('U1', 1))).toBe(p1.commitOid);
+        expect(ledger.getUnit('U1')?.cert?.commitOid).toBe(p1.commitOid);
 
-        await repo.pinAttemptTree('T2', t2);
+        // Baseline and attempt objects are held by run.db rows and pinned in Git.
+        const baseline = await repo.storeBaseline(ledger, 'source', t2);
+        expect(await repo.getCommitTree(baseline)).toBe(t2);
+        expect(await repo.storeBaseline(ledger, 'source', t2)).toBe(baseline);
+        expect(pinRow(ledger, 'baseline:source')).toEqual([{ holder: 'baseline:source', oid: baseline }]);
+        const attempt = await repo.pinAttemptTree(ledger, 'T2', t2);
+        expect(await repo.getCommitTree(attempt)).toBe(t2);
+        expect(pinRow(ledger, 'attempt:T2')).toEqual([{ holder: 'attempt:T2', oid: attempt, generation: 0 }]);
+        const pinsAfterAttempt = await repo.listPinRefs();
+        expect(pinsAfterAttempt.has(baseline) && pinsAfterAttempt.has(attempt)).toBe(true);
+        await repo.clearAttemptRef(ledger, 'T2');
+        expect(pinRow(ledger, 'attempt:T2')).toEqual([]);
+        expect(await repo.pinAttemptTree(ledger, 'T2', t2)).toBe(attempt);
+
+        // WIP checkpoints: save, chain, load, clear.
         const wipState: UnitWipState = {
           version: 1,
           runId: 'run-conf-proto',
@@ -366,59 +366,97 @@ for (const backend of BACKENDS) {
           updatedAt: new Date().toISOString(),
         };
         const savedWip = await repo.saveUnitWip({ ledger, state: wipState, treeOid: t2, expectedOldCommit: '' });
+        expect(ledger.getUnitWip('U2', 0)?.commitOid).toBe(savedWip.commitOid);
+        expect(pinRow(ledger, 'wip:U2')).toEqual([{ holder: 'wip:U2', oid: savedWip.commitOid, generation: 0 }]);
         const loadedWip = await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger);
         expect(loadedWip?.commitOid).toBe(savedWip.commitOid);
         expect(loadedWip?.treeOid).toBe(t2);
         expect(loadedWip?.state.completedTaskIds).toEqual(['T2']);
-
-        // Crash after Git CAS -> reconcile replays
-        ledger.upsertTask(0, {
-          taskId: 'T2',
-          unitId: 'U2',
-          ownedPaths: ['b.ts'],
-          dependsOn: [],
-          status: 'pending',
+        await expect(
+          repo.saveUnitWip({ ledger, state: wipState, treeOid: t1, expectedOldCommit: '' }),
+        ).rejects.toThrow(/Stale unit WIP writer/);
+        const chainedWip = await repo.saveUnitWip({ ledger, state: wipState, treeOid: t1, expectedOldCommit: savedWip.commitOid });
+        expect(await repo.getCommitParents(chainedWip.commitOid)).toContain(savedWip.commitOid);
+        expect(pinRow(ledger, 'wip:U2')).toEqual([{ holder: 'wip:U2', oid: chainedWip.commitOid, generation: 0 }]);
+        await repo.clearUnitWip('U2', 0, ledger, chainedWip.commitOid);
+        expect(await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger)).toBeUndefined();
+        expect(pinRow(ledger, 'wip:U2')).toEqual([]);
+        const liveWip = await repo.saveUnitWip({
+          ledger,
+          state: { ...wipState, updatedAt: new Date(Date.parse(wipState.updatedAt) + 1000).toISOString() },
+          treeOid: t2,
+          expectedOldCommit: '',
         });
+
+        // A crash after pinning but before the ledger commit leaves only an orphan pin.
+        let orphan: string | undefined;
         repo.setFaultInjector({
-          afterGitCas: () => {
-            throw new Error('BOOM_CAS');
+          beforeCommit: ({ commitOid }) => {
+            orphan = commitOid;
+            throw new Error('BOOM_BEFORE_COMMIT');
           },
         });
-        await expect(
-          repo.promote(ledger, {
-            generation: 0,
-            planHash: 'plan-c',
-            kind: 'task',
-            taskId: 'T2',
-            unitId: 'U2',
-            expectedParentCommit: p1.commitOid,
-            resultTreeOid: t2,
-          }),
-        ).rejects.toThrow('BOOM_CAS');
+        await expect(repo.promote(ledger, { ...staleRequest, unitId: 'U2', expectedParentCommit: p1.commitOid }))
+          .rejects.toThrow('BOOM_BEFORE_COMMIT');
         repo.setFaultInjector(undefined);
+        expect(orphan).toBeDefined();
+        expect(ledger.getHead()).toBe(p1.commitOid);
+        expect(ledger.getReceipt(orphan!)).toBeUndefined();
+        expect((await repo.listPinRefs()).has(orphan!)).toBe(true);
 
-        const rec = await repo.reconcile(ledger);
-        expect(rec.status).toBe('replayed');
-        expect(rec.replayedCommits).toHaveLength(1);
-        expect(ledger.getTask('T2')?.status).toBe('integrated');
+        const integrity = await repo.verifyIntegrity(ledger);
+        expect(integrity.head).toBe(p1.commitOid);
+        expect(integrity.sweptPins).toEqual(expect.arrayContaining([
+          init.commitOid, orphan!, savedWip.commitOid, chainedWip.commitOid,
+        ]));
+        expect(integrity.sweptPins).not.toContain(liveWip.commitOid);
+        expect(await repo.listPinRefs()).toEqual(heldOids());
+        expect((await repo.verifyIntegrity(ledger)).sweptPins).toEqual([]);
 
-        // Rewind cleans attempt & WIP refs and restores cut-1 tree
+        const p2 = await repo.promote(ledger, { ...staleRequest, unitId: 'U2', expectedParentCommit: p1.commitOid });
+        expect(ledger.getHead()).toBe(p2.commitOid);
+        expect(await repo.getCommitParents(p2.commitOid)).toEqual([p1.commitOid]);
+
+        // Export is the only writer of operator refs and never moves run state.
+        await expect(repo.exportRef({ ref: 'refs/heads/port', commitOid: p1.commitOid }))
+          .resolves.toEqual({ ref: 'refs/heads/port', commitOid: p1.commitOid, changed: true });
+        expect(await repo.getRef('refs/heads/port')).toBe(p1.commitOid);
+        await expect(repo.exportRef({ ref: 'refs/heads/port', commitOid: p1.commitOid }))
+          .resolves.toMatchObject({ changed: false });
+        await expect(repo.exportRef({ ref: 'refs/heads/port', commitOid: p2.commitOid }))
+          .rejects.toThrow(ExportConflictError);
+        await expect(repo.exportRef({ ref: 'refs/heads/port', commitOid: p2.commitOid, expectedOld: p1.commitOid }))
+          .resolves.toEqual({ ref: 'refs/heads/port', commitOid: p2.commitOid, previous: p1.commitOid, changed: true });
+        await expect(repo.exportRef({ ref: `${repo.pinNamespace}/${p2.commitOid}`, commitOid: p2.commitOid }))
+          .rejects.toThrow(/AAMF namespace/);
+        await expect(repo.exportRef({ ref: 'refs/heads/main', commitOid: p2.commitOid }))
+          .rejects.toThrow(/checked out/);
+        expect(await repo.getRef('refs/heads/main')).toBeUndefined();
+        expect(ledger.getHead()).toBe(p2.commitOid);
+
+        // Rewind publishes on top of the head and releases generation-scoped pins.
         const rewound = await repo.rewindToSafePoint(ledger, 'cut-1');
         expect(rewound.generation).toBe(1);
         expect(rewound.treeOid).toBe(t1);
-        expect(await repo.getRef(repo.attemptRef('T2'))).toBeUndefined();
+        expect(ledger.getHead()).toBe(rewound.commitOid);
+        expect(await repo.getCommitParents(rewound.commitOid)).toEqual([p2.commitOid]);
+        expect(ledger.listObjectPins().filter((pin) => pin.generation !== undefined)).toEqual([]);
+        expect(pinRow(ledger, 'baseline:source')).toEqual([{ holder: 'baseline:source', oid: baseline }]);
         expect(await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger)).toBeUndefined();
+        expect((await repo.verifyIntegrity(ledger)).sweptPins).toEqual(expect.arrayContaining([attempt, liveWip.commitOid]));
+        expect(await repo.listPinRefs()).toEqual(heldOids());
 
-        // Rogue commit fails closed with ReceiptValidationError + LedgerDivergenceError
-        const rogue = await forceRogueIntegrationCommit();
-        await expect(repo.readReceipt(rogue)).rejects.toThrow(ReceiptValidationError);
-        await expect(repo.reconcile(ledger)).rejects.toThrow(LedgerDivergenceError);
+        // A ledger-referenced object that disappears from Git fails closed.
+        await deleteObject(p1.commitOid);
+        const missing = await repo.verifyIntegrity(ledger).catch((error: unknown) => error);
+        expect(missing).toBeInstanceOf(ObjectIntegrityError);
+        expect((missing as ObjectIntegrityError).oids).toEqual([p1.commitOid]);
       } finally {
         ledger.close();
       }
     });
 
-    it('publishes and rewinds distinct unit IDs that sanitize to the same ref', async () => {
+    it('publishes and rewinds distinct unit IDs that would sanitize to the same name', async () => {
       const root = await makeTempDir('ref-identity');
       const stateDir = join(root, 'state');
       const runId = 'path/identity';
@@ -426,8 +464,8 @@ for (const backend of BACKENDS) {
       const ledger = new RunLedger(join(stateDir, 'run.db'));
       try {
         const planHash = 'ref-fixture';
-        const base = await repo.initIntegration({ planHash });
-        ledger.initRun({ runId, planHash, activeCommit: base.commitOid });
+        const base = await repo.initRun(ledger, { planHash });
+        expect(repo.pinNamespace).toMatch(/^refs\/aamf\/runs\/encoded-[0-9a-f]{64}\/pins$/);
         const files = join(root, 'source');
         await mkdir(files);
         const publish = async (unitId: string, version: number, previous: string, file: string) => {
@@ -448,7 +486,7 @@ for (const backend of BACKENDS) {
             },
             authoredDelta: { added: version === 1 ? [file] : [], modified: version > 1 ? [file] : [], deleted: [] },
           });
-          await repo.reconcile(ledger);
+          await repo.verifyIntegrity(ledger);
           return result;
         };
         const first = await publish('a/b', 1, base.commitOid, 'one.ts');
@@ -460,24 +498,25 @@ for (const backend of BACKENDS) {
           commitOid: second.commitOid, treeOid: second.treeOid, unitCerts: certs,
         });
         const third = await publish('a/b', 2, second.commitOid, 'one.ts');
-        expect(await repo.getUnitTip('a/b')).toBe(third.commitOid);
-        await repo.pinAttemptTree('a/b', first.treeOid);
-        await repo.pinAttemptTree('a_b', second.treeOid);
-        const firstAttempt = await repo.getRef(repo.attemptRef('a/b'));
-        const secondAttempt = await repo.getRef(repo.attemptRef('a_b'));
-        expect(firstAttempt).toBeDefined();
-        expect(secondAttempt).toBeDefined();
+        expect(ledger.getUnitTips(['a/b', 'a_b', 'missing'])).toEqual({ 'a/b': third.commitOid, a_b: second.commitOid });
+        const firstAttempt = await repo.pinAttemptTree(ledger, 'a/b', first.treeOid);
+        const secondAttempt = await repo.pinAttemptTree(ledger, 'a_b', second.treeOid);
         expect(firstAttempt).not.toBe(secondAttempt);
+        expect(pinRow(ledger, 'attempt:a/b')).toEqual([{ holder: 'attempt:a/b', oid: firstAttempt, generation: 0 }]);
+        expect(pinRow(ledger, 'attempt:a_b')).toEqual([{ holder: 'attempt:a_b', oid: secondAttempt, generation: 0 }]);
+        const pins = await repo.listPinRefs();
+        expect(pins.has(firstAttempt) && pins.has(secondAttempt)).toBe(true);
         await expect(repo.rewindToSafePoint(ledger, 'cut/encoded')).resolves.toMatchObject({
           generation: 1, treeOid: second.treeOid,
         });
         for (const [unitId, commit] of [['a/b', first.commitOid], ['a_b', second.commitOid]] as const) {
-          expect(await repo.getUnitTip(unitId)).toBe(commit);
-          expect(await repo.getRef(repo.unitVersionRef(unitId, 1))).toBe(commit);
+          expect(ledger.getUnitTip(unitId)).toBe(commit);
+          expect(ledger.getUnitVersion(unitId, 1)).toBe(commit);
           expect(ledger.getUnit(unitId)?.cert?.commitOid).toBe(commit);
-          expect(await repo.getRef(repo.attemptRef(unitId))).toBeUndefined();
+          expect(pinRow(ledger, `attempt:${unitId}`)).toEqual([]);
         }
-        expect(await repo.getRef(repo.unitVersionRef('a/b', 2))).toBe(third.commitOid);
+        expect(ledger.getUnitVersion('a/b', 2)).toBe(third.commitOid);
+        expect(ledger.nextUnitVersion('a/b')).toBe(3);
       } finally {
         ledger.close();
       }
@@ -500,8 +539,7 @@ for (const backend of BACKENDS) {
       };
 
       try {
-        const init = await repo.initIntegration({ planHash: 'plan-wt' });
-        ledger.initRun({ runId: 'run-conf-wt', planHash: 'plan-wt', activeCommit: init.commitOid });
+        const init = await repo.initRun(ledger, { planHash: 'plan-wt' });
 
         const seedDir = join(root, 'seed');
         await mkdir(join(seedDir, 'src'), { recursive: true });
@@ -575,7 +613,9 @@ it('keeps fake Git metadata, materialized trees, leases, and cache seeds off dis
   const repo = new FakeGitWorkspaceRepo({ targetRoot, stateDir, runId }, store);
   const gitDir = await repo.ensureRepository();
   const pool = new FakeWorktreePool({ gitDir, stateDir, runId }, store);
-  const { commitOid, treeOid } = await repo.initIntegration({ planHash: 'plan-memory' });
+  const ledger = new RunLedger(join(root, 'run.db'));
+  const { commitOid, treeOid } = await repo.initRun(ledger, { planHash: 'plan-memory' });
+  ledger.close();
   const cacheSeed = { envVar: 'TEST_CACHE_DIR', seedSubdir: 'seed', lockfiles: [] };
   const lease = await pool.acquire(commitOid, { cacheSeed });
   try {

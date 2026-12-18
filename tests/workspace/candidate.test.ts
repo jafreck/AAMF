@@ -462,10 +462,9 @@ describe('CandidateWorkspace', () => {
     const git = new GitWorkspaceRepo({ targetRoot, stateDir, runId: 'run-cand-mq' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
-      const init = await git.initIntegration({ planHash: 'plan-1' });
+      const init = await git.initRun(ledger, { planHash: 'plan-1' });
       const gitDir = await git.getGitDir();
       const worktreePool = new WorktreePool({ gitDir, stateDir, runId: 'run-cand-mq' });
-      ledger.initRun({ runId: 'run-cand-mq', planHash: 'plan-1', activeCommit: init.commitOid });
       const queue = new MergeQueue({ gitRepo: git, ledger, worktreePool });
 
       const lease = await worktreePool.acquire(init.commitOid);

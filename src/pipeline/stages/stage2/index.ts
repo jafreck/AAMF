@@ -124,7 +124,7 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
 
       const generation = ctx.getGeneration();
       const runPlanHash = ctx.getRunPlanHash();
-      const baseCommit = await ctx.gitRepo.getTipCommit();
+      const baseCommit = ctx.ledger.getHead();
       const baseTreeOid = await ctx.gitRepo.getCommitTree(baseCommit);
 
       const planDir = join(ctx.stateDir, 'plan');
@@ -254,7 +254,7 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
         writeJson(join(planDir, 'parallel-width.json'), frozen.widthReport),
       ]);
       const frozenPlanTreeOid = await ctx.gitRepo.writeTreeFromDir(planDir);
-      await ctx.gitRepo.storeBaseline('frozen-plan', frozenPlanTreeOid);
+      await ctx.gitRepo.storeBaseline(ctx.ledger, 'frozen-plan', frozenPlanTreeOid);
 
       const diffs = await ctx.gitRepo.diffTrees(baseTreeOid, baselineTreeOid);
       const authoredDelta = authoredDeltaFromDiffs(diffs);

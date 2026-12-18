@@ -101,7 +101,7 @@ describe('owned telemetry writes', () => {
       next.startSession({ ...startSession, sessionId: 'next', command: 'resume' });
       next.startSpan({ spanId: 'next-span', sessionId: 'next', generation: 0, stage: 3, kind: 'stage' });
       const nextVerification = next.beginVerification(0, { stage: 3, spanId: 'next-span', scopeKind: 'stage', scopeId: 'verify', treeOid: 'tree' });
-      const generation = next.bumpGeneration('rewind', 'test');
+      const generation = next.bumpGeneration('commit', 'test');
       const before = next.getRevision();
       expect(() => old.recordInvocation({ ...invocation, spanId: 'old' })).toThrow(/Stale run ledger owner/);
       expect(() => old.endSession('original', { status: 'completed' })).toThrow(/Stale run ledger owner/);

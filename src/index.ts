@@ -36,6 +36,8 @@ import {
   type AamfRuntimeOptions,
   type AdoptOptions,
   type AdoptResult,
+  type ExportOperationResult,
+  type ExportOptions,
   type InspectResult,
   type InspectView,
   type OverviewInspectResult,
@@ -89,6 +91,7 @@ export interface CliRuntimeHandle {
   readonly resume: (opts?: ResumeOptions) => Promise<RuntimeRunResult>;
   readonly retry: (targetId: string, opts?: RetryOptions) => Promise<RetryResult>;
   readonly adopt: (refOrPatch: string, opts?: AdoptOptions) => Promise<AdoptResult>;
+  readonly export: (source: string, opts: ExportOptions) => Promise<ExportOperationResult>;
   readonly inspect: (view: InspectView) => Promise<InspectResult>;
 }
 
@@ -205,6 +208,17 @@ export function formatRetryResult(result: RetryResult): string {
     `  Commit: ${result.commitOid.slice(0, 12)}`,
     `  Invalidated tasks: ${result.invalidatedTaskIds.join(', ') || 'none'}`,
     `  Preserved tasks: ${result.preservedTaskIds.join(', ') || 'none'}`,
+  ].join('\n');
+}
+
+export function formatExportResult(result: ExportOperationResult): string {
+  const summary = result.changed
+    ? chalk.green(`Exported ${result.source} to ${result.ref}.`)
+    : chalk.yellow(`${result.ref} already points at ${result.source}.`);
+  return [
+    summary,
+    `  Commit: ${result.commitOid}`,
+    ...(result.previous && result.changed ? [`  Previous: ${result.previous}`] : []),
   ].join('\n');
 }
 
@@ -424,6 +438,22 @@ export function createCli(deps: CliDependencies = {}): Command {
         const runtime = createRuntime(spec, { logger: buildLogger(spec, level) });
         const result = await runtime.adopt(refOrPatch, { message: opts.message });
         stdout(formatAdoptResult(result));
+        return 0;
+      }));
+
+  program
+    .command('export')
+    .description('Point an operator Git ref at a recorded checkpoint without changing run state')
+    .argument('[source]', 'Checkpoint: head | safe:<name> | unit:<id> | unit:<id>@v<N>', 'head')
+    .requiredOption('-c, --config <path>', 'Path to migration.config.json')
+    .requiredOption('--ref <ref>', 'Destination ref (for example refs/heads/migrated)')
+    .option('--expect <oid>', 'Expected current value of the destination ref (compare-and-swap)')
+    .action((source: string, opts: { config: string; ref: string; expect?: string }) =>
+      runAction(async () => {
+        const spec = await loadSpec(opts.config);
+        const runtime = createRuntime(spec, { logger: buildLogger(spec, 'error', true) });
+        const result = await runtime.export(source, { ref: opts.ref, ...(opts.expect ? { expectedOld: opts.expect } : {}) });
+        stdout(formatExportResult(result));
         return 0;
       }));
 

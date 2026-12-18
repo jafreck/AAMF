@@ -659,7 +659,10 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
       expect(sawPreservedPartialAfterRebase).toBe(true);
       expect(appResolverCalls).toBe(2);
       const gitRepo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-preserve-edits' });
-      const tipTree = await gitRepo.getCommitTree(await gitRepo.getTipCommit());
+      const headLedger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+      const head = headLedger.getHead();
+      headLedger.close();
+      const tipTree = await gitRepo.getCommitTree(head);
       const tipEntries = await gitRepo.readTreeEntries(tipTree);
       const finalApp = await gitRepo.readBlob(tipEntries.get('crates/app/src/app.rs')!.oid);
       expect(finalApp).toContain('PRESERVED_ACROSS_REBASE');

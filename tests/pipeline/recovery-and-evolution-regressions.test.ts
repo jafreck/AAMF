@@ -14,14 +14,13 @@ afterAll(async () => {
 });
 
 describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', () => {
-  it('Issue 3 & 4: crash-recovery replays provisional unit-publish and api-evolution faithfully, and rewindToSafePoint resets stale unit/cert refs', async () => {
+  it('Issue 3 & 4: a post-commit crash keeps the provisional unit-publish projection faithful, and rewindToSafePoint resets stale unit tips', async () => {
     const root = await makeTempDir('issue3-4-recovery-rewind');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
     const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-i34' });
-    const init = await repo.initIntegration({ planHash: 'plan-i34' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({ runId: 'run-i34', planHash: 'plan-i34', activeCommit: init.commitOid });
+    const init = await repo.initRun(ledger, { planHash: 'plan-i34' });
     const gitDir = await repo.getGitDir();
     const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: 'run-i34' });
     const queue = new MergeQueue({ gitRepo: repo, ledger, worktreePool: pool });
@@ -65,14 +64,14 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       if (corePub.status !== 'merged') throw new Error('expected core merged');
       expect(cut1Commit).toBe(corePub.commitOid);
 
-      // 2. Inject crash RIGHT AFTER Git CAS on a PROVISIONAL unit-publish for `app`!
+      // 2. Inject a crash right after run.db accepts a PROVISIONAL unit-publish for `app`.
       const l2 = await pool.acquire(corePub.commitOid);
       await writeTargetFile(l2.path, 'crates/app/src/lib.rs', 'pub fn a() -> i32 { 2 }\n');
       const appTree = await repo.writeTreeFromDir(l2.path);
       await l2.release();
 
       repo.setFaultInjector({
-        afterGitCas() {
+        afterProjection() {
           throw new Error('CRASH_AFTER_PROVISIONAL_CAS');
         },
       });
@@ -86,7 +85,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           authoredTreeOid: appTree,
           ownedUnitPaths: ['crates/app'],
           pinnedDependencyVersions: { core: corePub.commitOid },
-          getCurrentUpstreamTips: async () => ({ core: (await repo.getUnitTip('core'))! }),
+          getCurrentUpstreamTips: async () => ({ core: ledger.getUnitTip('core')! }),
           initialGateResults: [{ gateName: 'unit-build:app', tier: 2, passed: true, treeOid: appTree, durationMs: 1, findings: [] }],
           buildUnitMeta: ({ dependencyVersions }) => ({
             status: 'provisional',
@@ -101,38 +100,40 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
 
       repo.setFaultInjector(undefined);
 
-      // Reconcile MUST faithfully replay `app` as PROVISIONAL (never upgraded to certified!) + restore unit/cert refs!
-      const recon = await repo.reconcile(ledger);
-      expect(recon.status).toBe('replayed');
+      // run.db MUST hold `app` as PROVISIONAL (never upgraded to certified!) at the accepted head.
+      await repo.verifyIntegrity(ledger);
+      const recon = { tipCommit: ledger.getHead() };
+      expect(recon.tipCommit).not.toBe(corePub.commitOid);
       const appRow = ledger.getUnit('app');
       expect(appRow?.status).toBe('provisional');
       expect(appRow?.cert?.status).toBe('provisional');
       expect(appRow?.cert?.evidenceClass).toBe('unit-oracle');
       expect(appRow?.cert?.openAuditDebt?.map((d) => d.id)).toEqual(['debt-1']);
-      expect(await repo.getUnitTip('app')).toBe(recon.tipCommit);
+      expect(ledger.getUnitTip('app')).toBe(recon.tipCommit);
       expect(appRow?.cert?.commitOid).toBe(recon.tipCommit);
       expect(ledger.listObligations({ unitId: 'app' }).some((o) => o.id === 'audit-debt:app:debt-1' && o.status === 'open')).toBe(true);
 
-      // A rewind resets live refs without deleting immutable publication history.
+      // A rewind resets live unit tips without deleting immutable publication history.
       await repo.rewindToSafePoint(ledger, 'cut-1', 'test rewind');
-      expect(await repo.getUnitTip('app')).toBeUndefined();
+      expect(await repo.getCommitTree(ledger.getHead())).toBe(corePub.treeOid);
+      expect(ledger.listActiveLineReceipts().rewoundSafePointCommit).toBe(cut1Commit);
+      expect(ledger.getUnitTip('app')).toBeUndefined();
       expect(ledger.getUnit('app')?.cert).toBeUndefined();
-      expect(await repo.getRef(repo.unitVersionRef('app', 1))).toBe(recon.tipCommit);
-      expect(await repo.getUnitTip('core')).toBe(corePub.commitOid);
+      expect(ledger.getUnitVersion('app', 1)).toBe(recon.tipCommit);
+      expect(ledger.getUnitTip('core')).toBe(corePub.commitOid);
       expect(ledger.getUnit('core')?.cert?.commitOid).toBe(corePub.commitOid);
     } finally {
       ledger.close();
     }
   });
 
-  it('Issue 3 (api-evolution crash-recovery): replays api-evolution receipts including co-evolved dependent certificates & Git refs', async () => {
+  it('Issue 3 (api-evolution crash-recovery): a post-commit crash keeps co-evolved dependent certificates and unit tips', async () => {
     const root = await makeTempDir('issue3-api-evo-crash');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
     const repo = fakeWs.createGitRepo({ targetRoot: targetDir, stateDir, runId: 'run-i3-evo' });
-    const init = await repo.initIntegration({ planHash: 'plan-i3-evo' });
     const ledger = new RunLedger(join(stateDir, 'run.db'));
-    ledger.initRun({ runId: 'run-i3-evo', planHash: 'plan-i3-evo', activeCommit: init.commitOid });
+    const init = await repo.initRun(ledger, { planHash: 'plan-i3-evo' });
     const gitDir = await repo.getGitDir();
     const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: 'run-i3-evo' });
     const queue = new MergeQueue({ gitRepo: repo, ledger, worktreePool: pool });
@@ -177,7 +178,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         certifiedAt: pub1.receipt.timestamp,
       });
 
-      // Now simulate crash right after Git CAS on an api-evolution co-evolving core@v2 and dep@v2!
+      // Now simulate a crash right after run.db accepts an api-evolution co-evolving core@v2 and dep@v2.
       const l2 = await pool.acquire(pub1.commitOid);
       await writeTargetFile(l2.path, 'crates/core/src/lib.rs', 'pub fn c(x: i32) -> i32 { x }\n');
       await writeTargetFile(l2.path, 'crates/dep/src/lib.rs', 'pub fn d() -> i32 { 2 }\n');
@@ -185,7 +186,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       await l2.release();
 
       repo.setFaultInjector({
-        afterGitCas() {
+        afterProjection() {
           throw new Error('CRASH_AFTER_API_EVO_CAS');
         },
       });
@@ -216,14 +217,15 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
 
       repo.setFaultInjector(undefined);
 
-      const recon = await repo.reconcile(ledger);
-      expect(recon.status).toBe('replayed');
+      await repo.verifyIntegrity(ledger);
+      const recon = { tipCommit: ledger.getHead() };
+      expect(recon.tipCommit).not.toBe(pub1.commitOid);
       expect(ledger.getUnit('core')?.unitVersion).toBe(2);
       expect(ledger.getUnit('core')?.cert?.commitOid).toBe(recon.tipCommit);
       expect(ledger.getUnit('dep')?.unitVersion).toBe(2);
       expect(ledger.getUnit('dep')?.cert?.dependencyVersions['core']).toBe(recon.tipCommit);
-      expect(await repo.getUnitTip('core')).toBe(recon.tipCommit);
-      expect(await repo.getUnitTip('dep')).toBe(recon.tipCommit);
+      expect(ledger.getUnitTips(['core', 'dep'])).toEqual({ core: recon.tipCommit, dep: recon.tipCommit });
+      expect(ledger.getUnitVersion('dep', 2)).toBe(recon.tipCommit);
       expect(ledger.getUnit('dep')?.cert?.commitOid).toBe(recon.tipCommit);
     } finally {
       ledger.close();
@@ -675,7 +677,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
       if (opts.advanceTipBeforeResume) {
         const gitDir = await gitRepo.getGitDir();
         const pool = fakeWs.createWorktreePool({ gitDir, stateDir, runId: `run-rw-${opts.label}` });
-        const tip = await gitRepo.getTipCommit();
+        const tip = ledger.getHead();
         const l = await pool.acquire(tip);
         await writeTargetFile(l.path, 'crates/core/src/core.rs', '// CORE_V2_ON_INTEGRATION\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
         const nextTree = await gitRepo.writeTreeFromDir(l.path, createLanguageExcludeMatcher(resolveTargetLanguagePack('rust')));
@@ -687,8 +689,9 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           unitId: 'core',
           expectedParentCommit: tip,
           resultTreeOid: nextTree,
+          unitVersionRefs: [{ unitId: 'core', version: ledger.nextUnitVersion('core') }],
         });
-        await gitRepo.updateUnitRef('core', promoted.commitOid, 2);
+        expect(ledger.getUnitTip('core')).toBe(promoted.commitOid);
         advancedTipCommit = promoted.commitOid;
       }
       ledger.close();

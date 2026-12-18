@@ -71,6 +71,7 @@ it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at
     }
     const baseCost = summarizeInvocationCosts(ledger.listInvocations());
     expect(ledger.getCostSummary()).toEqual(baseCost);
+    ledger.retainObject(undefined, 'baseline:restored', 'restored', 'run');
     ledger.bumpGeneration('restored', 'rewind');
     for (let i = 0; i < total + 5; i++) {
       ledger.upsertObligation(1, {
@@ -385,6 +386,7 @@ it('preserves wave workers, work packages, verification deferrals, and supersede
       unitCerts: [], createdAt: '2026-01-01T00:00:00.000Z',
     });
     const pointId = ledger.listSafePointHistory()[0]!.id;
+    ledger.retainObject(undefined, 'baseline:restored', 'restored', 'run');
     ledger.bumpGeneration('restored', 'verified rewind');
     const stage5 = span(5, 'stage', undefined, undefined, 1);
     const audit = span(5, 'stage5-round', stage5, { round: 2, sessionAttempt: 1, scopeLabel: 'verified' }, 1);

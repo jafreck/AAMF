@@ -277,6 +277,7 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
     const ledger = new RunLedger(join(dir, 'run.db'));
     ledger.initRun({ runId: 'run-serde', planHash: 'ph', activeCommit: 'c'.repeat(40) });
     ledger.saveFlowSnapshot(0, STAGE4_FLOW_ID, { flowId: STAGE4_FLOW_ID, status: 'running' });
+    ledger.retainObject(0, 'baseline:rewind', 'd'.repeat(40), 'run');
     ledger.bumpGeneration('d'.repeat(40), 'rewind');
     expect(ledger.getFlowSnapshot(STAGE4_FLOW_ID)?.generation).not.toBe(1);
     ledger.close();
@@ -290,10 +291,10 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     await ws.makeRuntime().run({ until: 'oracle' });
     const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
-    const baseCommit = await repo.getTipCommit();
+    const baseCommit = ledger.getHead();
     const baseTree = await repo.getCommitTree(baseCommit);
     const planHash = ledger.getRunMeta()!.planHash;
-    const ctx = { gitRepo: repo, getGeneration: () => 0, getRunPlanHash: () => planHash, logger: { info: () => undefined } };
+    const ctx = { gitRepo: repo, ledger, getGeneration: () => 0, getRunPlanHash: () => planHash, logger: { info: () => undefined } };
     const batch: RemediationBatch = {
       batchId: 'stage5-batch-verified-r1', sourceRound: 1, preBatchCommit: baseCommit, preBatchTree: baseTree,
       lastPromotedCommit: baseCommit, lastPromotedTree: baseTree, findings: [],
@@ -393,6 +394,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       const repo = createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
       const recovered = await recoverRemediationBatchFence({
         gitRepo: repo,
+        ledger,
         getGeneration: () => 0,
         getRunPlanHash: () => ledger.getRunMeta()!.planHash,
         logger: { info: () => undefined },
@@ -423,10 +425,10 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
   });
 
   it.each([
-    { width: 1, crashAt: 'afterIntent', scoped: false },
-    { width: 1, crashAt: 'afterGitCas', scoped: false },
-    { width: 2, crashAt: 'afterGitCas', scoped: false },
-    { width: 2, crashAt: 'afterGitCas', scoped: true },
+    { width: 1, crashAt: 'beforeCommit', scoped: false },
+    { width: 1, crashAt: 'afterProjection', scoped: false },
+    { width: 2, crashAt: 'afterProjection', scoped: false },
+    { width: 2, crashAt: 'afterProjection', scoped: true },
   ] as const)('resumes Stage 4 package promotion after $crashAt (width $width, scoped $scoped)', async ({ width, crashAt, scoped }) => {
     const label = `stage4-promotion-crash-${width}-${crashAt.toLowerCase()}${scoped ? '-scoped' : ''}`;
     const ws = await harness.setupWorkspace({
@@ -479,20 +481,20 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     }
     expect(interruptedOpId).toBeDefined();
     const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const committed = crashAt === 'afterProjection';
     const before = ledger.getCommittedReceipts().filter((row) => row.receipt.opId.startsWith('remediation:stage4-batch-oracle-r'));
-    expect(before).toHaveLength(0);
-    expect(ledger.getPendingIntents().map((intent) => intent.opId)).toContain(interruptedOpId);
+    expect(before.map(({ receipt }) => receipt.opId)).toEqual(committed ? [interruptedOpId] : []);
+    expect(ledger.getIntent(interruptedOpId!) !== undefined).toBe(committed);
     const snapshot = ledger.getFlowSnapshot(STAGE4_FLOW_ID);
     const checkpoint = Stage4FlowStateSchema.parse((snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE4_STATE_METADATA_KEY]);
     expect(checkpoint.activeBatch?.packages.map((pkg) => pkg.status), `checkpoint: ${JSON.stringify(checkpoint.activeBatch)}`).toEqual(['pending', 'pending']);
     expect(checkpoint.activeBatch?.packages.every((pkg) => Boolean(pkg.ownership) === scoped)).toBe(true);
-    const repo = createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
-    expect((await repo.getTipCommit()) === checkpoint.activeBatch?.lastPromotedCommit).toBe(crashAt === 'afterIntent');
+    expect(ledger.getHead() === checkpoint.activeBatch?.lastPromotedCommit).toBe(!committed);
     ledger.close();
 
     const resumed = await ws.makeRuntime({ resolver }, oracle).resume({ until: 'oracle' });
     expect(resumed.stage4?.operatorOraclePassed).toBe(true);
-    expect(calls).toEqual({ u1: crashAt === 'afterIntent' ? 2 : 1, u2: width === 1 ? 1 : 2 });
+    expect(calls).toEqual({ u1: crashAt === 'beforeCommit' ? 2 : 1, u2: width === 1 ? 1 : 2 });
     const after = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
     const receipts = after.getCommittedReceipts().filter((row) => row.receipt.opId.startsWith('remediation:stage4-batch-oracle-r'));
     const packagePrefix = scoped ? 'cluster' : 'wp';
@@ -505,7 +507,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
         expect.objectContaining({ treeOid: receipt.resultTreeOid, passed: true, evidence: expect.objectContaining({ gateKind: 'build' }) }),
       ]));
     }
-    expect(receipts[0]!.receipt.opId === interruptedOpId).toBe(crashAt === 'afterGitCas');
+    expect(receipts[0]!.receipt.opId === interruptedOpId).toBe(crashAt === 'afterProjection');
     after.close();
   });
 
@@ -1362,7 +1364,9 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
 
     expect(waveDiscardRepairCalls).toBeGreaterThanOrEqual(2);
     const repoFail = harness.fakeWs.createGitRepo({ targetRoot: wsFail.targetDir, stateDir: wsFail.stateDir, runId: `run-${labelFail}` });
-    const tipCommit = await repoFail.getTipCommit();
+    const failLedger = new RunLedger(join(wsFail.stateDir, 'run.db'), { readOnly: true });
+    const tipCommit = failLedger.getHead();
+    failLedger.close();
     const tipTree = await repoFail.getCommitTree(tipCommit);
     const failEntries = await repoFail.readTreeEntries(tipTree);
     expect(await repoFail.readBlob(failEntries.get('crates/u1/src/impl_u1.rs')!.oid)).not.toContain('U1_UNPROMOTED');

@@ -1,19 +1,23 @@
 /**
- * Single-authority Git state protocol over run-scoped refs (`refs/aamf/runs/<runId>/*`).
+ * Git snapshot store for a run. `run.db` owns every moving pointer (run head,
+ * unit tips, WIP, safe points); Git stores immutable trees and commits and keeps
+ * ledger-referenced objects reachable through OID-keyed pin refs
+ * (`refs/aamf/runs/<runId>/pins/<oid>`).
  *
- * Never mutates operator HEAD, checked-out branches, operator index, or dirty/untracked
- * operator files. All promotions use a 4-step write-ahead protocol with atomic Git CAS
- * (`git update-ref <ref> <new> <expected>`) and typed JSON receipts validated by Zod.
+ * Publication is prepare, pin, commit: build the commit, pin it, then accept it
+ * with one `run.db` transaction. Operator branches change only through explicit
+ * export. Never mutates operator HEAD, checked-out branches, operator index, or
+ * dirty/untracked operator files.
  *
  * @module workspace/git-repo
  */
 
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
-  PromotionReceipt,
   SafePointKind,
   SafePointRecord,
   UnitCertificate,
@@ -23,43 +27,40 @@ import { asRunId, type RunId } from '../spec/ids.js';
 import { ensureDir } from '../util/fs.js';
 import { readRefs } from './git/ref-reads.js';
 import {
-  clearAllAttemptRefsOp,
-  initIntegrationOp,
+  initRunOp,
+  pinAttemptTreeOp,
   promoteOp,
   recordSafePointOp,
   recordUnitCertificateOp,
-  updateUnitRefOp,
-  type GitPromoteHost,
+  storeBaselineOp,
+  attemptPinHolder,
+  type GitStoreHost,
 } from './git/promote.js';
 import {
-  CasConflictError,
-  ImmutableRefConflictError,
-  LedgerDivergenceError,
-  ReceiptValidationError,
-  encodeRefSegment,
-  extractReceiptFromMessage,
-  listReceiptsSinceOp,
-  refPath,
+  ExportConflictError,
+  ObjectIntegrityError,
   type ExcludeMatcher,
+  type ExportRequest,
+  type ExportResult,
   type FaultInjector,
   type GitWorkspaceRepoOptions,
+  type IntegrityResult,
   type MergeTreesResult,
   type PromoteRequest,
   type PromoteResult,
-  type ReconcileResult,
   type TreeDiffEntry,
   type TreeEntry,
 } from './git/receipts.js';
 import {
   beginRecoveryOp,
-  pruneRetiredUnitWipRefsOp,
+  exportRefOp,
   finishRecoveryOp,
   loadUnitWipOp,
-  reconcileOp,
   rewindToSafePointOp,
   saveUnitWipOp,
-  type GitReconcileHost,
-} from './git/reconcile.js';
+  verifyIntegrityOp,
+  type GitRecoveryHost,
+} from './git/recovery.js';
 import {
   MAX_TREE_CACHE,
   buildTreeFromEntriesOp,
@@ -78,21 +79,21 @@ import {
 import type { RecoveryIntent, RunLedger } from './run-ledger.js';
 
 export {
-  CasConflictError,
-  ImmutableRefConflictError,
-  LedgerDivergenceError,
-  ReceiptValidationError,
+  ExportConflictError,
+  ObjectIntegrityError,
   compareGitTreePaths,
   diffTreeEntriesInMemory,
 };
 export type {
   ExcludeMatcher,
+  ExportRequest,
+  ExportResult,
   FaultInjector,
   GitWorkspaceRepoOptions,
+  IntegrityResult,
   MergeTreesResult,
   PromoteRequest,
   PromoteResult,
-  ReconcileResult,
   TreeDiffEntry,
   TreeEntry,
 };
@@ -100,6 +101,12 @@ export type {
 const execFileAsync = promisify(execFile);
 const MAX_GIT_BUFFER = 64 * 1024 * 1024;
 const MAX_COMMIT_CACHE = 4096;
+/** Flush objects and refs before run.db refers to them. Batch mode amortizes the hardware flush per process. */
+const DURABILITY_CONFIG = ['-c', 'core.fsync=objects,reference', '-c', 'core.fsyncMethod=batch'] as const;
+
+function isPlainRefSegment(raw: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(raw);
+}
 
 export type WorkspaceGitRepo = Pick<
   GitWorkspaceRepo,
@@ -110,42 +117,30 @@ export type WorkspaceGitRepo = Pick<
   | 'authorEmail'
   | 'autoInit'
   | 'setFaultInjector'
-  | 'integrationRef'
-  | 'safePointRef'
-  | 'unitRef'
-  | 'unitVersionRef'
-  | 'nextUnitVersion'
-  | 'baselineRef'
-  | 'attemptRef'
-  | 'unitWipRef'
+  | 'pinNamespace'
   | 'ensureRepository'
   | 'getGitDir'
   | 'getEmptyTreeOid'
-  | 'initIntegration'
+  | 'initRun'
   | 'getRef'
-  | 'getTipCommit'
   | 'getCommitTree'
   | 'getCommitParents'
   | 'isAncestor'
   | 'promote'
-  | 'reconcile'
+  | 'verifyIntegrity'
+  | 'exportRef'
   | 'recordSafePoint'
-  | 'getUnitTip'
-  | 'getUnitTips'
-  | 'updateUnitRef'
   | 'createLocalCheckpointCommit'
   | 'recordUnitCertificate'
   | 'storeBaseline'
   | 'pinAttemptTree'
   | 'clearAttemptRef'
-  | 'clearAllAttemptRefs'
   | 'saveUnitWip'
   | 'loadUnitWip'
   | 'clearUnitWip'
-  | 'pruneRetiredUnitWipRefs'
   | 'rewindToSafePoint'
-  | 'readReceipt'
-  | 'listReceiptsSince'
+  | 'beginRecovery'
+  | 'finishRecovery'
   | 'writeTreeFromDir'
   | 'readTreeEntries'
   | 'buildTreeFromEntries'
@@ -157,12 +152,11 @@ export type WorkspaceGitRepo = Pick<
   | 'readBlob'
   | 'readBlobBytes'
   | 'mergeTrees'
-> & Partial<Pick<GitWorkspaceRepo, 'beginRecovery' | 'finishRecovery'>>;
+>;
 
 export type GitTreeEntryReader = Pick<WorkspaceGitRepo, 'readTreeEntries'>;
 export type GitTreeReader = GitTreeEntryReader & Pick<WorkspaceGitRepo, 'readBlob'>;
 export type GitTreeDiffReader = Pick<WorkspaceGitRepo, 'diffTrees'>;
-export type GitReceiptReader = Pick<WorkspaceGitRepo, 'getCommitTree' | 'isAncestor' | 'listReceiptsSince'>;
 
 export class GitWorkspaceRepo {
   readonly targetRoot: string;
@@ -176,7 +170,6 @@ export class GitWorkspaceRepo {
   private cachedEmptyTreeOid?: string;
   private readonly commitTreeCache = new Map<string, string>();
   private readonly commitParentsCache = new Map<string, readonly string[]>();
-  private readonly commitMessageCache = new Map<string, string>();
   private readonly treeEntriesCache = new Map<string, ReadonlyMap<string, TreeEntry>>();
   private readonly entriesToTreeCache = new Map<string, string>();
   private readonly blobCache = new Map<string, Buffer>();
@@ -196,49 +189,12 @@ export class GitWorkspaceRepo {
     this.faultInjector = injector;
   }
 
-  private get runRefPrefix(): string {
-    return refPath('refs/aamf/runs', this.runId);
-  }
-
-  get integrationRef(): string {
-    return `${this.runRefPrefix}/integration`;
-  }
-
-  safePointRef(name: string): string {
-    return refPath(`${this.runRefPrefix}/safe`, name);
-  }
-
-  unitRef(unitId: string): string {
-    return refPath(`${this.runRefPrefix}/units`, unitId);
-  }
-
-  unitVersionRef(unitId: string, version: number): string {
-    if (!Number.isInteger(version) || version < 1) throw new Error(`Invalid unit version: ${version}`);
-    return `${refPath(`${this.runRefPrefix}/unit-versions`, unitId)}/v${version}`;
-  }
-
-  async nextUnitVersion(unitId: string, currentVersion = 0): Promise<number> {
-    const namespace = refPath(`${this.runRefPrefix}/unit-versions`, unitId);
-    const prefix = `${namespace}/v`;
-    const refs = await this.runGit(['for-each-ref', '--format=%(refname)', namespace]);
-    for (const ref of refs.trim().split('\n')) {
-      if (!ref.startsWith(prefix)) continue;
-      const suffix = ref.slice(prefix.length);
-      if (/^[1-9]\d*$/.test(suffix)) currentVersion = Math.max(currentVersion, Number(suffix));
-    }
-    return currentVersion + 1;
-  }
-
-  baselineRef(name: string): string {
-    return refPath(`${this.runRefPrefix}/baselines`, name);
-  }
-
-  attemptRef(taskId: string): string {
-    return refPath(`${this.runRefPrefix}/attempts`, taskId);
-  }
-
-  unitWipRef(unitId: string, generation: number): string {
-    return `${this.runRefPrefix}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
+  /** Ref namespace holding one pin ref per ledger-retained object. */
+  get pinNamespace(): string {
+    const segment = isPlainRefSegment(this.runId)
+      ? this.runId
+      : `encoded-${createHash('sha256').update(this.runId).digest('hex')}`;
+    return `refs/aamf/runs/${segment}/pins`;
   }
 
   async ensureRepository(): Promise<string> {
@@ -287,12 +243,6 @@ export class GitWorkspaceRepo {
     return (await this.readRefs([ref])).get(ref);
   }
 
-  async getTipCommit(): Promise<string> {
-    const tip = await this.getRef(this.integrationRef);
-    if (!tip) throw new Error(`Integration ref does not exist: ${this.integrationRef}`);
-    return tip;
-  }
-
   async getCommitTree(commitOid: string): Promise<string> {
     const cached = this.commitTreeCache.get(commitOid);
     if (cached !== undefined) return cached;
@@ -322,22 +272,29 @@ export class GitWorkspaceRepo {
     }
   }
 
-  // ─── Integration, Promotion, Safe Points & Unit Refs ──────────────────────
+  // ─── Run Initialization, Publication & Integrity ──────────────────────────
 
-  async initIntegration(options: {
+  /** Create the run root commit, pin it, and initialize `run.db` with it as the head. */
+  async initRun(ledger: RunLedger, options: {
     readonly planHash: string;
     readonly generation?: number;
     readonly initialTreeOid?: string;
   }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly created: boolean }> {
-    return initIntegrationOp(this.promoteHost(), options);
+    return initRunOp(this.storeHost(), ledger, options);
   }
 
   async promote(ledger: RunLedger, request: PromoteRequest): Promise<PromoteResult> {
-    return promoteOp(this.promoteHost(), ledger, request);
+    return promoteOp(this.storeHost(), ledger, request);
   }
 
-  async reconcile(ledger: RunLedger): Promise<ReconcileResult> {
-    return reconcileOp(this.reconcileHost(), ledger);
+  /** Finish interrupted recovery, validate every ledger-referenced object, and sweep unheld pins. */
+  async verifyIntegrity(ledger: RunLedger): Promise<IntegrityResult> {
+    return verifyIntegrityOp(this.recoveryHost(), ledger);
+  }
+
+  /** Point an operator ref at a recorded commit with an expected-old compare-and-swap. */
+  async exportRef(request: ExportRequest): Promise<ExportResult> {
+    return exportRefOp(this.recoveryHost(), request);
   }
 
   async recordSafePoint(
@@ -352,26 +309,7 @@ export class GitWorkspaceRepo {
       readonly createdAt?: string;
     },
   ): Promise<SafePointRecord> {
-    return recordSafePointOp(this.promoteHost(), ledger, input);
-  }
-
-  async getUnitTip(unitId: string): Promise<string | undefined> {
-    return this.getRef(this.unitRef(unitId));
-  }
-
-  async getUnitTips(unitIds: readonly string[]): Promise<ReadonlyMap<string, string>> {
-    const refs = new Map(unitIds.map(unitId => [this.unitRef(unitId), unitId]));
-    const tips = await this.readRefs([...refs.keys()]);
-    return new Map([...tips].map(([ref, oid]) => [refs.get(ref)!, oid]));
-  }
-
-  async updateUnitRef(
-    unitId: string,
-    commitOid: string,
-    version: number,
-    expectedOldOid?: string,
-  ): Promise<void> {
-    return updateUnitRefOp(this.promoteHost(), unitId, commitOid, version, expectedOldOid);
+    return recordSafePointOp(this.storeHost(), ledger, input);
   }
 
   async createLocalCheckpointCommit(
@@ -387,33 +325,20 @@ export class GitWorkspaceRepo {
     ledger: RunLedger,
     input: { readonly generation: number; readonly cert: UnitCertificate },
   ): Promise<void> {
-    return recordUnitCertificateOp(this.promoteHost(), ledger, input);
+    return recordUnitCertificateOp(this.storeHost(), ledger, input);
   }
 
-  async storeBaseline(name: string, treeOid: string): Promise<string> {
-    await this.ensureRepository();
-    const commitOid = await this.commitTree(treeOid, [], `aamf: baseline ${name}\n`, new Date().toISOString());
-    await this.runGit(['update-ref', this.baselineRef(name), commitOid]);
-    return commitOid;
+  async storeBaseline(ledger: RunLedger, name: string, treeOid: string): Promise<string> {
+    return storeBaselineOp(this.storeHost(), ledger, name, treeOid);
   }
 
-  async pinAttemptTree(taskId: string, treeOid: string): Promise<string> {
-    await this.ensureRepository();
-    const commitOid = await this.commitTree(treeOid, [], `aamf: attempt ${taskId}\n`, new Date().toISOString());
-    await this.runGit(['update-ref', this.attemptRef(taskId), commitOid]);
-    return commitOid;
+  async pinAttemptTree(ledger: RunLedger, taskId: string, treeOid: string): Promise<string> {
+    return pinAttemptTreeOp(this.storeHost(), ledger, taskId, treeOid);
   }
 
-  async clearAttemptRef(taskId: string): Promise<void> {
-    await this.ensureRepository();
-    const ref = this.attemptRef(taskId);
-    const existing = await this.getRef(ref);
-    if (!existing) return;
-    await this.runGit(['update-ref', '-d', ref, existing]);
-  }
-
-  async clearAllAttemptRefs(): Promise<void> {
-    return clearAllAttemptRefsOp(this.promoteHost());
+  clearAttemptRef(ledger: RunLedger, taskId: string): Promise<void> {
+    ledger.releaseObject(undefined, attemptPinHolder(taskId));
+    return Promise.resolve();
   }
 
   async saveUnitWip(input: {
@@ -424,7 +349,7 @@ export class GitWorkspaceRepo {
     readonly parentCommits?: readonly string[];
     readonly subject?: string;
   }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
-    return saveUnitWipOp(this.reconcileHost(), input);
+    return saveUnitWipOp(this.storeHost(), input);
   }
 
   async loadUnitWip(
@@ -432,16 +357,12 @@ export class GitWorkspaceRepo {
     expected: { readonly generation: number; readonly planHash: string },
     ledger: RunLedger,
   ): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState } | undefined> {
-    return loadUnitWipOp(this.reconcileHost(), unitId, expected, ledger);
+    return loadUnitWipOp(this.storeHost(), unitId, expected, ledger);
   }
 
   clearUnitWip(unitId: string, generation: number, ledger: RunLedger, expectedOldCommit?: string): Promise<void> {
     ledger.clearUnitWip(unitId, generation, expectedOldCommit);
     return Promise.resolve();
-  }
-
-  async pruneRetiredUnitWipRefs(activeGeneration: number): Promise<void> {
-    return pruneRetiredUnitWipRefsOp(this.reconcileHost(), activeGeneration);
   }
 
   async rewindToSafePoint(
@@ -454,32 +375,21 @@ export class GitWorkspaceRepo {
     readonly treeOid: string;
     readonly safePoint: SafePointRecord;
   }> {
-    return rewindToSafePointOp(this.reconcileHost(), ledger, safePointName, reason);
+    return rewindToSafePointOp(this.recoveryHost(), ledger, safePointName, reason);
   }
 
   async beginRecovery(
     ledger: RunLedger,
     input: Omit<RecoveryIntent, 'state' | 'generation' | 'commitOid'>,
   ): Promise<RecoveryIntent> {
-    return beginRecoveryOp(this.reconcileHost(), ledger, input);
+    return beginRecoveryOp(this.recoveryHost(), ledger, input);
   }
 
   async finishRecovery(ledger: RunLedger, initial: RecoveryIntent): Promise<RecoveryIntent> {
-    return finishRecoveryOp(this.reconcileHost(), ledger, initial);
+    return finishRecoveryOp(this.recoveryHost(), ledger, initial);
   }
 
-  // ─── Receipt & Tree Operations ────────────────────────────────────────────
-
-  async readReceipt(commitOid: string): Promise<PromotionReceipt> {
-    return extractReceiptFromMessage(commitOid, await this.readCommitMessage(commitOid));
-  }
-
-  async listReceiptsSince(
-    fromCommit: string,
-    toCommit: string,
-  ): Promise<Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }>> {
-    return listReceiptsSinceOp((args) => this.runGit(args), (oid) => this.readReceipt(oid), fromCommit, toCommit);
-  }
+  // ─── Tree Operations ──────────────────────────────────────────────────────
 
   async writeTreeFromDir(dir: string, excludeMatcher?: ExcludeMatcher): Promise<string> {
     return writeTreeFromDirOp(this.treeHost(), dir, excludeMatcher);
@@ -560,50 +470,70 @@ export class GitWorkspaceRepo {
     };
   }
 
-  private promoteHost(): GitPromoteHost {
+  private storeHost(): GitStoreHost {
     return {
       runId: this.runId,
-      runRefPrefix: this.runRefPrefix,
-      integrationRef: this.integrationRef,
       faultInjector: this.faultInjector,
-      safePointRef: (name) => this.safePointRef(name),
-      unitRef: (unitId) => this.unitRef(unitId),
-      baselineRef: (name) => this.baselineRef(name),
-      attemptRef: (taskId) => this.attemptRef(taskId),
       ensureRepository: () => this.ensureRepository(),
       getEmptyTreeOid: () => this.getEmptyTreeOid(),
-      getRef: (ref) => this.getRef(ref),
-      getTipCommit: () => this.getTipCommit(),
       getCommitTree: (oid) => this.getCommitTree(oid),
       isAncestor: (a, b) => this.isAncestor(a, b),
-      readReceipt: (oid) => this.readReceipt(oid),
       commitTree: (t, p, m, ts) => this.commitTree(t, p, m, ts),
-      updateRefCas: (ref, n, o) => this.updateRefCas(ref, n, o),
-      updateRefsBatch: (cmds) => this.updateRefsBatch(cmds),
-      versionRefCommands: (u, v, c) => this.versionRefCommands(u, v, c),
-      listRefs: async prefixes => [...new Set((await this.runGit(['for-each-ref', '--format=%(refname)', ...prefixes])).trim().split('\n').filter(Boolean))],
+      pinObjects: (oids) => this.pinObjects(oids),
     };
   }
 
-  private reconcileHost(): GitReconcileHost {
+  private recoveryHost(): GitRecoveryHost {
     return {
-      ...this.promoteHost(),
-      unitWipRef: (unitId, generation) => this.unitWipRef(unitId, generation),
-      getCommitParents: (oid) => this.getCommitParents(oid),
-      listReceiptsSince: (a, b) => this.listReceiptsSince(a, b),
-      listCommitsSince: async (from, to) => (await this.runGit(['rev-list', '--reverse', `${from}..${to}`])).trim().split('\n').filter(Boolean),
+      ...this.storeHost(),
+      pinNamespace: this.pinNamespace,
+      getRef: (ref) => this.getRef(ref),
+      listPinRefs: () => this.listPinRefs(),
+      deletePinRefs: (oids) => this.deletePinRefs(oids),
+      missingObjects: (oids) => this.missingObjects(oids),
+      checkedOutRefs: () => this.checkedOutRefs(),
+      updateRefsBatch: (cmds) => this.updateRefsBatch(cmds),
       promote: (ledger, req) => this.promote(ledger, req),
-      recordSafePoint: (ledger, input) => this.recordSafePoint(ledger, input),
-      clearAllAttemptRefs: () => this.clearAllAttemptRefs(),
     };
   }
 
-  private async versionRefCommands(unitId: string, version: number, commitOid: string): Promise<string[]> {
-    const ref = this.unitVersionRef(unitId, version);
-    const existing = await this.getRef(ref);
-    if (existing === commitOid) return [`verify ${ref} ${commitOid}`];
-    if (existing) throw new ImmutableRefConflictError(ref, commitOid, existing);
-    return [`create ${ref} ${commitOid}`];
+  // ─── Object Pins ──────────────────────────────────────────────────────────
+
+  private pinRef(oid: string): string {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid)) throw new Error(`Invalid Git object id: ${oid}`);
+    return `${this.pinNamespace}/${oid}`;
+  }
+
+  async pinObjects(oids: readonly string[]): Promise<void> {
+    await this.updateRefsBatch([...new Set(oids)].map(oid => `update ${this.pinRef(oid)} ${oid}`));
+  }
+
+  async listPinRefs(): Promise<ReadonlySet<string>> {
+    const prefix = `${this.pinNamespace}/`;
+    const raw = await this.runGit(['for-each-ref', '--format=%(refname)%09%(objectname)', '--', prefix], { rejectStderr: true });
+    const pinned = new Set<string>();
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      const [ref, oid] = line.split('\t');
+      if (ref === `${prefix}${oid}`) pinned.add(oid!);
+    }
+    return pinned;
+  }
+
+  async deletePinRefs(oids: readonly string[]): Promise<void> {
+    await this.updateRefsBatch([...new Set(oids)].map(oid => `delete ${this.pinRef(oid)} ${oid}`));
+  }
+
+  async missingObjects(oids: readonly string[]): Promise<string[]> {
+    const unique = [...new Set(oids)];
+    if (unique.length === 0) return [];
+    const raw = await this.runGit(['cat-file', '--batch-check=%(objectname)'], { stdin: `${unique.join('\n')}\n` });
+    return raw.split('\n').flatMap(line => line.endsWith(' missing') ? [line.slice(0, -' missing'.length)] : []);
+  }
+
+  private async checkedOutRefs(): Promise<ReadonlySet<string>> {
+    const raw = await this.runGit(['worktree', 'list', '--porcelain']);
+    return new Set(raw.split('\n').flatMap(line => line.startsWith('branch ') ? [line.slice('branch '.length)] : []));
   }
 
   private async commitTree(
@@ -630,39 +560,12 @@ export class GitWorkspaceRepo {
     const commitOid = out.trim();
     setBounded(this.commitTreeCache, commitOid, treeOid, MAX_COMMIT_CACHE);
     setBounded(this.commitParentsCache, commitOid, [...parents], MAX_COMMIT_CACHE);
-    setBounded(this.commitMessageCache, commitOid, message, MAX_COMMIT_CACHE);
     return commitOid;
-  }
-
-  private async readCommitMessage(commitOid: string): Promise<string> {
-    const cached = this.commitMessageCache.get(commitOid);
-    if (cached !== undefined) return cached;
-    const message = await this.runGit(['show', '-s', '--format=%B', commitOid]);
-    setBounded(this.commitMessageCache, commitOid, message, MAX_COMMIT_CACHE);
-    return message;
   }
 
   private async updateRefsBatch(commands: readonly string[]): Promise<void> {
     if (commands.length === 0) return;
     await this.runGit(['update-ref', '--stdin'], { stdin: `${commands.join('\n')}\n` });
-  }
-
-  private async updateRefCas(ref: string, newOid: string, expectedOldOid: string): Promise<void> {
-    try {
-      await this.runGit(['update-ref', ref, newOid, expectedOldOid]);
-    } catch (err) {
-      const actualTip = await this.getRef(ref);
-      const stderr = (err as { stderr?: string }).stderr ?? (err as Error).message;
-      if (
-        stderr.includes('cannot lock ref')
-        || stderr.includes('is at')
-        || stderr.includes('expected')
-        || actualTip !== expectedOldOid
-      ) {
-        throw new CasConflictError(ref, expectedOldOid, actualTip);
-      }
-      throw err;
-    }
   }
 
   private readRefs(refs: readonly string[]): Promise<ReadonlyMap<string, string>> {
@@ -674,7 +577,7 @@ export class GitWorkspaceRepo {
     options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
   ): Promise<string> {
     const gitDir = await this.ensureRepository();
-    return this.runGitRaw([`--git-dir=${gitDir}`, ...args], options);
+    return this.runGitRaw([...DURABILITY_CONFIG, `--git-dir=${gitDir}`, ...args], options);
   }
 
   private runGitRaw(

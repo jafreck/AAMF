@@ -91,13 +91,13 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
       signal: options.signal,
     },
     async ({ resources, session }) => {
-      await resources.gitRepo.reconcile(resources.ledger);
+      await resources.gitRepo.verifyIntegrity(resources.ledger);
       const generation = resources.ctx.getGeneration();
       const safePointName = options.safePointName ?? `adopted-${randomUUID()}`;
       if (resources.ledger.getSafePoint(safePointName)) {
         throw new Error(`Adoption safe point "${safePointName}" already exists`);
       }
-      const tipCommit = await resources.gitRepo.getTipCommit();
+      const tipCommit = resources.ledger.getHead();
       const tipTree = await resources.gitRepo.getCommitTree(tipCommit);
 
       const patchText = await resolveAdoptPatch(resources.gitRepo, refOrPatch);
@@ -153,8 +153,6 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
         }
 
         const opId = randomUUID();
-        const existingCerts = resources.ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []);
-        resources.ledger.reservePromotionCut(generation, opId, safePointName, existingCerts);
         const promoted = await publish(resources.gitRepo, resources.ledger, {
           type: 'verified', verification: summary, request: {
             opId,
@@ -164,19 +162,13 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
             expectedParentCommit: tipCommit,
             resultTreeOid: adoptedTree,
             authoredDelta,
+            safePoint: { name: safePointName, kind: 'adopted' },
             subject: options.message ?? `aamf: adopt ${refOrPatch.slice(0, 60)}`,
           },
         });
 
-        const safePoint = await resources.gitRepo.recordSafePoint(resources.ledger, {
-          generation,
-          name: safePointName,
-          kind: 'adopted',
-          commitOid: promoted.commitOid,
-          treeOid: promoted.treeOid,
-          unitCerts: existingCerts,
-        });
-        resources.ledger.finishPromotionCut(generation, opId);
+        const safePoint = promoted.safePoint;
+        if (!safePoint) throw new Error(`Adoption ${opId} committed without safe point ${safePointName}`);
 
         session.end('completed');
         return {

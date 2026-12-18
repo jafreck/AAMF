@@ -1,12 +1,9 @@
 /**
- * Generation-fenced Cadre `FlowCheckpointAdapter` backed by SQLite `RunLedger`
- * and single-authority Git promotion receipts (`GitWorkspaceRepo`).
+ * Generation-fenced Cadre `FlowCheckpointAdapter` backed by SQLite `RunLedger`.
  *
  * - `save(snapshot)` enforces strict generation fencing via
  *   `RunLedger.saveFlowSnapshot(expectedGeneration, flowId, snapshot)` — throwing
  *   `StaleGenerationError` if a rewind bumped the run generation.
- * - `collectActiveLineReceipts(gitRepo)` walks the active `integration` chain
- *   back to the latest `rewind` commit or root in chronological order.
  *
  * @module pipeline/runtime/checkpoint-adapter
  */
@@ -15,8 +12,6 @@ import type {
   FlowCheckpointAdapter,
   FlowCheckpointSnapshot,
 } from '@cadre-dev/framework/flow';
-import type { PromotionReceipt } from '../../spec/contracts.js';
-import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 import type { FlowSnapshotRow } from '../../workspace/run-ledger.js';
 import { z } from 'zod';
 
@@ -39,13 +34,7 @@ interface FlowCheckpointStorage {
 
 export interface LedgerCheckpointAdapterOptions {
   readonly ledger: FlowCheckpointStorage;
-  readonly gitRepo: WorkspaceGitRepo;
   readonly getExpectedGeneration: () => number;
-}
-
-interface ActiveLineReceipts {
-  readonly receipts: Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }>;
-  readonly rewoundSafePointCommit?: string;
 }
 
 function toSerializableSnapshot<TContext>(
@@ -62,47 +51,6 @@ function toSerializableSnapshot<TContext>(
     ...(snapshot.metadata !== undefined ? { metadata: { ...snapshot.metadata } } : {}),
     ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
   };
-}
-
-/**
- * Walk backwards along the active `refs/aamf/runs/<id>/integration` commit chain
- * from `tipCommit` until the root commit or the most recent `kind: 'rewind'`
- * commit, returning receipts strictly in chronological order.
- */
-export async function collectActiveLineReceipts(
-  gitRepo: WorkspaceGitRepo,
-): Promise<ActiveLineReceipts> {
-  const tip = await gitRepo.getRef(gitRepo.integrationRef);
-  if (!tip) {
-    return { receipts: [] };
-  }
-
-  const collected: Array<{ readonly commitOid: string; readonly receipt: PromotionReceipt }> = [];
-  let rewoundSafePointCommit: string | undefined;
-  let current: string | undefined = tip;
-  const visited = new Set<string>();
-
-  while (current && !visited.has(current)) {
-    visited.add(current);
-    let receipt: PromotionReceipt;
-    try {
-      receipt = await gitRepo.readReceipt(current);
-    } catch {
-      break;
-    }
-
-    if (receipt.kind === 'rewind') {
-      rewoundSafePointCommit = receipt.prerequisiteReceipts[0];
-      break;
-    }
-
-    collected.push({ commitOid: current, receipt });
-    const parents = await gitRepo.getCommitParents(current);
-    current = parents[0];
-  }
-
-  collected.reverse();
-  return { receipts: collected, rewoundSafePointCommit };
 }
 
 export class LedgerCheckpointAdapter<TContext = Record<string, unknown>>

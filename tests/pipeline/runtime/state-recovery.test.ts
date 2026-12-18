@@ -1,8 +1,6 @@
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,7 +14,6 @@ import type { SourceIndexResult } from '../../../src/analysis/index.js';
 import { GitWorkspaceRepo, RunLedger, RunLockSet } from '../../../src/workspace/index.js';
 
 const dirs: string[] = [];
-const exec = promisify(execFile);
 let sequence = 0;
 async function harness() {
   const root = join(process.cwd(), '.audit-state-tests', `runtime-${process.pid}-${sequence++}`);
@@ -46,51 +43,68 @@ describe('runtime state recovery', () => {
     ledger.close();
   });
 
-  it('resumes real Git legacy dotted run and unit refs without orphaning them', async () => {
+  it('journals exports without changing migration state, even if confirmation fails', async () => {
     const h = await harness();
-    const runId = 'sample.run';
-    const unitId = 'unit.core';
-    const git = async (args: string[], input?: string) => {
-      const child = exec('git', ['-C', h.target, ...args], { encoding: 'utf8', env: {
-        ...process.env, GIT_AUTHOR_NAME: 'Legacy', GIT_AUTHOR_EMAIL: 'legacy@example.com',
-        GIT_COMMITTER_NAME: 'Legacy', GIT_COMMITTER_EMAIL: 'legacy@example.com',
-      } });
-      if (input !== undefined) child.child.stdin?.end(input);
-      return (await child).stdout.trim();
-    };
-    await git(['init', '--quiet']);
-    const tree = await git(['mktree'], '');
-    const receipt = { version: 1, opId: `init-${runId}`, runId, generation: 0, planHash: 'legacy-plan', kind: 'stage',
-      expectedParentCommit: '0'.repeat(40), resultTreeOid: tree, prerequisiteReceipts: [], authoredDelta: { added: [], modified: [], deleted: [] },
-      wiringPaths: [], gateEvidence: [], timestamp: '2026-01-01T00:00:00.000Z' };
-    const commit = await git(['commit-tree', tree], `aamf: init integration\n\n---AAMF-RECEIPT-BEGIN---\n${JSON.stringify(receipt)}\n---AAMF-RECEIPT-END---\n`);
-    const integration = `refs/aamf/runs/${runId}/integration`;
-    const unitRef = `refs/aamf/runs/${runId}/units/${unitId}`;
-    const certRef = `refs/aamf/runs/${runId}/certs/${unitId}`;
-    const versionRef = `refs/aamf/runs/${runId}/unit-versions/${unitId}/v1`;
-    for (const ref of [integration, unitRef, certRef, versionRef]) await git(['update-ref', ref, commit]);
-    const ledger = new RunLedger(join(h.state, 'run.db'));
-    ledger.initRun({ runId, planHash: 'legacy-plan', activeCommit: commit });
-    ledger.recordUnitCertificate(0, { unitId, generation: 0, planHash: 'legacy-plan', treeOid: tree, commitOid: commit,
-      status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {}, checks: [], certifiedAt: receipt.timestamp });
-    ledger.close();
-
-    const runtime = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, recipe: {
-      id: 'legacy-resume', description: 'legacy resume', buildFlow: () => defineFlow<PipelineContext>('legacy-resume', [
+    let exportWritesBeforeFailure = Infinity;
+    const runtime = new AamfRuntime(h.spec, { runId: 'export-head', enableTargetIndex: false, ledger: {
+      onWrite: ({ phase, authority }) => {
+        if (phase === 'beforeCommit' && authority === 'export' && --exportWritesBeforeFailure === 0) {
+          throw new Error('injected export journal failure');
+        }
+      },
+    }, recipe: {
+      id: 'export-head', description: 'export', buildFlow: () => defineFlow<PipelineContext>('export-head', [
         step<PipelineContext>({ id: 'noop', run: async () => undefined }),
       ]),
     } });
-    const resumed = await runtime.resume();
-    expect(resumed.runId).toBe(runId);
-    for (const ref of [integration, unitRef, certRef, versionRef]) expect(await git(['rev-parse', '--verify', ref])).toBe(commit);
-    const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
-    expect(repo.integrationRef).toBe(integration);
-    expect(repo.unitRef(unitId)).toBe(unitRef);
-    expect(repo.unitVersionRef(unitId, 1)).toBe(versionRef);
-    expect(repo.unitWipRef(unitId, 0)).toContain(`refs/aamf/runs/${runId}/gen-0/unit-wip/`);
-    expect(await repo.getTipCommit()).toBe(commit);
-    expect(await repo.getUnitTip(unitId)).toBe(commit);
-    expect((await repo.readReceipt(commit)).runId).toBe(runId);
+    await runtime.run();
+    const snapshot = () => {
+      const reader = new RunLedger(join(h.state, 'run.db'), { readOnly: true });
+      try {
+        return {
+          state: { meta: reader.getRunMeta(), owner: reader.getOwnerSessionId(),
+            pins: reader.listObjectPins(), receipts: reader.getCommittedReceipts(), sessions: reader.listSessions() },
+          exports: reader.listExports(),
+        };
+      } finally {
+        reader.close();
+      }
+    };
+    const before = snapshot();
+    const head = before.state.meta!.activeCommit;
+    const branch = 'refs/heads/x';
+
+    const first = await runtime.export('head', { ref: branch });
+    expect(first).toMatchObject({ source: 'head', ref: branch, commitOid: head, changed: true });
+    const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId: 'export-head', autoInit: false });
+    expect(await repo.getRef('refs/heads/x')).toBe(head);
+
+    const again = await runtime.export('head', { ref: branch, expectedOld: head });
+    expect(again).toMatchObject({ commitOid: head, changed: false });
+    expect(await repo.getRef(branch)).toBe(head);
+    const absentBranch = 'refs/heads/absent';
+    await expect(runtime.export('head', { ref: absentBranch, expectedOld: head })).rejects.toThrow(/Export conflict/);
+    exportWritesBeforeFailure = 1;
+    await expect(runtime.export('head', { ref: absentBranch })).rejects.toThrow(/injected export journal failure/);
+    expect(await repo.getRef(absentBranch)).toBeUndefined();
+
+    const interruptedBranch = 'refs/heads/unconfirmed';
+    exportWritesBeforeFailure = 2;
+    await expect(runtime.export('head', { ref: interruptedBranch })).rejects.toThrow(/Git export.*succeeded.*could not confirm/);
+    expect(await repo.getRef(interruptedBranch)).toBe(head);
+    expect(snapshot().exports.at(-1)?.confirmation).toBeUndefined();
+    await expect(runtime.export('head', { ref: interruptedBranch })).resolves.toMatchObject({ changed: false });
+
+    const after = snapshot();
+    expect(after.state).toEqual(before.state);
+    expect(after.exports).toMatchObject([
+      { source: 'head', ref: branch, generation: 0, commitOid: head, confirmation: { changed: true } },
+      { ref: branch, expectedOld: head, confirmation: { changed: false, previous: head } },
+      { ref: absentBranch, expectedOld: head },
+      { ref: interruptedBranch },
+      { ref: interruptedBranch, confirmation: { changed: false, previous: head } },
+    ]);
+    expect(after.exports.slice(2, 4).map(record => record.confirmation)).toEqual([undefined, undefined]);
   });
 
   it('restores completed stage outputs and cache key from durable checkpoints', async () => {
@@ -189,7 +203,6 @@ describe('runtime state recovery', () => {
     const runId = 'durable-stage2-only';
     const planHash = 'durable-plan-hash-001';
     const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
-    const init = await repo.initIntegration({ planHash });
 
     const plan: FrozenPlan = {
       planHash,
@@ -217,7 +230,7 @@ describe('runtime state recovery', () => {
     };
 
     const ledger = new RunLedger(join(h.state, 'run.db'));
-    ledger.initRun({ runId, planHash, activeCommit: init.commitOid });
+    const init = await repo.initRun(ledger, { planHash });
     ledger.bindFrozenPlan(0, plan, 'fake-fp');
 
     const stage1Output = {
@@ -407,9 +420,8 @@ describe('runtime state recovery', () => {
       const h = await harness();
       const runId = 'corrupt-proposal';
       const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
-      const init = await repo.initIntegration({ planHash: 'h2' });
       const ledger = new RunLedger(join(h.state, 'run.db'));
-      ledger.initRun({ runId, planHash: 'h2', activeCommit: init.commitOid });
+      await repo.initRun(ledger, { planHash: 'h2' });
       ledger.close();
 
       await mkdir(join(h.state, 'plan'), { recursive: true });
@@ -424,9 +436,8 @@ describe('runtime state recovery', () => {
       const runId = 'conflicting-plan-hash';
       const flowId = 'conflict-flow';
       const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
-      const init = await repo.initIntegration({ planHash: 'hash-durable' });
       const ledger = new RunLedger(join(h.state, 'run.db'));
-      ledger.initRun({ runId, planHash: 'hash-durable', activeCommit: init.commitOid });
+      const init = await repo.initRun(ledger, { planHash: 'hash-durable' });
       const now = new Date().toISOString();
       const durableStage2 = {
         safePointCommit: init.commitOid,
@@ -473,9 +484,8 @@ describe('runtime state recovery', () => {
       const runId = 'corrupt-stage-output';
       const flowId = 'corrupt-stage-flow';
       const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
-      const init = await repo.initIntegration({ planHash: 'h4' });
       const ledger = new RunLedger(join(h.state, 'run.db'));
-      ledger.initRun({ runId, planHash: 'h4', activeCommit: init.commitOid });
+      await repo.initRun(ledger, { planHash: 'h4' });
       ledger.close();
 
       const rawDb = new DatabaseSync(join(h.state, 'run.db'));
@@ -492,9 +502,8 @@ describe('runtime state recovery', () => {
     const fixture = async (runId: string, pin: { readonly stage0?: string; readonly binding?: string }) => {
       const h = await harness();
       const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
-      const init = await repo.initIntegration({ planHash: 'run-plan' });
       const ledger = new RunLedger(join(h.state, 'run.db'));
-      ledger.initRun({ runId, planHash: 'run-plan', activeCommit: init.commitOid });
+      const init = await repo.initRun(ledger, { planHash: 'run-plan' });
       if (pin.binding) ledger.bindFrozenPlan(0, plan, pin.binding);
       if (pin.stage0) {
         const stage0 = { safePointCommit: init.commitOid, safePointTree: init.treeOid, fingerprint: pin.stage0, obligationsSeeded: 0 };
