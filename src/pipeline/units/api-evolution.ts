@@ -133,7 +133,6 @@ export class ApiEvolutionCoordinator {
 
       for (let outerAttempt = 1; outerAttempt <= maxOuterCompatRetries; outerAttempt++) {
         const existingRow = this.ctx.ledger.getUnit(targetUnit.id);
-        const nextVersion = await this.ctx.gitRepo.nextUnitVersion(targetUnit.id, existingRow?.unitVersion);
 
         const baseCommit = await this.ctx.gitRepo.getTipCommit();
         const baseTreeOid = await this.ctx.gitRepo.getCommitTree(baseCommit);
@@ -154,7 +153,7 @@ export class ApiEvolutionCoordinator {
         );
 
         const lease = await this.ctx.worktreePool.acquire(baseCommit, {
-          leaseId: `api-evo-${targetUnit.id}-v${nextVersion}-${randomUUID().slice(0, 6)}`,
+          leaseId: `api-evo-${targetUnit.id}-${randomUUID().slice(0, 6)}`,
           cacheSeed: this.ctx.languagePack.cacheSeed,
           cacheKey: this.ctx.cacheKey,
         });
@@ -313,7 +312,7 @@ export class ApiEvolutionCoordinator {
           // Step (d) vs Step (e): Fast Path vs. Scoped Co-Evolution Path
           let evolutionPath: 'fast' | 'co-evolution' = 'fast';
           const ownedUnitPaths = [targetUnit.targetPath];
-          const additionalUnitRefUpdates: Array<{ readonly unitId: string; readonly version: number }> = [];
+          const additionalUnitRefUpdates: Array<{ readonly unitId: string }> = [];
 
           if (brokenDependents.length > 0) {
             evolutionPath = 'co-evolution';
@@ -439,8 +438,7 @@ export class ApiEvolutionCoordinator {
             }
 
             for (const broken of brokenDependents) {
-              const nextDepVer = await this.ctx.gitRepo.nextUnitVersion(broken.id, this.ctx.ledger.getUnit(broken.id)?.unitVersion);
-              additionalUnitRefUpdates.push({ unitId: broken.id, version: nextDepVer });
+              additionalUnitRefUpdates.push({ unitId: broken.id });
             }
           }
 
@@ -452,7 +450,6 @@ export class ApiEvolutionCoordinator {
           );
 
           const brokenIdSet = new Set(brokenDependents.map((d) => d.id));
-          const versionByBrokenId = new Map(additionalUnitRefUpdates.map((u) => [u.unitId, u.version]));
 
           const verifiedCandidate = certifyCandidate(
             authoredCandidate(asTreeOid(candidateTreeOid), asTreeOid(baseTreeOid)),
@@ -480,14 +477,13 @@ export class ApiEvolutionCoordinator {
             planHash: runPlanHash,
             kind: 'api-evolution',
             unitId: targetUnit.id,
-            unitVersion: nextVersion,
             baseCommit,
             candidate: verifiedCandidate,
             ownedUnitPaths,
             pinnedDependencyVersions: pinnedUpstreams,
             additionalUnitRefUpdates,
             cacheKey: this.ctx.cacheKey,
-            subject: `aamf: api-evolution ${targetUnit.id}@v${nextVersion} (${evolutionPath})`,
+            subject: evolutionPath,
             getCurrentUpstreamTips: async () => {
               const tips: Record<string, string> = {};
               for (const depId of targetUnit.dependsOn) {
@@ -516,9 +512,9 @@ export class ApiEvolutionCoordinator {
               }
               return { ok: true };
             },
-            buildUnitMeta: ({ dependencyVersions }) => ({
+            buildUnitMeta: ({ dependencyVersions, unitVersion }) => ({
               status: existingRow?.cert?.status ?? 'certified',
-              unitVersion: nextVersion,
+              unitVersion,
               dependencyVersions: { ...dependencyVersions },
               ...(existingRow?.cert?.profileFingerprint !== undefined
                 ? { profileFingerprint: existingRow.cert.profileFingerprint }
@@ -535,9 +531,6 @@ export class ApiEvolutionCoordinator {
               upgradedDependents: activeDependents.map((d) => ({
                 unitId: d.id,
                 coEvolved: brokenIdSet.has(d.id),
-                ...(brokenIdSet.has(d.id)
-                  ? { unitVersion: versionByBrokenId.get(d.id) ?? 2 }
-                  : {}),
               })),
             }),
           });
@@ -560,7 +553,8 @@ export class ApiEvolutionCoordinator {
             };
           }
 
-          const publishedVersion = publish.receipt.unitMeta?.unitVersion ?? nextVersion;
+          const publishedVersion = publish.receipt.unitMeta?.unitVersion;
+          if (publishedVersion === undefined) throw new Error(`Missing allocated version for ${targetUnit.id}`);
           this.ctx.logger.info(
             `ApiEvolutionCoordinator evolved "${targetUnit.id}" to v${publishedVersion} (${evolutionPath}, commit=${publish.commitOid.slice(0, 8)}, upgraded=${activeDependents.length}, wipChecked=${wipDependents.length})`,
           );

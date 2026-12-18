@@ -9,6 +9,7 @@ import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 import { buildDiagnosticPack, isBlockingFinding } from '../../../verification/index.js';
 import { formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { publish } from '../../../workspace/publication-gateway.js';
 import type { GateFinding, GateResult, Stage5InvalidFinding } from '../../../spec/contracts.js';
 import {
   hasBehavioralOracleOnTree,
@@ -146,14 +147,16 @@ export async function runInLeaseColdRepair(input: {
 
       if (coldRecheck.passed) {
         const diffs = await ctx.gitRepo.diffTrees(treeOid, snap.treeOid);
-        const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-          generation,
-          planHash: runPlanHash,
-          kind: 'repair',
-          expectedParentCommit: commitOid,
-          resultTreeOid: snap.treeOid,
-          authoredDelta: authoredDeltaFromDiffs(diffs),
-          subject: `aamf: stage5 cold-certify repair attempt ${attempt}`,
+        const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+          type: 'verified', verification: { ...coldRecheck, treeOid: snap.treeOid }, request: {
+            generation,
+            planHash: runPlanHash,
+            kind: 'repair',
+            expectedParentCommit: commitOid,
+            resultTreeOid: snap.treeOid,
+            authoredDelta: authoredDeltaFromDiffs(diffs),
+            subject: `aamf: stage5 cold-certify repair attempt ${attempt}`,
+          },
         });
         ctx.logger.info(
           `Stage 5 cold-cache repair (${scopeLabel}) passed cold verification and promoted commit ${promoted.commitOid.slice(0, 12)}`,

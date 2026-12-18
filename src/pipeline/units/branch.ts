@@ -1,6 +1,8 @@
 import type { UnitWipState } from '../../spec/contracts.js';
 import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 
+type SaveUnitWip = (input: Omit<Parameters<WorkspaceGitRepo['saveUnitWip']>[0], 'ledger'>) => ReturnType<WorkspaceGitRepo['saveUnitWip']>;
+
 export type UnitCheckpointOverrides = Partial<{ [K in keyof Pick<UnitWipState,
   'forkCommit' | 'forkTreeOid' | 'completedTaskIds' | 'spineDone' | 'integrateDone' |
   'wiringDeltas' | 'dischargedObligationIds' | 'auditedFileBlobs' | 'parallelTestRaceNotes' | 'auditWip'
@@ -16,9 +18,9 @@ export class UnitBranch {
   readonly parallelTestRaceNotes: string[];
   private state: UnitWipState;
 
-  constructor(gitRepo: Pick<WorkspaceGitRepo, 'saveUnitWip'>, readonly unitId: string, readonly mode: UnitWipState['mode'], loaded?: { readonly commitOid: string; readonly state: UnitWipState }, initial?: Pick<UnitWipState, 'runId' | 'generation' | 'planHash' | 'forkCommit' | 'forkTreeOid' | 'spineDone'>) {
+  constructor(store: { readonly saveUnitWip: SaveUnitWip }, readonly unitId: string, readonly mode: UnitWipState['mode'], loaded?: { readonly commitOid: string; readonly state: UnitWipState }, initial?: Pick<UnitWipState, 'runId' | 'generation' | 'planHash' | 'forkCommit' | 'forkTreeOid' | 'spineDone'>) {
     if (!loaded && !initial) throw new Error(`Unit branch ${unitId} requires initial WIP identity`);
-    this.checkpoint = new UnitBranchCheckpoint(gitRepo, loaded?.commitOid);
+    this.checkpoint = new UnitBranchCheckpoint(store, loaded?.commitOid);
     this.state = loaded ? { ...loaded.state } : {
       version: 1, unitId, mode, ...initial!, completedTaskIds: [], integrateDone: false, wiringDeltas: [],
       dischargedObligationIds: [], updatedAt: new Date().toISOString(),
@@ -92,11 +94,11 @@ export class UnitBranch {
   }
 }
 
-/** Serializes unit WIP and fences each checkpoint against the previous Git ref. */
+/** Fences each checkpoint against the previous committed WIP row. */
 export class UnitBranchCheckpoint {
   private refCommit?: string;
 
-  constructor(private readonly gitRepo: Pick<WorkspaceGitRepo, 'saveUnitWip'>, initialCommit?: string) {
+  constructor(private readonly store: { readonly saveUnitWip: SaveUnitWip }, initialCommit?: string) {
     this.refCommit = initialCommit;
   }
 
@@ -117,7 +119,7 @@ export class UnitBranchCheckpoint {
     if (overrides?.dischargedObligationIds) merged.dischargedObligationIds = [...overrides.dischargedObligationIds];
     if (overrides?.parallelTestRaceNotes) merged.parallelTestRaceNotes = [...overrides.parallelTestRaceNotes];
     if (overrides?.auditedFileBlobs) merged.auditedFileBlobs = { ...overrides.auditedFileBlobs };
-    const saved = await this.gitRepo.saveUnitWip({
+    const saved = await this.store.saveUnitWip({
       state: merged, treeOid, expectedOldCommit: this.refCommit ?? '', subject,
     });
     this.refCommit = saved.commitOid;

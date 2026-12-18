@@ -31,7 +31,7 @@ import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
 import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
 
 async function cleanupPublishedUnitWip(ctx: PipelineContext, unitId: string, generation: number): Promise<void> {
-  const wip = await ctx.gitRepo.loadUnitWip(unitId, { generation, planHash: ctx.getRunPlanHash() });
+  const wip = await ctx.gitRepo.loadUnitWip(unitId, { generation, planHash: ctx.getRunPlanHash() }, ctx.ledger);
   if (!wip) return;
   const operationId = `unit-publish:${createHash('sha256').update(JSON.stringify([ctx.runId, generation, unitId, wip.treeOid])).digest('hex')}`;
   const matches = (receipt: PromotionReceipt): boolean => receipt.kind === 'unit-publish' && receipt.unitId === unitId
@@ -55,7 +55,7 @@ async function cleanupPublishedUnitWip(ctx: PipelineContext, unitId: string, gen
       return;
     }
   }
-  if (published) await ctx.gitRepo.clearUnitWip(unitId, generation, wip.commitOid);
+  if (published) await ctx.gitRepo.clearUnitWip(unitId, generation, ctx.ledger, wip.commitOid);
 }
 
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {
@@ -160,28 +160,28 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
       const refCommit = await ctx.gitRepo.getUnitTip(unit.id);
       if (refCommit || row.certCommit) {
         await cleanupPublishedUnitWip(ctx, unit.id, ctx.getGeneration());
-        // Ensure source-file obligations are discharged on resume (e.g. crash right after Git CAS)
+        const cert = row.cert;
+        // All recovered obligation updates for this certificate land together.
         const unitSources = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
-        for (const ob of ctx.obligationLedger.list({ status: 'open' })) {
+        ctx.obligationLedger.edit(ctx.getGeneration(), draft => {
+        for (const ob of draft.list({ status: 'open' })) {
           if (ob.kind === 'source-file' && (ob.unitId === unit.id || unitSources.has(normalizeSourcePath(ob.subject)))) {
-            const updated = ctx.obligationLedger.discharge(ob.id, {
+            draft.discharge(ob.id, {
               kind: 'unit-certificate',
-              treeOid: row.cert.treeOid,
+              treeOid: cert.treeOid,
               unitId: unit.id,
-              unitVersion: row.cert.unitVersion,
-              certCommitOid: row.cert.commitOid,
-              evidenceClass: row.cert.evidenceClass,
-              status: row.cert.status,
-              summary: `Recovered unit "${unit.id}@v${row.cert.unitVersion}" (${row.cert.status}) from authoritative certificate`,
+              unitVersion: cert.unitVersion,
+              certCommitOid: cert.commitOid,
+              evidenceClass: cert.evidenceClass,
+              status: cert.status,
+              summary: `Recovered unit "${unit.id}@v${cert.unitVersion}" (${cert.status}) from authoritative certificate`,
             });
-            ctx.ledger.upsertObligation(ctx.getGeneration(), updated);
           }
         }
-        // Mirror any provisional openAuditDebt into in-memory ObligationLedger if missing
-        for (const debt of row.cert.openAuditDebt ?? []) {
+        for (const debt of cert.openAuditDebt ?? []) {
           const obId = `audit-debt:${unit.id}:${debt.id}`;
-          if (ctx.obligationLedger.get(obId)) continue;
-          const seeded = ctx.obligationLedger.seed([
+          if (draft.get(obId)) continue;
+          draft.seed([
             {
               id: obId,
               kind: 'audit-debt',
@@ -189,8 +189,8 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
               unitId: unit.id,
             },
           ]);
-          for (const rec of seeded) ctx.ledger.upsertObligation(ctx.getGeneration(), rec);
         }
+        });
         preCompletedUnitIds.add(unit.id);
         certifiedUnitsMap.set(unit.id, row.cert);
       }
@@ -213,7 +213,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
   const unitModeOverrides = new Map<string, UnitExecutionMode>();
   for (const unit of effectivePlan.units) {
     if (preCompletedUnitIds.has(unit.id)) continue;
-    const rawWip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash: runPlanHash });
+    const rawWip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash: runPlanHash }, ctx.ledger);
     const unitTaskIdSet = taskIdsByUnit.get(unit.id) ?? new Set<string>();
     if (rawWip && rawWip.state.completedTaskIds.every((id) => unitTaskIdSet.has(id))) {
       preloadedWipByUnit.set(unit.id, rawWip);

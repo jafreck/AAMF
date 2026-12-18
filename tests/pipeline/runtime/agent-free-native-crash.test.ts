@@ -77,7 +77,8 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
         expect(mid.integrated).toHaveLength(boundary === 'unit.after-git-cas' ? 0 : 1);
         break;
       case 'unit.after-task-wip': {
-        const wip = await git.loadUnitWip('core', { generation: mid.meta.generation, planHash: mid.meta.planHash });
+        const generation = mid.meta.generation;
+        const wip = readLedger(stateDir, ledger => ledger.getUnitWip('core', generation));
         expect(wip).toMatchObject({ commitOid: cut.commitOid, state: { completedTaskIds: [expect.any(String)] } });
         expect(mid.integrated).toHaveLength(0);
         break;

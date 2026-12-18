@@ -7,6 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import type { LedgerSql } from './sql.js';
+import { STAGE_NODE_IDS } from '../../spec/stage-ids.js';
 import {
   GateFindingSchema,
   Stage4PendingSerialHandoffSchema,
@@ -268,19 +269,29 @@ export function saveFlowSnapshotOp(
   flowId: string,
   snapshot: unknown,
 ): void {
-  if (snapshot && typeof snapshot === 'object' && 'completedExecutionIds' in snapshot && Array.isArray(snapshot.completedExecutionIds)) {
-    const raw = snapshot as { completedExecutionIds: readonly unknown[]; outputs?: unknown; executionOutputs?: unknown };
-    const outputs = raw.outputs && typeof raw.outputs === 'object' ? raw.outputs as Record<string, unknown> : {};
-    const executionOutputs = raw.executionOutputs && typeof raw.executionOutputs === 'object' ? raw.executionOutputs as Record<string, unknown> : {};
+  const raw = FlowSnapshotPayloadSchema.parse(snapshot);
+  if (raw.completedExecutionIds) {
+    const outputs = { ...raw.outputs };
+    const executionOutputs = { ...raw.executionOutputs };
     for (const id of raw.completedExecutionIds) {
-      if (typeof id !== 'string' || !id.startsWith(`${flowId}/stage`)) continue;
+      if (!isStageExecution(flowId, id)) continue;
       const stage = id.slice(flowId.length + 1);
-      const value = outputs[stage] ?? executionOutputs[id] ?? outputs[id];
-      if (value === undefined) continue;
+      const value = executionOutputs[id] ?? outputs[stage];
+      if (value === undefined) throw new Error(`Missing output for completed stage ${id}`);
       db.prepare(`INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)
-        ON CONFLICT(flow_id, stage_id) DO UPDATE SET generation = excluded.generation, output_json = excluded.output_json`)
+        ON CONFLICT(flow_id, stage_id) DO UPDATE SET generation = excluded.generation, output_json = excluded.output_json
+        WHERE stage_outputs.generation != excluded.generation OR stage_outputs.output_json != excluded.output_json`)
         .run(flowId, stage, expectedGeneration, stringifyStructuredFacts(value));
+      delete outputs[stage];
+      delete executionOutputs[id];
     }
+    // Cadre will retain outputs for invalidated executions unless the adapter strips them.
+    for (const stage of Object.keys(outputs)) if (isStageExecution(flowId, `${flowId}/${stage}`)) delete outputs[stage];
+    for (const id of Object.keys(executionOutputs)) {
+      if (isStageExecution(flowId, id)) delete executionOutputs[id];
+    }
+    raw.outputs = outputs;
+    raw.executionOutputs = executionOutputs;
   }
   db.prepare(
     `INSERT INTO flow_snapshots (flow_id, generation, snapshot_json, updated_at)
@@ -289,7 +300,7 @@ export function saveFlowSnapshotOp(
        generation = excluded.generation,
        snapshot_json = excluded.snapshot_json,
        updated_at = excluded.updated_at`,
-  ).run(flowId, expectedGeneration, stringifyStructuredFacts(snapshot), new Date().toISOString());
+  ).run(flowId, expectedGeneration, stringifyStructuredFacts(raw), new Date().toISOString());
 }
 
 export function deleteFlowSnapshotOp(db: LedgerSql, flowId: string): void {
@@ -352,31 +363,38 @@ export function getStageOutputsMap(db: LedgerSql, flowId: string, generation: nu
   }));
 }
 
+function isStageExecution(flowId: string, id: string): boolean {
+  return id.startsWith(`${flowId}/`) && Object.values(STAGE_NODE_IDS).some(stage => id === `${flowId}/${stage}`);
+}
+
 export function getFlowSnapshotRow(
   db: LedgerSql,
   flowId: string,
-  onWarn?: (message: string) => void,
 ): FlowSnapshotRow | undefined {
   const row = db
     .prepare('SELECT flow_id, generation, snapshot_json, updated_at FROM flow_snapshots WHERE flow_id = ?')
     .get(flowId) as RawRow | undefined;
   if (!row) return undefined;
-  let snapshot: unknown;
-  try {
-    snapshot = parseJsonWithSchema(
-      str(row['snapshot_json']),
-      FlowSnapshotPayloadSchema,
-      `flow_snapshots.snapshot_json (${flowId})`,
-    );
-  } catch (err) {
-    onWarn?.(
-      `Failed to parse flow_snapshots JSON for flow "${flowId}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return undefined;
+  const snapshot = parseJsonWithSchema(str(row['snapshot_json']), FlowSnapshotPayloadSchema, `flow_snapshots.snapshot_json (${flowId})`);
+  if (snapshot.flowId !== undefined && snapshot.flowId !== flowId) {
+    throw new Error(`Checkpoint row ${flowId} contains cursor for ${snapshot.flowId}`);
+  }
+  const generation = num(row['generation']);
+  const stageIds = snapshot.completedExecutionIds?.filter(id => isStageExecution(flowId, id)) ?? [];
+  if (stageIds.length > 0) {
+    const stageOutputs = getStageOutputsMap(db, flowId, generation);
+    snapshot.outputs ??= {};
+    snapshot.executionOutputs ??= {};
+    for (const id of stageIds) {
+      const stage = id.slice(flowId.length + 1);
+      if (stageOutputs[stage] === undefined) throw new Error(`Missing durable output for completed stage ${id}`);
+      snapshot.outputs[stage] = stageOutputs[stage];
+      snapshot.executionOutputs[id] = stageOutputs[stage];
+    }
   }
   return {
     flowId: str(row['flow_id']),
-    generation: num(row['generation']),
+    generation,
     snapshot,
     updatedAt: str(row['updated_at']),
   };
@@ -386,7 +404,6 @@ export function loadStage4PendingHandoffRow(
   db: LedgerSql,
   generation: number,
   scopeLabel: string,
-  onWarn?: (message: string) => void,
 ): Stage4PendingSerialHandoff | undefined {
   const row = db
     .prepare(
@@ -396,18 +413,15 @@ export function loadStage4PendingHandoffRow(
     )
     .get(scopeLabel, generation) as RawRow | undefined;
   if (!row) return undefined;
-  try {
-    return parseJsonWithSchema(
-      str(row['handoff_json']),
-      Stage4PendingSerialHandoffSchema,
-      `stage4_pending_handoffs.handoff_json (${scopeLabel})`,
-    );
-  } catch (err) {
-    onWarn?.(
-      `Failed to parse stage4_pending_handoffs JSON for scope "${scopeLabel}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return undefined;
+  const handoff = parseJsonWithSchema(
+    str(row['handoff_json']),
+    Stage4PendingSerialHandoffSchema,
+    `stage4_pending_handoffs.handoff_json (${scopeLabel})`,
+  );
+  if (handoff.scopeLabel !== scopeLabel || handoff.generation !== generation) {
+    throw new Error(`Handoff identity mismatch for ${scopeLabel} in generation ${generation}`);
   }
+  return handoff;
 }
 
 export function getLatestFlowStatusRow(db: LedgerSql, generation?: number): FlowStatusSummary | undefined {

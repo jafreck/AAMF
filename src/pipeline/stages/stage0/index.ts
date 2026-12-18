@@ -30,8 +30,7 @@ function registerLoopbackMcpPort(sandbox: PipelineContext['sandbox'], mcpUrl: st
 /**
  * Execute Stage 0:
  * 1. Runs strict SCIP-only `SourceIndexService` (or uses injected service).
- * 2. Seeds Stage 0 `ObligationLedger` (source files, build profiles, assets,
- *    entry points) into both in-memory `ObligationLedger` and SQLite `RunLedger`.
+ * 2. Seeds source, build profile, asset and entry point obligations in SQLite.
  * 3. Captures and freezes golden baseline outside agent write grants when
  *    `spec.oracle.captureCommand` is configured, pinning baseline ref in Git.
  * 4. Records restart safe point `init` (`refs/aamf/runs/<id>/safe/init`).
@@ -74,28 +73,13 @@ export async function runStage0(ctx: PipelineContext): Promise<Stage0Output> {
         writeJson(join(analysisDir, 'file-sccs.json'), sourceIndex.fileSccs),
       ]);
 
-      // Seed Stage 0 obligations into ObligationLedger + SQLite RunLedger
-      let seededCount = 0;
-      const persistedIds = new Set(ctx.ledger.listObligations().map((ob) => ob.id));
-      for (const ob of sourceIndex.obligations) {
-        const existing = ctx.obligationLedger.get(ob.id);
-        if (!existing && !persistedIds.has(ob.id)) {
-          ctx.obligationLedger.seed([
-            {
-              id: ob.id,
-              kind: ob.kind,
-              subject: ob.subject,
-              ...(ob.ownerTaskId ? { ownerTaskId: ob.ownerTaskId } : {}),
-              ...(ob.unitId ? { unitId: ob.unitId } : {}),
-            },
-          ]);
-          seededCount += 1;
+      const seededCount = ctx.obligationLedger.edit(generation, draft => {
+        let count = 0;
+        for (const obligation of sourceIndex.obligations) {
+          if (!draft.get(obligation.id)) count += draft.seed([obligation]).length;
         }
-        if (!persistedIds.has(ob.id)) {
-          ctx.ledger.upsertObligation(generation, existing ?? ob);
-          persistedIds.add(ob.id);
-        }
-      }
+        return count;
+      });
 
       // Optional golden baseline capture strictly outside agent write grants
       let oracleBaselineDir: string | undefined;

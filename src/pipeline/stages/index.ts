@@ -1,4 +1,4 @@
-export * from './ids.js';
+export { STAGE_NODE_IDS } from '../../spec/stage-ids.js';
 export * from './stage0/index.js';
 export * from './stage1/index.js';
 export * from './stage2/index.js';

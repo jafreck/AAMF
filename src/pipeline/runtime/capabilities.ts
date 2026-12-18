@@ -23,7 +23,7 @@ import type { LanguagePack } from '../../languages/types.js';
 import type { Logger } from '../../logging/logger.js';
 import type { MigrationPolicy } from '../../policy/index.js';
 import type { FrozenPlan, MigrationSpec } from '../../spec/index.js';
-import type { ObligationLedger, OracleRunner } from '../../verification/index.js';
+import type { ObligationStore, OracleRunner } from '../../verification/index.js';
 import type {
   VerificationContext as BaseVerificationContext,
   VerificationService,
@@ -149,7 +149,7 @@ export interface OracleVerificationContext extends VerificationContext, StateDir
 }
 
 export interface ObligationContext {
-  readonly obligationLedger: ObligationLedger;
+  readonly obligationLedger: ObligationStore;
 }
 
 export interface PlanReadContext {

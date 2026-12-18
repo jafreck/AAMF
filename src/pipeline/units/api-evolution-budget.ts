@@ -179,7 +179,7 @@ export async function loadActiveWipDependents(
   });
   const loaded: LoadedWipDependent[] = [];
   for (const depUnit of nonActiveDependents) {
-    const wip = await ctx.gitRepo.loadUnitWip(depUnit.id, { generation, planHash });
+    const wip = await ctx.gitRepo.loadUnitWip(depUnit.id, { generation, planHash }, ctx.ledger);
     if (!wip) continue;
     if (wip.state.completedTaskIds.length === 0 && !wip.state.spineDone) continue;
     loaded.push({ unit: depUnit, wip });

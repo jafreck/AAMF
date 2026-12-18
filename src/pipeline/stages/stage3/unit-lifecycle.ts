@@ -307,10 +307,11 @@ export async function recoverLoadedUnitWip(
   const policy = getMigrationPolicy(ctx);
   const completedTaskSet = branch.completedTaskIds;
 
-  for (const obId of branch.dischargedObligations) {
-    const ob = ctx.obligationLedger.get(obId);
-    if (ob && ob.status === 'open') {
-      const updated = ctx.obligationLedger.discharge(ob.id, {
+  ctx.obligationLedger.edit(generation, draft => {
+    for (const obId of branch.dischargedObligations) {
+      const ob = draft.get(obId);
+      if (ob?.status !== 'open') continue;
+      draft.discharge(ob.id, {
         kind: 'task-completion',
         treeOid: state.currentUnitTreeOid,
         taskId: ob.ownerTaskId ?? 'wip-recovery',
@@ -318,11 +319,9 @@ export async function recoverLoadedUnitWip(
         provenance: `unit-wip:${loadedWip.commitOid}`,
         summary: `Recovered from unit WIP checkpoint (${loadedWip.commitOid.slice(0, 12)})`,
       });
-      ctx.ledger.upsertObligation(generation, updated);
     }
-  }
+  });
   for (const completedId of completedTaskSet) {
-    ctx.ledger.markTaskWipCompleted(generation, completedId, unit.id, true);
     await bestEffortCleanup(
       `clear attempt ref for recovered task ${completedId}`,
       () => ctx.gitRepo.clearAttemptRef(completedId),

@@ -166,11 +166,13 @@ async function runStage5Impl(
           const provisional = new Set(
             unitCerts.flatMap((cert) => (cert.openAuditDebt ?? []).map((f) => `audit-debt:${cert.unitId}:${f.id}`)),
           );
-          for (const ob of ctx.obligationLedger.list({ kind: 'audit-debt' })) {
-            if (ob.status !== 'open' && (provisional.has(ob.id) || ob.id.startsWith('routed-audit:'))) {
-              ctx.ledger.upsertObligation(generation, ctx.obligationLedger.reopen(ob.id));
+          ctx.obligationLedger.edit(generation, draft => {
+            for (const ob of draft.list({ kind: 'audit-debt' })) {
+              if (ob.status !== 'open' && (provisional.has(ob.id) || ob.id.startsWith('routed-audit:'))) {
+                draft.reopen(ob.id);
+              }
             }
-          }
+          });
 
           const verifiedConvergence = await runStage5AuditConvergenceLoop({
             ctx,

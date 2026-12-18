@@ -437,20 +437,18 @@ export async function finalizeVerifiedTask(input: {
   readonly checkpointTreeOid: string;
 }): Promise<void> {
   const { ctx, generation, unitId, taskId, res, checkpointTreeOid } = input;
-  for (const obId of res.dischargedObligationIds) {
-    const ob = ctx.obligationLedger.get(obId);
-    if (ob && ob.status === 'open') {
-      const updated = ctx.obligationLedger.discharge(ob.id, {
+  ctx.obligationLedger.edit(generation, draft => {
+    for (const obId of res.dischargedObligationIds) {
+      if (draft.get(obId)?.status !== 'open') continue;
+      draft.discharge(obId, {
         kind: 'task-completion',
         treeOid: checkpointTreeOid,
         taskId,
         unitId,
         summary: `Discharged by verified task ${taskId} in unit "${unitId}"`,
       });
-      ctx.ledger.upsertObligation(generation, updated);
     }
-  }
-  ctx.ledger.markTaskWipCompleted(generation, taskId, unitId, true);
+  });
   await bestEffortCleanup(
     `clear attempt ref for task ${taskId}`,
     () => ctx.gitRepo.clearAttemptRef(taskId),

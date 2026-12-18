@@ -51,8 +51,7 @@ import {
 } from './git/receipts.js';
 import {
   beginRecoveryOp,
-  clearAllUnitWipRefsOp,
-  clearUnitWipOp,
+  pruneRetiredUnitWipRefsOp,
   finishRecoveryOp,
   loadUnitWipOp,
   reconcileOp,
@@ -111,7 +110,6 @@ export type WorkspaceGitRepo = Pick<
   | 'setFaultInjector'
   | 'integrationRef'
   | 'safePointRef'
-  | 'unitCertRef'
   | 'unitRef'
   | 'unitVersionRef'
   | 'nextUnitVersion'
@@ -141,7 +139,7 @@ export type WorkspaceGitRepo = Pick<
   | 'saveUnitWip'
   | 'loadUnitWip'
   | 'clearUnitWip'
-  | 'clearAllUnitWipRefs'
+  | 'pruneRetiredUnitWipRefs'
   | 'rewindToSafePoint'
   | 'readReceipt'
   | 'listReceiptsSince'
@@ -204,10 +202,6 @@ export class GitWorkspaceRepo {
 
   safePointRef(name: string): string {
     return refPath(`${this.runRefPrefix}/safe`, name);
-  }
-
-  unitCertRef(unitId: string): string {
-    return refPath(`${this.runRefPrefix}/certs`, unitId);
   }
 
   unitRef(unitId: string): string {
@@ -424,9 +418,10 @@ export class GitWorkspaceRepo {
   }
 
   async saveUnitWip(input: {
+    readonly ledger: RunLedger;
     readonly state: UnitWipState;
     readonly treeOid: string;
-    readonly expectedOldCommit?: string;
+    readonly expectedOldCommit: string;
     readonly parentCommits?: readonly string[];
     readonly subject?: string;
   }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
@@ -436,16 +431,18 @@ export class GitWorkspaceRepo {
   async loadUnitWip(
     unitId: string,
     expected: { readonly generation: number; readonly planHash: string },
+    ledger: RunLedger,
   ): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState } | undefined> {
-    return loadUnitWipOp(this.reconcileHost(), unitId, expected);
+    return loadUnitWipOp(this.reconcileHost(), unitId, expected, ledger);
   }
 
-  async clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): Promise<void> {
-    return clearUnitWipOp(this.reconcileHost(), unitId, generation, expectedOldCommit);
+  clearUnitWip(unitId: string, generation: number, ledger: RunLedger, expectedOldCommit?: string): Promise<void> {
+    ledger.clearUnitWip(unitId, generation, expectedOldCommit);
+    return Promise.resolve();
   }
 
-  async clearAllUnitWipRefs(): Promise<void> {
-    return clearAllUnitWipRefsOp(this.reconcileHost());
+  async pruneRetiredUnitWipRefs(activeGeneration: number): Promise<void> {
+    return pruneRetiredUnitWipRefsOp(this.reconcileHost(), activeGeneration);
   }
 
   async rewindToSafePoint(
@@ -567,7 +564,6 @@ export class GitWorkspaceRepo {
       integrationRef: this.integrationRef,
       faultInjector: this.faultInjector,
       safePointRef: (name) => this.safePointRef(name),
-      unitCertRef: (unitId) => this.unitCertRef(unitId),
       unitRef: (unitId) => this.unitRef(unitId),
       baselineRef: (name) => this.baselineRef(name),
       attemptRef: (taskId) => this.attemptRef(taskId),
@@ -593,7 +589,6 @@ export class GitWorkspaceRepo {
       getCommitParents: (oid) => this.getCommitParents(oid),
       listReceiptsSince: (a, b) => this.listReceiptsSince(a, b),
       listCommitsSince: async (from, to) => (await this.runGit(['rev-list', '--reverse', `${from}..${to}`])).trim().split('\n').filter(Boolean),
-      readCommitMessage: (oid) => this.readCommitMessage(oid),
       promote: (ledger, req) => this.promote(ledger, req),
       recordSafePoint: (ledger, input) => this.recordSafePoint(ledger, input),
       clearAllAttemptRefs: () => this.clearAllAttemptRefs(),

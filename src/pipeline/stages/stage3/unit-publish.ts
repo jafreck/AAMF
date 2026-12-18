@@ -36,7 +36,6 @@ export async function publishCertifiedUnit(
     ctx, plan, unit, generation, runPlanHash, branch, state,
     workspacePackageNames, safeCuts, cutCounter, getUnitLease,
   } = handle;
-  const unitVersion = await ctx.gitRepo.nextUnitVersion(unit.id, ctx.ledger.getUnit(unit.id)?.unitVersion);
   const profileFingerprint = computeProfileFingerprint(ctx);
   const prereqContracts: Record<string, string> = {};
   for (const depId of unit.dependsOn) {
@@ -72,7 +71,6 @@ export async function publishCertifiedUnit(
         planHash: runPlanHash,
         kind: 'unit-publish',
         unitId: unit.id,
-        unitVersion,
         baseCommit: branch.forkCommit,
         candidate: verifiedCandidate,
         ...(historicalAuditGates.length > 0 ? { initialGateResults: historicalAuditGates } : {}),
@@ -80,9 +78,9 @@ export async function publishCertifiedUnit(
         ownedUnitPaths: [unit.targetPath],
         pinnedDependencyVersions: state.pinnedDependencyVersions,
         cacheKey: ctx.cacheKey,
-        subject: `aamf: unit ${unit.id}@v${unitVersion} (${gateOutcome.certStatus})`,
+        subject: gateOutcome.certStatus,
         getCurrentUpstreamTips: () => readUnitDependencyVersions(ctx, unit, branch.forkCommit),
-        buildUnitMeta: ({ dependencyVersions, resultTreeOid }) => ({
+        buildUnitMeta: ({ dependencyVersions, resultTreeOid, unitVersion }) => ({
           status: gateOutcome.certStatus,
           unitVersion,
           dependencyVersions: { ...dependencyVersions },
@@ -182,7 +180,7 @@ export async function publishCertifiedUnit(
 
   await bestEffortCleanup(
     `clear published WIP ref for unit ${unit.id}`,
-    () => ctx.gitRepo.clearUnitWip(unit.id, generation, branch.checkpoint.commit),
+    () => ctx.gitRepo.clearUnitWip(unit.id, generation, ctx.ledger, branch.checkpoint.commit),
     ctx.logger,
   );
 
@@ -196,9 +194,7 @@ export async function publishCertifiedUnit(
     ...(unitMeta?.openAuditDebt ?? []).map(debt => `audit-debt:${unit.id}:${debt.id}`),
   ]);
   for (const id of obligationIds) {
-    const record = ctx.ledger.getObligation(id);
-    if (!record) throw new Error(`Unit "${unit.id}" publication has no committed obligation ${id}`);
-    ctx.obligationLedger.synchronizeCommitted(record);
+    if (!ctx.ledger.getObligation(id)) throw new Error(`Unit "${unit.id}" publication has no committed obligation ${id}`);
   }
   const unitLease = getUnitLease();
   if (ctx.languagePack.cacheSeed && ctx.cacheKey && unitLease?.cacheDir) {
@@ -218,7 +214,7 @@ export async function publishCertifiedUnit(
   }
 
   ctx.logger.info(
-    `Stage 3 published unit "${unit.id}@v${unitVersion}" (${cert.status}, evidence=${cert.evidenceClass}, commit=${publish.commitOid.slice(0, 8)})`,
+    `Stage 3 published unit "${unit.id}@v${cert.unitVersion}" (${cert.status}, evidence=${cert.evidenceClass}, commit=${publish.commitOid.slice(0, 8)})`,
   );
   return cert;
 

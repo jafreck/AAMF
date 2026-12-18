@@ -22,6 +22,7 @@ import { convergenceWaiverOptions, isEditableManifestPath, runWarmDeterministicG
 import { runVerificationInLease } from './helpers.js';
 import { formatFullStage4Diagnostics } from '../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
+import { publish } from '../../workspace/publication-gateway.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
 import { buildRemediationSourceContext, formatRawFindingBlock, MAX_GATE_ERROR_CHARS, type RemediationKind, type RemediationStage } from './repair-planning.js';
 
@@ -78,7 +79,6 @@ export interface RepairPromotionInput {
   readonly subject: string;
   readonly diffs?: readonly TreeDiffEntry[];
   readonly verification: CandidateVerificationResult;
-  readonly recordGates?: boolean;
   readonly repairPackageFiles?: Readonly<Record<string, readonly string[]>>;
 }
 
@@ -98,18 +98,19 @@ export class RepairPromotionCoordinator {
       throw new Error(`Cannot promote repair ${input.operationKey}: verification did not pass on tree ${input.resultTree}`);
     }
     const diffs = input.diffs ?? await this.ctx.gitRepo.diffTrees(input.baseTree, input.resultTree);
-    const promoted = await this.ctx.gitRepo.promote(this.ctx.ledger, {
-      // Aborted SQLite intents retain their IDs; a retry shares the logical key, not the intent ID.
-      opId: `${input.operationKey}:attempt:${randomUUID()}`,
-      generation: this.ctx.getGeneration(),
-      planHash: this.ctx.getRunPlanHash(),
-      kind: 'repair',
-      expectedParentCommit: input.baseCommit,
-      resultTreeOid: input.resultTree,
-      authoredDelta: authoredDeltaFromDiffs(diffs),
-      ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
-      ...(input.recordGates ? { gateEvidence: [...input.verification.results] } : {}),
-      subject: input.subject,
+    const promoted = await publish(this.ctx.gitRepo, this.ctx.ledger, {
+      type: 'verified', verification: input.verification, request: {
+        // Aborted SQLite intents retain their IDs; a retry shares the logical key, not the intent ID.
+        opId: `${input.operationKey}:attempt:${randomUUID()}`,
+        generation: this.ctx.getGeneration(),
+        planHash: this.ctx.getRunPlanHash(),
+        kind: 'repair',
+        expectedParentCommit: input.baseCommit,
+        resultTreeOid: input.resultTree,
+        authoredDelta: authoredDeltaFromDiffs(diffs),
+        ...(input.repairPackageFiles ? { repairPackageFiles: input.repairPackageFiles } : {}),
+        subject: input.subject,
+      },
     });
     return { commitOid: promoted.commitOid, treeOid: promoted.treeOid, modifiedFiles: diffs.map((d) => d.path) };
   }

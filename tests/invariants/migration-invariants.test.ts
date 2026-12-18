@@ -302,7 +302,6 @@ describe('8 core migration invariants', () => {
         generation: 1,
         planHash: 'plan-inv3',
         unitId: 'core',
-        unitVersion: 1,
         baseCommit: init.commitOid,
         candidate: gen1Verified,
         ownedUnitPaths: ['packages/core'],

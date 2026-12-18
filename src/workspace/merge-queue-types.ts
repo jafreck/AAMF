@@ -134,19 +134,19 @@ interface UnitBranchMergeCandidateBase {
   readonly planHash: string;
   readonly kind?: 'unit-publish' | 'api-evolution';
   readonly unitId: UnitId | string;
-  readonly unitVersion: number;
   readonly baseCommit: string;
   readonly ownedUnitPaths: readonly string[];
   readonly pinnedDependencyVersions: Readonly<Record<string, string>>;
   readonly getCurrentUpstreamTips: () => Promise<Readonly<Record<string, string>>>;
   readonly reverifyAfterRebase?: (ctx: UnitRebaseVerifyContext) => Promise<UnitRebaseVerifyResult>;
   readonly prepareComposedTree?: (ctx: ComposedTreePreparation) => Promise<UnitRebaseVerifyResult | undefined>;
-  readonly additionalUnitRefUpdates?: readonly { readonly unitId: string; readonly version: number }[];
+  readonly additionalUnitRefUpdates?: readonly { readonly unitId: string }[];
   readonly validateBeforePublication?: () => void | PublicationValidation | Promise<void | PublicationValidation>;
   readonly validateUnderWriterLock?: () => PublicationValidation | Promise<PublicationValidation>;
   readonly buildUnitMeta?: (ctx: {
     readonly dependencyVersions: Readonly<Record<string, string>>;
     readonly resultTreeOid: string;
+    readonly unitVersion: number;
   }) => ReceiptUnitMetadata;
   readonly initialGateResults?: readonly GateResult[];
   readonly allowProvisionalAuditDebt?: boolean;

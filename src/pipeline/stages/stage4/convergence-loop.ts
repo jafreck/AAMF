@@ -21,6 +21,7 @@ import type {
 import { ensureDir } from '../../../util/fs.js';
 import { buildDiagnosticPack, type DiagnosticPack } from '../../../verification/index.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { publish } from '../../../workspace/publication-gateway.js';
 import {
   evaluateFailureSignatureProgress,
   isOracleGateRow,
@@ -247,14 +248,16 @@ async function runStage4SerialRepair(
         if (snap.treeOid !== activeTree) {
           holder.flowState = { ...holder.flowState, consecutiveZeroEditRounds: 0 };
           const diffs = await ctx.gitRepo.diffTrees(activeTree, snap.treeOid);
-          const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-            generation,
-            planHash: runPlanHash,
-            kind: 'repair',
-            expectedParentCommit: activeCommit,
-            resultTreeOid: snap.treeOid,
-            authoredDelta: authoredDeltaFromDiffs(diffs),
-            subject: `aamf: stage4 repair attempt ${globalRound}`,
+          const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+            type: 'administrative', purpose: 'repair-input', request: {
+              generation,
+              planHash: runPlanHash,
+              kind: 'repair',
+              expectedParentCommit: activeCommit,
+              resultTreeOid: snap.treeOid,
+              authoredDelta: authoredDeltaFromDiffs(diffs),
+              subject: `aamf: stage4 repair attempt ${globalRound}`,
+            },
           });
           activeCommit = promoted.commitOid;
           activeTree = promoted.treeOid;

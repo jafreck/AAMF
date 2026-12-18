@@ -24,6 +24,7 @@ import {
 } from '../../../verification/index.js';
 import { formatFullStage4Diagnostics } from '../../../verification/workspace/diagnostics.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { publish } from '../../../workspace/publication-gateway.js';
 import {
   hasBehavioralOracleOnTree,
   hasColdCertificationOnTree,
@@ -138,14 +139,16 @@ async function runFinalizationRoleImpl(
           continue;
         }
         const diffs = await ctx.gitRepo.diffTrees(baseTree, nextTree);
-        const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-          generation,
-          planHash: runPlanHash,
-          kind: 'stage',
-          expectedParentCommit: baseCommit,
-          resultTreeOid: nextTree,
-          authoredDelta: authoredDeltaFromDiffs(diffs),
-          subject: `aamf: stage5 ${role}`,
+        const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+          type: 'administrative', purpose: 'stage-input', request: {
+            generation,
+            planHash: runPlanHash,
+            kind: 'stage',
+            expectedParentCommit: baseCommit,
+            resultTreeOid: nextTree,
+            authoredDelta: authoredDeltaFromDiffs(diffs),
+            subject: `aamf: stage5 ${role}`,
+          },
         });
         activeCommit = promoted.commitOid;
         activeTree = promoted.treeOid;
@@ -252,14 +255,16 @@ async function runFinalizationRoleImpl(
         throw new Error(`Stage 5 post-${role} repair violated manifest policy: ${message}`);
       }
       const diffs = await ctx.gitRepo.diffTrees(activeTree, snap.treeOid);
-      const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-        generation,
-        planHash: runPlanHash,
-        kind: 'repair',
-        expectedParentCommit: activeCommit,
-        resultTreeOid: snap.treeOid,
-        authoredDelta: authoredDeltaFromDiffs(diffs),
-        subject: `aamf: stage5 post-${role} repair attempt ${attempt}`,
+      const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+        type: 'administrative', purpose: 'repair-input', request: {
+          generation,
+          planHash: runPlanHash,
+          kind: 'repair',
+          expectedParentCommit: activeCommit,
+          resultTreeOid: snap.treeOid,
+          authoredDelta: authoredDeltaFromDiffs(diffs),
+          subject: `aamf: stage5 post-${role} repair attempt ${attempt}`,
+        },
       });
       activeCommit = promoted.commitOid;
       activeTree = promoted.treeOid;

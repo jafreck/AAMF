@@ -18,6 +18,19 @@ import type {
 import type { PromotionReceipt } from '../../spec/contracts.js';
 import type { WorkspaceGitRepo } from '../../workspace/git-repo.js';
 import type { FlowSnapshotRow } from '../../workspace/run-ledger.js';
+import { z } from 'zod';
+
+const checkpointSchema = z.object({
+  flowId: z.string().min(1),
+  status: z.enum(['running', 'completed', 'failed', 'cancelled']),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+  completedExecutionIds: z.array(z.string()),
+  outputs: z.record(z.string(), z.unknown()),
+  executionOutputs: z.record(z.string(), z.unknown()),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  error: z.unknown().optional(),
+});
 
 interface FlowCheckpointStorage {
   getFlowSnapshot(flowId: string): FlowSnapshotRow | undefined;
@@ -112,12 +125,11 @@ export class LedgerCheckpointAdapter<TContext = Record<string, unknown>>
   async load(flowId: string): Promise<FlowCheckpointSnapshot<TContext> | null> {
     const expectedGeneration = this.getExpectedGeneration();
     const row = this.ledger.getFlowSnapshot(flowId);
-    const saved =
-      row && row.generation === expectedGeneration && row.snapshot && typeof row.snapshot === 'object'
-        ? (row.snapshot as FlowCheckpointSnapshot<TContext>)
-        : null;
-
-    if (!saved || saved.flowId !== flowId) return null;
+    if (!row || row.generation !== expectedGeneration) return null;
+    const saved = checkpointSchema.parse(row.snapshot) as FlowCheckpointSnapshot<TContext>;
+    if (saved.flowId !== flowId || new Set(saved.completedExecutionIds).size !== saved.completedExecutionIds.length) {
+      throw new Error(`Invalid checkpoint execution cursor for ${flowId}`);
+    }
     return toSerializableSnapshot(saved);
   }
 }

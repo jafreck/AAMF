@@ -463,14 +463,13 @@ async function runShardedUnitAuditSweepImpl(
     }
   }
 
+  ctx.obligationLedger.edit(generation, draft => {
   for (const { evaluated } of evaluatedShards) {
-    if (evaluated.apiChangeRequest) apiChangeRequests.push(evaluated.apiChangeRequest);
-
     for (const outFinding of evaluated.outOfUnitFindings) {
       if (outFinding.finding.severity === 'minor') continue;
       const obId = `routed-audit:${outFinding.target}:${outFinding.owningUnitId ?? 'stage4'}:${outFinding.finding.id}`;
-      if (!ctx.obligationLedger.get(obId)) {
-        const seeded = ctx.obligationLedger.seed([
+      if (!draft.get(obId)) {
+        draft.seed([
           {
             id: obId,
             kind: 'audit-debt',
@@ -478,9 +477,12 @@ async function runShardedUnitAuditSweepImpl(
             ...(outFinding.owningUnitId ? { unitId: outFinding.owningUnitId } : {}),
           },
         ]);
-        for (const rec of seeded) ctx.ledger.upsertObligation(generation, rec);
       }
     }
+  }
+  });
+  for (const { evaluated } of evaluatedShards) {
+    if (evaluated.apiChangeRequest) apiChangeRequests.push(evaluated.apiChangeRequest);
 
     gateResults.push(...evaluated.gateResults);
     for (const f of evaluated.blockingFindings) {

@@ -44,6 +44,7 @@ import { unavailableCertificationEvidence, verificationService, workspaceTreeGua
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
+import { publish } from '../../workspace/publication-gateway.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
 
 export type Stage4FailureSignature = ConvergenceFailureSignature;
@@ -200,15 +201,13 @@ export class ConvergenceRounds {
 }
 
 /**
- * Validate raw persisted stage checkpoint state against `schema`, logging a
- * warning and returning `createDefault()` when corrupt/incompatible.
+ * Default only when a checkpoint has not yet been written.
  */
 function hydrateStageFlowState<T>(
   schema: z.ZodType<T>,
   raw: unknown,
   createDefault: () => T,
   stageLabel: string,
-  onWarn?: (msg: string) => void,
 ): T {
   if (raw === undefined) return createDefault();
   const parsed = schema.safeParse(raw);
@@ -216,8 +215,7 @@ function hydrateStageFlowState<T>(
     const issues = parsed.error.issues
       .map((i) => `${i.path.join('.') || '<root>'}: ${i.message}`)
       .join('; ');
-    onWarn?.(`Discarding invalid ${stageLabel} checkpoint state: ${issues}`);
-    return createDefault();
+    throw new Error(`Invalid ${stageLabel} checkpoint state: ${issues}`);
   }
   return parsed.data;
 }
@@ -255,7 +253,6 @@ export function prepareStageCheckpointForResume<T, TCtx = unknown>(input: {
     snap.metadata?.[metadataKey],
     createDefault,
     stageLabel,
-    (m) => ctx.logger.warn(m),
   );
   const keptIds = keepCompletedId ? snap.completedExecutionIds.filter(keepCompletedId) : [];
   if (snap.status !== 'running' || keptIds.length !== snap.completedExecutionIds.length) {
@@ -739,14 +736,16 @@ export async function rollbackIntegrationToTree(
       return { commitOid: currentCommit, treeOid: currentTree };
     }
     const diffs = await ctx.gitRepo.diffTrees(currentTree, baseTree);
-    const promoted = await ctx.gitRepo.promote(ctx.ledger, {
-      generation: ctx.getGeneration(),
-      planHash: ctx.getRunPlanHash(),
-      kind: 'repair',
-      expectedParentCommit: currentCommit,
-      resultTreeOid: baseTree,
-      authoredDelta: authoredDeltaFromDiffs(diffs),
-      subject: `aamf: rollback failed stage${stage} ${scopeLabel}`,
+    const promoted = await publish(ctx.gitRepo, ctx.ledger, {
+      type: 'administrative', purpose: 'rollback', request: {
+        generation: ctx.getGeneration(),
+        planHash: ctx.getRunPlanHash(),
+        kind: 'repair',
+        expectedParentCommit: currentCommit,
+        resultTreeOid: baseTree,
+        authoredDelta: authoredDeltaFromDiffs(diffs),
+        subject: `aamf: rollback failed stage${stage} ${scopeLabel}`,
+      },
     });
     ctx.logger.warn(
       `Stage ${stage} rolled back unverified ${scopeLabel} edits on integration to prior verified tree ${baseTree.slice(0, 12)}`,

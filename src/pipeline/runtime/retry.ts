@@ -12,6 +12,7 @@ import { bestEffortCleanup } from '../../util/error-policy.js';
 import type { ObligationRecord } from '../../spec/contracts.js';
 import { ObligationLedger } from '../../verification/obligation-ledger.js';
 import type { RecoveryIntent, TreeEntry } from '../../workspace/index.js';
+import { publish } from '../../workspace/publication-gateway.js';
 import { runStage3 } from '../stages/stage3/index.js';
 import { collectActiveLineReceipts } from './checkpoint-adapter.js';
 import type { PipelineContext } from './context.js';
@@ -94,9 +95,7 @@ function cleanupRetryObligations(
       reopened.push(pending.reopen(ob.id));
     }
   }
-  if (!ctx.ledger.applyRetryObligationCleanup(ctx.getGeneration(), reopened, retired, recoveryId)) return;
-  for (const id of retired) ctx.obligationLedger.remove(id);
-  for (const ob of reopened) ctx.obligationLedger.reopen(ob.id);
+  ctx.ledger.applyRetryObligationCleanup(ctx.getGeneration(), reopened, retired, recoveryId);
 }
 
 export function finishPendingRetryCleanup(ctx: PipelineContext, recovery: RecoveryIntent | undefined): void {
@@ -162,16 +161,17 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
         for (const uid of new Set([...invalidatedUnits, ...durableInvalidatedUnits])) {
           await bestEffortCleanup(
             `clear unpublished WIP ref for unit ${uid}`,
-            () => resources.gitRepo.clearUnitWip(uid, currentGen),
+            () => resources.gitRepo.clearUnitWip(uid, currentGen, resources.ledger),
             logger,
           );
-          for (const ob of resources.ctx.obligationLedger.list({ kind: 'skeleton-placeholder', unitId: uid })) {
-            if (ob.status !== 'open') {
-              const reopened = resources.ctx.obligationLedger.reopen(ob.id);
-              resources.ledger.upsertObligation(currentGen, reopened);
+        }
+        resources.ctx.obligationLedger.edit(currentGen, draft => {
+          for (const uid of new Set([...invalidatedUnits, ...durableInvalidatedUnits])) {
+            for (const ob of draft.list({ kind: 'skeleton-placeholder', unitId: uid })) {
+              if (ob.status !== 'open') draft.reopen(ob.id);
             }
           }
-        }
+        });
         await runStage3(resources.ctx);
         const tip = await resources.gitRepo.getTipCommit();
         const tree = await resources.gitRepo.getCommitTree(tip);
@@ -290,7 +290,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
         });
         await bestEffortCleanup(
           'clear unit WIP refs after generation bump',
-          () => resources.gitRepo.clearAllUnitWipRefs(),
+          () => resources.gitRepo.pruneRetiredUnitWipRefs(nextGen),
           logger,
         );
       }
@@ -299,7 +299,8 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
 
       const rewindPromoted = rewindCommit
         ? { commitOid: rewindCommit }
-        : await resources.gitRepo.promote(resources.ledger, {
+        : await publish(resources.gitRepo, resources.ledger, {
+          type: 'administrative', purpose: 'rewind', request: {
             generation: nextGen,
             planHash: resources.ctx.getRunPlanHash(),
             kind: 'rewind',
@@ -307,24 +308,27 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
             resultTreeOid: reconstructedTree,
             prerequisiteReceipts: [cleanAncestor],
             subject: `aamf: surgical retry baseline for ${targetId}`,
+          },
           });
 
       let currentParent = rewindPromoted.commitOid;
       for (const preservedId of rewindCommit ? [] : [...preservedTasks].sort()) {
         const tSpec = taskById.get(preservedId);
         if (!tSpec) continue;
-        const promotedPreserved = await resources.gitRepo.promote(resources.ledger, {
-          generation: nextGen,
-          planHash: resources.ctx.getRunPlanHash(),
-          kind: 'task',
-          taskId: preservedId,
-          unitId: tSpec.unitId,
-          expectedParentCommit: currentParent,
-          candidateTreeOid: reconstructedTree,
-          resultTreeOid: reconstructedTree,
-          prerequisiteReceipts: [rewindPromoted.commitOid],
-          subject: `aamf: preserve reusable task ${preservedId}`,
-          taskBinding: { ownedPaths: [...tSpec.ownedPaths], dependsOn: [...tSpec.dependsOn] },
+        const promotedPreserved = await publish(resources.gitRepo, resources.ledger, {
+          type: 'administrative', purpose: 'retained-task', request: {
+            generation: nextGen,
+            planHash: resources.ctx.getRunPlanHash(),
+            kind: 'task',
+            taskId: preservedId,
+            unitId: tSpec.unitId,
+            expectedParentCommit: currentParent,
+            candidateTreeOid: reconstructedTree,
+            resultTreeOid: reconstructedTree,
+            prerequisiteReceipts: [rewindPromoted.commitOid],
+            subject: `aamf: preserve reusable task ${preservedId}`,
+            taskBinding: { ownedPaths: [...tSpec.ownedPaths], dependsOn: [...tSpec.dependsOn] },
+          },
         });
         currentParent = promotedPreserved.commitOid;
       }

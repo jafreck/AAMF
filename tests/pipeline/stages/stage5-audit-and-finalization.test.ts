@@ -1,4 +1,3 @@
-import { Logger } from '../../../src/logging/logger.js';
 /**
  * Focused tests for the 6-stage pipeline split (Stages 4 & 5),
  * Stage 5 verify-before-promote remediation, lightweight resolver bailout
@@ -9,7 +8,7 @@ import { Logger } from '../../../src/logging/logger.js';
 import { DatabaseSync } from 'node:sqlite';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { cargoTestReport } from '../../helpers/test-reports.js';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
@@ -1214,7 +1213,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     expect(tipContent).not.toContain('UNVERIFIED_COLD');
   });
 
-  it('supports Stage 5 mid-batch resume via Cadre flow_snapshots and warns cleanly on corrupt snapshots', async () => {
+  it('supports Stage 5 mid-batch resume and fails closed on corrupt snapshots', async () => {
     const ws = await harness.setupWorkspace({
       label: 'stage5-mid-batch-resume',
       concurrency: 1,
@@ -1310,7 +1309,7 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     expect(resumedPrompts).toHaveLength(1);
     expect(resumedPrompts[0]).toContain('`parity:app:m2`');
 
-    // Also verify corrupt flow_snapshots row logs warning and recovers cleanly
+    // A corrupt scope cursor is not treated as an unstarted stage.
     const wsCorrupt = await harness.setupWorkspace({ label: 'stage5-corrupt-snapshot', maxConvergenceRounds: 4 });
     await wsCorrupt.makeRuntime().run({ until: 'oracle' });
     const db = new DatabaseSync(join(wsCorrupt.stateDir, 'run.db'));
@@ -1334,14 +1333,8 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     );
     db.close();
 
-    const warnings: string[] = [];
-    const spyLogger = new Logger({ logDir: join(wsCorrupt.stateDir, 'logs'), level: 'warn', console: false });
-    vi.spyOn(spyLogger, 'warn').mockImplementation(message => { warnings.push(message); });
-    const recovered = await wsCorrupt
-      .makeRuntime({ auditor: async () => makePassingAudit() }, undefined, { logger: spyLogger })
-      .resume({ until: 'verified' });
-    expect(recovered.stage5?.stoppedAtVerified).toBe(true);
-    expect(warnings.some((m) => m.includes('Discarding invalid Stage 5 checkpoint state'))).toBe(true);
+    await expect(wsCorrupt.makeRuntime({ auditor: async () => makePassingAudit() }).resume({ until: 'verified' }))
+      .rejects.toThrow(/Invalid Stage 5 checkpoint state/);
   });
 
   it('allows final parity remediation when finalization role retries are disabled', async () => {
