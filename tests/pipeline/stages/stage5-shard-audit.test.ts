@@ -7,6 +7,7 @@ import { PromptAssembler } from '../../../src/agents/prompt-assembler.js';
 import { AamfRuntime, createStage5CrossUnitAuditState, runShardedCrossUnitAudit, type PipelineContext } from '../../../src/pipeline/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type MigrationSpec, type ObligationRecord } from '../../../src/spec/index.js';
 import { hydrateStage5AuditState, runStage5ObligationVerdicts, serializeStage5AuditState } from '../../../src/pipeline/stages/stage5/audit.js';
+import { buildStage5ObligationVerdictItem } from '../../../src/pipeline/stages/stage5/audit-verdicts.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { ScriptedMigrationIO } from '../../helpers/scripted-migration-io.js';
@@ -672,6 +673,31 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     expect(calls).toEqual(['discovery', 'verdict', 'verdict', 'verdict']);
   });
 
+  it('resolves debt from its stored Git path and frozen ownership, never from the displayed subject', async () => {
+    const ctx = makeDirectAuditContext({ spec: makeMinimalSpec(), onLaunch: async () => { throw new Error('unexpected launch'); } });
+    const plan = makePlan([]);
+    const targetPath = 'src/dir: special';
+    for (const [id, ownedPath] of [['parent', 'src'], ['child', `${targetPath}/lib.rs`], ['other', 'src2']] as const) {
+      plan.tasks.push({
+        id, unitId: 'api', name: id, description: '', ownedPaths: [ownedPath], sourceFiles: [`${id}.c`],
+        sourceRanges: [{ filePath: `${id}.c`, startLine: 1, endLine: 10 }],
+        dependsOn: [], symbolNames: [], difficulty: 'low', estimatedLines: 10, acceptanceCriteria: [],
+      });
+    }
+    const store = ctx.ledger.obligationStore();
+    store.edit(0, draft => draft.seed([
+      { id: 'routed', kind: 'audit-debt', targetPath, subject: '[parity] src2: text is not a path' },
+      { id: 'unscoped', kind: 'audit-debt', subject: 'src2: not an assignment' },
+    ]));
+    const input = { ...ctx, frozenPlan: plan };
+    await expect(buildStage5ObligationVerdictItem(input, store.get('routed')!)).resolves.toMatchObject({
+      targetPaths: ['src', targetPath, `${targetPath}/lib.rs`], sourceRefs: ['child.c:1-10', 'parent.c:1-10'],
+    });
+    await expect(buildStage5ObligationVerdictItem(input, store.get('unscoped')!)).resolves.toMatchObject({
+      targetPaths: [], sourceRefs: [],
+    });
+  });
+
   it('launches one verdict per exact obligation across split shards and leaves discovery and explicit routes intact', async () => {
     const spec = makeMinimalSpec({ buildProfiles: [{ name: 'default', defines: [] }] });
     const plan = makePlan([
@@ -681,7 +707,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     const files = ['a', 'b', 'c'].map((name) => ({ path: `crates/api/${name}/lib.rs`, estimatedLines: 16_000 }));
     const routed: ObligationRecord = {
       id: 'routed-audit:api:evidence', kind: 'audit-debt', status: 'open', unitId: 'api',
-      subject: `${files[1]!.path}: Check exact routed evidence`,
+      targetPath: files[1]!.path, subject: 'Check exact routed evidence',
     };
     const records: ObligationRecord[] = [
       { id: 'build-profile:default', kind: 'build-profile', status: 'open', subject: 'default' },
@@ -716,7 +742,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
           status: 'completed', summary: 'Test audit', findings: [],
           coverage: { checkedFiles: [file, ...files.map(({ path }) => path)], checkedSymbols: [] },
           ...(isDiscovery ? {} : { verdicts: ids.map((findingId) => ({
-            findingId, status: 'confirmed-fixed', evidence: `Verified ${findingId === routed.id ? files[1]!.path : file}`,
+            findingId, status: 'confirmed-fixed', evidence: `Verified ${findingId === routed.id ? routed.targetPath : file}`,
           })) }),
         } };
       },
@@ -742,7 +768,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
   it('keeps actionable discovery findings when a routed verdict is missing, and routes exact-ID incomplete verdicts to repair', async () => {
     const spec = makeMinimalSpec();
     const routed: ObligationRecord = {
-      id: 'routed-audit:workspace:missing-wire', kind: 'audit-debt', status: 'open', subject: 'src/wire.rs: Missing wiring',
+      id: 'routed-audit:workspace:missing-wire', kind: 'audit-debt', status: 'open', targetPath: 'src/wire.rs', subject: 'Missing wiring',
     };
     const seamFinding = {
       id: 'missing-export:src/api.rs:api', severity: 'major', category: 'missing-export', message: 'New seam defect',

@@ -87,10 +87,19 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
         ],
         cwd: worktreeA,
         profile: 'offline-verify',
+        readableRoots: [sourceRoot],
         writableRoots: [worktreeA],
       });
       expect(posRes.exitCode).toBe(0);
       expect(await readFile(outFile, 'utf-8')).toContain('int add');
+      const withoutGrant = await sandbox.exec({
+        command: process.execPath,
+        args: ['-e', `require('node:fs').readFileSync(${JSON.stringify(join(sourceRoot, 'legacy.c'))})`],
+        cwd: worktreeA,
+        profile: 'online-agent',
+        writableRoots: [worktreeA],
+      });
+      expect(withoutGrant.exitCode).not.toBe(0);
 
       // 2. NEGATIVE: every protected location MUST reject writes at the OS kernel level
       const forbiddenTargets: Array<[string, string]> = [

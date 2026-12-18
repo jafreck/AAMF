@@ -5,6 +5,7 @@
  * @module pipeline/stages/stage5/audit-shards
  */
 
+import { posix } from 'node:path';
 import type {
   CompilationUnitSpec,
   FrozenPlan,
@@ -110,10 +111,62 @@ function normalizeRelPath(p: string): string {
   return normalizeRepoRelativePath(p) ?? '';
 }
 
-function pushGrouped(map: Map<string, string[]>, key: string, value: string): void {
+function pushGrouped<T>(map: Map<string, T[]>, key: string, value: T): void {
   const list = map.get(key);
   if (list) list.push(value);
   else map.set(key, [value]);
+}
+
+function* pathPrefixes(path: string) {
+  for (let prefix = path; prefix !== '.'; prefix = posix.dirname(prefix)) yield prefix;
+  yield '.';
+}
+
+function indexAuditPlan(plan: FrozenPlan) {
+  const bySource = new Map<string, TaskSpec[]>();
+  const byTarget = new Map<string, TaskSpec[]>();
+  const belowTarget = new Map<string, TaskSpec[]>();
+  for (const task of plan.tasks) {
+    for (const source of task.sourceFiles) {
+      const path = normalizeGitPath(source);
+      if (path) pushGrouped(bySource, path, task);
+    }
+    for (const owned of task.ownedPaths) {
+      const path = normalizeGitPath(owned);
+      if (!path) continue;
+      pushGrouped(byTarget, path, task);
+      for (const prefix of pathPrefixes(path)) {
+        if (prefix !== path) pushGrouped(belowTarget, prefix, task);
+      }
+    }
+  }
+  return {
+    units: new Map(plan.units.map(unit => [unit.id, unit])),
+    tasks: new Map(plan.tasks.map(task => [task.id, task])),
+    byUnit: Map.groupBy(plan.tasks, task => task.unitId),
+    bySource,
+    // Hierarchical ownership includes both an owning ancestor and files below a directory subject.
+    overlapping(rawPath: string) {
+      const path = normalizeGitPath(rawPath);
+      if (!path) return new Set<TaskSpec>();
+      const matches = new Set(belowTarget.get(path));
+      for (const prefix of pathPrefixes(path)) {
+        for (const task of byTarget.get(prefix) ?? []) matches.add(task);
+      }
+      return matches;
+    },
+  };
+}
+
+const auditIndexes = new WeakMap<FrozenPlan, ReturnType<typeof indexAuditPlan>>();
+
+export function auditPlanIndex(plan: FrozenPlan) {
+  let index = auditIndexes.get(plan);
+  if (!index) {
+    index = indexAuditPlan(plan);
+    auditIndexes.set(plan, index);
+  }
+  return index;
 }
 
 export function makeShardEvidence(
@@ -296,12 +349,11 @@ export function buildStage5CrossUnitAuditShards(
       : undefined;
     const isSplit = subShards !== undefined && subShards.length > 1;
     const unitFiles = isSplit ? new Set(liveFiles?.map((f) => f.path)) : undefined;
-    const debtOwners = new Map(
-      unitObs.map((ob) => {
-        const path = normalizeGitPath(ob.subject.replace(/^\[[^\]]+\]\s*/, '').split(': ', 1)[0]!);
-        return [ob.id, path ? subShards?.find((s) => s.files.includes(path))?.shardIndex ?? 0 : 0];
-      }),
-    );
+    const fileOwners = new Map(subShards?.flatMap(shard => shard.files.map(path => [path, shard.shardIndex] as const)));
+    const routedByShard = Map.groupBy(unitObs, ob => {
+      const path = ob.targetPath && normalizeGitPath(ob.targetPath);
+      return path ? fileOwners.get(path) ?? 0 : 0;
+    });
 
     const emitOne = (
       id: string,
@@ -353,7 +405,7 @@ export function buildStage5CrossUnitAuditShards(
         watchedPaths: [...watched].sort((a, b) => a.localeCompare(b)),
         watchWorkspaceRoot: !isSplit && !normTarget,
         scopeInstructions: scopeLines.join('\n'),
-        routedObligations: unitObs.filter((ob) => debtOwners.get(ob.id) === index),
+        routedObligations: routedByShard.get(index) ?? [],
         ...(mappedSourceRefs.length > 0 ? { mappedSourceRefs } : {}),
       });
     };

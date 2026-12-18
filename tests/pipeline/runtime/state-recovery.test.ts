@@ -1,8 +1,9 @@
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
+import { openDb, type IndexHealthReport } from '@jafreck/lore';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
@@ -10,7 +11,7 @@ import { RecoveryValidationError } from '../../../src/pipeline/runtime/recovery.
 import { STAGE_NODE_IDS } from '../../../src/spec/stage-ids.js';
 import { parseMigrationSpec, type FrozenPlan } from '../../../src/spec/index.js';
 import { migrationPolicy } from '../../../src/policy/index.js';
-import type { SourceIndexResult } from '../../../src/analysis/index.js';
+import { SourceIndexService, type SourceIndexResult } from '../../../src/analysis/index.js';
 import { GitWorkspaceRepo, RunLedger, RunLockSet } from '../../../src/workspace/index.js';
 
 const dirs: string[] = [];
@@ -107,7 +108,7 @@ describe('runtime state recovery', () => {
     expect(after.exports.slice(2, 4).map(record => record.confirmation)).toEqual([undefined, undefined]);
   });
 
-  it('restores completed stage outputs and cache key from durable checkpoints', async () => {
+  it('keeps only a binding reference through cursor loss and rejects a new binding even for the same hash', async () => {
     const h = await harness();
     let invocations = 0;
     const observed: string[] = [];
@@ -123,23 +124,48 @@ describe('runtime state recovery', () => {
         if (ctx.cacheKey) observed.push(ctx.cacheKey);
         return defineFlow<PipelineContext>('state-outputs', [step<PipelineContext>({ id: STAGE_NODE_IDS.stage2, run: async ({ context }) => {
           invocations++;
-          const output = { safePointCommit: 'one', safePointTree: 'two', plan: { planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 1,
-            serializationRatio: 1, createdAt: new Date().toISOString() }, cacheKey: 'persisted-cache', cacheSeedPromoted: true };
-          context.ledger.bindFrozenPlan(context.getGeneration(), output.plan, 'fake');
+          const plan = { planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 1,
+            serializationRatio: 1, createdAt: new Date().toISOString() };
+          context.planBinding = context.ledger.bindFrozenPlan(context.getGeneration(), plan, 'fake');
+          const output = { safePointCommit: 'one', safePointTree: 'two', planId: context.planBinding.planId,
+            planHash: plan.planHash, cacheKey: 'persisted-cache', cacheSeedPromoted: true };
           context.stage2 = output;
           return output;
         } })]);
       },
     } });
     const first = await runtime.run();
-    expect(first.stage2?.cacheKey).toBe('persisted-cache');
-    const ledger = new RunLedger(join(h.state, 'run.db'));
-    expect(ledger.getStageOutputs('state-outputs', 0)[STAGE_NODE_IDS.stage2]).toMatchObject({ cacheKey: 'persisted-cache' });
-    ledger.close();
-    const resumed = await runtime.resume();
-    expect(resumed.stage2?.cacheKey).toBe('persisted-cache');
-    expect(invocations).toBe(1);
-    expect(observed).toContain('persisted-cache');
+    const dbPath = join(h.state, 'run.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      const binding = db.prepare('SELECT plan_id, plan_json FROM plan_bindings').get()!;
+      const checkpoint = { safePointCommit: 'one', safePointTree: 'two', cacheKey: 'persisted-cache', cacheSeedPromoted: true };
+      const readStage2 = () => JSON.parse(String(db.prepare('SELECT output_json FROM stage_outputs WHERE stage_id = ?')
+        .get(STAGE_NODE_IDS.stage2)?.['output_json']));
+      expect(first.stage2).toEqual({ ...checkpoint, plan: JSON.parse(String(binding['plan_json'])) });
+      const reference = { ...checkpoint, planId: binding['plan_id'], planHash: 'plan' };
+      expect(readStage2()).toEqual(reference);
+      db.prepare('DELETE FROM flow_snapshots').run();
+      const resumed = await runtime.resume();
+      expect(resumed.stage2).toEqual(first.stage2);
+      expect(readStage2()).toEqual(reference);
+      expect(db.prepare('SELECT snapshot_json FROM flow_snapshots').get()?.['snapshot_json']).not.toContain('serializationRatio');
+      expect(invocations).toBe(1);
+      expect(observed).toContain('persisted-cache');
+
+      const ledger = new RunLedger(dbPath);
+      try {
+        ledger.startSession({ sessionId: 'replace', generation: 0, command: 'resume', hostname: 'test', pid: process.pid });
+        ledger.bindFrozenPlan(0, first.stage2!.plan, 'fake');
+        ledger.endSession('replace', { status: 'completed' });
+      } finally {
+        ledger.close();
+      }
+      expect(db.prepare('SELECT plan_id, plan_json FROM plan_bindings').all()).toContainEqual(binding);
+    } finally {
+      db.close();
+    }
+    await expect(runtime.resume()).rejects.toThrow(/Stage 2 output references .*active plan binding/);
   });
 
   it('cleans invalidated obligations after fencing and on explicit retry, but keeps fresh evidence on ordinary resume', async () => {
@@ -231,7 +257,7 @@ describe('runtime state recovery', () => {
 
     const ledger = new RunLedger(join(h.state, 'run.db'));
     const init = await repo.initRun(ledger, { planHash });
-    ledger.bindFrozenPlan(0, plan, 'fake-fp');
+    const { planId } = ledger.bindFrozenPlan(0, plan, 'fake-fp');
 
     const stage1Output = {
       safePointCommit: init.commitOid,
@@ -247,7 +273,8 @@ describe('runtime state recovery', () => {
     const stage2Output = {
       safePointCommit: init.commitOid,
       safePointTree: init.treeOid,
-      plan,
+      planId,
+      planHash,
       cacheKey: 'durable-cache-key',
       cacheSeedPromoted: true,
     };
@@ -355,7 +382,7 @@ describe('runtime state recovery', () => {
       },
     });
 
-    await runtime.resume();
+    expect((await runtime.resume()).stage2?.plan).toEqual(plan);
 
     // Verify all Phase 4 derived projections ran after Phase 3 reconciled durable stage_outputs!
     expect(observedPlanHash).toBe(planHash);
@@ -438,20 +465,16 @@ describe('runtime state recovery', () => {
       const ledger = new RunLedger(join(h.state, 'run.db'));
       const init = await repo.initRun(ledger, { planHash: 'hash-durable' });
       const now = new Date().toISOString();
+      const { planId } = ledger.bindFrozenPlan(0, {
+        planHash: 'hash-bound', units: [], tasks: [], effectiveParallelWidth: 1, serializationRatio: 1, createdAt: now,
+      }, 'fake');
       const durableStage2 = {
         safePointCommit: init.commitOid,
         safePointTree: init.treeOid,
-        plan: {
-          planHash: 'hash-durable',
-          units: [],
-          tasks: [],
-          effectiveParallelWidth: 1,
-          serializationRatio: 1,
-          createdAt: now,
-        },
+        planId,
+        planHash: 'hash-durable',
         cacheSeedPromoted: false,
       };
-      ledger.bindFrozenPlan(0, { ...durableStage2.plan, planHash: 'hash-bound' }, 'fake');
       ledger.saveFlowSnapshot(0, flowId, {
         flowId,
         status: 'running',
@@ -474,7 +497,7 @@ describe('runtime state recovery', () => {
       }));
 
       const rt = new AamfRuntime(h.spec, { runId, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
-      await expect(rt.resume()).rejects.toThrow(/carries plan hash-durable, but the ledger's active plan binding is hash-bound/);
+      await expect(rt.resume()).rejects.toThrow(/Stage 2 output references .*hash-durable.*active plan binding is .*hash-bound/);
     }
 
     // 4. Schema-invalid durable stage_outputs row in SQLite
@@ -496,6 +519,84 @@ describe('runtime state recovery', () => {
       await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
     }
   });
+  it('rejects source drift before a skeleton rewind or retry can replace the index, WIP or certificates', async () => {
+    const h = await harness();
+    const runId = 'drift-before-rewind';
+    const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
+    const ledgerPath = join(h.state, 'run.db');
+    const ledger = new RunLedger(ledgerPath);
+    const planHash = 'drift-plan';
+    const init = await repo.initRun(ledger, { planHash });
+    const source = join(h.source, 'core.c');
+    const code = 'int core(void) { return 1; }';
+    await writeFile(source, code);
+    let builds = 0;
+    const service = new SourceIndexService({
+      startMcpServer: false,
+      validateIndexFn: () => ({ ok: true } as IndexHealthReport),
+      createBuilder: dbPath => ({
+        resolveConfiguration: async () => ({ scip: { enabled: true }, lsp: null }),
+        build: async () => {
+          builds++;
+          const db = openDb(dbPath);
+          db.exec("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 0)");
+          db.prepare(`INSERT INTO files (path, branch, language, size_bytes, source, layer, generation)
+            VALUES (?, 'main', 'c', ?, ?, 'baseline', 0)`).run(source, code.length, code);
+          db.close();
+        },
+      }),
+    });
+    const index = await service.index(h.spec);
+    await index.close();
+    const now = new Date().toISOString();
+    ledger.bindFrozenPlan(0, {
+      planHash, units: ['published', 'pending'].map(id => ({
+        id, name: id, targetPath: `crates/${id}`, sourceFiles: [], dependsOn: [],
+      })),
+      tasks: [{ id: 't', unitId: 'pending', name: 'T', description: '', sourceFiles: [], symbolNames: [],
+        ownedPaths: ['crates/pending'], dependsOn: [], difficulty: 'low', estimatedLines: 1, acceptanceCriteria: [] }],
+      effectiveParallelWidth: 1, serializationRatio: 1, createdAt: now,
+    }, index.fingerprint);
+    await repo.recordSafePoint(ledger, { name: 'skeleton', generation: 0, kind: 'stage', commitOid: init.commitOid,
+      treeOid: init.treeOid, unitCerts: [] });
+    await repo.promote(ledger, { opId: 'publish', generation: 0, planHash, kind: 'unit-publish', unitId: 'published',
+      expectedParentCommit: init.commitOid, candidateTreeOid: init.treeOid, resultTreeOid: init.treeOid,
+      unitMeta: { status: 'certified', unitVersion: 1, dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
+      unitVersionRefs: [{ unitId: 'published', version: 1 }],
+    });
+    const head = ledger.getHead();
+    expect(head).not.toBe(init.commitOid);
+    const cert = ledger.getUnit('published')?.cert;
+    expect(cert).toBeDefined();
+    await repo.saveUnitWip({ ledger, treeOid: init.treeOid, expectedOldCommit: '', state: {
+      version: 1, runId, generation: 0, planHash, unitId: 'pending', mode: 'stateful-unit-branch',
+      forkCommit: head, forkTreeOid: init.treeOid, completedTaskIds: ['t'], spineDone: true, integrateDone: false,
+      wiringDeltas: [], dischargedObligationIds: [], updatedAt: now,
+    } });
+    const wip = ledger.getUnitWip('pending', 0);
+    ledger.close();
+    const before = await readFile(index.dbPath);
+    const docs = join(index.moduleDocsDir, 'INDEX.md');
+    await writeFile(docs, 'previous export');
+    await writeFile(source, 'int core(void) { return 2; }');
+    const runtime = new AamfRuntime(h.spec, { runId, sourceIndexService: service });
+    await expect(runtime.resume({ fromSafePoint: 'skeleton' })).rejects.toThrow(/pinned by the plan binding/);
+    await expect(runtime.retry('t')).rejects.toThrow(/pinned by the plan binding/);
+    expect(builds).toBe(1);
+    expect((await readFile(index.dbPath)).equals(before)).toBe(true);
+    expect(await readFile(docs, 'utf8')).toBe('previous export');
+    const reader = new RunLedger(ledgerPath, { readOnly: true });
+    try {
+      expect(reader.getRunMeta()?.generation).toBe(0);
+      expect(reader.getHead()).toBe(head);
+      expect(reader.getRecovery()).toBeUndefined();
+      expect(reader.getUnitWip('pending', 0)).toEqual(wip);
+      expect(reader.getUnit('published')?.cert).toEqual(cert);
+    } finally {
+      reader.close();
+    }
+  });
+
   it('rejects resume when the current source differs from the pinned fingerprint, without oracle settings', async () => {
     const plan: FrozenPlan = { planHash: 'pinned-plan', units: [], tasks: [], effectiveParallelWidth: 1, serializationRatio: 1, createdAt: '2026-01-01T00:00:00.000Z' };
     const fixture = async (runId: string, pin: { readonly stage0?: string; readonly binding?: string }) => {

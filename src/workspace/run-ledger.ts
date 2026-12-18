@@ -170,7 +170,11 @@ export type {
 };
 
 /** A durable frozen-plan binding and the source fingerprint it was planned against. */
-export interface ActivePlanBinding { readonly plan: FrozenPlan; readonly sourceFingerprint: string }
+export interface ActivePlanBinding {
+  readonly planId: string;
+  readonly plan: FrozenPlan;
+  readonly sourceFingerprint: string;
+}
 export type { UnitWipCheckpoint };
 
 export class RunLedger {
@@ -256,9 +260,10 @@ export class RunLedger {
   getActivePlan(): FrozenPlan | undefined { return this.getActivePlanBinding()?.plan; }
 
   getActivePlanBinding(): ActivePlanBinding | undefined {
-    const row = this.db.prepare(`SELECT p.plan_json, p.source_fingerprint FROM run_control c JOIN plan_bindings p
+    const row = this.db.prepare(`SELECT p.plan_id, p.plan_json, p.source_fingerprint FROM run_control c JOIN plan_bindings p
       ON p.plan_id = c.active_plan_id WHERE c.singleton = 1`).get();
-    return typeof row?.['plan_json'] === 'string' && typeof row['source_fingerprint'] === 'string' ? {
+    return typeof row?.['plan_id'] === 'string' && typeof row['plan_json'] === 'string' && typeof row['source_fingerprint'] === 'string' ? {
+      planId: row['plan_id'],
       plan: parseJsonWithSchema(row['plan_json'], FrozenPlanSchema, 'plan_bindings.plan_json'),
       sourceFingerprint: row['source_fingerprint'],
     } : undefined;
@@ -484,8 +489,8 @@ export class RunLedger {
     });
   }
 
-  bindFrozenPlan(expectedGeneration: number, plan: FrozenPlan, sourceFingerprint: string): void {
-    this.withImmediateTx(expectedGeneration, () => {
+  bindFrozenPlan(expectedGeneration: number, plan: FrozenPlan, sourceFingerprint: string): ActivePlanBinding {
+    return this.withImmediateTx(expectedGeneration, () => {
       const planId = randomUUID();
       const verified = FrozenPlanSchema.parse(plan);
       this.db.prepare('INSERT INTO plan_bindings (plan_id, generation, plan_json, source_fingerprint) VALUES (?, ?, ?, ?)')
@@ -498,6 +503,7 @@ export class RunLedger {
         taskId: task.id, unitId: task.unitId, ownedPaths: task.ownedPaths, dependsOn: task.dependsOn, status: 'pending',
       });
       this.db.prepare('UPDATE run_control SET active_plan_id = ? WHERE singleton = 1').run(planId);
+      return { planId, plan: verified, sourceFingerprint };
     });
   }
 

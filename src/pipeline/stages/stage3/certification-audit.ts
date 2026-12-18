@@ -531,6 +531,7 @@ async function runShardedUnitAuditSweepImpl(
             id: obId,
             kind: 'audit-debt',
             subject: `${outFinding.finding.filePath ?? 'workspace'}: ${outFinding.finding.message}`,
+            targetPath: outFinding.finding.filePath,
             ...(outFinding.owningUnitId ? { unitId: outFinding.owningUnitId } : {}),
           }]);
         }

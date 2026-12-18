@@ -316,7 +316,6 @@ function compileTaskContextSection(packet: TaskContextPacket): string | undefine
     if (t.symbolNames.length > 0) {
       lines.push(`- **Symbols**: ${t.symbolNames.map((s) => `\`${s}\``).join(', ')}`);
     }
-    if (t.symbolIds?.length) lines.push(`- **SCIP Symbol IDs**: ${t.symbolIds.join(', ')}`);
     if (t.ownedPaths.length > 0) {
       lines.push(`- **Owned Target Paths**: ${t.ownedPaths.map((p) => `\`${p}\``).join(', ')}`);
     }

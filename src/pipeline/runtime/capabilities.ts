@@ -9,10 +9,7 @@
  * @module pipeline/runtime/capabilities
  */
 
-import type {
-  ArchitectureProposal,
-  SourceIndexResult,
-} from '../../analysis/index.js';
+import type { SourceIndexResult } from '../../analysis/index.js';
 import type {
   AgentLauncher,
   McpServerConfig,
@@ -154,7 +151,6 @@ export interface ObligationContext {
 
 export interface PlanReadContext {
   readonly frozenPlan?: FrozenPlan;
-  readonly proposal?: ArchitectureProposal;
   readonly sourceIndex?: SourceIndexResult;
   readonly charterMd?: string;
   readonly patternsMd?: string;

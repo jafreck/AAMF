@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 15;
+export const RUN_LEDGER_SCHEMA_VERSION = 16;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   obligation_id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
   subject TEXT NOT NULL,
+  target_path TEXT,
   owner_task_id TEXT,
   unit_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('open','discharged','unverified','waived')),

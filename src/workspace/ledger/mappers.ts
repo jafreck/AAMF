@@ -287,6 +287,7 @@ export function mapSafePoint(row: RawRow): SafePointRecord {
 }
 
 export function mapObligation(row: RawRow): ObligationRecord {
+  const targetPath = optStr(row['target_path']);
   const ownerTaskId = optStr(row['owner_task_id']);
   const unitId = optStr(row['unit_id']);
   const evidenceTreeOid = optStr(row['evidence_tree']);
@@ -297,6 +298,7 @@ export function mapObligation(row: RawRow): ObligationRecord {
     id: str(row['obligation_id']),
     kind: str(row['kind']) as ObligationKind,
     subject: str(row['subject']),
+    ...(targetPath !== undefined ? { targetPath } : {}),
     ...(ownerTaskId !== undefined ? { ownerTaskId } : {}),
     ...(unitId !== undefined ? { unitId } : {}),
     status: str(row['status']) as ObligationStatus,

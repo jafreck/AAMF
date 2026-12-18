@@ -88,7 +88,6 @@ export function createDefaultMigrationFlow(
           const tip = await readIntegrationTip(execCtx.context);
           return runStage4(execCtx.context, {
             integration: { commitOid: tip.activeCommit, treeOid: tip.activeTree },
-            plan: execCtx.context.frozenPlan,
           });
         },
       }),
@@ -106,7 +105,6 @@ export function createDefaultMigrationFlow(
           const tip = await readIntegrationTip(execCtx.context);
           return runStage5(execCtx.context, {
             integration: { commitOid: tip.activeCommit, treeOid: tip.activeTree },
-            plan: execCtx.context.frozenPlan,
           });
         },
       }),

@@ -74,21 +74,30 @@ export const TaskDifficultySchema = z.enum(['low', 'medium', 'high']);
 
 export type TaskDifficulty = z.infer<typeof TaskDifficultySchema>;
 
+const SourceRangeSchema = z.object({
+  filePath: z.string().min(1),
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+}).strict();
+
 export const TaskSpecSchema = z.object({
   id: z.string().min(1),
   unitId: z.string().min(1),
   name: z.string().min(1),
   description: z.string(),
   sourceFiles: z.array(z.string().min(1)),
-  sourceRanges: z.array(z.object({
-    filePath: z.string().min(1),
-    startLine: z.number().int().min(1),
-    endLine: z.number().int().min(1),
-  }).strict().refine((range) => range.endLine >= range.startLine, {
+  sourceRanges: z.array(SourceRangeSchema.refine((range) => range.endLine >= range.startLine, {
     message: 'Source range endLine must be at least startLine',
   })).optional(),
   symbolNames: z.array(z.string().min(1)),
-  symbolIds: z.array(z.number().int().positive()).optional(),
+  sourceSymbols: z.array(SourceRangeSchema.extend({
+    name: z.string().min(1),
+    kind: z.string().min(1),
+    startCharacter: z.number().int().nullable(),
+    endCharacter: z.number().int().nullable(),
+    selectionLine: z.number().int().nullable(),
+    selectionCharacter: z.number().int().nullable(),
+  })).optional(),
   ownedPaths: z.array(z.string().min(1)),
   dependsOn: z.array(z.string().min(1)),
   difficulty: TaskDifficultySchema,
@@ -273,6 +282,7 @@ export const ObligationRecordSchema = z.object({
   id: z.string().min(1),
   kind: ObligationKindSchema,
   subject: z.string().min(1),
+  targetPath: z.string().min(1).optional(),
   ownerTaskId: z.string().min(1).optional(),
   unitId: z.string().min(1).optional(),
   status: ObligationStatusSchema,

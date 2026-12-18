@@ -19,6 +19,7 @@ import type { EndSessionInput } from '../../workspace/index.js';
 import type { PipelineRecipe } from '../flow.js';
 import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
 import type { PipelineContext } from './context.js';
+import { resolveStage2Output } from './recovery.js';
 import {
   parseStopBoundary,
   type RuntimeRunResult,
@@ -182,35 +183,17 @@ export async function executeFlowSession(
         targetBoundary.kind === 'final'
         || hasActiveFinal;
 
-      if (isFullyCompleted) {
-        session.end('completed', undefined, 'completed');
-        return {
-          runId,
-          generation,
-          status: 'completed',
-          stage0: resources.ctx.stage0,
-          stage1: resources.ctx.stage1,
-          stage2: resources.ctx.stage2,
-          stage3: resources.ctx.stage3,
-          stage4: resources.ctx.stage4,
-          stage5: resources.ctx.stage5,
-        };
-      }
-
-      const stopReason = `Stopped cleanly at --until ${until}`;
-      session.end('stopped', stopReason, 'stopped');
+      const { stage0, stage1, stage2, stage3, stage4, stage5, planBinding } = resources.ctx;
+      const status = isFullyCompleted ? 'completed' : 'stopped';
+      const stopReason = isFullyCompleted ? undefined : `Stopped cleanly at --until ${until}`;
+      const scaffold = resolveStage2Output(stage2, planBinding);
+      session.end(status, stopReason, status);
       return {
         runId,
         generation,
-        status: 'stopped',
-        ...(until !== undefined ? { stoppedAt: until } : {}),
-        stopReason,
-        stage0: resources.ctx.stage0,
-        stage1: resources.ctx.stage1,
-        stage2: resources.ctx.stage2,
-        stage3: resources.ctx.stage3,
-        stage4: resources.ctx.stage4,
-        stage5: resources.ctx.stage5,
+        status,
+        ...(stopReason ? { stoppedAt: until, stopReason } : {}),
+        stage0, stage1, stage2: scaffold, stage3, stage4, stage5,
       };
     },
   );

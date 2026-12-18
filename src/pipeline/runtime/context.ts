@@ -1,13 +1,10 @@
 import { FlowExecutionError, FlowRunner, type FlowDefinition, type FlowRunnerOptions } from '@cadre-dev/framework/flow';
 import type {
-  ArchitectureProposal,
-  ProposalBoundaryReview,
   SourceIndexResult,
   SourceIndexService,
 } from '../../analysis/index.js';
 import type {
   AgentLauncher,
-  ArchitectOutput,
   LaunchAgentRequest,
   McpServerConfig,
   PromptAssembler,
@@ -16,8 +13,8 @@ import type { LanguagePack } from '../../languages/types.js';
 import type { Logger } from '../../logging/logger.js';
 import type { AgentRole, FrozenPlan, MigrationSpec, SandboxExecutor } from '../../spec/index.js';
 import type { ObligationStore, OracleRunner } from '../../verification/index.js';
-import type { ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, WorkspaceGitRepo, WorkspaceWorktreePool } from '../../workspace/index.js';
-import type { Stage0Output, Stage1Output, Stage2Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
+import type { ActivePlanBinding, ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, Stage2Checkpoint, WorkspaceGitRepo, WorkspaceWorktreePool } from '../../workspace/index.js';
+import type { Stage0Output, Stage1Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
 import type { VerificationService } from '../../verification/workspace/gates.js';
 import type { MigrationPolicy } from '../../policy/index.js';
 import type { SignalContext } from './capabilities.js';
@@ -38,7 +35,7 @@ export async function runCadreFlowUnwrapped<TContext extends SignalContext>(
 }
 
 export interface IntegrationInput { readonly commitOid: string; readonly treeOid: string }
-export interface WorkspaceStageInput { readonly integration: IntegrationInput; readonly plan?: FrozenPlan }
+export interface WorkspaceStageInput { readonly integration: IntegrationInput }
 
 /** Follows explicitly supplied integration; later promotions advance it without rereading a different tip. */
 export class IntegrationCursor {
@@ -111,16 +108,14 @@ export interface RunServices {
 export interface PipelineStageState {
   sourceIndex?: SourceIndexResult;
   oracleBaselineDir?: string;
-  proposal?: ArchitectureProposal;
-  architectOutput?: ArchitectOutput;
-  patternsMd?: string;
-  charterMd?: string;
-  boundaryReview?: ProposalBoundaryReview;
-  frozenPlan?: FrozenPlan;
-  cacheKey?: string;
+  planBinding?: ActivePlanBinding;
+  readonly patternsMd?: string;
+  readonly charterMd?: string;
+  readonly frozenPlan?: FrozenPlan;
+  readonly cacheKey?: string;
   stage0?: Stage0Output;
   stage1?: Stage1Output;
-  stage2?: Stage2Output;
+  stage2?: Stage2Checkpoint;
   stage3?: Stage3Output;
   stage4?: Stage4Output;
   stage5?: Stage5Output;
@@ -144,7 +139,7 @@ export type SpanContext = Pick<RunServices, 'withSpan'>;
 export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpServers'>,
   Pick<RunServices, 'withSpan' | 'getActivity'> {
   readonly launcher: Pick<AgentLauncher, 'launch'>;
-  readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
+  readonly sourceIndex?: Pick<SourceIndexResult, 'snapshotRoot'>;
 }
 
 type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
@@ -167,9 +162,12 @@ export function launchStageAgent<R extends AgentRole>(
     cwd: typeof workspace === 'string' ? workspace : workspace.path,
     ...(typeof workspace === 'string' ? { writableDirs: [] } : {
       writableDirs: [...(workspace.writablePaths ?? [workspace.path]), ...(workspace.cacheDir ? [workspace.cacheDir] : [])],
-      extraEnv: workspace.env,
     }),
-    readOnlyDirs: [ctx.spec.source.path, ...(readOnlyDirs ?? [])],
+    extraEnv: {
+      ...(typeof workspace !== 'string' ? workspace.env : {}),
+      ...(ctx.sourceIndex?.snapshotRoot ? { AAMF_SOURCE_PATH: ctx.sourceIndex.snapshotRoot } : {}),
+    },
+    readOnlyDirs: [...(ctx.sourceIndex?.snapshotRoot ? [ctx.sourceIndex.snapshotRoot] : []), ...(readOnlyDirs ?? [])],
     mcpServers: ctx.getMcpServers(),
     signal: ctx.signal,
   });

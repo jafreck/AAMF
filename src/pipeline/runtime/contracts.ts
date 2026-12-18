@@ -8,7 +8,6 @@ import {
 import type { ObservabilityReport } from '../../observability/index.js';
 import {
   AssuranceLevelSchema,
-  FrozenPlanSchema,
   ObligationRecordSchema,
   SafePointRecordSchema,
   UnitCertificateSchema,
@@ -16,6 +15,7 @@ import {
   type FrozenPlan,
   type UnitCertificate,
 } from '../../spec/index.js';
+import type { Stage2Checkpoint } from '../../workspace/index.js';
 import type { PreflightReport } from './preflight.js';
 
 export type StopBoundary =
@@ -103,20 +103,8 @@ export interface Stage1Output {
   readonly unitCount: number;
 }
 
-export const Stage2OutputSchema = z.object({
-  safePointCommit: z.string().min(1),
-  safePointTree: z.string().min(1),
-  plan: FrozenPlanSchema,
-  cacheKey: z.string().min(1).optional(),
-  cacheSeedPromoted: z.boolean(),
-}).strict();
-
-export interface Stage2Output {
-  readonly safePointCommit: string;
-  readonly safePointTree: string;
+export interface Stage2Output extends Omit<Stage2Checkpoint, 'planId' | 'planHash'> {
   readonly plan: FrozenPlan;
-  readonly cacheKey?: string;
-  readonly cacheSeedPromoted: boolean;
 }
 
 export const Stage3OutputSchema = z.object({

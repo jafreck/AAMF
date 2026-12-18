@@ -535,7 +535,7 @@ export function readInspector(
   const rawSpans = spanFilter ? boundedRows(db, 'activity_spans', spanFilter, limit, keys?.[3]) : [];
   const obligationAfter = keys?.[4];
   const rawObligations = kind !== 'unit' || obligationAfter === null ? [] : db.prepare(`SELECT obligation_id, kind,
-    subject, owner_task_id, unit_id, status, evidence_tree, evidence_json, waiver_reason FROM obligations WHERE unit_id = ?
+    subject, target_path, owner_task_id, unit_id, status, evidence_tree, evidence_json, waiver_reason FROM obligations WHERE unit_id = ?
     ${obligationAfter === undefined ? '' : 'AND obligation_id > ?'} ORDER BY obligation_id ${limit === undefined ? '' : 'LIMIT ?'}`)
     .all(id, ...(obligationAfter === undefined ? [] : [obligationAfter]), ...(limit === undefined ? [] : [limit + 1]));
   const trim = (rows: readonly RawRow[]) => limit === undefined ? rows : rows.slice(0, limit);

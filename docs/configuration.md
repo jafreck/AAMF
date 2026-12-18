@@ -166,7 +166,9 @@ Claude Code forwards configured reasoning effort exactly through `--effort`. It 
 
 Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Role-wide fixtures are only for invocations without a task ID. A fixture that reports another task ID is rejected.
 
-Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
+`source.branch` labels the indexed checkout; it does not check out a branch. Stage 0 pins the source, indexing configuration, build profiles and each declared asset's effective role, mapping and SHA-256 digest, including binary assets outside the source globs. Missing, non-file or escaping source assets fail indexing. Restore the pinned inputs before resuming or retrying, or use a fresh state directory to re-plan.
+
+Declared `deliverable` assets are copied to the target only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed; escaping destination links are skipped. `fixture`, `schema`, and `reference` assets remain available in the agent's read-only source view, not in the target.
 
 ### Convergence and certification
 
@@ -227,7 +229,7 @@ Before `run.db` exists, the visualizer waits for a run; it does not treat `progr
 
 Live bootstrap reads the current graph and SQL rollups, not the full execution history. Timeline, history, rounds, and inspector activity load scoped pages at a committed revision; all-run totals are independent of page size. Select an entity to inspect the recorded details.
 
-If the run changes while loading more rows, the browser refreshes rather than combining pages from different revisions. This release requires the version 10 `run.db` layout; start new runs in a fresh state directory rather than upgrading an older run in place.
+If the run changes while loading more rows, the browser refreshes rather than combining pages from different revisions. This release requires the [current `run.db` layout](architecture.md#run-state); start new runs in a fresh state directory rather than upgrading an older run in place.
 
 `--output` embeds structured graph, convergence, timeline, history and inspector data in one HTML file, collecting scoped pages at one committed revision. It omits migration-log records and transcript contents. Export fails if the run changes while data is collected or if the HTML would exceed 50 MiB; retry when the run is paused or complete, or use the live visualizer.
 

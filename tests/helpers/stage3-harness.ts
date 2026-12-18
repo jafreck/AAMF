@@ -3,11 +3,12 @@
  */
 
 import { inspectDeferredAuditFixtureFiles } from './deferred-audit-fixture.js';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import { cargoTestReport } from './test-reports.js';
 import { registerReplaySourcePolicy } from './source-policy.js';
+import { sourceSnippetReader } from '../../src/analysis/source-index.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -186,7 +187,7 @@ export function createFakeSourceIndex(
         wdb.prepare('DELETE FROM symbols').run();
         wdb.prepare('DELETE FROM files').run();
         const insFile = wdb.prepare(
-          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, ?, ?, 500, 'baseline', 0)`,
+          `INSERT INTO files (path, branch, language, source, size_bytes, layer, generation) VALUES (?, ?, ?, ?, 500, 'baseline', 0)`,
         );
         const insSym = wdb.prepare(
           `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
@@ -198,7 +199,8 @@ export function createFakeSourceIndex(
         );
         const symMap = new Map<string, { id: number; fileId: number }>();
         for (const f of files) {
-          const fid = Number(insFile.run(f.path, spec.source.branch, spec.source.language[0]).lastInsertRowid);
+          const source = await readFile(join(sourceRoot, f.path), 'utf8').catch(() => '');
+          const fid = Number(insFile.run(f.path, spec.source.branch, spec.source.language[0], source).lastInsertRowid);
           const sid = Number(insSym.run(fid, f.symbol, f.lines ?? 20, `int ${f.symbol}(int x)`).lastInsertRowid);
           symMap.set(f.symbol, { id: sid, fileId: fid });
         }
@@ -214,16 +216,19 @@ export function createFakeSourceIndex(
         return {
           dbPath,
           fingerprint,
+          snapshotRoot: sourceRoot,
           summary,
           graph,
           fileSccs: graph.fileSccs,
           obligations: buildInitialObligations(spec, graph),
           moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
           mcpUrl: '',
-          close: async () => undefined,
+          readSnippet: sourceSnippetReader(wdb, graph),
+          close: async () => { wdb.close(); },
         };
-      } finally {
+      } catch (error) {
         wdb.close();
+        throw error;
       }
     },
   };

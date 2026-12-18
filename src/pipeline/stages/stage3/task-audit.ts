@@ -514,6 +514,7 @@ export async function evaluateAndRunTaskAudit(params: {
             id: obId,
             kind: 'audit-debt',
             subject: `[${f.category}] ${f.filePath ?? unit.targetPath}: ${f.message}`,
+            targetPath: f.filePath ?? unit.targetPath,
             ownerTaskId: task.id,
             unitId: unit.id,
           },
