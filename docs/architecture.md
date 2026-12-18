@@ -87,6 +87,8 @@ A command that changes projected facts advances the revision once in that transa
 
 Live summaries materialize the current graph, bounded recent activity, and SQL rollups for exact totals. Scoped timeline, history, convergence, and inspector pages carry the revision they read. Offline export deliberately traverses those recorded views, rejecting mixed revisions and oversized output.
 
+Full, unit and drill-down graphs share a [layout projection](../src/observability/layout/render-layouts.ts). Only geometry is cached; node states, edge states and telemetry come from the requested snapshot. Live and offline drill-downs use the same [task counts and boundary links](../src/observability/layout/task-projection.ts), keeping unit edges separate even when a task and a unit share an ID.
+
 Stage 5 records the report's assurance verdict, tree and source revision when its activity span finishes successfully. The inspector reads that outcome without re-evaluating the run's evidence; assurance is unavailable until the producer records it.
 
 Session writes record terminal duration and, when the preceding owner recorded an end, the pause before the new session. An interruption without a terminal receipt does not imply either duration. Calendar span uses the first and latest session's recorded events, not invocation or gate timestamps. Invocation traces order by the immutable registration time.

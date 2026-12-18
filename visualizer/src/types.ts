@@ -18,6 +18,7 @@ import type {
   UnitGraphNode,
   UnitGroupBox,
   UnitVisualState,
+  VisualizerPayload,
 } from '../../src/observability/layout/types.js';
 import type {
   EntityInspectionPayload,
@@ -41,13 +42,6 @@ import type {
   DefaultStageMeta,
   RunStatusPresentation,
 } from '../../src/observability/visualizer-ui/html/header.js';
-
-export interface VisualizerPayload {
-  readonly snapshot: ProgressSnapshot;
-  readonly taskLayout: TaskGraphLayout;
-  readonly unitLayout: UnitGraphLayout;
-  readonly topologyHash: string;
-}
 
 export type {
   ActiveAgentSummary as ActiveAgentView,
@@ -74,6 +68,7 @@ export type {
   UnitGraphNode,
   UnitGroupBox,
   UnitVisualState,
+  VisualizerPayload,
 };
 
 export type PrimaryView = 'graph' | 'timeline' | 'history';

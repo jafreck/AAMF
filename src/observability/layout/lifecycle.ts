@@ -10,10 +10,11 @@ import {
   type UnitExecutionModeDecision,
   type WideUnitModeThresholds,
 } from "../../analysis/index.js";
-import type {
-  ProgressSnapshot,
-  TaskProgressEntry,
-  UnitProgressEntry,
+import {
+  isSyntheticLifecycleTaskId,
+  type ProgressSnapshot,
+  type TaskProgressEntry,
+  type UnitProgressEntry,
 } from "../progress-types.js";
 import {
   cmp,
@@ -29,54 +30,6 @@ export function getTaskNodeKind(taskId: string): TaskNodeKind {
   return 'task';
 }
 
-
-export function isLifecycleTaskId(taskId: string): boolean {
-  return getTaskNodeKind(taskId) !== 'task';
-}
-
-
-function groupLeafTasksByUnit(
-  tasks: readonly TaskProgressEntry[],
-  units: readonly UnitProgressEntry[],
-): {
-  readonly leavesByUnit: Map<string, TaskProgressEntry[]>;
-  readonly explicitWideUnits: Set<string>;
-} {
-  const leavesByUnit = new Map<string, TaskProgressEntry[]>(units.map((u) => [u.unitId, []]));
-  const explicitWideUnits = new Set<string>();
-  for (const task of tasks) {
-    if (isLifecycleTaskId(task.taskId)) {
-      explicitWideUnits.add(task.unitId);
-      continue;
-    }
-    const list = leavesByUnit.get(task.unitId);
-    if (list) list.push(task);
-    else leavesByUnit.set(task.unitId, [task]);
-  }
-  return { leavesByUnit, explicitWideUnits };
-}
-
-function buildLifecycleEntry(opts: {
-  readonly taskId: string;
-  readonly unitId: string;
-  readonly defaultName: string;
-  readonly defaultLines: number;
-  readonly dependsOn: readonly string[];
-  readonly status: TaskProgressEntry['status'];
-  readonly existing?: TaskProgressEntry;
-}): TaskProgressEntry {
-  const { existing } = opts;
-  return {
-    taskId: opts.taskId,
-    unitId: opts.unitId,
-    name: existing?.name && existing.name !== opts.taskId ? existing.name : opts.defaultName,
-    dependsOn: opts.dependsOn,
-    ...(existing?.difficulty !== undefined ? { difficulty: existing.difficulty } : {}),
-    estimatedLines: existing?.estimatedLines ?? opts.defaultLines,
-    status: opts.status,
-    ...(existing?.lastError !== undefined ? { lastError: existing.lastError } : {}),
-  };
-}
 
 /**
  * Infer each compilation unit's Stage 3 execution mode (`stateful-unit-branch`
@@ -96,57 +49,27 @@ export function inferUnitExecutionModeDecisions(
   units: readonly UnitProgressEntry[],
   thresholds?: WideUnitModeThresholds,
 ): ReadonlyMap<string, UnitExecutionModeDecision> {
-  return projectUnitExecutionModes(tasks.map((t) => ({
-    id: t.taskId, unitId: t.unitId, dependsOn: t.dependsOn,
-    ...(t.estimatedLines !== undefined ? { estimatedLines: t.estimatedLines } : {}),
-    ...(t.ownedPaths !== undefined ? { ownedPaths: t.ownedPaths } : {}),
-  })), units.map((u) => u.unitId), thresholds);
+  return projectUnitExecutionModes(
+    tasks.map(({ taskId, unitId, dependsOn, estimatedLines, ownedPaths }) =>
+      ({ id: taskId, unitId, dependsOn, estimatedLines, ownedPaths })),
+    units.map(u => u.unitId),
+    thresholds,
+  );
 }
 
-export interface UnitExecutionProjection {
-  /** True when modes come from run.db; the graph then must not infer readiness. */
-  readonly recorded: boolean;
-  readonly byUnit: ReadonlyMap<string, UnitExecutionView>;
-}
+type GraphSnapshot = Pick<ProgressSnapshot,
+  'tasks' | 'units' | 'unitExecutions' | 'lifecycleTasks' | 'wideUnitThresholds' | 'wideUnit'>;
 
 /**
  * Resolve unit execution modes for a snapshot: recorded runs project the
  * scheduler's recorded selections exactly, while plan previews classify the
  * frozen plan hypothetically.
  */
-export function resolveSnapshotUnitExecutions(snapshot: ProgressSnapshot): UnitExecutionProjection {
-  const recorded = snapshot.unitExecutions;
-  if (recorded) {
-    return {
-      recorded: true,
-      byUnit: new Map(snapshot.units.map((u): [string, UnitExecutionView] => {
-        const execution = Object.hasOwn(recorded, u.unitId) ? recorded[u.unitId] : undefined;
-        return [u.unitId, execution
-          ? { mode: execution.mode, maxParallelWidth: execution.maxParallelWidth, ...(execution.zeroSpine ? { zeroSpine: true } : {}) }
-          : { mode: 'unrecorded' }];
-      })),
-    };
-  }
-  const decisions = inferUnitExecutionModeDecisions(
-    snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit,
-  );
-  const views = decisionViews(decisions);
-  return {
-    recorded: false,
-    byUnit: new Map(snapshot.units.map((u): [string, UnitExecutionView] => [
-      u.unitId, views.get(u.unitId) ?? { mode: 'stateful-unit-branch' },
-    ])),
-  };
-}
-
-function decisionViews(decisions: ReadonlyMap<string, UnitExecutionModeDecision>): ReadonlyMap<string, UnitExecutionView> {
-  return new Map([...decisions].map(([id, d]): [string, UnitExecutionView] => [id, {
-    mode: d.mode, maxParallelWidth: d.maxParallelWidth, ...(d.zeroSpine ? { zeroSpine: true } : {}),
-  }]));
-}
-
-function executionModes(executions: ReadonlyMap<string, UnitExecutionView>): ReadonlyMap<string, UnitExecutionModeVisual> {
-  return new Map([...executions].map(([id, e]) => [id, e.mode]));
+export function resolveSnapshotUnitExecutions(snapshot: GraphSnapshot): ReadonlyMap<string, UnitExecutionView> {
+  const selections = snapshot.unitExecutions
+    ? new Map(Object.entries(snapshot.unitExecutions))
+    : inferUnitExecutionModeDecisions(snapshot.tasks, snapshot.units, snapshot.wideUnitThresholds ?? snapshot.wideUnit);
+  return new Map(snapshot.units.map(({ unitId }) => [unitId, selections.get(unitId) ?? { mode: 'unrecorded' }]));
 }
 
 /**
@@ -165,107 +88,62 @@ export function augmentWideUnitLifecycleTasks(
 ): readonly TaskProgressEntry[] {
   if (units.length === 0 || tasks.length === 0) return tasks;
 
-  const executions = unitExecutions ?? decisionViews(inferUnitExecutionModeDecisions(tasks, units, thresholds));
-  const modes = executionModes(executions);
-  const taskById = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
-  const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
-  const { leavesByUnit } = groupLeafTasksByUnit(tasks, units);
-
-  const wideUnits = new Set(
-    units
-      .filter((u) => modes.get(u.unitId) === 'wide-unit' && (leavesByUnit.get(u.unitId)?.length ?? 0) > 0)
-      .map((u) => u.unitId),
-  );
+  const executions = unitExecutions ?? inferUnitExecutionModeDecisions(tasks, units, thresholds);
+  const leaves = Map.groupBy(tasks.filter(t => !isSyntheticLifecycleTaskId(t.taskId)), t => t.unitId);
+  const wideUnits = new Set(units.map(u => u.unitId).filter(id =>
+    executions.get(id)?.mode === 'wide-unit' && leaves.has(id)));
   if (wideUnits.size === 0) return tasks;
 
-  const nonWideSinks = new Map<string, readonly string[]>();
-  for (const unit of units) {
-    if (wideUnits.has(unit.unitId)) continue;
-    const uTasks = leavesByUnit.get(unit.unitId) ?? [];
-    if (uTasks.length === 0) continue;
-    const inUnit = new Set(uTasks.map((t) => t.taskId));
-    const dependedOn = new Set<string>();
-    for (const t of uTasks) {
-      for (const dep of t.dependsOn) {
-        if (inUnit.has(dep) && dep !== t.taskId) dependedOn.add(dep);
-      }
+  const exits = new Map<string, string[]>();
+  for (const { unitId } of units) {
+    if (wideUnits.has(unitId)) {
+      exits.set(unitId, [`integrate:${unitId}`]);
+      continue;
     }
-    const sinks = uTasks.filter((t) => !dependedOn.has(t.taskId)).map((t) => t.taskId);
-    nonWideSinks.set(unit.unitId, (sinks.length > 0 ? sinks : uTasks.map((t) => t.taskId)).sort(cmp));
+    const local = leaves.get(unitId) ?? [];
+    const required = new Set(local.flatMap(t => t.dependsOn.filter(dep => dep !== t.taskId)));
+    const ids = local.map(t => t.taskId);
+    const sinks = ids.filter(id => !required.has(id));
+    exits.set(unitId, sinks.length ? sinks : ids);
   }
 
-  const result: TaskProgressEntry[] = [];
-  const emittedLifecycleIds = new Set<string>();
-
-  for (const unit of units) {
-    if (!wideUnits.has(unit.unitId)) continue;
-    const leaves = leavesByUnit.get(unit.unitId)!;
-    const spineId = `spine:${unit.unitId}`;
-    const integrateId = `integrate:${unit.unitId}`;
-
-    const existingSpine = taskById.get(spineId);
-    const spineDeps = new Set<string>(existingSpine?.dependsOn ?? []);
-    for (const depUnitId of unit.dependsOn) {
-      if (wideUnits.has(depUnitId)) {
-        spineDeps.add(`integrate:${depUnitId}`);
-      } else {
-        for (const sinkId of nonWideSinks.get(depUnitId) ?? []) spineDeps.add(sinkId);
-      }
+  const taskById = new Map(tasks.map(t => [t.taskId, t]));
+  const unitById = new Map(units.map(u => [u.unitId, u]));
+  const lifecycle = new Map<string, TaskProgressEntry>();
+  const dependencies = (id: string, added: readonly string[]) => {
+    const deps = new Set([...(taskById.get(id)?.dependsOn ?? []), ...added]);
+    deps.delete(id);
+    return [...deps].sort(cmp);
+  };
+  for (const unitId of wideUnits) {
+    const unit = unitById.get(unitId)!;
+    for (const kind of ['spine', 'integrate'] as const) {
+      const taskId = `${kind}:${unitId}`;
+      const existing = taskById.get(taskId);
+      const spine = kind === 'spine';
+      const zeroSpine = spine && executions.get(unitId)?.zeroSpine;
+      const name = spine ? (zeroSpine ? 'No LLM Spine' : 'JIT Unit Spine') : 'Final Unit Integration';
+      const added = spine ? unit.dependsOn.flatMap(id => exits.get(id) ?? []) : leaves.get(unitId)!.map(t => t.taskId);
+      lifecycle.set(taskId, {
+        taskId,
+        unitId,
+        name: existing?.name && existing.name !== taskId ? existing.name : name,
+        dependsOn: dependencies(taskId, added),
+        ...(existing?.difficulty !== undefined ? { difficulty: existing.difficulty } : {}),
+        estimatedLines: existing?.estimatedLines ?? (spine ? 200 : 150),
+        status: lifecycleStatuses?.[taskId] ?? existing?.status ?? (zeroSpine ? 'integrated' : 'pending'),
+        ...(existing?.lastError !== undefined ? { lastError: existing.lastError } : {}),
+      });
     }
-    spineDeps.delete(spineId);
-
-    const spineStatus: TaskProgressEntry['status'] = lifecycleStatuses?.[spineId] ?? existingSpine?.status
-      ?? (executions.get(unit.unitId)?.zeroSpine ? 'integrated' : 'pending');
-
-    result.push(
-      buildLifecycleEntry({
-        taskId: spineId,
-        unitId: unit.unitId,
-        defaultName: executions.get(unit.unitId)?.zeroSpine ? 'No LLM Spine' : 'JIT Unit Spine',
-        defaultLines: 200,
-        dependsOn: [...spineDeps].sort(cmp),
-        status: spineStatus,
-        existing: existingSpine,
-      }),
-    );
-
-    const existingIntegrate = taskById.get(integrateId);
-    const integrateDeps = new Set<string>([
-      ...(existingIntegrate?.dependsOn ?? []),
-      ...leaves.map((l) => l.taskId),
-    ]);
-    integrateDeps.delete(integrateId);
-
-    const integrateStatus: TaskProgressEntry['status'] = lifecycleStatuses?.[integrateId] ?? existingIntegrate?.status ?? 'pending';
-
-    result.push(
-      buildLifecycleEntry({
-        taskId: integrateId,
-        unitId: unit.unitId,
-        defaultName: 'Final Unit Integration',
-        defaultLines: 150,
-        dependsOn: [...integrateDeps].sort(cmp),
-        status: integrateStatus,
-        existing: existingIntegrate,
-      }),
-    );
-
-    emittedLifecycleIds.add(spineId);
-    emittedLifecycleIds.add(integrateId);
   }
 
+  const result = [...lifecycle.values()];
   for (const task of tasks) {
-    if (emittedLifecycleIds.has(task.taskId)) continue;
-    const deps = new Set<string>(task.dependsOn);
-    if (wideUnits.has(task.unitId) && !isLifecycleTaskId(task.taskId)) {
-      deps.add(`spine:${task.unitId}`);
-    } else if (!wideUnits.has(task.unitId)) {
-      for (const depUnitId of unitById.get(task.unitId)?.dependsOn ?? []) {
-        if (wideUnits.has(depUnitId)) deps.add(`integrate:${depUnitId}`);
-      }
-    }
-    deps.delete(task.taskId);
-    result.push({ ...task, dependsOn: [...deps].sort(cmp) });
+    if (lifecycle.has(task.taskId)) continue;
+    const added = wideUnits.has(task.unitId)
+      ? (isSyntheticLifecycleTaskId(task.taskId) ? [] : [`spine:${task.unitId}`])
+      : (unitById.get(task.unitId)?.dependsOn ?? []).filter(id => wideUnits.has(id)).map(id => `integrate:${id}`);
+    result.push({ ...task, dependsOn: dependencies(task.taskId, added) });
   }
 
   return result;
@@ -283,25 +161,20 @@ export interface ResolvedTaskStateInfo {
  * `pending`: readiness and queue position belong to the scheduler, which does
  * not record them, so only plan previews show hypothetical readiness.
  */
-export function resolveEffectiveTaskStateDetails(
-  tasks: readonly TaskProgressEntry[],
-  units: readonly UnitProgressEntry[] = [],
-  unitModes?: ReadonlyMap<string, UnitExecutionModeVisual>,
-  recorded = false,
-): ReadonlyMap<string, ResolvedTaskStateInfo> {
-  const byId = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
-  const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
-  const modes = unitModes ?? inferUnitExecutionModes(tasks, units);
-
-  const runningByUnit = new Map<string, string[]>();
-  for (const t of tasks) {
-    if (t.status === 'running') {
-      const list = runningByUnit.get(t.unitId) ?? [];
-      list.push(t.taskId);
-      runningByUnit.set(t.unitId, list);
-    }
+export function projectTasks(
+  snapshot: GraphSnapshot,
+  executions = resolveSnapshotUnitExecutions(snapshot),
+  unitById = new Map(snapshot.units.map(u => [u.unitId, u])),
+) {
+  const { units, lifecycleTasks } = snapshot;
+  const recorded = snapshot.unitExecutions !== undefined;
+  const tasks = augmentWideUnitLifecycleTasks(snapshot.tasks, units, executions, lifecycleTasks);
+  const byId = new Map(tasks.map(t => [t.taskId, t]));
+  const runningByUnit = new Map<string, string>();
+  if (!recorded) {
+    const running = Map.groupBy(tasks.filter(t => t.status === 'running'), t => t.unitId);
+    for (const [id, active] of running) runningByUnit.set(id, active.map(t => t.taskId).sort(cmp).join(', '));
   }
-  for (const list of runningByUnit.values()) list.sort(cmp);
 
   const failedUpstreamUnitsCache = new Map<string, string[]>();
   const visitingUnits = new Set<string>();
@@ -386,12 +259,12 @@ export function resolveEffectiveTaskStateDetails(
     }
 
     if (units.length > 0) {
-      const unitMode = modes.get(entry.unitId) ?? 'stateful-unit-branch';
-      const activeInUnit = runningByUnit.get(entry.unitId) ?? [];
-      if (unitMode === 'stateful-unit-branch' && activeInUnit.length > 0) {
+      const unitMode = executions.get(entry.unitId)?.mode ?? 'stateful-unit-branch';
+      const activeInUnit = runningByUnit.get(entry.unitId);
+      if (unitMode === 'stateful-unit-branch' && activeInUnit) {
         return finish({
           state: 'pending',
-          waitReason: `Queued on sequential unit branch (${entry.unitId}): waiting for ${activeInUnit.join(', ')}`,
+          waitReason: `Queued on sequential unit branch (${entry.unitId}): waiting for ${activeInUnit}`,
         });
       }
     }
@@ -400,7 +273,7 @@ export function resolveEffectiveTaskStateDetails(
   };
 
   for (const task of tasks) compute(task.taskId);
-  return resolved;
+  return { byId, resolved };
 }
 
 /**
@@ -413,9 +286,7 @@ export function resolveEffectiveTaskStates(
   units: readonly UnitProgressEntry[] = [],
   thresholds?: WideUnitModeThresholds,
 ): ReadonlyMap<string, TaskVisualState> {
-  const executions = decisionViews(inferUnitExecutionModeDecisions(tasks, units, thresholds));
-  const effectiveTasks = augmentWideUnitLifecycleTasks(tasks, units, executions, undefined, thresholds);
-  const details = resolveEffectiveTaskStateDetails(effectiveTasks, units, executionModes(executions));
-  return new Map([...details.entries()].map(([id, info]) => [id, info.state]));
+  const { resolved } = projectTasks({ tasks, units, wideUnitThresholds: thresholds });
+  return new Map([...resolved].map(([id, info]) => [id, info.state]));
 }
 

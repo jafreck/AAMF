@@ -5,27 +5,11 @@
  * @module observability/layout/render-layouts
  */
 
-import type {
-  ProgressSnapshot,
-  TaskProgressEntry,
-  UnitProgressEntry,
-} from "../progress-types.js";
-import {
-  buildCleanGraphDeps,
-  computeFlatGeometryElk,
-  computeTaskGeometryElk,
-  resolveTaskEdgeState,
-  resolveUnitEdgeState,
-} from "./elk-graph.js";
-import { buildDisplayNamesByTaskId } from "./labels.js";
-import {
-  augmentWideUnitLifecycleTasks,
-  getTaskNodeKind,
-  isLifecycleTaskId,
-  resolveEffectiveTaskStateDetails,
-  resolveSnapshotUnitExecutions,
-  type ResolvedTaskStateInfo,
-} from "./lifecycle.js";
+import { isSyntheticLifecycleTaskId, type ProgressSnapshot, type TaskProgressEntry } from '../progress-types.js';
+import { computeGeometry, minimumDimensions, type LayoutVertex } from './elk-graph.js';
+import { buildDisplayNamesByTaskId } from './labels.js';
+import { getTaskNodeKind, projectTasks, resolveSnapshotUnitExecutions, type ResolvedTaskStateInfo } from './lifecycle.js';
+import { scopeTaskLinks, taskCounts } from './task-projection.js';
 import {
   DEFAULT_LAYOUT,
   DEFAULT_UNIT_LAYOUT,
@@ -34,429 +18,240 @@ import {
   lookupTelemetry,
   resolveGeometryConfig,
   type DagLayoutOptions,
-  type GraphEdge,
+  type EdgeVisualState,
   type GraphLayoutTelemetry,
-  type NodeCoord,
+  type GraphLinks,
   type TaskGraphLayout,
   type TaskGraphNode,
   type TaskVisualState,
-  type UnitExecutionView,
   type UnitGraphLayout,
   type UnitGraphNode,
-  type UnitGroupBox,
-  type UnitNodeTelemetry,
   type UnitVisualState,
-} from "./types.js";
-
-function createEmptyTaskStateCounts(): Record<TaskVisualState, number> {
-  return { integrated: 0, prepared: 0, running: 0, unknown: 0, interrupted: 0, ready: 0, pending: 0, blocked: 0, failed: 0 };
-}
-
-function createEmptyUnitStateCounts(): Record<UnitVisualState, number> {
-  return { certified: 0, provisional: 0, 'in-progress': 0, pending: 0, failed: 0 };
-}
+} from './types.js';
 
 export function createEmptyTaskGraphLayout(options?: DagLayoutOptions): TaskGraphLayout {
-  const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
   return {
-    width: cfg.paddingX * 2 + cfg.nodeWidth,
-    height: cfg.paddingY * 2 + cfg.nodeHeight,
-    columnCount: 0,
+    ...minimumDimensions(resolveGeometryConfig(DEFAULT_LAYOUT, options)),
     nodes: [],
     edges: [],
     groups: [],
-    stateCounts: createEmptyTaskStateCounts(),
-    plannedStateCounts: createEmptyTaskStateCounts(),
-    lifecycleCount: 0,
+    ...taskCounts([]),
   };
+}
+
+function unitCounts(nodes: readonly UnitGraphNode[]) {
+  const counts = { certified: 0, provisional: 0, 'in-progress': 0, pending: 0, failed: 0 };
+  for (const node of nodes) counts[node.state]++;
+  return counts;
 }
 
 export function createEmptyUnitGraphLayout(options?: DagLayoutOptions): UnitGraphLayout {
-  const cfg = resolveGeometryConfig(DEFAULT_UNIT_LAYOUT, options);
   return {
-    width: cfg.paddingX * 2 + cfg.nodeWidth,
-    height: cfg.paddingY * 2 + cfg.nodeHeight,
-    columnCount: 0,
+    ...minimumDimensions(resolveGeometryConfig(DEFAULT_UNIT_LAYOUT, options)),
     nodes: [],
     edges: [],
-    stateCounts: createEmptyUnitStateCounts(),
+    stateCounts: unitCounts([]),
   };
 }
 
+function graphLinks(entries: ReadonlyMap<string, Pick<GraphLinks, 'dependsOn'>>): Map<string, GraphLinks> {
+  const links = new Map(Array.from(entries, ([id, entry]) => [id, {
+    dependsOn: [...new Set(entry.dependsOn.filter(dep => dep !== id && entries.has(dep)))].sort(cmp),
+    dependents: [] as string[],
+  }]));
+  for (const [id, { dependsOn }] of links) {
+    for (const dep of dependsOn) links.get(dep)!.dependents.push(id);
+  }
+  for (const { dependents } of links.values()) dependents.sort(cmp);
+  return links;
+}
 
-function buildTaskNodesAndCounts(opts: {
-  readonly orderedNodeIds: readonly string[];
-  readonly nodeCoords: ReadonlyMap<string, NodeCoord>;
-  readonly taskById: ReadonlyMap<string, TaskProgressEntry>;
-  readonly unitById: ReadonlyMap<string, UnitProgressEntry>;
-  readonly unitExecutions: ReadonlyMap<string, UnitExecutionView>;
-  readonly stateDetails: ReadonlyMap<string, ResolvedTaskStateInfo>;
-  readonly displayNames: ReadonlyMap<string, string>;
-  readonly depsById: ReadonlyMap<string, readonly string[]>;
-  readonly dependentsById: ReadonlyMap<string, readonly string[]>;
-  readonly externalDepsById?: ReadonlyMap<string, readonly string[]>;
-  readonly externalDependentsById?: ReadonlyMap<string, readonly string[]>;
-  readonly telemetry?: GraphLayoutTelemetry;
-}): {
-  readonly nodes: TaskGraphNode[];
-  readonly stateCounts: Record<TaskVisualState, number>;
-  readonly plannedStateCounts: Record<TaskVisualState, number>;
-  readonly lifecycleCount: number;
-} {
-  const stateCounts = createEmptyTaskStateCounts();
-  const plannedStateCounts = createEmptyTaskStateCounts();
-  let lifecycleCount = 0;
-
-  const nodes: TaskGraphNode[] = opts.orderedNodeIds.map((id) => {
-    const pos = opts.nodeCoords.get(id)!;
-    const entry = opts.taskById.get(id)!;
-    const detail = opts.stateDetails.get(id)!;
-    const taskKind = getTaskNodeKind(entry.taskId);
-    const taskTelemetry = lookupTelemetry(opts.telemetry?.tasks, entry.taskId);
-    const wipCompleted =
-      taskTelemetry?.wipCompleted ?? entry.wipCompleted;
-    const extDeps = opts.externalDepsById?.get(id);
-    const extDependents = opts.externalDependentsById?.get(id);
-
-    stateCounts[detail.state] += 1;
-    if (taskKind === 'task') {
-      plannedStateCounts[detail.state] += 1;
-    } else {
-      lifecycleCount += 1;
+function pick<T, K extends keyof T>(entry: T | undefined, ...keys: K[]): Partial<Pick<T, K>> {
+  const result: Partial<Pick<T, K>> = {};
+  if (entry) {
+    for (const key of keys) {
+      if (entry[key] !== undefined) result[key] = entry[key];
     }
+  }
+  return result;
+}
 
+function projectSnapshot(snapshot: ProgressSnapshot, telemetry?: GraphLayoutTelemetry) {
+  const units = new Map(snapshot.units.map(unit => [unit.unitId, unit]));
+  const executions = resolveSnapshotUnitExecutions(snapshot);
+  const execution = (id: string) => {
+    const selected = executions.get(id);
     return {
-      id,
-      ...pos,
-      dependsOn: opts.depsById.get(id) ?? [],
-      dependents: opts.dependentsById.get(id) ?? [],
-      taskId: entry.taskId,
-      unitId: entry.unitId,
-      unitName: opts.unitById.get(entry.unitId)?.name ?? entry.unitId,
-      unitExecutionMode: opts.unitExecutions.get(entry.unitId)?.mode ?? 'unrecorded',
-      ...executionDetails(opts.unitExecutions.get(entry.unitId)),
-      taskKind,
-      name: entry.name || entry.taskId,
-      displayName: opts.displayNames.get(entry.taskId) ?? (entry.name || entry.taskId),
-      state: detail.state,
+      executionMode: selected?.mode ?? 'unrecorded',
+      maxParallelWidth: selected?.maxParallelWidth,
+      ...(selected?.zeroSpine ? { zeroSpine: true } : {}),
+    } as const;
+  };
+  const unitSummary = (unitId: string, members?: readonly TaskProgressEntry[]) => {
+    const unit = units.get(unitId);
+    const leaves = unit ? [] : members?.filter(t => !isSyntheticLifecycleTaskId(t.taskId)) ?? [];
+    const metrics = lookupTelemetry(telemetry?.units, unitId);
+    return {
+      unitId,
+      name: unit?.name ?? unitId,
+      state: unit?.status ?? 'pending',
+      ...execution(unitId),
+      totalTasks: unit?.totalTasks ?? leaves.length,
+      completedTasks: unit?.completedTasks ?? leaves.filter(t => t.status === 'integrated').length,
+      ...pick(metrics, 'activeWallMs', 'computeMs', 'costUsd', 'activePhase', 'activeAgentCount',
+        'wipCompletedTasks', 'publishedTasks', 'openDebtCount'),
+      ...(!members && pick(metrics, 'gateMs', 'invocations', 'openObligationsCount')),
+    };
+  };
+  return { snapshot, telemetry, units, executions, execution, unitSummary };
+}
+
+type Projection = ReturnType<typeof projectSnapshot>;
+
+function taskEdgeState(from: TaskVisualState, to: TaskVisualState): EdgeVisualState {
+  if (from === 'failed' || from === 'blocked' || to === 'blocked') return 'blocked';
+  if (to === 'running') return 'active';
+  return from === 'integrated' ? 'satisfied' : 'pending';
+}
+
+function unitEdgeState(from: UnitVisualState, to: UnitVisualState): EdgeVisualState {
+  if (from === 'failed' || to === 'failed') return 'blocked';
+  if (to === 'in-progress') return 'active';
+  return from === 'certified' || from === 'provisional' ? 'satisfied' : 'pending';
+}
+
+// Geometry alone is cached: dependency details, telemetry and colors must
+// always describe the revision being rendered.
+function projectGraph(
+  geometry: Awaited<ReturnType<typeof computeGeometry>>,
+  links: ReadonlyMap<string, GraphLinks>,
+  { units }: Projection,
+  tasks?: ReadonlyMap<string, ResolvedTaskStateInfo>,
+) {
+  const nodes = Array.from(geometry.nodes, ([id, box]) => ({ id, ...box, ...links.get(id)! }));
+  const edges = geometry.edges.map(edge => ({
+    ...edge,
+    state: edge.kind === 'unit'
+      ? unitEdgeState(units.get(edge.from)?.status ?? 'pending', units.get(edge.to)?.status ?? 'pending')
+      : taskEdgeState(tasks!.get(edge.from)!.state, tasks!.get(edge.to)!.state),
+  }));
+  return { ...geometry.dimensions, nodes, edges };
+}
+
+// A compound task graph routes both declared unit dependencies and any
+// cross-unit task links between the corresponding nonempty unit boxes.
+function compoundVertices(
+  members: ReadonlyMap<string, TaskProgressEntry[]>,
+  units: Projection['units'],
+  tasks: ReadonlyMap<string, TaskProgressEntry>,
+  links: ReadonlyMap<string, GraphLinks>,
+): Map<string, LayoutVertex> {
+  return new Map(Array.from(members, ([id, entries]) => {
+    const upstream = new Set(units.get(id)?.dependsOn);
+    const children = new Map<string, GraphLinks>();
+    for (const { taskId } of entries) {
+      const child = links.get(taskId)!;
+      children.set(taskId, child);
+      for (const dep of child.dependsOn) upstream.add(tasks.get(dep)!.unitId);
+    }
+    upstream.delete(id);
+    return [id, { dependsOn: [...upstream].sort(cmp), children }];
+  }));
+}
+
+async function taskLayout(view: Projection, options?: DagLayoutOptions, scope?: string): Promise<TaskGraphLayout> {
+  const { snapshot, units, executions, telemetry } = view;
+  const { byId, resolved } = projectTasks(snapshot, executions, units);
+  const visible = scope === undefined ? byId.values() : [...byId.values()].filter(task => task.unitId === scope);
+  const members = Map.groupBy(visible, task => task.unitId);
+  if (!members.size) return createEmptyTaskGraphLayout(options);
+
+  const fullLinks = graphLinks(byId);
+  let links = fullLinks;
+  if (scope !== undefined) {
+    const ids = new Set(members.get(scope)!.map(t => t.taskId));
+    links = new Map(Array.from(ids, id => [id, scopeTaskLinks(fullLinks.get(id)!, ids)]));
+  }
+  const vertices = scope === undefined && units.size ? compoundVertices(members, units, byId, links) : links;
+  const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
+  const geometry = await computeGeometry('task', vertices, cfg, scope === undefined
+    ? { betweenLayers: cfg.columnGap, nodeNode: cfg.rowGap, edgeNode: 14, edgeEdge: 10 }
+    : { betweenLayers: options?.columnGap ?? 68, nodeNode: options?.rowGap ?? 22, edgeNode: 16, edgeEdge: 12 });
+  const graph = projectGraph(geometry, links, view, resolved);
+  const displayNames = buildDisplayNamesByTaskId(members, units, telemetry);
+  const nodes: TaskGraphNode[] = graph.nodes.map(node => {
+    const taskId = node.id;
+    const entry = byId.get(taskId)!;
+    const { unitId } = entry;
+    const { executionMode, ...details } = view.execution(unitId);
+    const metrics = lookupTelemetry(telemetry?.tasks, taskId);
+    const wipCompleted = metrics?.wipCompleted ?? entry.wipCompleted;
+    return {
+      ...node,
+      taskId,
+      unitId,
+      unitName: units.get(unitId)?.name ?? unitId,
+      unitExecutionMode: executionMode,
+      ...details,
+      taskKind: getTaskNodeKind(taskId),
+      name: entry.name || taskId,
+      displayName: displayNames.get(taskId) ?? (entry.name || taskId),
+      ...resolved.get(taskId)!,
       rawStatus: entry.status,
-      ...(detail.waitReason !== undefined ? { waitReason: detail.waitReason } : {}),
-      ...(entry.difficulty !== undefined ? { difficulty: entry.difficulty } : {}),
-      ...(entry.estimatedLines !== undefined ? { estimatedLines: entry.estimatedLines } : {}),
-      ...(entry.lastError !== undefined ? { lastError: entry.lastError } : {}),
-      ...(extDeps !== undefined && extDeps.length > 0 ? { externalDependsOn: extDeps } : {}),
-      ...(extDependents !== undefined && extDependents.length > 0 ? { externalDependents: extDependents } : {}),
-      ...(taskTelemetry?.durationMs !== undefined ? { durationMs: taskTelemetry.durationMs } : {}),
-      ...(taskTelemetry?.computeMs !== undefined ? { computeMs: taskTelemetry.computeMs } : {}),
-      ...(taskTelemetry?.costUsd !== undefined ? { costUsd: taskTelemetry.costUsd } : {}),
-      ...(taskTelemetry?.attempts !== undefined ? { attempts: taskTelemetry.attempts } : {}),
-      ...(taskTelemetry?.invocations !== undefined ? { invocations: taskTelemetry.invocations } : {}),
+      ...pick(entry, 'difficulty', 'estimatedLines', 'lastError'),
+      ...pick(metrics, 'durationMs', 'computeMs', 'costUsd', 'attempts', 'invocations'),
       ...(wipCompleted !== undefined ? { wipCompleted } : {}),
     };
   });
-
-  return { nodes, stateCounts, plannedStateCounts, lifecycleCount };
+  const groups = Array.from(geometry.groups, ([id, box]) => ({
+    ...view.unitSummary(id, members.get(id)!),
+    ...box,
+    headerHeight: GROUP_HEADER_HEIGHT,
+  }));
+  return { ...graph, nodes, groups, ...taskCounts(nodes) };
 }
 
-function executionDetails(execution: UnitExecutionView | undefined): Pick<UnitExecutionView, 'maxParallelWidth' | 'zeroSpine'> {
-  return { maxParallelWidth: execution?.maxParallelWidth, ...(execution?.zeroSpine ? { zeroSpine: true } : {}) };
+async function unitLayout(view: Projection, options?: DagLayoutOptions): Promise<UnitGraphLayout> {
+  if (!view.units.size) return createEmptyUnitGraphLayout(options);
+  const links = graphLinks(view.units);
+  const geometry = await computeGeometry('unit', links, resolveGeometryConfig(DEFAULT_UNIT_LAYOUT, options), {
+    betweenLayers: 74, nodeNode: 24, edgeNode: 16, edgeEdge: 12,
+  });
+  const graph = projectGraph(geometry, links, view);
+  const nodes = graph.nodes.map(node => ({
+    ...node,
+    ...view.unitSummary(node.id),
+    ...pick(view.units.get(node.id), 'targetPath'),
+  }));
+  return { ...graph, nodes, stateCounts: unitCounts(nodes) };
 }
 
-function pickUnitGroupTelemetry(t: UnitNodeTelemetry | undefined): Partial<UnitGroupBox> {
-  if (!t) return {};
-  return {
-    ...(t.activeWallMs !== undefined ? { activeWallMs: t.activeWallMs } : {}),
-    ...(t.computeMs !== undefined ? { computeMs: t.computeMs } : {}),
-    ...(t.costUsd !== undefined ? { costUsd: t.costUsd } : {}),
-    ...(t.activePhase !== undefined ? { activePhase: t.activePhase } : {}),
-    ...(t.activeAgentCount !== undefined ? { activeAgentCount: t.activeAgentCount } : {}),
-    ...(t.wipCompletedTasks !== undefined ? { wipCompletedTasks: t.wipCompletedTasks } : {}),
-    ...(t.publishedTasks !== undefined ? { publishedTasks: t.publishedTasks } : {}),
-    ...(t.openDebtCount !== undefined ? { openDebtCount: t.openDebtCount } : {}),
-  };
+/** Build both dashboard shapes from one scheduler selection for this revision. */
+export async function computeDashboardLayouts(snapshot: ProgressSnapshot) {
+  const view = projectSnapshot(snapshot, { tasks: snapshot.taskTelemetry, units: snapshot.unitTelemetry });
+  return Promise.all([taskLayout(view), unitLayout(view, { nodeHeight: 96 })]);
 }
 
-function pickUnitNodeTelemetry(t: UnitNodeTelemetry | undefined): Partial<UnitGraphNode> {
-  if (!t) return {};
-  return {
-    ...pickUnitGroupTelemetry(t),
-    ...(t.gateMs !== undefined ? { gateMs: t.gateMs } : {}),
-    ...(t.invocations !== undefined ? { invocations: t.invocations } : {}),
-    ...(t.openObligationsCount !== undefined ? { openObligationsCount: t.openObligationsCount } : {}),
-  };
+/** Build a complete left-to-right task graph using ELK compound-node orthogonal routing. */
+export async function computeTaskGraphLayout(snapshot: ProgressSnapshot, options?: DagLayoutOptions) {
+  return taskLayout(projectSnapshot(snapshot, options?.telemetry), options);
 }
 
 /**
- * Build a complete left-to-right task dependency graph layout from a
- * `ProgressSnapshot` using ELK compound-node orthogonal routing.
- */
-export async function computeTaskGraphLayout(
-  snapshot: ProgressSnapshot,
-  options?: DagLayoutOptions,
-): Promise<TaskGraphLayout> {
-  const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
-  const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const executions = resolveSnapshotUnitExecutions(snapshot);
-  const unitModes = new Map([...executions.byUnit].map(([id, e]) => [id, e.mode]));
-  const effectiveTasks = augmentWideUnitLifecycleTasks(
-    snapshot.tasks,
-    snapshot.units,
-    executions.byUnit,
-    snapshot.lifecycleTasks,
-    snapshot.wideUnitThresholds ?? snapshot.wideUnit,
-  );
-
-  if (effectiveTasks.length === 0) return createEmptyTaskGraphLayout(cfg);
-
-  const stateDetails = resolveEffectiveTaskStateDetails(effectiveTasks, snapshot.units, unitModes, executions.recorded);
-  const taskById = new Map<string, TaskProgressEntry>(effectiveTasks.map((t) => [t.taskId, t]));
-  const { depsById, dependentsById } = buildCleanGraphDeps(
-    effectiveTasks,
-    (t) => t.taskId,
-    (t) => t.dependsOn,
-  );
-  const displayNames = buildDisplayNamesByTaskId(effectiveTasks, unitById, options?.telemetry);
-
-  const geom = await computeTaskGeometryElk(effectiveTasks, snapshot.units, depsById, cfg);
-  const { nodes, stateCounts, plannedStateCounts, lifecycleCount } = buildTaskNodesAndCounts({
-    orderedNodeIds: geom.orderedNodeIds,
-    nodeCoords: geom.nodeCoords,
-    taskById,
-    unitById,
-    unitExecutions: executions.byUnit,
-    stateDetails,
-    displayNames,
-    depsById,
-    dependentsById,
-    telemetry: options?.telemetry,
-  });
-
-  const groups: UnitGroupBox[] = geom.orderedGroupIds.map((unitId) => {
-    const box = geom.groupCoords.get(unitId)!;
-    const uEntry = unitById.get(unitId);
-    const leaves = effectiveTasks.filter((t) => t.unitId === unitId && !isLifecycleTaskId(t.taskId));
-    const unitTelemetry = lookupTelemetry(options?.telemetry?.units, unitId);
-    return {
-      unitId,
-      name: uEntry?.name ?? unitId,
-      state: uEntry?.status ?? 'pending',
-      executionMode: executions.byUnit.get(unitId)?.mode ?? 'unrecorded',
-      ...executionDetails(executions.byUnit.get(unitId)),
-      totalTasks: uEntry?.totalTasks ?? leaves.length,
-      completedTasks: uEntry?.completedTasks ?? leaves.filter((t) => t.status === 'integrated').length,
-      ...box,
-      headerHeight: GROUP_HEADER_HEIGHT,
-      ...pickUnitGroupTelemetry(unitTelemetry),
-    };
-  });
-
-  const edges: GraphEdge[] = [
-    ...geom.unitEdges.map((e) => ({
-      id: e.id,
-      from: e.from,
-      to: e.to,
-      kind: 'unit' as const,
-      state: resolveUnitEdgeState(
-        unitById.get(e.from)?.status ?? 'pending',
-        unitById.get(e.to)?.status ?? 'pending',
-      ),
-      ...e.geom,
-    })),
-    ...geom.intraEdges.map((e) => ({
-      id: e.id,
-      from: e.from,
-      to: e.to,
-      kind: 'task' as const,
-      state: resolveTaskEdgeState(
-        stateDetails.get(e.from)?.state ?? 'pending',
-        stateDetails.get(e.to)?.state ?? 'pending',
-      ),
-      ...e.geom,
-    })),
-  ];
-
-  return {
-    width: geom.width,
-    height: geom.height,
-    columnCount: geom.columnCount,
-    nodes,
-    edges,
-    groups,
-    stateCounts,
-    plannedStateCounts,
-    lifecycleCount,
-  };
-}
-
-/**
- * Build a flat, left-to-right orthogonal ELK task graph layout scoped to a
- * single compilation unit `unitId` (progressive disclosure drill-down).
- *
- * Effective task states and `waitReason` are resolved against the FULL snapshot
- * first so upstream unit gates and failures remain accurate, while in-graph
- * `dependsOn`/`dependents` only reference nodes inside `unitId` and cross-unit
- * links are preserved on `externalDependsOn`/`externalDependents`.
+ * Build a flat task graph scoped to one compilation unit for drill-down.
+ * Resolve states and wait reasons against the FULL snapshot before splitting
+ * local dependencies from externalDependsOn and externalDependents.
  */
 export async function computeUnitScopedTaskGraphLayout(
   snapshot: ProgressSnapshot,
   unitId: string,
   options?: DagLayoutOptions,
-): Promise<TaskGraphLayout> {
-  const cfg = resolveGeometryConfig(DEFAULT_LAYOUT, options);
-  const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const executions = resolveSnapshotUnitExecutions(snapshot);
-  const unitModes = new Map([...executions.byUnit].map(([id, e]) => [id, e.mode]));
-  const effectiveTasks = augmentWideUnitLifecycleTasks(
-    snapshot.tasks,
-    snapshot.units,
-    executions.byUnit,
-    snapshot.lifecycleTasks,
-    snapshot.wideUnitThresholds ?? snapshot.wideUnit,
-  );
-  const scopedTasks = effectiveTasks.filter((t) => t.unitId === unitId);
-
-  if (scopedTasks.length === 0) return createEmptyTaskGraphLayout(cfg);
-
-  const stateDetails = resolveEffectiveTaskStateDetails(effectiveTasks, snapshot.units, unitModes, executions.recorded);
-  const { depsById: fullDepsById, dependentsById: fullDependentsById } = buildCleanGraphDeps(
-    effectiveTasks,
-    (t) => t.taskId,
-    (t) => t.dependsOn,
-  );
-
-  const scopedTaskById = new Map<string, TaskProgressEntry>(scopedTasks.map((t) => [t.taskId, t]));
-  const scopedIds = [...scopedTaskById.keys()].sort(cmp);
-  const scopedIdSet = new Set(scopedIds);
-
-  const localDepsById = new Map<string, string[]>();
-  const localDependentsById = new Map<string, string[]>();
-  const externalDepsById = new Map<string, string[]>();
-  const externalDependentsById = new Map<string, string[]>();
-
-  for (const id of scopedIds) {
-    const allDeps = fullDepsById.get(id) ?? [];
-    const allDependents = fullDependentsById.get(id) ?? [];
-    localDepsById.set(id, allDeps.filter((d) => scopedIdSet.has(d)));
-    externalDepsById.set(id, allDeps.filter((d) => !scopedIdSet.has(d)));
-    localDependentsById.set(id, allDependents.filter((d) => scopedIdSet.has(d)));
-    externalDependentsById.set(id, allDependents.filter((d) => !scopedIdSet.has(d)));
-  }
-
-  const displayNames = buildDisplayNamesByTaskId(scopedTasks, unitById, options?.telemetry);
-  const geom = await computeFlatGeometryElk(
-    ['unit-scoped', unitId],
-    scopedIds,
-    localDepsById,
-    cfg,
-    {
-      betweenLayers: options?.columnGap ?? 68,
-      nodeNode: options?.rowGap ?? 22,
-      edgeNode: 16,
-      edgeEdge: 12,
-    },
-  );
-
-  const { nodes, stateCounts, plannedStateCounts, lifecycleCount } = buildTaskNodesAndCounts({
-    orderedNodeIds: geom.orderedNodeIds,
-    nodeCoords: geom.nodeCoords,
-    taskById: scopedTaskById,
-    unitById,
-    unitExecutions: executions.byUnit,
-    stateDetails,
-    displayNames,
-    depsById: localDepsById,
-    dependentsById: localDependentsById,
-    externalDepsById,
-    externalDependentsById,
-    telemetry: options?.telemetry,
-  });
-
-  const edges: GraphEdge[] = geom.edges.map((e) => ({
-    id: e.id,
-    from: e.from,
-    to: e.to,
-    kind: 'task' as const,
-    state: resolveTaskEdgeState(
-      stateDetails.get(e.from)?.state ?? 'pending',
-      stateDetails.get(e.to)?.state ?? 'pending',
-    ),
-    ...e.geom,
-  }));
-
-  return {
-    width: geom.width,
-    height: geom.height,
-    columnCount: geom.columnCount,
-    nodes,
-    edges,
-    groups: [],
-    stateCounts,
-    plannedStateCounts,
-    lifecycleCount,
-  };
+) {
+  return taskLayout(projectSnapshot(snapshot, options?.telemetry), options, unitId);
 }
 
-/**
- * Build a complete left-to-right compilation-unit dependency graph layout from
- * a `ProgressSnapshot` using ELK orthogonal routing (direct edges only).
- */
-export async function computeUnitGraphLayout(
-  snapshot: ProgressSnapshot,
-  options?: DagLayoutOptions,
-): Promise<UnitGraphLayout> {
-  const cfg = resolveGeometryConfig(DEFAULT_UNIT_LAYOUT, options);
-  if (snapshot.units.length === 0) return createEmptyUnitGraphLayout(cfg);
-
-  const unitById = new Map<string, UnitProgressEntry>(snapshot.units.map((u) => [u.unitId, u]));
-  const executions = resolveSnapshotUnitExecutions(snapshot);
-  const { depsById, dependentsById } = buildCleanGraphDeps(
-    snapshot.units,
-    (u) => u.unitId,
-    (u) => u.dependsOn,
-  );
-
-  const geom = await computeFlatGeometryElk(
-    ['units'],
-    snapshot.units.map((u) => u.unitId).sort(cmp),
-    depsById,
-    cfg,
-    { betweenLayers: 74, nodeNode: 24, edgeNode: 16, edgeEdge: 12 },
-  );
-  const stateCounts = createEmptyUnitStateCounts();
-
-  const nodes: UnitGraphNode[] = geom.orderedNodeIds.map((id) => {
-    const pos = geom.nodeCoords.get(id)!;
-    const entry = unitById.get(id)!;
-    const unitTelemetry = lookupTelemetry(options?.telemetry?.units, entry.unitId);
-    stateCounts[entry.status] += 1;
-    return {
-      id,
-      ...pos,
-      dependsOn: depsById.get(id) ?? [],
-      dependents: dependentsById.get(id) ?? [],
-      unitId: entry.unitId,
-      name: entry.name,
-      ...(entry.targetPath !== undefined ? { targetPath: entry.targetPath } : {}),
-      state: entry.status,
-      executionMode: executions.byUnit.get(entry.unitId)?.mode ?? 'unrecorded',
-      ...executionDetails(executions.byUnit.get(entry.unitId)),
-      totalTasks: entry.totalTasks,
-      completedTasks: entry.completedTasks,
-      ...pickUnitNodeTelemetry(unitTelemetry),
-    };
-  });
-
-  const edges: GraphEdge[] = geom.edges.map((e) => ({
-    id: e.id,
-    from: e.from,
-    to: e.to,
-    kind: 'unit' as const,
-    state: resolveUnitEdgeState(
-      unitById.get(e.from)?.status ?? 'pending',
-      unitById.get(e.to)?.status ?? 'pending',
-    ),
-    ...e.geom,
-  }));
-
-  return { width: geom.width, height: geom.height, columnCount: geom.columnCount, nodes, edges, stateCounts };
+/** Build the compilation-unit dependency graph using ELK orthogonal routing (direct edges only). */
+export async function computeUnitGraphLayout(snapshot: ProgressSnapshot, options?: DagLayoutOptions) {
+  if (!snapshot.units.length) return createEmptyUnitGraphLayout(options);
+  return unitLayout(projectSnapshot(snapshot, options?.telemetry), options);
 }

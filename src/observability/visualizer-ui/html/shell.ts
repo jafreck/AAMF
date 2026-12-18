@@ -9,15 +9,12 @@ import {
   TASK_STATE_STYLES,
   UNIT_STATE_ORDER,
   UNIT_STATE_STYLES,
-  type TaskGraphLayout,
-  type UnitGraphLayout,
 } from '../../graph-layout.js';
-import type { ProgressSnapshot } from '../../progress-types.js';
 import type { OfflineVisualizerViews } from '../../projector/types.js';
 import { renderVisualizerClientScript } from '../client.js';
 import { escapeHtml } from '../format.js';
 import { renderVisualizerStyles } from '../styles.js';
-import { EDGE_COLORS } from '../../layout/types.js';
+import { EDGE_COLORS, type VisualizerPayload } from '../../layout/types.js';
 import {
   DEFAULT_STAGES,
   RUN_STATUS_META,
@@ -35,12 +32,7 @@ export interface VisualizerRenderOptions {
   readonly offlineViews?: OfflineVisualizerViews;
 }
 
-export interface VisualizerPayload {
-  readonly snapshot: ProgressSnapshot;
-  readonly taskLayout: TaskGraphLayout;
-  readonly unitLayout: UnitGraphLayout;
-  readonly topologyHash: string;
-}
+export type { VisualizerPayload };
 
 /**
  * Safely serialize JSON for embedding inside an inline `<script>` tag without
