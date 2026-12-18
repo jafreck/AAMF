@@ -384,6 +384,12 @@ export const RemediationBatchSchema = z.object({
   executionSpanId: z.string().optional(),
   preBatchCommit: z.string().min(1),
   preBatchTree: z.string().min(1),
+  failingTest: z.object({
+    commitOid: z.string().min(1),
+    treeOid: z.string().min(1),
+    paths: z.array(z.string().min(1)).nonempty(),
+    notes: z.string().min(1),
+  }).strict().optional(),
   lastPromotedCommit: z.string().min(1),
   lastPromotedTree: z.string().min(1),
   packages: z.array(RemediationPackageSchema),

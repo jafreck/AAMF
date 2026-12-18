@@ -375,6 +375,7 @@ export function partitionFindingsDeterministically(
 }
 
 export interface RemediationContext {
+  readonly failingTest?: RemediationBatch['failingTest'];
   readonly ctx: RemediationExecutionContext;
   readonly stage: RemediationStage;
   readonly scopeLabel: string;
@@ -446,6 +447,7 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
     sourceRound: globalRound,
     preBatchCommit: commitOid,
     preBatchTree: treeOid,
+    ...(input.failingTest ? { failingTest: input.failingTest } : {}),
     lastPromotedCommit: commitOid,
     lastPromotedTree: treeOid,
     packages: [...packages],

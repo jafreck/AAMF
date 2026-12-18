@@ -354,6 +354,7 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'Added E2E smoke test',
+          outputFiles: ['tests/e2e.test.ts'],
         },
       };
     }
@@ -364,6 +365,7 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'Wrote README',
+          outputFiles: ['README.md'],
         },
       };
     }

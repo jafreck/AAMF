@@ -383,6 +383,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'E2E added',
+              outputFiles: ['tests/e2e.test.ts'],
             },
           };
         }
@@ -392,6 +393,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'Docs added',
+              outputFiles: ['README.md'],
             },
           };
         }
@@ -697,11 +699,9 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
                 checkedSymbols: ['checked'],
               },
               findings: [],
-              ...(isUnitAudit && req.prompt.includes('Frozen Queue F_0') && req.prompt.includes('defect:low:') ? { verdicts: [{
-                findingId: /`(defect:low:[^`]+)`/.exec(req.prompt)?.[1],
-                status: 'confirmed-fixed',
-                evidence: 'Verified crates/decompress/src/huf_decomp.rs after the scoped resolver edit',
-              }] } : {}),
+              verdicts: req.prompt.includes('Frozen Queue F_0') ? [...req.prompt.matchAll(/"id":"(defect:(?:high|low):([^"]+))"/g)].map(([, findingId, path]) => ({
+                findingId, status: 'confirmed-fixed', evidence: `Verified ${path} after the scoped edit`,
+              })) : undefined,
             },
             usage: { inputTokens: 2500, cachedTokens: 1900, outputTokens: 200 },
           };
@@ -733,6 +733,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'E2E zstd roundtrip added',
+              outputFiles: ['tests/e2e_zstd.rs'],
             },
           };
         }
@@ -743,6 +744,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'Docs written',
+              outputFiles: ['MIGRATION.md'],
             },
           };
         }

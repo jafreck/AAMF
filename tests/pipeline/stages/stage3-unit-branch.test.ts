@@ -262,6 +262,9 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             summary: 'ok',
             outputFiles: [],
             coverage: { checkedFiles: ['crates/core/src/part_a.rs', 'crates/core/src/part_b.rs'], checkedSymbols: ['fn_a', 'fn_b'] },
+            verdicts: req.taskId === firstTaskId ? [
+              { findingId: 'f:a:1', status: 'confirmed-fixed', evidence: 'Verified crates/core/src/part_a.rs::fn_a' },
+            ] : [],
             findings: [],
           };
         }

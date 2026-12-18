@@ -304,6 +304,7 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'E2E tests added',
+          outputFiles: ['tests/e2e.rs'],
         },
       };
     }
@@ -313,6 +314,7 @@ export function makeStandardAgentHandler(
         json: {
           status: 'completed',
           summary: 'Docs added',
+          outputFiles: ['MIGRATION.md'],
         },
       };
     }

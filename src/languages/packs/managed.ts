@@ -7,6 +7,7 @@ import { scaffoldCSharp } from '../scaffolders.js';
 export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'csharp',
+    e2eTestGlobs: ['**/*Tests/**/*Tests.cs', '**/tests/**/*Tests.cs'],
     scaffold: scaffoldCSharp,
     buildProfileDirective: preprocessorDirective,
     testOutputs: [dotnetTestOutput],
@@ -75,6 +76,7 @@ publish/`,
   },
   {
     id: 'java',
+    e2eTestGlobs: ['**/src/test/java/**/*Test.java'],
     aliases: [],
     sourceExtension: '.java',
     usesSrcSubdir: false,
@@ -138,6 +140,7 @@ release.properties
   },
   {
     id: 'kotlin',
+    e2eTestGlobs: ['**/src/test/kotlin/**/*Test.kt'],
     aliases: ['kt'],
     sourceExtension: '.kt',
     usesSrcSubdir: false,
@@ -213,6 +216,7 @@ out/`,
   },
   {
     id: 'elixir',
+    e2eTestGlobs: ['**/test/**/*_test.exs'],
     aliases: ['ex'],
     sourceExtension: '.ex',
     usesSrcSubdir: false,

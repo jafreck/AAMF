@@ -7,6 +7,7 @@ import type { ApiChangeRequest, AuditorOutput } from '../../../agents/index.js';
 import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult } from '../../../spec/index.js';
 import {
   GateRunner,
+  auditAssignmentError,
   buildUnitAuditShards,
   filterCausalReauditFindings,
   partitionSinglePassUnitAuditFiles,
@@ -18,10 +19,10 @@ import {
 } from '../../../verification/index.js';
 import { isBlockingFinding } from '../../../policy/repair.js';
 import { CandidateWorkspace } from '../../../workspace/index.js';
-import { isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
+import { effectiveRepairPaths, isPathInsidePrefix, matchPathToCompilationUnit } from '../../../workspace/paths.js';
 import { workspaceTreeGuard } from '../../../verification/workspace/gates.js';
 import { deferredAuditFileIdentity, deferredTaskAuditPaths } from './deferred-audit.js';
-import type { Stage3WorkerPool } from './ready-units.js';
+import { runStage3FanOut, type Stage3WorkerPool } from './ready-units.js';
 import { buildUnitStructuralGuidance, candidateTextReadOptions, normPath } from './shared.js';
 
 export const UNIT_AUDIT_RECALL_SAMPLE_RATE = 0.15;
@@ -53,10 +54,7 @@ export interface AuditSweepOptions {
   readonly retryFailedShardsOnce?: boolean;
   readonly workerPool: Stage3WorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
-  /** Releases the caller's held unit slot (invoked once shard 0 completes in multi-shard sweeps). */
-  readonly releaseSlot?: () => void;
-  /** True when the caller currently holds a unit worker slot on entry. */
-  readonly callerHoldsSlot?: boolean;
+  readonly releaseSlot: () => void;
   readonly formatAuditResult: UnitAuditGateResultFormatter;
 }
 
@@ -239,6 +237,20 @@ async function runShardedUnitAuditSweepImpl(
     );
   }
 
+  const assignments = new Map(shardsToRun.map(shard => {
+    const assigned = activeReauditFindings.filter(finding => {
+      if (finding.category === 'audit-error') return false;
+      const paths = effectiveRepairPaths(finding);
+      return shardsToRun.length === 1 || !paths.length || paths.some(path => shard.files.some(file => isPathInsidePrefix(file, path)));
+    });
+    const deferred = deferredFilesFor(shard);
+    const repairPaths = assigned.flatMap(effectiveRepairPaths);
+    const expectedCheckedFiles = shard.isSeamAudit ? [] : !isReaudit ? shard.files
+      : shard.files.filter(file => deferred.includes(file) || options.resolverChangedFiles?.has(file)
+        || repairPaths.some(path => isPathInsidePrefix(file, path)));
+    return [shard, { assigned, deferred, expectedCheckedFiles }];
+  }));
+
   const prepareShard = async (shard: InternalShard, shardAttempt: number, isShardRetry: boolean) => {
     const gateName = shard.isSeamAudit
       ? `unit-audit:${unit.id}:seam`
@@ -257,17 +269,25 @@ async function runShardedUnitAuditSweepImpl(
           ].join('\n')
         : [
             `Audit compilation unit "${unit.id}" (${unit.name}) at \`${unit.targetPath}\` — shard ${shard.label} on pinned tree ${treeOid}.`,
-            `Inspect ONLY files inside \`${unit.targetPath}\` (assigned shard files: ${shard.files.join(', ') || unit.targetPath}).`,
+            `Inspect ONLY files inside \`${unit.targetPath}\`.`,
             isReaudit
               ? 'Re-audit the frozen finding queue F_0. Return one verdict per assigned ID. Cite the exact checked repair file in evidence. For a newly introduced regression, set `causedByChange` to the exact changed target `filePath` and, when available, the new-side changed `line`. Do not report unrelated observations.'
               : 'Sweep 1: inspect EVERY assigned shard file and list all of them in `coverage.checkedFiles`; report EVERY genuine critical/major defect in this shard together in one complete batch.',
           ].join('\n'),
       ...buildUnitStructuralGuidance(unit),
     };
-    if (isReaudit) {
-      extraSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = activeReauditFindings
-        .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
+    const { assigned, expectedCheckedFiles } = assignments.get(shard)!;
+    const requiredSections: Record<string, string> = {};
+    if (assigned.length) {
+      requiredSections['Prior Unit Gate Audit Findings (Frozen Queue F_0)'] = assigned
+        .map(f => `- ${JSON.stringify(f)}`)
         .join('\n');
+    }
+    if (expectedCheckedFiles.length) {
+      requiredSections['Required Unit Coverage'] = [
+        'Inspect these files on the pinned tree and list each in `coverage.checkedFiles`:',
+        ...expectedCheckedFiles.map(path => `- \`${path}\``),
+      ].join('\n');
     }
     if (isShardRetry) {
       extraSections['Audit Retry Context'] =
@@ -278,15 +298,10 @@ async function runShardedUnitAuditSweepImpl(
       role: 'auditor',
       auditProfile: 'unit',
       unitId: unit.id,
-      jobDirectives: Object.fromEntries([
-        ['Unit Gate Scope', extraSections['Unit Gate Scope']!],
-        ...(deferredFilesFor(shard).length > 0 ? [[
-          'Required Deferred Task Coverage',
-          `Inspect these deferred-task target files on the pinned tree and list each in \`coverage.checkedFiles\`:\n${deferredFilesFor(shard).map(path => `- \`${path}\``).join('\n')}`,
-        ]] : []),
-      ]),
+      jobDirectives: { 'Unit Gate Scope': extraSections['Unit Gate Scope']! },
       taskContext: {
-        targetFiles: shard.files.length > 0 ? [...shard.files] : [unit.targetPath],
+        requiredSections,
+        targetFiles: expectedCheckedFiles.length ? expectedCheckedFiles : [unit.targetPath],
         obligations: openUnitObligations,
         extraSections: Object.fromEntries(Object.entries(extraSections).filter(([title]) => title !== 'Unit Gate Scope')),
       },
@@ -296,52 +311,48 @@ async function runShardedUnitAuditSweepImpl(
 
   type PreparedShard = Awaited<ReturnType<typeof prepareShard>>;
 
-  const executePreparedShard = async (prepared: PreparedShard, slot: 'held' | 'queued'): Promise<Awaited<ReturnType<typeof evaluateShardOutcome>>> => {
+  const executePreparedShard = async (prepared: PreparedShard, signal: AbortSignal) => {
     const { shard, gateName, shardAttempt, isShardRetry, auditStart, prompt } = prepared;
-    const run = async () => {
-      if (!prompt || ctx.signal?.aborted) return undefined;
-      return runWithSpan(
-        ctx,
-        {
-          stage: 3,
-          kind: 'unit-audit-shard',
-          ...(auditSpanId ? { parentSpanId: auditSpanId } : {}),
-          unitId: unit.id,
-          label: `Audit shard ${shard.label}: ${unit.id}`,
-          meta: {
-            shardIndex: shard.shardIndex,
-            totalShards: shard.totalShards,
-            attempt: shardAttempt,
-            retry: isShardRetry,
-          },
+    signal.throwIfAborted();
+    if (!prompt) return evaluateShardOutcome({ shard, gateName, launched: undefined, durationMs: 0 });
+    return runWithSpan(
+      ctx,
+      {
+        stage: 3,
+        kind: 'unit-audit-shard',
+        ...(auditSpanId ? { parentSpanId: auditSpanId } : {}),
+        unitId: unit.id,
+        label: `Audit shard ${shard.label}: ${unit.id}`,
+        meta: {
+          shardIndex: shard.shardIndex,
+          totalShards: shard.totalShards,
+          attempt: shardAttempt,
+          retry: isShardRetry,
         },
-        async () => {
-          const recorded = await runRecordedGateExecution(ctx, generation, { stage: 3, kind: 'unit', id: unit.id, treeOid }, async () => {
-            const assertTree = deferredFilesFor(shard).length > 0
-              ? workspaceTreeGuard(ctx, { path: worktreePath }, treeOid) : undefined;
-            await assertTree?.();
-            const launched = await launchStageAgent(ctx, {
-              role: 'auditor', stage: 3, generation, scope: gateName, prompt, workspace: worktreePath, unitId: unit.id, attempt: shardAttempt,
-            });
-            await assertTree?.(gateName);
-            const evaluated = await evaluateShardOutcome({ shard, gateName, launched, durationMs: Date.now() - auditStart });
-            return { evaluated, passed: evaluated.gateResults.every(result => result.passed), results: evaluated.gateResults };
+      },
+      async () => {
+        const recorded = await runRecordedGateExecution(ctx, generation, { stage: 3, kind: 'unit', id: unit.id, treeOid }, async () => {
+          const assertTree = deferredFilesFor(shard).length > 0
+            ? workspaceTreeGuard(ctx, { path: worktreePath }, treeOid) : undefined;
+          await assertTree?.();
+          signal.throwIfAborted();
+          const launched = await launchStageAgent({ ...ctx, signal }, {
+            role: 'auditor', stage: 3, generation, scope: gateName, prompt, workspace: worktreePath, unitId: unit.id, attempt: shardAttempt,
           });
-          return { ...recorded.evaluated, gateResults: recorded.results };
-        },
-      );
-    };
-    const priority = options.schedulePriorities.getUnitGatePriority(
-      unit.id, `audit:${shardAttempt}:${shard.shardIndex}${isShardRetry ? ':retry' : ''}`,
+          await assertTree?.(gateName);
+          const evaluated = await evaluateShardOutcome({ shard, gateName, launched, durationMs: Date.now() - auditStart });
+          return { evaluated, passed: evaluated.gateResults.every(result => result.passed), results: evaluated.gateResults };
+        });
+        return { ...recorded.evaluated, gateResults: recorded.results };
+      },
     );
-    const evaluated = slot === 'held' ? await run() : ctx.signal?.aborted ? undefined : await options.workerPool.run(priority, run, ctx.signal);
-    return evaluated ?? evaluateShardOutcome({ shard, gateName, launched: undefined, durationMs: 0 });
   };
 
   const evaluateShardOutcome = async (outcome: {
     shard: InternalShard; gateName: string; launched?: Awaited<ReturnType<typeof launchStageAgent<'auditor'>>>; durationMs: number;
   }) => {
     const { shard, gateName, launched, durationMs } = outcome;
+    const { assigned, deferred: assignedDeferredFiles, expectedCheckedFiles } = assignments.get(shard)!;
     const auditOutput = usableAuditOutput(launched);
     if (!auditOutput) {
       const errMessage = launched && !launched.ok ? launched.error : 'Audit shard cancelled';
@@ -364,8 +375,8 @@ async function runShardedUnitAuditSweepImpl(
       const cancelled = (launched && !launched.ok && launched.errorKind === 'cancelled') || Boolean(ctx.signal?.aborted);
       return {
         gateResults: [failedResult] as readonly GateResult[],
-        blockingFindings: (isReaudit && activeReauditFindings.length > 0
-          ? activeReauditFindings
+        blockingFindings: (isReaudit && assigned.length > 0
+          ? assigned
           : [errFinding]) as readonly GateFinding[],
         outOfUnitFindings: [] as ReturnType<typeof routeAuditFindings>['outOfUnitFindings'],
         apiChangeRequest: undefined as ApiChangeRequest | undefined,
@@ -378,10 +389,7 @@ async function runShardedUnitAuditSweepImpl(
 
     let effectiveInUnit = routed.inUnitFindings;
     if (isReaudit) {
-      const frozenIds = new Set([
-        ...(options.frozenQueue ?? []).map((f) => f.id),
-        ...activeReauditFindings.map((f) => f.id),
-      ]);
+      const frozenIds = new Set(assigned.map(f => f.id));
       effectiveInUnit = filterCausalReauditFindings(
         routed.inUnitFindings,
         frozenIds,
@@ -390,17 +398,14 @@ async function runShardedUnitAuditSweepImpl(
       ).retainedFindings;
     }
 
-    const assigned = activeReauditFindings.filter((finding) => {
-      if (finding.category === 'audit-error') return finding.id.startsWith(`${gateName}:`);
-      if (shardsToRun.length === 1) return true;
-      const paths = finding.repairPaths?.length ? finding.repairPaths : finding.filePath ? [finding.filePath] : [];
-      return !paths.length || paths.some((path) => shard.files.some((file) => isPathInsidePrefix(file, path)));
-    });
     const effectiveFindings: GateFinding[] = isReaudit
-      ? reconcileAuditVerdicts(assigned.filter((f) => f.category !== 'audit-error'), effectiveInUnit, auditOutput)
+      ? reconcileAuditVerdicts(assigned, effectiveInUnit, auditOutput)
       : [...effectiveInUnit];
+    const assignmentError = auditAssignmentError(auditOutput, assigned);
+    if (assignmentError) effectiveFindings.push({
+      id: `${gateName}:error`, category: 'audit-error', severity: 'critical', message: assignmentError,
+    });
     const checkedFiles = new Set(auditOutput.coverage.checkedFiles);
-    const assignedDeferredFiles = deferredFilesFor(shard);
     const omittedDeferredFiles = assignedDeferredFiles.filter(file => !checkedFiles.has(file));
     const deferredCoverage = Object.fromEntries(assignedDeferredFiles.flatMap(file => {
       const entry = deferredTreeEntries?.get(file);
@@ -414,7 +419,7 @@ async function runShardedUnitAuditSweepImpl(
         message: `Auditor did not report exact coverage for deferred task file(s): ${omittedDeferredFiles.join(', ')}`,
       });
     }
-    if (!rawResult.passed && !rawResult.findings.length && !effectiveFindings.some(isBlockingFinding)) {
+    if (!rawResult.passed && !auditOutput.apiChangeRequest && !rawResult.findings.length && !effectiveFindings.some(isBlockingFinding)) {
       effectiveFindings.push({
         id: `${gateName}:error`,
         category: 'audit-error',
@@ -423,9 +428,6 @@ async function runShardedUnitAuditSweepImpl(
       });
     }
     const blockingInUnit = effectiveFindings.filter(isBlockingFinding);
-    const expectedCheckedFiles = shard.isSeamAudit ? []
-      : !isReaudit && shard.files.length > 6 ? shard.files
-        : deferredFilesFor(shard);
     const enforced = await new GateRunner({ waivers: ctx.spec.policy.waivers }).runAll(treeOid, [
       {
         name: gateName,
@@ -434,7 +436,7 @@ async function runShardedUnitAuditSweepImpl(
         ...(expectedCheckedFiles.length ? { expectedCheckedFiles } : {}),
         run: async () => ({
           ...rawResult,
-          passed: auditOutput.status === 'completed' && blockingInUnit.length === 0
+          passed: !auditOutput.apiChangeRequest && auditOutput.status === 'completed' && blockingInUnit.length === 0
             && !auditOutput.verdicts?.some(verdict => verdict.status === 'incomplete'),
           findings: [...effectiveFindings],
           ...(assignedDeferredFiles.length > 0 ? { evidence: {
@@ -452,6 +454,9 @@ async function runShardedUnitAuditSweepImpl(
       && auditOutput.coverage.checkedFiles.length > 0
     ) {
       for (const finding of assigned) explicitlyClosed.add(finding.id);
+      for (const finding of activeReauditFindings) {
+        if (finding.category === 'audit-error' && finding.id.startsWith(`${gateName}:`)) explicitlyClosed.add(finding.id);
+      }
     }
     const retryableNonCodeCategories =
       enforcedBlocking.length > 0 && enforcedBlocking.every((f) => NON_CODE_AUDIT_CATEGORIES.has(f.category))
@@ -462,33 +467,36 @@ async function runShardedUnitAuditSweepImpl(
       gateResults: enforced.results,
       blockingFindings: enforcedBlocking,
       outOfUnitFindings: routed.outOfUnitFindings,
-      apiChangeRequest: auditOutput.apiChangeRequest,
+      apiChangeRequest: assignmentError ? undefined : auditOutput.apiChangeRequest,
       retryableNonCodeCategories,
     };
   };
 
-  let slotStillHeld = Boolean(options.callerHoldsSlot);
-  const launchShards = (prepared: readonly PreparedShard[]) => {
-    const queued = (item: PreparedShard) => executePreparedShard(item, 'queued');
-    if (!slotStillHeld || prepared.length === 0) return prepared.map(queued);
-
-    const siblings = prepared.slice(1).map(queued);
-    const first = executePreparedShard(prepared[0]!, 'held');
-    if (siblings.length === 0) return [first];
-    return [first.finally(() => {
-      slotStillHeld = false;
-      options.releaseSlot?.();
-    }), ...siblings];
+  const runReaders = async (prepared: readonly PreparedShard[]) => {
+    const results = await runStage3FanOut(
+      prepared.map(({ shard }, index) => ({ key: `audit-${shard.shardIndex}`, payload: index })),
+      (index, signal) => executePreparedShard(prepared[index]!, signal), {
+        flowName: `Unit "${unit.id}" audit sweep ${attempt}`,
+        signal: ctx.signal,
+        admission: {
+          workerPool: options.workerPool,
+          getPriority: index => {
+            const { shard, shardAttempt, isShardRetry } = prepared[index]!;
+            // Yield the preparation slot inside Cadre's frontier batch, before
+            // any reader acquires it. Releasing earlier wakes lower-priority waiters.
+            if (!isShardRetry && index === 0) options.releaseSlot();
+            return options.schedulePriorities.getUnitGatePriority(
+              unit.id, `audit:${shardAttempt}:${shard.shardIndex}${isShardRetry ? ':retry' : ''}`,
+            );
+          },
+        },
+      },
+    );
+    return prepared.map(({ shard }, index) => ({ shard, evaluated: results.get(index)! }));
   };
 
   const preparedShards = await Promise.all(shardsToRun.map((shard) => prepareShard(shard, attempt, false)));
-  const shardLaunchPromises = launchShards(preparedShards);
-  const evaluatedShards = await Promise.all(
-    shardLaunchPromises.map(async (launchPromise, idx) => ({
-      shard: shardsToRun[idx]!,
-      evaluated: await launchPromise,
-    })),
-  );
+  const evaluatedShards = await runReaders(preparedShards);
 
   if (options.retryFailedShardsOnce && !ctx.signal?.aborted) {
     const failedIndices = evaluatedShards
@@ -505,10 +513,9 @@ async function runShardedUnitAuditSweepImpl(
       const retriedPrepared = await Promise.all(
         failedIndices.map((idx) => prepareShard(evaluatedShards[idx]!.shard, attempt + 1, true)),
       );
-      const retryLaunchPromises = launchShards(retriedPrepared);
-      const retried = await Promise.all(retryLaunchPromises);
+      const retried = await runReaders(retriedPrepared);
       for (let i = 0; i < failedIndices.length; i++) {
-        evaluatedShards[failedIndices[i]!]!.evaluated = retried[i]!;
+        evaluatedShards[failedIndices[i]!] = retried[i]!;
       }
     }
   }

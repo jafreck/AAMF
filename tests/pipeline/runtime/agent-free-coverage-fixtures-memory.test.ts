@@ -5,6 +5,7 @@ import { expect, it } from 'vitest';
 import { parseMigrationSpec, type CompilationUnitSpec, type SandboxExecutor } from '../../../src/spec/index.js';
 import { verifyBaselineIntegrity } from '../../../src/verification/index.js';
 import { coverageFixtureIndex } from '../../helpers/coverage-fixtures-index.js';
+import { readAssignedAuditFiles } from '../../helpers/deferred-audit-fixture.js';
 import { createMigrationFixture, writeFixture } from '../../helpers/migration-fixture.js';
 import { processResult } from '../../helpers/scripted-migration-io.js';
 
@@ -147,8 +148,8 @@ it.each(['exact witness', 'wrong obligation ID', 'unchanged witness path'] as co
         } };
       });
       if (mode === 'exact witness') {
-        h.script.agent('auditor', { stage: 3, scope: 'unit-audit:core' }, () => ({
-          output: { ...reply, coverage: { checkedFiles: [ownerPath, predecessorPath], checkedSymbols: ['peer', 'first'] }, findings: [] },
+        h.script.agent('auditor', { stage: 3, scope: 'unit-audit:core' }, async ({ exec }) => ({
+          output: { ...reply, coverage: { checkedFiles: await readAssignedAuditFiles(exec), checkedSymbols: ['peer', 'first'] }, findings: [] },
         }));
       }
       const run = h.runtime().resume({ until: 'unit:core' });

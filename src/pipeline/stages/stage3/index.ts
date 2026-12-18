@@ -1,5 +1,5 @@
 /**
- * Stage 3: Priority-Inversion-Free Unit-Scoped Execution, Two-Tier Concurrency,
+ * Stage 3: Priority-Based Unit-Scoped Execution, Two-Tier Concurrency,
  * Versioned API Evolution, Sharded Bounded Causal Auditing & Safe Cuts.
  *
  * - Schedules compilation units strictly bottom-up by weighted critical-path
@@ -96,7 +96,7 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
 }
 
 async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId: string): Promise<Stage3Output> {
-  ctx.logger.info('Starting Stage 3: Priority-inversion-free unit-scoped build & certification');
+  ctx.logger.info('Starting Stage 3: Priority-based unit-scoped build & certification');
 
   const boundary = parseStopBoundary(ctx.until);
   const effectivePlan =
@@ -204,11 +204,11 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     ctx.spec.agents.concurrency <= 1 ? 1 : Math.max(1, effectivePlan.units.length);
   const unitCerts = await runReadyUnits(
     effectivePlan,
-    (unit) => runWithSpan(
+    (unit, signal) => runWithSpan(
       ctx,
       { stage: 3, kind: 'unit', parentSpanId: stageSpanId, unitId: unit.id, label: `Unit ${unit.id}` },
       () => executeUnitBranch({
-        ctx,
+        ctx: { ...ctx, signal },
         plan: effectivePlan,
         unit,
         apiEvolution,

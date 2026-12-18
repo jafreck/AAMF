@@ -341,6 +341,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
           json: {
             status: 'completed',
             summary: 'Wrote e2e test',
+            outputFiles: ['tests/e2e.rs'],
           },
         };
       },
@@ -350,6 +351,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
           json: {
             status: 'completed',
             summary: 'Wrote migration docs',
+            outputFiles: ['MIGRATION.md'],
           },
         };
       },

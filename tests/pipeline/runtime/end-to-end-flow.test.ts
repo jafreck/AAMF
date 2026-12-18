@@ -415,6 +415,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           json: {
             status: 'completed',
             summary: 'Added E2E suite',
+            outputFiles: ['tests/e2e.rs'],
           },
         };
       }
@@ -425,6 +426,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           json: {
             status: 'completed',
             summary: 'Wrote migration docs',
+            outputFiles: ['MIGRATION.md'],
           },
         };
       }

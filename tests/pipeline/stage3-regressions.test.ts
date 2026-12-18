@@ -548,7 +548,7 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.unitVersion).toBe(2);
   });
 
-  it('Stage 3 task retries preserve candidate worktree files in-place and enforce Frozen Queue F_0 on task-audit re-audits', async () => {
+  it.each(['fixed', 'omitted', 'unrelated', 'foreign'])('preserves task edits and enforces Frozen Queue F_0: %s verdict', async mode => {
     const root = await makeTempDir('stage3-task-retry-f0');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -640,12 +640,20 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
             }
             reauditSawFrozenQueue = req.prompt.includes('Prior Task Audit Findings (Frozen Queue F_0)');
             // F_0 finding is resolved, but auditor tries to move goalposts with an unlinked brand-new finding
+            const fixed = {
+              findingId: 'parity:crates/core/src/core.rs:core_fn', status: 'confirmed-fixed', evidence: 'crates/core/src/core.rs returns x + 1',
+            };
+            const verdicts = taskAuditCalls > 2 || mode === 'fixed' ? [fixed]
+              : mode === 'omitted' ? []
+                : mode === 'foreign' ? [fixed, { ...fixed, findingId: 'not-assigned' }]
+                  : [{ ...fixed, evidence: 'crates/core/src/lib.rs was checked' }];
             return {
               json: {
                 status: 'completed',
                 summary: 'F_0 fixed, attempting unlinked new finding',
+                verdicts,
                 outputFiles: [],
-                coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
+                coverage: { checkedFiles: ['crates/core/src/core.rs', 'crates/core/src/lib.rs'], checkedSymbols: ['core_fn'] },
                 findings: [
                   {
                     id: 'parity:crates/core/src/core.rs:brand_new_unlinked',
@@ -676,10 +684,10 @@ describe.concurrent('Stage 3 Audit, Retry & Hydration Regressions', () => {
 
     const res = await rt.run({ until: 'unit:core' });
     expect(res.status).toBe('stopped');
-    expect(implAttempt).toBe(2);
+    expect(implAttempt).toBe(mode === 'fixed' ? 2 : 3);
     expect(attempt2SawPriorFile).toBe(true);
     expect(attempt2PromptHadPriorDiff).toBe(true);
-    expect(taskAuditCalls).toBe(2);
+    expect(taskAuditCalls).toBe(implAttempt);
     expect(reauditSawFrozenQueue).toBe(true);
     expect(res.stage3?.certifiedUnits.find((c) => c.unitId === 'core')?.status).toBe('certified');
   });

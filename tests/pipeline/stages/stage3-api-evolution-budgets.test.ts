@@ -130,6 +130,7 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               summary: 'pass',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/wide/src/a.rs'], checkedSymbols: ['fn_a'] },
+              verdicts: [{ findingId: 'parity:a:f0_bug', status: 'confirmed-fixed', evidence: 'crates/wide/src/a.rs returns x + 42' }],
               findings: [],
             };
           }

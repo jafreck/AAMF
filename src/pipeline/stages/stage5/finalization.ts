@@ -7,6 +7,7 @@
 
 import { formatErrorMessage } from '../../../util/error-policy.js';
 import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import {
   FlowExecutionError,
   FlowRunner,
@@ -15,6 +16,7 @@ import {
   step,
 } from '@cadre-dev/framework/flow';
 import { buildUnitPrefix } from '../../../agents/unit-prefix.js';
+import { e2eTestGlobs } from '../../../languages/index.js';
 import { RemediationBatchSchema, type RemediationBatch, type Stage5AuditShardSnapshot, type UnitCertificate } from '../../../spec/contracts.js';
 import {
   buildDiagnosticPack,
@@ -22,7 +24,7 @@ import {
   formatObligationClosureReason,
   openAuditDebtUnits,
 } from '../../../verification/index.js';
-import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
+import { authoredDeltaFromDiffs, normalizeRepoRelativePath } from '../../../workspace/paths.js';
 import { publish } from '../../../workspace/publication-gateway.js';
 import {
   flushStageCheckpointMetadata,
@@ -35,7 +37,7 @@ import {
   runFullVerification,
 } from '../../convergence/helpers.js';
 import { checkRecordedManifestPolicy } from '../../../verification/workspace/gates.js';
-import { snapshotWithManifestAwareLockfiles } from '../../../workspace/manifests.js';
+import { isManifestPath, snapshotWithManifestAwareLockfiles } from '../../../workspace/manifests.js';
 import { repairFailedColdVerification } from '../../convergence/repair-batch.js';
 import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import {
@@ -47,14 +49,21 @@ import type { Stage4SourceParityScopes } from './source-parity.js';
 
 export type FinalizationRole = 'e2e-tester' | 'doc-writer';
 
+interface FinalizationResult {
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly failingTest?: RemediationBatch['failingTest'];
+}
+
 const finalRoleRepairFlowId = (role: FinalizationRole) => `aamf-migration/stage5-final-${role}-repair`;
+const DOCUMENTATION_PATHS = ['README.md', 'ARCHITECTURE.md', 'API.md', 'MIGRATION.md', 'migration-notes.md', 'docs/**/*.md'];
 
 export async function runFinalizationRole(
   ctx: PipelineContext,
   role: FinalizationRole,
   description: string,
   parentSpanId?: string,
-): Promise<{ readonly commitOid: string; readonly treeOid: string }> {
+): Promise<FinalizationResult> {
   return runWithSpan(
     ctx,
     {
@@ -72,7 +81,7 @@ async function runFinalizationRoleImpl(
   role: FinalizationRole,
   description: string,
   roleSpanId: string,
-): Promise<{ readonly commitOid: string; readonly treeOid: string }> {
+): Promise<FinalizationResult> {
   const generation = ctx.getGeneration();
   const runPlanHash = ctx.getRunPlanHash();
   const maxRoleAttempts = 1 + ctx.spec.verification.maxFinalRetries;
@@ -81,6 +90,7 @@ async function runFinalizationRoleImpl(
   const { activeCommit: baseCommit, activeTree: baseTree } = await readIntegrationTip(ctx);
 
   const scopeLabel = `final-${role}`;
+  const ownedGlobs = role === 'e2e-tester' ? e2eTestGlobs(ctx.languagePack) : DOCUMENTATION_PATHS;
   const flowId = finalRoleRepairFlowId(role);
   const metadataKey = 'activeBatch';
   const activeBatch = prepareStageCheckpointForResume({
@@ -91,6 +101,7 @@ async function runFinalizationRoleImpl(
 
   let activeCommit = baseCommit;
   let activeTree = baseTree;
+  let failingTest = activeBatch?.failingTest;
   let previousRoleError: string | undefined;
 
   for (let roleAttempt = 1; !activeBatch && roleAttempt <= maxRoleAttempts; roleAttempt++) {
@@ -100,7 +111,7 @@ async function runFinalizationRoleImpl(
     });
 
     try {
-      const extraSections: Record<string, string> = { 'Finalization Scope': description };
+      const extraSections: Record<string, string> = {};
       if (previousRoleError) {
         extraSections['Previous Attempt Feedback'] =
           `Attempt ${roleAttempt - 1} failed (${previousRoleError}). Complete the task cleanly and return a valid \`aamf-json\` block.`;
@@ -111,6 +122,7 @@ async function runFinalizationRoleImpl(
         role,
         ...(workspaceUnit ? { unit: workspaceUnit } : {}),
         taskContext: { requiredSections: {
+          'Finalization Scope': `${description}\nCreate or update regular files only. Assigned paths: ${ownedGlobs.join(', ')}. List every edit in outputFiles.`,
           ...extraSections,
           'Configured Target Commands': JSON.stringify({
             build: ctx.spec.target.commands.build, test: ctx.spec.target.commands.test,
@@ -127,7 +139,9 @@ async function runFinalizationRoleImpl(
         attempt: roleAttempt,
       });
 
-      if (!launched.ok) {
+      const defect = role === 'e2e-tester' && !launched.ok && launched.errorKind === 'semantic'
+        ? launched.output.notes?.trim() : undefined;
+      if (!launched.ok && (!launched.output || !defect || !launched.output.outputFiles.length || ctx.signal?.aborted)) {
         if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
           throw new Error(`Stage 5 ${role} cancelled: ${launched.error}`);
         }
@@ -141,13 +155,28 @@ async function runFinalizationRoleImpl(
         continue;
       }
 
-      const { treeOid: nextTree, changedManifestPaths } = await snapshotWithManifestAwareLockfiles(
+      const outputFiles = launched.output.outputFiles;
+      const { treeOid: nextTree, changedManifestPaths, revertedLockfiles } = await snapshotWithManifestAwareLockfiles(
         ctx,
         baseTree,
         lease.path,
-        { expectedPaths: launched.output.outputFiles },
+        { expectedPaths: outputFiles },
       );
 
+      const diffs = await ctx.gitRepo.diffTrees(baseTree, nextTree);
+      const declared = new Set(outputFiles.map(normalizeRepoRelativePath));
+      const violations = diffs.filter(({ status, newMode, oldMode, path }) =>
+        (status !== 'A' && status !== 'M') || newMode !== '100644' || (status === 'M' && oldMode !== newMode)
+        || !declared.has(path) || isManifestPath(path, ctx.languagePack)
+        || !ownedGlobs.some(glob => posix.matchesGlob(path, glob)),
+      ).map(d => d.path);
+      violations.push(...revertedLockfiles);
+      if (violations.length) {
+        previousRoleError = `Out-of-scope or undeclared edit(s): ${violations.join(', ')}`;
+        if (roleAttempt >= maxRoleAttempts) throw new Error(`Stage 5 ${role} ${previousRoleError}`);
+        continue;
+      }
+      if (defect && nextTree === baseTree) throw new Error('Stage 5 e2e-tester reported a defect without a changed test');
       if (nextTree !== baseTree) {
         const rejected = await checkRecordedManifestPolicy(ctx, generation, 5, `final-${role}`, nextTree, changedManifestPaths);
         if (rejected.length > 0) {
@@ -158,7 +187,11 @@ async function runFinalizationRoleImpl(
           ctx.logger.warn(`Stage 5 ${role} rejected before promotion: ${previousRoleError}; retrying`);
           continue;
         }
-        const diffs = await ctx.gitRepo.diffTrees(baseTree, nextTree);
+        if (defect) {
+          const commitOid = await ctx.gitRepo.pinAttemptTree(ctx.ledger, scopeLabel, nextTree);
+          failingTest = { commitOid, treeOid: nextTree, paths: diffs.map(d => d.path), notes: defect };
+          break;
+        }
         const promoted = await publish(ctx.gitRepo, ctx.ledger, {
           type: 'administrative', purpose: 'stage-input', request: {
             generation,
@@ -179,7 +212,7 @@ async function runFinalizationRoleImpl(
     }
   }
 
-  if (!activeBatch && activeTree === baseTree && hasColdCertificationOnTree(ctx, generation, activeTree)) {
+  if (!activeBatch && !failingTest && activeTree === baseTree && hasColdCertificationOnTree(ctx, generation, activeTree)) {
     return { commitOid: activeCommit, treeOid: activeTree };
   }
   if (activeBatch && activeBatch.lastPromotedCommit !== activeCommit
@@ -187,24 +220,28 @@ async function runFinalizationRoleImpl(
     && activeBatch.packages.every((pkg) => pkg.status !== 'pending')
     && await ctx.gitRepo.isAncestor(activeBatch.lastPromotedCommit, activeCommit)) {
     // A later finalization step already advanced past this completed repair.
-    return { commitOid: activeCommit, treeOid: activeTree };
+    return { commitOid: activeCommit, treeOid: activeTree, failingTest };
   }
-  const verify = activeBatch ? undefined : await runFullVerification(ctx, activeCommit, activeTree, scopeLabel, {
+  const verify = activeBatch ? undefined : await runFullVerification(ctx, failingTest?.commitOid ?? activeCommit, failingTest?.treeOid ?? activeTree, scopeLabel, {
     stage: 5, warmCache: false, parentSpanId: roleSpanId,
   });
+  if (failingTest && verify && !verify.results.some(gate => !gate.passed && gate.evidence?.['gateKind'] === 'test'
+    && gate.evidence['testEvidenceStatus'] === 'verified' && Number(gate.evidence['testsFailed']) > 0)) {
+    throw new Error(`Stage 5 e2e-tester defect not reproduced by a failing test on ${failingTest.treeOid}`);
+  }
   if (verify?.passed) return { commitOid: activeCommit, treeOid: activeTree };
   if (!activeBatch && maxRoleAttempts <= 1) {
     throw new Error(`Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s): ${buildDiagnosticPack(verify?.results ?? []).summary}`);
   }
   const repaired = await repairFailedColdVerification({
-    ctx, stage: 5, scopeLabel, commitOid: activeCommit, treeOid: activeTree, activeBatch,
+    ctx, stage: 5, scopeLabel, commitOid: activeCommit, treeOid: activeTree, activeBatch, failingTest,
     globalRound: 1, maxAttempts: Math.max(1, maxRoleAttempts - 1), initialResults: verify?.results ?? [],
     findingHistory: {}, onPersist: persistBatch, parentSpanId: roleSpanId,
   });
   if (repaired.promotedCount === 0) {
     throw new Error(`Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s): ${repaired.batch.packages.map((pkg) => pkg.failureReason).join('; ')}`);
   }
-  return { commitOid: repaired.commitOid, treeOid: repaired.treeOid };
+  return { commitOid: repaired.commitOid, treeOid: repaired.treeOid, failingTest };
 }
 
 export async function runGuardedStage5Finalization(input: {
@@ -224,6 +261,7 @@ export async function runGuardedStage5Finalization(input: {
   const { ctx, generation, verifiedCommit, verifiedTree, verifiedAuditShards, stageSpanId } = input;
   let finalCommit = verifiedCommit;
   let finalTree = verifiedTree;
+  let failingTest: RemediationBatch['failingTest'];
   let unitCerts = [...input.unitCerts];
   let finalizationSucceeded = false;
   let finalizationError: Error | undefined;
@@ -238,6 +276,7 @@ export async function runGuardedStage5Finalization(input: {
       dependsOn,
       run: async () => {
         const result = await runFinalizationRole(ctx, role, description, stageSpanId);
+        if (role === 'e2e-tester') failingTest = result.failingTest;
         finalCommit = result.commitOid;
         finalTree = result.treeOid;
         return result;
@@ -312,6 +351,11 @@ export async function runGuardedStage5Finalization(input: {
               `Stage 5 cannot certify safe/final while provisional unit(s) carry unwaived open audit debt: ${finalUnsettledUnits.join(', ')}`,
             );
           }
+        }
+        if (failingTest) {
+          const changes = await ctx.gitRepo.diffTrees(failingTest.treeOid, finalTree);
+          const changedTest = changes.find(change => failingTest?.paths.includes(change.path));
+          if (changedTest) throw new Error(`Stage 5 finalization changed a reproduced E2E test: ${changedTest.path}`);
         }
         ctx.ledger.deleteFlowSnapshot(generation, stage5ScopeFlowId('final'));
         finalizationSucceeded = true;

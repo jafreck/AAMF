@@ -235,7 +235,8 @@ async function runPostRepairUnitReaudit(params: {
   readonly frozenQueue: readonly GateFinding[];
   readonly remainingFindings: readonly GateFinding[];
   readonly sweep1Shards: AuditSweepResult['shards'];
-}): Promise<{ readonly reaudit: AuditSweepResult; readonly nextAuditWip: UnitAuditWip }> {
+  readonly apiRecheck?: boolean;
+}): Promise<UnitAuditWip> {
   const { runtime, auditWip, round, frozenQueue, remainingFindings, sweep1Shards } = params;
   const { ctx, plan, unit, acquireOrYieldSlot, releaseLease, ensureLease, workerPool, schedulePriorities, releaseSlot } = runtime;
   const base = auditWip.waveBaseTree;
@@ -245,7 +246,7 @@ async function runPostRepairUnitReaudit(params: {
   const patch = await ctx.gitRepo.diffTreesPatch(base, runtime.activeTreeOid, [unit.targetPath], Number.MAX_SAFE_INTEGER);
   const resolverDiffInfo = extractChangedDiffInfo(patch);
 
-  await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, `audit:${round + 1}:0`), releaseLease);
+  await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, `audit-prepare:${round + 1}`), releaseLease);
   const reauditLease = await ensureLease(runtime.activeTreeOid);
   await ctx.gitRepo.materializeTreeToDir(runtime.activeTreeOid, reauditLease.path);
   const reaudit = await runShardedUnitAuditSweep(
@@ -259,15 +260,18 @@ async function runPostRepairUnitReaudit(params: {
       workerPool,
       schedulePriorities,
       releaseSlot,
-      callerHoldsSlot: true,
       formatAuditResult: auditorOutputToGateResult,
     },
   );
-  let nextAuditWip: UnitAuditWip = {
+  if (params.apiRecheck && reaudit.apiChangeRequests.length) {
+    throw new Error(`Unit "${unit.id}" API request remains unresolved after audit recheck`);
+  }
+  const nextAuditWip: UnitAuditWip = {
     ...auditWip,
     checkpointTree: runtime.activeTreeOid,
     waveBaseTree: runtime.activeTreeOid,
-    round: round + 1,
+    round: params.apiRecheck ? round : round + 1,
+    frozenFindings: frozenQueue.length ? [...frozenQueue] : [...reaudit.inUnitBlockingFindings],
     remainingFindings: [...reaudit.inUnitBlockingFindings],
     groups: [],
     shardReceipts: [...reaudit.gateResults],
@@ -275,8 +279,19 @@ async function runPostRepairUnitReaudit(params: {
     shardAssignments: reaudit.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
   };
   await runtime.saveAuditWip?.(nextAuditWip);
-  nextAuditWip = await dispatchPendingAuditRequests(runtime, nextAuditWip);
-  return { reaudit, nextAuditWip };
+  return params.apiRecheck ? nextAuditWip : dispatchAndRecheckAuditRequests(runtime, nextAuditWip);
+}
+
+async function dispatchAndRecheckAuditRequests(runtime: UnitGateRuntime, checkpoint: UnitAuditWip): Promise<UnitAuditWip> {
+  const state = await dispatchPendingAuditRequests(runtime, checkpoint);
+  // An API-only report has no local repair to trigger the usual post-repair audit.
+  // Its receipt remains pending even across a crash just after dispatch.
+  if (!state.shardReceipts.some(gate => gate.evidence?.['apiChangeRequest'])
+    || state.shardReceipts.some(gate => gate.findings.some(f => f.severity !== 'minor'))) return state;
+  return runPostRepairUnitReaudit({
+    runtime, auditWip: state, round: state.round, frozenQueue: state.frozenFindings,
+    remainingFindings: state.remainingFindings, sweep1Shards: state.shardAssignments ?? [], apiRecheck: true,
+  });
 }
 
 export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Promise<UnitGateOutcome> {
@@ -289,11 +304,11 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
   await runUnitDeterministicGatePhase(runtime);
 
   // Phase 3B: Sharded, Bounded, Causal Audit (Sweep 1 freezes F_0; <= maxAuditRounds resolver rounds)
-  await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, 'audit:1:0'), releaseLease);
+  await acquireOrYieldSlot(schedulePriorities.getUnitGatePriority(unit.id, 'audit-prepare:1'), releaseLease);
   const canResumeAudit = input.auditWip?.checkpointTree === runtime.activeTreeOid
     && input.auditWip.pendingApiChangeRequests !== undefined;
-  const resumedWip = input.auditWip ? await dispatchPendingAuditRequests(runtime, input.auditWip) : undefined;
-  let auditWip = canResumeAudit ? resumedWip : undefined;
+  if (input.auditWip && !canResumeAudit) await dispatchPendingAuditRequests(runtime, input.auditWip);
+  let auditWip = canResumeAudit ? await dispatchAndRecheckAuditRequests(runtime, input.auditWip) : undefined;
 
   const sweep1: AuditSweepResult = auditWip
     ? {
@@ -310,13 +325,12 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
           workerPool,
           schedulePriorities,
           releaseSlot,
-          callerHoldsSlot: true,
           formatAuditResult: auditorOutputToGateResult,
         },
       );
   let latestAuditResults = sweep1.gateResults;
   let remainingFindings = sweep1.inUnitBlockingFindings;
-  const frozenQueue = auditWip?.frozenFindings ?? remainingFindings;
+  let frozenQueue = auditWip?.frozenFindings ?? remainingFindings;
 
   if (!auditWip && (frozenQueue.length > 0 || sweep1.apiChangeRequests.length > 0)) {
     auditWip = {
@@ -331,7 +345,10 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
       shardAssignments: sweep1.shards.map((shard) => ({ ...shard, files: [...shard.files] })),
     };
     await input.saveAuditWip?.(auditWip);
-    auditWip = await dispatchPendingAuditRequests(runtime, auditWip);
+    auditWip = await dispatchAndRecheckAuditRequests(runtime, auditWip);
+    latestAuditResults = auditWip.shardReceipts;
+    remainingFindings = auditWip.remainingFindings;
+    frozenQueue = auditWip.frozenFindings;
   }
 
   const landedFindingIds = new Set<string>();
@@ -364,13 +381,13 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
     if (postDecision.kind === 'repeat-round') { round -= 1; continue; }
     if (postDecision.kind === 'advance-round') continue;
 
-    const post = await runPostRepairUnitReaudit({
+    auditWip = await runPostRepairUnitReaudit({
       runtime, auditWip, round, frozenQueue, remainingFindings, sweep1Shards: sweep1.shards,
     });
     landedFindingIds.clear();
-    latestAuditResults = post.reaudit.gateResults;
-    remainingFindings = post.reaudit.inUnitBlockingFindings;
-    auditWip = post.nextAuditWip;
+    latestAuditResults = auditWip.shardReceipts;
+    remainingFindings = auditWip.remainingFindings;
+    frozenQueue = auditWip.frozenFindings;
   }
 
   const required = deferredTaskAuditPaths(ctx, unit.id);

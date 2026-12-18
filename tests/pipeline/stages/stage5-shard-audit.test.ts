@@ -599,6 +599,24 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     } as unknown as PipelineContext;
   }
 
+  it('rejects a Stage 5 API-only report rather than certifying an undispatched request', async () => {
+    const spec = makeMinimalSpec();
+    const ctx = makeDirectAuditContext({
+      spec,
+      onLaunch: async () => ({ ok: true, output: {
+        status: 'completed', summary: 'Needs another API', findings: [],
+        coverage: { checkedFiles: ['src/api.rs'], checkedSymbols: [] },
+        apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'Missing API', proposedApi: 'fn read()' },
+      } }),
+    });
+    const result = await runShardedCrossUnitAudit({
+      ctx, auditState: createStage5CrossUnitAuditState({ spec, routedAuditObs: [] }),
+      commitOid: 'a'.repeat(40), treeOid: 'b'.repeat(40), scopeLabel: 'verified', operatorOraclePassed: true, attempt: 1,
+    });
+    expect(result.passed).toBe(false);
+    expect(result.findings[0]?.message).toContain('cannot dispatch API changes');
+  });
+
   it('only reruns the focused job for a new or failed verdict on a clean discovery tree', async () => {
     const spec = makeMinimalSpec();
     const createState = () => createStage5CrossUnitAuditState({ spec, routedAuditObs: [] });
@@ -698,7 +716,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
           status: 'completed', summary: 'Test audit', findings: [],
           coverage: { checkedFiles: [file, ...files.map(({ path }) => path)], checkedSymbols: [] },
           ...(isDiscovery ? {} : { verdicts: ids.map((findingId) => ({
-            findingId, status: 'confirmed-fixed', evidence: `Verified ${file}`,
+            findingId, status: 'confirmed-fixed', evidence: `Verified ${findingId === routed.id ? files[1]!.path : file}`,
           })) }),
         } };
       },
@@ -762,6 +780,26 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     expect(actionable.passed).toBe(false);
     expect(actionable.evidence?.auditorInvocationFailed).toBeUndefined();
     expect(actionable.findings).toEqual([routedFinding, seamFinding]);
+  });
+
+  it.each(['other.rs', 'src/api.rs.bak', '::other'])('rejects a mapped verdict citing only %s despite batch coverage', async citation => {
+    const ctx = makeDirectAuditContext({
+      spec: makeMinimalSpec(),
+      onLaunch: async () => ({ ok: true, output: {
+        status: 'completed', summary: 'Inspected both files', findings: [],
+        coverage: { checkedFiles: ['src/api.rs', 'other.rs', 'src/api.rs.bak'], checkedSymbols: ['other'] },
+        verdicts: [{ findingId: 'entry', status: 'confirmed-fixed', evidence: `Implemented in ${citation}` }],
+      } }),
+    });
+    const outcome = await runStage5ObligationVerdicts({
+      ctx, treeOid: 'a'.repeat(40), leasePath: '/mock/worktree', attempt: 1, generation: 0, scope: 'verified:obligation-verdict',
+      items: [{
+        obligation: { id: 'entry', kind: 'entry-point', subject: 'src/api.c', status: 'open' },
+        targetPaths: ['src/api.rs'],
+      }],
+    });
+    expect(outcome.errors).toEqual([expect.stringContaining('Missing or inconsistent obligation verdict for entry')]);
+    expect(outcome.verdicts.size).toBe(0);
   });
 
   it('splits focused work at the prompt byte limit without dropping assigned context', async () => {

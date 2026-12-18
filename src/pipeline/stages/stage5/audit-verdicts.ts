@@ -33,6 +33,7 @@ interface SourceParityPatch {
 export interface Stage5ObligationVerdictItem {
   readonly obligation: ObligationRecord;
   readonly targetPaths?: readonly string[];
+  readonly requiredTargetPaths?: readonly string[];
   readonly sourceRefs?: readonly string[];
   /** Files the reviewer must name in checked coverage, not just paths suggested for inspection. */
   readonly requiredCheckedFiles?: readonly string[];
@@ -138,10 +139,11 @@ export async function buildStage5ObligationVerdictItem(
   );
   const unit = ctx.frozenPlan?.units.find((entry) => entry.id === obligation.unitId);
   const boundary = obligation.kind === 'boundary-contract' ? unit : undefined;
+  const deliverable = asset && resolveSourceAssetRole(asset) === 'deliverable' ? asset.targetPath ?? asset.path : undefined;
   const targetPaths = [...new Set([
     ...(targetPath ? [targetPath] : []),
     ...tasks.flatMap((task) => task.ownedPaths),
-    ...(asset && resolveSourceAssetRole(asset) === 'deliverable' ? [asset.targetPath ?? asset.path] : []),
+    ...(deliverable ? [deliverable] : []),
     ...(boundary ? [boundary.targetPath] : []),
   ])].sort();
   const sourceRefs = new Set(sourcePath ? [sourcePath] : []);
@@ -159,8 +161,10 @@ export async function buildStage5ObligationVerdictItem(
     for (const ref of collectMappedUpstreamRefs(boundary, taskList).slice(0, 25)) sourceRefs.add(ref);
   }
 
+  const explicitTarget = targetPath ?? deliverable ?? boundary?.targetPath;
   return {
     obligation, targetPaths, sourceRefs: [...sourceRefs].sort(),
+    requiredTargetPaths: explicitTarget ? [explicitTarget] : targetPaths,
     ...(priorVerdict ? { priorVerdict } : {}),
     ...(profile ? { context: [
       `Configured build profile: ${JSON.stringify(profile)}`,
@@ -243,7 +247,8 @@ function obligationVerdictEvidenceError(
     return `Incomplete auditor status: ${output.status}`;
   }
   const itemIds = new Set(items.map(({ obligation }) => obligation.id));
-  if (output.verdicts?.some((verdict) => !itemIds.has(verdict.findingId))
+  if (output.verdicts?.some(verdict => !itemIds.has(verdict.findingId))
+    || new Set(output.findings.map(f => f.id)).size !== output.findings.length
     || output.findings.some((finding) => !itemIds.has(finding.id))) {
     return 'Unexpected verdict or finding ID; only report on the assigned exact obligation IDs.';
   }
@@ -254,7 +259,7 @@ function obligationVerdictEvidenceError(
     const blocked = output.findings.some((finding) => finding.id === id && isBlockingFinding(finding));
     if (!verdict || verdicts?.length !== 1 || !verdict.evidence.trim()
       || (verdict.status === 'incomplete') !== blocked
-      || (!blocked && !parityCitations && !citesStage5CheckedCode(verdict.evidence, output.coverage))) {
+      || (!blocked && !parityCitations && !citesStage5CheckedCode(verdict.evidence, output.coverage, item.requiredTargetPaths ?? item.targetPaths))) {
       return `Missing or inconsistent obligation verdict for ${id}; cite live target code or emit an incomplete verdict and matching blocking finding.`;
     }
     if (parityCitations && !blocked) {
@@ -284,7 +289,7 @@ function buildVerdictRequest(
       'Focused Obligation Verdict Scope': [
         `Verify only the assigned obligations on exact target tree \`${treeOid}\`. Do not repeat shard discovery.`,
         'Use the read-only live target and upstream source (or `aamf-kb`) to evaluate each record. Prior evidence is not a verdict on this tree; an oracle pass does not replace independent review.',
-        'Emit exactly one `verdicts` entry for every exact obligation ID. Use `confirmed-fixed` when verified and `invalid` only when concrete evidence refutes the obligation; each closure must cite a checked target file or `::symbol`.',
+        'Emit one verdict per ID: `confirmed-fixed` if verified, `invalid` only if refuted. Cite a checked file at or under a required target path, or a checked file or `::symbol` if unmapped. Never use `apiChangeRequest`.',
         'For `incomplete`, also emit a blocking finding of the SAME ID with root-cause `repairPaths` and applicable upstream `sourceRef`. Do not report unrelated findings. List inspected target files and symbols in `coverage`.',
         ...(items.some((item) => item.parityCitations) ? [
           'For Stage 4 source-parity records, independently check the changed hunks (including deleted behavior) against the mapped source functions and relevant contracts on the current tree. Do not review the whole unit, even when the file is in a certified leaf.',
@@ -299,13 +304,14 @@ function buildVerdictRequest(
     },
     taskContext: {
       requiredSections: {
-        'Assigned Obligation Records': items.map(({ obligation, targetPaths, sourceRefs, context, priorVerdict, requiredCheckedFiles }) => [
+        'Assigned Obligation Records': items.map(({ obligation, targetPaths, requiredTargetPaths, sourceRefs, context, priorVerdict, requiredCheckedFiles }) => [
           `- \`${obligation.id}\` (${obligation.kind}, ${obligation.status}${obligation.unitId ? `, unit: ${obligation.unitId}` : ''}): ${obligation.subject}`,
           ...(obligation.evidence || obligation.witness || obligation.evidenceTreeOid
             ? [`  - Ledger evidence (tree: ${obligation.evidenceTreeOid ?? obligation.witness?.treeOid ?? 'unspecified'}): ${obligation.evidence ?? obligation.witness?.summary ?? 'No evidence text recorded.'}`]
             : []),
           ...(priorVerdict ? [`  - Previous verdict (${priorVerdict.status}, tree: ${priorVerdict.treeOid}): ${priorVerdict.evidence}`] : []),
-          ...(targetPaths?.length ? [`  - Relevant target paths: ${targetPaths.join(', ')}`] : []),
+          ...(targetPaths?.some(path => !requiredTargetPaths?.includes(path)) ? [`  - Relevant target paths: ${targetPaths.join(', ')}`] : []),
+          ...(requiredTargetPaths?.length ? [`  - Required target paths (cite one): ${requiredTargetPaths.join(', ')}`] : []),
           ...(sourceRefs?.length ? [`  - Mapped upstream references: ${sourceRefs.join(', ')}`] : []),
           ...(requiredCheckedFiles?.length ? [`  - Required checked files: ${requiredCheckedFiles.join(', ')}`] : []),
           ...(context ? [`  - Obligation context:\n${context}`] : []),

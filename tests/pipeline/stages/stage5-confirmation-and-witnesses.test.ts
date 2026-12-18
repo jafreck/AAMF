@@ -155,10 +155,11 @@ describe('Stage 5 confirmation contracts', () => {
     const verdict = { findingId: id, status: 'confirmed-fixed' as const, evidence: 'Connected in src/wire.rs' };
     const confirm = (changed: string[], verdicts: typeof verdict[]) => applyStage5DiffConfirmationGuardrails({
       openFindings: [finding], changedFiles: new Set(changed), obligationIds: new Set([id]),
-      auditorOutput: { findings: [], verdicts, coverage: { checkedFiles: [filePath], checkedSymbols: [] } },
+      auditorOutput: { findings: [], verdicts, coverage: { checkedFiles: [filePath, 'src/unrelated.rs'], checkedSymbols: [] } },
     });
     expect(confirm(['src/unrelated.rs'], [verdict]).remainingOpenFindings).toEqual([finding]);
     expect(confirm([filePath], [{ ...verdict, evidence: 'It is fixed' }]).remainingOpenFindings).toEqual([finding]);
+    expect(confirm([filePath], [{ ...verdict, evidence: 'Checked src/unrelated.rs' }]).remainingOpenFindings).toEqual([finding]);
     expect(confirm([filePath], [verdict, verdict]).remainingOpenFindings).toEqual([finding]);
     expect(confirm([filePath], [verdict])).toMatchObject({ remainingOpenFindings: [], confirmedFixedIds: [id] });
   });

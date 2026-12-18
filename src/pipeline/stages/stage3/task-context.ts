@@ -22,7 +22,6 @@ import type {
   TaskSpec,
   TreeOid,
 } from '../../../spec/index.js';
-import { isBlockingFinding } from '../../../policy/repair.js';
 import { isPathInsidePrefix, normalizeGitPath } from '../../../workspace/paths.js';
 import { readContainedEvidence } from '../../../logging/diagnostic-file.js';
 import { ensureDir } from '../../../util/fs.js';
@@ -183,11 +182,6 @@ export async function hydratePersistedFailedAttempt(
       : [];
     if (rawFrozen.length > 0) {
       state.frozenTaskAuditQueue = rawFrozen;
-      state.lastAuditedTreeOid = hydratedTreeOid;
-      state.taskAuditFailures = 1;
-    } else if (diag?.['failureKind'] === 'task-audit' && rawFindings.length > 0) {
-      const blocking = rawFindings.filter(isBlockingFinding);
-      state.frozenTaskAuditQueue = blocking.length > 0 ? blocking : rawFindings;
       state.lastAuditedTreeOid = hydratedTreeOid;
       state.taskAuditFailures = 1;
     }

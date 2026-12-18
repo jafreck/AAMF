@@ -300,6 +300,11 @@ export function isPackSourceFile(pack: SourceFilePack, path: string): boolean {
   return [pack.sourceExtension, ...(pack.sourceExtensions ?? [])].some((ext) => ext && lower.endsWith(ext.toLowerCase()));
 }
 
+export function e2eTestGlobs(pack: LanguagePackMetadata): readonly string[] {
+  return pack.e2eTestGlobs ?? [pack.sourceExtension, ...(pack.sourceExtensions ?? [])]
+    .flatMap(ext => [`**/tests/**/*${ext}`, `**/test/**/*${ext}`]);
+}
+
 export function getSourceFilePacks(path: string): readonly LanguagePackMetadata[] {
   const lower = path.toLowerCase();
   return BUILT_IN_LANGUAGE_METADATA.filter((pack) => isPackSourceFile(pack, lower)

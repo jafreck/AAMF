@@ -102,7 +102,35 @@ describe('pipeline/stage3 ready units', () => {
     await expect(running).rejects.toThrow('Stage 3 ready-unit flow aborted');
   });
 
-  it('resumes a wide leaf chain and admits its successor ahead of an already queued direct pool caller', async () => {
+  it('cancels nested worker admissions when a sibling unit fails', async () => {
+    const units = ['waiting', 'failing'].map(id => ({ id, name: id, targetPath: `crates/${id}`, sourceFiles: [], dependsOn: [] }));
+    const plan = makePlan(units, []);
+    const schedulePriorities = computeStage3SchedulePriorities(plan);
+    const pool = createStage3WorkerPool(1);
+    const priority = schedulePriorities.getUnitGatePriority('waiting');
+    const held = await pool.acquire(priority);
+    const queued = Promise.withResolvers<void>();
+    const failure = new Error('sibling failed');
+    let ran = false;
+    const run = runReadyUnits(plan, async (unit, signal) => {
+      if (unit.id === 'waiting') {
+        const work = pool.run(priority, async () => { ran = true; }, signal);
+        queued.resolve();
+        return work;
+      }
+      await queued.promise;
+      throw failure;
+    }, { concurrency: 2, schedulePriorities });
+    try {
+      await expect(awaitSignal(run, 'nested admission eviction')).rejects.toBe(failure);
+      expect(pool.pendingCount).toBe(0);
+    } finally {
+      held.release();
+    }
+    expect(ran).toBe(false);
+  });
+
+  it.each(['fresh', 'resumed'])('admits each remaining wide phase ahead of a lower-priority waiter at capacity one (%s)', async mode => {
     const unit = { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: [], dependsOn: ['upstream'] };
     const upstream = { id: 'upstream', name: 'Upstream', targetPath: 'crates/upstream', sourceFiles: [], dependsOn: [] };
     const external = makeTask({ id: 'upstream-task', unitId: upstream.id });
@@ -116,31 +144,58 @@ describe('pipeline/stage3 ready units', () => {
     const release = Promise.withResolvers<void>();
     const order: string[] = [];
 
-    const leaves = runUnitTaskDag(priorities.unitsById.get(unit.id)!.orderedTasks, async task => {
-      order.push(task.id);
-      if (task.id === first.id) {
+    const record = async (phase: string) => {
+      order.push(phase);
+      if (order.length === 1) {
         entered.resolve();
         await release.promise;
       }
-    }, {
+    };
+    const work = runUnitTaskDag(priorities.unitsById.get(unit.id)!.orderedTasks, task => record(task.id), {
       unitId: unit.id,
-      completed: new Set([saved.id]),
-      admission: { workerPool, getPriority: task => priorities.getWideLeafPriority(unit.id, task.id) },
+      completed: new Set(mode === 'fresh' ? [] : [saved.id]),
+      admission: {
+        workerPool,
+        schedulePriorities: priorities,
+        spine: mode === 'fresh' ? () => record('spine') : undefined,
+        integrate: () => record('integrate'),
+      },
     });
 
     let queued: Promise<void> | undefined;
     try {
-      await awaitSignal(Promise.race([entered.promise, leaves]), 'first remaining leaf to hold the worker');
+      await awaitSignal(Promise.race([entered.promise, work]), 'first remaining phase to hold the worker');
       queued = workerPool.run(priorities.getUnitGatePriority(unit.id), async () => { order.push('direct-gate'); });
       expect(workerPool.pendingCount).toBe(1);
     } finally {
       release.resolve();
-      await Promise.all([leaves, queued]);
+      await Promise.all([work, queued]);
     }
 
-    expect(order).toEqual([first.id, next.id, 'direct-gate']);
+    expect(order).toEqual([...(mode === 'fresh' ? ['spine', saved.id] : []), first.id, next.id, 'integrate', 'direct-gate']);
     expect(workerPool.activeCount).toBe(0);
     expect(workerPool.pendingCount).toBe(0);
+  });
+
+  it('admits only integration when the spine and all leaves are complete', async () => {
+    const unit = { id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: [], dependsOn: [] };
+    const task = makeTask({ id: 'done', unitId: unit.id });
+    const plan = makePlan([unit], [task]);
+    const workerPool = createStage3WorkerPool(1);
+    const ran: string[] = [];
+    await runUnitTaskDag([task], async leaf => { ran.push(leaf.id); }, {
+      unitId: unit.id,
+      completed: new Set([task.id]),
+      admission: {
+        workerPool, schedulePriorities: computeStage3SchedulePriorities(plan),
+        integrate: async () => {
+          expect(workerPool.activeCount).toBe(1);
+          ran.push('integrate');
+        },
+      },
+    });
+    expect(ran).toEqual(['integrate']);
+    expect(workerPool.activeCount).toBe(0);
   });
 
   it('PriorityWorkerPool dispatches highest-priority waiters ahead of FIFO, enforces capacity, tie-breaks deterministically, and evicts aborted waiters immediately', async () => {

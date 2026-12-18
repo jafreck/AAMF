@@ -5,10 +5,12 @@ import { isBlockingFinding } from '../../../policy/index.js';
 import { asTaskId, asTreeOid, resolvePolicySpec, type GateResult } from '../../../spec/index.js';
 import {
   GateRunner,
+  auditAssignmentError,
   buildDiagnosticPack,
   evaluateTaskRisk,
   extractChangedDiffInfo,
   filterCausalReauditFindings,
+  reconcileAuditVerdicts,
   recordGateResultsToLedger,
   verifyPlaceholderWitnesses,
   withVerificationTree,
@@ -267,7 +269,8 @@ export async function evaluateAndRunTaskAudit(params: {
 
   state.totalTaskAudits += 1;
   const auditStart = Date.now();
-  const isTaskReaudit = state.frozenTaskAuditQueue !== undefined && state.frozenTaskAuditQueue.length > 0;
+  const assigned = state.frozenTaskAuditQueue ?? [];
+  const isTaskReaudit = assigned.length > 0;
   const retryDiffs = isTaskReaudit && state.lastAuditedTreeOid
     ? await ctx.gitRepo.diffTrees(state.lastAuditedTreeOid, candidateTreeOid)
     : diffs;
@@ -279,26 +282,28 @@ export async function evaluateAndRunTaskAudit(params: {
       ctx.logger.warn(`Task "${task.id}" causal re-audit diff unavailable: ${formatErrorMessage(patchErr)}`);
     }
   }
-  const auditExtraSections: Record<string, string> = {
-    'Audit Risk Triggers': risk.reasons.join(', ') || 'Files outside downstream certification scope',
+  const requiredSections: Record<string, string> = {
     'Tree OID': candidateTreeOid,
-    ...buildUnitStructuralGuidance(unit),
+    'Required Task Coverage': [
+      'Inspect each changed target file and list it in `coverage.checkedFiles`:',
+      ...taskChangedFiles.map(path => `- \`${path}\``),
+    ].join('\n'),
   };
   if (placeholders.length > 0) {
-    auditExtraSections['Tracked Placeholder Obligations'] = [
+    requiredSections['Tracked Placeholder Obligations'] = [
       'For each verified implementation, return a `placeholderWitnesses` entry with its exact `obligationId` and a changed `targetPath` also in `coverage.checkedFiles`. Do not attest to a placeholder that still lacks its implementation.',
       ...placeholders.map((item) => `- ${JSON.stringify(item.id)}: ${item.subject}`),
     ].join('\n');
   }
   if (!sourceCtx.ownsFullUnit) {
-    auditExtraSections['Wide-Unit Leaf Wiring'] =
+    requiredSections['Wide-Unit Leaf Wiring'] =
       `This task is a parallel Wide-Unit Step B leaf restricted to its owned files (\`${allowedWritePaths.join('`, `')}\`). Crate-root module declarations have been temporarily wired in this worktree for leaf build/test verification and will be finalized in Step C. Do NOT fail this task for crate-root re-exports or barrel edits outside its owned paths.`;
   }
   if (isTaskReaudit) {
-    auditExtraSections['Task Re-Audit Scope'] =
-      'Re-audit the frozen finding queue F_0. For a newly introduced regression, set `causedByChange` to the exact changed target `filePath` and, when available, the new-side changed `line`. Do not report unrelated observations.';
-    auditExtraSections['Prior Task Audit Findings (Frozen Queue F_0)'] = state.frozenTaskAuditQueue!
-      .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
+    requiredSections['Task Re-Audit Scope'] =
+      'Re-audit the frozen finding queue F_0. Return one verdict per assigned ID citing an exact checked repair file. For a newly introduced regression, set `causedByChange` to the exact changed target `filePath` and, when available, the new-side changed `line`. Do not report unrelated observations.';
+    requiredSections['Prior Task Audit Findings (Frozen Queue F_0)'] = assigned
+      .map((f) => `- ${JSON.stringify(f)}`)
       .join('\n');
   }
   const auditPrompt = await ctx.promptAssembler.assemble({
@@ -313,8 +318,12 @@ export async function evaluateAndRunTaskAudit(params: {
       task,
       ...(sourceCtx.sourceFiles.length > 0 ? { sourceFiles: [...sourceCtx.sourceFiles] } : {}),
       sourceCoverage: [...sourceCtx.sourceCoverage],
-      targetFiles: [...authoredDelta.added, ...authoredDelta.modified],
-      extraSections: auditExtraSections,
+      targetFiles: taskChangedFiles,
+      requiredSections,
+      extraSections: {
+        'Audit Risk Triggers': risk.reasons.join(', ') || 'Files outside downstream certification scope',
+        ...buildUnitStructuralGuidance(unit),
+      },
     },
   });
   const executeAudit = async () => {
@@ -359,27 +368,35 @@ export async function evaluateAndRunTaskAudit(params: {
 
     if (isTaskReaudit) {
       const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
-      const retryChangedFiles = new Set<string>(
-        retryDiffs.length > 0 ? retryDiffs.map((d) => d.path) : [...authoredDelta.added, ...authoredDelta.modified],
-      );
-      const frozenIds = new Set(state.frozenTaskAuditQueue!.map((f) => f.id));
+      const retryChangedFiles = new Set(retryDiffs.map((d) => d.path));
+      const frozenIds = new Set(assigned.map((f) => f.id));
       const causal = filterCausalReauditFindings(
         rawAudit.findings,
         frozenIds,
         retryChangedFiles,
         diffInfo,
       );
-      const blockingRetained = causal.retainedFindings.filter(isBlockingFinding);
+      const findings = reconcileAuditVerdicts(assigned, causal.retainedFindings, auditOutput);
       rawAudit = {
         ...rawAudit,
-        passed: auditOutput.status === 'completed' && blockingRetained.length === 0
+        passed: auditOutput.status === 'completed' && !findings.some(isBlockingFinding)
           && !auditOutput.verdicts?.some(verdict => verdict.status === 'incomplete'),
-        findings: [...causal.retainedFindings],
+        findings,
       };
     }
 
+    const assignmentError = auditAssignmentError(auditOutput, assigned);
+    if (assignmentError || auditOutput.apiChangeRequest) {
+      rawAudit = {
+        ...rawAudit, passed: false, evidence: { ...rawAudit.evidence, status: 'failed' },
+        findings: [...rawAudit.findings, {
+          id: `${rawAudit.gateName}:pending`, severity: 'critical', category: 'audit-error',
+          message: assignmentError ?? `Pending API change: ${auditOutput.apiChangeRequest!.reason}`,
+        }],
+      };
+    }
     const placeholderEvidence = verifyPlaceholderWitnesses(
-      placeholders, new Set([...authoredDelta.added, ...authoredDelta.modified]), auditRes.ok ? auditOutput : undefined,
+      placeholders, new Set(taskChangedFiles), auditRes.ok && rawAudit.passed ? auditOutput : undefined,
     );
     if (placeholderEvidence.findings.length > 0) {
       rawAudit = { ...rawAudit, passed: false, findings: [...rawAudit.findings, ...placeholderEvidence.findings] };
@@ -388,9 +405,9 @@ export async function evaluateAndRunTaskAudit(params: {
     }
     const auditRunner = new GateRunner({ waivers: policy.waivers });
     const evaluated = await auditRunner.runAll(candidateTreeOid, [
-      { name: rawAudit.gateName, tier: 1, gateKind: 'semantic-audit', run: async () => rawAudit },
+      { name: rawAudit.gateName, tier: 1, gateKind: 'semantic-audit', expectedCheckedFiles: taskChangedFiles, run: async () => rawAudit },
     ]);
-    return { ...evaluated, auditOutput, dischargedObligationIds: placeholderEvidence.witnesses.map((witness) => witness.obligationId) };
+    return { ...evaluated, auditOutput, assignmentError, dischargedObligationIds: placeholderEvidence.witnesses.map((witness) => witness.obligationId) };
   };
   const enforcedAudit = await runRecordedGateExecution(ctx, generation,
     { ...recordedScope, treeOid: candidateTreeOid, verificationTreeOid }, executeAudit);
@@ -398,14 +415,14 @@ export async function evaluateAndRunTaskAudit(params: {
   allResults.push(...enforcedAudit.results);
   recordGateResultsToLedger(ctx, generation, recordedScope.kind, recordedScope.id, allResults);
 
-  if (enforcedAudit.passed) {
+  if (!auditOutput.apiChangeRequest && enforcedAudit.passed) {
     return {
       kind: 'accept', audited: true, auditedPaths: auditOutput.coverage.checkedFiles,
       dischargedObligationIds: enforcedAudit.dischargedObligationIds, skipTempWiringRestore: false,
     };
   }
 
-  const auditorApiReq = auditOutput.apiChangeRequest;
+  const auditorApiReq = enforcedAudit.assignmentError ? undefined : auditOutput.apiChangeRequest;
   const auditorSelfRefErr =
     auditorApiReq && !sourceCtx.ownsFullUnit && auditorApiReq.targetUnit === unit.id
       ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths)
@@ -460,11 +477,12 @@ export async function evaluateAndRunTaskAudit(params: {
   const findingCount = enforcedAudit.failedResults.reduce((s, r) => s + r.findings.length, 0);
   const blocking = enforcedAudit.failedResults
     .flatMap((r) => r.findings)
-    .filter((f) => isBlockingFinding(f) && f.category !== 'audit-error' && f.category !== 'empty-coverage');
+    .filter((f) => isBlockingFinding(f) && f.category !== 'audit-error' && f.category !== 'unverified-placeholder'
+      && !f.category.startsWith('semantic-audit-'));
 
   const auditDecision = policyEngine.task.decideAuditOutcome({
     enforcedPassed: false,
-    auditOk: true,
+    auditOk: !enforcedAudit.assignmentError,
     rebasedOnAuditorRequest,
     blockingFindings: blocking,
     findingCount,
@@ -486,7 +504,7 @@ export async function evaluateAndRunTaskAudit(params: {
     state.lastAuditedTreeOid = effectiveCandidateTreeOid;
   }
 
-  if (auditDecision.kind === 'defer-audit' && placeholders.length === 0) {
+  if (auditDecision.kind === 'defer-audit' && !auditorApiReq && placeholders.length === 0) {
     ctx.obligationLedger.edit(generation, draft => {
       for (const f of auditDecision.blockingFindings) {
       const obId = `audit-debt:${unit.id}:task:${task.id}:${f.id}`;

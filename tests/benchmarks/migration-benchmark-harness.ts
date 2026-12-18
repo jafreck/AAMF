@@ -396,6 +396,7 @@ function buildScenarioHandler(
         json: {
           status: 'completed',
           summary: 'Added E2E verification suite',
+          outputFiles: ['tests/e2e.test.ts'],
         },
         usage: { inputTokens: 1000, cachedTokens: 700, outputTokens: 140 },
       };
@@ -407,6 +408,7 @@ function buildScenarioHandler(
         json: {
           status: 'completed',
           summary: 'Generated README',
+          outputFiles: ['README.md'],
         },
         usage: { inputTokens: 900, cachedTokens: 650, outputTokens: 120 },
       };

@@ -71,7 +71,7 @@ export function auditorOutputToGateResult(
   durationMs: number,
   output: AuditorOutput,
 ): GateResult {
-  const passed = auditorReportsNoBlockers(output);
+  const passed = !output.apiChangeRequest && auditorReportsNoBlockers(output);
   return {
     gateName,
     tier,

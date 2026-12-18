@@ -427,6 +427,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
           json: {
             status: 'completed',
             summary: 'Added initial e2e test',
+            outputFiles: ['tests/e2e.rs'],
           },
         };
       },
@@ -436,6 +437,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
           json: {
             status: 'completed',
             summary: 'Added migration docs',
+            outputFiles: ['MIGRATION.md'],
           },
         };
       },
