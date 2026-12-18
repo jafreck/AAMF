@@ -8,6 +8,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { inspectDeferredAuditFixtureFiles } from '../helpers/deferred-audit-fixture.js';
+import { makeApiEvolutionFixtureAudit } from '../helpers/source-parity-fixtures.js';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
@@ -202,6 +203,7 @@ interface AgentCallContext {
   readonly unitId?: string;
   readonly attempt: number;
   readonly prompt: string;
+  readonly readableRoots?: readonly string[];
 }
 
 function extractAssignedFiles(prompt: string, unit: CompilationUnitSpec): string[] {
@@ -351,6 +353,15 @@ function buildScenarioHandler(
     }
 
     if (ctx.role === 'auditor') {
+      const usage = { inputTokens: 1100, cachedTokens: 850, outputTokens: 120 };
+      if (scenario.apiEvolution) {
+        const upstream = scenario.units.find((unit) => unit.id === scenario.apiEvolution?.request.targetUnit)!;
+        const exportName = scenario.apiEvolution.upstreamAddedExport;
+        const parity = await makeApiEvolutionFixtureAudit(ctx, {
+          [`${upstream.targetPath}/src/evolved.ts`]: `export function ${exportName}(x: number): number {\n  return x * 3;\n}`,
+        });
+        if (parity) return { json: parity, usage };
+      }
       const scopedUnits = ctx.unitId
         ? scenario.units.filter((u) => u.id === ctx.unitId)
         : scenario.units;
@@ -375,7 +386,7 @@ function buildScenarioHandler(
           },
           findings: [],
         },
-        usage: { inputTokens: 1100, cachedTokens: 850, outputTokens: 120 },
+        usage,
       };
     }
 
@@ -425,6 +436,7 @@ function createBenchmarkSandbox(
           ...(unitId ? { unitId } : {}),
           attempt: Number(attemptStr || '1'),
           prompt: req.stdin ?? '',
+          readableRoots: req.readableRoots,
         });
         const output = await inspectDeferredAuditFixtureFiles(role, req, res.json);
         const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;

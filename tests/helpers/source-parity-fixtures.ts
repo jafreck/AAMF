@@ -25,6 +25,7 @@ export async function makeSourceParityFixtureAudit(
     if (!sourceRef || patchPaths.length === 0 || !patchPaths.every((patch) => readableRoots?.includes(dirname(patch)))) {
       throw new Error(`Missing scoped source or readable patch artifacts for ${id}`);
     }
+
     const patches = await Promise.all(patchPaths.map((patch) => readFile(patch, 'utf8')));
     if (!patches[0]?.startsWith(`diff --git a/${path} b/${path}\n`)) {
       throw new Error(`Stage 4 patch does not describe the assigned path ${path}`);
@@ -38,4 +39,27 @@ export async function makeSourceParityFixtureAudit(
     status: 'completed', summary: 'Stage 4 fixture changes retain parity', outputFiles: [], findings: [],
     coverage: { checkedFiles: assignments.map(({ path }) => path), checkedSymbols: [] }, verdicts,
   };
+}
+
+export async function makeApiEvolutionFixtureAudit(
+  req: { readonly prompt: string; readonly readableRoots?: readonly string[] },
+  addedApiByPath: Readonly<Record<string, string>>,
+): Promise<AuditorOutput | undefined> {
+  return makeSourceParityFixtureAudit(req.prompt, req.readableRoots, (path, patches) => {
+    const api = addedApiByPath[path];
+    const patch = patches[0];
+    if (!api || patches.length !== 1 || !patch) throw new Error(`Unexpected API evolution patch for ${path}`);
+    const expected = `\n${api.split('\n').map((line) => `+${line}`).join('\n')}\n`;
+    const hunkStart = patch.indexOf('\n@@ ');
+    const hunks = patch.slice(hunkStart);
+    if (hunkStart < 0 || !hunks.includes(expected)) throw new Error(`Unexpected API evolution hunk for ${path}`);
+    const remaining = hunks.replace(expected, '\n').split('\n');
+    const edited = (sign: string) => remaining.filter((line) => line.startsWith(sign))
+      .map((line) => line.slice(1))
+      .filter((line) => !/^#\[test\] fn t(?:_\w+)?\(\) \{\}$/.test(line));
+    if (JSON.stringify(edited('-')) !== JSON.stringify(edited('+'))) {
+      throw new Error(`API evolution unexpectedly changes the existing implementation for ${path}`);
+    }
+    return `The reviewed hunk adds ${api.split('\n')[0]} as requested without changing the existing mapped behavior.`;
+  });
 }
