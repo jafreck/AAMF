@@ -517,6 +517,43 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     expect((missing as ObjectIntegrityError).oids).toEqual([baseline]);
   });
 
+  it('fails integrity verification without sweeping a live WIP ref whose ledger pin is missing', async () => {
+    const root = await makeTempDir('integrity-wip');
+    const runId = 'run-integrity-wip';
+    const repo = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir: join(root, 'state'), runId });
+    const { ledger, commitOid, treeOid } = await initRun(repo);
+    const unitId = 'a/b';
+    const wip = await repo.saveUnitWip({
+      ledger,
+      treeOid,
+      expectedOldCommit: '',
+      state: {
+        version: 1,
+        runId,
+        generation: 0,
+        planHash: 'plan',
+        unitId,
+        mode: 'stateful-unit-branch',
+        forkCommit: commitOid,
+        forkTreeOid: treeOid,
+        completedTaskIds: [],
+        spineDone: false,
+        integrateDone: false,
+        wiringDeltas: [],
+        dischargedObligationIds: [],
+        updatedAt: new Date().toISOString(),
+      },
+    });
+
+    await expect(repo.verifyIntegrity(ledger)).resolves.toMatchObject({ sweptPins: [] });
+    ledger.releaseObject(0, `wip:${unitId}`);
+    const error = await repo.verifyIntegrity(ledger).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ObjectIntegrityError);
+    expect(error).toMatchObject({ oids: [wip.commitOid] });
+    expect(await repo.listPinRefs()).toContain(wip.commitOid);
+    expect(ledger.getUnitWip(unitId, 0)).toEqual(wip);
+  });
+
   it('supports writeTreeFromDir exclusions, diffTrees, materializeTreeToDir, and rewindToSafePoint', async () => {
     const root = await makeTempDir('tree-ops');
     const targetDir = join(root, 'target');

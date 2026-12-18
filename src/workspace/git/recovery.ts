@@ -57,6 +57,10 @@ export async function verifyIntegrityOp(host: GitRecoveryHost, ledger: RunLedger
   if (!pins.some(pin => pin.holder === HEAD_PIN_HOLDER && pin.oid === head)) {
     throw new ObjectIntegrityError(`Run head ${head} is not held by the head pin`, [head]);
   }
+  const unretainedWip = ledger.listUnretainedUnitWipCommits();
+  if (unretainedWip.length > 0) {
+    throw new ObjectIntegrityError(`Unit WIP commits without matching ledger pins: ${unretainedWip.join(', ')}`, unretainedWip);
+  }
   const held = new Set(pins.map(pin => pin.oid));
   const pinRefs = await host.listPinRefs();
   const unpinned = [...held].filter(oid => !pinRefs.has(oid));

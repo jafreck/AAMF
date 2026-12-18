@@ -7,8 +7,18 @@ import type { RunMetaRow } from './types.js';
 
 export interface UnitWipCheckpoint { readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }
 
+const WIP_PIN_PREFIX = 'wip:';
+
 export function unitWipPinHolder(unitId: string): string {
-  return `wip:${unitId}`;
+  return `${WIP_PIN_PREFIX}${unitId}`;
+}
+
+export function listUnretainedUnitWipCommits(db: LedgerSql): string[] {
+  return db.prepare(`SELECT DISTINCT w.commit_oid FROM unit_wip w
+    WHERE NOT EXISTS (
+      SELECT 1 FROM object_pins p
+      WHERE p.holder = (? || w.unit_id) AND p.oid = w.commit_oid AND p.generation = w.generation
+    ) ORDER BY w.commit_oid`).all(WIP_PIN_PREFIX).map(row => String(row['commit_oid']));
 }
 
 export function getUnitWipRow(db: LedgerSql, unitId: string, generation: number): UnitWipCheckpoint | undefined {

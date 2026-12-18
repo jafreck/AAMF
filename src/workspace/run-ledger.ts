@@ -67,7 +67,7 @@ import {
 import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
 import { readCostRollup } from './ledger/view-queries.js';
 import { createObligationStore } from './ledger/obligation-store.js';
-import { clearUnitWipOp, getUnitWipRow, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
+import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
 import {
   beginRecoveryOp,
   bumpGenerationOp,
@@ -457,6 +457,10 @@ export class RunLedger {
 
   getUnitWip(unitId: string, generation: number): UnitWipCheckpoint | undefined {
     return getUnitWipRow(this.db, unitId, generation);
+  }
+
+  listUnretainedUnitWipCommits(): string[] {
+    return listUnretainedUnitWipCommits(this.db);
   }
 
   saveUnitWip(checkpoint: UnitWipCheckpoint, expectedOldCommit: string): void {
