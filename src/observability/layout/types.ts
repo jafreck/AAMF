@@ -5,19 +5,17 @@
  * @module observability/layout/types
  */
 
-import type { TaskDifficulty } from "../../spec/contracts.js";
-import type { TaskProgressEntry, UnitProgressStatus } from "../progress-types.js";
+import type {
+  ProgressSnapshot,
+  ProgressTaskNodeTelemetry,
+  ProgressUnitNodeTelemetry,
+  TaskProgressEntry,
+  TaskProgressStatus,
+  UnitProgressEntry,
+  UnitProgressStatus,
+} from "../progress-types.js";
 
-export type TaskVisualState =
-  | 'integrated'
-  | 'prepared'
-  | 'running'
-  | 'unknown'
-  | 'interrupted'
-  | 'ready'
-  | 'pending'
-  | 'blocked'
-  | 'failed';
+export type TaskVisualState = TaskProgressStatus | 'ready' | 'blocked';
 
 export type UnitVisualState = UnitProgressStatus;
 
@@ -220,29 +218,9 @@ export const UNIT_STATE_STYLES: Readonly<Record<UnitVisualState, StateVisualStyl
   },
 });
 
-export interface TaskNodeTelemetry {
-  readonly durationMs?: number;
-  readonly computeMs?: number;
-  readonly costUsd?: number;
-  readonly attempts?: number;
-  readonly invocations?: number;
-  readonly wipCompleted?: boolean;
-  readonly ownedPaths?: readonly string[];
-}
-
-export interface UnitNodeTelemetry {
-  readonly activeWallMs?: number;
-  readonly computeMs?: number;
-  readonly gateMs?: number;
-  readonly costUsd?: number;
-  readonly invocations?: number;
-  readonly activePhase?: string;
-  readonly activeAgentCount?: number;
-  readonly wipCompletedTasks?: number;
-  readonly publishedTasks?: number;
-  readonly openDebtCount?: number;
-  readonly openObligationsCount?: number;
-}
+type TaskMetrics = Omit<ProgressTaskNodeTelemetry, 'lastRole' | 'lastModel'>;
+export type TaskNodeTelemetry = TaskMetrics & Pick<TaskProgressEntry, 'ownedPaths'>;
+export type UnitNodeTelemetry = ProgressUnitNodeTelemetry;
 
 export interface GraphLayoutTelemetry {
   readonly tasks?: ReadonlyMap<string, TaskNodeTelemetry> | Readonly<Record<string, TaskNodeTelemetry>>;
@@ -259,123 +237,73 @@ export interface DagLayoutOptions {
   readonly telemetry?: GraphLayoutTelemetry;
 }
 
-export interface LayoutNodeBase {
-  readonly id: string;
-  readonly column: number;
-  readonly row: number;
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
+export interface GraphLinks {
   readonly dependsOn: readonly string[];
   readonly dependents: readonly string[];
 }
 
-export interface TaskGraphNode extends LayoutNodeBase {
-  readonly taskId: string;
-  readonly unitId: string;
+export interface LayoutNodeBase extends NodeCoord, GraphLinks {
+  readonly id: string;
+}
+
+export interface TaskGraphNode extends LayoutNodeBase, TaskMetrics, Omit<UnitExecutionView, 'mode'>,
+  Omit<TaskProgressEntry, 'status' | 'ownedPaths'> {
   readonly unitName: string;
   readonly unitExecutionMode: UnitExecutionModeVisual;
-  readonly maxParallelWidth?: number;
-  readonly zeroSpine?: boolean;
   readonly taskKind?: TaskNodeKind;
-  readonly name: string;
   readonly displayName: string;
   readonly state: TaskVisualState;
-  readonly rawStatus: TaskProgressEntry['status'];
+  readonly rawStatus: TaskProgressStatus;
   readonly waitReason?: string;
-  readonly difficulty?: TaskDifficulty;
-  readonly estimatedLines?: number;
-  readonly lastError?: string;
   readonly externalDependsOn?: readonly string[];
   readonly externalDependents?: readonly string[];
-  readonly durationMs?: number;
-  readonly computeMs?: number;
-  readonly costUsd?: number;
-  readonly attempts?: number;
-  readonly invocations?: number;
-  readonly wipCompleted?: boolean;
 }
 
-export interface UnitGroupBox {
-  readonly unitId: string;
-  readonly name: string;
+interface UnitSummary extends Omit<UnitProgressEntry, 'status' | 'targetPath' | 'dependsOn'>,
+  Omit<UnitExecutionView, 'mode'> {
   readonly state: UnitVisualState;
   readonly executionMode: UnitExecutionModeVisual;
-  readonly maxParallelWidth?: number;
-  readonly zeroSpine?: boolean;
-  readonly totalTasks: number;
-  readonly completedTasks: number;
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
+}
+
+export interface UnitGroupBox extends BoxGeometry, UnitSummary,
+  Omit<UnitNodeTelemetry, 'gateMs' | 'invocations' | 'openObligationsCount'> {
   readonly headerHeight: number;
-  readonly activeWallMs?: number;
-  readonly computeMs?: number;
-  readonly costUsd?: number;
-  readonly activePhase?: string;
-  readonly activeAgentCount?: number;
-  readonly wipCompletedTasks?: number;
-  readonly publishedTasks?: number;
-  readonly openDebtCount?: number;
 }
 
-export interface UnitGraphNode extends LayoutNodeBase {
-  readonly unitId: string;
-  readonly name: string;
+export interface UnitGraphNode extends LayoutNodeBase, UnitSummary, UnitNodeTelemetry {
   readonly targetPath?: string;
-  readonly state: UnitVisualState;
-  readonly executionMode: UnitExecutionModeVisual;
-  readonly maxParallelWidth?: number;
-  readonly zeroSpine?: boolean;
-  readonly totalTasks: number;
-  readonly completedTasks: number;
-  readonly activeWallMs?: number;
-  readonly computeMs?: number;
-  readonly gateMs?: number;
-  readonly costUsd?: number;
-  readonly invocations?: number;
-  readonly activePhase?: string;
-  readonly activeAgentCount?: number;
-  readonly wipCompletedTasks?: number;
-  readonly publishedTasks?: number;
-  readonly openDebtCount?: number;
-  readonly openObligationsCount?: number;
 }
 
-export interface GraphEdge {
-  readonly id: string;
-  readonly from: string;
-  readonly to: string;
+export interface GraphEdge extends DirectEdgeRef, EdgeGeometry {
   readonly kind?: 'task' | 'unit';
   readonly state: EdgeVisualState;
-  readonly x1: number;
-  readonly y1: number;
-  readonly x2: number;
-  readonly y2: number;
-  readonly path: string;
 }
 
-export interface TaskGraphLayout {
+export interface LayoutDimensions {
   readonly width: number;
   readonly height: number;
   readonly columnCount: number;
-  readonly nodes: readonly TaskGraphNode[];
+}
+
+interface GraphLayout<Node extends { readonly state: string }> extends LayoutDimensions {
+  readonly nodes: readonly Node[];
   readonly edges: readonly GraphEdge[];
+  readonly stateCounts: Readonly<Record<Node['state'], number>>;
+}
+
+export interface TaskGraphLayout extends GraphLayout<TaskGraphNode> {
   readonly groups: readonly UnitGroupBox[];
-  readonly stateCounts: Readonly<Record<TaskVisualState, number>>;
   readonly plannedStateCounts: Readonly<Record<TaskVisualState, number>>;
   readonly lifecycleCount: number;
 }
 
-export interface UnitGraphLayout {
-  readonly width: number;
-  readonly height: number;
-  readonly columnCount: number;
-  readonly nodes: readonly UnitGraphNode[];
-  readonly edges: readonly GraphEdge[];
-  readonly stateCounts: Readonly<Record<UnitVisualState, number>>;
+export type UnitGraphLayout = GraphLayout<UnitGraphNode>;
+
+export interface VisualizerPayload {
+  readonly snapshot: ProgressSnapshot;
+  readonly taskLayout: TaskGraphLayout;
+  readonly unitLayout: UnitGraphLayout;
+  readonly topologyHash: string;
 }
 
 
@@ -409,42 +337,7 @@ export interface DirectEdgeRef {
 }
 
 
-export interface RoutedEdge extends DirectEdgeRef {
-  readonly geom: EdgeGeometry;
-}
-
-
-export interface CachedFlatGeometry {
-  readonly width: number;
-  readonly height: number;
-  readonly columnCount: number;
-  readonly orderedNodeIds: readonly string[];
-  readonly nodeCoords: ReadonlyMap<string, NodeCoord>;
-  readonly edges: readonly RoutedEdge[];
-}
-
-
-export interface CachedTaskGeometry {
-  readonly width: number;
-  readonly height: number;
-  readonly columnCount: number;
-  readonly orderedNodeIds: readonly string[];
-  readonly nodeCoords: ReadonlyMap<string, NodeCoord>;
-  readonly groupCoords: ReadonlyMap<string, BoxGeometry>;
-  readonly orderedGroupIds: readonly string[];
-  readonly intraEdges: readonly RoutedEdge[];
-  readonly unitEdges: readonly RoutedEdge[];
-}
-
-
-export interface LayoutGeometryConfig {
-  readonly nodeWidth: number;
-  readonly nodeHeight: number;
-  readonly columnGap: number;
-  readonly rowGap: number;
-  readonly paddingX: number;
-  readonly paddingY: number;
-}
+export type LayoutGeometryConfig = Required<Omit<DagLayoutOptions, 'telemetry'>>;
 
 
 export interface ElkSpacing {

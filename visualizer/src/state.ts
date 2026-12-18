@@ -4,13 +4,13 @@
  * @module visualizer/state
  */
 
+import { scopeTaskLinks, taskCounts } from '../../src/observability/layout/task-projection.js';
 import type {
   GraphScope,
   ProgressSnapshot,
   RunProcessStatus,
   Stage4ProgressView,
   TaskGraphLayout,
-  TaskVisualState,
   UnitGraphLayout,
   VisualizerConfig,
   VisualizerPayload,
@@ -130,51 +130,14 @@ export function buildOfflineUnitScopedLayout(
   taskLayout: TaskGraphLayout | undefined,
   unitId: string | null,
 ): TaskGraphLayout {
-  const all = taskLayout ?? {
-    nodes: [],
-    edges: [],
-    groups: [],
-    width: 400,
-    height: 200,
-    columnCount: 0,
-    stateCounts: { integrated: 0, running: 0, ready: 0, pending: 0, blocked: 0, failed: 0 },
-    plannedStateCounts: { integrated: 0, running: 0, ready: 0, pending: 0, blocked: 0, failed: 0 },
-    lifecycleCount: 0,
-  };
-  const nodes = unitId ? all.nodes.filter((n) => n.unitId === unitId) : [];
+  const nodes = unitId && taskLayout ? taskLayout.nodes.filter((n) => n.unitId === unitId) : [];
   const idSet = new Set(nodes.map((n) => n.id));
-  const edges = all.edges.filter((e) => idSet.has(e.from) && idSet.has(e.to));
-  const counts: Record<TaskVisualState, number> = {
-    integrated: 0,
-    prepared: 0,
-    running: 0,
-    unknown: 0,
-    interrupted: 0,
-    ready: 0,
-    pending: 0,
-    blocked: 0,
-    failed: 0,
-  };
-  const planned: Record<TaskVisualState, number> = {
-    integrated: 0,
-    prepared: 0,
-    running: 0,
-    unknown: 0,
-    interrupted: 0,
-    ready: 0,
-    pending: 0,
-    blocked: 0,
-    failed: 0,
-  };
-  let lifecycleCount = 0;
+  const edges = taskLayout?.edges.filter(e => e.kind !== 'unit' && idSet.has(e.from) && idSet.has(e.to)) ?? [];
   let minX = Infinity;
   let minY = Infinity;
   let maxX = 0;
   let maxY = 0;
   for (const n of nodes) {
-    counts[n.state] = (counts[n.state] ?? 0) + 1;
-    if (n.taskKind === 'spine' || n.taskKind === 'integrate') lifecycleCount += 1;
-    else planned[n.state] = (planned[n.state] ?? 0) + 1;
     if (n.x < minX) minX = n.x;
     if (n.y < minY) minY = n.y;
     if (n.x + n.width > maxX) maxX = n.x + n.width;
@@ -193,10 +156,7 @@ export function buildOfflineUnitScopedLayout(
     ...n,
     x: n.x - dx,
     y: n.y - dy,
-    dependsOn: (n.dependsOn ?? []).filter((d) => idSet.has(d)),
-    dependents: (n.dependents ?? []).filter((d) => idSet.has(d)),
-    externalDependsOn: (n.dependsOn ?? []).filter((d) => !idSet.has(d)),
-    externalDependents: (n.dependents ?? []).filter((d) => !idSet.has(d)),
+    ...scopeTaskLinks(n, idSet),
   }));
   const nodeMap = new Map(shiftedNodes.map((n) => [n.id, n]));
   const shiftedEdges = edges.map((e) => {
@@ -223,9 +183,7 @@ export function buildOfflineUnitScopedLayout(
     nodes: shiftedNodes,
     edges: shiftedEdges,
     groups: [],
-    stateCounts: counts,
-    plannedStateCounts: planned,
-    lifecycleCount,
+    ...taskCounts(nodes),
   };
 }
 
