@@ -259,6 +259,37 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(assembled.dynamicSuffix).toContain('SCC_FINDING_PRESERVED_INTACT');
   });
 
+  it('keeps the Stage 3 retry contract and marks bounded candidate, diagnostics, and mapped source', async () => {
+    const maxDynamicBytes = 4096;
+    const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes });
+    const largeText = '界'.repeat(5_000);
+    const { dynamicSuffix } = await assembler.assemble({
+      role: 'implementer',
+      taskContext: {
+        task: makeTask('crc', 'CRC32', 'src/crc.c'),
+        targetFiles: ['crates/core/src/crc.rs'],
+        sourceCoverage: [{ filePath: 'src/crc.c', startLine: 1, endLine: 400, status: 'inline' }],
+        sourceFiles: [{ filePath: 'src/crc.c', content: `int crc(void);\n${largeText}` }],
+        obligations: [{ id: 'audit-obligation-42', kind: 'audit-debt', status: 'open', subject: 'Handle empty input' }],
+        extraSections: { 'Leaf Wiring Policy': 'Leave the root barrel unmodified.' },
+      },
+      implementerRetryDiff: `+fn crc() {}\n${largeText}`,
+      diagnosticPack: { attempt: 1, reason: 'Checksum test failed', commandOutput: largeText },
+    });
+
+    expect(Buffer.byteLength(dynamicSuffix, 'utf-8')).toBeLessThanOrEqual(maxDynamicBytes);
+    expect(dynamicSuffix).not.toContain('\uFFFD');
+    expect(dynamicSuffix).toContain('crc matches C reference output');
+    expect(dynamicSuffix).toContain('crates/core/src/crc.rs');
+    expect(dynamicSuffix).toContain('audit-obligation-42');
+    expect(dynamicSuffix).toContain('Leave the root barrel unmodified.');
+    expect(dynamicSuffix).toContain('1-400: inline');
+    expect(dynamicSuffix).toContain('+fn crc() {}');
+    expect(dynamicSuffix).toContain('Checksum test failed');
+    expect(dynamicSuffix).toContain('int crc(void);');
+    expect(dynamicSuffix.match(/truncated to stay within Layer 3 dynamic budget/g)).toHaveLength(3);
+  });
+
   it('keeps a complete compact 1,500-chunk assignment ahead of optional source and diagnostics', async () => {
     const maxDynamicBytes = 2048;
     const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes });

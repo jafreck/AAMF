@@ -1,8 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
-import type { CompilationUnitSpec, GateResult } from '../../spec/contracts.js';
-import { computeFindingId, failedGateFindings } from '../diagnostic-pack.js';
+import type { GateResult } from '../../spec/contracts.js';
 import type { DiagnosticPack } from '../diagnostic-pack.js';
-import { effectiveRepairPaths, matchPathToCompilationUnit, normalizeRepoRelativePath } from '../../workspace/paths.js';
 
 const MAX_LINE_LEN = 260;
 
@@ -10,20 +8,6 @@ export interface GateRawStream {
   readonly label: string;
   readonly stderr: string;
   readonly stdout: string;
-}
-
-export interface Stage4FailureItem {
-  readonly gateName: string;
-  readonly subject: string;
-  readonly family: string;
-  readonly targetUnit?: string;
-  readonly targetUnits?: readonly string[];
-  readonly findingId?: string;
-  readonly diagnosticFindingId?: string;
-  readonly filePath?: string;
-  readonly repairPaths?: readonly string[];
-  readonly reason: string;
-  readonly rawLine: string;
 }
 
 export function extractGateRawStreams(gate: GateResult): readonly GateRawStream[] {
@@ -67,82 +51,6 @@ export function formatDiagnosticExcerpt(pack: DiagnosticPack, maxChars = 600): s
   if (!raw) return '';
   if (raw.length <= maxChars) return raw;
   return `${raw.slice(0, maxChars).trimEnd()}...`;
-}
-
-/**
- * Extract structured failure items from failing Stage 4 gate results.
- */
-export function extractStage4FailureItems(
-  results: readonly GateResult[],
-  units?: readonly CompilationUnitSpec[],
-): readonly Stage4FailureItem[] {
-  return results.flatMap((gate) =>
-    failedGateFindings(gate).map((finding) => {
-      const repairPaths = effectiveRepairPaths(finding);
-      const targetUnits = [...new Set(repairPaths.flatMap((path) => {
-        const unit = matchPathToCompilationUnit(path, units);
-        return unit ? [unit.id] : [];
-      }))].sort();
-      const filePath = finding.filePath ? normalizeRepoRelativePath(finding.filePath) : undefined;
-      const subject = filePath ? `${filePath}${finding.line === undefined ? '' : `:${finding.line}`}` : finding.id;
-      const family = targetUnits.length === 1 ? `unit:${targetUnits[0]}`
-        : targetUnits.length > 1 ? `units:${targetUnits.join('+')}`
-          : repairPaths.length ? `paths:${JSON.stringify(repairPaths)}` : 'unscoped';
-      return {
-        gateName: gate.gateName, subject, family, findingId: finding.id, diagnosticFindingId: computeFindingId(gate.gateName, finding),
-        ...(targetUnits.length > 0 ? { targetUnit: targetUnits[0], targetUnits } : {}),
-        ...(filePath ? { filePath } : {}),
-        ...(repairPaths.length ? { repairPaths } : {}),
-        reason: finding.message, rawLine: boundLine(finding.message),
-      };
-    }));
-}
-
-/**
- * Format failed Stage 4 gate findings and raw stdout/stderr streams, optionally
- * capped to `maxChars` for prompt injection.
- */
-export function formatFullStage4Diagnostics(
-  results: readonly GateResult[],
-  maxChars?: number,
-): string {
-  const failed = results.filter((r) => !r.passed);
-  const sections: string[] = [];
-  for (const gate of failed) {
-    const lines: string[] = [
-      `=== Gate: ${gate.gateName} (tier ${gate.tier}, ${gate.findings.length} finding(s)) ===`,
-    ];
-    if (gate.findings.length > 0) {
-      lines.push('--- Findings ---');
-      for (const f of gate.findings) {
-        const loc = f.filePath
-          ? f.line !== undefined
-            ? ` (${f.filePath}:${f.line})`
-            : ` (${f.filePath})`
-          : '';
-        lines.push(
-          `[${f.severity.toUpperCase()}/${f.category}] ${f.id}${loc}: ${stripVTControlCharacters(f.message)}`,
-        );
-        if (f.suggestedFix) {
-          lines.push(`  Suggested fix: ${stripVTControlCharacters(f.suggestedFix)}`);
-        }
-      }
-    }
-    for (const stream of extractGateRawStreams(gate)) {
-      if (stream.stderr) {
-        lines.push(`--- ${stream.label} stderr ---`, stream.stderr);
-      }
-      if (stream.stdout) {
-        lines.push(`--- ${stream.label} stdout ---`, stream.stdout);
-      }
-    }
-    sections.push(lines.join('\n'));
-  }
-  const combined = `${sections.join('\n\n')}\n`;
-  if (maxChars !== undefined && combined.length > maxChars) {
-    return `${combined.slice(0, maxChars)}\n... [truncated]`;
-  }
-  return combined;
 }
 
 /**

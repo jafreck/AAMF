@@ -5,6 +5,7 @@ import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { MergeQueue, RunLedger } from '../../../src/workspace/index.js';
 import { resolveLanguagePack } from '../../../src/languages/index.js';
 import { AamfRuntime, migrationPolicy } from '../../../src/pipeline/index.js';
+import { makeApiEvolutionFixtureAudit } from '../../helpers/source-parity-fixtures.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, writeTargetFile, type MockReq } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-api-evolution');
@@ -324,6 +325,11 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           return { status: 'completed', summary: `evolved ${uid}`, resolvedFindingIds: [], unresolvedFindingIds: [], };
         }
         if (req.role === 'auditor') {
+          const parity = await makeApiEvolutionFixtureAudit(req, {
+            'crates/core/src/core.rs': 'pub fn helper() -> i32 { 1 }',
+            'crates/vfs/src/vfs.rs': 'pub fn helper() -> i32 { 1 }',
+          });
+          if (parity) return parity;
           const uid = req.unitId ?? 'core';
           return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] };
         }
@@ -421,6 +427,10 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
         return { status: 'completed', summary: 'app2', taskId: tid, };
       }
       if (req.role === 'auditor') {
+        const parity = await makeApiEvolutionFixtureAudit(req, {
+          'crates/core/src/core.rs': 'pub fn evolved_helper() -> i32 { 42 }',
+        });
+        if (parity) return parity;
         const uid = req.unitId ?? 'core';
         return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] }, findings: [] };
       }

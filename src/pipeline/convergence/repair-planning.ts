@@ -1,48 +1,84 @@
-import type { PlanReadContext, RemediationExecutionContext } from '../runtime/capabilities.js';
-import type { ResolverOutput } from '../../agents/index.js';
+import type { RemediationExecutionContext } from '../runtime/capabilities.js';
+import type { ResolverBlockedFinding } from '../../agents/role-schemas.js';
 import { readFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult, RemediationBatch, RemediationFindingAttempt, RemediationPackage, Stage4OwnershipBlockedFinding } from '../../spec/contracts.js';
-import { computeFindingId, failedGateFindings } from '../../verification/diagnostic-pack.js';
+import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult, RemediationBatch, RemediationFinding, RemediationFindingAttempt, RemediationPackage } from '../../spec/contracts.js';
+import { buildDiagnosticPack, computeFindingId, failedGateFindings } from '../../verification/diagnostic-pack.js';
 import type { SourceGraphSnapshot } from '../../analysis/source-index.js';
 import type { MigrationSpec } from '../../spec/schema.js';
-import { buildConflictComponents, effectiveRepairPaths, isPathInsidePrefix, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath } from '../../workspace/paths.js';
+import { buildConflictComponents, isPathInsidePrefix, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath, normalizeUniqueRepoPrefixes, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath } from '../../workspace/paths.js';
 
-export const MAX_WORK_PACKAGES_PER_BATCH = 5;
 export const MAX_FINDING_HISTORY_ENTRIES = 5;
-
-const SEVERITY_RANK: Readonly<Record<GateFinding['severity'], number>> = {
-  critical: 3,
-  major: 2,
-  minor: 1,
-};
-
-export const MAX_GATE_ERROR_CHARS = 12_000;
 const MAX_SOURCE_FILES_PER_UNIT = 20;
 const MAX_TOTAL_SOURCE_FILES = 40;
 const MAX_BOUNDARY_CONTRACTS = 10;
+const MAX_REPAIR_COMMAND_OUTPUT = 2_400;
 export const MAX_SOURCE_REF_LINES_PER_FINDING = 80;
 export const MAX_SOURCE_REF_LINES_TOTAL = 300;
 const WORKSPACE_BUCKET = '<workspace>';
 
 export type RemediationStage = 4 | 5;
-export type RemediationKind = 'oracle' | 'audit';
 
-export function siblingOwnedEdits(pkg: RemediationPackage, paths: readonly string[]): string[] {
-  const siblings = pkg.ownership?.siblingPaths ?? [];
-  return paths.filter((path) => siblings.some((prefix) => isPathInsidePrefix(path, prefix))).sort();
+export function unownedRepairPaths(pkg: RemediationPackage, paths: readonly string[]): string[] {
+  return paths.filter((path) => !pkg.affectedPaths.some((prefix) => isPathInsidePrefix(path, prefix))).sort();
 }
 
-export function collectVerificationRepairFindings(results: readonly GateResult[]): GateFinding[] {
-  const findings = results.flatMap((gate) =>
-    failedGateFindings(gate).map((finding) => ({ finding, gateName: gate.gateName })));
+export function requestedRepairPaths(
+  pkg: RemediationPackage,
+  reports: readonly ResolverBlockedFinding[],
+): ReadonlyMap<string, readonly string[]> {
+  const requested = new Map<string, readonly string[]>();
+  for (const report of reports) {
+    if (!pkg.findingIds.includes(report.findingId)) continue;
+    const paths = normalizeUniqueRepoRelativePaths(report.requiredPaths);
+    const outside = unownedRepairPaths(pkg, paths);
+    if (outside.length > 0) requested.set(report.findingId, [...new Set([...(requested.get(report.findingId) ?? []), ...outside])].sort());
+  }
+  return requested;
+}
+
+function verificationDiagnostic(gate: GateResult, finding: GateFinding): NonNullable<RemediationFinding['verificationDiagnostic']> {
+  const { gateName, evidence } = gate;
+  if (normalizeUniqueRepoPrefixes(finding.repairPaths).length > 0) return { gateName };
+  const outputs: unknown = evidence?.['outputs'];
+  const command = outputs && typeof outputs === 'object'
+    ? Object.entries(outputs).find(([label]) =>
+      finding.id === `${gateName}:${label}-failed` || finding.id === `${gateName}:${label}-workspace-mutated`)
+    : undefined;
+  const commandEvidence: unknown = command?.[1] ?? evidence;
+  if ((!command && gate.findings.length > 0 && finding.id !== `${gateName}:command-failed`)
+    || !commandEvidence || typeof commandEvidence !== 'object') return { gateName };
+  const effectiveCommand = 'effectiveCommand' in commandEvidence && typeof commandEvidence.effectiveCommand === 'string'
+    ? stripVTControlCharacters(commandEvidence.effectiveCommand) : undefined;
+  const { commandOutput } = buildDiagnosticPack([{
+    ...gate, gateName: command ? `${gateName}:${command[0]}` : gateName, evidence: { ...commandEvidence },
+  }], { maxCommandOutputChars: MAX_REPAIR_COMMAND_OUTPUT });
+  return {
+    gateName,
+    ...(command ? { commandLabel: command[0] } : {}),
+    ...(effectiveCommand ? { effectiveCommand } : {}),
+    ...(commandOutput ? { commandOutput } : {}),
+  };
+}
+
+export function collectVerificationRepairFindings(results: readonly GateResult[]): RemediationFinding[] {
+  const findings = results.flatMap((gate) => failedGateFindings(gate).map((finding) => ({ gate, finding })));
   const counts = new Map<string, number>();
   for (const { finding } of findings) counts.set(finding.id, (counts.get(finding.id) ?? 0) + 1);
-  return [...new Map(findings.map(({ finding, gateName }) => {
-    const id = (counts.get(finding.id) ?? 0) > 1 ? computeFindingId(gateName, finding) : finding.id;
-    return [id, { ...finding, id }];
-  })).values()];
+  const unique = new Map<string, RemediationFinding>();
+  for (const { finding, gate } of findings) {
+    const id = (counts.get(finding.id) ?? 0) > 1 ? computeFindingId(gate.gateName, finding) : finding.id;
+    const prior = unique.get(id);
+    if (!prior) {
+      unique.set(id, { ...finding, id, verificationDiagnostic: verificationDiagnostic(gate, finding) });
+      continue;
+    }
+    const first = normalizeUniqueRepoPrefixes(prior.repairPaths);
+    const next = normalizeUniqueRepoPrefixes(finding.repairPaths);
+    unique.set(id, { ...prior, repairPaths: first.length && next.length ? normalizeUniqueRepoPrefixes([...first, ...next]) : undefined });
+  }
+  return [...unique.values()];
 }
 
 export interface BuildSourceContextOptions {
@@ -145,20 +181,7 @@ export function buildSourceContextSection(
   return lines.join('\n');
 }
 
-function defaultVerificationHint(ctx: {
-  readonly spec: { readonly target: { readonly commands: Pick<MigrationSpec['target']['commands'], 'build' | 'lint' | 'test'> } };
-}): string {
-  const cmds = [
-    ctx.spec.target.commands.build,
-    ctx.spec.target.commands.lint,
-    ctx.spec.target.commands.test,
-  ].filter((c): c is string => Boolean(c));
-  return cmds.length > 0
-    ? `Run ${cmds.map((c) => `\`${c}\``).join(', ')} and verify all pass cleanly.`
-    : 'Verify build, lint, and tests pass cleanly.';
-}
-
-export function formatRawFindingBlock(finding: GateFinding): string {
+export function formatRawFindingBlock(finding: RemediationFinding): string {
   const loc = finding.filePath
     ? finding.line !== undefined
       ? ` (${finding.filePath}:${finding.line})`
@@ -169,9 +192,13 @@ export function formatRawFindingBlock(finding: GateFinding): string {
       ? ` [repairPaths: ${finding.repairPaths.join(', ')}]`
       : '';
   const srcRef = finding.sourceRef ? ` [sourceRef: ${finding.sourceRef}]` : '';
+  const diagnostic = finding.verificationDiagnostic;
+  const gate = diagnostic ? ` [gate: ${diagnostic.gateName}${diagnostic.commandLabel ? ` / ${diagnostic.commandLabel}` : ''}]` : '';
   const lines = [
-    `- \`${finding.id}\` **${finding.severity.toUpperCase()}** [${finding.category}]${loc}${repair}${srcRef}: ${stripVTControlCharacters(finding.message)}`,
+    `- \`${finding.id}\` **${finding.severity.toUpperCase()}** [${finding.category}]${gate}${loc}${repair}${srcRef}: ${stripVTControlCharacters(finding.message)}`,
   ];
+  if (diagnostic?.effectiveCommand) lines.push(`  - Effective command: \`${diagnostic.effectiveCommand}\``);
+  if (diagnostic?.commandOutput) lines.push('  - Command output:', '', ...diagnostic.commandOutput.split('\n').map((line) => `        ${line}`));
   if (finding.suggestedFix) {
     lines.push(`  - Auditor note: ${stripVTControlCharacters(finding.suggestedFix)}`);
   }
@@ -300,23 +327,12 @@ export function formatFindingHistorySection(
 ): string | undefined {
   const blocks: string[] = [];
   for (const id of findingIds) {
-    const attempts = findingHistory[id] ?? [];
+    const attempts = Object.hasOwn(findingHistory, id) ? findingHistory[id] ?? [] : [];
     if (attempts.length === 0) continue;
     const lines: string[] = [`#### Finding \`${id}\` (${attempts.length} prior attempt(s))`];
-    if (attempts.length >= 2) {
-      lines.push(
-        `**ESCALATED: Architectural Redesign Mandatory** — this finding survived ${attempts.length} prior remediation attempt(s). Do NOT repeat prior local workarounds; redesign the underlying shared seam, ownership, or contract directly.`,
-      );
-    }
     for (const att of attempts) {
-      const files =
-        att.modifiedFiles.length > 0
-          ? `; files: ${att.modifiedFiles.map((f) => `\`${f}\``).join(', ')}`
-          : '';
       const reason = att.failureReason ? `; reason: ${att.failureReason}` : '';
-      lines.push(
-        `- Round ${att.round} (\`${att.workPackageId}\`, outcome: \`${att.outcome}\`${files}${reason}): ${att.summary}`,
-      );
+      lines.push(`- Round ${att.round}: \`${att.outcome}\`${reason}`);
     }
     blocks.push(lines.join('\n'));
   }
@@ -330,137 +346,32 @@ export interface DeterministicFindingGroup {
   readonly repairPaths: readonly string[];
 }
 
-export interface PartitionFindingsOptions {
-  readonly maxGroups?: number;
-  readonly onOverflow?: (overflowGroupCount: number, overflowFindingCount: number, mergedIntoKey: string) => void;
-}
-
-/** Keep conflict components intact while assigning the largest to the lightest worker first. */
-export function balanceRepairComponents<T>(
-  components: readonly (readonly T[])[],
-  maxGroups: number,
-  weight: (component: readonly T[]) => number,
-): T[][] {
-  const jobs = components.map(items => ({ items, weight: weight(items) })).sort((a, b) => b.weight - a.weight);
-  const groups = jobs.slice(0, maxGroups).map(job => ({ items: [...job.items], weight: job.weight }));
-  for (const job of jobs.slice(maxGroups)) {
-    const lightest = groups.reduce((a, b) => a.weight <= b.weight ? a : b);
-    lightest.items.push(...job.items);
-    lightest.weight += job.weight;
-  }
-  return groups.map(group => group.items);
-}
-
-/** Group overlapping paths, then balance those indivisible components across work packages. */
+/** A diagnostic location is read evidence, not permission to write there. */
 export function partitionFindingsDeterministically(
   blockingFindings: readonly GateFinding[],
   units: readonly CompilationUnitSpec[] | undefined,
-  options?: PartitionFindingsOptions,
 ): DeterministicFindingGroup[] {
-  if (blockingFindings.length === 0) return [];
-  const maxGroups = Math.max(1, options?.maxGroups ?? MAX_WORK_PACKAGES_PER_BATCH);
-
-  const entryPaths = blockingFindings.map(effectiveRepairPaths);
-  const entryUnits = entryPaths.map((paths) => matchedUnitIds(paths, units));
-  const components = buildConflictComponents(
-    blockingFindings.map((finding, i) => ({ finding, i })),
-    { paths: ({ i }) => entryPaths[i]!, unscoped: 'together' },
-  );
-
-  const maxSev = (list: readonly GateFinding[]): number =>
-    list.reduce((best, f) => Math.max(best, SEVERITY_RANK[f.severity]), 0);
-
-  const overflow = [...components].sort((a, b) => b.length - a.length).slice(maxGroups);
-  if (overflow.length > 0) {
-    options?.onOverflow?.(
-      overflow.length,
-      overflow.reduce((count, group) => count + group.length, 0),
-      `${maxGroups} balanced bucket(s)`,
-    );
-  }
-  const clusters = balanceRepairComponents(components, maxGroups, group => group.length).map(group => ({
-    findings: group.map(({ finding }) => finding),
-    targetUnits: [...new Set(group.flatMap(({ i }) => entryUnits[i]!))].sort(),
-    repairPaths: [...new Set(group.flatMap(({ i }) => entryPaths[i]!))].sort(),
-  }));
-
-  // Build readable deterministic keys (use unit name when unique across groups,
-  // or unit + representative path when a unit spans multiple parallel groups).
-  const unitGroupCounts = new Map<string, number>();
-  for (const c of clusters) {
-    if (c.targetUnits.length > 0) {
-      const uKey = [...c.targetUnits].sort().join('+');
-      unitGroupCounts.set(uKey, (unitGroupCounts.get(uKey) ?? 0) + 1);
+  const entries = blockingFindings.map((finding) => {
+    const paths = normalizeUniqueRepoPrefixes(finding.repairPaths);
+    return { finding, paths: paths.length > 0 ? paths : ['.'] };
+  });
+  return buildConflictComponents(entries, { paths: (entry) => entry.paths }).map((group) => {
+    const paths = [...new Set(group.flatMap((entry) => entry.paths))].sort();
+    const scopedPaths = paths.filter((path) => path !== '.');
+    const findings = group.map((entry) => entry.finding).sort((a, b) => a.id.localeCompare(b.id));
+    const evidence = normalizeUniqueRepoRelativePaths(findings.flatMap((finding) => finding.filePath ? [finding.filePath] : []));
+    const targetUnits = new Set(matchedUnitIds([...scopedPaths, ...evidence], units));
+    for (const unit of units ?? []) {
+      const target = normalizeUnitTargetPath(unit.targetPath);
+      if (target && scopedPaths.some((path) => isPathInsidePrefix(target, path))) targetUnits.add(unit.id);
     }
-  }
-
-  return clusters
-    .map((comp) => {
-      const sortedUnits = [...comp.targetUnits].sort();
-      const sortedPaths = comp.repairPaths;
-      const unitKey = sortedUnits.join('+');
-      const key =
-        sortedUnits.length > 0
-          ? (unitGroupCounts.get(unitKey) ?? 0) > 1 && sortedPaths.length > 0
-            ? `${unitKey}:${sortedPaths[0]!}`
-            : unitKey
-          : sortedPaths.length > 0
-            ? sortedPaths[0]!
-            : WORKSPACE_BUCKET;
-      return {
-        key,
-        findings: comp.findings,
-        targetUnits: sortedUnits,
-        repairPaths: sortedPaths,
-      };
-    })
-    .sort(
-      (a, b) =>
-        maxSev(b.findings) - maxSev(a.findings)
-        || b.findings.length - a.findings.length
-        || a.key.localeCompare(b.key),
-    );
-}
-
-function makeDeterministicPackage(
-  id: string,
-  group: DeterministicFindingGroup,
-  verificationHint: string,
-  findingHistory: Readonly<Record<string, readonly RemediationFindingAttempt[]>>,
-): RemediationPackage {
-  const escalatedIds = group.findings
-    .map((f) => f.id)
-    .filter((fid) => (findingHistory[fid]?.length ?? 0) >= 2);
-  const title =
-    group.key === WORKSPACE_BUCKET
-      ? 'Workspace-level remediation'
-      : `Remediate findings in ${group.key}`;
-
-  const briefLines = [
-    'Resolve the assigned blocking finding(s) at their architectural root cause across the full workspace:',
-    ...(escalatedIds.length > 0
-      ? [
-          `**ESCALATED ARCHITECTURAL REDESIGN MANDATORY**: finding(s) ${escalatedIds.map((fid) => `\`${fid}\``).join(', ')} survived >= 2 prior remediation attempts. Redesign the underlying shared seam, ownership, or contract directly instead of repeating local workarounds.`,
-        ]
-      : []),
-    ...group.findings.map(
-      (f) =>
-        `- \`${f.id}\`: ${stripVTControlCharacters(f.message)}${f.suggestedFix ? ` (${stripVTControlCharacters(f.suggestedFix)})` : ''}`,
-    ),
-  ];
-  return {
-    id,
-    title,
-    findingIds: group.findings.map((f) => f.id),
-    targetUnits: [...group.targetUnits],
-    affectedPaths: [...group.repairPaths],
-    designBrief: briefLines.join('\n'),
-    antiPatterns: [
-      'Do not apply per-callsite band-aid workarounds, suppressions, or weakened tests when refactoring the shared internal seam solves the defect class cleanly.',
-    ],
-    verificationHint,
-    status: 'pending',
-  };
+    return {
+      key: paths.includes('.') ? WORKSPACE_BUCKET : paths[0]!,
+      findings,
+      targetUnits: [...targetUnits].sort(),
+      repairPaths: paths.includes('.') ? ['.'] : paths,
+    };
+  }).sort((a, b) => a.key.localeCompare(b.key));
 }
 
 export interface RemediationContext {
@@ -471,38 +382,15 @@ export interface RemediationContext {
   readonly treeOid: string;
   readonly findingHistory: Record<string, RemediationFindingAttempt[]>;
   readonly onPersist: (batch: RemediationBatch) => void;
-  readonly validateOwnershipReport?: (pkg: RemediationPackage, output: ResolverOutput) => readonly Stage4OwnershipBlockedFinding[];
   readonly parentSpanId?: string;
   readonly roundLabel?: string;
-  readonly roundDiagDir?: string;
-  readonly diagLogPath?: string;
-  readonly failureSummaryPath?: string;
-  readonly failureManifestPath?: string;
-  readonly oracleCommandOutput?: string;
 }
 
 export interface NewRemediationBatch extends RemediationContext {
   readonly globalRound: number;
-  readonly blockingFindings: readonly GateFinding[];
-  readonly workspacePackages?: readonly RemediationPackage[];
-  readonly forceSerial?: boolean;
+  readonly blockingFindings: readonly RemediationFinding[];
   readonly verification?: RemediationBatch['verification'];
-  readonly maxAttempts?: number;
-  readonly promptSections?: Readonly<Record<string, string>>;
-}
-
-export function buildRemediationSourceContext(
-  ctx: Pick<PlanReadContext, 'frozenPlan'>,
-  kind: RemediationKind,
-  options: BuildSourceContextOptions,
-): string | undefined {
-  const direct = buildSourceContextSection(ctx, options);
-  if (direct || kind !== 'oracle' || !ctx.frozenPlan || ctx.frozenPlan.units.length === 0) {
-    return direct;
-  }
-  return buildSourceContextSection(ctx, {
-    targetUnitIds: ctx.frozenPlan.units.map((u) => u.id),
-  });
+  readonly coldAttempt?: number;
 }
 
 /**
@@ -522,24 +410,30 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
   } = input;
   const kind = stage === 4 ? 'oracle' : 'audit';
   const stageTag = `stage${stage}`;
-  const verificationHint = defaultVerificationHint(ctx);
-  const batchId = `${stageTag}-batch-${scopeLabel}${input.verification === 'cold' ? '-cold' : ''}-r${globalRound}`;
-
-  const effectiveMaxGroups = input.forceSerial
-    ? 1
-    : Math.min(8, Math.max(MAX_WORK_PACKAGES_PER_BATCH, ctx.spec.agents.concurrency));
-  const groups = partitionFindingsDeterministically(blockingFindings, ctx.frozenPlan?.units, {
-    maxGroups: effectiveMaxGroups,
-    onOverflow: (overflowGroupCount, overflowFindingCount, mergedIntoKey) => {
-      ctx.logger.info(
-        `Stage ${stage} ${kind} remediation (${scopeLabel}, round ${globalRound}): balanced ${overflowGroupCount} overflow cluster(s) (${overflowFindingCount} finding(s)) into ${mergedIntoKey} (cap ${effectiveMaxGroups})`,
-      );
-    },
-  });
-
-  const packages = input.workspacePackages ?? groups.map((group, idx) =>
-    makeDeterministicPackage(`wp-${idx + 1}`, group, verificationHint, findingHistory),
-  );
+  const batchId = `${stageTag}-batch-${scopeLabel}${input.coldAttempt ? `-cold-${input.coldAttempt}` : ''}-r${globalRound}`;
+  const findings = new Map(blockingFindings.map((finding) => [finding.id, finding]));
+  // Follow host diagnostics only from findings that are still open.
+  for (const { id } of findings.values()) {
+    const retry = Object.hasOwn(findingHistory, id) ? findingHistory[id]?.at(-1)?.retryVerification : undefined;
+    for (const next of retry ?? []) {
+      if (!findings.has(next.id)) findings.set(next.id, next);
+    }
+  }
+  for (const finding of findings.values()) {
+    const required = Object.hasOwn(findingHistory, finding.id) ? findingHistory[finding.id]?.at(-1)?.requiredPaths : undefined;
+    if (required?.length && normalizeUniqueRepoPrefixes(finding.repairPaths).length > 0) {
+      findings.set(finding.id, { ...finding, repairPaths: normalizeUniqueRepoPrefixes([...(finding.repairPaths ?? []), ...required]) });
+    }
+  }
+  const groups = partitionFindingsDeterministically([...findings.values()], ctx.frozenPlan?.units);
+  const packages: RemediationPackage[] = groups.map((group, idx) => ({
+    id: `wp-${idx + 1}`,
+    title: group.key === WORKSPACE_BUCKET ? 'Workspace-level remediation' : `Remediate findings in ${group.key}`,
+    findingIds: group.findings.map((finding) => finding.id),
+    targetUnits: [...group.targetUnits],
+    affectedPaths: [...group.repairPaths],
+    status: 'pending',
+  }));
 
   ctx.logger.info(
     `Stage ${stage} ${kind} deterministic partitioning (${scopeLabel}, round ${globalRound}): grouped ${blockingFindings.length} blocking finding(s) into ${packages.length} connected-component Work Package(s) [${packages.map((p) => `${p.id}:${p.findingIds.length}`).join(', ')}]`,
@@ -548,15 +442,13 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
   return {
     batchId,
     verification: input.verification,
-    maxAttempts: input.maxAttempts,
-    forceSerial: input.forceSerial,
-    promptSections: input.promptSections ? { ...input.promptSections } : undefined,
+    coldAttempt: input.coldAttempt,
     sourceRound: globalRound,
     preBatchCommit: commitOid,
     preBatchTree: treeOid,
     lastPromotedCommit: commitOid,
     lastPromotedTree: treeOid,
     packages: [...packages],
-    findings: [...blockingFindings],
+    findings: [...findings.values()],
   };
 }

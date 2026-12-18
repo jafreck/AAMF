@@ -6,16 +6,13 @@
  *   1. `stage4-materialize-assets`: materialize missing `deliverable` assets.
  *   2. `stage4-resume-active-batch`: drain any interrupted flat remediation batch.
  *   3. `stage4-convergence-loop`: discrete `stage4-verify`, `stage4-cold-certify`,
- *      and `stage4-remediate` steps (one durable batch, with full-workspace or
- *      disjoint package assignments selected from the current failure evidence).
+ *      and `stage4-remediate` steps (one durable batch of disjoint write scopes).
  *   4. `stage4-record-safe-oracle`: clear transient state and record `safe/oracle`.
  *
  * @module pipeline/stages/stage4
  */
 
 import { randomUUID } from 'node:crypto';
-import { rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { defineFlow, step, type FlowExecutionContext } from '@cadre-dev/framework/flow';
 import {
   Stage4FlowStateSchema,
@@ -23,10 +20,6 @@ import {
   type UnitCertificate,
 } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
-import { bestEffortCleanup } from '../../../util/error-policy.js';
-import {
-  formatFullStage4Diagnostics,
-} from '../../../verification/workspace/diagnostics.js';
 import { materializeDeclaredAssets } from '../../../workspace/assets.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
 import { publish } from '../../../workspace/publication-gateway.js';
@@ -37,7 +30,6 @@ import {
   readIntegrationTip,
 } from '../../convergence/helpers.js';
 import { resumeRemediationBatch } from '../../convergence/repair-batch.js';
-import { ownershipReportValidator, recordOwnershipHandoff } from './wave-packages.js';
 import {
   IntegrationCursor,
   runWithSpan,
@@ -49,16 +41,6 @@ import {
   buildStage4ConvergenceLoop,
   type Stage4LoopStateHolder,
 } from './convergence-loop.js';
-import {
-  reconcileStage4PendingHandoff,
-  type ReconcileStage4PendingHandoffResult,
-} from './handoff.js';
-import {
-  buildStage4FailureManifestJson,
-  formatStage4FailureSummaryMarkdown,
-} from './waves.js';
-
-export { reconcileStage4PendingHandoff, type ReconcileStage4PendingHandoffResult };
 
 export const STAGE4_FLOW_ID = 'aamf-migration/stage4';
 export const STAGE4_STATE_METADATA_KEY = 'stage4State';
@@ -92,7 +74,6 @@ async function runStage4Impl(
   const rounds = new ConvergenceRounds(ctx, scopeLabel, stageSpanId);
   const { maxAttempts } = rounds;
   const hasCacheSeed = ctx.languagePack.cacheSeed !== undefined;
-  const stage4DiagRoot = join(ctx.stateDir, 'stage4-diagnostics', `g${generation}`, scopeLabel);
   const integration = new IntegrationCursor(async () => {
     const tip = await readIntegrationTip(ctx);
     return { commitOid: tip.activeCommit, treeOid: tip.activeTree };
@@ -101,13 +82,6 @@ async function runStage4Impl(
     const tip = await integration.read();
     return { activeCommit: tip.commitOid, activeTree: tip.treeOid };
   };
-
-  const pendingSerialHandoff = ctx.ledger.loadStage4PendingHandoff(generation, scopeLabel);
-  if (pendingSerialHandoff) {
-    ctx.logger.info(
-      `Stage 4 (${scopeLabel}): restored ${pendingSerialHandoff.blockedFindings.length} pending ownership-blocked finding(s) from round ${pendingSerialHandoff.sourceRound}`,
-    );
-  }
 
   const holder: Stage4LoopStateHolder = {
     flowState: prepareStageCheckpointForResume({
@@ -121,7 +95,6 @@ async function runStage4Impl(
       keepCompletedId: (id) => id.endsWith('/stage4-materialize-assets'),
     }),
     lastVerifyOutcome: undefined,
-    pendingSerialHandoff,
   };
   let stage4Output: Stage4Output | undefined;
 
@@ -218,7 +191,6 @@ async function runStage4Impl(
           let resumed = false;
           if (batch) {
             const { activeCommit, activeTree } = await currentTip();
-            const roundDiagDir = join(stage4DiagRoot, `round-${batch.sourceRound}`);
             const result = await resumeRemediationBatch(
               {
                 ctx,
@@ -228,24 +200,17 @@ async function runStage4Impl(
                 treeOid: activeTree,
                 findingHistory: holder.flowState.findingHistory,
                 onPersist: (updated) => checkpointState(execCtx, updated),
-                validateOwnershipReport: ownershipReportValidator(ctx),
-                roundDiagDir,
-                diagLogPath: join(roundDiagDir, 'verification-output.log'),
-                failureSummaryPath: join(roundDiagDir, 'failure-summary.md'),
-                failureManifestPath: join(roundDiagDir, 'failure-clusters.json'),
                 parentSpanId: stageSpanId,
               },
               batch,
             );
             resumed = result !== undefined;
             if (result) {
-              recordOwnershipHandoff(ctx, holder, scopeLabel, result.batch);
               if (result.promotedCount > 0) integration.advance(result.commitOid, result.treeOid);
-              const progress = ctx.migrationPolicy.repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0);
+              const progress = ctx.migrationPolicy.repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0 || result.expandedScope);
               holder.flowState = {
                 ...holder.flowState,
                 consecutiveZeroEditRounds: progress.consecutiveZeroEditRounds,
-                forceSerialNextRound: result.promotedCount === 0 && batch.packages.some((pkg) => pkg.ownership !== undefined),
               };
             }
           }
@@ -257,31 +222,12 @@ async function runStage4Impl(
       buildStage4ConvergenceLoop({
         ctx,
         scopeLabel,
-        generation,
         rounds,
         hasCacheSeed,
-        stage4DiagRoot,
         integration,
         currentTip,
         holder,
         checkpointState,
-        writeRoundDiagnostics: async ({
-          diagLogPath,
-          failureSummaryPath,
-          failureManifestPath,
-          roundResults,
-          failurePartition,
-        }) => {
-          await Promise.all([
-            writeFile(diagLogPath, formatFullStage4Diagnostics(roundResults), 'utf-8'),
-            writeFile(failureSummaryPath, formatStage4FailureSummaryMarkdown(failurePartition, roundResults), 'utf-8'),
-            writeFile(
-              failureManifestPath,
-              `${JSON.stringify(buildStage4FailureManifestJson(failurePartition, roundResults), null, 2)}\n`,
-              'utf-8',
-            ),
-          ]);
-        },
       }),
 
       step<PipelineContext>({
@@ -291,10 +237,6 @@ async function runStage4Impl(
         run: async () => {
           if (!holder.flowState.converged) {
             throw new Error(`Stage 4 functional/oracle verification failed after ${maxAttempts} attempt(s)`);
-          }
-          if (holder.pendingSerialHandoff) {
-            ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
-            holder.pendingSerialHandoff = undefined;
           }
           const { activeCommit, activeTree } = await currentTip();
           if (input?.integration) await integration.assertAuthoritative();
@@ -333,11 +275,6 @@ async function runStage4Impl(
   }
 
   ctx.ledger.deleteFlowSnapshot(generation, STAGE4_FLOW_ID);
-  await bestEffortCleanup(
-    'remove Stage 4 diagnostics directory',
-    () => rm(stage4DiagRoot, { recursive: true, force: true }),
-    ctx.logger,
-  );
   ctx.stage4 = stage4Output;
   return stage4Output;
 }

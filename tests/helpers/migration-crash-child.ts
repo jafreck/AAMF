@@ -6,6 +6,7 @@ import type { FaultInjector } from '../../src/workspace/index.js';
 import { createMigrationFixture } from './migration-fixture.js';
 import { isNativeMigrationCut } from './migration-crash-cuts.js';
 import { processResult } from './scripted-migration-io.js';
+import { makeSourceParityFixtureAudit } from './source-parity-fixtures.js';
 
 const [, , root, cut, action] = process.argv;
 if (!root || !isNativeMigrationCut(cut) || (action !== 'resume' && action !== 'interrupt')) {
@@ -28,7 +29,28 @@ if (action === 'resume') {
   if (cut === 'rewind.after-fence') fixture.implement();
   if (cut === 'unit.after-task-wip' || cut === 'unit.before-commit') fixture.audit(3);
   if (cut === 'rewind.after-fence') fixture.audit(3);
-  if (cut !== 'stage5.after-verified') fixture.audit(5, cut === 'stage5.before-doc-writer' ? 2 : 1);
+  if (cut === 'stage4.serial-repair.after-commit') {
+    fixture.audit(5, 1, { scope: 'verified:discovery:p1:r1:workspace:0' });
+    fixture.script.agent('auditor', { stage: 5, scope: 'verified:obligation-verdict:p1:r1:workspace:0' }, async ({ request, exec }) => {
+      const expected = `${fixture.output(1)}// REPAIR_READY\n`;
+      if (await readFile(join(exec.cwd, fixture.targetFile), 'utf8') !== expected) {
+        throw new Error('Stage 5 parity audit must inspect the recovered Stage 4 repair');
+      }
+      const output = await makeSourceParityFixtureAudit(
+        request.prompt.combinedPrompt, exec.readableRoots,
+        (path, patches) => {
+          if (path !== fixture.targetFile || !patches[0]?.includes('\n+// REPAIR_READY\n')) {
+            throw new Error('Stage 5 parity audit did not get the scoped Stage 4 repair patch');
+          }
+          return 'The repair adds a comment without changing the source increment behavior.';
+        },
+      );
+      if (output?.verdicts?.length !== 1) throw new Error('Expected exactly one Stage 4 source-parity verdict');
+      return { output };
+    });
+  } else if (cut !== 'stage5.after-verified') {
+    fixture.audit(5, cut === 'stage5.before-doc-writer' ? 2 : 1);
+  }
   if (finalRoleRepair) fixture.script.agent('e2e-tester', { stage: 5 }, () => ({
     output: { status: 'completed', summary: 'Retain the already-published end-to-end test', outputFiles: [] },
   }));
@@ -41,10 +63,13 @@ if (action === 'resume') {
   }
   if (cut === 'stage5.after-verified' || cut === 'stage5.before-doc-writer' || repairStage === 5) fixture.audit(5);
   if (repairStage) {
-    const profile = repairStage === 4 ? 'workspace' : 'local';
+    const profile = repairStage === 4 ? 'workspace' : 'wave';
     fixture.script.agent('resolver', { stage: repairStage, attempt: 1 }, ({ request }) => {
       if (request.prompt.resolverProfile !== profile) {
         throw new Error(`Expected ${profile} resolver for ${cut}, got ${request.prompt.resolverProfile}`);
+      }
+      if (repairStage === 5 && !request.prompt.combinedPrompt.includes('### Cold Verification Repair')) {
+        throw new Error(`Expected cold verification repair context for ${cut}`);
       }
       return {
         output: RESOLVER_PROFILES[profile].schema.parse({ status: 'completed', summary: 'Restore workspace build' }),

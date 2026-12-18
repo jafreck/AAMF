@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 13;
+export const RUN_LEDGER_SCHEMA_VERSION = 14;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -286,15 +286,6 @@ CREATE TABLE IF NOT EXISTS flow_snapshots (
   flow_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
   snapshot_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS stage4_pending_handoffs (
-  scope_label TEXT PRIMARY KEY,
-  generation INTEGER NOT NULL,
-  source_round INTEGER NOT NULL,
-  base_tree_oid TEXT NOT NULL,
-  handoff_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 

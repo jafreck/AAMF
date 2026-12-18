@@ -1,19 +1,12 @@
 /**
  * Stage 4 convergence loop steps: verification, mandatory cold certification,
- * and serial / parallel-wave / remediation-batch repair strategies.
+ * and repair packages for the current failures.
  *
  * @module pipeline/stages/stage4/convergence-loop
  */
 
-import { join } from 'node:path';
 import { loop, step, type FlowExecutionContext, type FlowNode } from '@cadre-dev/framework/flow';
-import type {
-  GateResult,
-  Stage4FlowState,
-  Stage4OwnershipBlockedFinding,
-  Stage4PendingSerialHandoff,
-} from '../../../spec/contracts.js';
-import { ensureDir } from '../../../util/fs.js';
+import type { Stage4FlowState } from '../../../spec/contracts.js';
 import { buildDiagnosticPack } from '../../../verification/index.js';
 import {
   evaluateFailureSignatureProgress,
@@ -24,34 +17,21 @@ import {
 } from '../../convergence/helpers.js';
 import { startRemediationBatch } from '../../convergence/repair-batch.js';
 import { collectVerificationRepairFindings } from '../../convergence/repair-planning.js';
-import { createWavePackages, ownershipReportValidator, recordOwnershipHandoff } from './wave-packages.js';
 import {
   type IntegrationCursor,
   type PipelineContext,
 } from '../../runtime/context.js';
-import {
-  formatPendingOwnershipHandoffSection,
-  reconcileStage4PendingHandoff,
-} from './handoff.js';
-import {
-  areDeterministicGatesPassing,
-  partitionStage4FailureClusters,
-  type Stage4FailurePartition,
-} from './waves.js';
 
 export interface Stage4LoopStateHolder {
   flowState: Stage4FlowState;
   lastVerifyOutcome: FullVerifyOutcome | undefined;
-  pendingSerialHandoff: Stage4PendingSerialHandoff | undefined;
 }
 
 export interface Stage4ConvergenceLoopDeps {
   readonly ctx: PipelineContext;
   readonly scopeLabel: string;
-  readonly generation: number;
   readonly rounds: ConvergenceRounds;
   readonly hasCacheSeed: boolean;
-  readonly stage4DiagRoot: string;
   readonly integration: IntegrationCursor;
   readonly currentTip: () => Promise<{ readonly activeCommit: string; readonly activeTree: string }>;
   readonly holder: Stage4LoopStateHolder;
@@ -59,18 +39,10 @@ export interface Stage4ConvergenceLoopDeps {
     execCtx: FlowExecutionContext<PipelineContext>,
     batch?: Stage4FlowState['activeBatch'],
   ) => void;
-  readonly writeRoundDiagnostics: (input: {
-    readonly diagLogPath: string;
-    readonly failureSummaryPath: string;
-    readonly failureManifestPath: string;
-    readonly roundResults: readonly GateResult[];
-    readonly failurePartition: Stage4FailurePartition;
-  }) => Promise<void>;
-
 }
 
 export function buildStage4ConvergenceLoop(deps: Stage4ConvergenceLoopDeps): FlowNode<PipelineContext> {
-  const { ctx, scopeLabel, generation, rounds, hasCacheSeed, stage4DiagRoot, integration, currentTip, holder, checkpointState, writeRoundDiagnostics } = deps;
+  const { ctx, scopeLabel, rounds, hasCacheSeed, integration, currentTip, holder, checkpointState } = deps;
   const { maxAttempts, priorRounds } = rounds;
   const { repair } = ctx.migrationPolicy;
 
@@ -206,92 +178,9 @@ export function buildStage4ConvergenceLoop(deps: Stage4ConvergenceLoopDeps): Flo
               );
             }
 
-            const roundDiagDir = join(stage4DiagRoot, `round-${globalRound}`);
-            await ensureDir(roundDiagDir);
-            const diagLogPath = join(roundDiagDir, 'verification-output.log');
-            const failureSummaryPath = join(roundDiagDir, 'failure-summary.md');
-            const failureManifestPath = join(roundDiagDir, 'failure-clusters.json');
-
-            const effectiveWaveWidth = Math.min(
-              ctx.spec.verification.stage4ParallelWidth,
-              ctx.spec.agents.concurrency,
-            );
-            const deterministicGatesPassed = areDeterministicGatesPassing(roundResults);
-            const failedOracleGates = repair.failedOracleGates(roundResults, isOracleGateRow);
-            const failurePartition = partitionStage4FailureClusters({
-              results: roundResults,
-              maxClusters: effectiveWaveWidth,
-              units: ctx.frozenPlan?.units,
-            });
-
-            await writeRoundDiagnostics({
-              diagLogPath,
-              failureSummaryPath,
-              failureManifestPath,
-              roundResults,
-              failurePartition,
-            });
-
-            let activeBlockedFindings: readonly Stage4OwnershipBlockedFinding[] = [];
-            let pendingHandoffSourceRound: number | undefined;
-            if (holder.pendingSerialHandoff) {
-              const reconciled = reconcileStage4PendingHandoff(
-                holder.pendingSerialHandoff,
-                roundResults,
-                ctx.frozenPlan?.units,
-              );
-              activeBlockedFindings = reconciled.activeInCurrentRound;
-              pendingHandoffSourceRound = holder.pendingSerialHandoff.sourceRound;
-              const remaining = [...reconciled.activeInCurrentRound, ...reconciled.deferredUntilGateRuns];
-              if (remaining.length === 0) {
-                ctx.logger.info(
-                  `Stage 4 ${roundLabel} (${scopeLabel}): verification cleared all ${reconciled.cleared.length} pending ownership-blocked finding(s); clearing serial handoff`,
-                );
-                ctx.ledger.clearStage4PendingHandoff(generation, scopeLabel);
-                holder.pendingSerialHandoff = undefined;
-              } else if (reconciled.cleared.length > 0) {
-                ctx.logger.info(
-                  `Stage 4 ${roundLabel} (${scopeLabel}): verification cleared ${reconciled.cleared.length} pending ownership-blocked finding(s); ${remaining.length} remain pending`,
-                );
-                holder.pendingSerialHandoff = ctx.ledger.saveStage4PendingHandoff(generation, {
-                  scopeLabel,
-                  sourceRound: holder.pendingSerialHandoff.sourceRound,
-                  baseTreeOid: activeTree,
-                  blockedFindings: remaining,
-                });
-              }
-            }
-
-            const hasActiveOwnershipHandoff = activeBlockedFindings.length > 0;
-            const repairDecision = repair.selectWorkspace({
-              deterministicGatesPassing: deterministicGatesPassed,
-              forceSerial: holder.flowState.forceSerialNextRound,
-              ownershipHandoff: hasActiveOwnershipHandoff,
-              waveWidth: effectiveWaveWidth,
-              clusterCount: failurePartition.clusters.length,
-              hasUnscopedFailure: failurePartition.fallbackReason === 'unscoped-finding',
-            });
-            const ownershipHandoffSection = hasActiveOwnershipHandoff
-              ? formatPendingOwnershipHandoffSection(
-                  pendingHandoffSourceRound ?? globalRound,
-                  activeBlockedFindings,
-                )
-              : undefined;
-
-            const wave = repairDecision.strategy === 'wave'
-              ? createWavePackages(ctx, failurePartition.clusters, roundResults)
-              : undefined;
-            const promptSections: Record<string, string> = {};
-            if (repairDecision.strategy === 'serial') {
-              promptSections['Stage 4 Full-Workspace Repair Contract'] =
-                'Restore failing deterministic gates across all units while preserving behavioral parity. Clean incremental progress may be promoted for the next verification round.';
-            }
-            if (ownershipHandoffSection) promptSections['Ownership-Blocked Findings From Prior Parallel Wave'] = ownershipHandoffSection;
-            if (holder.flowState.previousStallReminder) promptSections['Previous Round Stall Reminder'] = holder.flowState.previousStallReminder;
-            holder.flowState = { ...holder.flowState, forceSerialNextRound: false, previousStallReminder: undefined };
-            const failures = repairDecision.strategy === 'serial' || failedOracleGates.length === 0
-              ? roundResults : failedOracleGates;
-            const findings = wave?.findings ?? repair.mergeHandoff(collectVerificationRepairFindings(failures), activeBlockedFindings);
+            // A red baseline can admit manifest-checked progress, but only full
+            // verification on the next tree can certify it.
+            const redBaseline = roundResults.some((gate) => !gate.passed && !isOracleGateRow(gate));
             const batchRes = await startRemediationBatch({
               ctx,
               stage: 4,
@@ -300,39 +189,24 @@ export function buildStage4ConvergenceLoop(deps: Stage4ConvergenceLoopDeps): Flo
               treeOid: activeTree,
               globalRound,
               roundLabel,
-              blockingFindings: findings,
-              workspacePackages: wave?.packages,
-              verification: repairDecision.strategy === 'serial' ? 'manifest-only' : undefined,
-              maxAttempts: repairDecision.strategy === 'serial' ? 1 : undefined,
-              promptSections,
-              validateOwnershipReport: ownershipReportValidator(ctx),
+              blockingFindings: collectVerificationRepairFindings(roundResults),
+              verification: redBaseline ? 'manifest-only' : undefined,
               findingHistory: holder.flowState.findingHistory,
               onPersist: (updated) => checkpointState(execCtx, updated),
-              forceSerial: repairDecision.forceSerial,
-              roundDiagDir,
-              diagLogPath,
-              failureSummaryPath,
-              failureManifestPath,
-              oracleCommandOutput: pack.commandOutput ?? pack.summary,
               ...(roundSpanId ? { parentSpanId: roundSpanId } : {}),
             });
 
-            recordOwnershipHandoff(ctx, holder, scopeLabel, batchRes.batch);
             if (batchRes.promotedCount > 0) integration.advance(batchRes.commitOid, batchRes.treeOid);
-            const progress = repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, batchRes.promotedCount > 0);
+            const progress = repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, batchRes.promotedCount > 0 || batchRes.expandedScope);
             holder.flowState = {
               ...holder.flowState,
               consecutiveZeroEditRounds: progress.consecutiveZeroEditRounds,
-              forceSerialNextRound: repairDecision.strategy === 'wave' && batchRes.promotedCount === 0,
-              previousStallReminder: batchRes.promotedCount === 0
-                ? `The previous repair produced zero promotable file edits: ${batchRes.batch.packages.map((pkg) => pkg.failureReason).filter(Boolean).join('; ')}`
-                : undefined,
             };
             checkpointState(execCtx);
             if (progress.stalled) throw new Error(
               `Stage 4 convergence stalled after ${progress.consecutiveZeroEditRounds} consecutive zero-edit round(s) (${roundLabel}): ${pack.summary}`,
             );
-            return { branch: repairDecision.strategy, promotedCount: batchRes.promotedCount };
+            return { promotedCount: batchRes.promotedCount };
           } finally {
             rounds.end(ctx.signal?.aborted ? 'cancelled' : 'ok');
           }

@@ -178,7 +178,7 @@ export const RESOLVER_PROFILES = {
   scoped: { schema: ResolverOutputSchema.omit({ blockedFindings: true }), tier: 'frontier' },
   'scoped-local': { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, blockedFindings: true }), tier: 'balanced' },
   local: { schema: BasicResolverSchema, tier: 'balanced' },
-  workspace: { schema: BasicResolverSchema, tier: 'frontier' },
+  workspace: { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true }), tier: 'frontier' },
   wave: { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true }), tier: 'balanced' },
   maintainer: { schema: BasicResolverSchema, tier: 'frontier' },
   merge: { schema: BasicResolverSchema, tier: 'balanced' },

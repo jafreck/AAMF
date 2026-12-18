@@ -42,7 +42,6 @@ import {
 } from '../../convergence/repair-batch.js';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import {
-  collectStage4DiffHotspotFiles,
   collectStage5UnitAuditFiles,
   createStage5CrossUnitAuditState,
   didChangesInvalidateShard,
@@ -52,7 +51,10 @@ import {
   serializeStage5AuditState,
   type Stage5CrossUnitAuditState,
 } from './audit.js';
+import { collectStage5VerdictObligations } from './audit-shards.js';
 import { runStage5ColdCertification } from './cold-repair.js';
+import { buildStage5ObligationVerdictItem } from './audit-verdicts.js';
+import type { Stage4SourceParityScopes } from './source-parity.js';
 
 export const STAGE5_STATE_METADATA_KEY = 'stage5State';
 
@@ -65,6 +67,7 @@ export interface Stage5AuditConvergenceOptions {
   readonly scopeLabel: 'verified' | 'final';
   readonly initialCommit: string;
   readonly initialTree: string;
+  readonly sourceParityScopes: Stage4SourceParityScopes;
   readonly parentSpanId?: string;
   readonly initialAuditShards?: readonly Stage5AuditShardSnapshot[];
   readonly resetInvalidatedShardsFromTree?: string;
@@ -120,11 +123,11 @@ export async function runStage5AuditConvergenceLoop(
   const { priorRounds, maxAttempts } = rounds;
   const generation = ctx.getGeneration();
   const flowId = stage5ScopeFlowId(scopeLabel);
+  const maxDiscoveryPasses = scopeLabel === 'verified' ? 2 : 1;
 
   let activeCommit = options.initialCommit;
   let activeTree = options.initialTree;
 
-  const stage4HotspotFiles = await collectStage4DiffHotspotFiles(ctx);
   const buildAuditState = async () =>
     createStage5CrossUnitAuditState({
       plan: ctx.frozenPlan,
@@ -138,7 +141,7 @@ export async function runStage5AuditConvergenceLoop(
           && !findMatchingObligationWaiver(ctx.spec.policy.waivers, ob),
       ),
       unitAuditFiles: await collectStage5UnitAuditFiles(ctx, activeTree, ctx.frozenPlan?.units),
-      stage4HotspotFiles,
+      sourceParityScopes: options.sourceParityScopes,
     });
   let auditState = await buildAuditState();
   let plannedTree = activeTree;
@@ -191,6 +194,7 @@ export async function runStage5AuditConvergenceLoop(
   let lastDiscoveryTree = flowState.lastDiscoveryTree;
   let preRoundTree: string | undefined = flowState.preRoundTree;
   let needsConfirmation = flowState.needsConfirmation;
+  let combinedVerificationFailure = flowState.combinedVerificationFailure;
   const confirmationCheckedFiles = new Set<string>(flowState.confirmationCheckedFiles);
   const confirmationCheckedSymbols = new Set<string>(flowState.confirmationCheckedSymbols);
   let resolverFeedback: Stage5ResolverFeedback[] = [...flowState.resolverFeedback];
@@ -218,6 +222,7 @@ export async function runStage5AuditConvergenceLoop(
         st.discoveryPassesRun = 0;
         st.lastAuditedTree = undefined;
         st.lastPassed = false;
+        st.discoveryPassed = false;
       }
     }
   }
@@ -236,6 +241,7 @@ export async function runStage5AuditConvergenceLoop(
       confirmationCheckedSymbols: [...confirmationCheckedSymbols],
       findingHistory,
       ...(batchToSave ? { activeBatch: batchToSave } : {}),
+      ...(combinedVerificationFailure ? { combinedVerificationFailure } : {}),
       resolverFeedback,
       ...(lastAuditedTree ? { lastAuditedTree } : {}),
       ...(auditResult && lastAuditedTree === activeTree ? { lastAuditResult: auditResult } : {}),
@@ -260,7 +266,14 @@ export async function runStage5AuditConvergenceLoop(
     });
   };
 
-  const discoveryComplete = () => lastDiscoveryTree === activeTree && allShardsPassed(auditState);
+  const needsDiscovery = (): boolean => discoveryPass < maxDiscoveryPasses
+    && (lastDiscoveryTree !== activeTree || !allShardsPassed(auditState));
+
+  const updateCombinedVerificationFailure = (batch: RemediationBatch): void => {
+    if (batch.combinedVerificationFailure || batch.lastPromotedTree !== batch.preBatchTree) {
+      combinedVerificationFailure = batch.combinedVerificationFailure;
+    }
+  };
 
   const stage5ConvergenceFlow = defineFlow<PipelineContext>(
     flowId,
@@ -292,6 +305,7 @@ export async function runStage5AuditConvergenceLoop(
             activeBatch,
           );
           if (resumed) {
+            updateCombinedVerificationFailure(resumed.batch);
             preRoundTree = batchPreTree;
             activeCommit = resumed.commitOid;
             activeTree = resumed.treeOid;
@@ -310,7 +324,7 @@ export async function runStage5AuditConvergenceLoop(
         dependsOn: ['stage5-resume-active-batch'],
         maxIterations: maxAttempts + 1,
         until: () => pendingColdBatch !== undefined
-          || (hasBlockingFindings(openFindings) ? rounds.sessionAttempt >= maxAttempts : discoveryComplete()),
+          || (hasBlockingFindings(openFindings) ? rounds.sessionAttempt >= maxAttempts : !needsDiscovery()),
         do: [
           step<PipelineContext>({
             id: 'stage5-discover',
@@ -319,7 +333,7 @@ export async function runStage5AuditConvergenceLoop(
               currentExecCtx = execCtx;
               ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
 
-              if (hasBlockingFindings(openFindings) || discoveryComplete()) {
+              if (hasBlockingFindings(openFindings) || !needsDiscovery()) {
                 return { skipped: true, discoveryPass, openFindings: openFindings.length };
               }
 
@@ -353,7 +367,8 @@ export async function runStage5AuditConvergenceLoop(
                       operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
                       attempt: Math.max(1, rounds.globalRound),
                       discoveryPass: targetPass,
-                      invalidFindings,
+                      ...(targetPass === 2 && invalidFindings.length > 0 ? { invalidFindings } : {}),
+                      onlyInvalidatedSinceTree: lastDiscoveryTree,
                       ...(auditSpanId ? { auditSpanId } : {}),
                     });
                     return out;
@@ -433,13 +448,17 @@ export async function runStage5AuditConvergenceLoop(
                 commitOid: activeCommit,
                 treeOid: activeTree,
                 globalRound: rounds.globalRound,
-                blockingFindings: openFindings.filter(isBlockingFinding),
+                blockingFindings: [
+                  ...(combinedVerificationFailure?.findings ?? []),
+                  ...openFindings.filter(isBlockingFinding),
+                ],
                 findingHistory,
                 onPersist: persistState,
                 parentSpanId: rounds.spanId,
               });
               activeCommit = batchRes.commitOid;
               activeTree = batchRes.treeOid;
+              updateCombinedVerificationFailure(batchRes.batch);
               if (batchRes.promotedCount > 0) {
                 resolverFeedback = [...batchRes.resolverFeedback];
                 needsConfirmation = true;
@@ -494,6 +513,19 @@ export async function runStage5AuditConvergenceLoop(
                 ({ activeCommit, activeTree } = await readIntegrationTip(ctx));
                 const effectivePreRoundTree = preRoundTree ?? activeTree;
                 const feedbackForConfirm = [...resolverFeedback];
+                const records = new Map(ctx.obligationLedger.list().map((ob) => [ob.id, ob]));
+                const obligationsByShard = collectStage5VerdictObligations(records, auditState.shards, activeTree);
+                const openIds = new Set(openFindings.map((f) => f.id));
+                const obligationIds = new Set([...obligationsByShard.values()].flatMap((obs) =>
+                  obs.filter((ob) => openIds.has(ob.id)).map((ob) => ob.id),
+                ));
+                const parityItems = await Promise.all([...obligationsByShard].flatMap(([shardId, obligations]) =>
+                  obligations.filter((ob) => ob.kind === 'stage4-source-parity' && openIds.has(ob.id))
+                    .map((ob) => buildStage5ObligationVerdictItem(
+                      ctx, ob, auditState.shardStates.get(shardId)?.obligationVerdicts?.[ob.id],
+                      { scope: options.sourceParityScopes.get(ob.id), treeOid: activeTree },
+                    )),
+                ));
 
                 const confirmRes = await runStage5DiffConfirmation({
                   ctx,
@@ -503,6 +535,8 @@ export async function runStage5AuditConvergenceLoop(
                   scopeLabel,
                   round: Math.max(1, rounds.globalRound),
                   openFindings,
+                  obligationIds,
+                  parityItems,
                   operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
                   ...(feedbackForConfirm.length > 0 ? { resolverFeedback: feedbackForConfirm } : {}),
                   parentSpanId: rounds.spanId,
@@ -521,18 +555,22 @@ export async function runStage5AuditConvergenceLoop(
                 needsConfirmation = false;
                 preRoundTree = activeTree;
                 lastAuditedTree = activeTree;
-                for (const shard of auditState.shards) {
-                  const st = auditState.shardStates.get(shard.id)!;
-                  const covered = new Set<string>(st.coveredObligationIds ?? []);
-                  for (const ob of shard.routedObligations) {
+                const fixedIds = new Set(confirmRes.confirmedFixedIds);
+                for (const [shardId, obligations] of obligationsByShard) {
+                  const st = auditState.shardStates.get(shardId)!;
+                  for (const ob of obligations) {
+                    if (ob.kind === 'stage4-source-parity') {
+                      const verdict = confirmRes.parityVerdicts?.get(ob.id);
+                      if (verdict) st.obligationVerdicts = { ...st.obligationVerdicts, [ob.id]: verdict };
+                      continue;
+                    }
                     const evidence = confirmRes.resolvedEvidence?.get(ob.id);
                     if (evidence) {
-                      (st.debtEvidence ??= {})[ob.id] = evidence;
-                      covered.add(ob.id);
+                      st.obligationVerdicts = {
+                        ...st.obligationVerdicts,
+                        [ob.id]: { treeOid: activeTree, status: fixedIds.has(ob.id) ? 'confirmed-fixed' : 'invalid', evidence },
+                      };
                     }
-                  }
-                  if (covered.size > 0) {
-                    st.coveredObligationIds = [...covered].sort((a, b) => a.localeCompare(b));
                   }
                 }
                 for (const cf of confirmRes.checkedFiles) confirmationCheckedFiles.add(cf);
@@ -549,6 +587,38 @@ export async function runStage5AuditConvergenceLoop(
                 }
 
                 openFindings = [...confirmRes.remainingOpenFindings];
+                if (!hasBlockingFindings(openFindings)) {
+                  combinedVerificationFailure = undefined;
+                  for (const st of auditState.shardStates.values()) {
+                    if (st.pendingConfirmation) {
+                      st.lastPassed = true;
+                      st.discoveryPassed = true;
+                      st.pendingConfirmation = false;
+                    }
+                  }
+                  // The last permitted discovery pass can still promote edits. Refresh
+                  // stale obligation evidence without reopening seam discovery.
+                  const parityOnly = discoveryPass < maxDiscoveryPasses;
+                  const hasStaleVerdicts = [...obligationsByShard].some(([shardId, obligations]) => {
+                    const st = auditState.shardStates.get(shardId)!;
+                    return obligations.some((ob) => (!parityOnly || ob.kind === 'stage4-source-parity')
+                      && st.obligationVerdicts?.[ob.id]?.treeOid !== activeTree
+                      && !findMatchingObligationWaiver(ctx.spec.policy.waivers, ob));
+                  });
+                  if (hasStaleVerdicts) {
+                    const refreshed = await runShardedCrossUnitAudit({
+                      ctx, commitOid: activeCommit, treeOid: activeTree, scopeLabel, auditState,
+                      operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
+                      attempt: Math.max(1, rounds.globalRound), discoveryPass, verdictsOnly: true, parityOnly,
+                      ...(rounds.spanId ? { auditSpanId: rounds.spanId } : {}),
+                    });
+                    openFindings = refreshed.findings.filter((f) => f.category !== 'audit-error' && isBlockingFinding(f));
+                    if (!refreshed.passed && openFindings.length === 0) {
+                      const pack = buildDiagnosticPack([refreshed]);
+                      throw new Error(`${auditFailurePrefix}: ${pack.summary}`);
+                    }
+                  }
+                }
 
                 const burndown = ctx.migrationPolicy.repair.auditBurndown({
                   openFindings,
@@ -569,13 +639,6 @@ export async function runStage5AuditConvergenceLoop(
                     ...failedGate, evidence: { ...failedGate.evidence, confirmationGateReceiptId: confirmRes.gateReceiptId },
                   },
                     'assurance', 'Cross-unit audit confirmation left unresolved findings', 5);
-                } else {
-                  for (const st of auditState.shardStates.values()) {
-                    if (st.pendingConfirmation) {
-                      st.lastPassed = true;
-                      st.pendingConfirmation = false;
-                    }
-                  }
                 }
 
                 persistState(undefined, false);
@@ -620,7 +683,7 @@ export async function runStage5AuditConvergenceLoop(
                 : `${auditFailurePrefix} after ${maxAttempts} attempt(s): ${pack.summary}`,
             );
           }
-          if (!pendingColdBatch && !discoveryComplete()) {
+          if (!pendingColdBatch && !allShardsPassed(auditState)) {
             throw new Error(`${auditFailurePrefix}: one or more cross-unit audit shards did not complete cleanly`);
           }
 
@@ -638,6 +701,7 @@ export async function runStage5AuditConvergenceLoop(
             },
             auditState,
             discoveryPass,
+            maxDiscoveryPasses,
             invalidFindings,
             confirmationCheckedFiles,
             confirmationCheckedSymbols,

@@ -13,7 +13,6 @@ export interface DiagnosticPackOptions {
   readonly maxMessageChars?: number;
   readonly maxExcerptChars?: number;
   readonly maxTotalExcerptChars?: number;
-  readonly maxFallbackLines?: number;
   readonly maxCommandOutputChars?: number;
 }
 
@@ -83,18 +82,11 @@ function splitDiffByFile(unifiedDiff: string): Map<string, string> {
   return new Map(Array.from(byFile.entries(), ([p, ls]) => [p, ls.join('\n')]));
 }
 
-function extractFallbackMessage(gate: GateResult, maxLines: number): string {
-  const stderr = typeof gate.evidence?.['stderr'] === 'string' ? gate.evidence['stderr'] : '';
-  const stdout = typeof gate.evidence?.['stdout'] === 'string' ? gate.evidence['stdout'] : '';
-  const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n');
-  return combined ? combined.split(/\r?\n/).slice(0, maxLines).join('\n') : `Gate '${gate.gateName}' failed with no diagnostic output`;
-}
-
-export function failedGateFindings(gate: GateResult, maxLines = 15): readonly GateFinding[] {
+export function failedGateFindings(gate: GateResult): readonly GateFinding[] {
   if (gate.passed) return [];
   return gate.findings.length > 0 ? gate.findings : [{
     id: `${gate.gateName}:fallback`, severity: 'critical', category: 'gate-failure',
-    message: extractFallbackMessage(gate, maxLines),
+    message: `Gate '${gate.gateName}' failed without a structured finding`,
   }];
 }
 
@@ -104,7 +96,6 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
   const maxMessageChars = opts?.maxMessageChars ?? 500;
   const maxExcerptChars = opts?.maxExcerptChars ?? 1200;
   const maxTotalExcerptChars = opts?.maxTotalExcerptChars ?? 4000;
-  const maxFallbackLines = opts?.maxFallbackLines ?? 15;
   const maxCommandOutputChars = Math.max(0, opts?.maxCommandOutputChars ?? 8000);
 
   const onlyFailed = failedGateResults.filter((g) => !g.passed);
@@ -113,7 +104,7 @@ export function buildDiagnosticPack(failedGateResults: readonly GateResult[], op
   let totalRawFindings = 0;
 
   for (const gate of onlyFailed) {
-    for (const finding of failedGateFindings(gate, maxFallbackLines)) {
+    for (const finding of failedGateFindings(gate)) {
       totalRawFindings++;
       const normMsg = normalizeDiagnosticMessage(finding.message);
       const id = computeFindingId(gate.gateName, finding);

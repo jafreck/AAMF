@@ -198,7 +198,7 @@ export async function runTaskDeterministicGates(params: {
   } = params;
   const { ctx, unit, task, worktreePath, env, cacheDir, allowedWritePaths } = input;
   const checkout = { path: worktreePath, env, cacheDir };
-  const { candidate, candidateTreeOid, authoredDelta, manifests, unifiedDiff, unitPkg } = prepared;
+  const { candidate, candidateTreeOid, manifests, unifiedDiff, unitPkg } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
   const policyEngine = ctx.migrationPolicy;
   const verification = params.verification ?? verificationService(ctx);
@@ -372,7 +372,13 @@ export async function runTaskDeterministicGates(params: {
           );
           state.checkpointTreeOid = repaired;
           await ctx.gitRepo.materializeTreeToDir(state.lastValidAttemptTreeOid, worktreePath);
-          state.priorAttemptFiles.splice(0, state.priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
+          const pack = buildDiagnosticPack(remainingFailedResults);
+          state.baselineRepairDiagnostics = {
+            attempt,
+            reason: `The checkpoint was repaired after a pre-existing baseline build failure: ${pack.summary}`,
+            commandOutput: pack.commandOutput,
+            findings: pack.findings,
+          };
           return { kind: 'baseline-repaired', skipTempWiringRestore: true };
         }
       }
@@ -425,7 +431,6 @@ export async function runTaskDeterministicGates(params: {
     },
   });
   state.lastValidAttemptTreeOid = candidateTreeOid;
-  state.priorAttemptFiles.splice(0, state.priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
   state.diagnosticPack = {
     attempt,
     reason: pack.summary,

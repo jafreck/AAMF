@@ -23,6 +23,7 @@ import type {
 import { createKeyedFakeWorkspace } from './fake-git-workspace.js';
 import { fixtureSourceIndex, type FixtureSourceFile } from './fixture-source-index.js';
 import { createTestResources, writeWorkspaceFile as writeTargetFile } from './test-resources.js';
+import { extractSourceParityAssignments } from './source-parity-fixtures.js';
 
 export interface Stage4WaveAgentContext {
   readonly role: AgentRole;
@@ -141,6 +142,17 @@ export function makeStandardAgentHandler(
   >,
 ): (ctx: Stage4WaveAgentContext) => Promise<{ readonly json: Record<string, unknown> }> {
   return async (req) => {
+    const parity = req.role === 'auditor' ? extractSourceParityAssignments(req.prompt) : [];
+    if (parity.length > 0) {
+      return { json: {
+        status: 'completed', summary: 'Stage 4 fixture changes retain parity', outputFiles: [], findings: [],
+        coverage: { checkedFiles: parity.map(({ path }) => path), checkedSymbols: [] },
+        verdicts: parity.map(({ id, path, sourceRef }) => ({
+          findingId: id, status: 'confirmed-fixed',
+          evidence: `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: The repaired fixture implements the mapped result for the changed branch.`,
+        })),
+      } };
+    }
     const custom = overrides?.[req.role];
     if (custom) return custom(req);
 

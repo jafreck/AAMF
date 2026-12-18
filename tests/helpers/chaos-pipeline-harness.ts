@@ -5,6 +5,7 @@ import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import { isMemoryPath } from './memory-workspace-fs.js';
 import { cargoTestReport } from './test-reports.js';
 import { registerReplaySourcePolicy } from './source-policy.js';
+import { makeSourceParityFixtureAudit } from './source-parity-fixtures.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -282,6 +283,8 @@ export function makeStandardAgentHandler(
       };
     }
     if (req.role === 'auditor') {
+      const focused = await makeSourceParityFixtureAudit(req.prompt, req.readableRoots);
+      if (focused) return { json: focused };
       return {
         json: {
           status: 'completed',

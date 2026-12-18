@@ -43,6 +43,7 @@ import {
   stage5ScopeFlowId,
 } from './convergence-loop.js';
 import { restoreObligationSnapshot, settleRemainingObligations } from './obligations.js';
+import type { Stage4SourceParityScopes } from './source-parity.js';
 
 export type FinalizationRole = 'e2e-tester' | 'doc-writer';
 
@@ -176,7 +177,8 @@ async function runFinalizationRoleImpl(
     return { commitOid: activeCommit, treeOid: activeTree };
   }
   if (activeBatch && activeBatch.lastPromotedCommit !== activeCommit
-    && activeBatch.packages.every((pkg) => pkg.status === 'promoted')
+    && activeBatch.packages.some((pkg) => pkg.status === 'promoted')
+    && activeBatch.packages.every((pkg) => pkg.status !== 'pending')
     && await ctx.gitRepo.isAncestor(activeBatch.lastPromotedCommit, activeCommit)) {
     // A later finalization step already advanced past this completed repair.
     return { commitOid: activeCommit, treeOid: activeTree };
@@ -192,9 +194,6 @@ async function runFinalizationRoleImpl(
     ctx, stage: 5, scopeLabel, commitOid: activeCommit, treeOid: activeTree, activeBatch,
     globalRound: 1, maxAttempts: Math.max(1, maxRoleAttempts - 1), initialResults: verify?.results ?? [],
     findingHistory: {}, onPersist: persistBatch, parentSpanId: roleSpanId,
-    promptSections: {
-      'Stage 5 Post-Finalization Repair Contract': `The Stage 5 \`${role}\` pass introduced a verification regression. Fix it while preserving finalization changes and all existing tests and oracles.`,
-    },
   });
   if (repaired.promotedCount === 0) {
     throw new Error(`Stage 5 post-${role} verification failed after ${maxRoleAttempts} attempt(s): ${repaired.batch.packages.map((pkg) => pkg.failureReason).join('; ')}`);
@@ -208,6 +207,7 @@ export async function runGuardedStage5Finalization(input: {
   readonly verifiedCommit: string;
   readonly verifiedTree: string;
   readonly verifiedAuditShards: readonly Stage5AuditShardSnapshot[];
+  readonly sourceParityScopes: Stage4SourceParityScopes;
   readonly unitCerts: UnitCertificate[];
   readonly stageSpanId: string;
 }): Promise<{
@@ -255,6 +255,7 @@ export async function runGuardedStage5Finalization(input: {
             scopeLabel: 'final',
             initialCommit: finalCommit,
             initialTree: finalTree,
+            sourceParityScopes: input.sourceParityScopes,
             parentSpanId: stageSpanId,
             ...(verifiedAuditShards.length > 0 ? { initialAuditShards: verifiedAuditShards } : {}),
             resetInvalidatedShardsFromTree: verifiedTree,

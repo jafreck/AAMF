@@ -147,6 +147,7 @@ export const ObligationKindSchema = z.enum([
   'non-code-asset',
   'entry-point',
   'audit-debt',
+  'stage4-source-parity',
 ]);
 
 export type ObligationKind = z.infer<typeof ObligationKindSchema>;
@@ -188,12 +189,37 @@ export const CommandObligationWitnessSchema = z.object({
   passed: z.literal(true),
 }).strict();
 
+const ParityBlobIdentitySchema = z.object({
+  oid: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+  mode: z.enum(['100644', '100755']),
+}).strict();
+const Sha256DigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+const Stage4SourceParityEvidenceSchema = z.object({
+  obligationId: z.string().min(1),
+  reviewedTreeOid: z.string().min(1),
+  checkedPaths: z.array(z.string().min(1)).min(1),
+  binaryAssets: z.array(z.object({
+    path: z.string().min(1),
+    sourcePath: z.string().min(1),
+    sourceSha256: Sha256DigestSchema,
+    reviewed: ParityBlobIdentitySchema.extend({ sha256: Sha256DigestSchema }).nullable(),
+    comparisons: z.array(z.object({
+      beforeTreeOid: z.string().min(1),
+      afterTreeOid: z.string().min(1),
+      before: ParityBlobIdentitySchema.nullable(),
+      after: ParityBlobIdentitySchema.nullable(),
+    }).strict()).min(1),
+  }).strict()).min(1).optional(),
+}).strict();
+
 export const AuditorVerdictObligationWitnessSchema = z.object({
   ...ObligationWitnessBaseFields,
   kind: z.literal('auditor-verdict'),
   shardId: z.string().min(1),
   verdict: z.enum(['confirmed-fixed', 'invalid', 'verified']),
   evidenceText: z.string().min(1),
+  sourceParity: Stage4SourceParityEvidenceSchema.optional(),
 }).strict();
 
 export const VerifiedArtifactObligationWitnessSchema = z.object({
@@ -277,33 +303,21 @@ export const GateFindingSchema = z.object({
 
 export type GateFinding = z.infer<typeof GateFindingSchema>;
 
-export const Stage4OwnershipBlockedFindingSchema = z.object({
-  findingId: z.string().min(1),
-  rawFindingId: z.string().min(1).optional(),
-  gateName: z.string().min(1).optional(),
-  subject: z.string().min(1).optional(),
-  clusterId: z.string().min(1),
-  clusterLabel: z.string().min(1),
-  requiredPaths: z.array(z.string().min(1)).min(1),
-  note: z.string().min(1).optional(),
-}).strict();
+const RemediationFindingSchema = GateFindingSchema.extend({
+  verificationDiagnostic: z.object({
+    gateName: z.string().min(1),
+    commandLabel: z.string().min(1).optional(),
+    effectiveCommand: z.string().optional(),
+    commandOutput: z.string().optional(),
+  }).strict().optional(),
+});
 
-export type Stage4OwnershipBlockedFinding = z.infer<typeof Stage4OwnershipBlockedFindingSchema>;
-
-export const Stage4PendingSerialHandoffSchema = z.object({
-  scopeLabel: z.string().min(1),
-  generation: z.number().int().nonnegative(),
-  sourceRound: z.number().int().positive(),
-  baseTreeOid: z.string().min(1),
-  blockedFindings: z.array(Stage4OwnershipBlockedFindingSchema).min(1),
-  updatedAt: z.string().min(1),
-}).strict();
-
-export type Stage4PendingSerialHandoff = z.infer<typeof Stage4PendingSerialHandoffSchema>;
+export type RemediationFinding = z.infer<typeof RemediationFindingSchema>;
 
 export const RemediationFindingAttemptOutcomeSchema = z.enum([
   'promoted',
   'gate-failed',
+  'batch-rejected',
   'no-edits',
   'agent-failed',
 ]);
@@ -317,6 +331,8 @@ export const RemediationFindingAttemptSchema = z.object({
   summary: z.string(),
   modifiedFiles: z.array(z.string().min(1)),
   failureReason: z.string().min(1).optional(),
+  requiredPaths: z.array(z.string().min(1)).optional(),
+  retryVerification: z.array(RemediationFindingSchema).optional(),
 }).strict();
 
 export type RemediationFindingAttempt = z.infer<typeof RemediationFindingAttemptSchema>;
@@ -329,31 +345,28 @@ export const RemediationPackageStatusSchema = z.enum([
 
 export type RemediationPackageStatus = z.infer<typeof RemediationPackageStatusSchema>;
 
+const RemediationVerificationFailureSchema = z.object({
+  treeOid: z.string().min(1),
+  gateReceiptIds: z.array(z.string().min(1)).min(1),
+  findings: z.array(RemediationFindingSchema).min(1),
+}).strict();
+
+const CombinedRemediationVerificationFailureSchema = RemediationVerificationFailureSchema.extend({
+  packageIds: z.array(z.string().min(1)).min(2),
+});
+
 export const RemediationPackageSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   findingIds: z.array(z.string().min(1)).min(1),
   targetUnits: z.array(z.string().min(1)),
-  affectedPaths: z.array(z.string().min(1)),
-  designBrief: z.string().min(1),
-  antiPatterns: z.array(z.string().min(1)),
-  verificationHint: z.string(),
+  affectedPaths: z.array(z.string().min(1)).min(1),
   status: RemediationPackageStatusSchema,
   commitOid: z.string().min(1).optional(),
   modifiedFiles: z.array(z.string().min(1)).optional(),
   failureReason: z.string().min(1).optional(),
-  ownership: z.object({
-    siblingPaths: z.array(z.string().min(1)),
-    families: z.array(z.string().min(1)),
-    itemCount: z.number().int().positive(),
-    findings: z.array(z.object({
-      id: z.string().min(1),
-      rawId: z.string().min(1).optional(),
-      gateName: z.string().min(1),
-      subject: z.string().min(1).optional(),
-    }).strict()),
-  }).strict().optional(),
-  ownershipBlocked: z.array(Stage4OwnershipBlockedFindingSchema).optional(),
+  verificationFailure: RemediationVerificationFailureSchema.optional(),
+  scopeRequests: z.record(z.string().min(1), z.array(z.string().min(1))).optional(),
 }).strict();
 
 export type RemediationPackage = z.infer<typeof RemediationPackageSchema>;
@@ -361,9 +374,7 @@ export type RemediationPackage = z.infer<typeof RemediationPackageSchema>;
 export const RemediationBatchSchema = z.object({
   batchId: z.string().min(1),
   verification: z.enum(['manifest-only', 'cold']).optional(),
-  maxAttempts: z.number().int().positive().optional(),
-  forceSerial: z.boolean().optional(),
-  promptSections: z.record(z.string().min(1), z.string()).optional(),
+  coldAttempt: z.number().int().positive().optional(),
   sourceRound: z.number().int().positive(),
   executionSpanId: z.string().optional(),
   preBatchCommit: z.string().min(1),
@@ -371,7 +382,8 @@ export const RemediationBatchSchema = z.object({
   lastPromotedCommit: z.string().min(1),
   lastPromotedTree: z.string().min(1),
   packages: z.array(RemediationPackageSchema),
-  findings: z.array(GateFindingSchema),
+  findings: z.array(RemediationFindingSchema),
+  combinedVerificationFailure: CombinedRemediationVerificationFailureSchema.optional(),
 }).strict();
 
 export type RemediationBatch = z.infer<typeof RemediationBatchSchema>;
@@ -424,13 +436,20 @@ export const Stage4FlowStateSchema = z.object({
   previousFailureSig: ConvergenceFailureSignatureSchema.optional(),
   lastVerifiedTree: z.string().min(1).optional(),
   lastColdCertifiedTree: z.string().min(1).optional(),
-  forceSerialNextRound: z.boolean().default(false),
-  previousStallReminder: z.string().optional(),
   operatorOraclePassed: z.boolean().default(false),
   converged: z.boolean().default(false),
 }).strict();
 
 export type Stage4FlowState = z.infer<typeof Stage4FlowStateSchema>;
+
+export const Stage5ObligationVerdictEvidenceSchema = z.object({
+  treeOid: z.string().min(1),
+  status: z.enum(['confirmed-fixed', 'invalid']),
+  evidence: z.string().min(1),
+  sourceParity: Stage4SourceParityEvidenceSchema.optional(),
+}).strict();
+
+export type Stage5ObligationVerdictEvidence = z.infer<typeof Stage5ObligationVerdictEvidenceSchema>;
 
 export const Stage5AuditShardSnapshotSchema = z.object({
   shardId: z.string().min(1),
@@ -438,9 +457,9 @@ export const Stage5AuditShardSnapshotSchema = z.object({
   discoveryPassesRun: z.number().int().nonnegative().default(0),
   lastAuditedTree: z.string().min(1).optional(),
   lastPassed: z.boolean(),
+  discoveryPassed: z.boolean().optional(),
   pendingConfirmation: z.boolean().optional(),
-  debtEvidence: z.record(z.string(), z.string().min(1)).optional(),
-  coveredObligationIds: z.array(z.string().min(1)).optional(),
+  obligationVerdicts: z.record(z.string(), Stage5ObligationVerdictEvidenceSchema).optional(),
   lastCheckedFiles: z.array(z.string()),
   lastCheckedSymbols: z.array(z.string()),
 }).strict();
@@ -478,6 +497,7 @@ export const Stage5FlowStateSchema = z.object({
   confirmationCheckedSymbols: z.array(z.string()).default([]),
   findingHistory: z.record(z.string().min(1), z.array(RemediationFindingAttemptSchema)).default({}),
   activeBatch: RemediationBatchSchema.optional(),
+  combinedVerificationFailure: CombinedRemediationVerificationFailureSchema.optional(),
   resolverFeedback: z.array(Stage5ResolverFeedbackSchema).default([]),
   lastAuditedTree: z.string().min(1).optional(),
   lastAuditResult: GateResultSchema.optional(),

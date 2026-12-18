@@ -12,10 +12,11 @@
  *   8. Cross-surface state agreement (CLI, SQLite ledger, ReportGenerator, progress.json, RunStateProjector)
  */
 
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { awaitSignal } from '../helpers/test-signals.js';
+import { extractStage5ObligationIds, makeStage5ObligationVerdictResponse } from '../helpers/stage4-5-harness.js';
 import { formatRunResult } from '../../src/index.js';
 import {
   ReportGenerator,
@@ -552,17 +553,27 @@ describe('8 core migration invariants', () => {
     runLedger.close();
 
     const stage5AuditPrompts: string[] = [];
+    const handleStandardAgent = makeStandardAgentHandler(fix.units);
+    const expectedIds = Array.from({ length: totalObs }, (_, i) => `ob:contract:${String(i).padStart(3, '0')}`);
     const stage5Runtime = new AamfRuntime(fix.spec, {
       ...fakeWs.runtimeOptions,
       runId: 'inv6-run',
       sourceIndexService: fix.sourceIndexService,
       backend: new InvariantReplayBackend(),
       sandbox: createInvariantSandbox({
-        onAgent: makeStandardAgentHandler(fix.units, {
-          onCall: (ctx) => {
-            if (ctx.role === 'auditor') stage5AuditPrompts.push(ctx.prompt);
-          },
-        }),
+        onAgent: async (ctx) => {
+          if (ctx.role === 'auditor') {
+            stage5AuditPrompts.push(ctx.prompt);
+            const ids = extractStage5ObligationIds(ctx.prompt);
+            if (ids.length > 0) {
+              expect(ids.every((id) => expectedIds.includes(id))).toBe(true);
+              const file = 'packages/core/src/core.ts';
+              expect(await readFile(join(ctx.cwd, file), 'utf8')).toContain('export function run_core');
+              return makeStage5ObligationVerdictResponse(ids, file);
+            }
+          }
+          return handleStandardAgent(ctx);
+        },
       }),
     });
     const finalRes = await stage5Runtime.resume();
@@ -574,6 +585,7 @@ describe('8 core migration invariants', () => {
     const combinedPrompt = contractPrompts.join('\n');
     expect(combinedPrompt).toContain('ob:contract:000');
     expect(combinedPrompt).toContain(`ob:contract:${String(totalObs - 1).padStart(3, '0')}`);
+    expect([...new Set(contractPrompts.flatMap(extractStage5ObligationIds))].sort()).toEqual(expectedIds);
 
     const verifyLedger = new RunLedger(join(fix.stateDir, 'run.db'));
     const gitRepo = fakeWs.createGitRepo({

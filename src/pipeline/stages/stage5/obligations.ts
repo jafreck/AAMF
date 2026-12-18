@@ -11,6 +11,7 @@ import type {
   ObligationRecord,
   ObligationWitness,
   Stage5AuditShardSnapshot,
+  Stage5ObligationVerdictEvidence,
 } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import {
@@ -20,6 +21,7 @@ import {
 import { normalizeGitPath } from '../../../workspace/paths.js';
 import { verificationProfileId } from '../../convergence/helpers.js';
 import type { PipelineContext } from '../../runtime/context.js';
+import { createSourceParityEvidenceCheck } from './source-parity.js';
 
 function matchTreeArtifacts(
   treeEntries: ReadonlyMap<string, { readonly oid: string }>,
@@ -82,15 +84,11 @@ export async function settleRemainingObligations(
   );
 
   const passingShards = auditShards.filter((s) => s.lastPassed);
-  const coveredByShard = new Map<string, Stage5AuditShardSnapshot>();
-  const debtEvidenceByObId = new Map<string, { readonly shardId: string; readonly evidence: string }>();
+  const verdictByObId = new Map<string, Stage5ObligationVerdictEvidence & { readonly shardId: string }>();
   for (const shard of passingShards) {
-    for (const obId of shard.coveredObligationIds ?? []) {
-      if (!coveredByShard.has(obId)) coveredByShard.set(obId, shard);
-    }
-    for (const [obId, ev] of Object.entries(shard.debtEvidence ?? {})) {
-      if (!debtEvidenceByObId.has(obId)) {
-        debtEvidenceByObId.set(obId, { shardId: shard.shardId, evidence: ev });
+    for (const [obId, verdict] of Object.entries(shard.obligationVerdicts ?? {})) {
+      if (verdict.treeOid === targetTreeOid && !verdictByObId.has(obId)) {
+        verdictByObId.set(obId, { ...verdict, shardId: shard.shardId });
       }
     }
   }
@@ -104,9 +102,11 @@ export async function settleRemainingObligations(
   };
 
   const reverifyIds = options?.reverifyIds;
+  const checkParityEvidence = createSourceParityEvidenceCheck(ctx, targetTreeOid);
   const candidates = ctx.obligationLedger
     .list()
-    .filter((ob) => ob.status === 'open' || (reverifyIds?.has(ob.id) === true && ob.status === 'discharged'));
+    .filter((ob) => ob.status === 'open' || ob.kind === 'stage4-source-parity'
+      || (reverifyIds?.has(ob.id) === true && ob.status === 'discharged'));
   const changes: Array<(draft: ObligationLedger) => void> = [];
 
   const dischargeWithWitness = (ob: ObligationRecord, witness: ObligationWitness): void => {
@@ -120,6 +120,20 @@ export async function settleRemainingObligations(
   };
 
   for (const ob of candidates) {
+    const coveringVerdict = verdictByObId.get(ob.id);
+    if (ob.kind === 'stage4-source-parity') {
+      const sourceParity = await checkParityEvidence(ob, coveringVerdict);
+      if (coveringVerdict && sourceParity) {
+        dischargeWithWitness(ob, {
+          kind: 'auditor-verdict', treeOid: targetTreeOid, shardId: coveringVerdict.shardId,
+          verdict: 'confirmed-fixed', evidenceText: coveringVerdict.evidence, summary: coveringVerdict.evidence,
+          sourceParity, verificationProfileId: profileId,
+        });
+      } else {
+        changes.push(draft => { draft.reopen(ob.id); });
+      }
+      continue;
+    }
     const matchingWaiver = findMatchingObligationWaiver(ctx.spec.policy.waivers, ob);
     if (matchingWaiver) {
       changes.push(draft => { draft.waive(ob.id, matchingWaiver); });
@@ -127,8 +141,7 @@ export async function settleRemainingObligations(
     }
 
     if (ob.kind === 'audit-debt') {
-      const debtEntry = debtEvidenceByObId.get(ob.id);
-      if (debtEntry && (operatorOraclePassed || ob.id.startsWith('routed-audit:'))) {
+      if (coveringVerdict && (operatorOraclePassed || ob.id.startsWith('routed-audit:'))) {
         if (!ob.id.startsWith('routed-audit:') && operatorOraclePassed && passingOracleGate) {
           const rawCmds = passingOracleGate.evidence?.['commandsRun'];
           const commandsRun = Array.isArray(rawCmds)
@@ -140,18 +153,18 @@ export async function settleRemainingObligations(
             gateName: passingOracleGate.gateName,
             commandsRun: commandsRun.length > 0 ? commandsRun : ['verify'],
             verificationProfileId: profileId,
-            provenance: `auditor-shard:${debtEntry.shardId}`,
-            summary: `${debtEntry.evidence} (confirmed by oracle "${passingOracleGate.gateName}")`,
+            provenance: `auditor-shard:${coveringVerdict.shardId}`,
+            summary: `${coveringVerdict.evidence} (confirmed by oracle "${passingOracleGate.gateName}")`,
           });
         } else {
           dischargeWithWitness(ob, {
             kind: 'auditor-verdict',
             treeOid: targetTreeOid,
-            shardId: debtEntry.shardId,
-            verdict: 'confirmed-fixed',
-            evidenceText: debtEntry.evidence,
+            shardId: coveringVerdict.shardId,
+            verdict: coveringVerdict.status,
+            evidenceText: coveringVerdict.evidence,
             verificationProfileId: profileId,
-            summary: debtEntry.evidence,
+            summary: coveringVerdict.evidence,
           });
         }
       } else {
@@ -171,7 +184,6 @@ export async function settleRemainingObligations(
       }
       const profileBuildGate = findProfileBuildGate(ob.subject);
       if (profileBuildGate) {
-        const coveringShard = coveredByShard.get(ob.id);
         const effectiveCommand =
           typeof profileBuildGate.evidence?.['effectiveCommand'] === 'string'
             ? profileBuildGate.evidence['effectiveCommand']
@@ -184,23 +196,12 @@ export async function settleRemainingObligations(
           exitCode: 0,
           passed: true,
           verificationProfileId: profileId,
-          provenance: coveringShard ? `auditor-shard:${coveringShard.shardId}` : `build-profile:${ob.subject}`,
+          provenance: coveringVerdict ? `auditor-shard:${coveringVerdict.shardId}` : `build-profile:${ob.subject}`,
           summary: `Build profile "${ob.subject}" verified on host "${process.platform}" via passing profile build "${profileBuildGate.gateName}"`,
         });
         continue;
       }
-      const debtEntry = debtEvidenceByObId.get(ob.id);
-      if (debtEntry) {
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict',
-          treeOid: targetTreeOid,
-          shardId: debtEntry.shardId,
-          verdict: 'verified',
-          evidenceText: debtEntry.evidence,
-          verificationProfileId: profileId,
-          summary: debtEntry.evidence,
-        });
-      } else if (!ctx.spec.target.commands.build) {
+      if (!ctx.spec.target.commands.build) {
         changes.push(draft => { draft.markUnverified(
           ob.id,
           `Build profile "${ob.subject}" has no profile build witness because target.commands.build is not configured`,
@@ -231,28 +232,13 @@ export async function settleRemainingObligations(
         });
         continue;
       }
-      const debtEntry = debtEvidenceByObId.get(ob.id);
-      if (debtEntry) {
+      if (role !== 'deliverable' && coveringVerdict) {
+        const evidenceText = `Non-deliverable ${role} asset "${ob.subject}" audited by shard "${coveringVerdict.shardId}": ${coveringVerdict.evidence}`;
         dischargeWithWitness(ob, {
           kind: 'auditor-verdict',
           treeOid: targetTreeOid,
-          shardId: debtEntry.shardId,
-          verdict: 'verified',
-          evidenceText: debtEntry.evidence,
-          verificationProfileId: profileId,
-          summary: debtEntry.evidence,
-        });
-        continue;
-      }
-      const coveringShard = coveredByShard.get(ob.id);
-      if (role !== 'deliverable' && coveringShard) {
-        const checked = coveringShard.lastCheckedFiles.slice(0, 5).join(', ') || 'workspace';
-        const evidenceText = `Non-deliverable ${role} asset "${ob.subject}" audited by shard "${coveringShard.shardId}" (checked: ${checked})`;
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict',
-          treeOid: targetTreeOid,
-          shardId: coveringShard.shardId,
-          verdict: 'verified',
+          shardId: coveringVerdict.shardId,
+          verdict: coveringVerdict.status,
           evidenceText,
           verificationProfileId: profileId,
           provenance: `asset-role:${role}`,
@@ -284,28 +270,13 @@ export async function settleRemainingObligations(
         });
         continue;
       }
-      const debtEntry = debtEvidenceByObId.get(ob.id);
-      if (debtEntry) {
+      if (coveringVerdict && executableGate) {
+        const evidenceText = `Boundary contract "${ob.subject}" verified by passing shard "${coveringVerdict.shardId}" and gate "${executableGate.gateName}": ${coveringVerdict.evidence}`;
         dischargeWithWitness(ob, {
           kind: 'auditor-verdict',
           treeOid: targetTreeOid,
-          shardId: debtEntry.shardId,
-          verdict: 'verified',
-          evidenceText: debtEntry.evidence,
-          verificationProfileId: profileId,
-          summary: debtEntry.evidence,
-        });
-        continue;
-      }
-      const coveringShard = coveredByShard.get(ob.id);
-      if (coveringShard && executableGate) {
-        const checked = coveringShard.lastCheckedFiles.slice(0, 5).join(', ') || 'workspace';
-        const evidenceText = `Boundary contract "${ob.subject}" verified by passing shard "${coveringShard.shardId}" and gate "${executableGate.gateName}" (checked: ${checked})`;
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict',
-          treeOid: targetTreeOid,
-          shardId: coveringShard.shardId,
-          verdict: 'verified',
+          shardId: coveringVerdict.shardId,
+          verdict: coveringVerdict.status,
           evidenceText,
           verificationProfileId: profileId,
           provenance: `gate:${executableGate.gateName}`,
@@ -318,28 +289,13 @@ export async function settleRemainingObligations(
     }
 
     if (ob.kind === 'entry-point') {
-      const debtEntry = debtEvidenceByObId.get(ob.id);
-      if (debtEntry) {
+      if (coveringVerdict && executableGate) {
+        const evidenceText = `Entry point "${ob.subject}" verified by passing shard "${coveringVerdict.shardId}" and gate "${executableGate.gateName}": ${coveringVerdict.evidence}`;
         dischargeWithWitness(ob, {
           kind: 'auditor-verdict',
           treeOid: targetTreeOid,
-          shardId: debtEntry.shardId,
-          verdict: 'verified',
-          evidenceText: debtEntry.evidence,
-          verificationProfileId: profileId,
-          summary: debtEntry.evidence,
-        });
-        continue;
-      }
-      const coveringShard = coveredByShard.get(ob.id);
-      if (coveringShard && executableGate) {
-        const checked = coveringShard.lastCheckedFiles.slice(0, 5).join(', ') || 'workspace';
-        const evidenceText = `Entry point "${ob.subject}" verified by passing shard "${coveringShard.shardId}" and gate "${executableGate.gateName}" (checked: ${checked})`;
-        dischargeWithWitness(ob, {
-          kind: 'auditor-verdict',
-          treeOid: targetTreeOid,
-          shardId: coveringShard.shardId,
-          verdict: 'verified',
+          shardId: coveringVerdict.shardId,
+          verdict: coveringVerdict.status,
           evidenceText,
           verificationProfileId: profileId,
           provenance: `gate:${executableGate.gateName}`,

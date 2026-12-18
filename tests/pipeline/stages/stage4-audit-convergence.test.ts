@@ -2,8 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { projectRunState } from '../../../src/observability/index.js';
-import { AamfRuntime, areDeterministicGatesPassing, evaluateFailureSignatureProgress, partitionStage4FailureClusters } from '../../../src/pipeline/index.js';
-import { extractStage4FailureItems } from '../../../src/verification/index.js';
+import { AamfRuntime, evaluateFailureSignatureProgress, partitionFindingsDeterministically } from '../../../src/pipeline/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateResult, type SandboxExecutor } from '../../../src/spec/index.js';
 import { MockBackendAdapter, waveSourceIndex, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
@@ -61,7 +60,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             id: 'missing-export:crates/capi/src/lib.rs:exports',
             severity: 'critical',
             category: 'missing-export',
-            filePath: 'crates/capi/src/lib.rs',
+            filePath: 'crates/capi/src/lib.rs', repairPaths: ['crates/capi/src/lib.rs'],
             line: 100,
             message: 'Missing C export foo',
           },
@@ -69,7 +68,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             id: 'abi:crates/capi/src/lib.rs:callbacks',
             severity: 'critical',
             category: 'abi',
-            filePath: 'crates/capi/src/lib.rs',
+            filePath: 'crates/capi/src/lib.rs', repairPaths: ['crates/capi/src/lib.rs'],
             line: 200,
             message: 'Missing callback table bar',
           },
@@ -77,7 +76,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             id: 'unwired:crates/engine/src/vtab.rs:vocab',
             severity: 'critical',
             category: 'unwired-integration',
-            filePath: 'crates/engine/src/vtab.rs',
+            filePath: 'crates/engine/src/vtab.rs', repairPaths: ['crates/engine/src/vtab.rs'],
             line: 45,
             message: 'Virtual table module not registered',
           },
@@ -85,7 +84,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
             id: 'parity:crates/engine/src/vtab.rs:destroy',
             severity: 'critical',
             category: 'parity',
-            filePath: 'crates/engine/src/vtab.rs',
+            filePath: 'crates/engine/src/vtab.rs', repairPaths: ['crates/engine/src/vtab.rs'],
             line: 90,
             message: 'xDestroy rejected prematurely',
           },
@@ -94,22 +93,11 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       },
     ];
 
-    const items = extractStage4FailureItems(results, units);
-    expect(items).toHaveLength(4);
-    expect(areDeterministicGatesPassing(results)).toBe(true);
-
-    const partition = partitionStage4FailureClusters({
-      results,
-      maxClusters: 2,
-      units,
-    });
-    expect(partition.totalItems).toBe(4);
-    expect(partition.clusters).toHaveLength(2);
-    expect(
-      partition.clusters
-        .map((c) => c.targetUnits)
-        .sort((a, b) => (a[0] ?? '').localeCompare(b[0] ?? '')),
-    ).toEqual([['capi'], ['engine']]);
+    const packages = partitionFindingsDeterministically(results[1]!.findings, units);
+    expect(packages.map((pkg) => [pkg.targetUnits, pkg.findings.map(({ id }) => id)])).toEqual([
+      [['capi'], ['abi:crates/capi/src/lib.rs:callbacks', 'missing-export:crates/capi/src/lib.rs:exports']],
+      [['engine'], ['parity:crates/engine/src/vtab.rs:destroy', 'unwired:crates/engine/src/vtab.rs:vocab']],
+    ]);
   });
 
   it('converges pre-safe/verified cross-unit audit failures through bounded resolver repair, mandatory cold re-verification, and re-audit', async () => {
@@ -582,7 +570,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
     expect(res.stage5?.assuranceLevel).toBe('differentially-verified');
     expect(sawVerifiedAudit).toBe(true);
     expect(e2eRepairCalls).toBe(1);
-    expect(finalAuditCalls).toBe(3);
+    expect(finalAuditCalls).toBe(2);
     expect(finalAuditRepairCalls).toBe(1);
 
     // Final tree must have BOTH passing cold verification AND passing final-cross-unit-audit!

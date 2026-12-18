@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 import { createMemoryMigrationHarness } from '../../helpers/memory-migration-harness.js';
 import { writeFixture } from '../../helpers/migration-fixture.js';
 import { barrier, processResult } from '../../helpers/scripted-migration-io.js';
+import { extractStage5ObligationIds } from '../../helpers/stage4-5-harness.js';
 import {
   apiBytes, auditReply, complete, exposeStage5Audits, extraUnitPath, failedOracle, fixedVerdicts,
   pathFinding, readFixtureFile, recoveryFixture, recoverySandbox, repairMarker, resolverComplete,
@@ -117,11 +118,9 @@ it('32: scopes structured repair paths exactly and rejects an edit to the siblin
       expect(request.prompt.resolverProfile).toBe('wave');
       const prompt = request.prompt.combinedPrompt;
       if (prompt.includes('fix-core behavior differs')) {
-        expect(prompt).toContain(`- Families: \`unit:core\``);
-        expect(prompt).toContain(`repair: ${core}`);
-        expect(prompt).toContain(`**Sibling-cluster owned path(s) — DO NOT EDIT:** \`packages/api\``);
-        const log = await readFile(join(h.stateDir, 'stage4-diagnostics/g0/oracle/round-1/verification-output.log'), 'utf8');
-        expect(log).toContain(`debug: previously inspected ${api}`);
+        expect(prompt).toContain(`Write scope: \`${core}\``);
+        expect(prompt).not.toContain('fix-api behavior differs');
+        expect(prompt).not.toContain(`debug: previously inspected ${api}`);
         return {
           output: resolverComplete,
           edits: [{ path: api, content: apiBytes('api') + '// UNAUTHORIZED SIBLING\n' }],
@@ -141,7 +140,7 @@ it('32: scopes structured repair paths exactly and rejects an edit to the siblin
     expect(await tipBytes(h, core)).toBe(h.output(1));
     expect(repairReceipts(h)).toHaveLength(1);
     expect(h.read(ledger => ledger.listSpans({ stage: 4 })).some(
-      span => JSON.stringify(span).includes('Out-of-scope sibling path(s)'),
+      span => JSON.stringify(span).includes('Out-of-scope write(s)'),
     )).toBe(true);
     h.assertComplete();
   } finally { await h.close(); }
@@ -149,7 +148,10 @@ it('32: scopes structured repair paths exactly and rejects an edit to the siblin
 
 it.each(['unchanged tree', 'unrelated changed line'] as const)('33: a purported fix with %s does not close the live finding', async mode => {
   const h = await setup({ rounds: 2 });
-  const issue = pathFinding('fixture:negative-branch', h.targetFile);
+  const issue = {
+    ...pathFinding('fixture:negative-branch', h.targetFile),
+    repairPaths: mode === 'unrelated changed line' ? [h.targetFile, h.testFile] : [h.targetFile],
+  };
   const confirmScopes: string[] = [];
   try {
     await h.runtime().run({ until: 'oracle' });
@@ -289,12 +291,15 @@ it.each(['deliverable removed', 'behavior regressed'] as const)('36: %s in final
   const h = await setup({ deliverable });
   const e2e = 'import { increment } from "./increment";\nexport const matches = increment(41) === 42;\n';
   try {
-    const backend = exposeStage5Audits(h.script, async (_request, cwd) => {
+    const backend = exposeStage5Audits(h.script, async (request, cwd) => {
       const files = [h.targetFile, h.testFile];
       for (const path of [deliverable, h.e2eFile, h.docsFile]) {
         if (await access(join(cwd, path)).then(() => true, () => false)) files.push(path);
       }
-      return auditReply(files);
+      const ids = extractStage5ObligationIds(request.prompt.combinedPrompt);
+      return auditReply(files, [], { verdicts: ids.map((findingId) => ({
+        findingId, status: 'confirmed-fixed', evidence: `Checked ${findingId} in ${h.targetFile}`,
+      })) });
     });
     await expect(h.runtime({ backend }).run({ until: 'verified' })).resolves.toMatchObject({ status: 'stopped' });
     const verified = h.read(ledger => ledger.getSafePoint('verified'))!;

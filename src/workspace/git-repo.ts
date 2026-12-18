@@ -12,9 +12,11 @@
  * @module workspace/git-repo
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { once } from 'node:events';
+import { createReadStream } from 'node:fs';
+import { chmod, lstat, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -104,6 +106,18 @@ const MAX_COMMIT_CACHE = 4096;
 /** Flush objects and refs before run.db refers to them. Batch mode amortizes the hardware flush per process. */
 const DURABILITY_CONFIG = ['-c', 'core.fsync=objects,reference', '-c', 'core.fsyncMethod=batch'] as const;
 
+function gitEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_TERMINAL_PROMPT: '0',
+  };
+}
+
+export class BinaryTreePatchError extends Error {}
+
 function isPlainRefSegment(raw: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(raw);
 }
@@ -147,6 +161,8 @@ export type WorkspaceGitRepo = Pick<
   | 'materializeTreeToDir'
   | 'diffTrees'
   | 'diffTreesPatch'
+  | 'writeTextTreePatch'
+  | 'digestBlob'
   | 'readCommitPatch'
   | 'applyPatch'
   | 'readBlob'
@@ -426,6 +442,61 @@ export class GitWorkspaceRepo {
     return diffTreesPatchOp(this.treeHost(), baseTree, targetTree, paths, maxChars);
   }
 
+  /** Write a complete patch for one literal path. Return false when that path is unchanged. */
+  async writeTextTreePatch(baseTree: string, targetTree: string, path: string, outputPath: string): Promise<boolean> {
+    if (baseTree === targetTree) return false;
+    const scope = [baseTree, targetTree, '--', `:(top,literal)${path}`, `:(top,literal,exclude)${path}/`];
+    const diff = ['diff-tree', '-r', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color'];
+    const stats = await this.runGit([...diff, '--raw', '--numstat', '-z', ...scope]);
+    if (!stats) return false;
+    if (/^:(?:160000 \d+|\d+ 160000) /.test(stats)) throw new Error('Git link diff has no inspectable source patch');
+    if (/(?:^|\0)-\t-\t/.test(stats)) throw new BinaryTreePatchError('binary diff has no inspectable text patch');
+    await writeFile(outputPath, '', { flag: 'wx', mode: 0o600 });
+    try {
+      // Let Git stream the bytes directly to disk, avoiding both prompt and child stdout buffering limits.
+      await this.runGit([...diff, '-p', '-U3', `--output=${outputPath}`, ...scope]);
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let hasContent = false;
+      for await (const chunk of createReadStream(outputPath)) {
+        hasContent = true;
+        if (chunk.includes(0)) throw new BinaryTreePatchError('patch contains opaque bytes');
+        try {
+          decoder.decode(chunk, { stream: true });
+        } catch {
+          throw new BinaryTreePatchError('patch is not valid UTF-8');
+        }
+      }
+      try {
+        decoder.decode();
+      } catch {
+        throw new BinaryTreePatchError('patch is not valid UTF-8');
+      }
+      if (!hasContent) throw new Error('Git produced an empty patch for a changed path');
+      await chmod(outputPath, 0o400);
+      return true;
+    } catch (error) {
+      await rm(outputPath, { force: true });
+      throw error;
+    }
+  }
+
+  /** Hash the immutable blob without sending opaque bytes through a patch or buffering them. */
+  async digestBlob(blobOid: string): Promise<string> {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(blobOid)) throw new Error(`Invalid Git object id: ${blobOid}`);
+    const gitDir = await this.ensureRepository();
+    const child = spawn('git', [`--git-dir=${gitDir}`, 'cat-file', 'blob', blobOid], {
+      env: gitEnvironment(), stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const digest = async () => {
+      const hash = createHash('sha256');
+      for await (const chunk of child.stdout) hash.update(chunk);
+      return hash.digest('hex');
+    };
+    const [[code], sha256] = await Promise.all([once(child, 'close'), digest()]);
+    if (code !== 0) throw new Error(`Unable to hash Git blob ${blobOid}`);
+    return sha256;
+  }
+
   async readCommitPatch(ref: string): Promise<string | undefined> {
     let commit: string;
     try {
@@ -592,14 +663,7 @@ export class GitWorkspaceRepo {
     options?: { readonly stdin?: string; readonly env?: Record<string, string>; readonly rejectStderr?: boolean },
     encoding: 'utf-8' | 'buffer' = 'utf-8',
   ): Promise<string | Buffer> {
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_OPTIONAL_LOCKS: '0',
-      GIT_TERMINAL_PROMPT: '0',
-      ...options?.env,
-    };
+    const env = { ...gitEnvironment(), ...options?.env };
     const child = execFileAsync('git', [...args], { env, maxBuffer: MAX_GIT_BUFFER, encoding });
     if (options?.stdin !== undefined) child.child.stdin?.end(options.stdin, 'utf-8');
     const { stdout, stderr } = await child;

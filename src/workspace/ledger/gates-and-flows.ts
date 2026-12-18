@@ -8,11 +8,7 @@ import { randomUUID } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import type { LedgerSql } from './sql.js';
 import { STAGE_NODE_IDS } from '../../spec/stage-ids.js';
-import {
-  GateFindingSchema,
-  Stage4PendingSerialHandoffSchema,
-  type Stage4PendingSerialHandoff,
-} from '../../spec/contracts.js';
+import { GateFindingSchema } from '../../spec/contracts.js';
 import {
   FlowSnapshotPayloadSchema,
   StageOutputPayloadSchema,
@@ -307,45 +303,6 @@ export function deleteFlowSnapshotOp(db: LedgerSql, flowId: string): void {
   db.prepare('DELETE FROM flow_snapshots WHERE flow_id = ?').run(flowId);
 }
 
-export function saveStage4PendingHandoffOp(
-  db: LedgerSql,
-  expectedGeneration: number,
-  handoff: Omit<Stage4PendingSerialHandoff, 'generation' | 'updatedAt' | 'blockedFindings'> & {
-    readonly blockedFindings: readonly Stage4PendingSerialHandoff['blockedFindings'][number][];
-    readonly updatedAt?: string;
-  },
-): Stage4PendingSerialHandoff {
-  const record: Stage4PendingSerialHandoff = Stage4PendingSerialHandoffSchema.parse({
-    ...handoff,
-    generation: expectedGeneration,
-    updatedAt: handoff.updatedAt ?? new Date().toISOString(),
-  });
-  db.prepare(
-    `INSERT INTO stage4_pending_handoffs (
-       scope_label, generation, source_round, base_tree_oid, handoff_json, updated_at
-     )
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(scope_label) DO UPDATE SET
-       generation = excluded.generation,
-       source_round = excluded.source_round,
-       base_tree_oid = excluded.base_tree_oid,
-       handoff_json = excluded.handoff_json,
-       updated_at = excluded.updated_at`,
-  ).run(
-    record.scopeLabel,
-    record.generation,
-    record.sourceRound,
-    record.baseTreeOid,
-    JSON.stringify(record),
-    record.updatedAt,
-  );
-  return record;
-}
-
-export function clearStage4PendingHandoffOp(db: LedgerSql, scopeLabel: string): void {
-  db.prepare('DELETE FROM stage4_pending_handoffs WHERE scope_label = ?').run(scopeLabel);
-}
-
 export function getStageOutputsMap(db: LedgerSql, flowId: string, generation: number): Record<string, unknown> {
   const rows = db
     .prepare('SELECT stage_id, output_json FROM stage_outputs WHERE flow_id = ? AND generation = ?')
@@ -400,29 +357,6 @@ export function getFlowSnapshotRow(
   };
 }
 
-export function loadStage4PendingHandoffRow(
-  db: LedgerSql,
-  generation: number,
-  scopeLabel: string,
-): Stage4PendingSerialHandoff | undefined {
-  const row = db
-    .prepare(
-      `SELECT handoff_json
-       FROM stage4_pending_handoffs
-       WHERE scope_label = ? AND generation = ?`,
-    )
-    .get(scopeLabel, generation) as RawRow | undefined;
-  if (!row) return undefined;
-  const handoff = parseJsonWithSchema(
-    str(row['handoff_json']),
-    Stage4PendingSerialHandoffSchema,
-    `stage4_pending_handoffs.handoff_json (${scopeLabel})`,
-  );
-  if (handoff.scopeLabel !== scopeLabel || handoff.generation !== generation) {
-    throw new Error(`Handoff identity mismatch for ${scopeLabel} in generation ${generation}`);
-  }
-  return handoff;
-}
 
 export function getLatestFlowStatusRow(db: LedgerSql, generation?: number): FlowStatusSummary | undefined {
   const selectClause = `

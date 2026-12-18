@@ -131,6 +131,20 @@ export function isStage5ConfirmationRequest(req: AgentHandlerContext): boolean {
   return req.role === 'auditor' && req.prompt.includes('Open Blocking Findings Requiring Verdict');
 }
 
+export function extractStage5ObligationIds(prompt: string): string[] {
+  const section = prompt.split('### Assigned Obligation Records\n\n')[1]?.split(/\n###? /)[0];
+  return [...(section?.matchAll(/^- `([^`\n]+)` \(/gm) ?? [])].map((match) => match[1]!);
+}
+
+export function makeStage5ObligationVerdictResponse(
+  ids: readonly string[],
+  checkedFile: string,
+): AgentHandlerResponse {
+  return makeConfirmAudit(ids.map((findingId) => ({
+    findingId, status: 'confirmed-fixed', evidence: `Verified ${findingId} in ${checkedFile}`,
+  })), { files: [checkedFile] });
+}
+
 export function extractConfirmOpenFindingIds(prompt: string): string[] {
   const marker = '### Open Blocking Findings Requiring Verdict';
   const startIdx = prompt.indexOf(marker);

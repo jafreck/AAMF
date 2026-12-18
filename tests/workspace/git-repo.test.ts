@@ -38,6 +38,37 @@ afterEach(async () => {
 });
 
 describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
+  it('writes complete text patches for one literal path and rejects opaque binary changes', async () => {
+    const root = await makeTempDir('scoped-text-patch');
+    const source = join(root, 'source');
+    const repo = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir: join(root, 'state'), runId: 'text-patch' });
+    const file = '[gen].rs';
+    const output = join(root, 'scoped.patch');
+    await mkdir(source);
+    await writeFile(join(source, file), 'before\n');
+    await writeFile(join(source, 'g.rs'), 'unrelated before\n');
+    const before = await repo.writeTreeFromDir(source);
+    const rewrite = `${'generated text\n'.repeat(8_000)}tail\n`;
+    await writeFile(join(source, file), rewrite);
+    await writeFile(join(source, 'g.rs'), 'unrelated after\n');
+    const after = await repo.writeTreeFromDir(source);
+
+    expect(await repo.writeTextTreePatch(before, after, file, output)).toBe(true);
+    const completePatch = await readFile(output, 'utf8');
+    expect(completePatch).toContain(`--- a/${file}\n+++ b/${file}`);
+    expect(completePatch.split('\n').filter((line) => line === '+generated text')).toHaveLength(8_000);
+    expect(completePatch.endsWith('+tail\n')).toBe(true);
+    expect(completePatch).not.toContain('unrelated');
+    expect((await stat(output)).mode & 0o222).toBe(0);
+
+    const bytes = Buffer.from([0, 1, 2]);
+    await writeFile(join(source, file), bytes);
+    const binary = await repo.writeTreeFromDir(source);
+    await expect(repo.writeTextTreePatch(after, binary, file, join(root, 'opaque.patch'))).rejects.toThrow('binary diff');
+    const { oid } = (await repo.readTreeEntries(binary)).get(file)!;
+    expect(await repo.digestBlob(oid)).toBe(createHash('sha256').update(bytes).digest('hex'));
+  });
+
   it('snapshots only exact requested refs and rejects broken or invalid refs', async () => {
     const root = await makeTempDir('exact-refs');
     const targetRoot = join(root, 'target');
@@ -923,3 +954,4 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     expect(ledger.getHead()).toBe(promoted.commitOid);
   });
 });
+import { createHash } from 'node:crypto';

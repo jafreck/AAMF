@@ -739,7 +739,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
   it.concurrent('grants bounded non-semantic retries for zero-progress schema failures without consuming semantic task attempts', async () => {
     let leafACalls = 0;
     const leafASeenAttempts: number[] = [];
-    let leafA4SawBuildDiag = false;
+    const leafARetryPrompts: string[] = [];
 
     const res = await runWideUnitScenario({
       label: 'zero-progress-retry',
@@ -752,11 +752,11 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         }
         if (req.taskId === 'integrate:wide') return implDone(req.taskId, [], 'integrate');
         if (req.prompt.includes('src/a.c')) {
+          leafARetryPrompts.push(req.prompt);
           if (leafACalls === 2) {
             await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// BROKEN_BUILD\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
             return implDone(req.taskId, ['crates/wide/src/a.rs'], 'broken');
           }
-          if (req.prompt.includes('BROKEN_BUILD_DIAG')) leafA4SawBuildDiag = true;
           await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', 'pub fn fn_a(x: i32) -> i32 { x }\n#[test] fn ta() {}\n');
           return implDone(req.taskId, ['crates/wide/src/a.rs'], 'fixed');
         }
@@ -794,6 +794,13 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     expect(res.status).toBe('stopped');
     expect(leafACalls).toBe(4);
     expect(leafASeenAttempts).toEqual([1, 1, 2, 2]);
-    expect(leafA4SawBuildDiag).toBe(true);
+    const [emptyRetry, materializedRetry] = leafARetryPrompts;
+    expect(emptyRetry).toContain('No authored changes in the materialized retry tree');
+    expect(emptyRetry).toContain('Implementer invocation failed (schema)');
+    expect(materializedRetry).toContain('BROKEN_BUILD_DIAG');
+    const patch = materializedRetry?.split('### Current Candidate Diff')[1]?.split('## Retry Diagnostics')[0];
+    expect(patch).toContain('+// BROKEN_BUILD');
+    expect(patch).not.toContain('crates/wide/src/lib.rs');
+    expect(materializedRetry).toContain('Wide-Unit Leaf Wiring Policy');
   });
 });
