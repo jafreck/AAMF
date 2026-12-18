@@ -194,7 +194,8 @@ describe('Stage 3 certification and retained work', () => {
     const resumed = await rt2.resume({ until: 'unit:core' });
     expect(resumed.status).toBe('stopped');
     expect(restoredContentOnDisk).toContain('partial attempt 1');
-    expect(resumeImplementerPrompt).toContain('Prior Attempt Materialized');
+    expect(resumeImplementerPrompt).toContain('Current Candidate Diff');
+    expect(resumeImplementerPrompt).toMatch(/^\+.*partial attempt 1/m);
     expect(resumeImplementerPrompt).toContain('left: 1000, right: 2');
     expect(infoLogs.some((m) => m.includes(`Resuming task "${persistedTaskId}" from persisted failed attempt tree (${persistedTree.slice(0, 12)})`))).toBe(true);
     const ledgerAfter = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });

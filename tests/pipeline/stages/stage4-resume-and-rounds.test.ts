@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { formatStage4RoundPillLabel, projectRunState } from '../../../src/observability/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
-import { DEFAULT_PIPELINE_RECIPE } from '../../../src/pipeline/flow.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding } from '../../../src/spec/index.js';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
@@ -48,7 +47,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
 
     const resolverAttemptsSeen: number[] = [];
     const resolverPromptsSeen: string[] = [];
-    const resolverDiagDirsSeen: string[] = [];
     const verifyLeaseKinds: Array<{ readonly warm: boolean; readonly stage4VerifyCall: number }> = [];
     let oracleCalls = 0;
 
@@ -56,8 +54,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
       resolver: async (req) => {
         resolverAttemptsSeen.push(req.attempt);
         resolverPromptsSeen.push(req.prompt);
-        const diagDir = (req.readableRoots ?? []).find((p) => p.includes('stage4-diagnostics'));
-        if (diagDir) resolverDiagDirsSeen.push(diagDir);
         await writeTargetFile(
           req.cwd,
           'crates/u1/src/impl_u1.rs',
@@ -122,12 +118,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
 
     // Recorded resolver rounds remain monotonic across sessions.
     expect(resolverAttemptsSeen).toEqual([1, 2, 4, 5]);
-    expect(resolverDiagDirsSeen.map((d) => d.split('/').pop())).toEqual([
-      'round-1',
-      'round-2',
-      'round-4',
-      'round-5',
-    ]);
     expect(resolverPromptsSeen[0]).toContain('round 1/3');
     expect(resolverPromptsSeen[2]).toContain('round 4 (session 1/3)');
     expect(resolverPromptsSeen[3]).toContain('round 5 (session 2/3)');
@@ -212,14 +202,11 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     ];
 
     const resolverAttemptsSeen: number[] = [];
-    const resolverDiagDirsSeen: string[] = [];
     let oracleCalls = 0;
 
     const handler = makeStandardAgentHandler(units, {
       resolver: async (req) => {
         resolverAttemptsSeen.push(req.attempt);
-        const diagDir = (req.readableRoots ?? []).find((p) => p.includes('stage4-diagnostics'));
-        if (diagDir) resolverDiagDirsSeen.push(diagDir);
 
         // Session 1 (attempts 1 & 2): make ZERO edits so Round 2 skips verification (only 1 verified gate round in run.db)
         if (req.attempt <= 2) {
@@ -291,11 +278,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     expect(resumed.status).toBe('stopped');
 
     expect(resolverAttemptsSeen).toEqual([1, 2, 3]);
-    expect(resolverDiagDirsSeen.map((d) => d.split('/').pop())).toEqual([
-      'round-1',
-      'round-2',
-      'round-3',
-    ]);
 
     const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
     try {
@@ -346,7 +328,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     ];
 
     let failE2e = true;
-    let liveLedger: RunLedger;
     let resolverAttemptCount = 0;
 
     const handler = makeStandardAgentHandler(units, {
@@ -374,21 +355,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
       },
       resolver: async (req) => {
         resolverAttemptCount += 1;
-        if (resolverAttemptCount === 1) {
-          liveLedger.saveStage4PendingHandoff(0, {
-              scopeLabel: 'final-e2e-tester',
-              sourceRound: 1,
-              baseTreeOid: 'a'.repeat(40),
-              blockedFindings: [
-                {
-                  findingId: 'e2e-blocked',
-                  clusterId: 'cluster-1',
-                  clusterLabel: 'e2e',
-                  requiredPaths: ['crates/u1/src/impl_u1.rs'],
-                },
-              ],
-            });
-        }
         // Make a partial edit that does not fix UNFIXABLE_E2E on attempts 1..3 so resolver runs 3 times before exhausting maxFinalRetries
         await writeTargetFile(
           req.cwd,
@@ -420,10 +386,6 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
       new AamfRuntime(spec, {
         ...fakeWs.runtimeOptions,
         runId: 'run-finalization-rollback',
-        recipe: {
-          ...DEFAULT_PIPELINE_RECIPE,
-          buildFlow: ctx => { liveLedger = ctx.ledger; return DEFAULT_PIPELINE_RECIPE.buildFlow(ctx); },
-        },
         sandbox,
         backend: new MockBackendAdapter(),
         sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
@@ -467,7 +429,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     }
   });
 
-  it('routes untruncated per-cluster findings to wave workers when DiagnosticPack truncates beyond 25 findings', async () => {
+  it('routes package findings without global DiagnosticPack truncation', async () => {
     const root = await makeTempDir('wave-truncated-pack');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -501,8 +463,8 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     const handler = makeStandardAgentHandler(units, {
       resolver: async (req) => {
         const assignmentSection =
-          req.prompt.split('### Assigned Cluster ')[1]?.split('\n\n### ')[0] ?? '';
-        if (req.prompt.includes('Primary owned path(s) for this cluster: `crates/u2`')) {
+          req.prompt.split('### Assigned Verification Findings')[1]?.split('\n\n### ')[0] ?? '';
+        if (req.prompt.includes('Write scope: `crates/u2/src/impl_u2.rs`')) {
           u2SawOwnMajorFinding = assignmentSection.includes('u2 major defect #1');
           u2SawSiblingU1Finding = assignmentSection.includes('u1 critical defect #1');
           await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// U2_ALL_FIXED\npub fn run_u2() -> i32 { 2 }\n');

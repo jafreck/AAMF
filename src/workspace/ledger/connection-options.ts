@@ -4,8 +4,7 @@ export type OpenLedgerConnection = (path: string, readOnly: boolean) => Database
 
 export type LedgerWriteTarget =
   | { readonly kind: 'flow-checkpoint'; readonly flowId: string; readonly completedExecutionIds: readonly string[] }
-  | { readonly kind: 'safe-point'; readonly name: string }
-  | { readonly kind: 'stage4-handoff'; readonly scope: string };
+  | { readonly kind: 'safe-point'; readonly name: string };
 
 export interface LedgerWritePoint {
   readonly phase: 'beforeBegin' | 'beforeCommit' | 'afterCommit' | 'afterRollback';

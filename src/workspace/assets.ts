@@ -1,4 +1,5 @@
-import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { constants, createReadStream } from 'node:fs';
 import { copyFile, lstat, readlink, stat } from 'node:fs/promises';
 import { basename, dirname, posix, relative, resolve, sep } from 'node:path';
 import type { Logger } from '../logging/logger.js';
@@ -79,6 +80,16 @@ async function destinationExists(path: string): Promise<boolean> {
     if (isMissing(error)) return false;
     throw error;
   }
+}
+
+export async function digestSourceAsset(sourceRoot: string, path: string): Promise<string> {
+  const rel = assetRelativePath(path);
+  if (!rel) throw new Error(`Unsafe source asset path "${path}"`);
+  const file = await probeAssetPath(resolve(sourceRoot), rel);
+  if (!(await stat(file)).isFile()) throw new Error(`Source asset "${path}" is not a regular file`);
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
 }
 
 /**

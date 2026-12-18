@@ -163,7 +163,6 @@ export async function handleImplementerApiChangeRequest(
       await ctx.gitRepo.materializeTreeToDir(state.checkpointTreeOid, worktreePath);
       state.lastAuditedTreeOid = undefined;
       state.frozenTaskAuditQueue = undefined;
-      state.priorAttemptFiles.length = 0;
     }
     state.effectiveMaxAttempts += 1;
     state.diagnosticPack = {
@@ -533,7 +532,6 @@ export async function evaluateAndRunTaskAudit(params: {
     },
   });
   state.lastValidAttemptTreeOid = effectiveCandidateTreeOid;
-  state.priorAttemptFiles.splice(0, state.priorAttemptFiles.length, ...authoredDelta.added, ...authoredDelta.modified);
   state.diagnosticPack = {
     attempt,
     reason: `${pack.summary}${apiEvoNote}`,

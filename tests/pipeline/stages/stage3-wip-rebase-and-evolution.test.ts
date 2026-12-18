@@ -8,6 +8,7 @@ import { MergeQueue, RunLedger, UnitLocalMergeQueue } from '../../../src/workspa
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { ApiEvolutionCoordinator } from '../../../src/pipeline/units/api-evolution.js';
 import { FakeGitWorkspaceRepo } from '../../helpers/fake-git-workspace.js';
+import { makeApiEvolutionFixtureAudit } from '../../helpers/source-parity-fixtures.js';
 import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-wip-rebase-and-evolution');
@@ -289,6 +290,10 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
               return { status: 'completed', summary: 'ok', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             if (req.role === 'auditor') {
+              const parity = await makeApiEvolutionFixtureAudit(req, {
+                'crates/core/src/core.rs': 'pub fn core_v2_api() -> i32 { 2 }',
+              });
+              if (parity) return parity;
               return {
                 status: 'completed',
                 summary: 'ok',
@@ -560,6 +565,11 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
             return { status: 'completed', summary: 'ok', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
+            const parity = await makeApiEvolutionFixtureAudit(req, {
+              'crates/dep_a/src/dep_a.rs': 'pub fn dep_a_v2() -> i32 { 2 }',
+              'crates/dep_b/src/dep_b.rs': 'pub fn dep_b_v2() -> i32 { 2 }',
+            });
+            if (parity) return parity;
             return {
               status: 'completed',
               summary: 'ok',

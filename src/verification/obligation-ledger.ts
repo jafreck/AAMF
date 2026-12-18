@@ -92,6 +92,14 @@ export function computeObligationClosure(
   const unverifiedIds: string[] = [];
   const mismatchedTreeIds: string[] = [];
   for (const rec of records) {
+    if (rec.kind === 'stage4-source-parity' && rec.status !== 'open'
+      && (rec.status !== 'discharged' || rec.witness?.kind !== 'auditor-verdict'
+        || rec.witness.verdict !== 'confirmed-fixed' || rec.witness.sourceParity?.obligationId !== rec.id
+        || !rec.witness.sourceParity.checkedPaths.includes(rec.subject))) {
+      open++;
+      openIds.push(rec.id);
+      continue;
+    }
     if (rec.status === 'discharged') {
       discharged++;
       const isUnitScopedArtifact = rec.kind === 'source-file' || rec.kind === 'skeleton-placeholder';
@@ -167,6 +175,7 @@ export function matchesObligationWaiverScope(
   waiver: OperatorWaiver,
   target: ObligationWaiverTarget,
 ): boolean {
+  if (target.kind === 'stage4-source-parity' || target.findingId?.startsWith('stage4-parity:')) return false;
   const s = waiver.scope.trim();
   if (
     s === '*'
