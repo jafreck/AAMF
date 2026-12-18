@@ -6,6 +6,7 @@
 import {
   FlowExecutionError, FlowRunner, PriorityWorkerPool, defineFlow, fanOut, planDag, step,
   type FlowDefinition,
+  type FlowFanOutJob,
   type FlowRunnerOptions,
   type PriorityWorkerLease as CadrePriorityWorkerLease,
 } from '@cadre-dev/framework/flow';
@@ -73,34 +74,62 @@ export async function runUnitTaskDag(
   // Cadre needs single path segments; encode the entire durable ID without losing separators.
   const jobKey = (taskId: string): string => `task-${Buffer.from(taskId, 'utf16le').toString('base64url')}`;
   const pending = tasks.filter(task => !completed.has(task.id));
-  const tasksByKey: ReadonlyMap<string, TaskSpec> = new Map(pending.map(task => [jobKey(task.id), task]));
-  const requireTask = (context: typeof tasksByKey, key: string, executionId: string): TaskSpec => {
-    const task = context.get(key);
-    if (!task) throw new Error(`${flowName} has no task for "${executionId}"`);
+  const pendingById = new Map(pending.map(task => [task.id, task]));
+  const requireTask = (taskId: string): TaskSpec => {
+    const task = pendingById.get(taskId);
+    if (!task) throw new Error(`${flowName} has no pending task "${taskId}"`);
     return task;
   };
+  // The frozen plan and UnitBranch WIP already record the manifest and completed tasks.
+  await runStage3FanOut(pending.map(task => ({
+    key: jobKey(task.id),
+    payload: task.id,
+    dependsOn: [...new Set(task.dependsOn.filter(dep => pendingById.has(dep)).map(jobKey))],
+  })), (taskId, jobSignal) => run(requireTask(taskId), jobSignal), {
+    flowName,
+    signal,
+    admission: admission && {
+      workerPool: admission.workerPool,
+      getPriority: taskId => admission.getPriority(requireTask(taskId)),
+    },
+    cancelMessage: admission ? `Unit "${unitId}" aborted during Step B` : undefined,
+  });
+}
+
+export async function runStage3FanOut<T>(
+  jobs: readonly FlowFanOutJob<T>[],
+  run: (payload: T, signal: AbortSignal) => Promise<void>,
+  options: {
+    readonly flowName: string;
+    readonly signal?: AbortSignal;
+    readonly cancelMessage?: string;
+    readonly admission?: {
+      readonly workerPool: Stage3WorkerPool;
+      readonly getPriority: (payload: T) => WorkPriorityKey;
+    };
+  },
+): Promise<void> {
+  const { flowName, signal, admission, cancelMessage } = options;
+  const jobsByKey = new Map(jobs.map(job => [job.key, job]));
   const flow = defineFlow('aamf-stage3-task-dag', [
-    fanOut<typeof tasksByKey, string>({
+    fanOut<Record<string, never>, T>({
       id: 'tasks',
-      expand: ({ context }) => pending.map(task => ({
-        key: jobKey(task.id),
-        payload: task.id,
-        dependsOn: [...new Set(task.dependsOn.map(jobKey).filter(key => context.has(key)))],
-      })),
-      run: ({ context, signal, executionId }, { payload }) =>
-        run(requireTask(context, jobKey(payload), executionId), signal),
+      expand: () => jobs,
+      run: ({ signal: jobSignal }, { payload }) => run(payload, jobSignal),
     }),
   ]);
-  // The frozen plan and UnitBranch WIP already record the manifest and completed tasks.
-  await runStage3Dag(flow, tasksByKey, {
+  await runStage3Dag(flow, {}, {
     concurrentNodes: true,
     signal,
     ...(admission ? {
       workerPool: admission.workerPool,
-      admissionPriority: (node, context, executionId): WorkPriorityKey =>
-        admission.getPriority(requireTask(context, node.id, executionId)),
+      admissionPriority: (node): WorkPriorityKey => {
+        const job = jobsByKey.get(node.id);
+        if (!job) throw new Error(`${flowName} has no job "${node.id}"`);
+        return admission.getPriority(job.payload);
+      },
     } : { concurrency: 1 }),
-  }, flowName, admission ? `Unit "${unitId}" aborted during Step B` : undefined);
+  }, flowName, cancelMessage);
 }
 
 async function runReadyDag<T extends { readonly id: string; readonly dependsOn: readonly string[] }, U>(

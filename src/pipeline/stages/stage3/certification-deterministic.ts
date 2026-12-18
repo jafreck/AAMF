@@ -51,7 +51,7 @@ export interface UnitGateRuntime {
   readonly onUnitRebased: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
   readonly onUnitTreeUpdated?: (updatedTreeOid: string, reason: string, auditWip?: UnitAuditWip) => Promise<void>;
   readonly saveAuditWip?: (state: UnitAuditWip) => Promise<void>;
-  readonly withIsolatedLease?: <T>(baseTreeOid: string, fn: (lease: WorktreeLease) => Promise<T>) => Promise<T>;
+  readonly withIsolatedLease: <T>(baseTreeOid: string, fn: (lease: WorktreeLease) => Promise<T>) => Promise<T>;
   readonly workspacePackageNames: readonly string[];
   readonly workerPool: Stage3WorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
