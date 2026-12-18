@@ -1,7 +1,7 @@
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
 /**
  * Targeted unit & edge-case tests for AAMF v2 pipeline modules:
- *   - `src/pipeline/types.ts` (`parseStopBoundary`, `resolveUnitPackageName`,
+ *   - `src/pipeline/runtime/contracts.ts` (`parseStopBoundary`, `resolveUnitPackageName`,
  *     `applyDeclarativeWiring`, `auditorOutputToGateResult`)
  *   - `src/pipeline/stage1.ts`, `stage2.ts`, `stage3.ts`, `stage4.ts`, `runtime.ts`
  *     error/exhaustion paths, `dryRun`, `adopt()` (patch file, inline diff,
@@ -234,9 +234,9 @@ function createMockSandbox(
   };
 }
 
-// ─── Unit Tests for pipeline/types.ts & stage2.ts helpers ────────────────────
+// ─── Unit Tests for pipeline contracts & stage2.ts helpers ────────────────────
 
-describe('pipeline/types & stage2 pure helpers', () => {
+describe('pipeline contracts & stage2 pure helpers', () => {
   it('parses valid and invalid stop boundaries', () => {
     expect(parseStopBoundary(undefined)).toEqual({ kind: 'final' });
     expect(parseStopBoundary('final')).toEqual({ kind: 'final' });

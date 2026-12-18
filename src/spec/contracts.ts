@@ -342,12 +342,28 @@ export const RemediationPackageSchema = z.object({
   commitOid: z.string().min(1).optional(),
   modifiedFiles: z.array(z.string().min(1)).optional(),
   failureReason: z.string().min(1).optional(),
+  ownership: z.object({
+    siblingPaths: z.array(z.string().min(1)),
+    families: z.array(z.string().min(1)),
+    itemCount: z.number().int().positive(),
+    findings: z.array(z.object({
+      id: z.string().min(1),
+      rawId: z.string().min(1).optional(),
+      gateName: z.string().min(1),
+      subject: z.string().min(1).optional(),
+    }).strict()),
+  }).strict().optional(),
+  ownershipBlocked: z.array(Stage4OwnershipBlockedFindingSchema).optional(),
 }).strict();
 
 export type RemediationPackage = z.infer<typeof RemediationPackageSchema>;
 
 export const RemediationBatchSchema = z.object({
   batchId: z.string().min(1),
+  verification: z.enum(['manifest-only', 'cold']).optional(),
+  maxAttempts: z.number().int().positive().optional(),
+  forceSerial: z.boolean().optional(),
+  promptSections: z.record(z.string().min(1), z.string()).optional(),
   sourceRound: z.number().int().positive(),
   executionSpanId: z.string().optional(),
   preBatchCommit: z.string().min(1),

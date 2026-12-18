@@ -100,6 +100,9 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
         .rejects.toThrow('verification did not pass on tree candidate');
       await expect(coordinator.promote({ ...input, verification: { treeOid: 'candidate', passed: false, results: [] } }))
         .rejects.toThrow('verification did not pass on tree candidate');
+      await expect(coordinator.promote({ ...input, verification: { treeOid: 'candidate', passed: true, results: [
+        { gateName: 'build', passed: true, tier: 3, treeOid: 'other', findings: [], durationMs: 1 },
+      ] } })).rejects.toThrow('verification did not pass on tree candidate');
       expect(promote).not.toHaveBeenCalled();
     } finally {
       ledger.close();
@@ -396,16 +399,22 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
   });
 
   it.each([
-    { width: 1, crashAt: 'afterIntent' },
-    { width: 1, crashAt: 'afterGitCas' },
-    { width: 2, crashAt: 'afterGitCas' },
-  ] as const)('resumes Stage 4 package promotion after $crashAt (width $width)', async ({ width, crashAt }) => {
-    const label = `stage4-promotion-crash-${width}-${crashAt.toLowerCase()}`;
+    { width: 1, crashAt: 'afterIntent', scoped: false },
+    { width: 1, crashAt: 'afterGitCas', scoped: false },
+    { width: 2, crashAt: 'afterGitCas', scoped: false },
+    { width: 2, crashAt: 'afterGitCas', scoped: true },
+  ] as const)('resumes Stage 4 package promotion after $crashAt (width $width, scoped $scoped)', async ({ width, crashAt, scoped }) => {
+    const label = `stage4-promotion-crash-${width}-${crashAt.toLowerCase()}${scoped ? '-scoped' : ''}`;
     const ws = await harness.setupWorkspace({
       label, units: SIMPLE_TWO_UNITS, stage4ParallelWidth: width, concurrency: width, maxConvergenceRounds: 4,
     });
     const calls = { u1: 0, u2: 0 };
     const resolver = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
+      if (scoped) {
+        const diagnostics = /Full untruncated verification\/oracle log: `([^`]+)`/.exec(req.prompt)?.[1];
+        expect(diagnostics).toBeDefined();
+        await expect(readFile(diagnostics!, 'utf8')).resolves.toContain('oracle');
+      }
       const unit = req.prompt.includes('crates/u1/src/impl_u1.rs') ? 'u1' : 'u2';
       if (unit === 'u2') expect(req.prompt).toContain('crates/u2/src/impl_u2.rs');
       calls[unit] += 1;
@@ -418,7 +427,10 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       for (const unit of ['u1', 'u2']) {
         const path = `crates/${unit}/src/impl_${unit}.rs`;
         const file = await readFile(join(req.cwd, path), 'utf8').catch(() => '');
-        if (!file.includes(`${unit.toUpperCase()}_OK`)) failures.push(oracleFinding(unit, path, `${unit} mismatch`));
+        if (!file.includes(`${unit.toUpperCase()}_OK`)) {
+          failures.push(oracleFinding(unit, path, `${unit} mismatch`));
+          if (scoped) failures.push(oracleFinding(`${unit}-fallback`, path, `${unit} fallback branch is missing`));
+        }
       }
       return failures.length > 0 ? oracleFailure(failures) : undefined;
     };
@@ -449,6 +461,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     const snapshot = ledger.getFlowSnapshot(STAGE4_FLOW_ID);
     const checkpoint = Stage4FlowStateSchema.parse((snapshot?.snapshot as { metadata?: Record<string, unknown> })?.metadata?.[STAGE4_STATE_METADATA_KEY]);
     expect(checkpoint.activeBatch?.packages.map((pkg) => pkg.status), `checkpoint: ${JSON.stringify(checkpoint.activeBatch)}`).toEqual(['pending', 'pending']);
+    expect(checkpoint.activeBatch?.packages.every((pkg) => Boolean(pkg.ownership) === scoped)).toBe(true);
     const repo = createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${label}` });
     expect((await repo.getTipCommit()) === checkpoint.activeBatch?.lastPromotedCommit).toBe(crashAt === 'afterIntent');
     ledger.close();
@@ -458,10 +471,16 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(calls).toEqual({ u1: crashAt === 'afterIntent' ? 2 : 1, u2: width === 1 ? 1 : 2 });
     const after = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
     const receipts = after.getCommittedReceipts().filter((row) => row.receipt.opId.startsWith('remediation:stage4-batch-oracle-r'));
-    expect(receipts.map(({ receipt }) => receipt.opId)).toEqual([
-      expect.stringMatching(/^remediation:stage4-batch-oracle-r1:package:wp-1:attempt:/),
-      expect.stringMatching(/^remediation:stage4-batch-oracle-r1:package:wp-2:attempt:/),
+    const packagePrefix = scoped ? 'cluster' : 'wp';
+    expect(receipts.map(({ receipt }) => receipt.opId.replace(/:attempt:[^:]+$/, ''))).toEqual([
+      `remediation:stage4-batch-oracle-r1:package:${packagePrefix}-1`,
+      `remediation:stage4-batch-oracle-r1:package:${packagePrefix}-2`,
     ]);
+    for (const { receipt } of receipts) {
+      expect(receipt.gateEvidence).toEqual(expect.arrayContaining([
+        expect.objectContaining({ treeOid: receipt.resultTreeOid, passed: true, evidence: expect.objectContaining({ gateKind: 'build' }) }),
+      ]));
+    }
     expect(receipts[0]!.receipt.opId === interruptedOpId).toBe(crashAt === 'afterGitCas');
     after.close();
   });

@@ -8,7 +8,7 @@ import type { CompilationUnitSpec, SandboxExecRequest } from '../../src/spec/con
 import { GateRunner, withVerificationTree } from '../../src/verification/gate-runner.js';
 import { runConvergenceGates, runWarmDeterministicGates, VerificationService } from '../../src/verification/workspace/gates.js';
 import { runRecordedGateExecution } from '../../src/verification/workspace/ledger.js';
-import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
+import { convergenceWaiverOptions } from '../../src/verification/workspace/gates.js';
 import { cargoTestReport } from '../helpers/test-reports.js';
 
 const unit: CompilationUnitSpec = { id: 'unit-id', name: 'Unit', targetPath: 'crates/unit', sourceFiles: [], dependsOn: [] };
@@ -230,10 +230,10 @@ describe('verification command service', () => {
     expect(gitRepo.readBlob).toHaveBeenCalledWith('manifest');
     expect((await runConvergenceGates(ctx, 'candidate', [{ name: 'build', tier: 3, run: build }], { changedManifestPaths: [], failFast: false, assertTreeUnchanged })).passed).toBe(true);
     expect(build).toHaveBeenCalledOnce();
-    const warmed = await runWarmDeterministicGates(ctx, lease, 'candidate', 'warm', [], 'stage5', ['stage4']);
+    const warmed = await runWarmDeterministicGates(ctx, lease, 'candidate', 'warm', [], 'stage5');
     expect(warmed.results.map((r) => r.gateName)).toEqual(['warm-build', 'warm-lint', 'warm-test']);
     expect(warmed.passed).toBe(true);
-    expect(convergenceWaiverOptions(5)).toEqual({ waiverScope: 'stage5', waiverScopes: ['stage4'] });
+    expect(convergenceWaiverOptions(5)).toEqual({ waiverScope: 'stage5' });
     expect(convergenceWaiverOptions(4)).toEqual({ waiverScope: 'stage4' });
   });
 

@@ -32,7 +32,6 @@ import {
 
 export const MIN_PARALLEL_WAVE_ITEMS = 4;
 export const MAX_ITEMS_PER_CLUSTER_PROMPT = 30;
-export const MAX_FINDINGS_PER_CLUSTER_PROMPT = 30;
 
 export interface Stage4FailureFamilyGroup {
   readonly family: string;
@@ -78,8 +77,10 @@ export interface ClusterPathBoundaries {
 
 export interface ValidateOwnershipBlockedFindingsInput {
   readonly output: Pick<ResolverOutput, 'blockedFindings'> | undefined;
-  readonly cluster: Stage4FailureCluster;
-  readonly clusterFindings: readonly NormalizedDiagnosticFinding[];
+  readonly cluster: Pick<Stage4FailureCluster, 'clusterId' | 'label'> & {
+    readonly items: readonly Pick<Stage4FailureItem, 'diagnosticFindingId' | 'findingId' | 'subject' | 'gateName'>[];
+  };
+  readonly clusterFindings: readonly Pick<NormalizedDiagnosticFinding, 'id' | 'rawId' | 'gateName' | 'filePath' | 'line'>[];
   readonly boundaries: ClusterPathBoundaries;
 }
 
@@ -211,16 +212,6 @@ export function resolveClusterPathBoundaries(
     result.set(cluster.clusterIndex, { ownedPaths, siblingOwnedPaths: [...siblingPaths].sort() });
   }
   return result;
-}
-
-export function findSiblingOwnedViolations(
-  changedPaths: readonly string[],
-  siblingOwnedPaths: readonly string[],
-): string[] {
-  if (siblingOwnedPaths.length === 0) return [];
-  return changedPaths
-    .filter((p) => siblingOwnedPaths.some((sib) => isPathInsidePrefix(p, sib)))
-    .sort();
 }
 
 export function filterFindingsForCluster<T extends GateFinding>(

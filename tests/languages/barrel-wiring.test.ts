@@ -11,7 +11,7 @@ import {
   normalizeRustTopLevelModuleIdent,
   resolveTargetLanguagePack,
 } from '../../src/languages/index.js';
-import { applyDeclarativeWiring } from '../../src/pipeline/types.js';
+import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { Logger } from '../../src/logging/logger.js';
 
 const tempDirs: string[] = [];
