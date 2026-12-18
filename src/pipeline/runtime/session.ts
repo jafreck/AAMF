@@ -17,9 +17,9 @@ import {
 } from '../../util/error-policy.js';
 import type { EndSessionInput } from '../../workspace/index.js';
 import type { PipelineRecipe } from '../flow.js';
-import { LedgerCheckpointAdapter } from './checkpoint-adapter.js';
+import { pipelineCheckpoint } from './checkpoint-adapter.js';
 import type { PipelineContext } from './context.js';
-import { resolveStage2Output } from './recovery.js';
+import { acceptStageOutput, applicableStages, hydratePersistedState, resolveStage2Output } from './recovery.js';
 import {
   parseStopBoundary,
   type RuntimeRunResult,
@@ -154,14 +154,17 @@ export async function executeFlowSession(
       const { resources, session } = sessionCtx;
       await input.prepare(sessionCtx);
 
-      const flow = recipe.buildFlow(resources.ctx);
-      const checkpoint = new LedgerCheckpointAdapter<PipelineContext>({
-        ledger: resources.ledger,
-        getExpectedGeneration: () => resources.ctx.getGeneration(),
-      });
-
-      const result = await new FlowRunner<PipelineContext>().run(flow, resources.ctx, {
-        checkpoint,
+      const { ctx } = resources;
+      const stages = applicableStages(ctx, await hydratePersistedState(ctx, recipe.id));
+      const flow = recipe.buildFlow(ctx);
+      if (flow.id !== recipe.id) throw new Error(`Recipe ${recipe.id} built a flow with a different id: ${flow.id}`);
+      const result = await new FlowRunner<PipelineContext>().run(flow, ctx, {
+        checkpoint: pipelineCheckpoint(ctx, flow, stages),
+        hooks: { onEvent(event) {
+          if (event.type === 'node-complete' && event.executionId === `${flow.id}/${event.nodeId}`) {
+            acceptStageOutput(ctx, stages, event.nodeId, event.output);
+          }
+        } },
         signal,
       });
       if (result.status !== 'completed') {
@@ -177,16 +180,11 @@ export async function executeFlowSession(
       }
 
       const generation = resources.ctx.getGeneration();
-      const finalSp = resources.ledger.getSafePoint('final');
-      const hasActiveFinal = finalSp !== undefined && finalSp.generation === generation;
-      const isFullyCompleted =
-        targetBoundary.kind === 'final'
-        || hasActiveFinal;
-
-      const { stage0, stage1, stage2, stage3, stage4, stage5, planBinding } = resources.ctx;
+      const { stage0, stage1, stage2, stage3, stage4, stage5 } = stages;
+      const isFullyCompleted = targetBoundary.kind === 'final' || stage5?.stoppedAtVerified === false;
       const status = isFullyCompleted ? 'completed' : 'stopped';
       const stopReason = isFullyCompleted ? undefined : `Stopped cleanly at --until ${until}`;
-      const scaffold = resolveStage2Output(stage2, planBinding);
+      const scaffold = resolveStage2Output(stage2, ctx.planBinding);
       session.end(status, stopReason, status);
       return {
         runId,

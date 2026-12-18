@@ -93,10 +93,10 @@ async function runStage5Impl(
   const checkParityEvidence = createSourceParityEvidenceCheck(ctx, verifiedTree);
 
   const existingVerifiedSp = ctx.ledger.getSafePoint('verified');
+  const recovery = ctx.ledger.getRecovery();
   const rewoundToVerified =
-    ctx.fromSafePoint === 'verified'
-    && existingVerifiedSp !== undefined
-    && existingVerifiedSp.treeOid === verifiedTree;
+    recovery?.kind === 'rewind' && recovery.target === 'verified' && recovery.generation === generation
+    && recovery.commitOid === verifiedCommit && recovery.targetCommit === existingVerifiedSp?.commitOid;
   const alreadyAtCurrentGenVerified =
     existingVerifiedSp !== undefined
     && existingVerifiedSp.treeOid === verifiedTree
@@ -279,6 +279,5 @@ async function runStage5Impl(
 
   await runCadreFlowUnwrapped(topStage5Flow, ctx, { cancelMessage: 'Stage 5 cancelled' });
 
-  ctx.stage5 = stage5Output!;
   return stage5Output!;
 }

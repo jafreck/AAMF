@@ -188,6 +188,14 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
     project: () => projectRunState(stateDir, { openLedgerConnection: openConnection }),
     revision: () => readRunInvalidation(dbPath, openConnection),
     read,
+    discardCursor(flowId: string) {
+      const db = openConnection(dbPath, false);
+      try {
+        if (db.prepare('DELETE FROM flow_snapshots WHERE flow_id = ?').run(flowId).changes !== 1) {
+          throw new Error(`Missing cursor for ${flowId}`);
+        }
+      } finally { db.close(); }
+    },
     repo() {
       const runId = read(ledger => ledger.getRunIdentity());
       if (!runId) throw new Error('Scenario has no run identity');

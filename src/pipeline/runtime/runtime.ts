@@ -10,12 +10,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import { Logger } from '../../logging/logger.js';
 import type { MigrationSpec, ObligationRecord, SafePointRecord } from '../../spec/index.js';
 import { ensureDir, fileExists } from '../../util/fs.js';
 import {
-  type RunLedger,
   type CostSummary,
   type FailureSummary,
   type RunMetaRow,
@@ -23,18 +21,12 @@ import {
   type UnitRow,
 } from '../../workspace/index.js';
 import { readOperationalLedger } from '../../workspace/ledger/reader.js';
-import { DEFAULT_PIPELINE_RECIPE, STAGE_NODE_IDS, type PipelineRecipe } from '../flow.js';
+import { DEFAULT_PIPELINE_RECIPE, type PipelineRecipe } from '../flow.js';
 import { executeAdoptOperation, type AdoptOptions, type AdoptResult } from './adopt.js';
 import { executeExportOperation, type ExportOperationResult, type ExportOptions } from './export.js';
-import type { PipelineContext } from './context.js';
 import type { RuntimeRunResult, RuntimeRunStatus, StopBoundary } from './contracts.js';
 import { runPreflight } from './preflight.js';
-import {
-  completedStageIndexForSafePoint,
-  hydratePersistedState,
-  prepareOrdinaryResumeCheckpoint,
-  prepareRewindSource,
-} from './recovery.js';
+import { prepareRewindSource } from './recovery.js';
 import {
   finishPendingRetryCleanup,
   executeRetryOperation,
@@ -206,29 +198,8 @@ export class AamfRuntime {
             opts.fromSafePoint,
             `resume from safe point ${opts.fromSafePoint}`,
           );
-          await resources.worktreePool.cleanupOrphans();
-          this.seedRewindFlowSnapshot(resources.ledger, resources.ctx, opts.fromSafePoint);
-        } else {
-          await resources.worktreePool.cleanupOrphans();
         }
-
-        const recovery = resources.ledger.getRecovery();
-        const recoveryLimit =
-          recovery
-          && recovery.kind === 'rewind'
-          && recovery.generation === resources.ctx.getGeneration()
-          && (recovery.state !== 'done' || !resources.ledger.getFlowSnapshot(this.recipe.id))
-            ? completedStageIndexForSafePoint(recovery.target)
-            : undefined;
-        await hydratePersistedState(resources.ctx, {
-          ...(opts.fromSafePoint
-            ? { completedStageLimit: completedStageIndexForSafePoint(opts.fromSafePoint) }
-            : recoveryLimit !== undefined
-              ? { completedStageLimit: recoveryLimit }
-              : {}),
-          flowId: this.recipe.id,
-        });
-        prepareOrdinaryResumeCheckpoint(resources.ctx, this.recipe.id, opts.fromSafePoint);
+        await resources.worktreePool.cleanupOrphans();
       },
     });
   }
@@ -343,49 +314,6 @@ export class AamfRuntime {
         }
       }
     }, this.options.ledger?.openConnection);
-  }
-
-  private seedRewindFlowSnapshot(
-    ledger: RunLedger,
-    ctx: PipelineContext,
-    fromSafePoint: string,
-  ): void {
-    const completedUpTo = completedStageIndexForSafePoint(fromSafePoint);
-    const stageOrder = [
-      STAGE_NODE_IDS.stage0,
-      STAGE_NODE_IDS.stage1,
-      STAGE_NODE_IDS.stage2,
-      STAGE_NODE_IDS.stage3,
-      STAGE_NODE_IDS.stage4,
-      STAGE_NODE_IDS.stage5,
-    ];
-    const completedIds = stageOrder
-      .slice(0, completedUpTo + 1)
-      .map((id) => `${this.recipe.id}/${id}`);
-
-    const now = new Date().toISOString();
-    const saved = ledger.getStageOutputs(this.recipe.id, ctx.getGeneration());
-    const outputs = Object.fromEntries(
-      completedIds.flatMap((id) => {
-        const key = id.slice(this.recipe.id.length + 1);
-        return saved[key] === undefined ? [] : [[key, saved[key]]];
-      }),
-    );
-    const seededSnapshot: FlowCheckpointSnapshot<PipelineContext> = {
-      flowId: this.recipe.id,
-      status: 'running',
-      startedAt: now,
-      updatedAt: now,
-      completedExecutionIds: completedIds,
-      outputs,
-      executionOutputs: Object.fromEntries(
-        completedIds.flatMap((id) => {
-          const key = id.slice(this.recipe.id.length + 1);
-          return saved[key] === undefined ? [] : [[id, saved[key]]];
-        }),
-      ),
-    };
-    ledger.saveFlowSnapshot(ctx.getGeneration(), this.recipe.id, seededSnapshot);
   }
 
   private async initializeRun(resources: OpenedRuntimeResources, runId: string): Promise<void> {

@@ -274,7 +274,7 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Checkpoint>
         `Stage 2 complete: ${frozen.plan.units.length} unit(s), ${frozen.plan.tasks.length} task(s), effectiveParallelWidth=${frozen.widthReport.effectiveParallelWidth}`,
       );
 
-      const output: Stage2Checkpoint = {
+      return {
         safePointCommit: safePoint.commitOid,
         safePointTree: safePoint.treeOid,
         planId: binding.planId,
@@ -282,9 +282,6 @@ export async function runStage2(ctx: PipelineContext): Promise<Stage2Checkpoint>
         ...(cacheKey !== undefined ? { cacheKey } : {}),
         cacheSeedPromoted,
       };
-      ctx.planBinding = binding;
-      ctx.stage2 = output;
-      return output;
     },
   );
 }

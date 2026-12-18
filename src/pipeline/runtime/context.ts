@@ -14,7 +14,7 @@ import type { Logger } from '../../logging/logger.js';
 import type { AgentRole, FrozenPlan, MigrationSpec, SandboxExecutor } from '../../spec/index.js';
 import type { ObligationStore, OracleRunner } from '../../verification/index.js';
 import type { ActivePlanBinding, ExcludeMatcher, MergeQueue, RunLedger, SpanStatus, Stage2Checkpoint, WorkspaceGitRepo, WorkspaceWorktreePool } from '../../workspace/index.js';
-import type { Stage0Output, Stage1Output, Stage3Output, Stage4Output, Stage5Output, StopBoundary } from './contracts.js';
+import type { Stage0Output, Stage1Output, StopBoundary } from './contracts.js';
 import type { VerificationService } from '../../verification/workspace/gates.js';
 import type { MigrationPolicy } from '../../policy/index.js';
 import type { GitTreeContext, SignalContext } from './capabilities.js';
@@ -116,9 +116,6 @@ export interface PipelineStageState {
   stage0?: Stage0Output;
   stage1?: Stage1Output;
   stage2?: Stage2Checkpoint;
-  stage3?: Stage3Output;
-  stage4?: Stage4Output;
-  stage5?: Stage5Output;
 }
 
 export interface RunIdentity {
@@ -126,7 +123,6 @@ export interface RunIdentity {
   readonly stateDir: string;
   readonly signal?: AbortSignal;
   readonly sessionId?: string;
-  readonly fromSafePoint?: string;
   getGeneration(): number;
   getRunPlanHash(): string;
   getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;

@@ -183,12 +183,10 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     .map((t) => t.id)
     .sort();
 
-  const output: Stage3Output = {
+  return {
     integratedTasks,
     certifiedUnits: certifiedUnits.sort((a, b) => a.unitId.localeCompare(b.unitId)),
     safeCuts: ctx.ledger.listSafeCutNames(),
     ...(boundary.kind === 'unit' && boundary.unitId ? { stoppedAtUnit: boundary.unitId } : {}),
   };
-  ctx.stage3 = output;
-  return output;
 }

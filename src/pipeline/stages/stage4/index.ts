@@ -275,6 +275,5 @@ async function runStage4Impl(
   }
 
   ctx.ledger.deleteFlowSnapshot(generation, STAGE4_FLOW_ID);
-  ctx.stage4 = stage4Output;
   return stage4Output;
 }

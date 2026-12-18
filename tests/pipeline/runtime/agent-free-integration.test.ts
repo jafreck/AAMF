@@ -4,9 +4,11 @@ import { Socket } from 'node:net';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { defineFlow, step } from '@cadre-dev/framework/flow';
 import { createMigrationFixture, sourceMcp, writeFixture } from '../../helpers/migration-fixture.js';
 import { barrier } from '../../helpers/scripted-migration-io.js';
-import { DEFAULT_FLOW_ID, STAGE_NODE_IDS } from '../../../src/pipeline/flow.js';
+import { createDefaultMigrationFlow, DEFAULT_FLOW_ID, STAGE_NODE_IDS, type PipelineRecipe } from '../../../src/pipeline/flow.js';
+import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import { deferredTaskAuditPaths, uncoveredDeferredAuditPaths } from '../../../src/pipeline/stages/stage3/deferred-audit.js';
 
 type Harness = Awaited<ReturnType<typeof createMemoryMigrationHarness<Awaited<ReturnType<typeof createMigrationFixture>>>>>;
@@ -457,6 +459,89 @@ describe('agent-free production migration', () => {
     h.assertComplete();
   });
 
+  it('advances past unit and verified boundaries after losing each top-level cursor', async () => {
+    const h = await setup();
+    installGoodResponses(h);
+    const first = await h.runtime().run({ until: 'unit:core' });
+    expect(first.stage3?.stoppedAtUnit).toBe('core');
+    h.discardCursor(DEFAULT_FLOW_ID);
+    const verified = await h.runtime().resume({ until: 'verified' });
+    expect(verified.stage3?.stoppedAtUnit).toBeUndefined();
+    expect(verified.stage5?.stoppedAtVerified).toBe(true);
+    expect(verified.stage2).toEqual(first.stage2);
+    h.discardCursor(DEFAULT_FLOW_ID);
+    const final = await h.runtime().resume();
+    expect(final).toMatchObject({ status: 'completed', stage5: { stoppedAtVerified: false } });
+    expect(final.stage5?.verifiedCommit).toBe(verified.stage5?.verifiedCommit);
+    expect(h.read(ledger => ledger.getSafePoint('final')?.commitOid)).toBe(final.stage5?.finalCommit);
+    h.discardCursor(DEFAULT_FLOW_ID);
+    await expect(h.runtime().resume()).resolves.toEqual(final);
+    await expect(h.runtime().resume({ fromSafePoint: 'final' })).resolves.toMatchObject({
+      status: 'completed', generation: 1, stage5: final.stage5,
+    });
+    h.assertComplete();
+  });
+
+  it('does not replay verification or finalization after stopping at a narrower boundary', async () => {
+    const h = await setup();
+    installGoodResponses(h);
+    const initial = await h.runtime().run();
+    expect((await h.runtime().resume({ until: 'plan' })).status).toBe('completed');
+    const cursor = h.read(ledger => ledger.getFlowSnapshot(DEFAULT_FLOW_ID)?.snapshot);
+    expect(cursor).toMatchObject({ completedExecutionIds: [
+      `${DEFAULT_FLOW_ID}/${STAGE_NODE_IDS.stage0}`, `${DEFAULT_FLOW_ID}/${STAGE_NODE_IDS.stage1}`,
+    ] });
+    expect(await h.runtime().resume()).toEqual(initial);
+    h.assertComplete();
+  });
+
+  it('combines restored stage inputs with a custom recipe continuation', async () => {
+    const h = await setup();
+    let probes = 0;
+    let interrupted = false;
+    const recipe: PipelineRecipe = {
+      id: 'custom-index', description: 'custom probe',
+      buildFlow: ctx => defineFlow<PipelineContext>('custom-index', [
+        createDefaultMigrationFlow(ctx).nodes[0]!,
+        step<PipelineContext>({
+          id: 'probe', dependsOn: [STAGE_NODE_IDS.stage0],
+          run: async exec => {
+            exec.setCheckpointMetadata('probe', ++probes);
+            return 'observed';
+          },
+        }),
+        step<PipelineContext>({
+          id: 'inspect', dependsOn: ['probe'],
+          run: async exec => {
+            if (!interrupted) { interrupted = true; throw new Error('inspect interrupted'); }
+            expect(exec.context.stage0).toBeDefined();
+            expect(exec.getStepOutput(STAGE_NODE_IDS.stage0)).toEqual(exec.context.stage0);
+            expect(exec.getExecutionOutput(`custom-index/${STAGE_NODE_IDS.stage0}`)).toEqual(exec.context.stage0);
+            expect(exec.getStepOutput('probe')).toBe('observed');
+            expect(exec.getCheckpointMetadata('probe')).toBe(1);
+          },
+        }),
+      ]),
+    };
+    await expect(h.runtime({ recipe }).run()).rejects.toThrow('inspect interrupted');
+    await expect(h.runtime({ recipe }).resume()).resolves.toMatchObject({ status: 'completed' });
+    expect(probes).toBe(1);
+    h.assertComplete();
+  });
+
+  it('resumes the current generation after cursor loss beyond the last rewind boundary', async () => {
+    const h = await setup();
+    installGoodResponses(h);
+    await h.runtime().run({ until: 'skeleton' });
+    const oracle = await h.runtime().resume({ fromSafePoint: 'skeleton', until: 'oracle' });
+    expect(oracle.generation).toBe(1);
+    h.discardCursor(DEFAULT_FLOW_ID);
+    const final = await h.runtime().resume();
+    expect(final).toMatchObject({ generation: 1, status: 'completed', stage4: oracle.stage4 });
+    expect(h.read(ledger => ledger.listSpans().filter(span => span.kind === 'stage' && span.stage === 4))).toHaveLength(1);
+    h.assertComplete();
+  });
+
   it('resumes a finalization rollback, then verifies and publishes real E2E and docs edits', async () => {
     const h = await setup();
     h.architect();
@@ -500,6 +585,19 @@ describe('agent-free production migration', () => {
     await expect(h.runtime().resume({ until: 'skeleton' })).resolves.toMatchObject({ status: 'stopped', generation: 1 });
     expect(h.read(ledger => ledger.getRecovery())).toMatchObject({ state: 'done' });
     expect(h.script.agentCalls.map(call => call.role)).toEqual(['architect']);
+    h.assertComplete();
+  });
+
+  it('continues an interrupted verified rewind without relying on a repeated CLI flag', async () => {
+    const h = await setup();
+    installGoodResponses(h);
+    await h.runtime().run({ until: 'verified' });
+    const prior = h.script.agentCalls.length;
+    h.fault.git = { afterFence: () => { throw new Error('interrupted verified rewind'); } };
+    await expect(h.runtime().resume({ fromSafePoint: 'verified' })).rejects.toThrow('interrupted verified rewind');
+    h.fault.git = undefined;
+    await expect(h.runtime().resume()).resolves.toMatchObject({ generation: 1, status: 'completed' });
+    expect(h.script.agentCalls.slice(prior).map(call => call.role)).toEqual(['e2e-tester', 'doc-writer']);
     h.assertComplete();
   });
 

@@ -7,6 +7,7 @@ import { stringifyStructuredFacts } from './structured-json.js';
  */
 
 import { isDeepStrictEqual } from 'node:util';
+import { retainedStages, STAGE_KEYS, STAGE_NODE_IDS } from '../../spec/stage-ids.js';
 import { getSafePointRow, getTaskRow, getUnitRow, readRunMetaRow, recordSafePointOp, recordUnitCertificateOp, retainCertificateSet, upsertTaskOp, upsertUnitOp } from './entities.js';
 import { HEAD_PIN_HOLDER, isObjectPinnedRow, recordUnitVersionOp, releaseGenerationObjectsOp, retainObjectsOp } from './objects.js';
 import type { LedgerSql } from './sql.js';
@@ -215,19 +216,7 @@ export function fenceRecoveryOp(db: LedgerSql, meta: RunMetaRow, id: string): Re
   const existing = getRecoveryRow(db);
   if (!existing || existing.id !== id) throw new Error(`Recovery intent not found: ${id}`);
   if (existing.state !== 'pending') return existing;
-  const preservedStages = existing.kind === 'retry'
-    ? ['stage0', 'stage1', 'stage2']
-    : existing.target === 'init'
-      ? ['stage0']
-      : existing.target === 'plan'
-        ? ['stage0', 'stage1']
-        : existing.target === 'skeleton' || existing.target.startsWith('cut-')
-          ? ['stage0', 'stage1', 'stage2']
-          : existing.target === 'oracle' || existing.target === 'verified'
-            ? ['stage0', 'stage1', 'stage2', 'stage3', 'stage4']
-            : existing.target === 'final'
-              ? ['stage0', 'stage1', 'stage2', 'stage3', 'stage4', 'stage5']
-              : ['stage0', 'stage1', 'stage2'];
+  const preservedStages = retainedStages(existing.kind === 'retry' ? 'skeleton' : existing.target);
   const generation = bumpGenerationOp(db, meta, existing.oldTip, {
     preservedUnitCerts: existing.preservedUnitCerts,
     preservedTaskIds: new Set(existing.preservedTasks.map((t) => t.taskId)),
@@ -479,8 +468,8 @@ export function bumpGenerationOp(
   releaseGenerationObjectsOp(db);
   db.prepare('DELETE FROM flow_snapshots').run();
   db.prepare('DELETE FROM unit_wip').run();
-  const stages = ['stage0', 'stage1', 'stage2', 'stage3', 'stage4', 'stage5'];
-  const lastPreservedStage = stages.findLastIndex(stage => options?.preservedStages?.includes(stage));
+  const stages = STAGE_KEYS.filter(stage => options?.preservedStages?.includes(stage));
+  const lastPreservedStage = STAGE_KEYS.findLastIndex(stage => stages.includes(stage));
   db.prepare(`UPDATE run_control SET current_stage = ?,
     active_plan_id = CASE WHEN ? THEN active_plan_id ELSE NULL END,
     proposal_json = CASE WHEN ? THEN proposal_json ELSE NULL END WHERE singleton = 1`)
@@ -502,10 +491,10 @@ export function bumpGenerationOp(
       if (activate.run(id).changes !== 1) throw new Error(`Unknown retained safe-point receipt ${id}`);
     }
   }
-  if (options?.preservedStages?.length) {
+  if (stages.length) {
     db.prepare(
-      'DELETE FROM stage_outputs WHERE NOT (' + options.preservedStages.map(() => 'stage_id LIKE ?').join(' OR ') + ')',
-    ).run(...options.preservedStages.map((stage) => `${stage}-%`));
+      `DELETE FROM stage_outputs WHERE generation <> ? OR stage_id NOT IN (${stages.map(() => '?').join(', ')})`,
+    ).run(meta.generation, ...stages.map(stage => STAGE_NODE_IDS[stage]));
     db.prepare('UPDATE stage_outputs SET generation = ?').run(nextGeneration);
   } else {
     db.prepare('DELETE FROM stage_outputs').run();

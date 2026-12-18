@@ -306,7 +306,6 @@ export async function openRuntimeResources(
       signal: input.signal,
       taskGuidanceOverrides: input.taskGuidanceOverrides,
       sessionId: input.sessionId,
-      ...(input.fromSafePoint !== undefined ? { fromSafePoint: input.fromSafePoint } : {}),
       startSpan,
       endSpan,
       withSpan,

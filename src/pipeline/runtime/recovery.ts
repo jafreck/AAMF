@@ -1,17 +1,16 @@
 import { join } from 'node:path';
 import type { z } from 'zod';
-import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
-import { STAGE_NODE_IDS } from '../../spec/stage-ids.js';
+import { retainedStages, STAGE_KEYS, STAGE_NODE_IDS, type StageKey } from '../../spec/stage-ids.js';
 import { hasColdCertificationOnTree } from '../convergence/helpers.js';
 import { SourceIndexService } from '../../analysis/index.js';
 import { resolveSourceAssignment } from '../../analysis/source-assignment.js';
 import { fileExists } from '../../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../../verification/index.js';
-import { FlowSnapshotPayloadSchema, SandboxService, Stage2CheckpointSchema, type ActivePlanBinding, type Stage2Checkpoint } from '../../workspace/index.js';
+import { SandboxService, Stage2CheckpointSchema, type ActivePlanBinding, type Stage2Checkpoint } from '../../workspace/index.js';
 import type { PipelineContext } from './context.js';
 import {
   Stage0OutputSchema, Stage1OutputSchema, type Stage2Output,
-  Stage3OutputSchema, Stage4OutputSchema, Stage5OutputSchema,
+  Stage3OutputSchema, Stage4OutputSchema, Stage5OutputSchema, parseStopBoundary,
 } from './contracts.js';
 
 export class RecoveryValidationError extends Error {
@@ -24,79 +23,29 @@ export class RecoveryValidationError extends Error {
   }
 }
 
-export interface HydratePersistedStateOptions {
-  readonly flowId?: string;
-  readonly completedStageLimit?: number;
+const schemas = {
+  stage0: Stage0OutputSchema, stage1: Stage1OutputSchema, stage2: Stage2CheckpointSchema,
+  stage3: Stage3OutputSchema, stage4: Stage4OutputSchema, stage5: Stage5OutputSchema,
+};
+export type StageOutputs = { [K in StageKey]?: z.infer<typeof schemas[K]> };
+
+function decodeStage(stages: StageOutputs, key: StageKey, value: unknown): void {
+  const checked = schemas[key].safeParse(value);
+  if (!checked.success) {
+    throw new RecoveryValidationError(`stage_outputs.${STAGE_NODE_IDS[key]}`, checked.error.message, { cause: checked.error });
+  }
+  Object.assign(stages, { [key]: checked.data });
 }
 
-const withinStageLimit = (limit: number | undefined, stage: number): boolean => limit === undefined || limit >= stage;
-
-function validateValue<T>(value: unknown, schema: z.ZodType<T>, artifact: string): T {
-  const checked = schema.safeParse(value);
-  if (!checked.success) throw new RecoveryValidationError(artifact, checked.error.message, { cause: checked.error });
-  return checked.data;
+function readStages(ctx: PipelineContext, flowId: string, keys = STAGE_KEYS): StageOutputs {
+  const rows = ctx.ledger.getStageOutputs(flowId, ctx.getGeneration());
+  const stages: StageOutputs = {};
+  for (const key of keys) {
+    const value = rows[STAGE_NODE_IDS[key]];
+    if (value !== undefined) decodeStage(stages, key, value);
+  }
+  return stages;
 }
-
-// ─── Phase 1: Read ───────────────────────────────────────────────────────────
-
-async function readPersistedRecoveryInputs(
-  ctx: PipelineContext,
-  options?: HydratePersistedStateOptions,
-) {
-  const limit = options?.completedStageLimit;
-  const oracleDir = join(ctx.stateDir, 'oracle-baseline');
-  const readStage2 = withinStageLimit(limit, 2);
-  const hasOracleBaseline = await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME));
-  const durableStageOutputs = options?.flowId
-    ? ctx.ledger.getStageOutputs(options.flowId, ctx.getGeneration())
-    : {};
-
-  return {
-    limit, oracleDir, hasOracleBaseline,
-    durableStageOutputs,
-    planBinding: readStage2 ? ctx.ledger.getActivePlanBinding() : undefined,
-    safePoints: {
-      init: ctx.ledger.getSafePoint('init'),
-      plan: ctx.ledger.getSafePoint('plan'),
-      skeleton: ctx.ledger.getSafePoint('skeleton'),
-    },
-  };
-}
-
-// ─── Phase 2: Validate ───────────────────────────────────────────────────────
-
-function validateStageOutput<T>(
-  outputs: Record<string, unknown>,
-  stageIndex: number,
-  nodeId: string,
-  schema: z.ZodType<T>,
-  limit: number | undefined,
-): T | undefined {
-  if (!withinStageLimit(limit, stageIndex)) return undefined;
-  const raw = outputs[nodeId];
-  return raw !== undefined ? validateValue(raw, schema, `stage_outputs.${nodeId}`) : undefined;
-}
-
-function validatePersistedRecoveryInputs(raw: Awaited<ReturnType<typeof readPersistedRecoveryInputs>>) {
-  const { limit, durableStageOutputs } = raw;
-  return {
-    limit,
-    oracleDir: raw.oracleDir,
-    hasOracleBaseline: raw.hasOracleBaseline,
-    stages: {
-      stage0: validateStageOutput(durableStageOutputs, 0, STAGE_NODE_IDS.stage0, Stage0OutputSchema, limit),
-      stage1: validateStageOutput(durableStageOutputs, 1, STAGE_NODE_IDS.stage1, Stage1OutputSchema, limit),
-      stage2: validateStageOutput(durableStageOutputs, 2, STAGE_NODE_IDS.stage2, Stage2CheckpointSchema, limit),
-      stage3: validateStageOutput(durableStageOutputs, 3, STAGE_NODE_IDS.stage3, Stage3OutputSchema, limit),
-      stage4: validateStageOutput(durableStageOutputs, 4, STAGE_NODE_IDS.stage4, Stage4OutputSchema, limit),
-      stage5: validateStageOutput(durableStageOutputs, 5, STAGE_NODE_IDS.stage5, Stage5OutputSchema, limit),
-    },
-    planBinding: raw.planBinding,
-    safePoints: raw.safePoints,
-  };
-}
-
-// ─── Phase 3: Reconcile Authority ────────────────────────────────────────────
 
 const RESTART_GUIDANCE = 'Resume cannot combine planning from one source with another; restore the pinned source '
   + 'or start a new run in a fresh state directory to re-plan against the current source.';
@@ -150,31 +99,40 @@ async function loadPinnedSource(ctx: PipelineContext, stage0?: string, binding?:
 
 /** Check the pins surviving this rewind while the old generation is still intact. */
 export async function prepareRewindSource(ctx: PipelineContext, flowId: string, target: string): Promise<void> {
-  const limit = completedStageIndexForSafePoint(target);
-  const outputs = ctx.ledger.getStageOutputs(flowId, ctx.getGeneration());
-  const stage0 = validateStageOutput(outputs, 0, STAGE_NODE_IDS.stage0, Stage0OutputSchema, limit);
-  const binding = limit >= 2 ? ctx.ledger.getActivePlanBinding() : undefined;
+  const retained = retainedStages(target);
+  const { stage0, stage2 } = readStages(ctx, flowId, retained);
+  const binding = retained.includes('stage2') ? ctx.ledger.getActivePlanBinding() : undefined;
+  resolveStage2Output(stage2, binding);
   if (stage0 || binding) await loadPinnedSource(ctx, stage0?.fingerprint, binding);
 }
 
-async function reconcilePersistedRecoveryState(
-  ctx: PipelineContext,
-  validated: ReturnType<typeof validatePersistedRecoveryInputs>,
-): Promise<void> {
-  const { stages, safePoints, planBinding } = validated;
+/** Only the planning stages supply inputs to later stages. */
+function projectInputs(ctx: PipelineContext, { stage0, stage1, stage2 }: StageOutputs): void {
+  const planBinding = ctx.ledger.getActivePlanBinding();
+  resolveStage2Output(stage2, planBinding);
+  Object.assign(ctx, { stage0, stage1, stage2, planBinding });
+}
 
-  resolveStage2Output(stages.stage2, planBinding);
-  Object.assign(ctx, stages, { planBinding });
+export function acceptStageOutput(ctx: PipelineContext, stages: StageOutputs, nodeId: string, output: unknown): void {
+  const key = STAGE_KEYS.find(stage => STAGE_NODE_IDS[stage] === nodeId);
+  if (!key) return;
+  decodeStage(stages, key, output);
+  if (key === 'stage0' || key === 'stage1' || key === 'stage2') projectInputs(ctx, stages);
+}
 
-  if (validated.hasOracleBaseline) {
-    ctx.oracleBaselineDir = validated.oracleDir;
-    if (ctx.sandbox instanceof SandboxService) ctx.sandbox.freezeOracleBaseline(validated.oracleDir);
+export async function hydratePersistedState(ctx: PipelineContext, flowId: string): Promise<StageOutputs> {
+  const stages = readStages(ctx, flowId);
+  projectInputs(ctx, stages);
+  const oracleDir = join(ctx.stateDir, 'oracle-baseline');
+  if (await fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME))) {
+    ctx.oracleBaselineDir = oracleDir;
+    if (ctx.sandbox instanceof SandboxService) ctx.sandbox.freezeOracleBaseline(oracleDir);
   }
 
-  if (safePoints.init || ctx.stage0 || ctx.stage1 || ctx.frozenPlan) {
-    const sourceIndex = await loadPinnedSource(ctx, ctx.stage0?.fingerprint, planBinding);
+  if (ctx.ledger.getSafePoint('init') || ctx.stage0 || ctx.stage1 || ctx.frozenPlan) {
+    const sourceIndex = await loadPinnedSource(ctx, ctx.stage0?.fingerprint, ctx.planBinding);
     if (ctx.spec.oracle.captureCommand || ctx.oracleBaselineDir) {
-      const integrity = await verifyBaselineIntegrity(validated.oracleDir, {
+      const integrity = await verifyBaselineIntegrity(oracleDir, {
         sourceRoot: ctx.spec.source.path,
         sourceFingerprint: sourceIndex.fingerprint,
       });
@@ -189,104 +147,45 @@ async function reconcilePersistedRecoveryState(
       }
     }
   }
-
+  return stages;
 }
 
-/** Single authoritative recovery pipeline: `Read → Validate → Reconcile`. */
-export async function hydratePersistedState(
-  ctx: PipelineContext,
-  options?: HydratePersistedStateOptions,
-): Promise<void> {
-  const raw = await readPersistedRecoveryInputs(ctx, options);
-  const validated = validatePersistedRecoveryInputs(raw);
-  await reconcilePersistedRecoveryState(ctx, validated);
-}
-
-export function stageIndexForSafePoint(name: string): number {
-  if (name === 'init') return 0;
-  if (name === 'plan') return 1;
-  if (name === 'skeleton') return 2;
-  if (name.startsWith('cut-')) return 3;
-  if (name === 'oracle' || name === 'verified') return 4;
-  if (name === 'final') return 5;
-  return 2;
-}
-
-export function completedStageIndexForSafePoint(name: string): number {
-  return name.startsWith('cut-') ? 2 : stageIndexForSafePoint(name);
-}
-
-// ─── Phase 5: Resume Checkpoint ──────────────────────────────────────────────
-
-/** Reopen incomplete stages from an ordinary resume without discarding verified work. */
-export function prepareOrdinaryResumeCheckpoint(
-  ctx: PipelineContext,
-  flowId: string,
-  fromSafePoint?: string,
-): void {
-  if (fromSafePoint) return;
-
-  const generation = ctx.getGeneration();
-  const existingSnap = ctx.ledger.getFlowSnapshot(flowId);
-  if (!existingSnap) {
-    const candidates: readonly (readonly [string, unknown])[] = [
-      [STAGE_NODE_IDS.stage0, ctx.stage0],
-      [STAGE_NODE_IDS.stage1, ctx.stage1],
-      [STAGE_NODE_IDS.stage2, ctx.stage2],
-      [STAGE_NODE_IDS.stage3, ctx.stage3],
-      [STAGE_NODE_IDS.stage4, ctx.stage4],
-      [STAGE_NODE_IDS.stage5, ctx.stage5],
-    ];
-    const stageEntries = candidates.filter((entry): entry is readonly [string, unknown] => entry[1] !== undefined);
-    if (stageEntries.length === 0) return;
-
-    const now = new Date().toISOString();
-    ctx.ledger.saveFlowSnapshot(generation, flowId, {
-      flowId,
-      status: 'running',
-      startedAt: now,
-      updatedAt: now,
-      completedExecutionIds: stageEntries.map(([id]) => `${flowId}/${id}`),
-      outputs: Object.fromEntries(stageEntries),
-      executionOutputs: Object.fromEntries(stageEntries.map(([id, output]) => [`${flowId}/${id}`, output])),
-    });
-    return;
+/** A partial output completes only its requested boundary, never a larger one. */
+export function applicableStages(ctx: PipelineContext, stages: StageOutputs): StageOutputs {
+  const { stage0, stage1, stage2, stage3, stage4, stage5 } = stages;
+  const planning = { stage0, stage1, stage2 };
+  const boundary = parseStopBoundary(ctx.until);
+  if (stage3) {
+    const plan = ctx.frozenPlan;
+    const target = boundary.unitId;
+    if (!plan || (target && !plan.units.some(unit => unit.id === target))
+      || (stage3.stoppedAtUnit && stage3.stoppedAtUnit !== target)) return planning;
+    const generation = ctx.getGeneration();
+    const certified = new Set(stage3.certifiedUnits.map(cert => cert.unitId));
+    if ((target && !certified.has(target)) || !plan.units.every(unit => {
+      if (!certified.has(unit.id)) return stage3.stoppedAtUnit !== undefined;
+      const row = ctx.ledger.getUnit(unit.id);
+      return row?.generation === generation && row.cert && (row.status === 'certified' || row.status === 'provisional')
+        && unit.dependsOn.every(dep => certified.has(dep));
+    })) return planning;
   }
-
-  const snap = FlowSnapshotPayloadSchema.parse(existingSnap.snapshot) as FlowCheckpointSnapshot<PipelineContext> & { error?: unknown };
-  const originalIds = Array.isArray(snap.completedExecutionIds) ? snap.completedExecutionIds : [];
-  let updatedIds = [...originalIds];
-
-  const allUnitsCertified =
-    ctx.frozenPlan !== undefined
-    && ctx.frozenPlan.units.every((u) => ctx.ledger.getUnit(u.id)?.cert !== undefined);
-  if (!allUnitsCertified) {
-    updatedIds = updatedIds.filter(
-      (id) => !id.endsWith(`/${STAGE_NODE_IDS.stage3}`) && !id.endsWith(`/${STAGE_NODE_IDS.stage4}`) && !id.endsWith(`/${STAGE_NODE_IDS.stage5}`),
-    );
+  const built = { ...planning, stage3 };
+  if (stage4) {
+    const oracle = ctx.ledger.getSafePoint('oracle');
+    if (!oracle || stage4.oracleCommit !== oracle.commitOid || stage4.oracleTree !== oracle.treeOid
+      || !hasColdCertificationOnTree(ctx, oracle.generation, oracle.treeOid)) return built;
   }
-
-  const oracleSp = ctx.ledger.getSafePoint('oracle');
-  if (!oracleSp || !hasColdCertificationOnTree(ctx, oracleSp.generation, oracleSp.treeOid)) {
-    updatedIds = updatedIds.filter(
-      (id) => !id.endsWith(`/${STAGE_NODE_IDS.stage4}`) && !id.endsWith(`/${STAGE_NODE_IDS.stage5}`),
-    );
+  const converged = { ...built, stage4 };
+  if (!stage5 || (stage5.stoppedAtVerified && boundary.kind !== 'verified')) return converged;
+  const point = ctx.ledger.getSafePoint(stage5.stoppedAtVerified ? 'verified' : 'final');
+  if (!point || stage5.finalCommit !== point.commitOid || stage5.finalTree !== point.treeOid
+    || !hasColdCertificationOnTree(ctx, point.generation, point.treeOid)) return converged;
+  const head = ctx.ledger.getHead();
+  if (point.generation !== ctx.getGeneration() || point.commitOid !== head) {
+    // A fenced rewind appends a new head without rewriting the retained receipt.
+    const recovery = ctx.ledger.getRecovery();
+    if (recovery?.kind !== 'rewind' || recovery.generation !== ctx.getGeneration() || recovery.target !== 'final'
+      || recovery.targetCommit !== point.commitOid || recovery.commitOid !== head) return converged;
   }
-
-  const finalSp = ctx.ledger.getSafePoint('final');
-  const hasActiveFinal =
-    finalSp !== undefined && finalSp.generation === generation && hasColdCertificationOnTree(ctx, generation, finalSp.treeOid);
-  if (!hasActiveFinal) {
-    updatedIds = updatedIds.filter((id) => !id.endsWith(`/${STAGE_NODE_IDS.stage5}`));
-  }
-
-  if (updatedIds.length !== originalIds.length || snap.status !== 'running') {
-    const { error: _staleError, ...restSnap } = snap;
-    ctx.ledger.saveFlowSnapshot(generation, flowId, {
-      ...restSnap,
-      status: 'running',
-      updatedAt: new Date().toISOString(),
-      completedExecutionIds: updatedIds,
-    });
-  }
+  return stages;
 }

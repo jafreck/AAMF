@@ -153,6 +153,11 @@ describe('runtime state recovery', () => {
       expect(invocations).toBe(1);
       expect(observed).toContain('persisted-cache');
 
+      db.prepare(`UPDATE flow_snapshots SET snapshot_json = json_set(snapshot_json,
+        '$.completedExecutionIds', json('[]'), '$.status', 'failed')`).run();
+      expect((await runtime.resume()).stage2).toEqual(first.stage2);
+      expect(invocations).toBe(1);
+
       const ledger = new RunLedger(dbPath);
       try {
         ledger.startSession({ sessionId: 'replace', generation: 0, command: 'resume', hostname: 'test', pid: process.pid });
