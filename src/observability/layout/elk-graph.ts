@@ -8,10 +8,8 @@
 import ELKModule, {
   type ELK,
   type ElkEdgeSection,
-  type ElkExtendedEdge,
   type ElkNode,
 } from "elkjs";
-import type { TaskProgressEntry, UnitProgressEntry } from "../progress-types.js";
 import {
   CORNER_RADIUS,
   GROUP_HEADER_HEIGHT,
@@ -21,17 +19,12 @@ import {
   cmp,
   roundCoord,
   type BoxGeometry,
-  type CachedFlatGeometry,
-  type CachedTaskGeometry,
   type DirectEdgeRef,
   type EdgeGeometry,
-  type EdgeVisualState,
   type ElkSpacing,
+  type LayoutDimensions,
   type LayoutGeometryConfig,
   type NodeCoord,
-  type RoutedEdge,
-  type TaskVisualState,
-  type UnitVisualState,
 } from "./types.js";
 
 const ElkCtor =
@@ -45,120 +38,121 @@ export function getLayoutComputationCount(): number {
   return layoutComputations;
 }
 
-const taskGeometryCache = new Map<string, CachedTaskGeometry>();
-const flatGeometryCache = new Map<string, CachedFlatGeometry>();
-
-function setCached<T>(cache: Map<string, T>, key: string, value: T): void {
-  if (cache.size >= MAX_GEOMETRY_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(key, value);
+export interface LayoutVertex {
+  readonly dependsOn: readonly string[];
+  readonly children?: ReadonlyMap<string, LayoutVertex>;
 }
 
+interface Geometry {
+  readonly dimensions: LayoutDimensions;
+  readonly nodes: Map<string, NodeCoord>;
+  readonly groups: Map<string, BoxGeometry>;
+  readonly edges: (DirectEdgeRef & EdgeGeometry & { kind: 'unit' | 'task' })[];
+}
 
-export function buildCleanGraphDeps<T>(
-  items: readonly T[],
-  getId: (item: T) => string,
-  getDeps: (item: T) => readonly string[],
-): {
-  readonly depsById: Map<string, string[]>;
-  readonly dependentsById: Map<string, string[]>;
-} {
-  const idSet = new Set(items.map(getId));
+const geometryCache = new Map<string, Geometry>();
+
+interface Vertex {
+  readonly id: string;
+  readonly deps: string[];
+  readonly children?: Vertex[];
+}
+
+// Only geometry inputs enter the cache. Cross-unit dependencies are routed
+// at the parent layer, not inside the individual units.
+function topology(vertices: ReadonlyMap<string, LayoutVertex>): Vertex[] {
+  return [...vertices.keys()].sort(cmp).map(id => {
+    const { dependsOn, children } = vertices.get(id)!;
+    return {
+      id,
+      deps: dependsOn.filter(dep => vertices.has(dep)),
+      children: children && topology(children),
+    };
+  });
+}
+
+interface Layer {
+  readonly graph: ElkNode;
+  readonly groups: Map<string, Layer>;
+  readonly columns: Map<string, number>;
+  readonly columnCount: number;
+  readonly edges: DirectEdgeRef[];
+}
+
+function planLayer(
+  id: string,
+  vertices: Vertex[],
+  cfg: LayoutGeometryConfig,
+  spacing: ElkSpacing,
+): Layer {
+  const groups = new Map<string, Layer>();
   const depsById = new Map<string, string[]>();
-  const dependentsById = new Map<string, string[]>(items.map((item) => [getId(item), []]));
-  for (const item of items) {
-    const id = getId(item);
-    const cleanDeps = [...new Set(getDeps(item).filter((d) => d !== id && idSet.has(d)))].sort(cmp);
-    depsById.set(id, cleanDeps);
-    for (const dep of cleanDeps) dependentsById.get(dep)!.push(id);
+  for (const vertex of vertices) {
+    depsById.set(vertex.id, vertex.deps);
+    if (vertex.children) groups.set(vertex.id, planLayer(`unit:${vertex.id}`, vertex.children, cfg, spacing));
   }
-  for (const list of dependentsById.values()) list.sort(cmp);
-  return { depsById, dependentsById };
-}
 
-
-function computeTransitiveEdges(
-  ids: readonly string[],
-  depsById: ReadonlyMap<string, readonly string[]>,
-): ReadonlySet<string> {
+  // The same DAG walk supplies both transitive reduction and longest-path
+  // columns. Reserve the widest child graph at each parent column.
   const ancestors = new Map<string, Set<string>>();
-  const visiting = new Set<string>();
-  const getAncestors = (id: string): Set<string> => {
-    const cached = ancestors.get(id);
-    if (cached) return cached;
-    if (visiting.has(id)) return new Set();
-    visiting.add(id);
-    const set = new Set<string>();
-    for (const dep of depsById.get(id) ?? []) {
-      set.add(dep);
-      for (const anc of getAncestors(dep)) set.add(anc);
+  const columns = new Map<string, number>();
+  const widths: number[] = [];
+  const visit = (key: string): void => {
+    if (columns.has(key)) return;
+    columns.set(key, 0);
+    const seen = new Set<string>();
+    let column = 0;
+    for (const dep of depsById.get(key)!) {
+      visit(dep);
+      seen.add(dep);
+      for (const ancestor of ancestors.get(dep) ?? []) seen.add(ancestor);
+      column = Math.max(column, columns.get(dep)! + 1);
     }
-    visiting.delete(id);
-    ancestors.set(id, set);
-    return set;
+    ancestors.set(key, seen);
+    columns.set(key, column);
+    widths[column] = Math.max(widths[column] ?? 1, groups.get(key)?.columnCount ?? 1);
   };
+  for (const vertex of vertices) visit(vertex.id);
 
-  for (const id of ids) getAncestors(id);
-
-  const transitive = new Set<string>();
-  for (const id of ids) {
-    const deps = depsById.get(id) ?? [];
-    for (const depId of deps) {
-      if (deps.some((other) => other !== depId && ancestors.get(other)?.has(depId))) {
-        transitive.add(`${depId}->${id}`);
-      }
-    }
-  }
-  return transitive;
-}
-
-function extractDirectEdges(
-  ids: readonly string[],
-  depsById: ReadonlyMap<string, readonly string[]>,
-  idPrefix = '',
-): DirectEdgeRef[] {
-  const transitive = computeTransitiveEdges(ids, depsById);
+  let columnCount = 0;
+  const offsets = Array.from(widths, width => {
+    const offset = columnCount;
+    columnCount += width ?? 1;
+    return offset;
+  });
+  const prefix = groups.size ? 'unit:' : '';
   const edges: DirectEdgeRef[] = [];
-  for (const id of ids) {
-    for (const dep of depsById.get(id) ?? []) {
-      const key = `${dep}->${id}`;
-      if (!transitive.has(key)) {
-        edges.push({ id: `${idPrefix}${key}`, from: dep, to: id });
+  for (const { id: to, deps } of vertices) {
+    columns.set(to, offsets[columns.get(to)!]!);
+    for (const from of deps) {
+      if (!deps.some(other => other !== from && ancestors.get(other)!.has(from))) {
+        edges.push({ id: `${prefix}${from}->${to}`, from, to });
       }
     }
   }
-  return edges;
-}
 
-
-export function computeLongestPathColumns(
-  ids: readonly string[],
-  depsById: ReadonlyMap<string, readonly string[]>,
-): { readonly columnById: ReadonlyMap<string, number>; readonly columnCount: number } {
-  const columnById = new Map<string, number>();
-  const visiting = new Set<string>();
-
-  const assign = (id: string): number => {
-    const existing = columnById.get(id);
-    if (existing !== undefined) return existing;
-    if (visiting.has(id)) return 0;
-    visiting.add(id);
-    let col = 0;
-    for (const dep of depsById.get(id) ?? []) {
-      col = Math.max(col, assign(dep) + 1);
-    }
-    visiting.delete(id);
-    columnById.set(id, col);
-    return col;
+  const layoutOptions = groups.size
+    ? buildElkLayeredOptions({
+        padTop: cfg.paddingY,
+        padX: cfg.paddingX,
+        spacing: { betweenLayers: 96, nodeNode: 44, edgeNode: 24, edgeEdge: 14 },
+        extra: {
+          'elk.layered.spacing.edgeNodeBetweenLayers': '26',
+          'elk.layered.spacing.edgeEdgeBetweenLayers': '14',
+          'elk.layered.mergeEdges': 'false',
+        },
+      })
+    : buildElkLayeredOptions(id === 'root'
+        ? { padTop: cfg.paddingY, padX: cfg.paddingX, spacing }
+        : { padTop: GROUP_HEADER_HEIGHT + GROUP_PAD_Y, padX: GROUP_PAD_X, padBottom: GROUP_PAD_Y, spacing });
+  const graph: ElkNode = {
+    id,
+    layoutOptions,
+    children: vertices.map(v => groups.get(v.id)?.graph ?? { id: v.id, width: cfg.nodeWidth, height: cfg.nodeHeight }),
+    edges: edges.map(e => ({ id: e.id, sources: [prefix + e.from], targets: [prefix + e.to] })),
   };
-
-  let maxCol = -1;
-  for (const id of ids) maxCol = Math.max(maxCol, assign(id));
-  return { columnById, columnCount: maxCol + 1 };
+  return { graph, groups, columns, columnCount, edges };
 }
-
 
 function buildElkLayeredOptions(opts: {
   readonly padTop: number;
@@ -182,33 +176,49 @@ function buildElkLayeredOptions(opts: {
   };
 }
 
-function sortLaidChildren(children: readonly ElkNode[] | undefined): ElkNode[] {
-  return [...(children ?? [])].sort((a, b) => (a.x ?? 0) - (b.x ?? 0) || (a.y ?? 0) - (b.y ?? 0));
-}
-
-function collectChildCoords(
-  children: readonly ElkNode[] | undefined,
-  columnById: ReadonlyMap<string, number>,
-  nodeCoords: Map<string, NodeCoord>,
-  orderedNodeIds: string[],
+function collectGeometry(
+  layer: Layer,
+  laid: ElkNode,
+  result: Geometry,
+  kind: 'task' | 'unit',
   colOffset = 0,
   offsetX = 0,
   offsetY = 0,
 ): void {
+  const compound = layer.groups.size > 0;
+  const children = (laid.children ?? []).sort((a, b) => a.x! - b.x! || a.y! - b.y!);
   const rowCounts = new Map<number, number>();
-  for (const child of sortLaidChildren(children)) {
-    const localCol = columnById.get(child.id)!;
-    const row = rowCounts.get(localCol) ?? 0;
-    rowCounts.set(localCol, row + 1);
-    nodeCoords.set(child.id, {
+  for (const child of children) {
+    const box = {
       x: roundCoord(offsetX + child.x!),
       y: roundCoord(offsetY + child.y!),
       width: roundCoord(child.width!),
       height: roundCoord(child.height!),
-      column: colOffset + localCol,
-      row,
-    });
-    orderedNodeIds.push(child.id);
+    };
+    if (compound) {
+      result.groups.set(child.id.slice('unit:'.length), box);
+    } else {
+      const column = colOffset + layer.columns.get(child.id)!;
+      const row = rowCounts.get(column) ?? 0;
+      rowCounts.set(column, row + 1);
+      result.nodes.set(child.id, { ...box, column, row });
+    }
+  }
+
+  const boxes = compound ? result.groups : result.nodes;
+  const routes = new Map(laid.edges?.map(e => [e.id, e.sections]));
+  for (const edge of layer.edges) {
+    const path = buildOrthogonalSvgPath(
+      routes.get(edge.id), offsetX, offsetY, boxes.get(edge.from)!, boxes.get(edge.to)!,
+    );
+    result.edges.push({ ...edge, ...path, kind: compound ? 'unit' : kind });
+  }
+  if (compound) {
+    for (const child of children) {
+      const id = child.id.slice('unit:'.length);
+      const { x, y } = result.groups.get(id)!;
+      collectGeometry(layer.groups.get(id)!, child, result, kind, layer.columns.get(id)!, x, y);
+    }
   }
 }
 
@@ -271,244 +281,46 @@ function buildOrthogonalSvgPath(
   return { x1: first.x, y1: first.y, x2: last.x, y2: last.y, path: cmds.join(' ') };
 }
 
-function mapElkEdges(
-  directEdges: readonly DirectEdgeRef[],
-  elkEdges: readonly ElkExtendedEdge[] | undefined,
-  fromBoxes: ReadonlyMap<string, BoxGeometry>,
-  toBoxes: ReadonlyMap<string, BoxGeometry>,
-  offsetX = 0,
-  offsetY = 0,
-): RoutedEdge[] {
-  const byId = new Map<string, ElkExtendedEdge>((elkEdges ?? []).map((e) => [e.id, e]));
-  return directEdges.map((e) => ({
-    ...e,
-    geom: buildOrthogonalSvgPath(
-      byId.get(e.id)?.sections,
-      offsetX,
-      offsetY,
-      fromBoxes.get(e.from)!,
-      toBoxes.get(e.to)!,
-    ),
-  }));
+export function minimumDimensions(cfg: LayoutGeometryConfig): LayoutDimensions {
+  return {
+    width: cfg.paddingX * 2 + cfg.nodeWidth,
+    height: cfg.paddingY * 2 + cfg.nodeHeight,
+    columnCount: 0,
+  };
 }
 
-
-export function resolveTaskEdgeState(fromState: TaskVisualState, toState: TaskVisualState): EdgeVisualState {
-  if (fromState === 'failed' || fromState === 'blocked' || toState === 'blocked') return 'blocked';
-  if (toState === 'running') return 'active';
-  if (fromState === 'integrated') return 'satisfied';
-  return 'pending';
-}
-
-export function resolveUnitEdgeState(fromState: UnitVisualState, toState: UnitVisualState): EdgeVisualState {
-  if (fromState === 'failed' || toState === 'failed') return 'blocked';
-  if (toState === 'in-progress') return 'active';
-  if (fromState === 'certified' || fromState === 'provisional') return 'satisfied';
-  return 'pending';
-}
-
-
-export async function computeFlatGeometryElk(
-  cachePrefix: readonly unknown[],
-  ids: readonly string[],
-  depsById: ReadonlyMap<string, readonly string[]>,
+export async function computeGeometry(
+  kind: 'unit' | 'task',
+  vertices: ReadonlyMap<string, LayoutVertex>,
   cfg: LayoutGeometryConfig,
   spacing: ElkSpacing,
-): Promise<CachedFlatGeometry> {
-  const directEdges = extractDirectEdges(ids, depsById);
-  const cacheKey = JSON.stringify([GRAPH_LAYOUT_VERSION, ...cachePrefix, cfg, spacing, ids, directEdges]);
-  const cached = flatGeometryCache.get(cacheKey);
-  if (cached) return cached;
+): Promise<Geometry> {
+  const tree = topology(vertices);
+  const key = JSON.stringify([GRAPH_LAYOUT_VERSION, kind, cfg, spacing, tree]);
+  const cached = geometryCache.get(key);
+  if (cached) {
+    geometryCache.delete(key);
+    geometryCache.set(key, cached);
+    return cached;
+  }
 
   layoutComputations++;
-  const laid = await elkInstance.layout<ElkNode>({
-    id: 'root',
-    layoutOptions: buildElkLayeredOptions({ padTop: cfg.paddingY, padX: cfg.paddingX, spacing }),
-    children: ids.map((id) => ({ id, width: cfg.nodeWidth, height: cfg.nodeHeight })),
-    edges: directEdges.map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] })),
-  });
-
-  const { columnById, columnCount } = computeLongestPathColumns(ids, depsById);
-  const nodeCoords = new Map<string, NodeCoord>();
-  const orderedNodeIds: string[] = [];
-  collectChildCoords(laid.children, columnById, nodeCoords, orderedNodeIds);
-
-  const result: CachedFlatGeometry = {
-    width: Math.max(cfg.paddingX * 2 + cfg.nodeWidth, Math.ceil(laid.width!)),
-    height: Math.max(cfg.paddingY * 2 + cfg.nodeHeight, Math.ceil(laid.height!)),
-    columnCount,
-    orderedNodeIds,
-    nodeCoords,
-    edges: mapElkEdges(directEdges, laid.edges, nodeCoords, nodeCoords),
+  const layer = planLayer('root', tree, cfg, spacing);
+  const laid = await elkInstance.layout(layer.graph);
+  const minimum = minimumDimensions(cfg);
+  const result: Geometry = {
+    dimensions: {
+      width: Math.max(minimum.width, Math.ceil(laid.width!)),
+      height: Math.max(minimum.height, Math.ceil(laid.height!)),
+      columnCount: layer.columnCount,
+    },
+    nodes: new Map(),
+    groups: new Map(),
+    edges: [],
   };
-  setCached(flatGeometryCache, cacheKey, result);
-  return result;
-}
-
-
-export async function computeTaskGeometryElk(
-  tasks: readonly TaskProgressEntry[],
-  units: readonly UnitProgressEntry[],
-  depsById: ReadonlyMap<string, readonly string[]>,
-  cfg: LayoutGeometryConfig,
-): Promise<CachedTaskGeometry> {
-  // Flat ELK layout when no units are declared
-  if (units.length === 0) {
-    const ids = tasks.map((t) => t.taskId).sort(cmp);
-    const flat = await computeFlatGeometryElk(['flat'], ids, depsById, cfg, {
-      betweenLayers: cfg.columnGap,
-      nodeNode: cfg.rowGap,
-      edgeNode: 14,
-      edgeEdge: 10,
-    });
-    return {
-      width: flat.width,
-      height: flat.height,
-      columnCount: flat.columnCount,
-      orderedNodeIds: flat.orderedNodeIds,
-      nodeCoords: flat.nodeCoords,
-      groupCoords: new Map(),
-      orderedGroupIds: [],
-      intraEdges: flat.edges,
-      unitEdges: [],
-    };
-  }
-
-  // Compound ELK layout: each compilation unit is a compound box with internal orthogonal task layout,
-  // and direct inter-unit edges route orthogonally around all unit boxes.
-  const unitById = new Map<string, UnitProgressEntry>(units.map((u) => [u.unitId, u]));
-  const taskById = new Map<string, TaskProgressEntry>(tasks.map((t) => [t.taskId, t]));
-  const tasksByUnit = new Map<string, TaskProgressEntry[]>();
-  for (const task of tasks) {
-    const list = tasksByUnit.get(task.unitId);
-    if (list) list.push(task);
-    else tasksByUnit.set(task.unitId, [task]);
-  }
-  const activeUnitIds = [...tasksByUnit.keys()].sort(cmp);
-  const activeUnitSet = new Set(activeUnitIds);
-
-  const taskIdsByUnit = new Map<string, readonly string[]>();
-  const intraEdgesByUnit = new Map<string, readonly DirectEdgeRef[]>();
-  const localColsByUnit = new Map<string, { readonly columnById: ReadonlyMap<string, number>; readonly columnCount: number }>();
-
-  for (const unitId of activeUnitIds) {
-    const uIds = tasksByUnit.get(unitId)!.map((t) => t.taskId).sort(cmp);
-    const uSet = new Set(uIds);
-    const localDeps = new Map<string, readonly string[]>(
-      uIds.map((id) => [id, (depsById.get(id) ?? []).filter((d) => uSet.has(d))]),
-    );
-    taskIdsByUnit.set(unitId, uIds);
-    intraEdgesByUnit.set(unitId, extractDirectEdges(uIds, localDeps));
-    localColsByUnit.set(unitId, computeLongestPathColumns(uIds, localDeps));
-  }
-
-  const macroDeps = new Map<string, string[]>();
-  for (const unitId of activeUnitIds) {
-    const deps = new Set<string>();
-    for (const d of unitById.get(unitId)?.dependsOn ?? []) {
-      if (d !== unitId && activeUnitSet.has(d)) deps.add(d);
-    }
-    for (const t of tasksByUnit.get(unitId)!) {
-      for (const depTaskId of depsById.get(t.taskId) ?? []) {
-        const depUnit = taskById.get(depTaskId)?.unitId;
-        if (depUnit && depUnit !== unitId && activeUnitSet.has(depUnit)) deps.add(depUnit);
-      }
-    }
-    macroDeps.set(unitId, [...deps].sort(cmp));
-  }
-
-  const directUnitEdges = extractDirectEdges(activeUnitIds, macroDeps, 'unit:');
-  const cacheKey = JSON.stringify([
-    GRAPH_LAYOUT_VERSION,
-    'compound',
-    cfg,
-    activeUnitIds.map((u) => [u, taskIdsByUnit.get(u)!, intraEdgesByUnit.get(u)!.map((e) => e.id)]),
-    directUnitEdges.map((e) => e.id),
-  ]);
-  const cached = taskGeometryCache.get(cacheKey);
-  if (cached) return cached;
-
-  layoutComputations++;
-  const laid = await elkInstance.layout<ElkNode>({
-    id: 'root',
-    layoutOptions: buildElkLayeredOptions({
-      padTop: cfg.paddingY,
-      padX: cfg.paddingX,
-      spacing: { betweenLayers: 96, nodeNode: 44, edgeNode: 24, edgeEdge: 14 },
-      extra: {
-        'elk.layered.spacing.edgeNodeBetweenLayers': '26',
-        'elk.layered.spacing.edgeEdgeBetweenLayers': '14',
-        'elk.layered.mergeEdges': 'false',
-      },
-    }),
-    children: activeUnitIds.map((unitId) => ({
-      id: `unit:${unitId}`,
-      layoutOptions: buildElkLayeredOptions({
-        padTop: GROUP_HEADER_HEIGHT + GROUP_PAD_Y,
-        padX: GROUP_PAD_X,
-        padBottom: GROUP_PAD_Y,
-        spacing: { betweenLayers: cfg.columnGap, nodeNode: cfg.rowGap, edgeNode: 14, edgeEdge: 10 },
-      }),
-      children: taskIdsByUnit.get(unitId)!.map((id) => ({ id, width: cfg.nodeWidth, height: cfg.nodeHeight })),
-      edges: intraEdgesByUnit.get(unitId)!.map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] })),
-    })),
-    edges: directUnitEdges.map((e) => ({ id: e.id, sources: [`unit:${e.from}`], targets: [`unit:${e.to}`] })),
-  });
-
-  // Compute global longest-path columns so every dependency sits strictly left of its dependent
-  const { columnById: macroColByUnit, columnCount: macroColCount } = computeLongestPathColumns(
-    activeUnitIds,
-    macroDeps,
-  );
-  const maxLocalColsPerMacro = Array.from({ length: macroColCount }, () => 1);
-  for (const unitId of activeUnitIds) {
-    const mc = macroColByUnit.get(unitId)!;
-    maxLocalColsPerMacro[mc] = Math.max(maxLocalColsPerMacro[mc]!, localColsByUnit.get(unitId)!.columnCount);
-  }
-  const globalColOffset: number[] = [];
-  let totalColumns = 0;
-  for (let c = 0; c < macroColCount; c += 1) {
-    globalColOffset.push(totalColumns);
-    totalColumns += maxLocalColsPerMacro[c]!;
-  }
-
-  const groupCoords = new Map<string, BoxGeometry>();
-  const orderedGroupIds: string[] = [];
-  const nodeCoords = new Map<string, NodeCoord>();
-  const orderedNodeIds: string[] = [];
-  const intraEdges: RoutedEdge[] = [];
-
-  for (const grp of sortLaidChildren(laid.children)) {
-    const unitId = grp.id.slice('unit:'.length);
-    const gx = roundCoord(grp.x!);
-    const gy = roundCoord(grp.y!);
-    groupCoords.set(unitId, { x: gx, y: gy, width: roundCoord(grp.width!), height: roundCoord(grp.height!) });
-    orderedGroupIds.push(unitId);
-
-    collectChildCoords(
-      grp.children,
-      localColsByUnit.get(unitId)!.columnById,
-      nodeCoords,
-      orderedNodeIds,
-      globalColOffset[macroColByUnit.get(unitId)!]!,
-      gx,
-      gy,
-    );
-    intraEdges.push(...mapElkEdges(intraEdgesByUnit.get(unitId)!, grp.edges, nodeCoords, nodeCoords, gx, gy));
-  }
-
-  const result: CachedTaskGeometry = {
-    width: Math.max(cfg.paddingX * 2 + cfg.nodeWidth, Math.ceil(laid.width!)),
-    height: Math.max(cfg.paddingY * 2 + cfg.nodeHeight, Math.ceil(laid.height!)),
-    columnCount: totalColumns,
-    orderedNodeIds,
-    nodeCoords,
-    groupCoords,
-    orderedGroupIds,
-    intraEdges,
-    unitEdges: mapElkEdges(directUnitEdges, laid.edges, groupCoords, groupCoords),
-  };
-  setCached(taskGeometryCache, cacheKey, result);
+  collectGeometry(layer, laid, result, kind);
+  if (geometryCache.size >= MAX_GEOMETRY_CACHE) geometryCache.delete(geometryCache.keys().next().value!);
+  geometryCache.set(key, result);
   return result;
 }
 

@@ -5,6 +5,7 @@ import {
   UNIT_STATE_ORDER,
   UNIT_STATE_STYLES,
   buildVisualizerPayload,
+  computeUnitScopedTaskGraphLayout,
   createWaitingSnapshot,
   type ProgressSnapshot,
 } from '../../src/observability/index.js';
@@ -244,6 +245,33 @@ describe('visualizer/src typed browser client', () => {
     expect(scoped.edges[0]?.from).toBe('net-t1');
     expect(scoped.edges[0]?.to).toBe('net-t2');
     expect(getActiveGraphLayout(state).nodes.map((n) => n.id)).toEqual(['net-t1', 'net-t2']);
+  });
+
+  it('keeps recorded task facts and routes identical across drill-downs when task and unit IDs overlap', async () => {
+    const snapshot = makeSnapshot({
+      unitExecutions: { net: { mode: 'wide-unit', maxParallelWidth: 2 } },
+      lifecycleTasks: { 'spine:net': 'integrated' },
+      tasks: [
+        { taskId: 'a', unitId: 'core', name: 'Arena', dependsOn: [], status: 'integrated' },
+        { taskId: 'core', unitId: 'net', name: 'Socket', dependsOn: ['a'], status: 'pending' },
+        { taskId: 'net', unitId: 'net', name: 'TLS', dependsOn: ['core'], status: 'pending' },
+      ],
+    });
+    const { taskLayout } = await buildVisualizerPayload(snapshot);
+    const offline = buildOfflineUnitScopedLayout(taskLayout, 'net');
+    const live = await computeUnitScopedTaskGraphLayout(snapshot, 'net');
+    expect(offline.edges.map(edge => edge.id)).toEqual(live.edges.map(edge => edge.id));
+    expect(offline.stateCounts).toEqual(live.stateCounts);
+    expect(offline.plannedStateCounts).toEqual(live.plannedStateCounts);
+    expect(offline.lifecycleCount).toBe(2);
+    for (const { id, state, waitReason, dependsOn, dependents, externalDependsOn, externalDependents } of live.nodes) {
+      const node = offline.nodes.find(n => n.id === id)!;
+      expect(node).toMatchObject({ state, dependsOn, dependents });
+      expect(node.waitReason).toBe(waitReason);
+      expect(node.externalDependsOn).toEqual(externalDependsOn);
+      expect(node.externalDependents).toEqual(externalDependents);
+    }
+    expect(offline.nodes.find(n => n.id === 'core')?.waitReason).toContain('scheduler readiness is not recorded');
   });
 
   it('formats Stage 4/5 convergence round pills/steppers and escapes HTML in shared convergence renderer', () => {
