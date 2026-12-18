@@ -193,8 +193,7 @@ export class ApiEvolutionCoordinator {
               ...(round > 1
                 ? {
                     diagnosticPack: {
-                      attempt: attempt + round - 1,
-                      modelAttempt: round,
+                      attempt: round,
                       reason: `Upstream API evolution candidate for "${targetUnit.id}" failed verification: ${lastErr}`,
                     },
                   }
@@ -208,7 +207,8 @@ export class ApiEvolutionCoordinator {
               prompt,
               workspace: lease,
               unitId: targetUnit.id,
-              attempt: round,
+              attempt: attempt + round - 1,
+              modelAttempt: round,
             });
 
             if (!launched.ok) {
@@ -367,8 +367,7 @@ export class ApiEvolutionCoordinator {
                   ].join('\n'),
                 },
                 diagnosticPack: {
-                  attempt: attempt + round,
-                  modelAttempt: round,
+                  attempt: round,
                   reason: `Co-evolution required for [${targetUnit.id}, ${brokenDependents.map((d) => d.id).join(', ')}]`,
                   commandOutput: coEvoErr,
                 },
@@ -381,7 +380,8 @@ export class ApiEvolutionCoordinator {
                 prompt: coPrompt,
                 workspace: lease,
                 unitId: targetUnit.id,
-                attempt: round,
+                attempt: attempt + round,
+                modelAttempt: round,
               });
 
               if (!coLaunched.ok) {
