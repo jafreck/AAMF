@@ -43,9 +43,10 @@ import {
   type WorktreeLease,
   type WorktreePoolOptions,
 } from '../../src/workspace/index.js';
-import { promoteOp, recordSafePointOp, type GitPromoteHost } from '../../src/workspace/git/promote.js';
+import { clearAllAttemptRefsOp, promoteOp, recordSafePointOp, type GitPromoteHost } from '../../src/workspace/git/promote.js';
+import { encodeRefSegment, refPath } from '../../src/workspace/git/receipts.js';
 import {
-  beginRecoveryOp, finishRecoveryOp, reconcileOp, rewindToSafePointOp, type GitReconcileHost,
+  beginRecoveryOp, clearAllUnitWipRefsOp, finishRecoveryOp, reconcileOp, rewindToSafePointOp, saveUnitWipOp, type GitReconcileHost,
 } from '../../src/workspace/git/reconcile.js';
 import type { RecoveryIntent } from '../../src/workspace/run-ledger.js';
 import { newMemoryWorkspaceRoot, workspaceFs } from './memory-workspace-fs.js';
@@ -155,20 +156,6 @@ function toPosixPath(p: string): string {
   return p.split(sep).join('/');
 }
 
-function sanitizeRefSegment(raw: string): string {
-  const cleaned = raw
-    .replace(/[^A-Za-z0-9._-]+/g, '_')
-    .replace(/\.{2,}/g, '_')
-    .replace(/^[._-]+|[._-]+$/g, '');
-  return cleaned.length > 0 ? cleaned : 'attempt';
-}
-
-function encodeRefSegment(raw: string): string {
-  const prefix = sanitizeRefSegment(raw).slice(0, 48);
-  const digest = createHash('sha256').update(raw).digest('hex').slice(0, 12);
-  return `${prefix}-${digest}`;
-}
-
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, v: unknown) => {
     if (v && typeof v === 'object' && !Array.isArray(v)) {
@@ -207,11 +194,6 @@ function extractReceiptFromMessage(commitOid: string, message: string): Promotio
     throw new ReceiptValidationError(commitOid, checked.error.message);
   }
   return checked.data;
-}
-
-function formatUnitWipCommitMessage(subject: string, state: UnitWipState): string {
-  const firstLine = subject.replace(/[\r\n]+/g, ' ').trim() || `aamf: unit-wip ${state.unitId}`;
-  return `${firstLine}\n\n${UNIT_WIP_BEGIN}\n${canonicalJson(state)}\n${UNIT_WIP_END}\n`;
 }
 
 function extractUnitWipFromMessage(commitOid: string, message: string): UnitWipState {
@@ -392,36 +374,41 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     this.faultInjector = injector;
   }
 
+  private get runRefPrefix(): string {
+    return refPath('refs/aamf/runs', this.runId);
+  }
+
   get integrationRef(): string {
-    return `refs/aamf/runs/${this.runId}/integration`;
+    return `${this.runRefPrefix}/integration`;
   }
 
   safePointRef(name: string): string {
-    return `refs/aamf/runs/${this.runId}/safe/${name}`;
+    return refPath(`${this.runRefPrefix}/safe`, name);
   }
 
   unitCertRef(unitId: string): string {
-    return `refs/aamf/runs/${this.runId}/certs/${unitId}`;
+    return refPath(`${this.runRefPrefix}/certs`, unitId);
   }
 
   unitRef(unitId: string): string {
-    return `refs/aamf/runs/${this.runId}/units/${sanitizeRefSegment(unitId)}`;
+    return refPath(`${this.runRefPrefix}/units`, unitId);
   }
 
   unitVersionRef(unitId: string, version: number): string {
-    return `refs/aamf/runs/${this.runId}/unit-versions/${sanitizeRefSegment(unitId)}/v${version}`;
+    if (!Number.isInteger(version) || version < 1) throw new Error(`Invalid unit version: ${version}`);
+    return `${refPath(`${this.runRefPrefix}/unit-versions`, unitId)}/v${version}`;
   }
 
   baselineRef(name: string): string {
-    return `refs/aamf/runs/${this.runId}/baselines/${name}`;
+    return refPath(`${this.runRefPrefix}/baselines`, name);
   }
 
   attemptRef(taskId: string): string {
-    return `refs/aamf/runs/${this.runId}/attempts/${sanitizeRefSegment(taskId)}`;
+    return refPath(`${this.runRefPrefix}/attempts`, taskId);
   }
 
   unitWipRef(unitId: string, generation: number): string {
-    return `refs/aamf/runs/${this.runId}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
+    return `${this.runRefPrefix}/gen-${generation}/unit-wip/${encodeRefSegment(unitId)}`;
   }
 
   async ensureRepository(): Promise<string> {
@@ -654,11 +641,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   }
 
   async clearAllAttemptRefs(): Promise<void> {
-    await this.ensureRepository();
-    const prefix = `refs/aamf/runs/${this.runId}/attempts/`;
-    for (const key of [...this.store.refs.keys()]) {
-      if (key.startsWith(prefix)) this.store.refs.delete(key);
-    }
+    return clearAllAttemptRefsOp(this.protocolHost());
   }
 
   async saveUnitWip(input: {
@@ -668,35 +651,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
     readonly parentCommits?: readonly string[];
     readonly subject?: string;
   }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
-    await this.ensureRepository();
-    const validated = UnitWipStateSchema.parse(input.state);
-    if (validated.runId !== this.runId) {
-      throw new Error(`Unit WIP runId mismatch: expected ${this.runId}, got ${validated.runId}`);
-    }
-    const ref = this.unitWipRef(validated.unitId, validated.generation);
-    const parents = input.parentCommits !== undefined
-      ? [...input.parentCommits]
-      : input.expectedOldCommit && input.expectedOldCommit.length > 0
-        ? [input.expectedOldCommit]
-        : [validated.forkCommit];
-    const message = formatUnitWipCommitMessage(
-      input.subject ?? `aamf: unit-wip ${validated.unitId} (${validated.completedTaskIds.length} verified)`,
-      validated,
-    );
-    const commitOid = this.store.putCommit({
-      treeOid: input.treeOid,
-      parents,
-      authorName: this.authorName,
-      authorEmail: this.authorEmail,
-      message,
-      timestamp: validated.updatedAt,
-    });
-    if (input.expectedOldCommit !== undefined) {
-      this.updateRefCasSync(ref, commitOid, input.expectedOldCommit);
-    } else {
-      this.store.refs.set(ref, commitOid);
-    }
-    return { commitOid, treeOid: input.treeOid, state: validated };
+    return saveUnitWipOp(this.protocolHost(), input);
   }
 
   async loadUnitWip(
@@ -750,13 +705,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   }
 
   async clearAllUnitWipRefs(): Promise<void> {
-    await this.ensureRepository();
-    const prefix = `refs/aamf/runs/${this.runId}/`;
-    for (const key of [...this.store.refs.keys()]) {
-      if (key.startsWith(prefix) && /\/gen-\d+\/unit-wip\//.test(key)) {
-        this.store.refs.delete(key);
-      }
-    }
+    return clearAllUnitWipRefsOp(this.protocolHost());
   }
 
   async rewindToSafePoint(
@@ -1049,7 +998,7 @@ export class FakeGitWorkspaceRepo implements WorkspaceGitRepo {
   private protocolHost(): GitPromoteHost & GitReconcileHost {
     return {
       runId: this.runId,
-      runRefPrefix: `refs/aamf/runs/${this.runId}`,
+      runRefPrefix: this.runRefPrefix,
       integrationRef: this.integrationRef,
       faultInjector: this.faultInjector,
       safePointRef: this.safePointRef.bind(this),

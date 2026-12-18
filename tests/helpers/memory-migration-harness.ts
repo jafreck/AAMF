@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readRunInvalidation } from '../../src/observability/ledger-availability.js';
 import { projectRunState } from '../../src/observability/run-state-projector.js';
 import type { SourceIndexService } from '../../src/analysis/index.js';
-import { AamfRuntime } from '../../src/pipeline/index.js';
+import { AamfRuntime, type AamfRuntimeOptions } from '../../src/pipeline/index.js';
 import type { RuntimeResourceOptions } from '../../src/pipeline/runtime/resources.js';
 import type { MigrationSpec } from '../../src/spec/index.js';
 import { isPathInsideRoot } from '../../src/util/fs.js';
@@ -83,7 +83,7 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
   const stopObserving = [observeMemoryWorkspace(root, observe)];
   const observedRepos = new Set<string>();
   const activeLeases = new Set<string>();
-  const runtime = () => new AamfRuntime(spec, {
+  const runtime = (overrides: Pick<AamfRuntimeOptions, 'backend' | 'sandbox' | 'recipe'> = {}) => new AamfRuntime(spec, {
     ...ws.runtimeOptions,
     backend: script.backend,
     sandbox: script.sandbox,
@@ -154,6 +154,8 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
       async checkGit(binary, path) { script.trace.record('preflight.git', { binary, path }); },
     },
     faultInjector: {
+      async afterSafePoint(point) { script.trace.record('git.safe-point', point); await fault.git?.afterSafePoint?.(point); },
+      async afterUnitWip(point) { script.trace.record('git.unit-wip', point); await fault.git?.afterUnitWip?.(point); },
       async afterIntent(point) { script.trace.record('git.intent', point); await fault.git?.afterIntent?.(point); },
       async afterGitCas(point) { script.trace.record('git.cas', point); await fault.git?.afterGitCas?.(point); },
       async afterProjection(point) { script.trace.record('git.projection', point); await fault.git?.afterProjection?.(point); },
@@ -197,6 +199,7 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
         },
       };
     },
+    ...overrides,
   });
 
   const read = <R>(reader: (ledger: RunLedger) => R): R => {

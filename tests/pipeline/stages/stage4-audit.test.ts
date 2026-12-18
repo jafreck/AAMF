@@ -8,6 +8,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
+import { AgentLauncher } from '../../../src/agents/index.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -54,6 +55,7 @@ import { RunLedger } from '../../../src/workspace/index.js';
 import * as workspacePaths from '../../../src/workspace/paths.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
+import { ScriptedMigrationIO } from '../../helpers/scripted-migration-io.js';
 
 const SCRATCH_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
@@ -1362,6 +1364,101 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     // Sibling workspace-seam shard succeeded cleanly
     expect(auditState.shardStates.get('workspace-seam')!.lastPassed).toBe(true);
     expect(result.findings.some((f) => f.category === 'audit-error')).toBe(true);
+  });
+
+  it('scripts a first-pass retry and Pass 2 separately when their attempt numbers coincide', async () => {
+    const spec = makeMinimalSpec();
+    const script = new ScriptedMigrationIO();
+    const pass = (summary: string) => ({
+      output: {
+        status: 'completed' as const, summary, passed: true, outputFiles: [],
+        coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['core'] }, findings: [],
+      },
+    });
+    const pass1Scope = 'verified:discovery:p1:r1:workspace:0';
+    const pass2Scope = 'verified:discovery:p2:r2:workspace:0';
+    script.agent('auditor', { stage: 5, scope: pass1Scope, attempt: 1 }, () => ({
+      raw: '', result: { exitCode: 1, stderr: 'synthetic auditor failure' },
+    }));
+    script.agent('auditor', { stage: 5, scope: pass1Scope, attempt: 2 }, () => pass('First-pass retry'));
+    script.agent('auditor', { stage: 5, scope: pass2Scope, attempt: 2 }, () => pass('Second-pass verification'));
+    const ctx = {
+      ...makeDirectAuditContext({
+        spec,
+        diffTrees: async () => [{ path: 'crates/core/src/lib.rs' }],
+        onLaunch: async () => { throw new Error('Bypassed the scripted launcher'); },
+      }),
+      launcher: new AgentLauncher({ spec, backend: script.backend, sandbox: script.sandbox }),
+    };
+    const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
+    const tree = 'b'.repeat(40);
+    const inputs = { ctx, commitOid: 'a'.repeat(40), scopeLabel: 'verified', auditState, operatorOraclePassed: true };
+    await expect(runShardedCrossUnitAudit({
+      ...inputs, treeOid: tree, attempt: 1, discoveryPass: 1,
+    })).resolves.toMatchObject({ passed: true });
+    await expect(runShardedCrossUnitAudit({
+      ...inputs, treeOid: 'c'.repeat(40), attempt: 2, discoveryPass: 2, onlyInvalidatedSinceTree: tree,
+    })).resolves.toMatchObject({ passed: true });
+    expect(script.agentCalls.map(call => [call.dispatch?.scope, call.attempt])).toEqual([
+      [pass1Scope, 1], [pass1Scope, 2], [pass2Scope, 2],
+    ]);
+    script.assertComplete();
+  });
+
+  it('bounds Stage 5 to four in-flight requests and preserves all evidence across 129 shards', async () => {
+    const base = makeMinimalSpec();
+    const spec = { ...base, agents: { ...base.agents, concurrency: 4 } };
+    const units: CompilationUnitSpec[] = Array.from({ length: 128 }, (_, i) => ({
+      id: `api-${i}`, name: `API ${i}`, isPublicBoundary: true, sourceFiles: [`api-${i}.c`],
+      targetPath: `crates/api-${i}`, dependsOn: [],
+    }));
+    const auditState = createStage5CrossUnitAuditState({ plan: makePlan(units), spec, routedAuditObs: [] });
+    const firstWave = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const deadline = AbortSignal.timeout(8_000);
+    const stop = () => {
+      firstWave.reject(new Error('Stage 5 did not admit four concurrent shards'));
+      release.resolve();
+    };
+    deadline.addEventListener('abort', stop, { once: true });
+    const ctx = makeDirectAuditContext({
+      spec,
+      signal: deadline,
+      onLaunch: async ({ unitId }) => {
+        active++;
+        peak = Math.max(active, peak);
+        calls.push(unitId ?? 'workspace-seam');
+        if (active >= spec.agents.concurrency) firstWave.resolve();
+        try {
+          await release.promise;
+          return {
+            ok: true, output: {
+              status: 'completed', summary: 'Synthetic coverage', passed: true,
+              coverage: { checkedFiles: [unitId ? `crates/${unitId}/src/lib.rs` : 'Cargo.toml'], checkedSymbols: [] }, findings: [],
+            },
+          };
+        } finally { active--; }
+      },
+    });
+    const audit = runShardedCrossUnitAudit({
+      ctx, commitOid: 'c'.repeat(40), treeOid: '3'.repeat(40), scopeLabel: 'verified',
+      auditState, operatorOraclePassed: true, attempt: 1,
+    });
+    try {
+      await Promise.race([firstWave.promise, audit.then(() => { throw new Error('Audit finished before admission was observed'); })]);
+      expect(calls).toHaveLength(4);
+    } finally { release.resolve(); }
+    try {
+      const result = await audit;
+      expect(result.passed).toBe(true);
+      expect(peak).toBe(4);
+      expect(calls).toHaveLength(129);
+      expect(new Set(calls).size).toBe(129);
+      expect(result.evidence?.shards).toHaveLength(129);
+    } finally { deadline.removeEventListener('abort', stop); }
   });
 
   it('settles all in-flight shards and closes child spans before releasing worktree lease on cancellation, and aborts before retry launch', async () => {

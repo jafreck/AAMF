@@ -418,6 +418,71 @@ for (const backend of BACKENDS) {
       }
     });
 
+    it('publishes and rewinds distinct unit IDs that sanitize to the same ref', async () => {
+      const root = await makeTempDir('ref-identity');
+      const stateDir = join(root, 'state');
+      const runId = 'path/identity';
+      const { repo } = await backend.create({ targetRoot: join(root, 'target'), stateDir, runId });
+      const ledger = new RunLedger(join(stateDir, 'run.db'));
+      try {
+        const planHash = 'ref-fixture';
+        const base = await repo.initIntegration({ planHash });
+        ledger.initRun({ runId, planHash, activeCommit: base.commitOid });
+        const files = join(root, 'source');
+        await mkdir(files);
+        const publish = async (unitId: string, version: number, previous: string, file: string) => {
+          await writeFile(join(files, file), `${unitId}@${version}\n`);
+          const resultTreeOid = await repo.writeTreeFromDir(files);
+          const targetPath = file.split('.')[0]!;
+          const result = await repo.promote(ledger, {
+            kind: 'unit-publish',
+            generation: 0,
+            planHash,
+            expectedParentCommit: previous,
+            resultTreeOid,
+            unitId,
+            unitVersionRefs: [{ unitId, version }],
+            unitMeta: {
+              status: 'certified', unitVersion: version, dependencyVersions: {},
+              prerequisiteContracts: {}, evidenceClass: 'unit-tests-only', targetPath,
+            },
+            authoredDelta: { added: version === 1 ? [file] : [], modified: version > 1 ? [file] : [], deleted: [] },
+          });
+          await repo.reconcile(ledger);
+          return result;
+        };
+        const first = await publish('a/b', 1, base.commitOid, 'one.ts');
+        const second = await publish('a_b', 1, first.commitOid, 'two.ts');
+        const certs = ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []);
+        expect(certs).toHaveLength(2);
+        await repo.recordSafePoint(ledger, {
+          generation: 0, name: 'cut/encoded', kind: 'cut',
+          commitOid: second.commitOid, treeOid: second.treeOid, unitCerts: certs,
+        });
+        const third = await publish('a/b', 2, second.commitOid, 'one.ts');
+        expect(await repo.getUnitTip('a/b')).toBe(third.commitOid);
+        await repo.pinAttemptTree('a/b', first.treeOid);
+        await repo.pinAttemptTree('a_b', second.treeOid);
+        const firstAttempt = await repo.getRef(repo.attemptRef('a/b'));
+        const secondAttempt = await repo.getRef(repo.attemptRef('a_b'));
+        expect(firstAttempt).toBeDefined();
+        expect(secondAttempt).toBeDefined();
+        expect(firstAttempt).not.toBe(secondAttempt);
+        await expect(repo.rewindToSafePoint(ledger, 'cut/encoded')).resolves.toMatchObject({
+          generation: 1, treeOid: second.treeOid,
+        });
+        for (const [unitId, commit] of [['a/b', first.commitOid], ['a_b', second.commitOid]] as const) {
+          expect(await repo.getUnitTip(unitId)).toBe(commit);
+          expect(await repo.getRef(repo.unitVersionRef(unitId, 1))).toBe(commit);
+          expect(await repo.getRef(repo.unitCertRef(unitId))).toBe(commit);
+          expect(await repo.getRef(repo.attemptRef(unitId))).toBeUndefined();
+        }
+        expect(await repo.getRef(repo.unitVersionRef('a/b', 2))).toBe(third.commitOid);
+      } finally {
+        ledger.close();
+      }
+    });
+
     it('acquires isolated worktree leases, promotes/strips cache seeds, and cleans orphans', async () => {
       const root = await makeTempDir('worktree-pool');
       const stateDir = join(root, 'state');

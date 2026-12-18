@@ -204,7 +204,7 @@ async function launchSingleShardBatch(
       role: 'auditor',
       stage: 5,
       generation,
-      scope: `${scopeLabel}:discovery:${batchShard.id}:${batchMeta?.index ?? 0}`,
+      scope: `${scopeLabel}:discovery:p${effectivePass}:r${attempt}:${batchShard.id}:${batchMeta?.index ?? 0}`,
       ...(batchShard.unitId ? { unitId: batchShard.unitId } : {}),
       prompt,
       workspace: leasePath,

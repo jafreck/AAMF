@@ -295,6 +295,7 @@ export async function recordSafePointOp(
   const ref = host.safePointRef(input.name);
   if ((await host.getRef(ref)) !== input.commitOid) await host.updateRefsBatch([`update ${ref} ${input.commitOid}`]);
   ledger.recordSafePoint(input.generation, record);
+  await host.faultInjector?.afterSafePoint?.(record);
   return record;
 }
 

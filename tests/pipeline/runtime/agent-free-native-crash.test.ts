@@ -10,12 +10,13 @@ import { GitWorkspaceRepo, RunLedger } from '../../../src/workspace/index.js';
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
 import { exportRecordedVisualization } from '../../../src/observability/visualizer-export.js';
 import { writeFixture } from '../../helpers/migration-fixture.js';
+import { nativeMigrationCuts, type NativeMigrationCut } from '../../helpers/migration-crash-cuts.js';
 
 const worker = fileURLToPath(new URL('../../helpers/migration-crash-child.ts', import.meta.url));
-const Cut = z.object({ type: z.literal('cut'), opId: z.string(), commitOid: z.string() });
+const Cut = z.object({ type: z.literal('cut'), cut: z.enum(nativeMigrationCuts), opId: z.string().optional(), commitOid: z.string().optional() });
 
-function startWorker(root: string, operation: string, signal: AbortSignal) {
-  const child = fork(worker, [root, operation], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+function startWorker(root: string, cut: NativeMigrationCut, action: 'interrupt' | 'resume', signal: AbortSignal) {
+  const child = fork(worker, [root, cut, action], { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let stderr = '';
   child.stderr?.setEncoding('utf8').on('data', chunk => { stderr += String(chunk).slice(0, 2048); });
   child.stdout?.resume();
@@ -33,7 +34,7 @@ function readLedger<T>(stateDir: string, read: (ledger: RunLedger) => T): T {
   finally { ledger.close(); }
 }
 
-it.each(['after-git-cas', 'after-projection'] as const)('recovers real Git and SQLite after SIGKILL %s', async operation => {
+it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s', async boundary => {
   const deadline = AbortSignal.timeout(25_000);
   const root = await mkdtemp(join(tmpdir(), 'aamf-agent-free-crash-'));
   const stateDir = join(root, 'state');
@@ -42,44 +43,105 @@ it.each(['after-git-cas', 'after-projection'] as const)('recovers real Git and S
   await writeFixture(targetRoot, 'operator.txt', 'operator checkout remains untouched\n');
   const workers: ReturnType<typeof startWorker>[] = [];
   try {
-    const interrupted = startWorker(root, operation, deadline);
+    const interrupted = startWorker(root, boundary, 'interrupt', deadline);
     workers.push(interrupted);
     const cut = Cut.parse(await interrupted.message);
+    expect(cut.cut).toBe(boundary);
     expect(interrupted.child.kill('SIGKILL')).toBe(true);
     expect(await interrupted.exited).toEqual([null, 'SIGKILL']);
 
     const mid = readLedger(stateDir, ledger => ({
       meta: ledger.getRunMeta(),
-      intent: ledger.getIntent(cut.opId),
+      intent: cut.opId ? ledger.getIntent(cut.opId) : undefined,
+      recovery: ledger.getRecovery(),
+      verified: ledger.getSafePoint('verified'),
+      adopted: ledger.getSafePoint('native-adopt'),
+      docs: ledger.listInvocations().filter(invocation => invocation.role === 'doc-writer'),
       owner: ledger.getSession(ledger.getOwnerSessionId() ?? ''),
       integrated: ledger.listTasks().filter(task => task.status === 'integrated'),
     }));
     if (!mid.meta) throw new Error('Missing durable run metadata at the crash cut');
     const git = new GitWorkspaceRepo({ targetRoot, stateDir, runId: mid.meta.runId });
-    expect(await git.getTipCommit()).toBe(cut.commitOid);
     expect(mid.owner).toMatchObject({ pid: interrupted.child.pid, exitStatus: 'running' });
-    expect(mid.intent?.state).toBe(operation === 'after-git-cas' ? 'pending' : 'committed');
-    expect(mid.integrated).toHaveLength(operation === 'after-git-cas' ? 0 : 1);
+    const tip = await git.getTipCommit();
+    switch (boundary) {
+      case 'unit.after-intent':
+        expect(mid.intent?.state).toBe('pending');
+        expect(tip).toBe(mid.meta.activeCommit);
+        expect(mid.integrated).toHaveLength(0);
+        break;
+      case 'unit.after-git-cas':
+      case 'unit.after-projection':
+        expect(tip).toBe(cut.commitOid);
+        expect(mid.intent?.state).toBe(boundary === 'unit.after-git-cas' ? 'pending' : 'committed');
+        expect(mid.integrated).toHaveLength(boundary === 'unit.after-git-cas' ? 0 : 1);
+        break;
+      case 'unit.after-task-wip': {
+        const wip = await git.loadUnitWip('core', { generation: mid.meta.generation, planHash: mid.meta.planHash });
+        expect(wip).toMatchObject({ commitOid: cut.commitOid, state: { completedTaskIds: [expect.any(String)] } });
+        expect(mid.integrated).toHaveLength(0);
+        break;
+      }
+      case 'rewind.after-fence':
+        expect(mid.recovery).toMatchObject({ id: cut.opId, state: 'fenced', generation: 1 });
+        expect(tip).toBe(mid.recovery?.oldTip);
+        break;
+      case 'adopt.after-git-cas':
+        expect(tip).toBe(cut.commitOid);
+        expect(mid.intent).toMatchObject({ state: 'pending', kind: 'adopt' });
+        expect(mid.adopted).toBeUndefined();
+        break;
+      case 'stage5.after-verified':
+        expect(mid.verified?.commitOid).toBe(cut.commitOid);
+        expect(tip).toBe(cut.commitOid);
+        break;
+      case 'stage5.before-doc-writer': {
+        expect(mid.verified?.commitOid).not.toBe(tip);
+        const files = await git.readTreeEntries(await git.getCommitTree(tip));
+        expect(files.has('packages/core/src/increment.e2e.test.ts')).toBe(true);
+        expect(files.has('migration-notes.md')).toBe(false);
+        expect(mid.docs.map(invocation => invocation.status)).toEqual(['pending']);
+        break;
+      }
+    }
     await expect(readFile(join(stateDir, 'run.lock'), 'utf8')).resolves.toContain('"pid"');
 
-    const resumed = startWorker(root, 'resume', deadline);
+    const resumed = startWorker(root, boundary, 'resume', deadline);
     workers.push(resumed);
     expect(await resumed.message).toMatchObject({ type: 'resumed', status: 'completed', assurance: 'differentially-verified' });
     expect(await resumed.exited, resumed.stderr()).toEqual([0, null]);
     const end = readLedger(stateDir, ledger => ({
       meta: ledger.getRunMeta(),
       starts: ledger.listInvocations().filter(invocation => invocation.role === 'implementer'),
-      intent: ledger.getIntent(cut.opId),
+      audited: ledger.listInvocations().filter(invocation => invocation.role === 'auditor' && invocation.stage === 5),
+      docs: ledger.listInvocations().filter(invocation => invocation.role === 'doc-writer'),
+      recovery: ledger.getRecovery(),
+      adopted: ledger.getSafePoint('native-adopt'),
+      intent: cut.opId ? ledger.getIntent(cut.opId) : undefined,
       oldOwner: ledger.getSession(mid.owner!.sessionId),
       final: ledger.getSafePoint('final'),
     }));
-    expect(end.intent).toMatchObject({ state: 'committed', commitOid: cut.commitOid });
+    if (boundary === 'unit.after-git-cas' || boundary === 'unit.after-projection' || boundary === 'adopt.after-git-cas') {
+      expect(end.intent).toMatchObject({ state: 'committed', commitOid: cut.commitOid });
+    }
+    if (boundary === 'adopt.after-git-cas') {
+      expect(end.adopted).toMatchObject({ kind: 'adopted', commitOid: cut.commitOid });
+      expect([...await git.readTreeEntries(end.final!.treeOid)].map(([path]) => path)).toContain('operator-adopted.txt');
+    }
+    if (boundary === 'rewind.after-fence') expect(end.recovery).toMatchObject({ state: 'done', generation: 1 });
+    if (boundary === 'stage5.after-verified') expect(end.audited).toHaveLength(1);
+    if (boundary === 'stage5.before-doc-writer') {
+      const files = await git.readTreeEntries(end.final!.treeOid);
+      expect(files.has('packages/core/src/increment.e2e.test.ts')).toBe(true);
+      expect(files.has('migration-notes.md')).toBe(true);
+      expect(end.docs.map(invocation => invocation.status).sort()).toEqual(['interrupted', 'ok']);
+    }
     expect(end.starts).toHaveLength(1);
     expect(end.oldOwner?.exitStatus).toBe('interrupted');
     expect(end.final?.commitOid).toBe(end.meta?.activeCommit);
     const snapshot = await projectRunState(stateDir);
     expect(snapshot).toMatchObject({ runStatus: 'completed' });
-    if (operation === 'after-git-cas' && snapshot) {
+    if (boundary === 'unit.after-git-cas' && snapshot) {
       const html = await exportRecordedVisualization(snapshot, stateDir);
       expect(html).toContain(mid.meta.runId);
       expect(html).toContain('"runStatus":"completed"');

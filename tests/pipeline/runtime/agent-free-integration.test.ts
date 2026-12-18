@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createMigrationFixture, sourceMcp, writeFixture } from '../../helpers/migration-fixture.js';
 import { barrier } from '../../helpers/scripted-migration-io.js';
+import { DEFAULT_FLOW_ID, STAGE_NODE_IDS } from '../../../src/pipeline/flow.js';
 
 type Harness = Awaited<ReturnType<typeof createMemoryMigrationHarness<Awaited<ReturnType<typeof createMigrationFixture>>>>>;
 let harness: Harness | undefined;
@@ -81,6 +82,27 @@ describe('agent-free production migration', () => {
     h.assertComplete();
   });
 
+  it('starts fresh state without inheriting a failed run, its checkpoints, or its usage receipts', async () => {
+    const failed = await setup();
+    failed.script.agent('architect', { stage: 1 }, () => ({ raw: 'not an architecture proposal' }), 4);
+    await expect(failed.runtime().run()).rejects.toThrow(/architect.*failed/i);
+    const old = failed.read(ledger => ({ id: ledger.getRunIdentity(), revision: ledger.getRevision()?.revision }));
+    const clean = await createMemoryMigrationHarness(createMigrationFixture);
+    try {
+      expect(clean.revision()).toEqual({ state: 'absent' });
+      installGoodResponses(clean);
+      const result = await clean.runtime().run();
+      expect(result).toMatchObject({ status: 'completed', generation: 0 });
+      expect(result.runId).not.toBe(old.id);
+      expect(clean.read(ledger => ledger.listInvocations().filter(invocation => invocation.role === 'architect')))
+        .toMatchObject([{ status: 'ok', attempt: 1 }]);
+      expect(failed.revision()).toMatchObject({ revision: old.revision });
+      expect(failed.read(ledger => ledger.getSafePoint('final'))).toBeUndefined();
+      failed.assertComplete();
+      clean.assertComplete();
+    } finally { await clean.close(); }
+  });
+
   it('rejects a schema-valid success when the files fail verification', async () => {
     const h = await setup();
     h.architect();
@@ -114,6 +136,43 @@ describe('agent-free production migration', () => {
     expect(h.script.agentCalls.filter(call => call.role === 'implementer')).toHaveLength(1);
     expect(await finalBytes(h)).toBe(h.output(1));
     h.assertComplete();
+  });
+
+  it.each(['before edit', 'after edit'] as const)('discards an interrupted agent workspace at %s and reruns the unfinished task', async boundary => {
+    const h = await setup();
+    const stop = new AbortController();
+    const pauseAt = barrier();
+    h.architect();
+    h.script.agent('implementer', { stage: 3 }, async call => {
+      if (boundary === 'after edit') await call.edit({ path: h.targetFile, content: h.output(99) });
+      await pauseAt.pause(call.exec.signal);
+      throw new Error('Test released the paused implementer without cancelling');
+    });
+    const interrupted = h.runtime().run({ signal: stop.signal });
+    try {
+      await Promise.race([pauseAt.reached, interrupted.then(() => { throw new Error('Missing in-flight implementer'); })]);
+      const repo = h.repo();
+      const tip = await repo.getTipCommit();
+      const edits = h.script.trace.events.filter(event => event.kind === 'agent.edit');
+      expect(edits).toHaveLength(boundary === 'after edit' ? 1 : 0);
+      stop.abort(new Error('interrupt writable agent'));
+      await expect(interrupted).rejects.toThrow();
+      expect(await repo.getTipCommit()).toBe(tip);
+      expect(h.read(ledger => ledger.listTasks().map(task => task.status))).not.toContain('integrated');
+      h.implement();
+      h.audit(3, 2);
+      h.audit(5);
+      h.finalize();
+      await expect(h.runtime().resume()).resolves.toMatchObject({ status: 'completed' });
+      expect(await finalBytes(h)).toBe(h.output(1));
+      const attempts = h.read(ledger => ledger.listInvocations().filter(invocation => invocation.role === 'implementer'));
+      expect(attempts.map(invocation => invocation.status).sort()).toEqual(['cancelled', 'ok']);
+      expect(new Set(attempts.map(invocation => invocation.sessionId)).size).toBe(2);
+      h.assertComplete();
+    } finally {
+      stop.abort();
+      await interrupted.catch(() => undefined);
+    }
   });
 
   it('repairs behavior missed by unit tests before publishing the Stage 4 oracle safe point', async () => {
@@ -203,6 +262,67 @@ describe('agent-free production migration', () => {
     h.assertComplete();
   });
 
+  const stageCheckpointCuts = Object.values(STAGE_NODE_IDS).flatMap(node =>
+    (['beforeCommit', 'afterCommit'] as const).map(phase => ({ node, phase })));
+  it.each(stageCheckpointCuts)('resumes around $node at $phase with only the expected replay', async ({ node, phase }) => {
+    const h = await setup();
+    installGoodResponses(h);
+    let cut = false;
+    h.fault.write = point => {
+      const { target } = point;
+      if ((!cut || phase === 'beforeCommit') && point.phase === phase && target?.kind === 'flow-checkpoint'
+        && target.flowId === DEFAULT_FLOW_ID && target.completedExecutionIds.includes(`${DEFAULT_FLOW_ID}/${node}`)) {
+        cut = true;
+        throw new Error(`checkpoint reached: ${node}`);
+      }
+    };
+    await expect(h.runtime().run()).rejects.toThrow(`checkpoint reached: ${node}`);
+    expect(cut).toBe(true);
+    const before = h.read(ledger => ledger.listInvocations().map(invocation => invocation.id));
+    const stage = Object.values(STAGE_NODE_IDS).indexOf(node);
+    const isUncommitted = phase === 'beforeCommit';
+    const repeated = node === STAGE_NODE_IDS.stage1 && isUncommitted ? ['architect']
+      : node === STAGE_NODE_IDS.stage5 && isUncommitted ? ['e2e-tester', 'doc-writer'] : [];
+    if (repeated.includes('architect')) h.architect();
+    if (repeated.includes('e2e-tester')) h.finalize();
+    const previousCalls = h.script.agentCalls.length;
+    h.fault.write = undefined;
+    await expect(h.runtime().resume()).resolves.toMatchObject({ status: 'completed', stage5: { assuranceLevel: 'differentially-verified' } });
+    expect(h.read(ledger => ledger.listInvocations().filter(invocation => before.includes(invocation.id)))).toHaveLength(before.length);
+    expect(h.script.agentCalls.slice(previousCalls).filter(call => (call.dispatch?.stage ?? Infinity) <= stage)
+      .map(call => call.role)).toEqual(repeated);
+    h.assertComplete();
+  });
+
+  it('resumes a finalization rollback, then verifies and publishes real E2E and docs edits', async () => {
+    const h = await setup();
+    h.architect();
+    h.implement();
+    h.audit(3, 2);
+    h.audit(5);
+    h.finalize({ artifacts: true, failDocs: true });
+    await expect(h.runtime().run()).rejects.toThrow(/doc-writer failed/);
+    const repo = h.repo();
+    const verified = h.read(ledger => ledger.getSafePoint('verified'));
+    if (!verified) throw new Error('Missing verified tree');
+    expect(h.read(ledger => ledger.getSafePoint('final'))).toBeUndefined();
+    const rolledBack = await repo.getCommitTree(await repo.getTipCommit());
+    expect(rolledBack).toBe(verified.treeOid);
+    expect((await repo.readTreeEntries(rolledBack)).has(h.e2eFile)).toBe(false);
+    h.finalize({ artifacts: true });
+    h.audit(5);
+    await expect(h.runtime().resume()).resolves.toMatchObject({ status: 'completed' });
+    const final = h.read(ledger => ledger.getSafePoint('final'));
+    if (!final) throw new Error('Missing final tree');
+    expect(final.treeOid).not.toBe(verified.treeOid);
+    const files = await repo.readTreeEntries(final.treeOid);
+    expect([...files.keys()]).toEqual(expect.arrayContaining([h.e2eFile, h.docsFile]));
+    expect(h.read(ledger => ledger.listVerifications(undefined, final.treeOid))).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'passed', cold: true }),
+    ]));
+    h.assertComplete();
+  });
+
   it('restarts from a fenced rewind after closing the failed session', async () => {
     const h = await setup();
     h.architect();
@@ -220,7 +340,7 @@ describe('agent-free production migration', () => {
     h.assertComplete();
   });
 
-  it('surgically retries an integrated task and preserves prior dispatch evidence', async () => {
+  it.each(['direct retry', 'interrupted fence'] as const)('surgically retries an integrated task: %s', async boundary => {
     const h = await setup();
     h.architect();
     h.implement();
@@ -230,9 +350,19 @@ describe('agent-free production migration', () => {
     if (!task) throw new Error('Fixture task was not integrated');
     h.implement(1, { generation: 1, taskId: task.taskId });
     h.audit(3, 2);
-    await expect(h.runtime().retry(task.taskId, { guidance: 'Keep increment semantics' })).resolves.toMatchObject({
-      status: 'completed', generation: 1, invalidatedTaskIds: [task.taskId],
-    });
+    if (boundary === 'direct retry') {
+      await expect(h.runtime().retry(task.taskId, { guidance: 'Keep increment semantics' })).resolves.toMatchObject({
+        status: 'completed', generation: 1, invalidatedTaskIds: [task.taskId],
+      });
+    } else {
+      h.fault.git = { afterFence: event => {
+        if (event.kind === 'retry') throw new Error('interrupted retry after fence');
+      } };
+      await expect(h.runtime().retry(task.taskId)).rejects.toThrow('interrupted retry after fence');
+      expect(h.read(ledger => ledger.getRecovery())).toMatchObject({ kind: 'retry', state: 'fenced', generation: 1 });
+      h.fault.git = undefined;
+      await expect(h.runtime().resume({ until: 'unit:core' })).resolves.toMatchObject({ status: 'stopped', generation: 1 });
+    }
     expect(h.script.agentCalls.filter(call => call.role === 'implementer').map(call => call.dispatch?.generation)).toEqual([0, 1]);
     expect(await finalBytes(h)).toBe(h.output(1));
     expect(h.read(ledger => ledger.getRecovery())).toMatchObject({ kind: 'retry', state: 'done' });
@@ -266,6 +396,8 @@ describe('agent-free production migration', () => {
     expect(adopted.authoredDelta.added).toEqual([file]);
     expect(adopted.gateResults.length).toBeGreaterThan(0);
     await expect(h.runtime().adopt(patch)).rejects.toThrow(/preimage differs|does not apply/);
+    await expect(h.runtime().adopt(patch.replaceAll(file, 'second-review.md'), { safePointName: 'adopted-review' }))
+      .rejects.toThrow(/safe point "adopted-review" already exists/i);
     expect(await repo.getTipCommit()).toBe(adopted.commitOid);
     expect(h.read(ledger => ledger.listSafePoints().filter(point => point.kind === 'adopted'))).toHaveLength(1);
     h.assertComplete();

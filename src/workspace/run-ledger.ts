@@ -96,7 +96,7 @@ import {
   openLedgerDatabase,
 } from './ledger/schema.js';
 import { assertSynchronousLedgerOperation, LedgerStatements } from './ledger/sql.js';
-import type { LedgerWritePoint, RunLedgerOptions } from './ledger/connection-options.js';
+import { flowCheckpointTarget, type LedgerWritePoint, type RunLedgerOptions } from './ledger/connection-options.js';
 import {
   endSessionOp,
   endSpanOp,
@@ -459,7 +459,8 @@ export class RunLedger {
   }
 
   recordSafePoint(expectedGeneration: number, safePoint: SafePointRecord): void {
-    this.withImmediateTx(expectedGeneration, () => recordSafePointOp(this.db, expectedGeneration, safePoint));
+    this.withImmediateTx(expectedGeneration, () => recordSafePointOp(this.db, expectedGeneration, safePoint),
+      { target: { kind: 'safe-point', name: safePoint.name } });
   }
 
   clearPlanProjections(expectedGeneration: number): void {
@@ -519,7 +520,8 @@ export class RunLedger {
   }
 
   saveFlowSnapshot(expectedGeneration: number, flowId: string, snapshot: unknown): void {
-    this.withImmediateTx(expectedGeneration, () => saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot), { projected: false });
+    this.withImmediateTx(expectedGeneration, () => saveFlowSnapshotOp(this.db, expectedGeneration, flowId, snapshot),
+      { projected: false, target: this.onWrite && flowCheckpointTarget(flowId, snapshot) });
   }
 
   deleteFlowSnapshot(expectedGeneration: number, flowId: string): void {
@@ -534,7 +536,7 @@ export class RunLedger {
     },
   ): Stage4PendingSerialHandoff {
     return this.withImmediateTx(expectedGeneration, () =>
-      saveStage4PendingHandoffOp(this.db, expectedGeneration, handoff));
+      saveStage4PendingHandoffOp(this.db, expectedGeneration, handoff), { target: { kind: 'stage4-handoff', scope: handoff.scopeLabel } });
   }
 
   clearStage4PendingHandoff(expectedGeneration: number, scopeLabel: string): void {
@@ -825,7 +827,7 @@ export class RunLedger {
   private withImmediateTx<T>(
     expectedGeneration: number | undefined,
     fn: (meta: RunMetaRow) => T,
-    options: { readonly projected?: false } = {},
+    options: { readonly projected?: false; readonly target?: LedgerWritePoint['target'] } = {},
   ): T {
     return this.writeCommand('owner', options.projected === false ? 'checkpoint' : 'facts', () => {
       const meta = readRunMetaRow(this.db);
@@ -834,15 +836,15 @@ export class RunLedger {
         throw new StaleGenerationError(expectedGeneration, meta.generation);
       }
       return fn(meta);
-    });
+    }, options.target);
   }
 
-  private writeCommand<T>(authority: 'claim' | 'owner', visibility: 'facts' | 'checkpoint', perform: () => T): T {
+  private writeCommand<T>(authority: 'claim' | 'owner', visibility: 'facts' | 'checkpoint', perform: () => T, target?: LedgerWritePoint['target']): T {
     if (this.writeFailure) throw this.writeFailure;
     if (this.connection.isTransaction) throw new Error('Ledger commands require an independent write transaction');
     this.db.beginCommand();
     const notify = (phase: LedgerWritePoint['phase']) => {
-      assertSynchronousLedgerOperation(this.onWrite?.({ phase, authority, visibility, sessionId: this.sessionId }));
+      assertSynchronousLedgerOperation(this.onWrite?.({ phase, authority, visibility, sessionId: this.sessionId, target }));
     };
     let result: T;
     try {

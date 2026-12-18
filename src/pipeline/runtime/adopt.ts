@@ -14,7 +14,6 @@ import type {
   GateResult,
   MigrationSpec,
   SafePointRecord,
-  UnitCertificate,
 } from '../../spec/index.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
 import {
@@ -96,6 +95,10 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
     async ({ resources, session }) => {
       await resources.gitRepo.reconcile(resources.ledger);
       const generation = resources.ctx.getGeneration();
+      const safePointName = options.safePointName ?? `adopted-${randomUUID()}`;
+      if (resources.ledger.getSafePoint(safePointName)) {
+        throw new Error(`Adoption safe point "${safePointName}" already exists`);
+      }
       const tipCommit = await resources.gitRepo.getTipCommit();
       const tipTree = await resources.gitRepo.getCommitTree(tipCommit);
 
@@ -154,9 +157,8 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
         ];
 
         const runner = new GateRunner({ waivers: policy.waivers });
-        const scopeId = options.safePointName ?? `adopted-${randomUUID()}`;
         const summary = await runRecordedGateExecution(resources.ctx, generation,
-          { stage: null, kind: 'adopt', id: scopeId, treeOid: adoptedTree }, () => runner.runAll(adoptedTree, steps));
+          { stage: null, kind: 'adopt', id: safePointName, treeOid: adoptedTree }, () => runner.runAll(adoptedTree, steps));
 
         if (!summary.passed) {
           const reasons = summary.failedResults
@@ -165,7 +167,11 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
           throw new Error(`Adopt rejected: verification gates failed (${reasons})`);
         }
 
+        const opId = randomUUID();
+        const existingCerts = resources.ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []);
+        resources.ledger.reservePromotionCut(generation, opId, safePointName, existingCerts);
         const promoted = await resources.gitRepo.promote(resources.ledger, {
+          opId,
           generation,
           planHash: resources.ctx.getRunPlanHash(),
           kind: 'adopt',
@@ -176,12 +182,6 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
           subject: options.message ?? `aamf: adopt ${refOrPatch.slice(0, 60)}`,
         });
 
-        const existingCerts = resources.ledger
-          .listUnits()
-          .map((u) => u.cert)
-          .filter((c): c is UnitCertificate => c !== undefined);
-
-        const safePointName = scopeId;
         const safePoint = await resources.gitRepo.recordSafePoint(resources.ledger, {
           generation,
           name: safePointName,
@@ -190,7 +190,7 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
           treeOid: promoted.treeOid,
           unitCerts: existingCerts,
         });
-
+        resources.ledger.finishPromotionCut(generation, opId);
 
         session.end('completed');
         return {

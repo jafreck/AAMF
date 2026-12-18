@@ -24,6 +24,8 @@ export async function createMigrationFixture(
   const stateDir = join(root, 'state');
   const targetFile = `packages/core/src/increment.${language === 'javascript' ? 'js' : 'ts'}`;
   const testFile = `packages/core/src/increment.test.${language === 'javascript' ? 'js' : 'ts'}`;
+  const e2eFile = `packages/core/src/increment.e2e.test.${language === 'javascript' ? 'js' : 'ts'}`;
+  const docsFile = 'migration-notes.md';
   const script = new ScriptedMigrationIO();
   const spec = parseMigrationSpec({
     projectName: 'scripted-integration',
@@ -62,6 +64,13 @@ export async function createMigrationFixture(
   script.command('fixture-test', matchCommand('fixture-test'), async request => {
     const observed = await addend(request);
     if (observed !== undefined && observed !== 1) return processResult('', 1, `${targetFile}: increment(41) was ${41 + observed}, expected 42`);
+    const suite = await readFile(join(request.cwd, e2eFile), 'utf8').catch(error => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (suite !== undefined && (!suite.includes(`increment(41) === ${41 + (observed ?? Number.NaN)}`))) {
+      return processResult('', 1, `${e2eFile}: incorrect finalization test expectation`);
+    }
     return processResult('Test Files  1 passed (1)\n     Tests  1 passed (1)\n');
   });
   script.command('fixture-capture', matchCommand('fixture-capture'), async request => {
@@ -83,7 +92,7 @@ export async function createMigrationFixture(
   });
 
   return {
-    script, sourcePath, targetPath, stateDir, targetFile, testFile, spec, output,
+    script, sourcePath, targetPath, stateDir, targetFile, testFile, e2eFile, docsFile, spec, output,
     sourceIndexService: fixtureSourceIndex([{ path: sourceFile, symbolName: 'increment' }], sourceMcp),
     architect(attempt = 1, selector: AgentSelector = {}) {
       script.agent('architect', { stage: 1, attempt, ...selector }, () => ({
@@ -104,13 +113,26 @@ export async function createMigrationFixture(
         output: { ...baseOutput, outputFiles: [], passed: true, coverage: { checkedFiles: [targetFile], checkedSymbols: ['increment'] }, findings: [] },
       }), count);
     },
-    finalize() {
+    finalize(options: { readonly artifacts?: boolean; readonly failDocs?: boolean; readonly beforeDocs?: () => Promise<void> } = {}) {
       script.agent('e2e-tester', { stage: 5 }, () => ({
-        output: { ...baseOutput, outputFiles: [], suites: [] },
+        output: { ...baseOutput, outputFiles: options.artifacts ? [e2eFile] : [], suites: options.artifacts ? [
+          { name: 'increment parity', filePath: e2eFile, coveredUnits: ['core'], scenarios: ['increment positive input'] },
+        ] : [] },
+        edits: options.artifacts ? [{ path: e2eFile, content: 'import { increment } from "./increment";\nexport const matches = increment(41) === 42;\n' }] : [],
       }));
-      script.agent('doc-writer', { stage: 5 }, () => ({
-        output: { ...baseOutput, outputFiles: [], documents: [] },
-      }));
+      if (options.failDocs) {
+        script.agent('doc-writer', { stage: 5 }, () => ({ raw: 'invalid document response' }), 1 + spec.verification.maxFinalRetries);
+        return;
+      }
+      script.agent('doc-writer', { stage: 5 }, async () => {
+        await options.beforeDocs?.();
+        return {
+          output: { ...baseOutput, outputFiles: options.artifacts ? [docsFile] : [], documents: options.artifacts ? [
+            { path: docsFile, kind: 'migration-notes', title: 'Increment migration' },
+          ] : [] },
+          edits: options.artifacts ? [{ path: docsFile, content: '# Increment migration\n\n`increment(41)` returns 42.\n' }] : [],
+        };
+      });
     },
   };
 }

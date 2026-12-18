@@ -251,7 +251,7 @@ export async function finishPromotionCutsOp(host: GitReconcileHost, ledger: RunL
       await host.recordSafePoint(ledger, {
         generation: meta.generation,
         name: cut.name,
-        kind: 'cut',
+        kind: intent.receipt.kind === 'adopt' ? 'adopted' : 'cut',
         commitOid: intent.commitOid,
         treeOid: intent.resultTree,
         unitCerts: [...certs.values()],
@@ -292,7 +292,9 @@ export async function saveUnitWipOp(
   } else {
     await host.updateRefsBatch([`update ${ref} ${commitOid}`]);
   }
-  return { commitOid, treeOid: input.treeOid, state: validated };
+  const saved = { commitOid, treeOid: input.treeOid, state: validated };
+  await host.faultInjector?.afterUnitWip?.(saved);
+  return saved;
 }
 
 export async function loadUnitWipOp(
