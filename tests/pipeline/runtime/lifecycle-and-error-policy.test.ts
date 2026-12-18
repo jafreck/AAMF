@@ -561,8 +561,7 @@ describe('corrupt unit WIP ref surfacing', () => {
     const wipTree = await repo.writeTreeFromDir(wipDir);
     const saved = await repo.saveUnitWip({ ledger, expectedOldCommit: '', treeOid: wipTree, state: {
       version: 1, unitId: 'core', runId: 'run-corrupt-wip', planHash: 'plan-1', generation: 0, mode: 'stateful-unit-branch',
-      forkCommit: init.commitOid, forkTreeOid: init.treeOid, completedTaskIds: [], spineDone: false, integrateDone: false,
-      wiringDeltas: [], dischargedObligationIds: [], updatedAt: new Date().toISOString(),
+      forkCommit: init.commitOid, forkTreeOid: init.treeOid, zeroSpine: false, dependencyVersions: {}, updatedAt: new Date().toISOString(),
     } });
     expect(ledger.listObjectPins()).toContainEqual(expect.objectContaining({ holder: 'wip:core', oid: saved.commitOid }));
     expect(await repo.loadUnitWip('core', { generation: 0, planHash: 'plan-1' }, ledger)).toMatchObject({ commitOid: saved.commitOid });

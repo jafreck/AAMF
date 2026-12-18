@@ -19,42 +19,14 @@
  * @module pipeline/stages/stage3
  */
 
-import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/flow';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { parseStopBoundary, type Stage3Output } from '../../runtime/contracts.js';
 import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, type UnitExecutionMode } from '../../../analysis/index.js';
-import type { FrozenPlan, PromotionReceipt } from '../../../spec/index.js';
-import { UnrecordedPublicationError } from '../../../workspace/index.js';
+import type { FrozenPlan } from '../../../spec/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
 import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
-
-async function cleanupPublishedUnitWip(ctx: PipelineContext, unitId: string, generation: number): Promise<void> {
-  const wip = await ctx.gitRepo.loadUnitWip(unitId, { generation, planHash: ctx.getRunPlanHash() }, ctx.ledger);
-  if (!wip) return;
-  const operationId = `unit-publish:${createHash('sha256').update(JSON.stringify([ctx.runId, generation, unitId, wip.treeOid])).digest('hex')}`;
-  const matches = (receipt: PromotionReceipt): boolean => receipt.kind === 'unit-publish' && receipt.unitId === unitId
-    && (receipt.opId === operationId || receipt.gateEvidence.some((gate) => gate.evidence?.['operationId'] === operationId)
-      || ctx.ledger.getIntent(receipt.opId)?.candidateTree === wip.treeOid);
-  const cert = ctx.ledger.getUnit(unitId)?.cert;
-  let published = cert?.treeOid === wip.treeOid;
-  if (!published && cert?.commitOid) {
-    const receipt = ctx.ledger.getReceipt(cert.commitOid);
-    published = receipt !== undefined && matches(receipt);
-  }
-  if (!published) {
-    const tip = ctx.ledger.getHead();
-    try {
-      const receipts = ctx.ledger.listReceiptsSince(wip.state.forkCommit, tip);
-      published = receipts.some((entry) => matches(entry.receipt));
-    } catch (error) {
-      if (error instanceof UnrecordedPublicationError) return;
-      throw error;
-    }
-  }
-  if (published) await ctx.gitRepo.clearUnitWip(unitId, generation, ctx.ledger, wip.commitOid);
-}
 
 function filterPlanForTargetUnit(plan: FrozenPlan, targetUnitId: string): FrozenPlan {
   const dag = planDag({ nodes: plan.units });
@@ -102,7 +74,6 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
   for (const unit of effectivePlan.units) {
     const cert = ctx.ledger.getUnit(unit.id)?.cert;
     if (cert?.status === 'certified' || cert?.status === 'provisional') {
-      await cleanupPublishedUnitWip(ctx, unit.id, ctx.getGeneration());
       preCompletedUnitIds.add(unit.id);
     }
   }
@@ -124,7 +95,10 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     if (preCompletedUnitIds.has(unit.id)) continue;
     const rawWip = await ctx.gitRepo.loadUnitWip(unit.id, { generation, planHash: runPlanHash }, ctx.ledger);
     const unitTaskIdSet = taskIdsByUnit.get(unit.id) ?? new Set<string>();
-    if (rawWip && rawWip.state.completedTaskIds.every((id) => unitTaskIdSet.has(id))) {
+    if (rawWip) {
+      if (rawWip.work.some(item => item.kind === 'task' && !unitTaskIdSet.has(item.taskId))) {
+        throw new Error(`Unit WIP task binding mismatch for ${unit.id}`);
+      }
       preloadedWipByUnit.set(unit.id, rawWip);
       unitModeOverrides.set(unit.id, rawWip.state.mode);
     }

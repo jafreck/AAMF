@@ -230,9 +230,10 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
     const ledgerCheck = new RunLedger(join(stateDir, 'run.db'));
     const loadedWip = ledgerCheck.getUnitWip('vm', 0);
     ledgerCheck.close();
-    expect(loadedWip?.state.spineDone).toBe(true);
-    expect(loadedWip?.state.completedTaskIds).toEqual([completedLeaf1Id]);
-    expect(loadedWip?.state.wiringDeltas.map((w) => w.taskId)).toEqual([completedLeaf1Id]);
+    expect(loadedWip?.work).toMatchObject([
+      { kind: 'spine', taskId: 'spine:vm' },
+      { kind: 'task', taskId: completedLeaf1Id, wiringDelta: expect.any(Object), commitOid: loadedWip?.commitOid },
+    ]);
 
     // Run 2 (resume): spine & leaf1 MUST NOT re-run; leaf1's wiringDelta MUST be applied before integrate!
     crashSecondLeaf = false;

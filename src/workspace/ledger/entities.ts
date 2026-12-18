@@ -155,17 +155,11 @@ export function recordUnitCertificateOp(db: LedgerSql, expectedGeneration: numbe
 }
 
 export function upsertTaskOp(db: LedgerSql, expectedGeneration: number, input: UpsertTaskInput): void {
-  const explicitWip =
-    input.wipCompleted !== undefined
-      ? (input.wipCompleted ? 1 : 0)
-      : input.status === 'integrated'
-        ? 0
-        : null;
   db.prepare(
     `INSERT INTO tasks (
        task_id, unit_id, generation, owned_paths_json, depends_on_json,
-       status, integrated_commit, authored_tree, last_attempt_id, wip_completed
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       status, integrated_commit, authored_tree, last_attempt_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(task_id) DO UPDATE SET
        unit_id = excluded.unit_id,
        generation = excluded.generation,
@@ -174,8 +168,7 @@ export function upsertTaskOp(db: LedgerSql, expectedGeneration: number, input: U
        status = excluded.status,
        integrated_commit = excluded.integrated_commit,
        authored_tree = excluded.authored_tree,
-       last_attempt_id = excluded.last_attempt_id,
-       wip_completed = CASE WHEN ? IS NOT NULL THEN ? ELSE tasks.wip_completed END`,
+       last_attempt_id = excluded.last_attempt_id`,
   ).run(
     input.taskId,
     input.unitId,
@@ -186,24 +179,14 @@ export function upsertTaskOp(db: LedgerSql, expectedGeneration: number, input: U
     input.integratedCommit ?? null,
     input.authoredTree ?? null,
     input.lastAttemptId ?? null,
-    explicitWip ?? 0,
-    explicitWip,
-    explicitWip,
   );
 }
 
-export function markTaskWipCompletedOp(
-  db: LedgerSql,
-  taskId: string,
-  unitId: string,
-  completed = true,
-): void {
-  db.prepare(`UPDATE tasks SET wip_completed = ?1 WHERE task_id = ?2 AND unit_id = ?3 AND wip_completed <> ?1`).run(
-    completed ? 1 : 0,
-    taskId,
-    unitId,
-  );
-}
+const taskProjection = `SELECT tasks.*, status <> 'integrated' AND EXISTS (
+    SELECT 1 FROM unit_wip_work w JOIN unit_wip u ON u.unit_id = w.unit_id
+    WHERE w.unit_id = tasks.unit_id AND w.kind = 'task' AND w.task_id = tasks.task_id
+      AND u.generation = tasks.generation
+  ) AS retained_task FROM tasks`;
 
 export function recordAttemptOp(db: LedgerSql, expectedGeneration: number, input: RecordAttemptInput, sessionId?: string): void {
   const taskId = asTaskId(input.taskId);
@@ -373,9 +356,7 @@ export function listTaskRows(
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-              status, integrated_commit, authored_tree, last_attempt_id, wip_completed
-       FROM tasks ${where} ORDER BY task_id ASC`,
+      `${taskProjection} ${where} ORDER BY task_id ASC`,
     )
     .all(...params) as RawRow[];
   return rows.map((row) => mapTask(row));
@@ -384,9 +365,7 @@ export function listTaskRows(
 export function getTaskRow(db: LedgerSql, taskId: string): TaskRow | undefined {
   const row = db
     .prepare(
-      `SELECT task_id, unit_id, generation, owned_paths_json, depends_on_json,
-              status, integrated_commit, authored_tree, last_attempt_id, wip_completed
-       FROM tasks WHERE task_id = ?`,
+      `${taskProjection} WHERE task_id = ?`,
     )
     .get(taskId) as RawRow | undefined;
   return row ? mapTask(row) : undefined;

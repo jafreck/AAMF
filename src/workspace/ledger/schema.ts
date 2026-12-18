@@ -174,8 +174,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT NOT NULL,
   integrated_commit TEXT,
   authored_tree TEXT,
-  last_attempt_id TEXT,
-  wip_completed INTEGER NOT NULL DEFAULT 0
+  last_attempt_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -216,6 +215,15 @@ CREATE TABLE IF NOT EXISTS unit_wip (
   commit_oid TEXT NOT NULL,
   tree_oid TEXT NOT NULL,
   state_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unit_wip_work (
+  id INTEGER PRIMARY KEY,
+  unit_id TEXT NOT NULL REFERENCES unit_wip(unit_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('task', 'spine', 'integrate')),
+  task_id TEXT NOT NULL,
+  commit_oid TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  UNIQUE(unit_id, kind, task_id)
 );
 CREATE TABLE IF NOT EXISTS verification_reuses (
   generation INTEGER NOT NULL,

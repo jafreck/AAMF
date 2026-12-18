@@ -15,7 +15,7 @@ import { RunLedger } from '../../src/workspace/run-ledger.js';
 import { GateRunner } from '../../src/verification/gate-runner.js';
 import { cargoTestReport } from '../helpers/test-reports.js';
 import { authoredDeltaFromDiffs, isPathInsidePrefix, normalizeRepoRelativePath } from '../../src/workspace/paths.js';
-import { UnitBranch, UnitBranchCheckpoint } from '../../src/pipeline/units/branch.js';
+import { UnitRevisions } from '../../src/pipeline/units/revision.js';
 import { IntegrationCursor } from '../../src/pipeline/runtime/context.js';
 import type { UnitWipState } from '../../src/spec/contracts.js';
 
@@ -139,56 +139,50 @@ describe('shared workspace services', () => {
     expect(service.command({ ...common, scope: { kind: 'unit', unit }, name: 'explicit', waiverScope: 'override' })?.waiverScope).toBe('override');
   });
 
-  it('fences successive unit WIP saves against the prior ref and copies checkpoint overrides', async () => {
+  it('keeps the prior fork and evidence when the next revision fails to commit', async () => {
     const state: UnitWipState = {
       version: 1, runId: 'run', generation: 1, planHash: 'plan', unitId: 'unit', mode: 'wide-unit',
-      forkCommit: 'fork', forkTreeOid: 'fork-tree', completedTaskIds: [], spineDone: false,
-      integrateDone: false, wiringDeltas: [], dischargedObligationIds: [], updatedAt: 'old',
+      forkCommit: 'fork', forkTreeOid: 'fork-tree', dependencyVersions: {}, zeroSpine: false, updatedAt: 'old',
     };
-    const saveUnitWip = vi.fn(async (input: Parameters<ConstructorParameters<typeof UnitBranchCheckpoint>[0]['saveUnitWip']>[0]) => ({
-      commitOid: `commit-${input.treeOid}`, treeOid: input.treeOid, state: input.state,
-    }));
-    const checkpoint = new UnitBranchCheckpoint({ saveUnitWip });
-    const branch = new UnitBranch({ saveUnitWip }, 'unit', 'wide-unit', { commitOid: 'initial', state });
-    branch.completeTask('first');
-    expect(branch.completedTaskIds).toEqual(new Set(['first']));
-    expect(branch.mode).toBe('wide-unit');
-    expect(branch.commit).toBe('initial');
-    const completed = ['a'];
-    await checkpoint.save('first', 'first', state, { completedTaskIds: completed });
-    completed.push('b');
-    await checkpoint.save('second', 'second', state);
-    expect(saveUnitWip.mock.calls.map(([input]) => input.expectedOldCommit)).toEqual(['', 'commit-first']);
-    expect(saveUnitWip.mock.calls[0]?.[0].state.completedTaskIds).toEqual(['a']);
-    expect(saveUnitWip.mock.calls[1]?.[0].state.completedTaskIds).toEqual([]);
-    expect(checkpoint.commit).toBe('commit-second');
+    const ledger = new RunLedger(':memory:');
+    try {
+      ledger.initRun({ runId: 'run', planHash: 'plan', generation: 1, activeCommit: 'fork' });
+      const revisions = new UnitRevisions(async input => {
+        if (input.treeOid === 'reject') throw new Error('stale');
+        return ledger.saveUnitWip({ ...input, commitOid: `commit-${input.treeOid}` }, input.expectedOldCommit);
+      }, false);
+      revisions.start(state);
+      await revisions.accept('spine', 'spine', { kind: 'spine', taskId: 'spine:unit' });
+      ledger.upsertObligation(1, {
+        id: 'obligation', unitId: 'unit', ownerTaskId: 'task', kind: 'skeleton-placeholder', subject: 'a.rs', status: 'open',
+      });
+      ledger.retainObject(1, 'attempt:task', 'prior-attempt', 'generation');
+      await revisions.accept('leaf', 'leaf', {
+        kind: 'task', taskId: 'task',
+        wiringDelta: { modules: ['module'] }, dischargedObligationIds: ['obligation'],
+        auditedFileBlobs: { 'a.rs': 'blob' }, deferredParallelTestRaceNote: 'race',
+      });
+      expect(ledger.listObjectPins().some(pin => pin.holder === 'attempt:task')).toBe(false);
+      expect(ledger.getObligation('obligation')).toMatchObject({
+        status: 'discharged', evidenceTreeOid: 'leaf', witness: { kind: 'task-completion', taskId: 'task', unitId: 'unit' },
+      });
+      await expect(revisions.rebase('reject', 'rebase', {
+        forkCommit: 'another', forkTreeOid: 'new-tree', dependencyVersions: { core: 'new' },
+      })).rejects.toThrow('stale');
+      expect(revisions.state).toMatchObject({ forkCommit: 'fork', forkTreeOid: 'fork-tree', dependencyVersions: {} });
+      expect(revisions.commit).toBe('commit-leaf');
+      await revisions.repair('repair', 'resolve');
+      expect(revisions.progress).toMatchObject({
+        spineDone: true, integrateDone: false, tasks: new Set(['task']),
+        wiringDeltas: [{ modules: ['module'] }], auditedFileBlobs: { 'a.rs': 'blob' }, parallelTestRaceNotes: ['race'],
+      });
+      expect(ledger.getUnitWip('unit', 1)?.work[1]).toMatchObject({
+        commitOid: 'commit-leaf', dischargedObligationIds: ['obligation'],
+      });
+    } finally { ledger.close(); }
   });
 
-  it('owns recoverable unit transitions and keeps an explicit integration cursor pinned through promotions', async () => {
-    const state: UnitWipState = {
-      version: 1, runId: 'run', generation: 1, planHash: 'plan', unitId: 'unit', mode: 'wide-unit',
-      forkCommit: 'fork', forkTreeOid: 'fork-tree', completedTaskIds: [], spineDone: false,
-      integrateDone: false, wiringDeltas: [], dischargedObligationIds: [], updatedAt: 'old',
-    };
-    const saveUnitWip = vi.fn(async (input: Parameters<ConstructorParameters<typeof UnitBranchCheckpoint>[0]['saveUnitWip']>[0]) => ({
-      commitOid: `commit-${input.treeOid}`, treeOid: input.treeOid, state: input.state,
-    }));
-    const branch = new UnitBranch({ saveUnitWip }, 'unit', 'wide-unit', { commitOid: 'initial', state });
-    branch.setFork('new-fork', 'new-tree');
-    branch.setSpineDone(true);
-    branch.completeTask('task');
-    branch.addWiring({ taskId: 'task', delta: { modules: ['module'] } });
-    branch.discharge('obligation');
-    branch.recordAuditedBlobs({ 'a.rs': 'blob' });
-    branch.recordRaceNote('race');
-    branch.setIntegrateDone(true);
-    await branch.save('next', 'checkpoint');
-    expect(saveUnitWip.mock.calls[0]?.[0].state).toMatchObject({
-      forkCommit: 'new-fork', forkTreeOid: 'new-tree', spineDone: true, integrateDone: true,
-      completedTaskIds: ['task'], wiringDeltas: [{ taskId: 'task', delta: { modules: ['module'] } }],
-      dischargedObligationIds: ['obligation'], auditedFileBlobs: { 'a.rs': 'blob' }, parallelTestRaceNotes: ['race'],
-    });
-    expect(branch.snapshot()).toMatchObject({ spineDone: true, integrateDone: true });
+  it('keeps an explicit integration cursor pinned through promotions', async () => {
     const read = vi.fn(async () => ({ commitOid: 'ledger', treeOid: 'ledger-tree' }));
     const cursor = new IntegrationCursor(read, { commitOid: 'supplied', treeOid: 'supplied-tree' });
     expect(await cursor.read()).toEqual({ commitOid: 'supplied', treeOid: 'supplied-tree' });

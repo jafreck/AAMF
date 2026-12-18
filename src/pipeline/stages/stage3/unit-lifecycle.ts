@@ -6,7 +6,7 @@ import type {
   SpecContext,
 } from '../../runtime/capabilities.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
-import type { UnitBranch } from '../../units/branch.js';
+import type { UnitRevisions } from '../../units/revision.js';
 import { runBoundedUnitResolver, runUnitHealth } from '../../units/repair.js';
 import { wireUnitCandidate } from '../../units/wiring.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
@@ -16,7 +16,8 @@ import type {
   FrozenPlan,
   TaskSpec,
   UnitWipState,
-  UnitWipWiringEntry,
+  UnitRevision,
+  DeclarativeWiringDelta,
 } from '../../../spec/index.js';
 import {
   buildDiagnosticPack,
@@ -24,20 +25,9 @@ import {
 } from '../../../verification/index.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
-import { bestEffortCleanup } from '../../../util/error-policy.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
 
-export type LoadedUnitWip = {
-  readonly commitOid: string;
-  readonly treeOid: string;
-  readonly state: UnitWipState;
-};
-
-export interface UnitMutableState {
-  pinnedDependencyVersions: Record<string, string>;
-  currentUnitCommit: string;
-  currentUnitTreeOid: string;
-}
+export type LoadedUnitWip = UnitRevision;
 
 export interface UnitExecutionHandle {
   readonly ctx: PipelineContext;
@@ -48,8 +38,7 @@ export interface UnitExecutionHandle {
   readonly effectiveMode: UnitWipState['mode'];
   readonly effectiveZeroSpine: boolean;
   readonly unitTasks: readonly TaskSpec[];
-  readonly branch: UnitBranch;
-  readonly state: UnitMutableState;
+  readonly revisions: UnitRevisions;
   readonly wiringOptions: DeclarativeWiringOptions;
   readonly apiEvolution: ApiEvolutionCoordinator;
   readonly unitApiBudget: ApiEvolutionBudget;
@@ -70,11 +59,6 @@ export interface UnitExecutionHandle {
     tag: string,
     fn: (tempLease: WorktreeLease) => Promise<T>,
   ) => Promise<T>;
-  readonly persistWipCheckpoint: (
-    treeOid: string,
-    subject: string,
-    overrides?: Parameters<UnitBranch['save']>[2],
-  ) => Promise<string>;
   readonly onUnitRebased: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
 }
 
@@ -132,7 +116,7 @@ export interface WipHealthInput {
   readonly env: Readonly<Record<string, string>>;
   readonly cacheDir?: string;
   readonly pureTreeOid: string;
-  readonly wiringEntries: readonly UnitWipWiringEntry[];
+  readonly wiringDeltas: readonly DeclarativeWiringDelta[];
   readonly wiringOptions?: DeclarativeWiringOptions;
   readonly upstreamChangelogDiff?: string;
 }
@@ -155,12 +139,12 @@ export async function verifyAndRepairWipUnit(
 async function verifyAndRepairWipUnitImpl(
   input: WipHealthInput,
 ): Promise<{ readonly treeOid: string; readonly repaired: boolean }> {
-  const { ctx, unit, mode, integrateDone, worktreePath, env, cacheDir, pureTreeOid, wiringEntries, wiringOptions, upstreamChangelogDiff } = input;
+  const { ctx, unit, mode, integrateDone, worktreePath, env, cacheDir, pureTreeOid, wiringDeltas, wiringOptions, upstreamChangelogDiff } = input;
   const generation = ctx.getGeneration();
   const needsTempWiring = mode === 'wide-unit' && !integrateDone;
 
   const candidate = needsTempWiring
-    ? (await wireUnitCandidate(ctx, worktreePath, unit.targetPath, pureTreeOid, wiringEntries.map(e => e.delta), wiringOptions)).candidate
+    ? (await wireUnitCandidate(ctx, worktreePath, unit.targetPath, pureTreeOid, wiringDeltas, wiringOptions)).candidate
     : new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, pureTreeOid);
   if (!needsTempWiring) await candidate.restore();
   const { wiredTreeOid } = candidate;
@@ -211,50 +195,30 @@ export async function recoverLoadedUnitWip(
   loadedWip: LoadedUnitWip,
 ): Promise<void> {
   const {
-    ctx, unit, generation, effectiveMode, unitTasks, branch, state, wiringOptions,
+    ctx, unit, effectiveMode, unitTasks, revisions, wiringOptions,
     schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease, ensureUnitLease,
-    persistWipCheckpoint,
   } = handle;
   const policy = ctx.migrationPolicy;
-  const completedTaskSet = branch.completedTaskIds;
+  const progress = revisions.progress;
+  const { tasks: completedTaskSet, spineDone, wiringDeltas } = progress;
+  const integrateDone = effectiveMode === 'stateful-unit-branch'
+    ? unitTasks.every(task => completedTaskSet.has(task.id))
+    : progress.integrateDone;
+  const { forkCommit, forkTreeOid } = loadedWip.state;
 
-  ctx.obligationLedger.edit(generation, draft => {
-    for (const obId of branch.dischargedObligations) {
-      const ob = draft.get(obId);
-      if (ob?.status !== 'open') continue;
-      draft.discharge(ob.id, {
-        kind: 'task-completion',
-        treeOid: state.currentUnitTreeOid,
-        taskId: ob.ownerTaskId ?? 'wip-recovery',
-        unitId: unit.id,
-        provenance: `unit-wip:${loadedWip.commitOid}`,
-        summary: `Recovered from unit WIP checkpoint (${loadedWip.commitOid.slice(0, 12)})`,
-      });
-    }
-  });
-  for (const completedId of completedTaskSet) {
-    await bestEffortCleanup(
-      `clear attempt ref for recovered task ${completedId}`,
-      () => ctx.gitRepo.clearAttemptRef(ctx.ledger, completedId),
-      ctx.logger,
-    );
-  }
-
-  state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit);
   const initialLiveTip = ctx.ledger.getHead();
   const resumeAction = policy.unit.resume({
     liveTip: initialLiveTip,
-    forkCommit: branch.forkCommit,
+    forkCommit,
     completedTaskCount: completedTaskSet.size,
-    spineDone: branch.spineDone,
-    integrateDone: branch.integrateDone,
+    spineDone, integrateDone,
   });
 
   if (resumeAction === 'skip') {
     ctx.logger.info(
       `Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}) — skipping ${completedTaskSet.size} verified task(s)`
-      + (branch.spineDone ? ', spine done' : '')
-      + (branch.integrateDone ? ', integration done' : ''),
+      + (spineDone ? ', spine done' : '')
+      + (integrateDone ? ', integration done' : ''),
     );
     return;
   }
@@ -265,11 +229,11 @@ export async function recoverLoadedUnitWip(
       ? firstRemainingTask
         ? schedulePriorities.getStatefulTaskPriority(unit.id, firstRemainingTask.id, completedTaskSet)
         : schedulePriorities.getUnitGatePriority(unit.id, 'wip-resume')
-      : !branch.spineDone
+      : !spineDone
         ? schedulePriorities.getWideSpinePriority(unit.id)
         : firstRemainingTask
           ? schedulePriorities.getWideLeafPriority(unit.id, firstRemainingTask.id)
-          : !branch.integrateDone
+          : !integrateDone
             ? schedulePriorities.getWideIntegratePriority(unit.id)
             : schedulePriorities.getUnitGatePriority(unit.id, 'wip-resume');
 
@@ -278,35 +242,29 @@ export async function recoverLoadedUnitWip(
   const liveTip = ctx.ledger.getHead();
   const currentResumeAction = policy.unit.resume({
     liveTip,
-    forkCommit: branch.forkCommit,
+    forkCommit,
     completedTaskCount: completedTaskSet.size,
-    spineDone: branch.spineDone,
-    integrateDone: branch.integrateDone,
+    spineDone, integrateDone,
   });
 
   if (currentResumeAction === 'skip') return;
   const deps = await readUnitDependencyVersions(ctx, unit);
   const rebased = currentResumeAction === 'rebase-and-health'
-    ? await rebaseUnitWorktreeOntoFreshTip(ctx, unit, branch.forkTreeOid, state.currentUnitTreeOid, lease.path)
+    ? await rebaseUnitWorktreeOntoFreshTip(ctx, unit, forkTreeOid, loadedWip.treeOid, lease.path)
     : undefined;
   ctx.logger.info(`Resuming unit "${unit.id}" from WIP checkpoint (${loadedWip.commitOid.slice(0, 12)}, ${completedTaskSet.size} verified task(s)): ${currentResumeAction}`);
   const health = await verifyAndRepairWipUnit({
-    ctx, unit, mode: effectiveMode, integrateDone: branch.integrateDone,
+    ctx, unit, mode: effectiveMode, integrateDone,
     worktreePath: lease.path, env: lease.env, cacheDir: lease.cacheDir,
-    pureTreeOid: rebased?.rebasedTreeOid ?? state.currentUnitTreeOid,
-    wiringEntries: branch.wiringEntries, wiringOptions,
-    upstreamChangelogDiff: rebased && await ctx.gitRepo.diffTreesPatch(branch.forkTreeOid, rebased.newBaseTreeOid),
+    pureTreeOid: rebased?.rebasedTreeOid ?? loadedWip.treeOid,
+    wiringDeltas, wiringOptions,
+    upstreamChangelogDiff: rebased && await ctx.gitRepo.diffTreesPatch(forkTreeOid, rebased.newBaseTreeOid),
   });
   if (rebased) {
-    branch.setForkCommit(rebased.newBaseCommit);
-    branch.setForkTree(rebased.newBaseTreeOid);
-    state.pinnedDependencyVersions = deps;
-  }
-  if (rebased || health.repaired) {
-    state.currentUnitTreeOid = health.treeOid;
-    state.currentUnitCommit = await persistWipCheckpoint(
-      state.currentUnitTreeOid,
-      `aamf: unit-wip ${unit.id} ${[rebased && 'rebase', health.repaired && 'repair'].filter(Boolean).join(' and ')} on resume`,
-    );
+    await revisions.rebase(health.treeOid, `aamf: unit-wip ${unit.id} rebase${health.repaired ? ' and repair' : ''} on resume`, {
+      forkCommit: rebased.newBaseCommit, forkTreeOid: rebased.newBaseTreeOid, dependencyVersions: deps,
+    });
+  } else if (health.repaired) {
+    await revisions.repair(health.treeOid, `aamf: unit-wip ${unit.id} repair on resume`);
   }
 }

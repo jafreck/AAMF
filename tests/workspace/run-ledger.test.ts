@@ -787,7 +787,36 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
-  it('tracks activity_spans, wip_completed, gate duration_ms, invocation started_at/session_id, and bumpGeneration cleanup', async () => {
+  it('fences stale unit writers and rejects work belonging to another unit without moving the retained tip', async () => {
+    const path = join(await makeTempDir('private-revision'), 'run.db');
+    const writer = new RunLedger(path);
+    const successor = new RunLedger(path);
+    try {
+      writer.initRun({ runId: 'r', planHash: 'p', activeCommit: 'base' });
+      writer.startSession({ sessionId: 'first', generation: 0, pid: process.pid, hostname: 'host', command: 'run' });
+      writer.upsertTask(0, { taskId: 'other', unitId: 'v', ownedPaths: [], dependsOn: [], status: 'pending' });
+      const revision = writer.saveUnitWip({
+        commitOid: 'spine', treeOid: 'tree', accepted: { kind: 'spine', taskId: 'spine:u' },
+        state: {
+          version: 1, runId: 'r', planHash: 'p', generation: 0, unitId: 'u', mode: 'wide-unit',
+          forkCommit: 'base', forkTreeOid: 'base-tree', dependencyVersions: {}, zeroSpine: false, updatedAt: new Date().toISOString(),
+        },
+      }, '');
+      successor.startSession({ sessionId: 'second', generation: 0, pid: process.pid, hostname: 'host', command: 'resume' });
+      const next = { ...revision, commitOid: 'next', accepted: { kind: 'task' as const, taskId: 'other' } };
+      expect(() => writer.saveUnitWip(next, revision.commitOid)).toThrow(/Stale run ledger owner/);
+      expect(() => writer.clearUnitWip('u', 0, revision.commitOid)).toThrow(/Stale run ledger owner/);
+      expect(() => successor.saveUnitWip(next, revision.commitOid)).toThrow(/task binding mismatch/);
+      expect(successor.getTask('other')?.wipCompleted).toBe(false);
+      expect(successor.getUnitWip('u', 0)).toEqual(revision);
+      expect(successor.listObjectPins()).toContainEqual({ holder: 'wip:u', oid: 'spine', generation: 0 });
+    } finally {
+      successor.close();
+      writer.close();
+    }
+  });
+
+  it('tracks activity spans, retained task membership, gate duration, invocation sessions, and generation cleanup', async () => {
     const dir = await makeTempDir('spans-wip');
     const ledger = new RunLedger(join(dir, 'run.db'));
     try {
@@ -814,11 +843,20 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
       });
 
       expect(ledger.getTask('T1')?.wipCompleted).toBe(false);
-      ledger.markTaskWipCompleted(0, 'T1', 'u1', true);
-      ledger.markTaskWipCompleted(0, 'T2', 'u1', true);
+      const revision = ledger.saveUnitWip({
+        commitOid: '4'.repeat(40), treeOid: t0, accepted: { kind: 'task', taskId: 'T1' },
+        state: {
+          version: 1, runId: 'run-tel', planHash: 'plan-1', generation: 0, unitId: 'u1', mode: 'stateful-unit-branch',
+          forkCommit: c0, forkTreeOid: t0, dependencyVersions: {}, zeroSpine: false, updatedAt: new Date().toISOString(),
+        },
+      }, '');
       expect(ledger.getTask('T1')).toMatchObject({ status: 'pending', wipCompleted: true });
-      // Does not overwrite status = 'integrated'
-      expect(ledger.getTask('T2')).toMatchObject({ status: 'integrated', wipCompleted: true });
+      expect(ledger.listTasks({ unitId: 'u1' }).map(task => task.wipCompleted)).toEqual([true, false]);
+      expect(() => ledger.saveUnitWip({
+        ...revision, commitOid: '5'.repeat(40), accepted: { kind: 'task', taskId: 'T1' },
+      }, revision.commitOid)).toThrow(/UNIQUE/);
+      expect(ledger.getUnitWip('u1', 0)).toEqual(revision);
+      expect(ledger.listObjectPins()).toContainEqual({ holder: 'wip:u1', oid: revision.commitOid, generation: 0 });
 
       // Spans: start, end with meta merge, filter
       const parentId = ledger.startSpan({
@@ -928,21 +966,21 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         createdAt: '2026-01-01T00:00:00.000Z',
       });
 
-      // bumpGeneration interrupts running spans from older generations and resets wip_completed
+      // Generation changes retire all private work, including work for preserved units.
       retain(ledger, c1);
       const nextGen = ledger.bumpGeneration(c1, 'rewind', {
         preservedTaskIds: new Set(['T2']),
       });
       expect(nextGen).toBe(1);
       expect(ledger.getTask('T1')).toMatchObject({ status: 'pending', wipCompleted: false });
-      expect(ledger.getTask('T2')).toMatchObject({ status: 'integrated', wipCompleted: true });
+      expect(ledger.getTask('T2')).toMatchObject({ status: 'integrated', wipCompleted: false });
       const parentSpanAfter = ledger.listSpans({ generation: 0 }).find((s) => s.spanId === parentId);
       expect(parentSpanAfter?.status).toBe('interrupted');
       expect(parentSpanAfter?.interruptedAt).toBeDefined();
       expect(parentSpanAfter).not.toHaveProperty('durationMs');
 
-      // Stale generation fence on markTaskWipCompleted
-      expect(() => ledger.markTaskWipCompleted(0, 'T1', 'u1', true)).toThrow(StaleGenerationError);
+      expect(() => ledger.saveUnitWip(revision, '')).toThrow(StaleGenerationError);
+      expect(ledger.getUnitWip('u1', 0)).toBeUndefined();
 
       ledger.recordSafePoint(1, {
         name: 'skeleton',
@@ -961,7 +999,7 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
     }
   });
 
-  it('resets terminal run_meta status on bumpGeneration, clears wip_completed on integrate/receipt replay, clamps crashed span timestamps, and closes running spans on endSession', async () => {
+  it('preserves replaced WIP on publication, resets terminal status on rewind, clamps crashed spans and closes running spans', async () => {
     const dir = await makeTempDir('ledger-regressions');
     const ledger = new RunLedger(join(dir, 'run.db'));
     try {
@@ -982,29 +1020,25 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         ownedPaths: ['crates/u1/src/a.rs'],
         dependsOn: [],
         status: 'pending',
-        wipCompleted: true,
       });
+      const previous = ledger.saveUnitWip({
+        commitOid: '4'.repeat(40), treeOid: t1, accepted: { kind: 'task', taskId: 'T1' },
+        state: {
+          version: 1, runId: 'run-reg-1', planHash: 'h'.repeat(64), generation: 0, unitId: 'u1', mode: 'stateful-unit-branch',
+          forkCommit: c0, forkTreeOid: t1, dependencyVersions: {}, zeroSpine: false, updatedAt: new Date().toISOString(),
+        },
+      }, '');
+      const replacement = ledger.saveUnitWip({ ...previous, commitOid: '5'.repeat(40) }, previous.commitOid);
       expect(ledger.getTask('T1')?.wipCompleted).toBe(true);
 
-      // upsertTask with status: 'integrated' defaults wipCompleted to false
-      ledger.upsertTask(0, {
-        taskId: 'T1',
-        unitId: 'u1',
-        ownedPaths: ['crates/u1/src/a.rs'],
-        dependsOn: [],
-        status: 'integrated',
-        integratedCommit: c1,
-      });
-      expect(ledger.getTask('T1')).toMatchObject({ status: 'integrated', wipCompleted: false });
-
-      // Accepting a publication clears wip_completed as well
-      ledger.markTaskWipCompleted(0, 'T1', 'u1', true);
-      expect(ledger.getTask('T1')?.wipCompleted).toBe(true);
       ledger.commitPublication(0, {
         commitOid: c1,
         receipt: {
           version: 1,
           opId: 'op-unit-pub-1',
+          candidateTreeOid: t1,
+          unitMeta: { consumedUnitCommit: previous.commitOid, status: 'certified', unitVersion: 1,
+            dependencyVersions: {}, evidenceClass: 'unit-tests-only', prerequisiteContracts: {} },
           runId: 'run-reg-1',
           generation: 0,
           planHash: 'h'.repeat(64),
@@ -1020,6 +1054,8 @@ describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
         },
       });
       expect(ledger.getTask('T1')).toMatchObject({ status: 'integrated', wipCompleted: false });
+      expect(ledger.getUnitWip('u1', 0)).toEqual(replacement);
+      expect(ledger.listObjectPins()).toContainEqual({ holder: 'wip:u1', oid: replacement.commitOid, generation: 0 });
 
       // Crashed span with started_at > last_heartbeat_at is clamped to started_at (no timestamp inversion)
       ledger.startSession({

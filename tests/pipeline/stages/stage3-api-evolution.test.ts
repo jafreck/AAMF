@@ -631,6 +631,7 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
 
         await gitRepo.saveUnitWip({
           ledger,
+          accepted: { kind: 'task', taskId: 'fts5-t1', wiringDelta: { modules: ['index_mod'] } },
           state: {
             version: 1,
             runId: `run-${opts.label}`,
@@ -640,11 +641,8 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
             mode: 'wide-unit',
             forkCommit: coreBase.commitOid,
             forkTreeOid: coreBase.treeOid,
-            completedTaskIds: ['fts5-t1'],
-            spineDone: true,
-            integrateDone: false,
-            wiringDeltas: [{ taskId: 'fts5-t1', delta: { modules: ['index_mod'] } }],
-            dischargedObligationIds: [],
+            zeroSpine: true,
+            dependencyVersions: { core: coreBase.commitOid },
             updatedAt: new Date().toISOString(),
           },
           treeOid: fts5WipTree,

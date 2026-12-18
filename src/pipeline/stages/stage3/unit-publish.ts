@@ -11,7 +11,6 @@ import {
   type UnitRebaseVerifyContext,
   type UnitRebaseVerifyResult,
 } from '../../../workspace/index.js';
-import { bestEffortCleanup } from '../../../util/error-policy.js';
 import { runUnitDeterministicGates } from './certification.js';
 import { deferredTaskAuditPaths, uncoveredDeferredAuditPaths } from './deferred-audit.js';
 import { prepareVerificationTree, verificationLockfileCommand } from '../../../verification/workspace/prepare.js';
@@ -34,7 +33,7 @@ export async function publishCertifiedUnit(
   gateOutcome: PublishableUnitGateOutcome,
 ): Promise<UnitCertificate> {
   const {
-    ctx, plan, unit, generation, runPlanHash, branch, state,
+    ctx, plan, unit, generation, runPlanHash, revisions,
     workspacePackageNames, getUnitLease,
   } = handle;
   const profileFingerprint = computeProfileFingerprint(ctx);
@@ -44,7 +43,8 @@ export async function publishCertifiedUnit(
     if (depRow?.certTree) prereqContracts[depId] = depRow.certTree;
   }
 
-  const pureTreeOid = asTreeOid(state.currentUnitTreeOid);
+  const pureTreeOid = asTreeOid(gateOutcome.treeOid);
+  const consumedUnitCommit = revisions.treeOid === pureTreeOid ? revisions.commit : undefined;
   const deferredPaths = gateOutcome.certStatus === 'certified' ? deferredTaskAuditPaths(ctx, unit.id) : new Set<string>();
   const checkDeferredCoverage = async (treeOid: string): Promise<string | undefined> => {
     if (deferredPaths.size === 0) return undefined;
@@ -79,12 +79,12 @@ export async function publishCertifiedUnit(
         planHash: runPlanHash,
         kind: 'unit-publish',
         unitId: unit.id,
-        baseCommit: branch.forkCommit,
+        baseCommit: revisions.state.forkCommit,
         candidate: verifiedCandidate,
         ...(historicalAuditGates.length > 0 ? { initialGateResults: historicalAuditGates } : {}),
         ...(gateOutcome.certStatus === 'provisional' ? { allowProvisionalAuditDebt: true } : {}),
         ownedUnitPaths: [unit.targetPath],
-        pinnedDependencyVersions: state.pinnedDependencyVersions,
+        pinnedDependencyVersions: revisions.state.dependencyVersions,
         cacheKey: ctx.cacheKey,
         signal: ctx.signal,
         subject: gateOutcome.certStatus,
@@ -100,6 +100,7 @@ export async function publishCertifiedUnit(
           targetPath: unit.targetPath,
           packageName: unit.packageName,
           taskAuthoredTreeOid: pureTreeOid,
+          ...(consumedUnitCommit ? { consumedUnitCommit } : {}),
           certificatePlanHash: plan.planHash,
           obligationEffects: publicationObligations(resultTreeOid),
         }),
@@ -189,12 +190,6 @@ export async function publishCertifiedUnit(
   if (publish.status !== 'merged') {
     throw new Error(`Unit "${unit.id}" publication rejected: ${publish.reason}`);
   }
-
-  await bestEffortCleanup(
-    `clear published WIP ref for unit ${unit.id}`,
-    () => ctx.gitRepo.clearUnitWip(unit.id, generation, ctx.ledger, branch.checkpoint.commit),
-    ctx.logger,
-  );
 
   const cert = ctx.ledger.getUnit(unit.id)?.cert;
   if (!cert || cert.commitOid !== publish.commitOid) {

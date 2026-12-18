@@ -8,7 +8,8 @@
 import { randomUUID } from 'node:crypto';
 import type { ApiChangeRequest } from '../../agents/role-schemas.js';
 import { buildUnitWiringDepConstraints } from '../../languages/wiring.js';
-import type { CompilationUnitSpec, FrozenPlan, UnitWipState } from '../../spec/contracts.js';
+import type { CompilationUnitSpec, FrozenPlan, UnitRevision } from '../../spec/contracts.js';
+import { unitProgress } from './revision.js';
 import { runApiEvolutionUnitChecks } from './verification.js';
 import { CandidateWorkspace } from '../../workspace/index.js';
 import { overlayScopedDelta } from '../../workspace/paths.js';
@@ -100,11 +101,7 @@ export class ApiEvolutionBudget {
 
 export interface LoadedWipDependent {
   readonly unit: CompilationUnitSpec;
-  readonly wip: {
-    readonly commitOid: string;
-    readonly treeOid: string;
-    readonly state: UnitWipState;
-  };
+  readonly wip: UnitRevision;
 }
 
 export interface ApiEvolutionResult {
@@ -130,7 +127,7 @@ export async function loadActiveWipDependents(
   for (const depUnit of dependents) {
     const wip = await ctx.gitRepo.loadUnitWip(depUnit.id, { generation, planHash }, ctx.ledger);
     if (!wip) continue;
-    if (wip.state.completedTaskIds.length === 0 && !wip.state.spineDone) continue;
+    if (!wip.work.length && !wip.state.zeroSpine) continue;
     loaded.push({ unit: depUnit, wip });
   }
   return loaded;
@@ -172,13 +169,14 @@ export async function verifyWipDependents(
         );
         const candidate = new CandidateWorkspace(ctx.gitRepo, scratchLease.path, ctx.excludeMatcher, overlaidTreeOid);
         await candidate.restore();
-        if (wip.state.mode === 'wide-unit' && !wip.state.integrateDone) {
+        const progress = unitProgress(wip.work, wip.state.zeroSpine);
+        if (wip.state.mode === 'wide-unit' && !progress.integrateDone) {
           await candidate.snapshotVerificationView(() => applyTemporaryUnitWiring({
             ctx,
             worktreePath: scratchLease.path,
             unitTargetPath: depUnit.targetPath,
             treeOid: overlaidTreeOid,
-            wiringDeltas: wip.state.wiringDeltas.map((e) => e.delta),
+            wiringDeltas: progress.wiringDeltas,
             options: buildUnitWiringDepConstraints(plan, depUnit),
           }));
         }

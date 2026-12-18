@@ -352,25 +352,24 @@ for (const backend of BACKENDS) {
           mode: 'stateful-unit-branch',
           forkCommit: p1.commitOid,
           forkTreeOid: t1,
-          completedTaskIds: ['T2'],
-          spineDone: false,
-          integrateDone: false,
-          wiringDeltas: [],
-          dischargedObligationIds: [],
+          zeroSpine: false,
+          dependencyVersions: {},
           updatedAt: new Date().toISOString(),
         };
-        const savedWip = await repo.saveUnitWip({ ledger, state: wipState, treeOid: t2, expectedOldCommit: '' });
+        const savedWip = await repo.saveUnitWip({ ledger, state: wipState, treeOid: t2, expectedOldCommit: '', accepted: { kind: 'task', taskId: 'T2' } });
         expect(ledger.getUnitWip('U2', 0)?.commitOid).toBe(savedWip.commitOid);
+        expect(pinRow(ledger, 'attempt:T2')).toEqual([]);
         expect(pinRow(ledger, 'wip:U2')).toEqual([{ holder: 'wip:U2', oid: savedWip.commitOid, generation: 0 }]);
         const loadedWip = await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger);
         expect(loadedWip?.commitOid).toBe(savedWip.commitOid);
         expect(loadedWip?.treeOid).toBe(t2);
-        expect(loadedWip?.state.completedTaskIds).toEqual(['T2']);
+        expect(loadedWip?.work).toEqual([{ kind: 'task', taskId: 'T2', commitOid: savedWip.commitOid }]);
         await expect(
           repo.saveUnitWip({ ledger, state: wipState, treeOid: t1, expectedOldCommit: '' }),
         ).rejects.toThrow(/Stale unit WIP writer/);
         const chainedWip = await repo.saveUnitWip({ ledger, state: wipState, treeOid: t1, expectedOldCommit: savedWip.commitOid });
         expect(await repo.getCommitParents(chainedWip.commitOid)).toContain(savedWip.commitOid);
+        expect(chainedWip.work).toEqual(savedWip.work);
         expect(pinRow(ledger, 'wip:U2')).toEqual([{ holder: 'wip:U2', oid: chainedWip.commitOid, generation: 0 }]);
         await repo.clearUnitWip('U2', 0, ledger, chainedWip.commitOid);
         expect(await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger)).toBeUndefined();
@@ -401,7 +400,7 @@ for (const backend of BACKENDS) {
         const integrity = await repo.verifyIntegrity(ledger);
         expect(integrity.head).toBe(p1.commitOid);
         expect(integrity.sweptPins).toEqual(expect.arrayContaining([
-          init.commitOid, orphan!, savedWip.commitOid, chainedWip.commitOid,
+          init.commitOid, orphan!, savedWip.commitOid, chainedWip.commitOid, attempt,
         ]));
         expect(integrity.sweptPins).not.toContain(liveWip.commitOid);
         expect(await repo.listPinRefs()).toEqual(heldOids());
@@ -437,7 +436,7 @@ for (const backend of BACKENDS) {
         expect(ledger.listObjectPins().filter((pin) => pin.generation !== undefined)).toEqual([]);
         expect(pinRow(ledger, 'baseline:source')).toEqual([{ holder: 'baseline:source', oid: baseline }]);
         expect(await repo.loadUnitWip('U2', { generation: 0, planHash: 'plan-c' }, ledger)).toBeUndefined();
-        expect((await repo.verifyIntegrity(ledger)).sweptPins).toEqual(expect.arrayContaining([attempt, liveWip.commitOid]));
+        expect((await repo.verifyIntegrity(ledger)).sweptPins).toContain(liveWip.commitOid);
         expect(await repo.listPinRefs()).toEqual(heldOids());
 
         // A ledger-referenced object that disappears from Git fails closed.

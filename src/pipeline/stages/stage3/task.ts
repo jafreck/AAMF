@@ -1,4 +1,5 @@
-import { launchStageAgent, runWithSpan, type PipelineContext } from '../../runtime/context.js';
+import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import type { UnitExecutionHandle } from './unit-lifecycle.js';
 import type { LaunchAgentResult } from '../../../agents/launcher.js';
 import { lostImplementerRequest } from '../../../agents/role-schemas.js';
 import { asTaskId, asTreeOid } from '../../../spec/index.js';
@@ -393,39 +394,26 @@ async function verifyTaskCandidate(
   };
 }
 
-/**
- * Commit post-checkpoint side effects for a task whose tree has already been
- * durably saved onto `gen-<G>/unit-wip/<unitId>`. Safe to replay on resume.
- */
-export async function finalizeVerifiedTask(input: {
-  readonly ctx: PipelineContext;
-  readonly generation: number;
-  readonly unitId: string;
-  readonly taskId: string;
-  readonly res: RunTaskOnBranchResult;
-  readonly checkpointTreeOid: string;
-}): Promise<void> {
-  const { ctx, generation, unitId, taskId, res, checkpointTreeOid } = input;
-  ctx.obligationLedger.edit(generation, draft => {
-    for (const obId of res.dischargedObligationIds) {
-      if (draft.get(obId)?.status !== 'open') continue;
-      draft.discharge(obId, {
-        kind: 'task-completion',
-        treeOid: checkpointTreeOid,
-        taskId,
-        unitId,
-        summary: `Discharged by verified task ${taskId} in unit "${unitId}"`,
-      });
-    }
+export async function acceptVerifiedTask(
+  { ctx, unit, revisions }: UnitExecutionHandle,
+  kind: 'task' | 'spine' | 'integrate',
+  taskId: string,
+  res: RunTaskOnBranchResult,
+  mergedTreeOid?: string,
+): Promise<string> {
+  const label = kind === 'spine' ? 'jit-spine' : kind === 'integrate' ? 'final-integration'
+    : `${mergedTreeOid ? 'leaf' : 'task'} ${taskId}`;
+  const commit = await revisions.accept(mergedTreeOid ?? res.treeOid, `aamf: unit ${unit.id} ${label}`, {
+    kind, taskId,
+    ...(res.dischargedObligationIds.length ? { dischargedObligationIds: [...res.dischargedObligationIds] } : {}),
+    ...(res.auditedFileBlobs ? { auditedFileBlobs: res.auditedFileBlobs } : {}),
+    ...(res.wiringDelta ? { wiringDelta: res.wiringDelta } : {}),
+    ...(res.deferredParallelTestRaceNote ? { deferredParallelTestRaceNote: res.deferredParallelTestRaceNote } : {}),
   });
-  await bestEffortCleanup(
-    `clear attempt ref for task ${taskId}`,
-    () => ctx.gitRepo.clearAttemptRef(ctx.ledger, taskId),
-    ctx.logger,
-  );
   ctx.logger.info(
-    `Stage 3 completed task "${taskId}" in unit "${unitId}" in ${res.attempts} attempt(s)${res.audited ? ' (audited)' : ' (audit deferred)'}`,
+    `Stage 3 completed task "${taskId}" in unit "${unit.id}" in ${res.attempts} attempt(s)${res.audited ? ' (audited)' : ' (audit deferred)'}`,
   );
+  return commit;
 }
 
 /**
@@ -434,8 +422,5 @@ export async function finalizeVerifiedTask(input: {
  * via deterministic `$0`-LLM re-verification and bounded re-adaptation.
  */
 export async function runAndMergeStepBLeaf(input: RunAndMergeStepBLeafInput): Promise<void> {
-  return runAndMergeStepBLeafWithDriver(input, {
-    runTask: runTaskOnUnitBranch,
-    finalizeTask: finalizeVerifiedTask,
-  });
+  return runAndMergeStepBLeafWithDriver(input, runTaskOnUnitBranch);
 }

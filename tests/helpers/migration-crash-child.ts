@@ -89,7 +89,7 @@ const faults: FaultInjector = {
     if (repairStage && event.kind === 'repair' && event.opId.startsWith(`remediation:stage${repairStage}-batch-`)) await pause(event);
   },
   async afterUnitWip(event) {
-    if (cut === 'unit.after-task-wip' && event.state.completedTaskIds.length > 0) await pause({ commitOid: event.commitOid });
+    if (cut === 'unit.after-task-wip' && event.work.some(item => item.kind === 'task')) await pause({ commitOid: event.commitOid });
   },
   async afterSafePoint(point) {
     if (cut === 'stage5.after-verified' && point.name === 'verified') await pause({ commitOid: point.commitOid });

@@ -23,7 +23,7 @@ import type {
   SafePointKind,
   SafePointRecord,
   UnitCertificate,
-  UnitWipState,
+  UnitRevision,
 } from '../spec/contracts.js';
 import { asRunId, type RunId } from '../spec/ids.js';
 import { ensureDir } from '../util/fs.js';
@@ -359,14 +359,7 @@ export class GitWorkspaceRepo {
     return Promise.resolve();
   }
 
-  async saveUnitWip(input: {
-    readonly ledger: RunLedger;
-    readonly state: UnitWipState;
-    readonly treeOid: string;
-    readonly expectedOldCommit: string;
-    readonly parentCommits?: readonly string[];
-    readonly subject?: string;
-  }): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState }> {
+  async saveUnitWip(input: Parameters<typeof saveUnitWipOp>[1]): Promise<UnitRevision> {
     return saveUnitWipOp(this.storeHost(), input);
   }
 
@@ -374,7 +367,7 @@ export class GitWorkspaceRepo {
     unitId: string,
     expected: { readonly generation: number; readonly planHash: string },
     ledger: RunLedger,
-  ): Promise<{ readonly commitOid: string; readonly treeOid: string; readonly state: UnitWipState } | undefined> {
+  ): Promise<UnitRevision | undefined> {
     return loadUnitWipOp(this.storeHost(), unitId, expected, ledger);
   }
 

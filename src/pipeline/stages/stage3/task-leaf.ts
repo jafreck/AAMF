@@ -57,17 +57,7 @@ export interface RunAndMergeStepBLeafInput {
 
 export async function runAndMergeStepBLeafWithDriver(
   input: RunAndMergeStepBLeafInput,
-  drivers: {
-    readonly runTask: (taskInput: RunTaskOnBranchInput) => Promise<RunTaskOnBranchResult>;
-    readonly finalizeTask: (params: {
-      readonly ctx: PipelineContext;
-      readonly generation: number;
-      readonly unitId: string;
-      readonly taskId: string;
-      readonly res: RunTaskOnBranchResult;
-      readonly checkpointTreeOid: string;
-    }) => Promise<void>;
-  },
+  runTask: (taskInput: RunTaskOnBranchInput) => Promise<RunTaskOnBranchResult>,
 ): Promise<void> {
   const {
     ctx, plan, unit, task, generation, localQueue, apiEvolution, apiBudget,
@@ -112,7 +102,7 @@ export async function runAndMergeStepBLeafWithDriver(
     const runLeafTask = (
       initialMaterialized?: RunTaskOnBranchInput['initialMaterialized'],
       withBaselineRepair = false,
-    ) => drivers.runTask({
+    ) => runTask({
       ctx,
       plan,
       unit,
@@ -145,16 +135,13 @@ export async function runAndMergeStepBLeafWithDriver(
 
     for (let epochAttempt = 0; epochAttempt <= maxEpochRetries; epochAttempt++) {
       try {
-        const merged = await localQueue.mergeLeafDelta({
+        await localQueue.mergeLeafDelta({
           taskId: task.id,
           baseTreeOid: leafState.baseTreeOid,
           leafTreeOid: activeLeafRes.treeOid,
           ownedPaths: task.ownedPaths,
           expectedEpoch: leafState.epoch,
           onBeforeAdvance: ({ nextTreeOid }) => onPersistLeafMerge(activeLeafRes, nextTreeOid),
-        });
-        await drivers.finalizeTask({
-          ctx, generation, unitId: unit.id, taskId: task.id, res: activeLeafRes, checkpointTreeOid: merged.treeOid,
         });
         return;
       } catch (err) {

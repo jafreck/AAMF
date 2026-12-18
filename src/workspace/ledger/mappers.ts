@@ -247,7 +247,7 @@ export function mapTask(row: RawRow): TaskRow {
     ...(integratedCommit !== undefined ? { integratedCommit } : {}),
     ...(authoredTree !== undefined ? { authoredTree } : {}),
     ...(lastAttemptId !== undefined ? { lastAttemptId } : {}),
-    wipCompleted: num(row['wip_completed'] ?? 0) === 1,
+    wipCompleted: num(row['retained_task']) === 1,
   };
 }
 

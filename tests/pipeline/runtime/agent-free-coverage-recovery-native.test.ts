@@ -276,7 +276,7 @@ it.each(['pin', 'object'] as const)('40: missing native WIP %s fails integrity w
     const git = repo();
     const gitDir = await git.getGitDir();
     const saved = read(ledger => ledger.getUnitWip('core', 0));
-    expect(saved).toMatchObject({ commitOid: cut.commitOid, state: { completedTaskIds: [expect.any(String)] } });
+    expect(saved).toMatchObject({ commitOid: cut.commitOid, work: [{ kind: 'task', taskId: expect.any(String), commitOid: cut.commitOid }] });
     const unrelated = read(ledger => ledger.getSafePoint('skeleton')!.commitOid);
     const otherPin = `refs/aamf/coverage-unrelated/${unrelated}`;
     await exec('git', ['--git-dir', gitDir, 'update-ref', otherPin, unrelated]);

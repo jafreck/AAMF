@@ -73,7 +73,7 @@ export async function runUnitTaskDag(
   const pending = tasks.filter(task => !completed.has(task.id));
   const pendingById = new Map(pending.map(task => [task.id, task]));
   const requireTask = (taskId: string): TaskSpec => requireEntry(pendingById, taskId, 'pending task');
-  // The frozen plan and UnitBranch WIP already record the manifest and completed tasks.
+  // The frozen plan and retained unit work already record the manifest and completed tasks.
   await runStage3FanOut(pending.map(task => ({
     key: jobKey(task.id),
     payload: task.id,

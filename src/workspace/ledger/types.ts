@@ -524,7 +524,6 @@ export interface UpsertTaskInput {
   readonly integratedCommit?: string;
   readonly authoredTree?: string;
   readonly lastAttemptId?: string;
-  readonly wipCompleted?: boolean;
 }
 
 export interface RecordAttemptInput {

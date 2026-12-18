@@ -309,6 +309,7 @@ describe('runtime state recovery', () => {
       ledger,
       treeOid: wipTree,
       expectedOldCommit: '',
+      accepted: { kind: 'task', taskId: 'task-core-1' },
       state: {
         version: 1,
         runId,
@@ -318,11 +319,8 @@ describe('runtime state recovery', () => {
         mode: 'stateful-unit-branch',
         forkCommit: init.commitOid,
         forkTreeOid: init.treeOid,
-        completedTaskIds: ['task-core-1'],
-        spineDone: true,
-        integrateDone: false,
-        wiringDeltas: [],
-        dischargedObligationIds: [],
+        zeroSpine: false,
+        dependencyVersions: {},
         updatedAt: now,
       },
     });
@@ -573,10 +571,9 @@ describe('runtime state recovery', () => {
     expect(head).not.toBe(init.commitOid);
     const cert = ledger.getUnit('published')?.cert;
     expect(cert).toBeDefined();
-    await repo.saveUnitWip({ ledger, treeOid: init.treeOid, expectedOldCommit: '', state: {
+    await repo.saveUnitWip({ ledger, treeOid: init.treeOid, expectedOldCommit: '', accepted: { kind: 'task', taskId: 't' }, state: {
       version: 1, runId, generation: 0, planHash, unitId: 'pending', mode: 'stateful-unit-branch',
-      forkCommit: head, forkTreeOid: init.treeOid, completedTaskIds: ['t'], spineDone: true, integrateDone: false,
-      wiringDeltas: [], dischargedObligationIds: [], updatedAt: now,
+      forkCommit: head, forkTreeOid: init.treeOid, zeroSpine: false, dependencyVersions: {}, updatedAt: now,
     } });
     const wip = ledger.getUnitWip('pending', 0);
     ledger.close();

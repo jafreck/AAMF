@@ -5,7 +5,7 @@ import {
   computeUnitApiEvolutionCeiling,
   type ApiEvolutionCoordinator,
 } from '../../units/api-evolution.js';
-import { UnitBranch } from '../../units/branch.js';
+import { UnitRevisions } from '../../units/revision.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import { buildUnitWiringDepConstraints } from '../../../languages/wiring.js';
 import type { CompilationUnitSpec, FrozenPlan, UnitCertificate } from '../../../spec/index.js';
@@ -14,7 +14,7 @@ import { ensureDir } from '../../../util/fs.js';
 import { bestEffortCleanup } from '../../../util/error-policy.js';
 import { runUnitGateOnBranch } from './certification.js';
 import { runUnitTaskDag, type Stage3WorkerLease, type Stage3WorkerPool } from './ready-units.js';
-import { finalizeVerifiedTask, runTaskOnUnitBranch } from './task.js';
+import { acceptVerifiedTask, runTaskOnUnitBranch } from './task.js';
 import {
   readUnitDependencyVersions,
   rebaseUnitWorktreeOntoFreshTip,
@@ -47,12 +47,13 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       await recoverLoadedUnitWip(handle, input.loadedWip);
     }
 
+    const progress = handle.revisions.progress;
     const phases = policy.unit.transitions({
       mode: handle.effectiveMode,
       tasks: handle.unitTasks,
-      completedTasks: handle.branch.completedTaskIds,
-      spineDone: handle.branch.spineDone,
-      integrateDone: handle.branch.integrateDone,
+      completedTasks: progress.tasks,
+      spineDone: progress.spineDone,
+      integrateDone: progress.integrateDone,
     });
     if (phases.at(-1) !== 'certify') throw new Error(`Unit "${handle.unit.id}" has no certification phase`);
     if (handle.effectiveMode === 'wide-unit') {
@@ -91,30 +92,14 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
   const unitTasks = unitScheduleInfo.orderedTasks;
   const modeDecision = unitScheduleInfo.modeDecision;
 
-  const { mode: effectiveMode, zeroSpine: effectiveZeroSpine = false } = modeDecision;
-
-  const state = {
-    pinnedDependencyVersions: {} as Record<string, string>,
-    currentUnitCommit: loadedWip ? loadedWip.commitOid : '',
-    currentUnitTreeOid: loadedWip ? loadedWip.treeOid : '',
-  };
-  const branch = new UnitBranch({ saveUnitWip: input => ctx.gitRepo.saveUnitWip({ ...input, ledger: ctx.ledger }) }, unit.id, effectiveMode, loadedWip, {
-    runId: ctx.runId,
-    generation,
-    planHash: runPlanHash,
-    forkCommit: loadedWip ? loadedWip.state.forkCommit : '',
-    forkTreeOid: loadedWip ? loadedWip.state.forkTreeOid : '',
-    spineDone: effectiveZeroSpine,
-  });
-
-  const persistWipCheckpoint: UnitExecutionHandle['persistWipCheckpoint'] = async (treeOid, subject, overrides) => {
-    branch.setFork(overrides?.forkCommit ?? branch.forkCommit, overrides?.forkTreeOid ?? branch.forkTreeOid);
-    return branch.save(treeOid, subject, overrides);
-  };
+  const effectiveMode = modeDecision.mode;
+  const effectiveZeroSpine = loadedWip?.state.zeroSpine ?? modeDecision.zeroSpine ?? false;
+  const revisions = new UnitRevisions(
+    input => ctx.gitRepo.saveUnitWip({ ...input, ledger: ctx.ledger }), effectiveZeroSpine, loadedWip,
+  );
 
   let unitLease: WorktreeLease | undefined;
   let unitSlot: Stage3WorkerLease | undefined;
-  let baseInitialized = loadedWip !== undefined;
   let baseInitPromise: Promise<void> | undefined;
 
   const releaseUnitSlot = (): void => {
@@ -162,13 +147,14 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
           },
         });
 
-        if (!baseInitialized) {
-          state.pinnedDependencyVersions = await readUnitDependencyVersions(ctx, unit);
-          branch.setForkCommit(ctx.ledger.getHead());
-          branch.setForkTree(await ctx.gitRepo.getCommitTree(branch.forkCommit));
-          state.currentUnitCommit = branch.forkCommit;
-          state.currentUnitTreeOid = branch.forkTreeOid;
-          baseInitialized = true;
+        if (!loadedWip) {
+          const dependencyVersions = await readUnitDependencyVersions(ctx, unit);
+          const forkCommit = ctx.ledger.getHead();
+          revisions.start({
+            version: 1, runId: ctx.runId, generation, planHash: runPlanHash, unitId: unit.id,
+            mode: effectiveMode, zeroSpine: effectiveZeroSpine, dependencyVersions,
+            forkCommit, forkTreeOid: await ctx.gitRepo.getCommitTree(forkCommit), updatedAt: new Date().toISOString(),
+          });
         }
       })();
     }
@@ -177,16 +163,16 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
 
   const ensureUnitLease = async (overrideTreeOid?: string): Promise<WorktreeLease> => {
     await ensureBaseInitialized();
-    const targetTreeOid = overrideTreeOid || state.currentUnitTreeOid;
+    const targetTreeOid = overrideTreeOid || revisions.treeOid;
     if (unitLease) return unitLease;
-    const acquired = await ctx.worktreePool.acquire(branch.forkCommit, {
+    const acquired = await ctx.worktreePool.acquire(revisions.state.forkCommit, {
       leaseId: `unit-${unit.id.replace(/[^A-Za-z0-9._-]+/g, '_')}-${randomUUID().slice(0, 6)}`,
       cacheSeed: ctx.languagePack.cacheSeed,
       cacheKey: ctx.cacheKey,
     });
     try {
       if (acquired.cacheDir) await ensureDir(acquired.cacheDir);
-      if (targetTreeOid !== branch.forkTreeOid) {
+      if (targetTreeOid !== revisions.state.forkTreeOid) {
         await ctx.gitRepo.materializeTreeToDir(targetTreeOid, acquired.path);
       }
       unitLease = acquired;
@@ -229,16 +215,12 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     const activeLease = await ensureUnitLease(activeTreeOid);
     const preRebaseDeps = await readUnitDependencyVersions(ctx, unit);
     const rebased = await rebaseUnitWorktreeOntoFreshTip(
-      ctx, unit, branch.forkTreeOid, activeTreeOid, activeLease.path,
+      ctx, unit, revisions.state.forkTreeOid, activeTreeOid, activeLease.path,
     );
-    branch.setForkCommit(rebased.newBaseCommit);
-    branch.setForkTree(rebased.newBaseTreeOid);
-    state.currentUnitTreeOid = rebased.rebasedTreeOid;
-    state.pinnedDependencyVersions = preRebaseDeps;
-    state.currentUnitCommit = branch.checkpoint.commit !== undefined
-      ? await persistWipCheckpoint(state.currentUnitTreeOid, `aamf: unit-wip ${unit.id} rebase on api evolution`)
-      : rebased.newBaseCommit;
-    return { rebasedTreeOid: state.currentUnitTreeOid };
+    await revisions.rebase(rebased.rebasedTreeOid, `aamf: unit-wip ${unit.id} rebase on api evolution`, {
+      forkCommit: rebased.newBaseCommit, forkTreeOid: rebased.newBaseTreeOid, dependencyVersions: preRebaseDeps,
+    });
+    return { rebasedTreeOid: rebased.rebasedTreeOid };
   };
 
   const unitApiBudget = new ApiEvolutionBudget(
@@ -248,7 +230,7 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
 
   return {
     ctx, plan, unit, generation, runPlanHash, effectiveMode, effectiveZeroSpine,
-    unitTasks, branch, state, wiringOptions, apiEvolution, unitApiBudget,
+    unitTasks, revisions, wiringOptions, apiEvolution, unitApiBudget,
     workspacePackageNames, workerPool, schedulePriorities,
     getUnitLease: () => unitLease,
     ensureBaseInitialized,
@@ -257,21 +239,18 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     acquireOrYieldUnitSlot,
     releaseUnitSlot,
     withTempUnitLease,
-    persistWipCheckpoint,
     onUnitRebased,
   };
 }
 
 async function runStatefulUnitLeavesPhase(handle: UnitExecutionHandle): Promise<void> {
   const {
-    ctx, plan, unit, generation, unitTasks, branch, state, apiEvolution, unitApiBudget,
+    ctx, plan, unit, unitTasks, revisions, apiEvolution, unitApiBudget,
     workspacePackageNames, schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease,
     ensureUnitLease, onUnitRebased,
   } = handle;
-  const completedTaskSet = branch.completedTaskIds;
-
   await runUnitTaskDag(unitTasks, async (task) => {
-    const taskPriority = schedulePriorities.getStatefulTaskPriority(unit.id, task.id, completedTaskSet);
+    const taskPriority = schedulePriorities.getStatefulTaskPriority(unit.id, task.id, revisions.progress.tasks);
     ctx.logger.debug(
       `Stage 3 scheduling stateful task "${task.id}" in unit "${unit.id}" (cpTail=${taskPriority.criticalPathTail}, serialSteps=${taskPriority.remainingSerialSteps})`,
     );
@@ -286,36 +265,22 @@ async function runStatefulUnitLeavesPhase(handle: UnitExecutionHandle): Promise<
       env: lease.env,
       cacheDir: lease.cacheDir,
       allowedWritePaths: [unit.targetPath],
-      checkpointTreeOid: state.currentUnitTreeOid,
+      checkpointTreeOid: revisions.treeOid,
       apiEvolution,
       apiBudget: unitApiBudget,
       onUnitRebased,
       workspacePackageNames,
     });
-    state.currentUnitCommit = await branch.saveVerifiedTask(
-      taskRes.treeOid,
-      `aamf: unit ${unit.id} task ${task.id}`,
-      task.id,
-      taskRes,
-    );
-    state.currentUnitTreeOid = taskRes.treeOid;
-    await finalizeVerifiedTask({
-      ctx,
-      generation,
-      unitId: unit.id,
-      taskId: task.id,
-      res: taskRes,
-      checkpointTreeOid: state.currentUnitTreeOid,
-    });
-  }, { unitId: unit.id, signal: ctx.signal, completed: completedTaskSet });
+    await acceptVerifiedTask(handle, 'task', task.id, taskRes);
+  }, { unitId: unit.id, signal: ctx.signal, completed: revisions.progress.tasks });
 }
 
 async function runUnitCertifyPhase(handle: UnitExecutionHandle): Promise<PublishableUnitGateOutcome> {
   const {
-    ctx, plan, unit, branch, state, apiEvolution, unitApiBudget, workspacePackageNames,
+    ctx, plan, unit, revisions, apiEvolution, unitApiBudget, workspacePackageNames,
     workerPool, schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease,
     ensureBaseInitialized, ensureUnitLease, releaseUnitSlot, withTempUnitLease,
-    persistWipCheckpoint, onUnitRebased,
+    onUnitRebased,
   } = handle;
   await acquireOrYieldUnitSlot(
     schedulePriorities.getUnitGatePriority(unit.id, 'gate-init'),
@@ -323,7 +288,8 @@ async function runUnitCertifyPhase(handle: UnitExecutionHandle): Promise<Publish
   );
   await ensureBaseInitialized();
 
-  const gateOutcome = await runUnitGateOnBranch({
+  const { auditedFileBlobs } = revisions.progress;
+  return runUnitGateOnBranch({
     ctx,
     plan,
     unit,
@@ -331,37 +297,24 @@ async function runUnitCertifyPhase(handle: UnitExecutionHandle): Promise<Publish
     releaseLease: releaseUnitLease,
     acquireOrYieldSlot: acquireOrYieldUnitSlot,
     releaseSlot: releaseUnitSlot,
-    currentTreeOid: state.currentUnitTreeOid,
+    currentTreeOid: revisions.treeOid,
     apiEvolution,
     apiBudget: unitApiBudget,
     onUnitRebased,
     onUnitTreeUpdated: async (updatedTreeOid, reason, auditState) => {
-      state.currentUnitTreeOid = updatedTreeOid;
-      if (auditState) branch.setAuditWip(auditState);
-      state.currentUnitCommit = await persistWipCheckpoint(
-        updatedTreeOid,
-        `aamf: unit-wip ${unit.id} ${reason}`,
-        auditState ? { auditWip: auditState } : undefined,
-      );
+      await revisions.repair(updatedTreeOid, `aamf: unit-wip ${unit.id} ${reason}`, auditState);
     },
-    ...(branch.auditWip ? { auditWip: branch.auditWip } : {}),
+    auditWip: revisions.state.auditWip,
     saveAuditWip: async (auditState) => {
-      branch.setAuditWip(auditState);
-      state.currentUnitCommit = await persistWipCheckpoint(
-        state.currentUnitTreeOid,
-        `aamf: unit-wip ${unit.id} audit-${auditState.round}`,
-        { auditWip: auditState },
-      );
+      await revisions.repair(revisions.treeOid, `aamf: unit-wip ${unit.id} audit-${auditState.round}`, auditState);
     },
-    withIsolatedLease: (baseTreeOid, fn) => withTempUnitLease(branch.forkCommit, 'audit-repair', async (lease) => {
+    withIsolatedLease: (baseTreeOid, fn) => withTempUnitLease(revisions.state.forkCommit, 'audit-repair', async (lease) => {
       await ctx.gitRepo.materializeTreeToDir(baseTreeOid, lease.path);
       return fn(lease);
     }),
     workspacePackageNames,
-    ...(Object.keys(branch.auditedFileBlobs).length > 0 ? { auditedFileBlobs: branch.auditedFileBlobs } : {}),
+    ...(Object.keys(auditedFileBlobs).length > 0 ? { auditedFileBlobs } : {}),
     workerPool,
     schedulePriorities,
   });
-  state.currentUnitTreeOid = gateOutcome.treeOid;
-  return gateOutcome;
 }

@@ -12,9 +12,10 @@ import {
   UnitWipStateSchema,
   type SafePointRecord,
   type UnitCertificate,
-  type UnitWipState,
+  type UnitRevision,
 } from '../../spec/contracts.js';
-import type { RecoveryIntent, RunLedger, UnitWipCheckpoint } from '../run-ledger.js';
+import type { RecoveryIntent, RunLedger } from '../run-ledger.js';
+import type { UnitRevisionInput } from '../ledger/unit-wip.js';
 import { HEAD_PIN_HOLDER } from '../ledger/objects.js';
 import { UnitVersionConflictError } from '../ledger/types.js';
 import { publish } from '../publication-gateway.js';
@@ -112,23 +113,20 @@ export async function exportRefOp(host: GitRecoveryHost, request: ExportRequest)
 
 export async function saveUnitWipOp(
   host: GitStoreHost,
-  input: {
+  input: Omit<UnitRevisionInput, 'commitOid'> & {
     readonly ledger: RunLedger;
-    readonly state: UnitWipState;
-    readonly treeOid: string;
     readonly expectedOldCommit: string;
     readonly parentCommits?: readonly string[];
     readonly subject?: string;
   },
-): Promise<UnitWipCheckpoint> {
+): Promise<UnitRevision> {
   await host.ensureRepository();
   const validated = UnitWipStateSchema.parse(input.state);
   if (validated.runId !== host.runId) {
     throw new Error(`Unit WIP runId mismatch: expected ${host.runId}, got ${validated.runId}`);
   }
   // Each checkpoint retains its predecessor, so the single WIP pin keeps the whole chain reachable.
-  const previous = input.ledger.getUnitWip(validated.unitId, validated.generation);
-  const parents = new Set([...(previous ? [previous.commitOid] : []), validated.forkCommit, ...(input.parentCommits ?? [])]);
+  const parents = new Set([...(input.expectedOldCommit ? [input.expectedOldCommit] : []), validated.forkCommit, ...(input.parentCommits ?? [])]);
   if (validated.auditWip) {
     const audit = validated.auditWip;
     const trees = new Set([audit.checkpointTree, audit.waveBaseTree, ...audit.groups.flatMap(group => group.candidateTree ? [group.candidateTree] : [])]);
@@ -141,8 +139,7 @@ export async function saveUnitWipOp(
   const commitOid = await host.commitTree(input.treeOid, [...parents], message, validated.updatedAt);
   await host.pinObjects([commitOid]);
   await host.faultInjector?.afterUnitWipPin?.({ commitOid, generation: validated.generation });
-  const saved = { commitOid, treeOid: input.treeOid, state: validated };
-  input.ledger.saveUnitWip(saved, input.expectedOldCommit);
+  const saved = input.ledger.saveUnitWip({ commitOid, treeOid: input.treeOid, state: validated, accepted: input.accepted }, input.expectedOldCommit);
   await host.faultInjector?.afterUnitWip?.(saved);
   return saved;
 }
@@ -152,7 +149,7 @@ export async function loadUnitWipOp(
   unitId: string,
   expected: { readonly generation: number; readonly planHash: string },
   ledger: RunLedger,
-): Promise<UnitWipCheckpoint | undefined> {
+): Promise<UnitRevision | undefined> {
   const saved = ledger.getUnitWip(unitId, expected.generation);
   if (!saved) return undefined;
   const { state, commitOid, treeOid } = saved;

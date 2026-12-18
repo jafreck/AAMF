@@ -440,8 +440,8 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       backend: new MockBackendAdapter(),
       sourceIndexService,
       faultInjector: {
-        afterUnitWip: ({ state }) => {
-          if (state.unitId === 'u2' && state.completedTaskIds.length === 1) betaCheckpointed.resolve();
+        afterUnitWip: ({ state, work }) => {
+          if (state.unitId === 'u2' && work.some(item => item.kind === 'task')) betaCheckpointed.resolve();
         },
         afterSafePoint: ({ name }) => {
           if (name === 'cut-1') firstCut.resolve();

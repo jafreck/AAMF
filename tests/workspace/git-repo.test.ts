@@ -539,11 +539,8 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
         mode: 'stateful-unit-branch',
         forkCommit: commitOid,
         forkTreeOid: treeOid,
-        completedTaskIds: [],
-        spineDone: false,
-        integrateDone: false,
-        wiringDeltas: [],
-        dischargedObligationIds: [],
+        zeroSpine: false,
+        dependencyVersions: {},
         updatedAt: new Date().toISOString(),
       },
     });
@@ -706,6 +703,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
 
       const saved1 = await repo.saveUnitWip({
         ledger,
+        accepted: { kind: 'task', taskId: 't01', dischargedObligationIds: ['ob-1'] },
         treeOid: wipTree1,
         expectedOldCommit: '',
         state: {
@@ -717,11 +715,8 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
           mode: 'stateful-unit-branch',
           forkCommit: init.commitOid,
           forkTreeOid: init.treeOid,
-          completedTaskIds: ['t01'],
-          spineDone: false,
-          integrateDone: false,
-          wiringDeltas: [],
-          dischargedObligationIds: ['ob-1'],
+          zeroSpine: false,
+          dependencyVersions: {},
           updatedAt: new Date().toISOString(),
         },
       });
@@ -729,14 +724,14 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       const loaded1 = await repo.loadUnitWip('a/b', { generation: 0, planHash: 'plan-wip' }, ledger);
       expect(loaded1?.commitOid).toBe(saved1.commitOid);
       expect(loaded1?.treeOid).toBe(wipTree1);
-      expect(loaded1?.state.completedTaskIds).toEqual(['t01']);
+      expect(loaded1?.work).toEqual([{ kind: 'task', taskId: 't01', commitOid: saved1.commitOid, dischargedObligationIds: ['ob-1'] }]);
 
       await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 42 }\n');
       const detachedAuditTree = await repo.writeTreeFromDir(workDir);
       await writeFile(join(workDir, 'mod1.rs'), 'pub fn m1() -> i32 { 2 }\n');
       const newTree = await repo.writeTreeFromDir(workDir);
       const nextState = {
-        ...saved1.state, completedTaskIds: ['t01', 't02'],
+        ...saved1.state,
         auditWip: { checkpointTree: newTree, waveBaseTree: wipTree1, round: 1, frozenFindings: [], remainingFindings: [],
           shardReceipts: [], groups: [{ id: 'group', findingIds: [], repairPaths: ['mod1.rs'], status: 'pending' as const,
             candidateTree: detachedAuditTree }] },
@@ -750,7 +745,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       });
       await expect(repo.saveUnitWip({
         ledger, treeOid: newTree, expectedOldCommit: saved1.commitOid,
-        state: nextState,
+        state: nextState, accepted: { kind: 'task', taskId: 't02' },
       })).rejects.toThrow('interrupted after Git retention');
       expect(anchor).not.toBe(saved1.commitOid);
       expect(await repo.listPinRefs()).toContain(anchor);
@@ -761,9 +756,10 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
       repo.setFaultInjector();
       const resumed = await repo.saveUnitWip({
         ledger, treeOid: newTree, expectedOldCommit: saved1.commitOid,
-        state: nextState,
+        state: nextState, accepted: { kind: 'task', taskId: 't02' },
       });
       expect(ledger.getUnitWip('a/b', 0)).toEqual(resumed);
+      expect(resumed.work).toEqual([...saved1.work, { kind: 'task', taskId: 't02', commitOid: resumed.commitOid }]);
 
       expect(await repo.loadUnitWip('a/b', { generation: 1, planHash: 'plan-wip' }, ledger)).toBeUndefined();
       await expect(repo.loadUnitWip('a/b', { generation: 0, planHash: 'other-plan' }, ledger)).rejects.toThrow(/binding mismatch/);
@@ -774,7 +770,7 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
           ledger,
           treeOid: wipTree1,
           expectedOldCommit: '',
-          state: { ...saved1.state, completedTaskIds: ['t01', 't02'] },
+          state: saved1.state, accepted: { kind: 'task', taskId: 't03' },
         }),
       ).rejects.toThrow(/Stale unit WIP writer/);
 

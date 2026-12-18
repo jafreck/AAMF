@@ -31,6 +31,7 @@ import {
 } from './mappers.js';
 import { interruptExecutionOp } from './telemetry.js';
 import { decideRemediation } from './remediation.js';
+import { clearUnitWipOp } from './unit-wip.js';
 import type {
   BumpGenerationOptions,
   CommitPublicationInput,
@@ -252,12 +253,15 @@ function replayUnitPublishReceipt(
   const unitId = parsed.unitId!;
   db.prepare(
     `UPDATE tasks
-     SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0,
+     SET status = 'integrated', integrated_commit = ?, generation = ?,
          authored_tree = COALESCE(?, authored_tree)
      WHERE unit_id = ?`,
   ).run(commitOid, parsed.generation, parsed.unitMeta?.taskAuthoredTreeOid ?? parsed.candidateTreeOid ?? null, unitId);
 
   const metaInfo = parsed.unitMeta;
+  if (metaInfo?.consumedUnitCommit && parsed.candidateTreeOid) {
+    clearUnitWipOp(db, unitId, parsed.generation, metaInfo.consumedUnitCommit, parsed.candidateTreeOid);
+  }
   const recoveredCert = unitCertificateFromPublication(parsed, commitOid);
   if (metaInfo && recoveredCert) {
     if (!getUnitRow(db, unitId) && metaInfo.targetPath !== undefined) {
@@ -419,7 +423,7 @@ function applyPublication(
     } else {
       db.prepare(
         `UPDATE tasks
-         SET status = 'integrated', integrated_commit = ?, generation = ?, wip_completed = 0,
+         SET status = 'integrated', integrated_commit = ?, generation = ?,
              authored_tree = COALESCE(?, authored_tree)
          WHERE task_id = ?`,
       ).run(commitOid, parsed.generation, candidateTree ?? null, parsed.taskId);
@@ -527,7 +531,7 @@ export function bumpGenerationOp(
   const allTasks = db.prepare('SELECT task_id, unit_id FROM tasks').all() as RawRow[];
   const resetTaskStmt = db.prepare(
     `UPDATE tasks
-     SET generation = ?, status = 'pending', integrated_commit = NULL, authored_tree = NULL, wip_completed = 0
+     SET generation = ?, status = 'pending', integrated_commit = NULL, authored_tree = NULL
      WHERE task_id = ?`,
   );
   for (const row of allTasks) {

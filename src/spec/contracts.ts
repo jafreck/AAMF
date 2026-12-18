@@ -650,6 +650,7 @@ export const ReceiptUnitMetadataSchema = z.object({
   targetPath: z.string().min(1).optional(),
   packageName: z.string().min(1).optional(),
   taskAuthoredTreeOid: z.string().min(1).optional(),
+  consumedUnitCommit: z.string().min(1).optional(),
   certificatePlanHash: z.string().min(1).optional(),
   certificationGateCount: z.number().int().nonnegative().optional(),
   obligationEffects: z.array(z.discriminatedUnion('kind', [
@@ -700,13 +701,6 @@ export const DeclarativeWiringDeltaSchema = z.object({
 
 export type DeclarativeWiringDelta = z.infer<typeof DeclarativeWiringDeltaSchema>;
 
-export const UnitWipWiringEntrySchema = z.object({
-  taskId: z.string().min(1),
-  delta: DeclarativeWiringDeltaSchema,
-}).strict();
-
-export type UnitWipWiringEntry = z.infer<typeof UnitWipWiringEntrySchema>;
-
 export const ApiChangeRequestSchema = z.object({
   targetUnit: z.string().min(1),
   kind: z.enum(['additive', 'breaking']),
@@ -751,20 +745,30 @@ export const UnitWipStateSchema = z.object({
   mode: z.enum(['stateful-unit-branch', 'wide-unit']),
   forkCommit: z.string().min(1),
   forkTreeOid: z.string().min(1),
-  completedTaskIds: z.array(z.string().min(1)),
-  spineDone: z.boolean(),
-  integrateDone: z.boolean(),
-  wiringDeltas: z.array(UnitWipWiringEntrySchema),
-  dischargedObligationIds: z.array(z.string().min(1)),
-  /** Per-file Git blob OIDs that passed immediate task-audit with zero deferred audit debt. */
-  auditedFileBlobs: z.record(z.string().min(1), z.string().min(1)).optional(),
-  /** Cross-module parallel test-race notes deferred from Wide-Unit Step B leaves to Step C. */
-  parallelTestRaceNotes: z.array(z.string().min(1)).optional(),
+  dependencyVersions: z.record(z.string().min(1), z.string().min(1)),
+  zeroSpine: z.boolean(),
   auditWip: UnitAuditWipSchema.optional(),
   updatedAt: z.string().min(1),
 }).strict();
 
 export type UnitWipState = z.infer<typeof UnitWipStateSchema>;
+
+export const UnitWorkSchema = z.object({
+  kind: z.enum(['task', 'spine', 'integrate']),
+  taskId: z.string().min(1),
+  wiringDelta: DeclarativeWiringDeltaSchema.optional(),
+  dischargedObligationIds: z.array(z.string().min(1)).optional(),
+  auditedFileBlobs: z.record(z.string().min(1), z.string().min(1)).optional(),
+  deferredParallelTestRaceNote: z.string().min(1).optional(),
+}).strict();
+export type UnitWork = z.infer<typeof UnitWorkSchema>;
+
+export interface UnitRevision {
+  readonly commitOid: string;
+  readonly treeOid: string;
+  readonly state: UnitWipState;
+  readonly work: readonly (UnitWork & { readonly commitOid: string })[];
+}
 
 // ─── Invocation Accounting ───────────────────────────────────────────────────
 

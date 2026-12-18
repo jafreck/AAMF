@@ -21,6 +21,7 @@ import type {
   RemediationDecision,
   SafePointRecord,
   UnitCertificate,
+  UnitRevision,
 } from '../spec/contracts.js';
 import { asTaskId, asTreeOid, type RunId } from '../spec/ids.js';
 import { LedgerValidationError, parseJsonWithSchema } from './ledger-schemas.js';
@@ -38,7 +39,6 @@ import {
   listSafePointRows,
   listTaskRows,
   listUnitRows,
-  markTaskWipCompletedOp,
   readRunMetaRow,
   recordAttemptOp,
   recordSafePointOp,
@@ -67,7 +67,7 @@ import { readCostRollup } from './ledger/view-queries.js';
 import { decideRemediation, openRemediation, priorRemediationDecisions, readRemediation } from './ledger/remediation.js';
 import { createObligationStore } from './ledger/obligation-store.js';
 import { confirmExport, listExports, recordExportRequest, type ExportConfirmation, type ExportRequestFact } from './ledger/exports.js';
-import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
+import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitRevisionInput } from './ledger/unit-wip.js';
 import {
   beginRecoveryOp,
   bumpGenerationOp,
@@ -178,7 +178,6 @@ export interface ActivePlanBinding {
   readonly plan: FrozenPlan;
   readonly sourceFingerprint: string;
 }
-export type { UnitWipCheckpoint };
 
 export class RunLedger {
   readonly dbPath: string;
@@ -474,11 +473,7 @@ export class RunLedger {
     this.withImmediateTx(expectedGeneration, () => upsertTaskOp(this.db, expectedGeneration, input));
   }
 
-  markTaskWipCompleted(expectedGeneration: number, taskId: string, unitId: string, completed = true): void {
-    this.withImmediateTx(expectedGeneration, () => markTaskWipCompletedOp(this.db, taskId, unitId, completed));
-  }
-
-  getUnitWip(unitId: string, generation: number): UnitWipCheckpoint | undefined {
+  getUnitWip(unitId: string, generation: number): UnitRevision | undefined {
     return getUnitWipRow(this.db, unitId, generation);
   }
 
@@ -486,8 +481,8 @@ export class RunLedger {
     return listUnretainedUnitWipCommits(this.db);
   }
 
-  saveUnitWip(checkpoint: UnitWipCheckpoint, expectedOldCommit: string): void {
-    this.withImmediateTx(checkpoint.state.generation, meta => saveUnitWipOp(this.db, meta, checkpoint, expectedOldCommit));
+  saveUnitWip(input: UnitRevisionInput, expectedOldCommit: string): UnitRevision {
+    return this.withImmediateTx(input.state.generation, meta => saveUnitWipOp(this.db, meta, input, expectedOldCommit));
   }
 
   clearUnitWip(unitId: string, generation: number, expectedOldCommit?: string): void {
