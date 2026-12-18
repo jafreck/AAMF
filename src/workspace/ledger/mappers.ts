@@ -217,6 +217,7 @@ export function mapUnit(row: RawRow): UnitRow {
   const certCommit = optStr(row['cert_commit']);
   const certTree = optStr(row['cert_tree']);
   const certRaw = optStr(row['cert_json']);
+  const executionMode = optStr(row['execution_mode']);
   return {
     unitId,
     generation: num(row['generation']),
@@ -229,6 +230,13 @@ export function mapUnit(row: RawRow): UnitRow {
     ...(certTree !== undefined ? { certTree } : {}),
     ...(certRaw !== undefined
       ? { cert: parseJsonWithSchema(certRaw, UnitCertificateSchema, `units.cert_json (${unitId})`) }
+      : {}),
+    ...(executionMode === 'stateful-unit-branch' || executionMode === 'wide-unit'
+      ? { execution: {
+        mode: executionMode,
+        maxParallelWidth: num(row['execution_max_parallel_width']),
+        zeroSpine: row['execution_zero_spine'] === 1,
+      } }
       : {}),
   };
 }

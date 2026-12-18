@@ -82,11 +82,11 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
-  it('rejects version 6 even with the current tables because older checkpoints lack required evidence', async () => {
+  it.each([6, 8])('rejects ledger version %i even with the current tables', async version => {
     const path = join(await makeTempDir('old-checkpoints'), 'run.db');
     new RunLedger(path).close();
     const db = new DatabaseSync(path);
-    db.exec('PRAGMA user_version = 6');
+    db.exec(`PRAGMA user_version = ${version}`);
     db.close();
     for (const readOnly of [true, false]) {
       expect(() => new RunLedger(path, { readOnly })).toThrow(/Unsupported run ledger schema/);

@@ -97,9 +97,11 @@ export function upsertUnitOp(db: LedgerSql, expectedGeneration: number, input: U
   const certJson = parsedCert ? JSON.stringify(parsedCert) : null;
   const unitVersion = input.unitVersion ?? parsedCert?.unitVersion ?? 0;
   const unitCommit = input.unitCommit ?? input.certCommit ?? parsedCert?.commitOid ?? null;
+  const execution = input.execution;
   db.prepare(
-    `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO units (unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json,
+       execution_mode, execution_max_parallel_width, execution_zero_spine)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(unit_id) DO UPDATE SET
        generation = excluded.generation,
        package_name = excluded.package_name,
@@ -109,7 +111,12 @@ export function upsertUnitOp(db: LedgerSql, expectedGeneration: number, input: U
        unit_commit = excluded.unit_commit,
        cert_commit = excluded.cert_commit,
        cert_tree = excluded.cert_tree,
-       cert_json = excluded.cert_json`,
+       cert_json = excluded.cert_json,
+       execution_mode = CASE WHEN excluded.execution_mode IS NULL THEN units.execution_mode ELSE excluded.execution_mode END,
+       execution_max_parallel_width = CASE WHEN excluded.execution_mode IS NULL
+         THEN units.execution_max_parallel_width ELSE excluded.execution_max_parallel_width END,
+       execution_zero_spine = CASE WHEN excluded.execution_mode IS NULL
+         THEN units.execution_zero_spine ELSE excluded.execution_zero_spine END`,
   ).run(
     unitId,
     expectedGeneration,
@@ -121,6 +128,9 @@ export function upsertUnitOp(db: LedgerSql, expectedGeneration: number, input: U
     input.certCommit ?? null,
     input.certTree ?? null,
     certJson,
+    execution?.mode ?? null,
+    execution ? Math.max(0, Math.round(execution.maxParallelWidth)) : null,
+    execution?.zeroSpine ? 1 : 0,
   );
 }
 
@@ -313,9 +323,12 @@ export function getSafePointRow(db: LedgerSql, name: string): SafePointRecord | 
   return row ? mapSafePoint(row) : undefined;
 }
 
+const UNIT_COLUMNS = `unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json,
+  execution_mode, execution_max_parallel_width, execution_zero_spine`;
+
 export function listUnitRows(db: LedgerSql, page?: LedgerPage): UnitRow[] {
   const rows = db
-    .prepare(`SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json
+    .prepare(`SELECT ${UNIT_COLUMNS}
       FROM units ORDER BY unit_id ASC ${page ? 'LIMIT ? OFFSET ?' : ''}`)
     .all(...(page ? [page.limit, page.offset] : [])) as RawRow[];
   return rows.map((row) => mapUnit(row));
@@ -323,7 +336,7 @@ export function listUnitRows(db: LedgerSql, page?: LedgerPage): UnitRow[] {
 
 export function getUnitRow(db: LedgerSql, unitId: string): UnitRow | undefined {
   const row = db
-    .prepare('SELECT unit_id, generation, package_name, target_path, status, unit_version, unit_commit, cert_commit, cert_tree, cert_json FROM units WHERE unit_id = ?')
+    .prepare(`SELECT ${UNIT_COLUMNS} FROM units WHERE unit_id = ?`)
     .get(unitId) as RawRow | undefined;
   return row ? mapUnit(row) : undefined;
 }

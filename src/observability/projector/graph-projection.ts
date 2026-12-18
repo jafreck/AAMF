@@ -3,7 +3,7 @@ import { readDashboardLedger, throwIfLedgerFailed } from '../ledger-availability
 import type { ReadRevision } from '../../workspace/ledger/read-types.js';
 import type { RunSessionRow } from '../../workspace/ledger/types.js';
 import { createWaitingSnapshot } from './plan-preview.js';
-import type { RunProcessStatus, TaskProgressEntry, UnitProgressEntry } from '../progress-types.js';
+import type { ProgressUnitExecution, RunProcessStatus, TaskProgressEntry, UnitProgressEntry } from '../progress-types.js';
 import {
   STAGE_META,
   mapLedgerUnitStatus,
@@ -137,6 +137,15 @@ function projectRunStateInternal(
   const stage5 = projectRecordedConvergence(dataset.stage5, currentGeneration, 5, dataset.cost, dataset.openObligationCounts, dataset.openObligationItems);
   const stages = projectRecordedStages(dataset);
   const lifecycleTasks = projectLifecycleTaskStatuses(dataset);
+  const unitExecutions: Record<string, ProgressUnitExecution> = Object.create(null);
+  for (const row of dataset.units) {
+    if (row.execution) {
+      unitExecutions[row.unitId] = {
+        mode: row.execution.mode, maxParallelWidth: row.execution.maxParallelWidth,
+        ...(row.execution.zeroSpine ? { zeroSpine: true } : {}),
+      };
+    }
+  }
   const { unitTelemetry, taskTelemetry } = buildNodeTelemetry(dataset, tasks);
   const tasksPublished = tasks.filter(task => task.status === 'integrated' && !task.wipCompleted).length;
   const tasksWipCompleted = tasks.filter(task => task.status === 'integrated' && task.wipCompleted).length;
@@ -197,6 +206,7 @@ function projectRunStateInternal(
       units,
       tasks,
       lifecycleTasks,
+      unitExecutions,
       stage4,
       stage5,
       unitTelemetry,
