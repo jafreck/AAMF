@@ -5,7 +5,7 @@ import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding } from '../../../src/spec/index.js';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
-import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
+import { MockBackendAdapter, waveSourceIndex, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-ownership-handoff-resume');
 const compilerImpl = 'crates/compiler/src/impl_compiler.rs';
@@ -172,7 +172,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       runId: 'run-ownership-handoff',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/compiler.c', symbolName: 'compile_pragma' },
         { path: 'src/engine.c', symbolName: 'engine_host' },
       ]),
@@ -305,7 +305,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
           throw new Error('injected stop after durable oracle handoff');
         }
       } },
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/compiler.c', symbolName: 'compile_pragma' },
         { path: 'src/engine.c', symbolName: 'engine_host' },
       ]),
@@ -368,7 +368,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       runId: 'run-handoff-resume',
       sandbox: createMockSandbox(session2Handler, oracleExec),
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/compiler.c', symbolName: 'compile_pragma' },
         { path: 'src/engine.c', symbolName: 'engine_host' },
       ]),
@@ -485,7 +485,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       runId: 'run-ordinary-unresolved',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/alpha.c', symbolName: 'alpha' },
         { path: 'src/beta.c', symbolName: 'beta' },
       ]),

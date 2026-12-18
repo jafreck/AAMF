@@ -1027,36 +1027,50 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
 
     // 5. Cooperative cancellation during defaultSleep backoff
     const abortCtrl = new AbortController();
+    const backoffStarted = Promise.withResolvers<void>();
     const slowAbortLauncher = new AgentLauncher({
       spec,
       sandbox: {
         confined: true,
-        exec: vi.fn(async (): Promise<SandboxExecResult> => {
-          setTimeout(() => abortCtrl.abort(), 10);
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: '503 Service Temporarily Unavailable',
-            durationMs: 5,
-            timedOut: false,
-          };
-        }),
+        exec: vi.fn(async (): Promise<SandboxExecResult> => ({
+          exitCode: 1,
+          stdout: '',
+          stderr: '503 Service Temporarily Unavailable',
+          durationMs: 5,
+          timedOut: false,
+        })),
       },
       maxTransportRetries: 2,
       baseTransportBackoffMs: 5_000,
     });
-    const abortedDuringSleep = await slowAbortLauncher.launch({
-      role: 'implementer',
-      stage: 3,
-      generation: 1,
-      prompt,
-      cwd: '/work/target',
-      signal: abortCtrl.signal,
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const setFakeTimeout = globalThis.setTimeout;
+    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, ms, ...args) => {
+      const handle = setFakeTimeout(callback, ms, ...args);
+      if (ms === 5_000) backoffStarted.resolve();
+      return handle;
     });
-    expect(abortedDuringSleep.ok).toBe(false);
-    if (!abortedDuringSleep.ok) {
-      expect(abortedDuringSleep.errorKind).toBe('cancelled');
-      expect(abortedDuringSleep.invocation.status).toBe('cancelled');
+    try {
+      const launch = slowAbortLauncher.launch({
+        role: 'implementer',
+        stage: 3,
+        generation: 1,
+        prompt,
+        cwd: '/work/target',
+        signal: abortCtrl.signal,
+      });
+      await Promise.race([
+        backoffStarted.promise,
+        launch.then(result => { throw new Error(`Launch finished before backoff started: ${JSON.stringify(result)}`); }),
+      ]);
+      abortCtrl.abort();
+      expect(await launch).toMatchObject({
+        ok: false, errorKind: 'cancelled', invocation: { status: 'cancelled' },
+      });
+    } finally {
+      timer.mockRestore();
+      abortCtrl.abort();
+      vi.useRealTimers();
     }
   });
 
@@ -1136,6 +1150,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     let inFlight = 0;
     let maxConcurrentInFlight = 0;
     let execCalls = 0;
+    const firstPair = Promise.withResolvers<void>();
     const invocations: InvocationRecord[] = [];
 
     const makeOkStdout = (idx: number): string =>
@@ -1170,7 +1185,8 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         const callIdx = execCalls;
         inFlight += 1;
         maxConcurrentInFlight = Math.max(maxConcurrentInFlight, inFlight);
-        await new Promise((r) => setTimeout(r, 25));
+        if (inFlight === 2) firstPair.resolve();
+        await firstPair.promise;
         inFlight -= 1;
         return {
           exitCode: 0,

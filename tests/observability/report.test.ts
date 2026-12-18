@@ -1,6 +1,3 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { RunLedger } from '../../src/workspace/index.js';
@@ -9,21 +6,13 @@ import { formatInspectCost, ReportGenerator } from '../../src/observability/inde
 import type { UnitCertificate } from '../../src/spec/contracts.js';
 import { asTaskId, asTreeOid } from '../../src/spec/ids.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', 'report-v2');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `report-${label}`);
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 const PROFILE = 'profile-v1';
@@ -409,3 +398,4 @@ describe('ledger-backed reports', () => {
   });
 });
 import { recordFixtureGate } from '../helpers/gate-receipts.js';
+import { createTestResources } from '../helpers/test-resources.js';

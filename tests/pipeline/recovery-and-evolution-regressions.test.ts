@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { awaitSignal } from '../helpers/test-signals.js';
 import { parseMigrationSpec } from '../../src/spec/index.js';
 import { MergeQueue, RunLedger } from '../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
@@ -470,11 +471,22 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
 
     // Run 1: unit `b` fails and pins its authoredTree BEFORE unit `a` finishes certifying onto integration
     let bShouldFailBuild = true;
+    const bAttemptRecorded = Promise.withResolvers<void>();
     const rt1 = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-hydrate-fresh-base',
       sourceIndexService,
       backend: new MockAdapter(),
+      createGitRepo: options => {
+        const repo = fakeWs.createGitRepo(options);
+        const pinAttemptTree = repo.pinAttemptTree.bind(repo);
+        repo.pinAttemptTree = async (ledger, taskId, treeOid) => {
+          const commit = await pinAttemptTree(ledger, taskId, treeOid);
+          if (taskId.startsWith('ub-')) bAttemptRecorded.resolve();
+          return commit;
+        };
+        return repo;
+      },
       sandbox: createMockSandbox(
         async (req) => {
           if (req.role === 'architect') {
@@ -497,7 +509,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
             const uid = req.unitId!;
             const stem = uid === 'ua' ? 'a' : 'b';
             if (uid === 'ua') {
-              await new Promise((r) => setTimeout(r, 80));
+              await awaitSignal(bAttemptRecorded.promise, 'unit B to pin its failed task tree');
             }
             await writeTargetFile(req.cwd, `crates/${uid}/src/${stem}.rs`, `// ${uid.toUpperCase()}_RUN1\npub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
             return { json: { status: 'completed', summary: uid, taskId: req.taskId, } };

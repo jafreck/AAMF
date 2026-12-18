@@ -3,6 +3,7 @@ import { join, delimiter } from 'node:path';
 import { mkdtemp, rm, realpath } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { spawn } from 'node:child_process';
+import { awaitSignal } from '../helpers/test-signals.js';
 import {
   spawnWithTimeout,
   resolveLoginPath,
@@ -149,10 +150,20 @@ describe('spawnWithTimeout', () => {
   });
 
   it('should kill process on timeout', async () => {
-    const result = await spawnWithTimeout('node', ['-e', 'setTimeout(() => {}, 60000)'], {
-      timeout: 300,
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ready = Promise.withResolvers<void>();
+    const running = spawnWithTimeout(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 60000)'], {
+      timeout: 300, onStdoutData: () => ready.resolve(),
     });
-    expect(result.killed).toBe(true);
+    try {
+      await ready.promise;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await running).toMatchObject({ killed: true, stdout: 'ready\n' });
+    } finally {
+      vi.useRealTimers();
+      await killAllActiveProcesses();
+      await running;
+    }
   });
 
   it('should complete normally without timeout option', async () => {
@@ -175,8 +186,16 @@ describe('spawnWithTimeout', () => {
   });
 
   it('should track duration', async () => {
-    const result = await spawnWithTimeout('node', ['-e', 'setTimeout(() => {}, 100)']);
-    expect(result.duration).toBeGreaterThanOrEqual(80);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(0);
+      const result = await spawnWithTimeout(process.execPath, ['-e', 'console.log("elapsed")'], {
+        onStdoutData: () => vi.setSystemTime(150),
+      });
+      expect(result.duration).toBe(150);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('should resolve login PATH and prepend expanded extraPath entries', async () => {
@@ -290,28 +309,23 @@ describe('spawnWithTimeout', () => {
   });
 
   describe('killAllActiveProcesses', () => {
-    it('should kill a long-running child process', async () => {
-      // Start a process that would run for 60 seconds
-      const promise = spawnWithTimeout('node', ['-e', 'setTimeout(() => {}, 60000)']);
-      // Give it a moment to spawn
-      await new Promise(r => setTimeout(r, 200));
-      // Kill all active — this should terminate the child
-      await killAllActiveProcesses();
-      const result = await promise;
-      expect(result.killed).toBe(false); // killed flag is set by timeout, not external kill
+    it('kills an active child and leaves no processes in the registry', async () => {
+      const ready = Promise.withResolvers<void>();
+      const running = spawnWithTimeout(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 60000)'], {
+        onStdoutData: () => ready.resolve(),
+      });
+      try {
+        await awaitSignal(ready.promise, 'the tracked child to report ready');
+      } finally {
+        await killAllActiveProcesses();
+      }
+      const result = await running;
+      expect(result.killed).toBe(false); // The flag is set by timeout, not external kill.
       expect(result.exitCode).not.toBe(0);
-    });
-
-    it('should be a no-op when no processes are active', async () => {
       await expect(killAllActiveProcesses()).resolves.toBeUndefined();
     });
 
-    it('should clear the registry after killing', async () => {
-      const promise = spawnWithTimeout('node', ['-e', 'setTimeout(() => {}, 60000)']);
-      await new Promise(r => setTimeout(r, 200));
-      await killAllActiveProcesses();
-      await promise;
-      // Second call should be a no-op (registry was cleared)
+    it('should be a no-op when no processes are active', async () => {
       await expect(killAllActiveProcesses()).resolves.toBeUndefined();
     });
 

@@ -38,6 +38,7 @@ import { RunLedger } from '../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../helpers/memory-workspace-fs.js';
 import { writeVitestTestReport } from '../helpers/test-reports.js';
+import { writeWorkspaceFile as writeTargetFile } from '../helpers/test-resources.js';
 
 export interface BenchmarkSourceFile {
   readonly path: string;
@@ -85,12 +86,6 @@ export interface BenchmarkScenarioSpec {
 export interface BenchmarkScenarioOutcome {
   readonly metrics: MigrationBenchmarkMetrics;
   readonly result: RuntimeRunResult;
-}
-
-async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
 }
 
 function createFakeSourceIndexService(

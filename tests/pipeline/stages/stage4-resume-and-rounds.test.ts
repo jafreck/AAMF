@@ -7,9 +7,9 @@ import { DEFAULT_PIPELINE_RECIPE } from '../../../src/pipeline/flow.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding } from '../../../src/spec/index.js';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
-import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
+import { MockBackendAdapter, waveSourceIndex, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
-const { DISK_ROOT, fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-resume-and-rounds');
+const { fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-resume-and-rounds');
 
 afterAll(async () => {
   await cleanup();
@@ -105,7 +105,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
         runId: 'run-resume-monotonic',
         sandbox,
         backend: new MockBackendAdapter(),
-        sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        sourceIndexService: waveSourceIndex([
           { path: 'src/alpha.c', symbolName: 'alpha' },
         ]),
       });
@@ -275,7 +275,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
         runId: 'run-resume-zero-edit',
         sandbox,
         backend: new MockBackendAdapter(),
-        sourceIndexService: createFakeSourceIndexService(sourceDir, [
+        sourceIndexService: waveSourceIndex([
           { path: 'src/alpha.c', symbolName: 'alpha' },
         ]),
       });
@@ -426,7 +426,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
         },
         sandbox,
         backend: new MockBackendAdapter(),
-        sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+        sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
       });
 
     // Session 1: verified passes in 1 round (0 resolvers), then e2e-tester fails after 3 resolver attempts
@@ -468,7 +468,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
   });
 
   it('routes untruncated per-cluster findings to wave workers when DiagnosticPack truncates beyond 25 findings', async () => {
-    const root = await makeTempDir('wave-truncated-pack', DISK_ROOT);
+    const root = await makeTempDir('wave-truncated-pack');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
     const stateDir = join(root, 'state');
@@ -528,6 +528,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
     });
 
     const runtime = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
       runId: 'run-truncated-pack',
       sandbox: createMockSandbox(handler, async (req) => {
         if (req.command === 'verify-oracle') {
@@ -552,7 +553,7 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
         return undefined;
       }),
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [
+      sourceIndexService: waveSourceIndex([
         { path: 'src/alpha.c', symbolName: 'alpha' },
         { path: 'src/beta.c', symbolName: 'beta' },
       ]),

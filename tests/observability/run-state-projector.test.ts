@@ -1,6 +1,4 @@
-import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -15,22 +13,15 @@ import {
 import type { FrozenPlan } from '../../src/spec/contracts.js';
 import { writeJson } from '../../src/util/fs.js';
 import { RunLedger, UnsupportedLedgerSchemaError } from '../../src/workspace/index.js';
+import { createTestResources } from '../helpers/test-resources.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', 'run-state-projector');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `run-state-projector-${label}`);
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 function makePlan(): FrozenPlan {

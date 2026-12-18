@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '../../../src/logging/logger.js';
@@ -6,25 +6,22 @@ import type { PipelineContext } from '../../../src/pipeline/runtime/context.js';
 import { runStage0 } from '../../../src/pipeline/stages/stage0/index.js';
 import { parseMigrationSpec, type ObligationRecord } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import { createTestResources } from '../../helpers/test-resources.js';
 
-const scratch = join(process.cwd(), 'tmp', 'stage0-tests');
-const directories: string[] = [];
-const ledgers: RunLedger[] = [];
+const resources = createTestResources();
 
 function obligation(id: string, status: ObligationRecord['status'] = 'open'): ObligationRecord {
   return { id, kind: 'source-file', subject: `${id}.c`, status };
 }
 
 async function fixture(obligations: readonly ObligationRecord[], initial: readonly ObligationRecord[] = []) {
-  await mkdir(scratch, { recursive: true });
-  const root = await mkdtemp(join(scratch, 'case-'));
-  directories.push(root);
+  const root = await resources.directory('memory', 'stage0');
   const source = join(root, 'source');
   const target = join(root, 'target');
   const stateDir = join(root, 'state');
   await Promise.all([mkdir(source), mkdir(target), mkdir(stateDir)]);
   const ledger = new RunLedger(join(stateDir, 'run.db'));
-  ledgers.push(ledger);
+  resources.defer(() => ledger.close());
   ledger.initRun({ runId: 'stage0', planHash: 'plan', activeCommit: '1'.repeat(40) });
   for (const ob of initial) ledger.upsertObligation(0, ob);
   const obligationLedger = ledger.obligationStore();
@@ -56,10 +53,7 @@ async function fixture(obligations: readonly ObligationRecord[], initial: readon
   return { context, ledger, obligationLedger, gitRepo, safePoint, stateDir, sourceIndexService };
 }
 
-afterEach(async () => {
-  for (const ledger of ledgers.splice(0)) ledger.close();
-  await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-});
+afterEach(() => resources.cleanup());
 
 describe('Stage 0 obligation seeding', () => {
   it('commits 1,000 unique obligations in one ledger revision and does not revise on rerun', async () => {

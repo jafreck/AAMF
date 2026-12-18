@@ -11,7 +11,7 @@ import { syncRustModuleTree } from '../../src/languages/rust-module-sync.js';
 import { AamfRuntime, applyDeclarativeWiring, createLanguageExcludeMatcher } from '../../src/pipeline/index.js';
 import { MockAdapter, createFailCapableMockSandbox as createMockSandbox, createFakeSourceIndex, createStage3Harness, writeTargetFile } from '../helpers/stage3-harness.js';
 
-const { SCRATCH_ROOT, fakeWs, makeTempDir, cleanup } = createStage3Harness('wiring-and-baseline-regressions');
+const { fakeWs, makeTempDir, cleanup } = createStage3Harness('wiring-and-baseline-regressions');
 
 afterAll(async () => {
   await cleanup();
@@ -49,7 +49,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
     };
 
     // Case 1: Pre-seeded valid certified baseline matching sourceRoot -> reused at $0 without running captureCommand or failing SandboxPolicyError
-    const rootReuse = await makeTempDir('stage0-baseline-reuse', SCRATCH_ROOT);
+    const rootReuse = await makeTempDir('stage0-baseline-reuse', 'disk');
     const sourceDir = join(rootReuse, 'source');
     const targetDir = join(rootReuse, 'target');
     const stateDir = join(rootReuse, 'state');
@@ -91,7 +91,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
     expect(reuseRes.stage0?.oracleBaselineRef).toBeTruthy();
 
     // Case 2: Pre-seeded stale baseline from a different sourceRoot -> re-captures cleanly under real SandboxService without protected-root overlap
-    const rootStale = await makeTempDir('stage0-baseline-stale', SCRATCH_ROOT);
+    const rootStale = await makeTempDir('stage0-baseline-stale', 'disk');
     const staleSourceDir = join(rootStale, 'source');
     const staleTargetDir = join(rootStale, 'target');
     const staleStateDir = join(rootStale, 'state');

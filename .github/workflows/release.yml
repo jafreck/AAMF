@@ -36,8 +36,11 @@ jobs:
       - name: Type check
         run: npm run typecheck
 
-      - name: Unit tests
-        run: npx vitest run
+      - name: Install Chromium for dashboard smoke tests
+        run: npx playwright install --with-deps chromium --only-shell
+
+      - name: Full test suite
+        run: npm test
 
       - name: Build
         run: npx tsc

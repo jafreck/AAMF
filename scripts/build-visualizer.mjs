@@ -13,6 +13,8 @@ const result = await build({
   format: 'iife',
   platform: 'browser',
   target: ['es2022'],
+  absWorkingDir: rootDir,
+  sourcemap: process.argv.includes('--sourcemap') ? 'inline' : false,
   minify: false,
   write: false,
 });

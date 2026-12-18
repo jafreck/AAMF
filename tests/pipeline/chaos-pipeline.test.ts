@@ -5,9 +5,7 @@
  * matching production migrations.
  */
 
-import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { cargoTestReport } from '../helpers/test-reports.js';
@@ -28,27 +26,19 @@ import {
   MockBackendAdapter,
   createFakeSourceIndexService,
   createMockSandbox,
-  deferred,
   gitIn,
   makeStandardAgentHandler,
   writeTargetFile,
 } from '../helpers/chaos-pipeline-harness.js';
+import { createTestResources } from '../helpers/test-resources.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'chaos-pipeline');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `chaos-pipeline-${label}`);
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => {
@@ -270,8 +260,8 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
     gen0Reader.close();
     const gen0Tree = await repoSnap.getCommitTree(gen0Tip);
 
-    const idxBuildStarted = deferred();
-    const idxBuildRelease = deferred();
+    const idxBuildStarted = Promise.withResolvers<void>();
+    const idxBuildRelease = Promise.withResolvers<void>();
     const kbTargetPath = join(stateDir, 'kb-target-stale-test.db');
     const staleTargetIndex = new TargetIndexService({
       dbPath: kbTargetPath,

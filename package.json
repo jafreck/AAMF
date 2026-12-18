@@ -14,6 +14,7 @@
     "pretest": "node scripts/build-visualizer.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:coverage:client": "node scripts/build-visualizer.mjs --sourcemap && vitest run --config vitest.client.config.ts --coverage",
     "benchmark:quality": "vitest run tests/benchmarks/migration-benchmarks.test.ts",
     "typecheck:prod": "tsc --noEmit",
     "typecheck:visualizer": "tsc -p tsconfig.visualizer.json --noEmit",
@@ -40,10 +41,14 @@
   "devDependencies": {
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "^5.1.2",
+    "@vitest/istanbul-lib-coverage": "2.1.1",
+    "@vitest/istanbul-lib-report": "2.1.1",
+    "ast-v8-to-istanbul": "1.0.8",
     "diff": "^9.0.0",
     "memfs": "^4.80.1",
     "oxlint": "^1.96.0",
     "oxlint-tsgolint": "^7.0.2009",
+    "playwright": "^1.66.1",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

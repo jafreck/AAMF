@@ -1,7 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -10,22 +8,15 @@ import {
   buildLinuxBwrapArgs,
   buildMacSeatbeltProfile,
 } from '../../src/workspace/index.js';
+import { createTestResources } from '../helpers/test-resources.js';
 
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'workspace', 'sandbox');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `sandbox-${label}`);
 
 afterEach(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 describe('SandboxService (OS-level confinement positive & negative tests)', () => {
@@ -139,7 +130,6 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
         `const s = net.connect({ host: '127.0.0.1', port: ${port} });`,
         `s.on('connect', () => { s.destroy(); process.exit(0); });`,
         `s.on('error', () => { process.exit(42); });`,
-        `setTimeout(() => process.exit(43), 3000);`,
       ].join(' ');
 
       const offlineNet = await sandbox.exec({
@@ -148,8 +138,9 @@ describe('SandboxService (OS-level confinement positive & negative tests)', () =
         cwd: worktreeA,
         profile: 'offline-verify',
         writableRoots: [worktreeA],
+        timeoutMs: 10_000,
       });
-      expect(offlineNet.exitCode).not.toBe(0);
+      expect(offlineNet).toMatchObject({ timedOut: false, exitCode: 42 });
 
       // 4. POSITIVE: online-agent permits loopback TCP to configured MCP port
       const onlineNet = await sandbox.exec({

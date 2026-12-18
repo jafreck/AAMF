@@ -59,6 +59,7 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
     let maxObservedActiveWorkers = 0;
     let maxObservedInFlightImpls = 0;
     let inFlightImpls = 0;
+    const firstPair = Promise.withResolvers<void>();
 
     const rt = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
@@ -87,7 +88,8 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
           inFlightImpls += 1;
           maxObservedInFlightImpls = Math.max(maxObservedInFlightImpls, inFlightImpls);
           try {
-            await new Promise((r) => setTimeout(r, 30));
+            if (inFlightImpls === 2) firstPair.resolve();
+            await awaitBarrier(firstPair.promise, 'the first two admitted implementations');
             const progress = (await projectRunState(stateDir))!;
             maxObservedTasksRunning = Math.max(maxObservedTasksRunning, progress.tasks.filter(task => task.status === 'unknown').length);
             maxObservedActiveWorkers = Math.max(maxObservedActiveWorkers, progress.pendingInvocations ?? 0);

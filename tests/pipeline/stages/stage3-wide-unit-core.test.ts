@@ -5,6 +5,7 @@ import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, writeTargetFile, type MockReq } from '../../helpers/stage3-harness.js';
+import { awaitSignal } from '../../helpers/test-signals.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-wide-unit-core');
 
@@ -442,7 +443,7 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               if (leafACalls === 1) {
                 allLeavesStarted += 1;
                 if (allLeavesStarted === 3) releaseAllStarted();
-                await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+                await awaitSignal(allStartedPromise, 'all leaves before the API request');
                 return {
                   status: 'failed',
                   summary: 'a needs core_v2',
@@ -465,9 +466,9 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               leafBCalls += 1;
               allLeavesStarted += 1;
               if (allLeavesStarted === 3) releaseAllStarted();
-              await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await awaitSignal(allStartedPromise, 'all leaves before the epoch bump');
               await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// COMPAT_LEAF_B\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              await awaitSignal(epochBumpedPromise, 'the epoch bump before the stale result');
               return { status: 'completed', summary: 'b', taskId: req.taskId, };
             }
 
@@ -476,9 +477,9 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
             if (leafCCalls === 1) {
               allLeavesStarted += 1;
               if (allLeavesStarted === 3) releaseAllStarted();
-              await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await awaitSignal(allStartedPromise, 'all leaves before the epoch bump');
               await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// NEEDS_ADAPT_FOR_CORE_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              await awaitSignal(epochBumpedPromise, 'the epoch bump before the stale result');
               return { status: 'completed', summary: 'c v1', taskId: req.taskId, };
             }
             const existingC = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
@@ -636,7 +637,7 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
                 }
                 leavesStarted += 1;
                 if (leavesStarted === 3) releaseLeavesStarted();
-                await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+                await awaitSignal(leavesStartedPromise, 'all leaves before spine evolution');
                 await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_PRIOR_EDIT\n// NEEDS_SPINE_V2\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
                 return { status: 'completed', summary: 'a attempt 1', taskId: req.taskId, };
               }
@@ -685,9 +686,9 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               leafBCalls += 1;
               leavesStarted += 1;
               if (leavesStarted === 3) releaseLeavesStarted();
-              await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
+              await awaitSignal(leavesStartedPromise, 'all leaves before spine evolution');
               await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// LEAF_B_OK\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              await Promise.race([spineEvolvedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              await awaitSignal(spineEvolvedPromise, 'the evolved spine before completing the leaf');
               return { status: 'completed', summary: 'b', taskId: req.taskId, };
             }
 
@@ -696,8 +697,8 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
             if (leafCCalls === 1) {
               leavesStarted += 1;
               if (leavesStarted === 3) releaseLeavesStarted();
-              await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
-              await Promise.race([spineEvolvedPromise, new Promise((r) => setTimeout(r, 2000))]);
+              await awaitSignal(leavesStartedPromise, 'all leaves before spine evolution');
+              await awaitSignal(spineEvolvedPromise, 'the evolved spine before completing the leaf');
               await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// LEAF_C_V1\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               return { status: 'completed', summary: 'c v1', taskId: req.taskId, };
             }

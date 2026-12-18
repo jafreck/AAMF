@@ -4,9 +4,6 @@
 
 import { randomUUID } from 'node:crypto';
 import { get as httpGet, request as httpRequest } from 'node:http';
-import { mkdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type {
   MigrationVisualizerServer,
   ProgressSnapshot,
@@ -175,26 +172,18 @@ export function waitForSseSnapshot(
 }
 
 export function createStage4ProgressHarness(subdir: string) {
-  const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'observability-tests', subdir);
-  const createdDirs: string[] = [];
+  const resources = createTestResources();
   const activeServers: MigrationVisualizerServer[] = [];
 
-  async function makeTempDir(label: string): Promise<string> {
-    const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-    await mkdir(dir, { recursive: true });
-    createdDirs.push(dir);
-    return dir;
-  }
+  const makeTempDir = (label: string) =>
+    resources.directory('disk', `${subdir}-${label}`);
 
   async function cleanup(): Promise<void> {
     while (activeServers.length > 0) {
       const srv = activeServers.pop()!;
       await srv.close().catch(() => undefined);
     }
-    while (createdDirs.length > 0) {
-      const dir = createdDirs.pop()!;
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await resources.cleanup();
   }
 
   return {
@@ -204,3 +193,4 @@ export function createStage4ProgressHarness(subdir: string) {
   };
 }
 import { recordFixtureGate } from './gate-receipts.js';
+import { createTestResources } from './test-resources.js';

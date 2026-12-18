@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import { inspectDeferredAuditFixtureFiles } from './deferred-audit-fixture.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import { isMemoryPath } from './memory-workspace-fs.js';
 import { cargoTestReport } from './test-reports.js';
@@ -27,41 +25,10 @@ import type {
   SandboxExecResult,
   SandboxExecutor,
 } from '../../src/spec/index.js';
+import { writeWorkspaceFile as writeTargetFile } from './test-resources.js';
+export { gitIn } from './native-git.js';
 
-const execFileAsync = promisify(execFile);
-
-export async function gitIn(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, {
-    cwd,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Operator',
-      GIT_AUTHOR_EMAIL: 'op@example.com',
-      GIT_COMMITTER_NAME: 'Operator',
-      GIT_COMMITTER_EMAIL: 'op@example.com',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-    },
-    encoding: 'utf-8',
-  });
-  return stdout.trim();
-}
-
-export async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
-}
-
-export function deferred<T = void>() {
-  let resolve!: (val: T) => void;
-  let reject!: (err: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+export { writeWorkspaceFile as writeTargetFile } from './test-resources.js';
 
 export interface FakeSourceFileSpec {
   readonly path: string;

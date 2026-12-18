@@ -1,13 +1,10 @@
 import { projectRunState } from '../../../src/observability/run-state-projector.js';
 import { inspectDeferredAuditFixtureFiles } from '../../helpers/deferred-audit-fixture.js';
 import { loadEntityInspection } from '../../../src/observability/node-inspector.js';
-import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
+import { awaitSignal } from '../../helpers/test-signals.js';
 import { cargoTestReport } from '../../helpers/test-reports.js';
 import { replayDependencyGraphCommand, replayWorkspaceDependencyGraph } from '../../helpers/dependency-graphs.js';
 import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
@@ -43,40 +40,16 @@ import {
   AamfRuntime,
   type OverviewInspectResult,
 } from '../../../src/pipeline/index.js';
+import { createTestResources, writeWorkspaceFile as writeTargetFile } from '../../helpers/test-resources.js';
+import { gitIn } from '../../helpers/native-git.js';
 
-const execFileAsync = promisify(execFile);
-const SCRATCH_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', 'end-to-end');
-const createdDirs: string[] = [];
+const resources = createTestResources();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
-
-async function gitIn(cwd: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', args, {
-    cwd,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Operator',
-      GIT_AUTHOR_EMAIL: 'op@example.com',
-      GIT_COMMITTER_NAME: 'Operator',
-      GIT_COMMITTER_EMAIL: 'op@example.com',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-    },
-    encoding: 'utf-8',
-  });
-  return stdout.trim();
-}
+const makeTempDir = (label: string) =>
+  resources.directory('disk', `end-to-end-flow-${label}`);
 
 afterAll(async () => {
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 // ─── Fake SourceIndexService ─────────────────────────────────────────────────
@@ -295,12 +268,6 @@ function createMockSandbox(
   };
 }
 
-async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
-}
-
 // ─── End-to-End Pipeline Tests ───────────────────────────────────────────────
 
 describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
@@ -353,12 +320,8 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       { path: 'src/gamma.c', symbolName: 'gamma' },
     ]);
 
-    // Synchronization latch so u2's first task (beta) lands on integration BEFORE u1's unit gate certifies,
-    // proving safe/cut-1 deterministically replays ONLY u1 and excludes uncertified u2 bytes!
-    let resolveBetaLanded!: () => void;
-    const betaLanded = new Promise<void>((res) => { resolveBetaLanded = res; });
-    let resolveU1CutReady!: () => void;
-    const u1CutReady = new Promise<void>((res) => { resolveU1CutReady = res; });
+    const betaCheckpointed = Promise.withResolvers<void>();
+    const firstCut = Promise.withResolvers<void>();
 
     let architectCalls = 0;
 
@@ -412,8 +375,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
         const targetFile = `crates/${unitId}/src/${stem}.rs`;
 
         if (!isAlpha && !isBeta) {
-          // Hold gamma (second task of u2) until u1's unit gate has run!
-          await u1CutReady;
+          await awaitSignal(firstCut.promise, 'cut-1 before starting gamma');
         }
 
         await writeTargetFile(
@@ -421,11 +383,6 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           targetFile,
           `pub fn ${stem}(x: i32) -> i32 { x + 1 }\n#[cfg(test)] mod tests { #[test] fn ok() { assert_eq!(super::${stem}(1), 2); } }\n`,
         );
-
-        if (isBeta) {
-          // Release beta shortly after writing so it integrates before u1's unit gate
-          setTimeout(() => resolveBetaLanded(), 10);
-        }
 
         return {
           json: {
@@ -438,10 +395,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
       if (req.role === 'auditor') {
         if (req.unitId === 'u1') {
-          // Wait until u2's beta task has landed on integrationTip so u1's certification
-          // triggers safe/cut-1 deterministic replay excluding uncertified u2 bytes!
-          await betaLanded;
-          setTimeout(() => resolveU1CutReady(), 50);
+          await awaitSignal(betaCheckpointed.promise, 'beta checkpoint before certifying alpha');
         }
         return {
           json: {
@@ -485,6 +439,14 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       sandbox,
       backend: new MockBackendAdapter(),
       sourceIndexService,
+      faultInjector: {
+        afterUnitWip: ({ state }) => {
+          if (state.unitId === 'u2' && state.completedTaskIds.length === 1) betaCheckpointed.resolve();
+        },
+        afterSafePoint: ({ name }) => {
+          if (name === 'cut-1') firstCut.resolve();
+        },
+      },
     });
 
     const res = await runtime.run();

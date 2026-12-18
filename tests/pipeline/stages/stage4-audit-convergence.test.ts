@@ -6,7 +6,7 @@ import { AamfRuntime, areDeterministicGatesPassing, evaluateFailureSignatureProg
 import { extractStage4FailureItems } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateResult, type SandboxExecutor } from '../../../src/spec/index.js';
-import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
+import { MockBackendAdapter, waveSourceIndex, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-audit-convergence');
 
@@ -243,7 +243,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       runId: 'run-verified-audit-retry',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     const res = await runtime.run({ until: 'verified' });
@@ -317,7 +317,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       runId: 'run-audit-crash',
       sandbox: sandboxA,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     await expect(runtimeA.run({ until: 'verified' })).rejects.toThrow(
@@ -391,7 +391,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       runId: 'run-audit-budget-one',
       sandbox: createMockSandbox(handlerB),
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     await expect(runtimeB.run({ until: 'verified' })).rejects.toThrow(
@@ -573,7 +573,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       runId: 'run-finalization-retry',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     const res = await runtime.run({ until: 'final' });
@@ -750,7 +750,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       runId: 'run-audit-schema-semantic',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     const res = await runtime.run({ until: 'verified' });
@@ -879,7 +879,7 @@ describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification'
       runId: 'run-defer-cold',
       sandbox,
       backend: new MockBackendAdapter(),
-      sourceIndexService: createFakeSourceIndexService(sourceDir, [{ path: 'src/core.c', symbolName: 'core_fn' }]),
+      sourceIndexService: waveSourceIndex([{ path: 'src/core.c', symbolName: 'core_fn' }]),
     });
 
     const res = await runtime.run({ until: 'verified' });

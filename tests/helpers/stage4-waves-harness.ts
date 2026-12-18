@@ -2,20 +2,11 @@
  * Shared deterministic test harness for Stage 4 wave & convergence test suites.
  */
 
-import { randomUUID } from 'node:crypto';
 import { inspectDeferredAuditFixtureFiles } from './deferred-audit-fixture.js';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { buildCodebaseSummary, openDb } from '@jafreck/lore';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { cargoTestReport } from './test-reports.js';
 import { registerReplaySourcePolicy } from './source-policy.js';
-import {
-  buildInitialObligations,
-  extractSourceGraphSnapshot,
-  type SourceIndexResult,
-  type SourceIndexService,
-} from '../../src/analysis/index.js';
 import type {
   AgentBackendAdapter,
   BackendCommandRequest,
@@ -25,18 +16,13 @@ import type {
 import type {
   AgentRole,
   CompilationUnitSpec,
-  MigrationSpec,
   SandboxExecRequest,
   SandboxExecResult,
   SandboxExecutor,
 } from '../../src/spec/index.js';
 import { createKeyedFakeWorkspace } from './fake-git-workspace.js';
-import { isMemoryPath, newMemoryWorkspaceRoot } from './memory-workspace-fs.js';
-
-export interface FakeSourceFileSpec {
-  readonly path: string;
-  readonly symbolName: string;
-}
+import { fixtureSourceIndex, type FixtureSourceFile } from './fixture-source-index.js';
+import { createTestResources, writeWorkspaceFile as writeTargetFile } from './test-resources.js';
 
 export interface Stage4WaveAgentContext {
   readonly role: AgentRole;
@@ -50,65 +36,10 @@ export interface Stage4WaveAgentContext {
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
-export async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
-}
+export { writeWorkspaceFile as writeTargetFile } from './test-resources.js';
 
-export function createFakeSourceIndexService(
-  sourceRoot: string,
-  fileSpecs: readonly FakeSourceFileSpec[],
-): Pick<SourceIndexService, 'index'> {
-  return {
-    async index(spec: MigrationSpec): Promise<SourceIndexResult> {
-      const dbPath = join(spec.pipeline.stateDir, 'kb.db');
-      await mkdir(dirname(dbPath), { recursive: true });
-      const wdb = openDb(isMemoryPath(dbPath) ? ':memory:' : dbPath);
-      try {
-        wdb
-          .prepare('INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES (?, ?)')
-          .run(spec.source.branch, 0);
-        wdb.prepare('DELETE FROM symbol_refs').run();
-        wdb.prepare('DELETE FROM symbols').run();
-        wdb.prepare('DELETE FROM files').run();
-
-        const insFile = wdb.prepare(
-          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, ?, ?, 120, 'baseline', 0)`,
-        );
-        const insSym = wdb.prepare(
-          `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
-           VALUES (?, ?, 'function', 1, 12, ?, 1, 'baseline', 0)`,
-        );
-
-        for (const fs of fileSpecs) {
-          const fileId = Number(
-            insFile.run(fs.path, spec.source.branch, spec.source.language).lastInsertRowid,
-          );
-          insSym.run(fileId, fs.symbolName, `int ${fs.symbolName}(int x)`);
-        }
-        const summary = buildCodebaseSummary(wdb, { branch: spec.source.branch });
-        const graph = extractSourceGraphSnapshot(wdb, {
-          branch: spec.source.branch,
-          rootDir: sourceRoot,
-        });
-
-        return {
-          dbPath,
-          fingerprint: 'fp-stage4-waves',
-          summary,
-          graph,
-          fileSccs: graph.fileSccs,
-          obligations: buildInitialObligations(spec, graph),
-          moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
-          mcpUrl: '',
-          close: async () => undefined,
-        };
-      } finally {
-        wdb.close();
-      }
-    },
-  };
+export function waveSourceIndex(files: readonly FixtureSourceFile[]) {
+  return fixtureSourceIndex(files.map(file => ({ estimatedLines: 12, ...file })));
 }
 
 export class MockBackendAdapter implements AgentBackendAdapter {
@@ -264,29 +195,20 @@ export function makeStandardAgentHandler(
 }
 
 export function createStage4WavesHarness(subdir = 'stage4-waves') {
-  const MEMORY_ROOT = newMemoryWorkspaceRoot();
-  const DISK_ROOT = join(tmpdir(), 'aamf-tests', 'pipeline', subdir);
-  const createdDirs: string[] = [];
+  const resources = createTestResources();
   const fakeWs = createKeyedFakeWorkspace();
 
-  async function makeTempDir(label: string, scratchRoot = MEMORY_ROOT): Promise<string> {
-    const dir = join(scratchRoot, `${label}-${randomUUID().slice(0, 8)}`);
-    await mkdir(dir, { recursive: true });
-    createdDirs.push(dir);
-    return dir;
-  }
+  const makeTempDir = (label: string) =>
+    resources.directory('memory', `${subdir}-${label}`);
 
   async function cleanup(): Promise<void> {
     fakeWs.clear();
-    while (createdDirs.length > 0) {
-      const dir = createdDirs.pop()!;
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await resources.cleanup();
   }
 
   return {
-    MEMORY_ROOT,
-    DISK_ROOT,
+
+
     fakeWs,
     makeTempDir,
     cleanup,

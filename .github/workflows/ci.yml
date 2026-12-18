@@ -55,5 +55,18 @@ jobs:
       - name: Build and CLI smoke check
         run: npm run build && node dist/index.js --help
 
-      - name: Unit tests
-        run: npx vitest run --coverage
+      - name: Install Chromium for dashboard smoke tests
+        run: npx playwright install --with-deps chromium --only-shell
+
+      - name: Full test suite
+        run: npx vitest run --coverage --reporter=default --reporter=json --outputFile.json=coverage/test-results.json
+
+      - name: Visualizer client coverage
+        run: npm run test:coverage:client
+
+      - name: Upload test and coverage evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence
+          path: coverage/

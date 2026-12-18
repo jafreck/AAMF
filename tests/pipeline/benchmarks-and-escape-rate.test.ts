@@ -20,9 +20,8 @@
  *     No seeded defects escape into the certified Git trees.
  */
 
-import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { inspectDeferredAuditFixtureFiles } from '../helpers/deferred-audit-fixture.js';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -53,31 +52,18 @@ import {
 import { RunLedger } from '../../src/workspace/index.js';
 import { AamfRuntime } from '../../src/pipeline/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
-import { isMemoryPath, newMemoryWorkspaceRoot } from '../helpers/memory-workspace-fs.js';
+import { isMemoryPath } from '../helpers/memory-workspace-fs.js';
+import { createTestResources, writeWorkspaceFile as writeTargetFile } from '../helpers/test-resources.js';
 
-const SCRATCH_ROOT = newMemoryWorkspaceRoot();
-const createdDirs: string[] = [];
+const resources = createTestResources();
 const fakeWs = createKeyedFakeWorkspace();
 
-async function makeTempDir(label: string): Promise<string> {
-  const dir = join(SCRATCH_ROOT, `${label}-${randomUUID().slice(0, 8)}`);
-  await mkdir(dir, { recursive: true });
-  createdDirs.push(dir);
-  return dir;
-}
-
-async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
-}
+const makeTempDir = (label: string) =>
+  resources.directory('memory', `benchmarks-and-escape-rate-${label}`);
 
 afterEach(async () => {
   fakeWs.clear();
-  while (createdDirs.length > 0) {
-    const dir = createdDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+  await resources.cleanup();
 });
 
 // ─── Shared Benchmark Harness ────────────────────────────────────────────────

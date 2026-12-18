@@ -416,7 +416,7 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
           activeLeaves += 1;
           maxConcurrentLeaves = Math.max(maxConcurrentLeaves, activeLeaves);
           if (activeLeaves >= 2) releaseBarrier();
-          await Promise.race([barrier, new Promise((r) => setTimeout(r, 300))]);
+          await awaitBarrier(barrier, 'two parallel implementation leaves');
           activeLeaves -= 1;
           const stem = req.prompt.includes('src/p1.c') ? 'p1' : req.prompt.includes('src/p2.c') ? 'p2' : 'p3';
           await writeTargetFile(req.cwd, `crates/proto/src/${stem}.rs`, `pub fn ${stem}() -> i32 { 1 }\n#[test] fn t_${stem}() {}\n`);

@@ -2,9 +2,8 @@
  * Shared deterministic in-memory replay harness for the 8-invariant suite.
  */
 
-import { randomUUID } from 'node:crypto';
 import { inspectDeferredAuditFixtureFiles } from '../helpers/deferred-audit-fixture.js';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
@@ -30,8 +29,9 @@ import {
 } from '../../src/spec/index.js';
 import type { WorkspaceGitRepo } from '../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../helpers/fake-git-workspace.js';
-import { isMemoryPath, newMemoryWorkspaceRoot } from '../helpers/memory-workspace-fs.js';
+import { isMemoryPath } from '../helpers/memory-workspace-fs.js';
 import { writeVitestTestReport } from '../helpers/test-reports.js';
+import { createTestResources, writeWorkspaceFile as writeTargetFile } from '../helpers/test-resources.js';
 
 export interface SourceFileSpec {
   readonly path: string;
@@ -69,11 +69,7 @@ export interface TwoUnitProjectFixture {
   readonly sourceIndexService: Pick<SourceIndexService, 'index'>;
 }
 
-export async function writeTargetFile(cwd: string, relPath: string, content: string): Promise<void> {
-  const full = join(cwd, relPath);
-  await mkdir(dirname(full), { recursive: true });
-  await writeFile(full, content, 'utf-8');
-}
+export { writeWorkspaceFile as writeTargetFile } from '../helpers/test-resources.js';
 
 export async function readTreeSnapshot(
   gitRepo: WorkspaceGitRepo,
@@ -383,16 +379,11 @@ export function makeStandardAgentHandler(
 }
 
 export function createInvariantHarness() {
-  const scratchRoot = newMemoryWorkspaceRoot();
-  const createdDirs: string[] = [];
+  const resources = createTestResources();
   const fakeWs = createKeyedFakeWorkspace();
 
-  async function makeTempDir(label: string): Promise<string> {
-    const dir = join(scratchRoot, `${label}-${randomUUID().slice(0, 8)}`);
-    await mkdir(dir, { recursive: true });
-    createdDirs.push(dir);
-    return dir;
-  }
+  const makeTempDir = (label: string) =>
+    resources.directory('memory', `invariant-harness-${label}`);
 
   async function setupTwoUnitTsProject(
     label: string,
@@ -483,10 +474,7 @@ export function createInvariantHarness() {
 
   async function cleanup(): Promise<void> {
     fakeWs.clear();
-    while (createdDirs.length > 0) {
-      const dir = createdDirs.pop()!;
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await resources.cleanup();
   }
 
   return { fakeWs, makeTempDir, setupTwoUnitTsProject, cleanup };
