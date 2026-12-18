@@ -44,6 +44,14 @@ export interface PreflightOptions {
   readonly sandbox?: Pick<SandboxService, 'confined' | 'preflightCheck'>;
   /** Optional binary lookup override (for deterministic testing). */
   readonly whichFn?: (binary: string) => Promise<string | undefined>;
+  readonly checkGit?: (binary: string, targetPath: string) => Promise<void>;
+}
+
+async function checkNativeGit(binary: string, targetPath: string): Promise<void> {
+  await execFileAsync(binary, ['-C', targetPath, 'rev-parse', '--git-common-dir'], {
+    timeout: 10_000,
+    encoding: 'utf-8',
+  });
 }
 
 async function isExecutable(filePath: string): Promise<boolean> {
@@ -141,10 +149,7 @@ export async function runPreflight(
     const hasDotGit = targetExists && (await access(join(targetPath, '.git')).then(() => true, () => false));
     if (hasDotGit) {
       try {
-        await execFileAsync(gitBin, ['-C', targetPath, 'rev-parse', '--git-common-dir'], {
-          timeout: 10_000,
-          encoding: 'utf-8',
-        });
+        await (options.checkGit ?? checkNativeGit)(gitBin, targetPath);
         checks.push({
           name: 'target-git',
           ok: true,

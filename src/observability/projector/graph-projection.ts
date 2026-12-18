@@ -56,7 +56,7 @@ function projectRunStateInternal(
 ) {
   const resolvedDir = resolve(stateDir);
   const dbPath = join(resolvedDir, 'run.db');
-  const { availability: ledger, data } = readDashboardLedger(dbPath, reader => reader.bootstrap(full));
+  const { availability: ledger, data } = readDashboardLedger(dbPath, reader => reader.bootstrap(full), options.openLedgerConnection);
   if (!data?.facts) {
     return { ledger, ...(data?.owner ? { snapshot: projectOpening(data.marker, data.owner, options) } : {}) };
   }

@@ -17,6 +17,7 @@ import {
   AgentLauncher,
   PromptAssembler,
   type AgentBackendAdapter,
+  type AgentLauncherOptions,
   type McpServerConfig,
 } from '../../agents/index.js';
 import { resolveTargetLanguagePack } from '../../languages/registry.js';
@@ -49,10 +50,13 @@ import {
   type WorktreePoolOptions,
 } from '../../workspace/index.js';
 import { createLanguageExcludeMatcher } from '../../workspace/paths.js';
+import type { RunLockSetOptions } from '../../workspace/run-lock.js';
+import type { RunLedgerOptions } from '../../workspace/ledger/connection-options.js';
 import { verificationProfileId } from '../convergence/helpers.js';
 import type { ActivityContext, SpanResultSetter } from './capabilities.js';
-import type { PipelineContext } from './context.js';
+import type { PipelineContext, RunTargetIndex } from './context.js';
 import type { StopBoundary } from './contracts.js';
+import type { PreflightOptions } from './preflight.js';
 
 export interface RuntimeResourceOptions {
   readonly migrationPolicy?: MigrationPolicy;
@@ -61,8 +65,13 @@ export interface RuntimeResourceOptions {
   readonly backend?: AgentBackendAdapter;
   readonly templateRoot?: string;
   readonly targetLockDir?: string;
+  readonly lockHost?: Pick<RunLockSetOptions, 'pid' | 'hostname' | 'isPidAlive' | 'findRepositoryRoot'>;
+  readonly preflight?: PreflightOptions;
+  readonly agentTiming?: Pick<AgentLauncherOptions, 'now' | 'sleep' | 'idGenerator'>;
+  readonly ledger?: Pick<RunLedgerOptions, 'openConnection' | 'onWrite'>;
   readonly enableTargetIndex?: boolean;
   readonly targetIndexOptions?: Partial<TargetIndexServiceOptions>;
+  readonly createTargetIndex?: (options: TargetIndexServiceOptions) => RunTargetIndex;
   readonly maxTransportRetries?: number;
   readonly faultInjector?: FaultInjector;
   readonly createGitRepo?: (options: GitWorkspaceRepoOptions) => WorkspaceGitRepo;
@@ -73,7 +82,7 @@ export interface OpenedRuntimeResources {
   readonly gitRepo: WorkspaceGitRepo;
   readonly ledger: RunLedger;
   readonly worktreePool: WorkspaceWorktreePool;
-  readonly targetIndex?: TargetIndexService;
+  readonly targetIndex?: RunTargetIndex;
   readonly ctx: PipelineContext;
   readonly closeDiagnostics: () => Promise<void>;
 }
@@ -105,6 +114,7 @@ export async function acquireRunLocks(params: {
   readonly spec: MigrationSpec;
   readonly runId: string;
   readonly targetLockDir?: string;
+  readonly lockHost?: RuntimeResourceOptions['lockHost'];
   readonly logger: Logger;
 }): Promise<RunLockSet> {
   return RunLockSet.acquire({
@@ -114,6 +124,7 @@ export async function acquireRunLocks(params: {
     runId: params.runId,
     targetLockDir: params.targetLockDir,
     logger: params.logger,
+    ...params.lockHost,
   });
 }
 
@@ -137,9 +148,10 @@ export async function openRuntimeResources(
     ? runtimeOptions.createGitRepo(gitRepoOpts)
     : new GitWorkspaceRepo(gitRepoOpts);
   const ledger = new RunLedger(dbPath, {
+    ...runtimeOptions.ledger,
     onWarn: (msg) => logger.warn(msg),
   });
-  let targetIndex: TargetIndexService | undefined;
+  let targetIndex: RunTargetIndex | undefined;
   let owned = false;
   let closeDiagnostics: (() => Promise<void>) | undefined;
   const active = new AsyncLocalStorage<ActivityContext>();
@@ -152,8 +164,8 @@ export async function openRuntimeResources(
       sessionId: input.sessionId,
       command: input.command,
       generation: meta?.generation ?? 0,
-      pid: process.pid,
-      hostname: hostname(),
+      pid: runtimeOptions.lockHost?.pid ?? process.pid,
+      hostname: runtimeOptions.lockHost?.hostname ?? hostname(),
       configuration: {
         projectName: spec.projectName,
         maxWorkers: spec.agents.concurrency,
@@ -211,6 +223,7 @@ export async function openRuntimeResources(
       stateDir,
       sessionId: input.sessionId,
       maxTransportRetries: runtimeOptions.maxTransportRetries,
+      ...runtimeOptions.agentTiming,
       initialTokenUsage:
         spec.agents.tokenBudget === undefined ? undefined : ledger.getTokenBudgetUsage(),
       onInvocationStart: (record) => ledger.beginInvocation(record),
@@ -258,7 +271,8 @@ export async function openRuntimeResources(
       runtimeOptions.enableTargetIndex ?? (spec.agents.runtime !== 'replay');
     if (enableTargetIndex) {
       const userOnServerStarted = runtimeOptions.targetIndexOptions?.onServerStarted;
-      targetIndex = new TargetIndexService({
+      const createTargetIndex = runtimeOptions.createTargetIndex ?? (options => new TargetIndexService(options));
+      targetIndex = createTargetIndex({
         dbPath: join(stateDir, 'kb-target.db'),
         targetRoot: spec.target.outputPath,
         gitRepo,

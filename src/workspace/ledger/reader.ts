@@ -8,6 +8,7 @@ import {
 } from './read-queries.js';
 import type { ReadPage, ReadRevision } from './read-types.js';
 import { openLedgerDatabase } from './schema.js';
+import type { OpenLedgerConnection } from './connection-options.js';
 import type { CostSummary, FailureSummary, RunMetaRow, RunSessionRow, TaskRow, UnitRow } from './types.js';
 
 interface OperationalLedgerReads {
@@ -24,8 +25,10 @@ interface OperationalLedgerReads {
   getFailures(): FailureSummary;
 }
 
-export function readOperationalLedger<T>(dbPath: string, read: (reader: OperationalLedgerReads) => T): T {
-  const ledger = new RunLedger(dbPath, { readOnly: true });
+export function readOperationalLedger<T>(
+  dbPath: string, read: (reader: OperationalLedgerReads) => T, openConnection?: OpenLedgerConnection,
+): T {
+  const ledger = new RunLedger(dbPath, { readOnly: true, openConnection });
   try {
     return ledger.readSnapshot(() => read(ledger));
   } finally {
@@ -48,9 +51,11 @@ class DashboardReader {
   invocation(id: string) { return readInvocation(this.db, id); }
 }
 
-export function readCommittedLedger<T>(path: string, read: (reader: DashboardReader) => T)
+export function readCommittedLedger<T>(
+  path: string, read: (reader: DashboardReader) => T, openConnection?: OpenLedgerConnection,
+)
   : { readonly marker: ReadControl; readonly data: T } | undefined {
-  const db = openLedgerDatabase(path, true);
+  const db = openLedgerDatabase(path, true, openConnection);
   try {
     db.exec('PRAGMA query_only = ON; BEGIN');
     const marker = readControl(db);

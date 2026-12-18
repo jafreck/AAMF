@@ -53,6 +53,13 @@ export interface BackendCommandRequest {
   readonly taskId?: string;
   readonly unitId?: string;
   readonly attempt?: number;
+  readonly dispatch?: {
+    readonly stage: number;
+    readonly generation: number;
+    readonly sessionId?: string;
+    readonly scope?: string;
+    readonly transportRetries: number;
+  };
   readonly platform?: NodeJS.Platform;
   readonly replayDir?: string;
   readonly allowGenericReplayFallback?: boolean;

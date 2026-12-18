@@ -180,6 +180,38 @@ for (const backend of BACKENDS) {
       expect(patch).not.toContain('src/sub/b.ts');
     });
 
+    it('applies a commit patch atomically to the matching worktree preimage', async () => {
+      const root = await makeTempDir('operator-patch');
+      const { repo, workspaceRoot, pool } = await backend.create({
+        targetRoot: join(root, 'target'), stateDir: join(root, 'state'), runId: 'run-conf-adopt',
+      });
+      const content = join(workspaceRoot, 'operator-content');
+      await mkdir(content, { recursive: true });
+      await writeFile(join(content, 'change.txt'), 'previous\n');
+      await writeFile(join(content, 'remove.txt'), 'delete this\n');
+      const base = await repo.initIntegration({ planHash: 'patch-fixture', initialTreeOid: await repo.writeTreeFromDir(content) });
+      await writeFile(join(content, 'change.txt'), 'next');
+      await writeFile(join(content, 'add.txt'), 'add this\n');
+      await rm(join(content, 'remove.txt'));
+      const expectedTree = await repo.writeTreeFromDir(content);
+      const commit = await repo.createLocalCheckpointCommit(base.commitOid, expectedTree, 'operator patch');
+      const patch = await repo.readCommitPatch(commit);
+      expect(await repo.readCommitPatch('definitely-not-a-ref')).toBeUndefined();
+      if (!patch) throw new Error('Missing patch for fixture commit');
+      const lease = await pool.acquire(base.commitOid);
+      try {
+        await writeFile(join(lease.path, 'change.txt'), 'conflicting\n');
+        const conflicting = await repo.writeTreeFromDir(lease.path);
+        await expect(repo.applyPatch(lease.path, patch)).rejects.toThrow();
+        expect(await repo.writeTreeFromDir(lease.path)).toBe(conflicting);
+        await writeFile(join(lease.path, 'change.txt'), 'previous\n');
+        await repo.applyPatch(lease.path, patch);
+        expect(await repo.writeTreeFromDir(lease.path)).toBe(expectedTree);
+      } finally {
+        await lease.release();
+      }
+    });
+
     it('merges disjoint, non-overlapping same-file, and conflicting 3-way trees identically', async () => {
       const root = await makeTempDir('merge-trees');
       const { repo } = await backend.create({
@@ -386,6 +418,71 @@ for (const backend of BACKENDS) {
       }
     });
 
+    it('publishes and rewinds distinct unit IDs that sanitize to the same ref', async () => {
+      const root = await makeTempDir('ref-identity');
+      const stateDir = join(root, 'state');
+      const runId = 'path/identity';
+      const { repo } = await backend.create({ targetRoot: join(root, 'target'), stateDir, runId });
+      const ledger = new RunLedger(join(stateDir, 'run.db'));
+      try {
+        const planHash = 'ref-fixture';
+        const base = await repo.initIntegration({ planHash });
+        ledger.initRun({ runId, planHash, activeCommit: base.commitOid });
+        const files = join(root, 'source');
+        await mkdir(files);
+        const publish = async (unitId: string, version: number, previous: string, file: string) => {
+          await writeFile(join(files, file), `${unitId}@${version}\n`);
+          const resultTreeOid = await repo.writeTreeFromDir(files);
+          const targetPath = file.split('.')[0]!;
+          const result = await repo.promote(ledger, {
+            kind: 'unit-publish',
+            generation: 0,
+            planHash,
+            expectedParentCommit: previous,
+            resultTreeOid,
+            unitId,
+            unitVersionRefs: [{ unitId, version }],
+            unitMeta: {
+              status: 'certified', unitVersion: version, dependencyVersions: {},
+              prerequisiteContracts: {}, evidenceClass: 'unit-tests-only', targetPath,
+            },
+            authoredDelta: { added: version === 1 ? [file] : [], modified: version > 1 ? [file] : [], deleted: [] },
+          });
+          await repo.reconcile(ledger);
+          return result;
+        };
+        const first = await publish('a/b', 1, base.commitOid, 'one.ts');
+        const second = await publish('a_b', 1, first.commitOid, 'two.ts');
+        const certs = ledger.listUnits().flatMap(unit => unit.cert ? [unit.cert] : []);
+        expect(certs).toHaveLength(2);
+        await repo.recordSafePoint(ledger, {
+          generation: 0, name: 'cut/encoded', kind: 'cut',
+          commitOid: second.commitOid, treeOid: second.treeOid, unitCerts: certs,
+        });
+        const third = await publish('a/b', 2, second.commitOid, 'one.ts');
+        expect(await repo.getUnitTip('a/b')).toBe(third.commitOid);
+        await repo.pinAttemptTree('a/b', first.treeOid);
+        await repo.pinAttemptTree('a_b', second.treeOid);
+        const firstAttempt = await repo.getRef(repo.attemptRef('a/b'));
+        const secondAttempt = await repo.getRef(repo.attemptRef('a_b'));
+        expect(firstAttempt).toBeDefined();
+        expect(secondAttempt).toBeDefined();
+        expect(firstAttempt).not.toBe(secondAttempt);
+        await expect(repo.rewindToSafePoint(ledger, 'cut/encoded')).resolves.toMatchObject({
+          generation: 1, treeOid: second.treeOid,
+        });
+        for (const [unitId, commit] of [['a/b', first.commitOid], ['a_b', second.commitOid]] as const) {
+          expect(await repo.getUnitTip(unitId)).toBe(commit);
+          expect(await repo.getRef(repo.unitVersionRef(unitId, 1))).toBe(commit);
+          expect(await repo.getRef(repo.unitCertRef(unitId))).toBe(commit);
+          expect(await repo.getRef(repo.attemptRef(unitId))).toBeUndefined();
+        }
+        expect(await repo.getRef(repo.unitVersionRef('a/b', 2))).toBe(third.commitOid);
+      } finally {
+        ledger.close();
+      }
+    });
+
     it('acquires isolated worktree leases, promotes/strips cache seeds, and cleans orphans', async () => {
       const root = await makeTempDir('worktree-pool');
       const stateDir = join(root, 'state');
@@ -447,6 +544,27 @@ for (const backend of BACKENDS) {
     });
   });
 }
+
+it('rejects unsupported Git patch metadata before applying any text edits in a fake worktree', async () => {
+  const store = new FakeGitStore();
+  const root = store.workspaceRoot;
+  const worktree = join(root, 'worktree');
+  const repo = new FakeGitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir: join(root, 'state'), runId: 'mixed-patch' }, store);
+  try {
+    await mkdir(worktree, { recursive: true });
+    await writeFile(join(worktree, 'ordinary'), 'before\n');
+    const mixed = [
+      'diff --git a/ordinary b/ordinary', '--- a/ordinary', '+++ b/ordinary', '@@ -1 +1 @@', '-before', '+after',
+      'diff --git a/executable b/executable', 'new file mode 100755', '--- /dev/null', '+++ b/executable', '@@ -0,0 +1 @@', '+not an ordinary file',
+      '',
+    ].join('\n');
+    await expect(repo.applyPatch(worktree, mixed)).rejects.toThrow('mode patches');
+    expect(await readFile(join(worktree, 'ordinary'), 'utf8')).toBe('before\n');
+    await expect(lstat(join(worktree, 'executable'))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('keeps fake Git metadata, materialized trees, leases, and cache seeds off disk', async () => {
   const root = await makeTempDir('memory-only');

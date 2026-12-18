@@ -12,6 +12,13 @@ export function namedMutation<Params extends Bindings>(sql: string) {
   return (db: LedgerSql, params: Params) => db.prepare(sql).run(params);
 }
 
+export function assertSynchronousLedgerOperation(value: unknown): void {
+  if ((typeof value === 'object' && value !== null || typeof value === 'function')
+    && 'then' in value && typeof value.then === 'function') {
+    throw new Error('Ledger transactions must be synchronous');
+  }
+}
+
 function isNamedBindings(value: SQLInputValue | Bindings): value is Bindings {
   return value !== null && typeof value === 'object' && !ArrayBuffer.isView(value);
 }

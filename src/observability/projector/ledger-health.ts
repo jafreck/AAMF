@@ -6,6 +6,7 @@
 
 import type { WideUnitModeThresholds } from "../../analysis/index.js";
 import type { LedgerAvailability } from "../ledger-availability.js";
+import type { OpenLedgerConnection } from "../../workspace/ledger/connection-options.js";
 import type {
   LedgerDegradation,
   ProgressSnapshot,
@@ -54,6 +55,7 @@ export const SUBSTEP_LABELS: Readonly<Record<string, string>> = Object.freeze({
 });
 
 export interface ProjectRunStateOptions {
+  readonly openLedgerConnection?: OpenLedgerConnection;
   readonly fallbackProjectName?: string;
   readonly maxConvergenceRounds?: number;
   readonly wideUnitThresholds?: WideUnitModeThresholds;

@@ -100,6 +100,7 @@ export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
   readonly role: R;
   readonly stage: PipelineStage;
   readonly generation: number;
+  readonly scope?: string;
   readonly prompt: AssembledPrompt;
   readonly cwd: string;
   /** Explicit writable directories (ignored and forced empty for read-only roles). */
@@ -449,6 +450,7 @@ export class AgentLauncher {
           taskId: req.taskId,
           unitId: req.unitId,
           attempt: semanticAttempt,
+          dispatch: { stage: req.stage, generation: req.generation, sessionId, scope: req.scope, transportRetries },
           replayDir: this.spec.agents.replayDir,
           allowGenericReplayFallback: this.spec.agents.allowGenericReplayFallback,
           extraEnv: req.extraEnv,
@@ -541,7 +543,7 @@ export class AgentLauncher {
     const cadre = new CadreAgentLauncher(
       { agent: { backend: backend.name }, environment: { extraPath: [] } },
       this.logger,
-      { backend, sandbox: this.sandbox, rateLimitGate: this.rateLimitGate, now: this.nowFn },
+      { backend, sandbox: this.sandbox, rateLimitGate: this.rateLimitGate, now: this.nowFn, sleep: this.sleepFn },
     );
     try {
       while (true) {

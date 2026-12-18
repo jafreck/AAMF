@@ -194,7 +194,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
     }
   });
 
-  it('preserves pending ownership-blocked handoff across resume and runs serial follow-up instead of another parallel wave', async () => {
+  it.each(['round budget', 'handoff commit'] as const)('resumes Stage 4 ownership handoff after interruption at %s', async boundary => {
     const root = await makeTempDir('wave-handoff-resume');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -297,6 +297,12 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       runId: 'run-handoff-resume',
       sandbox: createMockSandbox(session1Handler, oracleExec),
       backend: new MockBackendAdapter(),
+      ledger: { onWrite: ({ phase, target }) => {
+        if (boundary === 'handoff commit' && phase === 'afterCommit' && target?.kind === 'stage4-handoff') {
+          expect(target.scope).toBe('oracle');
+          throw new Error('injected stop after durable oracle handoff');
+        }
+      } },
       sourceIndexService: createFakeSourceIndexService(sourceDir, [
         { path: 'src/compiler.c', symbolName: 'compile_pragma' },
         { path: 'src/engine.c', symbolName: 'engine_host' },
@@ -304,7 +310,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
     });
 
     await expect(runtime1.run({ until: 'verified' })).rejects.toThrow(
-      /Stage 4 functional\/oracle verification failed/,
+      boundary === 'handoff commit' ? 'injected stop after durable oracle handoff' : /Stage 4 functional\/oracle verification failed/,
     );
 
     // Confirm pending handoff survived Session 1 durably in run.db

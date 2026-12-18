@@ -38,6 +38,7 @@
     "@babel/parser": "^7.29.15",
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "^5.1.2",
+    "diff": "^9.0.0",
     "memfs": "^4.80.1",
     "oxlint": "^1.96.0",
     "oxlint-tsgolint": "^7.0.2009",

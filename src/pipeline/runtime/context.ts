@@ -62,6 +62,8 @@ export function stageInput<T>(input: T | undefined, fallback: T | undefined, sta
   throw new Error(`${stage} requires its explicit upstream input`);
 }
 
+export type RunTargetIndex = Pick<TargetIndexService, 'start' | 'close' | 'mcpUrl' | 'scheduleUpdate'>;
+
 export interface RunServices {
   readonly spec: MigrationSpec;
   readonly gitRepo: WorkspaceGitRepo;
@@ -77,7 +79,7 @@ export interface RunServices {
   readonly logger: Logger;
   readonly verification?: VerificationService;
   readonly migrationPolicy?: MigrationPolicy;
-  readonly targetIndex?: TargetIndexService;
+  readonly targetIndex?: RunTargetIndex;
   readonly sourceIndexService?: Pick<SourceIndexService, 'index'>;
   readonly excludeMatcher: ExcludeMatcher;
   readonly until?: StopBoundary;
@@ -143,7 +145,7 @@ export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpS
 }
 
 type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
-  'role' | 'stage' | 'generation' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'retryKind' | 'readOnlyDirs'
+  'role' | 'stage' | 'generation' | 'scope' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'retryKind' | 'readOnlyDirs'
 > & {
   readonly workspace: R extends 'architect' | 'auditor'
     ? string
