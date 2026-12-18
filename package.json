@@ -38,14 +38,15 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^24.19.4",
+    "@types/node": "^26.6.12",
+    "@typescript/native": "npm:typescript@^7.1.2",
     "@vitest/coverage-v8": "^5.1.2",
     "diff": "^9.0.0",
     "memfs": "^4.80.1",
-    "oxlint": "^1.96.0",
-    "oxlint-tsgolint": "^7.0.2009",
+    "oxlint": "^1.98.0",
+    "oxlint-tsgolint": "^7.1.2000",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^5.1.2"
   },
   "overrides": {
@@ -54,6 +55,6 @@
     }
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=26.0.0"
   }
 }

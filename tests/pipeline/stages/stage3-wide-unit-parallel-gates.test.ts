@@ -108,7 +108,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
     });
 
     let leaf1Calls = 0;
-    let leaf2Calls = 0;
     let leaf3Calls = 0;
     let leaf4Calls = 0;
     let leaf5Calls = 0;
@@ -204,7 +203,6 @@ describe('Stage 3: Wide-Unit Parallel Gate Deferral, Zero-Spine & Draining', () 
 
               // Leaf 2 (b.c): in-flight passing attempt; finishes AFTER Leaf 1 fails and persists to unit-wip
               if (req.prompt.includes('src/b.c')) {
-                leaf2Calls += 1;
                 leaf2TaskId = req.taskId ?? '';
                 activeReady += 1;
                 if (activeReady === 4) releaseActiveReady();

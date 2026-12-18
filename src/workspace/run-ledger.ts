@@ -1,5 +1,5 @@
 /**
- * SQLite operational ledger backed by Node 24's built-in `node:sqlite`.
+ * SQLite operational ledger backed by Node's built-in `node:sqlite`.
  *
  * Uses WAL mode with `synchronous = FULL` and strict generation fencing inside
  * `BEGIN IMMEDIATE` transactions so stale-generation workers can never mutate

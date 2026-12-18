@@ -9,7 +9,7 @@
  *   - aamf-migration-demo.webp (animated WebP, 1280x720, 10 fps, <5 MB for README)
  *
  * Prerequisites:
- *   - Node.js 24+
+ *   - Node.js 26+
  *   - ffmpeg (`brew install ffmpeg`)
  *   - img2webp (`brew install webp`) — only needed unless `--skip-webp` is passed
  *   - playwright-core + Playwright's ffmpeg helper (auto-installed with `--bootstrap`)

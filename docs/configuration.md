@@ -238,6 +238,8 @@ Run diagnostics are versioned JSONL under `logs/migration.log`, owned by the run
 
 ## Development & Coverage
 
+Use Node.js 26 (`nvm use`) and install the locked toolchain with `npm ci`. Builds and type checks use the TypeScript 7 `tsc` from `@typescript/native`. The `typescript` alias supplies the TypeScript 6 API for dependencies such as `ts-node` that still need it.
+
 ```bash
 npm run lint               # typecheck:prod + typecheck:visualizer + typecheck:test + oxlint --type-aware
 npm run build              # tsc + bundle visualizer/src/ -> dist/
