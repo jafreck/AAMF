@@ -24,6 +24,11 @@ describe('Release workflow contracts', () => {
     expect(release).not.toContain('continue-on-error: true');
   });
 
+  it('uses the Node.js major from .nvmrc', async () => {
+    const major = (await readFile(new URL('../../.nvmrc', import.meta.url), 'utf8')).trim();
+    expect(/node-version:\s*(\d+)\.x\b/.exec(release)?.[1]).toBe(major);
+  });
+
   it('publishes the tested dist archive with release notes on the pushed tag', () => {
     expect(release).toContain('contents: write');
     expect(release).toContain('tag_name:');

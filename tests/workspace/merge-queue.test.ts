@@ -1042,7 +1042,7 @@ describe('MergeQueue & WorktreePool', () => {
     await writeFile(join(lease1.path, 'package.json'), '{"name":"demo","version":"1.0.0"}\n');
     const hashes = await hashLockfiles(lease1.path, cacheSeed.lockfiles);
     const cacheKey = computeCacheSeedKey({
-      toolchainVersion: 'node-24',
+      toolchainVersion: 'node-26',
       lockfileHashes: hashes,
       buildProfile: 'release',
     });
@@ -1128,7 +1128,7 @@ describe('MergeQueue & WorktreePool', () => {
 
       const hashes = await hashLockfiles(lease1.path, cacheSeed.lockfiles);
       const cacheKey = computeCacheSeedKey({
-        toolchainVersion: 'node-24',
+        toolchainVersion: 'node-26',
         lockfileHashes: hashes,
         buildProfile: 'debug',
       });
