@@ -41,15 +41,10 @@ describe('CI workflow (.github/workflows/ci.yml)', () => {
     expect(text).toMatch(/branches:\s*\[main\]/);
   });
 
-  it('should target Node.js 24.x in the build matrix', async () => {
+  it('should target the Node.js major from .nvmrc in the build matrix', async () => {
     const text = await loadContent();
-    expect(text).toMatch(/node-version:\s*\[24\.x\]/);
-    expect(text).not.toMatch(/node-version:\s*\[.*(20|22)\.x/);
-  });
-
-  it('should include Node.js 24.x in matrix', async () => {
-    const text = await loadContent();
-    expect(text).toContain('24.x');
+    const nvmrcMajor = (await readFile(join(repoRoot, '.nvmrc'), 'utf-8')).trim();
+    expect(/node-version:\s*\[(\d+)\.x\]/.exec(text)?.[1]).toBe(nvmrcMajor);
   });
 
   it('should cache node_modules', async () => {

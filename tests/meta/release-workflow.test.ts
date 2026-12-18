@@ -35,9 +35,10 @@ describe('Release workflow (.github/workflows/release.yml)', () => {
     expect(text).not.toContain('branches:');
   });
 
-  it('should use Node.js 24.x', async () => {
+  it('should use the Node.js major from .nvmrc', async () => {
     const text = await loadContent();
-    expect(text).toContain('24.x');
+    const nvmrcMajor = (await readFile(join(repoRoot, '.nvmrc'), 'utf-8')).trim();
+    expect(/node-version:\s*(\d+)\.x\b/.exec(text)?.[1]).toBe(nvmrcMajor);
   });
 
   it('should cache node_modules', async () => {
