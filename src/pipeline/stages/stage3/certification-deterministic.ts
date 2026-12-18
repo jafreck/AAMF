@@ -14,6 +14,7 @@ import type {
   UnitAuditWip,
 } from '../../../spec/index.js';
 import { buildDiagnosticPack } from '../../../verification/index.js';
+import { unavailableCertificationEvidence } from '../../../verification/workspace/gates.js';
 import type { WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
@@ -171,7 +172,7 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
   let lastDetError = `Unit deterministic gates failed for "${unit.id}"`;
   let detPassed = false;
 
-  for (let attempt = 1; attempt <= maxDeterministicAttempts; attempt++) {
+  deterministicAttempts: for (let attempt = 1; attempt <= maxDeterministicAttempts; attempt++) {
     if (attempt > 1) {
       await acquireOrYieldSlot(
         schedulePriorities.getUnitGatePriority(unit.id, `det-gate:${attempt}`),
@@ -189,9 +190,9 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
     }
 
     const pack = buildDiagnosticPack(det.failedResults);
-    const sourcePolicyError = pack.findings.find(finding => finding.category === 'source-policy-unavailable');
-    lastDetError = sourcePolicyError ? `${pack.summary}: ${sourcePolicyError.message}` : pack.summary;
-    if (attempt >= maxDeterministicAttempts) break;
+    const unavailable = unavailableCertificationEvidence(det.failedResults);
+    lastDetError = unavailable ? `${pack.summary}: ${unavailable.message}` : pack.summary;
+    if (unavailable || attempt >= maxDeterministicAttempts) break;
 
     for (let constraintRetry = 0; constraintRetry < 2; constraintRetry++) {
       await acquireOrYieldSlot(
@@ -280,6 +281,12 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
           const recheckDet = await runDeterministicGates(
             postEvoLease.path, finalized.treeOid, postEvoLease.env, postEvoLease.cacheDir,
           );
+          const unavailableOnRecheck = unavailableCertificationEvidence(recheckDet.failedResults);
+          if (unavailableOnRecheck) {
+            runtime.detResults = recheckDet.results;
+            lastDetError = unavailableOnRecheck.message;
+            break deterministicAttempts;
+          }
           if (recheckDet.passed) {
             runtime.activeTreeOid = finalized.treeOid;
             runtime.detResults = recheckDet.results;

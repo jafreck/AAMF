@@ -38,7 +38,9 @@ import {
   type RemediationBatch,
 } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import type { SourcePolicyRequest } from '../../../src/verification/source-policy.js';
 import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 import {
   SIMPLE_TWO_UNITS,
   createStage45Harness,
@@ -978,6 +980,32 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
 
     expect(resumed.stage4?.operatorOraclePassed).toBe(true);
     expect(resumed.stage5).toBeUndefined();
+  });
+
+  it.each(['unit', 'workspace'] as const)('records unavailable %s evidence without launching a repair agent', async (scope) => {
+    const analyzer = 'fixture-source-policy-control';
+    const ws = await harness.setupWorkspace({
+      label: `unavailable-source-policy-${scope}`,
+      policy: { sourcePolicyCommand: analyzer },
+    });
+    const resolver = vi.fn(async () => makeResolverOk('unexpected code repair'));
+    const runtime = ws.makeRuntime({ resolver }, async (request) => {
+      if (request.command !== analyzer) return undefined;
+      const body = JSON.parse(request.stdin!) as SourcePolicyRequest;
+      if (body.scope.kind !== scope) return replaySourcePolicy({ ...request, command: replaySourcePolicyCommand });
+      return { exitCode: 0, stdout: 'No problems found', stderr: '', durationMs: 1, timedOut: false };
+    });
+    await expect(runtime.run({ until: scope === 'unit' ? 'unit:core' : 'oracle' }))
+      .rejects.toThrow(scope === 'unit' ? 'blocked on deterministic gate failure' : 'Certification could not verify required evidence');
+    expect(resolver).not.toHaveBeenCalled();
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(ledger.listGateResults().filter((gate) => gate.gateName === 'source-policy' && !gate.passed))
+        .toEqual([expect.objectContaining({ findings: [expect.objectContaining({ category: 'source-policy-unavailable' })] })]);
+      expect(ledger.getSafePoint('oracle')).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
   });
 
   it.each(['crates/core/src/impl_core.rs', 'Cargo.lock'])('does not certify a lease whose build modifies %s', async (path) => {

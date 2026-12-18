@@ -40,7 +40,7 @@ import { isPureTimeoutOracleFailure } from '../../verification/workspace/diagnos
 import { bindResolvedDependencyGate, dependencyGraphGateKind, requiresResolvedDependencies } from '../../verification/resolved-dependencies.js';
 import { bindSourcePolicyGate, SOURCE_POLICY_GATE, SOURCE_POLICY_PROTOCOL } from '../../verification/source-policy.js';
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
-import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
+import { unavailableCertificationEvidence, verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
@@ -561,6 +561,8 @@ async function verifyInLease(
   // A broken control is a verifier problem, not a defect to send to a repair agent.
   const invalidControl = stampedResults.flatMap((r) => r.findings).find((f) => f.category === 'oracle-mutation-invalid');
   if (invalidControl) throw new Error(`Oracle mutation validation failed: ${invalidControl.message}`);
+  const unavailable = unavailableCertificationEvidence(stampedResults);
+  if (unavailable) throw new Error(`Certification could not verify required evidence: ${unavailable.message}`);
 
   if (
     options?.promoteCacheSeed !== false
