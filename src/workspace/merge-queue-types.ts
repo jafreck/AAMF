@@ -156,6 +156,7 @@ interface UnitBranchMergeCandidateBase {
   };
   readonly prerequisiteReceipts?: readonly string[];
   readonly cacheKey?: string;
+  readonly signal?: AbortSignal;
   readonly subject?: string;
 }
 

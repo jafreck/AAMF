@@ -50,7 +50,7 @@ import {
 } from './merge-queue-types.js';
 import { StaleGenerationError, type RunLedger } from './run-ledger.js';
 import { UnitLocalMergeQueue } from './unit-local-merge-queue.js';
-import type { WorkspaceWorktreePool } from './worktree-pool.js';
+import { acquireWorktreeAtTree, type WorkspaceWorktreePool } from './worktree-pool.js';
 
 export {
   MaxRebaseAttemptsError,
@@ -109,9 +109,10 @@ async function readCurrentUpstreams(
 ): Promise<Readonly<Record<string, string>> | undefined> {
   const current = await getter();
   findStaleUpstreams(pinned, current);
+  const actualTips = await gitRepo.getUnitTips(Object.keys(current));
   let moved = false;
   for (const [unitId, oid] of Object.entries(current)) {
-    const actual = await gitRepo.getUnitTip(unitId);
+    const actual = actualTips.get(unitId);
     if (!actual) throw new Error(`Dependency ref disappeared: ${unitId}`);
     if (actual !== oid) moved = true;
   }
@@ -221,12 +222,12 @@ export class MergeQueue {
         const freshDeps: Record<string, string> = { ...verifiedDeps, ...currentUpstreamTips };
 
         if (candidate.reverifyAfterRebase) {
-          const lease = await this.worktreePool.acquire(tipCommit, {
-            cacheSeed: this.languagePack?.cacheSeed,
-            cacheKey: candidate.cacheKey,
+          const lease = await acquireWorktreeAtTree(this.worktreePool, this.gitRepo, {
+            baseCommit: tipCommit, baseTreeOid: tipTreeOid, treeOid: resultTreeOid,
+            options: { cacheSeed: this.languagePack?.cacheSeed, cacheKey: candidate.cacheKey },
+            signal: candidate.signal,
           });
           try {
-            await this.gitRepo.materializeTreeToDir(resultTreeOid, lease.path);
             const verifyRes = await candidate.reverifyAfterRebase({
               worktreePath: lease.path,
               treeOid: resultTreeOid,
@@ -272,7 +273,7 @@ export class MergeQueue {
       }
 
       let publicationVerification = verifiedCandidate;
-      const prepared = await this.prepareComposedUnitTree(candidate, tipCommit, resultTreeOid);
+      const prepared = await this.prepareComposedUnitTree(candidate, tipCommit, tipTreeOid, resultTreeOid);
       if (prepared) {
         allGateResults = [...allGateResults, ...prepared.gateResults];
         const verifiedPreparedTree = prepared.resolvedTreeOid && prepared.gateResults.every(gate =>
@@ -527,13 +528,14 @@ export class MergeQueue {
     return { pureTreeOid, initialGateResults: gates, verified };
   }
 
-  private async prepareComposedUnitTree(candidate: UnitBranchMergeCandidate, tipCommit: string, treeOid: string) {
+  private async prepareComposedUnitTree(candidate: UnitBranchMergeCandidate, tipCommit: string, tipTreeOid: string, treeOid: string) {
     if (!candidate.prepareComposedTree) return;
-    const lease = await this.worktreePool.acquire(tipCommit, {
-      cacheSeed: this.languagePack?.cacheSeed, cacheKey: candidate.cacheKey,
+    const lease = await acquireWorktreeAtTree(this.worktreePool, this.gitRepo, {
+      baseCommit: tipCommit, baseTreeOid: tipTreeOid, treeOid,
+      options: { cacheSeed: this.languagePack?.cacheSeed, cacheKey: candidate.cacheKey },
+      signal: candidate.signal,
     });
     try {
-      await this.gitRepo.materializeTreeToDir(treeOid, lease.path);
       const prepared = await candidate.prepareComposedTree({
         treeOid, worktreePath: lease.path, env: lease.env, cacheDir: lease.cacheDir,
       });

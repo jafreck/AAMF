@@ -78,6 +78,7 @@ export async function publishCertifiedUnit(
         ownedUnitPaths: [unit.targetPath],
         pinnedDependencyVersions: state.pinnedDependencyVersions,
         cacheKey: ctx.cacheKey,
+        signal: ctx.signal,
         subject: gateOutcome.certStatus,
         getCurrentUpstreamTips: () => readUnitDependencyVersions(ctx, unit, branch.forkCommit),
         buildUnitMeta: ({ dependencyVersions, resultTreeOid, unitVersion }) => ({
