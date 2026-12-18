@@ -581,11 +581,11 @@ describe('Stage 3 certification and retained work', () => {
               summary: 'ok',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/u1/src/u1.rs'], checkedSymbols: ['u1_fn'] },
-              verdicts: [{
+              verdicts: req.prompt.includes('### Assigned Obligation Records') ? [{
                 findingId: 'audit-debt:u1:parity:crates/u1/src/u1.rs:u1_fn',
                 status: 'confirmed-fixed',
                 evidence: 'Reviewed crates/u1/src/u1.rs::u1_fn',
-              }],
+              }] : undefined,
               findings: [],
             },
           };
@@ -681,8 +681,8 @@ describe('Stage 3 certification and retained work', () => {
             sawFixtureInWorktree = await readFile(join(req.cwd, 'test/fixture.txt'), 'utf-8')
               .then(() => true)
               .catch(() => false);
-            // Attempt 1: simulate provider refusal / non-code audit-error -> resolver MUST be skipped!
-            return { fail: 'Provider flagged request (transient audit-error)' };
+            // A malformed audit response gets one protocol retry without a code resolver.
+            return { json: { status: 'completed', summary: 'missing coverage' } };
           }
           if (unitAuditCalls === 2) {
             // Confirm attempt 1 did NOT invoke resolver or poison prior findings with audit-error

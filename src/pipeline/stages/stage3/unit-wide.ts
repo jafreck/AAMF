@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { buildScipSharedTypeInventory } from '../../../analysis/index.js';
 import { applyDeclarativeWiring } from '../../../languages/wiring.js';
+import type { UnitTransition } from '../../../policy/unit.js';
 import type { DeclarativeWiringDelta, TaskSpec } from '../../../spec/index.js';
 import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, UnitLocalMergeQueue } from '../../../workspace/index.js';
@@ -17,16 +18,15 @@ import {
 } from './unit-lifecycle.js';
 import { createSpineEvolutionCoalescer } from './unit-spine-evolution.js';
 
-export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promise<void> {
+async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promise<void> {
   const {
     ctx, plan, unit, generation, unitTasks, branch, state, apiEvolution, unitApiBudget,
-    workspacePackageNames, schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease,
-    ensureUnitLease, persistWipCheckpoint, onUnitRebased,
+    workspacePackageNames, ensureUnitLease, persistWipCheckpoint, onUnitRebased,
   } = handle;
   const sortedLeaves = [...unitTasks].sort((a, b) => a.id.localeCompare(b.id));
   const leafOwnershipLines = sortedLeaves.map((t) => {
     const paths = t.ownedPaths.length > 0 ? [...t.ownedPaths].sort() : [unit.targetPath];
-    return `- \`${t.id}\`: ${paths.map((p) => `\`${p}\``).join(', ')}`;
+    return `- \`${t.id}\`: ${paths.map((p) => `\`${p}\``).join(', ')} (source: ${t.sourceFiles.join(', ')})`;
   });
   const scipSharedTypes = buildScipSharedTypeInventory(ctx.sourceIndex?.graph, unit);
   const spineExtraSections: Record<string, string> = {
@@ -41,15 +41,14 @@ export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promis
       '3. **Minimal compiling spine**: Keep shared spine definitions minimal and compiling so Step B leaves can implement their owned modules concurrently.',
       '4. **Defer source-level dead-code hard-errors to Step C / Unit Gate**: Do NOT place source-level dead-code-as-error pragmas or attributes in the unit root during Step A, because Step B leaves implement unit-internal handlers whose callers are wired in Step C; the host Unit Gate lint enforces dead-code policy on the completed unit.',
     ].join('\n'),
-    ...(scipSharedTypes ? { 'SCIP Intra-Unit Shared Types & Constants': scipSharedTypes } : {}),
+    ...(scipSharedTypes ? { 'SCIP Intra-Unit Shared Types & Constants': scipSharedTypes.markdown } : {}),
   };
   const spineTask: TaskSpec = {
     id: `spine:${unit.id}`,
     unitId: unit.id,
     name: `JIT Unit Spine: ${unit.name}`,
     description: `Author internal state/dispatch spine for wide unit "${unit.id}" against live compiled upstream APIs so parallel leaf tasks can implement concurrently.`,
-    sourceFiles: unit.sourceFiles.slice(0, 8),
-    symbolNames: [],
+    ...(scipSharedTypes?.assignment ?? { sourceFiles: [], symbolNames: [] }),
     ownedPaths: [unit.targetPath],
     dependsOn: [],
     difficulty: 'high',
@@ -57,11 +56,6 @@ export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promis
     acceptanceCriteria: [`Unit "${unit.id}" compiles cleanly with internal state/dispatch spine ready for leaf tasks`],
   };
 
-  const spinePriority = schedulePriorities.getWideSpinePriority(unit.id);
-  ctx.logger.debug(
-    `Stage 3 scheduling wide-unit spine for "${unit.id}" (cpTail=${spinePriority.criticalPathTail}, serialSteps=${spinePriority.remainingSerialSteps})`,
-  );
-  await acquireOrYieldUnitSlot(spinePriority, releaseUnitLease);
   const spineLease = await ensureUnitLease();
   const spineRes = await runTaskOnUnitBranch({
     ctx,
@@ -103,15 +97,16 @@ export async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promis
   });
 }
 
-export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promise<void> {
+export async function runWideUnitPhases(handle: UnitExecutionHandle, phases: readonly UnitTransition[]): Promise<void> {
   const {
     ctx, plan, unit, generation, effectiveMode, unitTasks, branch, state,
     wiringOptions, apiEvolution, unitApiBudget, workspacePackageNames, workerPool,
     schedulePriorities, ensureBaseInitialized, releaseUnitLease, releaseUnitSlot,
-    withTempUnitLease, persistWipCheckpoint, refreshUpstreamTargetContext,
+    withTempUnitLease, persistWipCheckpoint,
   } = handle;
   const policyEngine = ctx.migrationPolicy;
 
+  // WIP recovery may still own a checkout and worker. Cadre admits each phase itself.
   await releaseUnitLease();
   releaseUnitSlot();
 
@@ -172,7 +167,6 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
           branch.setForkCommit(newBaseCommit);
           branch.setForkTree(newBaseTreeOid);
           state.pinnedDependencyVersions = preRebaseDeps;
-          await refreshUpstreamTargetContext(health.treeOid);
           return { treeOid: health.treeOid, commitOid: savedCommit };
         },
       });
@@ -204,7 +198,17 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     shouldStop: shouldStopStepB,
   });
 
-  await runUnitTaskDag(unitTasks, async (task, signal) => {
+  const adoptMergedTip = async () => {
+    if (!localQueuePromise) return;
+    const mergedTip = (await localQueuePromise).getTip();
+    branch.setForkCommit(mergedTip.forkCommit);
+    branch.setForkTree(mergedTip.forkTreeOid);
+    state.currentUnitCommit = mergedTip.commitOid;
+    state.currentUnitTreeOid = mergedTip.treeOid;
+  };
+
+  const integrate = phases.includes('integrate');
+  await runUnitTaskDag(phases.includes('leaves') ? unitTasks : [], async (task, signal) => {
     // Cadre stops the group on failure. Use that signal for cooperative drain, not to
     // cancel an already-running attempt or discard its verified result.
     stepBSignal ??= signal;
@@ -233,38 +237,28 @@ export async function runWideUnitLeavesPhase(handle: UnitExecutionHandle): Promi
     completed: branch.completedTaskIds,
     admission: {
       workerPool,
-      getPriority: (task) => {
-        const priority = schedulePriorities.getWideLeafPriority(unit.id, task.id);
-        ctx.logger.debug(
-          `Stage 3 scheduling wide-unit leaf "${task.id}" in unit "${unit.id}" (cpTail=${priority.criticalPathTail}, serialSteps=${priority.remainingSerialSteps})`,
-        );
-        return priority;
-      },
+      schedulePriorities,
+      spine: phases.includes('spine') ? async () => {
+        await runWideUnitSpinePhase(handle);
+        await releaseUnitLease();
+      } : undefined,
+      integrate: integrate ? async () => {
+        await adoptMergedTip();
+        await runWideUnitIntegratePhase(handle);
+      } : undefined,
     },
   });
 
-  if (localQueuePromise) {
-    const mergedTip = (await localQueuePromise).getTip();
-    branch.setForkCommit(mergedTip.forkCommit);
-    branch.setForkTree(mergedTip.forkTreeOid);
-    state.currentUnitCommit = mergedTip.commitOid;
-    state.currentUnitTreeOid = mergedTip.treeOid;
-  }
+  if (!integrate) await adoptMergedTip();
 }
 
-export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<void> {
+async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<void> {
   const {
     ctx, plan, unit, generation, effectiveZeroSpine, unitTasks, branch, state,
     wiringOptions, apiEvolution, unitApiBudget, workspacePackageNames,
-    schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease, ensureUnitLease,
-    persistWipCheckpoint, onUnitRebased,
+    ensureUnitLease, persistWipCheckpoint, onUnitRebased,
   } = handle;
   const policy = ctx.migrationPolicy;
-  const integratePriority = schedulePriorities.getWideIntegratePriority(unit.id);
-  ctx.logger.debug(
-    `Stage 3 scheduling wide-unit integration for "${unit.id}" (cpTail=${integratePriority.criticalPathTail}, serialSteps=${integratePriority.remainingSerialSteps})`,
-  );
-  await acquireOrYieldUnitSlot(integratePriority, releaseUnitLease);
   const lease = await ensureUnitLease();
 
   let stepCPreWired = false;
@@ -320,7 +314,8 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     }
   }
 
-  const integrateExtraSections: Record<string, string> | undefined =
+  const mergedDelta = await ctx.gitRepo.diffTrees(branch.forkTreeOid, state.currentUnitTreeOid);
+  const integrateExtraSections: Record<string, string> =
     branch.parallelTestRaceNotes.length > 0
       ? {
           'Deferred Cross-Module Parallel Test Races': [
@@ -330,14 +325,18 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
             ...branch.parallelTestRaceNotes.map((note) => `- ${note}`),
           ].join('\n'),
         }
-      : undefined;
+      : {};
+  integrateExtraSections['Merged Wide-Unit Changes'] = [
+    `Against fork ${branch.forkTreeOid}, current tree ${state.currentUnitTreeOid}:`,
+    ...mergedDelta.map(change => `- ${change.status} ${JSON.stringify(change.path)}`),
+  ].join('\n');
 
   const integrateTask: TaskSpec = {
     id: `integrate:${unit.id}`,
     unitId: unit.id,
     name: `Final Unit Integration: ${unit.name}`,
     description: `Wire and clean up all internal seams across "${unit.targetPath}" after parallel leaf merges so the unit builds and passes all unit tests cohesively.`,
-    sourceFiles: unit.sourceFiles.slice(0, 8),
+    sourceFiles: [],
     symbolNames: [],
     ownedPaths: [unit.targetPath],
     dependsOn: unitTasks.map((t) => t.id),
@@ -358,7 +357,7 @@ export async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Pr
     apiEvolution,
     apiBudget: unitApiBudget,
     onUnitRebased,
-    ...(integrateExtraSections ? { extraTaskSections: integrateExtraSections } : {}),
+    extraTaskSections: integrateExtraSections,
     workspacePackageNames,
   });
 

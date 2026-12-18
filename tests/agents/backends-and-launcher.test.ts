@@ -114,9 +114,9 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(excludedFlag).toContain('bash');
     expect(excludedFlag).toContain('task');
 
-    // Auditor has both source-kb and target-kb
     const mcpArgs = roCmd.args.filter((_, idx, arr) => arr[idx - 1] === '--additional-mcp-config');
-    expect(mcpArgs).toHaveLength(2);
+    expect(mcpArgs).toHaveLength(1);
+    expect(mcpArgs[0]).toContain('"aamf-kb"');
 
     // Architect has source-kb only (Stage 1) while remaining strictly read-only
     const archCmd = adapter.buildCommand({
@@ -260,6 +260,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       prompt: await makePrompt('implementer'),
       cwd: process.cwd(),
       taskId: 't-stream',
+      subjectTree: 'original',
+      readWorkspaceTree: async () => 'original',
       attempt: 1,
     });
     expect(res).toMatchObject({ ok: true, transportRetries: 1 });
@@ -280,6 +282,17 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(() => adapter.buildCommand({ ...req, model: { ...model, context: 'long_context' } })).toThrow(/does not support context/);
   });
 
+  it('streams large Claude task input and rejects oversized privileged arguments before spawning', async () => {
+    const adapter = new ClaudeCodeBackendAdapter();
+    const prompt = await makePrompt('auditor');
+    const req = { role: 'auditor' as const, capabilities: [], model: { model: 'claude-sonnet-5-5', tier: 'balanced' as const } };
+    const large = 'λ'.repeat(70_000);
+    const command = adapter.buildCommand({ ...req, prompt: { ...prompt, dynamicSuffix: large } });
+    expect(command.stdin?.endsWith(large)).toBe(true);
+    expect(command.args).not.toContain(large);
+    expect(() => adapter.buildCommand({ ...req, prompt: { ...prompt, systemPrefix: large } })).toThrow(/argument exceeds/);
+  });
+
   it('translates capabilities and 3-layer prompts for claude-code and parses Claude JSON envelopes', async () => {
     const adapter = new ClaudeCodeBackendAdapter();
     const auditorPrompt = await makePrompt('auditor');
@@ -294,10 +307,11 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 
     expect(cmd.command).toBe('claude');
     const sysPrompt = cmd.args[cmd.args.indexOf('--append-system-prompt') + 1];
-    const dynPrompt = cmd.args[cmd.args.indexOf('-p') + 1];
     expect(sysPrompt).toContain(auditorPrompt.systemPrefix);
-    expect(sysPrompt).toContain(auditorPrompt.unitPrefix);
-    expect(dynPrompt).toBe(auditorPrompt.dynamicSuffix);
+    expect(sysPrompt).not.toContain(auditorPrompt.unitPrefix);
+    expect(cmd.stdin?.startsWith(auditorPrompt.unitPrefix)).toBe(true);
+    expect(cmd.stdin?.endsWith(auditorPrompt.dynamicSuffix)).toBe(true);
+    expect(cmd.args).not.toContain(auditorPrompt.dynamicSuffix);
 
     const allowed = cmd.args[cmd.args.indexOf('--allowedTools') + 1];
     const disallowed = cmd.args[cmd.args.indexOf('--disallowedTools') + 1];
@@ -305,7 +319,7 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     expect(allowed).toContain('Glob');
     expect(allowed).toContain('Grep');
     expect(allowed).toContain('mcp__aamf-kb__*');
-    expect(allowed).toContain('mcp__aamf-kb-target__*');
+    expect(allowed).not.toContain('mcp__aamf-kb-target__*');
     expect(allowed).not.toContain('Edit');
     expect(allowed).not.toContain('Bash');
     expect(disallowed).toContain('Edit');
@@ -348,9 +362,14 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     it('never looks for role-wide replay fixtures for a task', async () => {
       const req = { role: 'implementer' as const, taskId: 'attempt-2', attempt: 2, prompt: await makePrompt('implementer') };
       expect(getReplayCandidateFilenames(req)).toEqual([
-        'implementer__task__attempt-2__attempt-2.json', 'implementer__task__attempt-2.json',
+        'implementer__task__attempt-2__attempt-2.json',
       ]);
-      expect(getReplayCandidateFilenames({ ...req, taskId: undefined })).toContain('implementer.json');
+      expect(getReplayCandidateFilenames({ ...req, taskId: undefined, attempt: 1 })).toContain('implementer.json');
+      const ordinary = getReplayCandidateFilenames(req);
+      const recovery = getReplayCandidateFilenames({ ...req, prompt: { ...req.prompt, repairOutputOnly: true } });
+      const retry = getReplayCandidateFilenames({ ...req, dispatch: { stage: 3, generation: 0, transportRetries: 1 } });
+      expect([...recovery, ...retry].some(key => ordinary.includes(key))).toBe(false);
+      expect(retry).toEqual(['implementer__task__attempt-2__attempt-2__retry-1.json']);
       expect(getReplayCandidateFilenames({ ...req, taskId: 'a/b' })).not.toEqual(getReplayCandidateFilenames({ ...req, taskId: 'a_b' }));
     });
 
@@ -471,6 +490,65 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
 });
 
 describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)', () => {
+  it('records UTF-8 prefix opportunity separately from the full render, model and job', async () => {
+    const spec = makeSpec({ runtime: 'claude-code' });
+    const prompt = await new PromptAssembler(spec).assemble({ role: 'resolver', resolverProfile: 'wave' });
+    const launcher = new AgentLauncher({
+      spec, sandbox: { confined: true, async exec() {
+        return { exitCode: 1, stdout: '', stderr: 'CLI failure', timedOut: false, durationMs: 2 };
+      } },
+    });
+    const launch = async (suffix: string) => (await launcher.launch({
+      role: 'resolver', stage: 4, generation: 0, cwd: '/lease', attempt: 4, modelAttempt: 1,
+      prompt: { ...prompt, systemPrefix: 'λ', unitPrefix: '', dynamicSuffix: suffix, combinedPrompt: `λ\n\n---\n\n${suffix}` },
+    })).invocation;
+    const first = await launch('private source');
+    const second = await launch('other source');
+    expect(first).toMatchObject({
+      attempt: 4, model: 'unknown',
+      dispatch: { job: 'wave', modelAttempt: 1, backend: 'claude-code', prefix: { bytes: 2 } },
+    });
+    expect(first.dispatch?.prefix).toEqual(second.dispatch?.prefix);
+    expect(first.dispatch?.rendered.sha256).not.toEqual(second.dispatch?.rendered.sha256);
+    expect(JSON.stringify(first)).not.toContain('private source');
+  });
+
+  it.each(['changed', 'unknown'])('does not redispatch a writer over a %s preimage', async state => {
+    const rows: InvocationRecord[] = [];
+    const exec = vi.fn(async () => ({
+      exitCode: 1, stdout: '', stderr: '503 connection reset', timedOut: false, durationMs: 2,
+    }));
+    const launcher = new AgentLauncher({
+      spec: makeSpec({ runtime: 'claude-code' }), sandbox: { confined: true, exec },
+      sleep: async () => {}, onInvocation: row => { rows.push(row); },
+    });
+    const result = await launcher.launch({
+      role: 'implementer', stage: 3, generation: 1, prompt: await makePrompt('implementer'), cwd: '/work',
+      ...(state === 'changed' ? { subjectTree: 'wired', readWorkspaceTree: async () => 'edited' } : {}),
+    });
+    expect(result).toMatchObject({ ok: false, errorKind: 'transport', transportRetries: 0 });
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(rows).toEqual([expect.objectContaining({ id: result.invocation.id, status: 'failed' })]);
+  });
+
+  it('resets progress only on complete assistant or tool events, not stderr or heartbeats', async () => {
+    const launcher = new AgentLauncher({
+      spec: makeSpec({ runtime: 'copilot', progressTimeoutMs: 50 }),
+      sandbox: { confined: true, async exec(req) {
+        expect(req.progressTimeoutMs).toBe(50);
+        const progress = req.isProgressChunk!;
+        expect(progress('{"type":"assistant.message_delta","data":', 'stdout')).toBe(false);
+        expect(progress('{"deltaContent":"writing"}}\n', 'stdout')).toBe(true);
+        expect(progress('{"type":"session.start"}\n', 'stdout')).toBe(false);
+        const tool = '{"type":"tool.execution_complete","data":{"toolCallId":"1"}}\n';
+        expect(progress(tool, 'stderr')).toBe(false);
+        expect(progress(tool, 'stdout')).toBe(true);
+        return { exitCode: 1, stdout: '', stderr: 'CLI failure', timedOut: false, durationMs: 2 };
+      } },
+    });
+    await launcher.launch({ role: 'auditor', stage: 3, generation: 0, cwd: '/work', prompt: await makePrompt('auditor') });
+  });
+
   it('rejects a role outside its registered stages before dispatch', async () => {
     const exec = vi.fn();
     const launcher = new AgentLauncher({ spec: makeSpec(), sandbox: { confined: true, exec } });
@@ -495,6 +573,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       const result = await launcher.launch({
         role: 'implementer', taskId: 't1', stage: 3, generation: 0,
         cwd: '/work', writableDirs: ['/work', '/cache'], readOnlyDirs: ['/source'],
+        subjectTree: 'original', readWorkspaceTree: async () => 'original',
         prompt: await makePrompt('implementer'),
       });
       expect(result).toMatchObject({ ok: false, errorKind: 'transport', transportRetries: 1 });
@@ -662,7 +741,15 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       role: 'auditor',
       taskId: 'task-1',
       unitId: 'core',
-      model: 'claude-sonnet-5.5',
+      model: 'unknown',
+      requestedModel: 'claude-sonnet-5.5',
+      dispatch: {
+        backend: 'copilot', job: 'auditor', modelTier: 'balanced', effort: 'medium',
+        retryCause: 'rate-limit', previousInvocationId: 'inv-fixed-2', gateWaitMs: 2000, backoffMs: 0,
+        system: { sha256: prompt.layer1Sha256, bytes: Buffer.byteLength(prompt.systemPrefix) },
+        unit: { sha256: prompt.layer2Sha256, bytes: Buffer.byteLength(prompt.unitPrefix) },
+      },
+      measurement: { counters: { input: true, output: true, read: true, write: false } },
       attempt: 1,
       inputTokens: 1_000_000,
       cachedTokens: 800_000,
@@ -1010,6 +1097,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
       },
     });
     const transportRes = await transportLauncher.launch({
+      subjectTree: 'original', readWorkspaceTree: async () => 'original',
       role: 'implementer',
       stage: 3,
       generation: 1,
@@ -1051,6 +1139,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
     });
     try {
       const launch = slowAbortLauncher.launch({
+        subjectTree: 'original', readWorkspaceTree: async () => 'original',
         role: 'implementer',
         stage: 3,
         generation: 1,
@@ -1104,6 +1193,7 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
         role: 'implementer',
         capabilities: ROLE_REGISTRY.implementer.capabilities,
         prompt: {
+          role: 'implementer',
           systemPrefix: '',
           unitPrefix: '',
           dynamicSuffix: '',

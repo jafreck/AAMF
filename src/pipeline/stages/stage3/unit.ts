@@ -19,16 +19,11 @@ import {
   readUnitDependencyVersions,
   rebaseUnitWorktreeOntoFreshTip,
   recoverLoadedUnitWip,
-  refreshUnitUpstreamTargetContext,
   type LoadedUnitWip,
   type UnitExecutionHandle,
 } from './unit-lifecycle.js';
 import { publishCertifiedUnit, type PublishableUnitGateOutcome } from './unit-publish.js';
-import {
-  runWideUnitIntegratePhase,
-  runWideUnitLeavesPhase,
-  runWideUnitSpinePhase,
-} from './unit-wide.js';
+import { runWideUnitPhases } from './unit-wide.js';
 
 export type { LoadedUnitWip };
 
@@ -54,39 +49,26 @@ export async function executeUnitBranch(input: UnitExecutionInput): Promise<Unit
       await recoverLoadedUnitWip(handle, input.loadedWip);
     }
 
-    for (const phase of policy.unit.transitions({
+    const phases = policy.unit.transitions({
       mode: handle.effectiveMode,
       tasks: handle.unitTasks,
       completedTasks: handle.branch.completedTaskIds,
       spineDone: handle.branch.spineDone,
       integrateDone: handle.branch.integrateDone,
-    })) {
-      switch (phase) {
-        case 'spine':
-          await runWideUnitSpinePhase(handle);
-          break;
-        case 'leaves':
-          if (handle.effectiveMode === 'stateful-unit-branch') {
-            await runStatefulUnitLeavesPhase(handle);
-          } else {
-            await runWideUnitLeavesPhase(handle);
-          }
-          break;
-        case 'integrate':
-          await runWideUnitIntegratePhase(handle);
-          break;
-        case 'certify': {
-          const gateOutcome = await runUnitCertifyPhase(handle);
-          await handle.acquireOrYieldUnitSlot(
-            handle.schedulePriorities.getUnitGatePriority(handle.unit.id, 'publish'),
-            handle.releaseUnitLease,
-          );
-          return await publishCertifiedUnit(handle, gateOutcome);
-        }
-      }
+    });
+    if (phases.at(-1) !== 'certify') throw new Error(`Unit "${handle.unit.id}" has no certification phase`);
+    if (handle.effectiveMode === 'wide-unit') {
+      if (phases.length > 1) await runWideUnitPhases(handle, phases);
+    } else if (phases.includes('leaves')) {
+      await runStatefulUnitLeavesPhase(handle);
     }
 
-    throw new Error(`Unit "${handle.unit.id}" has no certification phase`);
+    const gateOutcome = await runUnitCertifyPhase(handle);
+    await handle.acquireOrYieldUnitSlot(
+      handle.schedulePriorities.getUnitGatePriority(handle.unit.id, 'publish'),
+      handle.releaseUnitLease,
+    );
+    return await publishCertifiedUnit(handle, gateOutcome);
   } finally {
     try {
       await handle.releaseUnitLease();
@@ -131,9 +113,6 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     branch.setFork(overrides?.forkCommit ?? branch.forkCommit, overrides?.forkTreeOid ?? branch.forkTreeOid);
     return branch.save(treeOid, subject, overrides);
   };
-
-  const refreshUpstreamTargetContext = (treeOid: string) =>
-    refreshUnitUpstreamTargetContext(ctx, plan, unit, treeOid);
 
   let unitLease: WorktreeLease | undefined;
   let unitSlot: Stage3WorkerLease | undefined;
@@ -193,7 +172,6 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
           state.currentUnitTreeOid = branch.forkTreeOid;
           baseInitialized = true;
         }
-        await refreshUpstreamTargetContext(state.currentUnitTreeOid);
       })();
     }
     return baseInitPromise;
@@ -262,7 +240,6 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     state.currentUnitCommit = branch.checkpoint.commit !== undefined
       ? await persistWipCheckpoint(state.currentUnitTreeOid, `aamf: unit-wip ${unit.id} rebase on api evolution`)
       : rebased.newBaseCommit;
-    await refreshUpstreamTargetContext(state.currentUnitTreeOid);
     return { rebasedTreeOid: state.currentUnitTreeOid };
   };
 
@@ -283,7 +260,6 @@ function createUnitExecutionHandle(input: UnitExecutionInput): UnitExecutionHand
     releaseUnitSlot,
     withTempUnitLease,
     persistWipCheckpoint,
-    refreshUpstreamTargetContext,
     onUnitRebased,
   };
 }

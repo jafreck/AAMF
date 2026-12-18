@@ -1,5 +1,5 @@
 /**
- * Stage 3: Priority-Inversion-Free Unit-Scoped Execution, Two-Tier Concurrency,
+ * Stage 3: Priority-Based Unit-Scoped Execution, Two-Tier Concurrency,
  * Versioned API Evolution, Sharded Bounded Causal Auditing & Safe Cuts.
  *
  * - Schedules compilation units strictly bottom-up by weighted critical-path
@@ -24,9 +24,8 @@ import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import { parseStopBoundary, type Stage3Output } from '../../runtime/contracts.js';
 import { computeEffectiveParallelWidth, computeStage3SchedulePriorities, normalizeSourcePath, type UnitExecutionMode, } from '../../../analysis/index.js';
 import { type FrozenPlan, type PromotionReceipt, type UnitCertificate } from '../../../spec/index.js';
-import { SandboxService, UnrecordedPublicationError } from '../../../workspace/index.js';
+import { UnrecordedPublicationError } from '../../../workspace/index.js';
 import { ApiEvolutionCoordinator } from '../../units/api-evolution.js';
-import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import { createStage3WorkerPool, runReadyUnits } from './ready-units.js';
 import { type LoadedUnitWip, executeUnitBranch } from './unit.js';
 
@@ -97,45 +96,13 @@ export async function runStage3(ctx: PipelineContext): Promise<Stage3Output> {
 }
 
 async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId: string): Promise<Stage3Output> {
-  ctx.logger.info('Starting Stage 3: Priority-inversion-free unit-scoped build & certification');
+  ctx.logger.info('Starting Stage 3: Priority-based unit-scoped build & certification');
 
   const boundary = parseStopBoundary(ctx.until);
   const effectivePlan =
     boundary.kind === 'unit' && boundary.unitId
       ? filterPlanForTargetUnit(plan, boundary.unitId)
       : plan;
-
-  // Ensure every unit's Layer 2 prefix carries relevant cross-unit cycleBreaks
-  // and seam contracts (idempotent via fingerprint check when already registered
-  // in Stage 2 or hydratePersistedState).
-  registerUnitPrefixesForPlan(ctx.promptAssembler, plan, {
-    charterMd: ctx.charterMd,
-    patternsMd: ctx.patternsMd,
-  });
-
-  const baselineCommit = ctx.ledger.getHead();
-
-  // Start advisory target index (non-blocking if unavailable)
-  if (ctx.targetIndex) {
-    try {
-      const targetMcpUrl = await ctx.targetIndex.start({
-        generation: ctx.getGeneration(),
-        commitOid: baselineCommit,
-      });
-      if (targetMcpUrl && ctx.sandbox instanceof SandboxService) {
-        try {
-          const parsed = new URL(targetMcpUrl);
-          if (parsed.port) ctx.sandbox.addAllowedLoopbackPort(Number(parsed.port));
-        } catch {
-          // Ignore non-URL MCP strings
-        }
-      }
-    } catch (err) {
-      ctx.logger.warn(
-        `Advisory target index (aamf-kb-target) failed to start; continuing Stage 3 without target KB: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
 
   // Hydrate already-certified/provisional units & existing safe cuts on resume
   const preCompletedUnitIds = new Set<string>();
@@ -183,6 +150,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
               id: obId,
               kind: 'audit-debt',
               subject: `[${debt.category}] ${debt.filePath ?? unit.targetPath}: ${debt.message}`,
+              targetPath: debt.filePath ?? unit.targetPath,
               unitId: unit.id,
             },
           ]);
@@ -237,11 +205,11 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
     ctx.spec.agents.concurrency <= 1 ? 1 : Math.max(1, effectivePlan.units.length);
   const unitCerts = await runReadyUnits(
     effectivePlan,
-    (unit) => runWithSpan(
+    (unit, signal) => runWithSpan(
       ctx,
       { stage: 3, kind: 'unit', parentSpanId: stageSpanId, unitId: unit.id, label: `Unit ${unit.id}` },
       () => executeUnitBranch({
-        ctx,
+        ctx: { ...ctx, signal },
         plan: effectivePlan,
         unit,
         apiEvolution,

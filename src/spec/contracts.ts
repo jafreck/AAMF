@@ -28,7 +28,6 @@ export const AgentCapabilitySchema = z.enum([
   'write',
   'execute',
   'source-kb',
-  'target-kb',
 ]);
 
 export type AgentCapability = z.infer<typeof AgentCapabilitySchema>;
@@ -75,21 +74,30 @@ export const TaskDifficultySchema = z.enum(['low', 'medium', 'high']);
 
 export type TaskDifficulty = z.infer<typeof TaskDifficultySchema>;
 
+const SourceRangeSchema = z.object({
+  filePath: z.string().min(1),
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+}).strict();
+
 export const TaskSpecSchema = z.object({
   id: z.string().min(1),
   unitId: z.string().min(1),
   name: z.string().min(1),
   description: z.string(),
   sourceFiles: z.array(z.string().min(1)),
-  sourceRanges: z.array(z.object({
-    filePath: z.string().min(1),
-    startLine: z.number().int().min(1),
-    endLine: z.number().int().min(1),
-  }).strict().refine((range) => range.endLine >= range.startLine, {
+  sourceRanges: z.array(SourceRangeSchema.refine((range) => range.endLine >= range.startLine, {
     message: 'Source range endLine must be at least startLine',
   })).optional(),
   symbolNames: z.array(z.string().min(1)),
-  symbolIds: z.array(z.number().int().positive()).optional(),
+  sourceSymbols: z.array(SourceRangeSchema.extend({
+    name: z.string().min(1),
+    kind: z.string().min(1),
+    startCharacter: z.number().int().nullable(),
+    endCharacter: z.number().int().nullable(),
+    selectionLine: z.number().int().nullable(),
+    selectionCharacter: z.number().int().nullable(),
+  })).optional(),
   ownedPaths: z.array(z.string().min(1)),
   dependsOn: z.array(z.string().min(1)),
   difficulty: TaskDifficultySchema,
@@ -195,10 +203,16 @@ const ParityBlobIdentitySchema = z.object({
 }).strict();
 const Sha256DigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
 
+export const ParityCitationsSchema = z.object({
+  checkedPaths: z.array(z.string().min(1)).min(1),
+  sourceRefs: z.array(z.string().min(1)).min(1),
+  binaryDigests: z.record(z.string().min(1), Sha256DigestSchema).optional(),
+}).strict();
+
 const Stage4SourceParityEvidenceSchema = z.object({
+  ...ParityCitationsSchema.shape,
   obligationId: z.string().min(1),
   reviewedTreeOid: z.string().min(1),
-  checkedPaths: z.array(z.string().min(1)).min(1),
   binaryAssets: z.array(z.object({
     path: z.string().min(1),
     sourcePath: z.string().min(1),
@@ -268,6 +282,7 @@ export const ObligationRecordSchema = z.object({
   id: z.string().min(1),
   kind: ObligationKindSchema,
   subject: z.string().min(1),
+  targetPath: z.string().min(1).optional(),
   ownerTaskId: z.string().min(1).optional(),
   unitId: z.string().min(1).optional(),
   status: ObligationStatusSchema,
@@ -379,6 +394,12 @@ export const RemediationBatchSchema = z.object({
   executionSpanId: z.string().optional(),
   preBatchCommit: z.string().min(1),
   preBatchTree: z.string().min(1),
+  failingTest: z.object({
+    commitOid: z.string().min(1),
+    treeOid: z.string().min(1),
+    paths: z.array(z.string().min(1)).nonempty(),
+    notes: z.string().min(1),
+  }).strict().optional(),
   lastPromotedCommit: z.string().min(1),
   lastPromotedTree: z.string().min(1),
   packages: z.array(RemediationPackageSchema),
@@ -745,6 +766,43 @@ export const InvocationUsageByModelSchema = z.record(
   InvocationUsageByModelEntrySchema,
 );
 
+const PromptSegmentSchema = z.object({
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  bytes: z.number().int().nonnegative(),
+}).strict();
+
+export const InvocationDispatchSchema = z.object({
+  backend: z.enum(['copilot', 'claude-code', 'replay']),
+  job: z.string().min(1),
+  scope: z.string().optional(),
+  subjectTree: z.string().optional(),
+  modelTier: ModelTierSchema,
+  modelAttempt: z.number().int().positive(),
+  effort: z.string().optional(),
+  context: z.string().optional(),
+  retryKind: z.enum(['localized-fix', 'full']).optional(),
+  retryCause: z.enum(['transport', 'rate-limit', 'schema', 'semantic', 'evidence']).optional(),
+  previousInvocationId: z.string().optional(),
+  toolPolicySha256: z.string().regex(/^[a-f0-9]{64}$/),
+  system: PromptSegmentSchema,
+  unit: PromptSegmentSchema,
+  prefix: PromptSegmentSchema,
+  rendered: PromptSegmentSchema,
+  queueWaitMs: z.number().nonnegative(),
+  gateWaitMs: z.number().nonnegative(),
+  backoffMs: z.number().nonnegative(),
+}).strict();
+
+export const InvocationMeasurementSchema = z.object({
+  cliVersion: z.string().optional(),
+  failureKind: z.enum(['semantic', 'schema', 'transport', 'rate-limit', 'safety-refusal',
+    'malformed-request', 'timeout', 'cancelled', 'cli']).optional(),
+  counters: z.object({
+    input: z.boolean(), output: z.boolean(), read: z.boolean(), write: z.boolean(),
+  }).strict(),
+  cacheWriteCostUsd: z.number().nonnegative().optional(),
+}).strict();
+
 export const InvocationRecordSchema = z.object({
   id: z.string().min(1),
   generation: z.number().int().nonnegative(),
@@ -761,6 +819,8 @@ export const InvocationRecordSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   usageStatus: InvocationUsageStatusSchema.optional(),
   usageByModel: InvocationUsageByModelSchema.optional(),
+  dispatch: InvocationDispatchSchema.optional(),
+  measurement: InvocationMeasurementSchema.optional(),
   costUsd: z.number().nonnegative(),
   durationMs: z.number().nonnegative(),
   transportRetries: z.number().int().nonnegative(),

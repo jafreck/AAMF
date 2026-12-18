@@ -33,6 +33,7 @@ import {
   completedStageIndexForSafePoint,
   hydratePersistedState,
   prepareOrdinaryResumeCheckpoint,
+  prepareRewindSource,
 } from './recovery.js';
 import {
   finishPendingRetryCleanup,
@@ -197,7 +198,9 @@ export class AamfRuntime {
           await this.initializeRun(resources, runId);
         }
         await resources.gitRepo.verifyIntegrity(resources.ledger);
+        finishPendingRetryCleanup(resources.ctx, resources.ledger.getRecovery());
         if (opts.fromSafePoint) {
+          await prepareRewindSource(resources.ctx, this.recipe.id, opts.fromSafePoint);
           await resources.gitRepo.rewindToSafePoint(
             resources.ledger,
             opts.fromSafePoint,
@@ -225,7 +228,6 @@ export class AamfRuntime {
               : {}),
           flowId: this.recipe.id,
         });
-        finishPendingRetryCleanup(resources.ctx, recovery);
         prepareOrdinaryResumeCheckpoint(resources.ctx, this.recipe.id, opts.fromSafePoint);
       },
     });

@@ -486,7 +486,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
       ctx.logger.info('Starting Stage 1: Architecture proposal and deterministic validation');
 
       const generation = ctx.getGeneration();
-      const fileGraph = buildDirectedFileCallGraph(sourceIndex.graph);
+      const fileGraph = sourceIndex.graph.fileGraph ?? buildDirectedFileCallGraph(sourceIndex.graph);
       const repoHints = analyzeConsumerClusters(fileGraph, fileGraph.files);
       const inputCache = prepareArchitectInputCache({ ...ctx, sourceIndex }, fileGraph, repoHints);
 
@@ -520,7 +520,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
               stage: 1,
               generation,
               prompt,
-              workspace: ctx.spec.source.path,
+              workspace: sourceIndex.snapshotRoot ?? sourceIndex.moduleDocsDir,
               readOnlyDirs: [sourceIndex.moduleDocsDir],
               attempt,
             });
@@ -590,17 +590,22 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
         validatedProposal,
       );
       const patternsMd = finalArchitectOutput.patterns;
-      const charterMd = deriveCharterMarkdown(
+      const exportedCharter = deriveCharterMarkdown(
         ctx.spec.projectName,
         finalArchitectOutput,
         validatedProposal,
         finalBoundaryReview,
       );
+      // Unit prompts receive structured seams separately from shared conventions.
+      const charterMd = finalArchitectOutput.charter?.trim() || [
+        `# Cross-Cutting Contract Charter — ${ctx.spec.projectName}`,
+        ...finalArchitectOutput.risks.map(risk => `- ${risk}`),
+      ].join('\n');
 
       await Promise.all([
         atomicWrite(join(planDir, 'architecture.md'), architectureMd),
         atomicWrite(join(planDir, 'patterns.md'), `${patternsMd.trimEnd()}\n`),
-        atomicWrite(join(planDir, 'charter.md'), charterMd),
+        atomicWrite(join(planDir, 'charter.md'), exportedCharter),
         writeJson(join(planDir, 'boundary-review.json'), finalBoundaryReview),
         writeJson(join(planDir, 'architecture-proposal.json'), validatedProposal),
         writeJson(join(planDir, 'architect-output.json'), finalArchitectOutput),
@@ -622,12 +627,6 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
         unitCerts: [],
       });
       ctx.ledger.recordProposedUnits(generation, validatedProposal.units);
-
-      ctx.proposal = validatedProposal;
-      ctx.architectOutput = finalArchitectOutput;
-      ctx.patternsMd = patternsMd;
-      ctx.charterMd = charterMd;
-      ctx.boundaryReview = finalBoundaryReview;
 
       const output: Stage1Output = {
         safePointCommit: safePoint.commitOid,

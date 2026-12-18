@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildStage5AuditShardPromptSections,
   buildStage5CrossUnitAuditShards,
-  buildStage4WorkspaceUnitPrefix,
+  buildUnitPrefix,
   collectStage5UnitAuditFiles,
   collectStage5VerdictObligations,
   createStage5CrossUnitAuditState,
@@ -523,8 +523,8 @@ describe.concurrent('Cross-unit audit shard contracts', () => {
 
     expect([...bulkAssignments.values()].flat().map((ob) => ob.id).sort()).toEqual(mixedManyObs.map((ob) => ob.id).sort());
 
-    // buildStage4WorkspaceUnitPrefix builds compact run-invariant Layer 2 without sourceFiles bloat
-    const wsPrefix = buildStage4WorkspaceUnitPrefix({
+    // buildUnitPrefix builds compact run-invariant Layer 2 without sourceFiles bloat
+    const wsPrefix = buildUnitPrefix({
       frozenPlan: {
         ...makePlan(units),
         cycleBreaks: [{ fromUnit: 'engine', toUnit: 'api', contract: 'callback trait seam' }],

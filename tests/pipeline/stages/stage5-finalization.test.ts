@@ -11,7 +11,6 @@ import {
   makeFailingAudit,
   makePassingAudit,
   makeResolverOk,
-  makeStage5ObligationVerdictResponse,
   writeTargetFile,
 } from '../../helpers/stage4-5-harness.js';
 
@@ -22,6 +21,88 @@ afterAll(async () => {
 });
 
 describe('Stage 5 final verification and rollback', () => {
+
+  it.each(['e2e-tester', 'doc-writer'] as const)('rejects even a declared production edit by %s before publication', async role => {
+    const ws = await harness.setupWorkspace({ label: `out-of-scope-${role}`, maxFinalRetries: 0 });
+    const path = 'crates/core/src/impl_core.rs';
+    const runtime = ws.makeRuntime({
+      'e2e-tester': async () => ({ json: { status: 'completed', summary: 'No edits' } }),
+      [role]: async (req: { cwd: string }) => {
+        await writeTargetFile(req.cwd, path, 'pub fn run_core() -> i32 { 0 }\n');
+        return { json: { status: 'completed', summary: 'Changed core', outputFiles: [path] } };
+      },
+    });
+    await expect(runtime.run()).rejects.toThrow(`Stage 5 ${role} Out-of-scope or undeclared edit(s): ${path}`);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    try {
+      expect(ledger.getSafePoint('final')).toBeUndefined();
+      expect(ledger.listReceiptsSince(ledger.getSafePoint('verified')!.commitOid, ledger.getHead())
+        .flatMap(({ receipt }) => receipt.authoredDelta.modified)).not.toContain(path);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it.each(['repair', 'weaken', 'not reproduced'])('holds an E2E defect off integration until cold verification: %s', async mode => {
+    const ws = await harness.setupWorkspace({ label: `e2e-defect-${mode.replace(' ', '-')}`, maxFinalRetries: 1 });
+    const test = 'tests/account.rs';
+    const assertion = '#[test] fn account() { assert_eq!(app::run_app(), 2); }\n';
+    const app = 'crates/app/src/impl_app.rs';
+    let reproduced = 0;
+    let repairs = 0;
+    const runtime = ws.makeRuntime({
+      'e2e-tester': async req => {
+        await writeTargetFile(req.cwd, test, assertion);
+        return { json: { status: 'failed', summary: 'Test failed', notes: 'Account returns 1 instead of 2', outputFiles: [test] } };
+      },
+      resolver: async req => {
+        repairs++;
+        expect(req.prompt).toContain('Account returns 1 instead of 2');
+        expect(await readFile(join(req.cwd, test), 'utf8')).toBe(assertion);
+        const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+        try {
+          expect(ledger.getHead()).toBe(ledger.getSafePoint('verified')!.commitOid);
+          expect(ledger.listObjectPins().some(pin => pin.holder === 'attempt:final-e2e-tester')).toBe(true);
+        } finally {
+          ledger.close();
+        }
+        if (mode === 'weaken') await writeTargetFile(req.cwd, test, '#[test] fn account() {}\n');
+        else await writeTargetFile(req.cwd, app, 'pub fn run_app() -> i32 { 2 }\n');
+        return makeResolverOk('Fix account');
+      },
+    }, async req => {
+      if (req.command !== 'mock-test' || mode === 'not reproduced') return undefined;
+      const suite = await readFile(join(req.cwd, test), 'utf8').catch(() => '');
+      if (suite !== assertion || (await readFile(join(req.cwd, app), 'utf8')).includes('{ 2 }')) return undefined;
+      reproduced++;
+      const stdout = [
+        { type: 'suite', event: 'started', test_count: 1 },
+        { type: 'test', event: 'started', name: 'account' },
+        { type: 'test', event: 'failed', name: 'account' },
+        { type: 'suite', event: 'failed', passed: 0, failed: 1, ignored: 0, measured: 0, filtered_out: 0 },
+      ].map(event => JSON.stringify(event)).join('\n');
+      return { exitCode: 1, stdout, stderr: 'account: expected 2', durationMs: 1, timedOut: false };
+    });
+    if (mode === 'repair') await expect(runtime.run()).resolves.toMatchObject({ status: 'completed' });
+    else await expect(runtime.run()).rejects.toThrow(mode === 'weaken' ? /Out-of-scope write/ : /not reproduced/);
+    expect(reproduced).toBe(mode === 'not reproduced' ? 0 : 1);
+    expect(repairs).toBe(reproduced);
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'));
+    const repo = harness.fakeWs.createGitRepo({ targetRoot: ws.targetDir, stateDir: ws.stateDir, runId: `run-${ws.spec.projectName}` });
+    try {
+      const final = ledger.getSafePoint('final');
+      if (mode === 'repair') {
+        const entries = await repo.readTreeEntries(final!.treeOid);
+        expect(await repo.readBlob(entries.get(test)!.oid)).toBe(assertion);
+        expect(await repo.readBlob(entries.get(app)!.oid)).toContain('{ 2 }');
+      } else {
+        expect(final).toBeUndefined();
+        expect(await repo.getCommitTree(ledger.getHead())).toBe(ledger.getSafePoint('verified')!.treeOid);
+      }
+    } finally {
+      ledger.close();
+    }
+  });
 
   it('keeps lockfile-only fixes in both cold and post-finalization repairs', async () => {
     const ws = await harness.setupWorkspace({ label: 'targeted-lockfile' });
@@ -53,27 +134,29 @@ describe('Stage 5 final verification and rollback', () => {
       label: 'independent-final-audit', maxFinalRetries: 0, maxConvergenceRounds: 2,
     });
     const path = 'crates/app/src/impl_app.rs';
+    const testPath = 'crates/app/tests/e2e.rs';
     const id = 'parity:app:final';
     let repairs = 0;
     const result = await ws.makeRuntime({
       'e2e-tester': async (req) => {
-        await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 0 }\n');
-        return { json: { status: 'completed', summary: 'Updated app', outputFiles: [path], } };
+        await writeTargetFile(req.cwd, testPath, '#[test] fn app() { assert_eq!(app::run_app(), 2); }\n');
+        return { json: { status: 'completed', summary: 'Added app test', outputFiles: [testPath] } };
       },
       auditor: async (req) => {
         if (!isStage5AuditRequest(req)) return makePassingAudit();
         if (isStage5ConfirmationRequest(req)) {
-          expect(await readFile(join(req.cwd, path), 'utf-8')).toContain('{ 1 }');
-          return makeConfirmAudit([{ findingId: id, status: 'confirmed-fixed', evidence: `${path}::run_app returns 1` }]);
+          expect(await readFile(join(req.cwd, path), 'utf-8')).toContain('{ 2 }');
+          return makeConfirmAudit([{ findingId: id, status: 'confirmed-fixed', evidence: `${path}::run_app returns 2` }], { files: [path] });
         }
-        if (req.unitId === 'app' && (await readFile(join(req.cwd, path), 'utf-8')).includes('{ 0 }')) {
-          return makeFailingAudit([{ id, severity: 'major', category: 'parity', filePath: path, message: 'Expected 1' }]);
+        if (req.unitId === 'app' && await readFile(join(req.cwd, testPath), 'utf-8').catch(() => '')) {
+          return makeFailingAudit([{ id, severity: 'major', category: 'parity', filePath: path, message: 'Expected 2' }],
+            [path, testPath, 'crates/app/src/lib.rs']);
         }
         return makePassingAudit();
       },
       resolver: async (req) => {
         repairs++;
-        await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 1 }\n');
+        await writeTargetFile(req.cwd, path, 'pub fn run_app() -> i32 { 2 }\n');
         return makeResolverOk('Restored app behavior', { resolvedFindingIds: [id], });
       },
     }).run();
@@ -96,9 +179,10 @@ describe('Stage 5 final verification and rollback', () => {
             return makePassingAudit(['crates/core/src/impl_core.rs', 'crates/core/src/lib.rs'], ['run_core']);
           }
           if (req.unitId === 'app') {
-            const content = await readFile(join(req.cwd, 'crates/app/src/impl_app.rs'), 'utf-8');
+            const content = await readFile(join(req.cwd, 'crates/app/tests/e2e.rs'), 'utf-8').catch(() => '');
             if (content.includes('E2E_TOUCHED')) {
               finalAppPrompts.push(req.prompt);
+              return makePassingAudit(['crates/app/src/impl_app.rs', 'crates/app/src/lib.rs', 'crates/app/tests/e2e.rs']);
             }
           }
           return makePassingAudit();
@@ -107,14 +191,14 @@ describe('Stage 5 final verification and rollback', () => {
           // Mutate ONLY app (downstream of core) so app shard is invalidated while core shard stays clean!
           await writeTargetFile(
             req.cwd,
-            'crates/app/src/impl_app.rs',
-            'pub fn run_app() -> i32 { /* E2E_TOUCHED */ 1 }\n',
+            'crates/app/tests/e2e.rs',
+            '#[test] fn app() { /* E2E_TOUCHED */ assert_eq!(app::run_app(), 1); }\n',
           );
           return {
             json: {
               status: 'completed',
               summary: 'Added e2e test touch in app',
-              outputFiles: ['crates/app/src/impl_app.rs'],
+              outputFiles: ['crates/app/tests/e2e.rs'],
             },
           };
         },
@@ -136,14 +220,14 @@ describe('Stage 5 final verification and rollback', () => {
           'e2e-tester': async (req) => {
             await writeTargetFile(
               req.cwd,
-              'crates/core/src/e2e_dirty.rs',
+              'crates/core/tests/e2e_dirty.rs',
               'pub fn dirty_finalization_edit() {}\n',
             );
             return {
               json: {
                 status: 'completed',
                 summary: 'Wrote e2e file',
-                outputFiles: ['crates/core/src/e2e_dirty.rs'],
+                outputFiles: ['crates/core/tests/e2e_dirty.rs'],
               },
             };
           },
@@ -171,7 +255,7 @@ describe('Stage 5 final verification and rollback', () => {
 
   it('reports both the finalization error and the failure to roll back unverified edits', async () => {
     const ws = await harness.setupWorkspace({ label: 'finalization-rollback-error', maxFinalRetries: 0 });
-    const editedPath = 'crates/core/src/e2e_dirty.rs';
+    const editedPath = 'crates/core/tests/e2e_dirty.rs';
     const runtime = ws.makeRuntime({
       'e2e-tester': async (req) => {
         await writeTargetFile(req.cwd, editedPath, 'pub fn dirty_finalization_edit() {}\n');
@@ -217,11 +301,14 @@ describe('Stage 5 final verification and rollback', () => {
 
     const auditWithDeliverable = async (req: Parameters<typeof isStage5AuditRequest>[0]) => {
       const ids = extractStage5ObligationIds(req.prompt);
-      if (ids.length > 0) return makeStage5ObligationVerdictResponse(ids, 'crates/app/src/impl_app.rs');
+      if (ids.length > 0) return makeConfirmAudit(ids.map(findingId => ({
+        findingId, status: 'confirmed-fixed', evidence: findingId === 'non-code-asset:assets/manifest.dat'
+          ? `Verified ${deliverableTarget}` : 'Verified crates/app/src/app.rs',
+      })), { files: ['crates/app/src/app.rs', deliverableTarget] });
       return makePassingAudit([
-        'crates/core/src/impl_core.rs',
+        'crates/core/src/core.rs',
         'crates/core/src/lib.rs',
-        'crates/app/src/impl_app.rs',
+        'crates/app/src/app.rs',
         'crates/app/src/lib.rs',
         deliverableTarget,
       ]);
@@ -232,9 +319,9 @@ describe('Stage 5 final verification and rollback', () => {
         auditor: auditWithDeliverable,
         implementer: async (req) => {
           const unitId = req.unitId!;
-          const rel = `crates/${unitId}/src/impl_${unitId}.rs`;
+          const rel = `crates/${unitId}/src/${unitId}.rs`;
           await writeTargetFile(req.cwd, rel, `pub fn run_${unitId}() -> i32 { 1 }\n`);
-          await writeTargetFile(req.cwd, `crates/${unitId}/src/lib.rs`, `pub mod impl_${unitId};\n`);
+          await writeTargetFile(req.cwd, `crates/${unitId}/src/lib.rs`, `pub mod ${unitId};\n`);
           if (unitId === 'app') {
             await writeTargetFile(req.cwd, deliverableTarget, 'version=1\n');
           }
@@ -300,7 +387,7 @@ describe('Stage 5 final verification and rollback', () => {
       ledgerA.close();
     }
 
-    // Part B: deleting a deliverable asset during finalization fails closure honestly & rolls back to safe/verified
+    // Part B: deleting a deliverable is rejected before publication.
     const wsDelete = await harness.setupWorkspace({
       label: 'stage5-final-missing-deliverable',
       maxFinalRetries: 0,
@@ -314,9 +401,9 @@ describe('Stage 5 final verification and rollback', () => {
           auditor: auditWithDeliverable,
           implementer: async (req) => {
             const unitId = req.unitId!;
-            const rel = `crates/${unitId}/src/impl_${unitId}.rs`;
+            const rel = `crates/${unitId}/src/${unitId}.rs`;
             await writeTargetFile(req.cwd, rel, `pub fn run_${unitId}() -> i32 { 1 }\n`);
-            await writeTargetFile(req.cwd, `crates/${unitId}/src/lib.rs`, `pub mod impl_${unitId};\n`);
+            await writeTargetFile(req.cwd, `crates/${unitId}/src/lib.rs`, `pub mod ${unitId};\n`);
             if (unitId === 'app') {
               await writeTargetFile(req.cwd, deliverableTarget, 'version=1\n');
             }
@@ -340,7 +427,7 @@ describe('Stage 5 final verification and rollback', () => {
           },
         })
         .run(),
-    ).rejects.toThrow(/Obligation Ledger not closed before safe\/final.*non-code-asset:assets\/manifest\.dat/);
+    ).rejects.toThrow(/e2e-tester Out-of-scope.*assets\/manifest\.dat/);
 
     const ledgerB = new RunLedger(join(wsDelete.stateDir, 'run.db'));
     try {

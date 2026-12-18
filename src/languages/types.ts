@@ -364,6 +364,8 @@ export interface LanguagePackMetadata {
   readonly moduleEntryNames?: readonly string[];
   /** Secondary source file extensions recognized by this pack. */
   readonly sourceExtensions?: readonly string[];
+  /** Dedicated E2E test paths, relative to the target workspace. Never own production files for inline tests. */
+  readonly e2eTestGlobs?: readonly string[];
   /** Source files that supply shared definitions across compilation units. */
   readonly sharedDefinitionSuffixes?: readonly string[];
   readonly buildProfileDirective?: RegExp;
@@ -379,8 +381,6 @@ export interface LanguagePackMetadata {
   readonly excludedDirs: readonly string[];
   /** Conditional build output directories recognized by sibling marker files (e.g. `target/` next to `Cargo.toml`). */
   readonly buildOutputMarkers: readonly LanguageBuildMarker[];
-  /** Glob patterns excluded from incremental target KB indexing. */
-  readonly targetIndexExcludeGlobs: readonly string[];
   /**
    * True when the language relies on explicit barrel curation / glob re-exports
    * and cannot skip Wide-Unit Step C LLM integration via deterministic module sync alone.
@@ -441,7 +441,6 @@ export interface LanguagePackOverride {
   readonly moduleEntryNames?: readonly string[];
   readonly excludedDirs?: readonly string[];
   readonly buildOutputMarkers?: readonly LanguageBuildMarker[];
-  readonly targetIndexExcludeGlobs?: readonly string[];
   readonly requiresExplicitBarrelIntegration?: boolean;
   readonly dropLeafWiringModules?: boolean;
   readonly scipIndexers?: readonly string[];

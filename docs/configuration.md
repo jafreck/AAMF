@@ -130,7 +130,7 @@ Git and OS-level subprocess confinement are mandatory. The runtime can initializ
 ### Agent runtime and routing
 
 - The Copilot adapter requires non-interactive piped input, verified with Copilot CLI `1.0.128`. A custom `agents.cliCommand` must preserve stdin and support the adapter's CLI flags. AAMF does not retry by placing the prompt in argv.
-- Resolver jobs have matched prompts and output schemas. Local repairs, wave workers and merge reconciliation default to the balanced tier; architectural, API and broader workspace jobs start at frontier. `agents.byRole` can override the default tier, and `agents.retryEscalation` applies to repeat attempts of the job, not to unrelated work that happens in a later stage round.
+- Resolver jobs have matched prompts and output schemas. Local repairs and wave workers default to the balanced tier; architectural, API and broader workspace jobs start at frontier. `agents.byRole` can override the default tier, and `agents.retryEscalation` applies to repeat attempts of the job, not to unrelated work that happens in a later stage round.
 - Agent trailers are validated before use. `status: "failed"` can carry validated partial evidence, but an invalid trailer or a transport failure cannot supply evidence of a pass. Output fields that a job cannot consume are rejected.
 
 ### Structured verification evidence
@@ -162,11 +162,15 @@ JavaScript targets scaffold ESM packages with `src/index.js`, Node syntax-check 
 
 Direct Cargo verification prepares the root workspace lockfile offline. If you wrap Cargo or verify a different manifest, supply an up-to-date lockfile before verification. Workspaces that already reused older Stage 3 receipts are not automatically recertified by updating AAMF.
 
-Claude Code forwards configured reasoning effort exactly through `--effort`. It does not support `none` or `minimal` effort or a non-default `context` override.
+Claude Code forwards configured reasoning effort through `--effort`. It does not support `none` or `minimal` effort or a non-default `context` override. In print mode the dynamic prompt goes through stdin, separate from `--append-system-prompt`. AAMF rejects arguments of 128 KiB or more and Windows command lines of 32,767 characters or more before dispatch. Copilot receives the combined prompt on stdin.
 
-Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Role-wide fixtures are only for invocations without a task ID. A fixture that reports another task ID is rejected.
+The launcher caps concurrent invocations and shares one Cadre rate gate. Transient transport errors and rate limits share up to four retries per launch. Every physical dispatch has its own receipt. A writer may retry only if its caller supplied a pinned tree and a fresh workspace snapshot matches it. Otherwise the failure is terminal, as are CLI errors, timeouts, provider refusals and malformed requests. They do not start another semantic repair round. `progressTimeoutMs` applies only to Copilot JSONL assistant content and tool execution events; stderr and heartbeats do not reset it. Inactivity and total timeouts also apply to non-streaming backends.
 
-Declared `deliverable` assets are copied only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed, but symlinks that escape either root are skipped, including parent and destination links. `fixture`, `schema`, and `reference` assets are never copied.
+Replay keys use `<role>[__task__<id>|__unit__<id>][__scope__<scope>]__attempt-<n>[__retry-<r>].json`. Task takes precedence over unit; resolver and auditor roles include their profile (`resolver-wave`, `auditor-discovery`), and trailer recovery uses `implementer-recovery`. Characters outside ASCII letters, numbers, dots, and hyphens in IDs and scopes are encoded as `%<hex code point>%`. Only the initial dispatch of attempt 1 may omit `__attempt-1`. No retry falls back to an earlier attempt, and a task never falls back to another task or a role-wide fixture. Use `getReplayCandidateFilenames` for the exact lookup order. Replay is synthetic, not a response cache.
+
+`source.branch` labels the indexed checkout; it does not check out a branch. Stage 0 pins the source, indexing configuration, build profiles and each declared asset's effective role, mapping and SHA-256 digest, including binary assets outside the source globs. Missing, non-file or escaping source assets fail indexing. Restore the pinned inputs before resuming or retrying, or use a fresh state directory to re-plan.
+
+Declared `deliverable` assets are copied to the target only when `targetPath` is set; existing destination entries are preserved. Both paths are relative to their respective roots. Internal symlinks are allowed; escaping destination links are skipped. `fixture`, `schema`, and `reference` assets remain available in the agent's read-only source view, not in the target.
 
 ### Convergence and certification
 
@@ -206,6 +210,26 @@ USD is an estimate derived from tokens, not a provider invoice or a budget. In `
 
 An unrecognized model uses the `default` rates ($5 fresh input / $15 output per million unless overridden). Set an override for the observed model ID to use a different estimate. Changing prices does not change token-budget consumption or reprice existing ledger entries.
 
+### Measuring dispatches
+
+`aamf inspect cost --json` and the migration report include `providerCache`. Its `readFraction` is the sum of reads divided by the sum of inclusive inputs for complete, non-replay receipts with explicit read coverage. Missing counters do not mean zero. Fresh input and estimated write costs additionally require write coverage. Each process can make multiple calls, so the fraction cannot identify first-call reads or cross-invocation hits. If the model was not observed, the receipt says `unknown`; pricing then uses the requested model as an estimate.
+
+In `run.db`, `invocations.dispatch_json` records the backend, job, optional scope and pinned subject, model options, retry linkage, separate launcher queue, gate and backoff delays, and SHA-256 digests and UTF-8 byte lengths for the system, unit, combined prefix and complete AAMF render. `toolPolicySha256` describes granted capabilities and visible MCP tool names, not provider definitions. `measurement_json` records failure kind, available counters, and CLI version when emitted. Neither field contains prompt text. Equal prefix hashes measure identical host bytes, not CLI serialization, provider tokens or cache reuse.
+
+For a matched trial, hold the source, plan, model, CLI, tools and settings fixed. Compare dispatches, failures, estimated cost and latency by job, not just read fraction. Group by `task_id` and generation to study direct work on accepted tasks; keep unassigned overhead in the verified run totals. Sum of subprocess durations is **not** elapsed migration time. For example:
+
+```sql
+WITH calls AS (
+  SELECT dispatch_json ->> '$.job' AS job, status, duration_ms, cost_usd,
+         CUME_DIST() OVER (PARTITION BY dispatch_json ->> '$.job' ORDER BY duration_ms) AS p
+  FROM invocations WHERE duration_ms IS NOT NULL AND dispatch_json IS NOT NULL
+)
+SELECT job, COUNT(*) AS dispatches, SUM(status <> 'ok') AS failures,
+       MIN(duration_ms) FILTER (WHERE p >= 0.50) AS p50_ms,
+       MIN(duration_ms) FILTER (WHERE p >= 0.95) AS p95_ms, SUM(cost_usd) AS estimated_usd
+FROM calls GROUP BY job;
+```
+
 ---
 
 ## CLI Reference
@@ -227,7 +251,7 @@ Before `run.db` exists, the visualizer waits for a run; it does not treat `progr
 
 Live bootstrap reads the current graph and SQL rollups, not the full execution history. Timeline, history, rounds, and inspector activity load scoped pages at a committed revision; all-run totals are independent of page size. Select an entity to inspect the recorded details.
 
-If the run changes while loading more rows, the browser refreshes rather than combining pages from different revisions. This release requires the version 10 `run.db` layout; start new runs in a fresh state directory rather than upgrading an older run in place.
+If the run changes while loading more rows, the browser refreshes rather than combining pages from different revisions. This release requires the [current `run.db` layout](architecture.md#run-state); start new runs in a fresh state directory rather than upgrading an older run in place.
 
 `--output` embeds structured graph, convergence, timeline, history and inspector data in one HTML file, collecting scoped pages at one committed revision. It omits migration-log records and transcript contents. Export fails if the run changes while data is collected or if the HTML would exceed 50 MiB; retry when the run is paused or complete, or use the live visualizer.
 
@@ -267,7 +291,7 @@ For wall-time comparisons, build once with `npm run pretest`, then run `npx vite
 
 Use the [memory migration harness](../tests/helpers/memory-migration-harness.ts) for new full-flow orchestration tests. Supply a fixture factory that builds the migration spec, source index, and command scripts under the allocated virtual root. The harness creates a new production runtime for every operation and keeps only the fixture filesystem, Git objects and refs, and SQLite store across sessions. The flow, scheduling, launch bookkeeping, output validation, gates, recovery protocol, and graph projection are real. Import the harness before the runtime in a dedicated memory test file so its Vitest guard can block subprocesses and TCP/HTTP access. The [native crash suite](../tests/pipeline/runtime/agent-free-native-crash.test.ts) uses the same scripts with real Git and on-disk SQLite. Both run in the standard Vitest CI job and neither starts an agent CLI.
 
-1. Register agent replies by role and structured request fields (stage, scope, task/unit, generation, semantic attempt, and transport retry when needed). Stage 5 discovery uses `<scope>:discovery:p<pass>:r<round>:<shard>:0`. Separate focused jobs use `<scope>:obligation-verdict:p<pass>:r<round>:<shard>:<batch>` and require one verdict per assigned exact obligation ID, including on an oracle-passing tree. Stage 4 source-parity closures use `confirmed-fixed` with `Target:`, `Source:`, and `Parity:` evidence lines; confirmation of a contested parity obligation uses `<scope>:diff-confirmation:source-parity:r<round>:<batch>`. Supply typed output or raw text for invalid responses. Add explicit file edits under the granted worktree roots; do not make verification pass by writing ledger rows. Register command handlers that evaluate the candidate bytes where behavior matters.
+1. Register agent replies by role and structured request fields (stage, scope, task/unit, generation, semantic attempt, and transport retry when needed). Stage 5 discovery uses `<scope>:discovery:p<pass>:r<round>:<shard>:0`. Separate focused jobs use `<scope>:obligation-verdict:p<pass>:r<round>:<shard>:<batch>` and require one verdict per assigned exact obligation ID, including on an oracle-passing tree. Stage 4 source-parity closures use `confirmed-fixed` with `parity.checkedPaths`, `parity.sourceRefs`, `parity.binaryDigests` (target path to SHA-256 for binary comparisons), and a behavioral explanation in `evidence`. Confirmation of a contested parity obligation uses `<scope>:diff-confirmation:source-parity:r<round>:<batch>`. Supply typed output or raw text for invalid responses. Add explicit file edits under the granted worktree roots; do not make verification pass by writing ledger rows. Register command handlers that evaluate the candidate bytes where behavior matters.
 2. Use a barrier to interrupt a concurrent operation at a known event. Git hooks identify publication intent/CAS/projection, recovery intent/fence, saved unit WIP, and recorded safe points. Ledger hooks identify flow checkpoints by flow ID and completed execution IDs, safe-point commits by name, and Stage 4 handoffs by scope. Filesystem, index, worktree, and host faults are also injectable. The harness detects unexpected, ambiguous, or unconsumed scripts and leaked leases. SQLite command hooks are synchronous; pause at asynchronous boundaries.
 3. Use the trace to diagnose what was requested and what occurred. Prove the result separately from committed ledger data, the Git tree, or the real projection. An exception is not termination: use the native test pattern to stop a child after an IPC rendezvous and resume in a new process.
 

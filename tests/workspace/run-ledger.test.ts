@@ -76,7 +76,7 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
-  it.each([6, 8, 12])('rejects ledger version %i even with the current tables', async version => {
+  it.each([6, 8, 12, 14])('rejects ledger version %i even with the current tables', async version => {
     const path = join(await makeTempDir('old-checkpoints'), 'run.db');
     new RunLedger(path).close();
     const db = new DatabaseSync(path);

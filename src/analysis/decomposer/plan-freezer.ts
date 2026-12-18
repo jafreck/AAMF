@@ -19,6 +19,7 @@ import {
 import { isPathInsidePrefix } from '../../workspace/paths.js';
 import { computeEffectiveParallelWidth } from '../migration-scheduling.js';
 import type { SourceGraphSnapshot } from '../source-index.js';
+import { freezeSourceAssignment } from '../source-assignment.js';
 import { validateArchitectureProposal } from './proposal-validation.js';
 import { findSymbolTask } from './task-splitting.js';
 import {
@@ -338,9 +339,7 @@ export function freezeExecutablePlan(
       name: w.chunk.name,
       description: `Migrate ${w.chunk.sourceFiles.join(', ')} into ${w.chunk.ownedPaths.join(', ')}`,
       sourceFiles: [...w.chunk.sourceFiles],
-      ...(w.chunk.sourceRanges ? { sourceRanges: w.chunk.sourceRanges } : {}),
-      symbolNames: [...new Set(w.chunk.symbols.map((s) => s.name))].sort(cmp),
-      ...(w.chunk.symbols.length > 0 ? { symbolIds: [...new Set(w.chunk.symbols.map((s) => s.id))].sort((a, b) => a - b) } : {}),
+      ...freezeSourceAssignment([...w.symbolIds].map(id => graph.symbolById.get(id)!), w.chunk.sourceRanges),
       ownedPaths: [...w.chunk.ownedPaths],
       dependsOn: [...w.deps].sort(cmp),
       difficulty,

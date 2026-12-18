@@ -519,8 +519,8 @@ export async function runStage5AuditConvergenceLoop(
                 const obligationIds = new Set([...obligationsByShard.values()].flatMap((obs) =>
                   obs.filter((ob) => openIds.has(ob.id)).map((ob) => ob.id),
                 ));
-                const parityItems = await Promise.all([...obligationsByShard].flatMap(([shardId, obligations]) =>
-                  obligations.filter((ob) => ob.kind === 'stage4-source-parity' && openIds.has(ob.id))
+                const verdictItems = await Promise.all([...obligationsByShard].flatMap(([shardId, obligations]) =>
+                  obligations.filter((ob) => openIds.has(ob.id))
                     .map((ob) => buildStage5ObligationVerdictItem(
                       ctx, ob, auditState.shardStates.get(shardId)?.obligationVerdicts?.[ob.id],
                       { scope: options.sourceParityScopes.get(ob.id), treeOid: activeTree },
@@ -536,7 +536,9 @@ export async function runStage5AuditConvergenceLoop(
                   round: Math.max(1, rounds.globalRound),
                   openFindings,
                   obligationIds,
-                  parityItems,
+                  parityItems: verdictItems.filter(item => item.parityCitations),
+                  requiredTargetPaths: new Map(verdictItems.flatMap(item =>
+                    item.requiredTargetPaths ? [[item.obligation.id, item.requiredTargetPaths] as const] : [])),
                   operatorOraclePassed: hasBehavioralOracleOnTree(ctx, generation, activeTree),
                   ...(feedbackForConfirm.length > 0 ? { resolverFeedback: feedbackForConfirm } : {}),
                   parentSpanId: rounds.spanId,

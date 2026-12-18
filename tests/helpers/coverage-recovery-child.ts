@@ -133,7 +133,7 @@ const spec = action === 'lock-loser' && targetAlias ? {
 
 const runtime = new AamfRuntime(spec, {
   backend, sandbox,
-  sourceIndexService: fixture.sourceIndexService, enableTargetIndex: false,
+  sourceIndexService: fixture.sourceIndexService,
   targetLockDir: join(root, 'locks'), faultInjector: faults,
   createGitRepo(options) {
     const repo = new GitWorkspaceRepo(options);

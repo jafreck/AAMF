@@ -7,6 +7,7 @@ import { scaffoldCSharp } from '../scaffolders.js';
 export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'csharp',
+    e2eTestGlobs: ['**/*Tests/**/*Tests.cs', '**/tests/**/*Tests.cs'],
     scaffold: scaffoldCSharp,
     buildProfileDirective: preprocessorDirective,
     testOutputs: [dotnetTestOutput],
@@ -20,7 +21,6 @@ export const MANAGED_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['bin/**', 'obj/**'],
     scipIndexers: ['scip-dotnet'],
     gitignoreSection: `# .NET build output
 bin/
@@ -76,6 +76,7 @@ publish/`,
   },
   {
     id: 'java',
+    e2eTestGlobs: ['**/src/test/java/**/*Test.java'],
     aliases: [],
     sourceExtension: '.java',
     usesSrcSubdir: false,
@@ -85,7 +86,6 @@ publish/`,
     unitRootBarrels: [],
     excludedDirs: ['.gradle', '.mvn'],
     buildOutputMarkers: [{ dir: 'target', markerFiles: ['pom.xml'] }],
-    targetIndexExcludeGlobs: ['target/**', 'build/**'],
     scipIndexers: ['scip-java'],
     gitignoreSection: `# Compiled class files
 *.class
@@ -140,6 +140,7 @@ release.properties
   },
   {
     id: 'kotlin',
+    e2eTestGlobs: ['**/src/test/kotlin/**/*Test.kt'],
     aliases: ['kt'],
     sourceExtension: '.kt',
     usesSrcSubdir: false,
@@ -149,7 +150,6 @@ release.properties
     unitRootBarrels: [],
     excludedDirs: ['.gradle'],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['build/**'],
     scipIndexers: ['scip-java'],
     gitignoreSection: `# Compiled class files
 *.class
@@ -195,7 +195,6 @@ out/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['target/**'],
     gitignoreSection: `# sbt
 target/
 project/target/
@@ -217,6 +216,7 @@ out/`,
   },
   {
     id: 'elixir',
+    e2eTestGlobs: ['**/test/**/*_test.exs'],
     aliases: ['ex'],
     sourceExtension: '.ex',
     usesSrcSubdir: false,
@@ -226,7 +226,6 @@ out/`,
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['_build/**', 'deps/**'],
     gitignoreSection: `# Build / deps
 _build/
 deps/
@@ -254,7 +253,6 @@ cover/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['.stack-work/**', 'dist-newstyle/**'],
     gitignoreSection: `# Stack / Cabal
 .stack-work/
 dist/
@@ -280,7 +278,6 @@ cabal-dev/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['.dart_tool/**', 'build/**'],
     gitignoreSection: `# Dart / Flutter
 .dart_tool/
 .packages

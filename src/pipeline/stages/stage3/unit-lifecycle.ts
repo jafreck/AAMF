@@ -3,18 +3,13 @@ import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import type {
   GitRepoContext,
   LedgerContext,
-  LoggerContext,
-  PlanReadContext,
   SpecContext,
-  UnitTargetContext,
 } from '../../runtime/capabilities.js';
-import type { PromptAssembler } from '../../../agents/index.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import type { UnitBranch } from '../../units/branch.js';
 import { UnitRepairEngine } from '../../units/repair.js';
 import { applyTemporaryUnitWiring } from '../../units/wiring.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
-import { registerUnitPrefixesForPlan } from '../../../agents/unit-prefix.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import type {
   CompilationUnitSpec,
@@ -30,9 +25,8 @@ import {
 import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
-import { bestEffortCleanup, formatErrorMessage } from '../../../util/error-policy.js';
+import { bestEffortCleanup } from '../../../util/error-policy.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
-import { readTargetContextForPrefixes } from './shared.js';
 
 export type LoadedUnitWip = {
   readonly commitOid: string;
@@ -84,7 +78,6 @@ export interface UnitExecutionHandle {
     subject: string,
     overrides?: Parameters<UnitBranch['save']>[2],
   ) => Promise<string>;
-  readonly refreshUpstreamTargetContext: (treeOid: string) => Promise<void>;
   readonly onUnitRebased: (activeTreeOid: string) => Promise<{ readonly rebasedTreeOid: string }>;
 }
 
@@ -131,47 +124,6 @@ export async function rebaseUnitWorktreeOntoFreshTip(
   );
   await ctx.gitRepo.materializeTreeToDir(rebasedTreeOid, worktreePath);
   return { newBaseCommit, newBaseTreeOid, rebasedTreeOid };
-}
-
-export async function refreshUnitUpstreamTargetContext(
-  ctx: UnitTargetContext & LoggerContext & PlanReadContext & {
-    readonly promptAssembler: PromptAssembler;
-    readonly charterMd?: string;
-    readonly patternsMd?: string;
-  },
-  plan: FrozenPlan,
-  unit: CompilationUnitSpec,
-  treeOid: string,
-): Promise<void> {
-  if (unit.dependsOn.length === 0) return;
-  const upstreamPaths = unit.dependsOn
-    .map((depId) => plan.units.find((u) => u.id === depId)?.targetPath)
-    .filter((p): p is string => Boolean(p));
-  if (upstreamPaths.length === 0) return;
-  let upstreamContext: string | undefined;
-  try {
-    upstreamContext = await readTargetContextForPrefixes(ctx, treeOid, upstreamPaths, {
-      maxBytes: 16 * 1024,
-      includePackageInternal: false,
-    });
-  } catch (err) {
-    ctx.logger.debug(
-      `Could not read optional upstream target context for unit "${unit.id}": ${formatErrorMessage(err)}`,
-    );
-  }
-  registerUnitPrefixesForPlan(
-    ctx.promptAssembler,
-    {
-      units: [unit],
-      cycleBreaks: plan.cycleBreaks,
-      boundaryContracts: plan.boundaryContracts,
-    },
-    {
-      charterMd: ctx.charterMd,
-      patternsMd: ctx.patternsMd,
-      ...(upstreamContext ? { upstreamTargetContextByUnit: new Map([[unit.id, upstreamContext]]) } : {}),
-    },
-  );
 }
 
 export interface WipHealthInput {
@@ -285,7 +237,7 @@ export async function recoverLoadedUnitWip(
   const {
     ctx, unit, generation, effectiveMode, unitTasks, branch, state, wiringOptions,
     schedulePriorities, acquireOrYieldUnitSlot, releaseUnitLease, ensureUnitLease,
-    persistWipCheckpoint, refreshUpstreamTargetContext,
+    persistWipCheckpoint,
   } = handle;
   const policy = ctx.migrationPolicy;
   const completedTaskSet = branch.completedTaskIds;
@@ -380,6 +332,5 @@ export async function recoverLoadedUnitWip(
       state.currentUnitTreeOid,
       `aamf: unit-wip ${unit.id} ${[rebased && 'rebase', health.repaired && 'repair'].filter(Boolean).join(' and ')} on resume`,
     );
-    await refreshUpstreamTargetContext(state.currentUnitTreeOid);
   }
 }

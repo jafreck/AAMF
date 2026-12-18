@@ -110,6 +110,7 @@ describe('Native adoption and retry', () => {
           json: {
             status: 'completed',
             summary: 'e2e',
+            outputFiles: ['tests/e2e.rs'],
           },
         };
       }
@@ -119,6 +120,7 @@ describe('Native adoption and retry', () => {
           json: {
             status: 'completed',
             summary: 'docs',
+            outputFiles: ['README.md'],
           },
         };
       }

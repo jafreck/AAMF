@@ -75,7 +75,7 @@ export async function bestEffortCleanup(
 
 /**
  * Execute non-authoritative observability or progress rendering work (writing
- * `progress.json` snapshots, scheduling advisory target index updates, pinning
+ * `progress.json` snapshots, pinning
  * diagnostic refs). Failures are logged rather than silently swallowed.
  */
 export async function bestEffortObservability(

@@ -100,6 +100,14 @@ export function verifyPlaceholderWitnesses(
   const checked = new Set(audit?.coverage.checkedFiles);
   const witnesses: NonNullable<AuditorOutput['placeholderWitnesses']> = [];
   const findings: GateFinding[] = [];
+  for (const witness of reported) {
+    if (!placeholders.some(({ id }) => id === witness.obligationId)) {
+      findings.push({
+        id: `placeholder-witness:${witness.obligationId}`, severity: 'critical', category: 'audit-error',
+        message: `Unassigned placeholder witness '${witness.obligationId}'`,
+      });
+    }
+  }
   for (const placeholder of placeholders) {
     const matches = reported.filter((witness) => witness.obligationId === placeholder.id);
     if (matches.length === 1 && checked.has(matches[0]!.targetPath) && authored.has(matches[0]!.targetPath)) {
@@ -112,6 +120,28 @@ export function verifyPlaceholderWitnesses(
     }
   }
   return { witnesses, findings };
+}
+
+export function citesCheckedPath(evidence: string, file: string): boolean {
+  if (!file.trim()) return false;
+  const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\w./-])${escaped}(?![\\w/-]|\\.\\w)`).test(evidence);
+}
+
+export function auditAssignmentError(
+  audit: Pick<AuditorOutput, 'findings' | 'verdicts'>,
+  assigned: readonly Pick<GateFinding, 'id'>[],
+): string | undefined {
+  const ids = new Set(assigned.map(({ id }) => id));
+  const findings = new Set<string>();
+  for (const { id } of audit.findings) {
+    if (findings.has(id)) return `Duplicate finding ID: ${id}`;
+    findings.add(id);
+  }
+  for (const { findingId } of audit.verdicts ?? []) {
+    if (!ids.delete(findingId)) return `Duplicate or unassigned verdict ID: ${findingId}`;
+  }
+  return undefined;
 }
 
 export function reconcileAuditVerdicts(
@@ -128,13 +158,14 @@ export function reconcileAuditVerdicts(
     const paths = effectiveRepairPaths(finding);
     if (auditorReportsNoBlockers(audit) && verdict && verdict.status !== 'incomplete'
       && !byId.get(finding.id) && audit.coverage.checkedFiles.some((file) =>
-        file.trim() && verdict.evidence.includes(file)
+        citesCheckedPath(verdict.evidence, file)
         && (!paths.length || paths.some((path) => isPathInsidePrefix(file, path))),
       )) continue;
-    remaining.set(finding.id, byId.get(finding.id)?.value ?? finding);
+    const repeated = byId.get(finding.id)?.value;
+    remaining.set(finding.id, repeated && isBlockingFinding(repeated) ? repeated : finding);
   }
 
-  for (const finding of reported) remaining.set(finding.id, finding);
+  for (const finding of reported) if (!remaining.has(finding.id)) remaining.set(finding.id, finding);
   return [...remaining.values()];
 }
 

@@ -8,6 +8,7 @@ import { parseMigrationSpec, type CompilationUnitSpec, type SandboxExecutor } fr
 import { RunLedger } from '../../src/workspace/index.js';
 import { fixtureSourceIndex } from './fixture-source-index.js';
 import { createMigrationFixture, writeFixture } from './migration-fixture.js';
+import { readAssignedAuditFiles } from './deferred-audit-fixture.js';
 import { processResult, type ScriptedMigrationIO } from './scripted-migration-io.js';
 
 export const complete = { status: 'completed', summary: 'Fixture response', outputFiles: [] } as const;
@@ -84,7 +85,9 @@ export async function recoveryFixture(
           edits: [{ path: extraUnitPath(id), content: apiBytes(id) }],
         }));
       }
-      fixture.script.agent('auditor', { stage: 3 }, () => ({ output: auditReply([...targets, fixture.testFile]) }), units.length + extraIds.length);
+      fixture.script.agent('auditor', { stage: 3 }, async ({ exec }) => ({
+        output: auditReply([...new Set([...targets, fixture.testFile, ...await readAssignedAuditFiles(exec)])]),
+      }), units.length + extraIds.length);
     },
   };
 }

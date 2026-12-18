@@ -196,7 +196,7 @@ function projectRunStateInternal(
       inputTokens: cost.inputTokens,
       cachedTokens: cost.cachedTokens,
       outputTokens: cost.outputTokens,
-      cacheHitRate: cost.inputTokens > 0 ? roundNum(cost.cachedTokens / cost.inputTokens, 4) : 0,
+      cacheReadFraction: cost.providerCache.readFraction,
       costUsd: roundNum(cost.costUsd),
       ...cumulativeMerge,
       safePoints: dataset.safePoints,

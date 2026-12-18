@@ -13,7 +13,8 @@ import {
   findStronglyConnectedComponents,
   type LineSpan,
 } from '@jafreck/lore';
-import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
+import type { SourceGraphSnapshot } from './source-index.js';
+import { normalizeSourcePath } from './source-path.js';
 
 const WEAK_RESOLUTION_METHODS = new Set(['unresolved', 'heuristic', 'fuzzy']);
 const DEFAULT_MAX_CLUSTERS = 3;
@@ -132,7 +133,9 @@ export interface AnalyzeConsumerClustersOptions {
   readonly maxReverseSeamsPerCluster?: number;
 }
 
-function estimateFileLineProxy(graph: SourceGraphSnapshot, filePath: string): number {
+type FileGraphInput = Pick<SourceGraphSnapshot, 'files' | 'rootDir' | 'symbolsByFile' | 'symbolById' | 'symbolMetricsById' | 'callEdges'>;
+
+function estimateFileLineProxy(graph: FileGraphInput, filePath: string): number {
   const syms = graph.symbolsByFile.get(filePath) ?? [];
   if (syms.length === 0) return 0;
 
@@ -163,7 +166,7 @@ function estimateFileLineProxy(graph: SourceGraphSnapshot, filePath: string): nu
  * non-weak resolution method) define directed edge weights, `inWeight`, and `outWeight`.
  * Unresolved / heuristic edges are excluded from the partition graph and counted separately.
  */
-export function buildDirectedFileCallGraph(graph: SourceGraphSnapshot): DirectedFileCallGraph {
+export function buildDirectedFileCallGraph(graph: FileGraphInput): DirectedFileCallGraph {
   const normalizedFiles = [...new Set(graph.files.map((f) => normalizeSourcePath(f.path, graph.rootDir)))].sort(cmp);
   const indexedFileSet = new Set(normalizedFiles);
 

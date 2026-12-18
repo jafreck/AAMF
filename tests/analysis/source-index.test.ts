@@ -114,6 +114,7 @@ describe('analysis/source-index', () => {
         'src/core/a.c',
         'src/core/b.c',
       ]);
+      expect(snapshot.files[0]).not.toHaveProperty('source');
       expect(snapshot.symbols.map((s) => s.name)).toEqual(['main', 'alpha', 'CoreConfig', 'beta']);
       expect(snapshot.callEdges).toHaveLength(3);
       expect(snapshot.typeRefs).toHaveLength(1);
@@ -219,6 +220,83 @@ describe('analysis/source-index', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('reads metadata after the Lore agent file cap without loading source into the graph', () => {
+    const db = openDb(':memory:');
+    try {
+      db.exec(`INSERT INTO baseline_generations (branch, generation) VALUES ('main', 0);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001)
+        INSERT INTO files (path, branch, language, size_bytes, source, layer, generation)
+        SELECT printf('src/%05d.c', i), 'main', 'c', 4, 'text', 'baseline', 0 FROM n`);
+      const graph = extractSourceGraphSnapshot(db, { branch: 'main' });
+      expect(graph.files).toHaveLength(10_001);
+      expect(graph.fileByPath.get('src/10001.c')).toBeDefined();
+      expect(graph.files.at(-1)).not.toHaveProperty('source');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('pins excluded asset content and role, and serves only the exact indexed source and copied assets', async () => {
+    const root = join(workDir, 'source');
+    await mkdir(root);
+    const code = 'line one\r\nline two';
+    const asset = Buffer.from([0, 255, 1]);
+    await writeFile(join(root, 'a.c'), code);
+    await writeFile(join(root, 'data.bin'), asset);
+    const spec = parseMigrationSpec({
+      projectName: 'snapshot',
+      source: { path: root, language: 'c', include: ['*.c'], assets: [{ path: 'data.bin', targetPath: 'out.bin' }] },
+      target: { outputPath: join(workDir, 'out'), language: 'rust' },
+      pipeline: { stateDir: join(workDir, 'state') },
+    });
+    let builds = 0;
+    let changeDuringBuild = false;
+    const service = new SourceIndexService({
+      startMcpServer: false,
+      validateIndexFn: () => ({ ok: true } as IndexHealthReport),
+      createBuilder: path => ({
+        resolveConfiguration: async () => ({ lsp: null, scip: { enabled: true } }),
+        build: async () => {
+          builds++;
+          const db = openDb(path);
+          db.exec("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 0), ('other', 0)");
+          const insert = db.prepare(`INSERT INTO files (path, branch, language, size_bytes, source, layer, generation)
+            VALUES (?, ?, 'c', ?, ?, 'baseline', 0)`);
+          insert.run(join(root, 'a.c'), 'other', 5, 'wrong');
+          insert.run(join(root, 'a.c'), 'main', code.length, code);
+          db.close();
+          if (changeDuringBuild) await writeFile(join(root, 'data.bin'), Buffer.from([1, 2, 3]));
+        },
+      }),
+    });
+    const index = await service.index(spec);
+    const check = (fingerprint: string) => {
+      if (fingerprint !== index.fingerprint) throw new Error('pin mismatch');
+    };
+    try {
+      await writeFile(join(root, 'a.c'), 'checkout drift');
+      await writeFile(join(root, 'data.bin'), Buffer.from([0, 254, 1]));
+      expect(index.readSnippet!('a.c', 1, 2)).toBe(code);
+      expect(index.readSnippet!('a.c', 1, 3)).toBeUndefined();
+      expect(index.readSnippet!('a.c', 3, 3)).toBeUndefined();
+      expect(index.readSnippet!('../a.c')).toBeUndefined();
+      expect(await readFile(join(index.snapshotRoot!, 'a.c'), 'utf8')).toBe(code);
+      expect(await readFile(join(index.snapshotRoot!, 'data.bin'))).toEqual(asset);
+    } finally {
+      await index.close();
+    }
+    await writeFile(join(root, 'a.c'), code);
+    await expect(service.index(spec, check)).rejects.toThrow('pin mismatch');
+    await writeFile(join(root, 'data.bin'), asset);
+    await expect(service.index({ ...spec, source: {
+      ...spec.source, assets: [{ ...spec.source.assets[0]!, role: 'fixture' }],
+    } }, check)).rejects.toThrow('pin mismatch');
+    expect(builds).toBe(1);
+    changeDuringBuild = true;
+    await rm(index.dbPath);
+    await expect(service.index(spec, check)).rejects.toThrow(/changed during SCIP indexing/);
   });
 
   it('writes deterministic module docs per directory', async () => {

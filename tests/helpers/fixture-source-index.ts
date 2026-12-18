@@ -46,6 +46,7 @@ export function fixtureSourceIndex(
         return {
           dbPath: ':memory:',
           fingerprint: 'fixture-scip',
+          snapshotRoot: rootDir,
           summary: buildCodebaseSummary(db, { branch }),
           graph,
           fileSccs: graph.fileSccs,

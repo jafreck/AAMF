@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { buildStage4WorkspaceUnitPrefix } from '../../agents/unit-prefix.js';
+import { buildUnitPrefix } from '../../agents/unit-prefix.js';
 import type { RemediationBatch } from '../../spec/contracts.js';
 import { launchStageAgent, runWithSpan } from '../runtime/context.js';
 import { resolveConvergenceCacheKey } from './helpers.js';
@@ -75,7 +75,7 @@ export async function runRepairWorker(
       const sourceSnippets = await resolveSourceRefSnippetsSection(ctx, findings);
       const history = formatFindingHistorySection(pkg.findingIds, findingHistory);
       const resultsHeading = stage === 4 || cold ? 'Assigned Verification Findings' : 'Assigned Raw Audit Findings';
-      const unit = buildStage4WorkspaceUnitPrefix(ctx, pkg.targetUnits);
+      const unit = buildUnitPrefix(ctx, pkg.targetUnits);
       const attempt = batch.coldAttempt ?? round;
       const prompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
@@ -86,12 +86,17 @@ export async function runRepairWorker(
             `Write scope: ${workspaceWide ? 'workspace-wide' : pkg.affectedPaths.map((path) => `\`${path}\``).join(', ')}.`,
             'Shared helpers, wiring, manifests and retained lockfiles must also be within this scope. Scope requests are reviewed for a later round; they do not authorize any additional writes in this run.',
             'Use a focused reproduction or regression test for the assigned findings. AAMF runs the workspace acceptance checks.',
+            ...(batch.failingTest ? [
+              `Fix the production defect. These reproduced tests are read-only: ${batch.failingTest.paths.join(', ')}.`,
+              `E2E report: ${batch.failingTest.notes}`,
+            ] : []),
           ].join('\n'),
         },
-        taskContext: { extraSections: {
+        taskContext: { requiredSections: {
           'Assigned Work Package': `\`${pkg.id}\` — ${pkg.title}${roundLabel ? ` (${roundLabel})` : ''}\n\nScope: \`${scopeLabel}\``,
           ...(cold ? { 'Cold Verification Repair': 'Preserve the audited behavior and prior finalization changes.' } : {}),
           [resultsHeading]: findings.map(formatRawFindingBlock).join('\n'),
+        }, extraSections: {
           ...(sourceContext ? { 'Upstream Source Context': sourceContext } : {}),
           ...(sourceSnippets ? { 'Upstream Source Reference Snippets': sourceSnippets } : {}),
           ...(history ? { 'Prior Remediation Attempt History': history } : {}),
@@ -104,6 +109,7 @@ export async function runRepairWorker(
         scope: `${scopeLabel}:round-${round}:${pkg.id}`,
         prompt,
         workspace: lease,
+        subjectTree: baseTree,
         attempt,
         modelAttempt,
         ...(cold ? { retryKind: 'localized-fix' as const } : {}),
@@ -127,7 +133,8 @@ export async function runRepairWorker(
         return { ...report, status: 'no-edits', reason: 'Resolver produced zero file edits', modifiedFiles: [] };
       }
       const modifiedFiles = (await ctx.gitRepo.diffTrees(baseTree, snap.treeOid)).map(({ path }) => path);
-      const violations = unownedRepairPaths(pkg, modifiedFiles);
+      const violations = modifiedFiles.filter(path => batch.failingTest?.paths.includes(path));
+      violations.push(...unownedRepairPaths(pkg, modifiedFiles));
       if (violations.length > 0) {
         return { ...report, status: 'gate-failed', reason: `Out-of-scope write(s): ${violations.join(', ')}`, modifiedFiles };
       }

@@ -3,23 +3,25 @@ import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AuditorOutput } from '../../../agents/index.js';
 import { usableAuditOutput } from '../../../agents/launcher.js';
-import type { AssemblePromptRequest, AssembledPrompt } from '../../../agents/prompt-assembler.js';
+import { PromptBudgetError, type AssemblePromptRequest, type AssembledPrompt } from '../../../agents/prompt-assembler.js';
 import type { ObligationRecord, Stage5ObligationVerdictEvidence } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { isBlockingFinding } from '../../../policy/repair.js';
 import { formatErrorMessage } from '../../../util/error-policy.js';
 import { digestSourceAsset } from '../../../workspace/assets.js';
+import { requireSourceSnapshot } from '../../../analysis/source-index.js';
 import { BinaryTreePatchError, type TreeEntry } from '../../../workspace/git-repo.js';
-import { normalizeGitPath, pathsOverlapHierarchy } from '../../../workspace/paths.js';
+import { normalizeGitPath } from '../../../workspace/paths.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { launchStageAgent } from '../../runtime/context.js';
-import { auditCoverageError, citesStage5CheckedCode, MAX_SHARD_RETRIES, RETRYABLE_ERROR_KINDS } from './audit-prompts.js';
+import { auditCoverageError, auditRetryCause, citesStage5CheckedCode, MAX_SHARD_RETRIES } from './audit-prompts.js';
 import {
+  auditPlanIndex,
   chunkItems,
   collectMappedUpstreamRefs,
   MAX_SHARD_OBLIGATIONS_IN_PROMPT,
 } from './audit-shards.js';
-import { binaryParityCitationsMatch, readSourceParityCitations, sourceParityCitations, type Stage4SourceParityScope } from './source-parity.js';
+import { binaryParityCitationsMatch, hasSourceParityCitations, sourceParityCitations, type Stage4SourceParityScope } from './source-parity.js';
 
 type BinaryAssetEvidence = NonNullable<NonNullable<Stage5ObligationVerdictEvidence['sourceParity']>['binaryAssets']>[number];
 
@@ -33,6 +35,7 @@ interface SourceParityPatch {
 export interface Stage5ObligationVerdictItem {
   readonly obligation: ObligationRecord;
   readonly targetPaths?: readonly string[];
+  readonly requiredTargetPaths?: readonly string[];
   readonly sourceRefs?: readonly string[];
   /** Files the reviewer must name in checked coverage, not just paths suggested for inspection. */
   readonly requiredCheckedFiles?: readonly string[];
@@ -52,7 +55,7 @@ function regularBlob(entry: TreeEntry | undefined): BinaryAssetEvidence['compari
 }
 
 async function buildBinaryAssetEvidence(
-  { spec, gitRepo }: Stage5AuditContext,
+  { spec, gitRepo, sourceIndex }: Stage5AuditContext,
   treeOid: string,
   path: string,
   patches: readonly SourceParityPatch[],
@@ -62,7 +65,7 @@ async function buildBinaryAssetEvidence(
   if (assets.length !== 1) throw new Error('binary diff has no unique declared deliverable mapping');
   const sourcePath = assets[0]!.path;
   const [sourceSha256, entries, comparisons] = await Promise.all([
-    digestSourceAsset(spec.source.path, sourcePath),
+    digestSourceAsset(requireSourceSnapshot(sourceIndex), sourcePath),
     gitRepo.readTreeEntries(treeOid),
     Promise.all(patches.map(async ({ before, after }) => {
       const [old, next] = await Promise.all([gitRepo.readTreeEntries(before), gitRepo.readTreeEntries(after)]);
@@ -117,31 +120,31 @@ export async function buildStage5ObligationVerdictItem(
       ].join('\n'),
     };
   }
-  const taskList = ctx.frozenPlan?.tasks ?? [];
+  const index = ctx.frozenPlan && auditPlanIndex(ctx.frozenPlan);
   const sourcePath = obligation.kind === 'source-file' || obligation.kind === 'entry-point' || obligation.kind === 'non-code-asset'
     ? normalizeGitPath(obligation.subject)
     : undefined;
-  const subjectLocation = obligation.kind === 'audit-debt'
-    ? /^\s*(?:\[[^\]]+\]\s*)?(.+?):\s/.exec(obligation.subject)?.[1]
-    : obligation.kind === 'skeleton-placeholder' ? obligation.subject : undefined;
-  const targetPath = subjectLocation && subjectLocation !== 'workspace' ? normalizeGitPath(subjectLocation) : undefined;
+  const subjectLocation = obligation.kind === 'skeleton-placeholder' ? obligation.subject : obligation.targetPath;
+  const targetPath = subjectLocation ? normalizeGitPath(subjectLocation) : undefined;
   const asset = obligation.kind === 'non-code-asset'
     ? ctx.spec.source.assets.find((entry) => normalizeGitPath(entry.path) === sourcePath)
     : undefined;
   const profile = obligation.kind === 'build-profile'
     ? ctx.spec.source.buildProfiles.find((entry) => entry.name === obligation.subject)
     : undefined;
-  const tasks = taskList.filter((task) =>
-    task.id === obligation.ownerTaskId
-    || (sourcePath !== undefined && task.sourceFiles.some((file) => normalizeGitPath(file) === sourcePath))
-    || (targetPath !== undefined && task.ownedPaths.some((path) => pathsOverlapHierarchy(path, targetPath))),
-  );
-  const unit = ctx.frozenPlan?.units.find((entry) => entry.id === obligation.unitId);
+  const owner = obligation.ownerTaskId && index?.tasks.get(obligation.ownerTaskId);
+  const tasks = [...new Set([
+    ...(owner ? [owner] : []),
+    ...(sourcePath ? index?.bySource.get(sourcePath) ?? [] : []),
+    ...(targetPath ? index?.overlapping(targetPath) ?? [] : []),
+  ])];
+  const unit = obligation.unitId ? index?.units.get(obligation.unitId) : undefined;
   const boundary = obligation.kind === 'boundary-contract' ? unit : undefined;
+  const deliverable = asset && resolveSourceAssetRole(asset) === 'deliverable' ? asset.targetPath ?? asset.path : undefined;
   const targetPaths = [...new Set([
     ...(targetPath ? [targetPath] : []),
     ...tasks.flatMap((task) => task.ownedPaths),
-    ...(asset && resolveSourceAssetRole(asset) === 'deliverable' ? [asset.targetPath ?? asset.path] : []),
+    ...(deliverable ? [deliverable] : []),
     ...(boundary ? [boundary.targetPath] : []),
   ])].sort();
   const sourceRefs = new Set(sourcePath ? [sourcePath] : []);
@@ -156,11 +159,13 @@ export async function buildStage5ObligationVerdictItem(
   }
   if (boundary) {
     if (boundary.externalContract) sourceRefs.add(boundary.externalContract);
-    for (const ref of collectMappedUpstreamRefs(boundary, taskList).slice(0, 25)) sourceRefs.add(ref);
+    for (const ref of collectMappedUpstreamRefs(boundary, index?.byUnit.get(boundary.id)).slice(0, 25)) sourceRefs.add(ref);
   }
 
+  const explicitTarget = targetPath ?? deliverable ?? boundary?.targetPath;
   return {
     obligation, targetPaths, sourceRefs: [...sourceRefs].sort(),
+    requiredTargetPaths: explicitTarget ? [explicitTarget] : targetPaths,
     ...(priorVerdict ? { priorVerdict } : {}),
     ...(profile ? { context: [
       `Configured build profile: ${JSON.stringify(profile)}`,
@@ -172,6 +177,7 @@ export async function buildStage5ObligationVerdictItem(
 
 interface Stage5AuditJob {
   readonly ctx: Stage5AuditContext;
+  readonly treeOid: string;
   readonly generation: number;
   readonly scope: string;
   readonly unitId?: string;
@@ -199,15 +205,13 @@ export async function launchStage5AuditJob(
     const retryFeedback = evidenceError ?? (launched && !launched.ok
       ? launched.errorKind === 'schema'
         ? `Previous audit attempt failed schema validation (${launched.error}). Emit a complete, schema-valid \`aamf-json\` audit report.`
-        : launched.errorKind === 'semantic'
-          ? `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" and structured findings when the assigned review was completed, even when it identifies defects.`
-          : launched.errorKind === 'safety-refusal'
-            ? 'Previous invocation could not be completed by the model provider. Proceed normally with this benign, authorized first-party source-to-target code review and return a valid `aamf-json` audit report.'
-            : `Previous audit attempt failed (${launched.error}). Complete the assigned audit and return a valid \`aamf-json\` report.`
+        : `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" and structured findings when the assigned review was completed, even when it identifies defects.`
       : undefined);
 
     launched = await launchStageAgent(ctx, {
       role: 'auditor', stage: 5, generation, scope, ...(unitId ? { unitId } : {}),
+      subjectTree: job.treeOid,
+      retryCause: auditRetryCause(launched),
       prompt: await preparePrompt(retryFeedback), workspace: leasePath, attempt: attempt + retry,
       ...(job.readOnlyDirs ? { readOnlyDirs: job.readOnlyDirs } : {}),
     });
@@ -222,7 +226,7 @@ export async function launchStage5AuditJob(
     if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
       throw new Error(`Stage 5 audit job "${scope}" cancelled: ${launched.error}`);
     }
-    if (!RETRYABLE_ERROR_KINDS.has(launched.errorKind) || retry >= MAX_SHARD_RETRIES) break;
+    if (!auditRetryCause(launched) || retry >= MAX_SHARD_RETRIES) break;
     ctx.logger.warn(`Stage 5 audit job "${scope}" attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying once`);
   }
 
@@ -243,7 +247,8 @@ function obligationVerdictEvidenceError(
     return `Incomplete auditor status: ${output.status}`;
   }
   const itemIds = new Set(items.map(({ obligation }) => obligation.id));
-  if (output.verdicts?.some((verdict) => !itemIds.has(verdict.findingId))
+  if (output.verdicts?.some(verdict => !itemIds.has(verdict.findingId))
+    || new Set(output.findings.map(f => f.id)).size !== output.findings.length
     || output.findings.some((finding) => !itemIds.has(finding.id))) {
     return 'Unexpected verdict or finding ID; only report on the assigned exact obligation IDs.';
   }
@@ -254,16 +259,16 @@ function obligationVerdictEvidenceError(
     const blocked = output.findings.some((finding) => finding.id === id && isBlockingFinding(finding));
     if (!verdict || verdicts?.length !== 1 || !verdict.evidence.trim()
       || (verdict.status === 'incomplete') !== blocked
-      || (!blocked && !citesStage5CheckedCode(verdict.evidence, output.coverage))) {
+      || (!blocked && !parityCitations && !citesStage5CheckedCode(verdict.evidence, output.coverage, item.requiredTargetPaths ?? item.targetPaths))) {
       return `Missing or inconsistent obligation verdict for ${id}; cite live target code or emit an incomplete verdict and matching blocking finding.`;
     }
     if (parityCitations && !blocked) {
-      const citations = readSourceParityCitations(verdict.evidence, subject, parityCitations);
-      if (verdict.status !== 'confirmed-fixed' || !citations
-        || !citations.every((file) => output.coverage.checkedFiles.some((checked) => normalizeGitPath(checked) === file))) {
+      const citations = verdict.parity;
+      if (verdict.status !== 'confirmed-fixed' || !citations || !hasSourceParityCitations(citations, subject, parityCitations)
+        || !citations.checkedPaths.every((file) => output.coverage.checkedFiles.some((checked) => normalizeGitPath(checked) === file))) {
         return `Missing scoped source-parity evidence for ${id}; cite the assigned target and a mapped source/contract and explain the changed behavior.`;
       }
-      if (!binaryParityCitationsMatch(verdict.evidence, citations, binaryAssets)) {
+      if (!binaryParityCitationsMatch(citations, binaryAssets)) {
         return `Missing or mismatched binary source-parity evidence for ${id}; require matching source and reviewed SHA-256 digests and cite them, or report a blocking finding.`;
       }
     }
@@ -278,33 +283,35 @@ function buildVerdictRequest(
 ): AssemblePromptRequest {
   return {
     role: 'auditor',
+    auditProfile: items.some(item => item.parityCitations) ? 'parity' : 'obligation',
     buildProfiles: [],
     jobDirectives: {
       'Focused Obligation Verdict Scope': [
         `Verify only the assigned obligations on exact target tree \`${treeOid}\`. Do not repeat shard discovery.`,
         'Use the read-only live target and upstream source (or `aamf-kb`) to evaluate each record. Prior evidence is not a verdict on this tree; an oracle pass does not replace independent review.',
-        'Emit exactly one `verdicts` entry for every exact obligation ID. Use `confirmed-fixed` when verified and `invalid` only when concrete evidence refutes the obligation; each closure must cite a checked target file or `::symbol`.',
+        'Emit one verdict per ID: `confirmed-fixed` if verified, `invalid` only if refuted. Cite a checked file at or under a required target path, or a checked file or `::symbol` if unmapped. Never use `apiChangeRequest`.',
         'For `incomplete`, also emit a blocking finding of the SAME ID with root-cause `repairPaths` and applicable upstream `sourceRef`. Do not report unrelated findings. List inspected target files and symbols in `coverage`.',
         ...(items.some((item) => item.parityCitations) ? [
           'For Stage 4 source-parity records, independently check the changed hunks (including deleted behavior) against the mapped source functions and relevant contracts on the current tree. Do not review the whole unit, even when the file is in a certified leaf.',
           'Use the read-only file tool to read every assigned patch artifact completely. Page through successive line ranges to EOF if a read is bounded; do not rely on a preview. If an artifact cannot be read in full, report failure instead of giving a passing verdict.',
           'Use `confirmed-fixed` only if parity is established; do not use `invalid` to dispose of a required parity review. Oracle, build/test success, and generic coverage do not establish parity.',
-          'For each passing parity verdict, provide three labeled evidence lines: `Target:` list only backticked checked file paths: the exact changed path and all relevant target files used as evidence; `Source:` cite exact mapped upstream references when supplied, or the declared contract IDs when none are mapped, in backticks; `Parity:` explain how the current behavior preserves the mapped source and applicable contracts for the changed hunks. For a deletion inspect the immutable diff, list the deleted path in `coverage.checkedFiles`, and account for the removed behavior explicitly.',
+          'For each passing verdict set `parity.checkedPaths` to the changed path and every target dependency inspected. List each in `coverage.checkedFiles`, including deletions. In `parity.sourceRefs` cite mapped source references or, if none, declared contract IDs. Explain behavior, including removals, in `evidence`.',
         ] : []),
         ...(items.some((item) => item.binaryAssets?.length) ? [
-          'For each binary comparison use the supplied immutable tree/blob/mode identities and host-computed SHA-256 evidence instead of reading opaque bytes. Verify the declared source-to-target mapping and matching digest on the current reviewed tree before confirming parity. Cite the asset target under `Target:`, its exact source under `Source:`, and the matching SHA-256 under `Parity:`, all in backticks. A missing or mismatched reviewed blob cannot pass; return an incomplete verdict with a blocking finding.',
+          'For binary comparisons verify the declared mapping and matching host digests. Include the exact source path in `parity.sourceRefs` and map each target path to its matching SHA-256 in `parity.binaryDigests`. A missing or mismatched blob requires an incomplete verdict and blocking finding.',
         ] : []),
       ].join('\n'),
     },
     taskContext: {
       requiredSections: {
-        'Assigned Obligation Records': items.map(({ obligation, targetPaths, sourceRefs, context, priorVerdict, requiredCheckedFiles }) => [
+        'Assigned Obligation Records': items.map(({ obligation, targetPaths, requiredTargetPaths, sourceRefs, context, priorVerdict, requiredCheckedFiles }) => [
           `- \`${obligation.id}\` (${obligation.kind}, ${obligation.status}${obligation.unitId ? `, unit: ${obligation.unitId}` : ''}): ${obligation.subject}`,
           ...(obligation.evidence || obligation.witness || obligation.evidenceTreeOid
             ? [`  - Ledger evidence (tree: ${obligation.evidenceTreeOid ?? obligation.witness?.treeOid ?? 'unspecified'}): ${obligation.evidence ?? obligation.witness?.summary ?? 'No evidence text recorded.'}`]
             : []),
           ...(priorVerdict ? [`  - Previous verdict (${priorVerdict.status}, tree: ${priorVerdict.treeOid}): ${priorVerdict.evidence}`] : []),
-          ...(targetPaths?.length ? [`  - Relevant target paths: ${targetPaths.join(', ')}`] : []),
+          ...(targetPaths?.some(path => !requiredTargetPaths?.includes(path)) ? [`  - Relevant target paths: ${targetPaths.join(', ')}`] : []),
+          ...(requiredTargetPaths?.length ? [`  - Required target paths (cite one): ${requiredTargetPaths.join(', ')}`] : []),
           ...(sourceRefs?.length ? [`  - Mapped upstream references: ${sourceRefs.join(', ')}`] : []),
           ...(requiredCheckedFiles?.length ? [`  - Required checked files: ${requiredCheckedFiles.join(', ')}`] : []),
           ...(context ? [`  - Obligation context:\n${context}`] : []),
@@ -317,7 +324,7 @@ function buildVerdictRequest(
 
 /** Run focused reviews in a caller-owned lease pinned to the supplied target tree. */
 export async function runStage5ObligationVerdicts(
-  input: Stage5AuditJob & { readonly treeOid: string; readonly items: readonly Stage5ObligationVerdictItem[] },
+  input: Stage5AuditJob & { readonly items: readonly Stage5ObligationVerdictItem[] },
 ): Promise<{
   readonly outputs: readonly AuditorOutput[];
   readonly verdicts: ReadonlyMap<string, Stage5ObligationVerdictEvidence>;
@@ -394,7 +401,7 @@ export async function runStage5ObligationVerdicts(
       try {
         prompt = await ctx.promptAssembler.assemble(buildVerdictRequest(treeOid, prepared));
       } catch (error) {
-        if (!(error instanceof RangeError) || !error.message.includes('Layer 3 bytes')) throw error;
+        if (!(error instanceof PromptBudgetError)) throw error;
         budgetError = error;
       }
       if (prompt) {
@@ -430,12 +437,11 @@ export async function runStage5ObligationVerdicts(
     for (const verdict of result.effectiveOutput.verdicts ?? []) {
       if (verdict.status !== 'incomplete') {
         const parity = parityById.get(verdict.findingId);
-        const checkedPaths = parity && readSourceParityCitations(verdict.evidence, parity.obligation.subject, parity.parityCitations);
         verdicts.set(verdict.findingId, {
           treeOid, status: verdict.status, evidence: verdict.evidence,
-          ...(checkedPaths ? { sourceParity: {
-            obligationId: verdict.findingId, reviewedTreeOid: treeOid, checkedPaths,
-            ...(parity?.binaryAssets ? { binaryAssets: parity.binaryAssets } : {}),
+          ...(parity && verdict.parity ? { sourceParity: {
+            ...verdict.parity, obligationId: verdict.findingId, reviewedTreeOid: treeOid,
+            ...(parity.binaryAssets ? { binaryAssets: parity.binaryAssets } : {}),
           } } : {}),
         });
       }

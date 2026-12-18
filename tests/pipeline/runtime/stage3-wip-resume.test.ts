@@ -65,7 +65,7 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
         symbolMetricsById: new Map(), fileCallAdjacency: new Map(), fileSccs: [] },
       fileSccs: [], obligations: [], moduleDocsDir: '', mcpUrl: '', close: async () => undefined,
     }) };
-    const runtime = new AamfRuntime(spec, { runId, enableTargetIndex: false, sourceIndexService, recipe: { id: 'wip-resume', description: 'Stage 3 resume', buildFlow: () => defineFlow<PipelineContext>('wip-resume', [
+    const runtime = new AamfRuntime(spec, { runId, sourceIndexService, recipe: { id: 'wip-resume', description: 'Stage 3 resume', buildFlow: () => defineFlow<PipelineContext>('wip-resume', [
       step<PipelineContext>({ id: STAGE_NODE_IDS.stage3, run: async ({ context }) => runStage3(context) }),
     ]) } });
 
@@ -85,7 +85,7 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
       ...wip.state, updatedAt: new Date().toISOString(),
     } });
     nextWriter.close();
-    const second = new AamfRuntime(spec, { runId, enableTargetIndex: false, sourceIndexService, recipe: {
+    const second = new AamfRuntime(spec, { runId, sourceIndexService, recipe: {
       id: 'wip-resume-2', description: 'Stage 3 resume again', buildFlow: () => defineFlow<PipelineContext>('wip-resume-2', [
         step<PipelineContext>({ id: STAGE_NODE_IDS.stage3, run: async ({ context }) => runStage3(context) }),
       ]),

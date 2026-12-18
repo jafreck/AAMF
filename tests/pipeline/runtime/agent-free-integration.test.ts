@@ -1,4 +1,4 @@
-import { createMemoryMigrationHarness, takeBlockedNativeCalls, targetMcp } from '../../helpers/memory-migration-harness.js';
+import { createMemoryMigrationHarness, takeBlockedNativeCalls } from '../../helpers/memory-migration-harness.js';
 import { execFileSync } from 'node:child_process';
 import { Socket } from 'node:net';
 import { readFile } from 'node:fs/promises';
@@ -66,10 +66,11 @@ describe('agent-free production migration', () => {
     expect(h.script.agentCalls.map(call => call.dispatch?.stage)).not.toContain(2);
     const implementer = h.script.agentCalls.find(call => call.role === 'implementer');
     expect(implementer).toMatchObject({ taskId: expect.any(String), mcpServers: {
-      'aamf-kb': { url: sourceMcp }, 'aamf-kb-target': { url: targetMcp },
+      'aamf-kb': { url: sourceMcp },
     } });
     const trace = h.script.trace.events.map(event => event.kind);
-    expect(trace).toEqual(expect.arrayContaining(['agent.edit', 'process.result', 'target.index.update', 'target.index.close', 'worktree.release']));
+    expect(Object.keys(implementer!.mcpServers!)).toEqual(['aamf-kb']);
+    expect(trace).toEqual(expect.arrayContaining(['agent.edit', 'process.result', 'source.close', 'worktree.release']));
     h.assertComplete();
   });
 
@@ -97,12 +98,7 @@ describe('agent-free production migration', () => {
         coverage: { checkedFiles: [h.targetFile, h.testFile], checkedSymbols: ['increment'] }, findings: [],
       } };
     }, 2);
-    h.script.agent('auditor', { stage: 3, scope: 'unit-audit:core' }, () => ({
-      output: {
-        status: 'completed', summary: 'Unit reviewed', outputFiles: [],
-        coverage: { checkedFiles: [h.targetFile, h.testFile], checkedSymbols: ['increment'] }, findings: [],
-      },
-    }));
+    h.audit(3, 1, { scope: 'unit-audit:core' });
     await expect(h.runtime().run({ until: 'unit:core' })).resolves.toMatchObject({ status: 'stopped' });
     expect(reviewed).toHaveLength(2);
     expect(reviewed[0]).toBe(reviewed[1]);
@@ -149,6 +145,27 @@ describe('agent-free production migration', () => {
     expect(h.script.agentCalls.filter(call => call.role === 'implementer')).toHaveLength(1);
     expect(h.read(ledger => ledger.listGateResults().flatMap(gate => gate.findings))).not.toContainEqual(
       expect.objectContaining({ category: 'audit-error' }),
+    );
+    h.assertComplete();
+  });
+
+  it.each(['task-audit', 'unit-audit:core'])('requires assigned files even in a small %s with checked symbols', async scope => {
+    const h = await setup('typescript', 'every-task');
+    h.architect();
+    h.implement();
+    if (scope !== 'task-audit') h.audit(3, 1, { scope: 'task-audit' });
+    h.script.agent('auditor', { stage: 3, scope }, ({ request }) => {
+      expect(request.prompt.combinedPrompt).toContain('Coverage');
+      return { output: {
+        status: 'completed', summary: 'Checked only a symbol', outputFiles: [],
+        coverage: { checkedFiles: [], checkedSymbols: ['increment'] }, findings: [],
+      } };
+    }, scope === 'task-audit' ? 1 : 2);
+    const run = h.runtime().run({ until: 'unit:core' });
+    if (scope === 'task-audit') await expect(run).rejects.toThrow(/task-audit/);
+    else expect((await run).stage3?.certifiedUnits[0]?.status).toBe('provisional');
+    expect(h.read(ledger => ledger.listGateResults().flatMap(gate => gate.findings))).toContainEqual(
+      expect.objectContaining({ category: 'semantic-audit-incomplete-coverage' }),
     );
     h.assertComplete();
   });

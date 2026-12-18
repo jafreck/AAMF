@@ -11,7 +11,7 @@ import {
   type UnitRebaseVerifyContext,
   type UnitRebaseVerifyResult,
 } from '../../../workspace/index.js';
-import { bestEffortCleanup, bestEffortObservability } from '../../../util/error-policy.js';
+import { bestEffortCleanup } from '../../../util/error-policy.js';
 import { runUnitDeterministicGates } from './certification.js';
 import { deferredTaskAuditPaths, uncoveredDeferredAuditPaths } from './deferred-audit.js';
 import { prepareVerificationTree, verificationLockfileCommand } from '../../../verification/workspace/prepare.js';
@@ -157,6 +157,7 @@ export async function publishCertifiedUnit(
             },
           });
           const resolved = await new UnitRepairEngine(ctx).launch({
+            subjectTree: rebaseCtx.treeOid,
             unitId: unit.id,
             generation,
             prompt,
@@ -217,18 +218,6 @@ export async function publishCertifiedUnit(
   const unitLease = getUnitLease();
   if (ctx.languagePack.cacheSeed && ctx.cacheKey && unitLease?.cacheDir) {
     await ctx.worktreePool.promoteSeed(unitLease.cacheDir, ctx.cacheKey, ctx.languagePack.cacheSeed);
-  }
-
-  if (ctx.targetIndex) {
-    const changed = [
-      ...publish.receipt.authoredDelta.added,
-      ...publish.receipt.authoredDelta.modified,
-    ];
-    void bestEffortObservability(
-      `schedule target index update for unit ${unit.id}`,
-      () => ctx.targetIndex!.scheduleUpdate({ generation, commitOid: publish.commitOid, changedFiles: changed }),
-      ctx.logger,
-    );
   }
 
   ctx.logger.info(

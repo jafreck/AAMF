@@ -210,6 +210,7 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
       },
       languagePack: {
         id: 'rust',
+        unitRootBarrels: [],
         manifestNames: ['Cargo.toml'],
         manifestExtensions: [],
         excludePatterns: [],
@@ -645,7 +646,6 @@ describe('unified run() and resume() lifecycle parity', () => {
 
     const runtime = new AamfRuntime(fx.spec, {
       runId: 'run-partial-1',
-      enableTargetIndex: false,
       sourceIndexService: fx.sourceIndexService,
       recipe,
     });
@@ -717,7 +717,6 @@ describe('unified run() and resume() lifecycle parity', () => {
     mode = 'fail';
     const rtRunFail = new AamfRuntime(fx.spec, {
       runId: 'run-parity-1',
-      enableTargetIndex: false,
       sourceIndexService: fx.sourceIndexService,
       recipe: makeRecipe('parity-1'),
     });
@@ -737,7 +736,6 @@ describe('unified run() and resume() lifecycle parity', () => {
     mode = 'fail';
     const rtResumeFail = new AamfRuntime(fx.spec, {
       runId: 'run-parity-1',
-      enableTargetIndex: false,
       sourceIndexService: fx.sourceIndexService,
       recipe: makeRecipe('parity-2'),
     });
@@ -758,7 +756,6 @@ describe('unified run() and resume() lifecycle parity', () => {
     acRun.abort();
     const rtRunCancel = new AamfRuntime(fx.spec, {
       runId: 'run-parity-1',
-      enableTargetIndex: false,
       sourceIndexService: fx.sourceIndexService,
       recipe: makeRecipe('parity-3'),
     });
@@ -779,7 +776,6 @@ describe('unified run() and resume() lifecycle parity', () => {
     acResume.abort();
     const rtResumeCancel = new AamfRuntime(fx.spec, {
       runId: 'run-parity-1',
-      enableTargetIndex: false,
       sourceIndexService: fx.sourceIndexService,
       recipe: makeRecipe('parity-4'),
     });

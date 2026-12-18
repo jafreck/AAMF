@@ -8,7 +8,6 @@ import {
 import type { ObservabilityReport } from '../../observability/index.js';
 import {
   AssuranceLevelSchema,
-  FrozenPlanSchema,
   ObligationRecordSchema,
   SafePointRecordSchema,
   UnitCertificateSchema,
@@ -16,6 +15,7 @@ import {
   type FrozenPlan,
   type UnitCertificate,
 } from '../../spec/index.js';
+import type { Stage2Checkpoint } from '../../workspace/index.js';
 import type { PreflightReport } from './preflight.js';
 
 export type StopBoundary =
@@ -103,20 +103,8 @@ export interface Stage1Output {
   readonly unitCount: number;
 }
 
-export const Stage2OutputSchema = z.object({
-  safePointCommit: z.string().min(1),
-  safePointTree: z.string().min(1),
-  plan: FrozenPlanSchema,
-  cacheKey: z.string().min(1).optional(),
-  cacheSeedPromoted: z.boolean(),
-}).strict();
-
-export interface Stage2Output {
-  readonly safePointCommit: string;
-  readonly safePointTree: string;
+export interface Stage2Output extends Omit<Stage2Checkpoint, 'planId' | 'planHash'> {
   readonly plan: FrozenPlan;
-  readonly cacheKey?: string;
-  readonly cacheSeedPromoted: boolean;
 }
 
 export const Stage3OutputSchema = z.object({
@@ -203,7 +191,10 @@ export const ObservabilityReportSchema: z.ZodType<ObservabilityReport> = z.objec
     cachedTokens: z.number(),
     cacheWriteTokens: z.number(),
     outputTokens: z.number(),
-    cacheHitRate: z.number(),
+    providerCache: z.object({
+      readReceipts: z.number(), inputTokens: z.number(), readTokens: z.number(), readFraction: z.number().nullable(),
+      readWriteReceipts: z.number(), freshInputTokens: z.number(), cacheWriteCostUsd: z.number(),
+    }),
     totalInvocations: z.number(),
     byRole: z.record(z.string(), CostBreakdownSchema),
     byStage: z.record(z.string(), CostBreakdownSchema),

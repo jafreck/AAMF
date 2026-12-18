@@ -38,7 +38,22 @@ export function readCostRollup(db: DatabaseSync, breakdowns = true): CostSummary
     FROM invocations i, json_each(i.usage_by_model_json) j
   ) SELECT key, ${costTotals} FROM contributions GROUP BY key ORDER BY MIN(seq)`).all()
     .map(row => [String(row['key']), cost(row)])) : {};
-  return { ...cost(total), costBasis: 'estimated', usageCoverage, byStage: by('stage'), byRole: breakdowns ? by('role') : {}, byModel };
+  const cache = db.prepare(`WITH covered AS (
+    SELECT input_tokens, cached_tokens, cache_write_tokens, measurement_json ->> '$.counters.write' AS writes,
+      measurement_json ->> '$.cacheWriteCostUsd' AS write_cost
+    FROM invocations WHERE status <> 'pending' AND usage_status = 'complete'
+      AND dispatch_json ->> '$.backend' IN ('copilot','claude-code')
+      AND measurement_json ->> '$.counters.input' AND measurement_json ->> '$.counters.read'
+  ) SELECT COUNT(*) AS reads, TOTAL(input_tokens) AS input, TOTAL(cached_tokens) AS cached,
+    COUNT(*) FILTER (WHERE writes) AS writes,
+    TOTAL(input_tokens - cached_tokens - COALESCE(cache_write_tokens, 0)) FILTER (WHERE writes) AS fresh,
+    TOTAL(write_cost) FILTER (WHERE writes) AS write_cost FROM covered`).get()!;
+  const providerCache = {
+    readReceipts: num(cache['reads']), inputTokens: num(cache['input']), readTokens: num(cache['cached']),
+    readFraction: num(cache['input']) ? num(cache['cached']) / num(cache['input']) : null,
+    readWriteReceipts: num(cache['writes']), freshInputTokens: num(cache['fresh']), cacheWriteCostUsd: num(cache['write_cost']),
+  };
+  return { ...cost(total), costBasis: 'estimated', usageCoverage, providerCache, byStage: by('stage'), byRole: breakdowns ? by('role') : {}, byModel };
 }
 
 export function readOpenObligations(db: DatabaseSync) {

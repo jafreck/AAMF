@@ -2,7 +2,6 @@ export interface TargetContextSection {
   readonly path: string;
   readonly firstLine: number;
   readonly lines: readonly string[];
-  readonly kind: 'source' | 'indexed signature';
 }
 
 const omitted = '\n\n[Additional target context omitted.]';
@@ -14,8 +13,8 @@ export function renderTargetContext(treeOid: string, sections: Iterable<TargetCo
   let truncated = false;
   for (const section of sections) {
     if (!section.lines.length) continue;
-    const header = `\n\n${JSON.stringify(section.path)}:${section.firstLine} (${section.kind})`;
-    const rows = section.lines.map((line, i) => section.kind === 'source' ? `\n    ${section.firstLine + i}: ${line}` : `\n    ${line}`);
+    const header = `\n\n${JSON.stringify(section.path)}:${section.firstLine} (source)`;
+    const rows = section.lines.map((line, i) => `\n    ${section.firstLine + i}: ${line}`);
     const before = output.length;
     for (const row of rows) {
       const next = output.length === before ? header + row : row;

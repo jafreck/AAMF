@@ -185,15 +185,11 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(assembled.systemPrefix).toContain('Prefer iterative decoding over recursion');
   });
 
-  it('caches Layer 1 and Layer 2 by (role, unitId) and supports pre-registration, invalidation, and Layer 3 truncation', async () => {
-    const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes: 512 });
-
-    const preRegistered = assembler.registerUnitPrefix('core', {
-      architecture: 'Pre-registered core architecture',
-      patternsMd: 'Shared patterns',
+  it('shares conventions across units without letting an explicit scope mutate later requests', async () => {
+    const assembler = new PromptAssembler(makeSpec(), {
+      maxDynamicBytes: 512,
+      unitPrefixFor: architecture => ({ architecture, patternsMd: 'Shared patterns', charterMd: 'Shared charter' }),
     });
-
-    // Omitting `unit` reuses pre-registered Layer 2
     const p1 = await assembler.assemble({
       role: 'implementer',
       unitId: 'core',
@@ -203,27 +199,25 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
         },
       },
     });
-    expect(p1.unitPrefix).toBe(preRegistered.text);
-    expect(p1.layer2Sha256).toBe(preRegistered.sha256);
-    expect(Buffer.byteLength(p1.dynamicSuffix, 'utf-8')).toBeLessThanOrEqual(512);
+    expect(Buffer.byteLength(p1.unitPrefix + p1.dynamicSuffix)).toBeLessThanOrEqual(512);
     expect(p1.dynamicSuffix).toContain('truncated to stay within Layer 3 dynamic budget');
-    expect(assembler.getCacheStats()).toEqual({ layer1Entries: 1, layer2Entries: 1 });
+    const other = await assembler.assemble({ role: 'implementer', unitId: 'other' });
+    const shared = p1.unitPrefix.split('## Unit Architecture')[0]!;
+    expect(shared).toContain('Shared patterns');
+    expect(shared).toContain('Shared charter');
+    expect(other.unitPrefix.startsWith(shared)).toBe(true);
+    await assembler.assemble({ role: 'auditor', unitId: 'core', unit: { architecture: 'previous tree' } });
+    const resumed = await assembler.assemble({ role: 'auditor', unitId: 'core' });
+    expect(resumed.unitPrefix).toBe(p1.unitPrefix);
+  });
 
-    // Re-registering updated unit charter invalidates per-role Layer 2 cache immediately
-    const updated = assembler.registerUnitPrefix('core', {
-      architecture: 'Pre-registered core architecture',
-      charterMd: 'Updated charter: expose weak handle accessor.',
-      patternsMd: 'Shared patterns',
-    });
-    const p2 = await assembler.assemble({ role: 'implementer', unitId: 'core' });
-    expect(p2.unitPrefix).toBe(updated.text);
-    expect(p2.unitPrefix).toContain('expose weak handle accessor');
-
-    assembler.invalidateUnit('core');
-    expect(assembler.getCacheStats()).toEqual({ layer1Entries: 1, layer2Entries: 0 });
-
-    assembler.clearCache();
-    expect(assembler.getCacheStats()).toEqual({ layer1Entries: 0, layer2Entries: 0 });
+  it('never drops required IDs or emits a truncation marker larger than the budget', async () => {
+    const assembler = new PromptAssembler(makeSpec(), { maxDynamicBytes: 20 });
+    const prompt = await assembler.assemble({ role: 'auditor', buildProfiles: [], taskContext: { extraSections: { notes: 'a'.repeat(100) } } });
+    expect(Buffer.byteLength(prompt.dynamicSuffix)).toBeLessThanOrEqual(20);
+    await expect(assembler.assemble({ role: 'auditor', buildProfiles: [], taskContext: {
+      requiredSections: { queue: '界'.repeat(30) },
+    } })).rejects.toThrow('Prompt assignment requires');
   });
 
   it('reserves UTF-8 byte budget for diagnosticPack so huge inventories never truncate diagnostics', async () => {
@@ -271,7 +265,7 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
         sourceCoverage: [{ filePath: 'src/crc.c', startLine: 1, endLine: 400, status: 'inline' }],
         sourceFiles: [{ filePath: 'src/crc.c', content: `int crc(void);\n${largeText}` }],
         obligations: [{ id: 'audit-obligation-42', kind: 'audit-debt', status: 'open', subject: 'Handle empty input' }],
-        extraSections: { 'Leaf Wiring Policy': 'Leave the root barrel unmodified.' },
+        requiredSections: { 'Leaf Wiring Policy': 'Leave the root barrel unmodified.' },
       },
       implementerRetryDiff: `+fn crc() {}\n${largeText}`,
       diagnosticPack: { attempt: 1, reason: 'Checksum test failed', commandOutput: largeText },
@@ -283,11 +277,11 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(dynamicSuffix).toContain('crates/core/src/crc.rs');
     expect(dynamicSuffix).toContain('audit-obligation-42');
     expect(dynamicSuffix).toContain('Leave the root barrel unmodified.');
-    expect(dynamicSuffix).toContain('1-400: inline');
+    expect(dynamicSuffix).toContain('1-400: retrieval-required');
     expect(dynamicSuffix).toContain('+fn crc() {}');
     expect(dynamicSuffix).toContain('Checksum test failed');
-    expect(dynamicSuffix).toContain('int crc(void);');
-    expect(dynamicSuffix.match(/truncated to stay within Layer 3 dynamic budget/g)).toHaveLength(3);
+    expect(dynamicSuffix).not.toContain('int crc(void);');
+    expect(dynamicSuffix.match(/truncated to stay within Layer 3 dynamic budget/g)).toHaveLength(2);
   });
 
   it('keeps a complete compact 1,500-chunk assignment ahead of optional source and diagnostics', async () => {
@@ -324,25 +318,24 @@ describe('PromptAssembler (3-layer prefix-cache-first)', () => {
     expect(result.dynamicSuffix).toContain('important diagnostic');
   });
 
-  it('includes crossUnitContracts in Layer 2 prefix and invalidates cache when updated', async () => {
+  it('binds the Layer 2 digest to the supplied seam contracts', async () => {
     const assembler = new PromptAssembler(makeSpec());
-    const first = assembler.registerUnitPrefix('alpha', {
+    const first = {
       architecture: 'Unit alpha',
       crossUnitContracts: '### Explicit Cross-Unit Cycle Breaks\n- `alpha` <-> `beta`: Callback trait seam',
       patternsMd: '# Patterns',
-    });
-    const prompt1 = await assembler.assemble({ role: 'implementer', unitId: 'alpha' });
+    };
+    const prompt1 = await assembler.assemble({ role: 'implementer', unit: first });
     expect(prompt1.unitPrefix).toContain('## Cross-Unit Seam & Cycle-Break Contracts');
     expect(prompt1.unitPrefix).toContain('Callback trait seam');
-    expect(prompt1.layer2Sha256).toBe(first.sha256);
 
-    const updated = assembler.registerUnitPrefix('alpha', {
+    const updated = {
       architecture: 'Unit alpha',
       crossUnitContracts: '### Explicit Cross-Unit Cycle Breaks\n- `alpha` <-> `beta`: Updated trait seam v2',
       patternsMd: '# Patterns',
-    });
-    expect(updated.sha256).not.toBe(first.sha256);
-    const prompt2 = await assembler.assemble({ role: 'implementer', unitId: 'alpha' });
+    };
+    const prompt2 = await assembler.assemble({ role: 'implementer', unit: updated });
+    expect(prompt2.layer2Sha256).not.toBe(prompt1.layer2Sha256);
     expect(prompt2.unitPrefix).toContain('Updated trait seam v2');
   });
 

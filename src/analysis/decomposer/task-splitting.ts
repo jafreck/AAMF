@@ -6,11 +6,11 @@
  */
 
 import {
-  clusterSymbols,
   findStronglyConnectedComponents,
   type SymbolRow,
 } from '@jafreck/lore';
-import type { LoreDatabase, SourceGraphSnapshot } from '../source-index.js';
+import type { SourceGraphSnapshot } from '../source-index.js';
+import { buildDirectedFileCallGraph } from '../structural-hints.js';
 import {
   DEFAULT_MAX_FILES_PER_TASK,
   SCC_SMALL_CLUSTER_MERGE_FLOOR,
@@ -31,20 +31,6 @@ import {
   type ProposedUnit,
   type WorkingTask,
 } from './types.js';
-
-function buildFileCallWeights(graph: SourceGraphSnapshot): Map<string, Map<string, number>> {
-  const weights = new Map<string, Map<string, number>>();
-  for (const e of graph.callEdges) {
-    if (e.callee_id === null || !e.callee_file_path || e.caller_file_path === e.callee_file_path) continue;
-    let inner = weights.get(e.caller_file_path);
-    if (!inner) {
-      inner = new Map<string, number>();
-      weights.set(e.caller_file_path, inner);
-    }
-    inner.set(e.callee_file_path, (inner.get(e.callee_file_path) ?? 0) + 1);
-  }
-  return weights;
-}
 
 function clusterPairWeight(
   fromFiles: readonly string[],
@@ -185,7 +171,7 @@ export function computeOversizedUnitSccs(
   maxFilesPerTask: number = DEFAULT_MAX_FILES_PER_TASK,
   excludedFiles?: ReadonlySet<string>,
 ): OversizedSccCutResult {
-  const fileWeights = buildFileCallWeights(graph);
+  const fileWeights = (graph.fileGraph ?? buildDirectedFileCallGraph(graph)).outWeights;
   const cutsByUnit = new Map<string, OversizedSccCut[]>();
   const allCuts: OversizedSccCut[] = [];
   const softTargetLines = Math.floor(maxLines * 0.55);
@@ -375,12 +361,9 @@ export function defaultTargetPath(
   ext: string,
   usesSrc: boolean,
   fileMappings: Readonly<Record<string, string>>,
-  skeletonFiles: readonly string[],
 ): string {
   if (fileMappings[sourceFile]) return norm(fileMappings[sourceFile]!);
   const stem = stemOf(sourceFile);
-  const matched = skeletonFiles.find((f) => stemOf(f) === stem);
-  if (matched) return norm(matched);
   const base = norm(unit.targetPath).replace(/\/+$/, '');
   return norm(`${usesSrc ? `${base}/src` : base}/${stem}${ext}`);
 }
@@ -430,77 +413,41 @@ export function clusterRemainingFiles(
   ext: string,
   usesSrc: boolean,
   fileMappings: Readonly<Record<string, string>>,
-  skeletonFiles: readonly string[],
-  db?: LoreDatabase,
 ): DraftChunk[] {
   if (files.length === 0) return [];
-  const fileSet = new Set(files);
-  const assigned = new Set<string>();
   const groups: string[][] = [];
-
-  if (db) {
-    for (const cluster of clusterSymbols(db, {
-      maxLinesPerCluster: maxLines,
-      minClusterLines: minLines,
-      branch: graph.branch || undefined,
-    })) {
-      const cf = [
-        ...new Set(
-          cluster.fileIds
-            .map((id) => graph.pathByFileId.get(id))
-            .filter((p): p is string => p !== undefined && fileSet.has(p) && !assigned.has(p)),
-        ),
-      ].sort(cmp);
-      if (cf.length === 0) continue;
-      for (const f of cf) assigned.add(f);
-      groups.push(cf);
-    }
+  const left = [...files].sort(cmp);
+  const leftSet = new Set(left);
+  const adj = new Map<string, string[]>(
+    left.map((f) => [f, (graph.fileCallAdjacency.get(f) ?? []).filter((n) => leftSet.has(n))]),
+  );
+  const inScc = new Set<string>();
+  const atoms: string[][] = [];
+  for (const scc of findStronglyConnectedComponents(left, adj, { includeSelfLoops: false })) {
+    const sorted = [...scc].sort(cmp);
+    for (const f of sorted) inScc.add(f);
+    atoms.push(sorted);
   }
+  for (const f of left) if (!inScc.has(f)) atoms.push([f]);
+  atoms.sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
 
-  const left = files.filter((f) => !assigned.has(f)).sort(cmp);
-  if (left.length > 0) {
-    const leftSet = new Set(left);
-    const adj = new Map<string, string[]>(
-      left.map((f) => [f, (graph.fileCallAdjacency.get(f) ?? []).filter((n) => leftSet.has(n))]),
-    );
-    const inScc = new Set<string>();
-    const atoms: string[][] = [];
-    for (const scc of findStronglyConnectedComponents(left, adj, { includeSelfLoops: false })) {
-      const sorted = [...scc].sort(cmp);
-      for (const f of sorted) inScc.add(f);
-      atoms.push(sorted);
+  const linesOf = (fs: readonly string[]) => estimateLines(fs.flatMap((f) => graph.symbolsByFile.get(f) ?? []));
+  for (const atom of atoms) {
+    const last = groups.at(-1);
+    const linked = last && atom.some(f => last.some(lf => adj.get(f)?.includes(lf) || adj.get(lf)?.includes(f)));
+    if (last && linked && linesOf(atom) < minLines && linesOf([...last, ...atom]) <= maxLines) {
+      last.push(...atom);
+      last.sort(cmp);
+    } else {
+      groups.push([...atom]);
     }
-    for (const f of left) if (!inScc.has(f)) atoms.push([f]);
-    atoms.sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
-
-    const linesOf = (fs: readonly string[]) => estimateLines(fs.flatMap((f) => graph.symbolsByFile.get(f) ?? []));
-    const packed: string[][] = [];
-    for (const atom of atoms) {
-      const last = packed[packed.length - 1];
-      const linked =
-        last !== undefined
-        && atom.some((f) =>
-          last.some(
-            (lf) =>
-              (graph.fileCallAdjacency.get(f)?.includes(lf) ?? false)
-              || (graph.fileCallAdjacency.get(lf)?.includes(f) ?? false),
-          ),
-        );
-      if (last && linked && linesOf(atom) < minLines && linesOf([...last, ...atom]) <= maxLines) {
-        last.push(...atom);
-        last.sort(cmp);
-      } else {
-        packed.push([...atom]);
-      }
-    }
-    groups.push(...packed);
   }
 
   return groups.map((fs) => {
     const sorted = [...fs].sort(cmp);
     const symbols = sorted.flatMap((f) => graph.symbolsByFile.get(f) ?? []);
     const ownedPaths = [
-      ...new Set(sorted.map((f) => defaultTargetPath(unit, f, ext, usesSrc, fileMappings, skeletonFiles))),
+      ...new Set(sorted.map((f) => defaultTargetPath(unit, f, ext, usesSrc, fileMappings))),
     ].sort(cmp);
     const label = sorted.length === 1 ? stemOf(sorted[0]!) : `${stemOf(sorted[0]!)} (+${sorted.length - 1})`;
     return {

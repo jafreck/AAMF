@@ -3,13 +3,14 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
+import { AgentLauncher } from '../../../src/agents/launcher.js';
 import type { Stage3WorkerPool } from '../../../src/pipeline/stages/stage3/ready-units.js';
 import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { MergeQueue } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { FakeWorktreePool } from '../../helpers/fake-git-workspace.js';
 import { makeApiEvolutionFixtureAudit } from '../../helpers/source-parity-fixtures.js';
-import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { MockAdapter, awaitBarrier, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-scheduling-and-leases');
 
@@ -18,6 +19,86 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Leases', () => {
+  it.for(['throw', 'abort'] as const)('drains active audit readers before releasing their checkout and evicts queued shards on %s', async (stop, { onTestFinished }) => {
+    const root = await makeTempDir(`audit-drain-${stop}`);
+    const source = join(root, 'source');
+    await writeTargetFile(source, 'src/core.c', 'int core_fn(void) { return 1; }\n');
+    const spec = parseMigrationSpec({
+      projectName: 'audit-drain',
+      source: { path: source, language: 'c' },
+      target: {
+        outputPath: join(root, 'target'), language: 'rust',
+        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+      },
+      agents: { runtime: 'replay', concurrency: 2 },
+      pipeline: { stateDir: join(root, 'state') },
+      verification: { sampleRate: 0 },
+    });
+    const controller = new AbortController();
+    const bothStarted = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const readers: string[] = [];
+    const launch = Object.getOwnPropertyDescriptor(AgentLauncher.prototype, 'launch')!.value as AgentLauncher['launch'];
+    const spy = vi.spyOn(AgentLauncher.prototype, 'launch').mockImplementation(async function (this: AgentLauncher, req) {
+      if (!req.scope?.startsWith('unit-audit:core:shard-')) return launch.call(this, req);
+      readers.push(req.cwd);
+      if (readers.length === 1) {
+        await awaitBarrier(bothStarted.promise, 'two active readers');
+        if (stop === 'abort') controller.abort();
+        throw new Error('reader failed');
+      }
+      req.signal?.addEventListener('abort', () => cancelled.resolve(), { once: true });
+      bothStarted.resolve();
+      await finish.promise;
+      events.push('drained');
+      throw new Error('late reader failed');
+    });
+    onTestFinished(() => spy.mockRestore());
+    const rt = new AamfRuntime(spec, {
+      ...fakeWs.runtimeOptions,
+      createWorktreePool: opts => {
+        const pool = fakeWs.createWorktreePool(opts);
+        const acquire = pool.acquire.bind(pool);
+        pool.acquire = async (...args) => {
+          const lease = await acquire(...args);
+          return { ...lease, release: async () => {
+            if (readers.includes(lease.path)) events.push('released');
+            await lease.release();
+          } };
+        };
+        return pool;
+      },
+      runId: `audit-drain-${stop}`,
+      backend: new MockAdapter(),
+      sourceIndexService: createFakeSourceIndex(source, [{ path: 'src/core.c', symbol: 'core_fn' }]),
+      sandbox: createMockSandbox(async req => {
+        if (req.role === 'architect') return {
+          status: 'completed', summary: 'large unit', outputFiles: [], patterns: '# Patterns', boundaryContracts: [], risks: [],
+          units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
+        };
+        if (req.role === 'implementer') {
+          const paths = ['a', 'b', 'c'].map(name => `crates/core/src/${name}.rs`);
+          for (const path of paths) await writeTargetFile(req.cwd, path, `pub fn f() {}\n${'// pad\n'.repeat(4200)}`);
+          return implDone(req.taskId!, paths, 'authored three shards');
+        }
+        return passingTaskAudit;
+      }),
+    });
+    const run = rt.run({ until: 'unit:core', signal: controller.signal });
+    try {
+      await awaitBarrier(Promise.race([cancelled.promise, run]), 'audit sibling cancellation');
+      expect(events).toEqual([]);
+    } finally {
+      finish.resolve();
+      await expect(run).rejects.toThrow(stop === 'throw' ? /reader failed/ : /abort|cancel/i);
+    }
+    expect(readers).toHaveLength(2);
+    expect(new Set(readers).size).toBe(1);
+    expect(events).toEqual(['drained', 'released']);
+  });
+
   it.concurrent('bounds Stage 3 task admission and activeWorkers globally to agents.concurrency across concurrent wide units', async () => {
     const root = await makeTempDir('stage3-global-worker-limit');
     const sourceDir = join(root, 'source');

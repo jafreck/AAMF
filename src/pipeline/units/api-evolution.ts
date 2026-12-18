@@ -201,6 +201,7 @@ export class ApiEvolutionCoordinator {
 
             const launched = await launchStageAgent(this.ctx, {
               role: 'resolver',
+              subjectTree: candidateTreeOid,
               stage: 3,
               generation,
               prompt,
@@ -212,6 +213,7 @@ export class ApiEvolutionCoordinator {
 
             if (!launched.ok) {
               lastErr = launched.error;
+              await this.ctx.gitRepo.materializeTreeToDir(candidateTreeOid, lease.path);
               continue;
             }
 
@@ -351,7 +353,6 @@ export class ApiEvolutionCoordinator {
             };
 
             for (let round = 1; round <= this.maxMaintainerRounds; round++) {
-              const preCoEvoTree = candidateTreeOid;
               const coPrompt = await this.ctx.promptAssembler.assemble({
                 role: 'resolver',
                 resolverProfile: 'maintainer',
@@ -374,6 +375,7 @@ export class ApiEvolutionCoordinator {
 
               const coLaunched = await launchStageAgent(this.ctx, {
                 role: 'resolver',
+                subjectTree: candidateTreeOid,
                 stage: 3,
                 generation,
                 prompt: coPrompt,
@@ -385,6 +387,7 @@ export class ApiEvolutionCoordinator {
 
               if (!coLaunched.ok) {
                 coEvoErr = coLaunched.error;
+                await this.ctx.gitRepo.materializeTreeToDir(candidateTreeOid, lease.path);
                 continue;
               }
 
@@ -394,19 +397,10 @@ export class ApiEvolutionCoordinator {
                 lockfiles: { ownedPaths: ownedUnitPaths, expectedPaths: ownedUnitPaths },
               });
 
-              // Check whether targetUnit itself changed during co-evolution; if so, re-verify
-              // ALL activeDependents (not only brokenDependents) so initially-passing dependents
-              // cannot silently break!
-              const coDiffs = await this.ctx.gitRepo.diffTrees(preCoEvoTree, candidateTreeOid);
-              const normTarget = targetUnit.targetPath.replaceAll('\\', '/').replace(/\/+$/, '');
-              const targetUnitChanged = coDiffs.some(
-                (d) => d.path === normTarget || d.path.startsWith(`${normTarget}/`),
+              // A regression introduced in a previous round can persist even when this round only edits a caller.
+              const { failures, results: coEvoResults } = await verifyCoEvolvedUnits(
+                [targetUnit, ...activeDependents], candidate, candidateTreeOid,
               );
-              const unitsToVerify = targetUnitChanged
-                ? [targetUnit, ...activeDependents]
-                : [targetUnit, ...brokenDependents];
-
-              const { failures, results: coEvoResults } = await verifyCoEvolvedUnits(unitsToVerify, candidate, candidateTreeOid);
               const wipCheck = wipDependents.length > 0
                 ? await verifyWipDependents(
                   this.ctx,

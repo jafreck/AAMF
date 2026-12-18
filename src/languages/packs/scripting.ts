@@ -9,6 +9,7 @@ import { mergePythonBarrelWiring } from '../wiring/python-barrel.js';
 import { mergeJsManifestWiring } from '../wiring/manifest-hooks.js';
 
 const jsSyntax = {
+  e2eTestGlobs: ['**/*.{test,spec}.{js,jsx,mjs,cjs,ts,tsx}', '**/{tests,__tests__}/**/*.{js,jsx,mjs,cjs,ts,tsx}'],
   sourceDirectiveAnalyzer: javascriptSourceDirectives,
   testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
   manifestFormats: [packageJsonManifest],
@@ -21,6 +22,7 @@ const jsSyntax = {
 export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'go',
+    e2eTestGlobs: ['**/*_test.go'],
     scaffold: scaffoldGo,
     testOutputs: [goTestOutput],
     defaultTestRunner: 'go',
@@ -35,7 +37,6 @@ export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: [],
     scipIndexers: ['scip-go'],
     gitignoreSection: `# Go build output
 /bin/
@@ -92,7 +93,6 @@ coverage.html`,
     unitRootBarrels: ['index.ts', 'src/index.ts'],
     excludedDirs: ['node_modules', '.next', '.nuxt', '.turbo', '.parcel-cache', '.svelte-kit', '.angular'],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['node_modules/**', 'dist/**', 'build/**'],
     requiresExplicitBarrelIntegration: true,
     dropLeafWiringModules: true,
     scipIndexers: ['scip-typescript'],
@@ -154,7 +154,6 @@ coverage/
     unitRootBarrels: ['index.js', 'src/index.js'],
     excludedDirs: ['node_modules', '.next', '.nuxt', '.turbo', '.parcel-cache', '.svelte-kit', '.angular'],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['node_modules/**', 'dist/**', 'build/**'],
     requiresExplicitBarrelIntegration: true,
     dropLeafWiringModules: true,
     scipIndexers: ['scip-typescript'],
@@ -195,6 +194,7 @@ coverage/
   },
   {
     id: 'python',
+    e2eTestGlobs: ['**/tests/**/test_*.py', '**/tests/**/*_test.py'],
     scaffold: scaffoldPython,
     mergeBarrelWiring: mergePythonBarrelWiring,
     testOutputs: [pytestOutput],
@@ -210,7 +210,6 @@ coverage/
     unitRootBarrels: ['__init__.py', 'src/__init__.py'],
     excludedDirs: ['__pycache__', '.venv', 'venv', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox'],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['__pycache__/**', '.venv/**'],
     scipIndexers: ['scip-python'],
     gitignoreSection: `# Byte-compiled / bytecode
 __pycache__/
@@ -278,7 +277,6 @@ htmlcov/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['.build/**'],
     gitignoreSection: `# Xcode / Swift
 .build/
 DerivedData/
@@ -313,7 +311,6 @@ Carthage/Build/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: [],
     scipIndexers: ['scip-ruby'],
     gitignoreSection: `# Bundler
 vendor/bundle/
@@ -349,7 +346,6 @@ log/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: [],
     scipIndexers: ['scip-php'],
     gitignoreSection: `# Composer
 vendor/
@@ -381,7 +377,6 @@ bootstrap/cache/`,
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: ['lua_modules/**'],
     gitignoreSection: `# LuaRocks
 lua_modules/
 luarocks/
@@ -400,7 +395,6 @@ luarocks/
     unitRootBarrels: [],
     excludedDirs: [],
     buildOutputMarkers: [],
-    targetIndexExcludeGlobs: [],
     gitignoreSection: `# R session / history
 .Rhistory
 .Rdata

@@ -210,11 +210,12 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
 
       const handler = makeStandardAgentHandler(units, {
         'doc-writer': async (req) => {
-          await writeTargetFile(req.cwd, 'crates/u1/src/REGRESSION', 'broken\n');
+          await writeTargetFile(req.cwd, 'README.md', 'broken\n');
           return {
             json: {
               status: 'completed',
               summary: 'Introduced regression',
+              outputFiles: ['README.md'],
             },
           };
         },
@@ -222,7 +223,7 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
 
       const sandbox = createMockSandbox(handler, async (req) => {
         if (req.command === 'mock-test') {
-          const broken = await access(join(req.cwd, 'crates/u1/src/REGRESSION')).then(() => true, () => false);
+          const broken = await access(join(req.cwd, 'README.md')).then(() => true, () => false);
           if (broken) {
             return { exitCode: 1, stdout: '', stderr: 'regression detected after doc-writer', durationMs: 1, timedOut: false };
           }
@@ -355,11 +356,11 @@ describe('pipeline/chaos-pipeline-stage4 (assurance labels & iterative convergen
               summary: 'stage4 cross-unit audit clean',
               outputFiles: [],
               coverage: { checkedFiles: ['crates/u1/src/core.rs'], checkedSymbols: ['core_fn'] },
-              verdicts: obligationIds.map((findingId) => ({
+              verdicts: obligationIds.length ? obligationIds.map((findingId) => ({
                 findingId,
                 status: 'confirmed-fixed',
                 evidence: 'Verified edge case in crates/u1/src/core.rs::core_fn',
-              })),
+              })) : undefined,
               findings: [],
             },
           };

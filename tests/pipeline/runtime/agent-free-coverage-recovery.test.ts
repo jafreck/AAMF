@@ -297,8 +297,9 @@ it.each(['deliverable removed', 'behavior regressed'] as const)('36: %s in final
         if (await access(join(cwd, path)).then(() => true, () => false)) files.push(path);
       }
       const ids = extractStage5ObligationIds(request.prompt.combinedPrompt);
+      if (!ids.length) return auditReply(files);
       return auditReply(files, [], { verdicts: ids.map((findingId) => ({
-        findingId, status: 'confirmed-fixed', evidence: `Checked ${findingId} in ${h.targetFile}`,
+        findingId, status: 'confirmed-fixed', evidence: `Checked ${findingId} in ${deliverable}`,
       })) });
     });
     await expect(h.runtime({ backend }).run({ until: 'verified' })).resolves.toMatchObject({ status: 'stopped' });
@@ -316,8 +317,7 @@ it.each(['deliverable removed', 'behavior regressed'] as const)('36: %s in final
           : [{ path: h.targetFile, content: h.output(1, 99) }]),
       ],
     }));
-    const error = mode === 'deliverable removed' ? /Obligation Ledger not closed/ : /post-doc-writer verification failed/;
-    await expect(h.runtime({ backend }).resume()).rejects.toThrow(error);
+    await expect(h.runtime({ backend }).resume()).rejects.toThrow(/doc-writer Out-of-scope or undeclared edit/);
     expect(await h.repo().getCommitTree(h.read(ledger => ledger.getHead()))).toBe(verified.treeOid);
     expect(h.read(ledger => ledger.getSafePoint('final'))).toBeUndefined();
     expect(h.read(ledger => ledger.listObligations())).toEqual(obligations);

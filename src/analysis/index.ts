@@ -1,8 +1,7 @@
 /**
  * AAMF Analysis Subsystem Barrel.
  *
- * Exports Stage 0 SCIP source indexing, generation-pinned advisory target
- * indexing, two-phase architecture validation & post-skeleton task freezing,
+ * Exports Stage 0 SCIP source indexing, two-phase architecture validation & post-skeleton task freezing,
  * deterministic 1-hop context slicing, and Stage 3 Ready-DAG scheduling.
  *
  * @module analysis
@@ -26,19 +25,6 @@ export {
   type SourceIndexServiceOptions,
   type SymbolMetricsRow,
 } from './source-index.js';
-
-export {
-  TargetIndexService,
-  type TargetIndexBuilder,
-  type TargetIndexBuilderFactory,
-  type TargetIndexBuilderFactoryOptions,
-  type TargetIndexServer,
-  type TargetIndexServerFactory,
-  type TargetIndexServiceOptions,
-  type TargetIndexStatus,
-  type TargetIndexUpdateRequest,
-  type TargetIndexUpdateResult,
-} from './target-index.js';
 
 export {
   ArchitectureProposalSchema,

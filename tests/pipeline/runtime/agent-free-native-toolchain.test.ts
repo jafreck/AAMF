@@ -81,7 +81,6 @@ it.each([1, 2])('uses real SCIP and Node verification with synthetic agent edits
           ? native.exec(request) : h.script.sandbox.exec(request),
       },
       targetLockDir: join(root, 'locks'),
-      enableTargetIndex: false,
     });
     if (addend === 1) await expect(runtime.run()).resolves.toMatchObject({ status: 'completed' });
     else await expect(runtime.run()).rejects.toThrow();

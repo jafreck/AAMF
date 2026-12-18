@@ -237,7 +237,7 @@ describe('Stage 5 cold certification and resume', () => {
         const assignments = extractSourceParityAssignments(req.prompt);
         if (!assignments.length) {
           const ids = extractStage5ObligationIds(req.prompt);
-          return ids.length ? makeStage5ObligationVerdictResponse(ids, 'Cargo.toml') : makePassingAudit(['Cargo.toml']);
+          return ids.length ? makeStage5ObligationVerdictResponse(ids, targetPath) : makePassingAudit(['Cargo.toml']);
         }
         for (const { path, patchPaths } of assignments) {
           if (path !== targetPath) continue;
@@ -250,9 +250,8 @@ describe('Stage 5 cold certification and resume', () => {
         }
         return makeConfirmAudit(assignments.map(({ id, path, sourceRef }) => ({
           findingId: id, status: 'confirmed-fixed',
-          evidence: `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: ${path === targetPath
-            ? `Declared source and target bytes match at \`${sha256}\`.`
-            : 'Changed behavior matches the mapped source.'}`,
+          evidence: path === targetPath ? 'Declared source and target bytes match.' : 'Changed behavior matches the mapped source.',
+          parity: { checkedPaths: [path], sourceRefs: [sourceRef], ...(path === targetPath ? { binaryDigests: { [path]: sha256 } } : {}) },
         })), { files: assignments.map(({ path }) => path) });
       },
     }, oracle).resume({ until: 'verified' });
@@ -365,14 +364,18 @@ describe('Stage 5 cold certification and resume', () => {
           }
           return {
             findingId, status: 'confirmed-fixed' as const,
-            evidence: mode === 'missing' && path === leaf
-              ? `Verified ${path} on passing oracle`
-              : `Target: \`${path}\`\nSource: \`${sourceRef}\`\nParity: The changed behavior matches the mapped implementation; the redundant shim has no independent behavior.`,
+            evidence: 'The changed behavior matches the mapped implementation; the redundant shim has no independent behavior.',
+            ...(mode === 'missing' && path === leaf ? {} : { parity: { checkedPaths: [path], sourceRefs: [sourceRef] } }),
           };
         });
         return makeConfirmAudit(verdicts, { files: paths, findings });
       },
       resolver: async (req) => {
+        if (mode === 'final') {
+          expect(req.prompt).toContain('final-doc-writer');
+          await writeTargetFile(req.cwd, leaf, 'pub fn run_u1() -> i32 { /* FIXED LATER */ 2 }\n');
+          return makeResolverOk('Fix documented behavior');
+        }
         expect(req.prompt).toContain('diverges on an unexercised input');
         parityRepairs++;
         await writeTargetFile(req.cwd, leaf, 'pub fn run_u1() -> i32 { /* FIXED CONFIRMED */ 2 }\n');
@@ -380,10 +383,16 @@ describe('Stage 5 cold certification and resume', () => {
       },
       'e2e-tester': async () => ({ json: { status: 'completed', summary: 'No additional tests', outputFiles: [] } }),
       'doc-writer': async (req) => {
-        await writeTargetFile(req.cwd, leaf, 'pub fn run_u1() -> i32 { /* FIXED LATER */ 2 }\n');
-        return { json: { status: 'completed', summary: 'Add explanatory comment', outputFiles: [leaf] } };
+        await writeTargetFile(req.cwd, 'README.md', 'run_u1 returns 2\n');
+        return { json: { status: 'completed', summary: 'Document run_u1', outputFiles: ['README.md'] } };
       },
-    }, oracle);
+    }, async req => {
+      if (mode === 'final' && req.command === 'mock-test' && req.cwd.includes('final-doc-writer')
+        && !(await readFile(join(req.cwd, leaf), 'utf8')).includes('FIXED LATER')) {
+        return { exitCode: 1, stdout: '', stderr: 'fix documented behavior', durationMs: 1, timedOut: false };
+      }
+      return oracle(req);
+    });
 
     await expect(runtime('missing').resume({ until: 'verified' })).rejects.toThrow('Missing scoped source-parity evidence');
     const failed = readParity();
@@ -1472,17 +1481,22 @@ describe('Stage 5 cold certification and resume', () => {
     const workspaceVerdicts: string[][] = [];
     const res = await ws
       .makeRuntime({
+        implementer: async req => {
+          const file = `crates/${req.unitId}/src/${req.unitId}.rs`;
+          await writeTargetFile(req.cwd, file, `pub fn run_${req.unitId}() -> i32 { 1 }\n`);
+          return { json: { status: 'completed', taskId: req.taskId, summary: 'Implemented mapped entry point' } };
+        },
         auditor: async (req) => {
           const ids = extractStage5ObligationIds(req.prompt);
           if (ids.length > 0) {
             if (!req.unitId) workspaceVerdicts.push(ids);
             expect(req.prompt).not.toContain('Cross-Unit Final Audit Scope');
-            return makeStage5ObligationVerdictResponse(ids, 'Cargo.toml');
+            return makeStage5ObligationVerdictResponse(ids, 'crates/app/src/app.rs');
           }
           if (isStage5AuditRequest(req) && !req.unitId) {
             workspaceDiscovery.push(req.prompt);
           }
-          return makePassingAudit();
+          return makePassingAudit(['crates/core/src/core.rs', 'crates/core/src/lib.rs', 'crates/app/src/app.rs', 'crates/app/src/lib.rs']);
         },
       })
       .run({ until: 'verified' });

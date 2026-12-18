@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map } from '@cadre-dev/framework/flow';
 import type { AuditorFindingVerdict, AuditorOutput } from '../../../agents/index.js';
-import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
+import { buildUnitPrefix } from '../../../agents/unit-prefix.js';
 import type {
   GateFinding,
   GateResult,
@@ -159,24 +159,24 @@ async function launchShardDiscovery(
   leasePath: string,
 ): Promise<{ readonly effectiveOutput?: AuditorOutput; readonly errorMessage?: string }> {
   const { ctx, scopeLabel, treeOid, generation, attempt, effectivePass, operatorOraclePassed, invalidFindings } = env;
-  const workspaceUnit = shard.unitId ? undefined : buildStage4WorkspaceUnitPrefix(ctx);
+  const workspaceUnit = shard.unitId ? undefined : buildUnitPrefix(ctx);
   return launchStage5AuditJob(
     {
-      ctx, generation, attempt, leasePath,
+      ctx, generation, attempt, leasePath, treeOid,
       scope: `${scopeLabel}:discovery:p${effectivePass}:r${attempt}:${shard.id}:0`,
       ...(shard.unitId ? { unitId: shard.unitId } : {}),
     },
-    (retryFeedback) => ctx.promptAssembler.assemble({
-      role: 'auditor',
-      ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
-      taskContext: {
-        extraSections: buildStage5AuditShardPromptSections({
-          shard, treeOid, discoveryPass: effectivePass, operatorOraclePassed,
-          ...(invalidFindings && invalidFindings.length > 0 ? { invalidFindings } : {}),
-          ...(retryFeedback ? { retryFeedback } : {}),
-        }),
-      },
-    }),
+    (retryFeedback) => {
+      const { 'Cross-Unit Final Audit Scope': scope, ...extraSections } = buildStage5AuditShardPromptSections({
+        shard, treeOid, discoveryPass: effectivePass, operatorOraclePassed, invalidFindings, retryFeedback,
+      });
+      return ctx.promptAssembler.assemble({
+        role: 'auditor',
+        auditProfile: 'discovery',
+        ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
+        taskContext: { requiredSections: { 'Cross-Unit Final Audit Scope': scope! }, extraSections },
+      });
+    },
     (output) => discoveryEvidenceError(output, shard, treeOid),
   );
 }

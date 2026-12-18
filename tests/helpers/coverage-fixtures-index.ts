@@ -54,6 +54,7 @@ export function coverageFixtureIndex(files: readonly IndexedFixtureFile[]): Pick
           graph,
           fileSccs: graph.fileSccs,
           obligations: buildInitialObligations(spec, graph),
+          snapshotRoot: spec.source.path,
           moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
           mcpUrl: '',
           close: async () => {},

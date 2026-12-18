@@ -50,7 +50,7 @@ function contextGraph(): SourceGraphSnapshot {
 describe('analysis/context-slicer', () => {
   it('renders literal target excerpts with exact line numbers and a UTF-8 byte budget', () => {
     const result = renderTargetContext('tree-123', [
-      { path: 'api.toy', firstLine: 3, kind: 'source', lines: ['def divide(n=10 // 2): # retain the default', 'é'.repeat(100)] },
+      { path: 'api.toy', firstLine: 3, lines: ['def divide(n=10 // 2): # retain the default', 'é'.repeat(100)] },
     ], 200);
     expect(result).toContain('Target tree tree-123');
     expect(result).toContain('"api.toy":3 (source)\n    3: def divide(n=10 // 2): # retain the default');
@@ -212,7 +212,7 @@ describe('analysis/context-slicer', () => {
       symbolName: 'encode_block', declarationFile: 'src/codec.c', definitionFile: 'src/bitstream.c',
     }]);
     expect(sliceTaskContext({
-      ...task, sourceFiles: ['src/codec.c', 'src/bitstream.c'],
+      ...task, sourceFiles: ['src/codec.c', 'src/bitstream.c'], symbolNames: ['encode_block', 'bit_write'],
     }, declarationGraph, { sourceRoot: '/src' }).outOfLineDeclarations).toBeUndefined();
     expect(sliceTaskContext(task, graph, { sourceRoot: '/src' }).outOfLineDeclarations).toBeUndefined();
   });
@@ -292,7 +292,7 @@ describe('analysis/context-slicer', () => {
 
   it('drops optional cross-file context before assigned UTF-8 bytes and preserves exact retrieval ranges', () => {
     const assignment = { ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 1, endLine: 2 }] };
-    const snippet = '// \u00e9'.repeat(43) + '\nreturn 0;';
+    const snippet = '// \u00e9'.repeat(48) + '\nreturn 0;';
     const opts = { readFileText: () => snippet, assignedInlineBytes: 2_000, assignedChunkLines: 1 };
     const full = sliceTaskContext(assignment, graph, opts);
     expect(full.referencedTypes).toMatchObject([{ symbolName: 'Frame', sourceFile: 'src/frame.h' }]);
@@ -378,10 +378,15 @@ describe('analysis/context-slicer', () => {
         { ...ref, type_id: null, type_name: 'Unresolved' },
       ],
     };
-    expect(buildScipSharedTypeInventory(snapshot, { sourceFiles })?.split('\n').slice(1)).toEqual([
-      '- `Frame` (struct, 3 files, from `src/frame.h`): `typedef struct Frame { size_t len; } Frame;`',
+    const inventory = buildScipSharedTypeInventory(snapshot, { sourceFiles });
+    expect(inventory?.markdown.split('\n').slice(1)).toEqual([
+      '- `Frame` (struct, 3 files, from `src/frame.h`)',
       '- `Block` (struct, 2 files, from `src/frame.h`)',
     ]);
+    expect(inventory?.assignment).toMatchObject({
+      sourceFiles: [header], symbolNames: ['Block', 'Frame'],
+      sourceRanges: [{ filePath: header, startLine: 1, endLine: 10 }],
+    });
     expect(buildScipSharedTypeInventory(snapshot, { sourceFiles: ['src/codec.c', header] })).toBeUndefined();
     expect(buildScipSharedTypeInventory(undefined, { sourceFiles })).toBeUndefined();
   });
@@ -404,9 +409,19 @@ describe('analysis/context-slicer', () => {
     expect(inline.assignedSourceCoverage[0]!.status).toBe('inline');
     const unavailable = sliceTaskContext({ ...task, sourceRanges: [{ filePath: 'src/codec.c', startLine: 20, endLine: 470 }] }, graph, { readFileText: () => undefined });
     expect(unavailable.assignedSourceCoverage[0]!.status).toBe('unavailable');
-    const unindexed = sliceTaskContext({ ...task, symbolNames: ['missing_symbol'] }, graph, { readFileText: () => text });
-    expect(unindexed.sourceSpans[0]!.endLine).toBe(800);
-    expect(unindexed.assignedSourceCoverage[0]!.indexUnavailable).toBe(true);
+    expect(() => sliceTaskContext({ ...task, symbolNames: ['missing_symbol'] }, graph, { readFileText: () => text }))
+      .toThrow(/Cannot resolve assigned/);
+  });
+
+  it('does not visit graph edges when neighbors are disabled', () => {
+    const guarded = new Proxy(graph, {
+      get(target, key) {
+        if (['callEdges', 'typeRefs', 'relationships'].includes(String(key))) throw new Error(`scanned ${String(key)}`);
+        return Reflect.get(target, key);
+      },
+    });
+    expect(sliceTaskContext(task, guarded, { includeNeighborSignatures: false }).sourceSpans)
+      .toMatchObject([{ startLine: 1, endLine: 20 }]);
   });
 
 });

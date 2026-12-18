@@ -45,7 +45,7 @@ function makeSnapshot(overrides: Partial<ProgressSnapshot> = {}): ProgressSnapsh
     usageCoverage: { complete: 4, partial: 0, unavailable: 0, unknown: 0 },
     costBasis: 'estimated',
     outputTokens: 800,
-    cacheHitRate: 0.5,
+    cacheReadFraction: 0.5,
     costUsd: 0.08,
     mergeQueueWaitMs: 12,
     rebaseRetries: 0,

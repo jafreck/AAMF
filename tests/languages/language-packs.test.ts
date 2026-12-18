@@ -11,7 +11,6 @@ import {
   getProtectedManifestExtensions,
   getProtectedManifestNames,
   getTargetExcludedDirs,
-  getTargetIndexExcludeGlobs,
   getUnitRootBarrelRelPaths,
   isExcludedManagedDir,
   isProtectedManifestFilename,
@@ -152,7 +151,6 @@ describe('Declarative Language Pack Registry', () => {
         unitRootBarrels: ['src/lib.nim'],
         excludedDirs: ['nimcache'],
         buildOutputMarkers: [{ dir: 'out', markerFiles: ['project.nimble'] }],
-        targetIndexExcludeGlobs: ['nimcache/**'],
         gitignore: 'nimcache/\n*.exe',
         promptHints: {
           compilationUnitExample: 'packages/core (Nimble package)',
@@ -180,8 +178,6 @@ describe('Declarative Language Pack Registry', () => {
       dir: 'out',
       markerFiles: ['project.nimble'],
     });
-    expect(getTargetIndexExcludeGlobs('nim', customPacks)).toContain('nimcache/**');
-    expect(getTargetIndexExcludeGlobs(undefined, customPacks)).toContain('nimcache/**');
 
     expect(isExcludedManagedDir('nimcache', new Set(), customPacks)).toBe(true);
     expect(isExcludedManagedDir('out', new Set(['project.nimble']), customPacks)).toBe(true);

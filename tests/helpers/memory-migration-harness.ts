@@ -23,14 +23,13 @@ interface MemoryMigrationFixture {
   readonly sourceIndexService: Pick<SourceIndexService, 'index'>;
 }
 
-export const targetMcp = 'http://127.0.0.1:10102/mcp';
 
 type Faults = {
   fs?: (point: MemoryFsPoint) => void;
   git?: FaultInjector;
   write?: NonNullable<RuntimeResourceOptions['ledger']>['onWrite'];
   open?: (path: string, readOnly: boolean) => void;
-  index?: (action: 'source' | 'start' | 'update' | 'close') => void;
+  index?: (action: 'source') => void;
   worktree?: (operation: 'acquire' | 'release' | 'promoteSeed' | 'cleanupOrphans', phase: 'before' | 'after') => void;
   isPidAlive?: (pid: number) => boolean;
   which?: (binary: string) => Promise<string | undefined>;
@@ -175,35 +174,6 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
         const index = await sourceIndexService.index(migrationSpec);
         return { ...index, close: async () => { await index.close(); script.trace.record('source.close', {}); } };
       },
-    },
-    createTargetIndex({ getCurrentGeneration }) {
-      let url: string | null = null;
-      return {
-        get mcpUrl() { return url; },
-        async start(request) {
-          fault.index?.('start');
-          script.trace.record('target.index.start', request);
-          url = targetMcp;
-          return url;
-        },
-        async scheduleUpdate(request) {
-          fault.index?.('update');
-          script.trace.record('target.index.update', request);
-          const current = request.generation === getCurrentGeneration();
-          return {
-            status: current ? 'applied' : 'discarded-stale',
-            generation: request.generation,
-            commitOid: request.commitOid,
-            filesIndexed: current ? request.changedFiles : [],
-            advisoryOnly: true,
-          };
-        },
-        async close() {
-          fault.index?.('close');
-          script.trace.record('target.index.close', {});
-          url = null;
-        },
-      };
     },
     ...overrides,
   });
