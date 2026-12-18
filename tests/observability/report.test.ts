@@ -175,7 +175,7 @@ describe('ledger-backed reports', () => {
     ob1.seed([{ id: 'source-file:a.c', kind: 'source-file', subject: 'a.c' }]);
     ob1.discharge('source-file:a.c', treeOid, 'verified');
     for (const obligation of ob1.list()) ledger1.upsertObligation(0, obligation);
-    ledger1.bindFrozenPlan(0, { planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 3.2, serializationRatio: 0.15, createdAt: new Date().toISOString() });
+    ledger1.bindFrozenPlan(0, { planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 3.2, serializationRatio: 0.15, createdAt: new Date().toISOString() }, 'fingerprint');
       ledger1.recordAttempt(0, {
         attemptId: 't1:g0:a1',
         taskId: asTaskId('t1'),

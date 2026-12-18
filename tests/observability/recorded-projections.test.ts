@@ -41,7 +41,7 @@ it('materializes only scoped SQL rows for a history-heavy bootstrap and pages at
   });
   try {
     ledger.initRun({ runId: 'history', activeCommit: 'commit', planHash: 'hash' });
-    ledger.bindFrozenPlan(0, plan);
+    ledger.bindFrozenPlan(0, plan, 'fingerprint');
     ledger.upsertUnit(0, { unitId: 'other', targetPath: 'other', status: 'pending' });
     const stillOpen = ledger.startSpan({ generation: 0, stage: 4, kind: 'stage' });
     const roundIds: string[] = [];
@@ -263,7 +263,7 @@ it('binds multiple physical retries to one task attempt while rejecting mismatch
   try {
     ledger.startSession({ sessionId: 'owned', generation: 0, pid: process.pid, hostname: 'test', command: 'run' }, 'run');
     ledger.initRun({ runId: 'run', activeCommit: 'commit', planHash: 'hash' });
-    ledger.bindFrozenPlan(0, plan);
+    ledger.bindFrozenPlan(0, plan, 'fingerprint');
     const activity = {
       sessionId: 'owned', generation: 0, stage: 3, taskId: 'task', unitId: 'unit',
       startedAt: '2026-01-01T00:00:00.000Z',
@@ -299,7 +299,7 @@ it('does not re-layout status-only changes or use conflicting progress/recovery 
   const ledger = new RunLedger(join(dir, 'run.db'));
   try {
     ledger.initRun({ runId: 'real', activeCommit: 'commit', planHash: 'hash' });
-    ledger.bindFrozenPlan(0, plan);
+    ledger.bindFrozenPlan(0, plan, 'fingerprint');
     await writeFile(join(dir, 'progress.json'), JSON.stringify({ runId: 'fabricated', runStatus: 'completed' }));
     await writeFile(join(dir, 'run.lock'), 'not even valid lock metadata');
     const original = (await projectRunState(dir))!;

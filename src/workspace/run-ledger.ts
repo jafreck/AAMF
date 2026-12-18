@@ -219,6 +219,9 @@ export type {
   VerificationExecution,
 };
 
+/** A durable frozen-plan binding and the source fingerprint it was planned against. */
+export interface ActivePlanBinding { readonly plan: FrozenPlan; readonly sourceFingerprint: string }
+
 export class RunLedger {
   readonly dbPath: string;
   private readonly connection: DatabaseSync;
@@ -301,12 +304,15 @@ export class RunLedger {
     return typeof owner === 'string' ? owner : undefined;
   }
 
-  getActivePlan(): FrozenPlan | undefined {
-    const row = this.db.prepare(`SELECT p.plan_json FROM run_control c JOIN plan_bindings p
+  getActivePlan(): FrozenPlan | undefined { return this.getActivePlanBinding()?.plan; }
+
+  getActivePlanBinding(): ActivePlanBinding | undefined {
+    const row = this.db.prepare(`SELECT p.plan_json, p.source_fingerprint FROM run_control c JOIN plan_bindings p
       ON p.plan_id = c.active_plan_id WHERE c.singleton = 1`).get();
-    return typeof row?.['plan_json'] === 'string'
-      ? parseJsonWithSchema(row['plan_json'], FrozenPlanSchema, 'plan_bindings.plan_json')
-      : undefined;
+    return typeof row?.['plan_json'] === 'string' && typeof row['source_fingerprint'] === 'string' ? {
+      plan: parseJsonWithSchema(row['plan_json'], FrozenPlanSchema, 'plan_bindings.plan_json'),
+      sourceFingerprint: row['source_fingerprint'],
+    } : undefined;
   }
 
   recordProposedUnits(generation: number, units: readonly CompilationUnitSpec[]): void {
@@ -470,12 +476,12 @@ export class RunLedger {
     });
   }
 
-  bindFrozenPlan(expectedGeneration: number, plan: FrozenPlan): void {
+  bindFrozenPlan(expectedGeneration: number, plan: FrozenPlan, sourceFingerprint: string): void {
     this.withImmediateTx(expectedGeneration, () => {
       const planId = randomUUID();
       const verified = FrozenPlanSchema.parse(plan);
-      this.db.prepare('INSERT INTO plan_bindings (plan_id, generation, plan_json) VALUES (?, ?, ?)')
-        .run(planId, expectedGeneration, JSON.stringify(verified));
+      this.db.prepare('INSERT INTO plan_bindings (plan_id, generation, plan_json, source_fingerprint) VALUES (?, ?, ?, ?)')
+        .run(planId, expectedGeneration, JSON.stringify(verified), sourceFingerprint);
       clearPlanProjectionsOp(this.db);
       for (const unit of verified.units) upsertUnitOp(this.db, expectedGeneration, {
         unitId: unit.id, packageName: unit.packageName, targetPath: unit.targetPath, status: 'pending',

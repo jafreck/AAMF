@@ -129,7 +129,7 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
 
       const plan = resources.ctx.frozenPlan;
       if (!plan) {
-        throw new Error('Cannot retry: no frozen plan exists in stateDir');
+        throw new Error('Cannot retry: the run ledger has no active frozen-plan binding');
       }
 
       const taskById = new Map(plan.tasks.map((t) => [t.id, t]));
