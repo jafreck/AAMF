@@ -52,7 +52,7 @@ describe('shared workspace services', () => {
       projectName: 'waiver-alias', source: { path: '/source', language: 'c' },
       target: { outputPath: '/target', language: 'rust', commands: { test: 'mock-test' } },
     });
-    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false }) } };
+    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: cargoTestReport(0), stderr: '', durationMs: 0, timedOut: false }) } };
     const lease = { leaseId: 'l', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
     const stage5 = convergenceWaiverOptions(5);
     expect(stage5).toEqual({ waiverScope: 'stage5', waiverScopes: ['stage4'] });

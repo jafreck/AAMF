@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { projectRunState } from '../../../src/observability/index.js';
-import { AamfRuntime, areDeterministicGatesPassing, partitionStage4FailureClusters } from '../../../src/pipeline/index.js';
+import { AamfRuntime, areDeterministicGatesPassing, evaluateFailureSignatureProgress, partitionStage4FailureClusters } from '../../../src/pipeline/index.js';
 import { extractStage4FailureItems } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type GateResult, type SandboxExecutor } from '../../../src/spec/index.js';
@@ -15,6 +15,26 @@ afterAll(async () => {
 });
 
 describe('Stage 4/5: Cross-Unit Audit Convergence & Deferred Cold Certification', () => {
+  it('derives opaque failure identity from gate exit status, not raw output', () => {
+    const opaque = (exitCode: number, output: string): GateResult => ({
+      gateName: 'build', tier: 1, passed: false, treeOid: 'a'.repeat(40), durationMs: 1,
+      findings: [{ id: 'build:command-failed', severity: 'critical', category: 'build-failure', message: `build exited ${exitCode}: ${output}` }],
+      evidence: { gateKind: 'build', exitCode, timedOut: false, opaqueFailure: true, stdout: output, stderr: `error: ${output}` },
+    });
+    const logger = { info: () => {}, warn: () => {} } as never;
+    const evaluate = (results: GateResult[], previous?: ReturnType<typeof evaluateFailureSignatureProgress>) =>
+      evaluateFailureSignatureProgress({
+        results, previousFailureSig: previous?.currentSig, consecutiveSameFailureWithEdits: previous?.consecutiveSameFailureWithEdits ?? 0,
+        maxSameFailureWithEdits: 2, stage: 4, scopeLabel: 'stage4', roundLabel: 'round', stallPrefix: 'stalled', logger,
+      });
+
+    const first = evaluate([opaque(1, 'linker failed at 0x1')]);
+    const second = evaluate([opaque(1, 'linker failed at 0x2')], first);
+    expect(second).toMatchObject({ consecutiveSameFailureWithEdits: 1, progressed: false });
+    expect(evaluate([opaque(1, 'linker failed at 0x3')], second).stallError).toMatch(/^stalled after 2/);
+    expect(evaluate([opaque(101, 'linker failed at 0x3')], second)).toMatchObject({ consecutiveSameFailureWithEdits: 0, progressed: true });
+  });
+
   it('preserves multiple distinct cross-unit audit findings on the same file and clusters multi-unit audit findings for parallel waves', () => {
     const units: CompilationUnitSpec[] = [
       { id: 'capi', name: 'C API', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: [] },

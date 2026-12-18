@@ -169,7 +169,8 @@ export const prohibitedDepsGate: VerificationGate<ProhibitedDepsInput> = {
 export interface SymbolCoverageInput {
   readonly treeOid: string;
   readonly assignedSymbols: readonly string[];
-  readonly mappedSymbols: Readonly<Record<string, string | readonly string[]>> | ReadonlySet<string> | readonly string[];
+  /** Target symbols observed on this tree; absent when no observation exists, leaving coverage unverified. */
+  readonly mappedSymbols?: Readonly<Record<string, string | readonly string[]>> | ReadonlySet<string> | readonly string[];
   readonly waivers?: readonly OperatorWaiver[];
   readonly allowEmptyAssigned?: boolean;
 }
@@ -196,20 +197,43 @@ export const symbolCoverageGate: VerificationGate<SymbolCoverageInput> = {
       return staticResult('symbol-coverage', input.treeOid, start, findings, { assignedCount: 0, mappedCount: 0, waivedCount: 0, uncoveredSymbols: [] });
     }
 
+    const observed = input.mappedSymbols;
+    if (observed === undefined) {
+      const isWaived = (sym: string) => hasMatchingWaiver(input.waivers, [sym, `symbol:${sym}`, 'symbol:*']);
+      const unverifiedSymbols = input.assignedSymbols.filter((sym) => !isWaived(sym));
+      const evidence = {
+        coverageStatus: unverifiedSymbols.length > 0 ? 'unverified' : 'verified',
+        assignedCount: input.assignedSymbols.length,
+        waivedCount: input.assignedSymbols.length - unverifiedSymbols.length,
+        unverifiedSymbols,
+      };
+      return staticResult('symbol-coverage', input.treeOid, start, findings, evidence);
+    }
+
     let mappedCount = 0;
     let waivedCount = 0;
     const uncoveredSymbols: string[] = [];
     for (const sym of input.assignedSymbols) {
-      if (isSymbolMapped(sym, input.mappedSymbols)) mappedCount++;
+      if (isSymbolMapped(sym, observed)) mappedCount++;
       else if (hasMatchingWaiver(input.waivers, [sym, `symbol:${sym}`, 'symbol:*'])) waivedCount++;
       else {
         uncoveredSymbols.push(sym);
         findings.push({ id: `symbol-coverage:missing:${sym}`, severity: 'critical', category: 'uncovered-symbol', message: `Assigned source symbol '${sym}' has no verified target mapping or operator waiver` });
       }
     }
-    return staticResult('symbol-coverage', input.treeOid, start, findings, { assignedCount: input.assignedSymbols.length, mappedCount, waivedCount, uncoveredSymbols });
+    return staticResult('symbol-coverage', input.treeOid, start, findings, { coverageStatus: 'verified', assignedCount: input.assignedSymbols.length, mappedCount, waivedCount, uncoveredSymbols });
   },
 };
+
+/** Execution receipts cannot be deferred, so unobserved symbol coverage is deferred as a disposition. */
+export function deferUnverifiedSymbolCoverage(result: GateResult): GateResult {
+  if (!result.passed || result.deferred || result.evidence?.['coverageStatus'] !== 'unverified') return result;
+  return {
+    ...result,
+    deferred: true,
+    deferralReason: 'Symbol coverage unverified: no target symbol observation is available for this tree',
+  };
+}
 
 // ─── Gate 5: Pre-Build External-Dependency Manifest Policy Guard ─────────────
 
