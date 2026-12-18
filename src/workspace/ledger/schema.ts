@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 15;
+export const RUN_LEDGER_SCHEMA_VERSION = 17;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS obligations (
   obligation_id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
   subject TEXT NOT NULL,
+  target_path TEXT,
   owner_task_id TEXT,
   unit_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('open','discharged','unverified','waived')),
@@ -271,6 +272,8 @@ CREATE TABLE IF NOT EXISTS invocations (
   cache_write_tokens INTEGER,
   usage_status TEXT CHECK (usage_status IN ('complete', 'partial', 'unavailable')),
   usage_by_model_json TEXT,
+  dispatch_json TEXT,
+  measurement_json TEXT,
   interrupted_at TEXT,
   transcript_path TEXT,
   span_id TEXT REFERENCES activity_spans(span_id),

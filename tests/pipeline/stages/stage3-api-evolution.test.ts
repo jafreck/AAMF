@@ -15,7 +15,7 @@ afterAll(async () => {
 });
 
 describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () => {
-  it.concurrent('exercises Breaking Co-Evolution Path (core -> depA broken -> scoped resolver updates [core, depA] atomically)', async () => {
+  it.concurrent.each(['implementer', 'auditor', 'persistent regression'])('checks the complete breaking co-evolution candidate for %s', async mode => {
     const root = await makeTempDir('breaking-co-evo');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -36,11 +36,18 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
       },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir },
-      verification: { sampleRate: 0, maxTaskRetries: 3 },
+      verification: { sampleRate: 1, maxTaskRetries: 3 },
     });
 
     let depBImplCalls = 0;
     let sawCoEvolutionResolverPrompt = false;
+    let coEvolutionRounds = 0;
+    let topAudits = 0;
+    let brokenBChecks = 0;
+    const request = {
+      targetUnit: 'core', kind: 'breaking', reason: 'core_fn needs context parameter',
+      proposedApi: 'pub fn core_fn(ctx: usize, x: i32) -> i32',
+    };
 
     const rt = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
@@ -84,17 +91,12 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
               return { status: 'completed', summary: 'top', taskId: req.taskId, };
             }
             depBImplCalls += 1;
-            if (depBImplCalls === 1) {
+            if (depBImplCalls === 1 && mode === 'implementer') {
               return {
                 status: 'failed',
                 summary: 'Need breaking signature change on core',
                 taskId: req.taskId,
-                apiChangeRequest: {
-                  targetUnit: 'core',
-                  kind: 'breaking',
-                  reason: 'core_fn needs context parameter',
-                  proposedApi: 'pub fn core_fn(ctx: usize, x: i32) -> i32',
-                },
+                apiChangeRequest: request,
               };
             }
             await writeTargetFile(req.cwd, 'crates/dep-b/src/dep_b.rs', 'pub fn dep_b_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
@@ -103,6 +105,11 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           if (req.role === 'resolver') {
             if (req.prompt.includes('Breaking API Co-Evolution Scope')) {
               sawCoEvolutionResolverPrompt = true;
+              coEvolutionRounds++;
+              if (mode === 'persistent regression' && coEvolutionRounds === 1) {
+                await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// V2_BREAKING BREAKS_B\npub fn core_fn() {}\n');
+                return { status: 'completed', summary: 'refined core but broke B' };
+              }
               await writeTargetFile(req.cwd, 'crates/dep-a/src/dep_a.rs', '// UPDATED_FOR_V2_CORE\npub fn dep_a_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               return { status: 'completed', summary: 'co-evolved dep-a', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
@@ -111,6 +118,12 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
           }
           if (req.role === 'auditor') {
             const uid = req.unitId ?? 'core';
+            if (req.taskId && uid === 'top' && mode !== 'implementer' && ++topAudits === 1) {
+              return {
+                status: 'completed', summary: 'Upstream parity blocker', findings: [], apiChangeRequest: request,
+                coverage: { checkedFiles: ['crates/top/src/top.rs'], checkedSymbols: [] },
+              };
+            }
             return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: ['fn'] }, findings: [] };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
@@ -124,6 +137,10 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
               return { exitCode: 1, stdout: '', stderr: 'error[E0061]: core_fn takes 2 arguments', durationMs: 2, timedOut: false };
             }
           }
+          if (req.command.includes('-p dep-b') && (await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf8')).includes('BREAKS_B')) {
+            brokenBChecks++;
+            return { exitCode: 1, stdout: '', stderr: 'dep-b no longer builds', durationMs: 2, timedOut: false };
+          }
           return undefined;
         },
       ),
@@ -134,6 +151,14 @@ describe('Stage 3: Cross-Unit API Evolution, Co-Evolution & TOCTOU Rebase', () =
     expect(sawCoEvolutionResolverPrompt).toBe(true);
     const coreCert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'core');
     const depACert = res.stage3?.certifiedUnits.find((c) => c.unitId === 'dep-a');
+    if (mode !== 'implementer') expect(topAudits).toBe(2);
+    if (mode === 'persistent regression') {
+      expect(coEvolutionRounds).toBe(2);
+      expect(brokenBChecks).toBeGreaterThanOrEqual(2);
+      expect(coreCert?.unitVersion).toBe(1);
+      expect(depACert?.unitVersion).toBe(1);
+      return;
+    }
     expect(coreCert?.unitVersion).toBe(2);
     expect(depACert?.unitVersion).toBe(2);
     expect(depACert?.dependencyVersions['core']).toBe(coreCert?.commitOid);

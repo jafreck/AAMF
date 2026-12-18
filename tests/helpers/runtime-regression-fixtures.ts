@@ -94,6 +94,7 @@ export function createFakeSourceIndex(
         return {
           dbPath,
           fingerprint: 'fp-edge',
+          snapshotRoot: sourceRoot,
           summary,
           graph,
           fileSccs: graph.fileSccs,

@@ -86,6 +86,10 @@ export async function runRepairWorker(
             `Write scope: ${workspaceWide ? 'workspace-wide' : pkg.affectedPaths.map((path) => `\`${path}\``).join(', ')}.`,
             'Shared helpers, wiring, manifests and retained lockfiles must also be within this scope. Scope requests are reviewed for a later round; they do not authorize any additional writes in this run.',
             'Use a focused reproduction or regression test for the assigned findings. AAMF runs the workspace acceptance checks.',
+            ...(batch.failingTest ? [
+              `Fix the production defect. These reproduced tests are read-only: ${batch.failingTest.paths.join(', ')}.`,
+              `E2E report: ${batch.failingTest.notes}`,
+            ] : []),
           ].join('\n'),
         },
         taskContext: { requiredSections: {
@@ -105,6 +109,7 @@ export async function runRepairWorker(
         scope: `${scopeLabel}:round-${round}:${pkg.id}`,
         prompt,
         workspace: lease,
+        subjectTree: baseTree,
         attempt,
         modelAttempt,
         ...(cold ? { retryKind: 'localized-fix' as const } : {}),
@@ -128,7 +133,8 @@ export async function runRepairWorker(
         return { ...report, status: 'no-edits', reason: 'Resolver produced zero file edits', modifiedFiles: [] };
       }
       const modifiedFiles = (await ctx.gitRepo.diffTrees(baseTree, snap.treeOid)).map(({ path }) => path);
-      const violations = unownedRepairPaths(pkg, modifiedFiles);
+      const violations = modifiedFiles.filter(path => batch.failingTest?.paths.includes(path));
+      violations.push(...unownedRepairPaths(pkg, modifiedFiles));
       if (violations.length > 0) {
         return { ...report, status: 'gate-failed', reason: `Out-of-scope write(s): ${violations.join(', ')}`, modifiedFiles };
       }

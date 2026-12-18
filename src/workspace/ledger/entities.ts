@@ -259,12 +259,13 @@ export function upsertObligationOp(
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO obligations (
-       obligation_id, kind, subject, owner_task_id, unit_id,
+       obligation_id, kind, subject, target_path, owner_task_id, unit_id,
        status, evidence_tree, evidence_json, waiver_reason, generation, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(obligation_id) DO UPDATE SET
        kind = excluded.kind,
        subject = excluded.subject,
+       target_path = excluded.target_path,
        owner_task_id = excluded.owner_task_id,
        unit_id = excluded.unit_id,
        status = excluded.status,
@@ -277,6 +278,7 @@ export function upsertObligationOp(
     obligation.id,
     obligation.kind,
     obligation.subject,
+    obligation.targetPath ?? null,
     obligation.ownerTaskId ?? null,
     obligation.unitId ?? null,
     obligation.status,
@@ -293,7 +295,7 @@ export function deleteObligationOp(db: LedgerSql, obligationId: string): void {
 }
 
 export function getObligationRow(db: LedgerSql, obligationId: string): ObligationRecord | undefined {
-  const row = db.prepare(`SELECT obligation_id, kind, subject, owner_task_id, unit_id, status,
+  const row = db.prepare(`SELECT obligation_id, kind, subject, target_path, owner_task_id, unit_id, status,
     evidence_tree, evidence_json, waiver_reason FROM obligations WHERE obligation_id = ?`).get(obligationId);
   return row && mapObligation(row);
 }
@@ -428,7 +430,7 @@ export function listObligationRows(
   if (filter?.page) params.push(filter.page.limit, filter.page.offset);
   const rows = db
     .prepare(
-      `SELECT obligation_id, kind, subject, owner_task_id, unit_id, status,
+      `SELECT obligation_id, kind, subject, target_path, owner_task_id, unit_id, status,
               evidence_tree, evidence_json, waiver_reason
        FROM obligations ${where} ORDER BY obligation_id ASC ${filter?.page ? 'LIMIT ? OFFSET ?' : ''}`,
     )

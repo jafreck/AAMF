@@ -53,6 +53,7 @@ export async function repairFailedColdVerification(input: RemediationContext & {
     }
     result = await startRemediationBatch({
       ...input,
+      failingTest: batch.failingTest,
       blockingFindings: [...findings.values()],
       verification: 'cold',
       coldAttempt: (batch.coldAttempt ?? 1) + 1,
@@ -286,8 +287,9 @@ async function executeRemediationBatchImpl(
     }
   };
 
-  const baseCommit = commitOid;
-  const baseTree = treeOid;
+  // Workers see the pinned reproducer. Publication is still fenced against the real integration tip.
+  const baseCommit = batch.failingTest?.commitOid ?? commitOid;
+  const baseTree = batch.failingTest?.treeOid ?? treeOid;
   const concurrency = Math.min(ctx.spec.agents.concurrency, stage === 4 ? ctx.spec.verification.stage4ParallelWidth : ctx.spec.agents.concurrency);
   const workerInput = { ...input, findingHistory: { ...findingHistory } };
   const pending = packages.flatMap((pkg, index) => pkg.status === 'pending' ? [{ id: pkg.id, index }] : []);
@@ -427,7 +429,7 @@ async function executeRemediationBatchImpl(
         id: 'admit-combined',
         dependsOn: ['repairs'],
         run: async (execution) => {
-          let stagedTree = treeOid;
+          let stagedTree = baseTree;
           const staged: StagedRepair[] = [];
           for (const { index } of pending) {
             cancelled(execution.signal);

@@ -20,6 +20,7 @@ import {
   type UnitCertificate,
 } from '../../../spec/contracts.js';
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
+import { requireSourceSnapshot } from '../../../analysis/source-index.js';
 import { materializeDeclaredAssets } from '../../../workspace/assets.js';
 import { authoredDeltaFromDiffs } from '../../../workspace/paths.js';
 import { publish } from '../../../workspace/publication-gateway.js';
@@ -65,7 +66,6 @@ async function runStage4Impl(
   stageSpanId: string,
   input?: WorkspaceStageInput,
 ): Promise<Stage4Output> {
-  if (input?.plan) ctx.frozenPlan = input.plan;
   ctx.logger.info('Starting Stage 4: Functional & Oracle Convergence (safe/oracle)');
 
   const scopeLabel = 'oracle';
@@ -143,7 +143,7 @@ async function runStage4Impl(
           });
           try {
             const copied = await materializeDeclaredAssets(
-              ctx.spec.source.path,
+              requireSourceSnapshot(ctx.sourceIndex),
               targetAssets,
               assetLease.path,
               ctx.logger,

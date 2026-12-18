@@ -4,10 +4,12 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openDb, openReadOnly } from '@jafreck/lore';
 import { parseMigrationSpec } from '../../src/spec/index.js';
+import { sourceSnippetReader } from '../../src/analysis/source-index.js';
 import {
   computeOversizedUnitSccs,
   extractSourceGraphSnapshot,
   freezeExecutablePlan,
+  sliceTaskContext,
   validateArchitectureProposal,
   type ArchitectureProposal,
   type SourceGraphSnapshot,
@@ -262,36 +264,29 @@ describe('analysis/task-decomposer', () => {
         },
       };
 
-      const db = openReadOnly(dbPath, { consumer: 'freeze-test' });
-      try {
-        const res1 = freezeExecutablePlan(proposal, graph, createSpec(), {
-          db,
-          maxLinesPerTask: 300,
-          createdAt: '2026-12-08T00:00:00.000Z',
-        });
-        const res2 = freezeExecutablePlan(proposal, graph, createSpec(), {
-          db,
-          maxLinesPerTask: 300,
-          createdAt: '2026-12-09T12:34:56.000Z',
-        });
+      const res1 = freezeExecutablePlan(proposal, graph, createSpec(), {
+        maxLinesPerTask: 300,
+        createdAt: '2026-12-08T00:00:00.000Z',
+      });
+      const res2 = freezeExecutablePlan(proposal, graph, createSpec(), {
+        maxLinesPerTask: 300,
+        createdAt: '2026-12-09T12:34:56.000Z',
+      });
 
-        // Canonical planHash is independent of createdAt timestamp
-        expect(res1.plan.planHash).toBe(res2.plan.planHash);
-        expect(res1.plan.planHash).toMatch(/^[0-9a-f]{64}$/);
+      // Canonical planHash is independent of createdAt timestamp
+      expect(res1.plan.planHash).toBe(res2.plan.planHash);
+      expect(res1.plan.planHash).toMatch(/^[0-9a-f]{64}$/);
 
-        // Engine split tasks have disjoint ownedPaths[]
-        const engineTasks = res1.plan.tasks.filter((t) => t.unitId === 'engine');
-        expect(engineTasks).toHaveLength(3);
-        const enginePaths = engineTasks.flatMap((t) => t.ownedPaths);
-        expect(new Set(enginePaths).size).toBe(3);
+      // Engine split tasks have disjoint ownedPaths[]
+      const engineTasks = res1.plan.tasks.filter((t) => t.unitId === 'engine');
+      expect(engineTasks).toHaveLength(3);
+      const enginePaths = engineTasks.flatMap((t) => t.ownedPaths);
+      expect(new Set(enginePaths).size).toBe(3);
 
-        // Width report matches FrozenPlan
-        expect(res1.widthReport.totalTasks).toBe(res1.plan.tasks.length);
-        expect(res1.plan.effectiveParallelWidth).toBe(res1.widthReport.effectiveParallelWidth);
-        expect(res1.plan.serializationRatio).toBe(res1.widthReport.serializationRatio);
-      } finally {
-        db.close();
-      }
+      // Width report matches FrozenPlan
+      expect(res1.widthReport.totalTasks).toBe(res1.plan.tasks.length);
+      expect(res1.plan.effectiveParallelWidth).toBe(res1.widthReport.effectiveParallelWidth);
+      expect(res1.plan.serializationRatio).toBe(res1.widthReport.serializationRatio);
     });
 
     it('serializes tasks sharing a target file via dependsOn and splits oversized source files', () => {
@@ -664,6 +659,40 @@ describe('analysis/task-decomposer', () => {
       }
     });
 
+    it('preserves exact coverage through reordered SCIP insertion and rejects a partial match', () => {
+      const proposal = {
+        units: [{ id: 'core', name: 'Core', targetPath: 'core', sourceFiles: ['core.c'], dependsOn: [] }],
+      };
+      const original = openDb(':memory:');
+      const rebuilt = openDb(':memory:');
+      try {
+        const index = (db: typeof original, lines: number[]) => {
+          db.exec("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 0)");
+          db.prepare(`INSERT INTO files (id, path, branch, language, size_bytes, source, layer, generation)
+            VALUES (1, 'core.c', 'main', 'c', 21, ?, 'baseline', 0)`).run('first\nunassigned\nlast');
+          const insert = db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+            VALUES (1, 'overload', 'function', ?, ?, 'baseline', 0)`);
+          for (const line of lines) insert.run(line, line);
+          return extractSourceGraphSnapshot(db, { branch: 'main' });
+        };
+        const before = index(original, [0, 2]);
+        const after = index(rebuilt, [2, 0]);
+        const plan = freezeExecutablePlan(proposal, before, createSpec()).plan;
+        expect(freezeExecutablePlan(proposal, after, createSpec()).plan.planHash).toBe(plan.planHash);
+        const task = plan.tasks[0]!;
+        const slice = (snapshot: SourceGraphSnapshot, db: typeof original) =>
+          sliceTaskContext(task, snapshot, { readSnippet: sourceSnippetReader(db, snapshot), includeNeighborSignatures: false });
+        expect(slice(after, rebuilt)).toEqual(slice(before, original));
+        expect(slice(after, rebuilt).sourceSpans.map(span => span.snippet)).toEqual(['first', 'last']);
+        rebuilt.exec('DELETE FROM symbols WHERE start_line = 2');
+        expect(() => slice(extractSourceGraphSnapshot(rebuilt, { branch: 'main' }), rebuilt))
+          .toThrow(/missing or ambiguous frozen source declaration/i);
+      } finally {
+        original.close();
+        rebuilt.close();
+      }
+    });
+
     it('folds SCIP declaration-only headers into their canonical definition chunk and keeps provisional IDs 1-to-1 with frozen IDs', () => {
       const hdrDbPath = join(workDir, 'header-fold.db');
       const db = openDb(hdrDbPath);
@@ -717,6 +746,11 @@ describe('analysis/task-decomposer', () => {
       expect(rtreeTasks).toHaveLength(2);
       const initTask = rtreeTasks.find((t) => t.symbolNames.includes('sqlite3RtreeInit'))!;
       expect(initTask.sourceFiles).toEqual(['ext/rtree/rtree.c', 'ext/rtree/rtree.h']);
+      expect(initTask.sourceRanges).toEqual([
+        { filePath: 'ext/rtree/rtree.c', startLine: 252, endLine: 361 },
+        { filePath: 'ext/rtree/rtree.h', startLine: 26, endLine: 26 },
+      ]);
+      expect(initTask.sourceSymbols).toMatchObject(initTask.sourceRanges!);
       // Call edge targeting header symbol ID resolves cleanly to initTask
       const engineTask = frozen.plan.tasks.find((t) => t.unitId === 'engine')!;
       expect(engineTask.dependsOn).toContain(initTask.id);

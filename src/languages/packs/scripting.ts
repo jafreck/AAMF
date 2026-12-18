@@ -9,6 +9,7 @@ import { mergePythonBarrelWiring } from '../wiring/python-barrel.js';
 import { mergeJsManifestWiring } from '../wiring/manifest-hooks.js';
 
 const jsSyntax = {
+  e2eTestGlobs: ['**/*.{test,spec}.{js,jsx,mjs,cjs,ts,tsx}', '**/{tests,__tests__}/**/*.{js,jsx,mjs,cjs,ts,tsx}'],
   sourceDirectiveAnalyzer: javascriptSourceDirectives,
   testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
   manifestFormats: [packageJsonManifest],
@@ -21,6 +22,7 @@ const jsSyntax = {
 export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'go',
+    e2eTestGlobs: ['**/*_test.go'],
     scaffold: scaffoldGo,
     testOutputs: [goTestOutput],
     defaultTestRunner: 'go',
@@ -192,6 +194,7 @@ coverage/
   },
   {
     id: 'python',
+    e2eTestGlobs: ['**/tests/**/test_*.py', '**/tests/**/*_test.py'],
     scaffold: scaffoldPython,
     mergeBarrelWiring: mergePythonBarrelWiring,
     testOutputs: [pytestOutput],

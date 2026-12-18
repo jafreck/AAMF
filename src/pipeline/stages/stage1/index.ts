@@ -486,7 +486,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
       ctx.logger.info('Starting Stage 1: Architecture proposal and deterministic validation');
 
       const generation = ctx.getGeneration();
-      const fileGraph = buildDirectedFileCallGraph(sourceIndex.graph);
+      const fileGraph = sourceIndex.graph.fileGraph ?? buildDirectedFileCallGraph(sourceIndex.graph);
       const repoHints = analyzeConsumerClusters(fileGraph, fileGraph.files);
       const inputCache = prepareArchitectInputCache({ ...ctx, sourceIndex }, fileGraph, repoHints);
 
@@ -520,7 +520,7 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
               stage: 1,
               generation,
               prompt,
-              workspace: ctx.spec.source.path,
+              workspace: sourceIndex.snapshotRoot ?? sourceIndex.moduleDocsDir,
               readOnlyDirs: [sourceIndex.moduleDocsDir],
               attempt,
             });
@@ -627,12 +627,6 @@ export async function runStage1(ctx: PipelineContext): Promise<Stage1Output> {
         unitCerts: [],
       });
       ctx.ledger.recordProposedUnits(generation, validatedProposal.units);
-
-      ctx.proposal = validatedProposal;
-      ctx.architectOutput = finalArchitectOutput;
-      ctx.patternsMd = patternsMd;
-      ctx.charterMd = charterMd;
-      ctx.boundaryReview = finalBoundaryReview;
 
       const output: Stage1Output = {
         safePointCommit: safePoint.commitOid,

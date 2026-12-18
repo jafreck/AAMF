@@ -1,12 +1,9 @@
 import type { RemediationExecutionContext } from '../runtime/capabilities.js';
 import type { ResolverBlockedFinding } from '../../agents/role-schemas.js';
-import { readFile } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult, RemediationBatch, RemediationFinding, RemediationFindingAttempt, RemediationPackage } from '../../spec/contracts.js';
 import { buildDiagnosticPack, computeFindingId, failedGateFindings } from '../../verification/diagnostic-pack.js';
-import type { SourceGraphSnapshot } from '../../analysis/source-index.js';
-import type { MigrationSpec } from '../../spec/schema.js';
+import type { SourceIndexResult } from '../../analysis/source-index.js';
 import { buildConflictComponents, isPathInsidePrefix, matchPathToCompilationUnit, matchedUnitIds, normalizeRepoRelativePath, normalizeUniqueRepoPrefixes, normalizeUniqueRepoRelativePaths, normalizeUnitTargetPath } from '../../workspace/paths.js';
 
 export const MAX_FINDING_HISTORY_ENTRIES = 5;
@@ -88,8 +85,7 @@ export interface BuildSourceContextOptions {
 }
 
 export interface SourceRefContext {
-  readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
-  readonly sourceIndex?: { readonly graph: Pick<SourceGraphSnapshot, 'symbolsByFile'> };
+  readonly sourceIndex?: Pick<SourceIndexResult, 'graph' | 'readSnippet'>;
 }
 
 function cleanPathForUnitMatch(rawPath: string): string {
@@ -222,15 +218,15 @@ export function parseSourceRef(raw: string): ParsedSourceRef | undefined {
   if (symIdx > 0) {
     const relPath = normalizeRepoRelativePath(trimmed.slice(0, symIdx));
     const symbolName = trimmed.slice(symIdx + 2).trim();
-    return relPath ? { relPath, ...(symbolName ? { symbolName } : {}) } : undefined;
+    return relPath && symbolName ? { relPath, symbolName } : undefined;
   }
   const rangeMatch = /^(.+?):(\d+)(?:-(\d+))?$/.exec(trimmed);
   if (rangeMatch?.[1] && rangeMatch[2]) {
     const relPath = normalizeRepoRelativePath(rangeMatch[1]);
-    const startLine = Math.max(1, Number.parseInt(rangeMatch[2], 10));
-    const parsedEnd = rangeMatch[3] ? Number.parseInt(rangeMatch[3], 10) : startLine;
-    const endLine = Math.max(startLine, parsedEnd);
-    return relPath ? { relPath, startLine, endLine } : undefined;
+    const startLine = Number(rangeMatch[2]);
+    const endLine = rangeMatch[3] ? Number(rangeMatch[3]) : startLine;
+    return relPath && startLine >= 1 && endLine >= startLine && Number.isSafeInteger(endLine)
+      ? { relPath, startLine, endLine } : undefined;
   }
   const relPath = normalizeRepoRelativePath(trimmed);
   return relPath ? { relPath } : undefined;
@@ -239,9 +235,7 @@ export function parseSourceRef(raw: string): ParsedSourceRef | undefined {
 /**
  * Best-effort, hard-capped upstream snippet resolver for findings carrying
  * `sourceRef` (`<= 80` lines per finding, `<= 300` lines total per prompt).
- * Resolves `path::symbol` via `ctx.sourceIndex?.graph` symbol spans and
- * `path:start-end` / `path` directly from `ctx.spec.source.path`, falling back
- * cleanly to raw `sourceRef` + read-only source root / `aamf-kb` MCP.
+ * Resolve only exact, unambiguous references against the indexed snapshot.
  */
 export async function resolveSourceRefSnippetsSection(
   ctx: SourceRefContext,
@@ -250,8 +244,7 @@ export async function resolveSourceRefSnippetsSection(
   const withRefs = findings.filter((f) => Boolean(f.sourceRef?.trim()));
   if (withRefs.length === 0) return undefined;
 
-  const sourceRoot = resolve(ctx.spec.source.path);
-  const graph = ctx.sourceIndex?.graph;
+  const index = ctx.sourceIndex;
   const blocks: string[] = [];
   let remainingTotal = MAX_SOURCE_REF_LINES_TOTAL;
 
@@ -265,54 +258,34 @@ export async function resolveSourceRefSnippetsSection(
       continue;
     }
 
-    const absPath = resolve(sourceRoot, parsed.relPath);
-    if (absPath !== sourceRoot && !absPath.startsWith(`${sourceRoot}${sep}`)) {
-      blocks.push(fallback(finding));
-      continue;
-    }
-
-    let startLine = parsed.startLine;
+    let startLine = parsed.startLine ?? 1;
     let endLine = parsed.endLine;
     if (parsed.symbolName) {
-      const candidates =
-        graph?.symbolsByFile.get(parsed.relPath)
-        ?? [...(graph?.symbolsByFile.entries() ?? [])].find(([p]) => p.endsWith(`/${parsed.relPath}`))?.[1];
-      const sym = candidates?.find(
-        (s) =>
-          s.name === parsed.symbolName
-          || s.name.endsWith(`::${parsed.symbolName}`)
-          || s.name.endsWith(`.${parsed.symbolName}`),
-      );
-      if (!sym) {
-        blocks.push(fallback(finding, 'symbol span not in source index'));
+      const matches = index?.graph.symbolsByFile.get(parsed.relPath)?.filter(s => s.name === parsed.symbolName);
+      if (matches?.length !== 1) {
+        blocks.push(fallback(finding, 'missing or ambiguous indexed symbol'));
         continue;
       }
-      startLine = Math.max(1, sym.start_line);
-      endLine = Math.max(startLine, sym.end_line);
+      startLine = matches[0]!.start_line;
+      endLine = matches[0]!.end_line;
     }
 
-    let fileLines: string[];
-    try {
-      const raw = await readFile(absPath, 'utf-8');
-      fileLines = raw.replace(/\r?\n$/, '').split(/\r?\n/);
-    } catch {
+    const raw = index?.readSnippet?.(parsed.relPath, startLine, endLine);
+    if (raw === undefined) {
       blocks.push(fallback(finding, 'file unavailable'));
       continue;
     }
 
-    const effectiveStart = Math.max(1, Math.min(startLine ?? 1, fileLines.length));
-    const maxForFinding = Math.min(MAX_SOURCE_REF_LINES_PER_FINDING, remainingTotal);
-    const requestedEnd = Math.min(endLine ?? effectiveStart + maxForFinding - 1, fileLines.length);
-    const clampedEnd = Math.min(requestedEnd, effectiveStart + maxForFinding - 1);
-    const slice = fileLines.slice(effectiveStart - 1, clampedEnd);
+    const lines = raw.split('\n');
+    const slice = lines.slice(0, Math.min(MAX_SOURCE_REF_LINES_PER_FINDING, remainingTotal));
     remainingTotal -= slice.length;
-    const truncated = clampedEnd < requestedEnd;
+    const truncated = slice.length < lines.length;
 
     blocks.push(
       [
-        `#### \`${finding.id}\` — \`${finding.sourceRef}\` (lines ${effectiveStart}-${clampedEnd}${truncated ? `, truncated from ${requestedEnd}` : ''})`,
+        `#### \`${finding.id}\` — \`${finding.sourceRef}\` (lines ${startLine}-${startLine + slice.length - 1}${truncated ? `, truncated from ${startLine + lines.length - 1}` : ''})`,
         '```',
-        ...slice.map((line, i) => `${effectiveStart + i}: ${line}`),
+        ...slice.map((line, i) => `${startLine + i}: ${line}`),
         '```',
       ].join('\n'),
     );
@@ -375,6 +348,7 @@ export function partitionFindingsDeterministically(
 }
 
 export interface RemediationContext {
+  readonly failingTest?: RemediationBatch['failingTest'];
   readonly ctx: RemediationExecutionContext;
   readonly stage: RemediationStage;
   readonly scopeLabel: string;
@@ -446,6 +420,7 @@ export function buildDeterministicRemediationBatch(input: NewRemediationBatch): 
     sourceRound: globalRound,
     preBatchCommit: commitOid,
     preBatchTree: treeOid,
+    ...(input.failingTest ? { failingTest: input.failingTest } : {}),
     lastPromotedCommit: commitOid,
     lastPromotedTree: treeOid,
     packages: [...packages],

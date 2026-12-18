@@ -162,22 +162,21 @@ async function launchShardDiscovery(
   const workspaceUnit = shard.unitId ? undefined : buildUnitPrefix(ctx);
   return launchStage5AuditJob(
     {
-      ctx, generation, attempt, leasePath,
+      ctx, generation, attempt, leasePath, treeOid,
       scope: `${scopeLabel}:discovery:p${effectivePass}:r${attempt}:${shard.id}:0`,
       ...(shard.unitId ? { unitId: shard.unitId } : {}),
     },
-    (retryFeedback) => ctx.promptAssembler.assemble({
-      role: 'auditor',
-      auditProfile: 'discovery',
-      ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
-      taskContext: {
-        requiredSections: buildStage5AuditShardPromptSections({
-          shard, treeOid, discoveryPass: effectivePass, operatorOraclePassed,
-          ...(invalidFindings && invalidFindings.length > 0 ? { invalidFindings } : {}),
-          ...(retryFeedback ? { retryFeedback } : {}),
-        }),
-      },
-    }),
+    (retryFeedback) => {
+      const { 'Cross-Unit Final Audit Scope': scope, ...extraSections } = buildStage5AuditShardPromptSections({
+        shard, treeOid, discoveryPass: effectivePass, operatorOraclePassed, invalidFindings, retryFeedback,
+      });
+      return ctx.promptAssembler.assemble({
+        role: 'auditor',
+        auditProfile: 'discovery',
+        ...(shard.unitId ? { unitId: shard.unitId } : workspaceUnit ? { unit: workspaceUnit } : {}),
+        taskContext: { requiredSections: { 'Cross-Unit Final Audit Scope': scope! }, extraSections },
+      });
+    },
     (output) => discoveryEvidenceError(output, shard, treeOid),
   );
 }

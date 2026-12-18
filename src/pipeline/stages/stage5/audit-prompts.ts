@@ -20,7 +20,9 @@ import { formatErrorMessage } from '../../../util/error-policy.js';
 import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';
 import {
   STRUCTURAL_BLOCKING_AUDIT_CATEGORIES,
+  auditAssignmentError,
   auditFindingToWaiverTarget,
+  citesCheckedPath,
   enforcePositiveEvidence,
   findMatchingObligationWaiver,
   findingIdentityKey,
@@ -46,14 +48,10 @@ import { launchStage5AuditJob, runStage5ObligationVerdicts, type Stage5Obligatio
 
 export const MAX_SHARD_RETRIES = 1;
 const MAX_CONFIRMATION_DIFF_CHARS = 24_000;
-export const RETRYABLE_ERROR_KINDS = new Set([
-  'schema',
-  'semantic',
-  'timeout',
-  'transport',
-  'cli',
-  'safety-refusal',
-]);
+export function auditRetryCause(result?: { readonly ok: boolean; readonly errorKind?: string }) {
+  if (result?.ok) return 'evidence';
+  return result?.errorKind === 'schema' || result?.errorKind === 'semantic' ? result.errorKind : undefined;
+}
 const LIVE_TARGET_CITATION_RE =
   /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+|::[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*::|\b[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|go|py|cs|java|kt|c|h|cc|cpp|hpp|zig|toml|json|yaml|yml)\b)/;
 
@@ -64,6 +62,7 @@ export interface ApplyStage5DiffConfirmationGuardrailsInput {
   readonly resolverFeedback?: readonly Stage5ResolverFeedback[];
   readonly waivers?: readonly OperatorWaiver[];
   readonly obligationIds?: ReadonlySet<string>;
+  readonly requiredTargetPaths?: ReadonlyMap<string, readonly string[]>;
 }
 
 export interface ApplyStage5DiffConfirmationGuardrailsResult {
@@ -87,6 +86,7 @@ export interface RunStage5DiffConfirmationInput {
   readonly obligationIds?: ReadonlySet<string>;
   readonly operatorOraclePassed: boolean;
   readonly parityItems?: readonly Stage5ObligationVerdictItem[];
+  readonly requiredTargetPaths?: ReadonlyMap<string, readonly string[]>;
   readonly resolverFeedback?: readonly Stage5ResolverFeedback[];
   readonly parentSpanId?: string;
 }
@@ -151,6 +151,7 @@ export function buildStage5AuditShardPromptSections(input: {
     'Finding atomicity: emit one atomic, concrete finding per distinct defect (never bundle multiple unrelated missing symbols or behaviors into a single catch-all umbrella finding such as "Examples span ...").',
     'Include `sourceRef` (`path`, `path::symbol`, or `path:start-end`) on every behavioral, parity, or ABI finding referencing the corresponding upstream source code.',
     'Report new discoveries only; AAMF separately assigns existing obligations to focused verdict jobs.',
+    'Report upstream omissions as blocking findings, never `apiChangeRequest`.',
   );
 
   const sections: Record<string, string> = { 'Cross-Unit Final Audit Scope': scopeLines.join('\n') };
@@ -280,9 +281,9 @@ export function applyStage5DiffConfirmationGuardrails(
   const verdictById = new Map<string, AuditorFindingVerdict>();
   for (const v of auditorOutput.verdicts ?? []) {
     const existing = verdictById.get(v.findingId);
-    if (existing && (existing.status !== v.status || obligationIds?.has(v.findingId))) {
+    if (existing) {
       verdictById.set(v.findingId, { ...v, status: 'incomplete' });
-    } else if (!existing) {
+    } else {
       verdictById.set(v.findingId, v);
     }
   }
@@ -302,7 +303,8 @@ export function applyStage5DiffConfirmationGuardrails(
       continue;
     }
     if (obligationIds?.has(finding.id) && verdict.status !== 'incomplete'
-      && (!auditorOutput.coverage || !citesStage5CheckedCode(verdict.evidence, auditorOutput.coverage))) {
+      && (!auditorOutput.coverage || !citesStage5CheckedCode(verdict.evidence, auditorOutput.coverage,
+        input.requiredTargetPaths?.get(finding.id) ?? effectiveRepairPaths(finding)))) {
       remainingOpenFindings.push(finding);
       continue;
     }
@@ -374,6 +376,7 @@ export function auditCoverageError(
   treeOid: string,
   expectedCheckedFiles?: readonly string[],
 ): string | undefined {
+  if (output.apiChangeRequest) return 'Stage 5 cannot dispatch API changes. Report an actionable blocking finding instead.';
   const coverage = enforcePositiveEvidence(
     {
       gateName,
@@ -389,9 +392,10 @@ export function auditCoverageError(
   return coverage.findings[0]?.message;
 }
 
-export function citesStage5CheckedCode(evidence: string, coverage: AuditorOutput['coverage']): boolean {
-  return coverage.checkedFiles.some((file) => file.trim() && evidence.includes(file))
-    || coverage.checkedSymbols.some((symbol) => symbol.trim() && evidence.includes(`::${symbol}`));
+export function citesStage5CheckedCode(evidence: string, coverage: AuditorOutput['coverage'], paths: readonly string[] = []): boolean {
+  return coverage.checkedFiles.some(file => citesCheckedPath(evidence, file)
+    && (!paths.length || paths.some(path => isPathInsidePrefix(file, path))))
+    || (!paths.length && coverage.checkedSymbols.some(symbol => symbol.trim() && evidence.includes(`::${symbol}`)));
 }
 
 export function discoveryEvidenceError(
@@ -401,6 +405,8 @@ export function discoveryEvidenceError(
 ): string | undefined {
   const error = auditCoverageError(output, shard.id, treeOid, shard.assignedFiles);
   if (error) return error;
+  const assignmentError = auditAssignmentError(output, []);
+  if (assignmentError) return assignmentError;
   if (output.status !== 'completed' && !output.findings.some(isBlockingFinding)) {
     return `Incomplete auditor status: ${output.status}`;
   }
@@ -476,11 +482,18 @@ export async function runStage5DiffConfirmation(
 
       try {
         const { effectiveOutput, errorMessage } = await launchStage5AuditJob(
-          { ctx, generation, scope: `${scopeLabel}:diff-confirmation`, leasePath: lease.path, attempt: round },
+          { ctx, generation, treeOid, scope: `${scopeLabel}:diff-confirmation`, leasePath: lease.path, attempt: round },
           retryFeedback => ctx.promptAssembler.assemble({
             role: 'auditor',
             auditProfile: 'confirmation',
             ...(workspaceUnit ? { unit: workspaceUnit } : {}),
+            jobDirectives: {
+              'Confirmation Evidence': [
+                'Report upstream omissions as blocking findings, never `apiChangeRequest`.',
+                ...[...(input.requiredTargetPaths ?? [])].filter(([, paths]) => paths.length)
+                  .map(([id, paths]) => `For \`${id}\` cite a checked file at or under: ${paths.join(', ')}`),
+              ].join('\n'),
+            },
             taskContext: {
               targetFiles: requiredFiles,
               requiredSections: buildStage5DiffConfirmationPromptSections({
@@ -501,7 +514,7 @@ export async function runStage5DiffConfirmation(
           }),
           output => output.status !== 'completed'
             ? `Confirmation returned status ${output.status}; complete the audit before closing findings.`
-            : auditCoverageError(output, 'diff-confirmation', treeOid, requiredFiles),
+            : auditCoverageError(output, 'diff-confirmation', treeOid, requiredFiles) ?? auditAssignmentError(output, openFindings),
         );
 
         if (!effectiveOutput) {
@@ -525,6 +538,7 @@ export async function runStage5DiffConfirmation(
         const guarded = applyStage5DiffConfirmationGuardrails({
           openFindings,
           auditorOutput: effectiveOutput,
+          requiredTargetPaths: input.requiredTargetPaths,
           changedFiles,
           ...(obligationIds ? { obligationIds } : {}),
           ...(resolverFeedback && resolverFeedback.length > 0 ? { resolverFeedback } : {}),

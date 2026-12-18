@@ -22,7 +22,6 @@ import type {
   TaskSpec,
   TreeOid,
 } from '../../../spec/index.js';
-import { isBlockingFinding } from '../../../policy/repair.js';
 import { isPathInsidePrefix, normalizeGitPath } from '../../../workspace/paths.js';
 import { readContainedEvidence } from '../../../logging/diagnostic-file.js';
 import { ensureDir } from '../../../util/fs.js';
@@ -185,11 +184,6 @@ export async function hydratePersistedFailedAttempt(
       state.frozenTaskAuditQueue = rawFrozen;
       state.lastAuditedTreeOid = hydratedTreeOid;
       state.taskAuditFailures = 1;
-    } else if (diag?.['failureKind'] === 'task-audit' && rawFindings.length > 0) {
-      const blocking = rawFindings.filter(isBlockingFinding);
-      state.frozenTaskAuditQueue = blocking.length > 0 ? blocking : rawFindings;
-      state.lastAuditedTreeOid = hydratedTreeOid;
-      state.taskAuditFailures = 1;
     }
     state.diagnosticPack = {
       attempt: 1,
@@ -245,8 +239,7 @@ export function prepareTaskSourceContext(input: RunTaskOnBranchInput): TaskSourc
   const operatorGuidance = ctx.taskGuidanceOverrides?.[task.id];
   const sliced = ctx.sourceIndex
     ? sliceTaskContext(task, ctx.sourceIndex.graph, {
-        sourceRoot: ctx.spec.source.path,
-        spec: ctx.spec,
+        readSnippet: ctx.sourceIndex.readSnippet,
         includeNeighborSignatures: false,
         assignedInlineBytes: ctx.spec.pipeline.assignedSourceInlineBytes,
         assignedChunkLines: ctx.spec.pipeline.assignedSourceChunkLines,
@@ -264,11 +257,7 @@ export function prepareTaskSourceContext(input: RunTaskOnBranchInput): TaskSourc
     const range = task.sourceRanges?.find((r) => normalizeSourcePath(r.filePath) === normalizeSourcePath(filePath));
     return { filePath, startLine: range?.startLine ?? 1, endLine: range?.endLine ?? 1, status: 'unavailable' as const };
   });
-  const symbolSignatures = [
-    ...(sliced?.sourceSpans.flatMap((sp) => sp.signatures) ?? []),
-    ...(sliced?.oneHopCallees.filter((c) => c.signature).map((c) => `${c.sourceFile}:${c.line} ${c.symbolName}: ${c.signature}`) ?? []),
-    ...(sliced?.referencedTypes.filter((t) => t.signature).map((t) => `${t.sourceFile}:${t.line} ${t.symbolName}: ${t.signature}`) ?? []),
-  ];
+  const symbolSignatures = sliced?.sourceSpans.flatMap((sp) => sp.signatures) ?? [];
 
   const ownsFullUnit = allowedWritePaths.some((p) => normPath(p) === normPath(unit.targetPath));
   const baseExtraSections: Record<string, string> = {

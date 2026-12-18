@@ -18,6 +18,7 @@ export interface SeedObligationInput {
   readonly id: string;
   readonly kind: ObligationKind;
   readonly subject: string;
+  readonly targetPath?: string;
   readonly ownerTaskId?: string;
   readonly unitId?: string;
 }
@@ -275,14 +276,7 @@ export class ObligationLedger {
     for (const e of entries) {
       if (!e.id.trim() || !e.subject.trim()) throw new Error('Obligation id and subject must be non-empty');
       if (this.records.has(e.id)) throw new Error(`Obligation '${e.id}' already exists in ledger`);
-      const rec: ObligationRecord = {
-        id: e.id,
-        kind: e.kind,
-        subject: e.subject,
-        ...(e.ownerTaskId ? { ownerTaskId: e.ownerTaskId } : {}),
-        ...(e.unitId ? { unitId: e.unitId } : {}),
-        status: 'open',
-      };
+      const rec: ObligationRecord = { ...this.baseFields(e), status: 'open' };
       this.records.set(rec.id, rec);
       created.push({ ...rec });
     }
@@ -437,11 +431,12 @@ export class ObligationLedger {
     return computeObligationClosure([...this.records.values()], expectedTreeOid, unitEvidenceTrees, historicalUnitEvidence);
   }
 
-  private baseFields(rec: ObligationRecord): Pick<ObligationRecord, 'id' | 'kind' | 'subject' | 'ownerTaskId' | 'unitId'> {
+  private baseFields(rec: SeedObligationInput): SeedObligationInput {
     return {
       id: rec.id,
       kind: rec.kind,
       subject: rec.subject,
+      ...(rec.targetPath ? { targetPath: rec.targetPath } : {}),
       ...(rec.ownerTaskId ? { ownerTaskId: rec.ownerTaskId } : {}),
       ...(rec.unitId ? { unitId: rec.unitId } : {}),
     };

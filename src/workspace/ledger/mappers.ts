@@ -6,6 +6,8 @@
 
 import { z } from 'zod';
 import {
+  InvocationDispatchSchema,
+  InvocationMeasurementSchema,
   InvocationUsageByModelSchema,
   InvocationUsageStatusSchema,
   ObligationWitnessSchema,
@@ -93,6 +95,12 @@ export function computeDurationMs(startedAt: string, endedAt: string): number {
 
 export function decodeInvocationMetering(row: RawRow): InvocationMetering {
   return {
+    ...(row['dispatch_json'] != null ? {
+      dispatch: parseJsonWithSchema(str(row['dispatch_json']), InvocationDispatchSchema, 'invocations.dispatch_json'),
+    } : {}),
+    ...(row['measurement_json'] != null ? {
+      measurement: parseJsonWithSchema(str(row['measurement_json']), InvocationMeasurementSchema, 'invocations.measurement_json'),
+    } : {}),
     ...(row['status'] === 'pending' ? { pending: true } : {}),
     ...(row['requested_model'] != null ? { requestedModel: str(row['requested_model']) } : {}),
     ...(row['cache_write_tokens'] != null ? { cacheWriteTokens: num(row['cache_write_tokens']) } : {}),
@@ -287,6 +295,7 @@ export function mapSafePoint(row: RawRow): SafePointRecord {
 }
 
 export function mapObligation(row: RawRow): ObligationRecord {
+  const targetPath = optStr(row['target_path']);
   const ownerTaskId = optStr(row['owner_task_id']);
   const unitId = optStr(row['unit_id']);
   const evidenceTreeOid = optStr(row['evidence_tree']);
@@ -297,6 +306,7 @@ export function mapObligation(row: RawRow): ObligationRecord {
     id: str(row['obligation_id']),
     kind: str(row['kind']) as ObligationKind,
     subject: str(row['subject']),
+    ...(targetPath !== undefined ? { targetPath } : {}),
     ...(ownerTaskId !== undefined ? { ownerTaskId } : {}),
     ...(unitId !== undefined ? { unitId } : {}),
     status: str(row['status']) as ObligationStatus,

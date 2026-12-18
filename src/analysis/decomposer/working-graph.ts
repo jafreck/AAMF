@@ -84,7 +84,7 @@ export function buildProvisionalWorkingGraph(
   proposal: ArchitectureProposal,
   graph: SourceGraphSnapshot,
   spec: MigrationSpec,
-  options: Pick<FreezePlanOptions, 'maxLinesPerTask' | 'minLinesPerTask' | 'coalesceSmallTasks' | 'maxFilesPerTask' | 'db'> = {},
+  options: Pick<FreezePlanOptions, 'maxLinesPerTask' | 'minLinesPerTask' | 'coalesceSmallTasks' | 'maxFilesPerTask'> = {},
 ): ProvisionalWorkingGraph {
   const maxLines = options.maxLinesPerTask ?? spec.pipeline.maxLinesPerTask;
   const minLines = options.minLinesPerTask ?? DEFAULT_MIN_LINES;
@@ -233,7 +233,7 @@ export function buildProvisionalWorkingGraph(
       for (const cluster of cut.clusters) {
         const sorted = [...cluster.files].sort(cmp);
         const symbols = sorted.flatMap((f) => graph.symbolsByFile.get(f) ?? []);
-        const ownedPaths = [...new Set(sorted.map((f) => defaultTargetPath(proposed, f, pack.sourceExtension, pack.usesSrcSubdir, fileMappings, [])))].sort(cmp);
+        const ownedPaths = [...new Set(sorted.map((f) => defaultTargetPath(proposed, f, pack.sourceExtension, pack.usesSrcSubdir, fileMappings)))].sort(cmp);
         const label = sorted.length === 1 ? stemOf(sorted[0]!) : `${stemOf(sorted[0]!)} (+${sorted.length - 1})`;
         unitChunks.push({
           unitId: unit.id,
@@ -260,8 +260,6 @@ export function buildProvisionalWorkingGraph(
         pack.sourceExtension,
         pack.usesSrcSubdir,
         fileMappings,
-        [],
-        options.db,
       ),
     );
 
@@ -315,8 +313,6 @@ export function buildProvisionalWorkingGraph(
           pack.sourceExtension,
           pack.usesSrcSubdir,
           fileMappings,
-          [],
-          options.db,
         ),
       );
     }

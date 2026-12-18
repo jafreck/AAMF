@@ -472,9 +472,11 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
     // Run 1: unit `b` fails and pins its authoredTree BEFORE unit `a` finishes certifying onto integration
     let bShouldFailBuild = true;
     const bAttemptRecorded = Promise.withResolvers<void>();
+    const aPublished = Promise.withResolvers<void>();
     const rt1 = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-hydrate-fresh-base',
+      faultInjector: { afterSafePoint: point => { if (point.name === 'cut-1') aPublished.resolve(); } },
       sourceIndexService,
       backend: new MockAdapter(),
       createGitRepo: options => {
@@ -482,7 +484,10 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         const pinAttemptTree = repo.pinAttemptTree.bind(repo);
         repo.pinAttemptTree = async (ledger, taskId, treeOid) => {
           const commit = await pinAttemptTree(ledger, taskId, treeOid);
-          if (taskId.startsWith('ub-')) bAttemptRecorded.resolve();
+          if (taskId.startsWith('ub-')) {
+            bAttemptRecorded.resolve();
+            await awaitSignal(aPublished.promise, 'unit A publication before unit B exhausts retries');
+          }
           return commit;
         };
         return repo;

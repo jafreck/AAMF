@@ -157,6 +157,7 @@ export async function publishCertifiedUnit(
             },
           });
           const resolved = await new UnitRepairEngine(ctx).launch({
+            subjectTree: rebaseCtx.treeOid,
             unitId: unit.id,
             generation,
             prompt,

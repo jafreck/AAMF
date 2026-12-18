@@ -67,6 +67,7 @@ export class MockBackendAdapter implements AgentBackendAdapter {
     if (exitCode !== 0) {
       return {
         success: false,
+        failureKind: exitCode === 75 ? 'transport' : undefined,
         textContent: stdout,
         usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 },
         error: stderr || `exit ${exitCode}`,

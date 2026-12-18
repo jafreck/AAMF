@@ -65,9 +65,12 @@ export function decideImplementerLaunchFailure(
       cancelled: true,
     };
   }
+  if (input.errorKind !== 'semantic' && input.errorKind !== 'schema') {
+    return { kind: 'reject', reason: `Task "${input.taskId}" implementer failed (${input.errorKind}): ${input.error}` };
+  }
   const maxRetries = input.maxNonSemanticRetries ?? MAX_NON_SEMANTIC_SCHEMA_RETRIES;
   const eligibleNonSemantic =
-    (input.errorKind === 'schema' || input.errorKind === 'transport')
+    input.errorKind === 'schema'
     && input.nonSemanticRetriesUsed < maxRetries
     && !input.hasOwnedDiffs;
 

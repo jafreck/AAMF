@@ -5,6 +5,7 @@ import { parseMigrationSpec, type SandboxExecRequest, type SandboxExecResult } f
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { cargoTestReport } from '../../helpers/test-reports.js';
+import { inspectDeferredAuditFixtureFiles } from '../../helpers/deferred-audit-fixture.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, structuredGateFailure, writeTargetFile } from '../../helpers/stage3-harness.js';
 import { awaitSignal } from '../../helpers/test-signals.js';
 import { fixtureSourceIndex } from '../../helpers/fixture-source-index.js';
@@ -109,7 +110,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
             return {
               ...passingTaskAudit, coverage: { checkedFiles: [app, side], checkedSymbols: ['app_fn', 'side'] },
               findings: findings.filter((_, i) => !fixed[i]),
-              verdicts: findings.filter((_, i) => fixed[i])
+              verdicts: findings.filter((finding, i) => fixed[i] && req.prompt.combinedPrompt.includes(`"id":"${finding.id}"`))
                 .map(finding => ({ findingId: finding.id, status: 'confirmed-fixed', evidence: finding.filePath })),
             };
           },
@@ -302,6 +303,14 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
         const coverage = { checkedFiles: [file], checkedSymbols: [`${req.unitId}_fn`] };
         if (req.unitId === 'app' && !req.taskId) {
           sweeps.push(req.attempt);
+          if ((await readFile(join(req.cwd, 'crates/core/src/core.rs'), 'utf8')).includes('fn helper')) {
+            return {
+              status: 'completed', summary: 'helper verified', coverage, findings: [],
+              ...(req.prompt.includes('Prior Unit Gate Audit Findings') ? { verdicts: [
+                { findingId: 'app-parity', status: 'confirmed-fixed', evidence: `${appFile} returns one` },
+              ] } : {}),
+            };
+          }
           if (req.attempt === 1 && requestSweep === 2 && (await readFile(join(req.cwd, appFile), 'utf8')).includes('{ 0 }')) {
             return {
               status: 'completed', summary: 'app needs repair', coverage,
@@ -325,13 +334,13 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
     const saved = await repo.loadUnitWip('app', { generation: 0, planHash: checkpointPlanHash! }, observer);
     observer.close();
     expect(saved?.state.auditWip?.pendingApiChangeRequests).toEqual([request]);
-    expect(saved?.state.auditWip?.remainingFindings).toEqual([]);
+    expect(saved?.state.auditWip?.remainingFindings.map(f => f.id)).toEqual(requestSweep === 2 ? ['app-parity'] : []);
     const emittedSweeps = [...sweeps];
     const result = await runtime().resume({ until: 'unit:app' });
     expect(result.stage3?.certifiedUnits.find((certificate) => certificate.unitId === 'app')?.status).toBe('certified');
     expect(evolutionCalls).toBe(1);
     expect(repairCalls).toBe(requestSweep - 1);
-    if (!afterPromotion) expect(sweeps).toEqual(emittedSweeps);
+    expect(sweeps.length).toBeGreaterThan(emittedSweeps.length);
     const ledger = new RunLedger(join(stateDir, 'run.db'));
     try {
       expect(ledger.getCommittedReceipts(0).filter(({ receipt }) => receipt.kind === 'api-evolution')).toHaveLength(1);
@@ -498,6 +507,14 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
       if (mode === 'oracle') {
         await rt.resume({ fromSafePoint: 'oracle', until: 'verified' });
         expect(reviewedDebt).toBe(2);
+        const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+        try {
+          expect(ledger.getObligation('audit-debt:core:parity:crates/core/src/core.rs:contested')).toMatchObject({
+            targetPath: 'crates/core/src/core.rs', status: 'discharged',
+          });
+        } finally {
+          ledger.close();
+        }
       }
       return result;
     };
@@ -774,7 +791,8 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
 
             if (role === 'auditor') {
               if (taskId) {
-                return { exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify(passingTaskAudit)}\n\`\`\``, stderr: '', durationMs: 5, timedOut: false };
+                const output = await inspectDeferredAuditFixtureFiles(role, req, passingTaskAudit);
+                return { exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify(output)}\n\`\`\``, stderr: '', durationMs: 5, timedOut: false };
               }
               const match = prompt.match(/\((\d+)\/(\d+)\)/);
               const shardNum = match ? Number(match[1]) : 1;
@@ -833,13 +851,13 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                 }
                 return {
                   exitCode: 0,
-                  stdout: `\`\`\`aamf-json\n${JSON.stringify({
+                  stdout: `\`\`\`aamf-json\n${JSON.stringify(await inspectDeferredAuditFixtureFiles(role, req, {
                     status: 'completed',
                     summary: 'shard 2 ok',
                     outputFiles: [],
                     coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
                     findings: [],
-                  })}\n\`\`\``,
+                  }))}\n\`\`\``,
                   stderr: '',
                   durationMs: 5,
                   timedOut: false,
@@ -848,6 +866,8 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
 
               // Re-audit (attempt === 2): shards 1 and 3 run concurrently.
               // Shard 1 fails to launch (!launched.ok); Shard 3 passes + emits unlinked noise dropped by causal filter.
+              expect(prompt).toContain(`parity:shard${shardNum}:bug`);
+              expect(prompt).not.toContain(`parity:shard${shardNum === 1 ? 3 : 1}:bug`);
               activeReauditShards += 1;
               maxConcurrentReauditShards = Math.max(maxConcurrentReauditShards, activeReauditShards);
               reauditEntered += 1;

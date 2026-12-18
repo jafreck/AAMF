@@ -364,6 +364,8 @@ export interface LanguagePackMetadata {
   readonly moduleEntryNames?: readonly string[];
   /** Secondary source file extensions recognized by this pack. */
   readonly sourceExtensions?: readonly string[];
+  /** Dedicated E2E test paths, relative to the target workspace. Never own production files for inline tests. */
+  readonly e2eTestGlobs?: readonly string[];
   /** Source files that supply shared definitions across compilation units. */
   readonly sharedDefinitionSuffixes?: readonly string[];
   readonly buildProfileDirective?: RegExp;

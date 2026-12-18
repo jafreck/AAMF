@@ -12,6 +12,7 @@ import { GitWorkspaceRepo, RunLedger, SandboxService } from '../../src/workspace
 import { createMigrationFixture, writeFixture } from './migration-fixture.js';
 import type { AgentSelector, WorkspaceEdit } from './scripted-migration-io.js';
 import { coverageFixtureIndex } from './coverage-fixtures-index.js';
+import { readAssignedAuditFiles } from './deferred-audit-fixture.js';
 
 export const coverageReply: { status: 'completed'; summary: string; outputFiles: string[] } = {
   status: 'completed', summary: 'Synthetic migration', outputFiles: [],
@@ -91,8 +92,8 @@ export async function nativeCoverageFixture(
       });
     },
     audits(paths: readonly string[], stage: 3 | 5, count = 1, selector: AgentSelector = {}) {
-      f.script.agent('auditor', { stage, ...selector }, () => ({
-        output: { ...coverageReply, coverage: { checkedFiles: [...paths], checkedSymbols: [] }, findings: [] },
+      f.script.agent('auditor', { stage, ...selector }, async ({ exec }) => ({
+        output: { ...coverageReply, coverage: { checkedFiles: [...new Set([...paths, ...await readAssignedAuditFiles(exec)])], checkedSymbols: [] }, findings: [] },
       }), count);
     },
     read<T>(read: (ledger: RunLedger) => T): T {

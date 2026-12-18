@@ -18,6 +18,7 @@ const cFamilySyntax = {
 export const SYSTEMS_LANGUAGE_PACKS: readonly LanguagePackDefinition[] = [
   {
     id: 'rust',
+    e2eTestGlobs: ['**/tests/**/*.rs'],
     scaffold: scaffoldRust,
     syncModuleTree: syncRustModuleTree,
     relaxDeadCodeLintCommand: relaxRustDeadCodeLintCommand,

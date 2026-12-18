@@ -454,6 +454,7 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                   summary: 'resolved',
                   outputFiles: [],
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
+                  verdicts: [{ findingId: 'parity:app:needs-core-ext', status: 'confirmed-fixed', evidence: 'Verified crates/app/src/app.rs' }],
                   findings: [],
                 },
               };
@@ -561,6 +562,10 @@ describe.concurrent('Declarative Wiring, Step B Temp Wiring & Stage 0 Baseline R
                 },
               };
             }
+            return { json: {
+              status: 'completed', summary: 'Fixed locally', coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: [] },
+              verdicts: [{ findingId: 'parity:app:fix-locally', status: 'confirmed-fixed', evidence: 'Verified crates/app/src/app.rs' }],
+            } };
           }
           return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] } };
         }

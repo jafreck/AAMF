@@ -77,9 +77,10 @@ function cleanupRetryObligations(
   invalidatedUnits: ReadonlySet<string>,
   recoveryId?: string,
 ): void {
-  if (!ctx.frozenPlan) throw new Error('Cannot clean retry obligations without a frozen plan');
+  const plan = ctx.frozenPlan ?? ctx.ledger.getActivePlan();
+  if (!plan) throw new Error('Cannot clean retry obligations without a frozen plan');
   const policy = ctx.migrationPolicy;
-  const sourceFiles = policy.retry.sourceFiles(ctx.frozenPlan, invalidatedUnits);
+  const sourceFiles = policy.retry.sourceFiles(plan, invalidatedUnits);
   const existing = ctx.obligationLedger.list();
   const pending = new ObligationLedger({ initialRecords: existing });
   const reopened: ObligationRecord[] = [];
@@ -120,6 +121,8 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
     },
     async ({ resources, session }) => {
       await resources.gitRepo.verifyIntegrity(resources.ledger);
+      const recovery = resources.ledger.getRecovery();
+      finishPendingRetryCleanup(resources.ctx, recovery);
       await resources.worktreePool.cleanupOrphans();
       await hydratePersistedState(resources.ctx, { flowId });
 
@@ -136,14 +139,12 @@ export async function executeRetryOperation(input: ExecuteRetryInput): Promise<R
       const invalidatedUnits = invalidation.units;
       const receiptTouchesInvalidated = invalidation.touches;
       const firstBadIdx = invalidation.firstBadIndex;
-      const recovery = resources.ledger.getRecovery();
       const durableInvalidatedUnits =
         recovery?.kind === 'retry'
         && recovery.target === targetId
         && recovery.generation === resources.ctx.getGeneration()
           ? new Set(recovery.invalidatedUnits ?? [])
           : new Set<string>();
-      finishPendingRetryCleanup(resources.ctx, recovery);
       if (durableInvalidatedUnits.size > 0 && recovery?.retryObligationsCleaned) {
         cleanupRetryObligations(resources.ctx, durableInvalidatedUnits);
       }

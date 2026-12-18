@@ -5,6 +5,7 @@ import { fixtureSourceIndex } from './fixture-source-index.js';
 import { processResult, ScriptedMigrationIO, type AgentSelector } from './scripted-migration-io.js';
 import { replaySourcePolicy, replaySourcePolicyCommand } from './source-policy.js';
 import { writeVitestTestReport } from './test-reports.js';
+import { readAssignedAuditFiles } from './deferred-audit-fixture.js';
 
 const sourceFile = 'increment.py';
 const fixtureUnit: CompilationUnitSpec = {
@@ -127,8 +128,10 @@ export async function createMigrationFixture(
       });
     },
     audit(stage: 3 | 5, count = 1, selector: Pick<AgentSelector, 'scope'> = {}) {
-      script.agent('auditor', { stage, ...selector }, () => ({
-        output: { ...baseOutput, outputFiles: [], coverage: { checkedFiles: [targetFile, testFile], checkedSymbols: ['increment'] }, findings: [] },
+      script.agent('auditor', { stage, ...selector }, async ({ exec }) => ({
+        output: { ...baseOutput, outputFiles: [], coverage: {
+          checkedFiles: [...new Set([targetFile, testFile, ...await readAssignedAuditFiles(exec)])], checkedSymbols: ['increment'],
+        }, findings: [] },
       }), count);
     },
     finalize(options: { readonly artifacts?: boolean; readonly failDocs?: boolean; readonly beforeDocs?: () => Promise<void> } = {}) {
