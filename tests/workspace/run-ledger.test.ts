@@ -76,6 +76,54 @@ afterEach(async () => {
 });
 
 describe('RunLedger (node:sqlite WAL + generation fencing)', () => {
+  it('rolls back the entire repair wave on misattribution and replays an exact acceptance once', () => {
+    const ledger = new RunLedger(':memory:');
+    const receipt = makeReceipt({ kind: 'repair', authoredDelta: { modified: ['a', 'b'], added: [], deleted: [] } });
+    const batchId = 'wave';
+    const commitOid = '3'.repeat(40);
+    try {
+      ledger.initRun({ runId: receipt.runId, planHash: receipt.planHash, activeCommit: receipt.expectedParentCommit });
+      const ids = ['a', 'b'];
+      ledger.openRemediationBatch(0, 5, 'verified', {
+        batchId, sourceRound: 1, preBatchCommit: receipt.expectedParentCommit, preBatchTree: 'base',
+        lastPromotedCommit: receipt.expectedParentCommit, lastPromotedTree: 'base',
+        findings: ids.map(id => ({ id, severity: 'major', category: 'parity', message: id })),
+        packages: ids.map(id => ({ id, status: 'pending', title: id, findingIds: [id], targetUnits: [], affectedPaths: [id] })),
+      });
+      const packages = ids.map(id => {
+        ledger.recordInvocation({
+          id, generation: 0, stage: 5, role: 'resolver', model: 'test', attempt: 1, inputTokens: 1, cachedTokens: 0,
+          outputTokens: 1, costUsd: 0, durationMs: 1, transportRetries: 0, status: 'ok',
+        });
+        return { workPackageId: id, invocationId: id, outcome: 'promoted' as const, round: 1, summary: id, findings: [{ id }], modifiedFiles: [id] };
+      });
+      const accept = (candidate: PromotionReceipt) => ledger.commitPublication(0, { commitOid, receipt: candidate });
+      const valid = { ...receipt, remediation: { batchId, packages } };
+      for (const invalid of [
+        { ...valid, planHash: 'foreign' },
+        { ...valid, authoredDelta: { ...valid.authoredDelta, added: ['unattributed'] } },
+        ...[
+          [...packages].reverse(),
+          [packages[0]!, { ...packages[1]!, modifiedFiles: ['a'] }],
+          [packages[0]!, { ...packages[1]!, findings: [{ id: 'a' }] }],
+          [packages[0]!, { ...packages[1]!, invocationId: 'missing' }],
+        ].map(packages => ({ ...receipt, remediation: { batchId, packages } })),
+      ]) {
+        expect(() => accept(invalid)).toThrow(/remediation|resolver invocation/i);
+        expect(ledger.getHead()).toBe(receipt.expectedParentCommit);
+        expect(ledger.getReceipt(commitOid)).toBeUndefined();
+        expect(ledger.getRemediationBatch(0, batchId)?.decisions).toEqual([]);
+      }
+      accept(valid);
+      accept(valid);
+      expect(ledger.getHead()).toBe(commitOid);
+      expect(ledger.getRemediationBatch(0, batchId)?.decisions).toEqual(packages);
+      expect(ledger.priorRemediationDecisions(0, 5, 'verified', batchId)).toEqual(packages);
+      expect(ledger.priorRemediationDecisions(0, 5, 'final', batchId)).toEqual([]);
+      expect(ledger.getRemediationBatch(1, batchId)).toBeUndefined();
+    } finally { ledger.close(); }
+  });
+
   it.each([6, 8, 12, 14, 17])('rejects ledger version %i even with the current tables', async version => {
     const path = join(await makeTempDir('old-checkpoints'), 'run.db');
     new RunLedger(path).close();

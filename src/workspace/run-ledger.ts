@@ -17,6 +17,8 @@ import type {
   ObligationRecord,
   ObligationStatus,
   PromotionReceipt,
+  RemediationBatch,
+  RemediationDecision,
   SafePointRecord,
   UnitCertificate,
 } from '../spec/contracts.js';
@@ -62,6 +64,7 @@ import {
 } from './ledger/gates-and-flows.js';
 import { decodeInvocationMetering, mapInvocation, mapSafePoint, mapSession, mapVerification } from './ledger/mappers.js';
 import { readCostRollup } from './ledger/view-queries.js';
+import { decideRemediation, openRemediation, priorRemediationDecisions, readRemediation } from './ledger/remediation.js';
 import { createObligationStore } from './ledger/obligation-store.js';
 import { confirmExport, listExports, recordExportRequest, type ExportConfirmation, type ExportRequestFact } from './ledger/exports.js';
 import { clearUnitWipOp, getUnitWipRow, listUnretainedUnitWipCommits, saveUnitWipOp, type UnitWipCheckpoint } from './ledger/unit-wip.js';
@@ -312,6 +315,24 @@ export class RunLedger {
   /** Accept a prepared, pinned publication with one compare-and-swap transaction. */
   commitPublication(expectedGeneration: number, input: CommitPublicationInput): { readonly safePoint?: SafePointRecord } {
     return this.withImmediateTx(expectedGeneration, meta => commitPublicationOp(this.db, meta, input));
+  }
+
+  openRemediationBatch(generation: number, stage: 4 | 5, scope: string, batch: RemediationBatch): void {
+    this.withImmediateTx(generation, meta => openRemediation(this.db, meta, stage, scope, batch));
+  }
+
+  rejectRemediationPackages(generation: number, batchId: string, decisions: readonly RemediationDecision[],
+    combined?: RemediationBatch['combinedVerificationFailure']): void {
+    this.withImmediateTx(generation, meta => decideRemediation(this.db, meta, batchId, decisions, combined));
+  }
+
+  getRemediationBatch(generation: number, batchId: string) {
+    const read = () => readRemediation(this.db, generation, batchId);
+    return this.connection.isTransaction ? read() : this.readSnapshot(read);
+  }
+
+  priorRemediationDecisions(generation: number, stage: 4 | 5, scope: string, batchId: string) {
+    return priorRemediationDecisions(this.db, generation, stage, scope, batchId);
   }
 
   getIntent(opId: string): IntentRow | undefined {

@@ -10,6 +10,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { stringifyStructuredFacts } from '../ledger/structured-json.js';
 import {
   PromotionReceiptSchema,
   type PromotionReceipt,
@@ -112,6 +114,9 @@ export async function promoteOp(
       || existing.unitId !== request.unitId
       || existing.expectedParent !== request.expectedParentCommit
       || existing.resultTree !== request.resultTreeOid
+      || existing.receipt.planHash !== request.planHash
+      || !isDeepStrictEqual(existing.receipt.remediation, request.remediation &&
+        JSON.parse(stringifyStructuredFacts(request.remediation)))
     ) {
       throw new Error(`Promotion operation ${opId} was already committed with a different request`);
     }

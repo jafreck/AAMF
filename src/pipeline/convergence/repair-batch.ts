@@ -1,9 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { defineFlow, fanOut, step, type FlowExecutionContext, type FlowFanOutJob } from '@cadre-dev/framework/flow';
 import type {
-  GateResult, RemediationBatch, RemediationFindingAttempt, RemediationPackage, Stage5ResolverFeedback,
+  GateResult, RemediationBatch, RemediationDecision, RemediationFindingAttempt, RemediationPackage, RemediationReference, Stage5ResolverFeedback,
 } from '../../spec/contracts.js';
-import type { Logger } from '../../logging/logger.js';
-import { UnrecordedPublicationError, type RunLedger, type TreeDiffEntry, type WorkspaceGitRepo } from '../../workspace/index.js';
+import type { RunLedger, TreeDiffEntry, WorkspaceGitRepo } from '../../workspace/index.js';
 import { normalizeUniqueRepoPrefixes, overlayScopedDelta } from '../../workspace/paths.js';
 import type { RunPlanContext } from '../runtime/capabilities.js';
 import { runCadreFlowUnwrapped, runWithSpan } from '../runtime/context.js';
@@ -17,9 +17,28 @@ import {
 } from './repair-planning.js';
 import { runRepairWorker, type WorkPackageWorkerOutcome } from './repair-worker.js';
 
+function appendHistory(history: RemediationContext['findingHistory'], decisions: readonly RemediationDecision[]) {
+  for (const { findings, feedback: _feedback, scopeRequests: _requests, verificationFailure: _failure, invocationId: _invocation, ...attempt } of decisions) {
+    for (const { id, ...details } of findings) {
+      const prior = Object.hasOwn(history, id) ? history[id]! : [];
+      Object.defineProperty(history, id, {
+        value: [...prior, { ...attempt, ...details }].slice(-MAX_FINDING_HISTORY_ENTRIES), enumerable: true, writable: true, configurable: true,
+      });
+    }
+  }
+}
+
+export function remediationHistory(ctx: RemediationContext['ctx'], stage: 4 | 5, scope: string, previousBatchId?: string) {
+  const history: RemediationContext['findingHistory'] = {};
+  if (previousBatchId) appendHistory(history, ctx.ledger.priorRemediationDecisions(ctx.getGeneration(), stage, scope, previousBatchId));
+  return history;
+}
+
 export function startRemediationBatch(input: NewRemediationBatch): Promise<ExecuteRemediationBatchResult> {
   const batch = buildDeterministicRemediationBatch(input);
-  input.onPersist(batch);
+  // A fresh execution can reuse a display round, particularly in finalization.
+  batch.batchId += `-${randomUUID()}`;
+  input.ctx.ledger.openRemediationBatch(input.ctx.getGeneration(), input.stage, input.scopeLabel, batch);
   return executeRemediationBatch(input, batch);
 }
 
@@ -53,6 +72,7 @@ export async function repairFailedColdVerification(input: RemediationContext & {
     }
     result = await startRemediationBatch({
       ...input,
+      previousBatchId: batch.batchId,
       failingTest: batch.failingTest,
       blockingFindings: [...findings.values()],
       verification: 'cold',
@@ -64,19 +84,20 @@ export async function repairFailedColdVerification(input: RemediationContext & {
 
 export async function resumeRemediationBatch(
   input: RemediationContext,
-  batch: RemediationBatch,
+  reference: RemediationReference,
 ): Promise<ExecuteRemediationBatchResult | undefined> {
   const { ctx, stage, scopeLabel, commitOid, treeOid } = input;
-  const recovered = await recoverRemediationBatchFence(ctx, batch, commitOid, treeOid);
-  if (!recovered) {
-    ctx.logger.warn(
-      `Stage ${stage} (${scopeLabel}): discarding stale remediation batch ${batch.batchId} (expected ${batch.lastPromotedCommit.slice(0, 12)}/${batch.lastPromotedTree.slice(0, 12)}, current tip is ${commitOid.slice(0, 12)}/${treeOid.slice(0, 12)})`,
-    );
+  const batch = await activeRemediationBatch(ctx, stage, scopeLabel, reference, commitOid, treeOid);
+  if (!batch) {
+    ctx.logger.warn(`Stage ${stage} (${scopeLabel}): discarding stale remediation batch ${reference.batchId}`);
     return undefined;
   }
-  const pending = recovered.batch.packages.filter((pkg) => pkg.status === 'pending').length;
+  const pending = batch.packages.filter((pkg) => pkg.status === 'pending').length;
+  if (batch.verification === 'cold' && batch.previousBatchId) {
+    appendHistory(input.findingHistory, ctx.ledger.priorRemediationDecisions(ctx.getGeneration(), stage, scopeLabel, batch.previousBatchId));
+  }
   ctx.logger.info(`Stage ${stage} (${scopeLabel}): resuming ${batch.batchId} (${pending} pending package(s))`);
-  return executeRemediationBatch(input, recovered.batch, recovered.recoveredPackageIds);
+  return executeRemediationBatch(input, batch);
 }
 
 function remediationPackageKey(batchId: string, packageId: string): string {
@@ -87,55 +108,27 @@ function remediationWaveKey(batchId: string, packageIds: readonly string[]): str
   return `remediation:${batchId}:wave:${[...packageIds].sort().join(',')}`;
 }
 
-export interface RemediationFenceContext extends RunPlanContext {
-  readonly gitRepo: Pick<WorkspaceGitRepo, 'getCommitTree' | 'isAncestor'>;
-  readonly ledger: Pick<RunLedger, 'listReceiptsSince'>;
-  readonly logger: Pick<Logger, 'info'>;
-}
-
-/** run.db is authoritative: recognize only this batch's own recorded promotions beyond its checkpoint fence. */
-export async function recoverRemediationBatchFence(
-  ctx: RemediationFenceContext,
-  batch: RemediationBatch,
+export async function activeRemediationBatch(
+  ctx: RunPlanContext & {
+    readonly gitRepo: Pick<WorkspaceGitRepo, 'getCommitTree' | 'isAncestor'>;
+    readonly ledger: Pick<RunLedger, 'getRemediationBatch' | 'getRunMeta'>;
+  },
+  stage: 4 | 5,
+  scope: string,
+  reference: RemediationReference,
   commitOid: string,
   treeOid: string,
-): Promise<{ batch: RemediationBatch; recoveredPackageIds: string[]; gateEvidence: GateResult[] } | undefined> {
-  if (batch.lastPromotedCommit === commitOid && batch.lastPromotedTree !== treeOid) return undefined;
-  if (batch.lastPromotedCommit !== commitOid && !await ctx.gitRepo.isAncestor(batch.lastPromotedCommit, commitOid)) return undefined;
-  if (await ctx.gitRepo.getCommitTree(batch.lastPromotedCommit) !== batch.lastPromotedTree) return undefined;
-  if (batch.lastPromotedCommit === commitOid) return { batch, recoveredPackageIds: [], gateEvidence: [] };
-  let receipts: ReturnType<RunLedger['listReceiptsSince']>;
-  try {
-    receipts = ctx.ledger.listReceiptsSince(batch.lastPromotedCommit, commitOid);
-  } catch (err) {
-    if (err instanceof UnrecordedPublicationError) return undefined;
-    throw err;
-  }
-  if (receipts.length === 0) return undefined;
-  const packages = [...batch.packages];
-  let parent = batch.lastPromotedCommit;
-  const recoveredPackageIds: string[] = [];
-  const gateEvidence: GateResult[] = [];
-  for (const { commitOid: landedCommit, receipt } of receipts) {
-    if (receipt.kind !== 'repair' || receipt.generation !== ctx.getGeneration()
-      || receipt.planHash !== ctx.getRunPlanHash()
-      || receipt.expectedParentCommit !== parent
-      || await ctx.gitRepo.getCommitTree(landedCommit) !== receipt.resultTreeOid) return undefined;
-    if (receipt.remediation?.batchId !== batch.batchId) return undefined;
-    const packageFiles = Object.entries(receipt.remediation.packageFiles);
-    if (packageFiles.length === 0) return undefined;
-    for (const [id, modifiedFiles] of packageFiles) {
-      const index = packages.findIndex(pkg => pkg.id === id && pkg.status === 'pending');
-      if (index < 0) return undefined;
-      packages[index] = { ...packages[index]!, status: 'promoted', commitOid: landedCommit, modifiedFiles };
-      recoveredPackageIds.push(id);
-    }
-    gateEvidence.push(...receipt.gateEvidence);
-    parent = landedCommit;
-  }
-  if (parent !== commitOid || await ctx.gitRepo.getCommitTree(commitOid) !== treeOid) return undefined;
-  ctx.logger.info(`Recovered ${recoveredPackageIds.length} committed remediation package(s) for ${batch.batchId} beyond the checkpoint fence`);
-  return { batch: { ...batch, packages, lastPromotedCommit: commitOid, lastPromotedTree: treeOid }, recoveredPackageIds, gateEvidence };
+): Promise<RemediationBatch | undefined> {
+  const meta = ctx.ledger.getRunMeta();
+  if (!meta || meta.generation !== ctx.getGeneration() || meta.planHash !== ctx.getRunPlanHash() || meta.activeCommit !== commitOid) return undefined;
+  const state = ctx.ledger.getRemediationBatch(meta.generation, reference.batchId);
+  if (!state || state.stage !== stage || state.scope !== scope || state.planHash !== meta.planHash) return undefined;
+  const { batch } = state;
+  if (batch.lastPromotedCommit !== commitOid || batch.lastPromotedTree !== treeOid
+    || await ctx.gitRepo.getCommitTree(commitOid) !== treeOid
+    || (batch.preBatchCommit !== commitOid && (!await ctx.gitRepo.isAncestor(batch.preBatchCommit, commitOid)
+      || await ctx.gitRepo.getCommitTree(batch.preBatchCommit) !== batch.preBatchTree))) return undefined;
+  return { ...batch, executionSpanId: reference.executionSpanId };
 }
 
 export interface ExecuteRemediationBatchResult {
@@ -151,7 +144,6 @@ export interface ExecuteRemediationBatchResult {
 async function executeRemediationBatch(
   input: RemediationContext,
   batch: RemediationBatch,
-  recoveredPackageIds: readonly string[] = [],
 ): Promise<ExecuteRemediationBatchResult> {
   const { ctx, stage, parentSpanId, scopeLabel } = input;
   return runWithSpan(ctx, {
@@ -166,7 +158,7 @@ async function executeRemediationBatch(
   }, async (spanId, outcome) => {
     const executionBatch = { ...batch, executionSpanId: spanId || undefined };
     input.onPersist(executionBatch);
-    const result = await executeRemediationBatchImpl({ ...input, parentSpanId: spanId || parentSpanId }, executionBatch, recoveredPackageIds);
+    const result = await executeRemediationBatchImpl({ ...input, parentSpanId: spanId || parentSpanId }, executionBatch);
     outcome({ meta: {
       promotedCount: result.promotedCount, failedCount: result.failedCount,
     } });
@@ -191,75 +183,45 @@ function verificationFailure(treeOid: string, failures: readonly GateResult[]): 
 async function executeRemediationBatchImpl(
   input: RemediationContext,
   batch: RemediationBatch,
-  recoveredPackageIds: readonly string[],
 ): Promise<ExecuteRemediationBatchResult> {
-  const { ctx, stage, scopeLabel, findingHistory, onPersist, parentSpanId } = input;
+  const { ctx, stage, scopeLabel, findingHistory, parentSpanId } = input;
   const round = batch.sourceRound;
-  const packages = [...batch.packages];
-  const resolverFeedback: Stage5ResolverFeedback[] = [];
+  const packages = batch.packages;
   const promotion = new RepairPromotionCoordinator(ctx);
   let commitOid = batch.lastPromotedCommit;
   let treeOid = batch.lastPromotedTree;
-  let combinedVerificationFailure = batch.combinedVerificationFailure;
-
-  const snapshot = (): RemediationBatch => ({
-    ...batch, lastPromotedCommit: commitOid, lastPromotedTree: treeOid, packages: [...packages], combinedVerificationFailure,
-  });
-  const persist = () => onPersist(snapshot());
   const cancelMessage = `Stage ${stage} remediation (${scopeLabel}) cancelled`;
   const cancelled = (signal = ctx.signal) => {
     if (signal?.aborted) throw new Error(cancelMessage);
   };
-  const note = (
-    pkg: RemediationPackage,
+  const decision = (
+    index: number,
+    report: WorkPackageWorkerOutcome,
     outcome: RemediationFindingAttempt['outcome'],
-    summary: string,
-    modifiedFiles: readonly string[],
     failureReason?: string,
-    verification?: RemediationFindingAttempt['retryVerification'],
-  ): void => {
-    for (const id of pkg.findingIds) {
-      const prior = Object.hasOwn(findingHistory, id) ? findingHistory[id]! : [];
-      const previous = prior.at(-1);
-      const requiredPaths = [...new Set([...(previous?.requiredPaths ?? []), ...(Object.hasOwn(pkg.scopeRequests ?? {}, id) ? pkg.scopeRequests![id]! : [])])].sort();
+    verificationFailure?: RemediationPackage['verificationFailure'],
+  ): RemediationDecision => {
+    const pkg = packages[index]!;
+    const findings = pkg.findingIds.map(id => {
+      const previous = Object.hasOwn(findingHistory, id) ? findingHistory[id]?.at(-1) : undefined;
+      const requiredPaths = [...new Set([...(previous?.requiredPaths ?? []), ...(report.scopeRequests.get(id) ?? [])])].sort();
       const retryVerification = outcome === 'promoted' ? undefined
-        : id === pkg.findingIds[0] && verification ? verification : previous?.retryVerification;
-      const entry: RemediationFindingAttempt = {
-        round, workPackageId: pkg.id, outcome, summary, modifiedFiles: [...modifiedFiles],
-        ...(failureReason ? { failureReason } : {}),
-        ...(requiredPaths.length > 0 ? { requiredPaths } : {}),
-        ...(retryVerification ? { retryVerification } : {}),
-      };
-      Object.defineProperty(findingHistory, id, { value: [...prior, entry].slice(-MAX_FINDING_HISTORY_ENTRIES), enumerable: true, writable: true, configurable: true });
-    }
-  };
-
-  const captureFeedback = (pkg: RemediationPackage, report: WorkPackageWorkerOutcome) => {
-    if (stage !== 5 || batch.verification === 'cold') return;
+        : id === pkg.findingIds[0] && verificationFailure ? verificationFailure.findings : previous?.retryVerification;
+      return { id, requiredPaths: requiredPaths.length ? requiredPaths : undefined, retryVerification };
+    });
     const findingIds = [...new Set(report.unresolvedFindingIds.map((id) => id.trim()).filter((id) => pkg.findingIds.includes(id)))];
     const summary = [report.summary.trim(), report.notes?.trim()].filter(Boolean).join(' — ');
-    if (findingIds.length && summary) resolverFeedback.push({ findingIds, summary, round });
+    const feedback = stage === 5 && batch.verification !== 'cold' && (outcome === 'promoted' || outcome === 'no-edits')
+      && findingIds.length && summary ? { findingIds, summary, round } : undefined;
+    if (failureReason) ctx.logger.warn(`Stage ${stage} remediation ${pkg.id} not promoted: ${failureReason}`);
+    return {
+      round, workPackageId: pkg.id, invocationId: report.invocationId, outcome, summary: report.summary || failureReason || '',
+      modifiedFiles: [...report.modifiedFiles], failureReason, verificationFailure, findings, feedback,
+      scopeRequests: report.scopeRequests.size ? Object.fromEntries([...report.scopeRequests].map(([id, paths]) => [id, [...paths]])) : undefined,
+    };
   };
-  for (const pkg of packages) {
-    if (recoveredPackageIds.includes(pkg.id)) {
-      note(pkg, 'promoted', 'Recovered committed remediation after interruption', pkg.modifiedFiles ?? []);
-    }
-  }
-  if (recoveredPackageIds.length > 0) persist();
-
-  const fail = (
-    index: number,
-    status: Exclude<RemediationFindingAttempt['outcome'], 'promoted'>,
-    reason: string,
-    report: WorkPackageWorkerOutcome,
-    verification?: RemediationFindingAttempt['retryVerification'],
-  ) => {
-    const pkg = packages[index]!;
-    if (status === 'no-edits') captureFeedback(pkg, report);
-    packages[index] = { ...pkg, status: 'failed', failureReason: reason, modifiedFiles: [...report.modifiedFiles] };
-    note(pkg, status, report.summary || reason, report.modifiedFiles, reason, verification);
-    ctx.logger.warn(`Stage ${stage} remediation ${pkg.id} not promoted: ${reason}`);
-  };
+  const reject = (decisions: RemediationDecision[], combined?: RemediationBatch['combinedVerificationFailure']) =>
+    ctx.ledger.rejectRemediationPackages(ctx.getGeneration(), batch.batchId, decisions, combined);
 
   const promote = async (staged: readonly StagedRepair[], nextTree: string, diffs: readonly TreeDiffEntry[], verification: CandidateVerificationResult) => {
     const ids = staged.map(({ index }) => packages[index]!.id);
@@ -274,24 +236,17 @@ async function executeRemediationBatchImpl(
       verification,
       remediation: {
         batchId: batch.batchId,
-        packageFiles: Object.fromEntries(staged.map(({ index, outcome }) => [packages[index]!.id, [...outcome.modifiedFiles]])),
+        packages: staged.map(({ index, outcome }) => decision(index, outcome, 'promoted')),
       },
     });
     commitOid = result.commitOid;
     treeOid = result.treeOid;
-    for (const { index, outcome } of staged) {
-      const pkg = packages[index]!;
-      captureFeedback(pkg, outcome);
-      packages[index] = { ...pkg, status: 'promoted', commitOid, modifiedFiles: [...outcome.modifiedFiles] };
-      note(pkg, 'promoted', outcome.summary, outcome.modifiedFiles);
-    }
   };
 
   // Workers see the pinned reproducer. Publication is still fenced against the real integration tip.
   const baseCommit = batch.failingTest?.commitOid ?? commitOid;
   const baseTree = batch.failingTest?.treeOid ?? treeOid;
   const concurrency = Math.min(ctx.spec.agents.concurrency, stage === 4 ? ctx.spec.verification.stage4ParallelWidth : ctx.spec.agents.concurrency);
-  const workerInput = { ...input, findingHistory: { ...findingHistory } };
   const pending = packages.flatMap((pkg, index) => pkg.status === 'pending' ? [{ id: pkg.id, index }] : []);
   const flowId = `stage${stage}-repair-batch`;
 
@@ -306,31 +261,31 @@ async function executeRemediationBatchImpl(
   const failPackageVerification = ({ index, outcome }: StagedRepair, candidateTree: string, failures: readonly GateResult[]) => {
     const evidence = verificationFailure(candidateTree, failures);
     const reason = `Candidate failed host verification [${failures.map(({ gateName }) => gateName).join(', ')}] on tree ${candidateTree}`;
-    fail(index, 'gate-failed', reason, outcome, evidence.findings);
-    if (stage === 5 || batch.verification === 'cold') packages[index] = { ...packages[index]!, verificationFailure: evidence };
+    reject([decision(index, outcome, 'gate-failed', reason, evidence)]);
+    return reason;
   };
   const admit = async (
     staged: readonly StagedRepair[],
     nextTree: string,
     { diffs, verification }: Awaited<ReturnType<typeof verifyCandidate>>,
   ) => {
+    let error: string | undefined;
     if (verification.passed) {
       await promote(staged, nextTree, diffs, verification);
     } else {
       const failures = verification.results.filter(({ passed }) => !passed);
       if (staged.length === 1) {
-        failPackageVerification(staged[0]!, nextTree, failures);
+        error = failPackageVerification(staged[0]!, nextTree, failures);
       } else {
         const packageIds = staged.map(({ index }) => packages[index]!.id);
-        combinedVerificationFailure = { ...verificationFailure(nextTree, failures), packageIds };
-        const reason = `Combined candidate failed host verification [${failures.map(({ gateName }) => gateName).join(', ')}] on tree ${nextTree}`;
-        for (const { index, outcome } of staged) fail(index, 'batch-rejected', reason, outcome);
+        error = `Combined candidate failed host verification [${failures.map(({ gateName }) => gateName).join(', ')}] on tree ${nextTree}`;
+        reject(staged.map(({ index, outcome }) => decision(index, outcome, 'batch-rejected', error)),
+          { ...verificationFailure(nextTree, failures), packageIds });
       }
     }
     for (const { index, outcome } of staged) {
-      outcomes.push({ clusterId: packages[index]!.id, status: verification.passed ? 'merged' : 'regressed', invocationId: outcome.invocationId, error: packages[index]!.failureReason });
+      outcomes.push({ clusterId: packages[index]!.id, status: verification.passed ? 'merged' : 'regressed', invocationId: outcome.invocationId, error });
     }
-    persist();
   };
 
   const overlay = async (onto: string, { index, outcome }: StagedRepair) => {
@@ -360,7 +315,6 @@ async function executeRemediationBatchImpl(
         cancelled(signal);
         if (failures.length > 0) {
           failPackageVerification(repair, repair.outcome.treeOid, failures);
-          persist();
         } else {
           retained.push(repair);
         }
@@ -380,19 +334,11 @@ async function executeRemediationBatchImpl(
     const pkg = packages[index]!;
     const outcome = execution.getExecutionOutput<WorkPackageWorkerOutcome>(`${flowId}/repairs/resolve-${pkg.id}`);
     if (!outcome) throw new Error(`Missing resolver outcome for ${batch.batchId}/${pkg.id}`);
-    if (outcome.scopeRequests.size > 0) {
-      const requests = new Map(Object.entries(pkg.scopeRequests ?? {}));
-      for (const [id, paths] of outcome.scopeRequests) requests.set(id, [...new Set([...(requests.get(id) ?? []), ...paths])].sort());
-      packages[index] = { ...pkg, scopeRequests: Object.fromEntries(requests) };
-    }
     if (outcome.status !== 'candidate') {
-      fail(index, outcome.status, outcome.reason, outcome);
+      reject([decision(index, outcome, outcome.status, outcome.reason)]);
       outcomes.push({ clusterId: pkg.id, status: outcome.status === 'agent-failed' ? 'failed' : outcome.status === 'gate-failed' ? 'conflicted' : 'no-edits', invocationId: outcome.invocationId, error: outcome.reason });
-      persist();
       return undefined;
     }
-    // Keep scope requests durable even when publication stops at the receipt fence.
-    if (outcome.scopeRequests.size > 0) persist();
     return { index, outcome };
   };
 
@@ -417,7 +363,7 @@ async function executeRemediationBatchImpl(
           const { signal } = execution;
           cancelled(signal);
           if (kind === 'resolve') {
-            return runRepairWorker({ ...workerInput, ctx: { ...ctx, signal } }, batch, index, baseCommit, baseTree);
+            return runRepairWorker({ ...input, ctx: { ...ctx, signal } }, batch, index, baseCommit, baseTree);
           }
           const repair = collect(execution, index);
           if (!repair) return;
@@ -457,13 +403,15 @@ async function executeRemediationBatchImpl(
   } else if (pending.length > 0) {
     await runPackages();
   }
+  const state = ctx.ledger.getRemediationBatch(ctx.getGeneration(), batch.batchId);
+  if (!state || state.decisions.length !== packages.length || state.batch.lastPromotedCommit !== commitOid) {
+    throw new Error(`Incomplete remediation ${batch.batchId}`);
+  }
+  appendHistory(findingHistory, state.decisions);
+  const promotedCount = state.decisions.filter(({ outcome }) => outcome === 'promoted').length;
   return {
-    batch: snapshot(),
-    commitOid,
-    treeOid,
-    promotedCount: packages.filter(({ status }) => status === 'promoted').length,
-    failedCount: packages.filter(({ status }) => status === 'failed').length,
-    resolverFeedback,
-    expandedScope: packages.some((pkg) => Object.keys(pkg.scopeRequests ?? {}).length > 0),
+    batch: state.batch, commitOid, treeOid, promotedCount, failedCount: packages.length - promotedCount,
+    resolverFeedback: state.decisions.flatMap(d => d.feedback ?? []),
+    expandedScope: state.decisions.some(d => d.scopeRequests),
   };
 }

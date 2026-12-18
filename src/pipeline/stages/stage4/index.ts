@@ -30,7 +30,7 @@ import {
   prepareStageCheckpointForResume,
   readIntegrationTip,
 } from '../../convergence/helpers.js';
-import { resumeRemediationBatch } from '../../convergence/repair-batch.js';
+import { remediationHistory, resumeRemediationBatch } from '../../convergence/repair-batch.js';
 import {
   IntegrationCursor,
   runWithSpan,
@@ -83,17 +83,19 @@ async function runStage4Impl(
     return { activeCommit: tip.commitOid, activeTree: tip.treeOid };
   };
 
+  const flowState = prepareStageCheckpointForResume({
+    ctx,
+    generation,
+    flowId: STAGE4_FLOW_ID,
+    metadataKey: STAGE4_STATE_METADATA_KEY,
+    schema: Stage4FlowStateSchema,
+    createDefault: createDefaultStage4FlowState,
+    stageLabel: 'Stage 4',
+    keepCompletedId: (id) => id.endsWith('/stage4-materialize-assets'),
+  });
   const holder: Stage4LoopStateHolder = {
-    flowState: prepareStageCheckpointForResume({
-      ctx,
-      generation,
-      flowId: STAGE4_FLOW_ID,
-      metadataKey: STAGE4_STATE_METADATA_KEY,
-      schema: Stage4FlowStateSchema,
-      createDefault: createDefaultStage4FlowState,
-      stageLabel: 'Stage 4',
-      keepCompletedId: (id) => id.endsWith('/stage4-materialize-assets'),
-    }),
+    flowState,
+    findingHistory: remediationHistory(ctx, 4, scopeLabel, flowState.lastBatchId),
     lastVerifyOutcome: undefined,
   };
   let stage4Output: Stage4Output | undefined;
@@ -102,7 +104,9 @@ async function runStage4Impl(
     execCtx: FlowExecutionContext<PipelineContext>,
     batch?: Stage4FlowState['activeBatch'],
   ): void => {
-    const state = Stage4FlowStateSchema.parse(batch ? { ...holder.flowState, activeBatch: batch } : holder.flowState);
+    const state = Stage4FlowStateSchema.parse(batch ? {
+      ...holder.flowState, activeBatch: { batchId: batch.batchId, executionSpanId: batch.executionSpanId },
+    } : holder.flowState);
     flushStageCheckpointMetadata({
       ctx,
       generation,
@@ -198,7 +202,7 @@ async function runStage4Impl(
                 scopeLabel,
                 commitOid: activeCommit,
                 treeOid: activeTree,
-                findingHistory: holder.flowState.findingHistory,
+                findingHistory: holder.findingHistory,
                 onPersist: (updated) => checkpointState(execCtx, updated),
                 parentSpanId: stageSpanId,
               },
@@ -210,6 +214,7 @@ async function runStage4Impl(
               const progress = ctx.migrationPolicy.repair.convergence.progress(holder.flowState.consecutiveZeroEditRounds, result.promotedCount > 0 || result.expandedScope);
               holder.flowState = {
                 ...holder.flowState,
+                lastBatchId: result.batch.batchId,
                 consecutiveZeroEditRounds: progress.consecutiveZeroEditRounds,
               };
             }

@@ -72,6 +72,37 @@ CREATE TABLE IF NOT EXISTS intents (
   created_at TEXT NOT NULL,
   committed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS remediation_batches (
+  generation INTEGER NOT NULL,
+  batch_id TEXT NOT NULL,
+  previous_batch_id TEXT,
+  plan_hash TEXT NOT NULL,
+  stage INTEGER NOT NULL CHECK(stage IN (4, 5)),
+  scope TEXT NOT NULL,
+  plan_json TEXT NOT NULL,
+  combined_failure_json TEXT,
+  PRIMARY KEY(generation, batch_id),
+  FOREIGN KEY(generation, previous_batch_id) REFERENCES remediation_batches(generation, batch_id)
+);
+CREATE TABLE IF NOT EXISTS remediation_packages (
+  generation INTEGER NOT NULL,
+  batch_id TEXT NOT NULL,
+  package_id TEXT NOT NULL,
+  invocation_id TEXT NOT NULL UNIQUE REFERENCES invocations(id),
+  op_id TEXT REFERENCES intents(op_id),
+  op_index INTEGER,
+  rejection_json TEXT,
+  PRIMARY KEY(generation, batch_id, package_id),
+  FOREIGN KEY(generation, batch_id) REFERENCES remediation_batches(generation, batch_id),
+  UNIQUE(op_id, op_index),
+  CHECK((op_id IS NULL) = (op_index IS NULL)),
+  CHECK((op_id IS NULL) = (rejection_json IS NOT NULL))
+);
+CREATE VIEW IF NOT EXISTS remediation_decisions AS
+SELECT p.generation, p.batch_id, p.package_id, p.invocation_id, i.commit_oid, i.expected_parent, i.result_tree,
+  COALESCE(p.rejection_json, json_extract(i.receipt_json, '$.remediation.packages[' || p.op_index || ']')) AS decision
+FROM remediation_packages p LEFT JOIN intents i ON p.op_id = i.op_id AND p.generation = i.generation
+  AND i.kind = 'repair' AND json_extract(i.receipt_json, '$.remediation.batchId') = p.batch_id;
 CREATE TABLE IF NOT EXISTS unit_versions (
   unit_id TEXT NOT NULL,
   version INTEGER NOT NULL CHECK(version >= 1),

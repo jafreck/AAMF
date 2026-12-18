@@ -30,6 +30,7 @@ import {
   type RawRow,
 } from './mappers.js';
 import { interruptExecutionOp } from './telemetry.js';
+import { decideRemediation } from './remediation.js';
 import type {
   BumpGenerationOptions,
   CommitPublicationInput,
@@ -405,6 +406,7 @@ function applyPublication(
   }
   const now = parsed.timestamp;
   insertIntentRow(db, parsed, commitOid);
+  if (parsed.remediation) decideRemediation(db, meta, parsed.remediation.batchId, parsed.remediation.packages, undefined, parsed);
 
   if (parsed.kind === 'task' && parsed.taskId) {
     const candidateTree = parsed.candidateTreeOid;
