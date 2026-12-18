@@ -391,8 +391,7 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
   buildCommand(req: BackendCommandRequest): BackendCommandSpec {
     const command = req.cliCommand?.trim() || 'copilot';
     const args: string[] = [
-      '-p',
-      req.prompt.combinedPrompt,
+      '--no-auto-update',
       '--allow-all-tools',
       '--allow-all-paths',
       '--no-ask-user',
@@ -436,6 +435,7 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       command,
       args,
       env: { ...req.extraEnv },
+      stdin: req.prompt.combinedPrompt,
     };
   }
 
@@ -448,6 +448,15 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     const model = observed?.model ?? jsonl.model ?? declaredModel;
 
     const invocationError = isCopilotCliInvocationError(stderr);
+    const unsupportedStdin = /\b(?:missing|required|expected)\b[^\n]*(?:--prompt|prompt argument)|(?:unknown|unrecognized)[^\n]*--no-auto-update/i.test(stderr);
+    if (unsupportedStdin) {
+      return {
+        success: false,
+        textContent,
+        ...counts,
+        error: `Copilot CLI must support non-interactive prompts via stdin (verified with 1.0.128): ${stderr.trim()}`,
+      };
+    }
     const resultFailed = jsonl.resultSummary !== undefined && jsonl.resultSummary.exitCode !== 0;
     const sessionFailed = jsonl.sessionErrors.length > 0 && textContent.trim().length === 0;
     const baseOk = exitCode === 0 && !invocationError && !resultFailed && !sessionFailed;

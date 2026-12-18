@@ -24,6 +24,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { inspectDeferredAuditFixtureFiles } from '../helpers/deferred-audit-fixture.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { cargoTestReport, writeVitestTestReport } from '../helpers/test-reports.js';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
@@ -243,7 +244,8 @@ function createBenchmarkSandbox(
           attempt: Number(attemptStr || '1'),
           prompt: req.stdin ?? '',
         });
-        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json, null, 2)}\n\`\`\`\n`;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json);
+        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -352,7 +354,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               units,
               patterns: '# TS Patterns\nStrict ESM TypeScript.',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -373,9 +374,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               status: 'completed',
               summary: `Migrated ${targetFile}`,
               taskId: req.taskId!,
-              implementedFiles: [targetFile],
-              testFiles: [],
-              dischargedPlaceholders: [],
             },
             usage: { inputTokens: 1600, cachedTokens: 1200, outputTokens: 200 },
           };
@@ -389,7 +387,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               status: 'completed',
               summary: 'Audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['packages/tiny-core/src/math.ts'], checkedSymbols: ['add', 'fmt'] },
               findings: [],
             },
@@ -401,7 +398,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'E2E added',
-              suites: [{ name: 'e2e', filePath: 'tests/e2e.test.ts', coveredUnits: ['tiny-core'], scenarios: ['add-fmt'] }],
             },
           };
         }
@@ -411,7 +407,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'Docs added',
-              documents: [{ path: 'README.md', kind: 'readme', title: 'README' }],
             },
           };
         }
@@ -450,7 +445,7 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     expect(report.execution.effectiveParallelWidth).toBeGreaterThanOrEqual(1);
   });
 
-  it('benchmarks multi-unit cyclic migrations and requires immediate audits without source-bound test evidence', async () => {
+  it('benchmarks multi-unit cyclic migrations and keeps deferred defects in unit review', async () => {
     interface ZstdRunMetrics {
       readonly mode: AuditMode;
       readonly planHash: string;
@@ -576,7 +571,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               boundaryContracts: [
                 { unitId: 'common', contract: 'Bitstream & FSE/Huffman shared traits', sharedTypes: ['BitReader'] },
               ],
-              ownershipSketch: {},
               risks: ['Cyclic bitstream/entropy dependency inside common'],
             },
           };
@@ -635,9 +629,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               status: 'completed',
               summary: `Implemented ${taskId} (attempt ${attempt})`,
               taskId,
-              implementedFiles: filesToWrite,
-              testFiles: filesToWrite,
-              dischargedPlaceholders: [],
             },
             usage: { inputTokens: 3000, cachedTokens: 2400, outputTokens: 400 },
           };
@@ -666,7 +657,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
                   status: 'completed',
                   summary: `Caught high-risk defect in ${rel}`,
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: [rel], checkedSymbols: ['zstd_compress_frame'] },
                   findings: [
                     {
@@ -690,7 +680,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
                   status: 'completed',
                   summary: `Caught low-risk defect in ${rel}`,
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: [rel], checkedSymbols: ['huf_decompress'] },
                   findings: [
                     {
@@ -717,7 +706,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               status: 'completed',
               summary: 'Audit passed cleanly',
               outputFiles: [],
-              passed: true,
               coverage: {
                 checkedFiles: uniqueFiles.length > 0 ? uniqueFiles : ['Cargo.toml'],
                 checkedSymbols: ['checked'],
@@ -748,7 +736,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
               summary: 'Fixed low-risk semantic defect in huf_decomp.rs',
               resolvedFindingIds: [`defect:low:${hufPath}`],
               unresolvedFindingIds: [],
-              modifiedFiles: [hufPath],
             },
             usage: { inputTokens: 2200, cachedTokens: 1600, outputTokens: 250 },
           };
@@ -760,7 +747,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'E2E zstd roundtrip added',
-              suites: [{ name: 'zstd-e2e', filePath: 'tests/e2e_zstd.rs', coveredUnits: ['common', 'compress', 'decompress'], scenarios: ['roundtrip'] }],
             },
           };
         }
@@ -771,7 +757,6 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
             json: {
               status: 'completed',
               summary: 'Docs written',
-              documents: [{ path: 'MIGRATION.md', kind: 'migration-notes', title: 'Migration Notes' }],
             },
           };
         }
@@ -879,13 +864,17 @@ describe('pipeline/benchmarks-and-escape-rate (Slice 5 benchmark & risk-gated au
     expect(everyTask.highRiskCaughtAtTaskGate).toBe(true);
     expect(riskGated.highRiskCaughtAtTaskGate).toBe(true);
 
-    // Matching names in the libtest output cannot discharge the production audit.
+    // Test reports do not discharge semantic review; a deferred defect must reach the unit auditor.
+    expect(everyTask.lowRiskCaughtAtTaskGate).toBe(true);
+    expect(riskGated.lowRiskCaughtAtTaskGate).toBe(false);
+    expect(riskGated.lowRiskCaughtAtUnitGate).toBe(true);
+    expect(sampledRun.lowRiskCaughtAtTaskGate || sampledRun.lowRiskCaughtAtUnitGate).toBe(true);
+    expect(riskGated.deferredTaskGates.some(gate => gate.gateName.startsWith('task-audit:')
+      && gate.deferralReason?.includes('unit certification'))).toBe(true);
     for (const run of [everyTask, riskGated, sampledRun]) {
-      expect(run.lowRiskCaughtAtTaskGate).toBe(true);
       expect(run.escapedDefects).toEqual([]);
-      // Only symbol coverage is deferred: no target symbol observation exists for candidate trees.
-      expect(run.deferredTaskGates.filter((g) => g.gateName !== 'symbol-coverage')).toHaveLength(0);
-      expect(run.deferredTaskGates.every((g) => g.deferralReason?.startsWith('Symbol coverage unverified'))).toBe(true);
+      expect(run.deferredTaskGates.filter(g => g.gateName === 'symbol-coverage')
+        .every(g => g.deferralReason?.startsWith('Symbol coverage unverified'))).toBe(true);
     }
 
     // 5. Prefix cache reuse: within every multi-task unit (`compress`, `decompress`),

@@ -39,7 +39,7 @@ async function seed(root: string) {
     pipeline: { ...original.pipeline, wideUnit: { ...original.pipeline.wideUnit, minParallelWidth: 3, minEstimatedLines: 1000 } },
   });
   fixture.script.agent('architect', { stage: 1 }, () => ({
-    output: { ...reply, outputFiles: [], units, patterns: 'Translate functions.', boundaryContracts: [], ownershipSketch: {}, risks: [] },
+    output: { ...reply, outputFiles: [], units, patterns: 'Translate functions.', boundaryContracts: [], risks: [] },
   }));
   return { ...fixture, spec, sourceIndexService: fixtureSourceIndex(sourceFiles) };
 }
@@ -54,7 +54,7 @@ function installUnitScripts(h: Harness) {
     h.script.agent('implementer', { stage: 3, taskId }, async call => {
       await before?.(call);
       return {
-        output: { ...reply, outputFiles: [], taskId, implementedFiles: [...files], testFiles: [], dischargedPlaceholders: [] },
+        output: { ...reply, outputFiles: [], taskId, },
         edits: files.map(path => ({
           path, content: path === h.targetFile ? h.output(1) : 'export function fixture(x: number) { return x + 1; }\n',
         })),
@@ -70,7 +70,7 @@ function installUnitScripts(h: Harness) {
   });
   const pass = () => ({
     output: {
-      ...reply, outputFiles: [], passed: true, coverage: { checkedFiles: touched, checkedSymbols: ['fixture'] }, findings: [],
+      ...reply, outputFiles: [], coverage: { checkedFiles: touched, checkedSymbols: ['fixture'] }, findings: [],
     },
   });
   h.script.agent('auditor', { stage: 3 }, pass, plan.tasks.length + units.length + 2);
@@ -130,9 +130,9 @@ it('resumes Stage 5 fanout on a wide-unit DAG, without republishing certified un
       expect(new Set(attempts.map(call => call.dispatch?.sessionId)).size).toBe(2);
     }
 
-    h.script.agent('e2e-tester', { stage: 5 }, () => ({ output: { ...reply, outputFiles: [], suites: [] } }));
+    h.script.agent('e2e-tester', { stage: 5 }, () => ({ output: { ...reply, outputFiles: [], } }));
     h.script.agent('doc-writer', { stage: 5 }, () => ({
-      output: { ...reply, outputFiles: [h.docsFile], documents: [{ path: h.docsFile, kind: 'migration-notes', title: 'Workspace notes' }] },
+      output: { ...reply, outputFiles: [h.docsFile], },
       edits: [{ path: h.docsFile, content: '# Workspace migration notes\n' }],
     }));
     const finalScope = 'final:discovery:p1:r1:workspace-seam:0';

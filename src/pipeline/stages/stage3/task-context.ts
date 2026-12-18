@@ -92,6 +92,7 @@ export interface RunTaskOnBranchResult {
 export interface TaskAttemptState {
   checkpointTreeOid: string;
   lastValidAttemptTreeOid?: string;
+  pendingWiringDelta?: DeclarativeWiringDelta;
   lastAuditedTreeOid?: string;
   frozenTaskAuditQueue?: GateFinding[];
   diagnosticPack?: PromptDiagnosticPack;

@@ -198,14 +198,13 @@ async function runFinalizationRoleImpl(
       const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
       const prompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
+        resolverProfile: 'local',
         ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-        taskContext: {
-          extraSections: {
-            'Stage 5 Post-Finalization Repair Contract': [
-              `The Stage 5 \`${role}\` pass introduced a build, lint, test, or oracle regression.`,
-              'Fix the regression cleanly while preserving the finalization changes and all existing tests/oracles. **Do NOT emit `apiChangeRequest`.**',
-            ].join('\n'),
-          },
+        jobDirectives: {
+          'Stage 5 Post-Finalization Repair Contract': [
+            `The Stage 5 \`${role}\` pass introduced a build, lint, test, or oracle regression.`,
+            'Preserve the finalization changes and all existing tests/oracles.',
+          ].join('\n'),
         },
         diagnosticPack: {
           attempt,

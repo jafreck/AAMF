@@ -75,7 +75,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
                     note: 'Live CompileHost implementation lives in sibling-owned engine crate',
                   },
                 ],
-                modifiedFiles: ['crates/compiler/src/impl_compiler.rs'],
               },
             };
           }
@@ -91,7 +90,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
               summary: 'Fixed engine sibling bugs',
               resolvedFindingIds: [],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/engine/src/impl_engine.rs'],
             },
           };
         }
@@ -119,7 +117,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
               summary: 'Claimed resolved prematurely',
               resolvedFindingIds: ['crates/compiler/src/impl_compiler.rs:2'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/engine/src/impl_engine.rs'],
             },
           };
         }
@@ -135,7 +132,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
             summary: 'Implemented live CompileHost PRAGMA hook in engine',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/engine/src/impl_engine.rs'],
           },
         };
       },
@@ -279,7 +275,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
                 reason: 'ownership',
                 requiredPaths: ['crates/engine/src/impl_engine.rs'],
               })),
-              modifiedFiles: [],
             },
           };
         }
@@ -294,7 +289,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
             summary: 'Fixed first two engine bugs',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/engine/src/impl_engine.rs'],
           },
         };
       },
@@ -345,7 +339,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       resolver: async (req) => {
         if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           session2WaveCalls += 1;
-          return { json: { status: 'failed', summary: 'unexpected wave', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+          return { json: { status: 'failed', summary: 'unexpected wave', resolvedFindingIds: [], unresolvedFindingIds: [], } };
         }
         session2SerialCalls += 1;
         const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
@@ -364,7 +358,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
             summary: 'Resolved cross-boundary PRAGMA hooks and remaining engine findings serially',
             resolvedFindingIds: [],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/engine/src/impl_engine.rs'],
           },
         };
       },
@@ -430,7 +423,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       resolver: async (req) => {
         if (!req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           serialResolverCalls += 1;
-          return { json: { status: 'failed', summary: 'unexpected serial', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+          return { json: { status: 'failed', summary: 'unexpected serial', resolvedFindingIds: [], unresolvedFindingIds: [], } };
         }
         waveWorkerCalls += 1;
         if (req.prompt.includes('`unit:u1`')) {
@@ -443,7 +436,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
               summary: cur.includes('ALPHA_PART1') ? 'Finished alpha' : 'Fixed first half of alpha; remaining work is local',
               resolvedFindingIds: [],
               unresolvedFindingIds: cur.includes('ALPHA_PART1') ? [] : ['oracle-verify:verify:alpha2', 'oracle-verify:verify:alpha3'],
-              modifiedFiles: ['crates/u1/src/impl_u1.rs'],
             },
           };
         }
@@ -456,7 +448,6 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
             summary: cur.includes('BETA_PART1') ? 'Finished beta' : 'Fixed first half of beta; remaining work is local',
             resolvedFindingIds: [],
             unresolvedFindingIds: cur.includes('BETA_PART1') ? [] : ['oracle-verify:verify:beta2', 'oracle-verify:verify:beta3'],
-            modifiedFiles: ['crates/u2/src/impl_u2.rs'],
           },
         };
       },

@@ -20,7 +20,7 @@ export const MISSING_BLOCK_ERROR = 'missing aamf-json block';
 
 // ─── Shared Building Blocks ──────────────────────────────────────────────────
 
-export const RoleStatusSchema = z.enum(['completed', 'failed', 'needs-review']);
+export const RoleStatusSchema = z.enum(['completed', 'failed']);
 export type RoleStatus = z.infer<typeof RoleStatusSchema>;
 
 const BaseRoleOutputFields = {
@@ -63,7 +63,6 @@ export const ArchitectOutputSchema = z.object({
   charter: z.string().min(1).optional(),
   boundaryContracts: z.array(BoundaryContractSpecSchema).default([]),
   cycleBreaks: z.array(ArchitectCycleBreakSchema).optional(),
-  ownershipSketch: z.record(z.string().min(1), z.array(z.string().min(1))).default({}),
   submoduleSplits: z.record(z.string().min(1), z.array(ArchitectSubmoduleSplitSchema)).optional(),
   risks: z.array(z.string().min(1)).default([]),
 }).strict();
@@ -73,15 +72,16 @@ export type ArchitectOutput = z.infer<typeof ArchitectOutputSchema>;
 export const ImplementerOutputSchema = z.object({
   ...BaseRoleOutputFields,
   taskId: z.string().min(1),
-  implementedFiles: z.array(z.string().min(1)).default([]),
-  testFiles: z.array(z.string().min(1)).default([]),
-  /** Implementer claims; only a task auditor can provide discharge evidence. */
-  dischargedPlaceholders: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
 export type ImplementerOutput = z.infer<typeof ImplementerOutputSchema>;
+
+const ImplementerRecoverySchema = ImplementerOutputSchema.extend({
+  wiringDelta: DeclarativeWiringDeltaSchema.nullable(),
+  apiChangeRequest: ApiChangeRequestSchema.nullable(),
+});
 
 export const AuditorCoverageSchema = z.object({
   checkedFiles: z.array(z.string().min(1)),
@@ -101,7 +101,6 @@ export type AuditorFindingVerdict = z.infer<typeof AuditorFindingVerdictSchema>;
 const AuditorBaseObjectSchema = z.object({
   ...BaseRoleOutputFields,
   outputFiles: z.array(z.string().min(1)).max(0).default([]),
-  passed: z.boolean(),
   coverage: AuditorCoverageSchema,
   findings: z.array(GateFindingSchema).default([]),
   verdicts: z.array(AuditorFindingVerdictSchema).optional(),
@@ -114,7 +113,7 @@ const AuditorBaseObjectSchema = z.object({
 
 export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ctx) => {
   if (
-    data.passed
+    auditorReportsNoBlockers(data)
     && data.coverage.checkedFiles.length === 0
     && data.coverage.checkedSymbols.length === 0
   ) {
@@ -122,26 +121,6 @@ export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ct
       code: 'custom',
       path: ['coverage'],
       message: 'Auditor cannot pass with empty coverage (checkedFiles and checkedSymbols are both empty)',
-    });
-  }
-  if (
-    data.passed
-    && data.findings.some((f) => f.severity === 'critical' || f.severity === 'major')
-  ) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['passed'],
-      message: 'Auditor cannot pass when critical or major findings are present',
-    });
-  }
-  if (
-    data.passed
-    && data.verdicts?.some((v) => v.status === 'incomplete')
-  ) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['passed'],
-      message: 'Auditor cannot pass when any verdict has status "incomplete"',
     });
   }
   for (let i = 0; i < data.findings.length; i++) {
@@ -161,10 +140,14 @@ export const AuditorOutputSchema = AuditorBaseObjectSchema.superRefine((data, ct
 
 export type AuditorOutput = z.infer<typeof AuditorOutputSchema>;
 
+export function auditorReportsNoBlockers(output: Pick<AuditorOutput, 'status' | 'findings' | 'verdicts'>): boolean {
+  return output.status === 'completed'
+    && !output.findings.some(finding => finding.severity === 'critical' || finding.severity === 'major')
+    && !output.verdicts?.some(verdict => verdict.status === 'incomplete');
+}
+
 export const BlockedFindingReasonSchema = z.enum([
   'ownership',
-  'external-dependency',
-  'contract-mismatch',
 ]);
 
 export type BlockedFindingReason = z.infer<typeof BlockedFindingReasonSchema>;
@@ -172,7 +155,7 @@ export type BlockedFindingReason = z.infer<typeof BlockedFindingReasonSchema>;
 export const ResolverBlockedFindingSchema = z.object({
   findingId: z.string().min(1),
   reason: BlockedFindingReasonSchema,
-  requiredPaths: z.array(z.string().min(1)).default([]),
+  requiredPaths: z.array(z.string().min(1)).min(1),
   note: z.string().min(1).optional(),
 }).strict();
 
@@ -183,40 +166,33 @@ export const ResolverOutputSchema = z.object({
   resolvedFindingIds: z.array(z.string().min(1)).default([]),
   unresolvedFindingIds: z.array(z.string().min(1)).default([]),
   blockedFindings: z.array(ResolverBlockedFindingSchema).default([]),
-  modifiedFiles: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 
-export type ResolverOutput = z.infer<typeof ResolverOutputSchema>;
+export type ResolverOutput = Omit<z.infer<typeof ResolverOutputSchema>, 'blockedFindings'>
+  & { readonly blockedFindings?: z.infer<typeof ResolverOutputSchema>['blockedFindings'] };
 
-export const E2eSuiteRecordSchema = z.object({
-  name: z.string().min(1),
-  filePath: z.string().min(1),
-  coveredUnits: z.array(z.string().min(1)).default([]),
-  scenarios: z.array(z.string().min(1)).default([]),
-}).strict();
-
-export type E2eSuiteRecord = z.infer<typeof E2eSuiteRecordSchema>;
+const BasicResolverSchema = ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true, blockedFindings: true });
+export const RESOLVER_PROFILES = {
+  scoped: { schema: ResolverOutputSchema.omit({ blockedFindings: true }), tier: 'frontier' },
+  'scoped-local': { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, blockedFindings: true }), tier: 'balanced' },
+  local: { schema: BasicResolverSchema, tier: 'balanced' },
+  workspace: { schema: BasicResolverSchema, tier: 'frontier' },
+  wave: { schema: ResolverOutputSchema.omit({ apiChangeRequest: true, wiringDelta: true }), tier: 'balanced' },
+  maintainer: { schema: BasicResolverSchema, tier: 'frontier' },
+  merge: { schema: BasicResolverSchema, tier: 'balanced' },
+} as const;
+export type ResolverProfile = keyof typeof RESOLVER_PROFILES;
 
 export const E2eTesterOutputSchema = z.object({
   ...BaseRoleOutputFields,
-  suites: z.array(E2eSuiteRecordSchema).default([]),
 }).strict();
 
 export type E2eTesterOutput = z.infer<typeof E2eTesterOutputSchema>;
 
-export const DocumentRecordSchema = z.object({
-  path: z.string().min(1),
-  kind: z.enum(['readme', 'architecture', 'api', 'migration-notes', 'other']),
-  title: z.string().min(1),
-}).strict();
-
-export type DocumentRecord = z.infer<typeof DocumentRecordSchema>;
-
 export const DocWriterOutputSchema = z.object({
   ...BaseRoleOutputFields,
-  documents: z.array(DocumentRecordSchema).default([]),
 }).strict();
 
 export type DocWriterOutput = z.infer<typeof DocWriterOutputSchema>;
@@ -258,19 +234,26 @@ function canonicalizeJson(value: unknown): unknown {
   return value;
 }
 
-const schemaSummaryCache = new Map<AgentRole, string>();
+const schemaSummaryCache = new Map<AgentRole | ResolverProfile | 'implementer-recovery', string>();
+
+function outputSchema<R extends AgentRole>(role: R, profile?: ResolverProfile): z.ZodType<RoleOutputMap[R]> {
+  return role === 'resolver' && profile !== undefined
+    ? RESOLVER_PROFILES[profile].schema as unknown as z.ZodType<RoleOutputMap[R]>
+    : ROLE_OUTPUT_SCHEMAS[role];
+}
 
 /**
  * Render a deterministic JSON Schema summary for `role` to be injected into
  * Layer 1 by `prompt-assembler.ts`.
  */
-export function renderSchemaSummary(role: AgentRole): string {
-  const cached = schemaSummaryCache.get(role);
+export function renderSchemaSummary(role: AgentRole, profile?: ResolverProfile, repairOutputOnly = false): string {
+  const key = repairOutputOnly ? 'implementer-recovery' : profile ?? role;
+  const cached = schemaSummaryCache.get(key);
   if (cached !== undefined) {
     return cached;
   }
 
-  const rawJsonSchema = z.toJSONSchema(ROLE_OUTPUT_SCHEMAS[role], {
+  const rawJsonSchema = z.toJSONSchema(repairOutputOnly ? ImplementerRecoverySchema : outputSchema(role, profile), {
     io: 'input',
     unrepresentable: 'any',
   });
@@ -278,13 +261,11 @@ export function renderSchemaSummary(role: AgentRole): string {
   const rendered = [
     '## Output Schema (Required)',
     '',
-    'End your final response with a single fenced `aamf-json` block matching this JSON Schema:',
-    '',
     '```json',
     JSON.stringify(canonical),
     '```',
   ].join('\n');
-  schemaSummaryCache.set(role, rendered);
+  schemaSummaryCache.set(key, rendered);
   return rendered;
 }
 
@@ -332,6 +313,24 @@ export function hasCompleteAamfJsonBlock(content: string): boolean {
   return isolateLastCompleteFencedBlock(content, 'aamf-json') !== null;
 }
 
+export function lostImplementerRequest(previous: string, recovered: ImplementerOutput): string | undefined {
+  const trailer = isolateLastCompleteFencedBlock(previous, 'aamf-json') ?? previous;
+  const parsed = extractCadreJsonWithError(trailer, 'aamf-json', { select: 'last' }).parsed;
+  for (const [field, schema] of [
+    ['apiChangeRequest', ApiChangeRequestSchema],
+    ['wiringDelta', DeclarativeWiringDeltaSchema],
+  ] as const) {
+    const raw = parsed && typeof parsed === 'object' && field in parsed ? Reflect.get(parsed, field) : undefined;
+    const prior = schema.safeParse(raw);
+    if (prior.success) {
+      if (JSON.stringify(canonicalizeJson(prior.data)) !== JSON.stringify(canonicalizeJson(recovered[field]))) return field;
+    } else if (recovered[field] === undefined && (raw != null || new RegExp(`"${field}"\\s*:\\s*[{\\[]`).test(trailer))) {
+      return field;
+    }
+  }
+  return undefined;
+}
+
 export type ParseRoleOutputResult<R extends AgentRole> =
   | { readonly ok: true; readonly data: RoleOutputMap[R] }
   | { readonly ok: false; readonly error: string };
@@ -344,6 +343,8 @@ export type ParseRoleOutputResult<R extends AgentRole> =
 export function parseRoleOutput<R extends AgentRole>(
   role: R,
   rawText: string,
+  profile?: ResolverProfile,
+  repairOutputOnly = false,
 ): ParseRoleOutputResult<R> {
   const isolated = isolateLastCompleteFencedBlock(rawText, 'aamf-json');
   const extracted = extractCadreJsonWithError(isolated ?? rawText, 'aamf-json', { select: 'last' });
@@ -355,7 +356,12 @@ export function parseRoleOutput<R extends AgentRole>(
     return { ok: false, error: `malformed JSON in aamf-json block: ${extracted.parseError}` };
   }
 
-  const validated = ROLE_OUTPUT_SCHEMAS[role].safeParse(extracted.parsed);
+  const schema = repairOutputOnly ? ImplementerRecoverySchema.transform(({ wiringDelta, apiChangeRequest, ...rest }) => ({
+    ...rest,
+    ...(wiringDelta !== null ? { wiringDelta } : {}),
+    ...(apiChangeRequest !== null ? { apiChangeRequest } : {}),
+  })) as unknown as z.ZodType<RoleOutputMap[R]> : outputSchema(role, profile);
+  const validated = schema.safeParse(extracted.parsed);
   if (!validated.success) {
     const issues = validated.error.issues
       .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)

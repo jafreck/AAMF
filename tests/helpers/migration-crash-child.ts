@@ -21,14 +21,14 @@ const fixture = await createMigrationFixture(root, 'typescript', action === 'int
 if (action === 'resume') {
   if (cut === 'rewind.after-fence') fixture.implement();
   if (cut === 'unit.after-task-wip' || cut === 'unit.after-intent') fixture.audit(3);
-  if (cut === 'rewind.after-fence') fixture.audit(3, 2);
+  if (cut === 'rewind.after-fence') fixture.audit(3);
   if (cut !== 'stage5.after-verified') fixture.audit(5, cut === 'stage5.before-doc-writer' ? 2 : 1);
   fixture.finalize({ artifacts: cut === 'stage5.before-doc-writer' });
 } else {
   fixture.architect();
   if (cut !== 'rewind.after-fence') {
     fixture.implement();
-    fixture.audit(3, 2);
+    fixture.audit(3);
   }
   if (cut === 'stage5.after-verified' || cut === 'stage5.before-doc-writer') fixture.audit(5);
   if (cut === 'stage5.before-doc-writer') fixture.finalize({ artifacts: true, beforeDocs: () => pause({}) });

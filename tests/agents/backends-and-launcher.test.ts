@@ -25,7 +25,6 @@ import type {
   SandboxExecResult,
   SandboxExecutor,
 } from '../../src/spec/contracts.js';
-
 const execFileAsync = promisify(execFile);
 
 function makeSpec(agentsOverrides: Record<string, unknown> = {}) {
@@ -58,6 +57,33 @@ const SAMPLE_MCP_SERVERS = {
 };
 
 describe('v2 backend adapters (capability mapping & pure output parsing)', () => {
+  it('passes a >128 KiB Copilot prompt byte-for-byte through stdin, not argv', async () => {
+    const prompt = await makePrompt('implementer');
+    const combinedPrompt = prompt.combinedPrompt + '\n' + 'λ'.repeat(100 * 1024);
+    const expectedTask = 'large-prompt-task';
+    const exec = vi.fn(async (request: SandboxExecRequest): Promise<SandboxExecResult> => {
+      expect(request.stdin).toBe(combinedPrompt);
+      expect(request.args?.every(arg => Buffer.byteLength(arg, 'utf8') < 128 * 1024)).toBe(true);
+      expect(request.args).not.toContain('-p');
+      return {
+        exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify({
+          status: 'completed', summary: 'OK', taskId: expectedTask,
+        })}\n\`\`\``, stderr: '', durationMs: 1, timedOut: false,
+      };
+    });
+    const launcher = new AgentLauncher({
+      spec: makeSpec({ runtime: 'copilot' }),
+      sandbox: { confined: true, exec },
+    });
+    await expect(launcher.launch({
+      role: 'implementer', stage: 3, generation: 0, cwd: process.cwd(), taskId: expectedTask,
+      prompt: { ...prompt, combinedPrompt },
+    })).resolves.toMatchObject({ ok: true });
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(new CopilotBackendAdapter().parseOutput('', 'error: missing required argument --prompt', 2))
+      .toMatchObject({ success: false, error: expect.stringContaining('stdin') });
+  });
+
   it('translates capabilities and MCP policies for copilot (read-only vs writable)', async () => {
     const adapter = new CopilotBackendAdapter();
     const auditorPrompt = await makePrompt('auditor');
@@ -73,8 +99,8 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
     });
 
     expect(roCmd.command).toBe('copilot');
-    expect(roCmd.args).toContain('-p');
-    expect(roCmd.args[roCmd.args.indexOf('-p') + 1]).toBe(auditorPrompt.combinedPrompt);
+    expect(roCmd.args).not.toContain('-p');
+    expect(roCmd.stdin).toBe(auditorPrompt.combinedPrompt);
     expect(roCmd.args).toContain('--model');
     expect(roCmd.args).toContain('--allow-all-tools');
     expect(roCmd.args).toContain('--allow-all-paths');
@@ -204,9 +230,6 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
       status: 'completed',
       summary: 'Recovered',
       taskId: 't-stream',
-      implementedFiles: ['crates/core/src/lib.rs'],
-      testFiles: [],
-      dischargedPlaceholders: [],
     });
     let calls = 0;
     const sandbox: SandboxExecutor = {
@@ -341,7 +364,6 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
             expect(req.args).toContain('implementer.json');
             const output = {
               status: 'completed', summary: 'wrong task', taskId: 'different',
-              implementedFiles: [], testFiles: [], dischargedPlaceholders: [],
             };
             return { exitCode: 0, stdout: `\`\`\`aamf-json\n${JSON.stringify(output)}\n\`\`\``, stderr: '', durationMs: 1, timedOut: false };
           },
@@ -374,8 +396,6 @@ describe('v2 backend adapters (capability mapping & pure output parsing)', () =>
             status: 'completed',
             summary: 'Implemented task-42 via replay',
             taskId: 'task-42',
-            implementedFiles: ['crates/core/src/lib.rs'],
-            testFiles: ['crates/core/src/lib.rs'],
             outputFiles: ['crates/core/src/lib.rs'],
           }),
           '```',
@@ -548,7 +568,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
                   JSON.stringify({
                     status: 'completed',
                     summary: 'Verified core/lib.rs',
-                    passed: true,
                     coverage: {
                       checkedFiles: ['crates/core/src/lib.rs'],
                       checkedSymbols: ['run'],
@@ -1130,7 +1149,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
               JSON.stringify({
                 status: 'completed',
                 summary: `shard ${idx} ok`,
-                passed: true,
                 coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['run'] },
                 findings: [],
               }),
@@ -1298,8 +1316,6 @@ describe('AgentLauncher (sandbox routing, transport retries, cost & accounting)'
                 status: 'completed',
                 summary: 'Done',
                 taskId: 't-stream',
-                implementedFiles: ['src/a.rs'],
-                testFiles: [],
                 outputFiles: ['src/a.rs'],
               }),
               '```',

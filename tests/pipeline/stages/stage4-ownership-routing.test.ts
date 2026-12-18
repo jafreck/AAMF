@@ -233,11 +233,6 @@ describe('Stage 4: Ownership-Blocked Validation, Footprint Routing & Gate-Scoped
             reason: 'ownership',
             requiredPaths: ['/abs/path.rs'],
           },
-          {
-            findingId: compilerFiltered[1]!.id,
-            reason: 'external-dependency',
-            requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
-          },
         ],
       },
       cluster: pureCompiler,

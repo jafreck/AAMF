@@ -68,6 +68,9 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
   const blockingFindingsById = new Map(batch.findings.map((f) => [f.id, f]));
   const totalPackages = batch.packages.length;
   const pkg = batch.packages[wpIdx]!;
+  const packageAttempt = 1 + new Set(pkg.findingIds.flatMap(id =>
+    (findingHistory[id] ?? []).filter(entry => entry.workPackageId === pkg.id).map(entry => entry.round),
+  )).size;
   if (ctx.signal?.aborted) {
     throw new Error(
       `Stage ${stage} remediation batch (${scopeLabel}) cancelled before ${pkg.id}`,
@@ -137,19 +140,6 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
         const rawFindingLines = assignedFindings.map(formatRawFindingBlock);
 
         const extraSections: Record<string, string> = {
-          [`Stage ${stage} Full-Workspace Architectural Remediation`]: [
-            'You are executing in **Full-Workspace Mode** with write access to ALL compilation units and workspace manifests.',
-            '**Cross-unit refactoring of internal traits, locking/ownership seams, and shared helpers is explicitly authorized.**',
-            '**NEVER emit `apiChangeRequest`** — edit upstream and downstream units directly so the root cause is fixed cleanly across the shared seam.',
-            'Do NOT bolt on per-callsite band-aid caches, snapshots, stubs, test-specific special cases, or suppressions when refactoring the shared internal seam solves the defect class cleanly.',
-            ...(kind === 'audit'
-              ? [
-                  'If an assigned audit finding is already fixed, factually false, out of scope, or contradicts active policy, do NOT apply a harmful workaround — leave it unedited (or fix other assigned findings), list its ID in `unresolvedFindingIds`, and explain your concrete rationale in `summary` / `notes` so the auditor re-evaluates it on the next sweep.',
-                ]
-              : []),
-            'Ensure workspace build, lint, and tests pass cleanly before finishing.',
-          ].join('\n'),
-          [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n'),
           [kind === 'oracle' ? 'Assigned Oracle Failure Items' : 'Assigned Raw Audit Findings']:
             rawFindingLines.join('\n'),
         };
@@ -175,6 +165,12 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
 
         const prompt = await ctx.promptAssembler.assemble({
           role: 'resolver',
+          resolverProfile: kind === 'oracle' && pkg.findingIds.length === 1 && pkg.targetUnits.length <= 1
+            && pkg.affectedPaths.length <= 2 ? 'local' : 'workspace',
+          jobDirectives: {
+            [`Stage ${stage} Full-Workspace Architectural Remediation`]: `Repair the assigned root cause across affected units; preserve unrelated fixes.`,
+            [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n'),
+          },
           ...(workspaceUnit ? { unit: workspaceUnit } : {}),
           taskContext: { extraSections },
           diagnosticPack: {
@@ -196,6 +192,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
           workspace: lease,
           readOnlyDirs: [...(roundDiagDir ? [roundDiagDir] : [])],
           attempt: globalRound,
+          modelAttempt: packageAttempt,
         });
 
         if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
@@ -281,9 +278,7 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
             [`Stage ${stage} Work Package Gate Repair Retry`]: [
               `Your edits for Work Package \`${pkg.id}\` (**${pkg.title}**) failed verification gate(s): ${failedNames || 'unknown'} (retry ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}).`,
               `Fix the policy, build, lint, test${kind === 'audit' && !deferOracleToWaveEnd ? ', or oracle' : ''} errors in-place **while preserving the full architectural remediation described below** — never revert the audit/oracle fix or weaken assertions just to make verification green.`,
-              '**Do NOT emit `apiChangeRequest`.**',
             ].join('\n'),
-            [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n'),
             [kind === 'oracle' ? 'Assigned Oracle Failure Items' : 'Assigned Raw Audit Findings']:
               rawFindingLines.join('\n'),
           };
@@ -296,6 +291,8 @@ export async function runRepairWorker(input: RepairWorkerInput, wpIdx: number, b
 
           const retryPrompt = await ctx.promptAssembler.assemble({
             role: 'resolver',
+            resolverProfile: 'local',
+            jobDirectives: { [`Assigned Work Package (${pkg.id})`]: wpLines.join('\n') },
             ...(workspaceUnit ? { unit: workspaceUnit } : {}),
             taskContext: { extraSections: retryExtraSections },
             diagnosticPack: {

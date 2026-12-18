@@ -80,7 +80,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
             })),
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -114,7 +113,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] },
             findings: [],
           };
@@ -245,7 +243,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -295,7 +292,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles, checkedSymbols: [] },
               findings: [],
             };
@@ -491,7 +487,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -523,7 +518,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] },
               findings: [],
             };
@@ -606,7 +600,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -630,12 +623,9 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
               if (w1Calls === 1) {
                 // Triggers evolveLocalSpine -> runBoundedUnitResolver INSIDE concurrency=1 slot
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'request local spine helper',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'wide',
                     kind: 'additive',
@@ -653,12 +643,9 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
                 // Triggers upstream API evolution -> rebaseUnitStepB -> verifyAndRepairWipUnit -> runBoundedUnitResolver INSIDE concurrency=1 slot
                 failNextWipHealthOnce = true;
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'request upstream core helper',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'core',
                     kind: 'additive',
@@ -676,19 +663,19 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
           if (req.role === 'resolver') {
             if (req.unitId === 'core') {
               await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\npub fn core_helper() -> i32 { 1 }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+              return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             if (req.prompt.includes('Intra-Unit Spine Evolution Request')) {
               spineEvoResolved = true;
               await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\npub(crate) fn spine_helper() -> i32 { 1 }\n');
-              return { status: 'completed', summary: 'evolved local spine', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+              return { status: 'completed', summary: 'evolved local spine', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             if (req.prompt.includes('WIP Health Repair Policy')) {
               rebaseRepairResolved = true;
               await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\npub(crate) fn spine_helper() -> i32 { 2 }\n');
-              return { status: 'completed', summary: 'repaired rebased WIP', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+              return { status: 'completed', summary: 'repaired rebased WIP', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
-            return { status: 'completed', summary: 'resolved', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] };
+            return { status: 'completed', summary: 'resolved', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
             const uid = req.unitId ?? 'wide';
@@ -696,7 +683,6 @@ describe('Stage 3: Concurrency Admission, Priority Scheduling & Lazy Worktree Le
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${uid}/src/lib.rs`], checkedSymbols: [] },
               findings: [],
             };

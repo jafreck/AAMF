@@ -67,7 +67,6 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               patterns: '# Patterns',
               charter: '# Charter\n- Engine invariants',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -75,23 +74,22 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
             events.push(req.taskId ?? 'unknown');
             if (req.taskId === 'spine:engine') {
               await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct EngineState;\n');
-              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, };
             }
             if (req.taskId === 'integrate:engine') {
               await writeTargetFile(req.cwd, 'crates/engine/src/lib.rs', 'pub mod spine;\npub mod a;\npub mod b;\npub mod c;\n');
-              return { status: 'completed', summary: 'integrated', taskId: req.taskId, implementedFiles: ['crates/engine/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'integrated', taskId: req.taskId, };
             }
             const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
             const rel = `crates/engine/src/${stem}.rs`;
             await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() { assert_eq!(fn_${stem}(1), 1); }\n`);
-            return { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: stem, taskId: req.taskId, };
           }
           if (req.role === 'auditor') {
             return {
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] },
               findings: [],
             };
@@ -173,7 +171,6 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
           units: [{ id: 'vm', name: 'VM', targetPath: 'crates/vm', sourceFiles: ['src/op_a.c', 'src/op_b.c', 'src/op_c.c'], dependsOn: [] }],
           patterns: '# Patterns',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         };
       }
@@ -182,12 +179,12 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
         if (recordRun2) run2Tasks.push(tid);
         if (tid === 'spine:vm') {
           await writeTargetFile(req.cwd, 'crates/vm/src/lib.rs', 'pub struct VmState;\n');
-          return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/vm/src/lib.rs'], testFiles: [], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'spine', taskId: tid, };
         }
         if (tid === 'integrate:vm') {
           const libRs = await readFile(join(req.cwd, 'crates/vm/src/lib.rs'), 'utf-8').catch(() => '');
           integrateSawLeaf1Wiring = /pub mod op_[abc];/.test(libRs);
-          return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'integrate', taskId: tid, };
         }
         const stem = req.prompt.includes('src/op_a.c')
           ? 'op_a'
@@ -202,9 +199,6 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
             status: 'completed',
             summary: 'leaf 1',
             taskId: tid,
-            implementedFiles: [rel],
-            testFiles: [rel],
-            dischargedPlaceholders: [],
             wiringDelta: { modules: [stem] },
           };
         }
@@ -216,13 +210,10 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
           status: 'completed',
           summary: tid,
           taskId: tid,
-          implementedFiles: [rel],
-          testFiles: [rel],
-          dischargedPlaceholders: [],
         };
       }
       if (req.role === 'auditor') {
-        return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/vm/src/lib.rs'], checkedSymbols: ['VmState'] }, findings: [] };
+        return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/vm/src/lib.rs'], checkedSymbols: ['VmState'] }, findings: [] };
       }
       return { status: 'completed', summary: 'ok', outputFiles: [] };
     };
@@ -313,7 +304,6 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
             patterns: '# Patterns',
             charter: '# Charter',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -321,24 +311,23 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
           const tid = req.taskId ?? 'unknown';
           if (tid === 'spine:engine') {
             await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
-            return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'spine', taskId: tid, };
           }
           if (tid === 'integrate:engine') {
             libRsAtStepCEntry = await readFile(join(req.cwd, 'crates/engine/src/lib.rs'), 'utf-8');
-            return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'integrate', taskId: tid, };
           }
           const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
           const rel = `crates/engine/src/${stem}.rs`;
           await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
           // Zero leaves emit wiringDelta!
-          return { status: 'completed', summary: stem, taskId: tid, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: stem, taskId: tid, };
         }
         if (req.role === 'auditor') {
           return {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] },
             findings: [],
           };
@@ -432,21 +421,20 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
           if (req.role === 'implementer') {
             if (req.unitId === 'core') {
               await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V1\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'core', taskId: req.taskId, };
             }
             if (req.taskId === 'spine:wide') {
               await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
-              return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: req.taskId, };
             }
             if (req.taskId === 'integrate:wide') {
-              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, };
             }
 
             if (req.prompt.includes('src/a.c')) {
@@ -456,12 +444,9 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
                 if (allLeavesStarted === 3) releaseAllStarted();
                 await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'a needs core_v2',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'core',
                     kind: 'additive',
@@ -473,7 +458,7 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               // After stepBOnUnitRebased bumped epoch -> 1, release B & C so they hit StaleUnitEpochError!
               releaseEpochBumped();
               await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', 'pub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'a', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'a', taskId: req.taskId, };
             }
 
             if (req.prompt.includes('src/b.c')) {
@@ -483,7 +468,7 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
               await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// COMPAT_LEAF_B\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
-              return { status: 'completed', summary: 'b', taskId: req.taskId, implementedFiles: ['crates/wide/src/b.rs'], testFiles: ['crates/wide/src/b.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'b', taskId: req.taskId, };
             }
 
             // Leaf C: first attempt incompatible with CORE_V2; re-adaptation updates it cleanly
@@ -494,20 +479,20 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               await Promise.race([allStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
               await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// NEEDS_ADAPT_FOR_CORE_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               await Promise.race([epochBumpedPromise, new Promise((r) => setTimeout(r, 2000))]);
-              return { status: 'completed', summary: 'c v1', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'c v1', taskId: req.taskId, };
             }
             const existingC = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
             if (existingC.includes('NEEDS_ADAPT_FOR_CORE_V2')) leafCReadaptSawPriorFile = true;
             if (req.prompt.includes('rebased onto evolved upstream API')) leafCReadaptSawRebaseDiag = true;
             await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// ADAPTED_FOR_CORE_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'c v2', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'c v2', taskId: req.taskId, };
           }
           if (req.role === 'resolver') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V2\npub fn core_fn(x: i32) -> i32 { x }\npub fn core_v2(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'evolved core to v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] };
+            return { status: 'completed', summary: 'evolved core to v2', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
-            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] };
+            return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['core_fn'] }, findings: [] };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },
@@ -621,7 +606,6 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -634,13 +618,10 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
                 status: 'completed',
                 summary: 'spine v1',
                 taskId: req.taskId,
-                implementedFiles: ['crates/wide/src/lib.rs', 'crates/wide/src/spine.rs'],
-                testFiles: [],
-                dischargedPlaceholders: [],
               };
             }
             if (req.taskId === 'integrate:wide') {
-              return { status: 'completed', summary: 'integrate', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'integrate', taskId: req.taskId, };
             }
 
             if (req.prompt.includes('src/a.c')) {
@@ -657,16 +638,13 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
                 if (leavesStarted === 3) releaseLeavesStarted();
                 await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
                 await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_PRIOR_EDIT\n// NEEDS_SPINE_V2\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-                return { status: 'completed', summary: 'a attempt 1', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+                return { status: 'completed', summary: 'a attempt 1', taskId: req.taskId, };
               }
               if (leafACalls === 2) {
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'a requests local spine visibility update',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'wide',
                     kind: 'additive',
@@ -700,7 +678,7 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               }
               releaseSpineEvolved();
               await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_FINAL\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'a final', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'a final', taskId: req.taskId, };
             }
 
             if (req.prompt.includes('src/b.c')) {
@@ -710,7 +688,7 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
               await writeTargetFile(req.cwd, 'crates/wide/src/b.rs', '// LEAF_B_OK\npub fn fn_b(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               await Promise.race([spineEvolvedPromise, new Promise((r) => setTimeout(r, 2000))]);
-              return { status: 'completed', summary: 'b', taskId: req.taskId, implementedFiles: ['crates/wide/src/b.rs'], testFiles: ['crates/wide/src/b.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'b', taskId: req.taskId, };
             }
 
             // Leaf C: passes build+test on attempt 1, auditor requests local spine evolution -> attempt 2 sees preserved candidate + SPINE_V3!
@@ -721,14 +699,14 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
               await Promise.race([leavesStartedPromise, new Promise((r) => setTimeout(r, 1000))]);
               await Promise.race([spineEvolvedPromise, new Promise((r) => setTimeout(r, 2000))]);
               await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// LEAF_C_V1\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'c v1', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'c v1', taskId: req.taskId, };
             }
             const existingC = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
             const spineRs = await readFile(join(req.cwd, 'crates/wide/src/spine.rs'), 'utf-8').catch(() => '');
             if (existingC.includes('LEAF_C_V1')) leafCSawPreservedCandidate = true;
             if (req.prompt.includes('SPINE_V3') && spineRs.includes('SPINE_V3')) leafCSawAuditorSpineChangelog = true;
             await writeTargetFile(req.cwd, 'crates/wide/src/c.rs', '// LEAF_C_V2\npub fn fn_c(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'c v2', taskId: req.taskId, implementedFiles: ['crates/wide/src/c.rs'], testFiles: ['crates/wide/src/c.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'c v2', taskId: req.taskId, };
           }
           if (req.role === 'resolver') {
             resolverCalls += 1;
@@ -741,14 +719,14 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
                 'crates/wide/src/spine.rs',
                 '// SPINE_V2\npub struct Spine;\npub(crate) fn spine_helper() -> i32 { 42 }\n',
               );
-              return { status: 'completed', summary: 'evolved spine to v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+              return { status: 'completed', summary: 'evolved spine to v2', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             await writeTargetFile(
               req.cwd,
               'crates/wide/src/spine.rs',
               '// SPINE_V3\npub struct Spine;\npub(crate) fn spine_helper() -> i32 { 42 }\npub(crate) fn spine_c_helper() -> i32 { 7 }\n',
             );
-            return { status: 'completed', summary: 'evolved spine to v3', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/spine.rs'] };
+            return { status: 'completed', summary: 'evolved spine to v3', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
             const cRs = await readFile(join(req.cwd, 'crates/wide/src/c.rs'), 'utf-8').catch(() => '');
@@ -758,7 +736,6 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
                 status: 'completed',
                 summary: 'needs spine_c_helper',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/c.rs'], checkedSymbols: ['fn_c'] },
                 findings: [{ id: 'aud-c-1', severity: 'major', category: 'parity', filePath: 'crates/wide/src/c.rs', repairPaths: ['crates/wide/src/c.rs'], message: 'Use shared spine_c_helper instead of inline constant' }],
                 apiChangeRequest: {
@@ -769,7 +746,7 @@ describe('Stage 3: Wide-Unit Mode Spine, Parallel Leaves & Step C Integration', 
                 },
               };
             }
-            return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a'] }, findings: [] };
+            return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a'] }, findings: [] };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         },

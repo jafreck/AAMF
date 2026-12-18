@@ -19,15 +19,15 @@ afterEach(async () => {
   }
 });
 
-async function setup(language?: 'typescript' | 'javascript') {
-  harness = await createMemoryMigrationHarness(root => createMigrationFixture(root, language));
+async function setup(language?: 'typescript' | 'javascript', auditMode?: 'every-task' | 'risk-gated') {
+  harness = await createMemoryMigrationHarness(root => createMigrationFixture(root, language, true, auditMode));
   return harness;
 }
 
 function installGoodResponses(h: Harness) {
   h.architect();
   h.implement();
-  h.audit(3, 2);
+  h.audit(3);
   h.audit(5);
   h.finalize();
 }
@@ -79,6 +79,116 @@ describe('agent-free production migration', () => {
     expect(h.read(ledger => ledger.listSafePoints().map(point => point.name))).toEqual(['init']);
     expect(h.read(ledger => ledger.listInvocations().map(invocation => invocation.status))).toEqual(Array(4).fill('failed'));
     expect(await h.project()).toMatchObject({ runStatus: 'failed' });
+    h.assertComplete();
+  });
+
+  it('retries only the auditor on the identical verified task tree', async () => {
+    const h = await setup('typescript', 'every-task');
+    h.architect();
+    h.implement();
+    const reviewed: string[] = [];
+    h.script.agent('auditor', { stage: 3, scope: 'task-audit' }, async ({ request, exec }) => {
+      expect(await readFile(join(exec.cwd, h.targetFile), 'utf8')).toBe(h.output(1));
+      reviewed.push(request.prompt.combinedPrompt);
+      if (reviewed.length === 1) return { raw: 'not an audit trailer' };
+      return { output: {
+        status: 'completed', summary: 'Parity reviewed', outputFiles: [],
+        coverage: { checkedFiles: [h.targetFile, h.testFile], checkedSymbols: ['increment'] }, findings: [],
+      } };
+    }, 2);
+    h.script.agent('auditor', { stage: 3, scope: 'unit-audit:core' }, () => ({
+      output: {
+        status: 'completed', summary: 'Unit reviewed', outputFiles: [],
+        coverage: { checkedFiles: [h.targetFile, h.testFile], checkedSymbols: ['increment'] }, findings: [],
+      },
+    }));
+    await expect(h.runtime().run({ until: 'unit:core' })).resolves.toMatchObject({ status: 'stopped' });
+    expect(reviewed).toHaveLength(2);
+    expect(reviewed[0]).toBe(reviewed[1]);
+    expect(h.script.agentCalls.filter(call => call.role === 'implementer')).toHaveLength(1);
+    expect(h.read(ledger => ledger.listGateResults().flatMap(gate => gate.findings))).not.toContainEqual(
+      expect.objectContaining({ category: 'audit-error' }),
+    );
+    h.assertComplete();
+  });
+
+  it('repairs a malformed implementer trailer without writing again or bypassing verification', async () => {
+    const h = await setup();
+    h.architect();
+    h.script.agent('implementer', { stage: 3, scope: undefined }, () => ({
+      raw: 'Written increment implementation; malformed trailer',
+      edits: [{ path: h.targetFile, content: h.output(1) }, { path: h.testFile, content: 'export const expected = 42;\n' }],
+    }));
+    h.script.agent('implementer', { stage: 3, scope: 'implementer-trailer-recovery' }, async ({ request, exec }) => {
+      expect(exec.writableRoots).toEqual([]);
+      expect(request.capabilities).not.toContain('write');
+      expect(await readFile(join(exec.cwd, h.targetFile), 'utf8')).toBe(h.output(1));
+      return { raw: `\`\`\`aamf-json\n${JSON.stringify({
+        status: 'completed', summary: 'Recovered', taskId: request.taskId, wiringDelta: null, apiChangeRequest: null,
+      })}\n\`\`\`` };
+    });
+    h.audit(3);
+    await expect(h.runtime().run({ until: 'unit:core' })).resolves.toMatchObject({ status: 'stopped' });
+    expect(await finalBytes(h)).toBe(h.output(1));
+    const [normal, recovery] = h.script.agentCalls.filter(call => call.role === 'implementer');
+    expect(normal?.attempt).toBe(recovery?.attempt);
+    const deferral = h.read(ledger => ledger.listGateResults().find(gate => gate.gateName.startsWith('task-audit:')));
+    expect(deferral).toMatchObject({
+      passed: false, deferred: true, evidence: { requiredDownstreamFiles: expect.arrayContaining([h.targetFile]) },
+    });
+    h.assertComplete();
+  });
+
+  it('surfaces exhausted auditor protocol failures without redoing the implementation', async () => {
+    const h = await setup('typescript', 'every-task');
+    h.architect();
+    h.implement();
+    h.script.agent('auditor', { stage: 3, scope: 'task-audit' }, () => ({ raw: 'invalid trailer' }), 2);
+    await expect(h.runtime().run({ until: 'unit:core' })).rejects.toThrow(/auditor infrastructure failure.*schema/i);
+    expect(h.script.agentCalls.filter(call => call.role === 'implementer')).toHaveLength(1);
+    expect(h.read(ledger => ledger.listGateResults().flatMap(gate => gate.findings))).not.toContainEqual(
+      expect.objectContaining({ category: 'audit-error' }),
+    );
+    h.assertComplete();
+  });
+
+  it('rejects recovery that drops a valid API request from an invalid implementer trailer', async () => {
+    const h = await setup();
+    h.architect();
+    h.script.agent('implementer', { stage: 3, scope: undefined }, ({ request }) => ({
+      raw: `\`\`\`aamf-json\n${JSON.stringify({
+        status: 'completed', summary: 'Migration', taskId: request.taskId, obsoleteClaim: true,
+        apiChangeRequest: { targetUnit: 'upstream', kind: 'additive', reason: 'Missing behavior', proposedApi: 'fn add()' },
+      })}\n\`\`\``,
+      edits: [{ path: h.targetFile, content: h.output(1) }],
+    }));
+    h.script.agent('implementer', { stage: 3, scope: 'implementer-trailer-recovery' }, ({ request }) => ({
+      raw: `\`\`\`aamf-json\n${JSON.stringify({
+        status: 'completed', summary: 'Recovered', taskId: request.taskId, wiringDelta: null, apiChangeRequest: null,
+      })}\n\`\`\``,
+    }));
+    await expect(h.runtime().run({ until: 'unit:core' })).rejects.toThrow(/recovery discarded or changed apiChangeRequest/);
+    expect(h.read(ledger => ledger.listSafePoints().map(point => point.name))).toEqual(['init', 'plan', 'skeleton']);
+    h.assertComplete();
+  });
+
+  it('does not certify a deferred task when the assigned unit shard omits an exact changed path', async () => {
+    const h = await setup();
+    h.architect();
+    h.implement();
+    h.script.agent('auditor', { stage: 3, scope: 'unit-audit:core' }, ({ request }) => {
+      expect(request.prompt.combinedPrompt).toContain(`- \`${h.targetFile}\``);
+      return { output: {
+        status: 'completed', summary: 'Only inspected the test', outputFiles: [], coverage: {
+          checkedFiles: [h.testFile], checkedSymbols: ['increment'],
+        }, findings: [],
+      } };
+    }, 2);
+    const result = await h.runtime().run({ until: 'unit:core' });
+    expect(result.stage3?.certifiedUnits).toContainEqual(expect.objectContaining({ unitId: 'core', status: 'provisional' }));
+    expect(h.read(ledger => ledger.listGateResults().flatMap(gate => gate.findings))).toContainEqual(
+      expect.objectContaining({ id: expect.stringContaining('audit-incomplete-shard-coverage') }),
+    );
     h.assertComplete();
   });
 
@@ -160,7 +270,7 @@ describe('agent-free production migration', () => {
       expect(await repo.getTipCommit()).toBe(tip);
       expect(h.read(ledger => ledger.listTasks().map(task => task.status))).not.toContain('integrated');
       h.implement();
-      h.audit(3, 2);
+      h.audit(3);
       h.audit(5);
       h.finalize();
       await expect(h.runtime().resume()).resolves.toMatchObject({ status: 'completed' });
@@ -179,11 +289,11 @@ describe('agent-free production migration', () => {
     const h = await setup();
     h.architect();
     h.implement(1, {}, 99);
-    h.audit(3, 2);
+    h.audit(3);
     h.script.agent('resolver', { stage: 4, attempt: 1 }, () => ({
       output: {
         status: 'completed', summary: 'Restore the negative input behavior', outputFiles: [],
-        resolvedFindingIds: [], unresolvedFindingIds: [], blockedFindings: [], modifiedFiles: [h.targetFile],
+        resolvedFindingIds: [], unresolvedFindingIds: [],
       },
       edits: [{ path: h.targetFile, content: h.output(1) }],
     }));
@@ -298,7 +408,7 @@ describe('agent-free production migration', () => {
     const h = await setup();
     h.architect();
     h.implement();
-    h.audit(3, 2);
+    h.audit(3);
     h.audit(5);
     h.finalize({ artifacts: true, failDocs: true });
     await expect(h.runtime().run()).rejects.toThrow(/doc-writer failed/);
@@ -344,12 +454,12 @@ describe('agent-free production migration', () => {
     const h = await setup();
     h.architect();
     h.implement();
-    h.audit(3, 2);
+    h.audit(3);
     await h.runtime().run({ until: 'unit:core' });
     const [task] = h.read(ledger => ledger.listTasks());
     if (!task) throw new Error('Fixture task was not integrated');
     h.implement(1, { generation: 1, taskId: task.taskId });
-    h.audit(3, 2);
+    h.audit(3);
     if (boundary === 'direct retry') {
       await expect(h.runtime().retry(task.taskId, { guidance: 'Keep increment semantics' })).resolves.toMatchObject({
         status: 'completed', generation: 1, invalidatedTaskIds: [task.taskId],
@@ -373,7 +483,7 @@ describe('agent-free production migration', () => {
     const h = await setup();
     h.architect();
     h.implement();
-    h.audit(3, 2);
+    h.audit(3);
     await h.runtime().run({ until: 'unit:core' });
     const repo = h.repo();
     const tip = await repo.getTipCommit();

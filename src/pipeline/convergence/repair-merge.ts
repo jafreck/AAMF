@@ -437,7 +437,6 @@ export async function mergeCandidateWithResolution(
         `You are executing in **Stage ${stage} Merge-Resolution Mode** (attempt ${mergeAttempt}/${MAX_MERGE_RESOLUTION_ATTEMPTS}) for candidate \`${label}\` (\`${candidateId}\`).`,
         '**CRITICAL CONTRACT — PRESERVE ALREADY-LANDED CHANGES**: The current worktree contains already-verified changes from earlier parallel workers in `mergedTree`. You MUST **preserve ALL already-landed changes** while integrating this worker\'s verified fix from the Candidate Diff below.',
         `Reason reconciliation is required: ${reasonSummary}`,
-        '**NEVER revert earlier sibling fixes, NEVER weaken assertions, and NEVER emit `apiChangeRequest`.**',
         ...(fullPatchFilePath
           ? [`Full untruncated candidate patch is available read-only at: \`${fullPatchFilePath}\``]
           : []),
@@ -445,9 +444,7 @@ export async function mergeCandidateWithResolution(
         `Verify all workspace gates (${oracleInVerification ? 'build, lint, test, and oracle' : 'build, lint, and test'}) pass cleanly before finishing.`,
       ];
 
-      const extraSections: Record<string, string> = {
-        [`Stage ${stage} Merge-Resolution Mode`]: contractLines.join('\n'),
-      };
+      const extraSections: Record<string, string> = {};
       if (inlinePatch.trim().length > 0) {
         extraSections['Verified Candidate Diff Patch (Integrate onto Current Worktree)'] =
           `\`\`\`diff\n${inlinePatch.trimEnd()}\n\`\`\``;
@@ -476,6 +473,8 @@ export async function mergeCandidateWithResolution(
 
       const prompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
+        resolverProfile: 'merge',
+        jobDirectives: { [`Stage ${stage} Merge-Resolution Mode`]: contractLines.join('\n') },
         ...(workspaceUnit ? { unit: workspaceUnit } : {}),
         taskContext: { extraSections },
         diagnosticPack: {

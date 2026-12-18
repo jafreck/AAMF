@@ -73,13 +73,14 @@ export async function runInLeaseColdRepair(input: {
       const extraSections: Record<string, string> = {
         'Stage 5 Cold-Cache Certification Repair': [
           `Mandatory cold-cache verification (${scopeLabel}) failed after a warm-cache pass (attempt ${attempt}/${MAX_STAGE5_COLD_REPAIR_ATTEMPTS}).`,
-          'Fix the cold-build, lint, test, or oracle failure cleanly in-place while preserving all cross-unit audit fixes and behavioral parity. **Do NOT emit `apiChangeRequest`.**',
+          'Preserve all cross-unit audit fixes and behavioral parity.',
         ].join('\n'),
       };
       if (sourceContext) extraSections['Upstream Source Context'] = sourceContext;
 
       const prompt = await ctx.promptAssembler.assemble({
         role: 'resolver',
+        resolverProfile: 'local',
         ...(workspaceUnit ? { unit: workspaceUnit } : {}),
         taskContext: { extraSections },
         diagnosticPack: {

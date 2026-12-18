@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { AuditorFindingVerdict, AuditorOutput } from '../../../agents/index.js';
+import { auditorReportsNoBlockers } from '../../../agents/role-schemas.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 import type {
   GateFinding,
@@ -576,7 +577,7 @@ export async function runStage5DiffConfirmation(
         }
 
         const contradicted =
-          !effectiveOutput.passed
+          !auditorReportsNoBlockers(effectiveOutput)
           && guarded.remainingOpenFindings.length === 0
           && !effectiveOutput.findings.some(isBlockingFinding);
         const closedIds = new Set([

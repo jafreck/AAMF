@@ -81,7 +81,6 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
             ],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -94,7 +93,6 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: [`crates/${req.unitId ?? 'core'}/src/lib.rs`], checkedSymbols: [] },
             findings: [],
           };
@@ -237,12 +235,9 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
                   if (highSlotsEntered === 2) notifyBothHighSlotsFilled();
                   await awaitBarrier(resumedQueuedPromise, 'resumed queued behind full pool');
                   return {
-                    status: 'needs-review',
+                    status: 'failed',
                     summary: 'request core v2 helper',
                     taskId: req.taskId,
-                    implementedFiles: [],
-                    testFiles: [],
-                    dischargedPlaceholders: [],
                     apiChangeRequest: {
                       targetUnit: 'core',
                       kind: 'additive',
@@ -276,7 +271,6 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
                   summary: 'evolved core to v2',
                   resolvedFindingIds: [],
                   unresolvedFindingIds: [],
-                  modifiedFiles: ['crates/core/src/core.rs'],
                 };
               }
               if (req.unitId === 'resumed' && req.prompt.includes('Upstream API Evolution Changelog')) {
@@ -291,17 +285,15 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
                   summary: 'adapted resumed for core v2',
                   resolvedFindingIds: [],
                   unresolvedFindingIds: [],
-                  modifiedFiles: ['crates/resumed/src/r1.rs'],
                 };
               }
-              return { status: 'completed', summary: 'ok', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] };
+              return { status: 'completed', summary: 'ok', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             if (req.role === 'auditor') {
               return {
                 status: 'completed',
                 summary: 'ok',
                 outputFiles: [],
-                passed: true,
                 coverage: { checkedFiles: [`crates/${req.unitId ?? 'resumed'}/src/lib.rs`], checkedSymbols: [] },
                 findings: [],
               };
@@ -497,7 +489,6 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -512,12 +503,9 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
               w1Calls += 1;
               if (w1Calls === 1) {
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'evolve dep_a',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'dep_a',
                     kind: 'additive',
@@ -534,12 +522,9 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
               if (w2Calls === 1) {
                 await awaitBarrier(w1PausedInRebasePromise, 'w1 paused inside rebaseUnitStepB');
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'evolve dep_b',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: {
                     targetUnit: 'dep_b',
                     kind: 'additive',
@@ -564,7 +549,7 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
                 'crates/dep_a/src/dep_a.rs',
                 'pub fn dep_a_fn(x: i32) -> i32 { x }\npub fn dep_a_v2() -> i32 { 2 }\n#[test] fn t() {}\n',
               );
-              return { status: 'completed', summary: 'dep_a v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/dep_a/src/dep_a.rs'] };
+              return { status: 'completed', summary: 'dep_a v2', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             if (req.unitId === 'dep_b') {
               await writeTargetFile(
@@ -572,16 +557,15 @@ describe('Stage 3: WIP Resume Upstream Evolution & Monotonic Step B Rebase Seria
                 'crates/dep_b/src/dep_b.rs',
                 'pub fn dep_b_fn(x: i32) -> i32 { x }\npub fn dep_b_v2() -> i32 { 2 }\n#[test] fn t() {}\n',
               );
-              return { status: 'completed', summary: 'dep_b v2', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/dep_b/src/dep_b.rs'] };
+              return { status: 'completed', summary: 'dep_b v2', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
-            return { status: 'completed', summary: 'ok', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] };
+            return { status: 'completed', summary: 'ok', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           if (req.role === 'auditor') {
             return {
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: {
                 checkedFiles: req.unitId === 'wide'
                   ? ['lib', 'w1', 'w2', 'w3'].map((name) => `crates/wide/src/${name}.rs`)

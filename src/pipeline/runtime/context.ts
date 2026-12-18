@@ -146,7 +146,7 @@ export interface StageAgentContext extends Pick<RunIdentity, 'signal' | 'getMcpS
 }
 
 type StageAgentRequest<R extends AgentRole> = Pick<LaunchAgentRequest<R>,
-  'role' | 'stage' | 'generation' | 'scope' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'retryKind' | 'readOnlyDirs'
+  'role' | 'stage' | 'generation' | 'scope' | 'prompt' | 'taskId' | 'unitId' | 'difficulty' | 'attempt' | 'modelAttempt' | 'retryKind' | 'readOnlyDirs'
 > & {
   readonly workspace: R extends 'architect' | 'auditor'
     ? string

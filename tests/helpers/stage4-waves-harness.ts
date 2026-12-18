@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { inspectDeferredAuditFixtureFiles } from './deferred-audit-fixture.js';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -160,7 +161,8 @@ export function createMockSandbox(
           readableRoots: req.readableRoots,
           env: req.env,
         });
-        const textContent = `Completed ${role}.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json, null, 2)}\n\`\`\`\n`;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json);
+        const textContent = `Completed ${role}.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -220,7 +222,6 @@ export function makeStandardAgentHandler(
           units,
           patterns: '# Patterns',
           boundaryContracts: [],
-          ownershipSketch: {},
         },
       };
     }
@@ -237,9 +238,6 @@ export function makeStandardAgentHandler(
           status: 'completed',
           summary: `Impl ${unitId}`,
           taskId: req.taskId!,
-          implementedFiles: [targetFile],
-          testFiles: [targetFile],
-          dischargedPlaceholders: [],
         },
       };
     }
@@ -249,7 +247,6 @@ export function makeStandardAgentHandler(
           status: 'completed',
           summary: 'Audit ok',
           outputFiles: [],
-          passed: true,
           coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['init'] },
           findings: [],
         },
@@ -261,7 +258,6 @@ export function makeStandardAgentHandler(
         summary: `Done ${req.role}`,
         resolvedFindingIds: [],
         unresolvedFindingIds: [],
-        modifiedFiles: [],
       },
     };
   };

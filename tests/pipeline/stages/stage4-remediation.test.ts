@@ -625,7 +625,6 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
                 units: [...SIMPLE_TWO_UNITS],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: { u1: ['crates/u1/src'], u2: ['crates/u2/src'] },
                 risks: [],
               },
             };
@@ -689,14 +688,14 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
             if (req.prompt.includes('`lock:Cargo.lock:stale`')) {
               wpLockRan = true;
               await writeTargetFile(req.cwd, 'Cargo.lock', '# LOCK_REFRESHED\n');
-              return makeResolverOk('Regenerated Cargo.lock', { resolvedFindingIds: ['lock:Cargo.lock:stale'], modifiedFiles: ['Cargo.lock'] });
+              return makeResolverOk('Regenerated Cargo.lock', { resolvedFindingIds: ['lock:Cargo.lock:stale'], });
             }
             if (req.prompt.includes('`parity:u1:fail`')) {
               await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', 'pub fn run_u1() -> i32 { /* U1_OK */ 1 }\n');
-              return makeResolverOk('Fixed u1 cleanly', { resolvedFindingIds: ['parity:u1:fail'], modifiedFiles: ['crates/u1/src/impl_u1.rs'] });
+              return makeResolverOk('Fixed u1 cleanly', { resolvedFindingIds: ['parity:u1:fail'], });
             }
             await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', 'pub fn run_u2() -> i32 { /* U2_OK */ 1 }\n');
-            return makeResolverOk('Fixed u2 cleanly', { resolvedFindingIds: ['parity:u2:untargeted'], modifiedFiles: ['crates/u2/src/impl_u2.rs'] });
+            return makeResolverOk('Fixed u2 cleanly', { resolvedFindingIds: ['parity:u2:untargeted'], });
           },
         },
         async (req) => {
@@ -781,7 +780,6 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
             await writeTargetFile(req.cwd, 'shared_registry.txt', 'U1_ENTRY\nU2_ENTRY\n');
             return makeResolverOk('Reconciled u2 onto u1 preserving both registrations', {
               resolvedFindingIds: ['parity:u2:reg'],
-              modifiedFiles: ['crates/u2/src/impl_u2.rs', 'shared_registry.txt'],
             });
           }
           if (req.prompt.includes('`parity:u1:reg`')) {
@@ -920,7 +918,6 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
                   units: [...SIMPLE_TWO_UNITS],
                   patterns: '# Patterns',
                   boundaryContracts: [],
-                  ownershipSketch: { u1: ['crates/u1/src'], u2: ['crates/u2/src'] },
                   risks: [],
                 },
               };

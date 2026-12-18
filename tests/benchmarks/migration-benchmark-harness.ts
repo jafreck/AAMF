@@ -7,6 +7,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { inspectDeferredAuditFixtureFiles } from '../helpers/deferred-audit-fixture.js';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
@@ -250,7 +251,6 @@ function buildScenarioHandler(
           units: scenario.units,
           patterns: '# TypeScript Patterns\nPure deterministic ESM modules.',
           boundaryContracts: [],
-          ownershipSketch: {},
           risks: [],
         },
         usage: { inputTokens: 1500, cachedTokens: 600, outputTokens: 250 },
@@ -285,9 +285,6 @@ function buildScenarioHandler(
             status: 'completed',
             summary: `Requesting additive upstream API on ${scenario.apiEvolution.request.targetUnit}`,
             taskId: ctx.taskId ?? `task:${unit.id}:1`,
-            implementedFiles: [],
-            testFiles: [],
-            dischargedPlaceholders: [],
             apiChangeRequest: scenario.apiEvolution.request,
           },
           usage: { inputTokens: 1000, cachedTokens: 700, outputTokens: 150 },
@@ -296,7 +293,6 @@ function buildScenarioHandler(
 
       const targetFiles = extractAssignedFiles(ctx.prompt, unit);
       const written: string[] = [];
-      const testFiles: string[] = [];
 
       if (ctx.taskId?.startsWith('spine:')) {
         const spineFile = `${unit.targetPath}/src/spine.ts`;
@@ -329,9 +325,6 @@ function buildScenarioHandler(
           status: 'completed',
           summary: `Implemented ${ctx.taskId ?? unit.id}`,
           taskId: ctx.taskId ?? `task:${unit.id}:1`,
-          implementedFiles: written,
-          testFiles,
-          dischargedPlaceholders: [],
         },
         usage: { inputTokens: 1200, cachedTokens: 900, outputTokens: 180 },
       };
@@ -357,8 +350,6 @@ function buildScenarioHandler(
           outputFiles: [rel],
           resolvedFindingIds: [],
           unresolvedFindingIds: [],
-          blockedFindings: [],
-          modifiedFiles: [rel],
         },
         usage: { inputTokens: 1400, cachedTokens: 950, outputTokens: 200 },
       };
@@ -382,7 +373,6 @@ function buildScenarioHandler(
           status: 'completed',
           summary: 'Parity verified',
           outputFiles: [],
-          passed: true,
           coverage: {
             checkedFiles: checkedFiles.length > 0 ? checkedFiles : ['packages/core/src/index.ts'],
             checkedSymbols: checkedSymbols.length > 0 ? checkedSymbols : ['main'],
@@ -399,14 +389,6 @@ function buildScenarioHandler(
         json: {
           status: 'completed',
           summary: 'Added E2E verification suite',
-          suites: [
-            {
-              name: 'e2e',
-              filePath: 'tests/e2e.test.ts',
-              coveredUnits: scenario.units.map((u) => u.id),
-              scenarios: ['full-parity'],
-            },
-          ],
         },
         usage: { inputTokens: 1000, cachedTokens: 700, outputTokens: 140 },
       };
@@ -418,7 +400,6 @@ function buildScenarioHandler(
         json: {
           status: 'completed',
           summary: 'Generated README',
-          documents: [{ path: 'README.md', kind: 'readme', title: 'README' }],
         },
         usage: { inputTokens: 900, cachedTokens: 650, outputTokens: 120 },
       };
@@ -449,7 +430,8 @@ function createBenchmarkSandbox(
           attempt: Number(attemptStr || '1'),
           prompt: req.stdin ?? '',
         });
-        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(res.json, null, 2)}\n\`\`\`\n`;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json);
+        const textContent = `Done.\n\n\`\`\`aamf-json\n${JSON.stringify(output, null, 2)}\n\`\`\`\n`;
         return {
           exitCode: 0,
           stdout: JSON.stringify({

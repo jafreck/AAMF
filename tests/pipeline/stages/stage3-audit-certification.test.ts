@@ -72,7 +72,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
       ]),
       sandbox: createMockSandbox(async (req) => {
         if (req.role === 'architect') return {
-          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], risks: [],
           units: [
             { id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] },
             { id: 'app', name: 'App', targetPath: 'crates/app', sourceFiles: ['src/app.c'], dependsOn: ['core'] },
@@ -88,28 +88,28 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
             expect(req.prompt).toContain(request.proposedApi);
             evolutionCalls++;
             await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 0 }\npub fn helper() -> i32 { 1 }\n');
-            return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [file] };
+            return { status: 'completed', summary: 'evolved core', resolvedFindingIds: [], unresolvedFindingIds: [], };
           }
           repairCalls++;
           await writeTargetFile(req.cwd, appFile, 'pub fn app_fn() -> i32 { 1 }\n');
-          return { status: 'completed', summary: 'repaired app', resolvedFindingIds: ['app-parity'], unresolvedFindingIds: [], modifiedFiles: [appFile] };
+          return { status: 'completed', summary: 'repaired app', resolvedFindingIds: ['app-parity'], unresolvedFindingIds: [], };
         }
         const coverage = { checkedFiles: [file], checkedSymbols: [`${req.unitId}_fn`] };
         if (req.unitId === 'app' && !req.taskId) {
           sweeps.push(req.attempt);
           if (req.attempt === 1 && requestSweep === 2 && (await readFile(join(req.cwd, appFile), 'utf8')).includes('{ 0 }')) {
             return {
-              status: 'completed', summary: 'app needs repair', passed: false, coverage,
+              status: 'completed', summary: 'app needs repair', coverage,
               findings: [{ id: 'app-parity', severity: 'major', category: 'parity', message: 'return one', filePath: appFile, repairPaths: [appFile] }],
             };
           }
           return {
-            status: 'completed', summary: 'requests helper', passed: true, coverage, findings: [],
+            status: 'completed', summary: 'requests helper', coverage, findings: [],
             apiChangeRequest: request,
             ...(requestSweep === 2 ? { verdicts: [{ findingId: 'app-parity', status: 'confirmed-fixed', evidence: `${appFile} returns one` }] } : {}),
           };
         }
-        return { status: 'completed', summary: 'clean', passed: true, coverage, findings: [] };
+        return { status: 'completed', summary: 'clean', coverage, findings: [] };
       }),
     });
 
@@ -117,7 +117,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
     expect(evolutionCalls).toBe(afterPromotion ? 1 : 0);
     const repo = fakeWs.createGitRepo({ targetRoot, stateDir, runId });
     const saved = await repo.loadUnitWip('app', { generation: 0, planHash: checkpointPlanHash! });
-    expect(saved?.state.auditWip?.pendingApiChangeRequests).toEqual(requestSweep === 1 ? [request, request] : [request]);
+    expect(saved?.state.auditWip?.pendingApiChangeRequests).toEqual([request]);
     expect(saved?.state.auditWip?.remainingFindings).toEqual([]);
     const emittedSweeps = [...sweeps];
     const result = await runtime().resume({ until: 'unit:app' });
@@ -155,7 +155,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
       sourceIndexService: createFakeSourceIndex(sourceDir, [{ path: 'src/core.c', symbol: 'core_fn', lines: 1 }]),
       sandbox: createMockSandbox(async req => {
         if (req.role === 'architect') return {
-          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [],
+          status: 'completed', summary: 'plan', patterns: '# Patterns', boundaryContracts: [], risks: [],
           units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
         };
         if (req.role === 'implementer') {
@@ -166,12 +166,12 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
           const file = files.find((path) => req.prompt.includes(`fix:${path}`))!;
           repairs.push(file);
           await writeTargetFile(req.cwd, file, 'pub fn core_fn() -> i32 { 1 }\n#[test] fn smoke() {}\n');
-          return { status: 'completed', summary: 'fixed', resolvedFindingIds: [`fix:${file}`], unresolvedFindingIds: [], modifiedFiles: [file] };
+          return { status: 'completed', summary: 'fixed', resolvedFindingIds: [`fix:${file}`], unresolvedFindingIds: [], };
         }
         const coverage = { checkedFiles: files, checkedSymbols: ['core_fn'] };
-        if (req.taskId) return { status: 'completed', summary: 'task', passed: true, coverage, findings: [] };
+        if (req.taskId) return { status: 'completed', summary: 'task', coverage, findings: [] };
         if (req.attempt === 1) return {
-          status: 'completed', summary: 'defects', passed: false, coverage,
+          status: 'completed', summary: 'defects', coverage,
           findings: files.map((path) => ({ id: `fix:${path}`, message: 'return one', category: 'parity',
             severity: 'major', filePath: path, repairPaths: [path] })),
         };
@@ -181,12 +181,12 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
           throw new Error('interrupt after both groups landed');
         }
         if (concurrency === 2) return {
-          status: 'completed', summary: 'new regression', passed: false, coverage,
+          status: 'completed', summary: 'new regression', coverage,
           findings: [{ id: 'regression', severity: 'major', category: 'missing-export', message: 'new regression',
             filePath: files[0], repairPaths: [files[0]], causedByChange: { filePath: files[0]! }, line: 1 }],
         };
         return {
-          status: 'completed', summary: 'fixed', passed: true, coverage, findings: [],
+          status: 'completed', summary: 'fixed', coverage, findings: [],
           verdicts: files.map((path) => ({ findingId: `fix:${path}`, status: 'confirmed-fixed', evidence: `Checked ${path}` })),
         };
       }),
@@ -247,13 +247,12 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
               units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
           if (req.role === 'implementer') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'impl', taskId: req.taskId, };
           }
           if (req.role === 'auditor') {
             // Stage 3 unit gate persistently flags contested finding -> provisional; Stage 4 cross-unit audit passes
@@ -262,7 +261,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                 status: 'completed',
                 summary: 'contested finding',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
                 findings: [{ id: 'parity:crates/core/src/core.rs:contested', severity: 'major', category: 'parity', message: 'contested style/parity', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'] }],
               };
@@ -272,7 +270,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
               status: 'completed',
               summary: 'stage4 cross-unit audit ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               verdicts: mode === 'oracle' ? [{
                 findingId: 'audit-debt:core:parity:crates/core/src/core.rs:contested',
@@ -284,7 +281,7 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
           }
           if (req.role === 'resolver') {
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// tuned\npub fn core_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'tuned', resolvedFindingIds: [], unresolvedFindingIds: ['parity:crates/core/src/core.rs:contested'], modifiedFiles: ['crates/core/src/core.rs'] };
+            return { status: 'completed', summary: 'tuned', resolvedFindingIds: [], unresolvedFindingIds: ['parity:crates/core/src/core.rs:contested'], };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
         }),
@@ -364,7 +361,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
             units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -383,9 +379,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
             status: 'completed',
             summary: 'authored 15 files',
             taskId: req.taskId,
-            implementedFiles,
-            testFiles: ['crates/core/src/lib.rs'],
-            dischargedPlaceholders: [],
           };
         }
         if (req.role === 'auditor') {
@@ -421,7 +414,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
             status: 'completed',
             summary: `shard ${shardNum} verified`,
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: [fileForShard], checkedSymbols: ['core_fn'] },
             findings: [
               {
@@ -517,7 +509,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                   units: [{ id: 'core', name: 'Core', targetPath: 'crates/core', sourceFiles: ['src/core.c'], dependsOn: [] }],
                   patterns: '# Patterns',
                   boundaryContracts: [],
-                  ownershipSketch: {},
                   risks: [],
                 })}\n\`\`\``,
                 stderr: '',
@@ -542,9 +533,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                   status: 'completed',
                   summary: 'authored 15 files',
                   taskId,
-                  implementedFiles,
-                  testFiles: ['crates/core/src/lib.rs'],
-                  dischargedPlaceholders: [],
                 })}\n\`\`\``,
                 stderr: '',
                 durationMs: 5,
@@ -569,7 +557,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                   summary: 'fixed shard 1 and shard 3',
                   resolvedFindingIds: ['parity:shard1:bug', 'parity:shard3:bug'],
                   unresolvedFindingIds: [],
-                  modifiedFiles: prompt.includes('parity:shard1:bug') ? ['crates/core/src/mod_01.rs'] : ['crates/core/src/mod_14.rs'],
                 })}\n\`\`\``,
                 stderr: '',
                 durationMs: 5,
@@ -594,7 +581,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                       status: 'completed',
                       summary: 'shard 1 bug',
                       outputFiles: [],
-                      passed: false,
                       coverage: { checkedFiles: ['crates/core/src/mod_01.rs'], checkedSymbols: ['f_1'] },
                       findings: [
                         {
@@ -619,7 +605,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                       status: 'completed',
                       summary: 'shard 3 bug',
                       outputFiles: [],
-                      passed: false,
                       coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
                       findings: [
                         {
@@ -643,7 +628,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                     status: 'completed',
                     summary: 'shard 2 ok',
                     outputFiles: [],
-                    passed: true,
                     coverage: { checkedFiles: ['crates/core/src/mod_07.rs'], checkedSymbols: ['f_7'] },
                     findings: [],
                   })}\n\`\`\``,
@@ -677,7 +661,6 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
                   status: 'completed',
                   summary: 'shard 3 re-audit resolved',
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: ['crates/core/src/mod_14.rs'], checkedSymbols: ['f_14'] },
                   findings: [
                     {

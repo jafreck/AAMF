@@ -438,7 +438,6 @@ export async function runStage4ParallelWave(
               });
 
               const contractLines = [
-                '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!**',
                 'Compare failing target behavior directly against the mapped upstream source files and preserve behavioral parity — never introduce stubs, test-specific special cases, or weaken clean cross-unit invariants just to turn an oracle test green.',
                 ...(boundaries.ownedPaths.length > 0
                   ? [`Primary owned path(s) for this cluster: ${boundaries.ownedPaths.map((p) => `\`${p}\``).join(', ')}.`]
@@ -457,11 +456,9 @@ export async function runStage4ParallelWave(
               ];
 
               const extraSections: Record<string, string> = {
-                'Stage 4 Parallel Wave Repair Contract': contractLines.join('\n'),
                 'Stage 4 Parallel Wave Assignment': [
                   `You are worker ${idx + 1}/${totalWorkers} in a parallel Stage 4 convergence wave.`,
                   'Focus strictly on fixing your assigned failure cluster; do not modify sibling-owned crates or unrelated files so your patch merges cleanly via 3-way Git merge.',
-                  'Do NOT emit `apiChangeRequest`.',
                   '',
                   cluster.summary,
                 ].join('\n'),
@@ -475,6 +472,8 @@ export async function runStage4ParallelWave(
 
               const prompt = await ctx.promptAssembler.assemble({
                 role: 'resolver',
+                resolverProfile: 'wave',
+                jobDirectives: { 'Stage 4 Parallel Wave Repair Contract': contractLines.join('\n') },
                 ...(workspaceUnit ? { unit: workspaceUnit } : {}),
                 taskContext: { extraSections },
                 diagnosticPack: {
@@ -502,6 +501,7 @@ export async function runStage4ParallelWave(
                 workspace: lease,
                 readOnlyDirs: [input.roundDiagDir],
                 attempt,
+                modelAttempt: 1,
               });
 
               const invocationId = resolved.invocation.id;

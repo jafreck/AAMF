@@ -19,10 +19,13 @@ import type {
   RoleModelOverride,
 } from '../spec/schema.js';
 import { ROLE_REGISTRY } from './roles.js';
+import { RESOLVER_PROFILES, type ResolverProfile } from './role-schemas.js';
 
 export type RetryKind = 'localized-fix' | 'full';
 
 export interface ResolveModelOptions {
+  readonly resolverProfile?: ResolverProfile;
+  readonly repairOutputOnly?: boolean;
   /** Task difficulty used to route `implementer` across `fast` / `balanced` / `frontier`. */
   readonly difficulty?: TaskDifficulty;
   /** Caller-owned 1-based semantic attempt number (never incremented by transport retries). */
@@ -156,9 +159,10 @@ export function resolveAgentModel(
   const attempt = opts.attempt ?? 1;
 
   // Step 3 (baseline): difficulty-routed tier for implementer, else role defaultTier
-  const baseTier: ModelTier = role === 'implementer' && opts.difficulty !== undefined
-    ? DIFFICULTY_TO_TIER[opts.difficulty]
-    : ROLE_REGISTRY[role].defaultTier;
+  const baseTier: ModelTier = opts.repairOutputOnly ? 'fast'
+    : role === 'implementer' && opts.difficulty !== undefined ? DIFFICULTY_TO_TIER[opts.difficulty]
+      : role === 'resolver' && opts.resolverProfile !== undefined ? RESOLVER_PROFILES[opts.resolverProfile].tier
+        : ROLE_REGISTRY[role].defaultTier;
   const baseProfile = spec.agents.tiers[baseTier];
 
   let resolved: ResolvedModel = {
@@ -205,7 +209,7 @@ export function resolveAgentModel(
   // Exempt `auditor` from retryEscalation: bounded re-audits verify an already-frozen
   // queue F_0, and escalating auditor effort (e.g. high -> xhigh) makes re-audits
   // slower and more adversarial than Sweep 1, impeding convergence.
-  if (role !== 'auditor' && escalation !== undefined && attempt >= escalation.onAttempt) {
+  if (!opts.repairOutputOnly && role !== 'auditor' && escalation !== undefined && attempt >= escalation.onAttempt) {
     resolved = applyMonotonicEscalation(spec, resolved, escalation);
   }
 

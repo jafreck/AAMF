@@ -278,7 +278,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
               ],
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -286,7 +285,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
         if (req.role === 'implementer') {
           const uid = req.unitId!;
           await writeTargetFile(req.cwd, `crates/${uid}/src/${uid}.rs`, `pub fn ${uid}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-          return { json: { status: 'completed', summary: uid, taskId: req.taskId, implementedFiles: [`crates/${uid}/src/${uid}.rs`], testFiles: [`crates/${uid}/src/${uid}.rs`], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: uid, taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
           if (req.unitId === 'app' && !appPassAudit) {
@@ -296,18 +295,17 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
                 status: 'completed',
                 summary: 'contested app finding',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
                 findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'stale debt', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
               },
             };
           }
           const uid = req.unitId ?? 'core';
-          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] } };
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] } };
         }
         if (req.role === 'resolver') {
           await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// tuned\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'tuned', resolvedFindingIds: [], unresolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'], modifiedFiles: ['crates/app/src/app.rs'] } };
+          return { json: { status: 'completed', summary: 'tuned', resolvedFindingIds: [], unresolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'], } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),
@@ -381,7 +379,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
                 ],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -389,42 +386,39 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           if (req.role === 'implementer') {
             if (req.unitId === 'core') {
               await writeTargetFile(req.cwd, 'crates/core/src/core.rs', 'pub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, } };
             }
             if (req.unitId === 'dep') {
               await writeTargetFile(req.cwd, 'crates/dep/src/dep.rs', '// DEP_V1\npub fn dep_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'dep', taskId: req.taskId, implementedFiles: ['crates/dep/src/dep.rs'], testFiles: ['crates/dep/src/dep.rs'], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'dep', taskId: req.taskId, } };
             }
             appAttempts += 1;
             if (appAttempts === 1) {
               return {
                 json: {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'need v2 core_fn',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: { targetUnit: 'core', kind: 'breaking', reason: 'update core_fn signature', proposedApi: 'pub fn core_fn(x: i32, y: i32) -> i32' },
                 },
               };
             }
             await writeTargetFile(req.cwd, 'crates/app/src/app.rs', 'pub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'app', taskId: req.taskId, implementedFiles: ['crates/app/src/app.rs'], testFiles: ['crates/app/src/app.rs'], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: 'app', taskId: req.taskId, } };
           }
           if (req.role === 'resolver' && req.unitId === 'core') {
             await writeTargetFile(req.cwd, 'Cargo.lock', '# auto-generated by cargo\nversion = 4\n');
             if (req.prompt.includes('Co-Evolution') || req.prompt.includes('broken')) {
               depCoEvolved = true;
               await writeTargetFile(req.cwd, 'crates/dep/src/dep.rs', '// DEP_V2\npub fn dep_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'co-evolved dep', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/dep/src/dep.rs'] } };
+              return { json: { status: 'completed', summary: 'co-evolved dep', resolvedFindingIds: [], unresolvedFindingIds: [], } };
             }
             await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V2\npub fn core_fn(x: i32, _y: i32) -> i32 { x }\n#[test] fn t() {}\n');
-            return { json: { status: 'completed', summary: 'updated core', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/core/src/core.rs'] } };
+            return { json: { status: 'completed', summary: 'updated core', resolvedFindingIds: [], unresolvedFindingIds: [], } };
           }
           if (req.role === 'auditor') {
             const uid = req.unitId!;
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/${uid}.rs`], checkedSymbols: [`${uid}_fn`] }, findings: [] } };
           }
           return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
         },
@@ -497,7 +491,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
                 ],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -509,12 +502,12 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
               await new Promise((r) => setTimeout(r, 80));
             }
             await writeTargetFile(req.cwd, `crates/${uid}/src/${stem}.rs`, `// ${uid.toUpperCase()}_RUN1\npub fn ${stem}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-            return { json: { status: 'completed', summary: uid, taskId: req.taskId, implementedFiles: [`crates/${uid}/src/${stem}.rs`], testFiles: [`crates/${uid}/src/${stem}.rs`], dischargedPlaceholders: [] } };
+            return { json: { status: 'completed', summary: uid, taskId: req.taskId, } };
           }
           if (req.role === 'auditor') {
             const uid = req.unitId!;
             const stem = uid === 'ua' ? 'a' : 'b';
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
           }
           return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
         },
@@ -546,24 +539,21 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           if (ubResumeAttempts === 1) {
             return {
               json: {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'invalid downstream api change request',
                 taskId: req.taskId,
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
                 apiChangeRequest: { targetUnit: 'ua', kind: 'additive', reason: 'not an ancestor', proposedApi: 'pub fn x()' },
               },
             };
           }
           ubAttempt2SawUaFile = await readFile(join(req.cwd, 'crates/ua/src/a.rs'), 'utf-8').then(() => true, () => false);
           await writeTargetFile(req.cwd, 'crates/ub/src/b.rs', '// UB_FIXED\npub fn b_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-          return { json: { status: 'completed', summary: 'ub fixed', taskId: req.taskId, implementedFiles: ['crates/ub/src/b.rs'], testFiles: ['crates/ub/src/b.rs'], dischargedPlaceholders: [] } };
+          return { json: { status: 'completed', summary: 'ub fixed', taskId: req.taskId, } };
         }
         if (req.role === 'auditor') {
           const uid = req.unitId!;
           const stem = uid === 'ua' ? 'a' : 'b';
-          return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
+          return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: [`crates/${uid}/src/${stem}.rs`], checkedSymbols: [`${stem}_fn`] }, findings: [] } };
         }
         return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
       }),
@@ -640,7 +630,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
                 ],
                 patterns: '# Patterns',
                 boundaryContracts: [],
-                ownershipSketch: {},
                 risks: [],
               },
             };
@@ -648,12 +637,12 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
           if (req.role === 'implementer') {
             if (req.unitId === 'core') {
               await writeTargetFile(req.cwd, 'crates/core/src/core.rs', '// CORE_V1\npub fn core_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/core.rs'], testFiles: ['crates/core/src/core.rs'], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'core', taskId: req.taskId, } };
             }
             if (req.taskId === 'spine:wide') {
               await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', '// PURE_UNWIRED_WIDE_ROOT\npub mod spine;\n');
               await writeTargetFile(req.cwd, 'crates/wide/src/spine.rs', 'pub struct Spine;\n');
-              return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs', 'crates/wide/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: 'spine', taskId: req.taskId, } };
             }
             if (req.prompt.includes('src/a.c')) {
               await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_NEEDS_REPAIR\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
@@ -662,9 +651,6 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
                   status: 'completed',
                   summary: 'leaf a',
                   taskId: req.taskId,
-                  implementedFiles: ['crates/wide/src/a.rs'],
-                  testFiles: ['crates/wide/src/a.rs'],
-                  dischargedPlaceholders: [],
                   wiringDelta: { modules: ['a'] },
                 },
               };
@@ -673,7 +659,7 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
             return { fail: 'simulated crash on leaf b' };
           }
           if (req.role === 'auditor') {
-            return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
+            return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] }, findings: [] } };
           }
           return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
         }),
@@ -732,10 +718,10 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
               if (libContent.includes('pub mod a;')) repairSawTempWiring = true;
               if (req.prompt.includes('CORE_V2_ON_INTEGRATION')) repairSawChangelog = true;
               if (opts.failRepair) {
-                return { json: { status: 'completed', summary: 'unfixed', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
+                return { json: { status: 'completed', summary: 'unfixed', resolvedFindingIds: [], unresolvedFindingIds: [], } };
               }
               await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', '// LEAF_A_REPAIRED\npub fn fn_a(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { json: { status: 'completed', summary: 'repaired a', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: ['crates/wide/src/a.rs'] } };
+              return { json: { status: 'completed', summary: 'repaired a', resolvedFindingIds: [], unresolvedFindingIds: [], } };
             }
             if (req.role === 'implementer') {
               // Capture the persisted unit-wip BEFORE leaf b merges so we prove zero temp-wiring leakage!
@@ -749,15 +735,15 @@ describe.concurrent('Crash Recovery, WIP Health & API Evolution Regressions', ()
                 }
               }
               if (req.taskId === 'integrate:wide') {
-                return { json: { status: 'completed', summary: 'integrated', taskId: req.taskId, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] } };
+                return { json: { status: 'completed', summary: 'integrated', taskId: req.taskId, } };
               }
               const stem = req.prompt.includes('src/b.c') ? 'b' : 'c';
               const rel = `crates/wide/src/${stem}.rs`;
               await writeTargetFile(req.cwd, rel, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-              return { json: { status: 'completed', summary: stem, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] } };
+              return { json: { status: 'completed', summary: stem, taskId: req.taskId, } };
             }
             if (req.role === 'auditor') {
-              return { json: { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] }, findings: [] } };
+              return { json: { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] }, findings: [] } };
             }
             return { json: { status: 'completed', summary: 'ok', outputFiles: [] } };
           },

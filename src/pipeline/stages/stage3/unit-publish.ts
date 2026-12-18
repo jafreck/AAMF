@@ -128,6 +128,7 @@ export async function publishCertifiedUnit(
           const pack = buildDiagnosticPack(detCheck.failedResults);
           const prompt = await ctx.promptAssembler.assemble({
             role: 'resolver',
+            resolverProfile: 'local',
             unitId: unit.id,
             taskContext: {
               targetFiles: [unit.targetPath],

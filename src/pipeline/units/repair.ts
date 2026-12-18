@@ -161,6 +161,7 @@ export async function runBoundedUnitResolver(input: {
   for (let round = 1; round <= maxRounds; round++) {
     const prompt = await ctx.promptAssembler.assemble({
       role: 'resolver',
+      resolverProfile: 'local',
       unitId: unit.id,
       taskContext: { targetFiles: input.allowedPaths ?? [unit.targetPath], extraSections: input.extraSections },
       diagnosticPack: {

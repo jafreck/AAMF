@@ -592,11 +592,6 @@ async function executeRemediationBatchImpl(
             (s) => `- \`${s.pkg.id}\` (**${s.pkg.title}**): ${s.modifiedFiles.map((f) => `\`${f}\``).join(', ') || '(no diff)'}`,
           );
           const waveExtraSections: Record<string, string> = {
-            [`Stage ${stage} Post-Wave Verification & Oracle Repair`]: [
-              `The combined Stage ${stage} remediation wave (round ${globalRound}, ${stagedOutcomes.length} merged Work Package(s)) failed end-of-wave verification gate(s): ${failedNames || 'unknown'} (repair attempt ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}).`,
-              'Fix the verification/oracle failures in-place **while preserving all merged Work Package fixes listed below** — never revert the parity fixes or weaken assertions just to make verification green.',
-              '**Do NOT emit `apiChangeRequest`.**',
-            ].join('\n'),
             'Merged Work Packages in This Wave': waveSummaryLines.join('\n'),
             'Assigned Raw Audit Findings in This Wave': mergedFindings
               .map(formatRawFindingBlock)
@@ -611,6 +606,13 @@ async function executeRemediationBatchImpl(
 
           const repairPrompt = await ctx.promptAssembler.assemble({
             role: 'resolver',
+            resolverProfile: 'local',
+            jobDirectives: {
+              [`Stage ${stage} Post-Wave Verification & Oracle Repair`]: [
+                `The combined Stage ${stage} remediation wave (round ${globalRound}, ${stagedOutcomes.length} merged Work Package(s)) failed end-of-wave verification gate(s): ${failedNames || 'unknown'} (repair attempt ${retryIdx + 1}/${MAX_WP_GATE_RETRIES}).`,
+                'Fix the verification/oracle failures in-place **while preserving all merged Work Package fixes listed below** — never revert the parity fixes or weaken assertions just to make verification green.',
+              ].join('\n'),
+            },
             ...(workspaceUnit ? { unit: workspaceUnit } : {}),
             taskContext: { extraSections: waveExtraSections },
             diagnosticPack: {

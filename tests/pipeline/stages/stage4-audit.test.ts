@@ -57,6 +57,7 @@ import * as workspacePaths from '../../../src/workspace/paths.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { isMemoryPath, newMemoryWorkspaceRoot } from '../../helpers/memory-workspace-fs.js';
 import { ScriptedMigrationIO } from '../../helpers/scripted-migration-io.js';
+import { inspectDeferredAuditFixtureFiles } from '../../helpers/deferred-audit-fixture.js';
 
 const SCRATCH_ROOT = newMemoryWorkspaceRoot();
 const createdDirs: string[] = [];
@@ -243,7 +244,8 @@ function createMockSandbox(
             timedOut: false,
           };
         }
-        const textContent = `\`\`\`aamf-json\n${JSON.stringify(res.json)}\n\`\`\``;
+        const output = await inspectDeferredAuditFixtureFiles(role, req, res.json);
+        const textContent = `\`\`\`aamf-json\n${JSON.stringify(output)}\n\`\`\``;
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -795,7 +797,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               json: {
                 status: 'completed',
                 summary: 'Stage 3 unit audit ok',
-                passed: true,
                 coverage: { checkedFiles: ['crates/leaf-a/src/lib.rs'], checkedSymbols: ['run'] },
                 findings: [],
               },
@@ -808,7 +809,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               json: {
                 status: 'completed',
                 summary: 'Confirmed f0-engine-wire fixed',
-                passed: false,
                 coverage: {
                   checkedFiles: ['crates/engine/src/impl_engine.rs'],
                   checkedSymbols: ['run_engine'],
@@ -850,7 +850,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                 json: {
                   status: 'completed',
                   summary: 'Engine host seam incomplete',
-                  passed: false,
                   coverage: {
                     checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'],
                     checkedSymbols: ['run_engine'],
@@ -873,7 +872,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               json: {
                 status: 'completed',
                 summary: 'Engine seam clean on pass 2',
-                passed: true,
                 coverage: {
                   checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'],
                   checkedSymbols: ['run_engine'],
@@ -887,7 +885,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             json: {
               status: 'completed',
               summary: `Shard ${shardLabel} passed`,
-              passed: true,
               coverage: {
                 checkedFiles: req.unitId ? ['crates/public-api/src/impl_public_api.rs', 'crates/public-api/src/lib.rs'] : ['Cargo.toml'],
                 checkedSymbols: ['check'],
@@ -910,7 +907,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               summary: 'Wired engine host cleanly',
               resolvedFindingIds: ['f0-engine-wire'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/engine/src/impl_engine.rs'],
             },
           };
         }
@@ -1073,7 +1069,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             json: {
               status: 'completed',
               summary: 'Stage 3 ok',
-              passed: true,
               coverage: { checkedFiles: ['crates/leaf-a/src/lib.rs'], checkedSymbols: ['run'] },
               findings: [],
             },
@@ -1087,7 +1082,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             json: {
               status: 'completed',
               summary: `Confirmed ${findingId}`,
-              passed: true,
               coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs'], checkedSymbols: ['run_engine'] },
               findings: [],
               verdicts: [{ findingId, status: 'confirmed-fixed', evidence: 'Verified in live tree' }],
@@ -1101,7 +1095,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             json: {
               status: 'completed',
               summary: 'workspace seam ok',
-              passed: true,
               coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['workspace'] },
               findings: [],
             },
@@ -1119,7 +1112,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             json: {
               status: 'completed',
               summary: 'Found f0-wire',
-              passed: false,
               coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'], checkedSymbols: ['run_engine'] },
               findings: [
                 {
@@ -1139,7 +1131,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           json: {
             status: 'completed',
             summary: 'Pass 2 finding',
-            passed: false,
             coverage: { checkedFiles: ['crates/engine/src/impl_engine.rs', 'crates/engine/src/lib.rs'], checkedSymbols: ['run_engine'] },
             findings: [
               {
@@ -1169,7 +1160,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             summary: `Resolver fix ${editNum}`,
             resolvedFindingIds: editNum === 1 ? ['f0-wire'] : ['f2-structural-export'],
             unresolvedFindingIds: [],
-            modifiedFiles: ['crates/engine/src/impl_engine.rs'],
           },
         };
       }
@@ -1297,7 +1287,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const ctx = makeDirectAuditContext({
       spec,
       onLaunch: async () => ({ ok: true, output: {
-        status: 'completed', summary: 'Manifest only', passed: true,
+        status: 'completed', summary: 'Manifest only',
         coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: [] }, findings: [],
       } }),
     });
@@ -1340,7 +1330,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           output: {
             status: 'completed',
             summary: 'workspace ok',
-            passed: true,
             coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['workspace'] },
             findings: [],
           },
@@ -1375,7 +1364,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const script = new ScriptedMigrationIO();
     const pass = (summary: string) => ({
       output: {
-        status: 'completed' as const, summary, passed: true, outputFiles: [],
+        status: 'completed' as const, summary, outputFiles: [],
         coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['core'] }, findings: [],
       },
     });
@@ -1440,7 +1429,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           await release.promise;
           return {
             ok: true, output: {
-              status: 'completed', summary: 'Synthetic coverage', passed: true,
+              status: 'completed', summary: 'Synthetic coverage',
               coverage: { checkedFiles: [unitId ? `crates/${unitId}/src/lib.rs` : 'Cargo.toml'], checkedSymbols: [] }, findings: [],
             },
           };
@@ -1504,7 +1493,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           output: {
             status: 'completed',
             summary: 'ok',
-            passed: true,
             coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
             findings: [],
           },
@@ -1578,7 +1566,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             output: {
               status: 'completed',
               summary: 'api findings',
-              passed: false,
               coverage: { checkedFiles: ['crates/api/src/lib.rs'], checkedSymbols: ['api'] },
               findings: [
                 { id: 'F1', severity: 'major', category: 'missing-export', filePath: 'crates/api/src/lib.rs', line: 10, message: 'API missing export' },
@@ -1593,7 +1580,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             output: {
               status: 'completed',
               summary: 'engine findings',
-              passed: false,
               coverage: { checkedFiles: ['crates/engine/src/wire.rs'], checkedSymbols: ['engine'] },
               findings: [
                 // Colliding ID `F1`, DIFFERENT file/category -> MUST be preserved and disambiguated!
@@ -1609,7 +1595,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           output: {
             status: 'completed',
             summary: 'ws ok',
-            passed: true,
             coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
             findings: [],
           },
@@ -1692,7 +1677,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             output: {
               status: 'completed',
               summary: 'Only waived finding',
-              passed: false,
               coverage: { checkedFiles: ['crates/api/src/ffi.rs'], checkedSymbols: [] },
               findings: [
                 { id: 'waived-f1', severity: 'critical', category: 'abi', filePath: 'crates/api/src/ffi.rs', message: 'Waived ABI difference' },
@@ -1708,7 +1692,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
             output: {
               status: 'completed',
               summary: 'ws sweep 1',
-              passed: false,
               coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
               findings: [
                 { id: 'f0-downgraded', severity: 'major', category: 'parity', filePath: 'Cargo.toml', message: 'Needs check' },
@@ -1722,7 +1705,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           output: {
             status: 'completed',
             summary: 'ws sweep 2 minor only',
-            passed: false,
             coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['ws'] },
             findings: [
               { id: 'f0-downgraded', severity: 'minor', category: 'parity', filePath: 'Cargo.toml', message: 'Now minor nit only' },
@@ -1768,7 +1750,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
         output: {
           status: 'completed',
           summary: 'minor only on sweep 1',
-          passed: false,
           coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] },
           findings: [{ id: 'm1', severity: 'minor', category: 'style', filePath: 'src/lib.rs', message: 'Minor style note' }],
         },
@@ -1789,11 +1770,12 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     const zeroFailCtx = makeDirectAuditContext({
       spec: singleSpec,
       onLaunch: async () => ({
-        ok: true,
+        ok: false,
+        errorKind: 'semantic',
+        error: 'failed with empty findings',
         output: {
-          status: 'completed',
+          status: 'failed',
           summary: 'failed with empty findings',
-          passed: false,
           coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] },
           findings: [],
         },
@@ -1832,7 +1814,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           output: {
             status: 'completed',
             summary: 'audit ok after neutral retry',
-            passed: true,
             coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] },
             findings: [],
           },
@@ -1908,7 +1889,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               units,
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
             },
           };
         }
@@ -1921,9 +1901,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               status: 'completed',
               summary: `Impl ${unitId}`,
               taskId: req.taskId!,
-              implementedFiles: [targetFile],
-              testFiles: [targetFile],
-              dischargedPlaceholders: [],
             },
           };
         }
@@ -1934,7 +1911,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                 status: 'completed',
                 summary: 'stage3 ok',
                 outputFiles: [],
-                passed: true,
                 coverage: { checkedFiles: ['Cargo.toml'], checkedSymbols: ['run'] },
                 findings: [],
               },
@@ -1946,7 +1922,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                 status: 'completed',
                 summary: 'confirmed api export fixed',
                 outputFiles: [],
-                passed: true,
                 coverage: { checkedFiles: ['crates/public-api/src/impl_public_api.rs'], checkedSymbols: ['run_public_api'] },
                 findings: [],
                 verdicts: [
@@ -1968,7 +1943,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
                   status: 'completed',
                   summary: 'missing export in public-api',
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: ['crates/public-api/src/impl_public_api.rs', 'crates/public-api/src/lib.rs'], checkedSymbols: ['run_public_api'] },
                   findings: [
                     {
@@ -1987,7 +1961,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
           }
           return {
             json: {
-              status: 'completed', summary: 'shard clean', outputFiles: [], passed: true,
+              status: 'completed', summary: 'shard clean', outputFiles: [],
               coverage: {
                 checkedFiles: req.unitId
                   ? [`crates/${req.unitId}/src/impl_${req.unitId.replace('-', '_')}.rs`, `crates/${req.unitId}/src/lib.rs`]
@@ -2007,7 +1981,6 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
               summary: 'Added missing public_entry export',
               resolvedFindingIds: ['missing-export:api'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/public-api/src/impl_public_api.rs'],
             },
           };
         }

@@ -91,7 +91,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               patterns: '# Patterns',
               charter: '# Charter',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -99,10 +98,10 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
             const tid = req.taskId ?? 'unknown';
             if (tid === 'spine:engine') {
               await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
-              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: tid, };
             }
             if (tid === 'integrate:engine') {
-              return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'integrate', taskId: tid, };
             }
             if (req.prompt.includes('src/d.c')) {
               leafDAttempts += 1;
@@ -129,9 +128,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
                 status: 'completed',
                 summary: 'leaf d',
                 taskId: tid,
-                implementedFiles: ['crates/engine/src/d.rs'],
-                testFiles: ['crates/engine/src/d.rs'],
-                dischargedPlaceholders: [],
               };
             }
             const stem = req.prompt.includes('src/a.c')
@@ -145,9 +141,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               status: 'completed',
               summary: stem,
               taskId: tid,
-              implementedFiles: [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [],
               ...(stem === 'a'
                 ? {
                     wiringDelta: {
@@ -164,7 +157,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c', 'fn_d'] },
               findings: [],
             };
@@ -353,7 +345,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
             patterns: '# Patterns',
             charter: '# Charter',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
@@ -361,11 +352,11 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
           const tid = req.taskId ?? 'unknown';
           if (tid === 'spine:core') {
             await writeTargetFile(req.cwd, 'crates/core/src/spine.rs', 'pub struct Spine;\n');
-            return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/core/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'spine', taskId: tid, };
           }
           if (tid === 'integrate:core') {
             stepCLibRs = await readFile(join(req.cwd, 'crates/core/src/lib.rs'), 'utf-8');
-            return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'integrate', taskId: tid, };
           }
           const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
           const rel = `crates/core/src/${stem}.rs`;
@@ -377,9 +368,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
                 status: 'completed',
                 summary: 'a bad dep',
                 taskId: tid,
-                implementedFiles: [rel],
-                testFiles: [rel],
-                dischargedPlaceholders: [],
                 wiringDelta: {
                   modules: ['a', 'b', 'ghost'],
                   exports: ['pub use a::fn_a;'],
@@ -392,23 +380,19 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               status: 'completed',
               summary: 'a fixed',
               taskId: tid,
-              implementedFiles: [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [],
               wiringDelta: {
                 modules: ['a', 'b', 'ghost'],
                 exports: ['pub use a::fn_a;'],
               },
             };
           }
-          return { status: 'completed', summary: stem, taskId: tid, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: stem, taskId: tid, };
         }
         if (req.role === 'auditor') {
           return {
             status: 'completed',
             summary: 'ok',
             outputFiles: [],
-            passed: true,
             coverage: { checkedFiles: ['crates/core/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c'] },
             findings: [],
           };
@@ -499,7 +483,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               patterns: '# Patterns',
               charter: '# Charter',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -507,11 +490,11 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
             const tid = req.taskId ?? 'unknown';
             if (tid === 'spine:fts5') {
               await writeTargetFile(req.cwd, 'crates/fts5/src/spine.rs', 'pub struct Fts5Spine;\n');
-              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/fts5/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: tid, };
             }
             if (tid === 'integrate:fts5') {
               stepCLibRs = await readFile(join(req.cwd, 'crates/fts5/src/lib.rs'), 'utf-8');
-              return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'integrate', taskId: tid, };
             }
             if (req.prompt.includes('src/driver.c')) {
               if (crashOnDriver) {
@@ -522,7 +505,7 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
                 'crates/fts5/src/driver.rs',
                 'pub fn fts5_driver(x: i32) -> i32 { crate::fts5_get_varint_len(x) }\n#[test] fn t() {}\n',
               );
-              return { status: 'completed', summary: 'driver', taskId: tid, implementedFiles: ['crates/fts5/src/driver.rs'], testFiles: ['crates/fts5/src/driver.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'driver', taskId: tid, };
             }
             const stem = req.prompt.includes('src/varint.c')
               ? 'varint'
@@ -537,14 +520,13 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
                 ? 'pub fn fts5_get_varint_len(x: i32) -> i32 { x }\npub fn fts5_put_varint(x: i32) -> i32 { x }\npub fn fts5_get_varint(x: i32) -> i32 { x }\n#[test] fn t() {}\n'
                 : `pub fn fts5_${stem}(x: i32) -> i32 { crate::fts5_get_varint_len(x) }\n#[test] fn t() {}\n`;
             await writeTargetFile(req.cwd, rel, body);
-            return { status: 'completed', summary: stem, taskId: tid, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: stem, taskId: tid, };
           }
           if (req.role === 'auditor') {
             return {
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/fts5/src/lib.rs'], checkedSymbols: ['fts5_get_varint_len', 'fts5_driver'] },
               findings: [],
             };
@@ -676,7 +658,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               patterns: '# Patterns',
               charter: '# Charter',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -684,13 +665,13 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
             const tid = req.taskId ?? 'unknown';
             if (tid === 'spine:engine') {
               await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
-              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: tid, };
             }
             if (req.prompt.includes('src/d.c')) {
               poisonedLeafDAttempts += 1;
               poisonArmed = true;
               await writeTargetFile(req.cwd, 'crates/engine/src/d.rs', 'pub fn fn_d(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
-              return { status: 'completed', summary: 'd', taskId: tid, implementedFiles: ['crates/engine/src/d.rs'], testFiles: ['crates/engine/src/d.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'd', taskId: tid, };
             }
             const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
             const rel = `crates/engine/src/${stem}.rs`;
@@ -699,9 +680,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               status: 'completed',
               summary: stem,
               taskId: tid,
-              implementedFiles: [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [],
               ...(stem === 'a' ? { wiringDelta: { manifestDeps: { 'poisoned-dep': '0.1' } } } : {}),
             };
           }
@@ -783,7 +761,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               patterns: '# Patterns',
               charter: '# Charter',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -791,10 +768,10 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
             const tid = req.taskId ?? 'unknown';
             if (tid === 'spine:engine') {
               await writeTargetFile(req.cwd, 'crates/engine/src/spine.rs', 'pub struct Spine;\n');
-              return { status: 'completed', summary: 'spine', taskId: tid, implementedFiles: ['crates/engine/src/spine.rs'], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'spine', taskId: tid, };
             }
             if (tid === 'integrate:engine') {
-              return { status: 'completed', summary: 'integrate', taskId: tid, implementedFiles: [], testFiles: [], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'integrate', taskId: tid, };
             }
             if (req.prompt.includes('src/d.c')) {
               cleanProbeLeafDAttempts += 1;
@@ -803,7 +780,7 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
                   ? 'pub fn fn_d(x: i32) -> i32 { crate::fn_a(x) }\n#[test] fn t() {}\n'
                   : 'pub fn fn_d(x: i32) -> i32 { crate::a::fn_a(x) }\n#[test] fn t() {}\n';
               await writeTargetFile(req.cwd, 'crates/engine/src/d.rs', code);
-              return { status: 'completed', summary: 'd', taskId: tid, implementedFiles: ['crates/engine/src/d.rs'], testFiles: ['crates/engine/src/d.rs'], dischargedPlaceholders: [] };
+              return { status: 'completed', summary: 'd', taskId: tid, };
             }
             const stem = req.prompt.includes('src/a.c') ? 'a' : req.prompt.includes('src/b.c') ? 'b' : 'c';
             const rel = `crates/engine/src/${stem}.rs`;
@@ -812,9 +789,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               status: 'completed',
               summary: stem,
               taskId: tid,
-              implementedFiles: [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [],
               ...(stem === 'a' ? { wiringDelta: { manifestDeps: { memchr: '2.7' } } } : {}),
             };
           }
@@ -823,7 +797,6 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
               status: 'completed',
               summary: 'ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/engine/src/lib.rs'], checkedSymbols: ['fn_a', 'fn_b', 'fn_c', 'fn_d'] },
               findings: [],
             };

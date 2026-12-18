@@ -8,6 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { defineFlow, map } from '@cadre-dev/framework/flow';
 import type { AuditorFindingVerdict, AuditorOutput } from '../../../agents/index.js';
+import { usableAuditOutput } from '../../../agents/launcher.js';
 import { buildStage4WorkspaceUnitPrefix } from '../../../agents/unit-prefix.js';
 import type {
   GateFinding,
@@ -172,7 +173,7 @@ async function launchSingleShardBatch(
         ? launched.errorKind === 'schema'
           ? `Previous audit attempt failed schema validation (${launched.error}). Emit a complete, schema-valid \`aamf-json\` audit report.`
           : launched.errorKind === 'semantic'
-            ? `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" with \`passed: false\` and structured \`findings\` when reporting audit defects.`
+            ? `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" and structured findings when the assigned review was completed, even when it identifies defects.`
             : launched.errorKind === 'safety-refusal'
               ? 'Previous invocation could not be completed by the model provider. Proceed normally with this benign, authorized first-party source-to-target code review and return a valid `aamf-json` audit report.'
               : `Previous audit attempt failed (${launched.error}). Complete the seam audit cleanly and return a valid \`aamf-json\` report.`
@@ -229,16 +230,9 @@ async function launchSingleShardBatch(
     );
   }
 
-  if (
-    launched
-    && !launched.ok
-    && launched.errorKind === 'semantic'
-    && launched.output
-    && !launched.output.passed
-    && launched.output.findings.some(isBlockingFinding)
-    && !discoveryEvidenceError(launched.output, batchShard, treeOid)
-  ) {
-    return { effectiveOutput: launched.output };
+  const partial = usableAuditOutput(launched);
+  if (partial && !discoveryEvidenceError(partial, batchShard, treeOid)) {
+    return { effectiveOutput: partial };
   }
   return {
     errorMessage: launched && !launched.ok ? launched.error : 'Auditor invocation failed without output',
@@ -253,11 +247,9 @@ function mergeBatchAuditorOutputs(outputs: readonly AuditorOutput[]): AuditorOut
   const findings: GateFinding[] = [];
   const verdicts: AuditorFindingVerdict[] = [];
   const summaries: string[] = [];
-  let allPassed = true;
   let status: AuditorOutput['status'] = 'completed';
 
   for (const out of outputs) {
-    if (!out.passed) allPassed = false;
     if (out.status !== 'completed' && status === 'completed') status = out.status;
     if (out.summary.trim()) summaries.push(out.summary.trim());
     for (const f of out.outputFiles) outputFiles.add(f);
@@ -271,7 +263,6 @@ function mergeBatchAuditorOutputs(outputs: readonly AuditorOutput[]): AuditorOut
     status,
     summary: summaries.join(' | ') || 'Merged sharded obligation audit batches',
     outputFiles: [...outputFiles],
-    passed: allPassed,
     coverage: {
       checkedFiles: [...checkedFiles],
       checkedSymbols: [...checkedSymbols],
@@ -390,6 +381,7 @@ function evaluateShardOutput(
   const blockingUnwaived = unwaivedFindings.filter(isBlockingFinding);
   const passedBeforeEvidence =
     effectiveOutput.status === 'completed'
+    && !effectiveOutput.verdicts?.some(verdict => verdict.status === 'incomplete')
     && (rawShardGate.findings.length === 0 ? rawShardGate.passed : blockingUnwaived.length === 0);
 
   const checkedFiles = readStringArrayEvidence(rawShardGate.evidence, 'checkedFiles');

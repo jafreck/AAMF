@@ -38,23 +38,19 @@ import { abortableSleep } from '../util/process.js';
 import { getRoleDefinition, type PipelineStage } from './roles.js';
 import {
   parseRoleOutput,
+  RESOLVER_PROFILES,
   type RoleOutputMap,
 } from './role-schemas.js';
 import type { AssembledPrompt } from './prompt-assembler.js';
 import { resolveAgentModel, type ResolvedModel, type RetryKind } from './model-router.js';
 import {
   createBackendAdapter,
-  ReplayBackendAdapter,
   type AgentBackendAdapter,
   type BackendParsedOutput,
   type McpServerConfig,
 } from './backends.js';
 
 export { createCostEstimatorFromSpec };
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 export type InvocationEvent = InvocationRecord & {
   readonly dispatchedAt: string;
@@ -117,6 +113,8 @@ export interface LaunchAgentRequest<R extends AgentRole = AgentRole> {
   readonly difficulty?: TaskDifficulty;
   /** Caller-owned 1-based semantic attempt number (never incremented by transport retries). */
   readonly attempt?: number;
+  /** Job-local ordinal for model escalation, independent of the recorded stage round. */
+  readonly modelAttempt?: number;
   /** Optional retry classification forwarded to `resolveAgentModel`. */
   readonly retryKind?: RetryKind;
   readonly mcpServers?: Readonly<Record<string, McpServerConfig>>;
@@ -151,14 +149,23 @@ export type LaunchAgentResult<R extends AgentRole = AgentRole> =
   | {
       readonly ok: false;
       readonly role: R;
-      readonly errorKind: LaunchFailureKind;
       readonly error: string;
-      readonly output?: RoleOutputMap[R];
       readonly rawText: string;
       readonly model: ResolvedModel;
       readonly invocation: InvocationRecord;
       readonly transportRetries: number;
-    };
+    } & (
+      | { readonly errorKind: 'semantic'; readonly output: RoleOutputMap[R] }
+      | { readonly errorKind: Exclude<LaunchFailureKind, 'semantic'>; readonly output?: undefined }
+    );
+
+export function usableAuditOutput(result: LaunchAgentResult<'auditor'> | undefined): RoleOutputMap['auditor'] | undefined {
+  if (result?.ok) return result.output;
+  if (result?.errorKind === 'semantic' && result.output.findings.some(f => f.severity === 'major' || f.severity === 'critical')) {
+    return result.output;
+  }
+  return undefined;
+}
 
 function dedupeStrings(values: readonly (string | undefined)[]): string[] {
   const seen = new Set<string>();
@@ -344,6 +351,12 @@ export class AgentLauncher {
   async launch<R extends AgentRole>(
     req: LaunchAgentRequest<R>,
   ): Promise<LaunchAgentResult<R>> {
+    const profile = req.prompt.resolverProfile;
+    if (req.role === 'resolver' ? !profile || !Object.hasOwn(RESOLVER_PROFILES, profile) : profile !== undefined) {
+      throw new Error('Exactly resolver invocations require a valid resolver job profile');
+    }
+    const repairOutputOnly = req.prompt.repairOutputOnly;
+    if (repairOutputOnly && req.role !== 'implementer') throw new Error('Trailer recovery is only for implementers');
     const roleDef = getRoleDefinition(req.role);
     if (!roleDef.stages.includes(req.stage)) {
       throw new Error(`Role "${req.role}" cannot run in stage ${req.stage}`);
@@ -351,7 +364,9 @@ export class AgentLauncher {
     const semanticAttempt = req.attempt ?? 1;
     const model = resolveAgentModel(this.spec, req.role, {
       difficulty: req.difficulty,
-      attempt: semanticAttempt,
+      attempt: req.modelAttempt ?? semanticAttempt,
+      resolverProfile: profile,
+      repairOutputOnly,
       ...(req.retryKind !== undefined ? { retryKind: req.retryKind } : {}),
     });
 
@@ -363,7 +378,7 @@ export class AgentLauncher {
       if (req.signal?.aborted) {
         return this.emitCancelledResult(req, model);
       }
-      return this.executeLaunch(req, roleDef, model, semanticAttempt);
+      return this.executeLaunch(req, repairOutputOnly ? getRoleDefinition('auditor') : roleDef, model, semanticAttempt);
     });
   }
 
@@ -397,7 +412,7 @@ export class AgentLauncher {
     let usage: BackendParsedOutput | undefined;
 
     let finalRawText = '';
-    let failureKind: LaunchFailureKind | undefined;
+    let failureKind: Exclude<LaunchFailureKind, 'semantic'> | undefined;
     let failureError: string | undefined;
 
     const sessionId = req.sessionId ?? this.sessionId;
@@ -641,7 +656,7 @@ export class AgentLauncher {
         };
       }
 
-      const roleParsed = parseRoleOutput(req.role, finalRawText);
+      const roleParsed = parseRoleOutput(req.role, finalRawText, req.prompt.resolverProfile, req.prompt.repairOutputOnly);
       if (!roleParsed.ok) {
         const invocation = await emitRecord('failed', roleParsed.error);
         return {
@@ -656,21 +671,15 @@ export class AgentLauncher {
         };
       }
 
-      if (this.backend instanceof ReplayBackendAdapter && req.taskId
+      if (req.taskId
         && 'taskId' in roleParsed.data && roleParsed.data.taskId !== req.taskId) {
-        const error = `Replay fixture taskId "${roleParsed.data.taskId}" does not match requested task "${req.taskId}"`;
+        const error = `Agent output taskId "${roleParsed.data.taskId}" does not match requested task "${req.taskId}"`;
         const invocation = await emitRecord('failed', error);
         return { ok: false, role: req.role, errorKind: 'schema', error, rawText: finalRawText, model, invocation, transportRetries };
       }
 
-      if (
-        isPlainRecord(roleParsed.data)
-        && roleParsed.data['status'] === 'failed'
-      ) {
-        const rawSummary = roleParsed.data['summary'];
-        const error = typeof rawSummary === 'string' && rawSummary.length > 0
-          ? rawSummary
-          : 'Agent reported status="failed"';
+      if (roleParsed.data.status === 'failed') {
+        const error = roleParsed.data.summary;
         const invocation = await emitRecord('failed', error);
         return {
           ok: false,

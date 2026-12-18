@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { inspectDeferredAuditFixtureFiles } from '../../helpers/deferred-audit-fixture.js';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -114,7 +115,7 @@ function createMockSandbox(
         }
         return {
           exitCode: 0,
-          stdout: `\`\`\`aamf-json\n${JSON.stringify(res.json ?? {})}\n\`\`\``,
+          stdout: `\`\`\`aamf-json\n${JSON.stringify(await inspectDeferredAuditFixtureFiles(role, req, res.json ?? {}))}\n\`\`\``,
           stderr: '',
           durationMs: 2,
           timedOut: false,
@@ -352,7 +353,6 @@ function buildLargeArchitectureFixture() {
     ],
     patterns: '# Patterns\nClean modules.',
     boundaryContracts: [{ unitId: 'big', contract: 'Big engine API', sharedTypes: ['EngineCtx'] }],
-    ownershipSketch: {},
     risks: [],
   };
 
@@ -535,7 +535,6 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
               cycleBreaks: [
                 { fromUnit: 'alpha', toUnit: 'beta', contract: cycleBreakContract },
               ],
-              ownershipSketch: {},
               risks: [],
             },
           };
@@ -554,9 +553,6 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
               status: 'completed',
               summary: `Implemented ${req.taskId}`,
               taskId: req.taskId ?? 't',
-              implementedFiles: [targetFile],
-              testFiles: [],
-              dischargedPlaceholders: [],
               outputFiles: [targetFile],
             },
           };
@@ -567,7 +563,6 @@ describe.concurrent('Stage 1 architect, UTF-8 prompt budgeting, and cycleBreaks 
               status: 'completed',
               summary: 'Audited ok',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${req.unitId}/src/lib.rs`], checkedSymbols: ['ok'] },
               findings: [],
             },

@@ -138,7 +138,7 @@ async function runStage4SerialRepair(
       const extraSections: Record<string, string> = {
         'Stage 4 Full-Workspace Repair Contract': [
           'You have write access to **ALL compilation units and packages** in this Stage 4 workspace.',
-          '**There is NO `ApiEvolutionCoordinator` in Stage 4 — DO NOT emit `apiChangeRequest`!** Edit upstream and downstream units directly.',
+          'Edit affected upstream and downstream units directly.',
           'Compare failing target behavior directly against the mapped upstream source files and preserve behavioral parity — never introduce stubs, test-specific special cases, or weaken clean cross-unit invariants.',
           'For multi-subsystem repairs, land clean compiling incremental progress and note remaining work in `summary` for the next round.',
           'Prefer fast targeted repro commands (single test / filtered case) while iterating before running the full test suite.',
@@ -189,8 +189,14 @@ async function runStage4SerialRepair(
         const workspaceUnit = buildStage4WorkspaceUnitPrefix(ctx);
         const prompt = await ctx.promptAssembler.assemble({
           role: 'resolver',
+          resolverProfile: hasActiveOwnershipHandoff || touchedUnits.size > 1 ? 'workspace' : 'local',
+          jobDirectives: {
+            'Stage 4 Full-Workspace Repair Contract': extraSections['Stage 4 Full-Workspace Repair Contract']!,
+            'Full Untruncated Verification Log & Failure Map': extraSections['Full Untruncated Verification Log & Failure Map']!,
+          },
           ...(workspaceUnit ? { unit: workspaceUnit } : {}),
-          taskContext: { extraSections },
+          taskContext: { extraSections: Object.fromEntries(Object.entries(extraSections).filter(([title]) =>
+            title !== 'Stage 4 Full-Workspace Repair Contract' && title !== 'Full Untruncated Verification Log & Failure Map')) },
           diagnosticPack: {
             attempt: globalRound,
             reason: `Stage 4 deterministic verification (${scopeLabel}) failed (${roundLabel})`,
@@ -216,17 +222,16 @@ async function runStage4SerialRepair(
           workspace: repairLease,
           readOnlyDirs: [params.roundDiagDir],
           attempt: globalRound,
+          modelAttempt: 1 + holder.flowState.consecutiveZeroEditRounds,
         });
         if (!resolved.ok && (resolved.errorKind === 'cancelled' || ctx.signal?.aborted)) {
           throw new Error(`Stage 4 resolver cancelled on attempt ${globalRound}: ${resolved.error}`);
         }
-        const canPreservePartial = !resolved.ok && resolved.errorKind === 'semantic' && resolved.output !== undefined;
-        if (!resolved.ok && !canPreservePartial) {
+        if (!resolved.output) {
           throw new Error(`Stage 4 resolver failed on attempt ${globalRound}: ${resolved.error}`);
         }
 
-        const resolverOut = resolved.ok ? resolved.output : resolved.output!;
-        const emittedApiReq = Boolean(resolverOut.apiChangeRequest);
+        const resolverOut = resolved.output;
         const snap = await snapshotWithManifestAwareLockfiles(ctx, activeTree, repairLease.path, {
           findings: roundResults.flatMap((g) => g.findings),
         });
@@ -259,16 +264,7 @@ async function runStage4SerialRepair(
           activeCommit = promoted.commitOid;
           activeTree = promoted.treeOid;
           integration.advance(activeCommit, activeTree);
-          if (emittedApiReq) {
-            ctx.logger.warn(
-              `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4); ignoring request and promoting ${diffs.length} workspace file edit(s)`,
-            );
-            holder.flowState = {
-              ...holder.flowState,
-              previousStallReminder:
-                'Your previous round emitted `apiChangeRequest`, which is ignored in Stage 4. Edit upstream and downstream units directly in this worktree.',
-            };
-          } else if (!resolved.ok) {
+          if (!resolved.ok) {
             ctx.logger.info(
               `Stage 4 resolver ${roundLabel} reported partial progress (status=${resolverOut.status}); promoted ${diffs.length} workspace file edit(s) for next convergence round`,
             );
@@ -282,14 +278,10 @@ async function runStage4SerialRepair(
           holder.flowState = {
             ...holder.flowState,
             consecutiveZeroEditRounds: nextZero,
-            previousStallReminder: emittedApiReq
-              ? 'Your previous round emitted `apiChangeRequest` with zero file edits. There is NO ApiEvolutionCoordinator in Stage 4 — edit all required units directly in this worktree.'
-              : `Your previous round produced zero promotable file edits${lockNote}. Apply concrete compiling fixes directly across the workspace.`,
+            previousStallReminder: `Your previous round produced zero promotable file edits${lockNote}. Apply concrete compiling fixes directly across the workspace.`,
           };
           ctx.logger.warn(
-            emittedApiReq
-              ? `Stage 4 resolver ${roundLabel} emitted apiChangeRequest (unsupported in Stage 4) with zero file edits — stall ${nextZero}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`
-              : `Stage 4 resolver ${roundLabel} produced zero promotable file edits${lockNote} — stall ${nextZero}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
+            `Stage 4 resolver ${roundLabel} produced zero promotable file edits${lockNote} — stall ${nextZero}/${MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS}`,
           );
           if (nextZero >= MAX_STAGE4_CONSECUTIVE_ZERO_EDIT_ROUNDS) {
             checkpointState(execCtx);

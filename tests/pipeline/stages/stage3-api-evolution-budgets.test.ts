@@ -60,34 +60,30 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
             units: [{ id: 'wide', name: 'Wide', targetPath: 'crates/wide', sourceFiles: ['src/a.c', 'src/b.c', 'src/c.c'], dependsOn: [] }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
         if (req.role === 'resolver') {
           resolverCalls += 1;
-          return { status: 'completed', summary: 'unexpected resolver', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] };
+          return { status: 'completed', summary: 'unexpected resolver', resolvedFindingIds: [], unresolvedFindingIds: [], };
         }
         if (req.role === 'implementer') {
           if (req.taskId === 'spine:wide') {
             await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub struct Spine;\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'spine', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs'], testFiles: ['crates/wide/src/lib.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'spine', taskId: req.taskId, };
           }
           if (req.taskId === 'integrate:wide') {
             await writeTargetFile(req.cwd, 'crates/wide/src/lib.rs', 'pub mod a; pub mod b; pub mod c;\npub struct Spine;\n#[test] fn t() {}\n');
-            return { status: 'completed', summary: 'int', taskId: req.taskId, implementedFiles: ['crates/wide/src/lib.rs'], testFiles: ['crates/wide/src/lib.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'int', taskId: req.taskId, };
           }
           if (req.prompt.includes('src/a.c')) {
             leafACalls += 1;
             if (leafACalls === 1) {
               // Invalid Step B request asking spine to wire its own unmerged file a.rs -> must be rejected at $0!
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'ask spine to wire a.rs',
                 taskId: req.taskId,
-                implementedFiles: [],
-                testFiles: [],
-                dischargedPlaceholders: [],
                 apiChangeRequest: {
                   targetUnit: 'wide',
                   kind: 'additive',
@@ -98,11 +94,11 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               };
             }
             await writeTargetFile(req.cwd, 'crates/wide/src/a.rs', `pub fn fn_a(x: i32) -> i32 { x + ${leafACalls === 2 ? 1 : 42} }\n#[test] fn ta() {}\n`);
-            return { status: 'completed', summary: 'a impl', taskId: req.taskId, implementedFiles: ['crates/wide/src/a.rs'], testFiles: ['crates/wide/src/a.rs'], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: 'a impl', taskId: req.taskId, };
           }
           const stem = req.prompt.includes('src/b.c') ? 'b' : 'c';
           await writeTargetFile(req.cwd, `crates/wide/src/${stem}.rs`, `pub fn fn_${stem}(x: i32) -> i32 { x }\n#[test] fn t_${stem}() {}\n`);
-          return { status: 'completed', summary: `${stem} impl`, taskId: req.taskId, implementedFiles: [`crates/wide/src/${stem}.rs`], testFiles: [`crates/wide/src/${stem}.rs`], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: `${stem} impl`, taskId: req.taskId, };
         }
         if (req.role === 'auditor') {
           if (req.taskId && req.taskId !== 'spine:wide' && req.taskId !== 'integrate:wide' && req.prompt.includes('src/a.c')) {
@@ -113,7 +109,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                 status: 'completed',
                 summary: 'fail sweep 1',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/a.rs'], checkedSymbols: ['fn_a'] },
                 findings: [{ id: 'parity:a:f0_bug', severity: 'critical', category: 'parity', message: 'wrong offset', filePath: 'crates/wide/src/a.rs', repairPaths: ['crates/wide/src/a.rs'], line: 1 }],
               };
@@ -124,7 +119,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                 status: 'completed',
                 summary: 'fail sweep 2 with new causal finding',
                 outputFiles: [],
-                passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/a.rs'], checkedSymbols: ['fn_a'] },
                 findings: [{ id: 'parity:a:r2_new', severity: 'major', category: 'parity', message: 'r2 regression', filePath: 'crates/wide/src/a.rs', repairPaths: ['crates/wide/src/a.rs'], line: 1, causedByChange: { filePath: 'crates/wide/src/a.rs' } }],
               };
@@ -135,12 +129,11 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               status: 'completed',
               summary: 'pass',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: ['crates/wide/src/a.rs'], checkedSymbols: ['fn_a'] },
               findings: [],
             };
           }
-          return { status: 'completed', summary: 'ok', outputFiles: [], passed: true, coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['Spine'] }, findings: [] };
+          return { status: 'completed', summary: 'ok', outputFiles: [], coverage: { checkedFiles: ['crates/wide/src/lib.rs'], checkedSymbols: ['Spine'] }, findings: [] };
         }
         return { status: 'completed', summary: 'ok', outputFiles: [] };
       }),
@@ -275,7 +268,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               units,
               patterns: '# Patterns',
               boundaryContracts: [],
-              ownershipSketch: {},
               risks: [],
             };
           }
@@ -295,9 +287,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               status: 'completed',
               summary: `impl ${uid}`,
               taskId: req.taskId,
-              implementedFiles: [rel],
-              testFiles: [rel],
-              dischargedPlaceholders: [],
             };
           }
           if (req.role === 'auditor') {
@@ -316,7 +305,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                     status: 'completed',
                     summary: 'needs upstream APIs',
                     outputFiles: [],
-                    passed: false,
                     coverage: { checkedFiles: ['crates/capi/src/capi.rs'], checkedSymbols: ['capi_fn'] },
                     findings: [
                       {
@@ -343,7 +331,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               status: 'completed',
               summary: 'clean audit',
               outputFiles: [],
-              passed: true,
               coverage: {
                 checkedFiles: [`crates/${req.unitId ?? 'core'}/src/${req.unitId ?? 'core'}.rs`],
                 checkedSymbols: [`${req.unitId ?? 'core'}_fn`],
@@ -365,7 +352,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                 summary: `evolved ${req.unitId} with ${fnName}`,
                 resolvedFindingIds: [],
                 unresolvedFindingIds: [],
-                modifiedFiles: [rel],
               };
             }
             // Unit Gate audit resolver on `capi`: request 3 more distinct evolutions (total 4 > old cap 3!),
@@ -377,42 +363,38 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
             }
             if (capiResolverCalls === 1) {
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'evo 2',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/capi/src/capi.rs:capi_fn'],
-                modifiedFiles: [],
                 apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'need core_h2', proposedApi: 'pub fn core_h2() -> i32' },
               };
             }
             if (capiResolverCalls === 2) {
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'evo 3',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/capi/src/capi.rs:capi_fn'],
-                modifiedFiles: [],
                 apiChangeRequest: { targetUnit: 'vfs', kind: 'additive', reason: 'need vfs_h1', proposedApi: 'pub fn vfs_h1() -> i32' },
               };
             }
             if (capiResolverCalls === 3) {
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'evo 4 (> old hardcoded cap 3!)',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/capi/src/capi.rs:capi_fn'],
-                modifiedFiles: [],
                 apiChangeRequest: { targetUnit: 'vfs', kind: 'additive', reason: 'need vfs_h2', proposedApi: 'pub fn vfs_h2() -> i32' },
               };
             }
             if (capiResolverCalls === 4) {
               // Duplicate request: rejected by ApiEvolutionBudget without calling upstream maintainer again!
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'duplicate evo',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/capi/src/capi.rs:capi_fn'],
-                modifiedFiles: [],
                 apiChangeRequest: { targetUnit: 'vfs', kind: 'additive', reason: 'retry duplicate', proposedApi: '  pub fn vfs_h2() -> i32\r\n' },
               };
             }
@@ -426,7 +408,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               summary: 'resolved capi using evolved upstream APIs',
               resolvedFindingIds: ['parity:crates/capi/src/capi.rs:capi_fn'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/capi/src/capi.rs'],
             };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };
@@ -491,20 +472,18 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
             units: [{ id: 'capi', name: 'CAPI', targetPath: 'crates/capi', sourceFiles: ['src/capi.c'], dependsOn: [], isPublicBoundary: true }],
             patterns: '# Patterns',
             boundaryContracts: [],
-            ownershipSketch: {},
             risks: [],
           };
         }
         if (req.role === 'implementer') {
           await writeTargetFile(req.cwd, 'crates/capi/src/capi.rs', 'pub fn capi_open() -> i32 { 0 }\n#[test] fn t() {}\n');
-          return { status: 'completed', summary: 'impl', taskId: req.taskId, implementedFiles: ['crates/capi/src/capi.rs'], testFiles: ['crates/capi/src/capi.rs'], dischargedPlaceholders: [] };
+          return { status: 'completed', summary: 'impl', taskId: req.taskId, };
         }
         if (req.role === 'auditor') {
           return {
             status: 'completed',
             summary: 'missing exports',
             outputFiles: [],
-            passed: false,
             coverage: { checkedFiles: ['crates/capi/src/capi.rs'], checkedSymbols: ['capi_open'] },
             findings: [
               {
@@ -520,7 +499,7 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
         }
         if (req.role === 'resolver') {
           await writeTargetFile(req.cwd, 'crates/capi/src/capi.rs', '// still missing export\npub fn capi_open() -> i32 { 0 }\n#[test] fn t() {}\n');
-          return { status: 'completed', summary: 'attempted fix', resolvedFindingIds: [], unresolvedFindingIds: ['missing-export:crates/capi/src/capi.rs:capi_open'], modifiedFiles: ['crates/capi/src/capi.rs'] };
+          return { status: 'completed', summary: 'attempted fix', resolvedFindingIds: [], unresolvedFindingIds: ['missing-export:crates/capi/src/capi.rs:capi_open'], };
         }
         return { status: 'completed', summary: 'ok', outputFiles: [] };
       }),
@@ -589,7 +568,7 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
         ]),
         sandbox: createMockSandbox(async (req) => {
           if (req.role === 'architect') {
-            return { status: 'completed', summary: '2 units', outputFiles: [], units, patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [] };
+            return { status: 'completed', summary: '2 units', outputFiles: [], units, patterns: '# Patterns', boundaryContracts: [], risks: [] };
           }
           if (req.role === 'implementer') {
             const uid = req.unitId!;
@@ -598,19 +577,16 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               if (appImplAttempts === 1) {
                 // Uses 1/2 of shared unit ceiling
                 return {
-                  status: 'needs-review',
+                  status: 'failed',
                   summary: 'need core_v1',
                   taskId: req.taskId,
-                  implementedFiles: [],
-                  testFiles: [],
-                  dischargedPlaceholders: [],
                   apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'need v1', proposedApi: 'pub fn core_v1() -> i32' },
                 };
               }
             }
             const rel = `crates/${uid}/src/${uid}.rs`;
             await writeTargetFile(req.cwd, rel, `pub fn ${uid}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-            return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, };
           }
           if (req.role === 'auditor') {
             if (req.taskId) return passingTaskAudit;
@@ -622,7 +598,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                   status: 'completed',
                   summary: 'needs fix',
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
                   findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs parity fix', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                 };
@@ -632,7 +607,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               status: 'completed',
               summary: 'clean',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${req.unitId ?? 'core'}/src/${req.unitId ?? 'core'}.rs`], checkedSymbols: [`${req.unitId ?? 'core'}_fn`] },
               findings: [],
             };
@@ -644,7 +618,7 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               const rel = 'crates/core/src/core.rs';
               const prev = await readFile(join(req.cwd, rel), 'utf-8').catch(() => '');
               await writeTargetFile(req.cwd, rel, `${prev}\npub fn ${fnName}() -> i32 { 1 }\n`);
-              return { status: 'completed', summary: `evolved ${fnName}`, resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [rel] };
+              return { status: 'completed', summary: `evolved ${fnName}`, resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             appResolverCalls += 1;
             const appFile = join(req.cwd, 'crates/app/src/app.rs');
@@ -652,11 +626,10 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               // Writes compiling partial edit AND emits accepted apiChangeRequest (2/2 of unit ceiling)
               await writeTargetFile(req.cwd, 'crates/app/src/app.rs', '// PRESERVED_ACROSS_REBASE\npub fn app_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n');
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'partial edit + evo 2',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'],
-                modifiedFiles: ['crates/app/src/app.rs'],
                 apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'need v2', proposedApi: 'pub fn core_v2() -> i32' },
               };
             }
@@ -672,7 +645,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               summary: 'fixed locally while also requesting extra evo',
               resolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/app/src/app.rs'],
               apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'over shared ceiling', proposedApi: 'pub fn core_v3() -> i32' },
             };
           }
@@ -742,13 +714,13 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
         ]),
         sandbox: createMockSandbox(async (req) => {
           if (req.role === 'architect') {
-            return { status: 'completed', summary: '2 units', outputFiles: [], units, patterns: '# Patterns', boundaryContracts: [], ownershipSketch: {}, risks: [] };
+            return { status: 'completed', summary: '2 units', outputFiles: [], units, patterns: '# Patterns', boundaryContracts: [], risks: [] };
           }
           if (req.role === 'implementer') {
             const uid = req.unitId!;
             const rel = `crates/${uid}/src/${uid}.rs`;
             await writeTargetFile(req.cwd, rel, `pub fn ${uid}_fn(x: i32) -> i32 { x }\n#[test] fn t() {}\n`);
-            return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, implementedFiles: [rel], testFiles: [rel], dischargedPlaceholders: [] };
+            return { status: 'completed', summary: `impl ${uid}`, taskId: req.taskId, };
           }
           if (req.role === 'auditor') {
             if (req.taskId) return passingTaskAudit;
@@ -760,7 +732,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                   status: 'completed',
                   summary: 'needs fix',
                   outputFiles: [],
-                  passed: false,
                   coverage: { checkedFiles: ['crates/app/src/app.rs'], checkedSymbols: ['app_fn'] },
                   findings: [{ id: 'parity:crates/app/src/app.rs:app_fn', severity: 'major', category: 'parity', message: 'needs fix', filePath: 'crates/app/src/app.rs', repairPaths: ['crates/app/src/app.rs'] }],
                   // Consumes the 1/1 unit evolution budget in Sweep 1
@@ -772,7 +743,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               status: 'completed',
               summary: 'clean',
               outputFiles: [],
-              passed: true,
               coverage: { checkedFiles: [`crates/${req.unitId ?? 'core'}/src/${req.unitId ?? 'core'}.rs`], checkedSymbols: [`${req.unitId ?? 'core'}_fn`] },
               findings: [],
             };
@@ -782,17 +752,16 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               const rel = 'crates/core/src/core.rs';
               const prev = await readFile(join(req.cwd, rel), 'utf-8').catch(() => '');
               await writeTargetFile(req.cwd, rel, `${prev}\npub fn core_init() -> i32 { 1 }\n`);
-              return { status: 'completed', summary: 'evolved', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [rel] };
+              return { status: 'completed', summary: 'evolved', resolvedFindingIds: [], unresolvedFindingIds: [], };
             }
             appResolverCalls += 1;
             if (appResolverCalls === 1) {
               // Budget exhausted (1/1) and zero edits -> MUST trigger 1 immediate bounded retry even though maxAuditRounds=1!
               return {
-                status: 'needs-review',
+                status: 'failed',
                 summary: 'wants another evo',
                 resolvedFindingIds: [],
                 unresolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'],
-                modifiedFiles: [],
                 apiChangeRequest: { targetUnit: 'core', kind: 'additive', reason: 'extra', proposedApi: 'pub fn core_extra() -> i32' },
               };
             }
@@ -805,7 +774,6 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
               summary: 'resolved locally on immediate constraint retry',
               resolvedFindingIds: ['parity:crates/app/src/app.rs:app_fn'],
               unresolvedFindingIds: [],
-              modifiedFiles: ['crates/app/src/app.rs'],
             };
           }
           return { status: 'completed', summary: 'ok', outputFiles: [] };

@@ -1,5 +1,6 @@
 import { basename, dirname } from 'node:path';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
+import { usableAuditOutput } from '../../../agents/launcher.js';
 import type { UnitAuditSweepContext, UnitTargetContext } from '../../runtime/capabilities.js';
 import type { Stage3SchedulePriorities } from '../../../analysis/index.js';
 import type { ApiChangeRequest, AuditorOutput } from '../../../agents/index.js';
@@ -118,6 +119,21 @@ async function runShardedUnitAuditSweepImpl(
 ): Promise<AuditSweepResult> {
   const generation = ctx.getGeneration();
   const auditFiles = await collectUnitAuditFiles(ctx, unit, worktreePath, treeOid, plan.units);
+  const requiredDeferredPaths = new Set(ctx.ledger.listGateResults({ unitId: unit.id, stage: 3, passed: false })
+    .filter(result => result.deferred && result.gateName.startsWith('task-audit:'))
+    .flatMap(result => {
+      const paths = result.evidence?.['requiredDownstreamFiles'];
+      return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
+    }));
+  if (requiredDeferredPaths.size > 0) {
+    const assigned = new Set(auditFiles.map(file => file.path));
+    const entries = await ctx.gitRepo.readTreeEntries(treeOid);
+    for (const path of requiredDeferredPaths) {
+      if (entries.has(path) && !assigned.has(path)) {
+        throw new Error(`Deferred task audit requires downstream coverage of "${path}" on ${treeOid}, but this file cannot be audited`);
+      }
+    }
+  }
   const isReaudit = options.frozenQueue !== undefined && options.frozenQueue.length > 0;
   const openUnitObligations = ctx.obligationLedger.list({ unitId: unit.id, status: 'open' });
 
@@ -132,7 +148,8 @@ async function runShardedUnitAuditSweepImpl(
       unit,
       auditFiles,
       currentBlobOids: blobOids,
-      auditedFileBlobs: options.auditedFileBlobs,
+      auditedFileBlobs: Object.fromEntries(Object.entries(options.auditedFileBlobs)
+        .filter(([path]) => !requiredDeferredPaths.has(path))),
       unitRootBarrels: ctx.languagePack.unitRootBarrels,
       openUnitObligations,
       recallSampleRate: UNIT_AUDIT_RECALL_SAMPLE_RATE,
@@ -194,6 +211,8 @@ async function runShardedUnitAuditSweepImpl(
   const explicitlyClosed = new Set<string>();
   const apiChangeRequests: ApiChangeRequest[] = [];
   const activeReauditFindings = options.activeFindings ?? options.frozenQueue ?? [];
+  const deferredFilesFor = (shard: InternalShard) => shard.isSeamAudit ? []
+    : shard.files.filter(path => requiredDeferredPaths.has(path));
 
   let shardsToRun = shards;
   if (isReaudit && shards.length > 1) {
@@ -261,10 +280,17 @@ async function runShardedUnitAuditSweepImpl(
     const prompt = await ctx.promptAssembler.assemble({
       role: 'auditor',
       unitId: unit.id,
+      jobDirectives: Object.fromEntries([
+        ['Unit Gate Scope', extraSections['Unit Gate Scope']!],
+        ...(deferredFilesFor(shard).length > 0 ? [[
+          'Required Deferred Task Coverage',
+          `Inspect these deferred-task target files on the pinned tree and list each in \`coverage.checkedFiles\`:\n${deferredFilesFor(shard).map(path => `- \`${path}\``).join('\n')}`,
+        ]] : []),
+      ]),
       taskContext: {
         targetFiles: shard.files.length > 0 ? [...shard.files] : [unit.targetPath],
         obligations: openUnitObligations,
-        extraSections,
+        extraSections: Object.fromEntries(Object.entries(extraSections).filter(([title]) => title !== 'Unit Gate Scope')),
       },
     });
     return { ...prepared, prompt };
@@ -314,8 +340,9 @@ async function runShardedUnitAuditSweepImpl(
     shard: InternalShard; gateName: string; launched?: Awaited<ReturnType<typeof launchStageAgent<'auditor'>>>; durationMs: number;
   }) => {
     const { shard, gateName, launched, durationMs } = outcome;
-    if (!launched || !launched.ok) {
-      const errMessage = launched ? launched.error : 'Audit shard cancelled';
+    const auditOutput = usableAuditOutput(launched);
+    if (!auditOutput) {
+      const errMessage = launched && !launched.ok ? launched.error : 'Audit shard cancelled';
       const errFinding: GateFinding = {
         id: `${gateName}:error`,
         severity: 'critical',
@@ -332,7 +359,7 @@ async function runShardedUnitAuditSweepImpl(
         findings: [errFinding],
         evidence: { gateKind: 'semantic-audit', status: 'failed' },
       };
-      const cancelled = launched?.errorKind === 'cancelled' || Boolean(ctx.signal?.aborted);
+      const cancelled = (launched && !launched.ok && launched.errorKind === 'cancelled') || Boolean(ctx.signal?.aborted);
       return {
         gateResults: [failedResult] as readonly GateResult[],
         blockingFindings: (isReaudit && activeReauditFindings.length > 0
@@ -344,7 +371,7 @@ async function runShardedUnitAuditSweepImpl(
       };
     }
 
-    const rawResult = options.formatAuditResult(gateName, 2, treeOid, durationMs, launched.output);
+    const rawResult = options.formatAuditResult(gateName, 2, treeOid, durationMs, auditOutput);
     const routed = routeAuditFindings(rawResult.findings, unit.targetPath, plan.units);
 
     let effectiveInUnit = routed.inUnitFindings;
@@ -368,27 +395,40 @@ async function runShardedUnitAuditSweepImpl(
       return !paths.length || paths.some((path) => shard.files.some((file) => isPathInsidePrefix(file, path)));
     });
     const effectiveFindings: GateFinding[] = isReaudit
-      ? reconcileAuditVerdicts(assigned.filter((f) => f.category !== 'audit-error'), effectiveInUnit, launched.output)
+      ? reconcileAuditVerdicts(assigned.filter((f) => f.category !== 'audit-error'), effectiveInUnit, auditOutput)
       : [...effectiveInUnit];
+    const checkedFiles = new Set(auditOutput.coverage.checkedFiles);
+    const omittedDeferredFiles = deferredFilesFor(shard).filter(file => !checkedFiles.has(file));
+    if (omittedDeferredFiles.length > 0) {
+      effectiveFindings.push({
+        id: `positive-evidence:audit-incomplete-shard-coverage:${gateName}`,
+        category: 'semantic-audit-incomplete-coverage',
+        severity: 'critical',
+        message: `Auditor did not report exact coverage for deferred task file(s): ${omittedDeferredFiles.join(', ')}`,
+      });
+    }
     if (!rawResult.passed && !rawResult.findings.length && !effectiveFindings.some(isBlockingFinding)) {
       effectiveFindings.push({
         id: `${gateName}:error`,
         category: 'audit-error',
         severity: 'critical',
-        message: `Audit failed without a blocking finding: ${launched.output.summary}`,
+        message: `Audit failed without a blocking finding: ${auditOutput.summary}`,
       });
     }
     const blockingInUnit = effectiveFindings.filter(isBlockingFinding);
-    const enforceFullShardCoverage = !isReaudit && !shard.isSeamAudit && shard.files.length > 6;
+    const expectedCheckedFiles = shard.isSeamAudit ? []
+      : !isReaudit && shard.files.length > 6 ? shard.files
+        : deferredFilesFor(shard);
     const enforced = await new GateRunner({ waivers: ctx.spec.policy.waivers }).runAll(treeOid, [
       {
         name: gateName,
         tier: 2,
         gateKind: 'semantic-audit',
-        ...(enforceFullShardCoverage ? { expectedCheckedFiles: shard.files } : {}),
+        ...(expectedCheckedFiles.length ? { expectedCheckedFiles } : {}),
         run: async () => ({
           ...rawResult,
-          passed: blockingInUnit.length === 0,
+          passed: auditOutput.status === 'completed' && blockingInUnit.length === 0
+            && !auditOutput.verdicts?.some(verdict => verdict.status === 'incomplete'),
           findings: [...effectiveFindings],
         }),
       },
@@ -398,8 +438,8 @@ async function runShardedUnitAuditSweepImpl(
     if (
       isReaudit
       && enforced.passed
-      && launched.output.status === 'completed'
-      && launched.output.coverage.checkedFiles.length > 0
+      && auditOutput.status === 'completed'
+      && auditOutput.coverage.checkedFiles.length > 0
     ) {
       for (const finding of assigned) explicitlyClosed.add(finding.id);
     }
@@ -412,7 +452,7 @@ async function runShardedUnitAuditSweepImpl(
       gateResults: enforced.results,
       blockingFindings: enforcedBlocking,
       outOfUnitFindings: routed.outOfUnitFindings,
-      apiChangeRequest: launched.output.apiChangeRequest,
+      apiChangeRequest: auditOutput.apiChangeRequest,
       retryableNonCodeCategories,
     };
   };
