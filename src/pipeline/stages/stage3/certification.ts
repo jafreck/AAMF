@@ -4,7 +4,6 @@ import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/ap
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import { buildUnitWiringDepConstraints } from '../../../languages/wiring.js';
 import {
-  resolvePolicySpec,
   type CompilationUnitSpec,
   type EvidenceClass,
   type FrozenPlan,
@@ -13,15 +12,13 @@ import {
   type UnitAuditWip,
 } from '../../../spec/index.js';
 import {
-  GateRunner,
   extractChangedDiffInfo,
   type BoundGateStep,
-  withVerificationTree,
 } from '../../../verification/index.js';
 import { bindResolvedDependencyGate } from '../../../verification/resolved-dependencies.js';
 import { bindSourcePolicyGate } from '../../../verification/source-policy.js';
 import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../../verification/workspace/gates.js';
-import { withPreparedVerificationTree } from '../../../verification/workspace/prepare.js';
+import { runCandidateGates, withPreparedVerificationTree } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { isPathInsidePrefix } from '../../../workspace/paths.js';
 import { verificationProfileId } from '../../convergence/helpers.js';
@@ -70,7 +67,6 @@ async function runUnitDeterministicGatesImpl(
   workspacePackageNames: readonly string[],
   verificationTreeOid: string,
 ): Promise<UnitGateResults> {
-  const policy = resolvePolicySpec(ctx.spec.policy);
   const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, treeOid);
   const verification = verificationService(ctx);
   const unitPkg = await verification.resolvePackageName(unit, worktreePath, (p) => candidate.readUnitFile(unit.targetPath, p));
@@ -149,10 +145,8 @@ async function runUnitDeterministicGatesImpl(
     });
   }
 
-  const runner = new GateRunner({ waivers: policy.waivers, assertTreeUnchanged });
-  const summary = await runRecordedGateExecution(ctx, ctx.getGeneration(),
-    { stage: 3, kind: 'unit', id: unit.id, treeOid, verificationTreeOid, profileId }, () => runner.runAll(treeOid, steps),
-    outcome => outcome.results.map(result => withVerificationTree(result, verificationTreeOid)));
+  const summary = await runCandidateGates(ctx, ctx.getGeneration(), { path: worktreePath },
+    { stage: 3, kind: 'unit', id: unit.id, treeOid, verificationTreeOid, profileId }, steps);
   const slicePassed = hasSliceOracle && summary.results.some((r) => r.gateName === `oracle-slice:${unit.id}` && r.passed);
   const unitOraclePassed = hasUnitOracle && summary.results.some((r) => r.gateName === `oracle-unit:${unit.id}` && r.passed);
   const evidenceClass: EvidenceClass = slicePassed
@@ -216,8 +210,8 @@ function createUnitGateRuntime(input: RunUnitGateOnBranchInput): UnitGateRuntime
     workerPool: input.workerPool,
     schedulePriorities: input.schedulePriorities,
     apiEvolutionNotes: [],
-    runDeterministicGates: (worktreePath, treeOid, env, cacheDir) =>
-      runUnitDeterministicGates(ctx, unit, worktreePath, treeOid, env, cacheDir, workspacePackageNames),
+    runDeterministicGates: (lease, treeOid) =>
+      runUnitDeterministicGates(ctx, unit, lease.path, treeOid, lease.env, lease.cacheDir, workspacePackageNames),
     activeTreeOid: input.currentTreeOid,
     detResults: [],
     evidenceClass: 'unit-tests-only',
@@ -396,4 +390,3 @@ export async function runUnitGateOnBranch(input: RunUnitGateOnBranchInput): Prom
   }
   return finalizeUnitCertification(runtime, remainingFindings, latestAuditResults);
 }
-import { runRecordedGateExecution } from '../../../verification/workspace/ledger.js';

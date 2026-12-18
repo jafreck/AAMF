@@ -50,7 +50,7 @@ export function isPathInsidePrefix(filePath: string, prefixPath: string): boolea
  * `ontoBaseTree` without touching any files outside `allowedPaths`.
  */
 export async function overlayScopedDelta(
-  gitRepo: WorkspaceGitRepo,
+  gitRepo: Pick<WorkspaceGitRepo, 'diffTrees' | 'readTreeEntries' | 'buildTreeFromEntries'>,
   fromBaseTree: string,
   fromTargetTree: string,
   ontoBaseTree: string,

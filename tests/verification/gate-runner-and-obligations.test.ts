@@ -343,6 +343,28 @@ describe('createCommandGate test evidence', () => {
     expect(summary.results[1]?.evidence?.['effectiveCommand']).toBe(requests[1]?.command);
   });
 
+  it('shares tree checks for immutable inputs only and fences the next checkout reader even if it is static', async () => {
+    const events: string[] = [];
+    const guard = async (name?: string) => { events.push(`guard:${name ?? 'start'}`); };
+    const run = (name: string) => async () => {
+      events.push(name);
+      return { gateName: name, tier: 0 as const, passed: true, treeOid: TREE_OID, durationMs: 0, findings: [] };
+    };
+    const steps = [
+      { name: 'manifest', tier: 0, gateKind: 'static', snapshotOnly: true, run: run('manifest') },
+      { name: 'symbols', tier: 0, gateKind: 'static', snapshotOnly: true, run: run('symbols') },
+      { name: 'analyzer', tier: 0, gateKind: 'static', run: run('analyzer') },
+      { name: 'build', tier: 1, gateKind: 'build', run: run('build') },
+    ] as const;
+    await new GateRunner({ assertTreeUnchanged: guard }).runAll(TREE_OID, steps);
+    expect(events).toEqual(['guard:start', 'manifest', 'symbols', 'guard:symbols', 'analyzer', 'guard:analyzer', 'build', 'guard:build']);
+    events.length = 0;
+    await new GateRunner({ assertTreeUnchanged: guard }).runAll(TREE_OID, [
+      { ...steps[0], run: async () => ({ ...await steps[0].run(), passed: false }) }, steps[1],
+    ]);
+    expect(events).toEqual(['guard:start', 'manifest', 'guard:manifest']);
+  });
+
   it('runs gates ordered by tier and catches gate exceptions fail-closed', async () => {
     const executionOrder: string[] = [];
     const runner = new GateRunner({ failFast: false });

@@ -21,7 +21,7 @@ import { AamfRuntime, migrationPolicy, type PipelineContext, type PipelineRecipe
 import { STAGE_NODE_IDS } from '../../../src/spec/stage-ids.js';
 import { runTaskOnUnitBranch } from '../../../src/pipeline/stages/stage3/task.js';
 import { ApiEvolutionBudget, type ApiEvolutionCoordinator } from '../../../src/pipeline/units/api-evolution.js';
-import { UnitRepairEngine } from '../../../src/pipeline/units/repair.js';
+import { runBoundedUnitResolver } from '../../../src/pipeline/units/repair.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type FrozenPlan, type TaskSpec } from '../../../src/spec/index.js';
 import { VerificationService } from '../../../src/verification/workspace/gates.js';
 import {
@@ -31,7 +31,7 @@ import {
   requireWorkspaceRestore,
 } from '../../../src/util/error-policy.js';
 import { fileExists } from '../../../src/util/fs.js';
-import { GitWorkspaceRepo, RunLedger } from '../../../src/workspace/index.js';
+import { CandidateWorkspace, GitWorkspaceRepo, RunLedger } from '../../../src/workspace/index.js';
 
 const tempDirs: string[] = [];
 
@@ -522,13 +522,14 @@ describe('workspace restoration fails closed (no tainted worktree reuse)', () =>
       getMcpServers: () => undefined,
     } as unknown as PipelineContext;
 
+    const base = new CandidateWorkspace(fakeCtx.gitRepo, worktreePath, undefined, 'pure-tree');
+    await base.snapshotVerificationView(() => true, { worktreeIsPure: true });
     await expect(
-      new UnitRepairEngine(fakeCtx).bounded({
+      runBoundedUnitResolver({
+        ctx: fakeCtx,
         unit,
-        worktreePath,
+        base,
         env: {},
-        pureTreeOid: 'pure-tree',
-        wiredTreeOid: 'wired-tree',
         extraSections: { Error: 'Fix it' },
         initialReason: 'compile error',
         initialCommandOutput: 'compile error',

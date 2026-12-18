@@ -7,8 +7,8 @@ import type {
 } from '../../runtime/capabilities.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
 import type { UnitBranch } from '../../units/branch.js';
-import { UnitRepairEngine } from '../../units/repair.js';
-import { applyTemporaryUnitWiring } from '../../units/wiring.js';
+import { runBoundedUnitResolver, runUnitHealth } from '../../units/repair.js';
+import { wireUnitCandidate } from '../../units/wiring.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import type {
@@ -22,7 +22,6 @@ import {
   buildDiagnosticPack,
   formatDiagnosticExcerpt,
 } from '../../../verification/index.js';
-import { runPreparedUnitChecks } from '../../../verification/workspace/prepare.js';
 import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortCleanup } from '../../../util/error-policy.js';
@@ -162,31 +161,12 @@ async function verifyAndRepairWipUnitImpl(
   const generation = ctx.getGeneration();
   const needsTempWiring = mode === 'wide-unit' && !integrateDone;
 
-  const candidate = new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, pureTreeOid);
-  await candidate.restore();
-  let wiredTreeOid = pureTreeOid;
-  if (needsTempWiring) {
-    const wired = await candidate.snapshotVerificationView(() => applyTemporaryUnitWiring({
-      ctx,
-      worktreePath,
-      unitTargetPath: unit.targetPath,
-      treeOid: pureTreeOid,
-      wiringDeltas: wiringEntries.map((e) => e.delta),
-      options: wiringOptions,
-    }));
-    wiredTreeOid = wired.treeOid;
-  }
-
-  const initialHealth = await runPreparedUnitChecks(ctx, generation, { stage: 3, kind: 'unit', id: unit.id }, {
-    unit,
-    worktreePath,
-    treeOid: pureTreeOid,
-    readUnitFile: (path) => candidate.readUnitFile(unit.targetPath, path, 'wired'),
-    env,
-    cacheDir,
-    namePrefix: 'wip-health',
-    tier: 1,
-  }, wiredTreeOid);
+  const candidate = needsTempWiring
+    ? (await wireUnitCandidate(ctx, worktreePath, unit.targetPath, pureTreeOid, wiringEntries.map(e => e.delta), wiringOptions)).candidate
+    : new CandidateWorkspace(ctx.gitRepo, worktreePath, ctx.excludeMatcher, pureTreeOid);
+  if (!needsTempWiring) await candidate.restore();
+  const { wiredTreeOid } = candidate;
+  const initialHealth = await runUnitHealth(ctx, generation, unit, candidate, input, { kind: 'unit', id: unit.id }, 'wip-health');
   if (initialHealth.passed) {
     if (needsTempWiring && wiredTreeOid !== pureTreeOid) {
       await candidate.restore();
@@ -212,15 +192,13 @@ async function verifyAndRepairWipUnitImpl(
       : {}),
   };
 
-  const repairedPureTreeOid = await new UnitRepairEngine(ctx).bounded({
-    unit,
+  const repairedPureTreeOid = await runBoundedUnitResolver({
+    ctx, unit,
     label: 'WIP health repair',
     gatePrefix: 'wip-health',
-    worktreePath,
+    base: candidate,
     env,
     cacheDir,
-    pureTreeOid,
-    wiredTreeOid,
     extraSections,
     initialReason: initialPack.summary,
     initialCommandOutput: initialPack.commandOutput ?? initialPack.summary,

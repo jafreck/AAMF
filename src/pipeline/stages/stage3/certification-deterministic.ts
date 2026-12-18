@@ -1,8 +1,10 @@
+import { join } from 'node:path';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import type { ApiEvolutionBudget, ApiEvolutionCoordinator } from '../../units/api-evolution.js';
-import { UnitRepairEngine } from '../../units/repair.js';
+import { launchUnitResolver } from '../../units/repair.js';
+import { applyUnitEditWiring } from '../../units/wiring.js';
 import type { Stage3SchedulePriorities, WorkPriorityKey } from '../../../analysis/index.js';
-import type { ApiChangeRequest } from '../../../agents/index.js';
+import type { ApiChangeRequest, DiagnosticPack } from '../../../agents/index.js';
 import type { DeclarativeWiringOptions } from '../../../languages/wiring.js';
 import type {
   CompilationUnitSpec,
@@ -14,7 +16,7 @@ import type {
 } from '../../../spec/index.js';
 import { buildDiagnosticPack } from '../../../verification/index.js';
 import { unavailableCertificationEvidence } from '../../../verification/workspace/gates.js';
-import type { WorktreeLease } from '../../../workspace/index.js';
+import { CandidateWorkspace, type WorktreeLease } from '../../../workspace/index.js';
 import { overlayScopedDelta } from '../../../workspace/paths.js';
 import type { Stage3WorkerLease, Stage3WorkerPool } from './ready-units.js';
 
@@ -56,12 +58,7 @@ export interface UnitGateRuntime {
   readonly workerPool: Stage3WorkerPool;
   readonly schedulePriorities: Stage3SchedulePriorities;
   readonly apiEvolutionNotes: string[];
-  readonly runDeterministicGates: (
-    worktreePath: string,
-    treeOid: string,
-    env: Readonly<Record<string, string>>,
-    cacheDir: string | undefined,
-  ) => Promise<UnitGateResults>;
+  readonly runDeterministicGates: (lease: WorktreeLease, treeOid: string) => Promise<UnitGateResults>;
   activeTreeOid: string;
   detResults: readonly GateResult[];
   evidenceClass: EvidenceClass;
@@ -69,12 +66,54 @@ export interface UnitGateRuntime {
 
 export const UNIT_GATE_BUDGET_SCOPE = 'unit-gate';
 
-export function buildApiEvolutionConstraintSection(
-  notes: readonly string[],
-): { readonly extraSections: Readonly<Record<string, string>> } | Record<string, never> {
-  return notes.length > 0
-    ? { extraSections: { 'API Evolution Constraints': notes.map((n) => `- ${n}`).join('\n') } }
-    : {};
+/** Local follow-ups edit the previous candidate, but must validate the cumulative delta against the original base. */
+export async function resolveUnitEdit(
+  runtime: UnitGateRuntime, lease: WorktreeLease, baseTreeOid: string, allowedPaths: readonly string[],
+  dispatch: {
+    readonly diagnosticPack: DiagnosticPack;
+    readonly label: string;
+    readonly meta: { phase: 'deterministic'; attempt: number } | { phase: 'audit'; round: number }
+      | { phase: 'audit-det-repair'; round: number; repairAttempt: number };
+    readonly isolated: boolean;
+    readonly subjectTree: string;
+  },
+) {
+  const { ctx, unit, generation, wiringOptions, apiEvolutionNotes } = runtime;
+  const { subjectTree, diagnosticPack, label, meta, isolated } = dispatch;
+  const local = meta.phase === 'audit-det-repair';
+  const mode = local ? 'bounded' : meta.phase === 'audit' ? 'audit' : 'unit';
+  const extraSections: Record<string, string> | undefined = local
+    ? { 'Preserve Semantic Fixes': 'Your semantic audit fixes are already materialized in this worktree.' }
+    : apiEvolutionNotes.length ? { 'API Evolution Constraints': apiEvolutionNotes.map(n => `- ${n}`).join('\n') } : undefined;
+  const prompt = await ctx.promptAssembler.assemble({
+    role: 'resolver', resolverProfile: local ? 'scoped-local' : 'scoped', unitId: unit.id,
+    taskContext: { targetFiles: allowedPaths, ...(extraSections ? { extraSections } : {}) },
+    diagnosticPack,
+  });
+  const resolved = await launchUnitResolver({
+    ctx, subjectTree, unitId: unit.id, generation, prompt,
+    worktreePath: lease.path, cacheDir: lease.cacheDir, env: lease.env,
+    attempt: diagnosticPack.attempt, label, meta,
+    writablePaths: isolated ? allowedPaths.map(path => join(lease.path, path)) : undefined,
+  });
+  const disposition = ctx.migrationPolicy.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode, isolated });
+  if (disposition === 'cancelled') {
+    const role = local ? 'deterministic repair' : mode === 'audit' ? 'audit resolver' : 'resolver';
+    throw new Error(`Unit "${unit.id}" ${role} cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
+  }
+  if (disposition === 'skip' || disposition === 'reject-api') {
+    await ctx.gitRepo.materializeTreeToDir(subjectTree, lease.path);
+    return { skipped: true as const, error: resolved.ok ? 'Resolver skipped' : resolved.error };
+  }
+  const output = resolved.output!;
+  await applyUnitEditWiring(ctx, lease.path, unit.targetPath, output.wiringDelta, wiringOptions);
+  const candidate = new CandidateWorkspace(ctx.gitRepo, lease.path, ctx.excludeMatcher);
+  const edit = await candidate.snapshotScoped(unit.id, baseTreeOid, allowedPaths, ctx.languagePack);
+  const changed = !edit.violation && edit.treeOid !== baseTreeOid;
+  if (disposition === 'defer-api' || (edit.violation && !output.apiChangeRequest)) {
+    await ctx.gitRepo.materializeTreeToDir(subjectTree, lease.path);
+  }
+  return { skipped: false as const, disposition, resolved, output, edit, changed };
 }
 
 export async function dispatchUnitGateApiEvolution(
@@ -126,12 +165,29 @@ export async function verifyRetainedTree(runtime: UnitGateRuntime, tree: string)
   const { ctx, unit, ensureLease, runDeterministicGates } = runtime;
   const lease = await ensureLease(tree);
   await ctx.gitRepo.materializeTreeToDir(tree, lease.path);
-  const det = await runDeterministicGates(lease.path, tree, lease.env, lease.cacheDir);
+  const det = await runDeterministicGates(lease, tree);
   if (!det.passed) {
     throw new Error(`Unit "${unit.id}" failed verification after API rebase: ${buildDiagnosticPack(det.failedResults).summary}`);
   }
   runtime.detResults = det.results;
   runtime.evidenceClass = det.evidenceClass;
+}
+
+/** A rejected API request does not discard valid local work. A merged request changes its verification subject. */
+export async function evolveResolverEdit(
+  runtime: UnitGateRuntime, request: ApiChangeRequest, attempt: number, source: string, editTree?: string,
+) {
+  const { ctx, unit, activeTreeOid, ensureLease, runDeterministicGates } = runtime;
+  const { rebasedTreeOid, note } = await dispatchUnitGateApiEvolution(runtime, request, attempt, source);
+  if (!editTree) return { rebasedTreeOid, note };
+  if (rebasedTreeOid) {
+    const lease = await ensureLease(rebasedTreeOid);
+    const overlay = await overlayScopedDelta(ctx.gitRepo, activeTreeOid, editTree, rebasedTreeOid, [unit.targetPath]);
+    await ctx.gitRepo.materializeTreeToDir(overlay, lease.path);
+    return { rebasedTreeOid, overlay, lease };
+  }
+  const recheck = await runDeterministicGates(await ensureLease(editTree), editTree);
+  return { note, recheck };
 }
 
 export async function dispatchPendingAuditRequests(
@@ -163,13 +219,11 @@ export async function dispatchPendingAuditRequests(
 
 export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): Promise<void> {
   const {
-    ctx, unit, generation, wiringOptions, ensureLease, releaseLease, acquireOrYieldSlot,
-    schedulePriorities, apiEvolutionNotes, runDeterministicGates,
+    ctx, unit, generation, ensureLease, releaseLease, acquireOrYieldSlot,
+    schedulePriorities, runDeterministicGates,
   } = runtime;
-  const policyEngine = ctx.migrationPolicy;
   const maxDeterministicAttempts = 1 + ctx.spec.verification.maxUnitRetries;
   let lastDetError = `Unit deterministic gates failed for "${unit.id}"`;
-  let detPassed = false;
 
   deterministicAttempts: for (let attempt = 1; attempt <= maxDeterministicAttempts; attempt++) {
     if (attempt > 1) {
@@ -179,14 +233,11 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
       );
     }
     const detLease = await ensureLease(runtime.activeTreeOid);
-    const det = await runDeterministicGates(detLease.path, runtime.activeTreeOid, detLease.env, detLease.cacheDir);
+    const det = await runDeterministicGates(detLease, runtime.activeTreeOid);
     runtime.detResults = det.results;
     runtime.evidenceClass = det.evidenceClass;
 
-    if (det.passed) {
-      detPassed = true;
-      break;
-    }
+    if (det.passed) return;
 
     const pack = buildDiagnosticPack(det.failedResults);
     const unavailable = unavailableCertificationEvidence(det.failedResults);
@@ -199,89 +250,37 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
         releaseLease,
       );
       const resolverLease = await ensureLease(runtime.activeTreeOid);
-      const resolverPrompt = await ctx.promptAssembler.assemble({
-        role: 'resolver',
-        resolverProfile: 'scoped',
-        unitId: unit.id,
-        taskContext: {
-          targetFiles: [unit.targetPath],
-          ...buildApiEvolutionConstraintSection(apiEvolutionNotes),
-        },
-        diagnosticPack: {
-          attempt,
-          reason: `Unit "${unit.id}" deterministic gate failure`,
-          commandOutput: pack.commandOutput ?? pack.summary,
-          findings: pack.findings,
-        },
-      });
-      const resolved = await new UnitRepairEngine(ctx).launch({
-        subjectTree: runtime.activeTreeOid,
-        unitId: unit.id,
-        generation,
-        prompt: resolverPrompt,
-        worktreePath: resolverLease.path,
-        cacheDir: resolverLease.cacheDir,
-        env: resolverLease.env,
-        attempt,
+      const result = await resolveUnitEdit(runtime, resolverLease, runtime.activeTreeOid, [unit.targetPath], {
+        subjectTree: runtime.activeTreeOid, isolated: false,
         label: `Unit deterministic resolver: ${unit.id} (attempt ${attempt})`,
         meta: { attempt, phase: 'deterministic' },
+        diagnosticPack: {
+          attempt, reason: `Unit "${unit.id}" deterministic gate failure`,
+          commandOutput: pack.commandOutput ?? pack.summary, findings: pack.findings,
+        },
       });
-
-      const disposition = policyEngine.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'unit' });
-      if (disposition === 'cancelled') {
-        throw new Error(`Unit "${unit.id}" resolver cancelled: ${resolved.ok ? 'cancelled' : resolved.error}`);
-      }
-      if (disposition === 'skip') {
-        lastDetError = resolved.ok ? 'Resolver skipped' : resolved.error;
-        await ctx.gitRepo.materializeTreeToDir(runtime.activeTreeOid, resolverLease.path);
+      if (result.skipped) {
+        lastDetError = result.error;
         break;
       }
-
-      const resolverOut = resolved.ok ? resolved.output : resolved.output!;
-      const finalized = await new UnitRepairEngine(ctx).finalize({
-        unit,
-        worktreePath: resolverLease.path,
-        baseTreeOid: runtime.activeTreeOid,
-        allowedPaths: [unit.targetPath],
-        wiringDelta: resolverOut.wiringDelta,
-        wiringOptions,
-      });
-      const hasValidScopedEdits =
-        finalized.violation === undefined && finalized.treeOid !== runtime.activeTreeOid;
-
-      if (disposition === 'dispatch-api' && resolverOut.apiChangeRequest) {
-        const evo = await dispatchUnitGateApiEvolution(
-          runtime,
-          resolverOut.apiChangeRequest,
-          attempt,
-          `deterministic resolver (attempt ${attempt})`,
+      const { output, resolved, edit, changed } = result;
+      if (result.disposition === 'dispatch-api' && output.apiChangeRequest) {
+        const evo = await evolveResolverEdit(
+          runtime, output.apiChangeRequest, attempt, `deterministic resolver (attempt ${attempt})`, changed ? edit.treeOid : undefined,
         );
-        if (evo.merged && evo.rebasedTreeOid) {
-          let nextTreeOid = evo.rebasedTreeOid;
-          const postEvoLease = await ensureLease(evo.rebasedTreeOid);
-          if (hasValidScopedEdits) {
-            nextTreeOid = await overlayScopedDelta(
-              ctx.gitRepo,
-              runtime.activeTreeOid,
-              finalized.treeOid,
-              evo.rebasedTreeOid,
-              [unit.targetPath],
-            );
-            await ctx.gitRepo.materializeTreeToDir(nextTreeOid, postEvoLease.path);
+        if (evo.rebasedTreeOid) {
+          if (evo.overlay) {
             ctx.logger.info(
-              `Unit "${unit.id}" deterministic resolver preserved and rebased ${finalized.diffs.length} scoped file edit(s) onto evolved upstream`,
+              `Unit "${unit.id}" deterministic resolver preserved and rebased ${edit.diffs.length} scoped file edit(s) onto evolved upstream`,
             );
           }
-          runtime.activeTreeOid = nextTreeOid;
+          runtime.activeTreeOid = evo.overlay ?? evo.rebasedTreeOid;
           await runtime.onUnitTreeUpdated?.(runtime.activeTreeOid, 'unit-gate-det-rebase');
           break;
         }
         if (evo.note) lastDetError = evo.note;
-        if (hasValidScopedEdits) {
-          const postEvoLease = await ensureLease(finalized.treeOid);
-          const recheckDet = await runDeterministicGates(
-            postEvoLease.path, finalized.treeOid, postEvoLease.env, postEvoLease.cacheDir,
-          );
+        const recheckDet = evo.recheck;
+        if (recheckDet) {
           const unavailableOnRecheck = unavailableCertificationEvidence(recheckDet.failedResults);
           if (unavailableOnRecheck) {
             runtime.detResults = recheckDet.results;
@@ -289,15 +288,14 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
             break deterministicAttempts;
           }
           if (recheckDet.passed) {
-            runtime.activeTreeOid = finalized.treeOid;
+            runtime.activeTreeOid = edit.treeOid;
             runtime.detResults = recheckDet.results;
             runtime.evidenceClass = recheckDet.evidenceClass;
-            detPassed = true;
             await runtime.onUnitTreeUpdated?.(runtime.activeTreeOid, 'unit-gate-det-resolver');
             ctx.logger.info(
-              `Unit "${unit.id}" deterministic resolver apiChangeRequest rejected, but ${finalized.diffs.length} valid compiling scoped edit(s) passed gates — preserving edits`,
+              `Unit "${unit.id}" deterministic resolver apiChangeRequest rejected, but ${edit.diffs.length} valid compiling scoped edit(s) passed gates — preserving edits`,
             );
-            break;
+            return;
           }
         }
         const resetLease = await ensureLease(runtime.activeTreeOid);
@@ -311,33 +309,26 @@ export async function runUnitDeterministicGatePhase(runtime: UnitGateRuntime): P
         break;
       }
 
-      if (finalized.violation === undefined) {
-        if (finalized.treeOid !== runtime.activeTreeOid) {
-          runtime.activeTreeOid = finalized.treeOid;
-          await runtime.onUnitTreeUpdated?.(runtime.activeTreeOid, 'unit-gate-det-resolver');
-          if (!resolved.ok) {
-            ctx.logger.info(
-              `Unit "${unit.id}" deterministic resolver reported partial progress on attempt ${attempt}; preserving ${finalized.diffs.length} scoped file edit(s) for next round`,
-            );
-          }
-        } else if (!resolved.ok) {
-          lastDetError = resolved.error;
+      if (changed) {
+        runtime.activeTreeOid = edit.treeOid;
+        await runtime.onUnitTreeUpdated?.(runtime.activeTreeOid, 'unit-gate-det-resolver');
+        if (!resolved.ok) {
+          ctx.logger.info(
+            `Unit "${unit.id}" deterministic resolver reported partial progress on attempt ${attempt}; preserving ${edit.diffs.length} scoped file edit(s) for next round`,
+          );
         }
-      } else {
-        await ctx.gitRepo.materializeTreeToDir(runtime.activeTreeOid, resolverLease.path);
+      } else if (!edit.violation && !resolved.ok) {
+        lastDetError = resolved.error;
       }
       break;
     }
-    if (detPassed) break;
   }
 
-  if (!detPassed) {
-    ctx.ledger.upsertUnit(generation, {
-      unitId: unit.id,
-      packageName: unit.packageName,
-      targetPath: unit.targetPath,
-      status: 'blocked',
-    });
-    throw new Error(`Unit "${unit.id}" blocked on deterministic gate failure: ${lastDetError}`);
-  }
+  ctx.ledger.upsertUnit(generation, {
+    unitId: unit.id,
+    packageName: unit.packageName,
+    targetPath: unit.targetPath,
+    status: 'blocked',
+  });
+  throw new Error(`Unit "${unit.id}" blocked on deterministic gate failure: ${lastDetError}`);
 }

@@ -1,11 +1,10 @@
 import type { LanguagePack } from '../../../languages/types.js';
 import type { Logger } from '../../../logging/logger.js';
 import type { DeclarativeWiringDelta, GateFinding, GateResult } from '../../../spec/index.js';
-import type { GateRunner } from '../../../verification/index.js';
-import { runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
-import { verificationService } from '../../../verification/workspace/gates.js';
+import type { BoundGateStep, GateRunSummary } from '../../../verification/index.js';
+import { verificationService, type VerificationCommand } from '../../../verification/workspace/gates.js';
 import { effectiveRepairPaths, isPathInsidePrefix } from '../../../workspace/paths.js';
-import { normPath, withCandidateVerificationTree } from './shared.js';
+import { normPath } from './shared.js';
 import type { RunTaskOnBranchInput } from './task-context.js';
 
 export interface SanitizeStepBLeafWiringInput {
@@ -153,40 +152,12 @@ export function probeUnitBaseline(ctx: object, key: string, run: () => Promise<G
   return promise;
 }
 
-export async function probeFailedTaskTest(params: {
-  readonly ctx: RunTaskOnBranchInput['ctx'];
-  readonly unit: RunTaskOnBranchInput['unit'];
-  readonly task: RunTaskOnBranchInput['task'];
-  readonly allowedWritePaths: readonly string[];
-  readonly ownsFullUnit: boolean;
-  readonly failedResult: GateResult;
-  readonly summaryFailedResults: readonly GateResult[];
-  readonly candidateTreeOid: string;
-  readonly verificationTreeOid: string;
-  readonly runner: GateRunner;
-  readonly common: {
-    readonly scope: { readonly kind: 'task'; readonly unit: RunTaskOnBranchInput['unit']; readonly taskId: string };
-    readonly tier: 1;
-    readonly treeOid: string;
-    readonly worktreePath: string;
-    readonly env: Readonly<Record<string, string>>;
-    readonly cacheDir?: string;
-    readonly packageName?: string;
-  };
-}): Promise<{ readonly result: GateResult; readonly deferredParallelTestRaceNote?: string }> {
-  const {
-    ctx,
-    unit,
-    task,
-    allowedWritePaths,
-    ownsFullUnit,
-    failedResult,
-    summaryFailedResults,
-    candidateTreeOid,
-    verificationTreeOid,
-    runner,
-    common,
-  } = params;
+export async function probeFailedTaskTest(
+  input: RunTaskOnBranchInput, ownsFullUnit: boolean, failedResult: GateResult,
+  summaryFailedResults: readonly GateResult[], common: Omit<VerificationCommand, 'kind' | 'name'>,
+  run: (steps: readonly BoundGateStep[]) => Promise<GateRunSummary>,
+): Promise<{ readonly result: GateResult; readonly deferredParallelTestRaceNote?: string }> {
+  const { ctx, unit, task, allowedWritePaths } = input;
   const verification = verificationService(ctx);
   const isZeroTests =
     failedResult.evidence?.['exitCode'] === 0
@@ -197,11 +168,7 @@ export async function probeFailedTaskTest(params: {
   if (!serial) return { result: failedResult };
   const serialCmd = serial.command;
 
-  const generation = ctx.getGeneration();
-  const recordedScope = { ...taskVerificationScope(ctx, unit.id, task.id), treeOid: candidateTreeOid, verificationTreeOid };
-  const serialSummary = await runRecordedGateExecution(ctx, generation, recordedScope, () => runner.runAll(candidateTreeOid, [
-    withCandidateVerificationTree(serial, verificationTreeOid),
-  ]));
+  const serialSummary = await run([serial]);
   const serialRes = serialSummary.results[0];
   if (!serialSummary.passed || ctx.signal?.aborted || serialRes?.evidence?.['timedOut']) {
     const serialOutput = extractGateCommandOutput(serialRes);
@@ -264,9 +231,7 @@ export async function probeFailedTaskTest(params: {
     };
   }
   const scopedCmd = scoped.command;
-  const leafSummary = await runRecordedGateExecution(ctx, generation, recordedScope, () => runner.runAll(candidateTreeOid, [
-    withCandidateVerificationTree(scoped, verificationTreeOid),
-  ]));
+  const leafSummary = await run([scoped]);
   const leafRes = leafSummary.results[0]!;
   const leafFailed = typeof leafRes.evidence?.['testsFailed'] === 'number' ? (leafRes.evidence['testsFailed'] as number) : 0;
   if (!leafRes.passed || leafFailed !== 0 || ctx.signal?.aborted || leafRes.evidence?.['timedOut']) {

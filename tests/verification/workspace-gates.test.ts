@@ -217,10 +217,11 @@ describe('verification command service', () => {
   });
 
   it('does not construct command gates directly in Stage 3 task or certification', async () => {
-    for (const file of ['task.ts', 'certification.ts']) {
+    for (const file of ['task.ts', 'task-gates.ts', 'task-wiring.ts', 'certification.ts']) {
       const source = await readFile(new URL(`../../src/pipeline/stages/stage3/${file}`, import.meta.url), 'utf8');
       expect(source).not.toMatch(/\b(?:createCommandGate|createContractWitnessGate|applyOffline|expandUnitCommand|resolveUnitPackageName)\s*\(/);
-      expect(source).toContain('verificationService(ctx)');
+      if (file === 'task.ts') expect(source).toContain('runTaskDeterministicGates(');
+      else expect(source).toContain('verificationService(ctx)');
     }
   });
 });
