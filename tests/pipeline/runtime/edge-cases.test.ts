@@ -15,6 +15,9 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
+import { replayDependencyGraphCommand, replayWorkspaceDependencyGraph } from '../../helpers/dependency-graphs.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -215,10 +218,12 @@ function createMockSandbox(
         const custom = await onOffline(req);
         if (custom) return custom;
       }
+      const sourcePolicy = replaySourcePolicy(req);
+      if (sourcePolicy) return sourcePolicy;
       if (req.command.includes('mock-test') || /\bcargo\s+test\b/.test(req.command)) {
         return {
           exitCode: 0,
-          stdout: 'running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;\n',
+          stdout: cargoTestReport(2),
           stderr: '',
           durationMs: 1,
           timedOut: false,
@@ -734,10 +739,13 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test' },
+        commands: {
+          build: 'mock-build', lint: 'mock-lint', test: 'mock-test', unitBuild: 'mock-build', unitTest: 'mock-test',
+          dependencyGraph: replayDependencyGraphCommand,
+        },
       },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
-      policy: { allowExternalDependencies: false },
+      policy: { allowExternalDependencies: false, sourcePolicyCommand: replaySourcePolicyCommand },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
     });
@@ -747,6 +755,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     ];
 
     const offlineCommands: string[] = [];
+    let reportStub = false;
     const sandbox = createMockSandbox(async (req) => {
       if (req.role === 'architect') {
         return {
@@ -814,7 +823,12 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       return { json: { status: 'completed', summary: 'ok' } };
     }, async (req) => {
       if (req.profile === 'offline-verify') offlineCommands.push(req.command);
-      return undefined;
+      const sourcePolicy = replaySourcePolicy(req, (_, check) =>
+        reportStub && check.rule === 'stub' && check.paths.includes('crates/u1/src/a.rs')
+          ? [{ id: 'broken-stub', path: 'crates/u1/src/a.rs', line: 1, message: 'Analyzer found a broken stub' }]
+          : []);
+      if (sourcePolicy) return sourcePolicy;
+      return replayWorkspaceDependencyGraph(req, units.map(unit => unit.targetPath));
     });
 
     const rt = new AamfRuntime(spec, {
@@ -848,6 +862,13 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     const adoptRes1 = await rt.adopt(inlinePatch, { safePointName: 'adopted-inline', message: 'inline fix' });
     expect(adoptRes1.safePoint.kind).toBe('adopted');
     expect(adoptRes1.authoredDelta.modified).toContain('README.md');
+    expect(adoptRes1.gateResults.find(result => result.gateName === 'source-policy')).toMatchObject({
+      passed: true, treeOid: adoptRes1.treeOid,
+      evidence: { sourcePolicyScope: 'workspace', request: { treeOid: adoptRes1.treeOid }, report: { analyzer: 'synthetic-source-policy-fixture' } },
+    });
+    expect(adoptRes1.gateResults.find(result => result.gateName === 'resolved-dependencies')).toMatchObject({
+      passed: true, treeOid: adoptRes1.treeOid, evidence: { dependencyGraphStatus: 'verified', packageCount: 2 },
+    });
 
     const git = new GitWorkspaceRepo({ targetRoot: targetDir, stateDir, runId: 'run-edge-s4' });
     const tip = await git.getTipCommit();
@@ -891,7 +912,9 @@ describe('pipeline/runtime & stages edge-case flows', () => {
       ].join('\n'),
       'utf-8',
     );
-    await expect(rt.adopt(badPatchPath)).rejects.toThrow(/Adopt rejected/);
+    reportStub = true;
+    await expect(rt.adopt(badPatchPath)).rejects.toThrow(/Adopt rejected.*Analyzer found a broken stub/);
+    reportStub = false;
 
     // retry() with nonexistent target throws
     await expect(rt.retry('does-not-exist')).rejects.toThrow(/matches neither a task nor a unit/);
@@ -987,6 +1010,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     };
 
     const capturedPrompts: { role: AgentRole; prompt: string; taskId?: string }[] = [];
+    const authoredPaths = new Map<string, string>();
     const rt = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-scc-splits',
@@ -1026,6 +1050,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
           const targetMatch = searchSlice.match(/crates\/engine\/src\/[a-z0-9_]+\.rs/);
           const outFile = targetMatch?.[0] ?? 'crates/engine/src/scc_a.rs';
           await writeTargetFile(req.cwd, outFile, 'pub fn impl_fn() -> i32 { 1 }\n#[test] fn t() { assert_eq!(impl_fn(), 1); }\n');
+          if (req.taskId) authoredPaths.set(req.taskId, outFile);
           return {
             json: {
               status: 'completed',
@@ -1039,13 +1064,20 @@ describe('pipeline/runtime & stages edge-case flows', () => {
           };
         }
         if (req.role === 'auditor') {
+          const targetPath = req.taskId ? authoredPaths.get(req.taskId) : undefined;
+          const obligations = targetPath
+            ? [...req.prompt.matchAll(/^- "(intra-cycle-stub:[^"]+)":/gm)].map((match) => ({
+              obligationId: match[1]!, targetPath,
+            }))
+            : [];
           return {
             json: {
               status: 'completed',
               summary: 'Passed audit',
               outputFiles: [],
               passed: true,
-              coverage: { checkedFiles: ['crates/engine/src/scc_a.rs'], checkedSymbols: ['scc_a_fn'] },
+              coverage: { checkedFiles: [targetPath ?? 'crates/engine/src/scc_a.rs'], checkedSymbols: ['scc_a_fn'] },
+              placeholderWitnesses: obligations,
               findings: [],
             },
           };
@@ -1069,6 +1101,21 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     // Stage 3 injected Deferred Intra-Unit Cycle Seams into at least one implementer prompt
     const implPrompts = capturedPrompts.filter((p) => p.role === 'implementer');
     expect(implPrompts.some((p) => p.prompt.includes('Deferred Intra-Unit Cycle Seams'))).toBe(true);
+
+    const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+    try {
+      const observed = ledger.listGateResults().flatMap(gate =>
+        gate.passed && Array.isArray(gate.evidence?.['placeholderWitnesses']) ? gate.evidence['placeholderWitnesses'] as unknown[] : [],
+      );
+      const placeholders = ledger.listObligations({ unitId: 'engine' }).filter(obligation => obligation.kind === 'skeleton-placeholder');
+      expect(placeholders.length).toBeGreaterThan(0);
+      for (const placeholder of placeholders) {
+        expect(placeholder.status).toBe('discharged');
+        expect(observed).toContainEqual(expect.objectContaining({ obligationId: placeholder.id }));
+      }
+    } finally {
+      ledger.close();
+    }
 
     expect((await projectRunState(stateDir))?.units).toEqual(expect.arrayContaining([expect.objectContaining({ unitId: 'engine' })]));
   });
@@ -1734,8 +1781,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
               coverage: { checkedFiles: ['crates/core/src/core.rs'], checkedSymbols: ['core_fn'] },
               findings: [
                 { id: 'parity:crates/core/src/core.rs:bug_a', severity: 'critical', category: 'parity', message: 'contested bug_a', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
-                // Unlinked new finding WITHOUT causedByChange -> host MUST drop!
-                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'major', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
+                { id: 'style:crates/core/src/core.rs:unlinked_nit', severity: 'minor', category: 'style', message: 'unlinked nitpick', filePath: 'crates/core/src/core.rs', repairPaths: ['crates/core/src/core.rs'], line: 1 },
               ],
             },
           };
@@ -1798,6 +1844,7 @@ describe('pipeline/runtime & stages edge-case flows', () => {
     const makeRuntimeSpec = (runtime: 'copilot' | 'replay', subStateDir: string, outputPath: string) =>
       parseMigrationSpec({
         projectName: 'tidx-default',
+        policy: { sourcePolicyCommand: replaySourcePolicyCommand },
         source: { path: sourceDir, language: 'c' },
         target: { outputPath, language: 'rust', commands: {} },
         agents: { runtime, concurrency: 1 },

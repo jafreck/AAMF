@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { buildCodebaseSummary, openDb, openReadOnly } from '@jafreck/lore';
 import { isMemoryPath } from './memory-workspace-fs.js';
+import { cargoTestReport } from './test-reports.js';
+import { registerReplaySourcePolicy } from './source-policy.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -198,7 +200,7 @@ export function createMockSandbox(
   onAgent: (ctx: AgentHandlerContext) => Promise<AgentHandlerResponse>,
   onOfflineExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
 ): SandboxExecutor {
-  return {
+  return registerReplaySourcePolicy({
     confined: true,
     async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
       const start = Date.now();
@@ -258,7 +260,7 @@ export function createMockSandbox(
       if (req.command.includes('mock-test') || /\bcargo\s+test\b/.test(req.command)) {
         return {
           exitCode: 0,
-          stdout: 'running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;\n',
+          stdout: cargoTestReport(2),
           stderr: '',
           durationMs: 2,
           timedOut: false,
@@ -267,7 +269,7 @@ export function createMockSandbox(
 
       return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 2, timedOut: false };
     },
-  };
+  });
 }
 
 export function makeStandardAgentHandler(

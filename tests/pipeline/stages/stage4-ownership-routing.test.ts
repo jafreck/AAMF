@@ -262,7 +262,7 @@ describe('Stage 4: Ownership-Blocked Validation, Footprint Routing & Gate-Scoped
       baseTreeOid: 'b'.repeat(40),
       blockedFindings: [
         {
-          findingId: purePack.findings[0]!.id,
+          findingId: purePack.findings.find((finding) => finding.rawId === 'unwired:pragma:busy')!.id,
           rawFindingId: 'unwired:pragma:busy',
           gateName: 'verified-cross-unit-audit',
           subject: 'crates/compiler/src/pragma.rs:506',
@@ -271,7 +271,7 @@ describe('Stage 4: Ownership-Blocked Validation, Footprint Routing & Gate-Scoped
           requiredPaths: ['crates/engine/src/runtime/catalog.rs'],
         },
         {
-          findingId: purePack.findings[1]!.id,
+          findingId: purePack.findings.find((finding) => finding.rawId === 'unwired:pragma:threads')!.id,
           rawFindingId: 'unwired:pragma:threads',
           gateName: 'verified-cross-unit-audit',
           subject: 'crates/compiler/src/pragma.rs:526',
@@ -362,7 +362,7 @@ describe('Stage 4: Ownership-Blocked Validation, Footprint Routing & Gate-Scoped
     const gateB = gate('gate-b', [finding('shared', 'src/app/b.rs')]);
     const extracted = extractStage4FailureItems([gateA, gateB], units);
     expect(extracted.map((item) => [item.gateName, item.targetUnit, item.repairPaths])).toEqual([
-      ['gate-a', 'root', ['.']], ['gate-b', 'app', undefined],
+      ['gate-a', 'root', ['.']], ['gate-b', 'app', ['src/app/b.rs']],
     ]);
     const partition = partitionStage4FailureClusters({
       results: [gateA, gateB, gate('gate-c', [
@@ -409,7 +409,8 @@ describe('Stage 4: Ownership-Blocked Validation, Footprint Routing & Gate-Scoped
       { id: 'engine', name: 'Engine', targetPath: 'crates/engine', sourceFiles: ['src/engine.c'], dependsOn: [] },
     ];
 
-    // 1. Oracle/command-gate rawId survives stderr changes between wave round 1 and round 2
+    // 1. A structured oracle ID survives diagnostic message changes between rounds.
+    const activeOracleId = 'oracle-verify:verify:pragma-1';
     const oracleRound1: GateResult = {
       gateName: 'oracle-verify',
       tier: 3,
@@ -417,63 +418,51 @@ describe('Stage 4: Ownership-Blocked Validation, Footprint Routing & Gate-Scoped
       treeOid: 'a'.repeat(40),
       durationMs: 10,
       findings: [
-        {
-          id: 'oracle-verify:verify-failed',
-          severity: 'critical',
-          category: 'oracle-verify-failure',
-          message: "Oracle 'verify' failed (exit 1): alpha1.test, alpha2.test, beta1.test, beta2.test",
-        },
+        { id: activeOracleId, severity: 'critical', category: 'oracle-mismatch', message: 'pragma mismatch 1', repairPaths: ['crates/compiler/src/pragma.rs'] },
+        { id: 'oracle-verify:verify:pragma-2', severity: 'critical', category: 'oracle-mismatch', message: 'pragma mismatch 2', repairPaths: ['crates/compiler/src/pragma.rs'] },
+        { id: 'oracle-verify:verify:engine-1', severity: 'critical', category: 'oracle-mismatch', message: 'engine mismatch 1', repairPaths: ['crates/engine/src/runtime.rs'] },
+        { id: 'oracle-verify:verify:engine-2', severity: 'critical', category: 'oracle-mismatch', message: 'engine mismatch 2', repairPaths: ['crates/engine/src/runtime.rs'] },
       ],
-      evidence: {
-        stderr: [
-          '  [TCL FAIL] alpha1.test: mismatch 1',
-          '  [TCL FAIL] alpha2.test: mismatch 2',
-          '  [TCL FAIL] beta1.test: mismatch 3',
-          '  [TCL FAIL] beta2.test: mismatch 4',
-        ].join('\n'),
-      },
+      evidence: { gateKind: 'oracle' },
     };
     const oraclePart = partitionStage4FailureClusters({ results: [oracleRound1], maxClusters: 2, units });
     const oraclePack = buildDiagnosticPack([oracleRound1]);
-    expect(oraclePack.findings[0]?.rawId).toBe('oracle-verify:verify-failed');
-    const alphaCluster = oraclePart.clusters.find((c) => c.families.includes('alpha'))!;
+    const activeOracleFinding = oraclePack.findings.find((finding) => finding.rawId === activeOracleId)!;
+    const compilerCluster = oraclePart.clusters.find((c) => c.families.includes('unit:compiler'))!;
     const oracleBounds = resolveClusterPathBoundaries(oraclePart.clusters, units);
-    const alphaFiltered = filterFindingsForCluster(
+    const compilerFiltered = filterFindingsForCluster(
       oraclePack.findings,
-      alphaCluster,
-      oracleBounds.get(alphaCluster.clusterIndex)!.ownedPaths,
+      compilerCluster,
+      oracleBounds.get(compilerCluster.clusterIndex)!.ownedPaths,
     );
+    expect(compilerFiltered).toHaveLength(2);
+    expect(compilerFiltered.map((finding) => finding.rawId)).toEqual(expect.arrayContaining([activeOracleId, 'oracle-verify:verify:pragma-2']));
     const oracleBlocked = validateOwnershipBlockedFindings({
       output: {
         blockedFindings: [
           {
-            findingId: oraclePack.findings[0]!.id,
+            findingId: activeOracleFinding.id,
             reason: 'ownership',
             requiredPaths: ['crates/engine/src/runtime.rs'],
           },
         ],
       },
-      cluster: alphaCluster,
-      clusterFindings: alphaFiltered,
-      boundaries: oracleBounds.get(alphaCluster.clusterIndex)!,
+      cluster: compilerCluster,
+      clusterFindings: compilerFiltered,
+      boundaries: oracleBounds.get(compilerCluster.clusterIndex)!,
     });
     expect(oracleBlocked.accepted).toHaveLength(1);
-    expect(oracleBlocked.accepted[0]?.rawFindingId).toBe('oracle-verify:verify-failed');
+    expect(oracleBlocked.accepted[0]?.rawFindingId).toBe(activeOracleId);
 
-    // Sibling fixed beta1/beta2 so oracle message (and 12-char hash) changed on Round 2, yet rawFindingId keeps handoff active
+    // The sibling findings were cleared; the remaining finding has a new message but the same raw ID.
     const oracleRound2: GateResult = {
       ...oracleRound1,
       findings: [
         {
-          id: 'oracle-verify:verify-failed',
-          severity: 'critical',
-          category: 'oracle-verify-failure',
-          message: "Oracle 'verify' failed (exit 1): alpha1.test, alpha2.test",
+          ...oracleRound1.findings[0]!,
+          message: 'same pragma mismatch with details from the new snapshot',
         },
       ],
-      evidence: {
-        stderr: ['  [TCL FAIL] alpha1.test: mismatch 1', '  [TCL FAIL] alpha2.test: mismatch 2'].join('\n'),
-      },
     };
     const oracleRecon = reconcileStage4PendingHandoff(
       {

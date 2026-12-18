@@ -1,34 +1,23 @@
 import type { LanguagePackMetadata } from '../types.js';
-import { goApiSyntax, jsApiSyntax, pythonApiSyntax } from '../api-syntax.js';
 import { goTestOutput, jestOutput, pytestOutput, vitestOutput } from '../test-reporters.js';
 import { goManifest, packageJsonManifest, pythonManifest } from '../manifest-formats.js';
 import { nodeTestOutput } from '../node-test-reporter.js';
-import { goDeclarationSymbol, jsDeclarationSymbol, pythonDeclarationSymbol, sourceSymbolTerms } from '../symbol-patterns.js';
+import { javascriptSourceDirectives } from './javascript-source-policy.js';
 
-const jsConcurrency = sourceSymbolTerms('async', 'await', 'Atomics', 'SharedArrayBuffer', 'Worker', 'worker_threads');
 const jsSyntax = {
-  apiSyntax: jsApiSyntax,
-  extractDeclarationSymbol: jsDeclarationSymbol,
+  sourceDirectiveAnalyzer: javascriptSourceDirectives,
   testOutputs: [nodeTestOutput, vitestOutput, jestOutput],
   manifestFormats: [packageJsonManifest],
   defaultSourceExcludes: ['node_modules'],
-  riskSyntax: { concurrencyUnsafeOrPlatform: /\bprocess\.dlopen\b/ },
-  lintSuppression: /^\s*(?:\/\/\s*(?:eslint-disable|@ts-ignore|@ts-expect-error)|\/\*\s*eslint-disable)/i,
-  pureModuleDeclaration: /^\s*export\s+\*\s+from\s+['"][^'"]+['"]\s*;?$/,
-  moduleReferencePattern: (stem: string) => new RegExp(`\\bimport\\b[^\\n]{0,40}['"\`][^'"\`]*\\b${stem}(?:\\.[A-Za-z]+)?['"\`]`),
 } satisfies Partial<LanguagePackMetadata>;
 
 /** Scripting, web, and application built-in Language Pack metadata (Go, TypeScript, JavaScript, Python, Swift, Ruby, PHP, Lua, R). */
 export const SCRIPTING_LANGUAGE_PACKS: readonly LanguagePackMetadata[] = [
   {
     id: 'go',
-    apiSyntax: goApiSyntax,
-    extractDeclarationSymbol: goDeclarationSymbol,
     testOutputs: [goTestOutput],
-    testPathPatterns: [/_test\.go$/i],
-    lintSuppression: /^\s*\/\/\s*nolint\b/i,
+    defaultTestRunner: 'go',
     buildProfileDirective: /^\s*\/\/\s*(?:go:build|\+build)\b/,
-    riskSyntax: { concurrencyUnsafeOrPlatform: /\b(?:sync\.(?:Mutex|RWMutex|WaitGroup|atomic)|go\s+func\b)/ },
     aliases: ['golang'],
     sourceExtension: '.go',
     usesSrcSubdir: false,
@@ -79,21 +68,10 @@ coverage.html`,
       seedSubdir: 'go-build-cache',
       lockfiles: ['go.sum', 'go.mod'],
     },
-    policyPatterns: {
-      sourceConcurrencyPatterns: [sourceSymbolTerms('Mutex', 'RWMutex', 'WaitGroup', 'atomic', 'channel', 'unsafe', 'syscall'),
-        String.raw`\bchan\b`],
-      stubPatterns: [
-        '\\bpanic\\s*\\(\\s*"[^"]*(?:unimplemented|not\\s+implemented|todo)',
-      ],
-      ffiPatterns: [
-        'import\\s+"C"',
-        '\\bC\\.',
-      ],
-      prohibitedDepsManifestKey: 'require',
-    },
   },
   {
     id: 'typescript',
+    defaultTestRunner: 'vitest',
     ...jsSyntax,
     sourceExtensions: ['.tsx', '.js', '.jsx', '.mjs'],
     sharedDefinitionSuffixes: ['.d.ts'],
@@ -151,22 +129,10 @@ coverage/
       seedSubdir: 'npm-cache',
       lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
     },
-    policyPatterns: {
-      sourceConcurrencyPatterns: [jsConcurrency],
-      stubPatterns: [
-        'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
-      ],
-      ffiPatterns: [
-        '\\bffi-napi\\b',
-        '\\bkoffi\\b',
-        '\\bnode-gyp\\b',
-        '\\bprocess\\.dlopen\\b',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
-    },
   },
   {
     id: 'javascript',
+    defaultTestRunner: 'node',
     ...jsSyntax,
     sourceExtensions: ['.jsx', '.mjs'],
     moduleEntryNames: ['index.mjs'],
@@ -217,30 +183,12 @@ coverage/
       seedSubdir: 'npm-cache',
       lockfiles: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json'],
     },
-    policyPatterns: {
-      sourceConcurrencyPatterns: [jsConcurrency],
-      stubPatterns: [
-        'throw\\s+new\\s+Error\\s*\\(\\s*[\'"`][^\'"`]*(?:unimplemented|not\\s+implemented|todo)',
-      ],
-      ffiPatterns: [
-        '\\bffi-napi\\b',
-        '\\bkoffi\\b',
-        '\\bnode-gyp\\b',
-        '\\bprocess\\.dlopen\\b',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
-    },
   },
   {
     id: 'python',
-    apiSyntax: pythonApiSyntax,
-    extractDeclarationSymbol: pythonDeclarationSymbol,
     testOutputs: [pytestOutput],
-    testPathPatterns: [/(?:^|\/)test_[^/]+\.py$/i],
-    lintSuppression: /^\s*#\s*(?:noqa\b|type:\s*ignore\b|pylint:\s*disable\b)/i,
-    pureModuleDeclaration: /^\s*from\s+\.[A-Za-z0-9_.]+\s+import\s+[A-Za-z0-9_,\s*]+$/,
+    defaultTestRunner: 'pytest',
     defaultSourceExcludes: ['__pycache__'],
-    riskSyntax: { concurrencyUnsafeOrPlatform: /\b(?:ctypes|cffi)\b/ },
     aliases: ['py'],
     sourceExtension: '.py',
     usesSrcSubdir: false,
@@ -306,21 +254,6 @@ htmlcov/
       envVar: 'PIP_CACHE_DIR',
       seedSubdir: 'pip-cache',
       lockfiles: ['pyproject.toml', 'uv.lock', 'poetry.lock', 'requirements.txt'],
-    },
-    policyPatterns: {
-      sourceConcurrencyPatterns: [sourceSymbolTerms('async', 'await', 'asyncio', 'threading', 'multiprocessing',
-        'semaphore', 'mmap', 'ctypes', 'cffi')],
-      stubPatterns: [
-        '\\braise\\s+NotImplementedError\\b',
-      ],
-      ffiPatterns: [
-        '\\bimport\\s+ctypes\\b',
-        '\\bfrom\\s+ctypes\\b',
-        '\\bimport\\s+cffi\\b',
-        '\\bfrom\\s+cffi\\b',
-        '\\bcdll\\.LoadLibrary\\b',
-      ],
-      prohibitedDepsManifestKey: 'dependencies',
     },
   },
   {

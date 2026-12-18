@@ -14,6 +14,7 @@ import type { OracleSpec } from '../spec/schema.js';
 import { atomicWrite, ensureDir, isPathInsideRoot, readJson } from '../util/fs.js';
 import type { ExcludeMatcher, WorkspaceGitRepo } from '../workspace/git-repo.js';
 import type { ClosureReport } from './obligation-ledger.js';
+import { readStructuredGateFindings } from './structured-findings.js';
 
 export const BASELINE_MANIFEST_FILENAME = '.aamf-baseline-manifest.json';
 
@@ -282,6 +283,7 @@ export class OracleRunner {
     }
 
     const findings: GateFinding[] = [];
+    let opaqueFailure = false;
     const outputs: Record<string, { exitCode: number; stdout: string; stderr: string }> = {};
     const execute = async (command: string, cwd: string): Promise<SandboxExecResult> => {
       const candidate = cwd === resolvedTarget;
@@ -320,18 +322,22 @@ export class OracleRunner {
         });
         break;
       }
-      if (res.exitCode !== 0 || res.timedOut || res.cancelled || res.signal) {
+      const reported = res.timedOut || res.cancelled || res.signal ? []
+        : readStructuredGateFindings(res.stdout, 'AAMF_ORACLE_FINDINGS_V1', `${gateName}:${item.label}`);
+      findings.push(...reported);
+      if (res.timedOut || res.cancelled || res.signal || (res.exitCode !== 0 && !reported.some((f) => f.severity === 'critical' || f.severity === 'major'))) {
+        opaqueFailure ||= res.exitCode !== 0 && !res.timedOut && !res.cancelled && !res.signal;
         findings.push({
           id: `${gateName}:${item.label}-failed`,
           severity: 'critical',
-          category: `oracle-${item.label}-failure`,
+          category: res.timedOut && !res.cancelled ? 'oracle-command-timeout' : `oracle-${item.label}-failure`,
           message: res.timedOut ? `Oracle '${item.label}' timed out (${res.durationMs}ms)` : `Oracle '${item.label}' failed (exit ${res.exitCode}): ${summarizeOutput(res.stdout, res.stderr)}`,
         });
       }
     }
 
     const mutationCommand = mode === 'full' ? this.oracle.mutationCommand : undefined;
-    if (mutationCommand && findings.length === 0 && !opts.signal?.aborted) {
+    if (mutationCommand && findings.every((f) => f.severity === 'minor') && !opts.signal?.aborted) {
       const checks = commands.filter(({ label }) => label === 'verify' || label === 'differential');
       const error = await this.checkMutation(opts, mutationCommand, checks, execute).catch((cause: unknown) => {
         if (opts.signal?.aborted) throw cause;
@@ -345,12 +351,12 @@ export class OracleRunner {
     return {
       gateName,
       tier,
-      passed: findings.length === 0 && !opts.signal?.aborted,
+      passed: findings.every((f) => f.severity === 'minor') && !opts.signal?.aborted,
       treeOid: opts.treeOid,
       durationMs: Date.now() - start,
       findings,
       evidence: {
-        gateKind: 'oracle', mode, baselineManifestHash, commandsRun: commands.map((c) => c.label), outputs,
+        gateKind: 'oracle', mode, baselineManifestHash, commandsRun: commands.map((c) => c.label), outputs, opaqueFailure,
       },
     };
   }

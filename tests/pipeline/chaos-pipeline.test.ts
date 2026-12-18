@@ -10,6 +10,7 @@ import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { cargoTestReport } from '../helpers/test-reports.js';
 import { TargetIndexService } from '../../src/analysis/index.js';
 import {
   parseMigrationSpec,
@@ -659,7 +660,7 @@ describe('pipeline/chaos-pipeline (Slice 5 full Stages 0-4 chaos suite)', () => 
         return {
           exitCode: ok ? 0 : 1,
           stdout: ok
-            ? 'running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;\n'
+            ? cargoTestReport(2)
             : 'running 2 tests\ntest result: FAILED. 1 passed; 1 failed;\n',
           stderr: ok ? '' : 'test calc::tests::ok FAILED',
           durationMs: 1,

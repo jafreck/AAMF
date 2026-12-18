@@ -13,13 +13,13 @@ import {
   resolvePolicySpec,
 } from '../../src/spec/index.js';
 
-it('rejects malformed custom language policy regexes before migration starts', () => {
+it('rejects retired custom language policy regexes before migration starts', () => {
   expect(() => parseMigrationSpec({
     projectName: 'custom-policy',
     source: { path: '/source', language: 'c' },
     target: { outputPath: '/target', language: 'toy' },
     languages: { toy: { policyPatterns: { ffiPatterns: ['['] } } },
-  })).toThrow(/ffiPatterns.*Invalid regular expression/);
+  })).toThrow(/policyPatterns/);
 });
 
 it('rejects unsupported Claude controls in configured overrides without restricting Copilot', () => {
@@ -322,11 +322,6 @@ describe('AAMF v2 MigrationSpecSchema & Loader', () => {
             envVar: 'NIMBLE_DIR',
             seedSubdir: 'nimble-cache',
             lockfiles: ['nimble.lock'],
-          },
-          policyPatterns: {
-            stubPatterns: ['raise\\s+newException\\(CatchableError,\\s*"todo"\\)'],
-            ffiPatterns: ['\\{\\.importc:'],
-            prohibitedDepsManifestKey: 'requires',
           },
         },
       },

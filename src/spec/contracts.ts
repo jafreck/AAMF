@@ -97,7 +97,6 @@ export const TaskSpecSchema = z.object({
   acceptanceCriteria: z.array(z.string()),
   isFacadeOrShared: z.boolean().optional(),
   touchesPublicApi: z.boolean().optional(),
-  touchesConcurrencyOrUnsafe: z.boolean().optional(),
   fanOut: z.number().int().nonnegative().optional(),
   difficultyScore: z.number().min(0).max(100).optional(),
   maxCyclomatic: z.number().int().nonnegative().optional(),
@@ -272,8 +271,8 @@ export const GateFindingSchema = z.object({
   /** Optional upstream source reference (`path`, `path::symbol`, or `path:start-end`) grounding parity findings. */
   sourceRef: z.string().min(1).optional(),
   suggestedFix: z.string().optional(),
-  /** Concrete causal link (changed file/symbol in resolver diff) required for new findings on re-audit. */
-  causedByChange: z.string().min(1).optional(),
+  /** Exact target path and optional new-side line in the candidate diff. */
+  causedByChange: z.object({ filePath: z.string().min(1), line: z.number().int().positive().optional() }).strict().optional(),
 }).strict();
 
 export type GateFinding = z.infer<typeof GateFindingSchema>;
@@ -396,6 +395,7 @@ export const ConvergenceFailureSignatureSchema = z.object({
   failedGateCount: z.number().int().nonnegative(),
   totalUniqueFindings: z.number().int().nonnegative(),
   signature: z.string().min(1),
+  hasOpaqueFailure: z.boolean().optional(),
 }).strict();
 
 export type ConvergenceFailureSignature = z.infer<typeof ConvergenceFailureSignatureSchema>;
@@ -632,6 +632,7 @@ export const ApiChangeRequestSchema = z.object({
   kind: z.enum(['additive', 'breaking']),
   reason: z.string().min(1),
   proposedApi: z.string().min(1),
+  referencedTargetPaths: z.array(z.string().min(1)).optional(),
 }).strict();
 export type ApiChangeRequest = z.infer<typeof ApiChangeRequestSchema>;
 

@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import { defineFlow, step } from '@cadre-dev/framework/flow';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
@@ -65,7 +66,7 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
       const runtime = ws.makeRuntime(undefined, async (req) => {
         if (req.command !== 'mock-test') return undefined;
         zeroTestCalls++;
-        return { exitCode: 0, stdout: 'running 0 tests\ntest result: ok. 0 passed; 0 failed;', stderr: '', durationMs: 1, timedOut: false };
+        return { exitCode: 0, stdout: cargoTestReport(0), stderr: '', durationMs: 1, timedOut: false };
       }, {
         recipe: {
           id: 'test-stage5-waiver',
@@ -380,8 +381,12 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
       const id = ledger.beginVerification(0, { stage: 4, scopeKind: 'stage', scopeId: 'oracle', treeOid: tree,
         cold: true, profileId: verificationProfileId(ws.spec), spanId: null });
       ledger.endVerification(0, id, checks.every(([, passed]) => passed), checks.map(([kind, passed]) => ({
-        id: `${id}:${kind}`, stage: 4, scopeKind: 'stage', scopeId: 'oracle', gateName: `oracle-${kind}`,
-        treeOid: tree, passed, findings: [], evidence: { gateKind: kind }, durationMs: 1,
+        id: `${id}:${kind}`, stage: 4, scopeKind: 'stage', scopeId: 'oracle',
+        gateName: kind === 'source-policy' ? kind : `oracle-${kind}`,
+        treeOid: tree, passed, findings: [], evidence: kind === 'source-policy'
+          ? { gateKind: 'static', sourcePolicyVersion: 1, sourcePolicyScope: 'workspace' }
+          : { gateKind: kind },
+        durationMs: 1,
       })));
     };
     record([['build', true], ['lint', true], ['test', true], ['oracle', false]]);
@@ -389,6 +394,8 @@ describe('Stage 5 unit contracts (diff-anchored confirmation guardrails, sourceR
     const fakeCtx = { spec: ws.spec, ledger };
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
     record([['build', true], ['lint', true], ['test', true], ['oracle', true]]);
+    expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(false);
+    record([['build', true], ['lint', true], ['test', true], ['oracle', true], ['source-policy', true]]);
     expect(hasColdCertificationOnTree(fakeCtx, 0, tree)).toBe(true);
     expect(hasColdCertificationOnTree(fakeCtx, 1, tree)).toBe(false);
     const withMutation = { ...ws.spec, oracle: { ...ws.spec.oracle, mutationCommand: 'mutate' } };
@@ -514,7 +521,8 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
       const version = req.cwd.includes('final-doc-writer') ? 'docs' : 'cold';
       const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf8').catch(() => '');
       if (!lock || (version === 'docs' && lock !== 'docs')) {
-        return { exitCode: 1, stdout: '', stderr: 'Cargo.lock needs updating', durationMs: 1, timedOut: false };
+        const findings = [{ id: 'lock', severity: 'critical', category: 'lockfile', message: 'Lockfile needs updating', repairPaths: ['Cargo.lock'] }];
+        return { exitCode: 1, stdout: `AAMF_GATE_FINDINGS_V1 ${JSON.stringify({ findings })}`, stderr: '', durationMs: 1, timedOut: false };
       }
       return undefined;
     }).resume({ fromSafePoint: 'oracle' });

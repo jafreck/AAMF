@@ -37,38 +37,26 @@ export interface LanguagePromptHints {
   readonly testRaceRepair?: string;
 }
 
-export interface LanguageApiSyntax {
-  readonly declaration: RegExp;
-  readonly lineComment?: string;
-  readonly apostropheIdentifiers?: boolean;
-  readonly backtickStrings?: boolean;
-  readonly packageInternal?: RegExp;
-  readonly testModule?: RegExp;
-  readonly annotation?: RegExp;
-  readonly returnTypeContinuation?: string;
-}
-
-export interface LanguageRiskSyntax {
-  readonly externalAbi?: RegExp;
-  readonly abiRepresentation?: RegExp;
-  readonly ffiContext?: RegExp;
-  readonly concurrencyUnsafeOrPlatform?: RegExp;
-}
-
 export interface LanguageManifestFormat {
   readonly name: string;
   readonly generatedLockfiles?: readonly string[];
-  readonly declaresExternalTarget?: (content: string) => boolean;
-  readonly externalDependencies?: (content: string) => readonly ManifestDependency[];
-  /** False rules out a dependency; undefined leaves malformed input to the conservative text scan. */
-  readonly declaresDependency?: (content: string, name: string) => boolean | undefined;
+  readonly dependencyEvidence?: (content: string) => ManifestDependencyEvidence;
 }
 
-export interface ManifestDependency {
+export type ManifestDependencyEvidence =
+  | { readonly status: 'available'; readonly dependencies: readonly ManifestDependency[] }
+  | { readonly status: 'unavailable'; readonly reason: string }
+  | { readonly status: 'not-applicable' };
+
+export type ManifestDependency = {
   readonly name: string;
+  readonly aliases?: readonly string[];
   readonly line?: number;
   readonly detail: string;
-}
+} & (
+  | { readonly source: 'local'; readonly localPath: string }
+  | { readonly source: 'external' | 'workspace' | 'workspace-candidate' }
+);
 
 export interface TestCounts {
   readonly testsDiscovered: number;
@@ -82,14 +70,17 @@ export interface TestFailure {
   readonly reason: string;
 }
 
+export interface TestReport extends TestCounts {
+  readonly passedTestNames?: readonly string[];
+}
+
 export interface LanguageTestOutput {
   readonly id: string;
-  /** Detect explicitly marked or reserved output before pack-preferred reporters. */
-  readonly detectFirst?: boolean;
-  readonly parseCounts: (combinedOutput: string) => TestCounts | undefined;
-  /** Less-specific summaries, considered only when no structured report matched. */
-  readonly parseFallbackCounts?: (combinedOutput: string) => TestCounts | undefined;
-  readonly passingNames?: (stdout: string) => readonly string[];
+  /** Runner-owned report files, or structured stdout when omitted. */
+  readonly files?: string | RegExp;
+  readonly prepare?: (command: string) => string;
+  readonly reportInstructions?: string;
+  readonly parseReport?: (reports: readonly string[], executionId: string) => TestReport | undefined;
   readonly parseFailure?: (line: string) => TestFailure | undefined;
   readonly isSummary?: (line: string) => boolean;
 }
@@ -99,16 +90,49 @@ export interface LanguageDefaultCommands {
   readonly build?: string;
   /** Workspace-wide test command. */
   readonly test?: string;
+  readonly testRunner?: string;
   /** Compilation-unit-scoped build command (supports `{unit}` placeholder). */
   readonly unitBuild?: string;
   /** Compilation-unit-scoped test command (supports `{unit}` placeholder). */
   readonly unitTest?: string;
+  readonly unitTestRunner?: string;
   /** Optional deterministic boundary/export verification command for public-boundary units (supports `{unit}`). */
   readonly unitBoundaryCheck?: string;
+  /** Workspace resolved dependency graph analyzer. */
+  readonly dependencyGraph?: string;
   /** Workspace-wide strict lint command. */
   readonly lint?: string;
   /** Workspace-wide formatting command. */
   readonly format?: string;
+}
+
+export interface ResolvedDependencyNode {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly source?: string;
+  readonly manifestPath?: string;
+  readonly dependencies: readonly string[];
+}
+
+export interface ResolvedDependencyGraph {
+  readonly roots: readonly string[];
+  readonly manifests: readonly string[];
+  readonly packages: readonly ResolvedDependencyNode[];
+}
+
+export interface LanguageDependencyGraphProvider {
+  readonly id: string;
+  readonly prepare: (input: {
+    readonly worktreeRoot: string;
+    readonly commands: readonly string[];
+    readonly lockPaths: readonly string[];
+    readonly hasTrackedFile: (path: string) => boolean;
+    readonly readTrackedFile: (path: string) => Promise<string | undefined>;
+  }) => Promise<{
+    readonly command: string;
+    readonly read: (output: unknown) => Promise<ResolvedDependencyGraph>;
+  }>;
 }
 
 export interface LanguageCacheSeed {
@@ -122,15 +146,19 @@ export interface LanguageCacheSeed {
   readonly stripPaths?: readonly string[];
 }
 
-export interface LanguagePolicyPatterns {
-  /** Regex patterns detecting unimplemented/placeholder stubs in target code. */
-  readonly stubPatterns?: readonly string[];
-  /** Regex patterns detecting FFI or native library bindings in target code. */
-  readonly ffiPatterns?: readonly string[];
-  /** Regex patterns matching source symbol names/signatures for concurrency and unsafe-code scoring. */
-  readonly sourceConcurrencyPatterns?: readonly string[];
-  /** Manifest section/element key inspected when scanning for prohibited dependencies. */
-  readonly prohibitedDepsManifestKey?: string;
+export interface SourceDirectiveFinding {
+  readonly id: string;
+  readonly path: string;
+  readonly line?: number;
+  readonly message: string;
+}
+
+export interface SourceDirectiveAnalyzer {
+  readonly id: string;
+  check(
+    files: readonly { readonly path: string; readonly mode: string; readonly oid: string }[],
+    readBlob: (oid: string) => Promise<Uint8Array>,
+  ): Promise<{ readonly coveredPaths: readonly string[]; readonly findings: readonly SourceDirectiveFinding[] }>;
 }
 
 export interface ScaffoldOptions {
@@ -342,16 +370,11 @@ export interface LanguagePackMetadata {
   readonly sharedDefinitionSuffixes?: readonly string[];
   readonly buildProfileDirective?: RegExp;
   readonly defaultSourceExcludes?: readonly string[];
-  readonly apiSyntax?: LanguageApiSyntax;
-  /** Recognize a declared symbol from one line of changed code or Git hunk context. */
-  readonly extractDeclarationSymbol?: (line: string) => string | undefined;
-  readonly riskSyntax?: LanguageRiskSyntax;
   readonly manifestFormats?: readonly LanguageManifestFormat[];
   readonly testOutputs?: readonly LanguageTestOutput[];
-  readonly testPathPatterns?: readonly RegExp[];
-  readonly lintSuppression?: RegExp;
-  readonly pureModuleDeclaration?: RegExp;
-  readonly moduleReferencePattern?: (escapedStem: string) => RegExp;
+  readonly defaultTestRunner?: string;
+  readonly dependencyGraphProvider?: LanguageDependencyGraphProvider;
+  readonly sourceDirectiveAnalyzer?: SourceDirectiveAnalyzer;
   /** Home-relative directories searched after PATH for missing toolchain binaries. */
   readonly toolchainBinDirs?: readonly string[];
   /** Heavy dependency/build/cache directory names excluded from workspace tree snapshots. */
@@ -382,8 +405,6 @@ export interface LanguagePackMetadata {
   readonly defaultCommands?: LanguageDefaultCommands;
   /** Toolchain build-cache seed descriptor for copy-on-write worker caches. */
   readonly cacheSeed?: LanguageCacheSeed;
-  /** Declarative regex/manifest patterns used by deterministic Tier 0 policy gates. */
-  readonly policyPatterns?: LanguagePolicyPatterns;
 }
 
 /**
@@ -431,7 +452,6 @@ export interface LanguagePackOverride {
   readonly promptHints?: LanguagePromptHints;
   readonly defaultCommands?: LanguageDefaultCommands;
   readonly cacheSeed?: LanguageCacheSeed;
-  readonly policyPatterns?: LanguagePolicyPatterns;
 }
 
 export type LanguagePackOverrides = Readonly<Record<string, LanguagePackOverride>>;

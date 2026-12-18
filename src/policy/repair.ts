@@ -11,7 +11,7 @@ export interface RepairStrategyInput {
   readonly ownershipHandoff: boolean;
   readonly waveWidth: number;
   readonly clusterCount: number;
-  readonly dominantGlobalBlocker: boolean;
+  readonly hasUnscopedFailure: boolean;
 }
 
 export interface RepairStrategyDecision {
@@ -21,7 +21,7 @@ export interface RepairStrategyDecision {
 
 export function selectWorkspaceRepair(input: RepairStrategyInput): RepairStrategyDecision {
   if (!input.deterministicGatesPassing) return { strategy: 'serial', forceSerial: true };
-  if (input.ownershipHandoff || input.forceSerial || input.dominantGlobalBlocker) {
+  if (input.ownershipHandoff || input.forceSerial || input.hasUnscopedFailure) {
     return { strategy: 'batch', forceSerial: true };
   }
   if (input.waveWidth >= 2 && input.clusterCount >= 2) return { strategy: 'wave', forceSerial: false };

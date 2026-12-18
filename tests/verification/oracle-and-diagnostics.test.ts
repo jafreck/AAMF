@@ -396,9 +396,9 @@ describe('buildDiagnosticPack', () => {
   });
 
   it('deduplicates findings with stable deterministic 12-char IDs and attaches bounded diff excerpts', () => {
-    const id1 = computeFindingId('lint', 'clippy', 'crates/core/src/a.rs', '\u001b[31munused   var\u001b[0m');
-    const id2 = computeFindingId('lint', 'clippy', 'crates/core/src/a.rs', 'unused var');
-    expect(id1).toBe(id2);
+    const identity = { id: 'raw-1', category: 'clippy', filePath: 'crates/core/src/a.rs', line: 12 };
+    const id1 = computeFindingId('lint', identity);
+    expect(id1).not.toBe(computeFindingId('lint', { ...identity, id: 'raw-2' }));
     expect(id1).toMatch(/^[0-9a-f]{12}$/);
 
     const failedGates: GateResult[] = [
@@ -418,11 +418,12 @@ describe('buildDiagnosticPack', () => {
             line: 12,
           },
           {
-            id: 'raw-2',
+            id: 'raw-1',
             severity: 'critical',
             category: 'clippy',
             message: 'unused var',
             filePath: 'crates/core/src/a.rs',
+            line: 12,
           },
         ],
       },

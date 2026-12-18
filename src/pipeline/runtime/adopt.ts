@@ -7,7 +7,6 @@
 
 import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
 import type { Logger } from '../../logging/logger.js';
 import type {
   AuthoredDelta,
@@ -16,13 +15,11 @@ import type {
   SafePointRecord,
 } from '../../spec/index.js';
 import { resolvePolicySpec } from '../../spec/schema.js';
-import {
-  GateRunner,
-  bindGate,
-  stubAndFfiPolicyGate,
-  type AuthoredFileContent,
-} from '../../verification/index.js';
-import { manifestPolicyGates, verificationService } from '../../verification/workspace/gates.js';
+import { GateRunner } from '../../verification/index.js';
+import { manifestPolicyGates, verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
+import { bindResolvedDependencyGate } from '../../verification/resolved-dependencies.js';
+import { bindSourcePolicyGate } from '../../verification/source-policy.js';
+import { verificationProfileId } from '../convergence/helpers.js';
 import { CandidateWorkspace, type WorkspaceGitRepo } from '../../workspace/index.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { withRuntimeSession, type RuntimeResourceOptions } from './session.js';
@@ -120,14 +117,6 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
         const authoredDelta = authoredDeltaFromDiffs(diffs);
 
         const policy = resolvePolicySpec(spec.policy);
-        const changedFiles: AuthoredFileContent[] = [];
-        for (const p of [...authoredDelta.added, ...authoredDelta.modified]) {
-          try {
-            changedFiles.push({ path: p, content: await readFile(join(lease.path, p), 'utf-8') });
-          } catch {
-            // Skip binary/unreadable
-          }
-        }
         const candidate = new CandidateWorkspace(
           resources.gitRepo,
           lease.path,
@@ -137,28 +126,23 @@ export async function executeAdoptOperation(input: ExecuteAdoptInput): Promise<A
         const manifests = await candidate.readManifests(resources.ctx.languagePack);
         const frozenPlan = resources.ledger.getActivePlan();
         const workspacePackageNames = frozenPlan?.units.map((unit) => unit.packageName ?? unit.id);
+        const profileId = verificationProfileId(spec);
+        const workspace = verificationService(resources.ctx).workspace(lease, adoptedTree, 'adopt', lease.env, {
+          waiverScope: 'adopt',
+          tiers: { build: 1, lint: 2, test: 2 },
+        });
+        const commands = workspace.map((step) => step.command);
 
         const steps = [
           ...manifestPolicyGates(resources.ctx, adoptedTree, manifests, workspacePackageNames),
-          bindGate(
-            stubAndFfiPolicyGate,
-            {
-              treeOid: adoptedTree,
-              files: changedFiles,
-              languagePack: resources.ctx.languagePack,
-              policy,
-            },
-            { gateKind: 'static' },
-          ),
-          ...verificationService(resources.ctx).workspace(lease, adoptedTree, 'adopt', lease.env, {
-            waiverScope: 'adopt',
-            tiers: { build: 1, lint: 2, test: 2 },
-          }),
+          bindSourcePolicyGate({ ...resources.ctx, frozenPlan }, lease, adoptedTree, { profileId, commands }),
+          ...bindResolvedDependencyGate({ ctx: resources.ctx, treeOid: adoptedTree, profileId, worktreePath: lease.path, env: lease.env, commands }),
+          ...workspace,
         ];
 
-        const runner = new GateRunner({ waivers: policy.waivers });
+        const runner = new GateRunner({ waivers: policy.waivers, assertTreeUnchanged: workspaceTreeGuard(resources.ctx, lease, adoptedTree) });
         const summary = await runRecordedGateExecution(resources.ctx, generation,
-          { stage: null, kind: 'adopt', id: safePointName, treeOid: adoptedTree }, () => runner.runAll(adoptedTree, steps));
+          { stage: null, kind: 'adopt', id: safePointName, treeOid: adoptedTree, profileId }, () => runner.runAll(adoptedTree, steps));
 
         if (!summary.passed) {
           const reasons = summary.failedResults

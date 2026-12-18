@@ -4,7 +4,7 @@ import { generatedLockfileNames } from '../languages/metadata.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import type { GateFinding } from '../spec/contracts.js';
 import type { GitTreeReader } from './git-repo.js';
-import { isPathInsidePrefix } from './paths.js';
+import { isPathInsidePrefix, normalizeGitPath } from './paths.js';
 export const AUTO_GENERATED_LOCKFILES = generatedLockfileNames();
 
 const LOCKFILES = new Set(AUTO_GENERATED_LOCKFILES.map((name) => name.toLowerCase()));
@@ -24,18 +24,10 @@ export interface SnapshotLockfileOptions {
 }
 
 export function targetsLockfile(path: string, options?: SnapshotLockfileOptions): boolean {
-  const lock = path.replaceAll('\\', '/').toLowerCase();
-  const base = posix.basename(lock);
-  const basenameTargeted = !lock.includes('/') || Boolean(options?.ownedPaths?.length);
-  const matches = (raw: string) => {
-    const norm = raw.replaceAll('\\', '/').replace(/^\.\//, '').toLowerCase();
-    return norm === lock || (basenameTargeted && norm === base);
-  };
+  const matches = (raw: string) => normalizeGitPath(raw) === path;
   if (options?.ownedPaths && !options.ownedPaths.some((p) => isPathInsidePrefix(path, p))) return false;
   return Boolean(options?.expectedPaths?.some(matches) || options?.findings?.some((f) =>
     (f.filePath && matches(f.filePath)) || f.repairPaths?.some(matches)
-    || f.id.toLowerCase().includes(lock) || f.message.toLowerCase().includes(lock)
-    || (basenameTargeted && (f.id.toLowerCase().includes(base) || f.message.toLowerCase().includes(base))),
   ));
 }
 

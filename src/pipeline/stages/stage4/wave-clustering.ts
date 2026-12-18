@@ -31,7 +31,6 @@ import {
 } from '../../../workspace/paths.js';
 
 export const MIN_PARALLEL_WAVE_ITEMS = 4;
-export const DOMINANT_BLOCKER_THRESHOLD = 0.6;
 export const MAX_ITEMS_PER_CLUSTER_PROMPT = 30;
 export const MAX_FINDINGS_PER_CLUSTER_PROMPT = 30;
 
@@ -54,13 +53,6 @@ export interface Stage4FailureCluster {
   readonly summary: string;
 }
 
-export interface DominantBlockerInfo {
-  readonly reason: string;
-  readonly count: number;
-  readonly totalReasoned: number;
-  readonly ratio: number;
-}
-
 export interface Stage4FailurePartition {
   readonly totalItems: number;
   readonly families: readonly Stage4FailureFamilyGroup[];
@@ -70,8 +62,7 @@ export interface Stage4FailurePartition {
     | 'too-few-items'
     | 'too-few-families'
     | 'overlapping-repair-footprints'
-    | 'dominant-global-blocker';
-  readonly dominantBlocker?: DominantBlockerInfo;
+    | 'unscoped-finding';
 }
 
 export interface PartitionStage4FailureClustersInput {
@@ -131,13 +122,6 @@ export function formatStage4FailureSummaryMarkdown(
     `- Distinct failure families: ${partition.families.length}`,
   ];
 
-  if (partition.dominantBlocker) {
-    const pct = Math.round(partition.dominantBlocker.ratio * 100);
-    lines.push(
-      `- Dominant global blocker detected (${partition.dominantBlocker.count}/${partition.dominantBlocker.totalReasoned}, ${pct}%): \`${partition.dominantBlocker.reason}\``,
-    );
-  }
-
   if (partition.families.length > 0) {
     lines.push('', '## Failures by Family', '');
     for (const fam of partition.families) {
@@ -177,7 +161,6 @@ export function buildStage4FailureManifestJson(
       })),
     totalItems: partition.totalItems,
     ...(partition.fallbackReason ? { fallbackReason: partition.fallbackReason } : {}),
-    ...(partition.dominantBlocker ? { dominantBlocker: partition.dominantBlocker } : {}),
     families: partition.families,
     clusters: partition.clusters.map((c) => ({
       clusterId: c.clusterId,

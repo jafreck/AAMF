@@ -619,7 +619,7 @@ export function buildStage4ConvergenceLoop(deps: Stage4ConvergenceLoopDeps): Flo
               ownershipHandoff: hasActiveOwnershipHandoff,
               waveWidth: effectiveWaveWidth,
               clusterCount: failurePartition.clusters.length,
-              dominantGlobalBlocker: failurePartition.fallbackReason === 'dominant-global-blocker',
+              hasUnscopedFailure: failurePartition.fallbackReason === 'unscoped-finding',
             });
             const ownershipHandoffSection = hasActiveOwnershipHandoff
               ? formatPendingOwnershipHandoffSection(

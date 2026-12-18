@@ -14,7 +14,7 @@ You are the **Implementer**. In a single focused session, you implement the assi
 
 1. **Implement Full Behavioral Parity**: Implement all assigned source symbols cleanly inside your writable scope (`unit.targetPath/**` on stateful unit branches, or assigned `ownedPaths` in wide-unit leaf mode).
    - Preserve edge-case semantics, numeric precision, error handling, state transitions, and active build-profile behavior.
-   - Honor `charter.md`, `patterns.md`, and live compiled upstream APIs without breaking public contracts.
+   - Honor `charter.md`, `patterns.md`, and upstream contracts. Target context is a bounded selection from the stated Git tree, not a complete list of available APIs.
    - Leave zero unimplemented stubs or TODOs outside explicitly tracked intra-unit cycle stubs.
    - Respect SCIP declaration/definition provenance: an assigned declaration with an out-of-line definition in another task requires a target declaration/export, not a duplicate implementation of that other task's body.
 2. **Write Focused Unit Tests in the Same Session**: Author deterministic unit tests covering normal paths, boundary values, error cases, and regression scenarios from your acceptance criteria.
@@ -28,7 +28,7 @@ You are the **Implementer**. In a single focused session, you implement the assi
    - Concurrency, reentrancy, lock scope (never holding locks across external callbacks), and unsafe invariants are sound.
    - Tests genuinely execute normal, boundary, and error paths (never tautological or uninvoked assertions).
    - When execution is available, run targeted build, unit-test, and linter checks for your unit and fix all warnings/failures before finishing.
-5. **Report Discharged Placeholders**: List every placeholder symbol you replaced in `dischargedPlaceholders`, along with `implementedFiles`, `testFiles`, and `outputFiles`.
+5. **Report Replaced Placeholders**: List any placeholder obligation IDs you believe you implemented in `dischargedPlaceholders`, along with `implementedFiles`, `testFiles`, and `outputFiles`. An implementer claim is not a discharge witness.
 
 ## Constraints
 

@@ -6,12 +6,13 @@
 
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { parseTestOutput } from '../languages/test-output.js';
+import { prepareTestEvidence } from '../languages/test-output.js';
 import type { LanguagePackMetadata } from '../languages/types.js';
 import type { GateFinding, GateResult, GateTier, SandboxExecutor, VerificationGate } from '../spec/contracts.js';
 import type { OperatorWaiver } from '../spec/schema.js';
+import { readStructuredGateFindings } from './structured-findings.js';
 
-export type VerificationGateKind = 'static' | 'build' | 'lint' | 'test' | 'semantic-audit' | 'oracle' | 'contract-witness';
+export type VerificationGateKind = 'static' | 'build' | 'lint' | 'test' | 'semantic-audit' | 'oracle' | 'contract-witness' | 'resolved-dependencies';
 
 export interface PositiveEvidencePolicy {
   readonly expectedTreeOid: string;
@@ -56,10 +57,18 @@ export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvid
   if (result.passed && kind === 'test' && !hasZeroTestWaiver(policy.waivers, result.gateName, policy.waiverScope, policy.waiverScopes)) {
     const discovered = ev['testsDiscovered'];
     const passed = ev['testsPassed'];
-    if (typeof discovered !== 'number' || !Number.isFinite(discovered) || discovered <= 0) {
+    const reportStatus = ev['testEvidenceStatus'];
+    if (reportStatus !== undefined && reportStatus !== 'verified') {
+      const status = typeof reportStatus === 'string' ? reportStatus : 'invalid';
+      const runner = typeof ev['testRunner'] === 'string' ? ev['testRunner'] : 'unsupported';
+      const instructions = typeof ev['testEvidenceInstructions'] === 'string' ? ev['testEvidenceInstructions']
+        : 'Configure a matching target.commands.testRunner or unitTestRunner and emit its report.';
+      added.push({ id: `positive-evidence:test-report:${result.gateName}`, severity: 'critical', category: 'test-report-unavailable', message: `Executable test gate '${result.gateName}' has ${status} structured evidence for runner '${runner}'. ${instructions}` });
+    }
+    if (typeof discovered !== 'number' || !Number.isSafeInteger(discovered) || discovered <= 0) {
       added.push({ id: `positive-evidence:zero-tests-discovered:${result.gateName}`, severity: 'critical', category: 'zero-tests-discovered', message: `Executable test gate '${result.gateName}' claimed pass with testsDiscovered=${String(discovered)}` });
     }
-    if (typeof passed !== 'number' || !Number.isFinite(passed) || passed <= 0) {
+    if (typeof passed !== 'number' || !Number.isSafeInteger(passed) || passed <= 0 || (typeof discovered === 'number' && passed > discovered)) {
       added.push({ id: `positive-evidence:zero-tests-passed:${result.gateName}`, severity: 'critical', category: 'zero-tests-passed', message: `Executable test gate '${result.gateName}' claimed pass with testsPassed=${String(passed)}` });
     }
   }
@@ -78,10 +87,7 @@ export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvid
       const missing = policy.expectedCheckedFiles
         .map(norm)
         .filter(
-          (exp) =>
-            !checked.some(
-              (c) => c === exp || c.endsWith(`/${exp}`) || exp.endsWith(`/${c}`),
-            ),
+          (exp) => !checked.includes(exp),
         );
       if (missing.length > 0) {
         added.push({
@@ -198,8 +204,6 @@ export class GateRunner {
   }
 }
 
-export { parseTestCounts, type ParsedTestCounts } from '../languages/test-output.js';
-
 // ─── Command-Based Executable Gate & Contract Witness Gate ───────────────────
 
 export interface CommandGateConfig {
@@ -215,18 +219,7 @@ export interface CommandGateConfig {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly testRunner?: string;
-  readonly languagePack?: Pick<LanguagePackMetadata, 'testOutputs'>;
-}
-
-export function extractDiagnosticPaths(stdout: string, stderr: string): string[] {
-  const paths = new Set<string>();
-  for (const text of [stderr, stdout]) {
-    for (const line of text.split(/\r?\n/)) {
-      const match = /(?:-->\s*|(?:^|\s)(?:at\s+)?)([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_+-]+):\d+(?::\d+)?/.exec(line);
-      if (match?.[1]) paths.add(match[1]!.replaceAll('\\', '/').replace(/^\.\//, ''));
-    }
-  }
-  return [...paths].sort();
+  readonly languagePack?: Pick<LanguagePackMetadata, 'testOutputs' | 'defaultTestRunner'>;
 }
 
 export interface CommandGateInput {
@@ -248,37 +241,42 @@ export function createCommandGate(config: CommandGateConfig): VerificationGate<C
     name: config.name,
     tier: config.tier,
     async run(input: CommandGateInput): Promise<GateResult> {
-      const res = await config.sandbox.exec({
-        command: config.command,
-        shell: true,
-        cwd: config.cwd,
-        profile: 'offline-verify',
-        env: config.env,
-        writableRoots: config.writableRoots,
-        readableRoots: config.readableRoots,
-        timeoutMs: config.timeoutMs,
-        signal: config.signal,
-      });
+      const report = config.kind === 'test'
+        ? await prepareTestEvidence(config.cwd, config.command, config.testRunner, config.languagePack)
+        : undefined;
+      const command = report?.command ?? config.command;
+      try {
+        const res = await config.sandbox.exec({
+          command,
+          shell: true,
+          cwd: config.cwd,
+          profile: 'offline-verify',
+          env: report ? { ...config.env, ...report.env } : config.env,
+          writableRoots: config.writableRoots,
+          readableRoots: config.readableRoots,
+          timeoutMs: config.timeoutMs,
+          signal: config.signal,
+        });
 
-      const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled;
-      const findings: GateFinding[] = ok ? [] : [{
-        id: `${config.name}:command-failed`,
-        severity: 'critical',
-        category: `${config.kind}-failure`,
-        message: `${res.timedOut ? `${config.kind} timed out (${res.durationMs}ms)` : res.cancelled ? `${config.kind} cancelled` : `${config.kind} exited ${res.exitCode}`}: ${buildExcerpt(res.stdout, res.stderr)}`,
-      }];
+        const finished = !res.timedOut && !res.cancelled && !res.signal;
+        const ok = res.exitCode === 0 && finished;
+        const findings = finished ? readStructuredGateFindings(res.stdout, 'AAMF_GATE_FINDINGS_V1', config.name) : [];
+        const opaqueFailure = finished && !ok && !findings.some((f) => f.severity !== 'minor');
+        if (!finished || opaqueFailure) findings.push({
+          id: `${config.name}:command-failed`, severity: 'critical', category: `${config.kind}-failure`,
+          message: `${res.timedOut ? `${config.kind} timed out (${res.durationMs}ms)` : res.cancelled ? `${config.kind} cancelled` : `${config.kind} exited ${res.exitCode}`}: ${buildExcerpt(res.stdout, res.stderr)}`,
+        });
 
-      const evidence: Record<string, unknown> = { gateKind: config.kind, effectiveCommand: config.command, exitCode: res.exitCode, timedOut: res.timedOut, stdout: res.stdout, stderr: res.stderr };
-      const diagnosticPaths = extractDiagnosticPaths(res.stdout, res.stderr);
-      if (diagnosticPaths.length > 0) evidence['diagnosticPaths'] = diagnosticPaths;
-      if (diagnosticPaths.length > 0 && findings[0]) {
-        findings[0] = { ...findings[0], filePath: diagnosticPaths[0], repairPaths: diagnosticPaths };
+        const tests = await report?.read(res.stdout, finished);
+        if (ok && tests && tests.testsFailed > 0) findings.push({
+          id: `${config.name}:test-report-failed`, severity: 'critical', category: 'test-failure',
+          message: `Structured '${tests.testRunner}' report recorded ${tests.testsFailed} failed test(s) despite a zero exit status`,
+        });
+        const evidence = { gateKind: config.kind, effectiveCommand: command, exitCode: res.exitCode, timedOut: res.timedOut, opaqueFailure, stdout: res.stdout, stderr: res.stderr, ...tests };
+        return { gateName: config.name, tier: config.tier, passed: ok && findings.every((f) => f.severity === 'minor'), treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence };
+      } finally {
+        await report?.cleanup();
       }
-      if (config.kind === 'test') {
-        const { runner, ...results } = parseTestOutput(res.stdout, res.stderr, config.testRunner, config.languagePack);
-        Object.assign(evidence, { testRunner: runner, ...results });
-      }
-      return { gateName: config.name, tier: config.tier, passed: ok, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence };
     },
   };
 }
@@ -332,16 +330,14 @@ export function createContractWitnessGate(config: ContractWitnessGateConfig): Ve
         signal: config.signal,
       });
 
-      const passed = res.exitCode === 0 && !res.timedOut && !res.cancelled;
-      const diagnosticPaths = extractDiagnosticPaths(res.stdout, res.stderr);
-      const findings: GateFinding[] = passed ? [] : [{
-        id: `${gateName}:witness-failed`,
-        severity: 'critical',
-        category: 'contract-witness-failure',
+      const finished = !res.timedOut && !res.cancelled && !res.signal;
+      const findings = finished ? readStructuredGateFindings(res.stdout, 'AAMF_GATE_FINDINGS_V1', gateName) : [];
+      const passed = finished && res.exitCode === 0 && findings.every((f) => f.severity === 'minor');
+      if (!passed && findings.every((f) => f.severity === 'minor')) findings.push({
+        id: `${gateName}:witness-failed`, severity: 'critical', category: 'contract-witness-failure',
         message: `Public boundary witness '${config.boundaryId}' failed (exit ${res.exitCode}): ${buildExcerpt(res.stdout, res.stderr)}`,
-        ...(diagnosticPaths.length > 0 ? { filePath: diagnosticPaths[0], repairPaths: diagnosticPaths } : {}),
-      }];
-      return { gateName, tier, passed, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence: { gateKind: 'contract-witness', boundaryId: config.boundaryId, witnessCommand: config.witnessCommand, exitCode: res.exitCode, timedOut: res.timedOut, checkedContracts: config.contractPaths ?? [], stdout: res.stdout, stderr: res.stderr, ...(diagnosticPaths.length > 0 ? { diagnosticPaths } : {}) } };
+      });
+      return { gateName, tier, passed, treeOid: input.treeOid, durationMs: res.durationMs, findings, evidence: { gateKind: 'contract-witness', boundaryId: config.boundaryId, witnessCommand: config.witnessCommand, exitCode: res.exitCode, timedOut: res.timedOut, checkedContracts: config.contractPaths ?? [], stdout: res.stdout, stderr: res.stderr } };
     },
   };
 }

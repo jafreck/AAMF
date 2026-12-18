@@ -37,8 +37,10 @@ import {
   type GateFinding,
   type RemediationBatch,
 } from '../../../src/spec/index.js';
-import { detectProductionDiffHardRisk, isTestFilePath } from '../../../src/verification/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
+import type { SourcePolicyRequest } from '../../../src/verification/source-policy.js';
+import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 import {
   SIMPLE_TWO_UNITS,
   createStage45Harness,
@@ -215,18 +217,6 @@ describe('Stage 4 & Stage 5 deterministic connected-component partitioning & inv
     expect(sourceSection).toContain('`src/beta.c`');
     expect(sourceSection).toContain('u1 exports alpha');
 
-    expect(isTestFilePath('crates/u1/tests/integration.rs')).toBe(true);
-    expect(isTestFilePath('crates/u1/src/core.rs')).toBe(false);
-    const risk = detectProductionDiffHardRisk(
-      [
-        'diff --git a/crates/u1/src/core.rs b/crates/u1/src/core.rs',
-        '+pub unsafe fn bad() { todo!() }',
-        'diff --git a/crates/u1/tests/t.rs b/crates/u1/tests/t.rs',
-        '+fn helper() { todo!() }',
-      ].join('\n'),
-    );
-    expect(risk.hasConcurrencyUnsafeOrPlatform).toBe(true);
-    expect(risk.productionAddedLineCount).toBe(1);
 
     const spec = parseMigrationSpec({
       projectName: 'shard-serde',
@@ -424,14 +414,13 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     };
     const oracle = async (req: Parameters<NonNullable<Parameters<typeof ws.makeRuntime>[1]>>[0]) => {
       if (req.command !== 'verify-oracle') return undefined;
-      const failures: string[] = [];
+      const failures: GateFinding[] = [];
       for (const unit of ['u1', 'u2']) {
-        const file = await readFile(join(req.cwd, `crates/${unit}/src/impl_${unit}.rs`), 'utf8').catch(() => '');
-        if (!file.includes(`${unit.toUpperCase()}_OK`)) failures.push(`test crates/${unit}/src/impl_${unit}.rs ... FAILED: ${unit} mismatch`);
+        const path = `crates/${unit}/src/impl_${unit}.rs`;
+        const file = await readFile(join(req.cwd, path), 'utf8').catch(() => '');
+        if (!file.includes(`${unit.toUpperCase()}_OK`)) failures.push(oracleFinding(unit, path, `${unit} mismatch`));
       }
-      return failures.length > 0
-        ? { exitCode: 1, stdout: `${failures.join('\n')}\n`, stderr: '', durationMs: 2, timedOut: false }
-        : undefined;
+      return failures.length > 0 ? oracleFailure(failures) : undefined;
     };
     const createGitRepo = harness.fakeWs.runtimeOptions.createGitRepo;
     let interruptedOpId: string | undefined;
@@ -503,7 +492,14 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
         if (text.includes('banned_crate')) rejectedBuilds.push(req.cwd);
         const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf8').catch(() => '');
         if (!lock.includes('reconciled')) {
-          return { exitCode: 1, stdout: '', stderr: 'Cargo.lock needs updating\n', durationMs: 1, timedOut: false };
+          const findings = [{
+            id: 'lockfile-mismatch', severity: 'critical', category: 'build-lockfile',
+            message: 'Cargo.lock needs updating', repairPaths: ['Cargo.lock'],
+          }];
+          return {
+            exitCode: 1, stdout: `AAMF_GATE_FINDINGS_V1 ${JSON.stringify({ findings })}\n`,
+            stderr: '', durationMs: 1, timedOut: false,
+          };
         }
       }
       return undefined;
@@ -555,13 +551,51 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
       },
     }, async (req) => {
       if (req.command === 'verify-oracle' && !(await readFile(join(req.cwd, file), 'utf8')).includes('recovered')) {
-        return { exitCode: 1, stdout: '', stderr: 'same mismatch', durationMs: 1, timedOut: false };
+        return oracleFailure([oracleFinding('persistent-mismatch', file, 'same mismatch')]);
       }
       return undefined;
     });
     await expect(runtime(false).run({ until: 'oracle' })).rejects.toThrow('identical failure signature');
     const resumed = await runtime(true).resume({ until: 'oracle' });
     expect(resumed.stage4?.operatorOraclePassed).toBe(true);
+  });
+
+  it.each([
+    { label: 'missing', stdout: '' },
+    { label: 'invalid', stdout: 'AAMF_ORACLE_FINDINGS_V1 {\n' },
+  ])('keeps oracle failures with a $label report in one serial repair despite path-like log lines', async ({ label, stdout }) => {
+    const ws = await harness.setupWorkspace({
+      label: `oracle-report-${label}`, units: SIMPLE_TWO_UNITS, stage4ParallelWidth: 2, concurrency: 2,
+    });
+    const u1Path = 'crates/u1/src/impl_u1.rs';
+    const u2Path = 'crates/u2/src/impl_u2.rs';
+    let repairs = 0;
+    const result = await ws.makeRuntime({
+      resolver: async (req) => {
+        expect(req.prompt).not.toContain('Stage 4 Parallel Wave Assignment');
+        repairs += 1;
+        await writeTargetFile(req.cwd, u1Path, 'pub fn run_u1() -> i32 { /* FIXED */ 1 }\n');
+        await writeTargetFile(req.cwd, u2Path, 'pub fn run_u2() -> i32 { /* FIXED */ 2 }\n');
+        return makeResolverOk('Repaired both oracle failures');
+      },
+    }, async (req) => {
+      if (req.command !== 'verify-oracle') return undefined;
+      const fixed = await Promise.all([u1Path, u2Path].map(async (path) =>
+        (await readFile(join(req.cwd, path), 'utf8')).includes('FIXED')));
+      if (fixed.every(Boolean)) return undefined;
+      return {
+        exitCode: 1, stdout,
+        stderr: [
+          `[ORACLE FAIL] ${u1Path}:1: alpha mismatch 1`,
+          `[ORACLE FAIL] ${u1Path}:2: alpha mismatch 2`,
+          `[ORACLE FAIL] ${u2Path}:1: beta mismatch 1`,
+          `[ORACLE FAIL] ${u2Path}:2: beta mismatch 2`,
+        ].join('\n'),
+        durationMs: 1, timedOut: false,
+      };
+    }).run({ until: 'oracle' });
+    expect(result.stage4?.operatorOraclePassed).toBe(true);
+    expect(repairs).toBe(1);
   });
 
   it('executes connected-component WPs concurrently in warm CoW worktrees with zero architect calls, discards failing WP after retries, and preserves targeted Cargo.lock repairs', async () => {
@@ -861,6 +895,16 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     let resolverAttempts = 0;
     let sawProhibitedDepRetry = false;
     const ac = new AbortController();
+    const oracle = async (req: { command: string; cwd: string }) => {
+      if (req.command !== 'verify-oracle') return undefined;
+      const findings: GateFinding[] = [];
+      for (const unit of ['u1', 'u2']) {
+        const path = `crates/${unit}/src/impl_${unit}.rs`;
+        const file = await readFile(join(req.cwd, path), 'utf8').catch(() => '');
+        if (!file.includes(`${unit.toUpperCase()}_ORACLE_OK`)) findings.push(oracleFinding(unit, path, `${unit} mismatch`));
+      }
+      return findings.length > 0 ? oracleFailure(findings) : undefined;
+    };
 
     await expect(
       ws
@@ -900,19 +944,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
               throw new Error('simulated crash mid Stage 4 batch');
             },
           },
-          async (req) => {
-            if (req.command === 'verify-oracle') {
-              const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-              const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-              const errs: string[] = [];
-              if (!u1.includes('U1_ORACLE_OK')) errs.push('test crates/u1/src/impl_u1.rs ... FAILED');
-              if (!u2.includes('U2_ORACLE_OK')) errs.push('test crates/u2/src/impl_u2.rs ... FAILED');
-              if (errs.length > 0) {
-                return { exitCode: 1, stdout: `${errs.join('\n')}\n`, stderr: '', durationMs: 2, timedOut: false };
-              }
-            }
-            return undefined;
-          },
+          oracle,
         )
         .run({ until: 'oracle', signal: ac.signal }),
     ).rejects.toThrow();
@@ -942,16 +974,7 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
             return makeResolverOk('Fixed u2 on Stage 4 resume');
           },
         },
-        async (req) => {
-          if (req.command === 'verify-oracle') {
-            const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-            const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-            if (!u1.includes('U1_ORACLE_OK') || !u2.includes('U2_ORACLE_OK')) {
-              return { exitCode: 1, stdout: 'oracle mismatch\n', stderr: '', durationMs: 2, timedOut: false };
-            }
-          }
-          return undefined;
-        },
+        oracle,
       )
       .resume({ until: 'oracle' });
 
@@ -959,15 +982,43 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
     expect(resumed.stage5).toBeUndefined();
   });
 
+  it.each(['unit', 'workspace'] as const)('records unavailable %s evidence without launching a repair agent', async (scope) => {
+    const analyzer = 'fixture-source-policy-control';
+    const ws = await harness.setupWorkspace({
+      label: `unavailable-source-policy-${scope}`,
+      policy: { sourcePolicyCommand: analyzer },
+    });
+    const resolver = vi.fn(async () => makeResolverOk('unexpected code repair'));
+    const runtime = ws.makeRuntime({ resolver }, async (request) => {
+      if (request.command !== analyzer) return undefined;
+      const body = JSON.parse(request.stdin!) as SourcePolicyRequest;
+      if (body.scope.kind !== scope) return replaySourcePolicy({ ...request, command: replaySourcePolicyCommand });
+      return { exitCode: 0, stdout: 'No problems found', stderr: '', durationMs: 1, timedOut: false };
+    });
+    await expect(runtime.run({ until: scope === 'unit' ? 'unit:core' : 'oracle' }))
+      .rejects.toThrow(scope === 'unit' ? 'blocked on deterministic gate failure' : 'Certification could not verify required evidence');
+    expect(resolver).not.toHaveBeenCalled();
+    const ledger = new RunLedger(join(ws.stateDir, 'run.db'), { readOnly: true });
+    try {
+      expect(ledger.listGateResults().filter((gate) => gate.gateName === 'source-policy' && !gate.passed))
+        .toEqual([expect.objectContaining({ findings: [expect.objectContaining({ category: 'source-policy-unavailable' })] })]);
+      expect(ledger.getSafePoint('oracle')).toBeUndefined();
+    } finally {
+      ledger.close();
+    }
+  });
+
   it.each(['crates/core/src/impl_core.rs', 'Cargo.lock'])('does not certify a lease whose build modifies %s', async (path) => {
     const label = `verify-drift-${path === 'Cargo.lock' ? 'lock' : 'source'}`;
     const ws = await harness.setupWorkspace({ label });
+    let mutated = false;
     let laterVerificationRan = false;
     const result = ws.makeRuntime({}, async (req) => {
       if (req.cwd.includes('stage4-oracle-')) {
         if (req.command === 'mock-build') {
           await writeTargetFile(req.cwd, path, '// modified during verification\n');
-        } else {
+          mutated = true;
+        } else if (mutated) {
           laterVerificationRan = true;
         }
       }
@@ -1102,11 +1153,10 @@ describe('Stage 4 & Stage 5 deterministic parallel CoW remediation & merge-resol
             const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf8').catch(() => '');
             const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf8').catch(() => '');
             const lock = await readFile(join(req.cwd, 'Cargo.lock'), 'utf8').catch(() => '');
-            if (u1.includes('U1_LOCK_FIX') && u2.includes('U2_MERGE_FIX') && !lock.includes('LOCK_MERGED')) {
-              return { exitCode: 1, stdout: '', stderr: 'error: Cargo.lock needs to be updated for combined workspace\n', durationMs: 1, timedOut: false };
-            }
-            if (u1.includes('U1_LOCK_FIX') && !u2.includes('U2_MERGE_FIX') && !lock.includes('LOCK_U1')) {
-              return { exitCode: 1, stdout: '', stderr: 'error: Cargo.lock needs to be updated (--locked)\n', durationMs: 1, timedOut: false };
+            const required = u2.includes('U2_MERGE_FIX') ? 'LOCK_MERGED' : 'LOCK_U1';
+            if (u1.includes('U1_LOCK_FIX') && !lock.includes(required)) {
+              const findings = [{ id: 'lock', severity: 'critical', category: 'lockfile', message: 'Cargo.lock needs updating', repairPaths: ['Cargo.lock'] }];
+              return { exitCode: 1, stdout: `AAMF_GATE_FINDINGS_V1 ${JSON.stringify({ findings })}`, stderr: '', durationMs: 1, timedOut: false };
             }
           }
           return undefined;

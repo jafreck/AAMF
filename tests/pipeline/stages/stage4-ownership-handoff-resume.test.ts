@@ -3,10 +3,13 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
-import { parseMigrationSpec, type CompilationUnitSpec } from '../../../src/spec/index.js';
+import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding } from '../../../src/spec/index.js';
+import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
 import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-ownership-handoff-resume');
+const compilerImpl = 'crates/compiler/src/impl_compiler.rs';
+const engineImpl = 'crates/engine/src/impl_engine.rs';
 
 afterAll(async () => {
   await cleanup();
@@ -142,21 +145,26 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       if (req.command === 'verify-oracle') {
         const comp = await readFile(join(req.cwd, 'crates/compiler/src/impl_compiler.rs'), 'utf-8').catch(() => '');
         const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
-        const lines: string[] = [];
+        const findings: GateFinding[] = [];
         if (!comp.includes('COMPILER_LOCAL_FIXED')) {
-          lines.push('  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:1 (err=1): compiler local bug');
+          findings.push({
+            ...oracleFinding('compiler-local', compilerImpl, 'compiler local bug'), filePath: compilerImpl, line: 1,
+          });
         }
         if (!eng.includes('ENGINE_PRAGMA_HOST_FIXED')) {
-          lines.push('  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:2 (err=1): PRAGMA hook falls through to default in engine live host');
+          findings.push({
+            ...oracleFinding('compiler-pragma', compilerImpl, 'PRAGMA hook falls through to default in engine live host'),
+            filePath: compilerImpl, line: 2,
+          });
         }
         if (!eng.includes('ENGINE_SIBLING_FIXED')) {
-          lines.push(
-            '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:1 (err=1): engine sibling bug 1',
-            '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:2 (err=1): engine sibling bug 2',
+          findings.push(
+            oracleFinding('engine-1', engineImpl, 'engine sibling bug 1'),
+            oracleFinding('engine-2', engineImpl, 'engine sibling bug 2'),
           );
         }
-        if (lines.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+        if (findings.length > 0) {
+          return oracleFailure(findings);
         }
         return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
       }
@@ -226,27 +234,27 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
     const oracleExec = async (req: { command: string; cwd: string }) => {
       if (req.command !== 'verify-oracle') return undefined;
       const eng = await readFile(join(req.cwd, 'crates/engine/src/impl_engine.rs'), 'utf-8').catch(() => '');
-      const lines: string[] = [];
+      const findings: GateFinding[] = [];
       if (!eng.includes('ENGINE_PRAGMA_HOST_FIXED')) {
-        lines.push(
-          '  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:10 (err=1): PRAGMA 1 missing on engine live host',
-          '  [ORACLE FAIL] crates/compiler/src/impl_compiler.rs:20 (err=1): PRAGMA 2 missing on engine live host',
+        findings.push(
+          { ...oracleFinding('compiler-pragma-1', compilerImpl, 'PRAGMA 1 missing on engine live host'), filePath: compilerImpl, line: 10 },
+          { ...oracleFinding('compiler-pragma-2', compilerImpl, 'PRAGMA 2 missing on engine live host'), filePath: compilerImpl, line: 20 },
         );
       }
       if (!eng.includes('ENGINE_SIBLING_FIXED')) {
-        lines.push(
-          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:10 (err=1): engine bug 1',
-          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:20 (err=1): engine bug 2',
+        findings.push(
+          oracleFinding('engine-1', engineImpl, 'engine bug 1'),
+          oracleFinding('engine-2', engineImpl, 'engine bug 2'),
         );
       }
       if (!eng.includes('ENGINE_FOLLOWUP_2')) {
-        lines.push(
-          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:30 (err=1): engine remaining bug 3',
-          '  [ORACLE FAIL] crates/engine/src/impl_engine.rs:40 (err=1): engine remaining bug 4',
+        findings.push(
+          oracleFinding('engine-3', engineImpl, 'engine remaining bug 3'),
+          oracleFinding('engine-4', engineImpl, 'engine remaining bug 4'),
         );
       }
-      if (lines.length > 0) {
-        return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+      if (findings.length > 0) {
+        return oracleFailure(findings);
       }
       return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
     };
@@ -319,9 +327,9 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       const saved = ledgerMid.loadStage4PendingHandoff(0, 'oracle');
       expect(saved).toBeDefined();
       expect(saved!.blockedFindings).toHaveLength(2);
-      expect(saved!.blockedFindings.map((finding) => finding.findingId)).toEqual([
+      expect(saved!.blockedFindings.map((finding) => finding.subject)).toEqual(expect.arrayContaining([
         'crates/compiler/src/impl_compiler.rs:10', 'crates/compiler/src/impl_compiler.rs:20',
-      ]);
+      ]));
       expect(saved!.blockedFindings[0]?.requiredPaths).toEqual(['crates/engine/src/impl_engine.rs']);
     } finally {
       ledgerMid.close();
@@ -425,7 +433,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
           return { json: { status: 'failed', summary: 'unexpected serial', resolvedFindingIds: [], unresolvedFindingIds: [], modifiedFiles: [] } };
         }
         waveWorkerCalls += 1;
-        if (req.prompt.includes('`alpha`')) {
+        if (req.prompt.includes('`unit:u1`')) {
           const cur = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
           const next = cur.includes('ALPHA_PART1') ? '// ALPHA_PART1 ALPHA_PART2\npub fn run_u1() -> i32 { 1 }\n' : '// ALPHA_PART1\npub fn run_u1() -> i32 { 1 }\n';
           await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', next);
@@ -434,7 +442,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
               status: 'completed',
               summary: cur.includes('ALPHA_PART1') ? 'Finished alpha' : 'Fixed first half of alpha; remaining work is local',
               resolvedFindingIds: [],
-              unresolvedFindingIds: cur.includes('ALPHA_PART1') ? [] : ['alpha2.test', 'alpha3.test'],
+              unresolvedFindingIds: cur.includes('ALPHA_PART1') ? [] : ['oracle-verify:verify:alpha2', 'oracle-verify:verify:alpha3'],
               modifiedFiles: ['crates/u1/src/impl_u1.rs'],
             },
           };
@@ -447,7 +455,7 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
             status: 'completed',
             summary: cur.includes('BETA_PART1') ? 'Finished beta' : 'Fixed first half of beta; remaining work is local',
             resolvedFindingIds: [],
-            unresolvedFindingIds: cur.includes('BETA_PART1') ? [] : ['beta2.test', 'beta3.test'],
+            unresolvedFindingIds: cur.includes('BETA_PART1') ? [] : ['oracle-verify:verify:beta2', 'oracle-verify:verify:beta3'],
             modifiedFiles: ['crates/u2/src/impl_u2.rs'],
           },
         };
@@ -458,13 +466,23 @@ describe('Stage 4: Ownership-Blocked Serial Follow-Up & Resume Handoff Persisten
       if (req.command === 'verify-oracle') {
         const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
         const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const lines: string[] = [];
-        if (!u1.includes('ALPHA_PART1')) lines.push('  [TCL FAIL] alpha1.test: a1');
-        if (!u1.includes('ALPHA_PART2')) lines.push('  [TCL FAIL] alpha2.test: a2', '  [TCL FAIL] alpha3.test: a3');
-        if (!u2.includes('BETA_PART1')) lines.push('  [TCL FAIL] beta1.test: b1');
-        if (!u2.includes('BETA_PART2')) lines.push('  [TCL FAIL] beta2.test: b2', '  [TCL FAIL] beta3.test: b3');
-        if (lines.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+        const findings: GateFinding[] = [];
+        if (!u1.includes('ALPHA_PART1')) findings.push(oracleFinding('alpha1', 'crates/u1/src/impl_u1.rs', 'a1'));
+        if (!u1.includes('ALPHA_PART2')) {
+          findings.push(
+            oracleFinding('alpha2', 'crates/u1/src/impl_u1.rs', 'a2'),
+            oracleFinding('alpha3', 'crates/u1/src/impl_u1.rs', 'a3'),
+          );
+        }
+        if (!u2.includes('BETA_PART1')) findings.push(oracleFinding('beta1', 'crates/u2/src/impl_u2.rs', 'b1'));
+        if (!u2.includes('BETA_PART2')) {
+          findings.push(
+            oracleFinding('beta2', 'crates/u2/src/impl_u2.rs', 'b2'),
+            oracleFinding('beta3', 'crates/u2/src/impl_u2.rs', 'b3'),
+          );
+        }
+        if (findings.length > 0) {
+          return oracleFailure(findings);
         }
         return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
       }

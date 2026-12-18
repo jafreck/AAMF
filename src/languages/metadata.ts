@@ -19,7 +19,6 @@ import type {
   LanguagePackMetadata,
   LanguagePackOverride,
   LanguagePackOverrides,
-  LanguagePolicyPatterns,
   LanguagePromptHints,
 } from './types.js';
 import { SYSTEMS_LANGUAGE_PACKS } from './packs/systems.js';
@@ -168,16 +167,6 @@ function mergeDefaultCommands(
   };
 }
 
-function mergePolicyPatterns(
-  base: LanguagePolicyPatterns | undefined,
-  override: LanguagePolicyPatterns | undefined,
-): LanguagePolicyPatterns | undefined {
-  if (!base && !override) return undefined;
-  return {
-    ...(base ?? {}),
-    ...(override ?? {}),
-  };
-}
 
 function mergeCacheSeed(
   base: LanguageCacheSeed | undefined,
@@ -271,7 +260,6 @@ export function resolveLanguageMetadata(
     promptHints: mergePromptHints(base.promptHints, override.promptHints),
     defaultCommands: mergeDefaultCommands(base.defaultCommands, override.defaultCommands),
     cacheSeed: mergeCacheSeed(base.cacheSeed, override.cacheSeed),
-    policyPatterns: mergePolicyPatterns(base.policyPatterns, override.policyPatterns),
   };
 }
 

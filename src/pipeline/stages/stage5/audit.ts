@@ -554,7 +554,6 @@ export async function runShardedCrossUnitAudit(input: RunShardedCrossUnitAuditIn
           pass2ChangedFiles,
           auditState.allUnitTargetPaths,
           state.lastCheckedFiles,
-          ctx.languagePack,
         );
         return { shard, state, active: !state.lastPassed || invalidated };
       }
@@ -562,7 +561,7 @@ export async function runShardedCrossUnitAudit(input: RunShardedCrossUnitAuditIn
       const active =
         state.discoveryPassesRun === 0
         || !state.lastPassed
-        || didChangesInvalidateShard(shard, changedFiles, auditState.allUnitTargetPaths, state.lastCheckedFiles, ctx.languagePack);
+        || didChangesInvalidateShard(shard, changedFiles, auditState.allUnitTargetPaths, state.lastCheckedFiles);
       return { shard, state, active };
     }),
   );

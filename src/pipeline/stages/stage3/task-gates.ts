@@ -17,7 +17,6 @@ import {
   bindGate,
   buildDiagnosticPack,
   recordGateResultsToLedger,
-  stubAndFfiPolicyGate,
   symbolCoverageGate,
   type BoundGateStep,
 } from '../../../verification/index.js';
@@ -26,7 +25,7 @@ import { prepareVerificationTree } from '../../../verification/workspace/prepare
 import { CandidateWorkspace, type TreeDiffEntry, type TreeEntry } from '../../../workspace/index.js';
 import { authoredDeltaFromDiffs, overlayScopedDelta } from '../../../workspace/paths.js';
 import { bestEffortObservability, requireWorkspaceRestore } from '../../../util/error-policy.js';
-import { candidateTextReadOptions, withCandidateVerificationTree } from './shared.js';
+import { withCandidateVerificationTree } from './shared.js';
 import type { RunTaskOnBranchInput, TaskAttemptState, TaskSourceContext } from './task-context.js';
 import {
   diagnosticPaths,
@@ -40,7 +39,6 @@ export interface PreparedTaskCandidate {
   readonly candidateTreeOid: TreeOid;
   readonly diffs: readonly TreeDiffEntry[];
   readonly authoredDelta: AuthoredDelta;
-  readonly changedFiles: readonly { readonly path: string; readonly content: string }[];
   readonly candidateEntries?: ReadonlyMap<string, TreeEntry>;
   readonly effectiveWiringDelta?: DeclarativeWiringDelta;
   manifests: Awaited<ReturnType<CandidateWorkspace['readManifests']>>;
@@ -100,11 +98,6 @@ export async function snapshotAndValidateTaskCandidate(
   }
 
   const authoredDelta = authoredDeltaFromDiffs(diffs);
-  const changedPaths = [...authoredDelta.added, ...authoredDelta.modified];
-  const changedFiles = (await Promise.all(changedPaths.map(async (path) => {
-    const content = await candidate.read(path, 'pure', candidateTextReadOptions(ctx, path));
-    return content === undefined ? [] : [{ path, content }];
-  }))).flat();
   const candidateEntries = !sourceCtx.ownsFullUnit ? await candidate.entries() : undefined;
   const effectiveWiringDelta = sourceCtx.ownsFullUnit
     ? wiringDelta
@@ -132,7 +125,6 @@ export async function snapshotAndValidateTaskCandidate(
       candidateTreeOid,
       diffs,
       authoredDelta,
-      changedFiles,
       candidateEntries,
       effectiveWiringDelta,
       manifests,
@@ -205,28 +197,15 @@ export async function runTaskDeterministicGates(params: {
   } = params;
   const { ctx, unit, task, worktreePath, env, cacheDir, allowedWritePaths } = input;
   const checkout = { path: worktreePath, env, cacheDir };
-  const { candidate, candidateTreeOid, authoredDelta, changedFiles, manifests, unifiedDiff, unitPkg } = prepared;
+  const { candidate, candidateTreeOid, authoredDelta, manifests, unifiedDiff, unitPkg } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
   const policyEngine = getMigrationPolicy(ctx);
   const verification = params.verification ?? verificationService(ctx);
-  const hasDeferredCycle = Boolean(task.deferredCycleDeps && task.deferredCycleDeps.length > 0);
   let verificationTreeOid = params.initialVerificationTreeOid;
   let deferredParallelTestRaceNote: string | undefined;
 
   const steps: BoundGateStep[] = [
     ...manifestPolicyGates(ctx, candidateTreeOid, manifests, input.workspacePackageNames),
-    bindGate(
-      stubAndFfiPolicyGate,
-      {
-        treeOid: candidateTreeOid,
-        files: [...changedFiles],
-        languagePack: ctx.languagePack,
-        policy,
-        allowTrackedStubs: hasDeferredCycle,
-        ownedStubPaths: hasDeferredCycle ? [unit.targetPath] : undefined,
-      },
-      { gateKind: 'static' },
-    ),
     bindGate(
       symbolCoverageGate,
       {

@@ -13,4 +13,3 @@ export * from './unit-manifest.js';
 export * from './lint-policy.js';
 export * from './test-policy.js';
 export * from './registry.js';
-export { scanApiDeclarations } from './api-syntax.js';

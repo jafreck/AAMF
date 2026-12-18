@@ -1,5 +1,5 @@
 import type { ApiChangeRequest, GateFinding, GateResult } from '../spec/contracts.js';
-import { isPathInsidePrefix } from '../workspace/paths.js';
+import { effectiveRepairPaths, isPathInsidePrefix } from '../workspace/paths.js';
 
 export const MAX_NON_SEMANTIC_SCHEMA_RETRIES = 2;
 
@@ -134,8 +134,7 @@ export interface DeterministicGateFailureDecision {
 }
 
 function extractDiagnosticPaths(result: GateResult | undefined): string[] {
-  const paths = result?.evidence?.['diagnosticPaths'];
-  return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
+  return result?.findings.flatMap(effectiveRepairPaths) ?? [];
 }
 
 function isOwnedPath(path: string, allowedWritePaths: readonly string[]): boolean {

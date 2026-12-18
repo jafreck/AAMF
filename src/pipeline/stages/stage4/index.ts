@@ -19,7 +19,6 @@ import { join } from 'node:path';
 import { defineFlow, step, type FlowExecutionContext } from '@cadre-dev/framework/flow';
 import {
   Stage4FlowStateSchema,
-  type CompilationUnitSpec,
   type GateFinding,
   type GateResult,
   type Stage4FlowState,
@@ -28,7 +27,6 @@ import {
 import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { bestEffortCleanup } from '../../../util/error-policy.js';
 import {
-  extractStage4FailureItems,
   formatFullStage4Diagnostics,
 } from '../../../verification/workspace/diagnostics.js';
 import { materializeDeclaredAssets } from '../../../workspace/assets.js';
@@ -68,37 +66,13 @@ export const STAGE4_STATE_METADATA_KEY = 'stage4State';
 
 function collectOracleRemediationFindings(
   failedOracleGates: readonly GateResult[],
-  units: readonly CompilationUnitSpec[] | undefined,
 ): GateFinding[] {
-  const items = extractStage4FailureItems(failedOracleGates, units);
-  const rawFindings = failedOracleGates.flatMap((g) => g.findings);
-  const unitPathById = new Map((units ?? []).map((u) => [u.id, u.targetPath]));
-  if (items.length > rawFindings.length) {
-    return items.map((item) => {
-      const unitRepairPaths = (item.targetUnits ?? (item.targetUnit ? [item.targetUnit] : []))
-        .map((uid) => unitPathById.get(uid))
-        .filter((p): p is string => Boolean(p));
-      const derivedRepairPaths =
-        item.repairPaths && item.repairPaths.length > 0
-          ? [...item.repairPaths]
-          : unitRepairPaths;
-      return {
-        id: item.findingId ?? `oracle:${item.subject}`,
-        severity: 'critical' as const,
-        category: 'oracle-failure',
-        ...(item.filePath ? { filePath: item.filePath } : {}),
-        ...(derivedRepairPaths.length > 0 ? { repairPaths: derivedRepairPaths } : {}),
-        message: `${item.subject}: ${item.reason}`,
-      };
-    });
-  }
-  if (rawFindings.length > 0) return [...rawFindings];
-  return failedOracleGates.map((g) => ({
+  return failedOracleGates.flatMap((g) => g.findings.length > 0 ? [...g.findings] : [{
     id: `${g.gateName}:failed`,
     severity: 'critical' as const,
     category: 'oracle-failure',
     message: `Oracle gate ${g.gateName} failed`,
-  }));
+  }]);
 }
 
 function createDefaultStage4FlowState(): Stage4FlowState {

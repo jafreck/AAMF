@@ -2,7 +2,7 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    setupFiles: ['tests/helpers/memory-pipeline-sqlite.ts'],
+    setupFiles: ['tests/helpers/memory-pipeline-sqlite.ts', 'tests/helpers/source-policy-bootstrap.ts'],
     testTimeout: 30_000,
     coverage: {
       provider: 'v8',

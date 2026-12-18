@@ -15,6 +15,7 @@ import {
   reconcileAuditVerdicts,
   routeAuditFindings,
   uniqueFindingId,
+  verifyPlaceholderWitnesses,
 } from '../../src/verification/index.js';
 import { applyOfflineVerifyFlag } from '../../src/languages/index.js';
 import {
@@ -40,6 +41,26 @@ function makeTask(partial: Partial<TaskSpec> & Pick<TaskSpec, 'id' | 'unitId'>):
 }
 
 describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Flag & Critical-Path Scheduling', () => {
+  it('only credits tracked placeholders with a unique passing auditor witness on an exact changed and checked path', () => {
+    const pending = [{ id: 'stub-1' }, { id: 'stub-2' }];
+    const authored = new Set(['units/core/src/impl.rs']);
+    const audit = {
+      status: 'completed' as const, passed: true,
+      coverage: { checkedFiles: ['units/core/src/impl.rs', 'units/core/src/untouched.rs'], checkedSymbols: [] },
+      placeholderWitnesses: [
+        { obligationId: 'stub-1', targetPath: 'units/core/src/impl.rs' },
+        { obligationId: 'stub-2', targetPath: 'units/core/src/untouched.rs' },
+      ],
+    };
+    const result = verifyPlaceholderWitnesses(pending, authored, audit);
+    expect(result.witnesses).toEqual([audit.placeholderWitnesses[0]]);
+    expect(result.findings).toMatchObject([{ id: 'placeholder-witness:stub-2', severity: 'critical' }]);
+    expect(verifyPlaceholderWitnesses(pending, authored, {
+      ...audit, placeholderWitnesses: [...audit.placeholderWitnesses, audit.placeholderWitnesses[0]!],
+    }).witnesses).toEqual([]);
+    expect(verifyPlaceholderWitnesses(pending, authored, { ...audit, passed: false }).witnesses).toEqual([]);
+  });
+
   it('groups repair footprints, keeps ancestor/barrel barriers, and requires explicit evidenced closure', () => {
     const finding = (id: string, path?: string): GateFinding => ({ id, severity: 'major', category: 'parity', message: id, ...(path ? { filePath: 'crates/core/src/symptom.rs', repairPaths: [path] } : {}) });
     const groups = partitionUnitAuditRepairs([
@@ -141,7 +162,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
     }
   });
 
-  it('uses the language of each patch path and never infers a symbol for an unrecognized file', () => {
+  it('retains exact patch paths and new-side added lines without inferring symbols', () => {
     const patch = [
       'diff --git a/api.toy b/api.toy', '--- a/api.toy', '+++ b/api.toy',
       '@@ -1 +1 @@ expose earlier', '-expose removed', '+expose added',
@@ -155,22 +176,21 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       'diff --git a/stream.js b/stream.js', '--- a/stream.js', '+++ b/stream.js',
       '@@ -0,0 +1,2 @@', '+function*stream() { yield 1; }', '+let first, second;',
     ].join('\n');
-    const result = extractChangedDiffInfo(patch, {
-      sourceExtension: '.toy',
-      extractDeclarationSymbol: (line) => /^expose (\w+)/.exec(line)?.[1],
-    });
-    expect([...result.changedSymbolsByFile].map(([path, names]) => [path, [...names]])).toEqual([
-      ['api.toy', ['earlier', 'removed', 'added']], ['lib/café.py', ['caller', 'handle']],
-      ['deleted.rs', ['old_code']], ['stream.js', ['stream', 'first']],
-    ]);
+    const result = extractChangedDiffInfo(patch);
     expect([...result.changedFiles]).toEqual(['api.toy', 'lib/café.py', 'deleted.rs', 'unknown.txt', 'stream.js']);
     expect(result.changedLinesByFile.get('lib/café.py')).toEqual([[3, 5]]);
 
-    const findings = ['src/elsewhere.rs::handle', 'src/elsewhere.rs#handle', 'lib/café.py::handle'].map((causedByChange): GateFinding => ({
-      id: causedByChange, severity: 'major', category: 'parity', message: 'regression', causedByChange,
-    }));
-    expect(filterCausalReauditFindings(findings, new Set(), result.changedFiles, result).retainedFindings)
-      .toEqual([findings[2]]);
+    const findings: GateFinding[] = [
+      { id: 'wrong-path', severity: 'minor', category: 'parity', message: 'not linked', causedByChange: { filePath: 'café.py', line: 3 } },
+      { id: 'wrong-line', severity: 'major', category: 'parity', message: 'unverified', causedByChange: { filePath: 'lib/café.py', line: 2 } },
+      { id: 'exact', severity: 'minor', category: 'parity', message: 'linked', causedByChange: { filePath: 'lib/café.py', line: 3 } },
+    ];
+    const causal = filterCausalReauditFindings(findings, new Set(), result.changedFiles, result);
+    expect(causal.retainedFindings).toMatchObject([
+      { id: 'wrong-line', message: 'Unverified causal evidence: unverified' }, findings[2]!,
+    ]);
+    expect(causal.retainedFindings[0]?.causedByChange).toBeUndefined();
+    expect(causal.droppedUnlinkedFindings).toEqual([findings[0]]);
   });
 
   it('routes out-of-unit audit findings away from the unit resolver and drops unlinked nitpicks on causal re-audit', () => {
@@ -202,11 +222,11 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
         category: 'regression',
         message: 'introduced panic in a.rs',
         filePath: 'crates/core/src/a.rs',
-        causedByChange: 'crates/core/src/a.rs::fix_overflow',
+        causedByChange: { filePath: 'crates/core/src/a.rs' },
       },
       {
         id: 'f-unlinked-nit',
-        severity: 'major',
+        severity: 'minor',
         category: 'style',
         message: 'pre-existing untouched file nitpick',
         filePath: 'crates/core/src/untouched.rs',
@@ -233,36 +253,33 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       '+    x.saturating_add(1)',
     ].join('\n');
     const diffInfo = extractChangedDiffInfo(diffPatch);
-    expect(diffInfo.changedSymbolsByFile.get('crates/core/src/a.rs')).toEqual(new Set([
-      'fix_overflow', 'decode_varint', 'GLOBAL_STATE', 'Engine', 'inline_doc_fn',
-    ]));
     const strictFiltered = filterCausalReauditFindings(
       [
         {
           id: 'f-bare-pretext',
-          severity: 'major',
+          severity: 'minor',
           category: 'parity',
           message: 'unrelated pretext',
           filePath: 'crates/core/src/a.rs',
           line: 400,
-          causedByChange: 'modified file',
+          causedByChange: { filePath: 'modified file' },
         },
         {
           id: 'f-distant-hunk',
-          severity: 'major',
+          severity: 'minor',
           category: 'parity',
           message: 'far away from edited hunk',
           filePath: 'crates/core/src/a.rs',
           line: 400,
-          causedByChange: 'crates/core/src/a.rs',
+          causedByChange: { filePath: 'crates/core/src/a.rs', line: 400 },
         },
         {
           id: 'f-substring-filename-collision',
-          severity: 'major',
+          severity: 'minor',
           category: 'parity',
           message: 'unrelated file whose name is a suffix of lib.rs',
           filePath: 'crates/core/src/other.rs',
-          causedByChange: 'b.rs',
+          causedByChange: { filePath: 'b.rs' },
         },
         {
           id: 'f-real-symbol-regression',
@@ -271,7 +288,7 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
           message: 'regression in fix_overflow',
           filePath: 'crates/core/src/a.rs',
           line: 12,
-          causedByChange: 'fix_overflow saturation changed error return',
+          causedByChange: { filePath: 'crates/core/src/a.rs', line: 12 },
         },
       ],
       frozenQueueIds,

@@ -6,6 +6,8 @@ import { RunLedger } from '../../../src/workspace/index.js';
 import { resolveTargetLanguagePack } from '../../../src/languages/index.js';
 import { AamfRuntime, sanitizeStepBLeafWiringDelta } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { replayDependencyGraphCommand, replayWorkspaceDependencyGraph } from '../../helpers/dependency-graphs.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-wide-unit-wiring');
 
@@ -289,11 +291,15 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
       target: {
         outputPath: targetDir,
         language: 'rust',
-        commands: { build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-test' },
+        commands: {
+          build: 'mock-build', test: 'mock-test', unitBuild: 'mock-unit-build', unitTest: 'mock-test',
+          dependencyGraph: replayDependencyGraphCommand,
+        },
       },
       policy: {
         allowExternalDependencies: true,
         prohibitedDependencies: ['forbidden-crate'],
+        sourcePolicyCommand: replaySourcePolicyCommand,
       },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: {
@@ -308,6 +314,7 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
     let leafAAttempts = 0;
     let leafASawProhibitedDiag = false;
     let stepCLibRs = '';
+    let resolvedGraphs = 0;
 
     const rt = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
@@ -389,11 +396,18 @@ describe('Stage 3: Wide-Unit Step B Temporary Wiring & Base-Tree Probes', () => 
           };
         }
         return { status: 'completed', summary: 'ok', outputFiles: [] };
+      }, async req => {
+        const source = replaySourcePolicy(req);
+        if (source) return source;
+        const report = await replayWorkspaceDependencyGraph(req, ['crates/core']);
+        if (report) resolvedGraphs++;
+        return report;
       }),
     });
 
     const res = await rt.run({ until: 'unit:core' });
     expect(res.status).toBe('stopped');
+    expect(resolvedGraphs).toBe(1);
     // Manifest re-read caught `forbidden-crate` on attempt 1!
     expect(leafAAttempts).toBe(2);
     expect(leafASawProhibitedDiag).toBe(true);

@@ -51,6 +51,7 @@ import {
 import type { RecoveryIntent } from '../../src/workspace/run-ledger.js';
 import { newMemoryWorkspaceRoot, workspaceFs } from './memory-workspace-fs.js';
 import { applyFakeWorkspacePatch, decodeFakePatchText } from './fake-workspace-patch.js';
+import { registerReplaySourcePolicy } from './source-policy.js';
 
 const mem = workspaceFs.promises;
 const EMPTY_TREE_OID = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -1268,6 +1269,7 @@ export function createKeyedFakeWorkspace(): KeyedFakeWorkspace {
     }
     return new FakeGitWorkspaceRepo(options, store);
   };
+  registerReplaySourcePolicy(createGitRepo);
 
   const createWorktreePool = (options: WorktreePoolOptions): FakeWorktreePool => {
     const absGitDir = resolve(options.gitDir);

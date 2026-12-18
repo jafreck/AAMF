@@ -10,7 +10,7 @@ import {
   filterCausalReauditFindings,
   isBlockingFinding,
   recordGateResultsToLedger,
-  resolveUnitPublicBoundaryPaths,
+  verifyPlaceholderWitnesses,
   withVerificationTree,
   type ChangedDiffInfo,
 } from '../../../verification/index.js';
@@ -115,7 +115,7 @@ export async function handleImplementerApiChangeRequest(
   const policyEngine = getMigrationPolicy(ctx);
   const selfRefError =
     !sourceCtx.ownsFullUnit && req.targetUnit === unit.id
-      ? isUnmergedLeafSelfReference(req, allowedWritePaths, ctx.languagePack)
+      ? isUnmergedLeafSelfReference(req, allowedWritePaths)
       : undefined;
   const budgetCheck = selfRefError
     ? { allowed: false, reason: selfRefError }
@@ -184,6 +184,7 @@ export type TaskAuditPhaseOutcome =
       readonly kind: 'accept';
       readonly audited: boolean;
       readonly taskAuditPassedCleanly: boolean;
+      readonly dischargedObligationIds: readonly string[];
       readonly skipTempWiringRestore: false;
     }
   | {
@@ -214,12 +215,14 @@ export async function evaluateAndRunTaskAudit(params: {
     formatAuditResult,
   } = params;
   const { ctx, plan, unit, task, worktreePath, allowedWritePaths, apiBudget } = input;
-  const { candidateTreeOid, diffs, authoredDelta, manifests, unifiedDiff } = prepared;
+  const { candidateTreeOid, diffs, authoredDelta, unifiedDiff } = prepared;
   const policy = resolvePolicySpec(ctx.spec.policy);
   const policyEngine = getMigrationPolicy(ctx);
   const recordedScope = taskVerificationScope(ctx, unit.id, task.id);
+  const placeholders = ctx.obligationLedger.list({
+    kind: 'skeleton-placeholder', ownerTaskId: task.id, unitId: unit.id, status: 'open',
+  });
 
-  const publicBoundaryPaths = resolveUnitPublicBoundaryPaths(plan, unit, manifests, ctx.languagePack);
   const risk = evaluateTaskRisk({
     planHash: plan.planHash,
     treeOid: candidateTreeOid,
@@ -227,13 +230,10 @@ export async function evaluateAndRunTaskAudit(params: {
     auditMode: ctx.spec.verification.auditMode,
     sampleRate: ctx.spec.verification.sampleRate,
     authoredDelta,
-    unifiedDiff,
-    languagePack: ctx.languagePack,
-    publicBoundaryPaths,
-    preferLiveDiffForConcurrency: true,
+    publicBoundaryPaths: unit.isPublicBoundary || unit.externalContract ? [unit.targetPath] : [],
   });
 
-  if (!risk.requiresImmediateAudit) {
+  if (!risk.requiresImmediateAudit && placeholders.length === 0) {
     const deferred = withVerificationTree({
       gateName: `task-audit:${task.id}`,
       tier: 1,
@@ -246,7 +246,6 @@ export async function evaluateAndRunTaskAudit(params: {
       evidence: {
         gateKind: 'semantic-audit',
         status: 'deferred',
-        riskScore: risk.riskScore,
         sampleHashValue: risk.sampleHashValue,
       },
     }, verificationTreeOid);
@@ -254,7 +253,7 @@ export async function evaluateAndRunTaskAudit(params: {
       'deferral', 'Task audit risk and sampling decision', 3);
     recordGateResultsToLedger(ctx, generation, recordedScope.kind, recordedScope.id, allResults);
     allResults.push(deferred);
-    return { kind: 'accept', audited: false, taskAuditPassedCleanly: false, skipTempWiringRestore: false };
+    return { kind: 'accept', audited: false, taskAuditPassedCleanly: false, dischargedObligationIds: [], skipTempWiringRestore: false };
   }
 
   state.totalTaskAudits += 1;
@@ -265,13 +264,19 @@ export async function evaluateAndRunTaskAudit(params: {
     'Tree OID': candidateTreeOid,
     ...buildUnitStructuralGuidance(unit),
   };
+  if (placeholders.length > 0) {
+    auditExtraSections['Tracked Placeholder Obligations'] = [
+      'For each verified implementation, return a `placeholderWitnesses` entry with its exact `obligationId` and a changed `targetPath` also in `coverage.checkedFiles`. Do not attest to a placeholder that still lacks its implementation.',
+      ...placeholders.map((item) => `- ${JSON.stringify(item.id)}: ${item.subject}`),
+    ].join('\n');
+  }
   if (!sourceCtx.ownsFullUnit) {
     auditExtraSections['Wide-Unit Leaf Wiring'] =
       `This task is a parallel Wide-Unit Step B leaf restricted to its owned files (\`${allowedWritePaths.join('`, `')}\`). Crate-root module declarations have been temporarily wired in this worktree for leaf build/test verification and will be finalized in Step C. Do NOT fail this task for crate-root re-exports or barrel edits outside its owned paths.`;
   }
   if (isTaskReaudit) {
     auditExtraSections['Task Re-Audit Scope'] =
-      'Re-audit ONLY the frozen finding queue F_0 below. Verify whether each finding in F_0 has been resolved. Report a new finding ONLY if you provide a concrete `causedByChange` referencing a file/symbol modified in the implementer retry diff — unlinked pre-existing findings are dropped by the host.';
+      'Re-audit the frozen finding queue F_0. For a newly introduced regression, set `causedByChange` to the exact changed target `filePath` and, when available, the new-side changed `line`. Do not report unrelated observations.';
     auditExtraSections['Prior Task Audit Findings (Frozen Queue F_0)'] = state.frozenTaskAuditQueue!
       .map((f) => `- [${f.severity}/${f.category}] \`${f.id}\`${f.filePath ? ` (${f.filePath}${f.line ? `:${f.line}` : ''})` : ''}: ${f.message}`)
       .join('\n');
@@ -330,7 +335,7 @@ export async function evaluateAndRunTaskAudit(params: {
           );
         }
       }
-      const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch, ctx.languagePack) : undefined;
+      const diffInfo: ChangedDiffInfo | undefined = retryPatch ? extractChangedDiffInfo(retryPatch) : undefined;
       const retryChangedFiles = new Set<string>(
         retryDiffs.length > 0 ? retryDiffs.map((d) => d.path) : [...authoredDelta.added, ...authoredDelta.modified],
       );
@@ -349,11 +354,19 @@ export async function evaluateAndRunTaskAudit(params: {
       };
     }
 
+    const placeholderEvidence = verifyPlaceholderWitnesses(
+      placeholders, new Set([...authoredDelta.added, ...authoredDelta.modified]), auditRes.ok ? auditRes.output : undefined,
+    );
+    if (placeholderEvidence.findings.length > 0) {
+      rawAudit = { ...rawAudit, passed: false, findings: [...rawAudit.findings, ...placeholderEvidence.findings] };
+    } else if (placeholderEvidence.witnesses.length > 0) {
+      rawAudit = { ...rawAudit, evidence: { ...rawAudit.evidence, placeholderWitnesses: placeholderEvidence.witnesses } };
+    }
     const auditRunner = new GateRunner({ waivers: policy.waivers });
     const evaluated = await auditRunner.runAll(candidateTreeOid, [
       { name: rawAudit.gateName, tier: 1, gateKind: 'semantic-audit', run: async () => rawAudit },
     ]);
-    return { ...evaluated, auditRes };
+    return { ...evaluated, auditRes, dischargedObligationIds: placeholderEvidence.witnesses.map((witness) => witness.obligationId) };
   };
   const enforcedAudit = await runRecordedGateExecution(ctx, generation,
     { ...recordedScope, treeOid: candidateTreeOid, verificationTreeOid }, executeAudit);
@@ -362,13 +375,16 @@ export async function evaluateAndRunTaskAudit(params: {
   recordGateResultsToLedger(ctx, generation, recordedScope.kind, recordedScope.id, allResults);
 
   if (enforcedAudit.passed) {
-    return { kind: 'accept', audited: true, taskAuditPassedCleanly: true, skipTempWiringRestore: false };
+    return {
+      kind: 'accept', audited: true, taskAuditPassedCleanly: true,
+      dischargedObligationIds: enforcedAudit.dischargedObligationIds, skipTempWiringRestore: false,
+    };
   }
 
   const auditorApiReq = auditRes.ok ? auditRes.output.apiChangeRequest : undefined;
   const auditorSelfRefErr =
     auditorApiReq && !sourceCtx.ownsFullUnit && auditorApiReq.targetUnit === unit.id
-      ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths, ctx.languagePack)
+      ? isUnmergedLeafSelfReference(auditorApiReq, allowedWritePaths)
       : undefined;
   const auditorApiDecision = policyEngine.task.decideAuditorApiRequest({
     ...(auditorApiReq ? { request: auditorApiReq } : {}),
@@ -450,7 +466,7 @@ export async function evaluateAndRunTaskAudit(params: {
     }
   }
 
-  if (auditDecision.kind === 'defer-audit') {
+  if (auditDecision.kind === 'defer-audit' && placeholders.length === 0) {
     for (const f of auditDecision.blockingFindings) {
       const obId = `audit-debt:${unit.id}:task:${task.id}:${f.id}`;
       if (!ctx.obligationLedger.get(obId)) {
@@ -469,7 +485,7 @@ export async function evaluateAndRunTaskAudit(params: {
     ctx.logger.warn(
       `Task "${task.id}" deterministic gates passed; deferring ${auditDecision.blockingFindings.length} contested task-audit finding(s) to unit "${unit.id}" Unit Gate as tracked audit-debt after ${state.taskAuditFailures} audit sweep(s)`,
     );
-    return { kind: 'accept', audited: true, taskAuditPassedCleanly: false, skipTempWiringRestore: false };
+    return { kind: 'accept', audited: true, taskAuditPassedCleanly: false, dischargedObligationIds: [], skipTempWiringRestore: false };
   }
 
   ctx.logger.warn(`Task "${task.id}" attempt ${attempt}/${state.effectiveMaxAttempts} failed task-audit: ${pack.summary}`);

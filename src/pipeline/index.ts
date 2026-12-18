@@ -11,8 +11,8 @@ export * from './convergence/index.js';
 export * from './units/index.js';
 export * from './flow.js';
 export {
-  boundLine, deriveGenericFamilyStem, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics,
-  isPureTimeoutOracleFailure, normalizeStage4DiagnosticText, type GateRawStream, type Stage4FailureItem,
+  boundLine, extractGateRawStreams, extractStage4FailureItems, formatFullStage4Diagnostics,
+  isPureTimeoutOracleFailure, type GateRawStream, type Stage4FailureItem,
 } from '../verification/workspace/diagnostics.js';
 export { buildStage4DeterministicGateSteps } from '../verification/workspace/gates.js';
 export { matchPathToCompilationUnit, normalizeRepoRelativePath } from '../workspace/paths.js';

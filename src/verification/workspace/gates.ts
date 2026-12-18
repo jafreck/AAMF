@@ -1,4 +1,4 @@
-import type { CompilationUnitSpec, FrozenPlan, GateResult, GateTier, SandboxExecutor } from '../../spec/contracts.js';
+import type { CompilationUnitSpec, FrozenPlan, GateFinding, GateResult, GateTier, SandboxExecutor } from '../../spec/contracts.js';
 import type { MigrationSpec } from '../../spec/schema.js';
 import type { LanguagePack, UnitManifestReader } from '../../languages/types.js';
 import type { ExcludeMatcher, GitTreeReader, WorkspaceGitRepo, WorktreeLease } from '../../workspace/index.js';
@@ -10,6 +10,18 @@ import { buildDiagnosticPack } from '../diagnostic-pack.js';
 import { externalDepsGuardGate, prohibitedDepsGate, type ManifestFileContent } from '../static-gates.js';
 import { resolveUnitPackageName, expandUnitCommand } from '../../languages/unit-manifest.js';
 import { runRecordedGateExecution, type GateResultLedgerContext } from './ledger.js';
+
+export function unavailableCertificationEvidence(results: readonly GateResult[]): GateFinding | undefined {
+  for (const result of results) {
+    if (result.passed) continue;
+    const category = result.gateName === 'source-policy' ? 'source-policy-unavailable'
+      : result.gateName === 'resolved-dependencies' ? 'resolved-dependency-evidence-unavailable'
+        : undefined;
+    const missing = category === undefined ? undefined : result.findings.find((finding) => finding.category === category);
+    if (missing) return missing;
+  }
+  return undefined;
+}
 
 export interface VerificationContext {
   readonly spec: MigrationSpec;
@@ -129,6 +141,9 @@ export class VerificationService {
     const gate = createCommandGate({
       name: input.name, tier: input.tier, kind, command,
       languagePack: this.ctx.languagePack,
+      testRunner: scope.kind === 'workspace'
+        ? commands.testRunner
+        : commands.unitTestRunner ?? commands.testRunner,
       cwd: input.worktreePath, sandbox: this.ctx.sandbox,
       writableRoots: [input.worktreePath, ...(input.cacheDir ? [input.cacheDir] : [])],
       ...(input.env ? { env: input.env } : {}),
@@ -215,8 +230,8 @@ export class VerificationService {
     };
   }
 
-  workspace(lease: WorktreeLease, treeOid: string, label: string, env?: Readonly<Record<string, string | undefined>>, options?: WorkspaceGateOptions): BoundGateStep[] {
-    const steps: BoundGateStep[] = [];
+  workspace(lease: WorktreeLease, treeOid: string, label: string, env?: Readonly<Record<string, string | undefined>>, options?: WorkspaceGateOptions): BoundVerificationCommand[] {
+    const steps: BoundVerificationCommand[] = [];
     const operation = options?.operation ?? (label === 'adopt' ? 'adopt' : 'convergence');
     for (const kind of ['build', 'lint', 'test'] as const) {
       const step = this.command({

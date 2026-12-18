@@ -7,7 +7,6 @@
 
 import { createHash } from 'node:crypto';
 import { isModuleEntryFile } from '../../languages/metadata.js';
-import { createSourceConcurrencyMatcher } from '../../languages/source-symbol-policy.js';
 import {
   FrozenPlanSchema,
   type BoundaryContract,
@@ -35,25 +34,17 @@ import {
 } from './types.js';
 import { buildProvisionalWorkingGraph } from './working-graph.js';
 
-const WIRE_FORMAT_RE =
-  /(?:^|[^a-z0-9]|_)(?:varint|endian|big_?endian|little_?endian|be16|be32|be64|le16|le32|le64|get2byte|put2byte|get4byte|put4byte|checksum|cksum|crc\d*|serializ|deserializ|marshal|unmarshal|wire_?format|pack|unpack|bitstream|huffman|codec|frame_?hdr|page_?hdr|wal_?frame)(?:$|[^a-z0-9]|_)/i;
-
 interface DifficultyMetricsInput {
   readonly estimatedLines: number;
   readonly execLines: number;
   readonly maxLines: number;
   readonly maxCyclomatic: number;
-  readonly scoreMaxCyclomatic: number;
   readonly branchPoints: number;
   readonly maxNesting: number;
   readonly crossUnitFanIn: number;
   readonly crossUnitFanOut: number;
-  readonly touchesConcurrencyOrUnsafe: boolean;
-  readonly heavyConcurrency: boolean;
-  readonly wireFns: number;
   readonly touchesPublicApi: boolean;
   readonly isTerminalPublic: boolean;
-  readonly execFnCount: number;
   readonly sourceFileCount: number;
   readonly deferredCycleDepCount: number;
 }
@@ -68,7 +59,7 @@ function classifyDifficulty(input: DifficultyMetricsInput): {
   const sizeRatio = effLines / Math.max(1, input.maxLines);
 
   const complexityScore =
-    Math.min(22, (22 * Math.log1p(Math.max(0, input.scoreMaxCyclomatic - 1))) / Math.log1p(200))
+    Math.min(22, (22 * Math.log1p(Math.max(0, input.maxCyclomatic - 1))) / Math.log1p(200))
     + Math.min(13, (13 * Math.log1p(Math.max(0, input.branchPoints))) / Math.log1p(800));
 
   const sizeScore = Math.min(22, 20 * Math.min(1, sizeRatio) + (sizeRatio > 1 ? 2 : 0));
@@ -79,9 +70,7 @@ function classifyDifficulty(input: DifficultyMetricsInput): {
 
   const hazardScore = Math.min(
     25,
-    (input.heavyConcurrency ? 13 : input.touchesConcurrencyOrUnsafe ? 10 : 0)
-    + (input.wireFns >= 2 ? 5 : 0)
-    + (input.isTerminalPublic ? 12 : input.touchesPublicApi ? 4 : 0)
+    (input.isTerminalPublic ? 12 : input.touchesPublicApi ? 4 : 0)
     + (input.maxNesting >= 7 ? 4 : 0)
     + (input.sourceFileCount >= 3 && input.deferredCycleDepCount > 0 ? 4 : 0),
   );
@@ -96,12 +85,8 @@ function classifyDifficulty(input: DifficultyMetricsInput): {
     || input.maxCyclomatic >= 150
     || sizeRatio > 1.25
     || input.isTerminalPublic
-    || (input.heavyConcurrency && sizeRatio >= 0.3)
       ? 'high'
-      : difficultyScore >= 30
-        || (input.touchesConcurrencyOrUnsafe && input.execFnCount <= 2 && difficultyScore >= 15)
-        ? 'medium'
-        : 'low';
+      : difficultyScore >= 30 ? 'medium' : 'low';
 
   return { difficulty, difficultyScore };
 }
@@ -195,9 +180,6 @@ export function freezeExecutablePlan(
     throw new Error(`Invalid target ownership: ${targetViolations.map((v) => v.message).join('; ')}`);
   }
   const built = buildProvisionalWorkingGraph(proposal, graph, spec, options);
-  const matchesConcurrency = createSourceConcurrencyMatcher(spec.source.languages ?? [spec.source.language], spec.languages);
-  const hasConcurrencySignal = (text: string, path: string | null | undefined): boolean =>
-    matchesConcurrency(text, path, path ? graph.fileByPath.get(path)?.language : undefined);
   const {
     units,
     unitById,
@@ -257,9 +239,6 @@ export function freezeExecutablePlan(
   const crossUnitFanInByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
   const crossUnitFanOutByTask = new Map<string, Set<string>>(working.map((w) => [w.id, new Set()]));
   const crossUnitExportedSymsByTask = new Map<string, Set<number>>(working.map((w) => [w.id, new Set()]));
-  const outgoingCallsByTask = new Map<string, number[]>(
-    working.map((w) => [w.id, []]),
-  );
 
   for (const e of graph.callEdges) {
     const callerTask = findSymbolTask(finalTaskBySym, e.caller_id, e.call_line);
@@ -271,13 +250,6 @@ export function freezeExecutablePlan(
       outboundByTask.get(callerTask.id)!.add(
         e.callee_id !== null ? `sym:${e.callee_id}` : `name:${e.callee_name}`,
       );
-      const calleeSym = e.callee_id !== null ? graph.symbolById.get(e.callee_id) : undefined;
-      if (hasConcurrencySignal(
-        calleeSym ? `${calleeSym.name} ${calleeSym.signature ?? ''}` : e.callee_name,
-        calleeSym?.file_path || e.callee_file_path || e.caller_file_path,
-      )) {
-        outgoingCallsByTask.get(callerTask.id)!.push(e.caller_id);
-      }
     }
 
     if (callerUnit && calleeUnit && callerUnit !== calleeUnit && e.callee_id !== null) {
@@ -342,22 +314,7 @@ export function freezeExecutablePlan(
       const lineCount = metrics?.line_count ?? (s.end_line - s.start_line + 1);
       return lineCount >= 3;
     });
-    const execFnIds = new Set(execFns.map((s) => s.id));
-    const concFns = execFns.filter((s) =>
-      hasConcurrencySignal(`${s.name} ${s.signature ?? ''}`, s.file_path),
-    ).length;
-    const concCalls = outgoingCallsByTask.get(w.id)!.filter((callerId) => execFnIds.has(callerId)).length;
-    const touchesConcurrencyOrUnsafe =
-      concFns >= 2
-      || (execFns.length > 0 && concFns >= 1 && concFns / execFns.length >= 0.25)
-      || concCalls >= 3;
-    const heavyConcurrency = concFns >= 6 || concCalls >= 5;
-    const wireFns = execFns.filter((s) =>
-      WIRE_FORMAT_RE.test(`${s.name} ${s.signature ?? ''}`),
-    ).length;
-
     let maxCyclomatic = 0;
-    let scoreMaxCyclomatic = 0;
     let branchPoints = 0;
     let maxNesting = 0;
     if (hasSymbolMetrics) {
@@ -367,14 +324,6 @@ export function freezeExecutablePlan(
         if (cyc > maxCyclomatic) maxCyclomatic = cyc;
         branchPoints += Math.max(0, cyc - 1);
         if ((m?.max_nesting ?? 0) > maxNesting) maxNesting = m!.max_nesting;
-      }
-      scoreMaxCyclomatic = maxCyclomatic;
-    } else if (execFns.length > 0) {
-      for (const s of execFns) {
-        const spanLines = Math.max(1, s.end_line - s.start_line + 1);
-        const estCyc = Math.max(1, Math.round(1 + spanLines / 15));
-        if (estCyc > scoreMaxCyclomatic) scoreMaxCyclomatic = estCyc;
-        branchPoints += Math.max(0, estCyc - 1);
       }
     }
 
@@ -389,17 +338,12 @@ export function freezeExecutablePlan(
       execLines,
       maxLines,
       maxCyclomatic,
-      scoreMaxCyclomatic,
       branchPoints,
       maxNesting,
       crossUnitFanIn,
       crossUnitFanOut,
-      touchesConcurrencyOrUnsafe,
-      heavyConcurrency,
-      wireFns,
       touchesPublicApi,
       isTerminalPublic,
-      execFnCount: execFns.length,
       sourceFileCount: w.chunk.sourceFiles.length,
       deferredCycleDepCount: deferredCycleDeps.length,
     });
@@ -428,7 +372,6 @@ export function freezeExecutablePlan(
       ],
       isFacadeOrShared,
       touchesPublicApi,
-      touchesConcurrencyOrUnsafe,
       fanOut,
     };
   });

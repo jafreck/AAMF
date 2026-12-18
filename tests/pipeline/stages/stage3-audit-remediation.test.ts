@@ -6,6 +6,7 @@ import { parseMigrationSpec, type SandboxExecutor } from '../../../src/spec/inde
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, passingTaskAudit, writeTargetFile } from '../../helpers/stage3-harness.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 
 const { SCRATCH_ROOT, fakeWs, makeTempDir, cleanup } = createStage3Harness('stage3-audit-remediation');
 
@@ -820,6 +821,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
 
     const spec = parseMigrationSpec({
       projectName: 'partial-shard-retry-demo',
+      policy: { sourcePolicyCommand: replaySourcePolicyCommand },
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,
@@ -979,7 +981,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             };
           }
         }
-        return baseSandbox.exec(req);
+        return replaySourcePolicy(req) ?? baseSandbox.exec(req);
       },
     };
 

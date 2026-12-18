@@ -25,6 +25,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { cargoTestReport, writeVitestTestReport } from '../helpers/test-reports.js';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import {
   buildInitialObligations,
@@ -275,13 +276,12 @@ function createBenchmarkSandbox(
           for (const file of await readdir(src)) {
             if (!file.endsWith('.rs')) continue;
             if ((await readFile(join(src, file), 'utf-8')).includes('#[test] fn ok()')) {
-              names.push(`test ${file.slice(0, -3)}::tests::ok ... ok\n`);
+              names.push(`${file.slice(0, -3)}::tests::ok`);
             }
           }
         }
-        const stdout = runner === 'vitest'
-          ? ' Tests  3 passed (3)\n'
-          : `${names.join('')}test result: ok. ${names.length || 3} passed; 0 failed; 0 ignored; 0 measured;\n`;
+        if (runner === 'vitest') await writeVitestTestReport(req.env?.['AAMF_TEST_REPORT_DIR'], 3);
+        const stdout = runner === 'vitest' ? '' : cargoTestReport(names.length ? names : 3);
         return { exitCode: 0, stdout, stderr: '', durationMs: 2, timedOut: false };
       }
 

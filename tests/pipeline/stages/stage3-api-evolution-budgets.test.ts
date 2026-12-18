@@ -93,6 +93,7 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                   kind: 'additive',
                   reason: 'Please wire crates/wide/src/a.rs into lib.rs',
                   proposedApi: 'pub mod a;',
+                  referencedTargetPaths: ['crates/wide/src/a.rs'],
                 },
               };
             }
@@ -125,7 +126,7 @@ describe('Stage 3: API Evolution Budgets, Constraints & Edit Preservation', () =
                 outputFiles: [],
                 passed: false,
                 coverage: { checkedFiles: ['crates/wide/src/a.rs'], checkedSymbols: ['fn_a'] },
-                findings: [{ id: 'parity:a:r2_new', severity: 'major', category: 'parity', message: 'r2 regression', filePath: 'crates/wide/src/a.rs', repairPaths: ['crates/wide/src/a.rs'], line: 1, causedByChange: 'fn_a' }],
+                findings: [{ id: 'parity:a:r2_new', severity: 'major', category: 'parity', message: 'r2 regression', filePath: 'crates/wide/src/a.rs', repairPaths: ['crates/wide/src/a.rs'], line: 1, causedByChange: { filePath: 'crates/wide/src/a.rs' } }],
               };
             }
             secondAuditPromptSawOriginalF0Only =

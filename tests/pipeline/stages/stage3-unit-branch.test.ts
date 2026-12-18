@@ -6,6 +6,7 @@ import { parseMigrationSpec } from '../../../src/spec/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { MockAdapter, createFakeSourceIndex, createMockSandbox, createStage3Harness, implDone, passingTaskAudit, writeTargetFile, type MockReq } from '../../helpers/stage3-harness.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 
 const { fakeWs, makeTempDir, runWideUnitScenario, cleanup } = createStage3Harness('stage3-unit-branch');
 
@@ -33,6 +34,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
       },
       agents: { runtime: 'replay', concurrency: 1 },
       pipeline: { stateDir, confinement: { enabled: false } },
+      policy: { sourcePolicyCommand: replaySourcePolicyCommand },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
     });
 
@@ -70,7 +72,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
         }
         if (req.role === 'auditor') return passingTaskAudit;
         return { status: 'completed', summary: 'ok', outputFiles: [] };
-      }),
+      }, async (request) => replaySourcePolicy(request)),
       enableTargetIndex: true,
       targetIndexOptions: {
         gitRepo: {
@@ -106,6 +108,8 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     let skeletonCommit: string;
     try {
       skeletonCommit = ledger.getSafePoint('skeleton')!.commitOid;
+      const base = firstRun.stage3?.certifiedUnits.find((certificate) => certificate.unitId === 'base');
+      expect(base?.checks).toEqual(expect.arrayContaining([expect.objectContaining({ gateName: 'source-policy', passed: true })]));
     } finally {
       ledger.close();
     }
@@ -577,7 +581,7 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
     expect(warnMessages.some((m) => m.includes('resolver_round1_repair'))).toBe(true);
   });
 
-  it.concurrent('injects live upstream Layer 2 API signatures, runs Single-Pass Seam Audit on unchanged task-audited non-L0 files, and coalesces concurrent Step B spine evolutions', async () => {
+  it.concurrent('injects exact upstream target context, runs Single-Pass Seam Audit on unchanged task-audited non-L0 files, and coalesces concurrent Step B spine evolutions', async () => {
     const root = await makeTempDir('single-pass-seam-and-coalesce');
     const sourceDir = join(root, 'source');
     const targetDir = join(root, 'target');
@@ -646,7 +650,8 @@ describe('Stage 3: Stateful Unit Branch, WIP Resume & Task Retries', () => {
             await writeTargetFile(req.cwd, 'crates/core/src/lib.rs', 'pub fn core_init() -> i32 { 0 }\n#[test] fn t() {}\n');
             return { status: 'completed', summary: 'core', taskId: req.taskId, implementedFiles: ['crates/core/src/lib.rs'], testFiles: ['crates/core/src/lib.rs'], dischargedPlaceholders: [] };
           }
-          if (req.prompt.includes('Live Compiled Upstream Unit APIs') && req.prompt.includes('pub fn core_init() -> i32')) {
+          if (req.prompt.includes('Upstream Target Context') && req.prompt.includes('(source)')
+            && req.prompt.includes('pub fn core_init() -> i32')) {
             sawUpstreamSigInApp = true;
           }
           if (req.taskId === 'spine:app') {

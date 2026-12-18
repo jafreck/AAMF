@@ -3,6 +3,8 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { parseMigrationSpec, type CompilationUnitSpec, type SandboxExecRequest } from '../../src/spec/index.js';
 import { fixtureSourceIndex } from './fixture-source-index.js';
 import { processResult, ScriptedMigrationIO, type AgentSelector } from './scripted-migration-io.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from './source-policy.js';
+import { writeVitestTestReport } from './test-reports.js';
 
 const sourceFile = 'increment.py';
 const fixtureUnit: CompilationUnitSpec = {
@@ -33,8 +35,9 @@ export async function createMigrationFixture(
     target: {
       outputPath: targetPath,
       language,
-      commands: { build: 'fixture-build', unitBuild: 'fixture-build {unit}', test: 'fixture-test', unitTest: 'fixture-test {unit}', lint: 'fixture-lint' },
+      commands: { build: 'fixture-build', unitBuild: 'fixture-build {unit}', test: 'fixture-test', unitTest: 'fixture-test {unit}', testRunner: 'vitest', lint: 'fixture-lint' },
     },
+    policy: { sourcePolicyCommand: replaySourcePolicyCommand },
     oracle: { captureCommand: 'fixture-capture', verifyCommand: 'fixture-verify' },
     agents: { runtime: 'claude-code', concurrency: 2 },
     verification: { auditMode: 'risk-gated', sampleRate: 0, maxTaskRetries: 0, maxUnitRetries: 0, maxConvergenceRounds: 2 },
@@ -61,6 +64,7 @@ export async function createMigrationFixture(
   script.command('fixture-build', matchCommand('fixture-build'), async request =>
     Number.isNaN(await addend(request)) ? processResult('', 1, `${targetFile}: invalid increment`) : processResult('build passed'));
   script.command('fixture-lint', matchCommand('fixture-lint'), () => processResult('lint passed'));
+  script.command(replaySourcePolicyCommand, request => request.command === replaySourcePolicyCommand, request => replaySourcePolicy(request)!);
   script.command('fixture-test', matchCommand('fixture-test'), async request => {
     const observed = await addend(request);
     if (observed !== undefined && observed !== 1) return processResult('', 1, `${targetFile}: increment(41) was ${41 + observed}, expected 42`);
@@ -71,7 +75,8 @@ export async function createMigrationFixture(
     if (suite !== undefined && (!suite.includes(`increment(41) === ${41 + (observed ?? Number.NaN)}`))) {
       return processResult('', 1, `${e2eFile}: incorrect finalization test expectation`);
     }
-    return processResult('Test Files  1 passed (1)\n     Tests  1 passed (1)\n');
+    await writeVitestTestReport(request.env?.['AAMF_TEST_REPORT_DIR'], 1);
+    return processResult('test completed');
   });
   script.command('fixture-capture', matchCommand('fixture-capture'), async request => {
     const dir = request.env?.['AAMF_ORACLE_DIR'];

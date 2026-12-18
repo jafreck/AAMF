@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { RunLedger } from '../../../src/workspace/index.js';
-import { parseMigrationSpec, type CompilationUnitSpec } from '../../../src/spec/index.js';
+import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding } from '../../../src/spec/index.js';
+import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
 import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
 const { fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-parallel-waves');
@@ -64,7 +65,7 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         }
 
         // Each worker edits ONLY its assigned subsystem file!
-        if (req.prompt.includes('`alpha`')) {
+        if (req.prompt.includes('`unit:u1`')) {
           await writeTargetFile(
             req.cwd,
             'crates/u1/src/impl_u1.rs',
@@ -104,17 +105,17 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         oracleCalls += 1;
         const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
         const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const missing: string[] = [];
+        const missing: GateFinding[] = [];
         if (!u1.includes('ALPHA_FIXED')) {
-          missing.push('  [TCL FAIL] alpha1.test (errors=1/4): ! alpha-1.1 wrong value');
-          missing.push('  [TCL FAIL] alpha2.test (errors=1/4): ! alpha-2.1 wrong value');
+          missing.push(oracleFinding('alpha1', 'crates/u1/src/impl_u1.rs', 'alpha-1.1 wrong value'));
+          missing.push(oracleFinding('alpha2', 'crates/u1/src/impl_u1.rs', 'alpha-2.1 wrong value'));
         }
         if (!u2.includes('BETA_FIXED')) {
-          missing.push('  [TCL FAIL] beta1.test (errors=1/4): ! beta-1.1 wrong value');
-          missing.push('  [TCL FAIL] beta2.test (errors=1/4): ! beta-2.1 wrong value');
+          missing.push(oracleFinding('beta1', 'crates/u2/src/impl_u2.rs', 'beta-1.1 wrong value'));
+          missing.push(oracleFinding('beta2', 'crates/u2/src/impl_u2.rs', 'beta-2.1 wrong value'));
         }
         if (missing.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: missing.join('\n'), durationMs: 1, timedOut: false };
+          return oracleFailure(missing);
         }
         return { exitCode: 0, stdout: 'all 4 tests passed\n', stderr: '', durationMs: 1, timedOut: false };
       }
@@ -177,7 +178,7 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           waveRound += 1;
           // Both wave workers edit the EXACT same line in crates/u1/src/impl_u1.rs -> guaranteed 3-way merge conflict!
-          if (req.prompt.includes('`alpha`')) {
+          if (req.prompt.includes('`paths:["verification/alpha.json"]`')) {
             await writeTargetFile(
               req.cwd,
               'crates/u1/src/impl_u1.rs',
@@ -232,17 +233,18 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
     const sandbox = createMockSandbox(handler, async (req) => {
       if (req.command === 'verify-oracle') {
         const content = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
-        const failures: string[] = [];
+        const failures: GateFinding[] = [];
+        // The findings claim disjoint files; the simulated workers collide on an unclaimed shared edit.
         if (!content.includes('ALPHA_FIXED')) {
-          failures.push('  [TCL FAIL] alpha1.test (errors=1/2): ! alpha-1.1 failed');
-          failures.push('  [TCL FAIL] alpha2.test (errors=1/2): ! alpha-2.1 failed');
+          failures.push(oracleFinding('alpha1', 'verification/alpha.json', 'alpha-1.1 failed'));
+          failures.push(oracleFinding('alpha2', 'verification/alpha.json', 'alpha-2.1 failed'));
         }
         if (!content.includes('BETA_FIXED')) {
-          failures.push('  [TCL FAIL] beta1.test (errors=1/2): ! beta-1.1 failed');
-          failures.push('  [TCL FAIL] beta2.test (errors=1/2): ! beta-2.1 failed');
+          failures.push(oracleFinding('beta1', 'verification/beta.json', 'beta-1.1 failed'));
+          failures.push(oracleFinding('beta2', 'verification/beta.json', 'beta-2.1 failed'));
         }
         if (failures.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: failures.join('\n'), durationMs: 1, timedOut: false };
+          return oracleFailure(failures);
         }
         return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
       }
@@ -298,7 +300,7 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
       resolver: async (req) => {
         if (req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           waveWorkers += 1;
-          if (req.prompt.includes('`alpha`')) {
+          if (req.prompt.includes('`unit:u1`')) {
             await writeTargetFile(
               req.cwd,
               'crates/u1/src/impl_u1.rs',
@@ -361,17 +363,17 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
       if (req.command === 'verify-oracle') {
         const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
         const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const failures: string[] = [];
+        const failures: GateFinding[] = [];
         if (!u1.includes('ALPHA_FIXED')) {
-          failures.push('  [TCL FAIL] alpha1.test (errors=1/2): ! alpha-1.1 failed');
-          failures.push('  [TCL FAIL] alpha2.test (errors=1/2): ! alpha-2.1 failed');
+          failures.push(oracleFinding('alpha1', 'crates/u1/src/impl_u1.rs', 'alpha-1.1 failed'));
+          failures.push(oracleFinding('alpha2', 'crates/u1/src/impl_u1.rs', 'alpha-2.1 failed'));
         }
         if (!u2.includes('BETA_FIXED')) {
-          failures.push('  [TCL FAIL] beta1.test (errors=1/2): ! beta-1.1 failed');
-          failures.push('  [TCL FAIL] beta2.test (errors=1/2): ! beta-2.1 failed');
+          failures.push(oracleFinding('beta1', 'crates/u2/src/impl_u2.rs', 'beta-1.1 failed'));
+          failures.push(oracleFinding('beta2', 'crates/u2/src/impl_u2.rs', 'beta-2.1 failed'));
         }
         if (failures.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: failures.join('\n'), durationMs: 1, timedOut: false };
+          return oracleFailure(failures);
         }
         return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
       }
@@ -441,7 +443,7 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
           };
         }
         waveWorkers += 1;
-        if (req.prompt.includes('`alpha`')) {
+        if (req.prompt.includes('`unit:u1`')) {
           await writeTargetFile(req.cwd, 'Cargo.lock', '# dirty from alpha worker\nversion = 3\n');
           await writeTargetFile(
             req.cwd,
@@ -483,17 +485,17 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         oracleCalls += 1;
         const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
         const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const missing: string[] = [];
+        const missing: GateFinding[] = [];
         if (!u1.includes('ALPHA_FIXED')) {
-          missing.push('  [TCL FAIL] alpha1.test (errors=1/4): ! alpha-1.1 wrong value');
-          missing.push('  [TCL FAIL] alpha2.test (errors=1/4): ! alpha-2.1 wrong value');
+          missing.push(oracleFinding('alpha1', 'crates/u1/src/impl_u1.rs', 'alpha-1.1 wrong value'));
+          missing.push(oracleFinding('alpha2', 'crates/u1/src/impl_u1.rs', 'alpha-2.1 wrong value'));
         }
         if (!u2.includes('BETA_FIXED')) {
-          missing.push('  [TCL FAIL] beta1.test (errors=1/4): ! beta-1.1 wrong value');
-          missing.push('  [TCL FAIL] beta2.test (errors=1/4): ! beta-2.1 wrong value');
+          missing.push(oracleFinding('beta1', 'crates/u2/src/impl_u2.rs', 'beta-1.1 wrong value'));
+          missing.push(oracleFinding('beta2', 'crates/u2/src/impl_u2.rs', 'beta-2.1 wrong value'));
         }
         if (missing.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: missing.join('\n'), durationMs: 1, timedOut: false };
+          return oracleFailure(missing);
         }
         return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
       }
@@ -555,7 +557,7 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         if (!req.prompt.includes('Stage 4 Parallel Wave Assignment')) {
           serialWorkers += 1;
         }
-        if (req.prompt.includes('`alpha`')) {
+        if (req.prompt.includes('`unit:u1`')) {
           await writeTargetFile(
             req.cwd,
             'crates/u1/src/impl_u1.rs',
@@ -594,18 +596,12 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
         };
       }
       if (req.command === 'verify-oracle') {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: [
-            '  [TCL FAIL] alpha1.test (errors=1/4): ! alpha-1.1 wrong value',
-            '  [TCL FAIL] alpha2.test (errors=1/4): ! alpha-2.1 wrong value',
-            '  [TCL FAIL] beta1.test (errors=1/4): ! beta-1.1 wrong value',
-            '  [TCL FAIL] beta2.test (errors=1/4): ! beta-2.1 wrong value',
-          ].join('\n'),
-          durationMs: 1,
-          timedOut: false,
-        };
+        return oracleFailure([
+          oracleFinding('alpha1', 'crates/u1/src/impl_u1.rs', 'alpha-1.1 wrong value'),
+          oracleFinding('alpha2', 'crates/u1/src/impl_u1.rs', 'alpha-2.1 wrong value'),
+          oracleFinding('beta1', 'crates/u2/src/impl_u2.rs', 'beta-1.1 wrong value'),
+          oracleFinding('beta2', 'crates/u2/src/impl_u2.rs', 'beta-2.1 wrong value'),
+        ]);
       }
       return undefined;
     });
@@ -678,7 +674,7 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
             },
           };
         }
-        if (req.prompt.includes('`alpha`')) {
+        if (req.prompt.includes('`unit:u1`')) {
           await writeTargetFile(req.cwd, 'crates/u1/src/impl_u1.rs', '// ALPHA_FIXED\npub fn run_u1() -> i32 { 10 }\n');
         } else {
           await writeTargetFile(req.cwd, 'crates/u2/src/impl_u2.rs', '// BETA_FIXED HAS_LINT_WARNING\npub fn run_u2() -> i32 { 20 }\n');
@@ -705,15 +701,21 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
       if (req.command === 'verify-oracle') {
         const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
         const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-        const missing: string[] = [];
+        const missing: GateFinding[] = [];
         if (!u1.includes('ALPHA_FIXED')) {
-          missing.push('  [TCL FAIL] alpha1.test: mismatch 1', '  [TCL FAIL] alpha2.test: mismatch 2');
+          missing.push(
+            oracleFinding('alpha1', 'crates/u1/src/impl_u1.rs', 'alpha mismatch 1'),
+            oracleFinding('alpha2', 'crates/u1/src/impl_u1.rs', 'alpha mismatch 2'),
+          );
         }
         if (!u2.includes('BETA_FIXED')) {
-          missing.push('  [TCL FAIL] beta1.test: mismatch 1', '  [TCL FAIL] beta2.test: mismatch 2');
+          missing.push(
+            oracleFinding('beta1', 'crates/u2/src/impl_u2.rs', 'beta mismatch 1'),
+            oracleFinding('beta2', 'crates/u2/src/impl_u2.rs', 'beta mismatch 2'),
+          );
         }
         if (missing.length > 0) {
-          return { exitCode: 1, stdout: '', stderr: missing.join('\n'), durationMs: 1, timedOut: false };
+          return oracleFailure(missing);
         }
         return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
       }
@@ -740,7 +742,7 @@ describe('Stage 4: Parallel Convergence Waves, Conflict Reconciliation & Cancell
       const mergeSpan = ledger.listSpans({ stage: 4 }).find((s) => s.kind === 'stage4-wave-merge');
       expect(mergeSpan?.meta?.['promotedCount']).toBe(2);
       const outcomes = mergeSpan!.meta?.['outcomes'] as Array<{ label: string; status: string; lintRescued?: boolean }>;
-      const betaOutcome = outcomes.find((o) => o.label === 'beta');
+      const betaOutcome = outcomes.find((o) => o.label === 'u2');
       expect(betaOutcome?.status).toBe('merged');
       expect(betaOutcome?.lintRescued).toBe(true);
     } finally {

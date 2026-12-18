@@ -9,7 +9,7 @@ export {
   areDeterministicGatesPassing, buildStage4FailureManifestJson, filterFindingsForCluster, formatStage4FailureSummaryMarkdown,
   mergeOwnershipBlockedFindings, partitionStage4FailureClusters, resolveClusterPathBoundaries, runStage4ParallelWave,
   validateOwnershipBlockedFindings,
-  type ClusterPathBoundaries, type DominantBlockerInfo, type PartitionStage4FailureClustersInput, type Stage4FailureCluster,
+  type ClusterPathBoundaries, type PartitionStage4FailureClustersInput, type Stage4FailureCluster,
   type Stage4FailureFamilyGroup, type Stage4FailurePartition, type Stage4ParallelWaveInput, type Stage4ParallelWaveResult,
   type Stage4WaveClusterOutcome, type Stage4WaveClusterOutcomeStatus, type ValidateOwnershipBlockedFindingsInput,
   type ValidateOwnershipBlockedFindingsResult,

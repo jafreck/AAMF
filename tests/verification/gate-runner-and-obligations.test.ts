@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,9 +10,9 @@ import {
   createContractWitnessGate,
   enforcePositiveEvidence,
   GateRunner,
-  parseTestCounts,
 } from '../../src/verification/gate-runner.js';
 import { ObligationLedger } from '../../src/verification/obligation-ledger.js';
+import { cargoTestReport } from '../helpers/test-reports.js';
 
 const TREE_OID = 'c'.repeat(40);
 const OTHER_TREE_OID = 'd'.repeat(40);
@@ -107,102 +107,33 @@ describe('enforcePositiveEvidence', () => {
   });
 });
 
-describe('parseTestCounts & createCommandGate', () => {
-  it('parses test counts for cargo, vitest, jest, pytest, go test, and dotnet test', () => {
-    const cargo = parseTestCounts(
-      'test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n'
-      + 'test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n',
-      '',
-    );
-    expect(cargo).toEqual({
-      runner: 'cargo',
-      testsDiscovered: 12,
-      testsPassed: 11,
-      testsFailed: 0,
-      testsSkipped: 1,
-    });
-
-    const vitest = parseTestCounts(
-      '\u001b[32m Tests \u001b[0m 14 passed | 2 skipped (16)\n',
-      '',
-    );
-    expect(vitest).toEqual({
-      runner: 'vitest',
-      testsDiscovered: 16,
-      testsPassed: 14,
-      testsFailed: 0,
-      testsSkipped: 2,
-    });
-
-    const pytest = parseTestCounts('====== 9 passed, 1 skipped in 0.34s ======', '');
-    expect(pytest).toEqual({
-      runner: 'pytest',
-      testsDiscovered: 10,
-      testsPassed: 9,
-      testsFailed: 0,
-      testsSkipped: 1,
-    });
-
-    const goVerbose = parseTestCounts('--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\nPASS\n', '');
-    expect(goVerbose).toEqual({
-      runner: 'go',
-      testsDiscovered: 2,
-      testsPassed: 2,
-      testsFailed: 0,
-      testsSkipped: 0,
-    });
-
-    const goNoTests = parseTestCounts('?   example.com/pkg   [no test files]\n', '');
-    expect(goNoTests.testsDiscovered).toBe(0);
-    expect(parseTestCounts('ok  \texample.com/pkg\t0.001s\n', '')).toMatchObject({ runner: 'go', testsPassed: 1 });
-
-    const dotnet = parseTestCounts('Passed!  - Failed:     0, Passed:    18, Skipped:     1, Total:    19', '');
-    expect(dotnet).toEqual({
-      runner: 'dotnet',
-      testsDiscovered: 19,
-      testsPassed: 18,
-      testsFailed: 0,
-      testsSkipped: 1,
-    });
-
-    const jest = parseTestCounts('Tests:       1 failed, 1 skipped, 5 passed, 7 total\n', '');
-    expect(jest).toEqual({
-      runner: 'jest',
-      testsDiscovered: 7,
-      testsPassed: 5,
-      testsFailed: 1,
-      testsSkipped: 1,
-    });
-
-    expect(parseTestCounts('no test output here', '').runner).toBe('unknown');
-  });
-
-  it.each([true, false])('does not count skipped TAP tests as Go passes (complete summary: %s)', async complete => {
-    const stdout = [
-      'TAP version 13', '# Subtest: not executed', 'ok 1 - not executed # SKIP', '1..1',
-      ...(complete ? ['# tests 1', '# suites 0', '# pass 0', '# fail 0', '# cancelled 0', '# skipped 1', '# todo 0'] : []),
-    ].join('\n');
+describe('createCommandGate test evidence', () => {
+  it.each([undefined, 'go', 'cargo', 'unknown-runner'])('does not infer a runner or count console prose (runner: %s)', async testRunner => {
+    const stdout = '--- PASS: TestNothing (0.00s)\nok  \texample.com/pkg\t(cached)\nTests: 8 passed, 8 total\n'
+      + 'test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured;\n';
     const { sandbox } = makeMockSandbox(() => ({ exitCode: 0, stdout }));
-    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'node --test', cwd: '/w', sandbox });
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'test-command', cwd: '/w', sandbox, testRunner });
     const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID }, { gateKind: 'test' })]);
     expect(summary).toMatchObject({
       passed: false,
-      results: [{ evidence: { testRunner: 'node', testsPassed: 0 } }],
+      results: [{ evidence: { testRunner: testRunner ?? 'unsupported', testsPassed: 0, stdout } }],
     });
+    expect(summary.failedResults[0]?.findings).toContainEqual(expect.objectContaining({ category: 'test-report-unavailable' }));
   });
 
-  it('uses the instrumented Node report before other test summaries from the selected pack', async () => {
-    const { sandbox } = makeMockSandbox(() => ({
-      exitCode: 0,
-      stdout: 'TAP version 13\nAAMF_NODE_TESTS 4 3 0 0\nAAMF_NODE_TESTS 2 1 0 1\nTests: 8 passed, 8 total\n',
-    }));
+  it.each([true, false])('accepts Node instrumentation only if bound to the execution (current: %s)', async current => {
+    const { sandbox } = makeMockSandbox((req) => {
+      const report = { executionId: current ? req.env?.['AAMF_TEST_EXECUTION_ID'] : 'previous-run',
+        reportId: 'native', tests: 2, passed: 1, failed: 0, skipped: 1 };
+      return { exitCode: 0, stdout: `TAP version 13\nAAMF_NODE_TESTS_V1 ${JSON.stringify(report)}\nTests: 8 passed, 8 total\n` };
+    });
     const gate = createCommandGate({
       name: 'test', tier: 1, kind: 'test', command: 'run-workspace-tests', cwd: '/w', sandbox,
       languagePack: resolveLanguageMetadata('javascript'),
     });
     const result = await gate.run({ treeOid: TREE_OID });
     expect(result.evidence).toMatchObject({
-      testRunner: 'node', testsDiscovered: 2, testsPassed: 1, testsFailed: 0, testsSkipped: 1,
+      testRunner: 'node', testEvidenceStatus: current ? 'verified' : 'invalid', testsPassed: current ? 1 : 0,
     });
   });
 
@@ -227,63 +158,107 @@ describe('parseTestCounts & createCommandGate', () => {
   it('records only unambiguous Cargo tests reported as passing', async () => {
     const { sandbox } = makeMockSandbox(() => ({
       exitCode: 0,
-      stdout: [
-        'test codec::tests::ran ... \x1b[32mok\x1b[0m',
-        'test codec::tests::skipped ... ignored, needs fixtures',
-        'test codec::tests::failed ... FAILED',
-        'test codec::tests::ambiguous ... ok',
-        'test codec::tests::ambiguous ... ignored',
-        'test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out',
-      ].join('\n'),
+      stdout: cargoTestReport(['codec::tests::ran', 'codec::tests::duplicate']) + cargoTestReport(['codec::tests::duplicate']),
     }));
-    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'cargo test', cwd: '/w', sandbox });
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'cargo test', cwd: '/w', sandbox, testRunner: 'cargo' });
     expect((await gate.run({ treeOid: TREE_OID })).evidence?.['passedTestNames']).toEqual(['codec::tests::ran']);
   });
 
-  it('uses a supplied test reporter and recognizes diagnostics in its source files', async () => {
+  it('uses a supplied structured adapter without authorizing repair paths from raw diagnostics', async () => {
     const { sandbox } = makeMockSandbox(() => ({
       exitCode: 1,
-      stdout: 'FAIL compilation\nTOY OK alpha',
+      stdout: '{"name":"alpha","outcome":"passed"}',
       stderr: ' --> src/example.toy:2:7',
     }));
     const gate = createCommandGate({
       name: 'test', tier: 1, kind: 'test', command: 'toy test', cwd: '/w', sandbox,
+      testRunner: 'toy',
       languagePack: {
         testOutputs: [{
           id: 'toy',
-          parseCounts: (out) => out.includes('TOY OK') ? {
-            testsDiscovered: 1, testsPassed: 1, testsFailed: 0, testsSkipped: 0,
+          parseReport: ([out]) => out === '{"name":"alpha","outcome":"passed"}' ? {
+            testsDiscovered: 1, testsPassed: 1, testsFailed: 0, testsSkipped: 0, passedTestNames: ['alpha'],
           } : undefined,
-          passingNames: (stdout) => [...stdout.matchAll(/^TOY OK (\w+)$/gm)].map((match) => match[1]!),
         }],
       },
     });
     const result = await gate.run({ treeOid: TREE_OID });
     expect(result.passed).toBe(false);
-    expect(result.findings[0]?.repairPaths).toEqual(['src/example.toy']);
+    expect(result.findings[0]?.repairPaths).toBeUndefined();
+    expect(result.evidence?.['stderr']).toContain('src/example.toy');
     expect(result.evidence).toMatchObject({ testRunner: 'toy', testsDiscovered: 1, passedTestNames: ['alpha'] });
-    expect(parseTestCounts('FAIL sample.test.js\nTests: 1 failed, 5 passed, 6 total\n', '').runner).toBe('jest');
   });
 
-  it('does not credit loose package output over a secondary runner reporting zero passing tests', async () => {
-    const { sandbox } = makeMockSandbox(() => ({
-      exitCode: 0,
-      stdout: 'ok  \texample.com/pkg\t0.001s\nTests: 1 skipped, 1 total\n',
-    }));
+  it.each([false, true])('requires real Go test events, not package or benchmark success (ran: %s)', async ran => {
+    const events = [
+      { Action: 'start' },
+      ...(ran ? [{ Action: 'run', Test: 'TestThing' }, { Action: 'pass', Test: 'TestThing' }] : []),
+      { Action: 'run', Test: 'Measured' }, { Action: 'bench', Test: 'Measured' },
+      { Action: 'output', Output: '--- PASS: TestFake (0s)\n' },
+      { Action: 'pass' },
+    ].map((event) => JSON.stringify({ Package: 'example.com/pkg', ...event })).join('\n');
+    const { sandbox, requests } = makeMockSandbox(() => ({ exitCode: 0, stdout: events }));
     const gate = createCommandGate({
-      name: 'test', tier: 1, kind: 'test', command: 'run-workspace-tests', cwd: '/w', sandbox,
+      name: 'test', tier: 1, kind: 'test', command: 'go test ./...', cwd: '/w', sandbox,
       languagePack: resolveLanguageMetadata('go'),
     });
-    const result = await gate.run({ treeOid: TREE_OID });
-    expect(result.evidence).toMatchObject({ testRunner: 'jest', testsDiscovered: 1, testsPassed: 0, testsSkipped: 1 });
-    expect(parseTestCounts('ok  \texample.com/pkg\t(cached)\n', '')).toMatchObject({ runner: 'go', testsPassed: 1 });
-    expect(parseTestCounts('ok setup complete\n', '')).toMatchObject({ runner: 'unknown', testsPassed: 0 });
+    const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID })]);
+    expect(summary.passed).toBe(ran);
+    expect(summary.results[0]?.evidence).toMatchObject({ testRunner: 'go', testEvidenceStatus: 'verified', testsPassed: ran ? 1 : 0 });
+    expect(requests[0]?.command).toBe('go test -json -count=1 ./...');
+  });
+
+  it('rejects a truncated Cargo report even if the command exits zero', async () => {
+    const stdout = cargoTestReport(1).trimEnd().split('\n').slice(0, -1).join('\n');
+    const { sandbox } = makeMockSandbox(() => ({ exitCode: 0, stdout }));
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'cargo test', cwd: '/w', sandbox, testRunner: 'cargo' });
+    const summary = await new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID })]);
+    expect(summary).toMatchObject({ passed: false, results: [{ evidence: { testsPassed: 0, testEvidenceStatus: 'invalid' } }] });
+  });
+
+  it('rejects structured test failures even when a command wrapper masks the exit code', async () => {
+    const stdout = [
+      { type: 'suite', event: 'started', test_count: 2 },
+      { type: 'test', event: 'started', name: 'first' },
+      { type: 'test', event: 'ok', name: 'first' },
+      { type: 'test', event: 'started', name: 'second' },
+      { type: 'test', event: 'failed', name: 'second' },
+      { type: 'suite', event: 'failed', passed: 1, failed: 1, ignored: 0, measured: 0 },
+    ].map((event) => JSON.stringify(event)).join('\n');
+    const { sandbox } = makeMockSandbox(() => ({ exitCode: 0, stdout }));
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'test-wrapper', cwd: '/w', sandbox, testRunner: 'cargo' });
+    expect(await gate.run({ treeOid: TREE_OID })).toMatchObject({
+      passed: false, findings: [{ category: 'test-failure' }], evidence: { testsPassed: 1, testsFailed: 1, testEvidenceStatus: 'verified' },
+    });
+  });
+
+  it('requires a fresh file for a file-based reporter and cleans its evidence directory', async () => {
+    let previousDir: string | undefined;
+    const sandbox: SandboxExecutor = {
+      confined: true,
+      async exec(request) {
+        const dir = request.env?.['AAMF_TEST_REPORT_DIR'];
+        if (!dir) throw new Error('Missing test report directory');
+        expect(dir).not.toEqual(previousDir);
+        if (!previousDir) await writeFile(join(dir, 'junit.xml'), [
+          '<testsuites><testsuite tests="2" errors="0" failures="0" skipped="1">',
+          '<testcase name="first"/><testcase name="second"><skipped/></testcase></testsuite></testsuites>',
+        ].join(''));
+        previousDir = dir;
+        return { exitCode: 0, durationMs: 1, timedOut: false, stdout: '====== 2 passed in 0.01s ======', stderr: '' };
+      },
+    };
+    const gate = createCommandGate({ name: 'test', tier: 1, kind: 'test', command: 'pytest', cwd: process.cwd(), sandbox, testRunner: 'pytest' });
+    const run = () => new GateRunner().runAll(TREE_OID, [bindGate(gate, { treeOid: TREE_OID })]);
+    expect(await run()).toMatchObject({ passed: true, results: [{ evidence: { testsPassed: 1, testsSkipped: 1 } }] });
+    await expect(stat(previousDir!)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await run()).toMatchObject({ passed: false, results: [{ evidence: { testsPassed: 0, testEvidenceStatus: 'missing' } }] });
   });
 
   it('executes constructed commands verbatim via SandboxExecutor with profile=offline-verify', async () => {
     const { sandbox, requests } = makeMockSandbox(() => ({
       exitCode: 0,
-      stdout: 'test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+      stdout: cargoTestReport(6),
     }));
 
     const lintGate = createCommandGate({
@@ -300,6 +275,7 @@ describe('parseTestCounts & createCommandGate', () => {
       tier: 2,
       kind: 'test',
       command: 'cargo test -p core-crate',
+      testRunner: 'cargo',
       cwd: '/workspace/target',
       sandbox,
     });
@@ -320,6 +296,8 @@ describe('parseTestCounts & createCommandGate', () => {
     expect(persisted).toHaveLength(2);
     expect(requests.every((r) => r.profile === 'offline-verify')).toBe(true);
     expect(requests[1]?.command).toBe('cargo clippy -p core-crate --all-targets -- -D warnings -A dead_code');
+    expect(requests[0]?.command).toBe('cargo test -p core-crate');
+    expect(requests[0]?.env?.['RUSTC_BOOTSTRAP']).toBeUndefined();
     expect(summary.results[0]?.evidence?.['testsPassed']).toBe(6);
     expect(summary.results[1]?.evidence?.['effectiveCommand']).toBe(requests[1]?.command);
   });

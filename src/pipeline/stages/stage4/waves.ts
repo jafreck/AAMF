@@ -11,7 +11,6 @@
 import {
   boundLine,
   extractStage4FailureItems,
-  normalizeFailureReason,
   type Stage4FailureItem,
 } from '../../../verification/workspace/diagnostics.js';
 import {
@@ -20,7 +19,6 @@ import {
   normalizeGitPath,
 } from '../../../workspace/paths.js';
 import {
-  DOMINANT_BLOCKER_THRESHOLD,
   MAX_ITEMS_PER_CLUSTER_PROMPT,
   MIN_PARALLEL_WAVE_ITEMS,
   areDeterministicGatesPassing,
@@ -31,7 +29,6 @@ import {
   resolveClusterPathBoundaries,
   validateOwnershipBlockedFindings,
   type ClusterPathBoundaries,
-  type DominantBlockerInfo,
   type PartitionStage4FailureClustersInput,
   type Stage4FailureCluster,
   type Stage4FailureFamilyGroup,
@@ -59,7 +56,6 @@ export {
 };
 export type {
   ClusterPathBoundaries,
-  DominantBlockerInfo,
   PartitionStage4FailureClustersInput,
   Stage4FailureCluster,
   Stage4FailureFamilyGroup,
@@ -130,7 +126,7 @@ export function partitionStage4FailureClusters(
       const sampleReasons = [
         ...new Set(
           groupItems
-            .map((i) => i.specificReason ?? i.reason)
+            .map((i) => i.reason)
             .map((r) => boundLine(r))
             .filter(Boolean),
         ),
@@ -145,50 +141,20 @@ export function partitionStage4FailureClusters(
       };
     });
 
-  const reasonedItems = items.filter((i) => i.specificReason !== undefined);
-  let dominantBlocker: DominantBlockerInfo | undefined;
-  if (reasonedItems.length >= 2) {
-    const reasonCounts = new Map<string, number>();
-    for (const item of reasonedItems) {
-      const norm = normalizeFailureReason(item.specificReason!);
-      if (!norm) continue;
-      reasonCounts.set(norm, (reasonCounts.get(norm) ?? 0) + 1);
-    }
-    let topReason = '';
-    let topCount = 0;
-    for (const [reason, count] of reasonCounts.entries()) {
-      if (count > topCount || (count === topCount && reason < topReason)) {
-        topReason = reason;
-        topCount = count;
-      }
-    }
-    const ratio = topCount / reasonedItems.length;
-    if (topCount >= 2 && ratio > DOMINANT_BLOCKER_THRESHOLD) {
-      dominantBlocker = {
-        reason: topReason,
-        count: topCount,
-        totalReasoned: reasonedItems.length,
-        ratio: Number(ratio.toFixed(3)),
-      };
-    }
-  }
-
   if (input.maxClusters < 2) {
     return {
       totalItems: items.length,
       families,
       clusters: [],
       fallbackReason: 'width-below-two',
-      ...(dominantBlocker ? { dominantBlocker } : {}),
     };
   }
-  if (dominantBlocker) {
+  if (items.some((item) => !item.repairPaths?.length)) {
     return {
       totalItems: items.length,
       families,
       clusters: [],
-      fallbackReason: 'dominant-global-blocker',
-      dominantBlocker,
+      fallbackReason: 'unscoped-finding',
     };
   }
   if (items.length < MIN_PARALLEL_WAVE_ITEMS) {

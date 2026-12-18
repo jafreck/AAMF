@@ -285,12 +285,6 @@ describe('analysis/task-decomposer', () => {
         const enginePaths = engineTasks.flatMap((t) => t.ownedPaths);
         expect(new Set(enginePaths).size).toBe(3);
 
-        // Concurrency/unsafe detection on engine_lock_step (pthread_mutex_t)
-        const lockTask = engineTasks.find((t) => t.symbolNames.includes('engine_lock_step'))!;
-        expect(lockTask.touchesConcurrencyOrUnsafe).toBe(true);
-        expect(lockTask.difficulty).toBe('medium');
-        expect(lockTask.difficultyScore).toBeGreaterThanOrEqual(30);
-
         // Width report matches FrozenPlan
         expect(res1.widthReport.totalTasks).toBe(res1.plan.tasks.length);
         expect(res1.plan.effectiveParallelWidth).toBe(res1.widthReport.effectiveParallelWidth);
@@ -526,7 +520,7 @@ describe('analysis/task-decomposer', () => {
       expect(tasksWithDeferred.length).toBeGreaterThanOrEqual(1);
     });
 
-    it('classifies difficulty using symbol_metrics, scale-invariant touchesPublicApi, and executable-only concurrency checks', () => {
+    it('classifies difficulty using symbol metrics and explicit public boundaries', () => {
       const metricsDbPath = join(workDir, 'metrics-diff.db');
       const db = openDb(metricsDbPath);
       try {
@@ -601,8 +595,6 @@ describe('analysis/task-decomposer', () => {
 
       // External contract alone & exported symbols in non-public unit do NOT trigger touchesPublicApi
       expect(smallTask.touchesPublicApi).toBe(false);
-      // Doc comments & macros do NOT trigger touchesConcurrencyOrUnsafe
-      expect(smallTask.touchesConcurrencyOrUnsafe).toBe(false);
       expect(smallTask.difficulty).toBe('low');
       expect(smallTask.maxCyclomatic).toBe(2);
 
@@ -610,9 +602,7 @@ describe('analysis/task-decomposer', () => {
       expect(complexTask.difficulty).toBe('high');
       expect(complexTask.maxCyclomatic).toBe(180);
 
-      // Heavy concurrency (>= 6 conc fns) with sizeRatio >= 0.3 triggers high difficulty & crossUnitFanIn
-      expect(wireTask.touchesConcurrencyOrUnsafe).toBe(true);
-      expect(wireTask.difficulty).toBe('high');
+      expect(wireTask.difficulty).not.toBe('high');
       expect(wireTask.crossUnitFanIn).toBe(1);
 
       // Terminal public boundary (isPublicBoundary && 0 downstream units) -> touchesPublicApi & high difficulty
@@ -621,7 +611,7 @@ describe('analysis/task-decomposer', () => {
       expect(apiTask.crossUnitFanOut).toBe(1);
     });
 
-    it('scores indexed source symbols and resolved calls using their own packs, not the target or primary source pack', () => {
+    it('does not score concurrency or wire-format words as structural risk', () => {
       const dbPath = join(workDir, 'polyglot-hazards.db');
       const db = openDb(dbPath);
       try {
@@ -647,7 +637,6 @@ describe('analysis/task-decomposer', () => {
           projectName: 'polyglot-risk',
           source: { path: '/src', language: 'c', languages: ['c', 'typescript', 'toy'] },
           target: { outputPath: '/out', language: 'rust' },
-          languages: { toy: { policyPatterns: { sourceConcurrencyPatterns: ['lease@exclusive'] } } },
         });
         const proposal: ArchitectureProposal = {
           units: [
@@ -656,14 +645,20 @@ describe('analysis/task-decomposer', () => {
             { id: 'script', name: 'Script', targetPath: 'crates/script', sourceFiles: ['src/script.ts'], dependsOn: [] },
           ],
         };
-        const freeze = (input: typeof spec) => freezeExecutablePlan(proposal, graph, input).plan.tasks;
-        const tasks = freeze(spec);
-        expect(tasks.find((t) => t.unitId === 'toy')?.touchesConcurrencyOrUnsafe).toBe(true);
-        expect(tasks.find((t) => t.unitId === 'native')?.touchesConcurrencyOrUnsafe).toBe(true);
-        expect(tasks.find((t) => t.unitId === 'script')?.touchesConcurrencyOrUnsafe).toBe(false);
-        const noToyMatchers = freeze({ ...spec, languages: undefined });
-        expect(noToyMatchers.find((t) => t.unitId === 'native')?.touchesConcurrencyOrUnsafe).toBe(false);
-        expect(noToyMatchers.find((t) => t.unitId === 'toy')?.touchesConcurrencyOrUnsafe).toBe(false);
+        const symbolById = new Map(graph.symbols.map((symbol) =>
+          [symbol.id, { ...symbol, name: `unsafe_varint_${symbol.id}`, signature: 'unsafe pthread_mutex_t' }],
+        ));
+        const renamed = {
+          ...graph,
+          symbols: [...symbolById.values()],
+          symbolsByFile: new Map([...graph.symbolsByFile].map(([path, symbols]) =>
+            [path, symbols.map((symbol) => symbolById.get(symbol.id)!)],
+          )),
+          symbolById,
+        };
+        const scores = (input: SourceGraphSnapshot) => freezeExecutablePlan(proposal, input, spec).plan.tasks
+          .map(({ unitId, difficulty, difficultyScore }) => ({ unitId, difficulty, difficultyScore }));
+        expect(scores(renamed)).toEqual(scores(graph));
       } finally {
         reader.close();
       }

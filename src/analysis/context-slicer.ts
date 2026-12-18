@@ -10,9 +10,8 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { scanApiDeclarations } from '../languages/index.js';
-import { BUILT_IN_LANGUAGE_METADATA, getSourceFilePacks, isPackSourceFile, resolveLanguageMetadata } from '../languages/metadata.js';
-import type { LanguagePackMetadata, LanguagePackOverrides } from '../languages/types.js';
+import { getSourceFilePacks, resolveLanguageMetadata } from '../languages/metadata.js';
+import type { LanguagePackOverrides } from '../languages/types.js';
 import type { SymbolRow } from '@jafreck/lore';
 import type { CompilationUnitSpec, MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
 import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
@@ -20,7 +19,6 @@ import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js
 export const DEFAULT_CONTEXT_MAX_BYTES = 64 * 1024;
 export const DEFAULT_ASSIGNED_SOURCE_INLINE_BYTES = 12 * 1024;
 export const DEFAULT_ASSIGNED_SOURCE_CHUNK_LINES = 300;
-export const DEFAULT_TARGET_API_SIGNATURES_MAX_BYTES = 16 * 1024;
 
 export interface ContextSourceSpan {
   readonly filePath: string;
@@ -439,63 +437,6 @@ export function sliceTaskContext(
 
   const draft = makePacket(0);
   return { ...draft, actualBytes: byteSize({ ...draft, actualBytes: byteSize(draft) }) };
-}
-
-export interface TargetApiSignatureFile {
-  readonly path: string;
-  readonly content: string;
-}
-
-export interface ExtractTargetApiSignaturesOptions {
-  readonly maxBytes?: number;
-  readonly includePackageInternal?: boolean;
-  readonly languagePack?: LanguagePackMetadata;
-}
-
-function inlineCode(text: string): string {
-  const runs = [...text.matchAll(/`+/g)];
-  if (!runs.length) return `\`${text}\``;
-  const fence = '`'.repeat(1 + Math.max(...runs.map((run) => run[0].length)));
-  return `${fence} ${text} ${fence}`;
-}
-
-/**
- * Deterministically extract compact public (and optionally package-internal)
- * declaration signatures from compiled target files so Implementer sessions see
- * exact live upstream/spine APIs without guessing imports or visibility.
- */
-export function extractTargetApiSignatures(
-  files: readonly TargetApiSignatureFile[],
-  options: ExtractTargetApiSignaturesOptions = {},
-): string {
-  const maxBytes = Math.max(512, options.maxBytes ?? DEFAULT_TARGET_API_SIGNATURES_MAX_BYTES);
-  const includeInternal = options.includePackageInternal ?? false;
-  const sorted = [...files].sort((a, b) => cmp(a.path, b.path));
-  const sections: string[] = [];
-  let totalBytes = 0;
-
-  const packs = options.languagePack ? [options.languagePack] : BUILT_IN_LANGUAGE_METADATA;
-  for (const file of sorted) {
-    const syntax = packs.find((pack) => isPackSourceFile(pack, file.path))?.apiSyntax;
-    if (!syntax) continue;
-    const decls = scanApiDeclarations(file.content, syntax, includeInternal)
-      .map((declaration) => declaration.length <= 240 ? declaration : `${declaration.slice(0, 237)}...`);
-    if (decls.length === 0) continue;
-    const block = `### ${inlineCode(file.path)}\n${decls.map((d) => `- ${inlineCode(d)}`).join('\n')}`;
-    const blockBytes = Buffer.byteLength(block, 'utf-8') + 2;
-    if (totalBytes + blockBytes > maxBytes) {
-      if (sections.length === 0) {
-        sections.push(`${block.slice(0, Math.max(128, maxBytes - 48))}\n... [truncated]`);
-      } else {
-        sections.push('... [additional target API signatures truncated to budget]');
-      }
-      break;
-    }
-    sections.push(block);
-    totalBytes += blockBytes;
-  }
-
-  return sections.join('\n\n');
 }
 
 /**

@@ -1,20 +1,32 @@
-import { resolveManifestFormat } from './metadata.js';
-import { declaresJsonDependency } from './manifest-formats.js';
-import type { LanguagePackMetadata } from './types.js';
+import { posix } from 'node:path';
+import { generatedLockfileNames, resolveManifestFormat } from './metadata.js';
+import { goWorkspaceManifest, mavenManifest, msbuildManifest } from './manifest-formats.js';
+import type { LanguagePackMetadata, ManifestDependencyEvidence } from './types.js';
 
-export function findManifestDependencyLine(
-  path: string, content: string, name: string, pack?: Pick<LanguagePackMetadata, 'manifestFormats'>,
-): number | undefined {
-  const declaresDependency = resolveManifestFormat(path, pack)?.declaresDependency
-    ?? (path.toLowerCase().endsWith('.json') ? declaresJsonDependency : undefined);
-  if (declaresDependency?.(content, name) === false) return undefined;
+const msbuildProjects = new Set(['.csproj', '.fsproj', '.vbproj']);
 
-  // Unknown or malformed manifest formats retain a conservative token scan.
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`(?:^|[\\s("',:])${escaped}(?:[\\s)"',;=<>!~/@]|$)|<artifactId>\\s*${escaped}\\s*</artifactId>`, 'i');
-  for (const [index, raw] of content.split(/\r?\n/).entries()) {
-    const line = raw.trim();
-    if (line && !line.startsWith('#') && !line.startsWith('//') && pattern.test(line)) return index + 1;
+/** Resolve a declared local dependency relative to its manifest without consulting the host filesystem. */
+export function resolveLocalManifestDependency(path: string, localPath: string): string | undefined {
+  const declared = localPath.replaceAll('\\', '/');
+  if (!declared.trim() || posix.isAbsolute(declared) || /^(?:~|[A-Za-z]:)/.test(declared)
+    || Array.from(declared).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) return undefined;
+  const resolved = posix.join(posix.dirname(path.replaceAll('\\', '/')), declared);
+  return resolved === '..' || resolved.startsWith('../') || posix.isAbsolute(resolved) ? undefined : resolved;
+}
+
+export function readManifestDependencyEvidence(
+  path: string, content: string, pack?: Pick<LanguagePackMetadata, 'manifestFormats'>,
+): ManifestDependencyEvidence {
+  const base = posix.basename(path.replaceAll('\\', '/')).toLowerCase();
+  const extension = posix.extname(base);
+  const format = resolveManifestFormat(path, pack)
+    ?? (base === 'pom.xml' ? mavenManifest : undefined)
+    ?? (base === 'go.work' ? goWorkspaceManifest : undefined)
+    ?? (msbuildProjects.has(extension) ? msbuildManifest : undefined);
+  if (format?.dependencyEvidence) return format.dependencyEvidence(content);
+  if (base === 'tsconfig.json' || extension === '.sln' || base === 'go.work.sum'
+    || generatedLockfileNames(pack).some((name) => name.toLowerCase() === base)) {
+    return { status: 'not-applicable' };
   }
-  return undefined;
+  return { status: 'unavailable', reason: `no dependency parser for '${format?.name ?? base}'` };
 }

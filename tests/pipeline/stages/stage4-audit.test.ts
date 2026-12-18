@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
 import { AgentLauncher } from '../../../src/agents/index.js';
 import {
@@ -263,7 +264,7 @@ function createMockSandbox(
       if (req.command.includes('mock-test') || /\bcargo\s+test\b/.test(req.command)) {
         return {
           exitCode: 0,
-          stdout: 'running 4 tests\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured;\n',
+          stdout: cargoTestReport(4),
           stderr: '',
           durationMs: 1,
           timedOut: false,
@@ -486,7 +487,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(didChangesInvalidateShard(vmSub, new Set([dep]), unitPaths, [dep])).toBe(true);
   });
 
-  it('collects live production files (excluding tests/manifests/lockfiles) and Stage 4 diff hotspots between latest cut-* and safe/oracle', async () => {
+  it('collects live audit files including tests and highlights Stage 4 changes', async () => {
     const units: CompilationUnitSpec[] = [
       { id: 'leaf', name: 'Leaf', targetPath: 'crates/leaf', sourceFiles: ['leaf.c'], dependsOn: [] },
       { id: 'api', name: 'API', targetPath: 'crates/api', sourceFiles: ['api.c'], dependsOn: ['leaf'], isPublicBoundary: true },
@@ -531,10 +532,13 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
 
     const unitFiles = await collectStage5UnitAuditFiles(fakeCtx, 'tree-1', units);
     expect(unitFiles.has('leaf')).toBe(false);
-    expect(unitFiles.get('api')).toEqual([{ path: 'crates/api/src/lib.rs', estimatedLines: 4 }]);
+    expect(unitFiles.get('api')).toEqual([
+      { path: 'crates/api/src/lib.rs', estimatedLines: 4 },
+      { path: 'crates/api/tests/it.rs', estimatedLines: 2 },
+    ]);
 
     const hotspots = await collectStage4DiffHotspotFiles(fakeCtx);
-    expect([...hotspots]).toEqual(['crates/api/src/lib.rs']);
+    expect([...hotspots]).toEqual(['crates/api/src/lib.rs', 'crates/api/tests/it.rs']);
   });
 
   it('matches each literal file once and keeps deepest ownership and lexical ties', { concurrent: false }, async () => {
@@ -1648,9 +1652,7 @@ describe.concurrent('Stage 4 sharded cross-unit audit & staged causal freeze', (
     expect(didChangesInvalidateShard({ ...root, unitFiles: new Set(['README.md']) },
       new Set(['crates/leaf/src/new.rs']), state.allUnitTargetPaths)).toBe(false);
     const bounded = { ...root, watchedPaths: ['src/live.toy'], unitFiles: new Set(['src/live.toy']) };
-    const pack = { testPathPatterns: [/\.check\.toy$/] };
-    expect(didChangesInvalidateShard(bounded, new Set(['src/new.check.toy']), state.allUnitTargetPaths, [], pack)).toBe(false);
-    expect(didChangesInvalidateShard(bounded, new Set(['src/new.toy']), state.allUnitTargetPaths, [], pack)).toBe(true);
+    expect(didChangesInvalidateShard(bounded, new Set(['src/new.test.toy']), state.allUnitTargetPaths)).toBe(true);
     const workspace = state.shards.find((shard) => shard.kind === 'workspace-seam')!;
     expect(didChangesInvalidateShard(workspace, new Set(['./LICENSE.md']), state.allUnitTargetPaths)).toBe(false);
 

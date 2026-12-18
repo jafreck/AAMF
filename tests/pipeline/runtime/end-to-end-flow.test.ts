@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
+import { cargoTestReport } from '../../helpers/test-reports.js';
+import { replayDependencyGraphCommand, replayWorkspaceDependencyGraph } from '../../helpers/dependency-graphs.js';
+import { replaySourcePolicy, replaySourcePolicyCommand } from '../../helpers/source-policy.js';
 import {
   buildCodebaseSummary,
   openDb,
@@ -242,6 +245,8 @@ function createMockSandbox(
         const custom = await options.onOfflineExec(req);
         if (custom) return custom;
       }
+      const sourcePolicy = replaySourcePolicy(req);
+      if (sourcePolicy) return sourcePolicy;
 
       // Deterministic offline verification commands
       if (req.command === 'capture-oracle') {
@@ -269,7 +274,7 @@ function createMockSandbox(
       if (req.command.includes('mock-test')) {
         return {
           exitCode: 0,
-          stdout: 'running 4 tests\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured;\n',
+          stdout: cargoTestReport(4),
           stderr: '',
           durationMs: 2,
           timedOut: false,
@@ -309,6 +314,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     const spec = parseMigrationSpec({
       projectName: 'e2e-full',
+      policy: { sourcePolicyCommand: replaySourcePolicyCommand },
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,
@@ -622,6 +628,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     const spec = parseMigrationSpec({
       projectName: 'e2e-trivial',
+      policy: { sourcePolicyCommand: replaySourcePolicyCommand },
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,
@@ -686,6 +693,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     const spec = parseMigrationSpec({
       projectName: 'e2e-resume',
+      policy: { sourcePolicyCommand: replaySourcePolicyCommand },
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,
@@ -843,9 +851,10 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
           lint: 'mock-lint',
           unitBuild: 'mock-build -p {unit}',
           unitTest: 'mock-test -p {unit}',
+          dependencyGraph: replayDependencyGraphCommand,
         },
       },
-      policy: { prohibitedDependencies: ['banned-crate'] },
+      policy: { prohibitedDependencies: ['banned-crate'], sourcePolicyCommand: replaySourcePolicyCommand },
       verification: { auditMode: 'risk-gated', sampleRate: 0 },
       agents: { runtime: 'replay', concurrency: 2 },
       pipeline: { stateDir, confinement: { enabled: false } },
@@ -903,6 +912,8 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
       if (req.role === 'e2e-tester') return { json: { status: 'completed', summary: 'ok', suites: [] } };
       if (req.role === 'doc-writer') return { json: { status: 'completed', summary: 'ok', documents: [] } };
       return { json: { status: 'completed', summary: 'ok' } };
+    }, {
+      onOfflineExec: (req) => replayWorkspaceDependencyGraph(req, ['crates/u-base', 'crates/u-dep', 'crates/u-indep']),
     });
 
     const runtime = new AamfRuntime(spec, {
@@ -995,6 +1006,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     const spec = parseMigrationSpec({
       projectName: 'e2e-stage3-progress',
+      policy: { sourcePolicyCommand: replaySourcePolicyCommand },
       source: { path: sourceDir, language: 'c' },
       target: {
         outputPath: targetDir,

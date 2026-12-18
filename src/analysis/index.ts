@@ -70,16 +70,12 @@ export {
 
 export {
   DEFAULT_CONTEXT_MAX_BYTES,
-  DEFAULT_TARGET_API_SIGNATURES_MAX_BYTES,
   buildScipSharedTypeInventory,
-  extractTargetApiSignatures,
   sliceTaskContext,
   type ContextNeighborRef,
   type ContextSlicerOptions,
   type ContextSourceSpan,
-  type ExtractTargetApiSignaturesOptions,
   type PreprocessorProfileHint,
-  type TargetApiSignatureFile,
   type TaskContextPacket,
 } from './context-slicer.js';
 

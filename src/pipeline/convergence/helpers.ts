@@ -36,9 +36,11 @@ import type { MigrationSpec } from '../../spec/schema.js';
 import {
   buildDiagnosticPack, isOracleGateName, isPassingBehavioralOracle, type BoundGateStep, } from '../../verification/index.js';
 import type { WorktreeLease } from '../../workspace/index.js';
-import { extractGateRawStreams, isPureTimeoutOracleFailure, normalizeStage4DiagnosticText } from '../../verification/workspace/diagnostics.js';
+import { isPureTimeoutOracleFailure } from '../../verification/workspace/diagnostics.js';
+import { bindResolvedDependencyGate, dependencyGraphGateKind, requiresResolvedDependencies } from '../../verification/resolved-dependencies.js';
+import { bindSourcePolicyGate, SOURCE_POLICY_GATE, SOURCE_POLICY_PROTOCOL } from '../../verification/source-policy.js';
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
-import { verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
+import { unavailableCertificationEvidence, verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
 import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
@@ -65,12 +67,11 @@ export function isOracleGateRow(row: {
   return isOracleGateName(row.gateName);
 }
 
-export function verificationProfileId(spec: MigrationSpec): string {
-  const { build, lint, test } = spec.target.commands;
-  const { captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand } = spec.oracle;
+export function verificationProfileId(spec: MigrationSpec, unitCommands?: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify([
-    'deliverable-tree-guard-v2', build, lint, test, spec.verification.offlineVerify, spec.policy,
-    captureCommand, verifyCommand, differentialCommand, policyCommand, mutationCommand,
+    'deterministic-migration-evidence-v1', SOURCE_POLICY_PROTOCOL, process.platform, process.arch,
+    spec.target.language, spec.target.framework, spec.target.commands, unitCommands, spec.languages, spec.source.buildProfiles,
+    spec.verification.offlineVerify, spec.verification.commandTimeoutMs, spec.policy, spec.oracle,
   ])).digest('hex');
 }
 
@@ -319,14 +320,8 @@ export function computeStage4FailureSignature(
   const uniqueFindings = new Set<string>();
   const gateParts = failed
     .map((r) => {
-      const rawStreams = extractGateRawStreams(r)
-        .map(
-          (s) =>
-            `${s.label}\0${normalizeStage4DiagnosticText(s.stderr)}\0${normalizeStage4DiagnosticText(s.stdout)}`,
-        )
-        .join('\0');
       const normalizedFindings = r.findings
-        .map((f) => `${f.category}:${f.id}:${normalizeStage4DiagnosticText(f.message)}`)
+        .map((f) => JSON.stringify([f.category, f.id, f.severity, f.filePath ?? null, f.line ?? null, [...(f.repairPaths ?? [])].sort()]))
         .sort();
       if (normalizedFindings.length === 0) {
         uniqueFindings.add(`${r.gateName}:<no-findings>`);
@@ -334,7 +329,7 @@ export function computeStage4FailureSignature(
         for (const item of normalizedFindings) uniqueFindings.add(`${r.gateName}:${item}`);
       }
       const outputHash = createHash('sha256')
-        .update(`${normalizedFindings.join('\n')}\0${rawStreams}`)
+        .update(JSON.stringify(normalizedFindings))
         .digest('hex')
         .slice(0, 12);
       return `${r.gateName}#${r.findings.length}#${outputHash}`;
@@ -345,6 +340,8 @@ export function computeStage4FailureSignature(
     failedGateCount: failed.length,
     totalUniqueFindings: uniqueFindings.size,
     signature,
+    ...(failed.some((gate) => gate.findings.length === 0 || gate.evidence?.['opaqueFailure'] === true)
+      ? { hasOpaqueFailure: true } : {}),
   };
 }
 
@@ -383,7 +380,9 @@ export function evaluateFailureSignatureProgress(input: {
   let nextSame = input.consecutiveSameFailureWithEdits;
   let progressed = false;
 
-  if (previousFailureSig) {
+  if (currentSig.hasOpaqueFailure || previousFailureSig?.hasOpaqueFailure) {
+    nextSame = 0;
+  } else if (previousFailureSig) {
     if (currentSig.signature === previousFailureSig.signature) {
       nextSame += 1;
       logger.warn(
@@ -483,12 +482,20 @@ async function verifyInLease(
   options?: Parameters<typeof runVerificationInLease>[4],
 ): Promise<FullVerifyOutcome> {
   const warmCache = options?.warmCache === true && ctx.languagePack.cacheSeed !== undefined;
+  const cold = options?.freshCheckout === true && !warmCache;
   const cacheKey = resolveConvergenceCacheKey(ctx);
   const writableRoots = [lease.path, ...(lease.cacheDir ? [lease.cacheDir] : [])];
   const gateEnv = warmCache && Object.keys(lease.env).length > 0 ? lease.env : undefined;
   const assertTreeUnchanged = workspaceTreeGuard(ctx, lease, treeOid);
+  const profileId = verificationProfileId(ctx.spec);
 
-  const steps: BoundGateStep[] = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, convergenceWaiverOptions(stage));
+  const workspace = verificationService(ctx).workspace(lease, treeOid, scopeLabel, gateEnv, convergenceWaiverOptions(stage));
+  const commands = workspace.map((step) => step.command);
+  const steps: BoundGateStep[] = [...workspace];
+  if (cold) {
+    steps.push(bindSourcePolicyGate(ctx, lease, treeOid, { profileId, commands }));
+    steps.push(...bindResolvedDependencyGate({ ctx, treeOid, profileId, worktreePath: lease.path, env: gateEnv, commands }));
+  }
 
   if (hasConfiguredOracle(ctx)) {
     const baselineDir = ctx.oracleBaselineDir ?? join(ctx.stateDir, 'oracle-baseline');
@@ -535,10 +542,9 @@ async function verifyInLease(
     });
   }
 
-  const profileId = verificationProfileId(ctx.spec);
   const summary = await runRecordedGateExecution(
     ctx, ctx.getGeneration(),
-    { stage, kind: 'stage', id: scopeLabel, treeOid, profileId, cold: options?.freshCheckout === true && !warmCache },
+    { stage, kind: 'stage', id: scopeLabel, treeOid, profileId, cold },
     () => runConvergenceGates(ctx, treeOid, steps, {
       failFast: false, changedManifestPaths: options?.changedManifestPaths, assertTreeUnchanged, includeExecutionResults: true,
     }),
@@ -555,6 +561,8 @@ async function verifyInLease(
   // A broken control is a verifier problem, not a defect to send to a repair agent.
   const invalidControl = stampedResults.flatMap((r) => r.findings).find((f) => f.category === 'oracle-mutation-invalid');
   if (invalidControl) throw new Error(`Oracle mutation validation failed: ${invalidControl.message}`);
+  const unavailable = unavailableCertificationEvidence(stampedResults);
+  if (unavailable) throw new Error(`Certification could not verify required evidence: ${unavailable.message}`);
 
   if (
     options?.promoteCacheSeed !== false
@@ -642,6 +650,7 @@ export function hasColdCertificationOnTree(
   if (ctx.spec.target.commands.build) requiredKinds.push('build');
   if (ctx.spec.target.commands.lint) requiredKinds.push('lint');
   if (ctx.spec.target.commands.test) requiredKinds.push('test');
+  if (requiresResolvedDependencies(ctx.spec.policy)) requiredKinds.push(dependencyGraphGateKind);
   if (hasConfiguredOracle(ctx)) {
     requiredKinds.push('oracle');
   }
@@ -652,9 +661,17 @@ export function hasColdCertificationOnTree(
     row.cold && row.status === 'passed' && row.profileId === profileId,
   );
   const gates = ctx.ledger.listEffectiveGateResults(generation, treeOid);
-  return executions.some(execution => requiredKinds.every(kind => gates.some(gate =>
-    gate.verificationId === execution.id && gate.passed && !gate.deferred && gate.evidence?.['gateKind'] === kind,
-  )));
+  return executions.some(execution => {
+    const executionGates = gates.filter(gate => gate.verificationId === execution.id && gate.passed && !gate.deferred);
+    return executionGates.some(gate => gate.gateName === SOURCE_POLICY_GATE
+      && gate.evidence?.['sourcePolicyVersion'] === SOURCE_POLICY_PROTOCOL && gate.evidence['sourcePolicyScope'] === 'workspace')
+      && requiredKinds.every(kind => executionGates.some(({ gateName, evidence }) => {
+        if (evidence?.['gateKind'] !== kind) return false;
+        if (kind !== dependencyGraphGateKind) return true;
+        return gateName === dependencyGraphGateKind && evidence['verificationProfileId'] === profileId
+          && (evidence['dependencyGraphStatus'] === 'verified' || evidence['dependencyGraphStatus'] === 'waived');
+      }));
+  });
 }
 
 /**

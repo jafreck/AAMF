@@ -62,7 +62,8 @@ export function stageInput<T>(input: T | undefined, fallback: T | undefined, sta
   throw new Error(`${stage} requires its explicit upstream input`);
 }
 
-export type RunTargetIndex = Pick<TargetIndexService, 'start' | 'close' | 'mcpUrl' | 'scheduleUpdate'>;
+export type RunTargetIndex = Pick<TargetIndexService, 'start' | 'close' | 'mcpUrl' | 'scheduleUpdate'>
+  & Partial<Pick<TargetIndexService, 'readIndexedSignatures'>>;
 
 export interface RunServices {
   readonly spec: MigrationSpec;

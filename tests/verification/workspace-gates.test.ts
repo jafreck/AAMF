@@ -9,6 +9,7 @@ import { GateRunner, withVerificationTree } from '../../src/verification/gate-ru
 import { runConvergenceGates, runWarmDeterministicGates, VerificationService } from '../../src/verification/workspace/gates.js';
 import { runRecordedGateExecution } from '../../src/verification/workspace/ledger.js';
 import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
+import { cargoTestReport } from '../helpers/test-reports.js';
 
 const unit: CompilationUnitSpec = { id: 'unit-id', name: 'Unit', targetPath: 'crates/unit', sourceFiles: [], dependsOn: [] };
 const common = { tier: 2, treeOid: 'candidate', worktreePath: '/target', cacheDir: '/cache' } as const;
@@ -26,7 +27,7 @@ function setup(options: { language?: string; commands?: Record<string, string>; 
   const sandbox = {
     confined: true,
     exec: vi.fn(async (_request: SandboxExecRequest) => ({
-      exitCode: 0, stdout: 'test result: ok. 1 passed; 0 failed; 0 ignored;', stderr: '', durationMs: 3, timedOut: false,
+      exitCode: 0, stdout: cargoTestReport(1), stderr: '', durationMs: 3, timedOut: false,
     })),
   };
   const service = new VerificationService({ spec, languagePack: resolveTargetLanguagePack(spec.target.language), sandbox, signal: options.signal });
@@ -91,6 +92,20 @@ describe('verification command service', () => {
     await serial.run();
     await leaf.run();
     expect(sandbox.exec.mock.calls.map(([request]) => request.command)).toEqual([serial.command, leaf.command]);
+  });
+
+  it('uses explicit workspace and unit adapters and preserves the nightly Cargo toolchain in offline mode', async () => {
+    const { service, sandbox } = setup({ offline: true, commands: {
+      test: 'go test ./...', testRunner: 'go',
+      unitTest: 'cargo +nightly test -p {unit} -- -Z unstable-options --format json', unitTestRunner: 'cargo',
+    } });
+    const workspace = service.command({ ...common, scope: { kind: 'workspace', operation: 'convergence' }, kind: 'test', name: 'workspace' })!;
+    const unitTest = service.command({ ...common, scope: { kind: 'unit', unit }, kind: 'test', name: 'unit' })!;
+    expect((await workspace.run()).evidence).toMatchObject({ testRunner: 'go', testsPassed: 0 });
+    expect((await unitTest.run()).evidence).toMatchObject({ testRunner: 'cargo', testsPassed: 1 });
+    expect(sandbox.exec.mock.calls.map(([request]) => request.command)).toEqual([
+      'go test -json -count=1 ./...', 'cargo +nightly test -p unit-id --offline -- -Z unstable-options --format json',
+    ]);
   });
 
   it('resolves a supplied candidate manifest exactly once for a batch of unit commands', async () => {
@@ -169,8 +184,9 @@ describe('verification command service', () => {
     sandbox.exec.mockResolvedValueOnce({ exitCode: 1, stdout: '', stderr: ' --> crates/unit/src/lib.rs:12:3\n  --> crates/unit/src/other.rs:4:2', durationMs: 3, timedOut: false });
     const boundary = service.boundaryCheck({ ...common, unit: publicUnit })!;
     const failed = await boundary.run();
-    expect(failed.findings[0]).toMatchObject({ filePath: 'crates/unit/src/lib.rs', repairPaths: ['crates/unit/src/lib.rs', 'crates/unit/src/other.rs'] });
-    expect(failed.evidence?.['diagnosticPaths']).toEqual(['crates/unit/src/lib.rs', 'crates/unit/src/other.rs']);
+    expect(failed.findings[0]).not.toHaveProperty('repairPaths');
+    expect(failed.evidence?.['diagnosticPaths']).toBeUndefined();
+    expect(failed.evidence?.['stderr']).toContain('crates/unit/src/lib.rs:12:3');
   });
 
   it('keeps a candidate subject separate from wired provenance and rejects mismatched subjects', async () => {

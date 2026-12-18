@@ -70,7 +70,7 @@ See the [architecture guide](docs/architecture.md) for the pipeline and implemen
 - **Git** and a **SCIP indexer** for your source language (e.g., `scip-typescript`, `scip-python`, `scip-clang`, `scip-go`, `rust-analyzer`, `scip-dotnet`)
 - **Copilot CLI** (`copilot`, with `--usage-output-file` support) or **Claude Code CLI** (`claude`) on `PATH` (or `agents.runtime: "replay"` for deterministic offline replay)
 
-### Minimal 10-Line Configuration
+### Minimal Planning Configuration
 
 ```json
 {
@@ -86,7 +86,7 @@ See the [architecture guide](docs/architecture.md) for the pipeline and implemen
 }
 ```
 
-AAMF supplies default commands for the target language. Override them in `target.commands` if needed.
+AAMF supplies default build and test commands for the target language. Before certification, configure a [source-policy analyzer and any required dependency graph provider](docs/configuration.md#structured-verification-evidence). An analyzer or a scoped waiver is required when the pack cannot establish the requested evidence.
 
 ### CLI Commands
 

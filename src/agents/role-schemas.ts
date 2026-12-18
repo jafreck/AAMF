@@ -75,6 +75,7 @@ export const ImplementerOutputSchema = z.object({
   taskId: z.string().min(1),
   implementedFiles: z.array(z.string().min(1)).default([]),
   testFiles: z.array(z.string().min(1)).default([]),
+  /** Implementer claims; only a task auditor can provide discharge evidence. */
   dischargedPlaceholders: z.array(z.string().min(1)).default([]),
   wiringDelta: DeclarativeWiringDeltaSchema.optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
@@ -104,6 +105,10 @@ const AuditorBaseObjectSchema = z.object({
   coverage: AuditorCoverageSchema,
   findings: z.array(GateFindingSchema).default([]),
   verdicts: z.array(AuditorFindingVerdictSchema).optional(),
+  placeholderWitnesses: z.array(z.object({
+    obligationId: z.string().min(1),
+    targetPath: z.string().min(1),
+  }).strict()).optional(),
   apiChangeRequest: ApiChangeRequestSchema.optional(),
 }).strict();
 

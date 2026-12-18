@@ -5,7 +5,8 @@ import { formatStage4RoundPillLabel, projectRunState } from '../../../src/observ
 import { AamfRuntime } from '../../../src/pipeline/index.js';
 import { DEFAULT_PIPELINE_RECIPE } from '../../../src/pipeline/flow.js';
 import { RunLedger } from '../../../src/workspace/index.js';
-import { parseMigrationSpec, type CompilationUnitSpec } from '../../../src/spec/index.js';
+import { parseMigrationSpec, type CompilationUnitSpec, type GateFinding } from '../../../src/spec/index.js';
+import { oracleFailure, oracleFinding } from '../../helpers/oracle-report.js';
 import { MockBackendAdapter, createFakeSourceIndexService, createMockSandbox, createStage4WavesHarness, makeStandardAgentHandler, writeTargetFile } from '../../helpers/stage4-waves-harness.js';
 
 const { DISK_ROOT, fakeWs, makeTempDir, cleanup } = createStage4WavesHarness('stage4-resume-and-rounds');
@@ -540,19 +541,19 @@ describe('Stage 4: Resume Hydration, Round Numbering & Finalization Rollback', (
         if (req.command === 'verify-oracle') {
           const u1 = await readFile(join(req.cwd, 'crates/u1/src/impl_u1.rs'), 'utf-8').catch(() => '');
           const u2 = await readFile(join(req.cwd, 'crates/u2/src/impl_u2.rs'), 'utf-8').catch(() => '');
-          const lines: string[] = [];
+          const findings: GateFinding[] = [];
           if (!u1.includes('U1_ALL_FIXED')) {
             for (let i = 1; i <= 26; i++) {
-              lines.push(`  [ORACLE FAIL] crates/u1/src/impl_u1.rs:${i}: u1 critical defect #${i}`);
+              findings.push(oracleFinding(`u1-${i}`, 'crates/u1/src/impl_u1.rs', `u1 critical defect #${i}`));
             }
           }
           if (!u2.includes('U2_ALL_FIXED')) {
             for (let i = 1; i <= 3; i++) {
-              lines.push(`  [ORACLE FAIL] crates/u2/src/impl_u2.rs:${i}: u2 major defect #${i}`);
+              findings.push(oracleFinding(`u2-${i}`, 'crates/u2/src/impl_u2.rs', `u2 major defect #${i}`));
             }
           }
-          if (lines.length > 0) {
-            return { exitCode: 1, stdout: '', stderr: lines.join('\n'), durationMs: 1, timedOut: false };
+          if (findings.length > 0) {
+            return oracleFailure(findings);
           }
           return { exitCode: 0, stdout: 'oracle ok\n', stderr: '', durationMs: 1, timedOut: false };
         }

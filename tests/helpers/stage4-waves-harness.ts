@@ -7,6 +7,8 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { buildCodebaseSummary, openDb } from '@jafreck/lore';
+import { cargoTestReport } from './test-reports.js';
+import { registerReplaySourcePolicy } from './source-policy.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -141,7 +143,7 @@ export function createMockSandbox(
   onAgent: (ctx: Stage4WaveAgentContext) => Promise<{ readonly json: Record<string, unknown> }>,
   onOfflineExec?: (req: SandboxExecRequest) => Promise<SandboxExecResult | undefined>,
 ): SandboxExecutor {
-  return {
+  return registerReplaySourcePolicy({
     confined: true,
     async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
       const start = Date.now();
@@ -188,7 +190,7 @@ export function createMockSandbox(
       if (req.command.includes('mock-test') || /\bcargo\s+test\b/.test(req.command)) {
         return {
           exitCode: 0,
-          stdout: 'running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured;\n',
+          stdout: cargoTestReport(2),
           stderr: '',
           durationMs: 1,
           timedOut: false,
@@ -196,7 +198,7 @@ export function createMockSandbox(
       }
       return { exitCode: 0, stdout: 'ok\n', stderr: '', durationMs: 1, timedOut: false };
     },
-  };
+  });
 }
 
 export function makeStandardAgentHandler(

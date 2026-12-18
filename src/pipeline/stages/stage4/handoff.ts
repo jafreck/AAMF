@@ -11,7 +11,7 @@ import type {
   Stage4OwnershipBlockedFinding,
   Stage4PendingSerialHandoff,
 } from '../../../spec/contracts.js';
-import { computeFindingId, normalizeDiagnosticMessage } from '../../../verification/index.js';
+import { computeFindingId } from '../../../verification/index.js';
 import { extractStage4FailureItems } from '../../../verification/workspace/diagnostics.js';
 import { normalizeRepoRelativePath } from '../../../workspace/paths.js';
 
@@ -72,12 +72,7 @@ export function reconcileStage4PendingHandoff(
       addGateId(gate.gateName, f.id);
       addGateId(
         gate.gateName,
-        computeFindingId(
-          gate.gateName,
-          f.category,
-          f.filePath,
-          normalizeDiagnosticMessage(f.message),
-        ),
+        computeFindingId(gate.gateName, f),
       );
     }
   }
