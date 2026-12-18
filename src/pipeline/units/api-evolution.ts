@@ -201,6 +201,7 @@ export class ApiEvolutionCoordinator {
 
             const launched = await launchStageAgent(this.ctx, {
               role: 'resolver',
+              subjectTree: candidateTreeOid,
               stage: 3,
               generation,
               prompt,
@@ -212,6 +213,7 @@ export class ApiEvolutionCoordinator {
 
             if (!launched.ok) {
               lastErr = launched.error;
+              await this.ctx.gitRepo.materializeTreeToDir(candidateTreeOid, lease.path);
               continue;
             }
 
@@ -373,6 +375,7 @@ export class ApiEvolutionCoordinator {
 
               const coLaunched = await launchStageAgent(this.ctx, {
                 role: 'resolver',
+                subjectTree: candidateTreeOid,
                 stage: 3,
                 generation,
                 prompt: coPrompt,
@@ -384,6 +387,7 @@ export class ApiEvolutionCoordinator {
 
               if (!coLaunched.ok) {
                 coEvoErr = coLaunched.error;
+                await this.ctx.gitRepo.materializeTreeToDir(candidateTreeOid, lease.path);
                 continue;
               }
 

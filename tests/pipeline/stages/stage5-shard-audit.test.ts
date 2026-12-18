@@ -426,8 +426,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
         // `integrator:engine` shard
         engineAuditorInvocations += 1;
         if (engineAuditorInvocations === 1) {
-          // Transient CLI error on first try -> MUST be retried once without aborting Stage 5!
-          return { failExit: 1, stderr: 'transient provider timeout' };
+          return { failExit: 75, stderr: 'transient provider timeout' };
         }
         if (engineAuditorInvocations === 2) {
           return {
@@ -491,6 +490,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     const runtime = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-transient-and-pass2',
+      agentTiming: { sleep: async () => {} },
       sandbox,
       backend: new MockBackendAdapter(),
       sourceIndexService: waveSourceIndex([
@@ -893,7 +893,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     ]);
   });
 
-  it('fails closed on unrecovered single-shard crash after retry (auditorInvocationFailed + resets lastPassed) while sibling shards succeed', async () => {
+  it('fails closed on a single-shard CLI failure without retry while sibling shards succeed', async () => {
     const spec = makeMinimalSpec();
     const units: CompilationUnitSpec[] = [
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
@@ -941,7 +941,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
 
     expect(result.passed).toBe(false);
     expect(result.evidence?.['auditorInvocationFailed']).toBe(true);
-    expect(apiAttempts).toEqual([1, 2]); // initial + 1 retry
+    expect(apiAttempts).toEqual([1]);
     expect(wsCalls).toBe(1);
     // Api shard reset lastPassed to false while preserving discoveryPassesRun
     expect(apiState.lastPassed).toBe(false);
@@ -963,7 +963,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     const pass1Scope = 'verified:discovery:p1:r1:workspace:0';
     const pass2Scope = 'verified:discovery:p2:r2:workspace:0';
     script.agent('auditor', { stage: 5, scope: pass1Scope, attempt: 1 }, () => ({
-      raw: '', result: { exitCode: 1, stderr: 'synthetic auditor failure' },
+      raw: 'invalid audit trailer',
     }));
     script.agent('auditor', { stage: 5, scope: pass1Scope, attempt: 2 }, () => pass('First-pass retry'));
     script.agent('auditor', { stage: 5, scope: pass2Scope, attempt: 2 }, () => pass('Second-pass verification'));
@@ -1355,7 +1355,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     expect(zeroFailRes.passed).toBe(false);
   });
 
-  it('retries safety-refusal shard failures with neutral framing without echoing provider safety text', async () => {
+  it('does not restart a refused audit job', async () => {
     const spec = makeMinimalSpec();
     const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const prompts: string[] = [];
@@ -1364,21 +1364,8 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
       spec,
       onLaunch: async (req) => {
         prompts.push(req.prompt);
-        if (prompts.length === 1) {
-          return {
-            ok: false,
-            errorKind: 'safety-refusal',
-            error: '422 This content was flagged for possible cybersecurity risk.',
-          };
-        }
         return {
-          ok: true,
-          output: {
-            status: 'completed',
-            summary: 'audit ok after neutral retry',
-            coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] },
-            findings: [],
-          },
+          ok: false, errorKind: 'safety-refusal', error: '422 content refused',
         };
       },
     });
@@ -1393,9 +1380,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
       attempt: 1,
     });
 
-    expect(result.passed).toBe(true);
-    expect(prompts).toHaveLength(2);
-    expect(prompts[1]).toContain('authorized first-party source-to-target code review');
-    expect(prompts[1]).not.toContain('cybersecurity');
+    expect(result.passed).toBe(false);
+    expect(prompts).toHaveLength(1);
   });
 });

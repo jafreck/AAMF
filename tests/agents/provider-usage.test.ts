@@ -109,6 +109,23 @@ describe('provider usage quality and attribution', () => {
   const replay = new ReplayBackendAdapter();
   const terminal = JSON.stringify({ type: 'result', exitCode: 0, usage: { inputTokens: 7, outputTokens: 2 } });
 
+  it('does not infer coverage from normalized zeros or incomplete model partitions', () => {
+    expect(copilot.parseOutput(terminal, '', 0).counters).toEqual({ input: true, output: true, read: false, write: false });
+    expect(copilot.parseOutput(JSON.stringify({ type: 'result', usage: {
+      inputTokens: 7, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0,
+    } }), '', 0).counters).toMatchObject({ read: true, write: true });
+    expect(copilot.parseOutput('', '', 1, JSON.stringify({ modelMetrics: {
+      a: { usage: { inputTokens: 7, outputTokens: 2, cacheReadTokens: 3 } },
+      b: { usage: { inputTokens: 8, outputTokens: 4 } },
+    } })).counters).toMatchObject({ read: false, write: false });
+    expect(claude.parseOutput(JSON.stringify({ usage: {
+      input_tokens: 7, output_tokens: 2, cache_read_input_tokens: 0,
+    } }), '', 0).counters).toMatchObject({ read: true, write: false });
+    expect(copilot.parseOutput([
+      JSON.stringify({ type: 'session.start', data: { copilotVersion: '1.0.128' } }), terminal,
+    ].join('\n'), '', 0).cliVersion).toBe('1.0.128');
+  });
+
   it('prefers one cumulative receipt to overlapping JSONL, including on failed exits', () => {
     const stream = JSON.stringify({ type: 'assistant.message', data: { messageId: 'm', content: 'part', outputTokens: 2 } });
     const receipt = JSON.stringify({

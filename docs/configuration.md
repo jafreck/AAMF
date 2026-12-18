@@ -130,7 +130,7 @@ Git and OS-level subprocess confinement are mandatory. The runtime can initializ
 ### Agent runtime and routing
 
 - The Copilot adapter requires non-interactive piped input, verified with Copilot CLI `1.0.128`. A custom `agents.cliCommand` must preserve stdin and support the adapter's CLI flags. AAMF does not retry by placing the prompt in argv.
-- Resolver jobs have matched prompts and output schemas. Local repairs, wave workers and merge reconciliation default to the balanced tier; architectural, API and broader workspace jobs start at frontier. `agents.byRole` can override the default tier, and `agents.retryEscalation` applies to repeat attempts of the job, not to unrelated work that happens in a later stage round.
+- Resolver jobs have matched prompts and output schemas. Local repairs and wave workers default to the balanced tier; architectural, API and broader workspace jobs start at frontier. `agents.byRole` can override the default tier, and `agents.retryEscalation` applies to repeat attempts of the job, not to unrelated work that happens in a later stage round.
 - Agent trailers are validated before use. `status: "failed"` can carry validated partial evidence, but an invalid trailer or a transport failure cannot supply evidence of a pass. Output fields that a job cannot consume are rejected.
 
 ### Structured verification evidence
@@ -162,9 +162,11 @@ JavaScript targets scaffold ESM packages with `src/index.js`, Node syntax-check 
 
 Direct Cargo verification prepares the root workspace lockfile offline. If you wrap Cargo or verify a different manifest, supply an up-to-date lockfile before verification. Workspaces that already reused older Stage 3 receipts are not automatically recertified by updating AAMF.
 
-Claude Code forwards configured reasoning effort exactly through `--effort`. It does not support `none` or `minimal` effort or a non-default `context` override.
+Claude Code forwards configured reasoning effort through `--effort`. It does not support `none` or `minimal` effort or a non-default `context` override. In print mode the dynamic prompt goes through stdin, separate from `--append-system-prompt`. AAMF rejects arguments of 128 KiB or more and Windows command lines of 32,767 characters or more before dispatch. Copilot receives the combined prompt on stdin.
 
-Replay looks for task-scoped fixtures named `<role>__task__<task-id>__attempt-<n>.json` and `<role>__task__<task-id>.json`. Characters outside ASCII letters, numbers, dots, and hyphens in task IDs are encoded as `%<hex code point>%`. Role-wide fixtures are only for invocations without a task ID. A fixture that reports another task ID is rejected.
+The launcher caps concurrent invocations and shares one Cadre rate gate. Transient transport errors and rate limits share up to four retries per launch. Every physical dispatch has its own receipt. A writer may retry only if its caller supplied a pinned tree and a fresh workspace snapshot matches it. Otherwise the failure is terminal, as are CLI errors, timeouts, provider refusals and malformed requests. They do not start another semantic repair round. `progressTimeoutMs` applies only to Copilot JSONL assistant content and tool execution events; stderr and heartbeats do not reset it. Inactivity and total timeouts also apply to non-streaming backends.
+
+Replay keys use `<role>[__task__<id>|__unit__<id>][__scope__<scope>]__attempt-<n>[__retry-<r>].json`. Task takes precedence over unit; resolver and auditor roles include their profile (`resolver-wave`, `auditor-discovery`), and trailer recovery uses `implementer-recovery`. Characters outside ASCII letters, numbers, dots, and hyphens in IDs and scopes are encoded as `%<hex code point>%`. Only the initial dispatch of attempt 1 may omit `__attempt-1`. No retry falls back to an earlier attempt, and a task never falls back to another task or a role-wide fixture. Use `getReplayCandidateFilenames` for the exact lookup order. Replay is synthetic, not a response cache.
 
 `source.branch` labels the indexed checkout; it does not check out a branch. Stage 0 pins the source, indexing configuration, build profiles and each declared asset's effective role, mapping and SHA-256 digest, including binary assets outside the source globs. Missing, non-file or escaping source assets fail indexing. Restore the pinned inputs before resuming or retrying, or use a fresh state directory to re-plan.
 
@@ -207,6 +209,26 @@ An enabled cap also blocks new calls and retries when any attempt has unmetered 
 USD is an estimate derived from tokens, not a provider invoice or a budget. In `agents.costOverrides`, each model has `inputPerMillionUsd` (fresh input) and `outputPerMillionUsd`. Optional `cachedInputPerMillionUsd` (cache reads) and `cacheWritePerMillionUsd` (cache writes) are separate, absolute prices per million tokens, including when fresh input is free. If omitted, cache reads use 10% of the fresh rate; cache writes use 125% for listed Claude models and 100% otherwise. Cache reads and writes are part of input, not additional fresh tokens.
 
 An unrecognized model uses the `default` rates ($5 fresh input / $15 output per million unless overridden). Set an override for the observed model ID to use a different estimate. Changing prices does not change token-budget consumption or reprice existing ledger entries.
+
+### Measuring dispatches
+
+`aamf inspect cost --json` and the migration report include `providerCache`. Its `readFraction` is the sum of reads divided by the sum of inclusive inputs for complete, non-replay receipts with explicit read coverage. Missing counters do not mean zero. Fresh input and estimated write costs additionally require write coverage. Each process can make multiple calls, so the fraction cannot identify first-call reads or cross-invocation hits. If the model was not observed, the receipt says `unknown`; pricing then uses the requested model as an estimate.
+
+In `run.db`, `invocations.dispatch_json` records the backend, job, optional scope and pinned subject, model options, retry linkage, separate launcher queue, gate and backoff delays, and SHA-256 digests and UTF-8 byte lengths for the system, unit, combined prefix and complete AAMF render. `toolPolicySha256` describes granted capabilities and visible MCP tool names, not provider definitions. `measurement_json` records failure kind, available counters, and CLI version when emitted. Neither field contains prompt text. Equal prefix hashes measure identical host bytes, not CLI serialization, provider tokens or cache reuse.
+
+For a matched trial, hold the source, plan, model, CLI, tools and settings fixed. Compare dispatches, failures, estimated cost and latency by job, not just read fraction. Group by `task_id` and generation to study direct work on accepted tasks; keep unassigned overhead in the verified run totals. Sum of subprocess durations is **not** elapsed migration time. For example:
+
+```sql
+WITH calls AS (
+  SELECT dispatch_json ->> '$.job' AS job, status, duration_ms, cost_usd,
+         CUME_DIST() OVER (PARTITION BY dispatch_json ->> '$.job' ORDER BY duration_ms) AS p
+  FROM invocations WHERE duration_ms IS NOT NULL AND dispatch_json IS NOT NULL
+)
+SELECT job, COUNT(*) AS dispatches, SUM(status <> 'ok') AS failures,
+       MIN(duration_ms) FILTER (WHERE p >= 0.50) AS p50_ms,
+       MIN(duration_ms) FILTER (WHERE p >= 0.95) AS p95_ms, SUM(cost_usd) AS estimated_usd
+FROM calls GROUP BY job;
+```
 
 ---
 

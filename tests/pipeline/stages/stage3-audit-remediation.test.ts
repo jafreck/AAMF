@@ -1121,9 +1121,9 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
             list.push(attempt);
             sweepCallsByShard.set(3, list);
             return {
-              exitCode: 1,
-              stdout: '',
-              stderr: 'Provider flagged request (transient 422)',
+              exitCode: 0,
+              stdout: 'missing audit trailer',
+              stderr: '',
               durationMs: 10,
               timedOut: false,
             };
@@ -1158,7 +1158,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     expect(resolverPrompts.length).toBe(1);
     expect(resolverPrompts[0]).toContain('parity:s1:bug');
     expect(resolverPrompts[0]).not.toContain('audit-error');
-    expect(resolverPrompts[0]).not.toContain('Provider flagged request');
+    expect(resolverPrompts[0]).not.toContain('missing audit trailer');
 
     // Landed Phase 3B audit chunk MUST be persisted to unit-wip before re-audit
     expect(sawAuditWipCommitDuringReaudit).toBe(true);

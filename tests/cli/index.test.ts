@@ -641,6 +641,8 @@ describe('AAMF v2 CLI (src/index.ts)', () => {
         invocations: 5,
         costBasis: 'estimated',
         usageCoverage: { complete: 3, partial: 1, unavailable: 1, unknown: 0 },
+        providerCache: { readReceipts: 0, readTokens: 0, readFraction: null, inputTokens: 0,
+          readWriteReceipts: 0, freshInputTokens: 0, cacheWriteCostUsd: 0 },
         inputTokens: 10_000,
         cachedTokens: 4_000,
         cacheWriteTokens: 500,

@@ -34,12 +34,13 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
 
     // Issue 16: CopilotBackendAdapter forwards textContent to classifyFailure
     const adapter = new CopilotBackendAdapter();
+    expect(adapter.parseOutput('', 'HTTP 401: connection reset', 1).failureKind).toBeUndefined();
     const parsed = adapter.parseOutput('Sorry, blocked by content_filter policy', '', 1);
     expect(parsed.success).toBe(false);
     expect(parsed.failureKind).toBe('safety-refusal');
   });
 
-  it('retries HTTP 422 safety refusals via neutral reframing without consuming semantic attempts, and fails fast on malformed 422', async () => {
+  it('terminates both safety refusals and malformed HTTP 422 requests without redispatch', async () => {
     const spec = parseMigrationSpec({
       projectName: 'http422-demo',
       source: { path: './src', language: 'c' },
@@ -49,39 +50,18 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
     const assembler = new PromptAssembler(spec);
     const prompt = await assembler.assemble({ role: 'implementer' });
 
-    // 1. Safety refusal on first call -> launcher reframes neutrally and succeeds on retry!
     let calls = 0;
-    const seenPrompts: string[] = [];
     const safetySandbox: SandboxExecutor = {
       confined: true,
       async exec(req: SandboxExecRequest): Promise<SandboxExecResult> {
         calls += 1;
-        if (req.stdin) seenPrompts.push(req.stdin);
         expect(req.inactivityTimeoutMs).toBe(30_000);
         expect(req.totalTimeoutMs).toBe(120_000);
-        if (calls === 1) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: 'HTTP 422: request blocked by cybersecurity content_filter',
-            durationMs: 12,
-            timedOut: false,
-          };
-        }
         return {
-          exitCode: 0,
-          stdout: [
-            '```aamf-json',
-            JSON.stringify({
-              status: 'completed',
-              summary: 'Implemented after neutral reframing',
-              taskId: 't1',
-              outputFiles: ['src/a.rs'],
-            }),
-            '```',
-          ].join('\n'),
-          stderr: '',
-          durationMs: 25,
+          exitCode: 1,
+          stdout: '',
+          stderr: 'HTTP 422: request blocked by cybersecurity content_filter',
+          durationMs: 12,
           timedOut: false,
         };
       },
@@ -91,9 +71,8 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       spec,
       sandbox: safetySandbox,
       backend: new CopilotBackendAdapter(),
-      maxSafetyRetries: 1,
     });
-    const okRes = await launcher.launch({
+    const refusal = await launcher.launch({
       role: 'implementer',
       stage: 3,
       generation: 0,
@@ -102,10 +81,8 @@ describe('Pillar 5: Three-Axis Monotonic Timeouts & Granular HTTP 422 Classifica
       taskId: 't1',
       attempt: 1,
     });
-    expect(okRes.ok).toBe(true);
-    expect(calls).toBe(2);
-    expect(seenPrompts[1]).toContain('Authorized Migration Framing Note');
-    expect(okRes.invocation.attempt).toBe(1);
+    expect(refusal).toMatchObject({ ok: false, errorKind: 'safety-refusal', transportRetries: 0 });
+    expect(calls).toBe(1);
 
     // 2. Malformed HTTP 422 -> fails fast immediately (1 call, errorKind='malformed-request')
     let malformedCalls = 0;

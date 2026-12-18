@@ -766,6 +766,43 @@ export const InvocationUsageByModelSchema = z.record(
   InvocationUsageByModelEntrySchema,
 );
 
+const PromptSegmentSchema = z.object({
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  bytes: z.number().int().nonnegative(),
+}).strict();
+
+export const InvocationDispatchSchema = z.object({
+  backend: z.enum(['copilot', 'claude-code', 'replay']),
+  job: z.string().min(1),
+  scope: z.string().optional(),
+  subjectTree: z.string().optional(),
+  modelTier: ModelTierSchema,
+  modelAttempt: z.number().int().positive(),
+  effort: z.string().optional(),
+  context: z.string().optional(),
+  retryKind: z.enum(['localized-fix', 'full']).optional(),
+  retryCause: z.enum(['transport', 'rate-limit', 'schema', 'semantic', 'evidence']).optional(),
+  previousInvocationId: z.string().optional(),
+  toolPolicySha256: z.string().regex(/^[a-f0-9]{64}$/),
+  system: PromptSegmentSchema,
+  unit: PromptSegmentSchema,
+  prefix: PromptSegmentSchema,
+  rendered: PromptSegmentSchema,
+  queueWaitMs: z.number().nonnegative(),
+  gateWaitMs: z.number().nonnegative(),
+  backoffMs: z.number().nonnegative(),
+}).strict();
+
+export const InvocationMeasurementSchema = z.object({
+  cliVersion: z.string().optional(),
+  failureKind: z.enum(['semantic', 'schema', 'transport', 'rate-limit', 'safety-refusal',
+    'malformed-request', 'timeout', 'cancelled', 'cli']).optional(),
+  counters: z.object({
+    input: z.boolean(), output: z.boolean(), read: z.boolean(), write: z.boolean(),
+  }).strict(),
+  cacheWriteCostUsd: z.number().nonnegative().optional(),
+}).strict();
+
 export const InvocationRecordSchema = z.object({
   id: z.string().min(1),
   generation: z.number().int().nonnegative(),
@@ -782,6 +819,8 @@ export const InvocationRecordSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   usageStatus: InvocationUsageStatusSchema.optional(),
   usageByModel: InvocationUsageByModelSchema.optional(),
+  dispatch: InvocationDispatchSchema.optional(),
+  measurement: InvocationMeasurementSchema.optional(),
   costUsd: z.number().nonnegative(),
   durationMs: z.number().nonnegative(),
   transportRetries: z.number().int().nonnegative(),

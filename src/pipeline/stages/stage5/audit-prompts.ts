@@ -48,14 +48,10 @@ import { launchStage5AuditJob, runStage5ObligationVerdicts, type Stage5Obligatio
 
 export const MAX_SHARD_RETRIES = 1;
 const MAX_CONFIRMATION_DIFF_CHARS = 24_000;
-export const RETRYABLE_ERROR_KINDS = new Set([
-  'schema',
-  'semantic',
-  'timeout',
-  'transport',
-  'cli',
-  'safety-refusal',
-]);
+export function auditRetryCause(result?: { readonly ok: boolean; readonly errorKind?: string }) {
+  if (result?.ok) return 'evidence';
+  return result?.errorKind === 'schema' || result?.errorKind === 'semantic' ? result.errorKind : undefined;
+}
 const LIVE_TARGET_CITATION_RE =
   /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+|::[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*::|\b[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|go|py|cs|java|kt|c|h|cc|cpp|hpp|zig|toml|json|yaml|yml)\b)/;
 
@@ -486,7 +482,7 @@ export async function runStage5DiffConfirmation(
 
       try {
         const { effectiveOutput, errorMessage } = await launchStage5AuditJob(
-          { ctx, generation, scope: `${scopeLabel}:diff-confirmation`, leasePath: lease.path, attempt: round },
+          { ctx, generation, treeOid, scope: `${scopeLabel}:diff-confirmation`, leasePath: lease.path, attempt: round },
           retryFeedback => ctx.promptAssembler.assemble({
             role: 'auditor',
             auditProfile: 'confirmation',

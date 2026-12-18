@@ -162,7 +162,7 @@ async function launchShardDiscovery(
   const workspaceUnit = shard.unitId ? undefined : buildUnitPrefix(ctx);
   return launchStage5AuditJob(
     {
-      ctx, generation, attempt, leasePath,
+      ctx, generation, attempt, leasePath, treeOid,
       scope: `${scopeLabel}:discovery:p${effectivePass}:r${attempt}:${shard.id}:0`,
       ...(shard.unitId ? { unitId: shard.unitId } : {}),
     },

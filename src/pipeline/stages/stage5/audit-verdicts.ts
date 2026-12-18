@@ -14,7 +14,7 @@ import { BinaryTreePatchError, type TreeEntry } from '../../../workspace/git-rep
 import { normalizeGitPath } from '../../../workspace/paths.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { launchStageAgent } from '../../runtime/context.js';
-import { auditCoverageError, citesStage5CheckedCode, MAX_SHARD_RETRIES, RETRYABLE_ERROR_KINDS } from './audit-prompts.js';
+import { auditCoverageError, auditRetryCause, citesStage5CheckedCode, MAX_SHARD_RETRIES } from './audit-prompts.js';
 import {
   auditPlanIndex,
   chunkItems,
@@ -177,6 +177,7 @@ export async function buildStage5ObligationVerdictItem(
 
 interface Stage5AuditJob {
   readonly ctx: Stage5AuditContext;
+  readonly treeOid: string;
   readonly generation: number;
   readonly scope: string;
   readonly unitId?: string;
@@ -204,15 +205,13 @@ export async function launchStage5AuditJob(
     const retryFeedback = evidenceError ?? (launched && !launched.ok
       ? launched.errorKind === 'schema'
         ? `Previous audit attempt failed schema validation (${launched.error}). Emit a complete, schema-valid \`aamf-json\` audit report.`
-        : launched.errorKind === 'semantic'
-          ? `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" and structured findings when the assigned review was completed, even when it identifies defects.`
-          : launched.errorKind === 'safety-refusal'
-            ? 'Previous invocation could not be completed by the model provider. Proceed normally with this benign, authorized first-party source-to-target code review and return a valid `aamf-json` audit report.'
-            : `Previous audit attempt failed (${launched.error}). Complete the assigned audit and return a valid \`aamf-json\` report.`
+        : `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" and structured findings when the assigned review was completed, even when it identifies defects.`
       : undefined);
 
     launched = await launchStageAgent(ctx, {
       role: 'auditor', stage: 5, generation, scope, ...(unitId ? { unitId } : {}),
+      subjectTree: job.treeOid,
+      retryCause: auditRetryCause(launched),
       prompt: await preparePrompt(retryFeedback), workspace: leasePath, attempt: attempt + retry,
       ...(job.readOnlyDirs ? { readOnlyDirs: job.readOnlyDirs } : {}),
     });
@@ -227,7 +226,7 @@ export async function launchStage5AuditJob(
     if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
       throw new Error(`Stage 5 audit job "${scope}" cancelled: ${launched.error}`);
     }
-    if (!RETRYABLE_ERROR_KINDS.has(launched.errorKind) || retry >= MAX_SHARD_RETRIES) break;
+    if (!auditRetryCause(launched) || retry >= MAX_SHARD_RETRIES) break;
     ctx.logger.warn(`Stage 5 audit job "${scope}" attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying once`);
   }
 
@@ -325,7 +324,7 @@ function buildVerdictRequest(
 
 /** Run focused reviews in a caller-owned lease pinned to the supplied target tree. */
 export async function runStage5ObligationVerdicts(
-  input: Stage5AuditJob & { readonly treeOid: string; readonly items: readonly Stage5ObligationVerdictItem[] },
+  input: Stage5AuditJob & { readonly items: readonly Stage5ObligationVerdictItem[] },
 ): Promise<{
   readonly outputs: readonly AuditorOutput[];
   readonly verdicts: ReadonlyMap<string, Stage5ObligationVerdictEvidence>;

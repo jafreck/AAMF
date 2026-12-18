@@ -78,6 +78,7 @@ export function validateUnitScopedDiffs(
 
 export async function launchUnitResolver(input: {
   readonly ctx: UnitResolverLaunchContext;
+  readonly subjectTree: string;
   readonly unitId: string;
   readonly generation: number;
   readonly prompt: AssembledPrompt;
@@ -118,6 +119,7 @@ export async function launchUnitResolver(input: {
         stage: 3,
         generation: input.generation,
         prompt: input.prompt,
+        subjectTree: input.subjectTree,
         workspace: { path: input.worktreePath, cacheDir: input.cacheDir, env: input.env, writablePaths },
         unitId: input.unitId,
         attempt: input.attempt,
@@ -172,6 +174,7 @@ async function runBoundedUnitResolver(input: {
     });
     const resolved = await launchUnitResolver({
       ctx,
+      subjectTree: currentWiredTreeOid,
       unitId: unit.id,
       generation,
       prompt,
@@ -181,6 +184,13 @@ async function runBoundedUnitResolver(input: {
       attempt: round,
       label: `${label}: ${unit.id} (round ${round}/${maxRounds})`,
       meta: { round, phase: gatePrefix },
+    }).catch(async (error: unknown) => {
+      await requireWorkspaceRestore(
+        `${label} pure-tree restore after terminal dispatch failure for unit "${unit.id}"`,
+        () => ctx.gitRepo.materializeTreeToDir(pureTreeOid, worktreePath),
+        { worktreePath, originalError: error, logger: ctx.logger },
+      );
+      throw error;
     });
     const disposition = ctx.migrationPolicy.repair.disposition({ ...resolved, cancelled: ctx.signal?.aborted, mode: 'bounded' });
     if (disposition === 'cancelled') {
