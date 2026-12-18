@@ -128,7 +128,7 @@ export async function runTaskDeterministicGates(params: {
         waivers: policy.waivers,
         allowEmptyAssigned: task.symbolNames.length === 0,
       },
-      { gateKind: 'static' },
+      { gateKind: 'static', snapshotOnly: true },
     ),
   ];
 
