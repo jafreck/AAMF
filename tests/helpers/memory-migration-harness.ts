@@ -83,7 +83,10 @@ export async function createMemoryMigrationHarness<T extends MemoryMigrationFixt
   const stopObserving = [observeMemoryWorkspace(root, observe)];
   const observedRepos = new Set<string>();
   const activeLeases = new Set<string>();
-  const runtime = (overrides: Pick<AamfRuntimeOptions, 'backend' | 'sandbox' | 'recipe'> = {}) => new AamfRuntime(spec, {
+  const runtime = (
+    overrides: Pick<AamfRuntimeOptions, 'backend' | 'sandbox' | 'recipe'> = {},
+    runtimeSpec = spec,
+  ) => new AamfRuntime(runtimeSpec, {
     ...ws.runtimeOptions,
     backend: script.backend,
     sandbox: script.sandbox,

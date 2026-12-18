@@ -55,5 +55,12 @@ jobs:
       - name: Build and CLI smoke check
         run: npm run build && node dist/index.js --help
 
+      - name: Check native migration fixture toolchains
+        run: |
+          cc --version
+          cargo --version
+          rustc --version
+          python3 --version
+
       - name: Unit tests
         run: npx vitest run --coverage
