@@ -8,13 +8,12 @@
  * @module analysis/context-slicer
  */
 
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { getSourceFilePacks, resolveLanguagePack } from '../languages/metadata.js';
 import type { LanguagePackOverrides } from '../languages/types.js';
 import type { SymbolRow } from '@jafreck/lore';
 import type { CompilationUnitSpec, MigrationSpec, SourceBuildProfile, TaskSpec } from '../spec/index.js';
-import { normalizeSourcePath, type SourceGraphSnapshot } from './source-index.js';
+import { normalizeSourcePath, type SourceGraphSnapshot, type SourceSnippetReader } from './source-index.js';
+import { freezeSourceAssignment, resolveSourceAssignment } from './source-assignment.js';
 
 export const DEFAULT_CONTEXT_MAX_BYTES = 64 * 1024;
 export const DEFAULT_ASSIGNED_SOURCE_INLINE_BYTES = 12 * 1024;
@@ -25,7 +24,6 @@ export interface ContextSourceSpan {
   readonly startLine: number;
   readonly endLine: number;
   readonly symbolNames: readonly string[];
-  readonly symbolIds?: readonly number[];
   readonly signatures: readonly string[];
   readonly snippet?: string;
   readonly truncated?: boolean;
@@ -64,6 +62,7 @@ export interface ContextSlicerOptions {
   readonly includeNeighborSignatures?: boolean;
   readonly fileMappings?: Readonly<Record<string, string>>;
   readonly readFileText?: (relativePath: string) => string | undefined;
+  readonly readSnippet?: SourceSnippetReader;
 }
 
 export interface TaskContextPacket {
@@ -198,6 +197,7 @@ function declarationSignature(value: string | null | undefined): string | undefi
 function buildSpans(
   filePath: string, symbols: readonly SymbolRow[], content: string | undefined,
   ranges?: TaskSpec['sourceRanges'],
+  readSnippet?: SourceSnippetReader,
 ): ContextSourceSpan[] {
   if (symbols.length === 0 && !ranges?.length) {
     const total = content ? content.replace(/\r?\n$/, '').split(/\r?\n/).length : 1;
@@ -222,13 +222,14 @@ function buildSpans(
     else merged.push({ startLine, endLine, symbols: [s] });
   }
   return merged.map((g) => {
-    const sliced = sliceLines(content, g.startLine, g.endLine);
+    const sliced = readSnippet
+      ? { snippet: readSnippet(filePath, g.startLine, g.endLine), truncated: false }
+      : sliceLines(content, g.startLine, g.endLine);
     return {
       filePath,
       startLine: g.startLine,
       endLine: g.endLine,
       symbolNames: [...new Set(g.symbols.map((s) => s.name))].sort(cmp),
-      ...(g.symbols.length > 0 ? { symbolIds: [...new Set(g.symbols.map((s) => s.id))].sort((a, b) => a - b) } : {}),
       signatures: [...new Set(g.symbols.map((s) => declarationSignature(s.signature) ?? declarationSignature(s.resolved_type_signature)).filter((v): v is string => v !== undefined))].sort(cmp),
       ...(sliced.snippet !== undefined ? { snippet: sliced.snippet } : {}),
       ...(sliced.truncated ? { truncated: true } : {}),
@@ -238,6 +239,31 @@ function buildSpans(
 
 const sortNeighbors = (items: ContextNeighborRef[]): ContextNeighborRef[] =>
   items.sort((a, b) => cmp(a.sourceFile, b.sourceFile) || (a.line - b.line) || cmp(a.symbolName, b.symbolName) || cmp(a.kind, b.kind));
+
+/** Build each projection lazily, once per immutable edge list. */
+function byFile<T>(paths: (edge: T) => readonly (string | null | undefined)[]) {
+  const projections = new WeakMap<readonly T[], Map<string, T[]>>();
+  return function* (edges: readonly T[], files: Iterable<string>) {
+    let index = projections.get(edges);
+    if (!index) {
+      index = new Map();
+      for (const edge of edges) {
+        for (const file of new Set(paths(edge))) {
+          if (!file) continue;
+          const bucket = index.get(file) ?? [];
+          bucket.push(edge);
+          index.set(file, bucket);
+        }
+      }
+      projections.set(edges, index);
+    }
+    for (const file of files) yield* index.get(file) ?? [];
+  };
+}
+
+const callsFor = byFile<SourceGraphSnapshot['callEdges'][number]>(e => [e.caller_file_path, e.callee_file_path]);
+const typesFor = byFile<SourceGraphSnapshot['typeRefs'][number]>(e => [e.symbol_file_path]);
+const relationshipsFor = byFile<SourceGraphSnapshot['relationships'][number]>(e => [e.source_file_path]);
 
 /** Deterministically slice bounded 1-hop context for `task` from `graph`. */
 export function sliceTaskContext(
@@ -249,11 +275,6 @@ export function sliceTaskContext(
   const includeNeighbors = options.includeNeighborSignatures ?? true;
   const inlineBytes = Math.max(1, options.assignedInlineBytes ?? DEFAULT_ASSIGNED_SOURCE_INLINE_BYTES);
   const chunkLines = Math.max(1, options.assignedChunkLines ?? DEFAULT_ASSIGNED_SOURCE_CHUNK_LINES);
-  const readText = (relPath: string): string | undefined => {
-    if (options.readFileText) return options.readFileText(relPath);
-    if (!options.sourceRoot) return undefined;
-    try { return readFileSync(join(options.sourceRoot, relPath), 'utf-8'); } catch { return undefined; }
-  };
 
   const fileMappings: Record<string, string> = {};
   for (const [k, v] of Object.entries(options.fileMappings ?? {})) fileMappings[normalizeSourcePath(k)] = normalizeSourcePath(v);
@@ -261,6 +282,7 @@ export function sliceTaskContext(
   const pinnedSourcePaths = [...new Set(task.sourceFiles.map((f) => normalizeSourcePath(f)))].sort(cmp);
 
   const taskSymNames = new Set(task.symbolNames);
+  const frozen = resolveSourceAssignment(task, graph);
   const rangesByFile = new Map<string, NonNullable<TaskSpec['sourceRanges']>>();
   for (const range of task.sourceRanges ?? []) {
     const file = normalizeSourcePath(range.filePath);
@@ -279,10 +301,12 @@ export function sliceTaskContext(
 
   for (const fp of pinnedSourcePaths) {
     const fileSyms = graph.symbolsByFile.get(fp) ?? [];
-    const matched = task.symbolIds?.length ? fileSyms.filter((s) => task.symbolIds!.includes(s.id)) : taskSymNames.size > 0 ? fileSyms.filter((s) => taskSymNames.has(s.name)) : fileSyms;
+    const matched = task.sourceSymbols ? frozen.get(fp) ?? []
+      : taskSymNames.size > 0 ? fileSyms.filter((s) => taskSymNames.has(s.name)) : fileSyms;
     const ranges = rangesByFile.get(fp);
-    const indexUnavailable = Boolean(task.symbolIds?.length || taskSymNames.size > 0) && matched.length === 0;
-    const assigned = (matched.length > 0 || task.symbolIds?.length ? matched : indexUnavailable ? [] : fileSyms).filter((s) =>
+    const indexUnavailable = taskSymNames.size > 0 && !task.sourceSymbols && matched.length === 0;
+    if (indexUnavailable && !ranges?.length) throw new Error(`Cannot resolve assigned source symbols in ${fp}`);
+    const assigned = matched.filter((s) =>
       !ranges || ranges.some((range) => s.start_line <= range.endLine && s.end_line >= range.startLine),
     );
     for (const s of assigned) taskSymIds.add(s.id);
@@ -295,8 +319,8 @@ export function sliceTaskContext(
       }
     }
 
-    const content = readText(fp);
-    const spans = buildSpans(fp, assigned, content, ranges);
+    const content = options.readFileText?.(fp);
+    const spans = buildSpans(fp, assigned, content, ranges, options.readSnippet);
     sourceSpans.push(...spans.map((span) => indexUnavailable ? { ...span, indexUnavailable: true } : span));
     if (content !== undefined && declaredProfiles.length > 0) {
       buildProfileHints.push(...extractPreprocessorHints(
@@ -343,7 +367,7 @@ export function sliceTaskContext(
   ) => {
     const key = sym ? String(sym.id) : `${sourceFile}:${line}:${symbolName}`;
     if (map.has(key)) return;
-    const signature = includeNeighbors ? declarationSignature(sym?.signature) ?? declarationSignature(sym?.resolved_type_signature) : undefined;
+    const signature = declarationSignature(sym?.signature) ?? declarationSignature(sym?.resolved_type_signature);
     map.set(key, {
       direction, symbolName, kind, sourceFile, line,
       ...(sym ? { symbolId: sym.id } : {}),
@@ -353,30 +377,30 @@ export function sliceTaskContext(
     });
   };
 
-  for (const e of graph.callEdges) {
+  for (const e of includeNeighbors ? callsFor(graph.callEdges, pinnedSourcePaths) : []) {
     if (e.callee_id === null) continue;
     const callerIn = taskSymIds.has(e.caller_id) && includesLine(e.caller_file_path, e.call_line);
     const calleeIn = taskSymIds.has(e.callee_id);
-    if (calleeIn && !callerIn && includeNeighbors) {
+    if (calleeIn && !callerIn) {
       const sym = graph.symbolById.get(e.caller_id);
       addNeighbor(callersMap, 'caller', e.caller_name, e.caller_kind, e.caller_file_path, sym?.start_line ?? e.call_line, sym, e.call_kind);
-    } else if (callerIn && !calleeIn && includeNeighbors) {
+    } else if (callerIn && !calleeIn) {
       const sym = graph.symbolById.get(e.callee_id);
       addNeighbor(calleesMap, 'callee', e.callee_name, e.callee_kind ?? sym?.kind ?? 'function', e.callee_file_path ?? '', sym?.start_line ?? e.call_line, sym, e.call_kind);
     }
   }
 
   const pinnedSourceSet = new Set(pinnedSourcePaths);
-  for (const r of graph.typeRefs) {
-    if (!includeNeighbors || r.type_id === null || taskSymIds.has(r.type_id)) continue;
+  for (const r of includeNeighbors ? typesFor(graph.typeRefs, pinnedSourcePaths) : []) {
+    if (r.type_id === null || taskSymIds.has(r.type_id)) continue;
     const fromTask = (r.symbol_id !== null && taskSymIds.has(r.symbol_id))
       || (r.symbol_id === null && r.symbol_file_path !== null && pinnedSourceSet.has(r.symbol_file_path));
     if (!fromTask || !includesLine(r.symbol_file_path ?? '', r.ref_line)) continue;
     const sym = graph.symbolById.get(r.type_id);
     addNeighbor(typesMap, 'type', r.type_name, r.type_kind ?? sym?.kind ?? 'type', r.type_file_path ?? sym?.file_path ?? '', sym?.start_line ?? r.ref_line, sym, r.ref_kind);
   }
-  for (const r of graph.relationships) {
-    if (!includeNeighbors || r.source_symbol_id === null || r.target_symbol_id === null) continue;
+  for (const r of includeNeighbors ? relationshipsFor(graph.relationships, pinnedSourcePaths) : []) {
+    if (r.source_symbol_id === null || r.target_symbol_id === null) continue;
     if (!taskSymIds.has(r.source_symbol_id) || taskSymIds.has(r.target_symbol_id)) continue;
     if (r.line !== null && !includesLine(graph.symbolById.get(r.source_symbol_id)?.file_path ?? '', r.line)) continue;
     const sym = graph.symbolById.get(r.target_symbol_id);
@@ -430,7 +454,7 @@ export function sliceTaskContext(
   if (byteSize(makePacket(maxBytes)) > maxBytes) {
     // Keep the exact, retrievable ranges ahead of redundant symbol metadata.
     for (const [i, span] of mutableSpans.entries()) {
-      mutableSpans[i] = { ...span, symbolIds: undefined, symbolNames: [] };
+      mutableSpans[i] = { ...span, symbolNames: [] };
     }
     truncated = true;
   }
@@ -447,12 +471,12 @@ export function sliceTaskContext(
 export function buildScipSharedTypeInventory(
   graph: SourceGraphSnapshot | undefined,
   unit: Pick<CompilationUnitSpec, 'sourceFiles'>,
-): string | undefined {
+) {
   if (!graph) return undefined;
   const unitFileSet = new Set(unit.sourceFiles.map((f) => normalizeSourcePath(f)));
   const refFilesByTypeId = new Map<number, Set<string>>();
 
-  for (const ref of graph.typeRefs) {
+  for (const ref of typesFor(graph.typeRefs, unitFileSet)) {
     if (ref.type_id === null || !ref.symbol_file_path) continue;
     const callerFile = normalizeSourcePath(ref.symbol_file_path);
     if (!unitFileSet.has(callerFile)) continue;
@@ -469,29 +493,35 @@ export function buildScipSharedTypeInventory(
     set.add(callerFile);
   }
 
-  const ranked: Array<{ readonly name: string; readonly kind: string; readonly file: string; readonly refFiles: number; readonly sig?: string }> = [];
+  const ranked: Array<{ symbol: SymbolRow; file: string; refFiles: number }> = [];
   for (const [symId, refFiles] of refFilesByTypeId) {
     if (refFiles.size < 2) continue;
     const sym = graph.symbolById.get(symId);
     if (!sym) continue;
     ranked.push({
-      name: sym.name,
-      kind: sym.kind,
+      symbol: sym,
       file: normalizeSourcePath(graph.pathByFileId.get(sym.file_id) ?? ''),
       refFiles: refFiles.size,
-      ...(sym.signature ? { sig: sym.signature.replace(/\s+/g, ' ').trim().slice(0, 140) } : {}),
     });
   }
   if (ranked.length === 0) return undefined;
-  ranked.sort((a, b) => (b.refFiles - a.refFiles) || cmp(a.name, b.name));
+  ranked.sort((a, b) => (b.refFiles - a.refFiles) || cmp(a.symbol.name, b.symbol.name)
+    || cmp(a.file, b.file) || a.symbol.start_line - b.symbol.start_line);
 
   const lines = [
     'High-fan-in intra-unit shared types/enums/constants referenced across multiple source files in this unit (define their crate-internal equivalents in the Step A spine so parallel Step B leaves can import them directly without spine evolution):',
   ];
-  for (const item of ranked.slice(0, 60)) {
+  const selected = ranked.slice(0, 60);
+  for (const { symbol, file, refFiles } of selected) {
     lines.push(
-      `- \`${item.name}\` (${item.kind}, ${item.refFiles} files, from \`${item.file}\`)${item.sig ? `: \`${item.sig}\`` : ''}`,
+      `- \`${symbol.name}\` (${symbol.kind}, ${refFiles} files, from \`${file}\`)`,
     );
   }
-  return lines.join('\n');
+  return {
+    markdown: lines.join('\n'),
+    assignment: {
+      sourceFiles: [...new Set(selected.map(item => item.file))].sort(cmp),
+      ...freezeSourceAssignment(selected.map(item => item.symbol)),
+    },
+  };
 }

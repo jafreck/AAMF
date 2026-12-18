@@ -9,12 +9,14 @@ import { resolveSourceAssetRole } from '../../../spec/schema.js';
 import { isBlockingFinding } from '../../../policy/repair.js';
 import { formatErrorMessage } from '../../../util/error-policy.js';
 import { digestSourceAsset } from '../../../workspace/assets.js';
+import { requireSourceSnapshot } from '../../../analysis/source-index.js';
 import { BinaryTreePatchError, type TreeEntry } from '../../../workspace/git-repo.js';
-import { normalizeGitPath, pathsOverlapHierarchy } from '../../../workspace/paths.js';
+import { normalizeGitPath } from '../../../workspace/paths.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { launchStageAgent } from '../../runtime/context.js';
-import { auditCoverageError, citesStage5CheckedCode, MAX_SHARD_RETRIES, RETRYABLE_ERROR_KINDS } from './audit-prompts.js';
+import { auditCoverageError, auditRetryCause, citesStage5CheckedCode, MAX_SHARD_RETRIES } from './audit-prompts.js';
 import {
+  auditPlanIndex,
   chunkItems,
   collectMappedUpstreamRefs,
   MAX_SHARD_OBLIGATIONS_IN_PROMPT,
@@ -53,7 +55,7 @@ function regularBlob(entry: TreeEntry | undefined): BinaryAssetEvidence['compari
 }
 
 async function buildBinaryAssetEvidence(
-  { spec, gitRepo }: Stage5AuditContext,
+  { spec, gitRepo, sourceIndex }: Stage5AuditContext,
   treeOid: string,
   path: string,
   patches: readonly SourceParityPatch[],
@@ -63,7 +65,7 @@ async function buildBinaryAssetEvidence(
   if (assets.length !== 1) throw new Error('binary diff has no unique declared deliverable mapping');
   const sourcePath = assets[0]!.path;
   const [sourceSha256, entries, comparisons] = await Promise.all([
-    digestSourceAsset(spec.source.path, sourcePath),
+    digestSourceAsset(requireSourceSnapshot(sourceIndex), sourcePath),
     gitRepo.readTreeEntries(treeOid),
     Promise.all(patches.map(async ({ before, after }) => {
       const [old, next] = await Promise.all([gitRepo.readTreeEntries(before), gitRepo.readTreeEntries(after)]);
@@ -118,26 +120,25 @@ export async function buildStage5ObligationVerdictItem(
       ].join('\n'),
     };
   }
-  const taskList = ctx.frozenPlan?.tasks ?? [];
+  const index = ctx.frozenPlan && auditPlanIndex(ctx.frozenPlan);
   const sourcePath = obligation.kind === 'source-file' || obligation.kind === 'entry-point' || obligation.kind === 'non-code-asset'
     ? normalizeGitPath(obligation.subject)
     : undefined;
-  const subjectLocation = obligation.kind === 'audit-debt'
-    ? /^\s*(?:\[[^\]]+\]\s*)?(.+?):\s/.exec(obligation.subject)?.[1]
-    : obligation.kind === 'skeleton-placeholder' ? obligation.subject : undefined;
-  const targetPath = subjectLocation && subjectLocation !== 'workspace' ? normalizeGitPath(subjectLocation) : undefined;
+  const subjectLocation = obligation.kind === 'skeleton-placeholder' ? obligation.subject : obligation.targetPath;
+  const targetPath = subjectLocation ? normalizeGitPath(subjectLocation) : undefined;
   const asset = obligation.kind === 'non-code-asset'
     ? ctx.spec.source.assets.find((entry) => normalizeGitPath(entry.path) === sourcePath)
     : undefined;
   const profile = obligation.kind === 'build-profile'
     ? ctx.spec.source.buildProfiles.find((entry) => entry.name === obligation.subject)
     : undefined;
-  const tasks = taskList.filter((task) =>
-    task.id === obligation.ownerTaskId
-    || (sourcePath !== undefined && task.sourceFiles.some((file) => normalizeGitPath(file) === sourcePath))
-    || (targetPath !== undefined && task.ownedPaths.some((path) => pathsOverlapHierarchy(path, targetPath))),
-  );
-  const unit = ctx.frozenPlan?.units.find((entry) => entry.id === obligation.unitId);
+  const owner = obligation.ownerTaskId && index?.tasks.get(obligation.ownerTaskId);
+  const tasks = [...new Set([
+    ...(owner ? [owner] : []),
+    ...(sourcePath ? index?.bySource.get(sourcePath) ?? [] : []),
+    ...(targetPath ? index?.overlapping(targetPath) ?? [] : []),
+  ])];
+  const unit = obligation.unitId ? index?.units.get(obligation.unitId) : undefined;
   const boundary = obligation.kind === 'boundary-contract' ? unit : undefined;
   const deliverable = asset && resolveSourceAssetRole(asset) === 'deliverable' ? asset.targetPath ?? asset.path : undefined;
   const targetPaths = [...new Set([
@@ -158,7 +159,7 @@ export async function buildStage5ObligationVerdictItem(
   }
   if (boundary) {
     if (boundary.externalContract) sourceRefs.add(boundary.externalContract);
-    for (const ref of collectMappedUpstreamRefs(boundary, taskList).slice(0, 25)) sourceRefs.add(ref);
+    for (const ref of collectMappedUpstreamRefs(boundary, index?.byUnit.get(boundary.id)).slice(0, 25)) sourceRefs.add(ref);
   }
 
   const explicitTarget = targetPath ?? deliverable ?? boundary?.targetPath;
@@ -176,6 +177,7 @@ export async function buildStage5ObligationVerdictItem(
 
 interface Stage5AuditJob {
   readonly ctx: Stage5AuditContext;
+  readonly treeOid: string;
   readonly generation: number;
   readonly scope: string;
   readonly unitId?: string;
@@ -203,15 +205,13 @@ export async function launchStage5AuditJob(
     const retryFeedback = evidenceError ?? (launched && !launched.ok
       ? launched.errorKind === 'schema'
         ? `Previous audit attempt failed schema validation (${launched.error}). Emit a complete, schema-valid \`aamf-json\` audit report.`
-        : launched.errorKind === 'semantic'
-          ? `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" and structured findings when the assigned review was completed, even when it identifies defects.`
-          : launched.errorKind === 'safety-refusal'
-            ? 'Previous invocation could not be completed by the model provider. Proceed normally with this benign, authorized first-party source-to-target code review and return a valid `aamf-json` audit report.'
-            : `Previous audit attempt failed (${launched.error}). Complete the assigned audit and return a valid \`aamf-json\` report.`
+        : `Previous audit attempt returned status "failed" (${launched.error}). Use status "completed" and structured findings when the assigned review was completed, even when it identifies defects.`
       : undefined);
 
     launched = await launchStageAgent(ctx, {
       role: 'auditor', stage: 5, generation, scope, ...(unitId ? { unitId } : {}),
+      subjectTree: job.treeOid,
+      retryCause: auditRetryCause(launched),
       prompt: await preparePrompt(retryFeedback), workspace: leasePath, attempt: attempt + retry,
       ...(job.readOnlyDirs ? { readOnlyDirs: job.readOnlyDirs } : {}),
     });
@@ -226,7 +226,7 @@ export async function launchStage5AuditJob(
     if (launched.errorKind === 'cancelled' || ctx.signal?.aborted) {
       throw new Error(`Stage 5 audit job "${scope}" cancelled: ${launched.error}`);
     }
-    if (!RETRYABLE_ERROR_KINDS.has(launched.errorKind) || retry >= MAX_SHARD_RETRIES) break;
+    if (!auditRetryCause(launched) || retry >= MAX_SHARD_RETRIES) break;
     ctx.logger.warn(`Stage 5 audit job "${scope}" attempt ${attempt} returned ${launched.errorKind} error (${launched.error}); retrying once`);
   }
 
@@ -324,7 +324,7 @@ function buildVerdictRequest(
 
 /** Run focused reviews in a caller-owned lease pinned to the supplied target tree. */
 export async function runStage5ObligationVerdicts(
-  input: Stage5AuditJob & { readonly treeOid: string; readonly items: readonly Stage5ObligationVerdictItem[] },
+  input: Stage5AuditJob & { readonly items: readonly Stage5ObligationVerdictItem[] },
 ): Promise<{
   readonly outputs: readonly AuditorOutput[];
   readonly verdicts: ReadonlyMap<string, Stage5ObligationVerdictEvidence>;

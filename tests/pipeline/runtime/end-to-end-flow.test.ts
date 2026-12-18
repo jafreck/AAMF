@@ -736,6 +736,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     // 3. Resume to completion
     const rFinal = await runtime.resume();
+    expect(rFinal.stage2).toEqual(rSkel.stage2);
     expect(rFinal.stage5?.assuranceLevel).toBe('built-and-audited');
     expect(implementerCalls).toBe(1);
 
@@ -759,6 +760,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
 
     // 4. Rewind to skeleton safe point -> generation bumps 0 -> 1, spend preserved without double-counting!
     const rRewound = await runtime.resume({ fromSafePoint: 'skeleton' });
+    expect(rRewound.stage2).toEqual(rSkel.stage2);
     expect(rRewound.generation).toBe(1);
     expect(implementerCalls).toBe(2);
     expect(architectCalls).toBe(1);
@@ -1094,7 +1096,7 @@ describe('pipeline/end-to-end-flow (5-stage AAMF v2 runtime)', () => {
     expect(progressJson.cachedTokens).toBe(finalCost.cachedTokens);
     expect(progressJson.outputTokens).toBe(finalCost.outputTokens);
     expect(progressJson.costUsd).toBeCloseTo(finalCost.costUsd, 6);
-    expect(progressJson.cacheHitRate).toBeCloseTo(finalCost.cachedTokens / finalCost.inputTokens, 4);
+    expect(progressJson.cacheReadFraction).toBe(finalCost.providerCache.readFraction);
     expect(progressJson.unitsCertified).toBe(2);
     expect(progressJson.unitsTotal).toBe(2);
     expect(progressJson.tasksCompleted).toBe(progressJson.tasksTotal);

@@ -87,7 +87,6 @@ async function runStage5Impl(
   stageSpanId: string,
   input?: WorkspaceStageInput,
 ): Promise<Stage5Output> {
-  if (input?.plan) ctx.frozenPlan = input.plan;
   ctx.logger.info('Starting Stage 5: Cross-Unit Parity Audit, Certification & Finalization');
 
   const generation = ctx.getGeneration();

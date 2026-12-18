@@ -41,15 +41,14 @@ async function runWideUnitSpinePhase(handle: UnitExecutionHandle): Promise<void>
       '3. **Minimal compiling spine**: Keep shared spine definitions minimal and compiling so Step B leaves can implement their owned modules concurrently.',
       '4. **Defer source-level dead-code hard-errors to Step C / Unit Gate**: Do NOT place source-level dead-code-as-error pragmas or attributes in the unit root during Step A, because Step B leaves implement unit-internal handlers whose callers are wired in Step C; the host Unit Gate lint enforces dead-code policy on the completed unit.',
     ].join('\n'),
-    ...(scipSharedTypes ? { 'SCIP Intra-Unit Shared Types & Constants': scipSharedTypes } : {}),
+    ...(scipSharedTypes ? { 'SCIP Intra-Unit Shared Types & Constants': scipSharedTypes.markdown } : {}),
   };
   const spineTask: TaskSpec = {
     id: `spine:${unit.id}`,
     unitId: unit.id,
     name: `JIT Unit Spine: ${unit.name}`,
     description: `Author internal state/dispatch spine for wide unit "${unit.id}" against live compiled upstream APIs so parallel leaf tasks can implement concurrently.`,
-    sourceFiles: [],
-    symbolNames: [],
+    ...(scipSharedTypes?.assignment ?? { sourceFiles: [], symbolNames: [] }),
     ownedPaths: [unit.targetPath],
     dependsOn: [],
     difficulty: 'high',
@@ -315,7 +314,8 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
     }
   }
 
-  const integrateExtraSections: Record<string, string> | undefined =
+  const mergedDelta = await ctx.gitRepo.diffTrees(branch.forkTreeOid, state.currentUnitTreeOid);
+  const integrateExtraSections: Record<string, string> =
     branch.parallelTestRaceNotes.length > 0
       ? {
           'Deferred Cross-Module Parallel Test Races': [
@@ -325,7 +325,11 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
             ...branch.parallelTestRaceNotes.map((note) => `- ${note}`),
           ].join('\n'),
         }
-      : undefined;
+      : {};
+  integrateExtraSections['Merged Wide-Unit Changes'] = [
+    `Against fork ${branch.forkTreeOid}, current tree ${state.currentUnitTreeOid}:`,
+    ...mergedDelta.map(change => `- ${change.status} ${JSON.stringify(change.path)}`),
+  ].join('\n');
 
   const integrateTask: TaskSpec = {
     id: `integrate:${unit.id}`,
@@ -353,10 +357,7 @@ async function runWideUnitIntegratePhase(handle: UnitExecutionHandle): Promise<v
     apiEvolution,
     apiBudget: unitApiBudget,
     onUnitRebased,
-    extraTaskSections: {
-      'Merged Leaf Modules': unitTasks.map(t => `- ${t.id}: ${t.ownedPaths.join(', ')}`).join('\n'),
-      ...integrateExtraSections,
-    },
+    extraTaskSections: integrateExtraSections,
     workspacePackageNames,
   });
 

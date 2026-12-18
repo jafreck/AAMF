@@ -155,6 +155,7 @@ async function executeTaskAttempt(
       generation,
       prompt,
       workspace: { path: worktreePath, cacheDir, env },
+      subjectTree: wiringHandle.preLaunchWiredTreeOid,
       taskId: task.id,
       unitId: unit.id,
       difficulty: task.difficulty,
@@ -255,6 +256,7 @@ async function recoverImplementerTrailer(
   });
   const result = await launchStageAgent(ctx, {
     role: 'implementer', stage: 3, generation, scope: 'implementer-trailer-recovery',
+    subjectTree: tree, retryCause: 'schema',
     prompt: recovery, workspace: { path: worktreePath, env: input.env, writablePaths: [] },
     taskId: task.id, unitId: unit.id, attempt: semanticAttempt,
   });
@@ -281,7 +283,7 @@ async function handleImplementerLaunchFailure(params: {
   const { ctx, task, worktreePath, allowedWritePaths } = input;
   const policyEngine = ctx.migrationPolicy;
   const checkZeroProgress =
-    (launched.errorKind === 'schema' || launched.errorKind === 'transport')
+    launched.errorKind === 'schema'
     && state.nonSemanticRetriesUsed < policyEngine.task.maxNonSemanticSchemaRetries;
   let hasOwnedDiffs = true;
   if (checkZeroProgress) {
@@ -301,7 +303,13 @@ async function handleImplementerLaunchFailure(params: {
     retryKind,
   });
   if (decision.kind === 'reject') {
-    throw new Error(decision.reason);
+    const error = new Error(decision.reason);
+    await requireWorkspaceRestore(
+      `task ${task.id} pre-wire restore after terminal implementer failure`,
+      () => ctx.gitRepo.materializeTreeToDir(wiringHandle.preWireTreeOid, worktreePath),
+      { worktreePath, logger: ctx.logger, originalError: error },
+    );
+    throw error;
   }
 
   state.lastError = launched.error;

@@ -90,9 +90,9 @@ export function buildMacSeatbeltProfile(input: MacSeatbeltProfileInput): string 
 
 function toCadreProtectedRoots(roots: ProtectedRoots): SandboxProtectedRoots {
   return {
-    deniedWriteRoots: [roots.operatorRoot, roots.gitDir],
+    // The oracle requests the checkout explicitly; agents only get the indexed view.
+    deniedWriteRoots: [roots.operatorRoot, roots.gitDir, roots.sourceRoot],
     readOnlyRoots: [
-      roots.sourceRoot,
       ...(roots.oracleBaselineDir ? [roots.oracleBaselineDir] : []),
     ],
     defaultDenyParentRoots: [roots.stateDir],

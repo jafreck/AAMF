@@ -7,6 +7,7 @@ import { PromptAssembler } from '../../../src/agents/prompt-assembler.js';
 import { AamfRuntime, createStage5CrossUnitAuditState, runShardedCrossUnitAudit, type PipelineContext } from '../../../src/pipeline/index.js';
 import { parseMigrationSpec, type CompilationUnitSpec, type MigrationSpec, type ObligationRecord } from '../../../src/spec/index.js';
 import { hydrateStage5AuditState, runStage5ObligationVerdicts, serializeStage5AuditState } from '../../../src/pipeline/stages/stage5/audit.js';
+import { buildStage5ObligationVerdictItem } from '../../../src/pipeline/stages/stage5/audit-verdicts.js';
 import { RunLedger } from '../../../src/workspace/index.js';
 import { createKeyedFakeWorkspace } from '../../helpers/fake-git-workspace.js';
 import { ScriptedMigrationIO } from '../../helpers/scripted-migration-io.js';
@@ -425,8 +426,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
         // `integrator:engine` shard
         engineAuditorInvocations += 1;
         if (engineAuditorInvocations === 1) {
-          // Transient CLI error on first try -> MUST be retried once without aborting Stage 5!
-          return { failExit: 1, stderr: 'transient provider timeout' };
+          return { failExit: 75, stderr: 'transient provider timeout' };
         }
         if (engineAuditorInvocations === 2) {
           return {
@@ -490,6 +490,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     const runtime = new AamfRuntime(spec, {
       ...fakeWs.runtimeOptions,
       runId: 'run-transient-and-pass2',
+      agentTiming: { sleep: async () => {} },
       sandbox,
       backend: new MockBackendAdapter(),
       sourceIndexService: waveSourceIndex([
@@ -672,6 +673,31 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     expect(calls).toEqual(['discovery', 'verdict', 'verdict', 'verdict']);
   });
 
+  it('resolves debt from its stored Git path and frozen ownership, never from the displayed subject', async () => {
+    const ctx = makeDirectAuditContext({ spec: makeMinimalSpec(), onLaunch: async () => { throw new Error('unexpected launch'); } });
+    const plan = makePlan([]);
+    const targetPath = 'src/dir: special';
+    for (const [id, ownedPath] of [['parent', 'src'], ['child', `${targetPath}/lib.rs`], ['other', 'src2']] as const) {
+      plan.tasks.push({
+        id, unitId: 'api', name: id, description: '', ownedPaths: [ownedPath], sourceFiles: [`${id}.c`],
+        sourceRanges: [{ filePath: `${id}.c`, startLine: 1, endLine: 10 }],
+        dependsOn: [], symbolNames: [], difficulty: 'low', estimatedLines: 10, acceptanceCriteria: [],
+      });
+    }
+    const store = ctx.ledger.obligationStore();
+    store.edit(0, draft => draft.seed([
+      { id: 'routed', kind: 'audit-debt', targetPath, subject: '[parity] src2: text is not a path' },
+      { id: 'unscoped', kind: 'audit-debt', subject: 'src2: not an assignment' },
+    ]));
+    const input = { ...ctx, frozenPlan: plan };
+    await expect(buildStage5ObligationVerdictItem(input, store.get('routed')!)).resolves.toMatchObject({
+      targetPaths: ['src', targetPath, `${targetPath}/lib.rs`], sourceRefs: ['child.c:1-10', 'parent.c:1-10'],
+    });
+    await expect(buildStage5ObligationVerdictItem(input, store.get('unscoped')!)).resolves.toMatchObject({
+      targetPaths: [], sourceRefs: [],
+    });
+  });
+
   it('launches one verdict per exact obligation across split shards and leaves discovery and explicit routes intact', async () => {
     const spec = makeMinimalSpec({ buildProfiles: [{ name: 'default', defines: [] }] });
     const plan = makePlan([
@@ -681,7 +707,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     const files = ['a', 'b', 'c'].map((name) => ({ path: `crates/api/${name}/lib.rs`, estimatedLines: 16_000 }));
     const routed: ObligationRecord = {
       id: 'routed-audit:api:evidence', kind: 'audit-debt', status: 'open', unitId: 'api',
-      subject: `${files[1]!.path}: Check exact routed evidence`,
+      targetPath: files[1]!.path, subject: 'Check exact routed evidence',
     };
     const records: ObligationRecord[] = [
       { id: 'build-profile:default', kind: 'build-profile', status: 'open', subject: 'default' },
@@ -716,7 +742,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
           status: 'completed', summary: 'Test audit', findings: [],
           coverage: { checkedFiles: [file, ...files.map(({ path }) => path)], checkedSymbols: [] },
           ...(isDiscovery ? {} : { verdicts: ids.map((findingId) => ({
-            findingId, status: 'confirmed-fixed', evidence: `Verified ${findingId === routed.id ? files[1]!.path : file}`,
+            findingId, status: 'confirmed-fixed', evidence: `Verified ${findingId === routed.id ? routed.targetPath : file}`,
           })) }),
         } };
       },
@@ -742,7 +768,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
   it('keeps actionable discovery findings when a routed verdict is missing, and routes exact-ID incomplete verdicts to repair', async () => {
     const spec = makeMinimalSpec();
     const routed: ObligationRecord = {
-      id: 'routed-audit:workspace:missing-wire', kind: 'audit-debt', status: 'open', subject: 'src/wire.rs: Missing wiring',
+      id: 'routed-audit:workspace:missing-wire', kind: 'audit-debt', status: 'open', targetPath: 'src/wire.rs', subject: 'Missing wiring',
     };
     const seamFinding = {
       id: 'missing-export:src/api.rs:api', severity: 'major', category: 'missing-export', message: 'New seam defect',
@@ -867,7 +893,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     ]);
   });
 
-  it('fails closed on unrecovered single-shard crash after retry (auditorInvocationFailed + resets lastPassed) while sibling shards succeed', async () => {
+  it('fails closed on a single-shard CLI failure without retry while sibling shards succeed', async () => {
     const spec = makeMinimalSpec();
     const units: CompilationUnitSpec[] = [
       { id: 'leaf-a', name: 'Leaf A', targetPath: 'crates/leaf-a', sourceFiles: ['a.c'], dependsOn: [] },
@@ -915,7 +941,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
 
     expect(result.passed).toBe(false);
     expect(result.evidence?.['auditorInvocationFailed']).toBe(true);
-    expect(apiAttempts).toEqual([1, 2]); // initial + 1 retry
+    expect(apiAttempts).toEqual([1]);
     expect(wsCalls).toBe(1);
     // Api shard reset lastPassed to false while preserving discoveryPassesRun
     expect(apiState.lastPassed).toBe(false);
@@ -937,7 +963,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     const pass1Scope = 'verified:discovery:p1:r1:workspace:0';
     const pass2Scope = 'verified:discovery:p2:r2:workspace:0';
     script.agent('auditor', { stage: 5, scope: pass1Scope, attempt: 1 }, () => ({
-      raw: '', result: { exitCode: 1, stderr: 'synthetic auditor failure' },
+      raw: 'invalid audit trailer',
     }));
     script.agent('auditor', { stage: 5, scope: pass1Scope, attempt: 2 }, () => pass('First-pass retry'));
     script.agent('auditor', { stage: 5, scope: pass2Scope, attempt: 2 }, () => pass('Second-pass verification'));
@@ -1329,7 +1355,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
     expect(zeroFailRes.passed).toBe(false);
   });
 
-  it('retries safety-refusal shard failures with neutral framing without echoing provider safety text', async () => {
+  it('does not restart a refused audit job', async () => {
     const spec = makeMinimalSpec();
     const auditState = createStage5CrossUnitAuditState({ plan: undefined, spec, routedAuditObs: [] });
     const prompts: string[] = [];
@@ -1338,21 +1364,8 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
       spec,
       onLaunch: async (req) => {
         prompts.push(req.prompt);
-        if (prompts.length === 1) {
-          return {
-            ok: false,
-            errorKind: 'safety-refusal',
-            error: '422 This content was flagged for possible cybersecurity risk.',
-          };
-        }
         return {
-          ok: true,
-          output: {
-            status: 'completed',
-            summary: 'audit ok after neutral retry',
-            coverage: { checkedFiles: ['src/lib.rs'], checkedSymbols: ['run'] },
-            findings: [],
-          },
+          ok: false, errorKind: 'safety-refusal', error: '422 content refused',
         };
       },
     });
@@ -1367,9 +1380,7 @@ describe.concurrent('Stage 5 sharded audit orchestration', () => {
       attempt: 1,
     });
 
-    expect(result.passed).toBe(true);
-    expect(prompts).toHaveLength(2);
-    expect(prompts[1]).toContain('authorized first-party source-to-target code review');
-    expect(prompts[1]).not.toContain('cybersecurity');
+    expect(result.passed).toBe(false);
+    expect(prompts).toHaveLength(1);
   });
 });

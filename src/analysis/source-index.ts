@@ -9,26 +9,33 @@
  * @module analysis/source-index
  */
 
-import { access, mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { access, chmod, copyFile, mkdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import {
   IndexBuilder, IndexValidationError, LORE_VERSION, LoreHttpServer,
   buildCodebaseSummary, computeIndexFingerprints, findStronglyConnectedComponents,
-  getLoreMeta, listFiles, listResolvedEdges, listSymbolRelationships, listSymbols,
+  getLoreMeta, listResolvedEdges, listSymbolRelationships, listSymbols,
   listTypeRefs, openDb, openReadOnly, resolveSourceRevision, setLoreMeta, validateIndex,
   type CodebaseSummary, type FileRow, type IndexBuilderOptions, type IndexExecutionOptions,
   type IndexHealthReport, type IndexValidationPolicy, type IndexValidationTarget, type ResolvedEdge, type ScipScope,
   type SymbolRelationshipEdge, type SymbolRow, type TypeRefEdge, type ValidateIndexOptions,
   type WalkerConfig,
 } from '@jafreck/lore';
+import { handler as loreSnippet } from '@jafreck/lore/server/tools/snippet';
 import type { Logger } from '../logging/logger.js';
-import type { MigrationSpec, ObligationRecord } from '../spec/index.js';
+import { resolveSourceAssetRole, type MigrationSpec, type ObligationRecord } from '../spec/index.js';
+import { digestSourceAsset } from '../workspace/assets.js';
+import { normalizeRepoRelativePath } from '../workspace/paths.js';
+import { buildDirectedFileCallGraph, type DirectedFileCallGraph } from './structural-hints.js';
+import { normalizeSourcePath } from './source-path.js';
+
+export { normalizeSourcePath };
 
 export type LoreDatabase = ReturnType<typeof openReadOnly>;
 export const AAMF_SOURCE_INDEX_FINGERPRINT_KEY = 'aamf_index_fingerprint_v3';
 
 const DEFAULT_INDEX_TIMEOUT_MS = 5 * 60_000;
-const LORE_FILES_HARD_CAP = 10_000;
 
 export const MIGRATION_GRADE_VALIDATION_POLICY: Readonly<IndexValidationPolicy & { profile: 'migration-grade' }> =
   Object.freeze({
@@ -62,6 +69,7 @@ export interface SourceGraphSnapshot {
   readonly symbolsByFile: ReadonlyMap<string, readonly SymbolRow[]>;
   readonly symbolById: ReadonlyMap<number, SymbolRow>;
   readonly symbolMetricsById: ReadonlyMap<number, SymbolMetricsRow>;
+  readonly fileGraph?: DirectedFileCallGraph;
   readonly fileCallAdjacency: ReadonlyMap<string, readonly string[]>;
   readonly fileSccs: readonly (readonly string[])[];
 }
@@ -91,6 +99,8 @@ export interface SourceIndexServiceOptions {
 }
 
 export interface SourceIndexResult {
+  readonly snapshotRoot?: string;
+  readonly readSnippet?: SourceSnippetReader;
   readonly dbPath: string;
   readonly fingerprint: string;
   readonly summary: CodebaseSummary;
@@ -100,6 +110,30 @@ export interface SourceIndexResult {
   readonly moduleDocsDir: string;
   readonly mcpUrl: string;
   close(): Promise<void>;
+}
+
+export type SourceSnippetReader = (path: string, startLine?: number, endLine?: number) => string | undefined;
+
+export function requireSourceSnapshot(index: Pick<SourceIndexResult, 'snapshotRoot'> | undefined): string {
+  if (!index?.snapshotRoot) throw new Error('Declared source assets require a pinned source snapshot');
+  return index.snapshotRoot;
+}
+
+/** Lore accepts suffix matches and clamps ranges. Neither is an assignment. */
+export function sourceSnippetReader(db: LoreDatabase, graph: SourceGraphSnapshot): SourceSnippetReader {
+  const lookup = db.prepare('SELECT path FROM effective_files WHERE id = ? AND branch = ?');
+  return (path, startLine = 1, endLine) => {
+    const file = normalizeRepoRelativePath(path);
+    const row = file && graph.fileByPath.get(file);
+    if (!row || !Number.isSafeInteger(startLine) || startLine < 1
+      || (endLine !== undefined && (!Number.isSafeInteger(endLine) || endLine < startLine))) return undefined;
+    const indexed = lookup.get(row.id, graph.branch) as { path: string } | undefined;
+    if (!indexed || normalizeSourcePath(indexed.path, graph.rootDir) !== file) return undefined;
+    const snippet = loreSnippet(db, { path: indexed.path, branch: graph.branch, start_line: startLine, end_line: endLine });
+    if (snippet.path !== indexed.path || snippet.start_line !== startLine
+      || (endLine !== undefined && snippet.end_line !== endLine)) return undefined;
+    return snippet.text;
+  };
 }
 
 export interface ScipIndexConfigBundle {
@@ -113,18 +147,6 @@ export interface ScipIndexConfigBundle {
 }
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-
-/** Normalize a file path to clean root-relative POSIX form. */
-export function normalizeSourcePath(filePath: string, rootDir?: string): string {
-  const clean = filePath.replaceAll('\\', '/');
-  let rel = clean;
-  if (rootDir) {
-    const cleanRoot = rootDir.replaceAll('\\', '/').replace(/\/+$/, '');
-    if (cleanRoot && clean.startsWith(`${cleanRoot}/`)) rel = clean.slice(cleanRoot.length + 1);
-  }
-  const norm = posix.normalize(rel).replace(/^\.\//, '');
-  return norm === '' || norm === '.' ? clean.replace(/^\.\//, '') : norm;
-}
 
 /**
  * Construct strict SCIP-only Lore builder & validation options.
@@ -175,6 +197,7 @@ export function buildScipIndexConfig(
     loreVersion: LORE_VERSION,
     sourceLanguage: spec.source.language[0],
     sourceLanguages: languages,
+    buildProfiles: spec.source.buildProfiles,
     scipScope,
     scip: true,
     lsp: false,
@@ -183,14 +206,6 @@ export function buildScipIndexConfig(
     validation: validationPolicy,
   };
   return { sourceRoot, walkerConfig, scipScope, execution, validationPolicy, builderOptions, fingerprintConfiguration };
-}
-
-function fetchAllFiles(db: LoreDatabase, branch?: string): FileRow[] {
-  const initial = listFiles(db, LORE_FILES_HARD_CAP, branch);
-  if (initial.length < LORE_FILES_HARD_CAP) return initial;
-  return branch !== undefined
-    ? (db.prepare('SELECT * FROM effective_files WHERE branch = ? ORDER BY path ASC, id ASC').all(branch) as FileRow[])
-    : (db.prepare('SELECT * FROM effective_files ORDER BY path ASC, id ASC').all() as FileRow[]);
 }
 
 /**
@@ -202,7 +217,10 @@ export function extractSourceGraphSnapshot(
   options: ExtractSourceGraphOptions = {},
 ): SourceGraphSnapshot {
   const { branch, rootDir = '' } = options;
-  const rawFiles = fetchAllFiles(db, branch);
+  // listFiles caps at 10,000 and SELECT * also retains the full source text.
+  const rawFiles = db.prepare(`SELECT id, path, branch, language, size_bytes, last_hash, indexed_at
+    FROM effective_files ${branch === undefined ? '' : 'WHERE branch = ?'}`)
+    .all(...(branch === undefined ? [] : [branch])) as FileRow[];
   const rawSymbols = listSymbols(db, { branch, limit: null });
   const rawCallEdges = listResolvedEdges(db, { branch, limit: -1 });
   const rawTypeRefs = listTypeRefs(db, { branch, limit: -1 });
@@ -213,6 +231,7 @@ export function extractSourceGraphSnapshot(
   const files: FileRow[] = rawFiles
     .map((f) => {
       const p = normalizeSourcePath(f.path, rootDir);
+      if (fileByPath.has(p)) throw new Error(`Ambiguous indexed source path: ${p}`);
       const row: FileRow = { ...f, path: p };
       pathByFileId.set(row.id, p);
       fileByPath.set(p, row);
@@ -274,23 +293,6 @@ export function extractSourceGraphSnapshot(
     }))
     .sort((a, b) => cmp(a.source_file_path ?? '', b.source_file_path ?? '') || ((a.line ?? 0) - (b.line ?? 0)) || cmp(a.target_symbol_name, b.target_symbol_name) || (a.ref_id - b.ref_id));
 
-  const adjSets = new Map<string, Set<string>>(files.map((f) => [f.path, new Set()]));
-  for (const e of callEdges) {
-    if (e.callee_id === null || !e.callee_file_path || e.caller_file_path === e.callee_file_path) continue;
-    let neighbors = adjSets.get(e.caller_file_path);
-    if (!neighbors) {
-      neighbors = new Set();
-      adjSets.set(e.caller_file_path, neighbors);
-    }
-    neighbors.add(e.callee_file_path);
-  }
-  const fileCallAdjacency = new Map<string, readonly string[]>(
-    [...adjSets.entries()].map(([p, ns]) => [p, [...ns].sort(cmp)]),
-  );
-  const fileSccs = findStronglyConnectedComponents(files.map((f) => f.path), fileCallAdjacency, { includeSelfLoops: false })
-    .map((scc) => [...scc].sort(cmp))
-    .sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
-
   const symbolMetricsById = new Map<number, SymbolMetricsRow>();
   const rawMetrics = db
     .prepare('SELECT symbol_id, line_count, param_count, cyclomatic, max_nesting FROM effective_symbol_metrics')
@@ -298,6 +300,12 @@ export function extractSourceGraphSnapshot(
   for (const row of rawMetrics) {
     if (symbolById.has(row.symbol_id)) symbolMetricsById.set(row.symbol_id, row);
   }
+
+  const fileGraph = buildDirectedFileCallGraph({ files, rootDir, symbolsByFile, symbolById, symbolMetricsById, callEdges });
+  const fileCallAdjacency = new Map([...fileGraph.outWeights].map(([file, weights]) => [file, [...weights.keys()]]));
+  const fileSccs = findStronglyConnectedComponents(fileGraph.files, fileCallAdjacency, { includeSelfLoops: false })
+    .map((scc) => [...scc].sort(cmp))
+    .sort((a, b) => cmp(a[0] ?? '', b[0] ?? ''));
 
   return {
     branch: branch ?? files[0]?.branch ?? '',
@@ -312,6 +320,7 @@ export function extractSourceGraphSnapshot(
     symbolsByFile,
     symbolById,
     symbolMetricsById,
+    fileGraph,
     fileCallAdjacency,
     fileSccs,
   };
@@ -432,6 +441,47 @@ function assertReportHealthy(report: IndexHealthReport): void {
   }
 }
 
+async function identifySource(spec: MigrationSpec, config: ScipIndexConfigBundle) {
+  const assets = [];
+  for (const asset of spec.source.assets) {
+    const path = normalizeRepoRelativePath(asset.path);
+    if (!path) throw new Error(`Unsafe source asset path "${asset.path}"`);
+    assets.push({
+      ...asset, path, role: resolveSourceAssetRole(asset),
+      sha256: await digestSourceAsset(config.sourceRoot, path),
+    });
+  }
+  const fingerprints = await computeIndexFingerprints(config.sourceRoot, config.walkerConfig, {
+    ...config.fingerprintConfiguration, assets,
+  });
+  return { ...fingerprints, assets };
+}
+
+/** A disposable, read-only agent view; never consulted for recovery or indexing. */
+async function materializeSnapshot(
+  root: string, graph: SourceGraphSnapshot, read: SourceSnippetReader,
+  assets: Awaited<ReturnType<typeof identifySource>>['assets'],
+): Promise<void> {
+  await mkdir(root, { mode: 0o700 });
+  for (const { path } of graph.files) {
+    if (normalizeRepoRelativePath(path) !== path) throw new Error(`Unsafe indexed source path "${path}"`);
+    const text = read(path);
+    if (text === undefined) throw new Error(`Missing indexed source for "${path}"`);
+    const destination = join(root, path);
+    await mkdir(dirname(destination), { recursive: true });
+    await writeFile(destination, text, { flag: 'wx', mode: 0o400 });
+  }
+  for (const { path, sha256 } of assets) {
+    const destination = join(root, path);
+    if (!graph.fileByPath.has(path) && !(await pathExists(destination))) {
+      await mkdir(dirname(destination), { recursive: true });
+      await copyFile(join(graph.rootDir, path), destination);
+      await chmod(destination, 0o400);
+    }
+    if (await digestSourceAsset(root, path) !== sha256) throw new Error(`Source asset "${path}" changed during indexing`);
+  }
+}
+
 /**
  * Orchestrates Stage 0 SCIP-only source indexing, migration-grade validation,
  * graph extraction, Stage 0 obligation inventory, deterministic module docs,
@@ -444,7 +494,7 @@ export class SourceIndexService {
     this.options = options;
   }
 
-  async index(spec: MigrationSpec): Promise<SourceIndexResult> {
+  async index(spec: MigrationSpec, checkFingerprint?: (fingerprint: string) => void): Promise<SourceIndexResult> {
     const rawRoot = resolve(spec.source.path);
     const sourceRoot = await realpath(rawRoot).catch(() => rawRoot);
     const stateDir = resolve(this.options.stateDir ?? spec.pipeline.stateDir);
@@ -464,9 +514,9 @@ export class SourceIndexService {
       ...(sourceRevision ? { expectedHeadSha: sourceRevision.headSha } : {}),
     };
 
-    const { current: currentFp, stable: stableFp } = await computeIndexFingerprints(
-      sourceRoot, config.walkerConfig, config.fingerprintConfiguration,
-    );
+    const identity = await identifySource(spec, config);
+    const { current: currentFp, stable: stableFp } = identity;
+    checkFingerprint?.(currentFp);
 
     const validateFn = this.options.validateIndexFn
       ?? ((target: IndexValidationTarget, opts: ValidateIndexOptions) => validateIndex(target, opts));
@@ -503,13 +553,14 @@ export class SourceIndexService {
       }
       await builder.build();
 
-      const postFp = await computeIndexFingerprints(sourceRoot, config.walkerConfig, config.fingerprintConfiguration);
+      const postFp = await identifySource(spec, config);
       if (postFp.stable !== stableFp) {
         throw new Error('Immutable source or configuration inputs changed during SCIP indexing');
       }
       assertReportHealthy(validateFn(candidateDbPath, validateOpts));
 
       fingerprint = postFp.current;
+      checkFingerprint?.(fingerprint);
       const writable = openDb(candidateDbPath);
       try {
         setLoreMeta(writable, AAMF_SOURCE_INDEX_FINGERPRINT_KEY, fingerprint);
@@ -524,41 +575,34 @@ export class SourceIndexService {
     }
 
     const readDb = openReadOnly(dbPath, { consumer: 'AAMF SourceIndexService graph extraction' });
-    let summary: CodebaseSummary;
-    let graph: SourceGraphSnapshot;
-    try {
-      summary = buildCodebaseSummary(readDb, { branch: spec.source.branch });
-      graph = extractSourceGraphSnapshot(readDb, { branch: spec.source.branch, rootDir: sourceRoot });
-    } finally {
-      readDb.close();
-    }
-
-    const obligations = buildInitialObligations(spec, graph);
-    await writeDeterministicModuleDocs(moduleDocsDir, graph, summary);
-
+    const snapshotRoot = join(stateDir, `source-view-${randomUUID()}`);
     let httpServer: LoreHttpServer | undefined;
-    let mcpUrl = '';
-    if (this.options.startMcpServer !== false) {
-      httpServer = new LoreHttpServer(dbPath, undefined, undefined, undefined, { port: this.options.mcpPort ?? 0 });
-      await httpServer.start();
-      mcpUrl = httpServer.url;
-    }
-
     let closed = false;
-    return {
-      dbPath,
-      fingerprint,
-      summary,
-      graph,
-      fileSccs: graph.fileSccs,
-      obligations,
-      moduleDocsDir,
-      mcpUrl,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        if (httpServer) await httpServer.stop();
-      },
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      readDb.close();
+      await Promise.all([httpServer?.stop(), rm(snapshotRoot, { recursive: true, force: true })]);
     };
+    try {
+      const summary = buildCodebaseSummary(readDb, { branch: spec.source.branch });
+      const graph = extractSourceGraphSnapshot(readDb, { branch: spec.source.branch, rootDir: sourceRoot });
+      const readSnippet = sourceSnippetReader(readDb, graph);
+      await materializeSnapshot(snapshotRoot, graph, readSnippet, identity.assets);
+      const obligations = buildInitialObligations(spec, graph);
+      await writeDeterministicModuleDocs(moduleDocsDir, graph, summary);
+
+      if (this.options.startMcpServer !== false) {
+        httpServer = new LoreHttpServer(dbPath, undefined, undefined, undefined, { port: this.options.mcpPort ?? 0 });
+        await httpServer.start();
+      }
+      return {
+        dbPath, fingerprint, summary, graph, fileSccs: graph.fileSccs, obligations,
+        moduleDocsDir, mcpUrl: httpServer?.url ?? '', snapshotRoot, readSnippet, close,
+      };
+    } catch (error) {
+      await close();
+      throw error;
+    }
   }
 }

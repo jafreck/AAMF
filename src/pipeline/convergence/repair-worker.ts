@@ -109,6 +109,7 @@ export async function runRepairWorker(
         scope: `${scopeLabel}:round-${round}:${pkg.id}`,
         prompt,
         workspace: lease,
+        subjectTree: baseTree,
         attempt,
         modelAttempt,
         ...(cold ? { retryKind: 'localized-fix' as const } : {}),

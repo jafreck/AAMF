@@ -136,6 +136,7 @@ async function runFinalizationRoleImpl(
         generation,
         prompt,
         workspace: lease,
+        subjectTree: baseTree,
         attempt: roleAttempt,
       });
 

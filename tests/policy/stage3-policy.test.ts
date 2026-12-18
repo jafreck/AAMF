@@ -81,19 +81,14 @@ describe('stage 3 task policy', () => {
       reason: 'Implementer invocation failed (schema): invalid json',
     });
 
-    expect(migrationPolicy.task.decideLaunchFailure({
-      taskId: 't1',
-      errorKind: 'transport',
-      error: 'timeout',
-      signalAborted: false,
-      nonSemanticRetriesUsed: MAX_NON_SEMANTIC_SCHEMA_RETRIES,
-      hasOwnedDiffs: false,
-      hasDiagnosticPack: true,
-    })).toMatchObject({
-      kind: 'retry',
-      grantNonSemanticRetry: false,
-      keepDiagnosticPack: false,
-    });
+    for (const errorKind of ['transport', 'timeout', 'cli', 'malformed-request', 'safety-refusal']) {
+      for (const nonSemanticRetriesUsed of [0, MAX_NON_SEMANTIC_SCHEMA_RETRIES]) {
+        expect(migrationPolicy.task.decideLaunchFailure({
+          taskId: 't1', errorKind, error: 'failed', signalAborted: false, nonSemanticRetriesUsed,
+          hasOwnedDiffs: false, hasDiagnosticPack: true,
+        })).toMatchObject({ kind: 'reject' });
+      }
+    }
 
     expect(migrationPolicy.task.decideLaunchFailure({
       taskId: 't1',

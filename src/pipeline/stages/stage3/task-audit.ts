@@ -327,11 +327,13 @@ export async function evaluateAndRunTaskAudit(params: {
     },
   });
   const executeAudit = async () => {
-    const launchAudit = () => launchStageAgent(ctx, {
+    const launchAudit = (retryCause?: 'schema') => launchStageAgent(ctx, {
       role: 'auditor',
       stage: 3,
       generation,
       scope: 'task-audit',
+      retryCause,
+      subjectTree: verificationTreeOid,
       prompt: auditPrompt,
       workspace: worktreePath,
       taskId: task.id,
@@ -344,14 +346,14 @@ export async function evaluateAndRunTaskAudit(params: {
       throw new Error(`Task "${task.id}" auditor infrastructure failure on ${verificationTreeOid}: ${reason}`);
     };
     let auditRes = await launchAudit();
-    if (!auditRes.ok && (auditRes.errorKind === 'schema' || auditRes.errorKind === 'transport')) {
+    if (!auditRes.ok && auditRes.errorKind === 'schema') {
       ctx.signal?.throwIfAborted();
       const currentTree = await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher);
       if (currentTree !== verificationTreeOid) {
         return auditInfrastructureFailure(`audit retry refused: verification tree changed to ${currentTree}`);
       }
       ctx.logger.warn(`Task "${task.id}" auditor ${auditRes.errorKind} failure; retrying once on ${verificationTreeOid}: ${auditRes.error}`);
-      auditRes = await launchAudit();
+      auditRes = await launchAudit('schema');
       if (await ctx.gitRepo.writeTreeFromDir(worktreePath, ctx.excludeMatcher) !== verificationTreeOid) {
         return auditInfrastructureFailure('audit retry changed the verification tree');
       }
@@ -514,6 +516,7 @@ export async function evaluateAndRunTaskAudit(params: {
             id: obId,
             kind: 'audit-debt',
             subject: `[${f.category}] ${f.filePath ?? unit.targetPath}: ${f.message}`,
+            targetPath: f.filePath ?? unit.targetPath,
             ownerTaskId: task.id,
             unitId: unit.id,
           },

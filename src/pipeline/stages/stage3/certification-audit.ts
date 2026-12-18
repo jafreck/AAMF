@@ -338,6 +338,7 @@ async function runShardedUnitAuditSweepImpl(
           signal.throwIfAborted();
           const launched = await launchStageAgent({ ...ctx, signal }, {
             role: 'auditor', stage: 3, generation, scope: gateName, prompt, workspace: worktreePath, unitId: unit.id, attempt: shardAttempt,
+            subjectTree: treeOid,
           });
           await assertTree?.(gateName);
           const evaluated = await evaluateShardOutcome({ shard, gateName, launched, durationMs: Date.now() - auditStart });
@@ -372,7 +373,8 @@ async function runShardedUnitAuditSweepImpl(
         findings: [errFinding],
         evidence: { gateKind: 'semantic-audit', status: 'failed' },
       };
-      const cancelled = (launched && !launched.ok && launched.errorKind === 'cancelled') || Boolean(ctx.signal?.aborted);
+      const retryable = launched && !launched.ok && !ctx.signal?.aborted
+        && (launched.errorKind === 'schema' || launched.errorKind === 'semantic');
       return {
         gateResults: [failedResult] as readonly GateResult[],
         blockingFindings: (isReaudit && assigned.length > 0
@@ -380,7 +382,7 @@ async function runShardedUnitAuditSweepImpl(
           : [errFinding]) as readonly GateFinding[],
         outOfUnitFindings: [] as ReturnType<typeof routeAuditFindings>['outOfUnitFindings'],
         apiChangeRequest: undefined as ApiChangeRequest | undefined,
-        retryableNonCodeCategories: cancelled ? [] : ['audit-error'],
+        retryableNonCodeCategories: retryable ? ['audit-error'] : [],
       };
     }
 
@@ -531,6 +533,7 @@ async function runShardedUnitAuditSweepImpl(
             id: obId,
             kind: 'audit-debt',
             subject: `${outFinding.finding.filePath ?? 'workspace'}: ${outFinding.finding.message}`,
+            targetPath: outFinding.finding.filePath,
             ...(outFinding.owningUnitId ? { unitId: outFinding.owningUnitId } : {}),
           }]);
         }

@@ -23,7 +23,7 @@ it('13: overlaps diamond siblings but waits for both publications before pinning
       expect(await text(exec.cwd, port('left'))).toBe(content('left'));
       expect(await text(exec.cwd, port('right'))).toBe(content('right'));
     });
-    for (const unitId of ['base', 'left', 'right', 'join']) audit(h, { unitId }, unitId === 'left' || unitId === 'join' ? 3 : 2);
+    for (const unitId of ['base', 'left', 'right', 'join']) audit(h, { unitId }, unitId === 'base' ? 2 : 3);
     h.fault.git = { afterSafePoint: () => { if (cert(h, 'left')) leftPublished.resolve(); } };
     const run = h.runtime().run({ until: 'unit:join', signal: controller.signal });
     running = run;

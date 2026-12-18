@@ -50,14 +50,15 @@ export function writeInvocationOp(
          id, generation, stage, role, task_id, unit_id, model, attempt,
          input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms,
          transport_retries, status, error, session_id, dispatched_at, started_at, registered_at, created_at, requested_model,
-         cache_write_tokens, usage_status, usage_by_model_json, transcript_path, span_id, attempt_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         cache_write_tokens, usage_status, usage_by_model_json, transcript_path, span_id, attempt_id, dispatch_json, measurement_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          model = excluded.model, requested_model = COALESCE(excluded.requested_model, invocations.requested_model),
          input_tokens = excluded.input_tokens, cached_tokens = excluded.cached_tokens,
          cache_write_tokens = excluded.cache_write_tokens, output_tokens = excluded.output_tokens,
          cost_usd = excluded.cost_usd, duration_ms = excluded.duration_ms, transport_retries = excluded.transport_retries,
          usage_status = excluded.usage_status, usage_by_model_json = excluded.usage_by_model_json,
+         measurement_json = excluded.measurement_json,
          status = excluded.status, error = excluded.error,
          started_at = COALESCE(excluded.started_at, invocations.started_at), created_at = excluded.created_at
        WHERE invocations.status = 'pending' AND excluded.status <> 'pending'
@@ -67,6 +68,7 @@ export function writeInvocationOp(
          AND invocations.task_id IS excluded.task_id AND invocations.unit_id IS excluded.unit_id
          AND invocations.span_id IS excluded.span_id
          AND invocations.attempt_id IS excluded.attempt_id
+         AND invocations.dispatch_json IS excluded.dispatch_json
          AND invocations.attempt = excluded.attempt`,
     )
     .run(
@@ -98,6 +100,8 @@ export function writeInvocationOp(
       input.transcriptPath ?? null,
       input.spanId ?? null,
       input.attemptId ?? null,
+      input.dispatch ? JSON.stringify(input.dispatch) : null,
+      input.measurement ? JSON.stringify(input.measurement) : null,
     );
   if (changes === 0) throw new LedgerFactError(`Duplicate or mismatched invocation receipt: ${input.id}`);
 }

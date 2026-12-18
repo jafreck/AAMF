@@ -200,12 +200,12 @@ export function renderHeaderAndRail(state: VisualizerState): void {
 
   const spendEl = byId('kpi-spend-pill');
   if (spendEl) {
-    const cachePct = Math.round((s.cacheHitRate || 0) * 100);
+    const cachePct = s.cacheReadFraction === null ? 'unavailable' : `${Math.round(s.cacheReadFraction * 100)}%`;
     const cov = s.usageCoverage;
     spendEl.title =
       `${cov.complete} complete, ${cov.partial} partial, ${cov.unavailable} unavailable, ${cov.unknown} unknown`
       + ` · ${s.inputTokens.toLocaleString()} recorded input (${s.cachedTokens.toLocaleString()} cache reads, `
-      + `${s.cacheWriteTokens.toLocaleString()} cache writes, ${cachePct}% prompt cache hit rate) · ${s.outputTokens.toLocaleString()} output`;
+      + `${s.cacheWriteTokens.toLocaleString()} cache writes, provider read fraction: ${cachePct}) · ${s.outputTokens.toLocaleString()} output`;
     spendEl.innerHTML =
       '<span class="kpi-pill-label">Estimated cost</span>'
       + `<span class="kpi-pill-val">${esc(fmtCost(s.costUsd))}</span>`

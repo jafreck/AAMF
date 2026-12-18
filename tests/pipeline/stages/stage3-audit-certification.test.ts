@@ -507,6 +507,14 @@ describe('Stage 3: Unit Certification, Multi-Shard Audits & Causal Re-Audit', ()
       if (mode === 'oracle') {
         await rt.resume({ fromSafePoint: 'oracle', until: 'verified' });
         expect(reviewedDebt).toBe(2);
+        const ledger = new RunLedger(join(stateDir, 'run.db'), { readOnly: true });
+        try {
+          expect(ledger.getObligation('audit-debt:core:parity:crates/core/src/core.rs:contested')).toMatchObject({
+            targetPath: 'crates/core/src/core.rs', status: 'discharged',
+          });
+        } finally {
+          ledger.close();
+        }
       }
       return result;
     };

@@ -3,16 +3,14 @@ import type { z } from 'zod';
 import type { FlowCheckpointSnapshot } from '@cadre-dev/framework/flow';
 import { STAGE_NODE_IDS } from '../../spec/stage-ids.js';
 import { hasColdCertificationOnTree } from '../convergence/helpers.js';
-import {
-  SourceIndexService,
-  type SourceIndexResult,
-} from '../../analysis/index.js';
+import { SourceIndexService } from '../../analysis/index.js';
+import { resolveSourceAssignment } from '../../analysis/source-assignment.js';
 import { fileExists } from '../../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../../verification/index.js';
-import { FlowSnapshotPayloadSchema, SandboxService, type ActivePlanBinding } from '../../workspace/index.js';
+import { FlowSnapshotPayloadSchema, SandboxService, Stage2CheckpointSchema, type ActivePlanBinding, type Stage2Checkpoint } from '../../workspace/index.js';
 import type { PipelineContext } from './context.js';
 import {
-  Stage0OutputSchema, Stage1OutputSchema, Stage2OutputSchema,
+  Stage0OutputSchema, Stage1OutputSchema, type Stage2Output,
   Stage3OutputSchema, Stage4OutputSchema, Stage5OutputSchema,
 } from './contracts.js';
 
@@ -88,7 +86,7 @@ function validatePersistedRecoveryInputs(raw: Awaited<ReturnType<typeof readPers
     stages: {
       stage0: validateStageOutput(durableStageOutputs, 0, STAGE_NODE_IDS.stage0, Stage0OutputSchema, limit),
       stage1: validateStageOutput(durableStageOutputs, 1, STAGE_NODE_IDS.stage1, Stage1OutputSchema, limit),
-      stage2: validateStageOutput(durableStageOutputs, 2, STAGE_NODE_IDS.stage2, Stage2OutputSchema, limit),
+      stage2: validateStageOutput(durableStageOutputs, 2, STAGE_NODE_IDS.stage2, Stage2CheckpointSchema, limit),
       stage3: validateStageOutput(durableStageOutputs, 3, STAGE_NODE_IDS.stage3, Stage3OutputSchema, limit),
       stage4: validateStageOutput(durableStageOutputs, 4, STAGE_NODE_IDS.stage4, Stage4OutputSchema, limit),
       stage5: validateStageOutput(durableStageOutputs, 5, STAGE_NODE_IDS.stage5, Stage5OutputSchema, limit),
@@ -123,12 +121,40 @@ function assertPinnedSourceIdentity(
   }
 }
 
-function assignIfDefined<K extends keyof PipelineContext>(
-  ctx: PipelineContext,
-  key: K,
-  value: PipelineContext[K] | undefined,
-): void {
-  if (value !== undefined) ctx[key] = value;
+export function resolveStage2Output(
+  checkpoint: Stage2Checkpoint | undefined,
+  binding: ActivePlanBinding | undefined,
+): Stage2Output | undefined {
+  if (!checkpoint) return undefined;
+  const { planId, planHash, ...output } = checkpoint;
+  if (!binding || planId !== binding.planId || planHash !== binding.plan.planHash) {
+    throw new RecoveryValidationError(
+      'plan_bindings',
+      `completed Stage 2 output references ${planId} (${planHash}), but the ledger's active plan binding is `
+        + `${binding ? `${binding.planId} (${binding.plan.planHash})` : 'absent'}. ${RESTART_GUIDANCE}`,
+    );
+  }
+  return { ...output, plan: binding.plan };
+}
+
+async function loadPinnedSource(ctx: PipelineContext, stage0?: string, binding?: ActivePlanBinding) {
+  const check = (fingerprint: string) => assertPinnedSourceIdentity(stage0, binding, fingerprint);
+  if (!ctx.sourceIndex) {
+    const service = ctx.sourceIndexService ?? new SourceIndexService({ stateDir: ctx.stateDir, logger: ctx.logger });
+    ctx.sourceIndex = await service.index(ctx.spec, check);
+  }
+  check(ctx.sourceIndex.fingerprint);
+  for (const task of binding?.plan.tasks ?? []) resolveSourceAssignment(task, ctx.sourceIndex.graph);
+  return ctx.sourceIndex;
+}
+
+/** Check the pins surviving this rewind while the old generation is still intact. */
+export async function prepareRewindSource(ctx: PipelineContext, flowId: string, target: string): Promise<void> {
+  const limit = completedStageIndexForSafePoint(target);
+  const outputs = ctx.ledger.getStageOutputs(flowId, ctx.getGeneration());
+  const stage0 = validateStageOutput(outputs, 0, STAGE_NODE_IDS.stage0, Stage0OutputSchema, limit);
+  const binding = limit >= 2 ? ctx.ledger.getActivePlanBinding() : undefined;
+  if (stage0 || binding) await loadPinnedSource(ctx, stage0?.fingerprint, binding);
 }
 
 async function reconcilePersistedRecoveryState(
@@ -137,37 +163,16 @@ async function reconcilePersistedRecoveryState(
 ): Promise<void> {
   const { stages, safePoints, planBinding } = validated;
 
-  if (stages.stage2 && stages.stage2.plan.planHash !== planBinding?.plan.planHash) {
-    throw new RecoveryValidationError(
-      'plan_bindings',
-      `completed Stage 2 output carries plan ${stages.stage2.plan.planHash}, but the ledger's active plan binding is `
-        + `${planBinding ? planBinding.plan.planHash : 'absent'}. ${RESTART_GUIDANCE}`,
-    );
-  }
-
-  assignIfDefined(ctx, 'proposal', stages.stage1?.proposal);
-  assignIfDefined(ctx, 'patternsMd', stages.stage1?.patternsMd);
-  assignIfDefined(ctx, 'charterMd', stages.stage1?.charterMd);
-  assignIfDefined(ctx, 'boundaryReview', stages.stage1?.boundaryReview);
-  assignIfDefined(ctx, 'frozenPlan', planBinding?.plan);
-  assignIfDefined(ctx, 'cacheKey', stages.stage2?.cacheKey);
-  assignIfDefined(ctx, 'stage0', stages.stage0);
-  assignIfDefined(ctx, 'stage1', stages.stage1);
-  assignIfDefined(ctx, 'stage2', stages.stage2 && planBinding ? { ...stages.stage2, plan: planBinding.plan } : undefined);
-  assignIfDefined(ctx, 'stage3', stages.stage3);
-  assignIfDefined(ctx, 'stage4', stages.stage4);
-  assignIfDefined(ctx, 'stage5', stages.stage5);
+  resolveStage2Output(stages.stage2, planBinding);
+  Object.assign(ctx, stages, { planBinding });
 
   if (validated.hasOracleBaseline) {
     ctx.oracleBaselineDir = validated.oracleDir;
     if (ctx.sandbox instanceof SandboxService) ctx.sandbox.freezeOracleBaseline(validated.oracleDir);
   }
 
-  if (!ctx.sourceIndex && (safePoints.init || ctx.stage0 || ctx.proposal || ctx.frozenPlan)) {
-    const idxService = ctx.sourceIndexService ?? new SourceIndexService({ stateDir: ctx.stateDir, logger: ctx.logger });
-    const sourceIndex: SourceIndexResult = await idxService.index(ctx.spec);
-    ctx.sourceIndex = sourceIndex;
-    assertPinnedSourceIdentity(ctx.stage0?.fingerprint, planBinding, sourceIndex.fingerprint);
+  if (safePoints.init || ctx.stage0 || ctx.stage1 || ctx.frozenPlan) {
+    const sourceIndex = await loadPinnedSource(ctx, ctx.stage0?.fingerprint, planBinding);
     if (ctx.spec.oracle.captureCommand || ctx.oracleBaselineDir) {
       const integrity = await verifyBaselineIntegrity(validated.oracleDir, {
         sourceRoot: ctx.spec.source.path,
@@ -235,8 +240,6 @@ export function prepareOrdinaryResumeCheckpoint(
     const stageEntries = candidates.filter((entry): entry is readonly [string, unknown] => entry[1] !== undefined);
     if (stageEntries.length === 0) return;
 
-    const outputs = ctx.ledger.getStageOutputs(flowId, generation);
-    for (const [id, value] of stageEntries) outputs[id] = value;
     const now = new Date().toISOString();
     ctx.ledger.saveFlowSnapshot(generation, flowId, {
       flowId,
@@ -244,8 +247,8 @@ export function prepareOrdinaryResumeCheckpoint(
       startedAt: now,
       updatedAt: now,
       completedExecutionIds: stageEntries.map(([id]) => `${flowId}/${id}`),
-      outputs: Object.fromEntries(stageEntries.map(([id]) => [id, outputs[id]])),
-      executionOutputs: Object.fromEntries(stageEntries.map(([id]) => [`${flowId}/${id}`, outputs[id]])),
+      outputs: Object.fromEntries(stageEntries),
+      executionOutputs: Object.fromEntries(stageEntries.map(([id, output]) => [`${flowId}/${id}`, output])),
     });
     return;
   }

@@ -11,6 +11,7 @@ import { STAGE_NODE_IDS } from '../../spec/stage-ids.js';
 import { GateFindingSchema } from '../../spec/contracts.js';
 import {
   FlowSnapshotPayloadSchema,
+  Stage2CheckpointSchema,
   StageOutputPayloadSchema,
   parseJsonWithSchema,
 } from '../ledger-schemas.js';
@@ -274,10 +275,11 @@ export function saveFlowSnapshotOp(
       const stage = id.slice(flowId.length + 1);
       const value = executionOutputs[id] ?? outputs[stage];
       if (value === undefined) throw new Error(`Missing output for completed stage ${id}`);
+      const output = stage === STAGE_NODE_IDS.stage2 ? Stage2CheckpointSchema.parse(value) : value;
       db.prepare(`INSERT INTO stage_outputs (flow_id, stage_id, generation, output_json) VALUES (?, ?, ?, ?)
         ON CONFLICT(flow_id, stage_id) DO UPDATE SET generation = excluded.generation, output_json = excluded.output_json
         WHERE stage_outputs.generation != excluded.generation OR stage_outputs.output_json != excluded.output_json`)
-        .run(flowId, stage, expectedGeneration, stringifyStructuredFacts(value));
+        .run(flowId, stage, expectedGeneration, stringifyStructuredFacts(output));
       delete outputs[stage];
       delete executionOutputs[id];
     }

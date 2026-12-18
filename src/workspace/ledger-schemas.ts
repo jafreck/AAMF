@@ -118,6 +118,17 @@ export type FlowSnapshotPayload = z.infer<typeof FlowSnapshotPayloadSchema>;
 
 export const StageOutputPayloadSchema = JsonRecordSchema;
 
+export const Stage2CheckpointSchema = z.object({
+  safePointCommit: z.string().min(1),
+  safePointTree: z.string().min(1),
+  planId: z.string().min(1),
+  planHash: z.string().min(1),
+  cacheKey: z.string().min(1).optional(),
+  cacheSeedPromoted: z.boolean(),
+}).strict();
+
+export type Stage2Checkpoint = Readonly<z.infer<typeof Stage2CheckpointSchema>>;
+
 export const PersistedObligationEvidenceSchema = z.union([
   z.string(),
   z.object({

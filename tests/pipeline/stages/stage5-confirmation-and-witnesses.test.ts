@@ -1,4 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
+import { openDb } from '@jafreck/lore';
+import { extractSourceGraphSnapshot, sourceSnippetReader } from '../../../src/analysis/source-index.js';
 import { auditBurndown } from '../../../src/policy/index.js';
 import {
   MAX_SOURCE_REF_LINES_PER_FINDING,
@@ -171,18 +173,17 @@ describe('Stage 5 confirmation contracts', () => {
 
     const dir = await harness.makeTestDir('source-ref-snippets');
     const longBody = Array.from({ length: 120 }, (_, i) => `int line_${i + 1} = ${i + 1};`).join('\n');
-    await writeTargetFile(dir, 'src/big.c', longBody);
-
-    const fakeCtx = {
-      spec: { source: { path: dir } },
-      sourceIndex: {
-        graph: {
-          symbolsByFile: new Map([
-            ['src/big.c', [{ name: 'big_fn', start_line: 10, end_line: 115 }]],
-          ]),
-        },
-      },
-    } as unknown as Parameters<typeof resolveSourceRefSnippetsSection>[0];
+    await writeTargetFile(dir, 'src/big.c', 'checkout drift');
+    const db = openDb(':memory:');
+    db.exec("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 0)");
+    db.prepare(`INSERT INTO files (id, path, branch, language, source, size_bytes, layer, generation)
+      VALUES (1, 'src/big.c', 'main', 'c', ?, ?, 'baseline', 0)`).run(longBody, longBody.length);
+    db.exec(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation) VALUES
+      (1, 'big_fn', 'function', 9, 114, 'baseline', 0),
+      (1, 'ambiguous', 'function', 0, 0, 'baseline', 0),
+      (1, 'ambiguous', 'function', 1, 1, 'baseline', 0)`);
+    const graph = extractSourceGraphSnapshot(db, { branch: 'main', rootDir: dir });
+    const fakeCtx = { spec: { source: { path: dir } }, sourceIndex: { graph, readSnippet: sourceSnippetReader(db, graph) } };
 
     const findings: GateFinding[] = [
       // 106-line symbol span -> clamped to MAX_SOURCE_REF_LINES_PER_FINDING (80)
@@ -190,6 +191,9 @@ describe('Stage 5 confirmation contracts', () => {
       // Missing file & traversal attempt -> clean fallback, never throws (tested while budget remains)
       { id: 'f-missing', severity: 'major', category: 'parity', sourceRef: 'src/missing.c:1-5', message: 'm6' },
       { id: 'f-escape', severity: 'major', category: 'parity', sourceRef: '../etc/passwd', message: 'm7' },
+      { id: 'f-ambiguous', severity: 'major', category: 'parity', sourceRef: 'src/big.c::ambiguous', message: 'm8' },
+      { id: 'f-suffix', severity: 'major', category: 'parity', sourceRef: 'big.c::big_fn', message: 'm9' },
+      { id: 'f-clamp', severity: 'major', category: 'parity', sourceRef: 'src/big.c:119-121', message: 'm10' },
       // 3 more 80-line refs -> total capped at MAX_SOURCE_REF_LINES_TOTAL (300), leaving 60 lines on 4th and fallback on 5th
       { id: 'f-r1', severity: 'major', category: 'parity', sourceRef: 'src/big.c:1-80', message: 'm2' },
       { id: 'f-r2', severity: 'major', category: 'parity', sourceRef: 'src/big.c:1-80', message: 'm3' },
@@ -197,7 +201,11 @@ describe('Stage 5 confirmation contracts', () => {
       { id: 'f-budget', severity: 'major', category: 'parity', sourceRef: 'src/big.c:1-20', message: 'm5' },
     ];
 
-    const section = await resolveSourceRefSnippetsSection(fakeCtx, findings);
+    const section = await resolveSourceRefSnippetsSection(fakeCtx, findings).finally(() => db.close());
+    expect(section).not.toContain('checkout drift');
+    expect(section).toContain('`f-ambiguous` ->');
+    expect(section).toContain('`f-suffix` ->');
+    expect(section).toContain('`f-clamp` ->');
     expect(section).toBeDefined();
     expect(MAX_SOURCE_REF_LINES_PER_FINDING).toBe(80);
     expect(MAX_SOURCE_REF_LINES_TOTAL).toBe(300);

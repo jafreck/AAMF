@@ -21,7 +21,7 @@ import {
   type TaskSpec,
 } from '../../spec/index.js';
 import type { ParallelWidthReport } from '../migration-scheduling.js';
-import { normalizeSourcePath, type LoreDatabase } from '../source-index.js';
+import { normalizeSourcePath } from '../source-index.js';
 
 export { BoundaryContractSchema, CycleBreakSchema, type BoundaryContract, type CycleBreak };
 
@@ -88,7 +88,6 @@ export interface FreezePlanOptions {
   readonly minLinesPerTask?: number;
   readonly coalesceSmallTasks?: boolean;
   readonly maxFilesPerTask?: number;
-  readonly db?: LoreDatabase;
   readonly createdAt?: string;
 }
 

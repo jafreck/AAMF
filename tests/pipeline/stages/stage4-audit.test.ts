@@ -175,8 +175,7 @@ describe.concurrent('Stage 4 partial shard convergence', () => {
       },
     );
 
-    // Fail `integrator:engine` shard persistently during Round 1 (initial + shard retry = 2 launches),
-    // then let it succeed on Round 2 so we prove both partial-wave progress AND fail-closed re-audit.
+    // Fail once on the first tree, then require a fresh review after the healthy shard's repair.
     const sandbox: SandboxExecutor = {
       confined: true,
       async exec(req) {
@@ -187,7 +186,7 @@ describe.concurrent('Stage 4 partial shard convergence', () => {
           && (req.stdin ?? '').includes('integrator:engine')
         ) {
           engineAuditLaunches += 1;
-          if (engineAuditLaunches <= 2) {
+          if (engineAuditLaunches === 1) {
             return {
               exitCode: 1,
               stdout: '',
@@ -221,8 +220,8 @@ describe.concurrent('Stage 4 partial shard convergence', () => {
     expect(resolverPrompts[0]).toContain('Missing C export public_entry');
     expect(resolverPrompts[0]).not.toContain('transient engine shard crash');
     expect(resolverPrompts[0]).not.toContain('audit-error');
-    // Engine shard failed twice in Round 1 and re-ran cleanly in Round 2 (fail-closed)
-    expect(engineAuditLaunches).toBe(3);
+    // A changed tree still requires a new audit.
+    expect(engineAuditLaunches).toBe(2);
     expect(apiAuditLaunches).toBe(2);
   });
 });

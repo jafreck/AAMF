@@ -150,6 +150,7 @@ async function runStage3Impl(ctx: PipelineContext, plan: FrozenPlan, stageSpanId
               id: obId,
               kind: 'audit-debt',
               subject: `[${debt.category}] ${debt.filePath ?? unit.targetPath}: ${debt.message}`,
+              targetPath: debt.filePath ?? unit.targetPath,
               unitId: unit.id,
             },
           ]);

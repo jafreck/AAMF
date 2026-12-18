@@ -9,10 +9,7 @@
  * @module pipeline/runtime/capabilities
  */
 
-import type {
-  ArchitectureProposal,
-  SourceIndexResult,
-} from '../../analysis/index.js';
+import type { SourceIndexResult } from '../../analysis/index.js';
 import type {
   AgentLauncher,
   McpServerConfig,
@@ -154,7 +151,6 @@ export interface ObligationContext {
 
 export interface PlanReadContext {
   readonly frozenPlan?: FrozenPlan;
-  readonly proposal?: ArchitectureProposal;
   readonly sourceIndex?: SourceIndexResult;
   readonly charterMd?: string;
   readonly patternsMd?: string;
@@ -174,7 +170,7 @@ export interface UnitTargetContext extends GitTreeContext, LanguagePackContext {
 
 export interface UnitEditFinalizeContext extends GitTreeContext, LanguagePackContext, LoggerContext {}
 
-export interface UnitResolverLaunchContext extends SignalContext, SpanLifecycleContext {
+export interface UnitResolverLaunchContext extends GitTreeContext, SignalContext, SpanLifecycleContext {
   readonly launcher: Pick<AgentLauncher, 'launch'>;
   readonly spec: { readonly source: Pick<MigrationSpec['source'], 'path'> };
   getMcpServers(): Readonly<Record<string, McpServerConfig>> | undefined;

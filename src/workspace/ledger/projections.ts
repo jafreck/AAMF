@@ -283,13 +283,14 @@ function replayUnitPublishReceipt(
 
     for (const debt of metaInfo.openAuditDebt ?? []) {
       const obId = `audit-debt:${unitId}:${debt.id}`;
+      const targetPath = debt.filePath ?? metaInfo.targetPath;
       db.prepare(
         `INSERT INTO obligations (
-           obligation_id, kind, subject, owner_task_id, unit_id,
+           obligation_id, kind, subject, target_path, owner_task_id, unit_id,
            status, evidence_tree, evidence_json, waiver_reason, generation, updated_at
-         ) VALUES (?, 'audit-debt', ?, NULL, ?, 'open', NULL, NULL, NULL, ?, ?)
+         ) VALUES (?, 'audit-debt', ?, ?, NULL, ?, 'open', NULL, NULL, NULL, ?, ?)
          ON CONFLICT(obligation_id) DO NOTHING`,
-      ).run(obId, `[${debt.category}] ${debt.filePath ?? metaInfo.targetPath ?? unitId}: ${debt.message}`, unitId, parsed.generation, now);
+      ).run(obId, `[${debt.category}] ${targetPath ?? unitId}: ${debt.message}`, targetPath ?? null, unitId, parsed.generation, now);
     }
     dischargePublicationObligations(db, recoveredCert, metaInfo.obligationEffects ?? [], now);
   } else {

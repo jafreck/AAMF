@@ -170,7 +170,7 @@ it('28: passing unit and slice oracles cannot certify a full cross-unit mismatch
     });
     for (const [unitId, value] of [['producer', 2], ['consumer', 3]] as const) {
       implement(h, { unitId }, { [port(unitId)]: content(unitId, value) });
-      audit(h, { unitId }, unitId === 'consumer' ? 3 : 2);
+      audit(h, { unitId }, 2);
     }
     await expect(h.runtime().run({ until: 'oracle' })).rejects.toThrow(/Stage 4 functional\/oracle verification failed/);
     expect(cert(h, 'producer')?.status).toBe('certified');

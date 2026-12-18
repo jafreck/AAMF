@@ -6,6 +6,7 @@ import { isMemoryPath } from './memory-workspace-fs.js';
 import { cargoTestReport } from './test-reports.js';
 import { registerReplaySourcePolicy } from './source-policy.js';
 import { makeSourceParityFixtureAudit } from './source-parity-fixtures.js';
+import { sourceSnippetReader } from '../../src/analysis/source-index.js';
 import {
   buildInitialObligations,
   extractSourceGraphSnapshot,
@@ -55,11 +56,11 @@ export function createFakeSourceIndexService(
         wdb.prepare('DELETE FROM files').run();
 
         const insFile = wdb.prepare(
-          `INSERT INTO files (path, branch, language, size_bytes, layer, generation) VALUES (?, ?, ?, 120, 'baseline', 0)`,
+          `INSERT INTO files (path, branch, language, source, size_bytes, layer, generation) VALUES (?, ?, ?, ?, 120, 'baseline', 0)`,
         );
         const insSym = wdb.prepare(
           `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation)
-           VALUES (?, ?, 'function', 1, 12, ?, 1, 'baseline', 0)`,
+           VALUES (?, ?, 'function', 0, 0, ?, 1, 'baseline', 0)`,
         );
         const insCall = wdb.prepare(
           `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method, layer, generation)
@@ -68,8 +69,9 @@ export function createFakeSourceIndexService(
 
         const symByName = new Map<string, { id: number; fileId: number }>();
         for (const fs of fileSpecs) {
+          const source = await readFile(join(sourceRoot, fs.path), 'utf8');
           const fileId = Number(
-            insFile.run(fs.path, spec.source.branch, spec.source.language).lastInsertRowid,
+            insFile.run(fs.path, spec.source.branch, spec.source.language, source).lastInsertRowid,
           );
           const symId = Number(
             insSym.run(fileId, fs.symbolName, `int ${fs.symbolName}(int x)`).lastInsertRowid,
@@ -94,6 +96,8 @@ export function createFakeSourceIndexService(
           });
 
           const obligations = buildInitialObligations(spec, graph);
+          const readSnippet = sourceSnippetReader(rdb, graph);
+          if (rdb !== wdb) wdb.close();
           return {
             dbPath,
             fingerprint: 'fp-chaos-v3',
@@ -101,15 +105,19 @@ export function createFakeSourceIndexService(
             graph,
             fileSccs: graph.fileSccs,
             obligations,
+            snapshotRoot: sourceRoot,
+            readSnippet,
             moduleDocsDir: join(spec.pipeline.stateDir, 'analysis', 'module-docs'),
             mcpUrl: '',
-            close: async () => undefined,
+            close: async () => { rdb.close(); },
           };
-        } finally {
+        } catch (error) {
           if (rdb !== wdb) rdb.close();
+          throw error;
         }
-      } finally {
+      } catch (error) {
         wdb.close();
+        throw error;
       }
     },
   };

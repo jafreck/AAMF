@@ -24,7 +24,7 @@ import {
   reconcileTokenUsage,
   type TokenUsageDetail,
 } from '@cadre-dev/framework/runtime';
-import { InvocationUsageStatusSchema, type AgentCapability, type AgentRole } from '../spec/contracts.js';
+import { InvocationUsageStatusSchema, type AgentCapability, type AgentRole, type InvocationRecord } from '../spec/contracts.js';
 import { claudeModelControlError, type AgentRuntime } from '../spec/schema.js';
 import type { ResolvedModel } from './model-router.js';
 import { LAYER_SEPARATOR, type AssembledPrompt } from './prompt-assembler.js';
@@ -70,6 +70,7 @@ export interface BackendCommandSpec {
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly stdin?: string;
+  readonly isProgressChunk?: (chunk: string, stream: 'stdout' | 'stderr') => boolean;
 }
 
 export interface BackendTokenUsage {
@@ -99,6 +100,8 @@ export interface BackendParsedOutput {
   readonly retryAfterMs?: number;
   readonly error?: string;
   readonly model?: string;
+  readonly cliVersion?: string;
+  readonly counters?: NonNullable<InvocationRecord['measurement']>['counters'];
 }
 
 export interface AgentBackendAdapter {
@@ -203,7 +206,7 @@ const MALFORMED_422_RE =
 /**
  * Granular HTTP 422 classification:
  * - Provider safety / cybersecurity / content-filter refusals → `'safety-refusal'`
- *   (eligible for launcher-level neutral reframing retry; never counted as a code defect).
+ *   (terminal; never counted as a code defect).
  * - Malformed-request / schema / context-length 422 errors → `'malformed-request'`
  *   (fail fast without wasting transport retries).
  */
@@ -292,6 +295,9 @@ function classifyFailure(
   if (http422 !== undefined) {
     return { failureKind: http422 };
   }
+  // A status from the provider takes precedence over incidental transport
+  // words (for example, a 401 mentioning a failed connection).
+  if (/\b(?:http(?:\/[\d.]+)?|status(?:\s*code)?)\s*[:=]?\s*4(?!08|29)\d\d\b/i.test(combined)) return {};
 
   const base = frameworkClassifyTransientFailure(stderr, sessionErrors, extraText);
   let failureKind: BackendFailureKind | undefined = base.failureKind;
@@ -375,6 +381,93 @@ function providerAccounting(detail: TokenUsageDetail | null | undefined) {
   }, detail.status === 'complete' ? 'complete' : 'partial', detail.byModel);
 }
 
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function jsonObject(text?: string) {
+  if (!text) return undefined;
+  try { return record(JSON.parse(text)); } catch { return undefined; }
+}
+
+// Cadre reconciles totals but normalizes away zero cache counters. Only mark a
+// cache subset covered when a cumulative view explicitly accounts for it.
+function counterCoverage(
+  counts: BackendAccounting,
+  sources: readonly unknown[],
+  claude = false,
+): BackendParsedOutput['counters'] {
+  if (counts.usageStatus === 'unavailable') return undefined;
+  const { inputTokens, outputTokens, cachedTokens, cacheWriteTokens } = counts.usage;
+  const complete = counts.usageStatus === 'complete';
+  const counters = {
+    input: complete, output: complete || outputTokens > 0, read: false, write: false,
+  };
+  const check = (rows: readonly unknown[], fresh: boolean) => {
+    if (!rows.length) return;
+    const sum = (...keys: string[]) => {
+      let total = 0;
+      for (const row of rows) {
+        const value = keys.map(k => record(row)?.[k]).find(v => typeof v === 'number' && validCount(v));
+        if (typeof value !== 'number') return undefined;
+        total += value;
+      }
+      return total;
+    };
+    const output = sum('output', 'outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens', 'tokensOut', 'tokens_out');
+    counters.output ||= output === outputTokens;
+    const input = sum('input', 'inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens', 'tokensIn', 'tokens_in');
+    const read = sum('cachedInput', 'cachedInputTokens', 'cached_input_tokens', 'cacheReadTokens', 'cacheReadInputTokens',
+      'cache_read_tokens', 'cache_read_input_tokens', 'cache_read', 'tokensCached', 'tokens_cached');
+    const write = sum('cacheWriteInput', 'cacheWriteTokens', 'cacheCreationInputTokens', 'cache_write_tokens',
+      'cache_creation_input_tokens', 'cache_write');
+    if (input === undefined || input + (fresh ? cachedTokens + (cacheWriteTokens ?? 0) : 0) !== inputTokens) return;
+    counters.input = true;
+    if (output !== outputTokens) return;
+    counters.read ||= read === cachedTokens;
+    counters.write ||= write === (cacheWriteTokens ?? 0);
+  };
+  for (const source of sources) {
+    const obj = record(source);
+    if (!obj) continue;
+    if (claude) {
+      check([obj.usage], true);
+      check(Object.values(record(obj.modelUsage) ?? {}), true);
+    } else {
+      check([obj], false);
+      check(Object.values(record(obj.modelMetrics) ?? {}).map(row => record(row)?.usage), false);
+      if (Array.isArray(obj.providerModelMetrics)) {
+        check(obj.providerModelMetrics.map(row => record(record(row)?.metrics)?.usage), false);
+      }
+      const details = record(obj.tokenDetails);
+      if (details) check([Object.fromEntries(Object.entries(details).map(([k, v]) => [k, record(v)?.tokenCount]))], true);
+    }
+  }
+  return counters;
+}
+
+function copilotProgress(): NonNullable<BackendCommandSpec['isProgressChunk']> {
+  let pending = '';
+  return (chunk, stream) => {
+    if (stream !== 'stdout') return false;
+    const lines = (pending + chunk).split('\n');
+    pending = lines.pop()!;
+    // The sandbox already captures stdout. Don't buffer an unbounded second copy.
+    if (pending.length > 1024 * 1024) pending = '';
+    return lines.some(line => {
+      const event = jsonObject(line);
+      const data = record(event?.data);
+      switch (event?.type) {
+        case 'assistant.message_delta': return typeof data?.deltaContent === 'string' && data.deltaContent.length > 0;
+        case 'assistant.message': return typeof data?.content === 'string' && data.content.length > 0;
+        case 'tool.execution_start':
+        case 'tool.execution_complete': return typeof data?.toolCallId === 'string' && data.toolCallId.length > 0;
+        default: return false;
+      }
+    });
+  };
+}
+
 // ─── Copilot CLI Adapter ─────────────────────────────────────────────────────
 
 export class CopilotBackendAdapter implements AgentBackendAdapter {
@@ -428,6 +521,7 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
       args,
       env: { ...req.extraEnv },
       stdin: req.prompt.combinedPrompt,
+      isProgressChunk: copilotProgress(),
     };
   }
 
@@ -436,7 +530,16 @@ export class CopilotBackendAdapter implements AgentBackendAdapter {
     const textContent = jsonl.isJsonl ? jsonl.textContent : stdout;
     const parsedReceipt = receiptText ? parseCopilotUsageFile(receiptText, jsonl.model ?? declaredModel) : null;
     const observed = reconcileTokenUsage(parsedReceipt?.tokenUsage, jsonl.tokenUsage ?? jsonl.resultSummary?.tokenUsage);
-    const counts = providerAccounting(observed);
+    const accounting = providerAccounting(observed);
+    const version = jsonl.events.find(e => e.type === 'session.start')?.data?.copilotVersion;
+    const counts = {
+      ...accounting,
+      ...(typeof version === 'string' && /^[\d.]+(?:[-+][\w.-]+)?$/.test(version) ? { cliVersion: version } : {}),
+      counters: counterCoverage(accounting, [
+        jsonObject(receiptText),
+        ...jsonl.events.flatMap(e => e.type === 'result' ? [e.usage, e.data?.usage] : e.type === 'session.shutdown' ? [e.data] : []),
+      ]),
+    };
     const model = observed?.model ?? jsonl.model ?? declaredModel;
 
     const invocationError = isCopilotCliInvocationError(stderr);
@@ -511,7 +614,6 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
 
     const args: string[] = [
       '-p',
-      dynamicPrompt,
       '--append-system-prompt',
       req.prompt.systemPrefix,
       '--output-format',
@@ -539,17 +641,23 @@ export class ClaudeCodeBackendAdapter implements AgentBackendAdapter {
       args.push('--mcp-config', JSON.stringify({ mcpServers: authorizedMcp }));
     }
 
+    if (args.some(arg => Buffer.byteLength(arg) >= 128 * 1024)
+      || ((req.platform ?? process.platform) === 'win32' && [command, ...args].join(' ').length >= 32_767)) {
+      throw new Error('Claude Code argument exceeds platform limit; reduce the system prompt or tool configuration');
+    }
     return {
       command,
       args,
       env: { ...req.extraEnv },
+      stdin: dynamicPrompt,
     };
   }
 
   parseOutput(stdout: string, stderr: string, exitCode: number, _receiptText?: string, declaredModel?: string): BackendParsedOutput {
     const envelope = parseClaudeJsonEnvelope(stdout, declaredModel);
     const textContent = envelope?.result ?? stdout;
-    const counts = providerAccounting(envelope?.tokenUsage);
+    const accounting = providerAccounting(envelope?.tokenUsage);
+    const counts = { ...accounting, counters: counterCoverage(accounting, [jsonObject(stdout)], true) };
     const model = envelope?.model ?? declaredModel;
 
     const success = exitCode === 0 && !(envelope?.isError ?? false);
@@ -642,36 +750,31 @@ function sanitizeReplayKey(value: string): string {
   return value.replace(/[^A-Za-z0-9.-]/gu, (char) => `%${char.codePointAt(0)!.toString(16)}%`);
 }
 
+export function dispatchJob(role: AgentRole, prompt: AssembledPrompt): string {
+  return prompt.repairOutputOnly ? 'implementer-recovery' : prompt.auditProfile ?? prompt.resolverProfile ?? role;
+}
+
 /**
  * Compute the ordered candidate fixture filenames checked in `replayDir` for a
  * given request. Task-scoped requests never resolve to role-wide fixtures.
  */
 export function getReplayCandidateFilenames(req: Pick<
   BackendCommandRequest,
-  'role' | 'taskId' | 'attempt' | 'prompt'
+  'role' | 'taskId' | 'attempt' | 'prompt' | 'dispatch' | 'unitId'
 >): string[] {
-  const candidates: string[] = [];
-  const role = sanitizeReplayKey(req.role);
+  const job = dispatchJob(req.role, req.prompt);
+  const role = sanitizeReplayKey(req.prompt.resolverProfile || req.prompt.auditProfile ? `${req.role}-${job}` : job);
   const task = req.taskId ? sanitizeReplayKey(req.taskId) : undefined;
-  const attempt = req.attempt;
-  if (task && attempt !== undefined) {
-    candidates.push(`${role}__task__${task}__attempt-${attempt}.json`);
-  }
-  if (task) {
-    candidates.push(`${role}__task__${task}.json`);
-    return candidates;
-  }
-  if (attempt !== undefined) {
-    candidates.push(`${role}__attempt-${attempt}.json`);
-  }
-  const promptHash = createHash('sha256')
-    .update(req.prompt.combinedPrompt, 'utf-8')
-    .digest('hex')
-    .slice(0, 12);
-  candidates.push(`${role}__${promptHash}.json`);
-  candidates.push(`${role}.json`);
-
-  return candidates;
+  const scope = req.dispatch?.scope;
+  const subject = task ? `__task__${task}` : req.unitId ? `__unit__${sanitizeReplayKey(req.unitId)}` : '';
+  const key = `${role}${subject}${scope ? `__scope__${sanitizeReplayKey(scope)}` : ''}`;
+  const attempt = req.attempt ?? 1;
+  const retry = req.dispatch?.transportRetries ?? 0;
+  const exact = `${key}__attempt-${attempt}${retry ? `__retry-${retry}` : ''}`;
+  if (retry || attempt !== 1) return [`${exact}.json`];
+  const candidates = [`${exact}.json`];
+  if (!task) candidates.push(`${key}__${createHash('sha256').update(req.prompt.combinedPrompt).digest('hex').slice(0, 12)}.json`);
+  return [...candidates, `${key}.json`];
 }
 
 /** Write a deterministic JSON replay fixture into `replayDir`. */
@@ -748,6 +851,9 @@ export class ReplayBackendAdapter implements AgentBackendAdapter {
           success,
           textContent: parsed.textContent ?? '',
           ...counts,
+          ...(parsed.usage && counts.usageStatus !== 'unavailable' ? {
+            counters: { input: true, output: true, read: parsed.usage.cachedTokens !== undefined, write: parsed.usage.cacheWriteTokens !== undefined },
+          } : {}),
           ...(parsed.error !== undefined ? { error: parsed.error } : {}),
           ...(parsed.failureKind !== undefined ? { failureKind: parsed.failureKind } : {}),
           ...(parsed.retryAfterMs !== undefined ? { retryAfterMs: parsed.retryAfterMs } : {}),

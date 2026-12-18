@@ -15,7 +15,7 @@ import type {
   SafePointRecord,
   UnitCertificate,
 } from '../spec/contracts.js';
-import type { CostBreakdown, RunLedger, UsageCoverage } from '../workspace/run-ledger.js';
+import type { CostBreakdown, CostSummary, RunLedger, UsageCoverage } from '../workspace/run-ledger.js';
 import { evaluateRunAssurance, type ClosureReport } from '../verification/index.js';
 import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import { formatUsageCoverage } from './usage.js';
@@ -56,7 +56,7 @@ export interface ObservabilityReport {
     readonly cachedTokens: number;
     readonly cacheWriteTokens: number;
     readonly outputTokens: number;
-    readonly cacheHitRate: number;
+    readonly providerCache: CostSummary['providerCache'];
     readonly totalInvocations: number;
     readonly byRole: Readonly<Record<string, CostBreakdown>>;
     readonly byStage: Readonly<Record<number, CostBreakdown>>;
@@ -135,11 +135,6 @@ export class ReportGenerator {
 
     const costSummary = recorded.cost;
     const totalTokens = costSummary.inputTokens + costSummary.outputTokens;
-    const cacheHitRate =
-      costSummary.inputTokens > 0
-        ? round(costSummary.cachedTokens / costSummary.inputTokens, 4)
-        : 0;
-
     const wallTimeMs = recorded.sessions.reduce((ms, session) => session.endedAt
       ? ms + Math.max(0, Date.parse(session.endedAt) - Date.parse(session.startedAt))
       : ms, 0);
@@ -172,7 +167,7 @@ export class ReportGenerator {
         cachedTokens: costSummary.cachedTokens,
         cacheWriteTokens: costSummary.cacheWriteTokens,
         outputTokens: costSummary.outputTokens,
-        cacheHitRate,
+        providerCache: costSummary.providerCache,
         totalInvocations: costSummary.invocations,
         byRole: costSummary.byRole,
         byStage: costSummary.byStage,
@@ -199,7 +194,8 @@ export class ReportGenerator {
   }
 
   renderMarkdown(report: ObservabilityReport): string {
-    const cachePct = (report.cost.cacheHitRate * 100).toFixed(1);
+    const cache = report.cost.providerCache;
+    const cachePct = cache.readFraction === null ? 'unavailable' : `${(cache.readFraction * 100).toFixed(1)}%`;
     const lines: string[] = [
       `# AAMF Migration Report — ${report.projectName}`,
       '',
@@ -271,7 +267,9 @@ export class ReportGenerator {
       '',
       `- **Estimated Cost**: $${report.cost.costUsd.toFixed(4)}`,
       `- **Recorded Tokens**: ${report.cost.totalTokens} (${report.cost.inputTokens} input, ${report.cost.outputTokens} output)`,
-      `- **Cache Reads / Writes**: ${report.cost.cachedTokens} / ${report.cost.cacheWriteTokens} (${cachePct}% prompt cache hit rate)`,
+      `- **Recorded Cache Reads / Writes**: ${report.cost.cachedTokens} / ${report.cost.cacheWriteTokens}`,
+      `- **Provider read fraction**: ${cachePct} (${cache.readTokens}/${cache.inputTokens} inclusive input tokens across ${cache.readReceipts} covered dispatches). First-call reads unavailable.`,
+      `- **Fresh input / estimated cache writes**: ${cache.readWriteReceipts ? `${cache.freshInputTokens} tokens / $${cache.cacheWriteCostUsd.toFixed(6)}` : 'unavailable'} (${cache.readWriteReceipts} dispatches reporting both counters)`,
       `- **Usage Coverage**: ${report.cost.totalInvocations} invocations (${formatUsageCoverage(report.cost.usageCoverage)})`,
       '',
     );
