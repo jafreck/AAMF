@@ -31,8 +31,8 @@ import {
   normalizeGitPath,
   normalizeRepoRelativePath,
 } from '../../../workspace/paths.js';
-import { isEditableManifestPath } from '../../convergence/policy.js';
-import { resolveSourceRefSnippetsSection } from '../../convergence/remediation.js';
+import { isEditableManifestPath } from '../../../workspace/manifests.js';
+import { resolveSourceRefSnippetsSection } from '../../convergence/repair-planning.js';
 import type { Stage5AuditContext } from '../../runtime/capabilities.js';
 import { launchStageAgent, runWithSpan } from '../../runtime/context.js';
 import {

@@ -36,14 +36,6 @@ import {
   type ValidateOwnershipBlockedFindingsInput,
   type ValidateOwnershipBlockedFindingsResult,
 } from './wave-clustering.js';
-import {
-  runStage4ParallelWave,
-  type Stage4ParallelWaveInput,
-  type Stage4ParallelWaveResult,
-  type Stage4WaveClusterOutcome,
-  type Stage4WaveClusterOutcomeStatus,
-} from './wave-execution.js';
-
 export {
   areDeterministicGatesPassing,
   buildStage4FailureManifestJson,
@@ -51,7 +43,6 @@ export {
   formatStage4FailureSummaryMarkdown,
   mergeOwnershipBlockedFindings,
   resolveClusterPathBoundaries,
-  runStage4ParallelWave,
   validateOwnershipBlockedFindings,
 };
 export type {
@@ -60,10 +51,6 @@ export type {
   Stage4FailureCluster,
   Stage4FailureFamilyGroup,
   Stage4FailurePartition,
-  Stage4ParallelWaveInput,
-  Stage4ParallelWaveResult,
-  Stage4WaveClusterOutcome,
-  Stage4WaveClusterOutcomeStatus,
   ValidateOwnershipBlockedFindingsInput,
   ValidateOwnershipBlockedFindingsResult,
 };

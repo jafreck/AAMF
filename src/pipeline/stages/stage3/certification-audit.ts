@@ -468,7 +468,8 @@ async function runShardedUnitAuditSweepImpl(
 
     for (const outFinding of evaluated.outOfUnitFindings) {
       if (outFinding.finding.severity === 'minor') continue;
-      const obId = `routed-audit:${outFinding.target}:${outFinding.owningUnitId ?? 'stage4'}:${outFinding.finding.id}`;
+      const scope = outFinding.target === 'owning-unit' ? `owning-unit:${outFinding.owningUnitId}` : 'workspace';
+      const obId = `routed-audit:${scope}:${outFinding.finding.id}`;
       if (!ctx.obligationLedger.get(obId)) {
         const seeded = ctx.obligationLedger.seed([
           {

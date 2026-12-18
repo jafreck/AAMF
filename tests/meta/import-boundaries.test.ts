@@ -128,7 +128,6 @@ describe('capability import boundaries', () => {
 
   it('preserves public pipeline exports while internal consumers import owners', async () => {
     const pipeline = await import('../../src/pipeline/index.js');
-    const compatibility = await import('../../src/pipeline/types.js');
     const diagnostics = await import('../../src/verification/workspace/diagnostics.js');
     const gates = await import('../../src/verification/workspace/gates.js');
     const paths = await import('../../src/workspace/paths.js');
@@ -141,7 +140,7 @@ describe('capability import boundaries', () => {
       normalizeRepoRelativePath: paths.normalizeRepoRelativePath, matchPathToCompilationUnit: paths.matchPathToCompilationUnit,
       runWarmDeterministicGates: gates.runWarmDeterministicGates,
     });
-    expect(compatibility).toMatchObject({
+    expect(pipeline).toMatchObject({
       authoredDeltaFromDiffs: paths.authoredDeltaFromDiffs, auditorOutputToGateResult: diagnostics.auditorOutputToGateResult,
       launchStageAgent: runtime.launchStageAgent, runWithSpan: runtime.runWithSpan,
     });

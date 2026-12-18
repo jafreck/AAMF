@@ -11,7 +11,7 @@ import {
   step,
   type FlowExecutionContext,
 } from '@cadre-dev/framework/flow';
-import { getMigrationPolicy, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
+import { auditBurndown, getMigrationPolicy, MAX_AUDIT_BURNDOWN_ROUNDS } from '../../../policy/index.js';
 import {
   Stage5FlowStateSchema,
   type GateFinding,
@@ -40,7 +40,7 @@ import {
   recoverRemediationBatchFence,
   resumeRemediationBatch,
   startRemediationBatch,
-} from '../../convergence/remediation.js';
+} from '../../convergence/repair-batch.js';
 import { runWithSpan, type PipelineContext } from '../../runtime/context.js';
 import {
   collectStage4DiffHotspotFiles,
@@ -81,7 +81,7 @@ export interface EvaluateStage5BurndownResult {
 export function evaluateStage5BurndownProgress(
   input: EvaluateStage5BurndownInput,
 ): EvaluateStage5BurndownResult {
-  return getMigrationPolicy({}).repair.auditBurndown(input);
+  return auditBurndown(input);
 }
 
 export interface Stage5AuditConvergenceOptions {
@@ -208,6 +208,8 @@ export async function runStage5AuditConvergenceLoop(
     hydrateStage5AuditState(auditState, flowState.auditShards);
   }
 
+  let pendingColdBatch = flowState.activeBatch?.verification === 'cold' ? flowState.activeBatch : undefined;
+
   const findingHistory: Record<string, RemediationFindingAttempt[]> = {};
   for (const [fid, attempts] of Object.entries(flowState.findingHistory)) {
     findingHistory[fid] = [...attempts];
@@ -251,7 +253,7 @@ export async function runStage5AuditConvergenceLoop(
     }
   }
 
-  const buildFlowStateSnapshot = (batchToSave?: RemediationBatch): Stage5FlowState =>
+  const buildFlowStateSnapshot = (batchToSave = pendingColdBatch): Stage5FlowState =>
     Stage5FlowStateSchema.parse({
       checkpointTree: batchToSave?.lastPromotedTree ?? activeTree,
       auditShards: serializeStage5AuditState(auditState),
@@ -305,6 +307,7 @@ export async function runStage5AuditConvergenceLoop(
         run: async (execCtx) => {
           currentExecCtx = execCtx;
           const activeBatch = flowState.activeBatch;
+          if (pendingColdBatch) return { resumed: false };
           if (!activeBatch) {
             persistState(undefined, false);
             return { resumed: false };
@@ -517,12 +520,15 @@ export async function runStage5AuditConvergenceLoop(
                   }
 
                   needsConfirmation = false;
-                  consecutiveZeroBurndownRounds += 1;
+                  const burndown = getMigrationPolicy(ctx).repair.auditBurndown({
+                    openFindings, consecutiveZeroBurndownRounds, noEdits: true,
+                  });
+                  consecutiveZeroBurndownRounds = burndown.consecutiveZeroBurndownRounds;
                   persistState();
                   ctx.logger.warn(
                     `Stage 5 remediation batch ${batchRes.batch.batchId} (${rounds.label}) promoted 0 items without resolver feedback — zero-burn-down ${consecutiveZeroBurndownRounds}/${MAX_STAGE5_ZERO_BURNDOWN_ROUNDS}`,
                   );
-                  if (consecutiveZeroBurndownRounds >= MAX_STAGE5_ZERO_BURNDOWN_ROUNDS) {
+                  if (burndown.stalled) {
                     const pack = buildDiagnosticPack([
                       makeOpenFindingsDiagnosticGate(scopeLabel, activeTree, openFindings),
                     ]);
@@ -692,6 +698,11 @@ export async function runStage5AuditConvergenceLoop(
             activeCommit,
             activeTree,
             rounds,
+            activeBatch: pendingColdBatch,
+            onPersist: (batch) => {
+              pendingColdBatch = batch;
+              persistState();
+            },
             auditState,
             discoveryPass,
             maxDiscoveryPasses,
@@ -718,6 +729,7 @@ export async function runStage5AuditConvergenceLoop(
               previousOpenBlockingCount = openFindings.length;
               previousOpenCriticalCount = countCriticalFindings(openFindings);
               consecutiveZeroBurndownRounds = 0;
+              pendingColdBatch = undefined;
               persistState();
             },
           });
@@ -726,6 +738,7 @@ export async function runStage5AuditConvergenceLoop(
           activeTree = cert.treeOid;
           auditResult = cert.auditGate;
           lastAuditedTree = activeTree;
+          pendingColdBatch = undefined;
           flowState = { ...flowState, converged: true };
           persistState(undefined, false);
           return { converged: true };

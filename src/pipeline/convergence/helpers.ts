@@ -42,7 +42,7 @@ import { bindSourcePolicyGate, SOURCE_POLICY_GATE, SOURCE_POLICY_PROTOCOL } from
 import { runRecordedGateExecution } from '../../verification/workspace/ledger.js';
 import { unavailableCertificationEvidence, verificationService, workspaceTreeGuard } from '../../verification/workspace/gates.js';
 import { LedgerCheckpointAdapter } from '../runtime/checkpoint-adapter.js';
-import { convergenceWaiverOptions, runConvergenceGates } from './policy.js';
+import { convergenceWaiverOptions, runConvergenceGates } from '../../verification/workspace/gates.js';
 import { authoredDeltaFromDiffs } from '../../workspace/paths.js';
 import { bestEffortCleanup } from '../../util/error-policy.js';
 

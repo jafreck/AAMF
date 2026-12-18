@@ -19,7 +19,6 @@ export interface PositiveEvidencePolicy {
   readonly gateKind?: VerificationGateKind;
   readonly waivers?: readonly OperatorWaiver[];
   readonly waiverScope?: string;
-  readonly waiverScopes?: readonly string[];
   /** Optional list of assigned shard/task files that a passing semantic audit must cover in `checkedFiles`. */
   readonly expectedCheckedFiles?: readonly string[];
 }
@@ -30,14 +29,12 @@ export function withVerificationTree(result: GateResult, verificationTreeOid: st
   return { ...result, evidence: { ...result.evidence, verificationTreeOid } };
 }
 
-function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateName: string, scope?: string, scopes: readonly string[] = []): boolean {
+function hasZeroTestWaiver(waivers: readonly OperatorWaiver[] | undefined, gateName: string, scope?: string): boolean {
   if (!waivers || waivers.length === 0) return false;
   const accepted = new Set<string>(['*', 'zero-tests:*', `zero-tests:${gateName}`]);
-  for (const candidate of [scope, ...scopes]) {
-    if (candidate) {
-      accepted.add(candidate);
-      accepted.add(`zero-tests:${candidate}`);
-    }
+  if (scope) {
+    accepted.add(scope);
+    accepted.add(`zero-tests:${scope}`);
   }
   return waivers.some((w) => accepted.has(w.scope));
 }
@@ -59,7 +56,7 @@ export function enforcePositiveEvidence(result: GateResult, policy: PositiveEvid
     const [discovered, passed, failed, skipped] = counts.map((key) => ev[key]);
     const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
     const reportStatus = ev['testEvidenceStatus'] ?? 'missing';
-    const waived = hasZeroTestWaiver(policy.waivers, result.gateName, policy.waiverScope, policy.waiverScopes);
+    const waived = hasZeroTestWaiver(policy.waivers, result.gateName, policy.waiverScope);
     if (failed !== undefined && (!isCount(failed) || failed > 0)) {
       added.push({ id: `positive-evidence:tests-failed:${result.gateName}`, severity: 'critical', category: 'test-failure', message: `Executable test gate '${result.gateName}' claimed pass with testsFailed=${JSON.stringify(failed)}` });
     }
@@ -122,7 +119,6 @@ export interface BoundGateStep {
   readonly tier: GateTier;
   readonly gateKind?: VerificationGateKind;
   readonly waiverScope?: string;
-  readonly waiverScopes?: readonly string[];
   readonly expectedCheckedFiles?: readonly string[];
   run(): Promise<GateResult>;
 }
@@ -130,7 +126,6 @@ export interface BoundGateStep {
 export interface BindGateOptions {
   readonly gateKind?: VerificationGateKind;
   readonly waiverScope?: string;
-  readonly waiverScopes?: readonly string[];
   readonly expectedCheckedFiles?: readonly string[];
 }
 
@@ -140,7 +135,6 @@ export function bindGate<TInput>(gate: VerificationGate<TInput>, input: TInput, 
     tier: gate.tier,
     ...(options?.gateKind ? { gateKind: options.gateKind } : {}),
     ...(options?.waiverScope ? { waiverScope: options.waiverScope } : {}),
-    ...(options?.waiverScopes?.length ? { waiverScopes: [...options.waiverScopes] } : {}),
     ...(options?.expectedCheckedFiles ? { expectedCheckedFiles: options.expectedCheckedFiles } : {}),
     run: () => gate.run(input),
   };
@@ -198,7 +192,6 @@ export class GateRunner {
         gateKind: step.gateKind,
         waivers: this.options.waivers,
         waiverScope: step.waiverScope,
-        waiverScopes: step.waiverScopes,
         ...(step.expectedCheckedFiles ? { expectedCheckedFiles: step.expectedCheckedFiles } : {}),
       });
       results.push(enforced);

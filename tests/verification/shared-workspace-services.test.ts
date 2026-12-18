@@ -7,7 +7,7 @@ import { resolveTargetLanguagePack } from '../../src/languages/registry.js';
 import { applyDeclarativeWiring } from '../../src/languages/wiring.js';
 import { parseMigrationSpec } from '../../src/spec/loader.js';
 import { boundLine } from '../../src/verification/index.js';
-import { convergenceWaiverOptions } from '../../src/pipeline/convergence/policy.js';
+import { convergenceWaiverOptions } from '../../src/verification/workspace/gates.js';
 import { buildWorkspaceDeterministicGateSteps, VerificationService } from '../../src/verification/workspace/gates.js';
 import { formatDiagnosticExcerpt, recordGateResultsToLedger } from '../../src/verification/workspace/index.js';
 import { recordGateDispositionToLedger, runRecordedGate } from '../../src/verification/workspace/ledger.js';
@@ -47,7 +47,7 @@ describe('shared workspace services', () => {
     expect(buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'neutral')[2]?.waiverScope).toBeUndefined();
   });
 
-  it('preserves the legacy Stage 4 waiver for Stage 5 without making it a generic default', async () => {
+  it('isolates Stage 4, Stage 5 and neutral zero-test waivers', async () => {
     const spec = parseMigrationSpec({
       projectName: 'waiver-alias', source: { path: '/source', language: 'c' },
       target: { outputPath: '/target', language: 'rust', commands: { test: 'mock-test' } },
@@ -55,11 +55,11 @@ describe('shared workspace services', () => {
     const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: cargoTestReport(0), stderr: '', durationMs: 0, timedOut: false }) } };
     const lease = { leaseId: 'l', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
     const stage5 = convergenceWaiverOptions(5);
-    expect(stage5).toEqual({ waiverScope: 'stage5', waiverScopes: ['stage4'] });
+    expect(stage5).toEqual({ waiverScope: 'stage5' });
     expect(convergenceWaiverOptions(4)).toEqual({ waiverScope: 'stage4' });
     const steps = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'verified', undefined, stage5);
-    expect(steps.find((step) => step.gateKind === 'test')).toMatchObject({ waiverScope: 'stage5', waiverScopes: ['stage4'] });
-    for (const scope of ['stage4', 'zero-tests:stage4', 'stage5', 'zero-tests:stage5', 'zero-tests:verified-test', '*']) {
+    expect(steps.find((step) => step.gateKind === 'test')).toMatchObject({ waiverScope: 'stage5' });
+    for (const scope of ['stage5', 'zero-tests:stage5', 'zero-tests:verified-test', '*']) {
       const runner = new GateRunner({ waivers: [{ id: 'w', scope, reason: 'known empty suite' }] });
       expect((await runner.runAll('tree', steps)).passed, scope).toBe(true);
     }
@@ -69,7 +69,9 @@ describe('shared workspace services', () => {
     const stage5Only = new GateRunner({ waivers: [{ id: 'w', scope: 'zero-tests:stage5', reason: 'only Stage 5' }] });
     expect((await stage5Only.runAll('tree', stage4)).passed).toBe(false);
     const neutral = buildWorkspaceDeterministicGateSteps(ctx, lease, 'tree', 'neutral');
-    const legacy = new GateRunner({ waivers: [{ id: 'w', scope: 'zero-tests:stage4', reason: 'legacy Stage 5 alias' }] });
+    const legacy = new GateRunner({ waivers: [{ id: 'w', scope: 'zero-tests:stage4', reason: 'only Stage 4' }] });
+    expect((await legacy.runAll('tree', stage4)).passed).toBe(true);
+    expect((await legacy.runAll('tree', steps)).passed).toBe(false);
     expect((await legacy.runAll('tree', neutral)).passed).toBe(false);
   });
 

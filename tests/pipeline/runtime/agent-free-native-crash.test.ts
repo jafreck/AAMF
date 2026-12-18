@@ -91,6 +91,14 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
         expect(mid.intent).toMatchObject({ state: 'pending', kind: 'adopt' });
         expect(mid.adopted).toBeUndefined();
         break;
+      case 'stage4.serial-repair.after-git-cas':
+      case 'stage5.cold-repair.after-git-cas':
+      case 'stage5.final-role-repair.after-git-cas':
+        expect(tip).toBe(cut.commitOid);
+        expect(mid.intent).toMatchObject({ state: 'pending', kind: 'repair' });
+        if (boundary === 'stage5.final-role-repair.after-git-cas') expect(mid.verified).toBeDefined();
+        else expect(mid.verified).toBeUndefined();
+        break;
       case 'stage5.after-verified':
         expect(mid.verified?.commitOid).toBe(cut.commitOid);
         expect(tip).toBe(cut.commitOid);
@@ -115,6 +123,8 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
       starts: ledger.listInvocations().filter(invocation => invocation.role === 'implementer'),
       audited: ledger.listInvocations().filter(invocation => invocation.role === 'auditor' && invocation.stage === 5),
       docs: ledger.listInvocations().filter(invocation => invocation.role === 'doc-writer'),
+      repairs: ledger.listInvocations().filter(invocation => invocation.role === 'resolver'),
+      repairReceipts: ledger.getCommittedReceipts().filter(({ receipt }) => receipt.kind === 'repair'),
       recovery: ledger.getRecovery(),
       adopted: ledger.getSafePoint('native-adopt'),
       intent: cut.opId ? ledger.getIntent(cut.opId) : undefined,
@@ -130,6 +140,20 @@ it.each(nativeMigrationCuts)('recovers real Git and SQLite after SIGKILL at %s',
     }
     if (boundary === 'rewind.after-fence') expect(end.recovery).toMatchObject({ state: 'done', generation: 1 });
     if (boundary === 'stage5.after-verified') expect(end.audited).toHaveLength(1);
+    if (boundary === 'stage4.serial-repair.after-git-cas' || boundary === 'stage5.cold-repair.after-git-cas' || boundary === 'stage5.final-role-repair.after-git-cas') {
+      expect(end.intent).toMatchObject({ state: 'committed', commitOid: cut.commitOid });
+      expect(end.repairs).toHaveLength(1);
+      expect(end.repairReceipts).toHaveLength(1);
+      const { commitOid, receipt } = end.repairReceipts[0]!;
+      expect(commitOid).toBe(cut.commitOid);
+      if (boundary !== 'stage4.serial-repair.after-git-cas') {
+        expect(receipt.gateEvidence).toEqual(expect.arrayContaining([
+          expect.objectContaining({ passed: true, treeOid: receipt.resultTreeOid, evidence: expect.objectContaining({ gateKind: 'oracle' }) }),
+        ]));
+        expect(end.audited).toHaveLength(2); // Initial discovery, then re-audit of the repaired tree.
+      }
+      if (boundary === 'stage5.final-role-repair.after-git-cas') expect(end.docs.map(({ status }) => status)).toEqual(['ok']);
+    }
     if (boundary === 'stage5.before-doc-writer') {
       const files = await git.readTreeEntries(end.final!.treeOid);
       expect(files.has('packages/core/src/increment.e2e.test.ts')).toBe(true);
