@@ -160,6 +160,44 @@ describe('GitWorkspaceRepo (single-authority run-scoped Git protocol)', () => {
     expect(await readdir(join(stateDir, 'git-tmp'))).toEqual([]);
   });
 
+  it('uses a warm Cadre commit seed without carrying checkout hooks or prior lease output into a prepared lease', async () => {
+    const root = await makeTempDir('warm-commit-seed');
+    const stateDir = join(root, 'state');
+    const git = new GitWorkspaceRepo({ targetRoot: join(root, 'target'), stateDir, runId: 'warm-test' });
+    const gitDir = await git.ensureRepository();
+    const base = await git.initIntegration({ planHash: 'plan' });
+    const source = join(root, 'source');
+    await mkdir(source);
+    await writeFile(join(source, 'tracked'), 'exact target\n');
+    await writeFile(join(source, '.gitignore'), 'hook-output\nlease-output\n');
+    const treeOid = await git.writeTreeFromDir(source);
+    const commit = await git.createLocalCheckpointCommit(base.commitOid, treeOid, 'exact-tree checkout');
+    await writeFile(join(gitDir, 'hooks', 'post-checkout'), '#!/bin/sh\nprintf marker > hook-output\n', { mode: 0o700 });
+    const pool = new WorktreePool({ gitDir, stateDir, runId: 'warm-test' });
+    const first = await pool.acquire(commit);
+    const seedFile = join(stateDir, 'checkout-seeds', 'commits', commit, 'tracked');
+    let seedInode: number;
+    try {
+      seedInode = (await stat(seedFile)).ino;
+      expect((await gitIn(first.path, ['rev-parse', 'HEAD', 'HEAD^'])).trim().split('\n')).toEqual([commit, base.commitOid]);
+      expect(await gitIn(first.path, ['status', '--porcelain'])).toBe('');
+      await writeFile(join(first.path, 'tracked'), 'edit in private lease\n');
+      await writeFile(join(first.path, 'lease-output'), 'private output');
+    } finally {
+      await first.release();
+    }
+
+    const next = await acquireWorktreeAtTree(pool, git, { baseCommit: commit, baseTreeOid: treeOid, treeOid });
+    try {
+      expect(next.path).not.toBe(first.path);
+      expect((await stat(seedFile)).ino).toBe(seedInode);
+      expect(await readFile(seedFile, 'utf8')).toBe('exact target\n');
+      expect(await git.writeTreeFromDir(next.path)).toBe(treeOid);
+    } finally {
+      await next.release();
+    }
+  });
+
   it('auto-initializes target repo without touching pre-existing dirty/staged/untracked operator files', async () => {
     const root = await makeTempDir('operator-isolation');
     const targetDir = join(root, 'target');
