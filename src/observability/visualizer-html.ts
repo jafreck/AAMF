@@ -13,12 +13,10 @@
 
 import { createHash } from 'node:crypto';
 import { GRAPH_LAYOUT_VERSION } from './layout/elk-graph.js';
+import { computeDashboardLayouts } from './layout/render-layouts.js';
 import {
-  computeTaskGraphLayout,
-  computeUnitGraphLayout,
   createEmptyTaskGraphLayout,
   createEmptyUnitGraphLayout,
-  type GraphLayoutTelemetry,
 } from './graph-layout.js';
 import type { ProgressSnapshot } from './progress-types.js';
 import {
@@ -91,17 +89,7 @@ export function createEmptyVisualizerPayload(snapshot: ProgressSnapshot): Visual
  * cache-neutral node telemetry attached.
  */
 export async function buildVisualizerPayload(snapshot: ProgressSnapshot): Promise<VisualizerPayload> {
-  const telemetry: GraphLayoutTelemetry | undefined =
-    snapshot.taskTelemetry || snapshot.unitTelemetry
-      ? {
-          ...(snapshot.taskTelemetry !== undefined ? { tasks: snapshot.taskTelemetry } : {}),
-          ...(snapshot.unitTelemetry !== undefined ? { units: snapshot.unitTelemetry } : {}),
-        }
-      : undefined;
-  const [taskLayout, unitLayout] = await Promise.all([
-    computeTaskGraphLayout(snapshot, telemetry ? { telemetry } : undefined),
-    computeUnitGraphLayout(snapshot, { nodeHeight: 96, ...(telemetry ? { telemetry } : {}) }),
-  ]);
+  const [taskLayout, unitLayout] = await computeDashboardLayouts(snapshot);
   return {
     snapshot,
     taskLayout,

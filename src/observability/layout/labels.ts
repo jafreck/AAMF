@@ -5,7 +5,7 @@
  * @module observability/layout/labels
  */
 
-import type { TaskProgressEntry, UnitProgressEntry } from "../progress-types.js";
+import { isSyntheticLifecycleTaskId, type TaskProgressEntry, type UnitProgressEntry } from "../progress-types.js";
 import {
   LEADING_LABEL_SEP_RE,
   MIN_MEANINGFUL_LABEL_CHARS,
@@ -14,7 +14,6 @@ import {
   lookupTelemetry,
   type GraphLayoutTelemetry,
 } from "./types.js";
-import { isLifecycleTaskId } from "./lifecycle.js";
 
 function stripLeadingSeparators(value: string): string {
   return value.replace(LEADING_LABEL_SEP_RE, '').trim();
@@ -253,38 +252,19 @@ export function disambiguateUnitTaskLabels(
 
 
 export function buildDisplayNamesByTaskId(
-  tasks: readonly TaskProgressEntry[],
+  members: ReadonlyMap<string, readonly TaskProgressEntry[]>,
   unitById: ReadonlyMap<string, UnitProgressEntry>,
   telemetry?: GraphLayoutTelemetry,
 ): Map<string, string> {
   const displayNames = new Map<string, string>();
-  const leavesByUnit = new Map<string, Array<{
-    readonly taskId: string;
-    readonly name: string;
-    readonly ownedPaths?: readonly string[];
-  }>>();
-
-  for (const entry of tasks) {
-    if (isLifecycleTaskId(entry.taskId)) {
-      displayNames.set(entry.taskId, entry.name || entry.taskId);
-      continue;
-    }
-    const taskTelemetry = lookupTelemetry(telemetry?.tasks, entry.taskId);
-    const ownedPaths = taskTelemetry?.ownedPaths ?? entry.ownedPaths;
-    const item = {
-      taskId: entry.taskId,
-      name: entry.name || entry.taskId,
-      ...(ownedPaths !== undefined ? { ownedPaths } : {}),
-    };
-    const list = leavesByUnit.get(entry.unitId);
-    if (list) list.push(item);
-    else leavesByUnit.set(entry.unitId, [item]);
-  }
-
-  for (const [unitId, unitLeaves] of leavesByUnit.entries()) {
+  for (const [unitId, tasks] of members) {
+    const leaves = tasks.filter(t => !isSyntheticLifecycleTaskId(t.taskId)).map(t => ({
+      taskId: t.taskId,
+      name: t.name || t.taskId,
+      ownedPaths: lookupTelemetry(telemetry?.tasks, t.taskId)?.ownedPaths ?? t.ownedPaths,
+    }));
     const unitName = unitById.get(unitId)?.name ?? unitId;
-    const resolved = disambiguateUnitTaskLabels(unitLeaves, unitName);
-    for (const [taskId, label] of resolved.entries()) {
+    for (const [taskId, label] of disambiguateUnitTaskLabels(leaves, unitName)) {
       displayNames.set(taskId, label);
     }
   }
