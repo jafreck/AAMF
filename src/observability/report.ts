@@ -21,7 +21,7 @@ import { atomicWrite, ensureDir, writeJson } from '../util/fs.js';
 import { formatUsageCoverage } from './usage.js';
 
 export interface ReportGeneratorInput {
-  readonly verificationProfileId?: string;
+  readonly verificationProfileId: string;
   readonly projectName: string;
   readonly ledger: Pick<RunLedger, 'readReportFacts'>;
   readonly finalTreeOid?: string;
@@ -115,7 +115,7 @@ export class ReportGenerator {
     }));
 
     const assurance = evaluateRunAssurance({
-      ...(input.verificationProfileId !== undefined ? { verificationProfileId: input.verificationProfileId } : {}),
+      verificationProfileId: input.verificationProfileId,
       finalTreeOid,
       gateResults,
       obligations: obligationRecords,

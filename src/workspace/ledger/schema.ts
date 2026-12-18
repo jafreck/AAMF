@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { READ_INDEX_SQL } from './read-indexes.js';
 import type { OpenLedgerConnection } from './connection-options.js';
 
-export const RUN_LEDGER_SCHEMA_VERSION = 8;
+export const RUN_LEDGER_SCHEMA_VERSION = 9;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS run_control (
@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS run_control (
 CREATE TABLE IF NOT EXISTS plan_bindings (
   plan_id TEXT PRIMARY KEY,
   generation INTEGER NOT NULL,
-  plan_json TEXT NOT NULL
+  plan_json TEXT NOT NULL,
+  source_fingerprint TEXT NOT NULL CHECK(length(source_fingerprint) > 0)
 );
 CREATE TABLE IF NOT EXISTS recovery_intents (
   id TEXT PRIMARY KEY, data_json TEXT NOT NULL

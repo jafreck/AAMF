@@ -28,13 +28,12 @@ describe('ordinary Stage 3 resume WIP cleanup', () => {
     const init = await repo.initIntegration({ planHash: 'plan' });
     const ledger = new RunLedger(join(state, 'run.db'));
     ledger.initRun({ runId, planHash: 'plan', activeCommit: init.commitOid });
-    await mkdir(join(state, 'plan'), { recursive: true });
-    await writeFile(join(state, 'plan', 'frozen-plan.json'), JSON.stringify({
+    ledger.bindFrozenPlan(0, {
       planHash: 'plan', units: [{ id: 'u', name: 'U', targetPath: 'crates/u', sourceFiles: [], dependsOn: [] }],
       tasks: [{ id: 't', unitId: 'u', name: 'T', description: '', sourceFiles: [], symbolNames: [], ownedPaths: ['crates/u'], dependsOn: [],
         difficulty: 'low', estimatedLines: 1, acceptanceCriteria: [] }],
       effectiveParallelWidth: 1, serializationRatio: 1, createdAt: new Date().toISOString(),
-    }));
+    }, 'fake');
     const wipDir = join(root, 'wip');
     await mkdir(wipDir);
     await writeFile(join(wipDir, 'file'), 'published WIP');

@@ -52,7 +52,7 @@ describe('shared workspace services', () => {
       projectName: 'waiver-alias', source: { path: '/source', language: 'c' },
       target: { outputPath: '/target', language: 'rust', commands: { test: 'mock-test' } },
     });
-    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: '', stderr: '', durationMs: 0, timedOut: false }) } };
+    const ctx = { spec, languagePack: resolveTargetLanguagePack('rust'), sandbox: { confined: true, exec: async () => ({ exitCode: 0, stdout: cargoTestReport(0), stderr: '', durationMs: 0, timedOut: false }) } };
     const lease = { leaseId: 'l', path: '/target', leaseRoot: '/target', baseCommit: 'base', env: {}, usedCowCheckout: false, release: async () => {} };
     const stage5 = convergenceWaiverOptions(5);
     expect(stage5).toEqual({ waiverScope: 'stage5', waiverScopes: ['stage4'] });
@@ -225,6 +225,26 @@ describe('shared workspace services', () => {
       expect(cargo).not.toContain('not-applied');
       expect(JSON.parse(await readFile(js, 'utf8'))).toEqual({ name: 'u', scripts: { build: 'keep', test: 'run' } });
       expect(warnings.mock.calls.flat()).toEqual(expect.arrayContaining([expect.stringContaining('unsupported manifest entry "dependencies"')]));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads existing Cargo dependencies structurally and never writes an unparseable manifest', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aamf-shared-wiring-cargo-'));
+    try {
+      const rust = join(dir, 'Cargo.toml');
+      const pack = resolveTargetLanguagePack('rust');
+      const authored = { added: [], modified: [], deleted: [] };
+      const original = '[package]\nname = "u"\n\n[ dependencies ]\nserde = "1"\n';
+      await writeFile(rust, original);
+      await applyDeclarativeWiring(dir, { manifestDeps: { 'foo-bar': '1' } }, authored, pack);
+      expect(await readFile(rust, 'utf8')).toBe(original);
+
+      const dotted = 'dependencies.serde = "1"\n\n[package]\nname = "u"\n';
+      await writeFile(rust, dotted);
+      await applyDeclarativeWiring(dir, { manifestDeps: { serde: '2' } }, authored, pack);
+      expect(await readFile(rust, 'utf8')).toBe(dotted);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

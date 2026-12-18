@@ -112,6 +112,7 @@ describe('runtime state recovery', () => {
           invocations++;
           const output = { safePointCommit: 'one', safePointTree: 'two', plan: { planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 1,
             serializationRatio: 1, createdAt: new Date().toISOString() }, cacheKey: 'persisted-cache', cacheSeedPromoted: true };
+          context.ledger.bindFrozenPlan(context.getGeneration(), output.plan, 'fake');
           context.stage2 = output;
           return output;
         } })]);
@@ -147,12 +148,11 @@ describe('runtime state recovery', () => {
       ]) },
     });
     await runtime.run();
-    await mkdir(join(h.state, 'plan'), { recursive: true });
-    await writeFile(join(h.state, 'plan', 'frozen-plan.json'), JSON.stringify({
-      planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 1, serializationRatio: 1, createdAt: new Date().toISOString(),
-    }));
     let ledger = new RunLedger(join(h.state, 'run.db'));
     ledger.startSession({ sessionId: 'fixture-recovery', generation: 0, command: 'retry', hostname: 'test', pid: process.pid });
+    ledger.bindFrozenPlan(0, {
+      planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 1, serializationRatio: 1, createdAt: new Date().toISOString(),
+    }, 'fake');
     const tip = ledger.getRunMeta()!.activeCommit;
     const tree = await new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId: 'retry-cleanup' }).getCommitTree(tip);
     ledger.upsertObligation(0, { id: 'audit-debt:u:first', kind: 'audit-debt', subject: 'debt', unitId: 'u', status: 'open' });
@@ -185,7 +185,7 @@ describe('runtime state recovery', () => {
     ledger.close();
   });
 
-  it('derives plan summary, unit prefixes, and WIP tasks when frozenPlan exists only in durable stage_outputs', async () => {
+  it('derives plan summary, unit prefixes, and WIP tasks from the ledger plan binding', async () => {
     const h = await harness();
     const runId = 'durable-stage2-only';
     const planHash = 'durable-plan-hash-001';
@@ -219,14 +219,7 @@ describe('runtime state recovery', () => {
 
     const ledger = new RunLedger(join(h.state, 'run.db'));
     ledger.initRun({ runId, planHash, activeCommit: init.commitOid });
-    ledger.upsertUnit(0, { unitId: 'core', targetPath: 'crates/core', status: 'pending' });
-    ledger.upsertTask(0, {
-      taskId: 'task-core-1',
-      unitId: 'core',
-      ownedPaths: ['crates/core/src/lib.rs'],
-      dependsOn: [],
-      status: 'pending',
-    });
+    ledger.bindFrozenPlan(0, plan, 'fake-fp');
 
     const stage1Output = {
       safePointCommit: init.commitOid,
@@ -374,7 +367,7 @@ describe('runtime state recovery', () => {
     expect(progressJson.tasksCompleted).toBe(1);
   });
 
-  it('rejects corrupt disk plan artifacts and conflicting planHash between disk and durable stage_outputs', async () => {
+  it('rejects corrupt planning artifacts and a checkpoint plan that differs from the ledger binding', async () => {
     const stubSourceIndex = (sourceRoot: string) => ({
       index: async () => ({
         dbPath: '',
@@ -410,25 +403,6 @@ describe('runtime state recovery', () => {
       buildFlow: () => defineFlow<PipelineContext>(id, [step<PipelineContext>({ id: 'noop', run: async () => undefined })]),
     });
 
-    // 1. Corrupt frozen-plan.json (malformed JSON + schema-invalid)
-    {
-      const h = await harness();
-      const runId = 'corrupt-frozen-plan';
-      const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
-      const init = await repo.initIntegration({ planHash: 'h1' });
-      const ledger = new RunLedger(join(h.state, 'run.db'));
-      ledger.initRun({ runId, planHash: 'h1', activeCommit: init.commitOid });
-      ledger.close();
-
-      await mkdir(join(h.state, 'plan'), { recursive: true });
-      await writeFile(join(h.state, 'plan', 'frozen-plan.json'), '{not-valid-json');
-      const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe('c1') });
-      await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
-
-      await writeFile(join(h.state, 'plan', 'frozen-plan.json'), JSON.stringify({ planHash: 'h1', units: 'not-an-array' }));
-      await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
-    }
-
     // 2. Schema-invalid architecture-proposal.json
     {
       const h = await harness();
@@ -445,7 +419,7 @@ describe('runtime state recovery', () => {
       await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
     }
 
-    // 3. Conflicting planHash between disk plan/frozen-plan.json and SQLite stage_outputs
+    // 3. A checkpointed Stage 2 plan that differs from the active ledger binding; a disk sidecar is ignored
     {
       const h = await harness();
       const runId = 'conflicting-plan-hash';
@@ -468,6 +442,7 @@ describe('runtime state recovery', () => {
         },
         cacheSeedPromoted: false,
       };
+      ledger.bindFrozenPlan(0, { ...durableStage2.plan, planHash: 'hash-bound' }, 'fake');
       ledger.saveFlowSnapshot(0, flowId, {
         flowId,
         status: 'running',
@@ -481,7 +456,7 @@ describe('runtime state recovery', () => {
 
       await mkdir(join(h.state, 'plan'), { recursive: true });
       await writeFile(join(h.state, 'plan', 'frozen-plan.json'), JSON.stringify({
-        planHash: 'hash-disk-different',
+        planHash: 'hash-durable',
         units: [],
         tasks: [],
         effectiveParallelWidth: 1,
@@ -490,7 +465,7 @@ describe('runtime state recovery', () => {
       }));
 
       const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
-      await expect(rt.resume()).rejects.toThrow(/Conflicting planHash/);
+      await expect(rt.resume()).rejects.toThrow(/carries plan hash-durable, but the ledger's active plan binding is hash-bound/);
     }
 
     // 4. Schema-invalid durable stage_outputs row in SQLite
@@ -512,5 +487,47 @@ describe('runtime state recovery', () => {
       const rt = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: stubSourceIndex(h.source), recipe: noopRecipe(flowId) });
       await expect(rt.resume()).rejects.toThrow(RecoveryValidationError);
     }
+  });
+  it('rejects resume when the current source differs from the pinned fingerprint, without oracle settings', async () => {
+    const plan: FrozenPlan = { planHash: 'pinned-plan', units: [], tasks: [], effectiveParallelWidth: 1, serializationRatio: 1, createdAt: '2026-01-01T00:00:00.000Z' };
+    const fixture = async (runId: string, pin: { readonly stage0?: string; readonly binding?: string }) => {
+      const h = await harness();
+      const repo = new GitWorkspaceRepo({ targetRoot: h.target, stateDir: h.state, runId });
+      const init = await repo.initIntegration({ planHash: 'run-plan' });
+      const ledger = new RunLedger(join(h.state, 'run.db'));
+      ledger.initRun({ runId, planHash: 'run-plan', activeCommit: init.commitOid });
+      if (pin.binding) ledger.bindFrozenPlan(0, plan, pin.binding);
+      if (pin.stage0) {
+        const stage0 = { safePointCommit: init.commitOid, safePointTree: init.treeOid, fingerprint: pin.stage0, obligationsSeeded: 0 };
+        const now = new Date().toISOString();
+        ledger.saveFlowSnapshot(0, runId, { flowId: runId, status: 'running', startedAt: now, updatedAt: now,
+          completedExecutionIds: [`${runId}/${STAGE_NODE_IDS.stage0}`], outputs: { [STAGE_NODE_IDS.stage0]: stage0 },
+          executionOutputs: { [`${runId}/${STAGE_NODE_IDS.stage0}`]: stage0 } });
+      }
+      ledger.close();
+      let ran = false;
+      const runtime = new AamfRuntime(h.spec, { runId, enableTargetIndex: false, sourceIndexService: { index: async () => ({
+        dbPath: '', fingerprint: 'fp-current', summary: {} as SourceIndexResult['summary'],
+        graph: { branch: 'main', rootDir: h.source, files: [], symbols: [], callEdges: [], typeRefs: [], relationships: [],
+          fileByPath: new Map(), pathByFileId: new Map(), symbolsByFile: new Map(), symbolById: new Map(),
+          symbolMetricsById: new Map(), fileCallAdjacency: new Map(), fileSccs: [] },
+        fileSccs: [], obligations: [], moduleDocsDir: '', mcpUrl: '', close: async () => undefined,
+      }) }, recipe: { id: runId, description: 'source pin', buildFlow: () => defineFlow<PipelineContext>(runId, [
+        step<PipelineContext>({ id: 'noop', run: async () => { ran = true; } }),
+      ]) } });
+      return { runtime, ran: () => ran };
+    };
+
+    const stage0Pinned = await fixture('stage0-pin', { stage0: 'fp-old' });
+    await expect(stage0Pinned.runtime.resume()).rejects.toThrow(/fp-current does not match fp-old pinned by the Stage 0 output/);
+    expect(stage0Pinned.ran()).toBe(false);
+
+    const bindingPinned = await fixture('binding-pin', { binding: 'fp-old' });
+    await expect(bindingPinned.runtime.resume()).rejects.toThrow(/fp-current does not match fp-old pinned by the plan binding pinned-plan/);
+    expect(bindingPinned.ran()).toBe(false);
+
+    const matching = await fixture('matching-pin', { stage0: 'fp-current', binding: 'fp-current' });
+    await matching.runtime.resume();
+    expect(matching.ran()).toBe(true);
   });
 });

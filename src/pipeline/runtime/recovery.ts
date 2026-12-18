@@ -12,10 +12,9 @@ import {
 } from '../../analysis/index.js';
 import { ArchitectOutputSchema } from '../../agents/role-schemas.js';
 import { registerUnitPrefixesForPlan } from '../../agents/unit-prefix.js';
-import { FrozenPlanSchema } from '../../spec/index.js';
 import { fileExists } from '../../util/fs.js';
 import { BASELINE_MANIFEST_FILENAME, verifyBaselineIntegrity } from '../../verification/index.js';
-import { FlowSnapshotPayloadSchema, SandboxService } from '../../workspace/index.js';
+import { FlowSnapshotPayloadSchema, SandboxService, type ActivePlanBinding } from '../../workspace/index.js';
 import type { PipelineContext } from './context.js';
 import {
   Stage0OutputSchema, Stage1OutputSchema, Stage2OutputSchema,
@@ -76,14 +75,13 @@ async function readPersistedRecoveryInputs(
   const readStage1 = withinStageLimit(limit, 1);
   const readStage2 = withinStageLimit(limit, 2);
 
-  const [proposalRaw, patternsMd, charterMd, architectOutputRaw, boundaryReviewRaw, frozenPlanRaw, hasOracleBaseline] =
+  const [proposalRaw, patternsMd, charterMd, architectOutputRaw, boundaryReviewRaw, hasOracleBaseline] =
     await Promise.all([
       readTextIfExists(join(planDir, 'architecture-proposal.json'), readStage1),
       readTextIfExists(join(planDir, 'patterns.md'), readStage1),
       readTextIfExists(join(planDir, 'charter.md'), readStage1),
       readTextIfExists(join(planDir, 'architect-output.json'), readStage1),
       readTextIfExists(join(planDir, 'boundary-review.json'), readStage1),
-      readTextIfExists(join(planDir, 'frozen-plan.json'), readStage2),
       fileExists(join(oracleDir, BASELINE_MANIFEST_FILENAME)),
     ]);
 
@@ -104,8 +102,9 @@ async function readPersistedRecoveryInputs(
 
   return {
     limit, oracleDir, hasOracleBaseline, planDir,
-    disk: { proposalRaw, patternsMd, charterMd, frozenPlanRaw, architectOutputRaw, boundaryReviewRaw },
+    disk: { proposalRaw, patternsMd, charterMd, architectOutputRaw, boundaryReviewRaw },
     durableStageOutputs,
+    planBinding: readStage2 ? ctx.ledger.getActivePlanBinding() : undefined,
     safePoints: {
       init: ctx.ledger.getSafePoint('init'),
       plan: ctx.ledger.getSafePoint('plan'),
@@ -138,7 +137,6 @@ function validatePersistedRecoveryInputs(raw: Awaited<ReturnType<typeof readPers
       proposal: validateJsonText(disk.proposalRaw, ArchitectureProposalSchema, join(planDir, 'architecture-proposal.json')),
       patternsMd: disk.patternsMd,
       charterMd: disk.charterMd,
-      frozenPlan: validateJsonText(disk.frozenPlanRaw, FrozenPlanSchema, join(planDir, 'frozen-plan.json')),
       architectOutput: validateJsonText(disk.architectOutputRaw, ArchitectOutputSchema, join(planDir, 'architect-output.json')),
       boundaryReview: validateJsonText(disk.boundaryReviewRaw, ProposalBoundaryReviewSchema, join(planDir, 'boundary-review.json')),
     },
@@ -150,11 +148,35 @@ function validatePersistedRecoveryInputs(raw: Awaited<ReturnType<typeof readPers
       stage4: validateStageOutput(durableStageOutputs, 4, STAGE_NODE_IDS.stage4, Stage4OutputSchema, limit),
       stage5: validateStageOutput(durableStageOutputs, 5, STAGE_NODE_IDS.stage5, Stage5OutputSchema, limit),
     },
+    planBinding: raw.planBinding,
     safePoints: raw.safePoints,
   };
 }
 
 // ─── Phase 3: Reconcile Authority ────────────────────────────────────────────
+
+const RESTART_GUIDANCE = 'Resume cannot combine planning from one source with another; restore the pinned source '
+  + 'or start a new run in a fresh state directory to re-plan against the current source.';
+
+/** The ledger's plan binding and the durable Stage 0 output pin the source the run was planned against. */
+function assertPinnedSourceIdentity(
+  stage0Fingerprint: string | undefined,
+  planBinding: ActivePlanBinding | undefined,
+  currentFingerprint: string,
+): void {
+  const pins: ReadonlyArray<readonly [string, string | undefined]> = [
+    ['Stage 0 output', stage0Fingerprint],
+    [`plan binding ${planBinding?.plan.planHash ?? ''}`.trim(), planBinding?.sourceFingerprint],
+  ];
+  for (const [owner, pinned] of pins) {
+    if (pinned !== undefined && pinned !== currentFingerprint) {
+      throw new RecoveryValidationError(
+        'source-fingerprint',
+        `current source fingerprint ${currentFingerprint} does not match ${pinned} pinned by the ${owner}. ${RESTART_GUIDANCE}`,
+      );
+    }
+  }
+}
 
 function assignIfDefined<K extends keyof PipelineContext>(
   ctx: PipelineContext,
@@ -168,12 +190,13 @@ async function reconcilePersistedRecoveryState(
   ctx: PipelineContext,
   validated: ReturnType<typeof validatePersistedRecoveryInputs>,
 ): Promise<void> {
-  const { limit, disk, stages, safePoints } = validated;
+  const { limit, disk, stages, safePoints, planBinding } = validated;
 
-  if (disk.frozenPlan && stages.stage2 && disk.frozenPlan.planHash !== stages.stage2.plan.planHash) {
+  if (stages.stage2 && stages.stage2.plan.planHash !== planBinding?.plan.planHash) {
     throw new RecoveryValidationError(
-      'frozen-plan',
-      `Conflicting planHash between disk plan/frozen-plan.json (${disk.frozenPlan.planHash}) and durable stage_outputs (${stages.stage2.plan.planHash})`,
+      'plan_bindings',
+      `completed Stage 2 output carries plan ${stages.stage2.plan.planHash}, but the ledger's active plan binding is `
+        + `${planBinding ? planBinding.plan.planHash : 'absent'}. ${RESTART_GUIDANCE}`,
     );
   }
 
@@ -183,11 +206,11 @@ async function reconcilePersistedRecoveryState(
   assignIfDefined(ctx, 'charterMd', stages.stage1?.charterMd ?? disk.charterMd);
   assignIfDefined(ctx, 'architectOutput', disk.architectOutput);
   assignIfDefined(ctx, 'boundaryReview', stages.stage1?.boundaryReview ?? disk.boundaryReview);
-  assignIfDefined(ctx, 'frozenPlan', stages.stage2?.plan ?? disk.frozenPlan);
+  assignIfDefined(ctx, 'frozenPlan', planBinding?.plan);
   assignIfDefined(ctx, 'cacheKey', stages.stage2?.cacheKey);
   assignIfDefined(ctx, 'stage0', stages.stage0);
   assignIfDefined(ctx, 'stage1', stages.stage1);
-  assignIfDefined(ctx, 'stage2', stages.stage2);
+  assignIfDefined(ctx, 'stage2', stages.stage2 && planBinding ? { ...stages.stage2, plan: planBinding.plan } : undefined);
   assignIfDefined(ctx, 'stage3', stages.stage3);
   assignIfDefined(ctx, 'stage4', stages.stage4);
   assignIfDefined(ctx, 'stage5', stages.stage5);
@@ -197,10 +220,11 @@ async function reconcilePersistedRecoveryState(
     if (ctx.sandbox instanceof SandboxService) ctx.sandbox.freezeOracleBaseline(validated.oracleDir);
   }
 
-  if (!ctx.sourceIndex && (safePoints.init || ctx.proposal || ctx.frozenPlan)) {
+  if (!ctx.sourceIndex && (safePoints.init || ctx.stage0 || ctx.proposal || ctx.frozenPlan)) {
     const idxService = ctx.sourceIndexService ?? new SourceIndexService({ stateDir: ctx.stateDir, logger: ctx.logger });
     const sourceIndex: SourceIndexResult = await idxService.index(ctx.spec);
     ctx.sourceIndex = sourceIndex;
+    assertPinnedSourceIdentity(ctx.stage0?.fingerprint, planBinding, sourceIndex.fingerprint);
     if (ctx.spec.oracle.captureCommand || ctx.oracleBaselineDir) {
       const integrity = await verifyBaselineIntegrity(validated.oracleDir, {
         sourceRoot: ctx.spec.source.path,

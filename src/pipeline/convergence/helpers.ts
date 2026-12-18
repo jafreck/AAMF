@@ -67,6 +67,19 @@ export function isOracleGateRow(row: {
   return isOracleGateName(row.gateName);
 }
 
+/**
+ * Identity of every configured input that can change a verification outcome:
+ * host platform, target toolchain and commands, language/build profiles,
+ * offline mode, command timeout, policy, and the full oracle section (commands
+ * and `oracle.timeoutMs`). A passing cold execution is reused only under an
+ * identical ID.
+ *
+ * Deliberately excluded: loop budgets and scheduling (`auditMode`,
+ * `sampleRate`, retry/round limits, `stage4ParallelWidth`,
+ * `maxApiEvolutionsPerUnit`) and agent/model settings, which decide whether
+ * verification runs, not what it reports; and warm-cache environment, which
+ * cold executions never receive.
+ */
 export function verificationProfileId(spec: MigrationSpec, unitCommands?: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify([
     'deterministic-migration-evidence-v1', SOURCE_POLICY_PROTOCOL, process.platform, process.arch,
@@ -309,9 +322,31 @@ export function flushStageCheckpointMetadata<T, TCtx = unknown>(input: {
 }
 
 /**
+ * Structured exit identity for a failed gate: process exit codes and timeout
+ * flags only. Raw stdout/stderr never participate in failure identity.
+ */
+function gateExitIdentity(gate: GateResult): unknown {
+  const status = (rec: Record<string, unknown>) => [
+    typeof rec['exitCode'] === 'number' ? rec['exitCode'] : null,
+    rec['timedOut'] === true,
+  ];
+  const evidence = gate.evidence ?? {};
+  const outputs = evidence['outputs'];
+  const commandStatuses = outputs && typeof outputs === 'object' && !Array.isArray(outputs)
+    ? Object.keys(outputs).sort().flatMap((label) => {
+      const entry = (outputs as Record<string, unknown>)[label];
+      return entry && typeof entry === 'object' ? [[label, ...status(entry as Record<string, unknown>)]] : [];
+    })
+    : [];
+  return [status(evidence), commandStatuses];
+}
+
+/**
  * Compute a deterministic fingerprint of verification/audit failures across
  * rounds so Stage 4 and Stage 5 convergence loops distinguish genuine progress
- * from stalls.
+ * from stalls. Identity derives only from structured finding facts (category,
+ * ID, severity, location, repair paths) and the gate's exit status; finding
+ * messages and raw command output are descriptive and excluded.
  */
 export function computeStage4FailureSignature(
   results: readonly GateResult[],
@@ -328,11 +363,11 @@ export function computeStage4FailureSignature(
       } else {
         for (const item of normalizedFindings) uniqueFindings.add(`${r.gateName}:${item}`);
       }
-      const outputHash = createHash('sha256')
-        .update(JSON.stringify(normalizedFindings))
+      const identityHash = createHash('sha256')
+        .update(JSON.stringify([normalizedFindings, gateExitIdentity(r)]))
         .digest('hex')
         .slice(0, 12);
-      return `${r.gateName}#${r.findings.length}#${outputHash}`;
+      return `${r.gateName}#${r.findings.length}#${identityHash}`;
     })
     .sort();
   const signature = createHash('sha256').update(gateParts.join('\n')).digest('hex').slice(0, 16);
@@ -340,8 +375,6 @@ export function computeStage4FailureSignature(
     failedGateCount: failed.length,
     totalUniqueFindings: uniqueFindings.size,
     signature,
-    ...(failed.some((gate) => gate.findings.length === 0 || gate.evidence?.['opaqueFailure'] === true)
-      ? { hasOpaqueFailure: true } : {}),
   };
 }
 
@@ -380,9 +413,7 @@ export function evaluateFailureSignatureProgress(input: {
   let nextSame = input.consecutiveSameFailureWithEdits;
   let progressed = false;
 
-  if (currentSig.hasOpaqueFailure || previousFailureSig?.hasOpaqueFailure) {
-    nextSame = 0;
-  } else if (previousFailureSig) {
+  if (previousFailureSig) {
     if (currentSig.signature === previousFailureSig.signature) {
       nextSame += 1;
       logger.warn(

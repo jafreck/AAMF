@@ -109,6 +109,11 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
   if (!sourceIndex || !proposal) {
     throw new Error('Stage 2 requires Stage 0 sourceIndex and Stage 1 proposal');
   }
+  if (ctx.stage0 && ctx.stage0.fingerprint !== sourceIndex.fingerprint) {
+    throw new Error(
+      `Stage 2 cannot freeze a plan against source fingerprint ${sourceIndex.fingerprint}; Stage 0 pinned ${ctx.stage0.fingerprint}`,
+    );
+  }
 
   return runWithSpan(
     ctx,
@@ -230,7 +235,7 @@ export async function runStage2(ctx: PipelineContext, input?: import('../../runt
       });
 
       // Persist frozen units, tasks, and intra-unit cycle stub obligations
-      ctx.ledger.bindFrozenPlan(generation, frozen.plan);
+      ctx.ledger.bindFrozenPlan(generation, frozen.plan, sourceIndex.fingerprint);
       ctx.obligationLedger.clearByKind('skeleton-placeholder');
 
       // Track intra-unit cycle placeholder obligations when tasks carry deferredCycleDeps

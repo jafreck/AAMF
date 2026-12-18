@@ -1,6 +1,6 @@
 import { resolveModuleCandidatesForPack, type LanguagePack } from '../../../languages/index.js';
 import type { Logger } from '../../../logging/logger.js';
-import type { DeclarativeWiringDelta, GateResult } from '../../../spec/index.js';
+import type { DeclarativeWiringDelta, GateFinding, GateResult } from '../../../spec/index.js';
 import type { GateRunner } from '../../../verification/index.js';
 import { runRecordedGateExecution, taskVerificationScope } from '../../../verification/workspace/ledger.js';
 import { verificationService } from '../../../verification/workspace/gates.js';
@@ -117,6 +117,26 @@ export function extractGateCommandOutput(result: GateResult | undefined): string
 
 export function diagnosticPaths(result: GateResult): string[] {
   return result.findings.flatMap(effectiveRepairPaths);
+}
+
+function diagnosticIdentity(finding: GateFinding): string | undefined {
+  if (!finding.filePath) return undefined;
+  return JSON.stringify([finding.filePath, finding.line ?? null, finding.category, finding.message]);
+}
+
+/** A failure is pre-existing only when every blocking diagnostic has an exact structured baseline counterpart. */
+export function matchesBaselineFailure(failure: GateResult, baseline: GateResult): boolean {
+  if (failure.passed || baseline.passed) return false;
+  const blocking = failure.findings.filter((finding) => finding.severity !== 'minor');
+  if (blocking.length === 0) return false;
+  const baselineIdentities = new Set(baseline.findings.flatMap((finding) => {
+    const identity = finding.severity === 'minor' ? undefined : diagnosticIdentity(finding);
+    return identity === undefined ? [] : [identity];
+  }));
+  return blocking.every((finding) => {
+    const identity = diagnosticIdentity(finding);
+    return identity !== undefined && baselineIdentities.has(identity);
+  });
 }
 
 const baselineProbes = new WeakMap<object, Map<string, Promise<GateResult>>>();

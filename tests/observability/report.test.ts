@@ -26,6 +26,8 @@ afterEach(async () => {
   }
 });
 
+const PROFILE = 'profile-v1';
+
 function seedLedgerWithGates(
   dbPath: string,
   treeOid: string,
@@ -95,7 +97,7 @@ function seedLedgerWithGates(
       passed: true,
       findings: [],
       evidence: { gateKind: 'test', testsDiscovered: 5, testsPassed: 5 },
-    });
+    }, PROFILE);
   }
   if (options.includeAudit !== false) {
     recordFixtureGate(ledger, 0, {
@@ -119,7 +121,7 @@ function seedLedgerWithGates(
       passed: true,
       findings: [],
       evidence: { gateKind: 'oracle', mode: 'full', commandsRun: ['verify'] },
-    });
+    }, PROFILE);
   }
 
   ledger.recordInvocation({
@@ -173,7 +175,7 @@ describe('ledger-backed reports', () => {
     ob1.seed([{ id: 'source-file:a.c', kind: 'source-file', subject: 'a.c' }]);
     ob1.discharge('source-file:a.c', treeOid, 'verified');
     for (const obligation of ob1.list()) ledger1.upsertObligation(0, obligation);
-    ledger1.bindFrozenPlan(0, { planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 3.2, serializationRatio: 0.15, createdAt: new Date().toISOString() });
+    ledger1.bindFrozenPlan(0, { planHash: 'plan', units: [], tasks: [], effectiveParallelWidth: 3.2, serializationRatio: 0.15, createdAt: new Date().toISOString() }, 'fingerprint');
       ledger1.recordAttempt(0, {
         attemptId: 't1:g0:a1',
         taskId: asTaskId('t1'),
@@ -189,6 +191,7 @@ describe('ledger-backed reports', () => {
       const res1 = await generator.writeReports(join(dir, 'out1'), {
         projectName: 'demo',
         ledger: ledger1,
+        verificationProfileId: PROFILE,
         finalTreeOid: treeOid,
       });
       expect(res1.report.assuranceLevel).toBe('differentially-verified');
@@ -219,6 +222,7 @@ describe('ledger-backed reports', () => {
       const resWithFailedAttempt = await generator.generate({
         projectName: 'demo',
         ledger: ledger1,
+        verificationProfileId: PROFILE,
         finalTreeOid: treeOid,
       });
       expect(resWithFailedAttempt.report.execution.discardedCandidates).toBe(1);
@@ -233,6 +237,7 @@ describe('ledger-backed reports', () => {
       const res3 = await generator.generate({
         projectName: 'demo',
         ledger: ledger3,
+        verificationProfileId: PROFILE,
         finalTreeOid: treeOid,
       });
       expect(res3.report.assuranceLevel).toBe('built-and-audited');
@@ -260,6 +265,7 @@ describe('ledger-backed reports', () => {
       const res4 = await generator.generate({
         projectName: 'demo',
         ledger: ledger4,
+        verificationProfileId: PROFILE,
         finalTreeOid: treeOid,
       });
       expect(res4.report.assuranceLevel).toBe('unverified');
@@ -302,6 +308,7 @@ describe('ledger-backed reports', () => {
       const res5 = await generator.generate({
         projectName: 'demo',
         ledger: ledger5,
+        verificationProfileId: PROFILE,
         finalTreeOid: treeOid,
       });
       expect(res5.report.assuranceLevel).toBe('unverified');
@@ -314,7 +321,7 @@ describe('ledger-backed reports', () => {
       ledger5.deleteObligation(0, 'audit-debt:sql-compiler:f-debt');
       for (const obligation of ob5.list()) ledger5.upsertObligation(0, obligation);
       const missing = await generator.generate({
-        projectName: 'demo', ledger: ledger5, finalTreeOid: treeOid,
+        projectName: 'demo', ledger: ledger5, finalTreeOid: treeOid, verificationProfileId: PROFILE,
       });
       expect(missing.report.assuranceLevel).toBe('unverified');
     } finally {
@@ -372,6 +379,7 @@ describe('ledger-backed reports', () => {
       const resWithGit = await generator.generate({
         projectName: 'edge-proj',
         ledger,
+        verificationProfileId: PROFILE,
         finalTreeOid: 'f'.repeat(40),
       });
       expect(resWithGit.report.finalTreeOid).toBe('f'.repeat(40));
@@ -391,6 +399,7 @@ describe('ledger-backed reports', () => {
       const resGitFail = await generator.generate({
         projectName: 'edge-proj',
         ledger,
+        verificationProfileId: PROFILE,
       });
       expect(resGitFail.report.finalTreeOid).toBe('');
       expect(resGitFail.report.assuranceLevel).toBe('unverified');

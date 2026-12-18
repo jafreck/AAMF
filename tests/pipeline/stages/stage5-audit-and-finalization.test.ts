@@ -1753,3 +1753,58 @@ describe('Stage 5 runtime: 6-stage split, verify-before-promote, resolver bailou
     }
   });
 });
+
+describe('Stage 5 subject-specific obligation witnesses', () => {
+  it('settles build profiles and boundary contracts only with receipts naming the exact subject', async () => {
+    const { MigrationSpecSchema } = await import('../../../src/spec/schema.js');
+    const { ObligationLedger } = await import('../../../src/verification/index.js');
+    const spec = MigrationSpecSchema.parse({
+      projectName: 'witness',
+      source: { path: '/src', language: 'c', buildProfiles: [{ name: 'posix' }, { name: 'tiny' }, { name: 'simd' }] },
+      target: { outputPath: '/out', language: 'rust', commands: { build: 'cargo build', test: 'cargo test' } },
+    });
+    const profileId = verificationProfileId(spec);
+    const tree = 'e'.repeat(40);
+    const gate = (gateName: string, evidence: Record<string, unknown>) => ({
+      gateName, passed: true, treeOid: tree, findings: [], evidence: { verificationProfileId: profileId, ...evidence },
+    });
+    const gates = [
+      gate('stage5-build:posix', { gateKind: 'build', buildProfile: 'posix', effectiveCommand: 'cargo build' }),
+      gate('stage5-build:tiny', { gateKind: 'build', buildProfile: 'tiny', verificationProfileId: 'old-profile' }),
+      gate('unit-test', { gateKind: 'test', testsDiscovered: 1, testsPassed: 1 }),
+      gate('stage5-boundary-check', { gateKind: 'boundary-check' }),
+      gate('contract-witness:ffi', { gateKind: 'contract-witness', boundaryId: 'ffi', witnessCommand: 'check ffi' }),
+    ];
+    const obLedger = new ObligationLedger({
+      initialRecords: [
+        { id: 'build-profile:posix', kind: 'build-profile', subject: 'posix', status: 'open' },
+        { id: 'build-profile:tiny', kind: 'build-profile', subject: 'tiny', status: 'open' },
+        { id: 'build-profile:simd', kind: 'build-profile', subject: 'simd', status: 'open' },
+        { id: 'boundary-contract:ffi', kind: 'boundary-contract', subject: 'C ABI', unitId: 'ffi', status: 'open' },
+        { id: 'boundary-contract:core', kind: 'boundary-contract', subject: 'core ABI', unitId: 'core', status: 'open' },
+        { id: 'boundary-contract:io', kind: 'boundary-contract', subject: 'io ABI', status: 'open' },
+      ],
+    });
+    await settleRemainingObligations(
+      {
+        spec,
+        ledger: { listEffectiveGateResults: () => gates, upsertObligation: () => undefined },
+        obligationLedger: obLedger,
+        getGeneration: () => 0,
+        gitRepo: { readTreeEntries: async () => new Map() },
+      } as unknown as PipelineContext,
+      tree,
+      false,
+      [],
+    );
+
+    const posix = obLedger.get('build-profile:posix');
+    expect(posix?.status).toBe('discharged');
+    expect(posix?.witness).toMatchObject({ kind: 'command', gateName: 'stage5-build:posix', verificationProfileId: profileId });
+    expect(obLedger.get('build-profile:tiny')?.status).toBe('open');
+    expect(obLedger.get('build-profile:simd')?.status).toBe('open');
+    expect(obLedger.get('boundary-contract:ffi')?.witness).toMatchObject({ kind: 'command', gateName: 'contract-witness:ffi' });
+    expect(obLedger.get('boundary-contract:core')?.status).toBe('open');
+    expect(obLedger.get('boundary-contract:io')?.status).toBe('open');
+  });
+});

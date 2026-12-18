@@ -15,7 +15,7 @@ import { runStage3 } from './stages/stage3/index.js';
 import { runStage4 } from './stages/stage4/index.js';
 import { runStage5 } from './stages/stage5/index.js';
 import { stageInput, type PipelineContext } from './runtime/context.js';
-import { parseStopBoundary, type Stage1Output, type Stage2Output, type StopBoundary } from './runtime/contracts.js';
+import { parseStopBoundary, type Stage1Output, type StopBoundary } from './runtime/contracts.js';
 import { STAGE_NODE_IDS } from './stages/ids.js';
 import { readIntegrationTip } from './convergence/helpers.js';
 export { STAGE_NODE_IDS } from './stages/ids.js';
@@ -78,7 +78,7 @@ export function createDefaultMigrationFlow(
         description: 'Concurrent Ready-DAG task execution, optimistic merge queue, unit gates, and safe cuts',
         dependsOn: [STAGE_NODE_IDS.stage2],
         run: async (execCtx) => runStage3(execCtx.context, {
-          plan: stageInput(execCtx.getStepOutput<Stage2Output>(STAGE_NODE_IDS.stage2)?.plan, execCtx.context.frozenPlan, 'Stage 3'),
+          plan: stageInput(execCtx.context.frozenPlan, undefined, 'Stage 3'),
         }),
       }),
     );
