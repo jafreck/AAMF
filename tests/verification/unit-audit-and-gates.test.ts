@@ -77,11 +77,20 @@ describe('Pillar 4 & 5: Sharded Causal Auditing, External-Dep Guard, Offline Fla
       coverage: { checkedFiles: ['crates/core/src/a.rs'], checkedSymbols: [] },
       verdicts: [{ findingId: 'a', status: 'confirmed-fixed' as const, evidence: 'checked crates/core/src/a.rs' }],
     };
-    expect(reconcileAuditVerdicts(prior, [], audit).map((f) => f.id)).toEqual(['b']);
-    expect(reconcileAuditVerdicts(prior, [], { ...audit, status: 'failed' })).toEqual(prior);
-    expect(reconcileAuditVerdicts(prior, [], { ...audit, coverage: { checkedFiles: [], checkedSymbols: [] } })).toEqual(prior);
-    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, evidence: 'ok' }] })).toEqual(prior);
-    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...audit.verdicts[0]!, status: 'incomplete' }] })).toEqual(prior);
+    const files = audit.coverage.checkedFiles;
+    expect(reconcileAuditVerdicts(prior, [], audit, files).findings.map(f => f.id)).toEqual(['b']);
+    expect(reconcileAuditVerdicts(prior, [], audit, ['crates/core/src/b.rs']).findings).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, status: 'failed' }, files).findings).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, coverage: { checkedFiles: [], checkedSymbols: [] } }, files).findings).toEqual(prior);
+    const verdict = audit.verdicts[0]!;
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...verdict, evidence: 'ok' }] }, files).findings).toEqual(prior);
+    expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts: [{ ...verdict, status: 'incomplete' }] }, files).findings).toEqual(prior);
+    for (const findingId of ['a', 'foreign']) {
+      const verdicts = [verdict, { ...verdict, findingId }];
+      expect(reconcileAuditVerdicts(prior, [], { ...audit, verdicts }, files)).toMatchObject({
+        error: expect.stringContaining(findingId), findings: prior,
+      });
+    }
     const routed = routeAuditFindings([finding('cross', 'crates/vfs/src/io.rs')], 'crates/core', [{ id: 'core', targetPath: 'crates/core' }, { id: 'vfs', targetPath: 'crates/vfs' }]);
     expect(routed.outOfUnitFindings[0]?.owningUnitId).toBe('vfs');
   });

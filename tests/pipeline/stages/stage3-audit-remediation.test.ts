@@ -997,6 +997,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     const sweepCallsByShard = new Map<number, number[]>();
     const resolverPrompts: string[] = [];
     let shard3FailsRemaining = 2; // Fails both Sweep-1 attempt 1 and targeted retry attempt 2
+    const retryPrompts: string[] = [];
     let sawAuditWipCommitDuringReaudit = false;
     const { execFileSync } = await import('node:child_process');
 
@@ -1116,6 +1117,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
           const attempt = Number(attemptStr ?? '1');
           const prompt = req.stdin ?? '';
           if (role === 'auditor' && prompt.includes('(3/3)') && shard3FailsRemaining > 0) {
+            retryPrompts.push(prompt);
             shard3FailsRemaining -= 1;
             const list = sweepCallsByShard.get(3) ?? [];
             list.push(attempt);
@@ -1153,6 +1155,7 @@ describe('Stage 3: Unit Audit Chunking, Scoped Re-Audit & Partial Edit Preservat
     expect(sweepCallsByShard.get(1)).toEqual([1, 2]);
     // Shard 3 failed Sweep 1 attempt 1, retried alone at attempt 2, and then succeeded in Round-1 re-audit (attempt 2)
     expect(sweepCallsByShard.get(3)).toEqual([1, 2, 2]);
+    expect(retryPrompts[1]).toBe(retryPrompts[0]);
 
     // Code resolver MUST receive only the code finding (parity:s1:bug), NEVER the provider audit-error!
     expect(resolverPrompts.length).toBe(1);
