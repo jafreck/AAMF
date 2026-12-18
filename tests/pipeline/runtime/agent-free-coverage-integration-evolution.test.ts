@@ -46,7 +46,8 @@ function editUpstream(h: CoverageHarness, replacement: string, attempt = 1) {
 function stableUnits(h: CoverageHarness, unitIds: readonly string[]) {
   for (const unitId of unitIds) {
     implement(h, { unitId }, { [port(unitId)]: content(unitId) });
-    audit(h, { unitId }, 2);
+    const unit = evolutionUnits.find(candidate => candidate.id === unitId);
+    audit(h, { unitId }, unit?.dependsOn.length ? 3 : 2);
   }
 }
 
@@ -152,6 +153,7 @@ it('18: upstream publication after downstream checking forces verification again
     stableUnits(h, ['up']);
     implement(h, { unitId: 'app' }, { [port('app')]: content('app') });
     audit(h, { unitId: 'app', scope: 'task-audit' });
+    audit(h, { scope: 'unit-audit:app:shard-1' });
     editUpstream(h, addition);
     let oldTree = '';
     h.script.agent('auditor', { stage: 3, scope: 'unit-audit:app:seam' }, async ({ exec }) => {
@@ -162,7 +164,7 @@ it('18: upstream publication after downstream checking forces verification again
       const coordinator = new ApiEvolutionCoordinator(context!, context!.ledger.getActivePlan()!);
       await expect(coordinator.evolve('app', additiveRequest)).resolves.toMatchObject({ merged: true, path: 'fast' });
       expect(cert(h, 'app')).toBeUndefined();
-      return { output: { ...complete, coverage: { checkedFiles: [port('app')], checkedSymbols: ['app'] }, findings: [] } };
+      return { output: { ...complete, coverage: { checkedFiles: [port('app'), port('app', 'index')], checkedSymbols: ['app'] }, findings: [] } };
     });
     const recipe: PipelineRecipe = {
       id: DEFAULT_FLOW_ID, description: 'Default flow observing a unit-audit interleaving',
@@ -187,7 +189,9 @@ it('19: saved downstream WIP survives transitive upstream evolution but its old 
   const zeta = port('app', 'zeta');
   try {
     checks(h);
-    stableUnits(h, ['up', 'mid']);
+    stableUnits(h, ['up']);
+    implement(h, { unitId: 'mid' }, { [port('mid')]: content('mid') });
+    audit(h, { unitId: 'mid' }, 3);
     await h.runtime().run({ until: 'skeleton' });
     const plan = h.read(ledger => ledger.getActivePlan())!;
     const first = plan.tasks.find(task => task.ownedPaths.includes(alpha))!;
@@ -210,6 +214,7 @@ it('19: saved downstream WIP survives transitive upstream evolution but its old 
       expect(await text(exec.cwd, upstream)).toBe(addition);
     });
     audit(h, { scope: 'task-audit', taskId: last.id });
+    audit(h, { scope: 'unit-audit:app:shard-1' });
     audit(h, { scope: 'unit-audit:app:seam' });
     await expect(h.runtime({ recipe: probe('before', async ctx => {
       const coordinator = new ApiEvolutionCoordinator(ctx, ctx.ledger.getActivePlan()!);

@@ -214,8 +214,8 @@ it('34: a new file and manifest re-audit impacted shards but a passing shard can
       if (scope.includes('diff-confirmation')) {
         return auditReply([newPath, manifest], [], { verdicts: fixedVerdicts(request, `${newPath} and ${manifest} agree`) });
       }
-      const checked = scope.includes('public-boundary:support') ? [support]
-        : scope.includes('public-boundary:api') ? [api] : [h.targetFile];
+      const checked = scope.includes('public-boundary:support') ? [support, 'packages/support/src/index.ts']
+        : scope.includes('public-boundary:api') ? [api, 'packages/api/src/index.ts'] : [h.targetFile];
       if (scope.includes(':p2:') && scope.includes('public-boundary:api')) {
         await expect(readFixtureFile(cwd, newPath)).resolves.toContain('generatedContract');
         return auditReply([...checked, newPath], [], { status: 'failed', summary: 'Fixture audit shard unavailable' });

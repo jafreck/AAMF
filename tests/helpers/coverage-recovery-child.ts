@@ -98,11 +98,12 @@ if (action === 'wave') {
 }
 const backend = wave ? exposeStage5Audits(fixture.script, async (request, cwd) => {
   const paths = [core, api];
+  const checked = [...paths, 'packages/core/src/index.ts', 'packages/api/src/index.ts'];
   if (request.prompt.combinedPrompt.includes('Open Blocking Findings Requiring Verdict')) {
     for (const path of paths) {
       if (!(await readFixtureFile(cwd, path)).includes(repairMarker)) throw new Error(`Missing repaired ${path}`);
     }
-    return auditReply(paths, [], { verdicts: fixedVerdicts(request, 'Both repair markers are on the recovered tree') });
+    return auditReply(checked, [], { verdicts: fixedVerdicts(request, 'Both repair markers are on the recovered tree') });
   }
   const findings = [];
   for (const [index, path] of paths.entries()) {
@@ -110,7 +111,7 @@ const backend = wave ? exposeStage5Audits(fixture.script, async (request, cwd) =
       findings.push(pathFinding(`fixture:${index === 0 ? 'core' : 'api'}`, path));
     }
   }
-  return auditReply(paths, findings);
+  return auditReply(checked, findings);
 }) : fixture.script.backend;
 const sandbox = stage4Wave ? recoverySandbox(fixture.script, request => {
   if (request.command !== 'fixture-verify') return undefined;
