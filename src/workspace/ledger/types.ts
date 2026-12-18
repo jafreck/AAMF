@@ -66,6 +66,14 @@ export interface UnitRow {
   readonly certCommit?: string;
   readonly certTree?: string;
   readonly cert?: UnitCertificate;
+  readonly execution?: UnitExecutionRecord;
+}
+
+/** Stage 3 execution mode selected by the scheduler for the unit's current execution. */
+export interface UnitExecutionRecord {
+  readonly mode: 'stateful-unit-branch' | 'wide-unit';
+  readonly maxParallelWidth: number;
+  readonly zeroSpine: boolean;
 }
 
 export type SessionExitStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'interrupted';
@@ -475,6 +483,8 @@ export interface UpsertUnitInput {
   readonly certCommit?: string;
   readonly certTree?: string;
   readonly cert?: UnitCertificate;
+  /** Records the selected Stage 3 execution; omitted upserts keep the recorded selection. */
+  readonly execution?: UnitExecutionRecord;
 }
 
 export interface UpsertTaskInput {
