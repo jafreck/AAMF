@@ -1,0 +1,50 @@
+import { scriptCommands } from '../helpers/sandbox.ts';
+import { accounting, env, spec, work } from '../helpers/agent.ts';
+import { beforeEach, expect, it } from 'vitest';
+import { createDispatch } from '../../src/agents/index.ts';
+import { TransportFailure } from '../../src/agents/provider.ts';
+
+beforeEach(() => {
+  spec.agents.runtime = 'copilot';
+  delete spec.agents.replayDir;
+  spec.pipeline.confinement.enabled = false;
+});
+
+it('settles the fallback before reserving its replacement and never bills a refused launch', async () => {
+  const commands = scriptCommands(async () => ({ exitCode: 1, stderr: "unknown option '--usage-output-file'\nPRIVATE" }));
+  const refusal = new Error('budget exhausted');
+  accounting.start.mockReturnValueOnce('first').mockImplementationOnce(() => {
+    expect(accounting.finish.mock.calls).toEqual([['first', { coverage: 'unknown' }, 'Copilot CLI rejected --usage-output-file']]);
+    throw refusal;
+  });
+  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBe(refusal);
+  expect(commands).toHaveBeenCalledTimes(1);
+  expect(accounting.finish).toHaveBeenCalledTimes(1);
+});
+
+it('preserves the transport error when its budget is exhausted without spending schema retries', async () => {
+  spec.agents.transportRetries = 0;
+  const commands = scriptCommands(async () => ({ exitCode: 1, stderr: 'ECONNRESET PRIVATE' }));
+  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBeInstanceOf(TransportFailure);
+  expect(commands).toHaveBeenCalledTimes(1);
+  expect(accounting.finish.mock.calls).toEqual([[expect.any(String), expect.any(Object), 'Agent transport failure']]);
+});
+
+it('records provider cost and measured models when the envelope has no top-level model', async () => {
+  spec.agents.runtime = 'claude-code';
+  scriptCommands(async () => ({ stdout: JSON.stringify({
+    result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }),
+    modelUsage: { measured: { inputTokens: 7, outputTokens: 2 } }, total_cost_usd: 0.02,
+  }) }));
+  await createDispatch(spec, [])(work, env, accounting);
+  expect(accounting.finish.mock.calls[0][1]).toMatchObject({
+    observedModel: 'measured', input: 7, output: 2, cost: 0.02, costSource: 'provider',
+  });
+});
+
+it('propagates the physical invocation error without recording private details', async () => {
+  const cause = new Error('PRIVATE');
+  scriptCommands(async () => { throw cause; });
+  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBe(cause);
+  expect(accounting.finish.mock.calls).toEqual([[expect.any(String), { coverage: 'unknown' }, 'Agent dispatch rejected']]);
+});
