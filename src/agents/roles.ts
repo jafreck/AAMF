@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { agentJob, id, issue, path, proposal, role, scope, sourceRange, type Assignment, type Role } from '../contracts.ts';
+import { dependencyGuidance } from '../policy/dependencies.ts';
 import { canonical, immutable, type Spec } from '../spec.ts';
 import { responseSchema, validateClaims } from './protocol.ts';
 import { agentContext } from './role-context.ts';
@@ -139,7 +140,7 @@ export function materialize(spec: Spec, hints: readonly string[], assignment: As
   const shell = !readOnly && context.tools === 'shell';
   const grants = immutable({ read: true, write: !readOnly, shell, delegate: false });
   const project = {
-    project: spec.projectName, guidance: spec.guidance, policy: spec.policy, hints,
+    project: spec.projectName, guidance: spec.guidance, policy: spec.policy, dependencyGuidance: dependencyGuidance(spec.policy), hints,
     source: { language: source.language, languages: source.languages, buildProfiles: source.buildProfiles },
     target: { language: target.language, framework: target.framework, commands: target.commands },
     maxLinesPerTask: pipeline.maxLinesPerTask,
