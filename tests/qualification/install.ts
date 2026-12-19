@@ -21,11 +21,15 @@ export function install() {
     assert.deepEqual(packages[''].dependencies, dependencies);
     const files: string[] = artifact.files.map(({ path }: { path: string }) => path);
     const required = [
-      bin.aamf, 'package.json', 'README.md', 'LICENSE', 'verification.md', 'examples/weekday/migration.config.json',
+      bin.aamf, 'dist/backend.js', 'dist/backend.d.ts', 'package.json', 'README.md', 'LICENSE', 'verification.md',
+      'examples/weekday/migration.config.json',
       ...['weekday.ts', 'oracle.mjs', 'package.json', 'tsconfig.json'].map(file => `examples/weekday/source/${file}`),
     ];
     for (const file of required) assert(files.includes(file), `Missing packaged file ${file}`);
-    for (const file of files) assert(required.includes(file) || /^dist\/.+\.js$/.test(file), `Unexpected file ${file}`);
+    for (const file of files) assert(required.includes(file) || /^dist\/.+\.(?:js|d\.ts)$/.test(file), `Unexpected file ${file}`);
+    for (const file of files.filter(file => file.endsWith('.d.ts'))) {
+      assert(files.includes(file.slice(0, -5) + '.js'), `Missing JavaScript for packaged declaration ${file}`);
+    }
     const resolved = `file:${artifact.filename}`;
     const consumer = { name: 'standalone', version: '1.0.0', dependencies: { [name]: resolved } };
     packages[''] = consumer;

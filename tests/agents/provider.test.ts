@@ -1,5 +1,6 @@
 import { scriptCommands } from '../helpers/sandbox.ts';
 import { accounting, env, spec, work } from '../helpers/agent.ts';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../src/agents/index.ts';
@@ -119,6 +120,21 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
   await dispatch({ ...work, role: 'resolver', job: 'workspace', scope: ['.'] }, env, accounting);
   await dispatch({ ...work, job: 'recover-trailer', scope: ['lib'] }, env, accounting);
   expect(commands.mock.calls.map(([request]) => request.writableRoots)).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
+});
+
+it('grants parent directories for file paths and does not grant redundant descendants', async () => {
+  spec.agents.runtime = 'claude-code';
+  mkdirSync(join(env.cwd, 'existing'));
+  writeFileSync(join(env.cwd, 'existing/edited.ts'), '');
+  const commands = scriptCommands(async () => ({
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+  }));
+  const dispatch = createDispatch(spec, []);
+  await dispatch({ ...work, job: 'serial', scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
+  await dispatch({ ...work, job: 'serial', scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
+  expect(commands.mock.calls.map(([request]) => request.writableRoots)).toEqual([
+    [join(env.cwd, 'existing'), join(env.cwd, 'new/nested')], [env.cwd],
+  ]);
 });
 
 it('reuses one prompt assembler across assignments and schema retries in a runtime', async () => {

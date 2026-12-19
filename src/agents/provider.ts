@@ -1,4 +1,5 @@
-import { join } from 'node:path';
+import { lstat, mkdir } from 'node:fs/promises';
+import { dirname, join, sep } from 'node:path';
 import { AgentLauncher, createCopilotProgressTracker, SandboxService, type AgentInvocationOptions,
   type AgentResult, type RateLimitGate } from '@cadre-dev/framework/runtime';
 import type { Environment } from '../contracts.ts';
@@ -12,6 +13,39 @@ export class TransportFailure extends ProviderFailure {}
 
 export function transportHash(runtime: Spec['agents']['runtime'], system: string, prompt: string) {
   return sha256(runtime === 'claude-code' ? JSON.stringify([system, prompt]) : system + prompt);
+}
+
+async function entry(path: string) {
+  try { return await lstat(path); }
+  catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+async function writableDirectory(cwd: string, path: string) {
+  let directory = cwd;
+  for (const part of path.split('/').filter(part => part && part !== '.')) {
+    directory = join(directory, part);
+    const found = await entry(directory);
+    if (found && !found.isDirectory()) throw new Error(`Invalid writable directory: ${directory}`);
+    if (!found) await mkdir(directory);
+  }
+  return directory;
+}
+
+async function writableRoots(cwd: string, work: Request['work']) {
+  const roots = new Set<string>();
+  for (const path of work.ownedPaths ?? work.scope) {
+    if (path === '.') return [cwd];
+    const location = join(cwd, path);
+    const found = await entry(location);
+    const directory = found?.isDirectory() || work.scope.some(child => child.startsWith(`${path}/`));
+    const parent = directory ? path : dirname(path);
+    roots.add(await writableDirectory(cwd, parent));
+  }
+  return [...roots].sort((a, b) => a.length - b.length)
+    .filter((root, index, sorted) => !sorted.slice(0, index).some(parent => root.startsWith(`${parent}${sep}`)));
 }
 
 export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
@@ -31,7 +65,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     const { cwd, sourceRoot, signal } = env;
     const { route, readOnly, work, grants } = input;
     const readableRoots = inputRoot ? [sourceRoot, inputRoot] : [sourceRoot];
-    const writableRoots = readOnly ? [] : (work.ownedPaths ?? work.scope).map(path => path === '.' ? cwd : join(cwd, path));
+    const roots = readOnly ? [] : await writableRoots(cwd, work);
     const sandbox = new SandboxService({
       confinementEnabled: pipeline.confinement.enabled,
       scratchBaseDir: join(pipeline.stateDir, 'sandbox'),
@@ -58,7 +92,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     }, cwd, {
       signal, inactivityTimeoutMs, progressTimeoutMs, onInvocation,
       isProgressChunk: progressTimeoutMs ? createCopilotProgressTracker() : undefined,
-      sandbox, writableRoots, readableRoots,
+      sandbox, writableRoots: roots, readableRoots,
       env: { AAMF_SOURCE_PATH: sourceRoot, AAMF_INPUT_PATH: inputRoot },
     });
   };

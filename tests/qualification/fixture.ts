@@ -42,7 +42,9 @@ interface Port {
   docs: string;
 }
 
-function answer(work: Assignment, port: Port) {
+type FixtureAssignment = Assignment & { sourceParity?: Record<string, string> };
+
+function answer(work: FixtureAssignment, port: Port) {
   const pass = { status: 'pass', summary: 'Signed arithmetic' };
   if (work.role === 'architect') return {
     ...pass, plan: {
@@ -57,7 +59,7 @@ function answer(work: Assignment, port: Port) {
     },
   };
   if (work.role === 'auditor') {
-    const parity = work.job === 'discovery' || work.job === 'verdict' ? JSON.parse(work.instructions).sourceParity : {};
+    const parity = work.job === 'discovery' || work.job === 'verdict' ? work.sourceParity ?? {} : {};
     const checkedFiles = readdirSync('.', { recursive: true, withFileTypes: true })
       .filter(entry => entry.isFile()).map(entry => relative('.', join(entry.parentPath, entry.name)))
       .filter(file => work.scope.some(path => path === '.' || path === file || file.startsWith(`${path}/`))).sort();
@@ -91,7 +93,7 @@ export function respond(port: Port) {
   if (args.includes('--version')) console.log('1.0.0 (fixture)');
   else if (args.includes('--help')) console.log('--output-format --model --append-system-prompt --strict-mcp-config --tools --add-dir');
   else {
-    const work: Assignment = JSON.parse(args[args.indexOf('-p') + 1].split('Assignment JSON:\n')[1]);
+    const work: FixtureAssignment = JSON.parse(args[args.indexOf('-p') + 1].split('Assignment JSON:\n')[1]);
     console.log(JSON.stringify({ result: JSON.stringify(answer(work, port)), usage: { input_tokens: 15, output_tokens: 6 } }));
   }
 }
