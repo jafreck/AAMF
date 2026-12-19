@@ -104,7 +104,7 @@ async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeo
     const patch = await s.git.diff(requiredScaffold(s), base, paths);
     const response = await invoke(s, {
       job, role: 'resolver', target: base, cwd, signal, scope: paths, findings,
-      brief: { design: plan, job: 'workspace', evidence: { workspace: JSON.stringify({ gates, patch }) } },
+      brief: { design: plan, job: 'workspace', evidence: { kind: 'workspace', tree: base.tree, content: JSON.stringify({ gates, patch }) } },
     });
     const { output, id: assignment } = response;
     if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs(batch.gates), output.scopeRequests);
@@ -389,7 +389,9 @@ async function reviewShard(s: Services, { kind, base, subject, signal }: RoundRe
       paths: shard.files, obligations: shard.obligations, affected: shard.obligations,
       details: { shard: shard.key, sourceParity: shard.parity },
     },
-    job: kind, evidence: { parity: [shard.entries, ...shard.changes.map(change => JSON.stringify(change))].join('\n') },
+    job: kind, evidence: {
+      kind: 'parity' as const, tree: subject.tree, content: [shard.entries, ...shard.changes.map(change => JSON.stringify(change))].join('\n'),
+    },
   };
   try {
     const response = await s.git.checkout(subject, async cwd => {
