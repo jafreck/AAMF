@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { Script } from 'node:vm';
 import { expect, test } from 'vitest';
 import { details } from '../src/observability/detail.ts';
@@ -160,8 +160,17 @@ test('attempt detail is bounded private text served only on demand by the live s
     `);
     db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
       .run('x'.repeat(40_000));
+    db.exec(`INSERT INTO attempts SELECT 2,'w',owner,3,4,'failed',NULL,NULL FROM run`);
+    for (let id = 10; id < 16; id++) {
+      db.prepare(`INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(?,2,?,?,'[]','[]')`).run(id, `noisy-${id}`, 'y'.repeat(40_000));
+    }
   });
   const [detail] = details(file, [1]);
+  expect(details(file, [1, 2])[0]).toEqual(detail);
+  // Each attempt's text is bounded on its own; what is left out is counted.
+  const noisy = details(file, [2])[0].findings.map(f => f.message.split('\n')[0].length);
+  expect(noisy).toEqual([32_768, 32_768, 32_768, 32_768, 0, 0]);
+  expect(details(file, [2])[0].findings[5].message).toBe('\n… 40000 more characters');
   expect(detail.feedback).toBe('FEEDBACK');
   expect(detail.assignments[0]).toMatchObject({ role: 'resolver', input: { task: 'BRIEF' }, result: { status: 'failed' },
     invocations: [{ id: 'a', error: 'BOOM', metadata: { retries: 2 }, usage: { turns: 3 } }] });
@@ -186,6 +195,14 @@ test('attempt detail is bounded private text served only on demand by the live s
     expect((await fetch(`${url}/api/attempts?ids=1`, { headers: { Origin: 'https://example.org' } })).status).toBe(403);
     expect((await fetch(`${url}/api/attempts?ids=1`, { method: 'POST' })).status).toBe(405);
     expect((await fetch(`${url}/api/snapshot?ids=1`)).status).toBe(404);
+    // A request target that is not a URL is rejected without disturbing the server.
+    const raw = await new Promise<string>((resolve, reject) => {
+      let data = '';
+      const socket = connect(port, '127.0.0.1', () => socket.write(`GET http://[ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`));
+      socket.on('data', chunk => { data += String(chunk); }).on('end', () => resolve(data)).on('error', reject);
+    });
+    expect(raw).toMatch(/^HTTP\/1\.1 400 /);
+    expect((await fetch(`${url}/api/attempts?ids=1`)).status).toBe(200);
     for (const path of ['/api/snapshot', '/report.md', '/']) {
       expect(await (await fetch(url + path)).text(), path).not.toMatch(/FEEDBACK|BRIEF|BOOM|MESSAGE|xxxx/);
     }

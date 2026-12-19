@@ -1,6 +1,6 @@
 import type { FlowNode, State, Usage } from '../model.ts';
-import { count, coverage, duration, clock, dash, measured, money, tone } from '../scene/format.ts';
-import { active, end, running, wall, type Ctx } from './context.ts';
+import { count, coverage, duration, clock, dash, measured, money, plural, tone } from '../scene/format.ts';
+import { active, end, ordinals, running, wall, type Ctx } from './context.ts';
 import type { Details } from './details.ts';
 import { h } from './dom.ts';
 
@@ -41,8 +41,12 @@ function pre(text: string, label = '') {
 
 const json = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 
+// A tab lists at most this many attempts, so a selection never fetches more detail.
+const limit = 200;
+
 // What a section of attempts is called, and which attempts it holds.
 interface Section { title: string | null; state?: State; ids: number[] }
+interface Listed { id: number; label: string; note: string | null }
 
 export class Inspector {
   readonly root: HTMLElement;
@@ -92,9 +96,21 @@ export class Inspector {
 
   private async fetch() {
     const subject = this.subject;
-    if (!subject || (this.tab !== 'attempts' && this.tab !== 'agents' && this.tab !== 'checks')) return;
-    const open = new Set(subject.attempts.filter(id => this.ctx.attempts.get(id)?.ended === null));
-    if (await this.details().load(subject.attempts, open) && this.subject?.id === subject.id) this.render();
+    if (!subject || this.tab === 'overview') return;
+    const ids = this.listed(subject, this.ctx).slice(0, limit).map(r => r.id);
+    if (!ids.length) return;
+    const open = new Set(ids.filter(id => {
+      const a = this.ctx.attempts.get(id);
+      return a !== undefined && running(this.ctx, a);
+    }));
+    if (!await this.details().load(ids, open) || this.subject?.id !== subject.id) return;
+    this.render();
+    // A detail read while its attempt ran can arrive after the attempt closed; then read the final one.
+    const details = this.details();
+    if (ids.some(id => {
+      const a = this.ctx.attempts.get(id);
+      return a !== undefined && details.provisional(id) && !running(this.ctx, a);
+    })) void this.fetch();
   }
 
   private render() {
@@ -138,7 +154,7 @@ export class Inspector {
       stat('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`,
         [`cache ${measured(u.cacheRead, count)} read · ${measured(u.cacheWrite, count)} written`, coverage(u.calls, u.input, u.output, u.cacheRead, u.cacheWrite)].filter(Boolean).join(' · ')),
       stat('Agent calls', String(u.calls)),
-      stat('Attempts', String(s.attempts.length), s.retries ? `${s.retries} unsuccessful` : 'none unsuccessful'),
+      stat('Attempts', String(s.attempts.length), s.retries ? plural(s.retries, 'retry', 'retries') : 'no retries'),
       s.findings ? stat('Findings', String(s.findings)) : null,
     ));
     if (s.kind === 'node') out.append(...this.nodeDetail(c.nodes.get(s.id)!, c));
@@ -168,6 +184,9 @@ export class Inspector {
     const after = list('Before', downstream);
     if (before) parts.push(before);
     if (after) parts.push(after);
+    if (n.outcome === 'retained') {
+      parts.push(this.note('Retained: this generation replays an earlier accepted result instead of running the step again.'));
+    }
     if (n.acceptance !== null) parts.push(h('p', { class: 'muted' }, `Accepted as decision #${n.acceptance}`));
     return parts;
   }
@@ -200,37 +219,50 @@ export class Inspector {
     const sections = this.sections(s, c);
     if (!sections.length) return this.note('No attempts yet.');
     if (!this.details().available) out.append(this.note('Failure feedback is available from the live "aamf visualize" server. This page shows structure only.'));
+    let budget = limit;
     for (const section of sections) {
+      if (budget <= 0) break;
+      const ids = section.ids.slice(0, budget);
+      budget -= ids.length;
+      const labels = ordinals(c, section.ids);
       const body = h('ol', { class: 'timeline' });
-      const longest = Math.max(1, ...section.ids.map(id => { const a = c.attempts.get(id); return a ? end(c, a) - a.started : 0; }));
-      section.ids.forEach((id, i) => body.append(this.attemptRow(id, i, longest, c)));
+      let longest = 1;
+      for (const id of ids) {
+        const a = c.attempts.get(id);
+        const to = a && end(c, a);
+        if (a && to !== null && to !== undefined) longest = Math.max(longest, to - a.started);
+      }
+      ids.forEach((id, i) => body.append(this.attemptRow(id, labels[i], longest, c)));
       if (section.title === null) out.append(body);
       else {
         const retried = section.ids.length > 1;
         out.append(h('details', { class: 'sec', open: sections.length < 4 || retried || section.state === 'failed' }, h('summary', {},
-          section.state && h('i', { class: `sd s-${section.state}` }), section.title, h('span', { class: 'muted' }, ` ${section.ids.length} attempt${section.ids.length === 1 ? '' : 's'}`)), body));
+          section.state && h('i', { class: `sd s-${section.state}` }), section.title, h('span', { class: 'muted' }, ` ${plural(section.ids.length, 'attempt')}`)), body));
       }
     }
+    const total = sections.reduce((n, section) => n + section.ids.length, 0);
+    if (total > limit) out.append(this.note(`Showing the first ${limit} of ${total} attempts.`));
     return out;
   }
 
-  private attemptRow(id: number, index: number, longest: number, c: Ctx) {
+  private attemptRow(id: number, ordinal: { label: string; note: string | null }, longest: number, c: Ctx) {
     const a = c.attempts.get(id);
     const li = h('li', { class: 'at' });
     if (!a) return li;
     const live = running(c, a);
     const outcome = a.outcome ?? (live ? null : 'interrupted');
     const kind = tone(outcome);
-    const span = end(c, a) - a.started;
+    const to = end(c, a);
+    const span = to === null ? null : to - a.started;
     const calls = c.invocations.get(id) ?? [];
     const cost = calls.reduce((sum, call) => sum + (call.cost ?? 0), 0);
     const priced = calls.some(call => call.cost !== null);
     li.className = `at t-${kind}`;
     li.append(h('div', { class: 'at-head' }, h('i', { class: `rail t-${kind}` }),
-      h('strong', {}, index === 0 ? 'Attempt 1' : `Retry ${index}`),
+      h('strong', {}, ordinal.label), ordinal.note && h('span', { class: 'muted' }, ordinal.note),
       chip(outcome ?? 'running', kind),
-      h('span', { class: 'muted' }, [a.ended === null && !live ? null : duration(span), priced ? money(cost) : null].filter(Boolean).join(' · ')),
-      h('span', { class: 'meter' }, h('i', { style: `width:${Math.max(2, Math.round(100 * span / longest))}%` }))));
+      h('span', { class: 'muted' }, [`#${id}`, span === null ? 'end not recorded' : duration(span), priced ? money(cost) : null].filter(Boolean).join(' · ')),
+      h('span', { class: 'meter' }, h('i', { style: `width:${span === null ? 0 : Math.max(2, Math.round(100 * span / longest))}%` }))));
     const chips: HTMLElement[] = [];
     for (const asg of c.assignments.get(id) ?? []) chips.push(chip(`${asg.role}${asg.status ? ` ${asg.status}` : ''}`, asg.status === 'pass' ? 'ok' : asg.status === 'fail' ? 'bad' : 'neutral'));
     for (const g of c.gates.get(id) ?? []) chips.push(chip(`${g.name} ${g.passed ? '✓' : '✗'}`, g.passed ? 'ok' : 'bad'));
@@ -239,16 +271,32 @@ export class Inspector {
     if (chips.length) li.append(h('div', { class: 'chips' }, ...chips));
     const fan = c.manifest.get(id) ?? [];
     if (fan.length) {
+      // A package has no assignment until Cadre dispatches it, and no outcome until its resolver closes.
+      const status = (f: (typeof fan)[number]) => f.assignment === null ? 'not dispatched' : f.outcome ?? (live ? 'running' : 'no result');
       li.append(h('div', { class: 'fan' }, h('span', { class: 'fl' }, `⑂ Repair fan-out · ${fan.length} package${fan.length === 1 ? '' : 's'}`),
-        h('div', { class: 'chips' }, ...fan.map(f => chip(`#${f.ordinal + 1} ${f.outcome ?? 'open'}`, tone(f.outcome))))));
+        h('div', { class: 'chips' }, ...fan.map(f => chip(`#${f.ordinal + 1} ${status(f)}`, tone(f.outcome))))));
     }
     const detail = this.details().get(id);
     if (detail?.feedback) li.append(pre(detail.feedback, 'Feedback given to the retry'));
     return li;
   }
 
-  private rows(s: Subject, c: Ctx) {
-    return this.sections(s, c).flatMap(section => section.ids.map(id => ({ section: section.title, id })));
+  // Every attempt of the selection in display order, labelled within its section.
+  private rows(s: Subject, c: Ctx): Listed[] {
+    return this.sections(s, c).flatMap(section => {
+      const labels = ordinals(c, section.ids);
+      return section.ids.map((id, i) => ({
+        id, label: `${section.title ? `${section.title} · ` : ''}${labels[i].label}`, note: labels[i].note,
+      }));
+    });
+  }
+
+  // The attempts the active tab lists, in order.
+  private listed(s: Subject, c: Ctx): Listed[] {
+    const rows = this.rows(s, c);
+    if (this.tab === 'agents') return rows.filter(r => (c.invocations.get(r.id) ?? []).length || (c.assignments.get(r.id) ?? []).length);
+    if (this.tab === 'checks') return rows.filter(r => (c.gates.get(r.id) ?? []).length);
+    return rows;
   }
 
   private privateNote() {
@@ -263,13 +311,14 @@ export class Inspector {
     const note = this.privateNote();
     if (note) out.append(note);
     else out.append(this.note('Recorded per agent call: the brief, the structured result, usage and errors. Raw model transcripts are not stored in the ledger.'));
-    const rows = this.rows(s, c).filter(r => (c.invocations.get(r.id) ?? []).length || (c.assignments.get(r.id) ?? []).length);
+    const rows = this.listed(s, c);
     if (!rows.length) return this.note('No agent calls yet.');
-    rows.slice(0, 200).forEach((row, i) => {
+    rows.slice(0, limit).forEach((row, i) => {
       const a = c.attempts.get(row.id)!;
       const calls = c.invocations.get(row.id) ?? [];
-      const box = h('details', { class: 'sec', open: rows.length <= 3 || i < 1 }, h('summary', {}, `${row.section ? `${row.section} · ` : ''}attempt #${row.id}`,
-        h('span', { class: 'muted' }, ` ${calls.length} call${calls.length === 1 ? '' : 's'} · ${a.outcome ?? 'open'}`)));
+      const status = a.outcome ?? (running(c, a) ? 'running' : 'interrupted');
+      const box = h('details', { class: 'sec', open: rows.length <= 3 || i < 1 }, h('summary', {}, row.label,
+        h('span', { class: 'muted' }, ` ${[row.note, plural(calls.length, 'call'), status].filter(Boolean).join(' · ')}`)));
       const detail = this.details().get(row.id);
       for (const asg of c.assignments.get(row.id) ?? []) {
         const full = detail?.assignments.find(x => x.id === asg.id);
@@ -293,7 +342,7 @@ export class Inspector {
       }
       out.append(box);
     });
-    if (rows.length > 200) out.append(this.note(`Showing the first 200 of ${rows.length} attempts.`));
+    if (rows.length > limit) out.append(this.note(`Showing the first ${limit} of ${rows.length} attempts.`));
     return out;
   }
 
@@ -301,13 +350,13 @@ export class Inspector {
     const out = h('div', { class: 'pane' });
     const note = this.privateNote();
     if (note) out.append(note);
-    const rows = this.rows(s, c).filter(r => (c.gates.get(r.id) ?? []).length);
+    const rows = this.listed(s, c);
     if (!rows.length) return h('div', { class: 'pane' }, note, this.note('No build, lint or test checks were recorded for this selection.'));
-    rows.slice(0, 200).forEach((row, i) => {
+    rows.slice(0, limit).forEach((row, i) => {
       const gates = c.gates.get(row.id)!;
       const failed = gates.filter(g => !g.passed).length;
       const box = h('details', { class: 'sec', open: rows.length <= 3 || failed > 0 && i < 4 }, h('summary', {},
-        `${row.section ? `${row.section} · ` : ''}attempt #${row.id}`, h('span', { class: failed ? 'b-retry' : 'muted' }, failed ? ` ${failed} failed` : ' all passed')));
+        row.label, row.note && h('span', { class: 'muted' }, ` · ${row.note}`), h('span', { class: failed ? 'b-retry' : 'muted' }, failed ? ` ${failed} failed` : ' all passed')));
       const detail = this.details().get(row.id);
       for (const g of gates) {
         const full = detail?.gates.find(x => x.verification === g.verification && x.name === g.name);
@@ -317,7 +366,7 @@ export class Inspector {
       }
       out.append(box);
     });
-    if (rows.length > 200) out.append(this.note(`Showing the first 200 of ${rows.length} attempts.`));
+    if (rows.length > limit) out.append(this.note(`Showing the first ${limit} of ${rows.length} attempts.`));
     return out;
   }
 }

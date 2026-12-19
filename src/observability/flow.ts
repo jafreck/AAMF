@@ -1,7 +1,8 @@
+import { planDag } from '@cadre-dev/framework/flow';
 import type { Flow, FlowEdge, FlowGroup, FlowNode, Kind, StageSummary, State, Sum, Usage } from './model.ts';
 
 export type Attempt = {
-  id: number; name: string; stage: number; generation: number; stream: string; session: string;
+  id: number; work: string; name: string; stage: number; generation: number; stream: string; session: string;
   started: number; ended: number | null; outcome: string | null;
 };
 export type Metered = {
@@ -20,6 +21,8 @@ export interface PlanView {
   id: string;
   units: {
     id: string; dependsOn: string[]; mode: string; root: string; spine: string[];
+    // The earlier acceptance this generation replays instead of running the unit's spine and tasks.
+    retained: number | null;
     tasks: { id: string; dependsOn: string[]; paths: string[] }[];
   }[];
 }
@@ -28,9 +31,11 @@ export interface FlowFacts {
   generation: number;
   owner: string | null;
   plan: PlanView | null;
+  // In start order. Convergence budgets belong to one session.
+  sessions: { id: string }[];
   attempts: Attempt[];
   invocations: Metered[];
-  decisions: { id: number; name: string; applicable: number; plan: string | null }[];
+  decisions: { id: number; name: string; attempt: number; applicable: number; plan: string | null }[];
   findings: { attempt: number }[];
   // The retry attempts that ran a repair fan-out, one row per package.
   manifest: { attempt: number }[];
@@ -73,10 +78,16 @@ function rollup(states: readonly State[]): State {
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const ids = (rows: readonly Attempt[]) => rows.map(a => a.id);
 
 export function flow(f: FlowFacts): Flow {
   const { generation, plan } = f;
-  const byName = Map.groupBy(f.attempts, a => a.name);
+  // The graph shows the current generation. An applicable acceptance from an
+  // earlier generation still decides its node, so the attempt behind it stays.
+  const backing = new Set(f.decisions.filter(d => d.applicable).map(d => d.attempt));
+  const scoped = f.attempts.filter(a => a.generation === generation || backing.has(a.id));
+  const byName = Map.groupBy(scoped, a => a.name);
+  const byStage = Map.groupBy(scoped, a => a.stage);
   const calls = Map.groupBy(f.invocations, c => c.attempt);
   const found = Map.groupBy(f.findings, x => x.attempt);
   const fanned = Map.groupBy(f.manifest, m => m.attempt);
@@ -86,17 +97,27 @@ export function flow(f: FlowFacts): Flow {
   const applicable = new Map(f.decisions.filter(d => d.applicable && d.plan === plan?.id).map(d => [d.name, d.id]));
   const nodes = new Map<string, FlowNode>();
   const rowsOf = new Map<string, Attempt[]>();
+  const members = new Map<string, FlowNode[]>();
   const links: FlowEdge[] = [];
   const deps: FlowEdge[] = [];
   const pending = new Set<string>();
 
   function measure(rows: readonly Attempt[]) {
+    let started: number | null = null;
+    let ended: number | null = null;
+    let open = false;
+    let findings = 0;
+    for (const a of rows) {
+      started = started === null ? a.started : Math.min(started, a.started);
+      if (a.ended === null) open = true;
+      else ended = ended === null ? a.ended : Math.max(ended, a.ended);
+      findings += found.get(a.id)?.length ?? 0;
+    }
     return {
       usage: usage(rows.flatMap(a => calls.get(a.id) ?? [])),
-      retries: rows.filter(a => unsuccessful.has(a.outcome ?? '')).length,
-      findings: rows.reduce((n, a) => n + (found.get(a.id)?.length ?? 0), 0),
-      started: rows.length ? Math.min(...rows.map(a => a.started)) : null,
-      ended: rows.length && rows.every(a => a.ended !== null) ? Math.max(...rows.map(a => a.ended!)) : null,
+      // A retry runs the same work again. A new work id means its inputs changed.
+      retries: rows.length - new Set(rows.map(a => a.work)).size,
+      findings, started, ended: open ? null : ended,
     };
   }
 
@@ -113,7 +134,7 @@ export function flow(f: FlowFacts): Flow {
     id: string; kind: Kind; stage: 3 | 4 | 5; group: string; label: string; caption?: string;
     attempts?: readonly Attempt[]; acceptance?: number | null;
     // undefined derives the state from the acceptance and attempts; null waits for prerequisites.
-    state?: State | null; outcome?: string | null; findings?: number; retries?: boolean;
+    state?: State | null; outcome?: string | null; findings?: number;
   }
   function node(spec: Spec): FlowNode {
     const rows = [...spec.attempts ?? []].sort((a, b) => a.id - b.id);
@@ -123,12 +144,15 @@ export function flow(f: FlowFacts): Flow {
     const out: FlowNode = {
       id: spec.id, kind: spec.kind, stage: spec.stage, group: spec.group, label: spec.label, caption: spec.caption ?? '',
       state: state ?? 'waiting', outcome: spec.outcome === undefined ? rows.at(-1)?.outcome ?? null : spec.outcome,
-      attempts: rows.map(a => a.id), retries: spec.retries === false ? 0 : m.retries,
+      attempts: ids(rows), retries: m.retries,
       fanout: rows.reduce((n, a) => n + (fanned.get(a.id)?.length ?? 0), 0),
       findings: spec.findings ?? m.findings, usage: m.usage, started: m.started, ended: m.ended, acceptance,
     };
     nodes.set(out.id, out);
     rowsOf.set(out.id, rows);
+    const own = members.get(out.group);
+    if (own) own.push(out);
+    else members.set(out.group, [out]);
     if (state === null) pending.add(out.id);
     return out;
   }
@@ -136,17 +160,17 @@ export function flow(f: FlowFacts): Flow {
 
   function group(id: string, kind: 'unit' | 'stage', stage: 3 | 4 | 5, label: string, caption: string,
     state: State, rows: readonly Attempt[]): FlowGroup {
-    const own = [...nodes.values()].filter(n => n.group === id);
+    const own = members.get(id) ?? [];
     const m = measure(rows);
     return {
       id, kind, stage, label, caption, state, done: own.filter(n => n.state === 'done').length, total: own.length,
-      attempts: rows.length, retries: m.retries, findings: m.findings, usage: m.usage, started: m.started, ended: m.ended,
+      attempts: ids(rows), retries: m.retries, findings: m.findings, usage: m.usage, started: m.started, ended: m.ended,
     };
   }
 
   // Stage 3 work is named by its plan element. Unit-stream work with any other
   // name is an API evolution, which publication waits for.
-  const owned = Map.groupBy(f.attempts.filter(a => a.stage === 3), a => {
+  const owned = Map.groupBy(byStage.get(3) ?? [], a => {
     const task = /^task:(.+)$/.exec(a.name)?.[1] ?? /^inputs:(.+):\d+$/.exec(a.name)?.[1];
     if (task !== undefined) return `task:${task}`;
     if (/^(spine|integrate|publish):/.test(a.name)) return a.name;
@@ -157,35 +181,55 @@ export function flow(f: FlowFacts): Flow {
   const published = (id: string) => applicable.has(`publish:${id}`);
   for (const unit of units) {
     const id = `unit:${unit.id}`;
-    const stage3 = (kind: Kind, key: string, label: string, caption = '') =>
+    const step = (kind: Kind, key: string, label: string, caption = '') =>
       node({ id: key, kind, stage: 3, group: id, label, caption, attempts: owned.get(key), acceptance: applicable.get(key) });
-    const local = new Set(unit.tasks.map(t => t.id));
-    const downstream = new Set(unit.tasks.flatMap(t => t.dependsOn.filter(d => local.has(d))));
-    if (unit.spine.length) stage3('spine', `spine:${unit.id}`, 'spine', unit.spine.join(', '));
+    // A retained unit integrates an earlier acceptance, so its spine and tasks never run again.
+    const work = (kind: Kind, key: string, label: string, caption: string) => unit.retained === null
+      ? step(kind, key, label, caption)
+      : node({ id: key, kind, stage: 3, group: id, label, caption, attempts: owned.get(key), acceptance: unit.retained,
+        state: 'done', outcome: 'retained' });
+    const spine = unit.spine.length ? `spine:${unit.id}` : null;
+    const integrate = `integrate:${unit.id}`;
+    if (spine) work('spine', spine, 'spine', unit.spine.join(', '));
     for (const task of unit.tasks) {
       const where = task.paths[0] ?? '';
-      stage3('task', `task:${task.id}`, task.id, task.paths.length > 1 ? `${where} +${task.paths.length - 1}` : where);
-      const upstream = task.dependsOn.filter(d => local.has(d));
-      for (const dep of upstream) link(`task:${dep}`, `task:${task.id}`);
-      if (!upstream.length && unit.spine.length) link(`spine:${unit.id}`, `task:${task.id}`);
-      if (!downstream.has(task.id)) link(`task:${task.id}`, `integrate:${unit.id}`);
+      work('task', `task:${task.id}`, task.id, task.paths.length > 1 ? `${where} +${task.paths.length - 1}` : where);
     }
-    stage3('integrate', `integrate:${unit.id}`, 'integrate', unit.root);
-    stage3('publish', `publish:${unit.id}`, 'publish');
-    if (!unit.tasks.length && unit.spine.length) link(`spine:${unit.id}`, `integrate:${unit.id}`);
-    link(`integrate:${unit.id}`, `publish:${unit.id}`);
+    step('integrate', integrate, 'integrate', unit.root);
+    step('publish', `publish:${unit.id}`, 'publish');
+    if (unit.mode === 'wide') {
+      const local = new Set(unit.tasks.map(t => t.id));
+      const downstream = new Set(unit.tasks.flatMap(t => t.dependsOn.filter(d => local.has(d))));
+      for (const task of unit.tasks) {
+        const upstream = task.dependsOn.filter(d => local.has(d));
+        for (const dep of upstream) link(`task:${dep}`, `task:${task.id}`);
+        if (!upstream.length && spine) link(spine, `task:${task.id}`);
+        if (!downstream.has(task.id)) link(`task:${task.id}`, integrate);
+      }
+    } else {
+      // A serial unit runs its tasks one at a time, in Cadre's topological order.
+      let previous = spine;
+      for (const key of planDag({ nodes: unit.tasks }).topologicalOrder) {
+        if (previous) link(previous, `task:${key}`);
+        previous = `task:${key}`;
+      }
+      if (previous) link(previous, integrate);
+    }
+    link(integrate, `publish:${unit.id}`);
     for (const dep of unit.dependsOn) deps.push({ from: `unit:${dep}`, to: id });
   }
 
   // Stage 4: every oracle attempt is a check. A failing check fans out to
-  // resolver packages, each admitted separately, before the next check.
+  // resolver packages. Cadre admits the edited packages one at a time, in
+  // order, and the next check waits for the whole batch.
   const oracle = new Map(f.rounds.filter(r => r.boundary === 'oracle').map(r => [r.pass, r]));
   const failure = new Map(f.failures.map(x => [x.round, x]));
   const outcomes = new Map(f.packages.map(p => [`${p.round}:${p.ordinal}`, p.outcome]));
   const admitted = new Map(f.admissions.map(a => [a.attempt, a.admitted === 1]));
+  const stage4 = byStage.get(4) ?? [];
   const resolvers = new Map<number, Map<number, Attempt[]>>();
-  for (const attempt of f.attempts) {
-    const [, round, ordinal] = attempt.stage === 4 ? /^resolver:(\d+):(\d+)$/.exec(attempt.name) ?? [] : [];
+  for (const attempt of stage4) {
+    const [, round, ordinal] = /^resolver:(\d+):(\d+)$/.exec(attempt.name) ?? [];
     if (round === undefined) continue;
     const byOrdinal = resolvers.get(Number(round)) ?? new Map<number, Attempt[]>();
     byOrdinal.set(Number(ordinal), [...byOrdinal.get(Number(ordinal)) ?? [], attempt]);
@@ -193,57 +237,67 @@ export function flow(f: FlowFacts): Flow {
   }
   let previous: string[] = [];
   let latest: FlowNode[] = [];
-  const checks = f.attempts.filter(a => a.stage === 4 && a.name === 'oracle' && a.generation === generation);
-  for (const [i, attempt] of checks.entries()) {
+  for (const [i, attempt] of stage4.filter(a => a.name === 'oracle').entries()) {
     const round = oracle.get(attempt.id);
     const failed = round && failure.get(round.id);
     const routed = failed && failed.conclusion !== 'stalled' && failed.conclusion !== 'blocked';
     // A failing check that routed its findings to repair completed its job.
     const check = node({
       id: `check:${attempt.id}`, kind: 'check', stage: 4, group: 'stage:4', label: `check ${i + 1}`,
-      attempts: [attempt], retries: false, acceptance: attempt.outcome === 'accepted' ? applicable.get('oracle') ?? null : null,
+      attempts: [attempt], acceptance: attempt.outcome === 'accepted' ? applicable.get('oracle') ?? null : null,
       outcome: attempt.outcome === 'accepted' ? 'passed' : failed ? failed.conclusion ?? 'repairing' : attempt.outcome,
       state: attempt.outcome === 'failed' && routed ? 'done' : undefined,
     });
     for (const from of previous) link(from, check.id);
     latest = [check];
-    const tails: string[] = [];
+    const batch: string[] = [];
+    const followed = new Set<string>();
+    // Admission i waits for admission i - 1, which waits for its own package even when nothing was admitted.
+    let gate: string[] = [];
     for (const [ordinal, rows] of [...round ? resolvers.get(round.id) ?? [] : []].sort(([a], [b]) => a - b)) {
       const result = outcomes.get(`${round!.id}:${ordinal}`) ?? null;
       const resolve = node({
         id: `resolve:${round!.id}:${ordinal}`, kind: 'resolve', stage: 4, group: 'stage:4', label: `resolve ${ordinal + 1}`,
-        attempts: rows, retries: false, outcome: result ?? rows.at(-1)?.outcome ?? null,
+        attempts: rows, outcome: result ?? rows.at(-1)?.outcome ?? null,
         state: result === null ? undefined : result === 'edited' ? 'done' : 'failed',
       });
       link(check.id, resolve.id);
       latest.push(resolve);
-      tails.push(resolve.id);
+      batch.push(resolve.id);
       const progress = byName.get(`progress:${round!.id}:${ordinal}`) ?? [];
-      if (!progress.length) continue;
+      if (!progress.length) {
+        gate.push(resolve.id);
+        continue;
+      }
       const verdict = admitted.get(progress.at(-1)!.id);
       const admit = node({
         id: `accept:${round!.id}:${ordinal}`, kind: 'accept', stage: 4, group: 'stage:4', label: `admit ${ordinal + 1}`,
-        attempts: progress, retries: false,
-        outcome: verdict === undefined ? progress.at(-1)!.outcome : verdict ? 'admitted' : 'regressed',
+        attempts: progress, outcome: verdict === undefined ? progress.at(-1)!.outcome : verdict ? 'admitted' : 'regressed',
         state: verdict ? 'done' : undefined,
       });
-      link(resolve.id, admit.id);
+      for (const from of [resolve.id, ...gate]) {
+        link(from, admit.id);
+        followed.add(from);
+      }
+      gate = [admit.id];
       latest.push(admit);
-      tails[tails.length - 1] = admit.id;
+      batch.push(admit.id);
     }
+    const tails = batch.filter(id => !followed.has(id));
     previous = tails.length ? tails : [check.id];
   }
 
-  // Stage 5: audit rounds fan out into shard reviews. The steps always run in
-  // this order, so the chain is structural.
-  const steps: { order: number; id: number; entry: string; exits: string[] }[] = [];
+  // Stage 5: audit rounds fan out into shard reviews. Discovery rounds precede
+  // their parity repair; a decision's verdict audits run inside its attempts,
+  // so they hang off the decision, and the next step waits for its acceptance.
   const reviews = new Map(f.reviews.map(r => [`${r.round}:${r.shard}`, r]));
   const shards = Map.groupBy(f.shards, s => s.round);
   const audits = f.rounds.filter(r => r.boundary !== 'oracle' && r.generation === generation).sort((a, b) => a.id - b.id);
-  for (const round of audits) {
+  const roundsOf = (boundary: Round['boundary'], pass: number, kind: string) =>
+    audits.filter(r => r.boundary === boundary && r.pass === pass && (r.kind ?? 'discovery') === kind);
+  function audit(round: Round, label: string) {
     const kind = round.kind ?? 'discovery';
-    const title = round.boundary === 'final' ? 'final verdict' : round.pass === 0 ? 'verified verdict' : `${kind} ${round.pass}`;
-    const members = (shards.get(round.id) ?? []).map(shard => {
+    const reviewers = (shards.get(round.id) ?? []).map(shard => {
       const reviewed = reviews.get(`${round.id}:${shard.key}`);
       const rows = byName.get(`${kind}:${round.id}:${shard.key}`) ?? [];
       return node({
@@ -254,31 +308,40 @@ export function flow(f: FlowFacts): Flow {
       });
     });
     const hub = node({
-      id: `round:${round.id}`, kind: 'round', stage: 5, group: 'stage:5', label: title, caption: plural(members.length, 'shard'),
-      attempts: members.flatMap(m => rowsOf.get(m.id)!), retries: false, outcome: null,
-      state: members.length ? rollup(members.map(m => m.state)) : 'done', findings: members.reduce((n, m) => n + m.findings, 0),
+      id: `round:${round.id}`, kind: 'round', stage: 5, group: 'stage:5', label, caption: plural(reviewers.length, 'shard'),
+      attempts: reviewers.flatMap(m => rowsOf.get(m.id)!), outcome: null,
+      state: reviewers.length ? rollup(reviewers.map(m => m.state)) : 'done', findings: reviewers.reduce((n, m) => n + m.findings, 0),
     });
-    for (const shard of members) link(hub.id, shard.id);
-    const order = round.boundary === 'final' ? 43 : round.pass === 0 ? 31 : round.pass * 10 + (kind === 'verdict' ? 2 : 0);
-    steps.push({ order, id: round.id, entry: hub.id, exits: members.length ? members.map(m => m.id) : [hub.id] });
+    for (const shard of reviewers) link(hub.id, shard.id);
+    return { hub: hub.id, exits: reviewers.length ? reviewers.map(m => m.id) : [hub.id] };
   }
+  let chain: string[] = [];
+  const follow = (entry: string, exits: string[]) => {
+    for (const from of chain) link(from, entry);
+    chain = exits;
+  };
+  const decision = (name: string, kind: Kind, label: string, id = name, verdicts: Round[] = []) => {
+    node({ id, kind, stage: 5, group: 'stage:5', label, attempts: byName.get(name)?.filter(a => a.stage === 5), acceptance: applicable.get(name) });
+    follow(id, [id]);
+    verdicts.forEach((round, i) => { link(id, audit(round, `verdict ${i + 1}`).hub); });
+  };
   if (plan) {
-    const tail: [string, Kind, string, number][] = [
-      ['parity:1', 'repair', 'repair 1', 11], ['parity:2', 'repair', 'repair 2', 21],
-      ['verified', 'verified', 'verified', 30], ['final:e2e-tester', 'e2e', 'end-to-end tests', 40],
-      ['final:doc-writer', 'docs', 'documentation', 41], ['final', 'final', 'final', 42],
-    ];
-    for (const [name, kind, label, order] of tail) {
-      const rows = byName.get(name)?.filter(a => a.stage === 5) ?? [];
-      // Parity repairs only exist when discovery found blockers.
-      if (kind === 'repair' && !rows.length) continue;
-      const id = kind === 'repair' ? `repair:${name}` : name;
-      node({ id, kind, stage: 5, group: 'stage:5', label, attempts: rows, acceptance: applicable.get(name) });
-      steps.push({ order, id: 0, entry: id, exits: [id] });
+    for (const pass of [1, 2]) {
+      for (const round of roundsOf('verified', pass, 'discovery')) {
+        const { hub, exits } = audit(round, `discovery ${pass}`);
+        follow(hub, exits);
+      }
+      // A parity repair runs only when its discovery round found blockers.
+      const name = `parity:${pass}`;
+      if (byName.get(name)?.some(a => a.stage === 5) || applicable.has(name)) {
+        decision(name, 'repair', `repair ${pass}`, `repair:${name}`, roundsOf('verified', pass, 'verdict'));
+      }
     }
+    decision('verified', 'verified', 'verified', 'verified', roundsOf('verified', 0, 'verdict'));
+    decision('final:e2e-tester', 'e2e', 'end-to-end tests');
+    decision('final:doc-writer', 'docs', 'documentation');
+    decision('final', 'final', 'final', 'final', roundsOf('final', 0, 'verdict'));
   }
-  steps.sort((a, b) => a.order - b.order || a.id - b.id);
-  for (const [i, step] of steps.entries()) if (i) for (const from of steps[i - 1].exits) link(from, step.entry);
 
   // A node with no attempt is ready once every prerequisite is done.
   const entry = new Map(units.map(u => [`unit:${u.id}`, u.dependsOn.every(published)]));
@@ -292,39 +355,42 @@ export function flow(f: FlowFacts): Flow {
 
   const groups: FlowGroup[] = [];
   if (plan) {
-    const members = (id: string) => [...nodes.values()].filter(n => n.group === id);
-    for (const unit of units) {
-      const own = members(`unit:${unit.id}`);
-      groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id, `${unit.mode} · ${plural(unit.tasks.length, 'task')}`,
-        published(unit.id) ? 'done' : rollup(own.map(n => n.state)), own.flatMap(n => rowsOf.get(n.id)!)));
-    }
-    const exhausted = (boundaries: string[]) => f.limits.some(l => boundaries.includes(l.boundary));
+    const session = f.sessions.at(-1)?.id;
+    // A later session starts a fresh convergence budget.
+    const exhausted = (boundaries: string[]) => f.limits.some(l => l.session === session && boundaries.includes(l.boundary));
+    // Only the acceptance finishes a group; until then finished steps leave it ready for the next.
     const settle = (done: boolean, spent: boolean, states: State[]): State => {
+      if (done) return 'done';
       const state = rollup(states);
-      return done ? 'done' : state !== 'running' && spent ? 'failed' : state;
+      return spent && state !== 'running' ? 'failed' : state === 'done' ? 'ready' : state;
     };
+    for (const unit of units) {
+      const own = members.get(`unit:${unit.id}`) ?? [];
+      groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id, `${unit.mode} · ${plural(unit.tasks.length, 'task')}`,
+        settle(published(unit.id), false, own.map(n => n.state)),
+        own.flatMap(n => rowsOf.get(n.id)!).sort((a, b) => a.id - b.id)));
+    }
     const spent4 = exhausted(['oracle']);
     const states4: State[] = latest.length ? latest.map(n => n.state) : [units.every(u => published(u.id)) ? 'ready' : 'waiting'];
     groups.push(group('stage:4', 'stage', 4, 'oracle', spent4 ? 'exhausted' : '',
-      settle(applicable.has('oracle'), spent4, states4), f.attempts.filter(a => a.stage === 4)));
+      settle(applicable.has('oracle'), spent4, states4), stage4));
     const spent5 = exhausted(['verified', 'final']);
     groups.push(group('stage:5', 'stage', 5, 'parity', spent5 ? 'exhausted' : '',
-      settle(applicable.has('final'), spent5, members('stage:5').map(n => n.state)), f.attempts.filter(a => a.stage === 5)));
-    for (const unit of units.filter(u => !units.some(v => v.dependsOn.includes(u.id)))) {
-      deps.push({ from: `unit:${unit.id}`, to: 'stage:4' });
-    }
+      settle(applicable.has('final'), spent5, (members.get('stage:5') ?? []).map(n => n.state)), byStage.get(5) ?? []));
+    const upstream = new Set(units.flatMap(u => u.dependsOn));
+    for (const unit of units) if (!upstream.has(unit.id)) deps.push({ from: `unit:${unit.id}`, to: 'stage:4' });
     deps.push({ from: 'stage:4', to: 'stage:5' });
   }
 
   const stages: StageSummary[] = stageNames.map((label, stage) => {
-    const rows = f.attempts.filter(a => a.stage === stage);
+    const rows = byStage.get(stage) ?? [];
     const m = measure(rows);
     const state: State = stage < 3
       ? live.has(milestones[stage]) ? 'done'
         : observe(rows) ?? (stage === 0 || live.has(milestones[stage - 1]) ? 'ready' : 'waiting')
       : stage === 3 ? plan ? rollup(groups.filter(g => g.kind === 'unit').map(g => g.state)) : 'waiting'
         : groups.find(g => g.id === `stage:${stage}`)?.state ?? 'waiting';
-    return { stage, label, state, attempts: rows.length, retries: m.retries, usage: m.usage, started: m.started, ended: m.ended };
+    return { stage, label, state, attempts: ids(rows), retries: m.retries, usage: m.usage, started: m.started, ended: m.ended };
   });
 
   return { groups, nodes: [...nodes.values()], links, deps, stages };

@@ -143,4 +143,4 @@ Migration and resume commands use the configured provider unless `agents.runtime
 
 The ledger stores each agent's brief, structured result, errors and usage, but **not** raw model transcripts. That private text and gate output are sent only by the live `visualize` server on demand; the snapshot, report and static HTML never contain them.
 
-The browser client in `src/observability/client/` is bundled by `npm run client` into the gitignored `client.generated.ts`; `npm run build`, `npm run typecheck` and `npm test` run it first. `node tests/qualification/demo.ts <directory>` writes a synthetic ledger with retries and repair fan-out, for trying the views without a provider.
+The browser client in `src/observability/client/` is bundled by `npm run client` into the gitignored `client.generated.ts`; `npm run build`, `npm run typecheck`, `npm run dev` and `npm test` run it first. `node tests/qualification/demo.ts <directory>` writes a synthetic ledger with retries and repair fan-out into a new or empty directory, for trying the views without a provider.

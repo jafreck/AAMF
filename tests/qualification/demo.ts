@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { materialize } from '../../src/agents/roles.ts';
@@ -324,8 +324,10 @@ function sourceText(file: string) {
 export async function demo(root: string, options: { scale?: number } = {}) {
   const scale = Math.max(1, Math.floor(options.scale ?? 1));
   const dir = resolve(root);
-  for (const name of ['source', 'target', 'state']) await rm(join(dir, name), { recursive: true, force: true });
-  await mkdir(join(dir, 'source'), { recursive: true });
+  // The demo never deletes anything: it writes only into a new or empty directory.
+  await mkdir(dir, { recursive: true });
+  if ((await readdir(dir)).length) throw new Error(`${dir} is not empty; choose a new or empty directory for the demo`);
+  await mkdir(join(dir, 'source'));
   const spec = schema.parse({
     projectName: 'textkit', guidance: 'Port the textkit toolkit to strict TypeScript. Keep exit codes and wire formats identical.',
     source: { language: 'javascript', path: join(dir, 'source') },

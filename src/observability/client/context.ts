@@ -7,7 +7,7 @@ type Item<K extends keyof Snapshot> = Snapshot[K] extends readonly (infer T)[] ?
 export interface Ctx {
   run: Snapshot;
   live: boolean;
-  // The latest recorded timestamp. Open attempts that nothing owns end here.
+  // The latest recorded timestamp, the right edge of an idle run.
   latest: number;
   // The right edge of a span the live session is still running.
   now: number;
@@ -43,8 +43,21 @@ export function running(c: Ctx, attempt: { ended: number | null; session: string
   return attempt.ended === null && attempt.session === c.run.owner;
 }
 
-export function end(c: Ctx, attempt: { ended: number | null; session: string }) {
-  return attempt.ended ?? (running(c, attempt) ? c.now : c.latest);
+// A running attempt extends to now. An attempt a stopped session left open has no recorded end.
+export function end(c: Ctx, attempt: { ended: number | null; session: string }): number | null {
+  return attempt.ended ?? (running(c, attempt) ? c.now : null);
+}
+
+// Attempts are numbered in order. A later attempt of the same work is a retry;
+// one with a new work id ran because its inputs changed.
+export function ordinals(c: Ctx, ids: readonly number[]) {
+  const seen = new Set<string>();
+  return ids.map((id, i) => {
+    const work = c.attempts.get(id)?.work;
+    const note = i === 0 ? null : work !== undefined && seen.has(work) ? 'retry' : 'new inputs';
+    if (work !== undefined) seen.add(work);
+    return { label: `Attempt ${i + 1}`, note };
+  });
 }
 
 // Wall time from the first start to the last end. A running node extends to now;

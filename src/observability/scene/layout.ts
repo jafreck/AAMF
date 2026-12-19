@@ -5,11 +5,15 @@
 export interface Item { id: string; w: number; h: number }
 export type Edge = readonly [from: string, to: string];
 export interface Point { x: number; y: number }
-export interface Route { from: string; to: string; points: Point[] }
+// One drawn polyline into `to`. Long edges into one target share its lane: the lane
+// carries every such source and ends in the arrowhead, while each later source draws
+// only its entry into the lane, without one.
+export interface Route { from: string[]; to: string; points: Point[]; arrow: boolean }
 export interface Layout {
   // Top-left corner of every item.
   pos: Map<string, Point>;
-  // One polyline per edge, from the source's far edge to the target's near edge.
+  // From each source's far edge to the target's near edge, or to the lane it joins.
+  // Edges implied by a longer path are not drawn.
   routes: Route[];
   width: number;
   height: number;
@@ -95,29 +99,71 @@ function flowRight(items: readonly Item[], edges: readonly Edge[], options: Opti
   const base = level.reduce((least, l) => Math.min(least, l), Infinity);
   if (n) for (let u = 0; u < n; u++) level[u] -= base;
 
-  // Slots are the items followed by one dummy per layer an edge crosses.
+  // Draw the transitive reduction. An edge another path already implies adds a
+  // long route without adding reachability, and costs one slot per layer it
+  // crosses. Every forward edge rises a layer, so a path that implies u → v only
+  // visits layers below v's, and an edge between adjacent layers is never implied.
+  const next: number[][] = items.map(() => []);
+  for (const [u, v] of forward) next[u].push(v);
+  const visit = filled(n, -1);
+  const implied = (stamp: number, u: number, v: number) => {
+    const stack = next[u].filter(w => w !== v && level[w] < level[v]);
+    for (const w of stack) visit[w] = stamp;
+    while (stack.length) {
+      for (const w of next[stack.pop()!]) {
+        if (w === v) return true;
+        if (visit[w] === stamp || level[w] >= level[v]) continue;
+        visit[w] = stamp;
+        stack.push(w);
+      }
+    }
+    return false;
+  };
+  const drawn = forward.filter(([u, v], i) => level[v] - level[u] === 1 || !implied(i, u, v));
+
+  // Slots are the items followed by one dummy per layer that a lane crosses. Long edges
+  // into one target share its lane, which the earliest source draws, and every other
+  // source joins it on the next layer, so slots grow with layers and edges, not their product.
   const layerOf = [...level];
   const width = items.map(i => i.w);
   const height = items.map(i => i.h);
   const up: number[][] = items.map(() => []);
   const down: number[][] = items.map(() => []);
-  const chains: { from: string; to: string; slots: number[] }[] = [];
-  for (const [u, v] of forward) {
-    const chain = [u];
-    for (let l = level[u] + 1; l < level[v]; l++) {
-      const slot = layerOf.push(l) - 1;
+  const connect = (a: number, b: number) => {
+    down[a].push(b);
+    up[b].push(a);
+  };
+  const chains: { from: number[]; to: number; slots: number[]; arrow: boolean }[] = [];
+  const long = new Map<number, number[]>();
+  for (const [u, v] of drawn) {
+    if (level[v] - level[u] > 1) {
+      const into = long.get(v);
+      if (into) into.push(u);
+      else long.set(v, [u]);
+      continue;
+    }
+    connect(u, v);
+    chains.push({ from: [u], to: v, slots: [u, v], arrow: true });
+  }
+  for (const [v, sources] of long) {
+    const origin = sources.reduce((first, u) => level[u] < level[first] ? u : first);
+    const slots = [origin];
+    for (let l = level[origin] + 1; l < level[v]; l++) {
+      slots.push(layerOf.push(l) - 1);
       width.push(0);
       height.push(lane);
       up.push([]);
       down.push([]);
-      chain.push(slot);
     }
-    chain.push(v);
-    for (let i = 1; i < chain.length; i++) {
-      down[chain[i - 1]].push(chain[i]);
-      up[chain[i]].push(chain[i - 1]);
+    slots.push(v);
+    for (let i = 1; i < slots.length; i++) connect(slots[i - 1], slots[i]);
+    chains.push({ from: sources, to: v, slots, arrow: true });
+    for (const u of sources) {
+      if (u === origin) continue;
+      const joint = slots[level[u] + 1 - level[origin]];
+      connect(u, joint);
+      chains.push({ from: [u], to: v, slots: [u, joint], arrow: false });
     }
-    chains.push({ from: items[u].id, to: items[v].id, slots: chain });
   }
   const total = layerOf.length;
   const depth = n ? level.reduce((most, l) => Math.max(most, l), 0) + 1 : 0;
@@ -233,8 +279,8 @@ function flowRight(items: readonly Item[], edges: readonly Edge[], options: Opti
   items.forEach((item, i) => {
     pos.set(item.id, { x: left[i] + (cell[i] - width[i]) / 2, y: top[i] + shift });
   });
-  const routes = chains.map(({ from, to, slots }) => ({
-    from, to,
+  const routes = chains.map(({ from, to, slots, arrow }) => ({
+    from: from.map(u => items[u].id), to: items[to].id, arrow,
     points: slots.map((s, i) => {
       const y = top[s] + shift + height[s] / 2;
       if (i === 0) return { x: left[s] + (cell[s] + width[s]) / 2, y };

@@ -9,7 +9,7 @@ const identity = z.object({
 });
 
 type Row = Record<string, SQLOutputValue>;
-type AttemptRow = Attempt & { authored: string | null; candidate: string | null; wired: string | null; work: string };
+type AttemptRow = Attempt & { authored: string | null; candidate: string | null; wired: string | null };
 type InvocationRow = Metered & {
   id: string; attempt: number; session: string; role: string; model: string | null; started: number | null; ended: number | null;
   hasError: number; assignment: number;
@@ -35,7 +35,8 @@ function read(db: DatabaseSync) {
     plan: plans[0],
     plans: rows('SELECT id,source,attempt FROM plans ORDER BY attempt'),
     sources: rows('SELECT fingerprint,baseline IS NOT NULL hasBaseline,digest FROM sources ORDER BY fingerprint'),
-    sessions: rows(`SELECT id,started,ended,outcome,error IS NOT NULL hasError FROM sessions ORDER BY rowid`),
+    sessions: rows<{ id: string; started: number; ended: number | null; outcome: string | null; hasError: number }>(
+      `SELECT id,started,ended,outcome,error IS NOT NULL hasError FROM sessions ORDER BY rowid`),
     work: rows(`SELECT id,name,generation,stage,stream,policy,base,expected,plan,scope FROM work ORDER BY rowid`),
     dependencies: rows(`SELECT w.name,d.work,d.stream,d.version,v.name dependency
       FROM dependencies d JOIN work w ON w.id=d.work JOIN decisions v ON v.id=d.version
@@ -73,7 +74,7 @@ function read(db: DatabaseSync) {
       FROM boundaries b LEFT JOIN applicable a USING(acceptance) ORDER BY b.acceptance`),
     members: rows('SELECT boundary,acceptance FROM members ORDER BY boundary,acceptance'),
     invalidations: rows('SELECT generation,boundary,selected,session FROM invalidations ORDER BY generation'),
-    retained: rows('SELECT generation,unit,acceptance FROM retained ORDER BY generation,unit'),
+    retained: rows<{ generation: number; unit: string; acceptance: number }>('SELECT generation,unit,acceptance FROM retained ORDER BY generation,unit'),
     retainedTasks: rows('SELECT * FROM retained_tasks ORDER BY generation,unit,task'),
     exports: rows(`SELECT id,ref,oid,expected,started,ended,error IS NOT NULL hasError FROM exports ORDER BY id`),
     rounds: rows<Round>(`SELECT id,generation,boundary,pass,json_extract(manifest,'$.kind') kind
@@ -88,7 +89,8 @@ function read(db: DatabaseSync) {
       JOIN repair_packages p ON p.assignment=w.assignment ORDER BY w.round,w.ordinal`),
     admissions: rows<Admission>('SELECT attempt,admitted FROM workspace_admissions ORDER BY attempt'),
     limits: rows<Limit>('SELECT session,boundary FROM convergence_limits ORDER BY rowid'),
-    manifest: rows<{ attempt: number; ordinal: number; assignment: number; outcome: string | null }>(`SELECT m.attempt,m.ordinal,m.assignment,p.outcome
+    // The assignment is null until Cadre dispatches the package.
+    manifest: rows<{ attempt: number; ordinal: number; assignment: number | null; outcome: string | null }>(`SELECT m.attempt,m.ordinal,m.assignment,p.outcome
       FROM repair_manifest m LEFT JOIN repair_packages p ON p.assignment=m.assignment ORDER BY m.attempt,m.ordinal`),
   };
 }

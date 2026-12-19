@@ -166,12 +166,14 @@ function start() {
     update();
   }
 
-  const automatic = () => defaultOpen(run.flow);
+  // The automatic open set depends only on the flow, so compute it once per revision.
+  let automatic = { flow: run.flow, open: defaultOpen(run.flow) };
   function isOpen(id: string) {
     if (state.mode === 'unit') return false;
     const override = state.overrides.get(id);
     if (override !== undefined) return override;
-    return state.bulk === 'all' ? true : state.bulk === 'none' ? false : automatic().has(id);
+    if (automatic.flow !== run.flow) automatic = { flow: run.flow, open: defaultOpen(run.flow) };
+    return state.bulk === 'all' ? true : state.bulk === 'none' ? false : automatic.open.has(id);
   }
 
   function subject(id: string | null): Subject | null {
@@ -185,19 +187,15 @@ function start() {
     }
     if (type === 'group') {
       const g = ctx.groups.get(id)!;
-      const ids = g.kind === 'stage'
-        ? run.attempts.filter(a => a.stage === g.stage).map(a => a.id)
-        : run.flow.nodes.filter(n => n.group === id).flatMap(n => n.attempts).sort((a, b) => a - b);
       return { id, kind: 'group', title: g.kind === 'unit' ? `Unit ${g.label}` : `Stage ${g.stage} · ${g.label}`,
-        subtitle: g.caption, state: g.state, outcome: null, attempts: ids, retries: g.retries, findings: g.findings,
+        subtitle: g.caption, state: g.state, outcome: null, attempts: g.attempts, retries: g.retries, findings: g.findings,
         usage: g.usage, started: g.started, ended: g.ended };
     }
     if (type === 'stage') {
       const s = run.flow.stages[Number(id.slice(6))];
       if (!s) return null;
-      const ids = run.attempts.filter(a => a.stage === s.stage).map(a => a.id);
-      return { id, kind: 'stage', title: `Stage ${s.stage} · ${s.label}`, subtitle: plural(s.attempts, 'attempt'), state: s.state, outcome: null,
-        attempts: ids, retries: s.retries, findings: ids.reduce((sum, a) => sum + (ctx.findings.get(a)?.length ?? 0), 0),
+      return { id, kind: 'stage', title: `Stage ${s.stage} · ${s.label}`, subtitle: plural(s.attempts.length, 'attempt'), state: s.state, outcome: null,
+        attempts: s.attempts, retries: s.retries, findings: s.attempts.reduce((sum, a) => sum + (ctx.findings.get(a)?.length ?? 0), 0),
         usage: s.usage, started: s.started, ended: s.ended };
     }
     return null;
@@ -232,16 +230,19 @@ function start() {
     connection.className = `live ${live ? (running ? 'run' : 'idle') : 'off'}`;
     connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? (running ? ' · running' : ' · idle') : ''}` : state.connection;
     const u = run.usage;
-    const first = Math.min(...run.attempts.map(a => a.started));
+    let first = Infinity;
+    for (const a of run.attempts) first = Math.min(first, a.started);
     const elapsed = run.attempts.length ? (running ? ctx.now : ctx.latest) - first : null;
-    const unsuccessful = run.flow.stages.reduce((sum, s) => sum + s.retries, 0);
+    // Header totals cover every generation; the graph and stage strip show the current one.
+    const retries = run.attempts.length - new Set(run.attempts.map(a => a.work)).size;
+    const scope = run.generation > 1 ? 'all generations' : '';
     const stat = (label: string, value: string, note = '') => h('div', { class: 'tot' }, h('small', {}, label), h('strong', {}, value), note && h('small', {}, note));
     totals.replaceChildren(
       stat('Elapsed', duration(elapsed)),
-      stat('Cost', measured(u.cost, money), coverage(u.calls, u.cost)),
+      stat('Cost', measured(u.cost, money), [coverage(u.calls, u.cost), scope].filter(Boolean).join(' · ')),
       stat('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`, coverage(u.calls, u.input, u.output)),
       stat('Agent calls', String(u.calls)),
-      stat('Attempts', String(run.attempts.length), unsuccessful ? `${unsuccessful} unsuccessful` : ''),
+      stat('Attempts', String(run.attempts.length), [retries ? plural(retries, 'retry', 'retries') : '', scope].filter(Boolean).join(' · ')),
       stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head'),
     );
     strip.replaceChildren(...run.flow.stages.map(s => h('button', {
@@ -253,7 +254,7 @@ function start() {
         else select(`phase:${s.stage}`);
       },
     }, h('i', { class: `sd s-${s.state}` }), h('span', { class: 'sn' }, `${s.stage} ${s.label}`),
-    h('small', {}, [s.attempts ? plural(s.attempts, 'attempt') : null, s.retries ? `↻${s.retries}` : null, s.usage.cost.total === null ? null : money(s.usage.cost.total)].filter(Boolean).join(' · ')))));
+    h('small', {}, [s.attempts.length ? plural(s.attempts.length, 'attempt') : null, s.retries ? `↻${s.retries}` : null, s.usage.cost.total === null ? null : money(s.usage.cost.total)].filter(Boolean).join(' · ')))));
   }
 
   let chipKey = '';
@@ -271,6 +272,7 @@ function start() {
 
   function update() {
     ctx = context(run, live);
+    details.bind(run.id);
     if (state.selected && !kind(state.selected)) state.selected = null;
     header();
     chipBar();

@@ -20,6 +20,17 @@ export interface Look {
 
 interface Box { left: number; top: number; right: number; bottom: number }
 
+function bounds(boxes: readonly Box[]): Box {
+  const out = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
+  for (const b of boxes) {
+    out.left = Math.min(out.left, b.left);
+    out.top = Math.min(out.top, b.top);
+    out.right = Math.max(out.right, b.right);
+    out.bottom = Math.max(out.bottom, b.bottom);
+  }
+  return out;
+}
+
 const maxDots = 8;
 const minZoom = 0.04;
 const maxZoom = 1.6;
@@ -87,11 +98,7 @@ export class Graph {
     this.scene = scene;
     this.ctx = ctx;
     this.look = look;
-    this.boxes = scene.wires.map(w => {
-      const xs = w.points.map(p => p.x);
-      const ys = w.points.map(p => p.y);
-      return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
-    });
+    this.boxes = scene.wires.map(w => bounds(w.points.map(p => ({ left: p.x, top: p.y, right: p.x, bottom: p.y }))));
     this.colors.clear();
     const style = getComputedStyle(this.root);
     for (const name of ['done', 'running', 'failed', 'interrupted', 'ready', 'waiting', 'accent', 'line', 'fg']) {
@@ -112,11 +119,7 @@ export class Graph {
   fit(ids?: readonly string[]) {
     const parts = ids ? this.scene.frames.filter(f => ids.includes(f.group.id)) : this.scene.frames;
     if (!parts.length) return;
-    const left = Math.min(...parts.map(f => f.x));
-    const top = Math.min(...parts.map(f => f.y));
-    const right = Math.max(...parts.map(f => f.x + f.w));
-    const bottom = Math.max(...parts.map(f => f.y + f.h));
-    this.region({ left, top, right, bottom });
+    this.region(bounds(parts.map(f => ({ left: f.x, top: f.y, right: f.x + f.w, bottom: f.y + f.h }))));
   }
 
   center(id: string) {
@@ -210,7 +213,7 @@ export class Graph {
     this.scene.wires.forEach((w, i) => {
       const b = this.boxes[i];
       if (b.left > area.right || b.right < area.left || b.top > area.bottom || b.bottom < area.top) return;
-      const hot = selected !== null && (w.from === selected || w.to === selected);
+      const hot = selected !== null && (w.to === selected || w.from.includes(selected));
       if (lod === 0 && w.inner && !hot) return;
       wires += this.wire(w, hot);
     });
@@ -223,8 +226,8 @@ export class Graph {
   }
 
   private wire(w: Wire, hot: boolean) {
-    const done = this.ctx.nodes.get(w.from)?.state ?? this.ctx.groups.get(w.from)?.state;
-    return `<path class="w${w.inner ? ' in' : ''}${hot ? ' hot' : ''}${done === 'done' ? '' : ' open'}" d="${curve(w.points, w.inner)}" marker-end="url(#arrow)"/>`;
+    const done = w.from.every(id => (this.ctx.nodes.get(id)?.state ?? this.ctx.groups.get(id)?.state) === 'done');
+    return `<path class="w${w.inner ? ' in' : ''}${hot ? ' hot' : ''}${done ? '' : ' open'}" d="${curve(w.points, w.inner)}"${w.arrow ? ' marker-end="url(#arrow)"' : ''}/>`;
   }
 
   private stats(item: { usage: { cost: { total: number | null } }; state: string; started: number | null; ended: number | null }) {
@@ -236,7 +239,7 @@ export class Graph {
     const g = f.group;
     const cls = `f s-${g.state}${f.open ? ' open' : ''}${g.id === this.look.selected ? ' sel' : ''}${this.look.dim(g) ? ' dim' : ''}`;
     const open = `<g class="${cls}" data-k="group" data-id="${esc(g.id)}" transform="translate(${f.x.toFixed(1)} ${f.y.toFixed(1)})">`
-      + `<title>${esc(`${g.label} · ${g.state} · ${g.done}/${g.total} done · ${plural(g.attempts, 'attempt')}, ${plural(g.retries, 'retry', 'retries')}`)}</title>`
+      + `<title>${esc(`${g.label} · ${g.state} · ${g.done}/${g.total} done · ${plural(g.attempts.length, 'attempt')}, ${plural(g.retries, 'retry', 'retries')}`)}</title>`
       + `<rect class="fr" width="${f.w}" height="${f.h}" rx="12"/>`;
     const track = f.w - 28;
     const fill = g.total ? track * g.done / g.total : g.state === 'done' ? track : 0;

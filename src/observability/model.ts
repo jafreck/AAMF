@@ -23,10 +23,11 @@ export interface FlowNode {
   label: string;
   caption: string;
   state: State;
-  // The latest attempt outcome, or a stage-specific result such as edited, no-edit or regressed.
+  // The latest attempt outcome, or a stage-specific result such as edited, no-edit, regressed or retained.
   outcome: string | null;
+  // Attempts of the current generation, plus the earlier attempt behind an applicable acceptance.
   attempts: number[];
-  // Attempts that closed without success.
+  // Attempts that ran work another attempt already ran. A new work id means new inputs, not a retry.
   retries: number;
   // Repair packages Cadre fanned out inside this node's retry attempts.
   fanout: number;
@@ -46,7 +47,7 @@ export interface FlowGroup {
   state: State;
   done: number;
   total: number;
-  attempts: number;
+  attempts: number[];
   retries: number;
   findings: number;
   usage: Usage;
@@ -60,7 +61,7 @@ export interface StageSummary {
   stage: number;
   label: string;
   state: State;
-  attempts: number;
+  attempts: number[];
   retries: number;
   usage: Usage;
   started: number | null;

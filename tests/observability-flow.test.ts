@@ -1,42 +1,48 @@
 import { expect, test } from 'vitest';
-import { flow, usage, type Attempt, type FlowFacts } from '../src/observability/flow.ts';
+import { flow, usage, type Attempt, type FlowFacts, type PlanView } from '../src/observability/flow.ts';
 import type { Flow, FlowNode } from '../src/observability/model.ts';
 
 const owner = 'live';
 
 function attempt(id: number, name: string, stage: number, outcome: string | null, over: Partial<Attempt> = {}): Attempt {
-  return { id, name, stage, generation: 1, stream: 'head', session: owner, started: id * 10, ended: outcome === null ? null : id * 10 + 5, outcome, ...over };
+  return {
+    id, work: name, name, stage, generation: 1, stream: 'head', session: owner, started: id * 10,
+    ended: outcome === null ? null : id * 10 + 5, outcome, ...over,
+  };
 }
 
 function facts(over: Partial<FlowFacts> = {}): FlowFacts {
   return {
-    generation: 1, owner, plan: null, attempts: [], invocations: [], decisions: [], findings: [], manifest: [],
-    rounds: [], shards: [], reviews: [], failures: [], packages: [], admissions: [], limits: [], ...over,
+    generation: 1, owner, plan: null, sessions: [{ id: owner }], attempts: [], invocations: [], decisions: [], findings: [],
+    manifest: [], rounds: [], shards: [], reviews: [], failures: [], packages: [], admissions: [], limits: [], ...over,
   };
 }
 
-const plan = {
+const plan: PlanView = {
   id: 'p',
   units: [
-    { id: 'u', dependsOn: [], mode: 'wide', root: 'src/u', spine: [], tasks: [
+    { id: 'u', dependsOn: [], mode: 'wide', root: 'src/u', spine: [], retained: null, tasks: [
       { id: 'a', dependsOn: [], paths: ['src/u/a.ts', 'src/u/a.test.ts'] },
       { id: 'b', dependsOn: ['a'], paths: ['src/u/b.ts'] },
     ] },
-    { id: 'v', dependsOn: ['u'], mode: 'serial', root: 'src/v', spine: ['src/v/index.ts'], tasks: [{ id: 'c', dependsOn: [], paths: ['src/v/c.ts'] }] },
+    { id: 'v', dependsOn: ['u'], mode: 'serial', root: 'src/v', spine: ['src/v/index.ts'], retained: null,
+      tasks: [{ id: 'c', dependsOn: [], paths: ['src/v/c.ts'] }] },
   ],
 };
-const accepted = (id: number, name: string) => ({ id, name, applicable: 1, plan: 'p' });
+const accepted = (id: number, name: string, attempt = 0, plan: string | null = 'p') => ({ id, name, attempt, applicable: 1, plan });
+const oracle = accepted(5, 'oracle');
 
 function byId(f: Flow) {
   return new Map<string, FlowNode>(f.nodes.map(n => [n.id, n]));
 }
 const edge = (f: Flow, from: string, to: string) => f.links.some(l => l.from === from && l.to === to);
+const group = (f: Flow, id: string) => f.groups.find(g => g.id === id)!;
 
 test('stage 3 shows tasks in dependency order with retries, repair fan-out and prerequisites', () => {
   const f = flow(facts({
     plan,
     attempts: [attempt(1, 'task:a', 3, 'failed'), attempt(2, 'task:a', 3, 'accepted'), attempt(3, 'task:b', 3, null)],
-    decisions: [accepted(1, 'task:a')],
+    decisions: [accepted(1, 'task:a', 2)],
     manifest: [{ attempt: 1 }, { attempt: 1 }],
     findings: [{ attempt: 1 }],
     invocations: [
@@ -58,63 +64,152 @@ test('stage 3 shows tasks in dependency order with retries, repair fan-out and p
   expect(edge(f, 'integrate:u', 'publish:u')).toBe(true);
   expect(edge(f, 'spine:v', 'task:c')).toBe(true);
   expect(f.deps).toContainEqual({ from: 'unit:u', to: 'unit:v' });
-  expect(f.groups.find(g => g.id === 'unit:u')).toMatchObject({ state: 'running', done: 1, total: 4, retries: 1 });
-  expect(f.stages[3]).toMatchObject({ state: 'running', attempts: 3, retries: 1 });
+  expect(group(f, 'unit:u')).toMatchObject({ state: 'running', done: 1, total: 4, retries: 1, attempts: [1, 2, 3] });
+  expect(f.stages[3]).toMatchObject({ state: 'running', attempts: [1, 2, 3], retries: 1 });
+});
+
+test('a retry reruns the same work, while an attempt of new work ran because its inputs changed', () => {
+  const f = flow(facts({
+    plan,
+    attempts: [
+      attempt(1, 'task:a', 3, 'failed', { work: 'w1' }), attempt(2, 'task:a', 3, 'interrupted', { work: 'w2' }),
+      attempt(3, 'task:a', 3, 'accepted', { work: 'w2' }),
+    ],
+    decisions: [accepted(1, 'task:a', 3)],
+  }));
+  expect(byId(f).get('task:a')).toMatchObject({ attempts: [1, 2, 3], retries: 1 });
+});
+
+test('serial units run their tasks as one chain in topological order', () => {
+  const serial: PlanView = { id: 'p', units: [{
+    id: 's', dependsOn: [], mode: 'serial', root: 'src/s', spine: ['src/s/index.ts'], retained: null, tasks: [
+      { id: 'z', dependsOn: ['x'], paths: ['z.ts'] }, { id: 'y', dependsOn: [], paths: ['y.ts'] }, { id: 'x', dependsOn: [], paths: ['x.ts'] },
+    ],
+  }] };
+  const f = flow(facts({ plan: serial }));
+  const stage3 = new Set(f.nodes.filter(n => n.stage === 3).map(n => n.id));
+  expect(f.links.filter(l => stage3.has(l.from)).map(l => `${l.from}>${l.to}`)).toEqual([
+    'spine:s>task:x', 'task:x>task:y', 'task:y>task:z', 'task:z>integrate:s', 'integrate:s>publish:s',
+  ]);
+  expect(byId(f).get('task:y')!.state).toBe('waiting');
 });
 
 test('an open attempt of a dead session is interrupted, and a published unit releases its dependents', () => {
   const dead = flow(facts({ plan, attempts: [attempt(1, 'task:a', 3, null, { session: 'dead' })] }));
   expect(byId(dead).get('task:a')!.state).toBe('interrupted');
-  expect(dead.groups.find(g => g.id === 'unit:u')!.state).toBe('interrupted');
+  expect(group(dead, 'unit:u').state).toBe('interrupted');
 
   const released = flow(facts({ plan, decisions: [accepted(2, 'publish:u'), accepted(3, 'spine:v')] }));
   const nodes = byId(released);
-  expect(released.groups.find(g => g.id === 'unit:u')!.state).toBe('done');
+  expect(group(released, 'unit:u').state).toBe('done');
   expect(nodes.get('task:c')!.state).toBe('ready');
   expect(nodes.get('integrate:v')!.state).toBe('waiting');
 });
 
-test('stage 4 chains each failing check through its repair packages to the next check', () => {
+test('a unit is finished only by its publication', () => {
+  const f = flow(facts({
+    plan,
+    attempts: [attempt(1, 'task:a', 3, 'accepted'), attempt(2, 'task:b', 3, 'accepted'), attempt(3, 'integrate:u', 3, 'accepted')],
+    decisions: [accepted(1, 'task:a', 1), accepted(2, 'task:b', 2), accepted(3, 'integrate:u', 3)],
+  }));
+  expect(byId(f).get('publish:u')!.state).toBe('ready');
+  expect(group(f, 'unit:u').state).toBe('ready');
+});
+
+test('the graph shows the current generation and keeps the earlier attempts behind applicable acceptances', () => {
+  const f = flow(facts({
+    plan, generation: 2,
+    attempts: [
+      attempt(1, 'task:a', 3, 'accepted'), attempt(2, 'task:b', 3, 'failed'), attempt(3, 'oracle', 4, 'failed'),
+      attempt(4, 'task:b', 3, null, { generation: 2 }),
+    ],
+    decisions: [accepted(1, 'task:a', 1)],
+  }));
+  const nodes = byId(f);
+  expect(nodes.get('task:a')).toMatchObject({ state: 'done', attempts: [1] });
+  expect(nodes.get('task:b')).toMatchObject({ state: 'running', attempts: [4], retries: 0 });
+  expect(group(f, 'unit:u').attempts).toEqual([1, 4]);
+  expect(f.stages[3].attempts).toEqual([1, 4]);
+  expect(f.nodes.some(n => n.kind === 'check')).toBe(false);
+  expect(f.stages[4].attempts).toEqual([]);
+});
+
+test('a retained unit replays its earlier acceptance instead of running its spine and tasks', () => {
+  const retained: PlanView = { ...plan, units: plan.units.map(u => u.id === 'v' ? { ...u, retained: 7 } : u) };
+  const f = flow(facts({ plan: retained, generation: 2, decisions: [accepted(2, 'publish:u'), accepted(7, 'integrate:v', 1)] }));
+  const nodes = byId(f);
+  expect(nodes.get('spine:v')).toMatchObject({ state: 'done', outcome: 'retained', acceptance: 7 });
+  expect(nodes.get('task:c')).toMatchObject({ state: 'done', outcome: 'retained', acceptance: 7 });
+  expect(nodes.get('integrate:v')!.state).toBe('done');
+  expect(nodes.get('publish:v')!.state).toBe('ready');
+});
+
+test('stage 4 chains each failing check through its repair packages and ordered admissions to the next check', () => {
   const f = flow(facts({
     plan,
     attempts: [
       attempt(10, 'oracle', 4, 'failed'), attempt(11, 'resolver:1:0', 4, 'resolved'), attempt(12, 'resolver:1:1', 4, 'resolved'),
-      attempt(13, 'progress:1:1', 4, 'failed'), attempt(14, 'oracle', 4, 'accepted'),
+      attempt(13, 'resolver:1:2', 4, 'resolved'), attempt(14, 'progress:1:0', 4, 'accepted'), attempt(15, 'progress:1:2', 4, 'failed'),
+      attempt(16, 'oracle', 4, 'accepted'),
     ],
     rounds: [{ id: 1, generation: 1, boundary: 'oracle', pass: 10, kind: null }],
     failures: [{ round: 1, conclusion: 'repairing' }],
-    packages: [{ round: 1, ordinal: 0, outcome: 'edited' }, { round: 1, ordinal: 1, outcome: 'no-edit' }],
-    admissions: [{ attempt: 13, admitted: 0 }],
-    decisions: [{ id: 5, name: 'oracle', applicable: 1, plan: 'p' }],
+    packages: [
+      { round: 1, ordinal: 0, outcome: 'edited' }, { round: 1, ordinal: 1, outcome: 'no-edit' }, { round: 1, ordinal: 2, outcome: 'edited' },
+    ],
+    admissions: [{ attempt: 14, admitted: 1 }, { attempt: 15, admitted: 0 }],
+    decisions: [oracle],
   }));
   const nodes = byId(f);
   expect(nodes.get('check:10')).toMatchObject({ state: 'done', outcome: 'repairing', label: 'check 1' });
   expect(nodes.get('resolve:1:0')).toMatchObject({ state: 'done', outcome: 'edited' });
   expect(nodes.get('resolve:1:1')).toMatchObject({ state: 'failed', outcome: 'no-edit' });
-  expect(nodes.get('accept:1:1')).toMatchObject({ kind: 'accept', outcome: 'regressed' });
-  expect(nodes.get('check:14')).toMatchObject({ state: 'done', outcome: 'passed' });
-  expect(edge(f, 'check:10', 'resolve:1:0')).toBe(true);
-  expect(edge(f, 'check:10', 'resolve:1:1')).toBe(true);
-  expect(edge(f, 'resolve:1:1', 'accept:1:1')).toBe(true);
-  expect(edge(f, 'resolve:1:0', 'check:14')).toBe(true);
-  expect(edge(f, 'accept:1:1', 'check:14')).toBe(true);
-  expect(f.groups.find(g => g.id === 'stage:4')).toMatchObject({ state: 'done', attempts: 5 });
+  expect(nodes.get('accept:1:0')).toMatchObject({ state: 'done', outcome: 'admitted' });
+  expect(nodes.get('accept:1:2')).toMatchObject({ kind: 'accept', outcome: 'regressed' });
+  expect(nodes.has('accept:1:1')).toBe(false);
+  expect(nodes.get('check:16')).toMatchObject({ state: 'done', outcome: 'passed' });
+  for (const ordinal of [0, 1, 2]) expect(edge(f, 'check:10', `resolve:1:${ordinal}`)).toBe(true);
+  // Admissions run in package order; the next check waits for the whole batch.
+  expect(edge(f, 'resolve:1:0', 'accept:1:0')).toBe(true);
+  expect(edge(f, 'accept:1:0', 'accept:1:2')).toBe(true);
+  expect(edge(f, 'resolve:1:1', 'accept:1:2')).toBe(true);
+  expect(edge(f, 'resolve:1:2', 'accept:1:2')).toBe(true);
+  expect(f.links.filter(l => l.to === 'check:16')).toEqual([{ from: 'accept:1:2', to: 'check:16' }]);
+  expect(group(f, 'stage:4')).toMatchObject({ state: 'done', attempts: [10, 11, 12, 13, 14, 15, 16] });
   expect(f.deps).toContainEqual({ from: 'stage:4', to: 'stage:5' });
 });
 
-test('an exhausted convergence limit fails a stage that has not finished', () => {
+test('stage 4 is not finished until the oracle accepts', () => {
   const f = flow(facts({
     plan,
-    attempts: [attempt(10, 'oracle', 4, 'failed')],
+    attempts: [attempt(10, 'oracle', 4, 'failed'), attempt(11, 'resolver:1:0', 4, 'resolved'), attempt(12, 'progress:1:0', 4, 'accepted')],
     rounds: [{ id: 1, generation: 1, boundary: 'oracle', pass: 10, kind: null }],
-    failures: [{ round: 1, conclusion: 'stalled' }],
-    limits: [{ session: owner, boundary: 'oracle' }],
+    failures: [{ round: 1, conclusion: 'repairing' }],
+    packages: [{ round: 1, ordinal: 0, outcome: 'edited' }],
+    admissions: [{ attempt: 12, admitted: 1 }],
   }));
-  expect(f.groups.find(g => g.id === 'stage:4')).toMatchObject({ state: 'failed', caption: 'exhausted' });
-  expect(byId(f).get('check:10')).toMatchObject({ state: 'failed', outcome: 'stalled' });
+  expect(f.nodes.filter(n => n.stage === 4).every(n => n.state === 'done')).toBe(true);
+  expect(group(f, 'stage:4').state).toBe('ready');
+  expect(f.stages[4].state).toBe('ready');
 });
 
-test('stage 5 fans audit rounds out into shard reviews in a fixed order', () => {
+test('an exhausted convergence limit of the latest session fails a stage that has not finished', () => {
+  const over = {
+    plan,
+    attempts: [attempt(10, 'oracle', 4, 'failed')],
+    rounds: [{ id: 1, generation: 1, boundary: 'oracle' as const, pass: 10, kind: null }],
+    failures: [{ round: 1, conclusion: 'stalled' }],
+  };
+  const f = flow(facts({ ...over, limits: [{ session: owner, boundary: 'oracle' }] }));
+  expect(group(f, 'stage:4')).toMatchObject({ state: 'failed', caption: 'exhausted' });
+  expect(byId(f).get('check:10')).toMatchObject({ state: 'failed', outcome: 'stalled' });
+
+  // A later session starts with a fresh budget.
+  const resumed = flow(facts({ ...over, sessions: [{ id: 'old' }, { id: owner }], limits: [{ session: 'old', boundary: 'oracle' }] }));
+  expect(group(resumed, 'stage:4')).toMatchObject({ state: 'failed', caption: '' });
+});
+
+test('stage 5 fans discovery rounds out into shard reviews ahead of their parity repair', () => {
   const f = flow(facts({
     plan,
     attempts: [
@@ -124,7 +219,7 @@ test('stage 5 fans audit rounds out into shard reviews in a fixed order', () => 
     rounds: [{ id: 2, generation: 1, boundary: 'verified', pass: 1, kind: 'discovery' }],
     shards: [{ round: 2, key: 's1', files: 3, obligations: 1 }, { round: 2, key: 's2', files: 1, obligations: 2 }],
     reviews: [{ round: 2, shard: 's1', findings: 2 }],
-    decisions: [{ id: 5, name: 'oracle', applicable: 1, plan: 'p' }],
+    decisions: [oracle],
   }));
   const nodes = byId(f);
   expect(nodes.get('round:2')).toMatchObject({ kind: 'round', label: 'discovery 1', caption: '2 shards', state: 'running', findings: 2 });
@@ -136,19 +231,48 @@ test('stage 5 fans audit rounds out into shard reviews in a fixed order', () => 
   expect(edge(f, 'shard:2:s1', 'repair:parity:1')).toBe(true);
   expect(edge(f, 'repair:parity:1', 'verified')).toBe(true);
   expect(edge(f, 'verified', 'final:e2e-tester')).toBe(true);
+  expect(edge(f, 'final:e2e-tester', 'final:doc-writer')).toBe(true);
   expect(edge(f, 'final:doc-writer', 'final')).toBe(true);
-  expect(f.groups.find(g => g.id === 'stage:5')!.state).toBe('running');
+  expect(group(f, 'stage:5').state).toBe('running');
+});
+
+test('verdict audits hang off the decision that runs them, and each step waits for the previous acceptance', () => {
+  const f = flow(facts({
+    plan,
+    attempts: [
+      attempt(20, 'discovery:2:s1', 5, 'reviewed'), attempt(22, 'parity:1', 5, 'accepted'), attempt(23, 'verdict:3:s1', 5, 'reviewed'),
+      attempt(24, 'verified', 5, null), attempt(25, 'verdict:4:s1', 5, null),
+    ],
+    rounds: [
+      { id: 2, generation: 1, boundary: 'verified', pass: 1, kind: 'discovery' },
+      { id: 3, generation: 1, boundary: 'verified', pass: 1, kind: 'verdict' },
+      { id: 4, generation: 1, boundary: 'verified', pass: 0, kind: 'verdict' },
+    ],
+    shards: [{ round: 2, key: 's1', files: 1, obligations: 1 }, { round: 3, key: 's1', files: 1, obligations: 1 }, { round: 4, key: 's1', files: 1, obligations: 1 }],
+    reviews: [{ round: 2, shard: 's1', findings: 1 }, { round: 3, shard: 's1', findings: 0 }],
+    decisions: [oracle, accepted(6, 'parity:1', 22)],
+  }));
+  const nodes = byId(f);
+  expect(nodes.get('round:3')).toMatchObject({ label: 'verdict 1', state: 'done' });
+  expect(nodes.get('round:4')).toMatchObject({ label: 'verdict 1', state: 'running' });
+  expect(edge(f, 'repair:parity:1', 'round:3')).toBe(true);
+  expect(edge(f, 'shard:3:s1', 'verified')).toBe(false);
+  expect(edge(f, 'repair:parity:1', 'verified')).toBe(true);
+  expect(edge(f, 'verified', 'round:4')).toBe(true);
+  expect(edge(f, 'verified', 'final:e2e-tester')).toBe(true);
+  expect(nodes.get('verified')!.state).toBe('running');
+  expect(nodes.get('final:e2e-tester')!.state).toBe('waiting');
 });
 
 test('before a plan is accepted only the early stages are reported', () => {
   const f = flow(facts({
     attempts: [attempt(1, 'init', 0, 'accepted'), attempt(2, 'plan', 1, null)],
-    decisions: [{ id: 1, name: 'init', applicable: 1, plan: null }],
+    decisions: [accepted(1, 'init', 1, null)],
   }));
   expect(f.groups).toEqual([]);
   expect(f.nodes).toEqual([]);
   expect(f.stages.map(s => s.state)).toEqual(['done', 'running', 'waiting', 'waiting', 'waiting', 'waiting']);
-  expect(f.stages[1]).toMatchObject({ label: 'Plan', attempts: 1 });
+  expect(f.stages[1]).toMatchObject({ label: 'Plan', attempts: [2] });
 });
 
 test('usage keeps partial measurements distinct from zero', () => {

@@ -33,6 +33,7 @@
     "test:cross": "node tests/qualification/cross.ts",
     "test:paired": "npm run build && node tests/qualification/paired.ts",
     "test:providers": "node tests/qualification/providers.ts",
+    "predev": "npm run client",
     "dev": "node src/index.ts"
   },
   "dependencies": {

@@ -1,6 +1,6 @@
 import type { FlowGroup, FlowNode } from '../model.ts';
 import { duration, money, tone, type Tone } from '../scene/format.ts';
-import { end, running, type Ctx } from './context.ts';
+import { end, ordinals, running, type Ctx } from './context.ts';
 import type { Look } from './graph.ts';
 import { clip, h } from './dom.ts';
 
@@ -8,7 +8,8 @@ export interface TimelineHost {
   pick(id: string, kind: 'node' | 'group' | 'stage'): void;
 }
 
-interface Span { from: number; to: number; tone: Tone; attempt: number; outcome: string }
+// `open` marks a span whose end was never recorded; it is drawn to its last known time with a dashed tail.
+interface Span { from: number; to: number; open: boolean; tone: Tone; attempt: number; outcome: string; ordinal: string }
 interface Row {
   id: string;
   kind: 'node' | 'group' | 'stage';
@@ -22,6 +23,7 @@ interface Row {
 const rowHeight = 24;
 const axisHeight = 30;
 const gutter = 250;
+const tail = 18;
 const steps = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400].map(s => s * 1000);
 
 export class Timeline {
@@ -107,23 +109,42 @@ export class Timeline {
   }
 
   private build(c: Ctx): Row[] {
-    const spans = (ids: readonly number[]): Span[] => ids.flatMap(id => {
-      const a = c.attempts.get(id);
-      if (!a) return [];
-      const outcome = a.outcome ?? (running(c, a) ? 'running' : 'interrupted');
-      return [{ from: a.started, to: Math.max(end(c, a), a.started), tone: tone(a.outcome ?? (running(c, a) ? null : 'interrupted')), attempt: id, outcome }];
-    });
+    const spans = (ids: readonly number[]): Span[] => {
+      const labels = ordinals(c, ids);
+      return ids.flatMap((id, i) => {
+        const a = c.attempts.get(id);
+        if (!a) return [];
+        const outcome = a.outcome ?? (running(c, a) ? 'running' : 'interrupted');
+        const to = end(c, a);
+        return [{ from: a.started, to: to === null ? a.started : Math.max(to, a.started), open: to === null,
+          tone: tone(a.outcome ?? (running(c, a) ? null : 'interrupted')), attempt: id, outcome,
+          ordinal: labels[i].note ? `${labels[i].label} (${labels[i].note})` : labels[i].label }];
+      });
+    };
+    // A group spans its attempts. An attempt with no recorded end contributes its start.
+    const extent = (g: FlowGroup): Span[] => {
+      if (g.started === null) return [];
+      let to = g.started;
+      let open = false;
+      for (const id of g.attempts) {
+        const a = c.attempts.get(id);
+        if (!a) continue;
+        const last = end(c, a);
+        if (last === null) open = true;
+        to = Math.max(to, last ?? a.started);
+      }
+      const state = g.state === 'done' ? 'accepted' : g.state === 'failed' ? 'failed' : g.state === 'running' ? null : 'interrupted';
+      return [{ from: g.started, to, open: open && g.state !== 'running', tone: tone(state), attempt: 0, outcome: g.state, ordinal: '' }];
+    };
     const rows: Row[] = [];
-    for (const stage of c.run.flow.stages.filter(s => s.stage < 3 && s.attempts > 0)) {
-      const ids = c.run.attempts.filter(a => a.stage === stage.stage).map(a => a.id);
+    for (const stage of c.run.flow.stages.filter(s => s.stage < 3 && s.attempts.length)) {
       rows.push({ id: `phase:${stage.stage}`, kind: 'stage', label: `${stage.stage} · ${stage.label}`, note: this.note(stage.usage.cost.total, stage.started, stage.ended, c, stage.state),
-        state: stage.state, spans: spans(ids), item: null });
+        state: stage.state, spans: spans(stage.attempts), item: null });
     }
     const members = Map.groupBy(c.run.flow.nodes, n => n.group);
     const groups = [...c.run.flow.groups].sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity));
     for (const g of groups) {
-      const span = g.started === null ? [] : [{ from: g.started, to: g.ended ?? (g.state === 'running' ? c.now : c.latest), tone: tone(g.state === 'done' ? 'accepted' : g.state === 'failed' ? 'failed' : g.state === 'running' ? null : 'interrupted'), attempt: 0, outcome: g.state } satisfies Span];
-      rows.push({ id: g.id, kind: 'group', label: g.label, note: `${g.done}/${g.total}`, state: g.state, spans: span, item: g });
+      rows.push({ id: g.id, kind: 'group', label: g.label, note: `${g.done}/${g.total}`, state: g.state, spans: extent(g), item: g });
       if (this.collapsed.has(g.id)) continue;
       const nodes = [...members.get(g.id) ?? []].filter(n => n.attempts.length)
         .sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity));
@@ -212,7 +233,7 @@ export class Timeline {
     if (!row) return null;
     const t = this.t0 + (event.offsetX - gutter) / this.k;
     const slack = 3 / this.k;
-    const span = event.offsetX < gutter ? undefined : row.spans.findLast(s => t >= s.from - slack && t <= s.to + slack);
+    const span = event.offsetX < gutter ? undefined : row.spans.findLast(s => t >= s.from - slack && t <= s.to + slack + (s.open ? tail / this.k : 0));
     return { row, span, x: event.offsetX };
   }
 
@@ -237,8 +258,7 @@ export class Timeline {
     const lines = [hit.row.label, [hit.row.state, hit.row.note].filter(Boolean).join(' · ')];
     if (hit.span && hit.span.attempt) {
       const a = this.ctx.attempts.get(hit.span.attempt);
-      const index = hit.row.spans.indexOf(hit.span);
-      lines.push(`${index === 0 ? 'Attempt 1' : `Retry ${index}`} · #${hit.span.attempt} · ${hit.span.outcome} · ${duration(hit.span.to - hit.span.from)}`);
+      lines.push(`${hit.span.ordinal} · #${hit.span.attempt} · ${hit.span.outcome} · ${hit.span.open ? 'end not recorded' : duration(hit.span.to - hit.span.from)}`);
       if (a) lines.push(`${a.name} · ${a.session.slice(0, 8)}`);
     }
     this.tip.replaceChildren(...lines.filter(Boolean).map((text, i) => h(i === 0 ? 'strong' : 'div', {}, text)));
@@ -303,6 +323,16 @@ export class Timeline {
         if (x2 < gutter || x1 > plotRight) continue;
         const w = Math.max(2, x2 - x1);
         g.fillStyle = this.fill(s.tone);
+        if (s.open) {
+          g.strokeStyle = this.fill(s.tone);
+          g.lineWidth = 1.5;
+          g.setLineDash([2, 3]);
+          g.beginPath();
+          g.moveTo(x1 + w, y + rowHeight / 2);
+          g.lineTo(Math.min(plotRight, x1 + w + tail), y + rowHeight / 2);
+          g.stroke();
+          g.setLineDash([]);
+        }
         if (row.kind === 'group') {
           g.globalAlpha = (dim ? 0.28 : 1) * 0.5;
           g.fillRect(x1, y + 9, w, 6);

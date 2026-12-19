@@ -53,7 +53,12 @@ export async function serve(file: string, port: number): Promise<Server> {
       return response.writeHead(403).end();
     }
     if (request.method !== 'GET') return response.writeHead(405, { Allow: 'GET' }).end();
-    const url = new URL(request.url ?? '/', 'http://localhost');
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', 'http://localhost');
+    } catch {
+      return response.writeHead(400).end();
+    }
     const path = url.pathname;
     if (path === '/api/attempts') {
       // Private attempt text: only the live loopback server serves it, on demand.

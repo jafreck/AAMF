@@ -25,7 +25,8 @@ test('layout places layers left to right in dependency order without overlap', (
     expect(box.x + box.w).toBeLessThanOrEqual(result.width);
     expect(box.y + box.h).toBeLessThanOrEqual(result.height);
   }
-  expect(result.routes.map(r => `${r.from}>${r.to}`).sort()).toEqual(edges.map(([from, to]) => `${from}>${to}`).sort());
+  expect(result.routes.map(r => `${r.from.join()}>${r.to}`).sort()).toEqual(edges.map(([from, to]) => `${from}>${to}`).sort());
+  expect(result.routes.every(r => r.arrow && r.from.length === 1)).toBe(true);
   expect(layout(items, edges)).toEqual(result);
 });
 
@@ -64,6 +65,36 @@ test('layout handles thousands of nodes without overlap', () => {
   }
 });
 
+test('layout draws only the edges that no longer path implies, so dense dependencies stay fast', () => {
+  const items = [item('root'), ...Array.from({ length: 1000 }, (_, i) => item(`n${i}`))];
+  const edges = items.slice(1).flatMap((it, i) => [['root', it.id] as const, ...(i ? [[`n${i - 1}`, it.id] as const] : [])]);
+  const start = performance.now();
+  const result = layout(items, edges);
+  expect(performance.now() - start).toBeLessThan(2000);
+  expect(result.routes.map(r => `${r.from.join()}>${r.to}`).sort()).toEqual(edges.filter(([from, to]) => from !== 'root' || to === 'n0')
+    .map(([from, to]) => `${from}>${to}`).sort());
+});
+
+test('long edges into one target share a lane, so a wide fan-in stays linear', () => {
+  const depth = 60;
+  const chain = Array.from({ length: depth }, (_, i) => item(`c${i}`));
+  const leaves = Array.from({ length: 2000 }, (_, i) => item(`l${i}`));
+  const edges = [
+    ...chain.map((c, i) => [i ? `c${i - 1}` : 'root', c.id] as const), [`c${depth - 1}`, 'sink'] as const,
+    ...leaves.flatMap(l => [['root', l.id] as const, [l.id, 'sink'] as const]),
+  ];
+  const start = performance.now();
+  const result = layout([item('root'), ...chain, ...leaves, item('sink')], edges);
+  expect(performance.now() - start).toBeLessThan(2000);
+  const into = result.routes.filter(r => r.to === 'sink');
+  expect(into.filter(r => r.arrow).map(r => r.from.length).sort((a, b) => a - b)).toEqual([1, 2000]);
+  expect(into.filter(r => !r.arrow)).toHaveLength(1999);
+  expect(into.filter(r => !r.arrow).every(r => r.points.length === 2)).toBe(true);
+  expect(result.routes.reduce((n, r) => n + r.points.length, 0)).toBeLessThan(4 * edges.length);
+  const carried = new Set(result.routes.flatMap(r => r.from.map(from => `${from}>${r.to}`)));
+  expect(edges.every(([from, to]) => carried.has(`${from}>${to}`))).toBe(true);
+});
+
 const usage: Usage = {
   calls: 0, input: { total: null, samples: 0 }, output: { total: null, samples: 0 },
   cacheRead: { total: null, samples: 0 }, cacheWrite: { total: null, samples: 0 }, cost: { total: null, samples: 0 },
@@ -73,7 +104,7 @@ const node = (id: string, group: string, state: State = 'done'): FlowNode => ({
   usage, started: null, ended: null, acceptance: null,
 });
 const group = (id: string, state: State = 'done'): FlowGroup => ({
-  id, kind: 'unit', stage: 3, label: id, caption: '', state, done: 0, total: 0, attempts: 0, retries: 0, findings: 0,
+  id, kind: 'unit', stage: 3, label: id, caption: '', state, done: 0, total: 0, attempts: [], retries: 0, findings: 0,
   usage, started: null, ended: null,
 });
 
@@ -99,8 +130,8 @@ test('the scene frames every group, places open nodes inside their frame, and wi
     expect(p.x + p.w).toBeLessThanOrEqual(frame.x + frame.w);
     expect(p.y + p.h).toBeLessThanOrEqual(frame.y + frame.h);
   }
-  expect(built.wires.filter(w => w.inner).map(w => `${w.from}>${w.to}`)).toEqual(['a>b']);
-  expect(built.wires.filter(w => !w.inner).map(w => `${w.from}>${w.to}`).sort()).toEqual(['unit:u>unit:v', 'unit:v>stage:4']);
+  expect(built.wires.filter(w => w.inner).map(w => `${w.from.join()}>${w.to}`)).toEqual(['a>b']);
+  expect(built.wires.filter(w => !w.inner).map(w => `${w.from.join()}>${w.to}`).sort()).toEqual(['unit:u>unit:v', 'unit:v>stage:4']);
   const closed = scene(flow, new Set());
   expect(closed.nodes).toEqual([]);
   expect(closed.frames.every(f => f.w === size.card.w && f.h === size.card.h)).toBe(true);
