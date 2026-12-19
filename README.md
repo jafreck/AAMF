@@ -181,6 +181,20 @@ Preserve the original inputs. Source selection, asset bytes, target identity, ca
 
 Verification binds literal executables and external script contents. For `python -m` commands the selected interpreter also resolves the installed module in a confined probe; changing the module bytes invalidates the proof. Use a literal interpreter path for a virtual environment. Keep target-local scripts and dependency locks in the target tree. Put shell logic with dynamic command selection into an explicitly versioned verifier and declare its inputs; AAMF cannot infer arbitrary tools launched inside that verifier.
 
+### Watch a run
+
+`aamf visualize --port 4817` serves a read-only view of the ledger on `127.0.0.1` and updates every second, including while a writer is running. `aamf report --html > run.html` writes a static snapshot, and `aamf report` writes Markdown.
+
+* **Graph.** Stages 3, 4 and 5 are drawn from the ledger. **Units** shows one card per unit and stage group; double-click a card to switch to **Tasks** with that group open, and double-click a group there to open or close it. A flow of more than 600 tasks starts with every group closed except those running, failed or interrupted; **Expand all** and **Collapse all** override this. Wheel zooms, drag pans, and the minimap jumps.
+* **Fan-out and retries.** Stage 4 repairs are drawn as check → resolve → admit chains. A node with `↻n` was retried; `⑂n` counts its repair packages. Select a node and open **Attempts** for each try, its outcome and its feedback. The ledger does not record how many repair packages ran in parallel, so the graph does not show it.
+* **Timeline.** Every attempt on a shared wall-clock axis, with retries as red then green bars.
+* **Inspector.** Click any node, group or stage. **Overview** shows the current state and totals, **Attempts** each try with its outcome and feedback, **Agents** each call's brief, result, usage and error, and **Checks** each gate's build, lint and test output and exit code.
+* **Cost and timing.** Totals are summed only from calls that reported usage, and the page says how many reported. A missing value shows `—`, never zero.
+
+The ledger stores each agent's brief and structured result, errors and usage, but **not** raw model transcripts. That private text, and gate output, is sent only by the live `visualize` server on demand. The snapshot, the report and the static HTML never contain it, and say so.
+
+To try the views without a provider, run `node tests/qualification/demo.ts /tmp/demo`. It writes a synthetic ledger with retries and repair fan-out and prints the path of its `run.db`.
+
 ### Deliver without losing another writer's work
 
 `aamf export safe:final --ref refs/heads/migrated` publishes a local branch. Sources include `head` (current integration, possibly unverified), `safe:<name>` and `unit:<id>[@vN]`. Use a fully qualified branch or tag, not a checked-out branch, symbolic alias or internal pin. Export does not push to a remote.
@@ -207,7 +221,7 @@ By default the expected destination is the value observed at request creation, *
 
 ## Validate a build
 
-From the repository root run `npm run lint`, `npm run build` and `npm test`. Use `npm run test:coverage` for coverage, `npm run test:native` for native Git and recovery, `npm run test:replay` for controlled agent execution, `npm run test:quality` for migration and verification, `npm run test:scale` for scale fixtures and `npm run test:package` for the packaged CLI. [Migration](tests/migration.test.ts) and [recovery](tests/recovery.test.ts) tests exercise controlled scenarios, not live model quality.
+From the repository root run `npm run lint`, `npm run build` and `npm test`. The visualizer's browser client is bundled from `src/observability/client/` into the gitignored `client.generated.ts` by `npm run client`; `build`, `typecheck` and the test run do this first. Use `npm run test:coverage` for coverage, `npm run test:native` for native Git and recovery, `npm run test:replay` for controlled agent execution, `npm run test:quality` for migration and verification, `npm run test:scale` for scale fixtures and `npm run test:package` for the packaged CLI. [Migration](tests/migration.test.ts) and [recovery](tests/recovery.test.ts) tests exercise controlled scenarios, not live model quality.
 
 `npm run test:cross` exercises the [packaged TypeScript-to-C migration](tests/qualification/cross.ts) with a local fixture agent. Install CMake 3.21+, CTest with JUnit output and `cc`. Only the TypeScript source needs SCIP. The test checks the oracle, clones the export and confirms independent C checks reject a faulty implementation. It waives unavailable C analysis for `stub`, `ffi` and `lint-suppression` **only for this synthetic fixture**.
 

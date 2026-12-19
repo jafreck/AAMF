@@ -3,6 +3,7 @@ import { existsSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { Script } from 'node:vm';
 import { expect, test } from 'vitest';
+import { details } from '../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../src/observability/index.ts';
 import { claim, finish, open, write } from '../src/state/schema.ts';
 
@@ -137,6 +138,57 @@ test('loopback server rejects writes and streams complete revisions on commit', 
     finish(writer, 'completed');
     expect(await next()).toMatchObject({ revision: inspect(file).revision, owner: null });
     await reader.cancel();
+  } finally {
+    await server[Symbol.asyncDispose]();
+  }
+});
+
+test('attempt detail is bounded private text served only on demand by the live server', async ({ onTestFinished }) => {
+  const { file, writer } = fixture(onTestFinished);
+  write(writer, db => {
+    db.exec(`
+      INSERT INTO objects VALUES('main','tree'),('feature','pure'),('wired','actual');
+      INSERT INTO work VALUES('w',1,4,'oracle','head',NULL,NULL,NULL,'workspace','[]','profile');
+      INSERT INTO attempts SELECT 1,'w',owner,1,2,'failed','FEEDBACK',NULL FROM run;
+      INSERT INTO assignments VALUES(1,1,'resolver','tree','{"task":"BRIEF","context":"HIDDEN"}','{"status":"failed"}');
+      INSERT INTO invocations(id,assignment,started,ended,model,prefix,prompt,input,output,cost,error,metadata,usage)
+        VALUES('a',1,1,2,'model','p','q',1,2,0.1,'BOOM','{"retries":2}','{"turns":3}');
+      INSERT INTO candidates(attempt,oid,wired) VALUES(1,'feature','wired');
+      INSERT INTO verifications(id,attempt,kind,subject,actual,started,ended,profile)
+        VALUES(1,1,'oracle','pure','actual',1,2,'profile');
+      INSERT INTO findings(id,attempt,code,message,paths,obligations,severity) VALUES(1,1,'bad','MESSAGE','["a.ts"]','[]','high');
+    `);
+    db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
+      .run('x'.repeat(40_000));
+  });
+  const [detail] = details(file, [1]);
+  expect(detail.feedback).toBe('FEEDBACK');
+  expect(detail.assignments[0]).toMatchObject({ role: 'resolver', input: { task: 'BRIEF' }, result: { status: 'failed' },
+    invocations: [{ id: 'a', error: 'BOOM', metadata: { retries: 2 }, usage: { turns: 3 } }] });
+  expect(JSON.stringify(detail.assignments[0].input)).not.toContain('HIDDEN');
+  expect(detail.gates[0]).toMatchObject({ name: 'test', passed: false, exitCode: 1 });
+  expect(detail.gates[0].diagnostics).toMatch(/\n… 7232 more characters$/);
+  expect(detail.findings[0]).toMatchObject({ code: 'bad', message: 'MESSAGE', severity: 'high', paths: ['a.ts'] });
+  expect(details(file, [])).toEqual([]);
+  expect(details(file, [99])).toEqual([]);
+
+  const server = await serve(file, 0);
+  try {
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}`;
+    const served = await fetch(`${url}/api/attempts?ids=1`);
+    expect(served.status).toBe(200);
+    expect(await served.json()).toMatchObject([{ id: 1, feedback: 'FEEDBACK' }]);
+    const tooMany = Array.from({ length: 65 }, (_, i) => i + 1).join(',');
+    for (const query of ['', '?ids=', '?ids=abc', '?ids=1,,2', '?ids=1;2', '?ids=-1', `?ids=${tooMany}`]) {
+      expect((await fetch(`${url}/api/attempts${query}`)).status, query).toBe(400);
+    }
+    expect((await fetch(`${url}/api/attempts?ids=1`, { headers: { Origin: 'https://example.org' } })).status).toBe(403);
+    expect((await fetch(`${url}/api/attempts?ids=1`, { method: 'POST' })).status).toBe(405);
+    expect((await fetch(`${url}/api/snapshot?ids=1`)).status).toBe(404);
+    for (const path of ['/api/snapshot', '/report.md', '/']) {
+      expect(await (await fetch(url + path)).text(), path).not.toMatch(/FEEDBACK|BRIEF|BOOM|MESSAGE|xxxx/);
+    }
   } finally {
     await server[Symbol.asyncDispose]();
   }

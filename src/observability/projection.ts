@@ -1,15 +1,25 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { z } from 'zod';
 import { proposal } from '../contracts.ts';
 import { open } from '../state/schema.ts';
+import { flow, usage, type Admission, type Attempt, type Failure, type Limit, type Metered, type Package, type Review, type Round, type Shard } from './flow.ts';
 
 const identity = z.object({
   id: z.string(), generation: z.number(), revision: z.number(), owner: z.string().nullable(),
 });
 
+type Row = Record<string, SQLOutputValue>;
+type AttemptRow = Attempt & { authored: string | null; candidate: string | null; wired: string | null; work: string };
+type InvocationRow = Metered & {
+  id: string; attempt: number; session: string; role: string; model: string | null; started: number | null; ended: number | null;
+  hasError: number; assignment: number;
+};
+type AssignmentRow = { id: number; attempt: number; role: string; target: string | null; status: string | null };
+type GateRow = { attempt: number; verification: number; name: string; passed: number; durationMs: number | null };
+
 function read(db: DatabaseSync) {
   const run = identity.parse(db.prepare('SELECT id,generation,revision,owner FROM run').get());
-  const rows = (sql: string) => db.prepare(sql).all();
+  const rows = <T = Row>(sql: string) => db.prepare(sql).all() as T[];
   const plans = rows(`SELECT p.id,p.source,p.attempt,c.id acceptance,p.definition
     FROM plans p JOIN current c ON c.attempt=p.attempt`);
   if (plans.length > 1) throw new Error('Multiple applicable plans');
@@ -31,26 +41,26 @@ function read(db: DatabaseSync) {
       FROM dependencies d JOIN work w ON w.id=d.work JOIN decisions v ON v.id=d.version
       ORDER BY w.rowid,d.stream`),
     compositions: rows('SELECT * FROM composition_inputs ORDER BY work,ordinal'),
-    attempts: rows(`SELECT a.id,w.name,w.stage,w.generation,a.session,a.started,a.ended,a.outcome,
+    attempts: rows<AttemptRow>(`SELECT a.id,w.name,w.stage,w.generation,w.stream,a.session,a.started,a.ended,a.outcome,
       a.authored,c.oid candidate,c.wired,a.work FROM attempts a JOIN work w ON a.work=w.id
       LEFT JOIN candidates c ON c.attempt=a.id ORDER BY a.id`),
     objects: rows('SELECT oid,tree FROM objects ORDER BY rowid'),
-    assignments: rows(`SELECT id,attempt,role,target,json_extract(result,'$.status') status
+    assignments: rows<AssignmentRow>(`SELECT id,attempt,role,target,json_extract(result,'$.status') status
       FROM assignments ORDER BY id`),
-    invocations: rows(`SELECT i.id,a.attempt,t.session,a.role,i.model,i.started,i.ended,i.error IS NOT NULL hasError,
+    invocations: rows<InvocationRow>(`SELECT i.id,a.attempt,t.session,a.role,i.model,i.started,i.ended,i.error IS NOT NULL hasError,
       i.input,i.output,i.cacheRead,i.cacheWrite,i.cost,i.assignment
       FROM invocations i JOIN assignments a ON a.id=i.assignment JOIN attempts t ON t.id=a.attempt
       ORDER BY i.rowid`),
     verifications: rows(`SELECT id,attempt,kind,subject,actual,started,ended,audit FROM verifications ORDER BY id`),
-    gates: rows(`SELECT v.attempt,g.verification,g.name,g.passed,g.duration durationMs
+    gates: rows<GateRow>(`SELECT v.attempt,g.verification,g.name,g.passed,g.duration durationMs
       FROM gates g JOIN verifications v ON v.id=g.verification ORDER BY g.verification,g.name`),
-    findings: rows(`SELECT id,attempt,code,paths,obligations FROM findings ORDER BY id`),
+    findings: rows<{ id: number; attempt: number; code: string }>(`SELECT id,attempt,code,paths,obligations FROM findings ORDER BY id`),
     repairs: rows(`SELECT p.finding,w.name,w.generation,p.acceptance,a.acceptance IS NOT NULL applicable,p.work
       FROM packages p JOIN work w ON w.id=p.work LEFT JOIN applicable a USING(acceptance)
       ORDER BY p.finding,w.rowid,p.acceptance`),
     packages: rows('SELECT * FROM package_history ORDER BY assignment,finding'),
     confirmations: rows('SELECT * FROM confirmations ORDER BY acceptance,finding'),
-    decisions: rows(`SELECT d.id,d.name,d.attempt,d.disposition,a.acceptance IS NOT NULL applicable,
+    decisions: rows<{ id: number; name: string; attempt: number; applicable: number; plan: string | null }>(`SELECT d.id,d.name,d.attempt,d.disposition,a.acceptance IS NOT NULL applicable,
       d.oid,d.tree,d.decided,d.generation,d.plan,d.work FROM decisions d LEFT JOIN applicable a ON a.acceptance=d.id
       ORDER BY d.id`),
     effects: rows('SELECT acceptance,stream FROM effects ORDER BY acceptance,stream'),
@@ -66,6 +76,20 @@ function read(db: DatabaseSync) {
     retained: rows('SELECT generation,unit,acceptance FROM retained ORDER BY generation,unit'),
     retainedTasks: rows('SELECT * FROM retained_tasks ORDER BY generation,unit,task'),
     exports: rows(`SELECT id,ref,oid,expected,started,ended,error IS NOT NULL hasError FROM exports ORDER BY id`),
+    rounds: rows<Round>(`SELECT id,generation,boundary,pass,json_extract(manifest,'$.kind') kind
+      FROM convergence_rounds ORDER BY id`),
+    shards: rows<Shard>(`SELECT r.id round,json_extract(s.value,'$.key') key,json_array_length(s.value,'$.files') files,
+      json_array_length(s.value,'$.obligations') obligations FROM convergence_rounds r, json_each(r.manifest,'$.shards') s
+      WHERE r.boundary<>'oracle' ORDER BY r.id,s.key`),
+    reviews: rows<Review>(`SELECT s.round,s.shard,coalesce(json_array_length(json_extract(a.result,'$.findings')),0) findings
+      FROM shard_reviews s JOIN assignments a ON a.id=s.assignment`),
+    failures: rows<Failure>('SELECT round,conclusion FROM workspace_failures ORDER BY round'),
+    resolutions: rows<Package>(`SELECT w.round,w.ordinal,p.outcome FROM workspace_packages w
+      JOIN repair_packages p ON p.assignment=w.assignment ORDER BY w.round,w.ordinal`),
+    admissions: rows<Admission>('SELECT attempt,admitted FROM workspace_admissions ORDER BY attempt'),
+    limits: rows<Limit>('SELECT session,boundary FROM convergence_limits ORDER BY rowid'),
+    manifest: rows<{ attempt: number; ordinal: number; assignment: number; outcome: string | null }>(`SELECT m.attempt,m.ordinal,m.assignment,p.outcome
+      FROM repair_manifest m LEFT JOIN repair_packages p ON p.assignment=m.assignment ORDER BY m.attempt,m.ordinal`),
   };
 }
 
@@ -85,8 +109,8 @@ function graph(facts: Facts) {
   const retained = new Map(facts.retained.filter(r => r.generation === facts.generation).map(r => [r.unit, r.acceptance]));
   return {
     id: String(row.id), source: String(row.source), attempt: Number(row.attempt), acceptance: Number(row.acceptance),
-    units: units.map(({ id, root, dependsOn, mode, tasks }) => ({
-      id, root, dependsOn, mode,
+    units: units.map(({ id, root, dependsOn, mode, spine, tasks }) => ({
+      id, root, dependsOn, mode, spine,
       retained: retained.get(id) ?? null,
       integrated: decisions.get(`integrate:${id}`) ?? null,
       published: streams.get(`unit:${id}`) ?? null,
@@ -97,22 +121,6 @@ function graph(facts: Facts) {
   };
 }
 
-function usage(calls: Facts['invocations']) {
-  const sum = (key: string) => {
-    let total: number | null = null, samples = 0;
-    for (const call of calls) {
-      const value = call[key];
-      if (typeof value === 'number') {
-        total = (total ?? 0) + value;
-        samples++;
-      }
-    }
-    return { total, samples };
-  };
-  return { calls: calls.length, input: sum('input'), output: sum('output'),
-    cacheRead: sum('cacheRead'), cacheWrite: sum('cacheWrite'), cost: sum('cost') };
-}
-
 function project(facts: Facts) {
   const plan = graph(facts);
   const evidence = facts.witnesses.filter(w => w.plan === plan?.id && w.applicable);
@@ -120,7 +128,7 @@ function project(facts: Facts) {
   const atHead = new Set(evidence.filter(w => w.acceptance === facts.head?.id).map(w => w.obligation));
   const assurance = facts.obligations.filter(o => o.plan === plan?.id)
     .map(o => ({ name: o.name, witnessed: witnessed.has(o.name), atHead: atHead.has(o.name) }));
-  const by = (field: string) => Array.from(Map.groupBy(facts.invocations, i => i[field]),
+  const by = (field: 'session' | 'role' | 'model') => Array.from(Map.groupBy(facts.invocations, i => i[field]),
     ([key, calls]) => ({ key, ...usage(calls) }));
   const findings = Map.groupBy(facts.findings, f => f.attempt);
   const resolvers = Map.groupBy(facts.assignments.filter(a => a.role === 'resolver'), a => a.attempt);
@@ -132,6 +140,7 @@ function project(facts: Facts) {
   }));
   return {
     ...facts, plan, assurance, convergence,
+    flow: flow({ ...facts, plan, packages: facts.resolutions }),
     usage: usage(facts.invocations),
     bySession: by('session'), byRole: by('role'), byModel: by('model'),
   };

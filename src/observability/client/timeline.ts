@@ -1,0 +1,393 @@
+import type { FlowGroup, FlowNode } from '../model.ts';
+import { duration, money, tone, type Tone } from '../scene/format.ts';
+import { end, running, type Ctx } from './context.ts';
+import type { Look } from './graph.ts';
+import { clip, h } from './dom.ts';
+
+export interface TimelineHost {
+  pick(id: string, kind: 'node' | 'group' | 'stage'): void;
+}
+
+interface Span { from: number; to: number; tone: Tone; attempt: number; outcome: string }
+interface Row {
+  id: string;
+  kind: 'node' | 'group' | 'stage';
+  label: string;
+  note: string;
+  state: string;
+  spans: Span[];
+  item: FlowNode | FlowGroup | null;
+}
+
+const rowHeight = 24;
+const axisHeight = 30;
+const gutter = 250;
+const steps = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, 43200, 86400].map(s => s * 1000);
+
+export class Timeline {
+  readonly root: HTMLElement;
+  private scroller: HTMLElement;
+  private sizer: HTMLElement;
+  private canvas: HTMLCanvasElement;
+  private tip: HTMLElement;
+  private host: TimelineHost;
+  private ctx!: Ctx;
+  private look: Look = { selected: null, dim: () => false, toggles: false };
+  private rows: Row[] = [];
+  private visible: Row[] = [];
+  private collapsed = new Set<string>();
+  private colors = new Map<string, string>();
+  private t0 = 0;
+  private tMax = 0;
+  private tMin = 0;
+  private k = 1;
+  private fitted = false;
+  private raf = 0;
+
+  constructor(host: TimelineHost) {
+    this.host = host;
+    this.canvas = h('canvas', { class: 'tl-canvas' });
+    this.sizer = h('div', { class: 'tl-sizer' });
+    this.tip = h('div', { class: 'tip', hidden: true });
+    this.scroller = h('div', { class: 'tl-scroll' }, this.sizer, this.canvas);
+    this.root = h('div', { class: 'timeline-view' }, this.scroller, this.tip);
+    this.listen();
+    new ResizeObserver(() => { this.schedule(); }).observe(this.root);
+  }
+
+  show(ctx: Ctx, look: Look) {
+    this.ctx = ctx;
+    this.look = look;
+    this.rows = this.build(ctx);
+    const colors = getComputedStyle(this.root);
+    for (const name of ['done', 'running', 'failed', 'interrupted', 'ready', 'waiting', 'accent', 'line', 'fg', 'muted', 'bg', 'panel', 'panel2']) {
+      this.colors.set(name, colors.getPropertyValue(`--${name}`).trim() || '#888');
+    }
+    let min = Infinity;
+    let max = -Infinity;
+    for (const row of this.rows) for (const s of row.spans) { min = Math.min(min, s.from); max = Math.max(max, s.to); }
+    this.tMin = Number.isFinite(min) ? min : 0;
+    this.tMax = Number.isFinite(max) && max > this.tMin ? max : this.tMin + 1000;
+    if (!this.fitted && this.root.clientWidth) this.fit();
+    this.refilter();
+    this.schedule();
+  }
+
+  reset() {
+    this.fitted = false;
+  }
+
+  fit() {
+    const plot = Math.max(100, this.root.clientWidth - gutter - 16);
+    this.k = plot / (this.tMax - this.tMin);
+    this.t0 = this.tMin;
+    this.fitted = true;
+    this.schedule();
+  }
+
+  zoom(factor: number) {
+    const plot = this.root.clientWidth - gutter;
+    this.zoomAt(gutter + plot / 2, factor);
+  }
+
+  center(id: string) {
+    const index = this.visible.findIndex(r => r.id === id);
+    if (index < 0) return;
+    const y = index * rowHeight;
+    const view = this.scroller.clientHeight - axisHeight;
+    if (y < this.scroller.scrollTop || y + rowHeight > this.scroller.scrollTop + view) {
+      this.scroller.scrollTop = Math.max(0, y - view / 2);
+    }
+    const row = this.visible[index];
+    const span = row.spans.at(0);
+    if (span && this.xOf(span.to) < gutter || span && this.xOf(span.from) > this.root.clientWidth) {
+      this.t0 = span.from - 0.1 * (this.root.clientWidth - gutter) / this.k;
+    }
+    this.schedule();
+  }
+
+  private build(c: Ctx): Row[] {
+    const spans = (ids: readonly number[]): Span[] => ids.flatMap(id => {
+      const a = c.attempts.get(id);
+      if (!a) return [];
+      const outcome = a.outcome ?? (running(c, a) ? 'running' : 'interrupted');
+      return [{ from: a.started, to: Math.max(end(c, a), a.started), tone: tone(a.outcome ?? (running(c, a) ? null : 'interrupted')), attempt: id, outcome }];
+    });
+    const rows: Row[] = [];
+    for (const stage of c.run.flow.stages.filter(s => s.stage < 3 && s.attempts > 0)) {
+      const ids = c.run.attempts.filter(a => a.stage === stage.stage).map(a => a.id);
+      rows.push({ id: `phase:${stage.stage}`, kind: 'stage', label: `${stage.stage} · ${stage.label}`, note: this.note(stage.usage.cost.total, stage.started, stage.ended, c, stage.state),
+        state: stage.state, spans: spans(ids), item: null });
+    }
+    const members = Map.groupBy(c.run.flow.nodes, n => n.group);
+    const groups = [...c.run.flow.groups].sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity));
+    for (const g of groups) {
+      const span = g.started === null ? [] : [{ from: g.started, to: g.ended ?? (g.state === 'running' ? c.now : c.latest), tone: tone(g.state === 'done' ? 'accepted' : g.state === 'failed' ? 'failed' : g.state === 'running' ? null : 'interrupted'), attempt: 0, outcome: g.state } satisfies Span];
+      rows.push({ id: g.id, kind: 'group', label: g.label, note: `${g.done}/${g.total}`, state: g.state, spans: span, item: g });
+      if (this.collapsed.has(g.id)) continue;
+      const nodes = [...members.get(g.id) ?? []].filter(n => n.attempts.length)
+        .sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity));
+      for (const n of nodes) {
+        rows.push({ id: n.id, kind: 'node', label: n.label, note: this.note(n.usage.cost.total, n.started, n.ended, c, n.state),
+          state: n.state, spans: spans(n.attempts), item: n });
+      }
+    }
+    return rows;
+  }
+
+  private note(cost: number | null, started: number | null, ended: number | null, c: Ctx, state: string) {
+    const span = started === null ? null : (ended ?? (state === 'running' ? c.now : null));
+    return [span === null || started === null ? null : duration(span - started), cost === null ? null : money(cost)].filter(Boolean).join(' · ');
+  }
+
+  private refilter() {
+    this.visible = this.rows;
+    this.sizer.style.height = `${this.visible.length * rowHeight + axisHeight}px`;
+  }
+
+  private xOf(t: number) {
+    return gutter + (t - this.t0) * this.k;
+  }
+
+  private schedule() {
+    cancelAnimationFrame(this.raf);
+    this.raf = requestAnimationFrame(() => { this.draw(); });
+  }
+
+  private zoomAt(x: number, factor: number) {
+    const t = this.t0 + (x - gutter) / this.k;
+    const fit = Math.max(100, this.root.clientWidth - gutter - 16) / (this.tMax - this.tMin);
+    this.k = Math.min(fit * 20000, Math.max(fit / 4, this.k * factor));
+    this.t0 = t - (x - gutter) / this.k;
+    this.schedule();
+  }
+
+  private listen() {
+    this.scroller.addEventListener('scroll', () => { this.schedule(); }, { passive: true });
+    this.canvas.addEventListener('wheel', event => {
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        this.zoomAt(event.offsetX, Math.exp(-event.deltaY * 0.01));
+      } else if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+        event.preventDefault();
+        this.t0 += (event.shiftKey ? event.deltaY : event.deltaX) / this.k;
+        this.schedule();
+      }
+    }, { passive: false });
+    let drag: { x: number; t0: number; moved: boolean } | null = null;
+    this.canvas.addEventListener('pointerdown', event => {
+      if (event.offsetX < gutter) return;
+      drag = { x: event.clientX, t0: this.t0, moved: false };
+      this.canvas.setPointerCapture(event.pointerId);
+    });
+    this.canvas.addEventListener('pointermove', event => {
+      if (drag) {
+        const dx = event.clientX - drag.x;
+        if (Math.abs(dx) > 3) drag.moved = true;
+        if (drag.moved) {
+          this.t0 = drag.t0 - dx / this.k;
+          this.canvas.classList.add('panning');
+          this.tip.hidden = true;
+          this.schedule();
+        }
+        return;
+      }
+      this.hover(event);
+    });
+    const finish = (event: PointerEvent) => {
+      const moved = drag?.moved ?? false;
+      drag = null;
+      this.canvas.classList.remove('panning');
+      if (!moved) this.click(event);
+    };
+    this.canvas.addEventListener('pointerup', finish);
+    this.canvas.addEventListener('pointercancel', () => { drag = null; this.canvas.classList.remove('panning'); });
+    this.canvas.addEventListener('pointerleave', () => { this.tip.hidden = true; });
+  }
+
+  private at(event: MouseEvent) {
+    const y = event.offsetY - axisHeight + this.scroller.scrollTop;
+    if (event.offsetY < axisHeight || y < 0) return null;
+    const row = this.visible[Math.floor(y / rowHeight)];
+    if (!row) return null;
+    const t = this.t0 + (event.offsetX - gutter) / this.k;
+    const slack = 3 / this.k;
+    const span = event.offsetX < gutter ? undefined : row.spans.findLast(s => t >= s.from - slack && t <= s.to + slack);
+    return { row, span, x: event.offsetX };
+  }
+
+  private click(event: MouseEvent) {
+    const hit = this.at(event);
+    if (!hit) return;
+    if (hit.row.kind === 'group' && hit.x < 22) {
+      if (this.collapsed.has(hit.row.id)) this.collapsed.delete(hit.row.id);
+      else this.collapsed.add(hit.row.id);
+      this.rows = this.build(this.ctx);
+      this.refilter();
+      this.schedule();
+      return;
+    }
+    this.host.pick(hit.row.id, hit.row.kind);
+  }
+
+  private hover(event: PointerEvent) {
+    const hit = this.at(event);
+    this.canvas.style.cursor = hit ? 'pointer' : 'default';
+    if (!hit) { this.tip.hidden = true; return; }
+    const lines = [hit.row.label, [hit.row.state, hit.row.note].filter(Boolean).join(' · ')];
+    if (hit.span && hit.span.attempt) {
+      const a = this.ctx.attempts.get(hit.span.attempt);
+      const index = hit.row.spans.indexOf(hit.span);
+      lines.push(`${index === 0 ? 'Attempt 1' : `Retry ${index}`} · #${hit.span.attempt} · ${hit.span.outcome} · ${duration(hit.span.to - hit.span.from)}`);
+      if (a) lines.push(`${a.name} · ${a.session.slice(0, 8)}`);
+    }
+    this.tip.replaceChildren(...lines.filter(Boolean).map((text, i) => h(i === 0 ? 'strong' : 'div', {}, text)));
+    this.tip.hidden = false;
+    const box = this.root.getBoundingClientRect();
+    this.tip.style.left = `${Math.min(event.clientX - box.left + 14, box.width - 280)}px`;
+    this.tip.style.top = `${event.clientY - box.top + 16}px`;
+  }
+
+  private color(name: string) {
+    return this.colors.get(name) ?? '#888';
+  }
+
+  private fill(value: Tone) {
+    return this.color({ ok: 'done', bad: 'failed', warn: 'interrupted', run: 'running' }[value]);
+  }
+
+  private draw() {
+    const width = this.scroller.clientWidth;
+    const height = this.scroller.clientHeight;
+    if (!width || !height) return;
+    const ratio = window.devicePixelRatio || 1;
+    if (this.canvas.width !== Math.round(width * ratio) || this.canvas.height !== Math.round(height * ratio)) {
+      this.canvas.width = Math.round(width * ratio);
+      this.canvas.height = Math.round(height * ratio);
+      this.canvas.style.width = `${width}px`;
+      this.canvas.style.height = `${height}px`;
+    }
+    const g = this.canvas.getContext('2d')!;
+    g.setTransform(ratio, 0, 0, ratio, 0, 0);
+    g.clearRect(0, 0, width, height);
+    g.font = '12px system-ui, sans-serif';
+    g.textBaseline = 'middle';
+    const top = this.scroller.scrollTop;
+    const first = Math.max(0, Math.floor(top / rowHeight));
+    const last = Math.min(this.visible.length - 1, Math.ceil((top + height) / rowHeight));
+    const plotRight = width;
+    this.grid(g, height);
+    for (let i = first; i <= last; i++) {
+      const row = this.visible[i];
+      const y = axisHeight + i * rowHeight - top;
+      const dim = row.item !== null && this.look.dim(row.item);
+      g.globalAlpha = dim ? 0.28 : 1;
+      const selected = this.look.selected === row.id;
+      if (row.kind === 'group') {
+        g.fillStyle = this.color('panel2');
+        g.fillRect(0, y, width, rowHeight);
+      } else if (i % 2) {
+        g.fillStyle = this.color('panel');
+        g.globalAlpha = dim ? 0.15 : 0.5;
+        g.fillRect(0, y, width, rowHeight);
+        g.globalAlpha = dim ? 0.28 : 1;
+      }
+      if (selected) {
+        g.strokeStyle = this.color('accent');
+        g.lineWidth = 1.5;
+        g.strokeRect(0.75, y + 0.75, width - 1.5, rowHeight - 1.5);
+      }
+      for (const s of row.spans) {
+        const x1 = Math.max(gutter, this.xOf(s.from));
+        const x2 = Math.min(plotRight, this.xOf(s.to));
+        if (x2 < gutter || x1 > plotRight) continue;
+        const w = Math.max(2, x2 - x1);
+        g.fillStyle = this.fill(s.tone);
+        if (row.kind === 'group') {
+          g.globalAlpha = (dim ? 0.28 : 1) * 0.5;
+          g.fillRect(x1, y + 9, w, 6);
+        } else {
+          g.fillRect(x1, y + 5, w, rowHeight - 10);
+          g.fillStyle = this.color('bg');
+          g.globalAlpha = 0.9;
+          g.fillRect(x2 > x1 + 4 ? x2 - 1 : x1, y + 5, 1, rowHeight - 10);
+        }
+        g.globalAlpha = dim ? 0.28 : 1;
+      }
+      g.save();
+      g.beginPath();
+      g.rect(0, y, gutter - 6, rowHeight);
+      g.clip();
+      g.fillStyle = this.color('bg');
+      g.globalAlpha = 0.92;
+      g.fillRect(0, y, gutter - 6, rowHeight);
+      g.globalAlpha = dim ? 0.28 : 1;
+      if (row.kind === 'group') {
+        g.fillStyle = this.color('muted');
+        g.fillText(this.collapsed.has(row.id) ? '▸' : '▾', 7, y + rowHeight / 2);
+      }
+      g.fillStyle = this.color(row.state === 'done' || row.state === 'running' || row.state === 'failed' || row.state === 'interrupted' || row.state === 'ready' ? row.state : 'waiting');
+      g.beginPath();
+      g.arc(row.kind === 'group' ? 28 : 18, y + rowHeight / 2, 3.5, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = this.color('fg');
+      g.font = `${row.kind === 'group' ? '600 ' : ''}12px system-ui, sans-serif`;
+      const retried = row.kind === 'node' && (row.item as FlowNode).retries > 0 ? ` ↻${(row.item as FlowNode).retries}` : '';
+      g.fillText(clip(row.label + retried, 24), row.kind === 'group' ? 38 : 28, y + rowHeight / 2);
+      g.fillStyle = this.color('muted');
+      g.font = '11px system-ui, sans-serif';
+      g.textAlign = 'right';
+      g.fillText(row.note, gutter - 12, y + rowHeight / 2);
+      g.textAlign = 'left';
+      g.restore();
+      g.globalAlpha = 1;
+    }
+    this.axis(g, width);
+  }
+
+  private ticks() {
+    const target = 90 / this.k;
+    const step = steps.find(s => s >= target) ?? steps.at(-1)!;
+    const result: number[] = [];
+    const from = Math.floor((this.t0 - this.tMin) / step) * step + this.tMin;
+    const to = this.t0 + (this.scroller.clientWidth - gutter) / this.k;
+    for (let t = from; t <= to; t += step) if (this.xOf(t) >= gutter) result.push(t);
+    return result;
+  }
+
+  private grid(g: CanvasRenderingContext2D, height: number) {
+    g.strokeStyle = this.color('line');
+    g.globalAlpha = 0.5;
+    g.lineWidth = 1;
+    g.beginPath();
+    for (const t of this.ticks()) {
+      const x = Math.round(this.xOf(t)) + 0.5;
+      g.moveTo(x, axisHeight);
+      g.lineTo(x, height);
+    }
+    g.stroke();
+    g.globalAlpha = 1;
+  }
+
+  private axis(g: CanvasRenderingContext2D, width: number) {
+    g.fillStyle = this.color('bg');
+    g.fillRect(0, 0, width, axisHeight);
+    g.strokeStyle = this.color('line');
+    g.beginPath();
+    g.moveTo(0, axisHeight - 0.5);
+    g.lineTo(width, axisHeight - 0.5);
+    g.stroke();
+    g.fillStyle = this.color('muted');
+    g.font = '11px system-ui, sans-serif';
+    g.textBaseline = 'middle';
+    g.fillText('Elapsed since the first attempt', 12, axisHeight / 2);
+    for (const t of this.ticks()) {
+      const x = this.xOf(t);
+      g.fillText(`+${duration(t - this.tMin)}`, x + 4, axisHeight / 2);
+      g.beginPath();
+      g.moveTo(Math.round(x) + 0.5, axisHeight - 6);
+      g.lineTo(Math.round(x) + 0.5, axisHeight);
+      g.stroke();
+    }
+  }
+}
