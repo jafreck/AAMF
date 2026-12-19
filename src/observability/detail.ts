@@ -1,9 +1,7 @@
-import { reopen } from '../state/schema.ts';
+import { maxAttemptDetailRows, readAttemptDetails } from '../state/read-model.ts';
 import type { AttemptDetail } from './model.ts';
-import * as query from './queries.ts';
 
 const maxText = 32 * 1024;
-const maxItems = 200;
 const maxDetail = 128 * 1024;
 
 function budget() {
@@ -14,7 +12,7 @@ function budget() {
       left -= keep;
       return keep === value.length ? value : `${value.slice(0, keep)}\n… ${value.length - keep} more characters`;
     }
-    if (Array.isArray(value)) return value.slice(0, maxItems).map(cap);
+    if (Array.isArray(value)) return value.slice(0, maxAttemptDetailRows).map(cap);
     if (value && typeof value === 'object') {
       return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cap(item)]));
     }
@@ -32,26 +30,9 @@ function budget() {
   return { parse, text };
 }
 
-type Row = { [key: string]: string | number | null };
-
 export function details(file: string, ids: readonly number[]): AttemptDetail[] {
   if (!ids.length) return [];
-  const db = reopen(file);
-  let rows: { attempts: Row[]; assignments: Row[]; invocations: Row[]; gates: Row[]; findings: Row[] };
-  try {
-    db.exec('BEGIN');
-    const list = JSON.stringify(ids);
-    const first = (sql: string) => db.prepare(sql).all({ ids: list, limit: maxItems }) as Row[];
-    rows = {
-      attempts: db.prepare(query.attemptFeedback).all({ ids: list }) as Row[],
-      assignments: first(query.attemptAssignments),
-      invocations: first(query.attemptInvocations),
-      gates: first(query.attemptGates),
-      findings: first(query.attemptFindings),
-    };
-  } finally {
-    db.close();
-  }
+  const rows = readAttemptDetails(file, ids);
   const assignments = Map.groupBy(rows.assignments, s => Number(s.attempt));
   const invocations = Map.groupBy(rows.invocations, i => Number(i.assignment));
   const gates = Map.groupBy(rows.gates, g => Number(g.attempt));

@@ -20,7 +20,10 @@ function literal(node: ts.Node): string | undefined {
 
 const sqlStart = /^(?:select\s+.+?\s+from|insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update\s+\S+\s+set|delete\s+from|with\s+(?:recursive\s+)?\w+\s+as(?=\s*\()|(?:create|alter|drop)\s+(?:unique\s+)?(?:table|index|view|trigger))\b/is;
 const identity = /(?:^|\.)(?:project|repo(?:sitory)?|fixture|language|(?:language)?pack\.id|model|provider)(?:Name|Id)?$/i;
-const sqlHomes = [{ scope: 'src/observability/', home: 'src/observability/queries.ts' }];
+const sqlHomes = [
+  { scope: 'src/observability/', home: 'src/state/read-model-queries.ts' },
+  { scope: 'src/state/read-model', home: 'src/state/read-model-queries.ts' },
+];
 
 function sqlConstant(statement: ts.Statement): boolean {
   return ts.isVariableStatement(statement)

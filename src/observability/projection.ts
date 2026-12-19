@@ -1,77 +1,9 @@
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { z } from 'zod';
 import { proposal } from '../contracts.ts';
-import { open, reopen } from '../state/schema.ts';
-import { flow, usage, type Admission, type Attempt, type Failure, type Limit, type Metered, type Package, type Review, type Round, type Shard } from './flow.ts';
-import * as query from './queries.ts';
+import { readChangedLedgerFacts, readLedgerFacts, type LedgerFacts } from '../state/read-model.ts';
+import { flow, usage } from './flow.ts';
 
-const identity = z.object({
-  id: z.string(), generation: z.number(), revision: z.number(), owner: z.string().nullable(),
-});
-
-type Row = Record<string, SQLOutputValue>;
-type AttemptRow = Attempt & { authored: string | null; candidate: string | null; wired: string | null };
-type InvocationRow = Metered & {
-  id: string; attempt: number; session: string; role: string; model: string | null; started: number | null; ended: number | null;
-  hasError: number; assignment: number;
-};
-type AssignmentRow = { id: number; attempt: number; role: string; target: string | null; status: string | null };
-type GateRow = { attempt: number; verification: number; name: string; passed: number; durationMs: number | null };
-
-function read(db: DatabaseSync) {
-  const run = identity.parse(db.prepare(query.run).get());
-  const rows = <T = Row>(sql: string) => db.prepare(sql).all() as T[];
-  const plans = rows(query.applicablePlans);
-  if (plans.length > 1) throw new Error('Multiple applicable plans');
-  const tips = rows(query.tips);
-
-  // Only project structured operator fields. Inputs, free-form results, errors,
-  // diagnostics and finding messages may contain prompts or source excerpts.
-  return {
-    ...run,
-    head: tips.find(t => t.stream === 'head') ?? null,
-    tips,
-    plan: plans[0],
-    plans: rows(query.plans),
-    sources: rows(query.sources),
-    sessions: rows<{ id: string; started: number; ended: number | null; outcome: string | null; interruptedAt: number | null; hasError: number }>(query.sessions),
-    work: rows(query.work),
-    dependencies: rows(query.dependencies),
-    compositions: rows(query.compositions),
-    attempts: rows<AttemptRow>(query.attempts),
-    objects: rows(query.objects),
-    assignments: rows<AssignmentRow>(query.assignments),
-    invocations: rows<InvocationRow>(query.invocations),
-    verifications: rows(query.verifications),
-    gates: rows<GateRow>(query.gates),
-    findings: rows<{ id: number; attempt: number; code: string }>(query.findings),
-    repairs: rows(query.repairs),
-    packages: rows(query.packages),
-    confirmations: rows(query.confirmations),
-    decisions: rows<{ id: number; name: string; attempt: number; applicable: number; plan: string | null }>(query.decisions),
-    effects: rows(query.effects),
-    obligations: rows(query.obligations),
-    witnesses: rows(query.witnesses),
-    boundaries: rows(query.boundaries),
-    members: rows(query.members),
-    invalidations: rows<{ generation: number; session: string; kind: 'adopt' | 'rewind' | 'retry'; boundary: string; acceptance: number; selected: string | null }>(query.invalidations),
-    retained: rows<{ generation: number; unit: string; acceptance: number }>(query.retained),
-    retainedTasks: rows<{ generation: number; unit: string; task: string; acceptance: number }>(query.retainedTasks),
-    exports: rows(query.exports),
-    rounds: rows<Round>(query.rounds),
-    shards: rows<Shard>(query.shards),
-    reviews: rows<Review>(query.reviews),
-    failures: rows<Failure>(query.failures),
-    resolutions: rows<Package>(query.resolutions),
-    admissions: rows<Admission>(query.admissions),
-    limits: rows<Limit>(query.limits),
-    manifest: rows<{ attempt: number; ordinal: number; assignment: number | null; outcome: string | null }>(query.manifest),
-  };
-}
-
-type Facts = ReturnType<typeof read>;
-
-function graph(facts: Facts) {
+function graph(facts: LedgerFacts) {
   const row = facts.plan;
   if (!row) return null;
   let units;
@@ -97,7 +29,7 @@ function graph(facts: Facts) {
   };
 }
 
-function project(facts: Facts) {
+function project(facts: LedgerFacts) {
   const plan = graph(facts);
   const evidence = facts.witnesses.filter(w => w.plan === plan?.id && w.applicable);
   const witnessed = new Set(evidence.map(w => w.obligation));
@@ -122,26 +54,13 @@ function project(facts: Facts) {
   };
 }
 
-function snapshot(db: DatabaseSync, previous?: { id: string; revision: number }) {
-  let facts: Facts;
-  try {
-    db.exec('BEGIN');
-    if (previous && db.prepare(query.unchanged).get(previous.id, previous.revision)) {
-      return null;
-    }
-    facts = read(db);
-  } finally {
-    db.close();
-  }
-  return project(facts);
-}
-
 export function inspect(file: string) {
-  return snapshot(open(file, true))!;
+  return project(readLedgerFacts(file));
 }
 
 export function changed(file: string, previous: { id: string; revision: number }) {
-  return snapshot(reopen(file), previous);
+  const facts = readChangedLedgerFacts(file, previous);
+  return facts ? project(facts) : null;
 }
 
 export type Snapshot = ReturnType<typeof inspect>;

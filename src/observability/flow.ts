@@ -1,21 +1,14 @@
 import { planDag } from '@cadre-dev/framework/flow';
+import type {
+  AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
+  MeteredRecord as Metered, PackageRecord as Package, ReviewRecord as Review, RoundRecord as Round, ShardRecord as Shard,
+} from '../state/read-model.ts';
 import type { Flow, FlowEdge, FlowGroup, FlowNode, Kind, Stage, StageSummary, State, Sum, Usage } from './model.ts';
 
-export type Attempt = {
-  id: number; work: string; name: string; stage: number; generation: number; stream: string; session: string;
-  started: number; ended: number | null; outcome: string | null;
-};
-export type Metered = {
-  attempt: number; input: number | null; output: number | null; cacheRead: number | null;
-  cacheWrite: number | null; cost: number | null;
-};
-export type Round = { id: number; generation: number; boundary: 'oracle' | 'verified' | 'final'; pass: number; kind: string | null };
-export type Shard = { round: number; key: string; files: number; obligations: number };
-export type Review = { round: number; shard: string; findings: number; blockers: number };
-export type Failure = { round: number; conclusion: string | null };
-export type Package = { round: number; ordinal: number; outcome: string | null };
-export type Admission = { attempt: number; admitted: number };
-export type Limit = { session: string; name: string };
+export type {
+  AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
+  MeteredRecord as Metered, PackageRecord as Package, ReviewRecord as Review, RoundRecord as Round, ShardRecord as Shard,
+} from '../state/read-model.ts';
 
 export interface PlanView {
   id: string;

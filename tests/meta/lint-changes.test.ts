@@ -26,11 +26,12 @@ describe('change lint', () => {
     expect(lintChanges('src/state/queries.ts', '', `const tasks = ${long};`)).toHaveLength(1);
   });
 
-  it('keeps every visualizer query in its single query module', () => {
+  it('keeps visualizer SQL behind the state read-model API', () => {
     expect(lintChanges('src/observability/projection.ts', '', "db.prepare('SELECT id FROM run')")).toHaveLength(1);
-    expect(lintChanges('src/observability/queries.ts', '', "export const run = 'SELECT id FROM run';")).toEqual([]);
+    expect(lintChanges('src/state/read-model.ts', '', "db.prepare('SELECT id FROM run')")).toHaveLength(1);
+    expect(lintChanges('src/state/read-model-queries.ts', '', "export const run = 'SELECT id FROM run';")).toEqual([]);
     const mixed = "export const run = 'SELECT id FROM run';\nexport const label = 'run';\nconst read = () => run;";
-    expect(lintChanges('src/observability/queries.ts', '', mixed).map(item => item.line)).toEqual([2, 3]);
+    expect(lintChanges('src/state/read-model-queries.ts', '', mixed).map(item => item.line)).toEqual([2, 3]);
   });
 
   it('rejects literal identity dispatch, not ordinary capability checks', () => {
