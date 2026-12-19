@@ -1,18 +1,13 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Spec } from '../spec.ts';
 import { repository } from './repository.ts';
 
-export async function prepare(spec: Spec) {
-  const directory = resolve(spec.pipeline.stateDir, 'workspaces');
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  if (!(await lstat(directory)).isDirectory()) throw new Error(`Invalid workspace directory: ${directory}`);
-  return directory;
-}
+export const workspaceDirectory = (spec: Spec) => resolve(spec.pipeline.stateDir, 'workspaces');
 
-export async function lock(spec: Spec, clean = true): Promise<() => Promise<void>> {
+export async function lock(spec: Spec): Promise<() => Promise<void>> {
   const locks: DatabaseSync[] = [];
   const release = async () => {
     while (locks.length) locks.pop()!.close();
@@ -40,11 +35,6 @@ export async function lock(spec: Spec, clean = true): Promise<() => Promise<void
     const key = createHash('sha256').update(common).digest('hex');
     // Linked worktrees and aliases share one common object/ref store.
     await acquire(join(basename(common) === '.git' ? dirname(dirname(common)) : dirname(common), `.aamf-${key}.lock`));
-    if (!clean) return release;
-    const directory = await prepare(spec);
-    for (const file of await readdir(directory)) {
-      if (/^git-[a-zA-Z0-9]{6}$/.test(file)) await rm(join(directory, file), { recursive: true, force: true });
-    }
     return release;
   } catch (error) {
     await release();

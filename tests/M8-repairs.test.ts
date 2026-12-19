@@ -46,6 +46,7 @@ async function fixture() {
   onTestFinished(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
   const writer = claim(db, spec);
   const git = await openGit(spec, writer.runId);
+  onTestFinished(() => git[Symbol.asyncDispose]());
   const initial = await git.initial();
   await git.pin(initial);
   const job = begin(writer, { stage: 0, policy: 'init', name: 'init', stream: 'head', dependencies: [], scope: [] });

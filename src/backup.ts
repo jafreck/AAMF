@@ -50,11 +50,11 @@ function retained(db: DatabaseSync, spec: Spec) {
 export async function backup(spec: Spec, destination: string) {
   await bindVerificationEnvironment(spec);
   const root = resolve(destination);
-  const release = await lock(spec, false);
+  const release = await lock(spec);
   try {
     using db = open(join(spec.pipeline.stateDir, 'run.db'), true);
     const binding = retained(db, spec);
-    const git = await openGit(spec, binding.id);
+    await using git = await openGit(spec, binding.id);
     await mkdir(root, { mode: 0o700 });
     try {
       const database = join(root, 'run.db');
@@ -85,7 +85,7 @@ export async function restore(spec: Spec, directory: string) {
   const data = manifest.parse(JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8')));
   const state = resolve(spec.pipeline.stateDir);
   const target = resolve(spec.target.outputPath);
-  const release = await lock(spec, false);
+  const release = await lock(spec);
   try {
     if ((await readdir(state)).some(name => name !== 'run.lock') || (await readdir(target)).length) {
       throw new Error('Restore requires empty state and target roots');
@@ -108,7 +108,7 @@ export async function restore(spec: Spec, directory: string) {
       const repo = await mkdtemp(join(target, '.restore-'));
       try {
         const isolated = { ...spec, target: { ...spec.target, outputPath: repo }, pipeline: { ...spec.pipeline, stateDir: stage } };
-        const git = await openGit(isolated, data.retained.id, data.format);
+        await using git = await openGit(isolated, data.retained.id, data.format);
         await git.unbundle(join(stage, 'git.bundle'), data.retained.pins);
         await rename(join(repo, '.git'), join(target, '.git'));
         await sync(target);

@@ -28,13 +28,13 @@ function repairs(gates: readonly Gate[]) {
   })));
 }
 
-async function check(s: Services, job: Attempt, subject: Revision, scope: 'workspace' | 'cold', signal: AbortSignal) {
+async function check(s: Services, job: Attempt, subject: Revision, cwd: string, scope: 'workspace' | 'cold', signal: AbortSignal) {
   const verification = verifyStart(s.writer, job, scope, subject, subject);
   const { units } = frozen(s.writer.db).plan;
-  const gates = await s.pool.run(0, () => s.git.checkout(subject, cwd => s.verify({
+  const gates = await s.pool.run(0, () => s.verify({
     scope, stage: 4, units, cwd, signal, tree: subject.tree, profile: verificationProfile(s.spec),
     sourceRoot: s.source.root, baseline: s.baseline,
-  })), signal);
+  }), signal);
   verifyEnd(s.writer, verification, gates);
   if (!gates.length) throw new Error(`Missing ${scope} evidence`);
   return { gates, verification };
@@ -50,17 +50,21 @@ async function inspectWorkspace(s: Services, signal: AbortSignal) {
   });
   const key = round(s.writer, 'oracle', base, base, job.attempt, ['workspace', 'cold']);
   recordCandidate(s.writer, job, base, base);
-  for (const scope of ['workspace', 'cold'] as const) {
-    const { gates, verification } = await check(s, job, base, scope, signal);
-    if (gates.every(g => g.passed)) continue;
-    const findings = repairs(gates);
-    const signature = hash(failures(gates));
-    blocked(s.writer, key, verification, signature, !!findings.length);
-    const reason = gates.filter(g => !g.passed).map(g => `${g.name}: ${g.diagnostics}`).join('\n');
-    fail(s.writer, job, reason);
-    if (!findings.length) exhausted(s.writer, 'oracle', `No authorized repair paths: ${reason}`);
-    return;
-  }
+  const passed = await s.git.checkout(base, async cwd => {
+    for (const scope of ['workspace', 'cold'] as const) {
+      const { gates, verification } = await check(s, job, base, cwd, scope, signal);
+      if (gates.every(g => g.passed)) continue;
+      const findings = repairs(gates);
+      const signature = hash(failures(gates));
+      blocked(s.writer, key, verification, signature, !!findings.length);
+      const reason = gates.filter(g => !g.passed).map(g => `${g.name}: ${g.diagnostics}`).join('\n');
+      fail(s.writer, job, reason);
+      if (!findings.length) exhausted(s.writer, 'oracle', `No authorized repair paths: ${reason}`);
+      return false;
+    }
+    return true;
+  });
+  if (!passed) return;
   signal.throwIfAborted();
   accept(s.writer, job, { disposition: 'certify', boundary: 'oracle' });
 }
@@ -133,7 +137,7 @@ async function admitPackage(s: Services, batch: Batch, index: number, scope: str
     stage: 4, name, base, scope, stream: 'head', dependencies: [], plan: frozen(db).id, policy: 'progress',
   });
   recordCandidate(s.writer, job, candidate, candidate);
-  const { gates, verification } = await check(s, job, candidate, batch.scope, signal);
+  const { gates, verification } = await s.git.checkout(candidate, cwd => check(s, job, candidate, cwd, batch.scope, signal));
   const passed = admits(currentChecks(s.writer, batch, base), gates);
   admission(s.writer, batch, index, job.attempt, verification, passed);
   if (!passed) return fail(s.writer, job, 'Package regressed the workspace baseline');

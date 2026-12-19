@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import type { Revision } from '../src/contracts.ts';
@@ -25,10 +25,14 @@ beforeEach(async () => {
   empty = await git.initial();
 });
 
-afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  await git[Symbol.asyncDispose]();
+  await rm(root, { recursive: true, force: true });
+});
 
 test('starts at HEAD or a deterministic empty commit, leaving target worktree and index untouched', async () => {
-  expect(await (await openGit(spec, 'other')).initial()).toEqual(empty);
+  await using other = await openGit(spec, 'other');
+  expect(await other.initial()).toEqual(empty);
   await writeFile(join(target, 'file'), 'original');
   cli('add', 'file');
   cli('-c', 'user.name=test', '-c', 'user.email=test@local', '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial');
@@ -77,6 +81,9 @@ test('concurrent materializations preserve raw bytes, executable modes and links
     throw new Error('stopped');
   })).rejects.toThrow('stopped');
   for (const cwd of locations) await expect(access(cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(git.snapshot(locations[0], rev, ['.'], 'expired')).rejects.toThrow(/base revision/);
+  await git[Symbol.asyncDispose]();
+  expect(await readdir(join(spec.pipeline.stateDir, 'workspaces'))).toEqual([]);
 });
 
 test('checks every path including deletions, mode changes, ignored files and component boundaries', async () => {
@@ -152,7 +159,7 @@ test('composes exact preimages, rejecting same-file changes and directory/file c
 
 test('validates named pins and trees, refusing moved refs and sweeping only this run', async () => {
   const rev = await edit(empty, cwd => writeFile(join(cwd, 'a'), 'x'));
-  const other = await openGit(spec, 'other');
+  await using other = await openGit(spec, 'other');
   await git.pin(empty);
   await git.pin(rev);
   await git.pin(rev);
@@ -230,6 +237,7 @@ test('isolates patch and commit adoption and describes binary changes, literal p
 });
 
 test('uses the repository hash format for raw text, blobs and retention even with checkout attributes', async () => {
+  await git[Symbol.asyncDispose]();
   await rm(target, { recursive: true });
   execFileSync('git', ['init', '--quiet', '--object-format=sha256', '--template=', target]);
   git = await openGit(spec, 'sha256');
@@ -301,7 +309,9 @@ test('locks the repository common directory across linked worktrees and protects
   try {
     await expect(lock(other)).rejects.toThrow(/locked/);
     await expect(git.observeRef('refs/heads/busy')).rejects.toThrow(/checked-out/);
-    expect(await (await openGit(other, 'other')).initial()).toEqual(empty);
+    await using linked = await openGit(other, 'other');
+    expect(await linked.initial()).toEqual(empty);
+    await linked.checkout(empty, async cwd => expect(await readFile(join(cwd, '.git'), 'utf8')).toContain(other.pipeline.stateDir));
   } finally {
     await release();
   }
@@ -330,6 +340,10 @@ test('excludes both run and canonical target aliases, releasing partial acquisit
 });
 
 test('a hard process exit releases locks and the next owner removes interrupted checkouts', async () => {
+  await git[Symbol.asyncDispose]();
+  await writeFile(join(target, 'file'), 'seeded');
+  cli('add', 'file');
+  cli('-c', 'user.name=test', '-c', 'user.email=test@local', '-c', 'commit.gpgsign=false', 'commit', '-m', 'before crash');
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import { lock, openGit } from '${new URL('../src/workspace/index.ts', import.meta.url).href}';
     import { writeSync } from 'node:fs';
@@ -347,8 +361,12 @@ test('a hard process exit releases locks and the next owner removes interrupted 
   await access(child.stdout);
   const release = await lock(spec);
   try {
+    expect(await readdir(join(spec.pipeline.stateDir, 'workspaces'))).toEqual(['run']);
+    git = await openGit(spec, 'run');
     await expect(access(child.stdout)).rejects.toMatchObject({ code: 'ENOENT' });
-    await git.check(empty);
+    const retained = await git.initial();
+    await git.check(retained);
+    await git.checkout(retained, async cwd => expect(await readFile(join(cwd, 'file'), 'utf8')).toBe('seeded'));
   } finally {
     await release();
   }

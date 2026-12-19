@@ -115,7 +115,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
     if (selection) previewInvalidation(db, selection);
     let writer = claim(db, spec, rewind?.rewind);
     try {
-      const git = await openGit(spec, writer.runId);
+      await using git = await openGit(spec, writer.runId);
       const pins = objects(db);
       await git.checkAll(pins);
       await git.sweep(pins.map(p => p.commit));
@@ -170,7 +170,7 @@ export async function deliver(spec: Spec, source: string, ref: string, expected?
     const owner = matchingRun(db, spec);
     if (pendingInvalidation(db) || pendingAdoption(db)) throw new Error('Pending transition; resume before exporting');
     const target = exportSource(db, source);
-    const git = await openGit(spec, owner.id);
+    await using git = await openGit(spec, owner.id);
     await git.check(target);
     const observed = await git.observeRef(ref);
     const old = expected ?? observed;
