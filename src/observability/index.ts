@@ -47,7 +47,8 @@ export async function serve(file: string, port: number): Promise<Server> {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'");
+    // The graph is laid out in a worker that the page starts from a Blob of bundled code.
+    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'self'; frame-ancestors 'none'");
     const suffix = localPort === 80 ? '' : `:${localPort}`;
     if ((host !== `127.0.0.1${suffix}` && host !== `localhost${suffix}`) || (origin && origin !== `http://${host}`)) {
       return response.writeHead(403).end();

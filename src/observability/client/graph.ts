@@ -1,6 +1,7 @@
 import type { FlowGroup, FlowNode } from '../model.ts';
 import { duration, money, plural, tone } from '../scene/format.ts';
-import { size, type Frame, type Placed, type Scene, type Wire } from '../scene/scene.ts';
+import { block, type Point } from '../scene/layout.ts';
+import { empty, size, type Frame, type Lot, type Placed, type Scene, type Wire } from '../scene/scene.ts';
 import { running, wall, type Ctx } from './context.ts';
 import { clip, esc } from './dom.ts';
 
@@ -35,17 +36,22 @@ const maxDots = 8;
 const minZoom = 0.04;
 const maxZoom = 1.6;
 
-function curve(points: { x: number; y: number }[], vertical: boolean) {
-  let d = `M${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1];
-    const b = points[i];
-    const pull = Math.max(16, (vertical ? b.y - a.y : b.x - a.x) / 2);
-    d += vertical
-      ? `C${a.x.toFixed(1)} ${(a.y + pull).toFixed(1)} ${b.x.toFixed(1)} ${(b.y - pull).toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`
-      : `C${(a.x + pull).toFixed(1)} ${a.y.toFixed(1)} ${(b.x - pull).toFixed(1)} ${b.y.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+const corner = 6;
+
+// The routed polyline, with each bend rounded.
+function path(points: readonly Point[]) {
+  const at = (p: Point) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`;
+  let d = `M${at(points[0])}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const [a, b, c] = [points[i - 1], points[i], points[i + 1]];
+    const into = Math.hypot(b.x - a.x, b.y - a.y);
+    const out = Math.hypot(c.x - b.x, c.y - b.y);
+    const r = Math.min(corner, into / 2, out / 2);
+    if (!r) continue;
+    d += `L${at({ x: b.x - (b.x - a.x) / into * r, y: b.y - (b.y - a.y) / into * r })}`
+      + `Q${at(b)} ${at({ x: b.x + (c.x - b.x) / out * r, y: b.y + (c.y - b.y) / out * r })}`;
   }
-  return d;
+  return `${d}L${at(points.at(-1)!)}`;
 }
 
 export class Graph {
@@ -56,8 +62,9 @@ export class Graph {
   private wires: SVGGElement;
   private front: SVGGElement;
   private map: HTMLCanvasElement;
+  private notice: HTMLElement;
   private view = { x: 0, y: 0, k: 1 };
-  private scene: Scene = { frames: [], nodes: [], wires: [], width: 0, height: 0 };
+  private scene: Scene = empty;
   private boxes: Box[] = [];
   private ctx!: Ctx;
   private look: Look = { selected: null, dim: () => false, toggles: false };
@@ -90,6 +97,10 @@ export class Graph {
     this.map.height = 130;
     this.map.setAttribute('aria-hidden', 'true');
     this.root.append(this.map);
+    this.notice = document.createElement('div');
+    this.notice.className = 'notice';
+    this.notice.setAttribute('role', 'status');
+    this.root.append(this.notice);
     this.listen();
     new ResizeObserver(() => { this.schedule(); }).observe(this.root);
   }
@@ -109,6 +120,17 @@ export class Graph {
       this.fitted = true;
     }
     this.schedule(true);
+  }
+
+  // A new layout is being computed; the current scene stays until it arrives.
+  busy(on: boolean) {
+    this.notice.className = `notice${on ? ' busy' : ''}`;
+    this.notice.textContent = on ? 'Laying out…' : '';
+  }
+
+  fail(message: string) {
+    this.notice.className = 'notice error';
+    this.notice.textContent = `The graph could not be laid out: ${message}`;
   }
 
   // Forget the camera so the next scene is fitted, for example after switching views.
@@ -208,12 +230,14 @@ export class Graph {
     const { selected } = this.look;
 
     let back = '';
+    for (const l of this.scene.lots) if (!l.inner && hit(l.x, l.y, l.w, l.h)) back += this.lot(l, lod);
     for (const f of this.scene.frames) if (hit(f.x, f.y, f.w, f.h)) back += this.box(f, lod);
+    for (const l of this.scene.lots) if (l.inner && hit(l.x, l.y, l.w, l.h)) back += this.lot(l, lod);
     let wires = '';
     this.scene.wires.forEach((w, i) => {
       const b = this.boxes[i];
       if (b.left > area.right || b.right < area.left || b.top > area.bottom || b.bottom < area.top) return;
-      const hot = selected !== null && (w.to === selected || w.from.includes(selected));
+      const hot = selected !== null && (w.to.includes(selected) || w.from.includes(selected));
       if (lod === 0 && w.inner && !hot) return;
       wires += this.wire(w, hot);
     });
@@ -226,8 +250,16 @@ export class Graph {
   }
 
   private wire(w: Wire, hot: boolean) {
+    if (w.points.length < 2) return '';
     const done = w.from.every(id => (this.ctx.nodes.get(id)?.state ?? this.ctx.groups.get(id)?.state) === 'done');
-    return `<path class="w${w.inner ? ' in' : ''}${hot ? ' hot' : ''}${done ? '' : ' open'}" d="${curve(w.points, w.inner)}"${w.arrow ? ' marker-end="url(#arrow)"' : ''}/>`;
+    return `<path class="w${w.inner ? ' in' : ''}${hot ? ' hot' : ''}${done ? '' : ' open'}" d="${path(w.points)}" marker-end="url(#arrow)"/>`;
+  }
+
+  private lot(l: Lot, lod: number) {
+    const n = l.members.length;
+    return `<g class="lot"><title>${esc(`${n} ${l.inner ? 'steps' : 'groups'} with the same prerequisites and dependents`)}</title>`
+      + `<rect class="lr" x="${l.x.toFixed(1)}" y="${l.y.toFixed(1)}" width="${l.w.toFixed(1)}" height="${l.h.toFixed(1)}" rx="10"/>`
+      + (lod ? `<text class="lt" x="${(l.x + block.pad).toFixed(1)}" y="${(l.y + block.head - 8).toFixed(1)}">${n} siblings</text>` : '') + '</g>';
   }
 
   private stats(item: { usage: { cost: { total: number | null } }; state: string; started: number | null; ended: number | null }) {

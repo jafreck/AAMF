@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -7,6 +7,7 @@ import { build } from 'esbuild';
 // carries the page script without a runtime dependency on the bundler.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = resolve(root, 'src/observability/client.generated.ts');
+const elk = JSON.parse(readFileSync(resolve(root, 'node_modules/elkjs/package.json'), 'utf8')) as { version: string; license: string };
 
 export async function bundle() {
   const { outputFiles } = await build({
@@ -17,6 +18,14 @@ export async function bundle() {
     platform: 'browser',
     target: 'es2022',
     legalComments: 'none',
+    // The layout worker runs from a Blob, so its source is bundled as text.
+    plugins: [{
+      name: 'text',
+      setup(build) {
+        build.onLoad({ filter: /elk-worker\.min\.js$/ }, args => ({ contents: readFileSync(args.path, 'utf8'), loader: 'text' }));
+      },
+    }],
+    banner: { js: `/*! Includes elkjs ${elk.version} (Eclipse Layout Kernel), ${elk.license}, source at https://github.com/kieler/elkjs */` },
     write: false,
     logLevel: 'warning',
   });

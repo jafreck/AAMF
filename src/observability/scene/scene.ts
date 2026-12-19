@@ -1,7 +1,7 @@
 // Builds the drawable scene: one frame per group, either a compact card or an
 // open frame holding the group's nodes, wired by the recorded edges.
 import type { Flow, FlowGroup, FlowNode } from '../model.ts';
-import { layout, type Route } from './layout.ts';
+import { layout, type Block, type Engine, type Layout, type Route } from './layout.ts';
 
 export const size = {
   node: { w: 196, h: 54 },
@@ -13,7 +13,13 @@ export const size = {
 export interface Frame { group: FlowGroup; x: number; y: number; w: number; h: number; open: boolean }
 export interface Placed { node: FlowNode; x: number; y: number; w: number; h: number }
 export interface Wire extends Route { inner: boolean }
-export interface Scene { frames: Frame[]; nodes: Placed[]; wires: Wire[]; width: number; height: number }
+export interface Lot extends Block { inner: boolean }
+// The layout of each open group, keyed by its nodes and links, so the next scene
+// lays out again only the groups that changed.
+type Inner = Map<string, { key: string; result: Layout }>;
+export interface Scene { frames: Frame[]; nodes: Placed[]; wires: Wire[]; lots: Lot[]; width: number; height: number; inner: Inner }
+
+export const empty: Scene = { frames: [], nodes: [], wires: [], lots: [], width: 0, height: 0, inner: new Map() };
 
 // Few enough nodes to read at once: open everything. Otherwise open only what needs attention.
 export const openAllLimit = 600;
@@ -43,29 +49,37 @@ export function rebind(previous: Scene, flow: Flow): Scene {
   };
 }
 
-export function scene(flow: Flow, open: ReadonlySet<string>): Scene {
+export async function scene(flow: Flow, open: ReadonlySet<string>, engine: Engine, previous: Scene = empty): Promise<Scene> {
   const members = Map.groupBy(flow.nodes, n => n.group);
   const owner = new Map(flow.nodes.map(n => [n.id, n.group]));
   const links = Map.groupBy(flow.links, l => owner.get(l.from) ?? '');
-  const inner = new Map<string, ReturnType<typeof layout>>();
-  const frames = flow.groups.map(group => {
+  const inner: Inner = new Map();
+  await Promise.all(flow.groups.map(async group => {
     const nodes = members.get(group.id) ?? [];
-    if (open.has(group.id) && nodes.length) {
-      const result = layout(nodes.map(n => ({ id: n.id, ...size.node })),
-        (links.get(group.id) ?? []).map(l => [l.from, l.to] as const), { layerGap: 30, itemGap: 14, column: 900, vertical: true });
-      inner.set(group.id, result);
-      return { group, w: Math.max(size.card.w, result.width + 2 * size.pad), h: result.height + size.head + 2 * size.pad, open: true };
-    }
-    return { group, ...size.card, open: false };
+    if (!open.has(group.id) || !nodes.length) return;
+    const edges = (links.get(group.id) ?? []).map(l => [l.from, l.to] as const);
+    const key = `${nodes.map(n => n.id).join()}|${edges.map(e => e.join('>')).join()}`;
+    const kept = previous.inner.get(group.id);
+    inner.set(group.id, kept?.key === key ? kept : {
+      key,
+      result: await layout(engine, nodes.map(n => ({ id: n.id, ...size.node })), edges,
+        { direction: 'DOWN', layerGap: 30, itemGap: 14, wrap: 1060 }),
+    });
+  }));
+  const frames = flow.groups.map(group => {
+    const result = inner.get(group.id)?.result;
+    if (!result) return { group, ...size.card, open: false };
+    return { group, w: Math.max(size.card.w, result.width + 2 * size.pad), h: result.height + size.head + 2 * size.pad, open: true };
   });
-  const outer = layout(frames.map(f => ({ id: f.group.id, w: f.w, h: f.h })),
-    flow.deps.map(d => [d.from, d.to] as const), { layerGap: 72, itemGap: 28, column: 1400 });
+  const outer = await layout(engine, frames.map(f => ({ id: f.group.id, w: f.w, h: f.h })),
+    flow.deps.map(d => [d.from, d.to] as const), { direction: 'RIGHT', layerGap: 72, itemGap: 28, wrap: 1400 });
 
-  const out: Scene = { frames: [], nodes: [], wires: [], width: outer.width, height: outer.height };
+  const out: Scene = { frames: [], nodes: [], wires: [], lots: [], width: outer.width, height: outer.height, inner };
+  for (const lot of outer.blocks) out.lots.push({ ...lot, inner: false });
   for (const frame of frames) {
     const at = outer.pos.get(frame.group.id)!;
     out.frames.push({ ...frame, x: at.x, y: at.y });
-    const result = inner.get(frame.group.id);
+    const result = inner.get(frame.group.id)?.result;
     if (!result) continue;
     const dx = at.x + size.pad;
     const dy = at.y + size.head + size.pad;
@@ -73,6 +87,7 @@ export function scene(flow: Flow, open: ReadonlySet<string>): Scene {
       const p = result.pos.get(node.id)!;
       out.nodes.push({ node, x: dx + p.x, y: dy + p.y, ...size.node });
     }
+    for (const lot of result.blocks) out.lots.push({ ...lot, x: dx + lot.x, y: dy + lot.y, inner: true });
     for (const route of result.routes) {
       out.wires.push({ ...route, points: route.points.map(p => ({ x: dx + p.x, y: dy + p.y })), inner: true });
     }

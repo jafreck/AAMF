@@ -6,6 +6,7 @@ dist/
 build/
 *.js
 *.d.ts
+!src/observability/client/elk-worker.d.ts
 *.js.map
 src/observability/client.generated.ts
 

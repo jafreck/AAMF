@@ -1,10 +1,12 @@
 import type { FlowGroup, FlowNode, State, Sum, Usage } from '../model.ts';
 import type { Snapshot } from '../projection.ts';
 import { count, coverage, duration, measured, money, plural } from '../scene/format.ts';
+import type { Engine } from '../scene/layout.ts';
 import { defaultOpen, rebind, scene, signature, type Scene } from '../scene/scene.ts';
 import { context, sessionState } from './context.ts';
 import { Details } from './details.ts';
 import { h } from './dom.ts';
+import { engine } from './engine.ts';
 import { Graph, type Look } from './graph.ts';
 import { Inspector, type Subject } from './inspector.ts';
 import { Ledger } from './ledger.ts';
@@ -295,21 +297,58 @@ function start() {
     // Open or close the inspector first so centering measures the final width of the view.
     inspector.show(ctx, subject(state.selected));
     if (state.view === 'graph') {
-      const open = new Set(run.flow.groups.filter(g => isOpen(g.id)).map(g => g.id));
-      const key = signature(run.flow, open);
-      sc = sc && key === sceneKey ? rebind(sc, run.flow) : scene(run.flow, open);
-      sceneKey = key;
-      graph.show(sc, ctx, l);
-      if (focus.fit) graph.fit(focus.fit);
-      else if (focus.center) graph.center(focus.center);
-      else if (focus.all) graph.fit();
-    } else if (state.view === 'timeline') {
+      graphView(l);
+      return;
+    }
+    if (state.view === 'timeline') {
       timeline.show(ctx, l);
       if (focus.center) timeline.center(focus.center);
     } else {
       ledger.show(run);
     }
     focus = {};
+  }
+
+  // Layouts run in a worker. The graph keeps its scene until the next one arrives,
+  // only the latest request is drawn, and the focus waits for it.
+  let layouts: Engine | null = null;
+  let pending: { key: string; token: number } | null = null;
+  let token = 0;
+  function graphView(l: Look) {
+    const flow = run.flow;
+    const open = new Set(flow.groups.filter(g => isOpen(g.id)).map(g => g.id));
+    const key = signature(flow, open);
+    if (sc && key === sceneKey) {
+      if (pending) {
+        token++;
+        pending = null;
+        graph.busy(false);
+      }
+      sc = rebind(sc, flow);
+      graph.show(sc, ctx, l);
+      if (focus.fit) graph.fit(focus.fit);
+      else if (focus.center) graph.center(focus.center);
+      else if (focus.all) graph.fit();
+      focus = {};
+      return;
+    }
+    if (pending?.key === key) return;
+    const mine = ++token;
+    pending = { key, token: mine };
+    graph.busy(true);
+    const previous = sc ?? undefined;
+    Promise.resolve().then(() => scene(flow, open, layouts ??= engine(), previous)).then(next => {
+      if (mine !== token) return;
+      pending = null;
+      graph.busy(false);
+      sc = next;
+      sceneKey = key;
+      if (state.view === 'graph') update();
+    }, (error: unknown) => {
+      if (mine !== token) return;
+      pending = null;
+      graph.fail(error instanceof Error ? error.message : String(error));
+    });
   }
 
   window.addEventListener('keydown', event => {

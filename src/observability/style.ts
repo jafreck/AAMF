@@ -65,6 +65,11 @@ background-image:radial-gradient(color-mix(in srgb,var(--muted) 28%,transparent)
 .sel .card,.sel .fr{stroke:var(--accent);stroke-width:2.6}.dim{opacity:.2}
 .w{fill:none;stroke:color-mix(in srgb,var(--muted) 55%,var(--line));stroke-width:1.4}.w.open{stroke-dasharray:5 4}.w.in{stroke-width:1.2}
 .w.hot{stroke:var(--accent);stroke-width:2.4;stroke-dasharray:none}.ah{fill:color-mix(in srgb,var(--muted) 65%,var(--line))}
+.lot .lr{fill:color-mix(in srgb,var(--muted) 4%,transparent);stroke:color-mix(in srgb,var(--muted) 45%,var(--line));stroke-width:1.2;stroke-dasharray:4 4}
+.lot .lt{fill:var(--muted);font:600 11px system-ui,sans-serif}
+.notice{position:absolute;top:12px;left:50%;transform:translateX(-50%);z-index:4;padding:4px 12px;border:1px solid var(--line);border-radius:999px;
+background:var(--panel);font-size:12px;color:var(--muted);pointer-events:none;opacity:0;transition:opacity .15s}
+.notice.busy{opacity:1;transition-delay:.3s}.notice.error{opacity:1;color:var(--failed);border-color:var(--failed)}
 .tg rect{fill:var(--panel2);stroke:var(--line)}.tg text{fill:var(--fg);font:12px system-ui,sans-serif}.tg{cursor:pointer}.tg:hover rect{stroke:var(--accent)}
 @keyframes pulse{50%{opacity:.45}}
 .timeline-view{background:var(--bg)}.tl-scroll{position:absolute;inset:0;overflow-x:hidden;overflow-y:auto}
