@@ -112,9 +112,10 @@ it('pins complete UTF-8 context and keeps simultaneous attachment locators in va
   expect(suffix.inputFiles).toEqual(expect.objectContaining({
     evidence: expect.objectContaining({ sha256: hash(evidence) }),
     context: expect.objectContaining({ sha256: hash(context) }),
-    instructions: expect.objectContaining({ sha256: hash(instructions) }),
   }));
-  for (const [field, content] of Object.entries({ context, evidence, instructions })) {
+  expect(suffix.inputFiles.instructions).toBeUndefined();
+  expect(suffix.instructions).toBe(instructions);
+  for (const [field, content] of Object.entries({ context, evidence })) {
     const file = output.files.find(file => file.name === suffix.inputFiles[field].name);
     expect(file?.content).toBe(content);
     expect(file?.lineView?.content.split('\n').map(line => JSON.parse(line)).join('')).toBe(content);
@@ -200,4 +201,26 @@ it('places a recovery-specific schema in the attempt without changing the stable
     recoverySchema: JSON.parse(recoverySchema),
     recoveryDirective: 'Use recoverySchema instead of the stable Output schema for this correction.',
   });
+  const fallback = assemblePrompt(request({
+    scope: Array.from({ length: 10_000 }, (_, index) => `file-${index}.txt`),
+  }, { recovery: { digest: 'edited', edits: [] }, recoverySchema }));
+  const suffix = JSON.parse(fallback.suffix);
+  expect(suffix.recoveryDirective).toBe('Use recoverySchema instead of the stable Output schema for this correction.');
+  const attachment = fallback.files.find(file => file.name === suffix.inputFiles.assignment.name);
+  expect(JSON.parse(attachment!.content)).toMatchObject({
+    recoverySchema: JSON.parse(recoverySchema),
+    recoveryDirective: 'Use recoverySchema instead of the stable Output schema for this correction.',
+  });
+});
+
+it('offloads source context before small required instructions and diagnostics', () => {
+  const output = assemblePrompt(request({
+    context: '例'.repeat(40_000), evidence: 'diagnostic', instructions: 'contract',
+  }));
+  const suffix = JSON.parse(output.suffix);
+  expect(suffix.inputFiles.context).toBeDefined();
+  expect(suffix.inputFiles.evidence).toBeUndefined();
+  expect(suffix.inputFiles.instructions).toBeUndefined();
+  expect(suffix.evidence).toBe('diagnostic');
+  expect(suffix.instructions).toBe('contract');
 });

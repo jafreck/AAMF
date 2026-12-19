@@ -233,7 +233,7 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
   const taskFiles: Record<string, unknown> = {};
   const volatileFiles: Record<string, unknown> = {};
   let attachedBytes = 0;
-  for (const field of ['instructions', 'evidence', 'context'] as const) {
+  for (const field of ['context', 'evidence', 'instructions'] as const) {
     const fields = Object.hasOwn(volatile, field) ? volatile : task;
     const content = fields[field];
     if (typeof content !== 'string' || !content || Buffer.byteLength(content) < 1024) continue;
@@ -263,23 +263,25 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
       attachedBytes += Buffer.byteLength(content);
       pending.push(...fieldFiles);
     }
-  }
-  const current = assignmentText(task, volatile, parts.unit);
-  if (Buffer.byteLength(current.suffix) <= transport) {
-    files.push(...pending);
-    for (const [key, value] of attached) {
-      selected.add(`inputFiles.${key}`);
-      locators.add(`inputFiles.${key}`);
-      locators.add(value.name);
-      if (value.lineView) {
-        locators.add(`inputFiles.${key}.lineView`);
-        locators.add(value.lineView.name);
+    const current = assignmentText(task, volatile, parts.unit);
+    if (Buffer.byteLength(current.suffix) <= transport) {
+      files.push(...pending);
+      for (const [key, value] of attached) {
+        selected.add(`inputFiles.${key}`);
+        locators.add(`inputFiles.${key}`);
+        locators.add(value.name);
+        if (value.lineView) {
+          locators.add(`inputFiles.${key}.lineView`);
+          locators.add(value.lineView.name);
+        }
       }
+      return current;
     }
-    return current;
   }
   const complete = canonical({
     ...dynamic, architecture: parts.architecture, ...(omitted.has('context:budget') ? { context: task.context } : {}),
+    ...(volatile.recoverySchema !== undefined ? { recoverySchema: volatile.recoverySchema } : {}),
+    ...(volatile.recoveryDirective !== undefined ? { recoveryDirective: volatile.recoveryDirective } : {}),
   });
   if (Buffer.byteLength(complete) > logical) omitted.add('assignment:budget');
   const locator = attachment(files, 'assignment', complete);
@@ -291,7 +293,10 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
     locators.add(locator.lineView.name);
   }
   omitted.add('assignment:inline');
-  return assignmentText({ role: assignment.role }, { inputFiles: { assignment: locator } }, parts.unit);
+  return assignmentText({ role: assignment.role }, {
+    inputFiles: { assignment: locator },
+    ...(volatile.recoveryDirective !== undefined ? { recoveryDirective: volatile.recoveryDirective } : {}),
+  }, parts.unit);
 }
 
 function optional<T>(value: T | undefined, selected: Set<string>, omitted: Set<string>, name: string) {
