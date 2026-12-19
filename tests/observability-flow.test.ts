@@ -336,15 +336,33 @@ test('a budget exhausted by the latest session stops stage 5 at the step it coul
   expect(group(f, 'stage:5')).toMatchObject({ state: 'ready', caption: '' });
 });
 
-test('before a plan is accepted only the early stages are reported', () => {
+test('before a plan is accepted the setup chain shows stages 0 to 2', () => {
   const f = flow(facts({
     attempts: [attempt(1, 'init', 0, 'accepted'), attempt(2, 'plan', 1, null)],
     decisions: [accepted(1, 'init', 1, null)],
   }));
-  expect(f.groups).toEqual([]);
-  expect(f.nodes).toEqual([]);
+  expect(f.groups.map(g => g.id)).toEqual(['setup']);
+  expect(group(f, 'setup')).toMatchObject({ kind: 'setup', state: 'running', done: 1, total: 3, attempts: [1, 2] });
+  expect(f.nodes.map(n => [n.id, n.kind, n.state])).toEqual([['init', 'source', 'done'], ['plan', 'proposal', 'running'], ['skeleton', 'scaffold', 'waiting']]);
+  expect(f.links).toEqual([{ from: 'init', to: 'plan' }, { from: 'plan', to: 'skeleton' }]);
+  expect(f.deps).toEqual([]);
   expect(f.stages.map(s => s.state)).toEqual(['done', 'running', 'waiting', 'waiting', 'waiting', 'waiting']);
-  expect(f.stages[1]).toMatchObject({ label: 'Plan', attempts: [2] });
+  expect(f.stages.map(s => s.target)).toEqual(['init', 'plan', 'skeleton', null, 'stage:4', 'stage:5']);
+  expect(f.stages[1]).toMatchObject({ label: 'Proposal', attempts: [2] });
+});
+
+test('the setup chain counts proposal retries, finishes with the scaffold and releases the root units', () => {
+  const f = flow(facts({
+    plan,
+    attempts: [attempt(1, 'init', 0, 'accepted'), attempt(2, 'plan', 1, 'failed'), attempt(3, 'plan', 1, 'accepted'),
+      attempt(4, 'skeleton', 2, 'accepted')],
+    decisions: [accepted(1, 'init', 1, null), accepted(2, 'plan', 3, null), accepted(3, 'skeleton', 4)],
+  }));
+  expect(byId(f).get('plan')).toMatchObject({ state: 'done', attempts: [2, 3], retries: 1 });
+  expect(byId(f).get('skeleton')).toMatchObject({ state: 'done', caption: 'skeleton · 2 units · 3 tasks' });
+  expect(group(f, 'setup')).toMatchObject({ state: 'done', done: 3, retries: 1, attempts: [1, 2, 3, 4] });
+  expect(f.deps.filter(d => d.from === 'setup')).toEqual([{ from: 'setup', to: 'unit:u' }]);
+  expect(f.stages.slice(0, 3).map(s => [s.state, s.retries])).toEqual([['done', 0], ['done', 1], ['done', 0]]);
 });
 
 test('usage keeps partial measurements distinct from zero', () => {

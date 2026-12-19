@@ -109,6 +109,43 @@ test('usage preserves partial measurements and session provenance without leakin
   expect(() => new Script(script)).not.toThrow();
 });
 
+test('a snapshot names how each generation started and when a session was found interrupted', ({ onTestFinished }) => {
+  const file = `.observability-${randomUUID()}.db`;
+  const db = open(file);
+  onTestFinished(() => {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
+  });
+  const crashed = claim(db, {});
+  const writer = claim(db, {});
+  write(writer, db => {
+    db.exec(`
+      INSERT INTO objects VALUES('o','tree');
+      INSERT INTO work VALUES('w',1,2,'skeleton','head',NULL,NULL,NULL,'scaffold','[]','profile');
+      INSERT INTO attempts SELECT 1,'w',owner,1,2,'accepted',NULL,'o' FROM run;
+      INSERT INTO attempts SELECT 2,'w',owner,3,4,'accepted',NULL,'o' FROM run;
+      INSERT INTO acceptances VALUES(1,1,'publish','o',2),(2,2,'publish','o',4);
+      INSERT INTO boundaries VALUES(1,'skeleton',NULL),(2,'cut:u',1);
+      INSERT INTO recovery_intents SELECT 2,1,NULL,owner,1,'profile','installed',NULL FROM run;
+      INSERT INTO recovery_intents SELECT 3,1,'task:a',owner,1,'profile','installed',NULL FROM run;
+      INSERT INTO invalidations SELECT 2,1,NULL,owner FROM run;
+      INSERT INTO invalidations SELECT 3,1,'task:a',owner FROM run;
+      INSERT INTO invalidations SELECT 4,2,'adopt:u',owner FROM run;
+    `);
+  });
+  const run = inspect(file);
+  const session = writer.session;
+  expect(run.invalidations).toEqual([
+    { generation: 2, session, kind: 'rewind', boundary: 'skeleton', acceptance: 1, selected: null },
+    { generation: 3, session, kind: 'retry', boundary: 'skeleton', acceptance: 1, selected: 'task:a' },
+    { generation: 4, session, kind: 'adopt', boundary: 'cut:u', acceptance: 2, selected: 'adopt:u' },
+  ]);
+  expect(run.sessions).toMatchObject([
+    { id: crashed.session, ended: null, outcome: 'interrupted', interruptedAt: run.sessions[1].started },
+    { id: session, ended: null, outcome: null, interruptedAt: null },
+  ]);
+});
+
 test('loopback server rejects writes and streams complete revisions on commit', async ({ onTestFinished }) => {
   const { file, writer } = fixture(onTestFinished);
   const server = await serve(file, 0);

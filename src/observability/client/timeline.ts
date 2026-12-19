@@ -1,24 +1,30 @@
 import type { FlowGroup, FlowNode } from '../model.ts';
-import { duration, money, tone, type Tone } from '../scene/format.ts';
-import { end, ordinals, running, type Ctx } from './context.ts';
+import { duration, money, plural, tone, type Tone } from '../scene/format.ts';
+import { end, ordinals, running, sessionState, type Ctx } from './context.ts';
 import type { Look } from './graph.ts';
 import { clip, h } from './dom.ts';
 
 export interface TimelineHost {
-  pick(id: string, kind: 'node' | 'group' | 'stage'): void;
+  pick(id: string): void;
 }
 
 // `open` marks a span whose end was never recorded; it is drawn to its last known time with a dashed tail.
 interface Span { from: number; to: number; open: boolean; tone: Tone; attempt: number; outcome: string; ordinal: string }
+// A header row only folds the rows below it; group rows fold their steps too.
 interface Row {
   id: string;
-  kind: 'node' | 'group' | 'stage';
+  kind: 'header' | 'session' | 'group' | 'node';
   label: string;
   note: string;
   state: string;
   spans: Span[];
   item: FlowNode | FlowGroup | null;
+  tip?: string[];
+  // The session started a generation; its bar begins with a marker.
+  marked?: boolean;
 }
+
+const tones: Record<ReturnType<typeof sessionState>, Tone> = { done: 'ok', failed: 'bad', interrupted: 'warn', running: 'run' };
 
 const rowHeight = 24;
 const axisHeight = 30;
@@ -136,11 +142,7 @@ export class Timeline {
       const state = g.state === 'done' ? 'accepted' : g.state === 'failed' ? 'failed' : g.state === 'running' ? null : 'interrupted';
       return [{ from: g.started, to, open: open && g.state !== 'running', tone: tone(state), attempt: 0, outcome: g.state, ordinal: '' }];
     };
-    const rows: Row[] = [];
-    for (const stage of c.run.flow.stages.filter(s => s.stage < 3 && s.attempts.length)) {
-      rows.push({ id: `phase:${stage.stage}`, kind: 'stage', label: `${stage.stage} · ${stage.label}`, note: this.note(stage.usage.cost.total, stage.started, stage.ended, c, stage.state),
-        state: stage.state, spans: spans(stage.attempts), item: null });
-    }
+    const rows = this.sessions(c);
     const members = Map.groupBy(c.run.flow.nodes, n => n.group);
     const groups = [...c.run.flow.groups].sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity));
     for (const g of groups) {
@@ -154,6 +156,40 @@ export class Timeline {
       }
     }
     return rows;
+  }
+
+  // Every session of the run, including those of earlier generations. A session with no
+  // recorded end spans to its last attempt, as a group does, or to now while it runs.
+  private sessions(c: Ctx): Row[] {
+    const sessions = c.run.sessions;
+    if (!sessions.length) return [];
+    const own = Map.groupBy(c.run.attempts, a => a.session);
+    const cost = new Map(c.run.bySession.map(u => [u.key, u.cost.total]));
+    const began = Map.groupBy(c.run.invalidations, i => i.session);
+    const kept = (generation: number) => {
+      const units = c.run.retained.filter(r => r.generation === generation).length;
+      const tasks = c.run.retainedTasks.filter(r => r.generation === generation).length;
+      return units || tasks ? ` · kept ${plural(units, 'unit')}, ${plural(tasks, 'task')}` : '';
+    };
+    const rows = sessions.map((s, i): Row => {
+      const state = sessionState(c, s);
+      const attempts = own.get(s.id) ?? [];
+      let to = s.ended ?? (state === 'running' ? c.now : s.started);
+      if (s.ended === null && state !== 'running') for (const a of attempts) to = Math.max(to, end(c, a) ?? a.started);
+      const generations = began.get(s.id) ?? [];
+      const span: Span = { from: s.started, to, open: s.ended === null && state !== 'running', tone: tones[state], attempt: 0, outcome: s.outcome ?? state, ordinal: '' };
+      return {
+        id: `session:${s.id}`, kind: 'session',
+        label: `session ${i + 1}${generations.length ? ` → gen ${generations.map(g => g.generation).join(', ')}` : ''}`,
+        note: this.note(cost.get(s.id) ?? null, s.started, s.ended, c, state), state, spans: [span], item: null, marked: generations.length > 0,
+        tip: [`${s.id.slice(0, 8)} · ${plural(attempts.length, 'attempt')}`,
+          ...generations.map(g => `generation ${g.generation}: ${g.kind} to ${g.boundary}${g.selected ? ` (${g.selected})` : ''}${kept(g.generation)}`)],
+      };
+    });
+    const last = rows.at(-1)!;
+    const header: Row = { id: 'sessions', kind: 'header', label: 'Sessions', note: plural(sessions.length, 'session'), state: last.state,
+      spans: [{ ...last.spans[0], from: sessions[0].started, to: Math.max(...rows.map(r => r.spans[0].to)) }], item: null };
+    return this.collapsed.has(header.id) ? [header] : [header, ...rows];
   }
 
   private note(cost: number | null, started: number | null, ended: number | null, c: Ctx, state: string) {
@@ -240,7 +276,7 @@ export class Timeline {
   private click(event: MouseEvent) {
     const hit = this.at(event);
     if (!hit) return;
-    if (hit.row.kind === 'group' && hit.x < 22) {
+    if (hit.row.kind === 'header' || hit.row.kind === 'group' && hit.x < 22) {
       if (this.collapsed.has(hit.row.id)) this.collapsed.delete(hit.row.id);
       else this.collapsed.add(hit.row.id);
       this.rows = this.build(this.ctx);
@@ -248,14 +284,14 @@ export class Timeline {
       this.schedule();
       return;
     }
-    this.host.pick(hit.row.id, hit.row.kind);
+    this.host.pick(hit.row.id);
   }
 
   private hover(event: PointerEvent) {
     const hit = this.at(event);
     this.canvas.style.cursor = hit ? 'pointer' : 'default';
     if (!hit) { this.tip.hidden = true; return; }
-    const lines = [hit.row.label, [hit.row.state, hit.row.note].filter(Boolean).join(' · ')];
+    const lines = [hit.row.label, [hit.row.state, hit.row.note].filter(Boolean).join(' · '), ...hit.row.tip ?? []];
     if (hit.span && hit.span.attempt) {
       const a = this.ctx.attempts.get(hit.span.attempt);
       lines.push(`${hit.span.ordinal} · #${hit.span.attempt} · ${hit.span.outcome} · ${hit.span.open ? 'end not recorded' : duration(hit.span.to - hit.span.from)}`);
@@ -303,7 +339,8 @@ export class Timeline {
       const dim = row.item !== null && this.look.dim(row.item);
       g.globalAlpha = dim ? 0.28 : 1;
       const selected = this.look.selected === row.id;
-      if (row.kind === 'group') {
+      const folds = row.kind === 'group' || row.kind === 'header';
+      if (folds) {
         g.fillStyle = this.color('panel2');
         g.fillRect(0, y, width, rowHeight);
       } else if (i % 2) {
@@ -333,7 +370,7 @@ export class Timeline {
           g.stroke();
           g.setLineDash([]);
         }
-        if (row.kind === 'group') {
+        if (folds) {
           g.globalAlpha = (dim ? 0.28 : 1) * 0.5;
           g.fillRect(x1, y + 9, w, 6);
         } else {
@@ -341,6 +378,11 @@ export class Timeline {
           g.fillStyle = this.color('bg');
           g.globalAlpha = 0.9;
           g.fillRect(x2 > x1 + 4 ? x2 - 1 : x1, y + 5, 1, rowHeight - 10);
+          if (row.marked && this.xOf(s.from) >= gutter) {
+            g.fillStyle = this.color('accent');
+            g.globalAlpha = 1;
+            g.fillRect(x1, y + 2, 3, rowHeight - 4);
+          }
         }
         g.globalAlpha = dim ? 0.28 : 1;
       }
@@ -352,18 +394,18 @@ export class Timeline {
       g.globalAlpha = 0.92;
       g.fillRect(0, y, gutter - 6, rowHeight);
       g.globalAlpha = dim ? 0.28 : 1;
-      if (row.kind === 'group') {
+      if (folds) {
         g.fillStyle = this.color('muted');
         g.fillText(this.collapsed.has(row.id) ? '▸' : '▾', 7, y + rowHeight / 2);
       }
       g.fillStyle = this.color(row.state === 'done' || row.state === 'running' || row.state === 'failed' || row.state === 'interrupted' || row.state === 'ready' ? row.state : 'waiting');
       g.beginPath();
-      g.arc(row.kind === 'group' ? 28 : 18, y + rowHeight / 2, 3.5, 0, Math.PI * 2);
+      g.arc(folds ? 28 : 18, y + rowHeight / 2, 3.5, 0, Math.PI * 2);
       g.fill();
       g.fillStyle = this.color('fg');
-      g.font = `${row.kind === 'group' ? '600 ' : ''}12px system-ui, sans-serif`;
+      g.font = `${folds ? '600 ' : ''}12px system-ui, sans-serif`;
       const retried = row.kind === 'node' && (row.item as FlowNode).retries > 0 ? ` ↻${(row.item as FlowNode).retries}` : '';
-      g.fillText(clip(row.label + retried, 24), row.kind === 'group' ? 38 : 28, y + rowHeight / 2);
+      g.fillText(clip(row.label + retried, 24), folds ? 38 : 28, y + rowHeight / 2);
       g.fillStyle = this.color('muted');
       g.font = '11px system-ui, sans-serif';
       g.textAlign = 'right';
@@ -410,7 +452,7 @@ export class Timeline {
     g.fillStyle = this.color('muted');
     g.font = '11px system-ui, sans-serif';
     g.textBaseline = 'middle';
-    g.fillText('Elapsed since the first attempt', 12, axisHeight / 2);
+    g.fillText('Elapsed since the run started', 12, axisHeight / 2);
     for (const t of this.ticks()) {
       const x = this.xOf(t);
       g.fillText(`+${duration(t - this.tMin)}`, x + 4, axisHeight / 2);

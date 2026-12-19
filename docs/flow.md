@@ -229,12 +229,15 @@ See the [operator guide](../README.md#operate-and-recover) for lifecycle command
 
 ## Seeing the flow in the visualizer
 
-`aamf visualize` draws stages 3, 4 and 5 of this flow from the ledger. The mapping is exact: nothing is inferred.
+`aamf visualize` draws every stage of this flow from the ledger. The mapping is exact: nothing is inferred.
 
 | Stage | Graph groups | Nodes |
 | --- | --- | --- |
+| 0–2 Setup | One group, `setup`, which leads to every unit with no prerequisite unit | A `source`, `proposal` and `scaffold` node, one per decision (`init`, `plan`, `skeleton`), chained in that order. A rejected proposal that is tried again adds to the proposal's `↻` count. Indexing and baseline capture run before any attempt and record no time, so they have no node; the source node lists the indexed sources. |
 | 3 Units | One group per unit | A node per planned task, then the unit's `spine` (when it has one), `integrate` and `publish` steps. Edges follow the plan's task dependencies. |
 | 4 Functional checks | One group, `stage:4` | A `check` per oracle attempt, a `resolve` per repair package, and an `admit` per progress attempt, chained check → resolve → admit → next check |
 | 5 Parity and finalization | One group, `stage:5` | A `round` hub per audit round fanning out to a shard node per auditor, then `verified`, the final tests and docs, and `final`. Each parity pass shows its discovery round, which is pending until its shards are recorded, and the pass's `repair` once that round records a blocking finding. Steps are chained in their fixed order. |
 
 A failed attempt that is tried again adds a `↻` count to its node, and each repair package a `⑂` count. Edges come from the plan's dependencies and from the fixed order of the steps. Once the latest session exhausts a stage's convergence budget or a decision's attempts, the step it could not run is labelled `budget exhausted` and the stage shows `exhausted`; a later session starts with fresh budgets. Cadre's concurrency width and which repair packages ran in parallel are not recorded, so the graph shows neither.
+
+The timeline starts with a **Sessions** lane: one row per session of the run, from its start to its end, colored by how it ended. A session that a later session found open has no recorded end; its bar runs to its last attempt. A session that started a generation by a `rewind`, `retry` or adoption is marked, and its row names that generation, the boundary it returned to, and the units and tasks it kept. The header's generation links to that session.

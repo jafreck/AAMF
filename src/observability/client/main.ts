@@ -1,8 +1,8 @@
-import type { FlowGroup, FlowNode, State } from '../model.ts';
+import type { FlowGroup, FlowNode, State, Sum, Usage } from '../model.ts';
 import type { Snapshot } from '../projection.ts';
 import { count, coverage, duration, measured, money, plural } from '../scene/format.ts';
 import { defaultOpen, rebind, scene, signature, type Scene } from '../scene/scene.ts';
-import { context } from './context.ts';
+import { context, sessionState } from './context.ts';
 import { Details } from './details.ts';
 import { h } from './dom.ts';
 import { Graph, type Look } from './graph.ts';
@@ -18,6 +18,8 @@ type Filter = State | 'retried';
 const views: [View, string][] = [['graph', 'Graph'], ['timeline', 'Timeline'], ['ledger', 'Ledger']];
 const modes: [Mode, string][] = [['unit', 'Units'], ['task', 'Tasks']];
 const filters: Filter[] = ['running', 'failed', 'interrupted', 'waiting', 'done', 'retried'];
+const unmeasured: Sum = { total: null, samples: 0 };
+const idle: Usage = { calls: 0, input: unmeasured, output: unmeasured, cacheRead: unmeasured, cacheWrite: unmeasured, cost: unmeasured };
 
 function seg<T extends string>(items: [T, string][], title: string, on: (value: T) => void) {
   const buttons = new Map<T, HTMLButtonElement>();
@@ -63,7 +65,7 @@ function start() {
   if (hash.get('view') === 'timeline' || hash.get('view') === 'ledger') state.view = hash.get('view') as View;
   if (hash.get('mode') === 'task') state.mode = 'task';
   const wanted = hash.get('sel');
-  if (wanted && (ctx.nodes.has(wanted) || ctx.groups.has(wanted) || /^phase:\d$/.test(wanted))) state.selected = wanted;
+  if (wanted && kind(wanted)) state.selected = wanted;
 
   const graph = new Graph({
     pick: id => { select(id); },
@@ -99,8 +101,7 @@ function start() {
     h('span', {}, h('b', { class: 'b-retry' }, '↻'), 'retries'),
     h('span', {}, h('b', { class: 'b-fan' }, '⑂'), 'repair fan-out'),
     h('span', { class: 'hint' }, 'drag or scroll to pan · ctrl/⌘+scroll to zoom · double-click a unit to open it'));
-  const empty = h('div', { class: 'empty', hidden: true });
-  const area = h('div', { class: 'area' }, graph.root, timeline.root, ledger.root, legend, empty);
+  const area = h('div', { class: 'area' }, graph.root, timeline.root, ledger.root, legend);
   const save = h('button', { class: 'btn', title: 'Download this snapshot as JSON', onclick: () => {
     const link = h('a', { download: `aamf-${run.revision}.json`, href: URL.createObjectURL(new Blob([JSON.stringify(run, null, 2)], { type: 'application/json' })) });
     link.click();
@@ -128,10 +129,10 @@ function start() {
     history.replaceState(null, '', `#${next.toString()}`);
   }
 
-  function kind(id: string): 'node' | 'group' | 'stage' | null {
-    if (/^phase:\d$/.test(id)) return 'stage';
+  function kind(id: string): Subject['kind'] | null {
     if (ctx.groups.has(id)) return 'group';
-    return ctx.nodes.has(id) ? 'node' : null;
+    if (ctx.nodes.has(id)) return 'node';
+    return id.startsWith('session:') && ctx.sessions.has(id.slice(8)) ? 'session' : null;
   }
 
   function select(id: string | null, reveal = false) {
@@ -187,16 +188,21 @@ function start() {
     }
     if (type === 'group') {
       const g = ctx.groups.get(id)!;
-      return { id, kind: 'group', title: g.kind === 'unit' ? `Unit ${g.label}` : `Stage ${g.stage} · ${g.label}`,
+      const title = { setup: 'Setup · stages 0–2', unit: `Unit ${g.label}`, stage: `Stage ${g.stage} · ${g.label}` }[g.kind];
+      return { id, kind: 'group', title,
         subtitle: g.caption, state: g.state, outcome: null, attempts: g.attempts, retries: g.retries, findings: g.findings,
         usage: g.usage, started: g.started, ended: g.ended };
     }
-    if (type === 'stage') {
-      const s = run.flow.stages[Number(id.slice(6))];
-      if (!s) return null;
-      return { id, kind: 'stage', title: `Stage ${s.stage} · ${s.label}`, subtitle: plural(s.attempts.length, 'attempt'), state: s.state, outcome: null,
-        attempts: s.attempts, retries: s.retries, findings: s.attempts.reduce((sum, a) => sum + (ctx.findings.get(a)?.length ?? 0), 0),
-        usage: s.usage, started: s.started, ended: s.ended };
+    if (type === 'session') {
+      const s = ctx.sessions.get(id.slice(8))!;
+      const own = run.attempts.filter(a => a.session === s.id);
+      const began = run.invalidations.filter(i => i.session === s.id).map(i => i.generation);
+      return { id, kind: 'session', title: `Session ${run.sessions.indexOf(s) + 1}`,
+        subtitle: [s.id.slice(0, 8), began.length ? `started generation ${began.join(', ')}` : ''].filter(Boolean).join(' · '),
+        state: sessionState(ctx, s), outcome: s.outcome, attempts: own.map(a => a.id),
+        retries: own.length - new Set(own.map(a => a.work)).size,
+        findings: own.reduce((sum, a) => sum + (ctx.findings.get(a.id)?.length ?? 0), 0),
+        usage: run.bySession.find(u => u.key === s.id) ?? idle, started: s.started, ended: s.ended };
     }
     return null;
   }
@@ -225,7 +231,14 @@ function start() {
   }
 
   function header() {
-    identity.textContent = `Run ${run.id.slice(0, 8)} · generation ${run.generation} · revision ${run.revision}`;
+    // The session that started the current generation, when an invalidation started it.
+    const began = run.invalidations.find(i => i.generation === run.generation)?.session;
+    identity.replaceChildren(`Run ${run.id.slice(0, 8)} · `,
+      began ? h('button', { class: 'link', title: 'Show the session that started this generation', onclick: () => {
+        state.view = 'timeline';
+        select(`session:${began}`, true);
+      } }, `generation ${run.generation}`) : `generation ${run.generation}`,
+      ` · revision ${run.revision}`);
     const running = run.flow.nodes.some(n => n.state === 'running');
     connection.className = `live ${live ? (running ? 'run' : 'idle') : 'off'}`;
     connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? (running ? ' · running' : ' · idle') : ''}` : state.connection;
@@ -247,12 +260,11 @@ function start() {
       stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head'),
     );
     strip.replaceChildren(...run.flow.stages.map(s => h('button', {
-      class: `stg s-${s.state}${state.selected === (s.stage >= 4 ? `stage:${s.stage}` : `phase:${s.stage}`) ? ' sel' : ''}`,
+      class: `stg s-${s.state}${s.target !== null && state.selected === s.target ? ' sel' : ''}`,
       title: `${s.label}: ${s.state}`,
       onclick: () => {
-        if (s.stage === 3) { state.view = 'graph'; focus = { all: true }; sync(); update(); }
-        else if (s.stage >= 4) select(`stage:${s.stage}`, true);
-        else select(`phase:${s.stage}`);
+        if (s.target !== null) select(s.target, true);
+        else { state.view = 'graph'; focus = { all: true }; sync(); update(); }
       },
     }, h('i', { class: `sd s-${s.state}` }), h('span', { class: 'sn' }, `${s.stage} ${s.label}`),
     h('small', {}, [s.attempts.length ? plural(s.attempts.length, 'attempt') : null, s.retries ? `↻${s.retries}` : null, s.usage.cost.total === null ? null : money(s.usage.cost.total)].filter(Boolean).join(' · ')))));
@@ -280,9 +292,8 @@ function start() {
     const m = matcher();
     matches.textContent = m.on ? plural(m.nodes, 'match', 'matches') : '';
     const l = look(m);
-    const none = !run.flow.nodes.length;
-    empty.hidden = !none || state.view === 'ledger';
-    empty.textContent = run.plan ? 'No steps recorded yet.' : 'There is no applicable plan yet. Stages 3 to 5 appear here once planning is accepted.';
+    // Open or close the inspector first so centering measures the final width of the view.
+    inspector.show(ctx, subject(state.selected));
     if (state.view === 'graph') {
       const open = new Set(run.flow.groups.filter(g => isOpen(g.id)).map(g => g.id));
       const key = signature(run.flow, open);
@@ -299,7 +310,6 @@ function start() {
       ledger.show(run);
     }
     focus = {};
-    inspector.show(ctx, subject(state.selected));
   }
 
   window.addEventListener('keydown', event => {

@@ -1,4 +1,4 @@
-import type { FlowGroup, FlowNode } from '../model.ts';
+import type { FlowGroup, FlowNode, State } from '../model.ts';
 import type { Snapshot } from '../projection.ts';
 
 type Item<K extends keyof Snapshot> = Snapshot[K] extends readonly (infer T)[] ? T : never;
@@ -12,6 +12,7 @@ export interface Ctx {
   // The right edge of a span the live session is still running.
   now: number;
   attempts: Map<number, Item<'attempts'>>;
+  sessions: Map<string, Item<'sessions'>>;
   nodes: Map<string, FlowNode>;
   groups: Map<string, FlowGroup>;
   invocations: Map<number, Item<'invocations'>[]>;
@@ -25,9 +26,11 @@ export function context(run: Snapshot, live: boolean): Ctx {
   let latest = 0;
   for (const a of run.attempts) latest = Math.max(latest, a.started, a.ended ?? 0);
   for (const i of run.invocations) latest = Math.max(latest, i.started ?? 0, i.ended ?? 0);
+  for (const s of run.sessions) latest = Math.max(latest, s.started, s.ended ?? 0);
   return {
     run, live, latest, now: live ? Math.max(latest, Date.now()) : latest,
     attempts: new Map(run.attempts.map(a => [a.id, a])),
+    sessions: new Map(run.sessions.map(s => [s.id, s])),
     nodes: new Map(run.flow.nodes.map(n => [n.id, n])),
     groups: new Map(run.flow.groups.map(g => [g.id, g])),
     invocations: Map.groupBy(run.invocations, i => i.attempt),
@@ -46,6 +49,14 @@ export function running(c: Ctx, attempt: { ended: number | null; session: string
 // A running attempt extends to now. An attempt a stopped session left open has no recorded end.
 export function end(c: Ctx, attempt: { ended: number | null; session: string }): number | null {
   return attempt.ended ?? (running(c, attempt) ? c.now : null);
+}
+
+// A session runs while it owns the run. An open session that does not, and a cancelled one,
+// stopped early; a failed or blocked one stopped on an error; a completed or paused one is done.
+export function sessionState(c: Ctx, s: Item<'sessions'>): Extract<State, 'done' | 'running' | 'failed' | 'interrupted'> {
+  if (s.ended === null) return s.outcome === null && s.id === c.run.owner ? 'running' : 'interrupted';
+  if (s.outcome === 'failed' || s.outcome === 'blocked') return 'failed';
+  return s.outcome === 'cancelled' ? 'interrupted' : 'done';
 }
 
 // Attempts are numbered in order. A later attempt of the same work is a retry;

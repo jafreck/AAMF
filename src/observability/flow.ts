@@ -1,5 +1,5 @@
 import { planDag } from '@cadre-dev/framework/flow';
-import type { Flow, FlowEdge, FlowGroup, FlowNode, Kind, StageSummary, State, Sum, Usage } from './model.ts';
+import type { Flow, FlowEdge, FlowGroup, FlowNode, Kind, Stage, StageSummary, State, Sum, Usage } from './model.ts';
 
 export type Attempt = {
   id: number; work: string; name: string; stage: number; generation: number; stream: string; session: string;
@@ -67,8 +67,9 @@ export function usage(calls: readonly Metered[]): Usage {
 }
 
 const unsuccessful = new Set(['failed', 'no-edit', 'error']);
-const stageNames = ['Init', 'Plan', 'Skeleton', 'Units', 'Oracle', 'Parity'];
-const milestones = ['init', 'plan', 'skeleton'];
+const stageNames = ['Source', 'Proposal', 'Scaffold', 'Units', 'Oracle', 'Parity'];
+// Stages 0 to 2 each run one decision, named for the boundary it accepts.
+const setup = [['init', 'source'], ['plan', 'proposal'], ['skeleton', 'scaffold']] as const;
 
 // A group is running while any member runs; otherwise failure and interruption
 // stand out, and a partly finished group is ready when a member can start.
@@ -92,9 +93,9 @@ export function flow(f: FlowFacts): Flow {
   const calls = Map.groupBy(f.invocations, c => c.attempt);
   const found = Map.groupBy(f.findings, x => x.attempt);
   const fanned = Map.groupBy(f.manifest, m => m.attempt);
-  // Applicable decision names are unique. Foundation decisions precede the frozen plan, so only
+  // Applicable decision names are unique. Setup decisions precede the frozen plan, so only
   // the work the plan defines is scoped to it.
-  const live = new Set(f.decisions.filter(d => d.applicable).map(d => d.name));
+  const accepted = new Map(f.decisions.filter(d => d.applicable).map(d => [d.name, d.id]));
   const applicable = new Map(f.decisions.filter(d => d.applicable && d.plan === plan?.id).map(d => [d.name, d.id]));
   const nodes = new Map<string, FlowNode>();
   const rowsOf = new Map<string, Attempt[]>();
@@ -132,7 +133,7 @@ export function flow(f: FlowFacts): Flow {
   }
 
   interface Spec {
-    id: string; kind: Kind; stage: 3 | 4 | 5; group: string; label: string; caption?: string;
+    id: string; kind: Kind; stage: Stage; group: string; label: string; caption?: string;
     attempts?: readonly Attempt[]; acceptance?: number | null;
     // undefined derives the state from the acceptance and attempts; null waits for prerequisites.
     state?: State | null; outcome?: string | null; findings?: number;
@@ -159,7 +160,7 @@ export function flow(f: FlowFacts): Flow {
   }
   const link = (from: string, to: string) => links.push({ from, to });
 
-  function group(id: string, kind: 'unit' | 'stage', stage: 3 | 4 | 5, label: string, caption: string,
+  function group(id: string, kind: FlowGroup['kind'], stage: Stage, label: string, caption: string,
     state: State, rows: readonly Attempt[]): FlowGroup {
     const own = members.get(id) ?? [];
     const m = measure(rows);
@@ -179,6 +180,14 @@ export function flow(f: FlowFacts): Flow {
     return unit === undefined ? '' : `publish:${unit}`;
   });
   const units = plan?.units ?? [];
+  // Stages 0 to 2: one decision each, chained in order. The frozen plan is the scaffold's result.
+  const tasks = units.reduce((n, u) => n + u.tasks.length, 0);
+  setup.forEach(([name, kind], stage) => {
+    node({ id: name, kind, stage: stage as Stage, group: 'setup', label: kind,
+      caption: name === 'skeleton' && plan ? `${name} · ${plural(units.length, 'unit')} · ${plural(tasks, 'task')}` : name,
+      attempts: byStage.get(stage), acceptance: accepted.get(name) ?? null });
+    if (stage) link(setup[stage - 1][0], name);
+  });
   const published = (id: string) => applicable.has(`publish:${id}`);
   for (const unit of units) {
     const id = `unit:${unit.id}`;
@@ -368,6 +377,7 @@ export function flow(f: FlowFacts): Flow {
 
   // A node with no attempt is ready once every prerequisite is done, unless its stage stopped.
   const entry = new Map(units.map(u => [`unit:${u.id}`, u.dependsOn.every(published)]));
+  entry.set('setup', true);
   entry.set('stage:5', applicable.has('oracle'));
   const incoming = Map.groupBy(links, l => l.to);
   for (const id of pending) {
@@ -379,14 +389,16 @@ export function flow(f: FlowFacts): Flow {
     if (halted) n.outcome = 'budget exhausted';
   }
 
-  const groups: FlowGroup[] = [];
+  // Only the acceptance finishes a group; until then finished steps leave it ready for the next.
+  const settle = (done: boolean, spent: boolean, states: State[]): State => {
+    if (done) return 'done';
+    const state = rollup(states);
+    return spent && state !== 'running' ? 'failed' : state === 'done' ? 'ready' : state;
+  };
+  const groups: FlowGroup[] = [group('setup', 'setup', 0, 'setup', 'stages 0–2',
+    settle(accepted.has('skeleton'), false, members.get('setup')!.map(n => n.state)),
+    setup.flatMap((_, stage) => byStage.get(stage) ?? []).sort((a, b) => a.id - b.id))];
   if (plan) {
-    // Only the acceptance finishes a group; until then finished steps leave it ready for the next.
-    const settle = (done: boolean, spent: boolean, states: State[]): State => {
-      if (done) return 'done';
-      const state = rollup(states);
-      return spent && state !== 'running' ? 'failed' : state === 'done' ? 'ready' : state;
-    };
     for (const unit of units) {
       const own = members.get(`unit:${unit.id}`) ?? [];
       groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id, `${unit.mode} · ${plural(unit.tasks.length, 'task')}`,
@@ -401,19 +413,24 @@ export function flow(f: FlowFacts): Flow {
     groups.push(group('stage:5', 'stage', 5, 'parity', spent5 ? 'exhausted' : '',
       settle(applicable.has('final'), spent5, (members.get('stage:5') ?? []).map(n => n.state)), byStage.get(5) ?? []));
     const upstream = new Set(units.flatMap(u => u.dependsOn));
-    for (const unit of units) if (!upstream.has(unit.id)) deps.push({ from: `unit:${unit.id}`, to: 'stage:4' });
+    for (const unit of units) {
+      if (!unit.dependsOn.length) deps.push({ from: 'setup', to: `unit:${unit.id}` });
+      if (!upstream.has(unit.id)) deps.push({ from: `unit:${unit.id}`, to: 'stage:4' });
+    }
     deps.push({ from: 'stage:4', to: 'stage:5' });
   }
 
-  const stages: StageSummary[] = stageNames.map((label, stage) => {
+  // Each stage is shown by a setup node or a stage group; stage 3 is every unit.
+  const targets = [...setup.map(([name]) => name), null, 'stage:4', 'stage:5'];
+  const stages: StageSummary[] = stageNames.map((label, n) => {
+    const stage = n as Stage;
     const rows = byStage.get(stage) ?? [];
     const m = measure(rows);
-    const state: State = stage < 3
-      ? live.has(milestones[stage]) ? 'done'
-        : observe(rows) ?? (stage === 0 || live.has(milestones[stage - 1]) ? 'ready' : 'waiting')
-      : stage === 3 ? plan ? rollup(groups.filter(g => g.kind === 'unit').map(g => g.state)) : 'waiting'
-        : groups.find(g => g.id === `stage:${stage}`)?.state ?? 'waiting';
-    return { stage, label, state, attempts: ids(rows), retries: m.retries, usage: m.usage, started: m.started, ended: m.ended };
+    const target = targets[stage];
+    const state: State = target === null
+      ? plan ? rollup(groups.filter(g => g.kind === 'unit').map(g => g.state)) : 'waiting'
+      : nodes.get(target)?.state ?? groups.find(g => g.id === target)?.state ?? 'waiting';
+    return { stage, label, target, state, attempts: ids(rows), retries: m.retries, usage: m.usage, started: m.started, ended: m.ended };
   });
 
   return { groups, nodes: [...nodes.values()], links, deps, stages };

@@ -16,7 +16,7 @@ button,input{font:inherit;color:inherit}
 .muted{color:var(--muted)}.grow{flex:1}
 .top{padding:8px 16px 8px;background:var(--panel);border-bottom:1px solid var(--line)}
 .brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.brand strong{font-size:17px;letter-spacing:.02em}
-.ident{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}
+.ident{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}.ident .link{padding:0}
 .live{font-size:12px;border-radius:999px;padding:2px 10px;background:var(--panel2);color:var(--muted)}
 .live.run{color:var(--running)}.live.run::before{content:"";display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:var(--running);animation:pulse 1.4s infinite}
 .live.idle{color:var(--done)}
@@ -47,7 +47,6 @@ border:1px solid color-mix(in srgb,var(--c,var(--waiting)) 45%,var(--line));back
 .legend{position:absolute;left:12px;bottom:10px;display:flex;flex-wrap:wrap;gap:3px 14px;max-width:calc(100% - 250px);padding:5px 10px;border:1px solid var(--line);
 border-radius:8px;background:color-mix(in srgb,var(--panel) 90%,transparent);font-size:11.5px;color:var(--muted);pointer-events:none;z-index:3}
 .legend span{display:inline-flex;align-items:center}.legend b{margin-right:5px}.legend .hint{flex-basis:100%}
-.empty{position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);pointer-events:none;padding:30px;text-align:center}
 .graph{overflow:hidden;cursor:grab;user-select:none;outline:none;
 background-image:radial-gradient(color-mix(in srgb,var(--muted) 28%,transparent) 1px,transparent 1px);background-size:24px 24px}
 .graph.panning{cursor:grabbing}.graph svg{width:100%;height:100%;display:block}

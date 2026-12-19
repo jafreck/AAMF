@@ -35,8 +35,9 @@ function read(db: DatabaseSync) {
     plan: plans[0],
     plans: rows('SELECT id,source,attempt FROM plans ORDER BY attempt'),
     sources: rows('SELECT fingerprint,baseline IS NOT NULL hasBaseline,digest FROM sources ORDER BY fingerprint'),
-    sessions: rows<{ id: string; started: number; ended: number | null; outcome: string | null; hasError: number }>(
-      `SELECT id,started,ended,outcome,error IS NOT NULL hasError FROM sessions ORDER BY rowid`),
+    // A later session marks an open one interrupted when it starts, and leaves its end unrecorded.
+    sessions: rows<{ id: string; started: number; ended: number | null; outcome: string | null; interruptedAt: number | null; hasError: number }>(
+      `SELECT id,started,ended,outcome,interruptedAt,error IS NOT NULL hasError FROM sessions ORDER BY rowid`),
     work: rows(`SELECT id,name,generation,stage,stream,policy,base,expected,plan,scope FROM work ORDER BY rowid`),
     dependencies: rows(`SELECT w.name,d.work,d.stream,d.version,v.name dependency
       FROM dependencies d JOIN work w ON w.id=d.work JOIN decisions v ON v.id=d.version
@@ -73,9 +74,14 @@ function read(db: DatabaseSync) {
     boundaries: rows(`SELECT b.name,b.acceptance,a.acceptance IS NOT NULL applicable
       FROM boundaries b LEFT JOIN applicable a USING(acceptance) ORDER BY b.acceptance`),
     members: rows('SELECT boundary,acceptance FROM members ORDER BY boundary,acceptance'),
-    invalidations: rows('SELECT generation,boundary,selected,session FROM invalidations ORDER BY generation'),
+    // Each invalidation starts a generation. A rewind or retry installs a recovery intent, which
+    // selects a retry target and no rewind target; an adoption records no intent.
+    invalidations: rows<{ generation: number; session: string; kind: 'adopt' | 'rewind' | 'retry'; boundary: string; acceptance: number; selected: string | null }>(
+      `SELECT i.generation,i.session,CASE WHEN r.generation IS NULL THEN 'adopt' WHEN i.selected IS NULL THEN 'rewind' ELSE 'retry' END kind,
+      b.name boundary,i.boundary acceptance,i.selected FROM invalidations i JOIN boundaries b ON b.acceptance=i.boundary
+      LEFT JOIN recovery_intents r USING(generation) ORDER BY i.generation`),
     retained: rows<{ generation: number; unit: string; acceptance: number }>('SELECT generation,unit,acceptance FROM retained ORDER BY generation,unit'),
-    retainedTasks: rows('SELECT * FROM retained_tasks ORDER BY generation,unit,task'),
+    retainedTasks: rows<{ generation: number; unit: string; task: string; acceptance: number }>('SELECT * FROM retained_tasks ORDER BY generation,unit,task'),
     exports: rows(`SELECT id,ref,oid,expected,started,ended,error IS NOT NULL hasError FROM exports ORDER BY id`),
     rounds: rows<Round>(`SELECT id,generation,boundary,pass,json_extract(manifest,'$.kind') kind
       FROM convergence_rounds ORDER BY id`),

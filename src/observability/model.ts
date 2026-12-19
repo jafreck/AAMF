@@ -12,13 +12,15 @@ export interface Usage { calls: number; input: Sum; output: Sum; cacheRead: Sum;
 // attempt yet, with every prerequisite done or not.
 export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting';
 
-export type Kind = 'task' | 'spine' | 'integrate' | 'publish' | 'check' | 'resolve' | 'accept'
+export type Stage = 0 | 1 | 2 | 3 | 4 | 5;
+
+export type Kind = 'source' | 'proposal' | 'scaffold' | 'task' | 'spine' | 'integrate' | 'publish' | 'check' | 'resolve' | 'accept'
   | 'round' | 'shard' | 'repair' | 'verified' | 'e2e' | 'docs' | 'final';
 
 export interface FlowNode {
   id: string;
   kind: Kind;
-  stage: 3 | 4 | 5;
+  stage: Stage;
   group: string;
   label: string;
   caption: string;
@@ -40,8 +42,9 @@ export interface FlowNode {
 
 export interface FlowGroup {
   id: string;
-  kind: 'unit' | 'stage';
-  stage: 3 | 4 | 5;
+  // setup holds stages 0 to 2, one node each.
+  kind: 'setup' | 'unit' | 'stage';
+  stage: Stage;
   label: string;
   caption: string;
   state: State;
@@ -58,8 +61,10 @@ export interface FlowGroup {
 export interface FlowEdge { from: string; to: string }
 
 export interface StageSummary {
-  stage: number;
+  stage: Stage;
   label: string;
+  // The graph item that shows this stage: a setup node, or a stage group. Null for the units of stage 3.
+  target: string | null;
   state: State;
   attempts: number[];
   retries: number;
@@ -73,7 +78,7 @@ export interface Flow {
   nodes: FlowNode[];
   // Edges between nodes inside one group.
   links: FlowEdge[];
-  // Edges between groups: unit prerequisites, then the stage order.
+  // Edges between groups: setup to the units it releases, unit prerequisites, then the stage order.
   deps: FlowEdge[];
   stages: StageSummary[];
 }

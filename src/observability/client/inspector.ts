@@ -1,14 +1,14 @@
 import type { FlowNode, State, Usage } from '../model.ts';
 import { count, coverage, duration, clock, dash, measured, money, plural, tone } from '../scene/format.ts';
-import { active, end, ordinals, running, wall, type Ctx } from './context.ts';
+import { active, end, ordinals, running, sessionState, wall, type Ctx } from './context.ts';
 import type { Details } from './details.ts';
-import { h } from './dom.ts';
+import { clip, h } from './dom.ts';
 
 export type Tab = 'overview' | 'attempts' | 'agents' | 'checks';
 
 export interface Subject {
   id: string;
-  kind: 'node' | 'group' | 'stage';
+  kind: 'node' | 'group' | 'session';
   title: string;
   subtitle: string;
   state: State;
@@ -131,7 +131,8 @@ export class Inspector {
 
   private sections(s: Subject, c: Ctx): Section[] {
     if (s.kind === 'node') return [{ title: null, ids: s.attempts }];
-    if (s.kind === 'group' && s.id.startsWith('unit:')) {
+    // Setup and unit steps each own their attempts; a stage group lists its attempts by name.
+    if (s.kind === 'group' && c.groups.get(s.id)?.kind !== 'stage') {
       return c.run.flow.nodes.filter(n => n.group === s.id && n.attempts.length)
         .map(n => ({ title: n.label, state: n.state, ids: n.attempts }));
     }
@@ -159,7 +160,7 @@ export class Inspector {
     ));
     if (s.kind === 'node') out.append(...this.nodeDetail(c.nodes.get(s.id)!, c));
     else if (s.kind === 'group') out.append(...this.groupDetail(s.id, c));
-    else out.append(this.note('Open the Attempts tab for every attempt of this stage.'));
+    else out.append(...this.sessionDetail(s.id.slice(8), c));
     return out;
   }
 
@@ -175,6 +176,12 @@ export class Inspector {
         h('p', { class: 'muted' }, task.task.paths.join(', ')),
         task.task.obligations.length ? h('p', {}, 'Obligations: ', task.task.obligations.join(', ')) : null));
     } else if (n.caption) parts.push(h('section', {}, h('h3', {}, n.kind), h('p', { class: 'muted' }, n.caption)));
+    if (n.kind === 'source') {
+      parts.push(h('section', {}, h('h3', {}, 'Indexed sources'), c.run.sources.length
+        ? h('ul', { class: 'steps' }, ...c.run.sources.map(x => h('li', {}, h('code', { title: String(x.fingerprint) }, clip(String(x.fingerprint), 16)),
+          h('span', { class: 'muted', title: String(x.digest) }, `digest ${clip(String(x.digest), 12)} · ${x.hasBaseline ? 'oracle baseline captured' : 'no oracle baseline'}`))))
+        : h('p', { class: 'muted' }, 'No source is indexed yet.')));
+    }
     const upstream = c.run.flow.links.filter(l => l.to === n.id).map(l => c.nodes.get(l.from)!).filter(Boolean);
     const downstream = c.run.flow.links.filter(l => l.from === n.id).map(l => c.nodes.get(l.to)!).filter(Boolean);
     const list = (title: string, nodes: FlowNode[]) => nodes.length ? h('section', {}, h('h3', {}, title),
@@ -211,6 +218,28 @@ export class Inspector {
         n.fanout ? h('span', { class: 'b-fan' }, `⑂${n.fanout}`) : null,
         h('span', { class: 'muted' }, [duration(wall(c, n)), n.usage.cost.total === null ? null : money(n.usage.cost.total)].filter(x => x !== dash && x !== null).join(' · '))))),
       ordered.length > 80 ? h('p', { class: 'muted' }, `+${ordered.length - 80} more steps. Use the graph or the filter.`) : null));
+    return parts;
+  }
+
+  private sessionDetail(id: string, c: Ctx) {
+    const s = c.sessions.get(id)!;
+    const parts: HTMLElement[] = [h('section', {}, h('h3', {}, 'Session'),
+      h('p', { class: 'muted' }, [`started ${clock(s.started)}`, s.ended !== null ? `ended ${clock(s.ended)}`
+        : sessionState(c, s) === 'running' ? 'running' : 'end not recorded'].join(' · ')),
+      h('p', { class: 'muted' }, h('code', {}, s.id)))];
+    if (s.interruptedAt !== null) parts.push(this.note(`Found open when a later session started at ${clock(s.interruptedAt)}.`));
+    if (s.hasError) parts.push(this.note('This session ended with an error. Its text is private and is not part of the snapshot.'));
+    for (const g of c.run.invalidations.filter(i => i.session === id)) {
+      const units = c.run.retained.filter(r => r.generation === g.generation);
+      const tasks = c.run.retainedTasks.filter(r => r.generation === g.generation);
+      const unit = (name: string) => c.groups.has(`unit:${name}`) ? this.link(`unit:${name}`, 'group', name, c.groups.get(`unit:${name}`)!.state) : h('span', { class: 'muted' }, name);
+      const task = (name: string) => c.nodes.has(`task:${name}`) ? this.link(`task:${name}`, 'node', name, c.nodes.get(`task:${name}`)!.state) : h('span', { class: 'muted' }, name);
+      parts.push(h('section', {}, h('h3', {}, `Started generation ${g.generation}`),
+        h('p', {}, `${g.kind} to ${g.boundary}`, g.selected ? h('span', { class: 'muted' }, ` · ${g.selected}`) : null),
+        units.length ? h('div', { class: 'links' }, `Kept ${plural(units.length, 'unit')}: `, ...units.map(r => unit(r.unit))) : null,
+        tasks.length ? h('div', { class: 'links' }, `Kept ${plural(tasks.length, 'task')}: `, ...tasks.slice(0, 40).map(r => task(r.task)),
+          tasks.length > 40 ? h('span', { class: 'muted' }, `+${tasks.length - 40} more`) : null) : null));
+    }
     return parts;
   }
 
