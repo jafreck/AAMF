@@ -1,65 +1,52 @@
 {
   "name": "aamf",
-  "version": "0.1.0",
-  "description": "Autonomous Agent Migration Framework",
+  "version": "0.2.0-dev",
   "private": true,
   "type": "module",
+  "files": [
+    "dist",
+    "examples/weekday/migration.config.json",
+    "examples/weekday/source",
+    "verification.md"
+  ],
   "bin": {
-    "aamf": "./dist/index.js"
+    "aamf": "dist/index.js"
+  },
+  "engines": {
+    "node": ">=26"
   },
   "scripts": {
-    "build": "tsc && node scripts/build-visualizer.mjs",
-    "dev": "tsx src/index.ts",
-    "start": "node dist/index.js",
-    "pretest": "node scripts/build-visualizer.mjs",
+    "build": "node --eval \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node --eval \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "lint": "npm run typecheck && oxlint --type-aware src tests vitest.config.ts",
     "test": "vitest run",
-    "test:watch": "vitest",
-    "test:coverage:client": "node scripts/build-visualizer.mjs --sourcemap && vitest run --config vitest.client.config.ts --coverage",
-    "benchmark:quality": "vitest run tests/benchmarks/migration-benchmarks.test.ts",
-    "typecheck:prod": "tsc --noEmit",
-    "typecheck:visualizer": "tsc -p tsconfig.visualizer.json --noEmit",
-    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
-    "typecheck": "npm run typecheck:prod && npm run typecheck:visualizer && npm run typecheck:test",
-    "lint:static": "oxlint --type-aware src visualizer tests",
-    "lint": "npm run typecheck && npm run lint:static",
-    "ci:local": "npm run lint && npm run build && node dist/index.js --help > /dev/null && vitest run --coverage",
-    "demo:generate": "node scripts/generate-demo.mjs"
+    "test:coverage": "vitest run --coverage",
+    "test:native": "vitest run tests/M13-native.test.ts tests/git.test.ts tests/recovery.test.ts",
+    "test:quality": "vitest run tests/M13-quality.test.ts tests/migration.test.ts tests/verification.test.ts",
+    "test:scale": "vitest run --reporter=verbose tests/M13-scale.test.ts",
+    "test:replay": "vitest run tests/agents.test.ts tests/recovery.test.ts",
+    "test:package": "node tests/qualification/package.ts",
+    "test:cross": "node tests/qualification/cross.ts",
+    "test:paired": "npm run build && node tests/qualification/paired.ts",
+    "test:providers": "node tests/qualification/providers.ts",
+    "dev": "node src/index.ts"
   },
   "dependencies": {
-    "@babel/parser": "^7.29.15",
     "@cadre-dev/framework": "0.13.0",
     "@jafreck/lore": "0.8.1",
-    "chalk": "^6.0.1",
     "commander": "^15.1.0",
-    "date-fns": "^4.4.0",
-    "elkjs": "^0.12.2",
-    "p-limit": "^7.3.3",
     "saxes": "^6.0.0",
     "smol-toml": "^1.9.1",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
-    "@typescript/native": "npm:typescript@^7.1.2",
-    "@vitest/coverage-v8": "^5.1.2",
-    "@vitest/istanbul-lib-coverage": "2.1.1",
-    "@vitest/istanbul-lib-report": "2.1.1",
-    "ast-v8-to-istanbul": "1.0.8",
-    "diff": "^9.0.0",
-    "memfs": "^4.80.1",
+    "@vitest/coverage-v8": "5.1.2",
     "oxlint": "^1.98.0",
     "oxlint-tsgolint": "^7.1.2000",
-    "playwright": "^1.66.1",
-    "tsx": "^4.23.16",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^5.1.2"
-  },
-  "overrides": {
-    "@sourcegraph/scip-python": {
-      "glob": "^14.0.6"
-    }
-  },
-  "engines": {
-    "node": ">=26.0.0"
+    "vitest": "5.1.2"
   }
 }

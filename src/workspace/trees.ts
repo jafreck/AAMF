@@ -1,0 +1,125 @@
+import { createHash } from 'node:crypto';
+import { lstat, readdir, readlink } from 'node:fs/promises';
+import { join, posix } from 'node:path';
+import { path, scope } from '../contracts.ts';
+import { isBuildArtifact, type Pack } from '../languages/index.ts';
+
+export type Run = (args: string[], input?: string | Buffer, index?: string) => Promise<Buffer>;
+export type Tree = Map<string, string>; // path -> "<mode> <blob>"
+export type Entry = { mode: string; blob: string };
+export type Delta = { path: string; before: Entry | null; after: Entry | null };
+export const entry = (value: string): Entry => ({ mode: value.slice(0, 6), blob: value.slice(7) });
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const emptyTrees = new Set(['sha1', 'sha256'].map(format => createHash(format).update('tree 0\0').digest('hex')));
+
+export async function entries(run: Run, tree: string): Promise<Tree> {
+  const data = await run(['ls-tree', '-rtz', tree]);
+  const files: Tree = new Map();
+  for (const line of utf8.decode(data).split('\0')) {
+    if (!line) continue;
+    const [mode, type, oid] = line.slice(0, line.indexOf('\t')).split(' ');
+    const name = path.parse(line.slice(line.indexOf('\t') + 1));
+    if (type === 'tree' && !emptyTrees.has(oid)) continue;
+    if (type !== 'blob' || !['100644', '100755', '120000'].includes(mode) || files.has(name)) {
+      throw new Error(`Unsupported Git entry: ${name} (${mode})`);
+    }
+    if (mode === '120000') link(name, await run(['cat-file', 'blob', oid]));
+    files.set(name, `${mode} ${oid}`);
+  }
+  return files;
+}
+
+export function differences(a: Tree, b: Tree): string[] {
+  return [...new Set([...a.keys(), ...b.keys()])].filter(name => a.get(name) !== b.get(name)).sort();
+}
+
+function assertDeliverable(pack: Pack, name: string) {
+  if (isBuildArtifact(pack, name)) throw new Error(`Cannot publish build artifact: ${name}`);
+}
+
+export function compose(base: Tree, delta: Tree, onto: Tree, pack: Pack): Tree {
+  const merged = new Map(onto);
+  for (const name of differences(base, delta)) {
+    const value = delta.get(name);
+    if (value === onto.get(name)) continue;
+    assertDeliverable(pack, name);
+    if (base.get(name) !== onto.get(name)) throw new Error(`Preimage conflict: ${name}`);
+    if (value) merged.set(name, value);
+    else merged.delete(name);
+  }
+  // update-index silently replaces an obstructing file or subtree.
+  for (const name of merged.keys()) {
+    for (let dir = posix.dirname(name); dir !== '.'; dir = posix.dirname(dir)) {
+      if (merged.has(dir)) throw new Error(`File/directory conflict: ${dir}`);
+    }
+  }
+  return merged;
+}
+
+function link(name: string, data: Buffer) {
+  const target = utf8.decode(data);
+  const resolved = posix.join(posix.dirname(name), target);
+  // A ".." after a named component might traverse another link before backing up.
+  const ambiguous = target.replace(/^(\.\.?\/)*/, '').split('/').slice(1).includes('..');
+  if (!target || ambiguous || posix.isAbsolute(target) || resolved === '..' || resolved.startsWith('../') ||
+    resolved.toLowerCase().split('/').includes('.git')) {
+    throw new Error(`Symlink escapes workspace: ${name}`);
+  }
+  return target;
+}
+
+// Traverse the directory ourselves: git add would miss ignored files, nested
+// repositories and paths hidden by a process-controlled index or attributes.
+export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope: readonly string[]; pack: Pack }) {
+  const prefixes = (edit?.scope ?? []).map(value => scope.parse(value));
+  const files: Tree = new Map();
+  const links = new Map<string, Buffer>();
+  const regular: string[] = [];
+  async function walk(dir: string) {
+    for (const item of await readdir(join(cwd, dir), { encoding: 'buffer' })) {
+      if (!dir && item.equals(Buffer.from('.git'))) continue;
+      const name = path.parse(posix.join(dir, utf8.decode(item)));
+      const file = join(cwd, name);
+      const stat = await lstat(file);
+      if (stat.isDirectory()) await walk(name);
+      else if (stat.isFile()) {
+        if (stat.nlink > 1) throw new Error(`Unsupported workspace hard link: ${name}`);
+        regular.push(name);
+        files.set(name, stat.mode & 0o100 ? '100755' : '100644');
+      } else if (stat.isSymbolicLink()) {
+        const data = await readlink(file, { encoding: 'buffer' });
+        link(name, data);
+        links.set(name, data);
+        const oid = await run(['hash-object', '--stdin'], data);
+        files.set(name, `120000 ${oid.toString().trim()}`);
+      } else throw new Error(`Unsupported workspace file: ${name}`);
+    }
+  }
+  async function hash(names: string[], write: boolean) {
+    if (!names.length) return;
+    const paths = names.map(name => join(cwd, name) + '\n').join('');
+    const hashes = await run(['hash-object', ...(write ? ['-w'] : []), '--no-filters', '--stdin-paths'], paths);
+    const ids = hashes.toString().trim().split('\n');
+    if (ids.length !== names.length) throw new Error('Unexpected Git hash count');
+    names.forEach((name, i) => {
+      if (!write) files.set(name, `${files.get(name)} ${ids[i]}`);
+      else if (files.get(name)!.slice(7) !== ids[i]) throw new Error(`File changed during snapshot: ${name}`);
+    });
+  }
+  if (!(await lstat(cwd)).isDirectory()) throw new Error('Invalid workspace root');
+  await walk('');
+  await hash(regular, false);
+  const changed = differences(base, files);
+  const outside = changed.filter(name =>
+    !prefixes.some(prefix => prefix === '.' || name === prefix || name.startsWith(prefix + '/')));
+  if (outside.length) throw new Error(`Changes outside scope: ${outside.join(', ')}`);
+  if (!changed.length) return base;
+  if (edit) for (const name of changed) assertDeliverable(edit.pack, name);
+  // Keep denied edits (including read-only audit output) out of the object store.
+  await hash(changed.filter(name => files.has(name) && !links.has(name)), true);
+  for (const name of changed) {
+    const data = links.get(name);
+    if (data) await run(['hash-object', '-w', '--stdin'], data);
+  }
+  return files;
+}

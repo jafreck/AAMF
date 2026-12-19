@@ -1,0 +1,54 @@
+import { step, type FlowNode } from '@cadre-dev/framework/flow';
+import type { Stop } from '../contracts.ts';
+import { accepted, frozen, required } from '../state/facts.ts';
+import { snapshot } from '../state/schema.ts';
+import { converge, finalize } from './convergence.ts';
+import { runGraph } from './graph.ts';
+import type { Services } from './operations.ts';
+import { initialize, plan, scaffold } from './planning.ts';
+import { migrate } from './units.ts';
+
+export type { Stop } from '../contracts.ts';
+
+export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const unit = stop.startsWith('unit:') ? stop.slice(5) : undefined;
+  const stages = [
+    ['init', () => initialize(s)],
+    ['plan', (abort: AbortSignal) => plan(s, abort)],
+    ['skeleton', (abort: AbortSignal) => scaffold(s, abort)],
+    ['units', (abort: AbortSignal) => migrate(s, abort, stop)],
+    ['oracle', (abort: AbortSignal) => converge(s, abort, false)],
+    ['verified', (abort: AbortSignal) => converge(s, abort, true)],
+    ['final', (abort: AbortSignal) => finalize(s, abort)],
+  ] as const;
+  const last = stages.findIndex(([id]) => id === (unit ? 'units' : stop));
+  if (last === -1) throw new Error(`Unknown stop boundary: ${stop}`);
+  const { db } = s.writer;
+  const remaining = snapshot(db, db => {
+    const nodes: FlowNode<Services>[] = [];
+    for (const [id, run] of stages.slice(0, last + 1)) {
+      let done: boolean;
+      if (id === 'units') {
+        const units = accepted(db, 'skeleton') && frozen(db).plan.units;
+        if (units && unit && !units.some(u => u.id === unit)) throw new Error(`Unknown stop unit ${unit}`);
+        done = !!units && units.every(u => (unit && unit !== u.id) || accepted(db, `publish:${u.id}`));
+      } else {
+        done = !!accepted(db, id);
+      }
+      if (done) {
+        if (nodes.length) throw new Error(`Inconsistent migration: ${id} precedes missing ${nodes[0].id}`);
+        continue;
+      }
+      const previous = nodes.at(-1);
+      nodes.push(step<Services>({
+        id, dependsOn: previous ? [previous.id] : [], run: ctx => run(ctx.signal),
+      }));
+    }
+    return nodes;
+  });
+  await runGraph('migration', remaining, s, signal);
+  const expected = unit ? `publish:${unit}` : stop;
+  if (!accepted(db, expected)) throw new Error(`Requested boundary not reached: ${stop}`);
+  return required(db);
+}

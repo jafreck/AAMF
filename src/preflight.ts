@@ -1,0 +1,141 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promises';
+import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { SandboxService } from '@cadre-dev/framework/runtime';
+import { probeSource } from './knowledge/index.ts';
+import { checkCapabilities, language } from './languages/index.ts';
+import { bindVerificationEnvironment, explain, type Spec } from './spec.ts';
+
+const exec = promisify(execFile);
+
+async function location(input: string) {
+  const parts: string[] = [];
+  let root = resolve(input);
+  for (;;) {
+    try {
+      await lstat(root);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || root === dirname(root)) throw error;
+      parts.unshift(basename(root));
+      root = dirname(root);
+    }
+  }
+  if (!(await stat(root)).isDirectory()) throw new Error(`Not a directory: ${root}`);
+  const existing = await realpath(root);
+  return { existing, path: join(existing, ...parts) };
+}
+
+function contains(parent: string, child: string) {
+  return parent === child || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+}
+
+export async function checkPaths(spec: Spec) {
+  const [source, target, state] = await Promise.all([
+    location(spec.source.path), location(spec.target.outputPath), location(spec.pipeline.stateDir),
+  ]);
+  if (source.path !== source.existing) throw new Error(`Missing source directory: ${source.path}`);
+  if (contains(target.path, source.path) || contains(state.path, source.path) ||
+      contains(target.path, state.path) || contains(state.path, target.path)) {
+    throw new Error('Source, target and run state must use distinct non-overlapping output roots');
+  }
+  await access(source.path, constants.R_OK | constants.X_OK);
+  for (const dir of [target.existing, state.existing]) {
+    await access(dir, constants.W_OK | constants.X_OK);
+    if (!(await statfs(dir)).bavail) throw new Error(`No disk space at ${dir}`);
+  }
+  if (spec.agents.runtime === 'replay') {
+    const dir = spec.agents.replayDir;
+    if (!dir || !(await stat(dir)).isDirectory()) throw new Error('Missing replay directory');
+    await access(dir, constants.R_OK | constants.X_OK);
+  }
+  return { source, target, state };
+}
+
+async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal) {
+  const options = { timeout: 10000, signal, env: { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0' } };
+  const version = (await exec('git', ['--version'], options)).stdout.trim();
+  const match = /^git version (\d+)\.(\d+)/.exec(version);
+  if (!match || Number(match[1]) < 2 || (match[1] === '2' && Number(match[2]) < 36)) {
+    throw new Error(`Git 2.36 or newer is required: ${version}`);
+  }
+  const directory = join(target, '.git');
+  try {
+    await lstat(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (!autoInit) throw new Error(`No Git repository at ${target} and autoInit is disabled`);
+    return { version, initializationRequired: true };
+  }
+  const format = await exec('git', [`--git-dir=${directory}`, 'rev-parse', '--show-object-format'], options);
+  return { version, format: format.stdout.trim(), initializationRequired: false };
+}
+
+async function tools(spec: Spec) {
+  const commands = { ...language(spec, spec.target.language).commands, ...spec.target.commands };
+  const executables = new Set<string>();
+  for (const [key, command] of Object.entries(commands)) {
+    if (!command || key.endsWith('Runner')) continue;
+    const name = /^([a-zA-Z0-9_+.-]+)(?:\s|$)/.exec(command.trim())?.[1];
+    if (!name || executables.has(name)) continue;
+    const found = await Promise.any((process.env.PATH ?? '').split(delimiter).filter(Boolean).map(async dir => {
+      const file = join(dir, name);
+      await access(file, constants.X_OK);
+      if (!(await stat(file)).isFile()) throw new Error(`Not executable: ${file}`);
+      return file;
+    })).catch(() => undefined);
+    if (!found) throw new Error(`Missing target ${key} tool: ${name}; install it or configure target.commands.${key}`);
+    executables.add(name);
+  }
+  return [...executables];
+}
+
+async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal: AbortSignal) {
+  const { runtime, cliCommand, tiers, byRole } = spec.agents;
+  if (runtime === 'replay') return { runtime };
+  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : 'claude');
+  const request = async (arg: string) => {
+    const result = await sandbox.exec({ command, args: [arg], cwd, profile: 'offline-verify',
+      writableRoots: [], readableRoots: [dirname(resolve(command))], timeoutMs: 10000, signal });
+    signal.throwIfAborted();
+    if (result.exitCode !== 0 || result.timedOut) throw new Error(`Cannot probe ${runtime}; check ${command} ${arg}`);
+    return `${result.stdout}\n${result.stderr}`.trim();
+  };
+  const help = await request('--help');
+  const flags = ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
+    ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user'] : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
+  if ([...Object.values(tiers), ...Object.values(byRole)].some(route => route?.effort)) {
+    flags.push(runtime === 'copilot' ? '--reasoning-effort' : '--effort');
+  }
+  const missing = flags.filter(flag => !help.includes(flag));
+  if (missing.length) throw new Error(`Upgrade ${runtime}; missing CLI capabilities: ${missing.join(', ')}`);
+  return { runtime, version: (await request('--version')).split('\n')[0] };
+}
+
+export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSignal) {
+  signal.throwIfAborted();
+  checkCapabilities(spec);
+  const { target, state } = await checkPaths(spec);
+  const git = await gitHealth(target.path, spec.target.git.autoInit, signal);
+  const source = await probeSource(spec, skipIndex);
+  const commands = await tools(spec);
+  await bindVerificationEnvironment(spec, signal);
+  const scratch = join(state.existing, `.aamf-probe-${randomUUID()}`);
+  await mkdir(scratch, { mode: 0o700 });
+  try {
+    const sandbox = new SandboxService({ scratchBaseDir: scratch });
+    const confinement = await sandbox.verifyConfinement();
+    if (!confinement.confined || !confinement.ok) throw new Error('OS confinement is required');
+    const provider = await backend(spec, sandbox, scratch, signal);
+    signal.throwIfAborted();
+    const checks = ['paths', 'git', 'source', 'toolchain', 'confinement', 'backend'].map(name => ({ name, ok: true }));
+    return { version: 1, ok: true, checks, node: process.version, git, commands, confinement, provider,
+      files: source.files.length, indexers: source.indexers, indexerProbeSkipped: skipIndex, settings: explain(spec) };
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}

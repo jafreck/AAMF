@@ -8,7 +8,8 @@ on:
 jobs:
   release:
     name: Build and Release
-    runs-on: ubuntu-latest
+    runs-on: macos-15
+    timeout-minutes: 35
 
     permissions:
       contents: write
@@ -16,37 +17,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 26.x
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 26.x
-
-      - name: Cache node_modules
-        uses: actions/cache@v6
-        with:
-          path: |
-            node_modules
-          key: ${{ runner.os }}-node-26.x-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-node-26.x-
+          node-version: '26.13.0'
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Type check
-        run: npm run typecheck
-
-      - name: Install Chromium for dashboard smoke tests
-        run: npx playwright install --with-deps chromium --only-shell
+      - name: Lint and type check
+        run: npm run lint
 
       - name: Full test suite
         run: npm test
 
-      - name: Build
-        run: npx tsc
-
-      - name: Package dist
-        run: tar -czf aamf-dist.tar.gz dist
+      - name: Package
+        run: mv "$(npm pack --silent)" aamf.tgz
 
       - name: Create GitHub Release
         id: create_release
@@ -76,6 +62,6 @@ jobs:
                 repo: context.repo.repo,
                 tag: context.ref_name,
               })).data.id,
-              name: 'aamf-dist.tar.gz',
-              data: fs.readFileSync('aamf-dist.tar.gz'),
+              name: 'aamf.tgz',
+              data: fs.readFileSync('aamf.tgz'),
             });

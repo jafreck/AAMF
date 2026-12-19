@@ -1,97 +1,90 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    name: Node.js ${{ matrix.node-version }}
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node-version: [26.x]
-
+  qualify:
+    runs-on: macos-15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
-
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
-
-      - uses: actions/setup-go@v6
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
-          go-version: '1.23.x'
-          cache: false
-
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Install Python scaffold build backend
-        run: python3 -m pip install setuptools==84.2.1
-
-      - name: Cache node_modules
-        uses: actions/cache@v6
-        with:
-          path: |
-            node_modules
-          key: ${{ runner.os }}-node-${{ matrix.node-version }}-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-node-${{ matrix.node-version }}-
-
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: package-lock.json
       - name: Install dependencies
-        run: npm ci
-
-      - name: Verify lockfile integrity
-        run: git diff --exit-code package-lock.json
-
-      - name: Security audit
-        run: npm audit --audit-level=high
-
-      - name: Type check production
-        run: npm run typecheck:prod
-
-      - name: Type check visualizer
-        run: npm run typecheck:visualizer
-
-      - name: Type check tests
-        run: npm run typecheck:test
-
-      - name: Static lint (type-aware)
-        run: npm run lint:static
-
-      - name: Build and CLI smoke check
-        run: npm run build && node dist/index.js --help
-
-      - name: Check native migration fixture toolchains
         run: |
-          cc --version
-          cargo --version
-          rustc --version
+          npm ci
+          git diff --exit-code -- package-lock.json
+      - name: Verify native and indexing prerequisites
+        run: |
+          node --version
           python3 --version
-          go version
-          dotnet --list-sdks
-
-      - name: Install Chromium for dashboard smoke tests
-        run: npx playwright install --with-deps chromium --only-shell
-
-      - name: Full test suite
-        run: npx vitest run --coverage --reporter=default --reporter=json --outputFile.json=coverage/test-results.json
-
-      - name: Visualizer client coverage
-        run: npm run test:coverage:client
-
-      - name: Upload test and coverage evidence
-        if: ${{ !cancelled() }}
+          git --version
+          cc --version
+          cmake --version
+          ctest --version
+          sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+          node_modules/.bin/scip-typescript --version
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { DatabaseSync } from 'node:sqlite';
+          import { readFileSync } from 'node:fs';
+          import '@jafreck/lore';
+          for (const [name, version] of [['@cadre-dev/framework', '0.13.0'], ['@jafreck/lore', '0.8.1']]) {
+            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
+          }
+          new DatabaseSync(':memory:').close();
+          NODE
+      - run: npm run lint
+      - run: npm run build && node dist/index.js --help
+      - name: Qualify the distributable without the reference tree
+        run: npm run test:package
+      - name: Verify the packaged TypeScript-to-C migration and reject a bad export
+        run: npm run test:cross
+      - name: Run tests with compiled CLI comparisons
+        id: tests
+        env:
+          AAMF_COMPARE_COMPILED: '1'
+        run: npm test -- --reporter=default --reporter=json --outputFile.json=results.json
+      - name: Check positive and negative capability evidence
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: node tests/capabilities.ts results.json > capabilities.json
+      - name: Enforce release coverage thresholds
+        if: github.event_name == 'workflow_dispatch'
+        run: npm run test:coverage
+      - name: Retain evidence
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: test-evidence
-          path: coverage/
+          path: |
+            results.json
+            capabilities.json
+            coverage/
+
+      # Only after independent qualification may the pin exist on the runner.
+      - uses: actions/checkout@v7
+        with:
+          ref: 8b54c5b506ba8f70510f0c1fbdb137022df4bdbc
+          path: reference
+          persist-credentials: false
+      - name: Build external comparison executable
+        working-directory: reference
+        run: npm ci && npm run build
+      - name: Compare compiled CLIs against independent expectations
+        env:
+          AAMF_COMPARE_COMPILED: '1'
+          AAMF_COMPARISON_BASE: reference
+        run: npm test -- tests/M0-comparison.test.ts
