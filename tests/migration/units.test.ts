@@ -239,7 +239,9 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
   const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['client'])]);
   const abort = new AbortController();
   f.intercept.writer = async (a, cwd) => {
-    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) return request('lib');
+    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) {
+      return { ...request('lib'), findings: [{ id: 'missing', message: 'needs a typed export', paths: ['consumer/module'], obligations: [] }] };
+    }
     if (a.job === 'api' && !abort.signal.aborted) abort.abort();
     return undefined;
   };
@@ -251,6 +253,12 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
       .toEqual([{ upstream: 'lib' }]);
   }
   const final = await f.execute('resume', 'unit:consumer');
+  const resumed = f.calls.filter(a => a.job === 'api').at(-1);
+  expect(JSON.parse(resumed!.instructions)).toMatchObject({
+    reason: 'Add a typed entry point',
+    proposal: { summary: 'missing upstream function', findings: [{ id: 'missing', message: 'needs a typed export' }] },
+  });
+  expect(resumed?.findings).toEqual([]);
   expect(f.show(final.commit, 'lib/api')).toBe('lib/api');
   using db = f.read();
   expect(required(db, 'unit:lib').id).toBe(final.id);

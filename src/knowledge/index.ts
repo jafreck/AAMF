@@ -7,6 +7,7 @@ import {
 } from '@jafreck/lore';
 import { path, type Plan, type Source } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
+import { sourceReferences } from '../policy/source-references.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
 import { validate, type Evidence } from './plan.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
@@ -142,9 +143,12 @@ export async function readBoundFile(source: Source, file: string, signal: AbortS
   return { bytes, executable };
 }
 
+function declarationsFor(db: ReturnType<typeof openReadOnly>, row: FileRow) {
+  return listSymbols(db, { pathPrefix: row.path, limit: null }).filter(s => s.file_id === row.id);
+}
+
 function references(db: ReturnType<typeof openReadOnly>, rootDir: string, row: FileRow) {
-  const symbols = listSymbols(db, { pathPrefix: row.path, limit: null })
-    .filter(s => s.file_id === row.id)
+  const symbols = declarationsFor(db, row)
     .map(s => ({ ...s, signature: s.signature?.replaceAll(`${rootDir}/`, '') ?? null }))
     .sort((a, b) => a.start_line - b.start_line || b.end_line - a.end_line);
   const options = { fileId: row.id, limit: -1 };
@@ -243,12 +247,17 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     signal.throwIfAborted();
     const snapshot: Source = {
       root, files: Object.freeze(files), fingerprint: digest(manifest), overview,
-      async context(requested, ranges) {
+      async context(requested, ranges, refs = []) {
         if (!database) throw new Error('Source snapshot released');
+        const resolved = sourceReferences(refs, lines, file => {
+          const row = getFileByPath(db, join(rootDir, file));
+          if (!row) return [];
+          return declarationsFor(db, row);
+        });
         return assignedSnippets(requested, ranges, lines, async file => {
           signal.throwIfAborted();
           return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
-        });
+        }, resolved);
       },
     };
     snapshots.set(snapshot, { lines, declarations, edges, release, digests, manifest, executable: new Set(executable) });

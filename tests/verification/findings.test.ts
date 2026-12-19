@@ -15,9 +15,11 @@ it('accepts repair scopes only from validated command envelopes, never file loca
     });
     return (await verify('scaffold')).at(-1);
   };
-  const scoped = { ...finding, repairPaths: ['src/index.js'] };
+  const scoped = { ...finding, repairPaths: ['src/index.js'], sourceRef: 'old.js::evaluate' };
   expect(await run([scoped])).toMatchObject({
-    passed: false, exitCode: 7, findings: [{ id: 'wrong', paths: ['src/index.js'], category: 'behavior' }],
+    passed: false, exitCode: 7, findings: [{
+      id: 'wrong', paths: ['src/index.js'], category: 'behavior', sourceRef: 'old.js::evaluate', filePath: 'src/other.js', line: 7,
+    }],
     diagnostics: expect.stringContaining('wrong sign (src/other.js:7)'),
   });
   for (const cases of [[finding], [scoped, scoped], [{ ...scoped, repairPaths: ['../escape'] }], [{ ...scoped, severity: '' }]]) {

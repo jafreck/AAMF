@@ -6,9 +6,10 @@ import { isTestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/scaffold.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { verificationProfile } from '../spec.ts';
+import { gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
-import { accepted, begin, fail, frozen, lastFailure, object, packageEnd, recordCandidate, retainReproducer, unresolved,
+import { accepted, begin, fail, frozen, lastFailure, object, packageEnd, recordCandidate, rejectEdit, retainReproducer, unresolved,
   verifyEnd, verifyStart, type Attempt, type Decision, type Work } from '../state/facts.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
 import { unitAssessment } from '../verification/index.ts';
@@ -52,6 +53,15 @@ interface Candidate {
 }
 interface Verified extends Candidate { checks: Gate[] }
 class RejectedEdit extends Error {}
+class RejectedResponse extends Error {
+  readonly assignment: number;
+  readonly revision?: Revision;
+  constructor(reason: string, assignment: number, revision?: Revision) {
+    super(reason);
+    this.assignment = assignment;
+    this.revision = revision;
+  }
+}
 
 export function seedFindings(writer: Writer, job: Attempt, findings: readonly RepairFinding[], aliases?: readonly string[]) {
   write(writer, db => repairs.seed(db, job, findings, aliases));
@@ -138,8 +148,7 @@ function evaluateScopeRequests(s: Services, { job, change, role, findings }: Edi
 }
 
 function feedbackList(values: string[]) {
-  const text = values.toSorted().join(', ') || 'none';
-  return text.length <= 512 ? text : `${text.slice(0, 511)}…`;
+  return values.toSorted().join(', ') || 'none';
 }
 
 function testLabel({ path, name }: TestIdentity) {
@@ -179,7 +188,7 @@ function matchAssertions(findings: Issue[], observed: TestIdentity[]) {
     if (!test) throw new RejectedEdit(`Missing test identity on finding ${feedbackList([id])}`);
     const key = hash(test);
     if (!missing.delete(key)) unexpected.push(testLabel(test));
-    return key;
+    return { key, test };
   });
   if (missing.size || unexpected.length) {
     const absent = feedbackList([...missing.values()].map(testLabel));
@@ -192,12 +201,13 @@ function reproducedFindings(s: Services, edit: { revision: Revision; protectedPa
   const { revision, protectedPaths: changed } = edit;
   const { gate, tests } = reproducedAssertions(failures, changed);
   const reported = matchAssertions(findings, tests);
-  const evidence = { tests, subject: revision.tree, gate: gate.name, exitCode: gate.exitCode, diagnostics: gate.diagnostics };
+  const observation = gateObservation(gate, revision.tree);
   const { plan } = frozen(s.writer.db);
   return findings.map((finding, index) => {
     const authorized = finding.paths.every(path => ownsProductionPath(s, plan, finding, path) && !changed.some(file => overlap(path, file)));
     if (!authorized) throw new RejectedEdit('Invalid repair grant for protected end-to-end reproducer');
-    return { ...finding, id: `test-${reported[index]}`, evidence };
+    const { key, test } = reported[index];
+    return { ...finding, rawId: finding.id, id: `test-${key}`, evidence: { ...observation, tests: [test] } };
   });
 }
 
@@ -221,18 +231,24 @@ async function author(s: Services, request: EditRequest): Promise<Authored> {
   const { job, change, role, base, paths, findings, signal } = request;
   return s.git.checkout(base, async cwd => {
     const { id, output } = await invoke(s, { job, brief: change, role, target: base, cwd, signal, scope: paths, findings });
-    if (output.scopeRequests?.length) evaluateScopeRequests(s, request, id, output);
     const reproducer = role === 'e2e-tester' && output.status === 'failed' && output.findings.length > 0;
-    if (!reproducer && (output.status !== 'pass' || output.findings.length)) throw new RejectedEdit(`Edit rejected: ${output.summary}`);
     const edited = await s.git.snapshot(cwd, base, paths, change.name);
     const changed = await s.git.changed(base, edited);
-    validateEdits(s, request, output, changed);
-    if (reproducer) {
-      if (!changed.length) throw new RejectedEdit('Missing end-to-end reproducer');
-      const failures = await probe(s, job, change, edited, 'reproduction', signal);
-      const edit = { revision: edited, protectedPaths: changed };
-      retainReproducer(s.writer, job, edit, reproducedFindings(s, edit, output.findings, failures));
-      return { kind: 'reproducer' };
+    try {
+      if (output.scopeRequests?.length) evaluateScopeRequests(s, request, id, output);
+      if (!reproducer && (output.status !== 'pass' || output.findings.length)) throw new RejectedEdit(`Edit rejected: ${output.summary}`);
+      validateEdits(s, request, output, changed);
+      if (reproducer) {
+        if (!changed.length) throw new RejectedEdit('Missing end-to-end reproducer');
+        const failures = await probe(s, job, change, edited, 'reproduction', signal);
+        const edit = { revision: edited, protectedPaths: changed };
+        retainReproducer(s.writer, job, edit, reproducedFindings(s, edit, output.findings, failures));
+        return { kind: 'reproducer' };
+      }
+    } catch (error) {
+      if (!(error instanceof RejectedEdit)) throw error;
+      if (changed.length) await s.git.pin(edited);
+      throw new RejectedResponse(error.message, id, changed.length ? edited : undefined);
     }
     if (role === 'resolver') {
       await s.git.pin(edited);
@@ -384,8 +400,8 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
   } catch (error) {
     signal.throwIfAborted();
     const reason = error instanceof FlowExecutionError ? error.cause : error;
-    if (!(reason instanceof RejectedEdit)) throw error;
-    if (repairs.active(db, job)) fail(s.writer, job, reason.message);
+    if (!(reason instanceof RejectedResponse)) throw error;
+    if (repairs.active(db, job)) rejectEdit(s.writer, job, reason.assignment, reason.message, reason.revision);
     return;
   }
 }
@@ -412,15 +428,13 @@ function diagnostics(failed: Gate[]) {
   return failed.map(g => `${g.name}: ${g.diagnostics}`).join('\n');
 }
 
-function gateFindings(job: Attempt, failed: Gate[]): RepairFinding[] {
-  const findings: RepairFinding[] = failed.flatMap(gate => (gate.findings ?? []).map(finding => ({
-    ...finding, id: `gate-${hash([gate.name, finding.id])}`,
-    evidence: { gate: gate.name, exitCode: gate.exitCode, diagnostics: gate.diagnostics },
-  })));
+function gateFindings(job: Attempt, failed: Gate[], subject: string): RepairFinding[] {
+  const repairs = gateRepairs(failed, subject);
+  const findings: RepairFinding[] = repairs.findings.map(finding => ({ ...finding, evidence: repairs.observation(finding.id) }));
   // Diagnostics are not authority. Only a task's own frozen local scope permits an opaque local retry.
   if (!findings.length && (job.policy === 'task' || job.policy === 'defer-audit') && job.scope.length && !job.scope.includes('.')) {
     findings.push({ id: `local-${job.number}`, message: 'Local verification failed', paths: [...job.scope], obligations: [],
-      evidence: { diagnostics: diagnostics(failed) } });
+      evidence: { subject, diagnostics: diagnostics(failed) } });
   }
   return findings;
 }
@@ -452,7 +466,7 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     const isolateBatch = !recurring && job.policy === 'parity' && candidate.edits.length > 1 && failed.every(deterministic);
     const rebuilt = isolateBatch && await isolate(s, change, candidate, signal);
     if (rebuilt) fail(s.writer, job, `Combined: ${diagnostics(failed)}\nRebuilt: ${diagnostics(rebuilt)}`);
-    else fail(s.writer, job, diagnostics(failed), gateFindings(job, failed));
+    else fail(s.writer, job, diagnostics(failed), gateFindings(job, failed, wired.tree));
     return false;
   }
   // Each verification clones its own sandbox, so one pristine checkout serves every scope.
@@ -551,7 +565,7 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
     const diagnostics = passed ? output.summary : `Rejected: ${output.summary}`;
     verifyEnd(s.writer, execution, [{ name: 'audit', passed, diagnostics, durationMs: performance.now() - started }], id);
     if (passed) return candidate;
-    fail(s.writer, job, diagnostics, output.findings.map(finding => ({ ...finding, id: `audit-${finding.id}` })));
+    fail(s.writer, job, diagnostics, output.findings.map(finding => ({ ...finding, rawId: finding.id, id: `audit-${finding.id}` })));
   } catch (error) {
     if (!(error instanceof ResponseCorrection)) throw error;
     verifyEnd(s.writer, execution, [{ name: 'audit', passed: false, diagnostics: error.message, durationMs: performance.now() - started }]);

@@ -21,10 +21,12 @@ export function seed(db: DatabaseSync, job: Job, issues: readonly RepairFinding[
 
 export function recordFindings(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
   for (const [index, finding] of issues.entries()) {
+    const { rawId, sourceRef, filePath, line, evidence } = finding;
+    const origin = rawId || sourceRef || filePath || line ? { rawId, sourceRef, filePath, line } : undefined;
     const inserted = db.prepare(`INSERT INTO findings(attempt,code,message,paths,obligations,severity,category,evidence,test)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(job.attempt, finding.id, finding.message, JSON.stringify(finding.paths),
       JSON.stringify(finding.obligations), finding.severity ?? null, finding.category ?? null,
-      JSON.stringify(finding.evidence) ?? null, JSON.stringify(finding.test) ?? null);
+      origin || evidence ? JSON.stringify({ origin, ...evidence }) : null, JSON.stringify(finding.test) ?? null);
     db.prepare(`INSERT INTO repairs SELECT ?,?,coalesce(?,'finding-'||(count(*)+1)) FROM repairs WHERE work=?`)
       .run(job.work, inserted.lastInsertRowid, aliases?.[index] ?? null, job.work);
   }

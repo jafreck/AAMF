@@ -1,7 +1,8 @@
 import { z } from 'zod';
-import type { Unit } from '../contracts.ts';
+import { result, type Unit } from '../contracts.ts';
 import { accepted, required, revision, type Attempt, type Decision } from './facts.ts';
 import { write, type Writer } from './schema.ts';
+import { API_PROPOSALS } from './sql.generated.ts';
 
 export function forkUnit(writer: Writer, unit: Unit, plan: string, companions: readonly string[] = []) {
   const { generation } = writer;
@@ -86,14 +87,13 @@ const request = z.object({
 
 export function requests(writer: Writer, requester: string) {
   const { db, generation } = writer;
-  const rows = db.prepare(`SELECT r.id,r.upstream,r.reason,w.name origin,s.base FROM api_requests r
-    LEFT JOIN attempts a ON a.id=r.origin LEFT JOIN work w ON w.id=a.work
-    LEFT JOIN api_reservations s ON s.request=r.id WHERE r.generation=? AND r.requester=? ORDER BY r.id`)
-    .all(generation, requester);
+  const rows = db.prepare(API_PROPOSALS).all(generation, requester);
   return rows.map(row => {
     const item = request.parse(row);
+    const response = row.result ? result.parse(JSON.parse(z.string().parse(row.result))) : undefined;
+    const proposal = response && { task: item.origin, summary: response.summary, findings: response.findings };
     const name = `api:${requester}:${item.id}`;
-    return { ...item, name, done: accepted(db, name) };
+    return { ...item, name, proposal, done: accepted(db, name) };
   });
 }
 

@@ -173,7 +173,9 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
     }
     const head = reserveApi(s.writer, request, maxApiEvolutionsPerUnit);
     const privateTip = tip(db, unitWork.stream);
-    const selection = review([upstream], { requester: unit.id, reason: request.reason, contract: unit.contract });
+    const selection = review([upstream], {
+      requester: unit.id, reason: request.reason, contract: unit.contract, proposal: request.proposal,
+    });
     await decide(s, {
       ...unitWork, selection, name: request.name, job: 'api', unit: upstream, policy: 'unit',
       dependencies: unique([...unitWork.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),
