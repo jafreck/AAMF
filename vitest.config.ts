@@ -5,7 +5,7 @@ const slow = ['tests/**/*.slow.test.ts'];
 
 export default defineConfig({
   test: {
-    globalSetup: ['tests/sql-bundle.setup.ts'],
+    globalSetup: ['tests/sql-bundle.setup.ts', 'tests/client-bundle.setup.ts'],
     fileParallelism: true,
     projects: [
       {
@@ -24,8 +24,7 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      // The embedded client runs in the browser, outside the Node coverage process.
-      exclude: ['src/observability/dashboard.ts'],
+      exclude: ['src/observability/client/**', 'src/observability/client.generated.ts'],
       thresholds: {
         ...minimum,
         'src/agents/**': minimum,

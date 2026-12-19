@@ -401,8 +401,12 @@ async function reviewShard(s: Services, { kind, base, subject, signal }: RoundRe
       return verdict;
     });
     const outcome = shardOutcome(kind, response.output);
-    if (outcome.kind === 'incomplete') fail(s.writer, job, `Failed ${kind} for ${shard.key}: incomplete review`);
-    else recordReview(s.writer, roundId, shard.key, response.id, job.attempt);
+    if (outcome.kind === 'incomplete') {
+      fail(s.writer, job, `Failed ${kind} for ${shard.key}: incomplete review`);
+    } else {
+      const blockers = outcome.kind === 'repair' ? outcome.blockers.length : 0;
+      recordReview(s.writer, roundId, shard.key, response.id, job.attempt, blockers);
+    }
     return outcome;
   } catch (error) {
     if (error instanceof ResponseCorrection) fail(s.writer, job, error.message);

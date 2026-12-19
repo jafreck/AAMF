@@ -44,5 +44,7 @@ evidence. The standalone package, cross-language and paired CLI checks in
 
 Coverage gates are **90% lines, 76% branches, 90% functions and 89% statements**,
 both globally and for each subsystem listed in [vitest.config.ts](../vitest.config.ts).
-The embedded browser dashboard is excluded from Node coverage. Use the combined
+The visualizer's browser client (`src/observability/client/`) and its generated
+bundle are excluded from Node coverage; both projects build the bundle first
+in a shared global setup. Use the combined
 coverage command rather than applying these gates to one project alone.

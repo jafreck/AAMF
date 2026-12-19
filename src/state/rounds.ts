@@ -193,9 +193,9 @@ export function reuseMatchingShardReview(writer: Writer, roundId: number, shard:
   if (matched) return review(writer, roundId, shard);
 }
 
-export function recordReview(writer: Writer, roundId: number, shard: string, assignment: number, attempt: number) {
+export function recordReview(writer: Writer, roundId: number, shard: string, assignment: number, attempt: number, blockers: number) {
   write(writer, db => {
-    const recorded = db.prepare(sql.RECORD_SHARD_REVIEW).run(shard, roundId, assignment, attempt);
+    const recorded = db.prepare(sql.RECORD_SHARD_REVIEW).run(shard, blockers, roundId, assignment, attempt);
     if (!recorded.changes) throw new Error('Shard review binding mismatch');
     db.prepare('INSERT INTO shard_uses VALUES(?,?,?)').run(roundId, shard, assignment);
     db.prepare(`UPDATE attempts SET outcome='reviewed',ended=? WHERE id=? AND outcome IS NULL`).run(Date.now(), attempt);

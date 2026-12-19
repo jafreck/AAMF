@@ -16,11 +16,12 @@
     "node": ">=26"
   },
   "scripts": {
-    "sql": "node scripts/sql.ts",
-    "prebuild": "npm run sql",
     "build": "node --eval \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node --eval \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
+    "client": "node scripts/client.ts",
+    "sql": "node scripts/sql.ts",
+    "prebuild": "npm run sql && npm run client",
     "prepack": "npm run build",
-    "pretypecheck": "npm run sql",
+    "pretypecheck": "npm run sql && npm run client",
     "typecheck": "tsc -p tsconfig.test.json",
     "lint:changes": "node scripts/lint-changes.ts",
     "lint": "npm run typecheck && oxlint --type-aware src scripts tests vitest.config.ts && npm run lint:changes",
@@ -36,7 +37,7 @@
     "test:cross": "node tests/qualification/cross.ts",
     "test:paired": "npm run build && node tests/qualification/paired.ts",
     "test:providers": "node tests/qualification/providers.ts",
-    "predev": "npm run sql",
+    "predev": "npm run sql && npm run client",
     "dev": "node src/index.ts"
   },
   "dependencies": {
@@ -52,6 +53,8 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "5.1.2",
+    "elkjs": "^0.12.2",
+    "esbuild": "^0.28.2",
     "memfs": "^4.80.1",
     "oxlint": "^1.98.0",
     "oxlint-tsgolint": "^7.1.2000",

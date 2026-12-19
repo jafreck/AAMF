@@ -6,7 +6,7 @@ import * as sql from './sql.generated.ts';
 import { unitSchema } from './unit-schema.ts';
 import { operatorSchema } from './operator-schema.ts';
 
-const version = 102;
+const version = 103;
 const immutable = ['sources', 'proposals', 'plans', 'objects', 'dependencies', 'composition_inputs',
   'candidates', 'gates', 'acceptances', 'effects', 'receipts', 'witnesses', 'confirmations', 'boundaries',
   'members', 'contributions', 'unit_versions', 'certificates', 'certificate_dependencies', 'retirements',
@@ -58,6 +58,20 @@ export function open(file: string, readOnly = false): DatabaseSync {
     throw error;
   } finally {
     reference.close();
+  }
+}
+
+export function reopen(file: string): DatabaseSync {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    if (db.prepare('PRAGMA user_version').get()?.user_version !== version) {
+      throw new Error('Incompatible run.db; use the original AAMF version or a fresh state directory');
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
   }
 }
 

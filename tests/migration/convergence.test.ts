@@ -7,6 +7,7 @@ import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
 import { accepted, required } from '../../src/state/facts.ts';
 import * as roundsState from '../../src/state/rounds.ts';
+import { READ_REVIEWS } from '../../src/state/sql.generated.ts';
 
 it('bounds large parity shards without losing a deletion, splitting a patch, or repeating completed discovery', async () => {
   const f = await fixture();
@@ -99,6 +100,7 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
     using db = f.db();
     expect(required(db).name).toBe('parity:1');
     expect(accepted(db, 'verified')).toBeUndefined();
+    expect(db.prepare('SELECT shard,blockers FROM shard_reviews WHERE blockers>0').all()).toEqual([{ shard: 'unit:lib', blockers: 1 }]);
   }
   wrongOwner = false;
   await expect(f.run('verified', 'resume')).rejects.toThrow(/Missing checked citation/);
@@ -234,6 +236,8 @@ it('requires every shard and certifies an unchanged final tree without a new com
   expect(final.commit).toBe(verified.commit);
   expect(f.logs.filter(line => line.startsWith('verdict:'))).toEqual(reviewed);
   using db = f.db();
+  const round = db.prepare("SELECT id FROM convergence_rounds WHERE boundary='final'").get()?.id;
+  expect(db.prepare(READ_REVIEWS).all()).toContainEqual({ round, shard: 'unit:lib', findings: 0, blockers: 0 });
   expect(db.prepare("SELECT count(*) n FROM gates WHERE name='shard-audit'").get()?.n).toBe(2);
   expect(db.prepare(`SELECT count(*) n FROM audit_proofs WHERE reused IS NOT NULL`).get()?.n).toBeGreaterThan(0);
 });
