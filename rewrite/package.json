@@ -1,0 +1,35 @@
+{
+  "name": "aamf",
+  "version": "0.2.0-dev",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "aamf": "dist/index.js"
+  },
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "lint": "npm run typecheck && oxlint --type-aware src tests",
+    "test": "vitest run",
+    "dev": "node src/index.ts"
+  },
+  "dependencies": {
+    "@cadre-dev/framework": "0.13.0",
+    "@jafreck/lore": "0.8.1",
+    "commander": "^15.1.0",
+    "saxes": "^6.0.0",
+    "smol-toml": "^1.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "oxlint": "^1.98.0",
+    "oxlint-tsgolint": "^7.1.2000",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^5.1.2"
+  }
+}
