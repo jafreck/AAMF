@@ -1,9 +1,13 @@
 import './helpers/migration.ts';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, expectTypeOf, it, vi } from 'vitest';
+import { createBackend } from '../src/backend.ts';
+import * as knowledge from '../src/knowledge/index.ts';
+import * as preflight from '../src/preflight.ts';
 import { database, migrate, retrySettings } from '../src/run.ts';
 import { schema } from '../src/spec.ts';
-import { accepted } from '../src/state/facts.ts';
+import { accepted } from '../src/state/identity.ts';
 import { runIdentity } from '../src/state/operator.ts';
 import { open } from '../src/state/schema.ts';
 
@@ -48,4 +52,28 @@ it('overrides model routing and appends guidance for the retry session only', ()
   expect(next.guidance).toEqual(['first', 'second']);
   expect(original.agents.byRole.implementer.model).toBe('old');
   expect(original.guidance).toEqual(['first']);
+});
+
+it('previews an existing run explicitly without claiming a session or initializing a missing ledger', async () => {
+  const { spec, adapters, file, signal } = setup();
+  vi.spyOn(preflight, 'checkPaths').mockResolvedValue({
+    source: { existing: spec.source.path, path: spec.source.path },
+    target: { existing: spec.target.outputPath, path: spec.target.outputPath },
+    state: { existing: spec.pipeline.stateDir, path: spec.pipeline.stateDir },
+  });
+  vi.spyOn(knowledge, 'probeSource').mockResolvedValue({ files: ['main.ts'], indexers: [] });
+  const backend = createBackend().open(spec);
+  expect(await backend.run({ dryRun: true })).toMatchObject({ mode: 'Dry-run', executed: false });
+  expect(existsSync(file)).toBe(false);
+  await migrate(spec, 'run', 'init', signal, adapters);
+  {
+    using db = open(file, true);
+    const before = runIdentity(db);
+    expect(before?.owner).toBeNull();
+    const preview = await backend.run({ plan: true });
+    expectTypeOf(preview.revision).toEqualTypeOf<number | undefined>();
+    expect(preview).toMatchObject({ mode: 'Dry-run', executed: false, revision: before?.revision, head: { name: 'init' } });
+    expect(runIdentity(db)).toEqual(before);
+    expect(db.prepare('SELECT count(*) n FROM sessions').get()?.n).toBe(1);
+  }
 });

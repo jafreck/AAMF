@@ -1,7 +1,12 @@
-export interface Sum { total: number | null; samples: number }
-export interface Usage { calls: number; input: Sum; output: Sum; cacheRead: Sum; cacheWrite: Sum; cost: Sum }
+import type { Usage } from '../reporting/usage.ts';
 
-export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting';
+export type { Sum, Usage } from '../reporting/usage.ts';
+
+export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting' | 'unknown';
+
+export interface RunInvalidation { availability: string; runId: string | null; revision: number | null }
+export interface DetailMarker { runId: string; revision: number }
+export const detailHeaders = { runId: 'X-Run-Id', revision: 'X-Run-Revision' } as const;
 
 export type Stage = 0 | 1 | 2 | 3 | 4 | 5;
 
@@ -66,26 +71,5 @@ export interface Flow {
   stages: StageSummary[];
 }
 
-export const maxAttempts = 64;
-
-export interface AttemptDetail {
-  id: number;
-  feedback: string | null;
-  assignments: {
-    id: number;
-    role: string;
-    input: unknown;
-    result: unknown;
-    invocations: {
-      id: string;
-      model: string | null;
-      started: number | null;
-      ended: number | null;
-      error: string | null;
-      metadata: unknown;
-      usage: unknown;
-    }[];
-  }[];
-  gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null }[];
-  findings: { id: number; code: string; severity: string | null; category: string | null; message: string; paths: unknown }[];
-}
+export { maxAttempts } from '../policy/observations.ts';
+export type { AttemptDetail } from '../state/read-model.ts';

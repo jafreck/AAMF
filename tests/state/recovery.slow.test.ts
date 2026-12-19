@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { required } from '../../src/state/facts.ts';
+import { required } from '../../src/state/identity.ts';
 import { fixture } from '../helpers/recovery.ts';
 
 it('can lose the entire process and all materializations after every individual acceptance', () => {

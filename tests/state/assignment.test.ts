@@ -4,11 +4,13 @@ import { expect, it } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
 import { schema } from '../../src/spec.ts';
 import { accept } from '../../src/state/accept.ts';
-import {
-  assign, assignmentBinding, begin, fail, frozen, packageEnd, packageStart, recordCandidate,
-  required, unresolved, verifyEnd, verifyStart,
-} from '../../src/state/facts.ts';
+import { assignmentBinding } from '../../src/state/assignment.ts';
+import { assign } from '../../src/state/dispatch.ts';
+import { frozen, required } from '../../src/state/identity.ts';
+import { packageEnd, packageStart, unresolved } from '../../src/state/repair.ts';
 import { claim } from '../../src/state/schema.ts';
+import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
+import { begin, fail, recordCandidate } from '../../src/state/work.ts';
 
 it('enforces repair assignment ownership and refuses to consume an unrecorded finding', () => {
   const { writer, db, candidate, init } = fixture();

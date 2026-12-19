@@ -20,6 +20,13 @@
   "bin": {
     "aamf": "dist/index.js"
   },
+  "exports": {
+    ".": {
+      "types": "./dist/backend.d.ts",
+      "default": "./dist/backend.js"
+    },
+    "./package.json": "./package.json"
+  },
   "engines": {
     "node": ">=26"
   },

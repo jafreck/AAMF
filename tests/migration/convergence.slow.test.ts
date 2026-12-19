@@ -1,7 +1,7 @@
 import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { accepted, required } from '../../src/state/facts.ts';
+import { accepted, required } from '../../src/state/identity.ts';
 import { recovery } from '../helpers/recovery.ts';
 
 const directory = mkdtempSync(resolve('.recovery-'));

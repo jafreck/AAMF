@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result } from '../../src/contracts.ts';
-import { accepted, required } from '../../src/state/facts.ts';
+import { accepted, required } from '../../src/state/identity.ts';
 
 it('ports a module from proposal through audited finalization without external tools', async () => {
   const { hooks, run, spec, db } = await fixture();

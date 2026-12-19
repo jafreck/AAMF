@@ -6,7 +6,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { result, type Dispatch, type Source, type Verify } from '../src/contracts.ts';
 import { database, deliver, migrate, preview } from '../src/run.ts';
 import { load } from '../src/spec.ts';
-import { accepted, required } from '../src/state/facts.ts';
+import { accepted, required } from '../src/state/identity.ts';
 import { prepareInvalidation } from '../src/state/recovery.ts';
 import { exportSource, pendingAdoption, requestAdoption, requestExport, runIdentity } from '../src/state/operator.ts';
 import { claim, open } from '../src/state/schema.ts';

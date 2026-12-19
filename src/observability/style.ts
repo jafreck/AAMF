@@ -8,7 +8,7 @@ html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
 button,input{font:inherit;color:inherit}
 .s-done,.t-ok,.c-ok{--c:var(--done)}.s-running,.t-run,.c-run{--c:var(--running)}.s-failed,.t-bad,.c-bad{--c:var(--failed)}
-.s-interrupted,.t-warn,.c-warn{--c:var(--interrupted)}.s-ready{--c:var(--ready)}.s-waiting,.c-neutral{--c:var(--waiting)}
+.s-interrupted,.t-warn,.c-warn{--c:var(--interrupted)}.s-ready{--c:var(--ready)}.s-waiting,.s-unknown,.c-neutral{--c:var(--waiting)}
 .s-retried{--c:var(--failed)}
 #app{display:flex;flex-direction:column;height:100vh}
 .muted{color:var(--muted)}.grow{flex:1}

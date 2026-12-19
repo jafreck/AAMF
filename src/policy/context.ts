@@ -1,0 +1,207 @@
+import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief, type ContextScope, type Issue, type ParityChange, type Plan, type Revision,
+  type Role, type RoleInputs, type Selection, type SelectionDetails, type Task, type TreeEvidence, type Unit } from '../contracts.ts';
+import { canonical, type Spec } from '../spec.ts';
+import { finalizationFacts } from './finalization.ts';
+
+const overlap = (a: string, b: string) => inScope([a], b) || inScope([b], a);
+
+export interface TaskContextEvidence {
+  readonly sources: readonly string[];
+  readonly ranges?: Assignment['ranges'];
+  readonly obligations: readonly string[];
+  readonly context: string;
+  readonly evidence?: string;
+}
+
+export interface JobContextInput<J extends AgentJob = AgentJob> {
+  readonly role: AgentJobRole<J>;
+  readonly brief: Brief;
+  readonly target: Revision;
+  readonly scope: readonly string[];
+  readonly findings?: readonly Issue[];
+  readonly retry?: { readonly base: Revision; readonly edited?: Revision };
+}
+
+export interface PreparedPrompt extends TaskContextEvidence {
+  readonly scope: ContextScope;
+  readonly architecture: string;
+  readonly instructions: string;
+  readonly patch?: { base: string; tree: string; diff: string };
+}
+
+export interface PlanContextArtifacts {
+  readonly spec: Spec;
+  readonly charter?: string;
+  readonly patterns?: readonly string[];
+}
+
+export interface AgentContextCapability {
+  bindPlan(plan: Plan | undefined, artifacts: PlanContextArtifacts): void;
+  build<J extends AgentJob>(job: J, scope: ContextScope, input: JobContextInput<NoInfer<J>>): Promise<PreparedPrompt>;
+}
+
+export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | undefined, stage?: number,
+  scope: readonly string[] = []): ContextScope {
+  if (brief.contextScope) {
+    if (brief.contextScope.kind === 'unit' && brief.unit && brief.contextScope.unitId !== brief.unit.id) {
+      throw new Error(`Conflicting context unit: ${brief.contextScope.unitId} and ${brief.unit.id}`);
+    }
+    return brief.contextScope;
+  }
+  if (brief.unit) return { kind: 'unit', unitId: brief.unit.id };
+  if (job === 'proposal' || role === 'architect') return { kind: 'run' };
+  if (job === 'workspace' || job === 'test' || job === 'examples') return { kind: 'workspace' };
+  if (brief.selection?.tasks?.length && brief.design) {
+    const ids = new Set(brief.selection.tasks.map(task => task.id));
+    const owners = brief.design.units.filter(unit => unit.tasks.some(task => ids.has(task.id)));
+    if (owners.length === 1) return { kind: 'unit', unitId: owners[0].id };
+    if (owners.length > 1) return { kind: 'workspace' };
+    throw new Error(`Missing context unit for ${[...ids].join(', ')}`);
+  }
+  if (stage !== undefined && stage >= 4) return { kind: 'workspace' };
+  if (brief.design) {
+    const paths = brief.selection?.paths ?? scope;
+    const owners = brief.design.units.filter(unit => paths.some(path => overlap(unit.root, path)));
+    if (owners.length === 1) return { kind: 'unit', unitId: owners[0].id };
+  }
+  if (job === 'serial' || job === 'leaf' || job === 'spine' || job === 'integration' || job === 'api' || job === 'publish') {
+    throw new Error(`Missing context unit for ${job}`);
+  }
+  return { kind: 'run' };
+}
+
+export function contextBudget(assignment: Pick<Assignment, 'job' | 'stage' | 'role'>): number {
+  if (assignment.stage !== undefined) return assignment.stage === 3 ? 192 * 1024 : 96 * 1024;
+  const jobs: readonly AgentJob[] = ['serial', 'leaf', 'spine', 'integration', 'api', 'publish', 'recover-trailer'];
+  return assignment.role === 'implementer' || assignment.role === 'integrator' || assignment.job && jobs.includes(assignment.job)
+    ? 192 * 1024 : 96 * 1024;
+}
+
+function unitContract({ id, root, contract, externalContract, publicBoundary }: Unit) {
+  return { id, root, contract, externalContract, publicBoundary };
+}
+
+function selectTasks(plan: Plan, selection: Selection) {
+  const { paths, affected = [] } = selection;
+  if (selection.tasks) return selection.tasks;
+  return plan.units.flatMap(unit => unit.tasks).filter(task => !paths ||
+    task.paths.some(root => paths.some(file => overlap(root, file))) ||
+    task.obligations.some(id => affected.includes(id)));
+}
+
+function mappedBrief(plan: Plan, selection: Selection = {}) {
+  const tasks = selectTasks(plan, selection);
+  const selected = new Set(tasks.map(task => task.id));
+  const owners = plan.units.filter(unit => unit.tasks.some(task => selected.has(task.id)) ||
+    selection.paths?.some(path => overlap(unit.root, path)));
+  const sources = [...new Set(tasks.flatMap(task => task.sources))].sort();
+  const ranges = tasks.flatMap(task => task.ranges ?? []).sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : a.start - b.start || a.end - b.end);
+  const obligations = new Set(selection.obligations ?? tasks.flatMap(task => task.obligations));
+  if (!selection.obligations && !selection.tasks && !selection.paths) {
+    for (const obligation of plan.obligations) obligations.add(obligation.id);
+  }
+  const mappings = Object.fromEntries(sources.map(file => {
+    const targets = plan.submoduleSplits?.[file]?.filter(part => ranges.some(range =>
+      range.path === file && range.start <= part.end && range.end >= part.start));
+    return [file, targets ?? plan.fileMappings?.[file]];
+  }));
+  return {
+    sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),
+    instructions: canonical({
+      ...selection.details, mappings, contracts: owners.map(unitContract),
+      requirements: plan.obligations.filter(item => obligations.has(item.id)),
+    }),
+  };
+}
+
+function proposalBrief({ proposal }: Brief) {
+  const instructions = proposal ? [
+      'Assign one unit per source. Map every call and type seam to a direct dependency or a cycle break.',
+      'For cycleBreaks use consuming unit id (from), provider id (to), and an obligation assigned to the consumer.',
+      'seams lists [consumer,providers]; unresolved lists [file,count]. Use fileMappings or contiguous inclusive submoduleSplits, not both per source.',
+      'Every split target must be writable by its task. Leave decomposition, estimates and mode selection to the runtime.',
+      `Reserve test files matching the target patterns: ${proposal.testPatterns.join(', ')}.`,
+      'Reserve Markdown docs under docs/ or use README.md, ARCHITECTURE.md, API.md, MIGRATION.md or migration-notes.md.',
+    ].join('\n') : '';
+  return { instructions, sources: [], obligations: [], ranges: undefined };
+}
+
+function repairBrief(plan: Plan, target: { scope: readonly string[]; findings: readonly Issue[] }) {
+  return mappedBrief(plan, { paths: target.scope, affected: target.findings.flatMap(finding => finding.obligations) });
+}
+
+function finalizationBrief(source: Extract<RoleInputs['source'], 'test-owners' | 'verified-examples'>,
+  plan: Plan, brief: Brief, spec: Spec) {
+  const tasks = finalizationTasks(plan, spec);
+  return mappedBrief(plan, { tasks, details: finalizationFacts(source, spec, plan, tasks, brief.finalization) });
+}
+
+export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: Brief,
+  target: { scope: readonly string[]; findings: readonly Issue[] }, spec: Spec) {
+  if (job === 'proposal') return proposalBrief(brief);
+  const plan = brief.design;
+  if (!plan) throw new Error('Missing context plan');
+  switch (job) {
+    case 'serial':
+    case 'leaf':
+    case 'recover-trailer':
+    case 'spine':
+    case 'integration':
+    case 'api':
+    case 'publish':
+    case 'audit':
+    case 'confirmation':
+    case 'discovery':
+    case 'verdict':
+      return mappedBrief(plan, brief.selection);
+    case 'workspace':
+    case 'repair':
+      return repairBrief(plan, target);
+    case 'test':
+    case 'examples':
+      if (source !== 'test-owners' && source !== 'verified-examples') throw new Error(`Invalid finalization source: ${source}`);
+      return finalizationBrief(source, plan, brief, spec);
+  }
+}
+
+export function finalizationTasks(plan: Plan, spec: Spec) {
+  return plan.units.flatMap(unit => unit.tasks.filter(task =>
+    unit.publicBoundary || unit.externalContract || task.obligations.length || task.sources.some(s => spec.source.entryPoints.includes(s))));
+}
+
+export function taskSelection(task: Task): Selection {
+  return { tasks: [task], details: { task: { id: task.id, description: task.description, dependsOn: task.dependsOn.toSorted() } } };
+}
+
+export function reviewSelection(units: readonly Unit[], details?: SelectionDetails): Selection {
+  return {
+    tasks: units.flatMap(unit => unit.tasks),
+    details: {
+      ...details,
+      units: units.map(({ id, spine, tasks }) => ({
+        id, spine, tasks: tasks.map(({ id, description, paths, dependsOn, obligations }) =>
+          ({ id, description, paths, dependsOn: dependsOn.toSorted(), obligations })),
+      })),
+    },
+  };
+}
+
+export function workspaceEvidence(tree: string, gates: readonly { gate: string; exitCode?: number; subject: string; log: string }[],
+  patch: string): TreeEvidence {
+  return { kind: 'workspace', tree, content: JSON.stringify({ gates, patch }) };
+}
+
+export function repairEvidence(tree: string, patch: string | undefined, observations: readonly unknown[],
+  protectedPaths: readonly string[]): TreeEvidence {
+  return { kind: 'repair', tree, content: JSON.stringify({ patch, observations, protectedPaths }) };
+}
+
+export function causalEvidence(tree: string, deltas: readonly { finding?: string; base: string; path: string; before: string | null; after: string | null }[],
+  patches: readonly string[], observations: readonly unknown[]): TreeEvidence {
+  return { kind: 'causal', tree, content: JSON.stringify({ deltas, patches, observations }) };
+}
+
+export function parityEvidence(tree: string, entries: string, changes: readonly ParityChange[]): TreeEvidence {
+  return { kind: 'parity', tree, content: [entries, ...changes.map(change => JSON.stringify(change))].join('\n') };
+}

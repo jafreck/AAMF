@@ -1,7 +1,9 @@
 import { onTestFinished } from 'vitest';
 import { accept, type Effects } from '../../src/state/accept.ts';
-import { begin, recordCandidate, required, verifyEnd, verifyStart } from '../../src/state/facts.ts';
+import { required } from '../../src/state/identity.ts';
 import { claim, open } from '../../src/state/schema.ts';
+import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
+import { begin, recordCandidate } from '../../src/state/work.ts';
 
 export function fixture(file = ':memory:', config: unknown = {}) {
   const db = open(file);

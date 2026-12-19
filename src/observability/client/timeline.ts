@@ -21,7 +21,7 @@ interface Row {
   marked?: boolean;
 }
 
-const tones: Record<ReturnType<typeof sessionState>, Tone> = { done: 'ok', failed: 'bad', interrupted: 'warn', running: 'run' };
+const tones: Record<ReturnType<typeof sessionState>, Tone> = { done: 'ok', failed: 'bad', interrupted: 'warn', unknown: 'warn' };
 
 const rowHeight = 24;
 const axisHeight = 30;
@@ -117,7 +117,7 @@ export class Timeline {
       return ids.flatMap((id, i) => {
         const a = c.attempts.get(id);
         if (!a) return [];
-        const outcome = a.outcome ?? (running(c, a) ? 'running' : 'interrupted');
+        const outcome = a.outcome ?? (running(c, a) ? 'open' : 'interrupted');
         const to = end(c, a);
         return [{ from: a.started, to: to === null ? a.started : Math.max(to, a.started), open: to === null,
           tone: tone(a.outcome ?? (running(c, a) ? null : 'interrupted')), attempt: id, outcome,
@@ -168,10 +168,10 @@ export class Timeline {
     const rows = sessions.map((s, i): Row => {
       const state = sessionState(c, s);
       const attempts = own.get(s.id) ?? [];
-      let to = s.ended ?? (state === 'running' ? c.now : s.started);
-      if (s.ended === null && state !== 'running') for (const a of attempts) to = Math.max(to, end(c, a) ?? a.started);
+      let to = s.ended ?? s.started;
+      if (s.ended === null) for (const a of attempts) to = Math.max(to, end(c, a) ?? a.started);
       const generations = began.get(s.id) ?? [];
-      const span: Span = { from: s.started, to, open: s.ended === null && state !== 'running', tone: tones[state], attempt: 0, outcome: s.outcome ?? state, ordinal: '' };
+      const span: Span = { from: s.started, to, open: s.ended === null, tone: tones[state], attempt: 0, outcome: s.outcome ?? state, ordinal: '' };
       return {
         id: `session:${s.id}`, kind: 'session',
         label: `session ${i + 1}${generations.length ? ` → gen ${generations.map(g => g.generation).join(', ')}` : ''}`,

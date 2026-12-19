@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { required } from '../../src/state/facts.ts';
+import { required } from '../../src/state/identity.ts';
 import { fixture } from '../helpers/recovery.ts';
 
 it('admits independent leaves together and reproduces the exact published commit after rewind', () => {

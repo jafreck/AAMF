@@ -5,9 +5,10 @@ import { sourceManifest, validatePlan } from '../knowledge/index.ts';
 import { language } from '../languages/index.ts';
 import { scaffold as generate, scaffoldPaths } from '../languages/scaffold.ts';
 import { accept } from '../state/accept.ts';
-import { accepted, begin, fail, failures, lastFailure, proposed, recordCandidate, required } from '../state/facts.ts';
+import { accepted, proposed, required } from '../state/identity.ts';
+import { begin, fail, failures, lastFailure, recordCandidate } from '../state/work.ts';
 import { runGraph } from './graph.ts';
-import { invoke } from './invocation.ts';
+import { launchStageAgent } from './invocation.ts';
 import { decide, type Services } from './operations.ts';
 
 export async function initialize(s: Services) {
@@ -42,16 +43,10 @@ export async function plan(s: Services, signal: AbortSignal) {
         const { output } = await s.git.checkout(base, async cwd => {
           const brief = {
             job: 'proposal' as const,
-            instructions: [
-              'Assign one unit per source. Map every call and type seam to a direct dependency or a cycle break.',
-              'For cycleBreaks use consuming unit id (from), provider id (to), and an obligation assigned to the consumer.',
-              'seams lists [consumer,providers]; unresolved lists [file,count]. Use fileMappings or contiguous inclusive submoduleSplits, not both per source.',
-              'Every split target must be writable by its task. Leave decomposition, estimates and mode selection to the runtime.',
-              `Reserve test files matching the target patterns: ${language(s.spec, s.spec.target.language).testPatterns.join(', ')}.`,
-              'Reserve Markdown docs under docs/ or use README.md, ARCHITECTURE.md, API.md, MIGRATION.md or migration-notes.md.',
-            ].join('\n'),
+            contextScope: { kind: 'run' as const },
+            proposal: { testPatterns: language(s.spec, s.spec.target.language).testPatterns },
           };
-          const response = await invoke(s, { job, brief, role: 'architect', target: base, cwd, signal: ctx.signal, scope: [] });
+          const response = await launchStageAgent(s, { job, brief, role: 'architect', target: base, cwd, signal: ctx.signal, scope: [] });
           const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
           if (after.tree !== base.tree) throw new Error('Architect modified the target');
           return response;

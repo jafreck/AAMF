@@ -6,9 +6,10 @@ import { expect, onTestFinished, test } from 'vitest';
 import { backup, restore } from '../src/backup.ts';
 import { schema } from '../src/spec.ts';
 import { accept } from '../src/state/accept.ts';
-import { begin, objects, recordCandidate, required } from '../src/state/facts.ts';
+import { objects, required } from '../src/state/identity.ts';
 import { backupSource } from '../src/state/operator.ts';
 import { claim, finish, open } from '../src/state/schema.ts';
+import { begin, recordCandidate } from '../src/state/work.ts';
 import { lock, openGit } from '../src/workspace/index.ts';
 
 test('backs up SQLite WAL facts and only their Git holders, restoring a checked run into empty roots', async () => {

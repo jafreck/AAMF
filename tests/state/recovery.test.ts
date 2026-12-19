@@ -1,7 +1,7 @@
 import { unitFixture } from '../helpers/unit-ledger.ts';
 import { expect, it } from 'vitest';
 import { installInvalidation, invalidate, prepareInvalidation } from '../../src/state/accept.ts';
-import { accepted, required, tip } from '../../src/state/facts.ts';
+import { accepted, required, tip } from '../../src/state/identity.ts';
 import { recoveryInputs } from '../../src/state/recovery.ts';
 
 it('restores cut membership without reviving consumed tips or keeping unrelated concurrent work', () => {

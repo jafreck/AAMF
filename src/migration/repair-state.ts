@@ -2,13 +2,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
 import * as sql from '../state/sql.generated.ts';
+import type { Statements } from '../state/transaction.ts';
 
 type Job = { attempt: number; work: string };
 const rev = z.object({ commit: z.string(), tree: z.string() });
 const strings = z.array(z.string());
 const parsed = (value: unknown) => JSON.parse(z.string().parse(value)) as unknown;
 
-export function seed(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
+export function seed(db: Statements, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
   const definition = JSON.stringify(issues.map(({ evidence, ...finding }) => ({ ...issue.parse(finding), evidence })));
   const prior = db.prepare('SELECT definition FROM repair_seeds WHERE work=?').get(job.work);
   if (prior) {
@@ -19,7 +20,7 @@ export function seed(db: DatabaseSync, job: Job, issues: readonly RepairFinding[
   recordFindings(db, job, issues, aliases);
 }
 
-export function recordFindings(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
+export function recordFindings(db: Statements, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
   for (const [index, finding] of issues.entries()) {
     const { rawId, sourceRef, filePath, line, evidence } = finding;
     const origin = rawId || sourceRef || filePath || line ? { rawId, sourceRef, filePath, line } : undefined;

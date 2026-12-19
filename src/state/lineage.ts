@@ -1,7 +1,8 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { planDag } from '@cadre-dev/framework/flow';
 import type { Plan } from '../contracts.ts';
-import { frozen, required, tip, type Attempt } from './facts.ts';
+import { frozen, required, tip } from './identity.ts';
+import type { Statements } from './transaction.ts';
+import type { Attempt } from './work.ts';
 
 export interface Effects {
   disposition: 'retain' | 'publish' | 'certify' | 'administrative';
@@ -14,7 +15,7 @@ export interface Effects {
   commandId?: string;
 }
 
-export function certify(db: DatabaseSync, job: Attempt, effects: Effects, acceptance: number,
+export function certify(db: Statements, job: Attempt, effects: Effects, acceptance: number,
   checks: ReadonlyMap<string, number>) {
   const units = new Set(effects.units);
   const primary = job.name.slice('publish:'.length);
@@ -67,7 +68,7 @@ export function certify(db: DatabaseSync, job: Attempt, effects: Effects, accept
   }
 }
 
-export function consume(db: DatabaseSync, job: Attempt, publication: number) {
+export function consume(db: Statements, job: Attempt, publication: number) {
   const stream = job.policy === 'unit' ? `private:unit:${job.name.slice('publish:'.length)}` : 'private:final';
   const expected = tip(db, stream);
   if (!expected || !job.dependencies.includes(stream) || !job.deltas?.some(delta => delta.to.id === expected.id)) {
@@ -90,7 +91,7 @@ export function consume(db: DatabaseSync, job: Attempt, publication: number) {
   db.prepare('DELETE FROM tips WHERE id IN (SELECT tip FROM retirements WHERE publication=?)').run(publication);
 }
 
-export function cut(db: DatabaseSync, id: number, boundary: string) {
+export function cut(db: Statements, id: number, boundary: string) {
   const previous = db.prepare('SELECT max(acceptance) id FROM boundaries JOIN applicable USING(acceptance)').get()?.id ?? null;
   db.prepare('INSERT INTO boundaries VALUES(?,?,?)').run(id, boundary, previous);
   db.prepare(`INSERT INTO members SELECT ?,id FROM current WHERE stream='head' AND id>?`).run(id, previous ?? 0);
