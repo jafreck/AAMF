@@ -81,7 +81,7 @@ For development, see [test commands and coverage](docs/configuration.md#tests-an
 Install the CLI globally from npm:
 
 ```bash
-npm install --global aamf
+npm install --global @jafreck/aamf
 ```
 
 ### Minimal Planning Configuration
