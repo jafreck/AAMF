@@ -1,5 +1,4 @@
-import type { FlowGroup, FlowNode, State, Sum, Usage } from '../model.ts';
-import type { Snapshot } from '../projection.ts';
+import type { FlowGroup, FlowNode, RunInvalidation, State, Sum, Usage } from '../model.ts';
 import { count, coverage, duration, measured, money, plural } from '../scene/format.ts';
 import type { Engine } from '../scene/layout.ts';
 import { defaultOpen, rebind, scene, signature, type Scene } from '../scene/scene.ts';
@@ -10,6 +9,7 @@ import { engine } from './engine.ts';
 import { Graph, type Look } from './graph.ts';
 import { Inspector, type Subject } from './inspector.ts';
 import { Ledger } from './ledger.ts';
+import { dashboardSnapshot, parseInvalidation, refetch } from './revision.ts';
 import { Timeline } from './timeline.ts';
 
 type View = 'graph' | 'timeline' | 'ledger';
@@ -44,7 +44,9 @@ function seg<T extends string>(items: [T, string][], title: string, on: (value: 
 
 function start() {
   const app = document.getElementById('app')!;
-  let run: Snapshot = JSON.parse(document.getElementById('snapshot')!.textContent!);
+  const initial: unknown = JSON.parse(document.getElementById('snapshot')!.textContent!);
+  if (!dashboardSnapshot(initial)) throw new Error('Invalid dashboard snapshot');
+  let run = initial;
   const live = document.body.dataset.live === 'true' && location.protocol === 'http:';
   const details = new Details(live);
   let ctx = context(run, live);
@@ -99,10 +101,10 @@ function start() {
   const toolbar = h('div', { class: 'toolbar' }, viewSeg.root, graphTools, filterBar, viewTools);
 
   const legend = h('div', { class: 'legend', 'aria-hidden': 'true' },
-    ...(['done', 'running', 'failed', 'interrupted', 'ready', 'waiting'] as State[]).map(s => h('span', {}, h('i', { class: `sd s-${s}` }), s)),
+    ...(['done', 'running', 'failed', 'interrupted', 'ready', 'waiting'] as State[]).map(s => h('span', {}, h('i', { class: `sd s-${s}` }), s === 'running' ? 'work running' : s)),
     h('span', {}, h('b', { class: 'b-retry' }, '↻'), 'retries'),
     h('span', {}, h('b', { class: 'b-fan' }, '⑂'), 'repair fan-out'),
-    h('span', { class: 'hint' }, 'drag or scroll to pan · ctrl/⌘+scroll to zoom · double-click a unit to open it'));
+    h('span', { class: 'hint' }, 'running is work state · process liveness is shown above · drag or scroll to pan · ctrl/⌘+scroll to zoom · double-click a unit to open it'));
   const area = h('div', { class: 'area' }, graph.root, timeline.root, ledger.root, legend);
   const save = h('button', { class: 'btn', title: 'Download this snapshot as JSON', onclick: () => {
     const link = h('a', { download: `aamf-${run.revision}.json`, href: URL.createObjectURL(new Blob([JSON.stringify(run, null, 2)], { type: 'application/json' })) });
@@ -239,8 +241,9 @@ function start() {
       } }, `generation ${run.generation}`) : `generation ${run.generation}`,
       ` · revision ${run.revision}`);
     const running = run.flow.nodes.some(n => n.state === 'running');
-    connection.className = `live ${live ? (running ? 'run' : 'idle') : 'off'}`;
-    connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? (running ? ' · running' : ' · idle') : ''}` : state.connection;
+    connection.className = `live ${live ? 'idle' : 'off'}`;
+    const liveness = run.liveness === 'unknown' ? 'liveness unknown' : run.liveness === 'stopped' ? 'stopped' : 'no session';
+    connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? ` · ${liveness}` : ''}` : state.connection;
     const u = run.usage;
     let first = Infinity;
     for (const a of run.attempts) first = Math.min(first, a.started);
@@ -359,10 +362,33 @@ function start() {
   update();
   if (live) {
     const stream = new EventSource('/events');
+    let request = 0;
     stream.onmessage = event => {
-      run = JSON.parse(event.data) as Snapshot;
+      let invalidation: RunInvalidation;
+      try { invalidation = parseInvalidation(JSON.parse(event.data)); }
+      catch { state.connection = 'Disconnected · invalid update'; header(); return; }
+      if (invalidation.availability !== 'ready') {
+        state.connection = `Unavailable · ${invalidation.availability}`;
+        header();
+        return;
+      }
       state.connection = 'Live';
-      update();
+      const current = ++request;
+      void refetch(async () => {
+        const response = await fetch('/api/snapshot', { cache: 'no-store' });
+        if (!response.ok) throw new Error(String(response.status));
+        const next: unknown = await response.json();
+        if (!dashboardSnapshot(next)) throw new Error('Invalid dashboard snapshot');
+        return next;
+      }, run, invalidation).then(next => {
+        if (current !== request) return;
+        if (next) run = next;
+        update();
+      }, () => {
+        if (current !== request) return;
+        state.connection = 'Disconnected · snapshot unavailable';
+        header();
+      });
     };
     stream.onerror = () => { state.connection = 'Disconnected · retrying'; header(); };
   }

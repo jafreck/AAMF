@@ -45,6 +45,7 @@ function tables(run: Snapshot): Record<string, Table[]> {
     ],
     Assurance: [
       { title: 'Current obligations', rows: run.assurance },
+      { title: 'Assurance settlements', rows: run.settlements },
       { title: 'Verification trees · subject vs actual', rows: run.verifications },
       { title: 'Gates', rows: run.gates },
       { title: 'Witnesses', rows: run.witnesses },

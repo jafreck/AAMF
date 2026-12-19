@@ -170,6 +170,10 @@ export class Inspector {
       parts.push(h('section', {}, h('h3', {}, 'Task'),
         h('p', { class: 'muted' }, task.task.paths.join(', ')),
         task.task.obligations.length ? h('p', {}, 'Obligations: ', task.task.obligations.join(', ')) : null));
+      const recorded = c.run.settlements.filter(s => s.applicable && s.plan === c.run.plan?.id && task.task.obligations.includes(s.obligation));
+      if (recorded.length) parts.push(h('section', {}, h('h3', {}, 'Recorded assurance'),
+        ...recorded.map(s => h('p', { class: 'muted' },
+          `${s.obligation}: ${s.status} · source ${s.source ?? 'not recorded'} · tree ${s.subject}`))));
     } else if (n.caption) parts.push(h('section', {}, h('h3', {}, n.kind), h('p', { class: 'muted' }, n.caption)));
     if (n.kind === 'source') {
       parts.push(h('section', {}, h('h3', {}, 'Indexed sources'), c.run.sources.length
@@ -220,7 +224,7 @@ export class Inspector {
     const s = c.sessions.get(id)!;
     const parts: HTMLElement[] = [h('section', {}, h('h3', {}, 'Session'),
       h('p', { class: 'muted' }, [`started ${clock(s.started)}`, s.ended !== null ? `ended ${clock(s.ended)}`
-        : sessionState(c, s) === 'running' ? 'running' : 'end not recorded'].join(' · ')),
+        : sessionState(c, s) === 'unknown' ? 'liveness unknown' : 'end not recorded'].join(' · ')),
       h('p', { class: 'muted' }, h('code', {}, s.id)))];
     if (s.interruptedAt !== null) parts.push(this.note(`Found open when a later session started at ${clock(s.interruptedAt)}.`));
     if (s.hasError) parts.push(this.note('This session ended with an error. Its text is private and is not part of the snapshot.'));
@@ -274,7 +278,7 @@ export class Inspector {
     const li = h('li', { class: 'at' });
     if (!a) return li;
     const live = running(c, a);
-    const outcome = a.outcome ?? (live ? null : 'interrupted');
+    const outcome = a.outcome ?? (live ? 'open' : 'interrupted');
     const kind = tone(outcome);
     const to = end(c, a);
     const span = to === null ? null : to - a.started;
@@ -284,7 +288,7 @@ export class Inspector {
     li.className = `at t-${kind}`;
     li.append(h('div', { class: 'at-head' }, h('i', { class: `rail t-${kind}` }),
       h('strong', {}, ordinal.label), ordinal.note && h('span', { class: 'muted' }, ordinal.note),
-      chip(outcome ?? 'running', kind),
+      chip(outcome, kind),
       h('span', { class: 'muted' }, [`#${id}`, span === null ? 'end not recorded' : duration(span), priced ? money(cost) : null].filter(Boolean).join(' · ')),
       h('span', { class: 'meter' }, h('i', { style: `width:${span === null ? 0 : Math.max(2, Math.round(100 * span / longest))}%` }))));
     const chips: HTMLElement[] = [];
@@ -337,7 +341,7 @@ export class Inspector {
     rows.slice(0, limit).forEach((row, i) => {
       const a = c.attempts.get(row.id)!;
       const calls = c.invocations.get(row.id) ?? [];
-      const status = a.outcome ?? (running(c, a) ? 'running' : 'interrupted');
+      const status = a.outcome ?? (running(c, a) ? 'open' : 'interrupted');
       const box = h('details', { class: 'sec', open: rows.length <= 3 || i < 1 }, h('summary', {}, row.label,
         h('span', { class: 'muted' }, ` ${[row.note, plural(calls.length, 'call'), status].filter(Boolean).join(' · ')}`)));
       const detail = this.details().get(row.id);

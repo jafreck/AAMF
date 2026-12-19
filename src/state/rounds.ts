@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { issue, result, type Gate, type Issue, type Result, type Revision } from '../contracts.ts';
 import { grant } from '../migration/repair-state.ts';
-import { required, revision, type Decision } from './facts.ts';
-import { hash, integer, write, type Writer } from './schema.ts';
+import { required, revision, type Decision } from './identity.ts';
+import { hash, integer } from './schema.ts';
+import { write, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
 
 type Boundary = 'oracle' | 'verified' | 'final';

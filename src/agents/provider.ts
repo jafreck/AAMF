@@ -3,11 +3,16 @@ import { AgentLauncher, createCopilotProgressTracker, SandboxService, type Agent
   type AgentResult, type RateLimitGate } from '@cadre-dev/framework/runtime';
 import type { Environment } from '../contracts.ts';
 import type { Spec } from '../spec.ts';
+import { sha256 } from './prompt-assembler.ts';
 import type { Request } from './roles.ts';
 
 export const logger = { debug() {}, info() {}, warn() {}, error() {} };
 export class ProviderFailure extends Error {}
 export class TransportFailure extends ProviderFailure {}
+
+export function transportHash(runtime: Spec['agents']['runtime'], system: string, prompt: string) {
+  return sha256(runtime === 'claude-code' ? JSON.stringify([system, prompt]) : system + prompt);
+}
 
 export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
   const { agents, pipeline } = spec;
@@ -26,6 +31,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     const { cwd, sourceRoot, signal } = env;
     const { route, readOnly, work, grants } = input;
     const readableRoots = inputRoot ? [sourceRoot, inputRoot] : [sourceRoot];
+    const writableRoots = readOnly ? [] : (work.ownedPaths ?? work.scope).map(path => path === '.' ? cwd : join(cwd, path));
     const sandbox = new SandboxService({
       confinementEnabled: pipeline.confinement.enabled,
       scratchBaseDir: join(pipeline.stateDir, 'sandbox'),
@@ -52,7 +58,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     }, cwd, {
       signal, inactivityTimeoutMs, progressTimeoutMs, onInvocation,
       isProgressChunk: progressTimeoutMs ? createCopilotProgressTracker() : undefined,
-      sandbox, writableRoots: readOnly ? [] : [cwd], readableRoots,
+      sandbox, writableRoots, readableRoots,
       env: { AAMF_SOURCE_PATH: sourceRoot, AAMF_INPUT_PATH: inputRoot },
     });
   };

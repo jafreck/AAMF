@@ -1,7 +1,10 @@
-export interface Sum { total: number | null; samples: number }
-export interface Usage { calls: number; input: Sum; output: Sum; cacheRead: Sum; cacheWrite: Sum; cost: Sum }
+import type { Usage } from '../reporting/usage.ts';
 
-export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting';
+export type { Sum, Usage } from '../reporting/usage.ts';
+
+export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting' | 'unknown';
+
+export interface RunInvalidation { availability: string; runId: string | null; revision: number | null }
 
 export type Stage = 0 | 1 | 2 | 3 | 4 | 5;
 

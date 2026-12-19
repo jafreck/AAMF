@@ -1,0 +1,124 @@
+import { expect, expectTypeOf, it } from 'vitest';
+import { materialize, ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools,
+  type JobWorkspace } from '../../src/agents/roles.ts';
+import { agentContext, jobContext, registeredJob } from '../../src/agents/role-context.ts';
+import { checkChanges } from '../../src/agents/subject.ts';
+import type { Assignment } from '../../src/contracts.ts';
+import { schema } from '../../src/spec.ts';
+
+const spec = schema.parse({
+  projectName: 'registry', source: { path: 'source', language: 'typescript' },
+  target: { outputPath: 'target', language: 'javascript' },
+});
+const work: Assignment = {
+  role: 'implementer', job: 'serial', stage: 3, workId: 'unit/task', attempt: 1, source: 'source', plan: 'plan',
+  target: 'tree', scope: ['lib'], ownedPaths: ['lib'], obligations: [], contract: 'contract',
+  architecture: 'architecture', instructions: 'translate', context: '', findings: [],
+};
+
+it('derives typed jobs, inputs and outputs from the role registry', () => {
+  expectTypeOf<JobRole<'serial'>>().toEqualTypeOf<'implementer'>();
+  expectTypeOf<JobInput<'serial'>['role']>().toEqualTypeOf<'implementer'>();
+  expectTypeOf<Omit<JobInput<'serial'>, 'role'> & { role: 'auditor' }>().not.toMatchTypeOf<JobInput<'serial'>>();
+  expectTypeOf<JobInput<'proposal'>['plan']>().toEqualTypeOf<null>();
+  expectTypeOf<JobInput<'serial'>['plan']>().toEqualTypeOf<string>();
+  expectTypeOf<JobOutput<'confirmation'>>().toMatchTypeOf<{ confirmed: string[]; checkedFiles: string[] }>();
+  expectTypeOf<JobOutput<'serial'>>().toMatchTypeOf<{ status: 'pass' | 'failed'; summary: string }>();
+  expectTypeOf<JobWorkspace<'audit'>>().toEqualTypeOf<{ readonly kind: 'read-only'; readonly scope: 'target' }>();
+  expectTypeOf<JobTools<'recover-trailer'>>().toEqualTypeOf<'read'>();
+  expectTypeOf<JobProfile<'repair'>>().toEqualTypeOf<'scoped'>();
+  expect(ROLE_REGISTRY.implementer.jobs.serial.id).toBe('serial');
+  expect(ROLE_REGISTRY.implementer.jobs.serial.qualifiedId).toBe('implementer.serial');
+  expect(registeredJob('confirmation').role).toBe('auditor');
+  expect(ROLE_REGISTRY.resolver.jobs.workspace.profile).toBe('wave');
+  expect(ROLE_REGISTRY.resolver.jobs.repair.profile).toBe('scoped');
+  expect(ROLE_REGISTRY.resolver.jobs.workspace.workspace).toEqual({ kind: 'workspace', scope: 'target' });
+  expect(ROLE_REGISTRY.resolver.jobs.repair.workspace).toEqual({ kind: 'owned-paths', scope: 'target' });
+  expect(ROLE_REGISTRY.integrator.jobs.integration.allowWorkspaceRoot).toBe(true);
+  expect(ROLE_REGISTRY.integrator.jobs.api.allowWorkspaceRoot).toBe(true);
+  expect(ROLE_REGISTRY.integrator.jobs.publish.allowWorkspaceRoot).toBe(true);
+  expect(ROLE_REGISTRY.integrator.jobs.spine.allowWorkspaceRoot).toBeUndefined();
+  expect(ROLE_REGISTRY.auditor.jobs.confirmation.output).not.toBe(ROLE_REGISTRY.auditor.jobs.audit.output);
+  expect(ROLE_REGISTRY.implementer.jobs['recover-trailer'].output).not.toBe(ROLE_REGISTRY.implementer.output);
+  expect(jobContext({ ...work, contextScope: { kind: 'unit', unitId: 'unit' } })).toMatchObject({
+    role: 'implementer', job: 'serial', scope: { kind: 'unit', unitId: 'unit' }, source: 'assigned',
+  });
+});
+
+it('enforces job role, stage, ownership and capabilities without widening role grants', () => {
+  expect(materialize(spec, [], work)).toMatchObject({
+    job: 'serial', jobId: 'implementer.serial', workspace: { kind: 'owned-paths', scope: 'target' },
+    capabilities: ['read', 'write', 'shell'], grants: { read: true, write: true, shell: true, delegate: false },
+  });
+  expect(() => materialize(spec, [], { ...work, role: 'auditor' })).toThrow(/belongs to implementer/);
+  expect(() => materialize(spec, [], { ...work, stage: 4 })).toThrow(/stage 4/);
+  expect(() => materialize(spec, [], { ...work, scope: ['library'] })).toThrow(/ownership/);
+  expect(() => materialize(spec, [], { ...work, scope: ['.'], ownedPaths: ['.'] })).toThrow(/scoped ownership/);
+  expect(() => materialize(spec, [], { ...work, capabilities: ['delegate'] })).toThrow(/Unauthorized/);
+  expect(materialize(spec, [], { ...work, capabilities: ['read'] })).toMatchObject({
+    readOnly: true, capabilities: ['read'], grants: { read: true, write: false, shell: false, delegate: false },
+  });
+  expect(() => materialize(spec, [], { ...work, job: undefined, scope: ['outside'] })).toThrow(/ownership/);
+  expect(materialize(spec, [], { ...work, role: 'resolver', job: 'workspace', stage: 4, scope: ['any/path'], ownedPaths: ['.'] }))
+    .toMatchObject({ workspace: { kind: 'workspace', scope: 'target' } });
+  expect(materialize(spec, [], { ...work, role: 'integrator', job: 'integration', scope: ['.'], ownedPaths: ['.'] }))
+    .toMatchObject({ jobId: 'integrator.integration' });
+  expect(() => materialize(spec, [], { ...work, role: 'integrator', job: 'spine', scope: ['.'], ownedPaths: ['.'] }))
+    .toThrow(/scoped ownership/);
+});
+
+it('uses resolver job routing only when no explicit role or retry route overrides it', () => {
+  const routed = schema.parse({
+    ...spec,
+    agents: { tiers: { balanced: { model: 'balanced' }, frontier: { model: 'frontier' } } },
+  });
+  const repair = { ...work, role: 'resolver' as const, job: 'repair' as const, stage: 4 };
+  expect(materialize(routed, [], repair).route.model).toBe('frontier');
+  expect(materialize(routed, [], { ...repair, job: 'workspace' }).route.model).toBe('balanced');
+  const override = schema.parse({ ...routed, agents: { ...routed.agents, byRole: { resolver: { model: 'operator' } } } });
+  expect(materialize(override, [], repair).route.model).toBe('operator');
+});
+
+it('keeps implementer recovery read-only and distinct without changing its durable assignment', () => {
+  const recovery = { digest: 'edited', edits: ['lib/a.ts'], error: 'invalid trailer' };
+  const initial = materialize(spec, [], work);
+  const corrected = materialize(spec, [], work, recovery);
+  expect(corrected).toMatchObject({
+    job: 'serial', effectiveJob: 'recover-trailer', jobId: 'implementer.recover-trailer', readOnly: true,
+    workspace: { kind: 'read-only', scope: 'target' }, capabilities: ['read'],
+    grants: { read: true, write: false, shell: false, delegate: false },
+  });
+  expect(corrected.work.job).toBe('serial');
+  expect(corrected.prefix).toBe(initial.prefix);
+  expect(corrected.segments.role).toEqual(initial.segments.role);
+  expect(corrected.segments.attempt).not.toEqual(initial.segments.attempt);
+  expect(corrected.selected).toContain('recovery');
+  expect(JSON.parse(corrected.suffix).recoverySubject).toEqual(recovery);
+  expect(corrected.parse({ status: 'pass', summary: 'fixed', outputFiles: recovery.edits })).toMatchObject({ outputFiles: recovery.edits });
+  expect(() => corrected.parse({ status: 'pass', summary: 'fixed', outputFiles: ['outside'] })).toThrow(/outside assignment/);
+  const explicit = materialize(spec, [], { ...work, job: 'recover-trailer' });
+  expect(explicit).toMatchObject({ job: 'recover-trailer', jobId: 'implementer.recover-trailer', readOnly: true });
+  expect(explicit.prefix).toContain('Correct only the response trailer');
+  expect(() => materialize(spec, [], { ...work, job: 'recover-trailer', capabilities: ['shell'] })).toThrow(/Unauthorized/);
+});
+
+it('preserves generic auditor and resolver correction without borrowing another role', () => {
+  const recovery = { digest: 'edited', edits: [] };
+  const audit = materialize(spec, [], { ...work, role: 'auditor', job: 'confirmation' }, recovery);
+  const repair = materialize(spec, [], { ...work, role: 'resolver', job: 'repair' }, recovery);
+  expect(audit).toMatchObject({ job: 'confirmation', effectiveJob: 'confirmation', jobId: 'auditor.confirmation', readOnly: true });
+  expect(repair).toMatchObject({ job: 'repair', effectiveJob: 'repair', jobId: 'resolver.repair', readOnly: true });
+  expect(agentContext('resolver', 'repair', true)).toMatchObject({ tools: 'read', evidence: 'repair' });
+  expect(agentContext('implementer')).toMatchObject({ tools: 'shell', source: 'assigned' });
+  expect(materialize(spec, [], { ...work, job: undefined, scope: ['.'], ownedPaths: undefined }, recovery).readOnly).toBe(true);
+});
+
+it('refuses edits outside the concrete grant and any recovery edit', () => {
+  const request = materialize(spec, [], work);
+  const before = { files: new Map([['lib/a.ts', 'same']]), digest: 'before' };
+  const outside = { files: new Map([['lib/a.ts', 'same'], ['outside', 'new']]), digest: 'outside' };
+  expect(() => checkChanges(request, before, outside)).toThrow(/outside assignment/);
+  const corrected = materialize(spec, [], work, { digest: 'edited', edits: [] });
+  const changed = { files: new Map([['lib/a.ts', 'changed']]), digest: 'changed' };
+  expect(() => checkChanges(corrected, before, changed)).toThrow(/outside assignment/);
+});

@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { result, type Unit } from '../contracts.ts';
-import { accepted, required, revision, type Attempt, type Decision } from './facts.ts';
-import { write, type Writer } from './schema.ts';
+import { accepted, required, revision, type Decision } from './identity.ts';
+import type { Attempt } from './work.ts';
+import { write, type Writer } from './transaction.ts';
 import { API_PROPOSALS } from './sql.generated.ts';
 
 export function forkUnit(writer: Writer, unit: Unit, plan: string, companions: readonly string[] = []) {

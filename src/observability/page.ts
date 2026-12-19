@@ -1,5 +1,7 @@
 import client from './client.generated.ts';
-import { inspect, type Snapshot } from './projection.ts';
+import { openRunReader } from '../state/read-model.ts';
+import { offline } from './export.ts';
+import { projectQueries, type Snapshot } from './projection.ts';
 import { style } from './style.ts';
 
 export function page(snapshot: Snapshot, live = false) {
@@ -13,5 +15,9 @@ export function page(snapshot: Snapshot, live = false) {
 }
 
 export function html(file: string) {
-  return page(inspect(file));
+  const reader = openRunReader(file);
+  return offline({
+    start: () => reader.snapshot(queries => ({ marker: queries.marker, value: projectQueries(queries) })),
+    marker: () => reader.marker(),
+  }, snapshot => page(snapshot)).html;
 }

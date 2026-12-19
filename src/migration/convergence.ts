@@ -5,6 +5,7 @@ import { blockingFinding, exactMembers, ResponseCorrection, type Gate, type Issu
 import { readBoundFile } from '../knowledge/index.ts';
 import { isTestPath } from '../languages/index.ts';
 import { gateRepairs } from '../policy/repair.ts';
+import { parityEvidence, workspaceEvidence } from '../policy/context.ts';
 import { verificationProfile } from '../spec.ts';
 import { accept, workspaceChecks } from '../state/accept.ts';
 import { gateFingerprint } from '../state/audits.ts';
@@ -18,7 +19,7 @@ import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs
   type Batch } from '../state/rounds.ts';
 import { settle, type Debt, type Verdict } from '../verification/index.ts';
 import { validateBaseline } from '../verification/oracle.ts';
-import { invoke } from './invocation.ts';
+import { launchStageAgent } from './invocation.ts';
 import { runGraph } from './graph.ts';
 import { decide, packages, seedFindings, type Services } from './operations.ts';
 import { protectedTests } from './repair-state.ts';
@@ -96,9 +97,10 @@ async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeo
   await s.git.checkout(base, async cwd => {
     const gates = [...new Set(ids.map(repairs.observation))];
     const patch = await s.git.diff(requiredScaffold(s), base, paths);
-    const response = await invoke(s, {
-      job, role: 'resolver', target: base, cwd, signal, scope: paths, findings,
-      brief: { design: plan, job: 'workspace', evidence: { kind: 'workspace', tree: base.tree, content: JSON.stringify({ gates, patch }) } },
+    const response = await launchStageAgent(s, {
+      job, role: 'resolver', target: base, cwd, signal, scope: paths, ownedPaths: paths, findings,
+      brief: { design: plan, job: 'workspace', contextScope: { kind: 'workspace' },
+        evidence: workspaceEvidence(base.tree, gates, patch) },
     });
     const { output, id: assignment } = response;
     if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs.findings, output.scopeRequests);
@@ -372,22 +374,23 @@ async function reviewShard(s: Services, { kind, base, subject, signal }: RoundRe
   const previous = review(s.writer, roundId, shard.key) ?? reuseMatchingShardReview(s.writer, roundId, shard.key);
   if (previous) return shardOutcome(kind, previous);
   const { plan, id } = frozen(s.writer.db);
+  const unit = plan.units.find(unit => shard.key === `unit:${unit.id}` || shard.key.startsWith(`unit:${unit.id}:`));
+  if (shard.key.startsWith('unit:') && !unit) throw new Error(`Missing context unit: ${shard.key}`);
   const name = `${kind}:${roundId}:${shard.key}`;
   const job = begin(s.writer, {
     name, stage: 5, plan: id, stream: `private:${name}`, dependencies: [], base, policy: 'parity', scope: shard.files,
   });
   const brief = {
-    design: plan, selection: {
+    design: plan, unit, contextScope: unit ? { kind: 'unit' as const, unitId: unit.id } : { kind: 'workspace' as const },
+    selection: {
       paths: shard.files, obligations: shard.obligations, affected: shard.obligations,
       details: { shard: shard.key, sourceParity: shard.parity },
     },
-    job: kind, evidence: {
-      kind: 'parity' as const, tree: subject.tree, content: [shard.entries, ...shard.changes.map(change => JSON.stringify(change))].join('\n'),
-    },
+    job: kind, evidence: parityEvidence(subject.tree, shard.entries, shard.changes),
   };
   try {
     const response = await s.git.checkout(subject, async cwd => {
-      const verdict = await invoke(s, {
+      const verdict = await launchStageAgent(s, {
         job, brief, role: 'auditor', target: subject, cwd, signal, scope: shard.files,
         validate: output => validateShardClaims(shard, output),
       });
@@ -475,7 +478,7 @@ async function parity(s: Services, signal: AbortSignal) {
   const oracle = accepted(db, 'oracle');
   if (!oracle) throw new Error('Parity requires a passing oracle boundary');
   const parityWork = {
-    design: plan, stage: 5, stream: 'head', plan: id, scope: ['.'], convergence: true,
+    design: plan, stage: 5, stream: 'head', plan: id, scope: ['.'], convergence: true, contextScope: { kind: 'workspace' as const },
     dependencies: plan.units.map(u => `unit:${u.id}`),
   };
   const limit = s.spec.verification.maxConvergenceRounds;
@@ -515,7 +518,7 @@ export async function finalize(s: Services, signal: AbortSignal) {
   if (base.name !== 'verified') throw new Error('Finalization requires verified integration');
   const limit = 1 + s.spec.verification.maxFinalRetries;
   const stream = 'private:final';
-  const finalWork = { design: plan, stage: 5, plan: id, scope: ['.'] };
+  const finalWork = { design: plan, stage: 5, plan: id, scope: ['.'], contextScope: { kind: 'workspace' as const } };
   const { tests, documentation } = plan.finalization;
   if (tests.some(path => !isTestPath(s.spec, path))) throw new Error('E2E paths must be pack-declared test files');
   const scenarios = s.baseline ? validateBaseline(s.baseline).map(([name]) => name) : [];

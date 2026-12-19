@@ -5,6 +5,7 @@ import { overlap } from '../knowledge/plan.ts';
 import { isTestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/scaffold.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
+import { causalEvidence, repairEvidence } from '../policy/context.ts';
 import { verificationProfile } from '../spec.ts';
 import { gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
@@ -14,9 +15,9 @@ import { accepted, begin, fail, frozen, lastFailure, object, packageEnd, recordC
 import { hash, write, type Writer } from '../state/schema.ts';
 import { unitAssessment } from '../verification/index.ts';
 import type { Git } from '../workspace/index.ts';
-import type { Brief } from './brief.ts';
+import type { Brief } from '../contracts.ts';
 import { runGraph } from './graph.ts';
-import { invoke, type InvocationServices } from './invocation.ts';
+import { launchStageAgent, type InvocationServices } from './invocation.ts';
 import { requirements } from './policy.ts';
 import * as repairs from './repair-state.ts';
 
@@ -229,8 +230,12 @@ function validateEdits(s: Services, { change, role, paths, findings }: EditReque
 
 async function author(s: Services, request: EditRequest): Promise<Authored> {
   const { job, change, role, base, paths, findings, signal } = request;
+  const agentJob = change.job;
+  if (!agentJob) throw new Error(`Missing stage agent job for ${role}`);
   return s.git.checkout(base, async cwd => {
-    const { id, output } = await invoke(s, { job, brief: change, role, target: base, cwd, signal, scope: paths, findings });
+    const { id, output } = await launchStageAgent(s, {
+      job, brief: { ...change, job: agentJob }, role, target: base, cwd, signal, scope: paths, ownedPaths: change.authoredPaths ?? paths, findings,
+    });
     const reproducer = role === 'e2e-tester' && output.status === 'failed' && output.findings.length > 0;
     const edited = await s.git.snapshot(cwd, base, paths, change.name);
     const changed = await s.git.changed(base, edited);
@@ -259,9 +264,9 @@ async function author(s: Services, request: EditRequest): Promise<Authored> {
   });
 }
 
-function observations(rows: ReturnType<typeof unresolved>) {
+function observations(rows: ReturnType<typeof unresolved>): unknown[] {
   const evidence = new Set(rows.flatMap(row => row.evidence ? [row.evidence] : []));
-  return [...evidence].map(text => JSON.parse(text) as unknown);
+  return [...evidence].map(text => JSON.parse(text));
 }
 
 async function compose(s: Services, change: Change, base: Revision, edits: repairs.Contribution[]) {
@@ -286,8 +291,7 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
       const ids = new Set(group.findings.map(finding => finding.id));
       const relevant = pendingEvidence.filter(row => ids.has(row.finding.id));
       const patch = prior && await s.git.diff(prior, base, group.paths.includes('.') ? undefined : group.paths);
-      const content = JSON.stringify({ patch, observations: observations(relevant), protectedPaths });
-      const evidence = { kind: 'repair' as const, tree: base.tree, content };
+      const evidence = repairEvidence(base.tree, patch, observations(relevant), protectedPaths);
       const authored = await author(s, {
         job, change: { ...change, job: 'repair', evidence }, role: 'resolver', base,
         paths: group.paths, findings: group.findings, signal: ctx.signal,
@@ -505,7 +509,7 @@ async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit
     if (!patch) throw new Error(`Missing causal patch from ${commit}`);
     patches.push(patch);
   }
-  return JSON.stringify({ deltas, patches, observations: observations(remaining) });
+  return causalEvidence(pure.tree, deltas, patches, observations(remaining));
 }
 
 function reuseIndependentAudit(s: Services, change: Change, candidate: Verified, execution: number, files: Map<string, string | null>) {
@@ -545,15 +549,13 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
   const execution = verifyStart(s.writer, job, 'audit', pure, pure);
   write(s.writer, db => repairs.recordCoverage(db, execution, files));
   if (!remaining.length && reuseIndependentAudit(s, change, candidate, execution, files)) return candidate;
-  const brief: Brief = remaining.length
-    ? { ...change, job: 'confirmation', evidence: {
-      kind: 'causal', tree: pure.tree, content: await confirmationEvidence(s.git, pure, causal, remaining),
-    } }
+  const brief: Brief & { job: 'confirmation' | 'audit' } = remaining.length
+    ? { ...change, job: 'confirmation', evidence: await confirmationEvidence(s.git, pure, causal, remaining) }
     : { ...change, job: 'audit' };
   const started = performance.now();
   try {
     const { id, output } = await s.git.checkout(pure, async cwd => {
-      const response = await invoke(s, {
+      const response = await launchStageAgent(s, {
         job, brief, role: 'auditor', target: pure, cwd, signal, scope: [...files.keys()].sort(),
         findings,
       });

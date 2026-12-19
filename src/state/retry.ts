@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { planDag } from '@cadre-dev/framework/flow';
 import { id } from '../contracts.ts';
-import { frozen } from './facts.ts';
+import { frozen } from './identity.ts';
 
 export function retrySelection(db: DatabaseSync, target: string) {
   const { plan } = frozen(db);

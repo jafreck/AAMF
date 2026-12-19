@@ -1,9 +1,10 @@
 import { planDag } from '@cadre-dev/framework/flow';
+import { usage } from '../policy/usage.ts';
 import type {
   AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
   MeteredRecord as Metered, PackageRecord as Package, ReviewRecord as Review, RoundRecord as Round, ShardRecord as Shard,
 } from '../state/read-model.ts';
-import type { Flow, FlowEdge, FlowGroup, FlowNode, Kind, Stage, StageSummary, State, Sum, Usage } from './model.ts';
+import type { Flow, FlowEdge, FlowGroup, FlowNode, Kind, Stage, StageSummary, State } from './model.ts';
 
 export type {
   AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
@@ -38,22 +39,7 @@ export interface FlowFacts {
   limits: Limit[];
 }
 
-function total(calls: readonly Metered[], key: Exclude<keyof Metered, 'attempt'>): Sum {
-  const out: Sum = { total: null, samples: 0 };
-  for (const call of calls) {
-    const value = call[key];
-    if (value !== null) {
-      out.total = (out.total ?? 0) + value;
-      out.samples++;
-    }
-  }
-  return out;
-}
-
-export function usage(calls: readonly Metered[]): Usage {
-  return { calls: calls.length, input: total(calls, 'input'), output: total(calls, 'output'),
-    cacheRead: total(calls, 'cacheRead'), cacheWrite: total(calls, 'cacheWrite'), cost: total(calls, 'cost') };
-}
+export { usage } from '../policy/usage.ts';
 
 const unsuccessful = new Set(['failed', 'no-edit', 'error']);
 const stageNames = ['Source', 'Proposal', 'Scaffold', 'Units', 'Oracle', 'Parity'];

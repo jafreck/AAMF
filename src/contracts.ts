@@ -70,11 +70,71 @@ export interface Source {
 export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
 export type Role = z.infer<typeof role>;
 export const agentJob = z.enum(['proposal', 'serial', 'leaf', 'spine', 'integration', 'api', 'publish',
-  'workspace', 'repair', 'audit', 'confirmation', 'discovery', 'verdict', 'test', 'examples']);
-export type AgentJob = z.infer<typeof agentJob>;
+  'workspace', 'repair', 'audit', 'confirmation', 'discovery', 'verdict', 'test', 'examples', 'recover-trailer']);
+export type AgentJobId = z.infer<typeof agentJob>;
+export type AgentJob = AgentJobId;
+export type QualifiedAgentJob = `${Role}.${AgentJob}`;
+export const agentCapability = z.enum(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute', 'delegate']);
+export type AgentCapability = z.infer<typeof agentCapability>;
+export type WorkspacePermission =
+  | { kind: 'read-only'; scope: 'source' | 'target' }
+  | { kind: 'owned-paths'; scope: 'target' }
+  | { kind: 'workspace'; scope: 'target' };
+export type ContextScope = { kind: 'run' } | { kind: 'unit'; unitId: string } | { kind: 'workspace' };
+export type PromptSegment = { sha256: string; bytes: number };
+export type PromptSegments = Record<'role' | 'workspace' | 'unit' | 'task' | 'attempt', PromptSegment>;
 export interface RoleInputs {
   source: 'overview' | 'assigned' | 'repair' | 'test-owners' | 'verified-examples';
   evidence?: 'workspace' | 'repair' | 'causal' | 'parity';
+}
+export interface TreeEvidence {
+  readonly tree: string;
+  readonly kind: NonNullable<RoleInputs['evidence']>;
+  readonly content: string;
+}
+export interface FinalizationEvidence {
+  readonly files: ReadonlyMap<string, unknown>;
+  readonly scenarios?: readonly string[];
+  readonly checks?: readonly { name: string; waiver: string | null }[];
+}
+export interface SelectionDetails {
+  readonly task?: { id: string; description: string; dependsOn: readonly string[] };
+  readonly units?: readonly {
+    id: string; spine: readonly string[];
+    tasks: readonly { id: string; description: string; paths: readonly string[]; dependsOn: readonly string[]; obligations: readonly string[] }[];
+  }[];
+  readonly requester?: string;
+  readonly reason?: string;
+  readonly contract?: string;
+  readonly proposal?: { task: string | null; summary: string; findings: readonly Issue[] };
+  readonly shard?: string;
+  readonly sourceParity?: Readonly<Record<string, string>>;
+  readonly entryPoints?: readonly string[];
+  readonly workspace?: { build: string | null; test: string | null; testRunner: string | null };
+  readonly owners?: readonly { obligations: readonly string[]; paths: readonly string[] }[];
+  readonly assets?: readonly { role?: string; kind: string; notes?: string; path: string; targetPath?: string }[];
+  readonly oracle?: { scenarios: readonly string[]; verify: string; differential: string | null } | null;
+  readonly deliverables?: readonly { path: string; targetPath?: string; kind: string; notes?: string; role?: string }[];
+  readonly tests?: readonly string[];
+  readonly workspaceChecks?: readonly { name: string; waiver: string | null }[];
+}
+export interface Selection {
+  readonly tasks?: readonly Task[];
+  readonly paths?: readonly string[];
+  readonly obligations?: readonly string[];
+  readonly affected?: readonly string[];
+  readonly details?: SelectionDetails;
+}
+export interface Brief {
+  readonly design?: Plan;
+  readonly job?: AgentJob;
+  readonly unit?: Unit;
+  readonly evidence?: TreeEvidence;
+  readonly priority?: number;
+  readonly selection?: Selection;
+  readonly finalization?: FinalizationEvidence;
+  readonly contextScope?: ContextScope;
+  readonly proposal?: { testPatterns: readonly string[] };
 }
 export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
 export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
@@ -98,6 +158,10 @@ export function inScope(paths: readonly string[], file: string) {
 export interface Assignment {
   readonly role: Role;
   readonly job?: AgentJob;
+  readonly stage?: number;
+  readonly contextScope?: ContextScope;
+  readonly ownedPaths?: readonly string[];
+  readonly capabilities?: readonly AgentCapability[];
   readonly ranges?: readonly SourceRange[];
   readonly evidence?: string;
   readonly workId: string;
@@ -120,6 +184,7 @@ export interface Usage {
 export interface DispatchMetadata {
   backend: string;
   job?: AgentJob;
+  jobId?: QualifiedAgentJob;
   effort?: string;
   context?: string | null;
   toolsHash: string;
@@ -127,6 +192,11 @@ export interface DispatchMetadata {
   retry: 'initial' | 'transport' | 'schema';
   parent?: string;
   sharedPrefix?: string;
+  transportHash?: string;
+  segments?: PromptSegments;
+  selected?: readonly string[];
+  omitted?: readonly string[];
+  locators?: readonly string[];
 }
 export interface Accounting {
   start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata): string;

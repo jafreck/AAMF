@@ -1,19 +1,19 @@
 import type { PriorityWorkerPool } from '@cadre-dev/framework/flow';
-import { ResponseCorrection, type Assignment, type CheckedDispatch, type Issue, type Result, type Revision, type Role,
+import { agentJob, ResponseCorrection, type Assignment, type Brief, type CheckedDispatch, type Issue, type Result, type Revision, type Role,
   type RoleInputs, type Source } from '../contracts.ts';
-import { frozenArchitecture, targetEvidence } from '../policy/prompt.ts';
+import { resolveContextScope, type AgentContextCapability } from '../policy/context.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { assign, assignmentBinding, packageStart, retryFeedback, type Attempt } from '../state/facts.ts';
 import type { Writer } from '../state/schema.ts';
 import { recordRequest } from '../state/unit-work.ts';
 import type { Git } from '../workspace/index.ts';
-import { selectBrief, type Brief } from './brief.ts';
 
 export interface InvocationServices {
   readonly writer: Writer;
   readonly spec: Spec;
   readonly dispatch: CheckedDispatch;
   readonly agentContext: (role: Role, job?: Assignment['job']) => RoleInputs;
+  readonly contextService?: AgentContextCapability;
   readonly source: Source;
   readonly git: Pick<Git, 'diff'>;
   readonly pool: PriorityWorkerPool;
@@ -22,36 +22,37 @@ export interface InvocationServices {
 interface Invocation {
   job: Attempt;
   role: Role;
-  brief: Brief;
+  brief: Brief & { job: NonNullable<Brief['job']> };
   target: Revision;
   cwd: string;
   signal: AbortSignal;
   scope: readonly string[];
+  ownedPaths?: readonly string[];
   findings?: readonly Issue[];
   validate?: (output: Result) => void;
 }
 
 async function buildAssignment(s: InvocationServices, request: Invocation): Promise<Assignment> {
   const { job, role, target, scope, findings = [] } = request;
-  const contract = s.agentContext(role, request.brief.job);
-  const brief = selectBrief(contract.source, request.brief, { scope, findings }, s.spec);
-  const evidence = targetEvidence(contract.evidence, target.tree, request.brief.evidence);
-  const context = contract.source === 'overview'
-    ? s.source.overview : await s.source.context(brief.sources, brief.ranges, findings.flatMap(f => f.sourceRef ? [f.sourceRef] : []));
+  const selected = request.brief.job;
+  if (!selected || !agentJob.safeParse(selected).success) throw new Error(`Missing stage agent job for ${role}`);
+  if (!s.contextService) throw new Error('Missing agent context service');
+  const contextScope = resolveContextScope(request.brief, role, selected, job.stage, scope);
+  s.contextService.bindPlan(request.brief.design, { spec: s.spec, charter: s.spec.policy.charter, patterns: s.spec.guidance });
   const retry = retryFeedback(s.writer, job, role, findings.map(finding => finding.id), target);
-  const diff = retry?.edited && await s.git.diff(retry.base, retry.edited, scope.includes('.') ? undefined : scope);
-  const patch = diff && retry?.edited ? { base: retry.base.tree, tree: retry.edited.tree, diff } : undefined;
+  const brief = await s.contextService.build(selected, contextScope, {
+    role, brief: request.brief, target, scope, findings, retry,
+  });
   return immutable({
-    role, job: request.brief.job, ranges: brief.ranges, evidence,
+    role, job: selected, stage: job.stage, contextScope, ownedPaths: request.ownedPaths, ranges: brief.ranges, evidence: brief.evidence,
     ...assignmentBinding(s.writer.db, job, target.tree), attempt: job.number, source: s.source.fingerprint,
     target: target.tree, scope, obligations: brief.obligations, contract: 'aamf/1',
-    architecture: frozenArchitecture(request.brief.design, s.spec.policy.charter),
-    instructions: brief.instructions, context, findings: structuredClone(findings),
-    previous: retry && { ...retry.previous, patch },
+    architecture: brief.architecture, instructions: brief.instructions, context: brief.context, findings: structuredClone(findings),
+    previous: retry && { ...retry.previous, patch: brief.patch },
   });
 }
 
-export async function invoke(s: InvocationServices, request: Invocation) {
+export async function launchStageAgent(s: InvocationServices, request: Invocation) {
   const { job, target, cwd, signal, role } = request;
   signal.throwIfAborted();
   const assignment = await buildAssignment(s, request);

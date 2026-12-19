@@ -4,10 +4,13 @@ import { z } from 'zod';
 import { proposal, result } from '../contracts.ts';
 import { requirements } from '../migration/policy.ts';
 import { auditWitnesses } from './audits.ts';
-import { accepted, frozen, proposed, revision, tip, unresolved, workId, type Attempt, type Decision } from './facts.ts';
+import { accepted, frozen, proposed, revision, tip, type Decision } from './identity.ts';
+import { unresolved } from './repair.ts';
+import { workId, type Attempt } from './work.ts';
 import { certify, consume, cut, type Effects } from './lineage.ts';
 import { restoreBoundary } from './recovery.ts';
-import { hash, write, type Writer } from './schema.ts';
+import { hash } from './schema.ts';
+import { write, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
 
 export { invalidate, previewInvalidation, prepareInvalidation, pendingInvalidation,

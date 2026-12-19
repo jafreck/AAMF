@@ -1,44 +1,25 @@
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { agentJob, id, issue, path, proposal, role, scope, sourceRange, type Assignment, type Role } from '../contracts.ts';
+import { agentCapability, agentJob, id, inScope, issue, proposal, role, scope, sourceRange, type AgentCapability,
+  type Assignment } from '../contracts.ts';
+import { validateJobDispatch } from '../policy/agent-jobs.ts';
 import { projectConstraints } from '../policy/prompt.ts';
 import { canonical, immutable, type Spec } from '../spec.ts';
+import { assemblePrompt, sha256, type PromptAssembler } from './prompt-assembler.ts';
 import { responseSchema, validateClaims } from './protocol.ts';
-import { agentContext } from './role-context.ts';
+import { agentContext, effectiveCapabilities, jobContext, registeredJob, ROLE_REGISTRY, type Recovery } from './role-context.ts';
 
-const duties: Record<Role, string> = {
-  architect: `Design a target architecture and return the complete proposed plan. Include a charter, fileMappings
-and submoduleSplits for split sources. Partition all indexed source lines among tasks exactly once using
-inclusive ranges for splits. Respect maxLinesPerTask. Use unique IDs, disjoint unit roots, acyclic unit
-dependencies and intra-unit task dependencies. Specify cycleBreaks with the associated obligations.
-Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
-Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary wiring
-only for spine paths. Reserve disjoint finalization test and documentation paths. Define observable obligations
-and assign them to tasks, including policy, compatibility, build profiles and nonfunctional requirements.`,
-  implementer: `Port the assigned source behavior and tests into the specified paths, including failures and edge cases.
-Honor the unit contract. Never change unrelated APIs or weaken verification. If a permitted upstream API change
-is essential, stop without edits and return failed with apiChangeRequest identifying the unit and reason.`,
-  integrator: `Compose the completed work into a coherent unit. Connect the public API and shared spine.
-Preserve contributing task behavior and check dependency seams. Never commit temporary verification wiring.`,
-  resolver: `Repair assigned findings at their cause. Add regression coverage where appropriate.
-If a repair needs a path outside the grant, stop without edits and return failed with scopeRequests naming the
-finding id, exact proposed paths and reason. Do not infer write authority from diagnostic text.`,
-  auditor: `Independently inspect source, target, contract, policy and obligations. Do not rely on writer claims.
-Return checkedFiles listing every assigned target file actually inspected, including new files and deletions.
-For each directly verified obligation put its exact id in witnessed. Independently recheck each supplied finding
-against the original failure and list its exact id in confirmed only if resolved. Provide citations for every
-witnessed and confirmed id: checked target path, relevant line if present, and a concrete reason explaining
-the evidence. Confirmations must cite the causal change. Report actionable gaps as findings with unique ids,
-severity, category, affected paths and obligation ids. Missing evidence is failed, not a waiver.
-Failed never certifies anything; report actionable defects as major or critical. Minor/info are advisory.`,
-  'e2e-tester': `Write executable end-to-end tests for observable behavior, realistic inputs and failures.
-Derive expectations from the source, not the target implementation. Do not modify production code.`,
-  'doc-writer': `Document how to build, test, operate and use the migrated project. Verify examples and
-compatibility claims against the implementation. Do not modify production code.`,
-};
+export { ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools, type JobWorkspace,
+  type JobContextRequest, type Recovery, type RegisteredJob } from './role-context.ts';
+export type { AgentJobId } from '../contracts.ts';
+export { sha256 };
 
 const assignmentSchema = z.strictObject({
-  role, job: agentJob.optional(), ranges: z.array(sourceRange).optional(), evidence: z.string().optional(),
+  role, job: agentJob.optional(), stage: z.int().nonnegative().optional(),
+  contextScope: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('run') }), z.strictObject({ kind: z.literal('unit'), unitId: id }),
+    z.strictObject({ kind: z.literal('workspace') }),
+  ]).optional(), ownedPaths: z.array(scope).optional(), capabilities: z.array(agentCapability).optional(),
+  ranges: z.array(sourceRange).optional(), evidence: z.string().optional(),
   workId: z.string().min(1), attempt: z.int().positive(), source: z.string().min(1), plan: z.string().nullable(),
   target: z.string().min(1), scope: z.array(scope), obligations: z.array(id), contract: z.string().min(1),
   architecture: z.string(), instructions: z.string(), context: z.string(), findings: z.array(issue),
@@ -48,15 +29,12 @@ const assignmentSchema = z.strictObject({
   }).optional(),
 });
 
-export function sha256(data: string | Buffer) {
-  return createHash('sha256').update(data).digest('hex');
-}
-
 function route(agents: Spec['agents'], work: Assignment) {
   const role = agents.byRole[work.role];
+  const job = work.job && registeredJob(work.job);
   const escalate = agents.retryEscalation && work.attempt >= agents.retryEscalation.onAttempt
     ? agents.retryEscalation : undefined;
-  const tier = agents.tiers[escalate?.tier ?? role?.tier ?? 'balanced'];
+  const tier = agents.tiers[escalate?.tier ?? role?.tier ?? job?.tier ?? 'balanced'];
   return {
     model: escalate?.model ?? (escalate?.tier ? tier?.model : role?.model ?? tier?.model),
     effort: escalate?.effort ?? role?.effort ?? tier?.effort,
@@ -64,37 +42,6 @@ function route(agents: Spec['agents'], work: Assignment) {
   };
 }
 
-// Keep both individual argv entries and their combined size below host limits.
-const segmentLimit = 96 * 1024;
-type Attachment = { name: string; sha256: string; bytes: number; content: string };
-
-function attach(files: Attachment[], field: string, content: string) {
-  function pin(text: string, extension: string) {
-    const digest = sha256(text);
-    const locator = { name: `${field}-${digest}.${extension}`, sha256: digest, bytes: Buffer.byteLength(text) };
-    files.push({ ...locator, content: text });
-    return locator;
-  }
-  const raw = pin(content, 'txt');
-  // Read/view tools can truncate a single JSON line even when using line ranges.
-  // A lossless line-addressable view lets shell-free roles inspect every byte.
-  if (!content.split('\n').some(line => line.length > 1500)) return raw;
-  const lines = Array.from(content.matchAll(/.{1,256}/gsu), ([chunk]) => JSON.stringify(chunk)).join('\n');
-  return { ...raw, lineView: pin(lines, 'jsonl') };
-}
-
-function contextSummary(text: string) {
-  const context = z.array(z.looseObject({
-    file: path, ranges: z.array(sourceRange).min(1),
-  })).safeParse(tryJson(text));
-  return context.success ? JSON.stringify(context.data.map(({ file, ranges }) => ({ file, ranges }))) : undefined;
-}
-
-function tryJson(text: string): unknown {
-  try { return JSON.parse(text); } catch { return undefined; }
-}
-
-export type Recovery = { digest: string; edits: string[]; error?: string };
 const readInputs = `Read every inputFile and inputFiles entry in full from aamf-input-* ($AAMF_INPUT_PATH).
 These immutable UTF-8 fields supersede inline summaries. assignment is the complete assignment JSON.
 For truncated lines use lineView: concatenate its JSON strings without separators.`;
@@ -109,63 +56,64 @@ Use relative POSIX paths without traversal. Use "." for an entire workspace only
 Return a single JSON object, no Markdown. Use unique ids and paths; claim only assigned ids. Report blockers as failed.
 `;
 
-function boundedSuffix(files: Attachment[], input: Omit<Assignment, 'architecture'>, prefix: string, recovery?: Recovery) {
-  const remainingArgumentBytes = 128 * 1024 - 1 - Buffer.byteLength(prefix);
-  const limit = Math.min(segmentLimit, remainingArgumentBytes);
-  const dynamic = { ...input, recoverySubject: recovery };
-  const full = canonical(dynamic);
-  if (Buffer.byteLength(full) <= limit) return full;
-  const pending: Attachment[] = [];
-  const inputFiles: Record<string, ReturnType<typeof attach>> = {};
-  for (const field of ['evidence', 'context', 'instructions'] as const) {
-    const content = dynamic[field];
-    if (!content || Buffer.byteLength(content) < 1024) continue;
-    inputFiles[field] = attach(pending, field, content);
-    const summary = field === 'context' ? contextSummary(content) : undefined;
-    dynamic[field] = summary && Buffer.byteLength(summary) < segmentLimit / 2 ? summary : `Read inputFiles.${field}`;
-    const suffix = canonical({ ...dynamic, inputFiles });
-    if (Buffer.byteLength(suffix) <= limit) {
-      files.push(...pending);
-      return suffix;
-    }
-  }
-  // Unbounded lists (paths, findings, obligations) may alone exhaust the argument limit.
-  return canonical({ role: input.role, inputFiles: { assignment: attach(files, 'assignment', full) } });
+function jobFor(work: Assignment, recovery?: Recovery) {
+  return recovery && work.role === 'implementer' ? 'recover-trailer' : work.job;
 }
 
-export function materialize(spec: Spec, hints: readonly string[], assignment: Assignment, recovery?: Recovery) {
+function grantsFor(capabilities: readonly AgentCapability[]) {
+  const shell = capabilities.includes('shell') || capabilities.includes('execute');
+  return immutable({
+    read: true, write: shell || capabilities.includes('write') || capabilities.includes('edit'), shell, delegate: false,
+  });
+}
+
+function validateAssignment(work: Assignment, capabilities: readonly AgentCapability[], effective: Assignment['job']) {
+  if (!work.job) {
+    const declared = work.ownedPaths;
+    if (declared && work.scope.some(path => !inScope(declared, path))) {
+      throw new Error('Agent requested a path outside its declared ownership');
+    }
+    return;
+  }
+  const declared = work.ownedPaths ?? work.scope;
+  const definition = registeredJob(work.job);
+  const stage = work.stage ?? definition.stages[0];
+  validateJobDispatch(work.job, work.role, stage, work.scope, declared, capabilities, definition);
+  if (effective && effective !== work.job) {
+    const recovery = registeredJob(effective);
+    validateJobDispatch(effective, recovery.role, stage, work.scope, declared, capabilities, recovery);
+  }
+}
+
+export function materialize(spec: Spec, hints: readonly string[], assignment: Assignment, recovery?: Recovery,
+  assembler?: Pick<PromptAssembler, 'assemble'>) {
   const work = immutable(assignmentSchema.parse(assignment));
-  const { architecture, ...dynamic } = work;
-  const schema = responseSchema(work);
+  const schema = responseSchema(work, recovery !== undefined);
   const { job } = work;
-  const context = agentContext(work.role, job);
-  const readOnly = recovery !== undefined || context.tools === 'read';
-  const shell = !readOnly && context.tools === 'shell';
-  const grants = immutable({ read: true, write: !readOnly, shell, delegate: false });
-  const files: Attachment[] = [];
-  const projectJson = canonical(projectConstraints(spec, hints));
-  const architectureJson = JSON.stringify(architecture);
-  const constraints = Buffer.byteLength(projectJson) > segmentLimit / 3
-    ? JSON.stringify({ inputFile: attach(files, 'project', projectJson) }) : projectJson;
-  const architectureInput = Buffer.byteLength(architectureJson) > segmentLimit / 3
-    ? JSON.stringify({ inputFile: attach(files, 'architecture', architecture) }) : architectureJson;
-  const rolePrompt = [
-    `Project constraints: ${constraints}`,
-    `Frozen architecture: ${architectureInput}`,
-    readInputs,
-    'The target field is the current tree OID. Evidence applies to that tree; observations labeled with other subjects are historical.',
-    'For unit compositions, check every deferred task and shared path. Never deliver temporary verification wiring.',
-    `AAMF role: ${work.role}. ${duties[work.role]}`,
-    { read: 'Read only. No shell.', edit: 'Edit without shell.', shell: 'Edit and use shell only for assigned work.' }[context.tools],
-    context.criteria,
-    `Output schema: ${canonical(z.toJSONSchema(schema, { io: 'input', reused: 'ref' }))}`,
-    context.instruction,
-    'Assignment JSON:\n',
-  ].filter(Boolean).join('\n');
-  const suffix = boundedSuffix(files, dynamic, rolePrompt, recovery);
-  const prefix = system + rolePrompt;
+  const effectiveJob = jobFor(work, recovery);
+  const selected = effectiveJob && registeredJob(effectiveJob);
+  const baseContext = jobContext(work) ?? agentContext(work.role);
+  const selectedContext = recovery ? agentContext(work.role, job, true) : baseContext;
+  validateAssignment(work, work.capabilities ?? [], effectiveJob);
+  const requested = effectiveCapabilities(selectedContext.tools, work.capabilities);
+  const grants = grantsFor(requested);
+  const capabilities = immutable<readonly AgentCapability[]>(grants.shell && !requested.includes('write') ? [...requested, 'write'] : requested);
+  const tools: 'read' | 'edit' | 'shell' = grants.shell ? 'shell' : grants.write ? 'edit' : 'read';
+  const context = recovery && job !== 'recover-trailer' ? baseContext : { ...selectedContext, tools };
+  const readOnly = !grants.write;
+  const workspace = readOnly ? { kind: 'read-only', scope: work.role === 'architect' ? 'source' : 'target' } as const
+    : selected?.workspace ?? ROLE_REGISTRY[work.role].workspace;
+  const request = {
+    role: work.role, job: effectiveJob, assignment: work, recovery, context, system, readInputs,
+    project: canonical(projectConstraints(spec, hints)), architecture: work.architecture,
+    schema: canonical(z.toJSONSchema(schema, { io: 'input', reused: 'ref' })),
+  };
+  const assembled = assembler ? assembler.assemble(request) : assemblePrompt(request);
+  const { rolePrompt, suffix, prefix, segments, selected: sections, omitted, locators, files } = assembled;
+  const prompt = rolePrompt + suffix;
   return Object.freeze({
-    work, job, readOnly, grants, files: immutable(files), system, prompt: rolePrompt + suffix, prefix, suffix,
+    work, job, jobId: selected?.qualifiedId, effectiveJob, workspace, capabilities,
+    readOnly, grants, files: immutable(files), system, prompt, prefix, suffix, segments, selected: sections, omitted, locators,
     prefixHash: sha256(prefix), promptHash: sha256(prefix + suffix),
     route: Object.freeze(route(spec.agents, work)),
     parse(value: unknown) {

@@ -1,7 +1,9 @@
 import { scriptCommands } from '../helpers/sandbox.ts';
 import { accounting, env, spec, work } from '../helpers/agent.ts';
-import { beforeEach, expect, it } from 'vitest';
+import { join } from 'node:path';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../src/agents/index.ts';
+import { PromptAssembler } from '../../src/agents/prompt-assembler.ts';
 import { TransportFailure } from '../../src/agents/provider.ts';
 
 beforeEach(() => {
@@ -83,4 +85,58 @@ it('preserves rejected task evidence and adds the current schema failure on corr
   expect(correction).toMatchObject({
     previous, recoverySubject: { edits: [], error: expect.stringContaining('Invalid agent response schema') },
   });
+});
+
+it('records qualified jobs, segment manifests and backend framing separately from usage', async () => {
+  spec.agents.runtime = 'claude-code';
+  let calls = 0;
+  scriptCommands(async () => {
+    calls++;
+    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'fixed', outputFiles: [] }),
+      usage: { input_tokens: 4, output_tokens: 1 } }) };
+  });
+  await createDispatch(spec, [])({ ...work, job: 'serial', stage: 3 }, env, accounting);
+  const [initial, correction] = accounting.start.mock.calls.map(call => call[3]);
+  expect(initial).toMatchObject({
+    job: 'serial', jobId: 'implementer.serial', retry: 'initial', transportHash: expect.any(String),
+    segments: { role: { sha256: expect.any(String), bytes: expect.any(Number) }, attempt: { sha256: expect.any(String), bytes: expect.any(Number) } },
+    selected: expect.arrayContaining(['role', 'task', 'attempt']), omitted: expect.any(Array), locators: expect.arrayContaining(['tree:tree-id', 'source:source-id']),
+  });
+  expect(initial?.transportHash).not.toBe(accounting.start.mock.calls[0][2]);
+  expect(correction).toMatchObject({ job: 'serial', jobId: 'implementer.recover-trailer', retry: 'schema', parent: expect.any(String) });
+  expect(correction?.segments?.role).toEqual(initial?.segments?.role);
+  expect(correction?.segments?.attempt).not.toEqual(initial?.segments?.attempt);
+  expect(accounting.finish.mock.calls[0][1]).toMatchObject({ input: 4, output: 1, coverage: 'complete' });
+});
+
+it('grants only concrete stage paths and no writable roots for read-only jobs', async () => {
+  spec.agents.runtime = 'claude-code';
+  const commands = scriptCommands(async () => ({
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+  }));
+  const dispatch = createDispatch(spec, []);
+  await dispatch({ ...work, job: 'serial', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
+  await dispatch({ ...work, role: 'resolver', job: 'workspace', scope: ['.'] }, env, accounting);
+  await dispatch({ ...work, job: 'recover-trailer', scope: ['lib'] }, env, accounting);
+  expect(commands.mock.calls.map(([request]) => request.writableRoots)).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
+});
+
+it('reuses one prompt assembler across assignments and schema retries in a runtime', async () => {
+  spec.agents.runtime = 'claude-code';
+  const assemble = vi.spyOn(PromptAssembler.prototype, 'assemble');
+  let calls = 0;
+  scriptCommands(async () => {
+    calls++;
+    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done', outputFiles: [] }) }) };
+  });
+  const dispatch = createDispatch(spec, []);
+  try {
+    await dispatch(work, env, accounting);
+    await dispatch(work, env, accounting);
+    expect(assemble).toHaveBeenCalledTimes(3);
+    expect(assemble.mock.contexts[0]).toBe(assemble.mock.contexts[1]);
+    expect(assemble.mock.contexts[1]).toBe(assemble.mock.contexts[2]);
+  } finally {
+    assemble.mockRestore();
+  }
 });

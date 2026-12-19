@@ -2,10 +2,11 @@ import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, onTestFinished } from 'vitest';
+import { AgentContextService } from '../../src/agents/context.ts';
 import { checked } from '../../src/agents/protocol.ts';
 import { agentContext } from '../../src/agents/role-context.ts';
 import { issue, proposal, result, type Assignment, type Dispatch, type Verify } from '../../src/contracts.ts';
-import { invoke } from '../../src/migration/invocation.ts';
+import { launchStageAgent } from '../../src/migration/invocation.ts';
 import { decide, type Change, type Services } from '../../src/migration/operations.ts';
 import { schema, verificationProfile } from '../../src/spec.ts';
 import { accept } from '../../src/state/accept.ts';
@@ -56,9 +57,10 @@ export async function fixture() {
     expect(subject.profile).toBe(verificationProfile(spec));
     return [{ name: 'behavior', diagnostics: '', passed: true, durationMs: 1 }];
   };
+  const source = { root: spec.source.path, files: [], fingerprint: 'source', context: async () => '', overview: '' };
   const s: Services = {
     spec, writer, git, pool: new PriorityWorkerPool(3), agentContext, dispatch: checked(dispatch), verify,
-    source: { root: spec.source.path, files: [], fingerprint: 'source', context: async () => '', overview: '' },
+    source, contextService: new AgentContextService({ source, git, role: agentContext }),
   };
   const plan = proposal.parse({
     architecture: 'public API', obligations: [{ id: 'behavior', description: 'same' }],
@@ -80,8 +82,8 @@ export async function planned() {
   await mkdir(s.source.root);
   const job = begin(s.writer, { ...change, stage: 1, name: 'plan', policy: 'plan', scope: [] });
   const dispatch: Dispatch = async () => result.parse({ status: 'pass', summary: '', plan });
-  await invoke({ ...s, dispatch: checked(dispatch) }, {
-    job, brief: change, role: 'architect', target: change.base, cwd: s.source.root, signal, scope: [],
+  await launchStageAgent({ ...s, dispatch: checked(dispatch) }, {
+    job, brief: { ...change, job: 'proposal' }, role: 'architect', target: change.base, cwd: s.source.root, signal, scope: [],
   });
   recordCandidate(s.writer, job, change.base, change.base);
   const base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan });

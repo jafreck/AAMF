@@ -1,0 +1,151 @@
+import { createHash } from 'node:crypto';
+import { expect, it } from 'vitest';
+import { assemblePrompt, PromptAssembler, type PromptRequest } from '../../src/agents/prompt-assembler.ts';
+import { agentContext } from '../../src/agents/role-context.ts';
+import type { Assignment } from '../../src/contracts.ts';
+import { contextBudget } from '../../src/policy/context.ts';
+import { canonical } from '../../src/spec.ts';
+
+const assignment: Assignment = {
+  role: 'implementer', job: 'serial', stage: 3, contextScope: { kind: 'unit', unitId: 'math' },
+  workId: 'task-one', attempt: 1, source: 'source', plan: 'plan', target: 'tree-one', scope: ['lib/a.ts'],
+  obligations: ['signed'], contract: 'contract', architecture: 'architecture',
+  instructions: canonical({ contracts: [{ id: 'math', root: 'lib', contract: 'math contract' }],
+    task: { id: 'one', description: 'first' }, mappings: { 'old.ts': 'lib/a.ts' } }),
+  context: 'source snippet', findings: [],
+};
+
+function request(overrides: Partial<Assignment> = {}, changes: Partial<PromptRequest> = {}): PromptRequest {
+  const work = { ...assignment, ...overrides };
+  return {
+    role: work.role, job: work.job, assignment: work, context: agentContext(work.role, work.job),
+    system: 'system\n', project: canonical({ hints: ['hint'], guidance: ['pattern'], policy: { charter: 'charter' } }),
+    schema: '{}', architecture: work.architecture, readInputs: 'read inputs', ...changes,
+  };
+}
+
+const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+
+it('uses cumulative rendered bytes at every boundary, including the unit JSON fragment', () => {
+  const output = new PromptAssembler().assemble(request());
+  const roleEnd = output.prefix.indexOf('\nWorkspace context:');
+  const unitStart = output.prefix.indexOf('\nFrozen architecture:');
+  const header = 'Assignment JSON:\n';
+  const unitField = '{"unit":{"contracts":[{"contract":"math contract","id":"math","root":"lib"}]}';
+  const taskStart = output.suffix.indexOf(',"context":');
+  const attemptStart = output.suffix.indexOf(',"attempt":');
+  const role = output.prefix.slice(0, roleEnd);
+  const workspace = output.prefix.slice(roleEnd + 1, unitStart);
+  const unit = output.prefix.slice(unitStart + 1) + unitField;
+  const task = output.suffix.slice(unitField.length, attemptStart);
+  const attempt = output.suffix.slice(attemptStart);
+  expect(output.suffix.startsWith(unitField)).toBe(true);
+  expect(taskStart).toBe(unitField.length);
+  expect(output.segments.role).toEqual({ sha256: hash(role), bytes: Buffer.byteLength(role) });
+  expect(output.segments.workspace).toEqual({ sha256: hash(`${role}\n${workspace}`), bytes: Buffer.byteLength(`${role}\n${workspace}`) });
+  expect(output.segments.unit).toEqual({ sha256: hash(`${role}\n${workspace}\n${unit}`), bytes: Buffer.byteLength(`${role}\n${workspace}\n${unit}`) });
+  expect(output.segments.task).toEqual({
+    sha256: hash(`${role}\n${workspace}\n${unit}${task}`), bytes: Buffer.byteLength(`${role}\n${workspace}\n${unit}${task}`),
+  });
+  expect(output.segments.attempt).toEqual({
+    sha256: hash(`${role}\n${workspace}\n${unit}${task}${attempt}`), bytes: Buffer.byteLength(output.prefix + output.suffix),
+  });
+  expect(output.segments.attempt.sha256).toBe(hash(output.prefix + output.suffix));
+  expect(JSON.parse(output.suffix).unit.contracts).toEqual([{ id: 'math', root: 'lib', contract: 'math contract' }]);
+  expect(JSON.parse(output.suffix).instructions).not.toContain('math contract');
+  expect(output.prefix.endsWith(header)).toBe(true);
+});
+
+it('reuses role, workspace, unit and task boundaries while volatile retry values change only attempt', () => {
+  const first = assemblePrompt(request());
+  const retry = assemblePrompt(request({
+    attempt: 2, workId: 'task-two', target: 'tree-two', evidence: 'current diagnostic',
+    previous: { error: 'failed', patch: { base: 'base', tree: 'edited', diff: '+new' } },
+  }, { recovery: { digest: 'edited', edits: ['lib/a.ts'], error: 'wrong trailer' } }));
+  for (const name of ['role', 'workspace', 'unit', 'task'] as const) expect(retry.segments[name]).toEqual(first.segments[name]);
+  expect(retry.segments.attempt).not.toEqual(first.segments.attempt);
+  expect(retry.prefix).toBe(first.prefix);
+  expect(retry.suffix).toContain('wrong trailer');
+  expect(retry.suffix).toContain('Correct only the response trailer');
+  expect(retry.prefix).not.toContain('wrong trailer');
+  expect(retry.locators).toContain('tree:tree-two:lib/a.ts');
+});
+
+it('changes unit boundaries for different contracts and task boundaries for different task facts', () => {
+  const first = assemblePrompt(request());
+  const sameUnit = assemblePrompt(request({
+    instructions: canonical({ contracts: [{ id: 'math', root: 'lib', contract: 'math contract' }],
+      task: { id: 'two', description: 'second' } }),
+  }));
+  const otherUnit = assemblePrompt(request({
+    contextScope: { kind: 'unit', unitId: 'other' },
+    instructions: canonical({ contracts: [{ id: 'other', root: 'lib', contract: 'other contract' }],
+      task: { id: 'one', description: 'first' } }),
+  }));
+  expect(sameUnit.segments.unit).toEqual(first.segments.unit);
+  expect(sameUnit.segments.task).not.toEqual(first.segments.task);
+  expect(otherUnit.segments.unit).not.toEqual(first.segments.unit);
+  expect(otherUnit.prefix).toBe(first.prefix);
+  expect(otherUnit.prefix).not.toContain('other contract');
+});
+
+it('omits empty sections without adding separators and keeps global material before role-specific material', () => {
+  const output = assemblePrompt(request({
+    architecture: '', instructions: '', context: '', evidence: undefined, previous: undefined,
+  }, { project: canonical({ hints: [] }), architecture: '' }));
+  expect(output.segments.workspace).toEqual(output.segments.role);
+  expect(output.segments.unit).toEqual(output.segments.workspace);
+  expect(output.omitted).toEqual(expect.arrayContaining(['workspace', 'unit', 'evidence', 'previous', 'recovery']));
+  expect(output.selected).toEqual(expect.arrayContaining(['role', 'task', 'attempt']));
+  expect(output.prefix.indexOf('Project constraints:')).toBeLessThan(output.prefix.indexOf('AAMF role:'));
+});
+
+it('pins complete UTF-8 context and keeps simultaneous attachment locators in valid assignment JSON', () => {
+  const ranges = [{ path: 'old.ts', start: 2, end: 9 }];
+  const context = JSON.stringify([{ file: 'old.ts', ranges, text: '例'.repeat(45_000) }]);
+  const evidence = '診断'.repeat(45_000);
+  const instructions = '説明'.repeat(45_000);
+  const output = assemblePrompt(request({ ranges, context, evidence, instructions }));
+  const suffix = JSON.parse(output.suffix);
+  expect(suffix.ranges).toEqual(ranges);
+  expect(JSON.parse(suffix.context)).toEqual([{ file: 'old.ts', ranges }]);
+  expect(suffix.inputFiles).toEqual(expect.objectContaining({
+    evidence: expect.objectContaining({ sha256: hash(evidence) }),
+    context: expect.objectContaining({ sha256: hash(context) }),
+    instructions: expect.objectContaining({ sha256: hash(instructions) }),
+  }));
+  for (const [field, content] of Object.entries({ context, evidence, instructions })) {
+    const file = output.files.find(file => file.name === suffix.inputFiles[field].name);
+    expect(file?.content).toBe(content);
+    expect(file?.lineView?.content.split('\n').map(line => JSON.parse(line)).join('')).toBe(content);
+    expect(Object.isFrozen(file)).toBe(true);
+    expect(Object.isFrozen(file?.lineView)).toBe(true);
+    expect(output.locators).toContain(file?.name);
+  }
+  expect(output.segments.attempt.sha256).toBe(hash(output.prefix + output.suffix));
+  expect(Buffer.byteLength(output.suffix)).toBeLessThanOrEqual(96 * 1024);
+  expect(Buffer.byteLength(output.prefix) + Buffer.byteLength(output.suffix)).toBeLessThan(128 * 1024);
+});
+
+it('distinguishes the Stage 3 logical budget from host attachment limits', () => {
+  expect(contextBudget({ role: 'implementer', job: 'serial', stage: 3 })).toBe(192 * 1024);
+  expect(contextBudget({ role: 'implementer', job: 'serial' })).toBe(192 * 1024);
+  expect(contextBudget({ role: 'resolver', job: 'repair', stage: 5 })).toBe(96 * 1024);
+  const output = assemblePrompt(request({ context: '例'.repeat(40_000) }));
+  expect(JSON.parse(output.suffix).inputFiles.context.sha256).toBe(hash('例'.repeat(40_000)));
+  expect(Buffer.byteLength(output.suffix)).toBeLessThan(96 * 1024);
+});
+
+it('content-addresses stable rendered segments and explicitly invalidates the compiler cache', () => {
+  const assembler = new PromptAssembler();
+  const first = assembler.assemble(request());
+  const second = assembler.assemble(request({ workId: 'other', attempt: 2 }));
+  expect(second.segments.role).toBe(first.segments.role);
+  expect(second.segments.workspace).toBe(first.segments.workspace);
+  expect(second.segments.unit).toBe(first.segments.unit);
+  expect(Object.isFrozen(first.segments.role)).toBe(true);
+  assembler.invalidate();
+  const refreshed = assembler.assemble(request());
+  expect(refreshed.segments.role).toEqual(first.segments.role);
+  expect(refreshed.segments.role).not.toBe(first.segments.role);
+});

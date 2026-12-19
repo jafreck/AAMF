@@ -129,10 +129,10 @@ test('loopback server rejects writes and streams complete revisions on commit', 
       data = data.slice(event.length + 2);
       return JSON.parse(event.split('data: ')[1]);
     }
-    expect(await next()).toEqual(snapshot);
+    expect(await next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: snapshot.revision });
     finish(writer, 'completed');
     vi.advanceTimersToNextTimer();
-    expect(await next()).toMatchObject({ revision: inspect(file).revision, owner: null });
+    expect(await next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: inspect(file).revision });
     await reader.cancel();
   } finally {
     await server[Symbol.asyncDispose]();

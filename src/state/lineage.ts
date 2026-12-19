@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { planDag } from '@cadre-dev/framework/flow';
 import type { Plan } from '../contracts.ts';
-import { frozen, required, tip, type Attempt } from './facts.ts';
+import { frozen, required, tip } from './identity.ts';
+import type { Attempt } from './work.ts';
 
 export interface Effects {
   disposition: 'retain' | 'publish' | 'certify' | 'administrative';

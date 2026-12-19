@@ -4,8 +4,9 @@ import { exactMembers, issue, ResponseCorrection, UnauthorizedEdit, type Account
   type DispatchEnvironment, type DispatchMetadata } from '../contracts.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
+import { PromptAssembler } from './prompt-assembler.ts';
 import { reportsFailure } from './protocol.ts';
-import { logger, provider, ProviderFailure, terminal, TransportFailure } from './provider.ts';
+import { logger, provider, ProviderFailure, terminal, transportHash, TransportFailure } from './provider.ts';
 import { applyReplay, loadReplay } from './replay.ts';
 import { materialize, sha256, type Recovery, type Request } from './roles.ts';
 import { capture, checkChanges } from './subject.ts';
@@ -62,10 +63,12 @@ function invocationReceipts({ agents, pipeline }: Spec, work: Assignment, accoun
   let parent: string | undefined;
   let active: string | undefined;
   return {
-    start({ prefixHash, promptHash, route, grants, job, system }: Request, retry: DispatchMetadata['retry']) {
+    start({ prefixHash, promptHash, route, grants, job, jobId, system, prompt, segments, selected, omitted, locators }: Request,
+      retry: DispatchMetadata['retry']) {
       active = accounting.start(prefixHash, route.model ?? `${runtime}:default`, promptHash, {
-        backend: runtime, job, effort: route.effort, context: route.context, toolsHash: sha256(JSON.stringify(grants)),
-        environmentHash, retry, parent, sharedPrefix: sha256(system),
+        backend: runtime, job, jobId, effort: route.effort, context: route.context, toolsHash: sha256(JSON.stringify(grants)),
+        environmentHash, retry, parent, sharedPrefix: sha256(system), transportHash: transportHash(runtime, system, prompt),
+        segments, selected, omitted, locators,
       });
     },
     finish(usage: Receipt, error?: string) {
@@ -85,12 +88,13 @@ export function createDispatch(configuration: Spec, guidance: readonly string[])
   if (runtime === 'replay' && !replayDir) throw new Error('agents.replayDir is required for replay');
   const gate = new RateLimitGate();
   const executor = new RetryExecutor(logger);
+  const assembler = new PromptAssembler();
   const launch = runtime === 'replay' ? undefined : provider(spec, gate);
   return async (work, environment, accounting) => {
     const env = Object.freeze({ ...environment });
     env.signal.throwIfAborted();
     const receipts = invocationReceipts(spec, work, accounting);
-    let request = materialize(spec, hints, work);
+    let request = materialize(spec, hints, work, undefined, assembler);
     let subject = launch && await capture(env);
     let recovery: Recovery | undefined;
     let failed = false;
@@ -163,7 +167,7 @@ export function createDispatch(configuration: Spec, guidance: readonly string[])
       onInfraRetry() { retry = 'transport'; },
       shouldRetry: cause => !!recovery && cause instanceof ResponseCorrection, computeDelay: () => 0,
       onRetry() {
-        request = materialize(spec, hints, request.work, recovery);
+        request = materialize(spec, hints, request.work, recovery, assembler);
         retry = 'schema';
       },
     });

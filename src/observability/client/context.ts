@@ -25,7 +25,7 @@ export function context(run: Snapshot, live: boolean): Ctx {
   for (const i of run.invocations) latest = Math.max(latest, i.started ?? 0, i.ended ?? 0);
   for (const s of run.sessions) latest = Math.max(latest, s.started, s.ended ?? 0);
   return {
-    run, live, latest, now: live ? Math.max(latest, Date.now()) : latest,
+    run, live, latest, now: latest,
     attempts: new Map(run.attempts.map(a => [a.id, a])),
     sessions: new Map(run.sessions.map(s => [s.id, s])),
     nodes: new Map(run.flow.nodes.map(n => [n.id, n])),
@@ -46,8 +46,9 @@ export function end(c: Ctx, attempt: { ended: number | null; session: string }):
   return attempt.ended ?? (running(c, attempt) ? c.now : null);
 }
 
-export function sessionState(c: Ctx, s: Item<'sessions'>): Extract<State, 'done' | 'running' | 'failed' | 'interrupted'> {
-  if (s.ended === null) return s.outcome === null && s.id === c.run.owner ? 'running' : 'interrupted';
+export function sessionState(_c: Ctx, s: Item<'sessions'>): Extract<State, 'done' | 'unknown' | 'failed' | 'interrupted'> {
+  if (s.outcome === null) return 'unknown';
+  if (s.ended === null) return s.outcome === 'interrupted' ? 'interrupted' : 'unknown';
   if (s.outcome === 'failed' || s.outcome === 'blocked') return 'failed';
   return s.outcome === 'cancelled' ? 'interrupted' : 'done';
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
-import { selectBrief } from '../../src/migration/brief.ts';
+import { selectBrief } from '../../src/policy/context.ts';
 import { accepted, required } from '../../src/state/facts.ts';
 import * as roundsState from '../../src/state/rounds.ts';
 import { READ_REVIEWS } from '../../src/state/sql.generated.ts';

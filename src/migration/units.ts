@@ -1,5 +1,6 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
 import type { Plan, Stop, Task, Unit } from '../contracts.ts';
+import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/facts.ts';
 import { hash } from '../state/schema.ts';
@@ -26,21 +27,9 @@ const taskName = (id: string) => `task:${id}`;
 const publication = (id: string) => `publish:${id}`;
 const retain = { disposition: 'retain' } as const;
 
-function review(units: Unit[], details?: object) {
-  const tasks = units.flatMap(u => u.tasks);
-  return {
-    tasks, details: {
-      ...details, units: units.map(({ id, spine, tasks }) => ({
-        id, spine, tasks: tasks.map(({ id, description, paths, dependsOn, obligations }) =>
-          ({ id, description, paths, dependsOn: dependsOn.toSorted(), obligations })),
-      })),
-    },
-  };
-}
-
 function brief({ plan, id, unit, dag, companions }: Recipe) {
   return {
-    stage: 3, plan: id, unit, stream: privateStream(unit),
+    stage: 3, plan: id, unit, contextScope: { kind: 'unit' as const, unitId: unit.id }, stream: privateStream(unit),
     priority: -dag.nodes.get(unit.id)!.criticalPathTail,
     dependencies: unique([...unit.dependsOn, ...companions]).map(unitStream),
     design: plan,
@@ -113,9 +102,7 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
           stream: wide ? leaf(key) : unitWork.stream, scope: task.paths, deltas: replay ? [replay] : [],
           dependencies: [...unitWork.dependencies, ...(wide ? task.dependsOn.map(leaf) : []),
             ...(wide && anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
-          selection: { tasks: [task], details: {
-            task: { id: task.id, description: task.description, dependsOn: task.dependsOn.toSorted() },
-          } }, wiring: unit.wiring,
+          selection: taskSelection(task), wiring: unit.wiring,
           effects: retain,
         }, 1 + s.spec.verification.maxTaskRetries, ctx.signal);
       },
@@ -130,7 +117,7 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const { db } = s.writer;
   const name = `integrate:${unit.id}`;
   if (accepted(db, name)) return;
-  const unitWork = { ...brief(recipe), selection: review([unit]) };
+  const unitWork = { ...brief(recipe), selection: reviewSelection([unit]) };
   const saved = retained(s.writer, unit.id);
   const limit = 1 + s.spec.verification.maxUnitRetries;
   const current = () => tip(db, unitWork.stream) ?? fork;
@@ -173,11 +160,11 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
     }
     const head = reserveApi(s.writer, request, maxApiEvolutionsPerUnit);
     const privateTip = tip(db, unitWork.stream);
-    const selection = review([upstream], {
+    const selection = reviewSelection([upstream], {
       requester: unit.id, reason: request.reason, contract: unit.contract, proposal: request.proposal,
     });
     await decide(s, {
-      ...unitWork, selection, name: request.name, job: 'api', unit: upstream, policy: 'unit',
+      ...unitWork, selection, name: request.name, job: 'api', unit: upstream, contextScope: { kind: 'unit', unitId: upstream.id }, policy: 'unit',
       dependencies: unique([...unitWork.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),
       base: privateTip ?? head, role: 'integrator', scope: [upstream.root],
       deltas: privateTip && base.id !== head.id ? [{ from: base, to: head }] : [],
@@ -208,7 +195,7 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const expected = unique(certify.flatMap(u => [u.id, ...u.dependsOn])).filter(key => key !== unit.id);
   const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
   await decide(s, {
-    ...unitWork, selection: review(certify), name: publication(unit.id), job: 'publish', base, stream: 'head', policy: 'unit',
+    ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'publish', base, stream: 'head', policy: 'unit',
     dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
     deltas: [{ from: fork, to }], certify, effects,
     effectsFor: async candidate => {

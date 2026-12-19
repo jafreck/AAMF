@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id, type Revision } from '../contracts.ts';
-import { atomic, configDigest, hash, write, type Writer } from './schema.ts';
-import { accepted, frozen, object, proposed, required, revision, type Decision } from './facts.ts';
+import { hash } from './schema.ts';
+import { configDigest } from './session.ts';
+import { atomic, write, type Writer } from './transaction.ts';
+import { accepted, frozen, object, proposed, required, revision, type Decision } from './identity.ts';
 import { previewInvalidation } from './recovery.ts';
 
 export function runIdentity(db: DatabaseSync) {
