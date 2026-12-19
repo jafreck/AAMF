@@ -31,10 +31,7 @@ function unpriced(tokens: { cachedInput?: number; cacheWriteInput?: number }, mo
 export function measured(response: AgentResult, overrides: Spec['agents']['costOverrides']): Receipt {
   const usage: Receipt = { durationMs: response.duration, queueMs: response.queueDelayMs ?? 0, coverage: 'unknown' };
   const tokens = response.tokenUsage;
-  const envelope = response.rawStdout && !response.events ? JSON.parse(response.rawStdout) : undefined;
-  const event = response.events?.findLast(e => e.type === 'assistant.message')?.data;
-  const observed = envelope?.model ?? (event && typeof event === 'object' && 'model' in event ? event.model : undefined);
-  if (typeof observed === 'string' && observed.trim()) usage.observedModel = observed;
+  if (response.observedModel) usage.observedModel = response.observedModel;
   else if (tokens && typeof tokens === 'object' && tokens.byModel) {
     const models = Object.keys(tokens.byModel).filter(m => m !== 'unknown');
     if (models.length) usage.observedModel = models.join(',');
@@ -66,9 +63,8 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
       }
     }
   }
-  const cost = envelope?.total_cost_usd;
-  if (usage.cost === undefined && Number.isFinite(cost) && cost >= 0) {
-    usage.cost = cost;
+  if (usage.cost === undefined && response.providerCostUsd !== undefined) {
+    usage.cost = response.providerCostUsd;
     usage.costSource = 'provider';
   }
   if (response.cancelled || response.timedOut) {

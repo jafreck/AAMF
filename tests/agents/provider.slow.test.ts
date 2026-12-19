@@ -344,7 +344,7 @@ it.each(['', '{"type":"result","exitCode":1}', '{"type":"result","exitCode":0}\\
     console.log(JSON.stringify({type:'assistant.message',data:{content:JSON.stringify({status:'pass',summary:'ok',outputFiles:[]})}}));
     console.log('${tail}');
   `);
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('Copilot terminal result');
+  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('Invalid or incomplete agent terminal result');
   expect(accounting.start).toHaveBeenCalledTimes(1);
 });
 

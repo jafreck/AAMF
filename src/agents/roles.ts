@@ -90,7 +90,7 @@ function tryJson(text: string): unknown {
   try { return JSON.parse(text); } catch { return undefined; }
 }
 
-type Recovery = { digest: string; edits: string[]; error?: string };
+export type Recovery = { digest: string; edits: string[]; error?: string };
 const readInputs = `Read every inputFile and inputFiles entry in full from aamf-input-* ($AAMF_INPUT_PATH).
 These immutable UTF-8 fields supersede inline summaries. assignment is the complete assignment JSON.
 For truncated lines use lineView: concatenate its JSON strings without separators.`;
