@@ -5,6 +5,7 @@ import { Script } from 'node:vm';
 import { expect, test, vi } from 'vitest';
 import { html, inspect, report, serve } from '../../src/observability/index.ts';
 import { claim, finish, open, write } from '../../src/state/schema.ts';
+import { SEED_PRIVATE_USAGE } from '../sql.generated.ts';
 
 function fixture(cleanup: (fn: () => void) => void) {
   const file = `.observability-${randomUUID()}.db`;
@@ -72,20 +73,7 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
 
 test('usage preserves partial measurements and session provenance without leaking private data', ({ onTestFinished }) => {
   const { file, writer, first } = fixture(onTestFinished);
-  write(writer, db => {
-    db.exec(`
-      INSERT INTO work VALUES('w',1,4,'oracle','head',NULL,NULL,NULL,'workspace','[]','profile');
-      INSERT INTO attempts SELECT 1,'w',id,1,2,'failed','PRIVATE',NULL FROM sessions WHERE ended IS NOT NULL;
-      INSERT INTO attempts SELECT 2,'w',owner,3,NULL,NULL,NULL,NULL FROM run;
-      INSERT INTO assignments VALUES(1,1,'auditor','tree','PRIVATE','{"status":"failed","summary":"PRIVATE"}'),
-        (2,2,'resolver','tree','PRIVATE',NULL);
-      INSERT INTO invocations(id,assignment,started,ended,model,prefix,prompt,input,output,cacheRead,cacheWrite,cost,error) VALUES
-        ('a',1,1,2,'</script><script>alert(1)</script>','PRIVATE','PRIVATE',100,12,70,NULL,0.2,'PRIVATE'),
-        ('b',2,3,NULL,'model','PRIVATE','PRIVATE',NULL,NULL,NULL,NULL,NULL,NULL);
-      INSERT INTO findings(id,attempt,code,message,paths,obligations,evidence) VALUES(1,1,'bad','PRIVATE','["file"]','[]','PRIVATE');
-      INSERT INTO repairs VALUES('w',1,'finding-1');
-    `);
-  });
+  write(writer, db => db.exec(SEED_PRIVATE_USAGE));
   const run = inspect(file);
   expect(run.usage).toMatchObject({ calls: 2, cost: { total: 0.2, samples: 1 },
     cacheRead: { total: 70, samples: 1 }, cacheWrite: { total: null, samples: 0 } });

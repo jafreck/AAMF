@@ -1,4 +1,3 @@
-export const convergenceSchema = `
 CREATE TABLE convergence_rounds(
   id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, session TEXT NOT NULL REFERENCES sessions,
   boundary TEXT NOT NULL CHECK(boundary IN ('oracle','verified','final')),
@@ -38,4 +37,3 @@ CREATE TABLE convergence_limits(
   session TEXT REFERENCES sessions, boundary TEXT, reason TEXT NOT NULL, subject INTEGER NOT NULL REFERENCES acceptances,
   PRIMARY KEY(session,boundary)
 ) STRICT;
-`;

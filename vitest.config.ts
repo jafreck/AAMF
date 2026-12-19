@@ -5,6 +5,7 @@ const slow = ['tests/**/*.slow.test.ts'];
 
 export default defineConfig({
   test: {
+    globalSetup: ['tests/sql-bundle.setup.ts'],
     fileParallelism: true,
     projects: [
       {

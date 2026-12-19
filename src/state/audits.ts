@@ -3,6 +3,7 @@ import { result, type Gate } from '../contracts.ts';
 import { assertRepairs } from '../migration/repair-state.ts';
 import type { Attempt } from './facts.ts';
 import { hash, write, type Writer } from './schema.ts';
+import * as sql from './sql.generated.ts';
 
 export function gateFingerprint(checks: Gate[]) {
   return hash(checks.map(gate => ({
@@ -17,12 +18,7 @@ export function bindAuditProof(writer: Writer, job: Attempt, execution: number, 
       LEFT JOIN composition_inputs i ON i.work=d.work AND i.delta=d.version
       WHERE d.work=? AND i.work IS NULL ORDER BY d.stream`).all(job.work);
     const identity = hash([writer.generation, writer.profile, job.stage, job.policy, job.plan, independentDependencies, fingerprint]);
-    const prior = db.prepare(`SELECT p.verification,v.audit FROM audit_proofs p JOIN verifications v ON v.id=p.verification
-      JOIN current d ON d.attempt=v.attempt AND d.tree=v.subject
-      JOIN assignments a ON a.id=v.audit AND a.attempt=v.attempt AND a.role='auditor' AND a.target=v.subject
-      JOIN gates g ON g.verification=v.id AND g.name='audit' AND g.passed=1
-      WHERE p.identity=? AND p.reused IS NULL AND a.input->>'job'='audit' AND v.kind='audit' AND v.actual=v.subject
-      ORDER BY p.verification DESC LIMIT 1`).get(identity);
+    const prior = db.prepare(sql.MATCHING_AUDIT_PROOF).get(identity);
     db.prepare('INSERT INTO audit_proofs VALUES(?,?,?)').run(execution, identity, prior?.verification ?? null);
     return prior && z.number().parse(prior.audit);
   });
@@ -31,11 +27,7 @@ export function bindAuditProof(writer: Writer, job: Attempt, execution: number, 
 export function bindShardAudit(writer: Writer, job: Attempt, verification: number) {
   if (!job.base || !job.plan) return;
   const { db } = writer;
-  const round = db.prepare(`SELECT DISTINCT r.id,json_array_length(r.manifest,'$.shards') expected FROM shard_settlements s
-    JOIN convergence_rounds r ON r.id=s.round JOIN candidates c ON c.attempt=s.attempt AND c.oid=r.subject
-    JOIN objects o ON o.oid=r.subject JOIN verifications v ON v.id=? AND v.attempt=c.attempt AND v.subject=o.tree
-    WHERE s.attempt=? AND r.generation=? AND r.boundary=? AND r.base=? AND r.manifest->>'kind'='verdict'
-      AND r.manifest->>'profile'=? AND r.manifest->>'plan'=?`)
+  const round = db.prepare(sql.SHARD_AUDIT_ROUND)
     .get(verification, job.attempt, writer.generation, job.policy, job.base.id, writer.profile, job.plan);
   if (!round?.expected) return;
   const covered = db.prepare(`SELECT u.shard,path.value FROM shard_uses u JOIN assignments a ON a.id=u.assignment
@@ -73,13 +65,7 @@ export function auditWitnesses(writer: Writer, job: Attempt, verification: numbe
 
 function assertSettlements(writer: Writer, job: Attempt, obligations: string[], { tree, cold }: { tree: string; cold: number }) {
   const { db } = writer;
-  const settlements = db.prepare(`SELECT s.obligation,s.status,s.waiver,s.kind FROM shard_settlements s
-    JOIN convergence_rounds r ON r.id=s.round JOIN candidates c ON c.attempt=s.attempt AND c.oid=r.subject
-    JOIN shard_uses h ON h.round=s.round AND h.shard=s.shard JOIN assignments a ON a.id=h.assignment
-    WHERE s.attempt=? AND r.generation=? AND r.boundary=? AND a.target=? AND a.role='auditor'
-      AND a.input->>'job'='verdict' AND a.result->>'status'='pass'
-      AND EXISTS(SELECT 1 FROM json_each(a.result,'$.witnessed') WHERE value=s.obligation)`)
-    .all(job.attempt, writer.generation, job.policy, tree);
+  const settlements = db.prepare(sql.SETTLED_OBLIGATIONS).all(job.attempt, writer.generation, job.policy, tree);
   const settled = new Set(settlements.map(row => row.obligation));
   if (!obligations.length || obligations.some(name => !settled.has(name)) ||
     settlements.some(row => row.status !== 'satisfied' && !(row.status === 'waived' && row.kind === 'provisional' && row.waiver))) {

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { issue, proposal, result, type Accounting, type Assignment, type Gate, type RepairFinding, type Revision } from '../contracts.ts';
 import { recordFindings } from '../migration/repair-state.ts';
 import { hash, integer, write, type Writer } from './schema.ts';
+import * as sql from './sql.generated.ts';
 import { storeApiRequest } from './unit-schema.ts';
 import { assignmentBinding } from './assignment.ts';
 import type { Policy } from '../migration/policy.ts';
@@ -95,13 +96,7 @@ export function unresolved(db: DatabaseSync, work: string) {
 }
 
 export function retryFeedback(writer: Writer, job: Attempt, role: Assignment['role'], ids: string[]): Assignment['previous'] {
-  const row = writer.db.prepare(`SELECT t.feedback,a.result,r.forwarded FROM assignments a JOIN attempts origin ON origin.id=a.attempt
-    LEFT JOIN response_rejections r ON r.assignment=a.id LEFT JOIN attempts t ON t.id=r.attempt
-    LEFT JOIN workspace_packages p ON p.assignment=a.id LEFT JOIN convergence_rounds c ON c.id=p.round
-    LEFT JOIN package_findings f ON f.assignment=a.id LEFT JOIN repairs link ON link.finding=f.finding
-    WHERE origin.id<? AND a.role=? AND (origin.work=? OR c.generation=?)
-      AND (f.assignment IS NULL OR link.alias IN (SELECT value FROM json_each(?)))
-    ORDER BY a.id DESC,t.id DESC LIMIT 1`).get(job.attempt, role, job.work, writer.generation, JSON.stringify(ids));
+  const row = writer.db.prepare(sql.RETRY_FEEDBACK).get(job.attempt, role, job.work, writer.generation, JSON.stringify(ids));
   if (!row?.feedback) return;
   const response = row.result ? result.parse(JSON.parse(z.string().parse(row.result))) : undefined;
   return {
@@ -203,13 +198,7 @@ export function begin(writer: Writer, input: Work): Attempt {
 
 function rejectAttempt(db: DatabaseSync, job: Attempt, reason: string, issues: readonly RepairFinding[], outcome = 'failed') {
   db.prepare('UPDATE attempts SET outcome=?,ended=?,feedback=? WHERE id=?').run(outcome, Date.now(), reason, job.attempt);
-  db.prepare(`INSERT INTO response_rejections
-    SELECT a.id,a.attempt,? FROM assignments a LEFT JOIN repair_packages p ON p.assignment=a.id
-    WHERE a.attempt=? AND p.outcome IS NOT 'edited'
-      AND NOT EXISTS(SELECT 1 FROM verifications v JOIN gates g ON g.verification=v.id
-        WHERE v.attempt=? AND v.kind<>'audit' AND g.passed=0)
-    UNION ALL SELECT assignment,attempt,0 FROM workspace_admissions WHERE attempt=? AND admitted=0`)
-    .run(Number(issues.length > 0), job.attempt, job.attempt, job.attempt);
+  db.prepare(sql.RECORD_REJECTIONS).run(Number(issues.length > 0), job.attempt, job.attempt, job.attempt);
   db.prepare(`UPDATE repair_packages SET outcome='failed' WHERE outcome IS NULL
     AND assignment IN (SELECT id FROM assignments WHERE attempt=?)`).run(job.attempt);
   recordFindings(db, job, issues);

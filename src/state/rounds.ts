@@ -3,6 +3,7 @@ import { issue, result, type Gate, type Issue, type Result, type Revision } from
 import { grant } from '../migration/repair-state.ts';
 import { required, revision, type Decision } from './facts.ts';
 import { hash, integer, write, type Writer } from './schema.ts';
+import * as sql from './sql.generated.ts';
 
 type Boundary = 'oracle' | 'verified' | 'final';
 
@@ -188,20 +189,13 @@ export function review(writer: Writer, roundId: number, shard: string) {
 }
 
 export function reuseMatchingShardReview(writer: Writer, roundId: number, shard: string) {
-  const matched = write(writer, db => db.prepare(`INSERT INTO shard_uses
-    SELECT ?,r.shard,r.assignment FROM shard_reviews r JOIN convergence_rounds c ON c.id=r.round
-    JOIN assignments a ON a.id=r.assignment
-    WHERE c.fingerprint=(SELECT fingerprint FROM convergence_rounds WHERE id=?) AND r.shard=?
-      AND a.result->>'status'='pass' AND json_array_length(a.result,'$.findings')=0
-    ORDER BY r.round DESC LIMIT 1`).run(roundId, roundId, shard).changes);
+  const matched = write(writer, db => db.prepare(sql.REUSE_SHARD_REVIEW).run(roundId, roundId, shard).changes);
   if (matched) return review(writer, roundId, shard);
 }
 
 export function recordReview(writer: Writer, roundId: number, shard: string, assignment: number, attempt: number) {
   write(writer, db => {
-    const recorded = db.prepare(`INSERT INTO shard_reviews SELECT c.id,?,a.id FROM convergence_rounds c
-      JOIN objects o ON o.oid=c.subject JOIN assignments a ON a.target=o.tree AND a.role='auditor'
-      WHERE c.id=? AND a.id=? AND a.attempt=? AND a.input->>'job'=c.manifest->>'kind'`).run(shard, roundId, assignment, attempt);
+    const recorded = db.prepare(sql.RECORD_SHARD_REVIEW).run(shard, roundId, assignment, attempt);
     if (!recorded.changes) throw new Error('Shard review binding mismatch');
     db.prepare('INSERT INTO shard_uses VALUES(?,?,?)').run(roundId, shard, assignment);
     db.prepare(`UPDATE attempts SET outcome='reviewed',ended=? WHERE id=? AND outcome IS NULL`).run(Date.now(), attempt);

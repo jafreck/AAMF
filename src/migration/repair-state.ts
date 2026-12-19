@@ -1,62 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
-
-export const repairSchema = `
-CREATE TABLE repair_seeds(work TEXT PRIMARY KEY REFERENCES work, attempt INTEGER NOT NULL REFERENCES attempts,
-  definition TEXT NOT NULL CHECK(json_valid(definition))) STRICT;
-CREATE TABLE repair_manifest(attempt INTEGER REFERENCES attempts, ordinal INTEGER, base TEXT NOT NULL REFERENCES objects,
-  definition TEXT NOT NULL, assignment INTEGER REFERENCES repair_packages, PRIMARY KEY(attempt,ordinal)) STRICT;
-CREATE TABLE repair_scopes(assignment INTEGER REFERENCES repair_packages, finding INTEGER REFERENCES findings,
-  paths TEXT NOT NULL, reason TEXT NOT NULL, approved INTEGER NOT NULL, PRIMARY KEY(assignment,finding)) STRICT;
-CREATE TABLE repair_inputs(attempt INTEGER REFERENCES attempts, assignment INTEGER REFERENCES repair_packages,
-  PRIMARY KEY(attempt,assignment)) STRICT;
-CREATE TABLE repair_probes(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES attempts, kind TEXT NOT NULL,
-  subject TEXT NOT NULL REFERENCES objects, profile TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, gates TEXT) STRICT;
-CREATE TABLE repair_rebuilds(attempt INTEGER PRIMARY KEY REFERENCES attempts, subject TEXT NOT NULL REFERENCES objects) STRICT;
-CREATE TABLE repair_exclusions(attempt INTEGER REFERENCES repair_rebuilds, assignment INTEGER REFERENCES repair_packages,
-  PRIMARY KEY(attempt,assignment)) STRICT;
-CREATE TABLE repair_recurrences(assignment INTEGER, finding INTEGER, PRIMARY KEY(assignment,finding),
-  FOREIGN KEY(assignment,finding) REFERENCES package_findings) STRICT;
-CREATE TABLE repair_retentions(attempt INTEGER PRIMARY KEY REFERENCES candidates, retained INTEGER NOT NULL,
-  checks TEXT NOT NULL CHECK(json_valid(checks))) STRICT;
-CREATE TABLE repair_proof_inputs(attempt INTEGER REFERENCES candidates, verification INTEGER REFERENCES verifications,
-  PRIMARY KEY(attempt,verification)) STRICT;
-CREATE VIEW applicable_verifications AS SELECT v.*,v.attempt consumer FROM verifications v
-  UNION ALL SELECT v.*,i.attempt consumer FROM repair_proof_inputs i JOIN verifications v ON v.id=i.verification
-  JOIN candidates t ON t.attempt=i.attempt JOIN candidates p ON t.prior=p.attempt AND t.oid=p.oid AND t.wired=p.wired
-  JOIN candidates o ON o.attempt=v.attempt AND o.oid=t.oid AND o.wired=t.wired
-  JOIN attempts a ON a.id=t.attempt JOIN attempts b ON b.id=o.attempt AND b.work=a.work
-  JOIN work w ON w.id=a.work AND w.profile=v.profile JOIN objects pure ON pure.oid=t.oid AND pure.tree=v.subject
-  JOIN objects actual ON actual.oid=t.wired AND actual.tree=v.actual JOIN repair_retentions r ON r.attempt=p.attempt
-  WHERE v.kind NOT IN ('cold','audit') AND v.audit IS NULL AND v.ended IS NOT NULL
-    AND (v.attempt=p.attempt OR EXISTS(SELECT 1 FROM repair_proof_inputs j WHERE j.attempt=p.attempt AND j.verification=v.id))
-    AND NOT EXISTS(SELECT 1 FROM verifications newer WHERE newer.kind=v.kind
-      AND newer.attempt IN (p.attempt,v.attempt,t.attempt) AND newer.id>v.id);
-CREATE TABLE repair_causes(attempt INTEGER REFERENCES repair_retentions, finding INTEGER REFERENCES findings,
-  assignment INTEGER NOT NULL, path TEXT, preimage TEXT, postimage TEXT,
-  PRIMARY KEY(attempt,finding,path), FOREIGN KEY(assignment,finding) REFERENCES package_findings,
-  FOREIGN KEY(attempt,assignment) REFERENCES repair_inputs, CHECK(preimage IS NOT postimage)) STRICT;
-CREATE TABLE audit_files(verification INTEGER REFERENCES verifications, path TEXT, entry TEXT,
-  PRIMARY KEY(verification,path)) STRICT;
-CREATE TABLE repair_limits(id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions, name TEXT NOT NULL,
-  reason TEXT NOT NULL, remaining TEXT NOT NULL) STRICT;
-CREATE VIEW pending_confirmations AS SELECT DISTINCT a.work,c.attempt,c.finding,t.oid
-  FROM repair_causes c JOIN attempts a ON a.id=c.attempt JOIN candidates t ON t.attempt=a.id
-  JOIN work w ON w.id=a.work JOIN run r ON w.generation=r.generation
-  WHERE NOT EXISTS(SELECT 1 FROM confirmations x WHERE x.finding=c.finding)
-    AND a.id=(SELECT max(b.id) FROM attempts b JOIN repair_retentions h ON h.attempt=b.id WHERE b.work=a.work);
-CREATE VIEW repair_dispositions AS SELECT s.attempt,p.assignment,p.base,p.authored,CASE
-  WHEN EXISTS(SELECT 1 FROM repair_scopes r WHERE r.assignment=p.assignment) THEN 'scope-request'
-  WHEN EXISTS(SELECT 1 FROM repair_exclusions e WHERE e.assignment=p.assignment) THEN 'excluded'
-  WHEN p.outcome='no-edit' THEN 'no-edit'
-  WHEN p.outcome='edited' THEN 'edited'
-  WHEN t.outcome='interrupted' THEN 'cancelled'
-  WHEN s.result IS NULL THEN 'unanswered'
-  WHEN json_extract(s.result,'$.status')='failed' THEN 'rejected'
-  ELSE 'invalid-edit' END disposition
-  FROM repair_packages p JOIN assignments s ON s.id=p.assignment JOIN attempts t ON t.id=s.attempt;
-`;
+import * as sql from '../state/sql.generated.ts';
 
 type Job = { attempt: number; work: string };
 const rev = z.object({ commit: z.string(), tree: z.string() });
@@ -171,12 +116,7 @@ export function resumeBatch(db: DatabaseSync, prior: number) {
 }
 
 export function contributions(db: DatabaseSync, attempt: number) {
-  return db.prepare(`SELECT p.assignment,b.oid AS "commit",b.tree,o.oid authored,o.tree edited,f.finding
-    FROM repair_inputs i JOIN repair_packages p USING(assignment) JOIN package_findings f USING(assignment)
-    JOIN objects b ON p.base=b.oid JOIN objects o ON p.authored=o.oid
-    LEFT JOIN repair_recurrences r ON r.assignment=p.assignment AND r.finding=f.finding
-    WHERE i.attempt=? AND r.finding IS NULL AND p.outcome='edited' AND NOT EXISTS(SELECT 1 FROM repair_exclusions e
-      WHERE e.attempt=i.attempt AND e.assignment=i.assignment) ORDER BY p.assignment`).all(attempt).map(row => ({
+  return db.prepare(sql.REPAIR_CONTRIBUTIONS).all(attempt).map(row => ({
     assignment: z.number().parse(row.assignment), base: rev.parse(row), key: z.number().parse(row.finding),
     edited: rev.parse({ commit: row.authored, tree: row.edited }),
   }));
@@ -184,10 +124,7 @@ export function contributions(db: DatabaseSync, attempt: number) {
 
 export function reopenAssertions(db: DatabaseSync, attempt: number, failures: Gate[]) {
   const tests = failures.flatMap(({ attribution }) => attribution?.kind === 'attributed' ? attribution.tests : []);
-  return db.prepare(`INSERT OR IGNORE INTO repair_recurrences SELECT i.assignment,p.finding FROM repair_inputs i
-    JOIN package_findings p USING(assignment) JOIN findings f ON f.id=p.finding JOIN json_each(?) t
-    ON f.test->>'path'=t.value->>'path' AND f.test->>'name'=t.value->>'name' WHERE i.attempt=?`)
-    .run(JSON.stringify(tests), attempt).changes > 0;
+  return db.prepare(sql.REOPEN_ASSERTIONS).run(JSON.stringify(tests), attempt).changes > 0;
 }
 
 export function startProbe(db: DatabaseSync, attempt: number, kind: string, subject: Revision, profile: string) {
@@ -252,12 +189,7 @@ export function assertRepairs(db: DatabaseSync, attempt: number, verification: n
     assignment.scope.some(path => !checked.has(path)) || measured.some(row => !checked.has(String(row.path)))) {
     throw new Error('Incomplete confirmation coverage');
   }
-  const causes = db.prepare(`SELECT r.alias,c.path FROM attempts a JOIN repairs r ON r.work=a.work
-    LEFT JOIN repair_causes c ON c.attempt=a.id AND c.finding=r.finding AND EXISTS(
-      SELECT 1 FROM audit_files f WHERE f.verification=? AND f.path=c.path AND f.entry IS c.postimage)
-      AND EXISTS(SELECT 1 FROM repair_packages p JOIN assignments s ON s.id=p.assignment JOIN attempts j ON j.id=s.attempt
-        WHERE p.assignment=c.assignment AND p.outcome='edited' AND j.work=a.work AND s.role='resolver')
-    WHERE a.id=? ORDER BY r.finding`).all(verification, attempt);
+  const causes = db.prepare(sql.REPAIR_CAUSES).all(verification, attempt);
   const aliases = new Set(causes.map(c => String(c.alias)));
   if (aliases.size !== verdict.confirmed?.length || aliases.size !== assignment.findings.length) throw new Error('Incorrect confirmation set');
   for (const id of aliases) {

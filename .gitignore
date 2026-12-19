@@ -7,6 +7,8 @@ build/
 *.js
 *.d.ts
 *.js.map
+src/state/sql.generated.ts
+tests/sql.generated.ts
 
 # Environment
 .env

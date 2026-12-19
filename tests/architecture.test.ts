@@ -39,7 +39,7 @@ function violations(files: Record<string, string>): string[] {
       }
       if (policy && !['contracts.ts', 'zod'].includes(target)) report(`impure policy dependency: ${target}`);
       if (/^(state|verification)\//.test(file) && target.startsWith('migration/')
-        && !['migration/policy.ts', 'migration/repair-state.ts', 'migration/convergence-state.ts'].includes(target)) {
+        && !['migration/policy.ts', 'migration/repair-state.ts'].includes(target)) {
         report(`stage dependency: ${target}`);
       }
       if (migration && /^(agents\/|(?:node:)?(?:sqlite|child_process)$|@cadre-dev\/framework\/runtime$)/.test(target)) {

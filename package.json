@@ -16,8 +16,11 @@
     "node": ">=26"
   },
   "scripts": {
+    "sql": "node scripts/sql.ts",
+    "prebuild": "npm run sql",
     "build": "node --eval \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node --eval \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
     "prepack": "npm run build",
+    "pretypecheck": "npm run sql",
     "typecheck": "tsc -p tsconfig.test.json",
     "lint:changes": "node scripts/lint-changes.ts",
     "lint": "npm run typecheck && oxlint --type-aware src scripts tests vitest.config.ts && npm run lint:changes",
@@ -33,6 +36,7 @@
     "test:cross": "node tests/qualification/cross.ts",
     "test:paired": "npm run build && node tests/qualification/paired.ts",
     "test:providers": "node tests/qualification/providers.ts",
+    "predev": "npm run sql",
     "dev": "node src/index.ts"
   },
   "dependencies": {

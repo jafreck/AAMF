@@ -6,6 +6,7 @@ import { expect, it } from 'vitest';
 import { inspect } from '../../src/observability/index.ts';
 import { database, deliver, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
+import { INVOCATION_METADATA } from '../sql.generated.ts';
 
 it.each([
   { title: 'ports a real indexed module through Node, oracle and export', inject: false },
@@ -114,9 +115,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     expect(snapshot.gates).toContainEqual(expect.objectContaining({ name: 'oracle-verify', passed: 1 }));
     expect(snapshot.usage.input.total).toBe(snapshot.invocations.length * 19);
     using db = new DatabaseSync(database(spec), { readOnly: true });
-    const calls = db.prepare(`SELECT i.cacheRead,i.cacheWrite,i.prefix,i.metadata->>'sharedPrefix' shared,
-        i.metadata->>'retry' retry,a.role,a.input->>'attempt' attempt,i.metadata->>'backend' backend,
-        i.metadata->>'job' job,i.model FROM invocations i JOIN assignments a ON i.assignment=a.id`).all();
+    const calls = db.prepare(INVOCATION_METADATA).all();
     expect(calls.every(c => c.cacheRead === 7 && c.cacheWrite === 1 && c.backend === 'claude-code' &&
       c.prefix && c.shared && c.model && c.job && c.attempt === (c.role === 'resolver' || c.job === 'confirmation' ? 2 : 1))).toBe(true);
     expect(new Set(calls.map(call => call.shared)).size).toBe(1);
