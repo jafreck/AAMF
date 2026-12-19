@@ -62,7 +62,9 @@ background-image:radial-gradient(color-mix(in srgb,var(--muted) 28%,transparent)
 .nt{fill:var(--fg);font:600 12.5px system-ui,sans-serif}.nb{font:700 11px system-ui,sans-serif}
 .b-retry{color:var(--failed);fill:var(--failed);font-weight:700}.b-fan{color:var(--accent);fill:var(--accent);font-weight:700}
 .d{fill:var(--c)}.d.t-run{animation:pulse 1.4s infinite}
-.sel .card,.sel .fr{stroke:var(--accent);stroke-width:2.6}.dim{opacity:.2}
+.n.lin .card,.f.lin .fr{stroke:var(--accent);stroke-width:1.8}.f.lin .fr{fill:color-mix(in srgb,var(--accent) 7%,var(--panel))}
+.n.sel .card,.f.sel .fr{stroke:var(--accent);stroke-width:2.6}.dim,.fade{opacity:.2}
+.labels{pointer-events:none}.lab{paint-order:stroke;stroke:var(--bg);stroke-width:3px;stroke-linejoin:round}
 .w{fill:none;stroke:color-mix(in srgb,var(--muted) 55%,var(--line));stroke-width:1.4}.w.open{stroke-dasharray:5 4}.w.in{stroke-width:1.2}
 .w.hot{stroke:var(--accent);stroke-width:2.4;stroke-dasharray:none}.ah{fill:color-mix(in srgb,var(--muted) 65%,var(--line))}
 .lot .lr{fill:color-mix(in srgb,var(--muted) 4%,transparent);stroke:color-mix(in srgb,var(--muted) 45%,var(--line));stroke-width:1.2;stroke-dasharray:4 4}

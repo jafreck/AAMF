@@ -242,4 +242,8 @@ A failed attempt that is tried again adds a `↻` count to its node, and each re
 
 The layout draws the transitive reduction: an edge that a longer path already implies is left out, because it adds a long route without adding reachability. An edge that closes a cycle is always drawn. Steps or groups with the same drawn prerequisites and dependents are siblings; a run of them wider than a fixed width is packed into a dashed **N siblings** grid block, which is laid out as one box joined by one edge to each prerequisite and each dependent. Being siblings says nothing about whether they ran at the same time.
 
+Groups and stages are laid out left to right, and the steps inside a group top to bottom. Below half scale, nodes show only their titles, enlarged in powers of two so they stay legible; at the farthest zoom, edges inside a group are drawn only when they are on the selected chain.
+
+Selecting a node or group highlights its dependency chain, followed transitively in both directions. Within the selection's own group, the chain follows that group's edges. A group edge makes every step of the later group wait for the whole earlier group, so beyond its own group, each unit or stage on the chain is highlighted as a whole rather than step by step. Everything off the chain fades.
+
 The timeline starts with a **Sessions** lane: one row per session of the run, from its start to its end, colored by how it ended. A session that a later session found open has no recorded end; its bar runs to its last attempt. A session that started a generation by a `rewind`, `retry` or adoption is marked, and its row names that generation, the boundary it returned to, and the units and tasks it kept. The header's generation links to that session.

@@ -3,6 +3,7 @@ import { expect, test } from 'vitest';
 import type { Flow, FlowGroup, FlowNode, State, Usage } from '../src/observability/model.ts';
 import { clock, coverage, count, duration, measured, money, plural, tone } from '../src/observability/scene/format.ts';
 import { block, layout, reduce, type Engine, type Item, type Layout, type Options } from '../src/observability/scene/layout.ts';
+import { lineage, markGroup, markNode, markRoute } from '../src/observability/scene/lineage.ts';
 import { defaultOpen, openAllLimit, rebind, scene, signature, size } from '../src/observability/scene/scene.ts';
 
 const elk = new ELK.default();
@@ -249,6 +250,40 @@ test('many sibling units are packed into one block between setup and the checks'
   expect(built.wires.map(w => `${w.from.length}>${w.to.length}`).sort()).toEqual(['1>30', '30>1']);
   for (const [i, a] of built.frames.entries()) for (const b of built.frames.slice(i + 1)) expect(overlaps(a, b)).toBe(false);
   expect(built.height).toBeLessThan(30 * size.card.h);
+});
+
+test('a selection lights its whole dependency chain, leaving its own group as whole groups', () => {
+  // setup → u → v → stage:4, and setup → w → stage:4 beside them. Inside u: a → b → c and a → d, with e apart.
+  const flow: Flow = {
+    groups: ['setup', 'unit:u', 'unit:v', 'unit:w', 'stage:4'].map(id => group(id)),
+    nodes: [...['a', 'b', 'c', 'd', 'e'].map(id => node(id, 'unit:u')), node('p', 'unit:v'), node('q', 'unit:v'), node('r', 'unit:w')],
+    links: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }, { from: 'a', to: 'd' }, { from: 'p', to: 'q' }],
+    deps: [{ from: 'setup', to: 'unit:u' }, { from: 'setup', to: 'unit:w' }, { from: 'unit:u', to: 'unit:v' },
+      { from: 'unit:v', to: 'stage:4' }, { from: 'unit:w', to: 'stage:4' }],
+    stages: [],
+  };
+  const task = lineage(flow, 'b')!;
+  expect(task).toEqual({ node: 'b', group: 'unit:u', before: new Set(['a']), after: new Set(['c']),
+    upstream: new Set(['setup']), downstream: new Set(['unit:v', 'stage:4']) });
+  expect(['a', 'b', 'c', 'd', 'e'].map(id => markNode(task, id, 'unit:u'))).toEqual(['lin', 'sel', 'lin', 'fade', 'fade']);
+  expect([markNode(task, 'p', 'unit:v'), markNode(task, 'r', 'unit:w')]).toEqual(['', 'fade']);
+  expect(['setup', 'unit:v', 'unit:w', 'stage:4'].map(id => markGroup(task, id, true))).toEqual(['lin', 'lin', 'fade', 'lin']);
+  // The frame around the selected task stays plain while open and stands for it when closed.
+  expect([markGroup(task, 'unit:u', true), markGroup(task, 'unit:u', false)]).toEqual(['', 'sel']);
+  expect([['a', 'b'], ['b', 'c'], ['a', 'd']].map(([f, t]) => markRoute(task, [f], [t], 'unit:u'))).toEqual(['hot', 'hot', 'fade']);
+  expect([markRoute(task, ['d', 'a'], ['b'], 'unit:u'), markRoute(task, ['p'], ['q'], 'unit:v')]).toEqual(['hot', '']);
+  expect([['setup', 'unit:u'], ['unit:u', 'unit:v'], ['unit:v', 'stage:4'], ['setup', 'unit:w'], ['unit:w', 'stage:4']]
+    .map(([f, t]) => markRoute(task, [f], [t], null))).toEqual(['hot', 'hot', 'hot', 'fade', 'fade']);
+
+  const unit = lineage(flow, 'unit:v')!;
+  expect(unit).toMatchObject({ node: null, group: 'unit:v', upstream: new Set(['unit:u', 'setup']), downstream: new Set(['stage:4']) });
+  expect([markGroup(unit, 'unit:v', true), markNode(unit, 'p', 'unit:v'), markNode(unit, 'a', 'unit:u'), markNode(unit, 'r', 'unit:w')])
+    .toEqual(['sel', '', '', 'fade']);
+  expect([markRoute(unit, ['p'], ['q'], 'unit:v'), markRoute(unit, ['unit:u'], ['unit:v'], null)]).toEqual(['', 'hot']);
+
+  expect(lineage(flow, 'session:x')).toBeNull();
+  const cyclic = lineage({ ...flow, deps: [{ from: 'unit:u', to: 'unit:v' }, { from: 'unit:v', to: 'unit:u' }] }, 'unit:u')!;
+  expect([cyclic.upstream, cyclic.downstream]).toEqual([new Set(['unit:v']), new Set(['unit:v'])]);
 });
 
 test('measurements never present a missing value as zero', () => {
