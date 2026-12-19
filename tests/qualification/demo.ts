@@ -425,7 +425,6 @@ export async function demo(root: string, options: { scale?: number } = {}) {
   async function review(a: Assignment, cwd: string): Promise<Result> {
     const shard = a.job === 'discovery' || a.job === 'verdict';
     const parity: Record<string, string> = shard ? JSON.parse(a.instructions).sourceParity : {};
-    const causes: Record<string, string[]> = shard ? {} : JSON.parse(a.evidence ?? '{}').causes ?? {};
     const token = shard ? 'parity' : 'audit';
     const states = new Map(await scan(cwd));
     const flagged = a.scope.filter(file => states.get(file)?.tokens.some(item => item.split('#')[0] === token));
@@ -445,7 +444,7 @@ export async function demo(root: string, options: { scale?: number } = {}) {
       citations: [
         ...a.obligations.map(id => ({ id, path: cite(a, id, parity), line: between(`${a.workId}:${id}`, 1, 60),
           reason: pick(`${a.workId}:${id}:reason`, reasons) })),
-        ...a.findings.map(f => ({ id: f.id, path: causes[f.id]?.[0] ?? f.paths[0], reason: 'The causal edit removes the reported difference' })),
+        ...a.findings.map(f => ({ id: f.id, path: f.paths[0], reason: 'The causal edit removes the reported difference' })),
       ],
     });
   }
