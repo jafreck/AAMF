@@ -223,6 +223,8 @@ Disposable agent / verification workspaces
 
 Git retains immutable content; the SQLite ledger records attempts, evidence, decisions and accepted boundaries. Acceptance checks bind work to its generation, base revision, dependencies and evidence. A candidate or private edit is not accepted merely because it exists in Git.
 
+Cadre owns the disposable Git checkouts. Each has its own shallow repository containing only the requested commit and tree. Cadre shares pristine checkout seeds within an invocation, using copy-on-write where supported and ordinary Git checkout otherwise. Workers receive only their checkout, never the seed or the operator's Git directory. AAMF checks the pinned content and edit scope; Cadre removes the checkout when the callback ends and disposes the pool before AAMF releases its exclusive locks. After a crash, the next lock holder asks Cadre to remove abandoned pools. Recovery never depends on cached files.
+
 `resume`, `retry`, `rewind` and `adopt` operate on recorded migration state. Export is a separate operation: choose a source such as `head`, `safe:<name>` or `unit:<id>`, then explicitly name the destination Git ref.
 
 See the [operator guide](../README.md#operate-and-recover) for lifecycle commands and recovery procedures.

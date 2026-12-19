@@ -178,7 +178,7 @@ it('rechecks adoption on resume from the pinned intent, leaves the unit version 
     using db = open(file);
     expect(required(db)).toEqual(oracle);
     const writer = claim(db, spec);
-    const git = await openGit(spec, writer.runId);
+    await using git = await openGit(spec, writer.runId);
     const candidate = await git.adopt(oracle, { diff: patch }, ['value.js']);
     await git.pin(candidate);
     requestAdoption(writer, oracle, candidate, 'manual fix');

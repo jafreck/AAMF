@@ -28,7 +28,7 @@ test('backs up SQLite WAL facts and only their Git holders, restoring a checked 
   await mkdir(state);
   const db = open(database);
   const writer = claim(db, spec);
-  const git = await openGit(spec, writer.runId);
+  await using git = await openGit(spec, writer.runId);
   const initial = await git.initial();
   const rev = await git.checkout(initial, async cwd => {
     await writeFile(join(cwd, 'file'), 'retained');
@@ -67,7 +67,7 @@ test('backs up SQLite WAL facts and only their Git holders, restoring a checked 
   expect(resumed.runId).toEqual(writer.runId);
   expect(required(restored)).toMatchObject(rev);
   expect(backupSource(restored)).toMatchObject({ manifest, fingerprint, baseline });
-  const reopened = await openGit(spec, resumed.runId);
+  await using reopened = await openGit(spec, resumed.runId);
   await reopened.checkAll(objects(restored));
   await expect(reopened.check(initial)).rejects.toThrow(/pin/);
   expect(execFileSync('git', ['-C', target, 'show', `${rev.commit}:file`], { encoding: 'utf8' })).toEqual('retained');

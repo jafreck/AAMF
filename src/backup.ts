@@ -54,7 +54,7 @@ export async function backup(spec: Spec, destination: string) {
   try {
     using db = open(join(spec.pipeline.stateDir, 'run.db'), true);
     const binding = retained(db, spec);
-    const git = await openGit(spec, binding.id);
+    await using git = await openGit(spec, binding.id);
     await mkdir(root, { mode: 0o700 });
     try {
       const database = join(root, 'run.db');
@@ -108,7 +108,7 @@ export async function restore(spec: Spec, directory: string) {
       const repo = await mkdtemp(join(target, '.restore-'));
       try {
         const isolated = { ...spec, target: { ...spec.target, outputPath: repo }, pipeline: { ...spec.pipeline, stateDir: stage } };
-        const git = await openGit(isolated, data.retained.id, data.format);
+        await using git = await openGit(isolated, data.retained.id, data.format);
         await git.unbundle(join(stage, 'git.bundle'), data.retained.pins);
         await rename(join(repo, '.git'), join(target, '.git'));
         await sync(target);

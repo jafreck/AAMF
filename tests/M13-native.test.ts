@@ -75,7 +75,7 @@ it('recreates binary and executable content after Git GC and loss of disposable 
     projectName: 'native', source: { language: 'ts', path: join(root, 'source') },
     target: { language: 'js', outputPath: target }, pipeline: { stateDir: join(root, 'state') },
   });
-  const git = await openGit(spec, 'retention');
+  await using git = await openGit(spec, 'retention');
   const base = await git.initial();
   const bytes = Buffer.from([0, 1, 13, 10, 255]);
   const revision = await git.checkout(base, async cwd => {
@@ -85,7 +85,7 @@ it('recreates binary and executable content after Git GC and loss of disposable 
   await git.pin(revision);
   rmSync(join(root, 'state', 'workspaces'), { recursive: true, force: true });
   execFileSync('git', ['-C', target, 'gc', '--prune=now', '--quiet']);
-  const recovered = await openGit(spec, 'retention');
+  await using recovered = await openGit(spec, 'retention');
   await recovered.check(revision);
   await recovered.exportRef(revision, 'refs/heads/qualified');
   expect(execFileSync('git', ['-C', target, 'show', 'qualified:asset'])).toEqual(bytes);
