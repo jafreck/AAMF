@@ -18,7 +18,6 @@ import { invoke, type InvocationServices } from './invocation.ts';
 import { requirements } from './policy.ts';
 import * as repairs from './repair-state.ts';
 
-export { runGraph };
 export interface Services extends InvocationServices {
   readonly verify: Verify;
   readonly baseline?: string;
@@ -80,9 +79,7 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
   return groups;
 }
 
-interface GateRequest extends Pick<Verification, 'cwd' | 'scope' | 'signal' | 'unit' | 'tree'> {
-  job: Attempt;
-}
+type GateRequest = Pick<Verification, 'cwd' | 'scope' | 'signal' | 'unit' | 'tree'> & { job: Attempt };
 
 async function gates(s: Services, change: Change, { job, tree, cwd, scope, signal, unit }: GateRequest) {
   const binding = change.plan && (scope === 'workspace' || scope === 'cold') ? frozen(s.writer.db) : undefined;
@@ -160,7 +157,7 @@ function reproducedFindings(s: Services, edit: { revision: Revision; protectedPa
 type Authored = { kind: 'edit'; contribution: repairs.Contribution } | { kind: 'reproducer' };
 
 function validateEdits(s: Services, { change, role, paths, findings }: EditRequest, output: Result, changed: string[]) {
-  if (!exactMembers(changed, output.outputFiles ?? [])) throw new RejectedEdit('Declared outputFiles differ from the actual edit');
+  if (!output.outputFiles || !exactMembers(changed, output.outputFiles)) throw new RejectedEdit('Declared outputFiles differ from the actual edit');
   if (['e2e-tester', 'doc-writer'].includes(role) && changed.some(file => !paths.includes(file))) {
     throw new RejectedEdit('Finalization edit outside the assigned files');
   }

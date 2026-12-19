@@ -36,10 +36,10 @@ export function failuresInSession(writer: Writer, name: string) {
     WHERE w.name=? AND a.session=? AND a.outcome IN ('failed','no-edit')`, name, writer.session);
 }
 
-export function blocked(writer: Writer, key: number, verification: number, signature: string, scoped: boolean) {
+export function blocked(writer: Writer, roundId: number, verification: number, signature: string, scoped: boolean) {
   write(writer, db => {
     db.prepare('INSERT INTO workspace_failures VALUES(?,?,?,?)')
-      .run(key, verification, signature, scoped ? null : 'blocked');
+      .run(roundId, verification, signature, scoped ? null : 'blocked');
   });
 }
 

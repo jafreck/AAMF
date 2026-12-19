@@ -152,6 +152,25 @@ it('reuses an edited sibling when another package returns no delta', async () =>
   expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(final.id)?.n).toBe(2);
 });
 
+it('reopens only the recurring assertion when one resolver handled two findings', async () => {
+  const { s, change, db, signal } = await fixture();
+  const tests = ['a', 'b'].map(name => ({ name, path: 'app.test.js' }));
+  change.findings = tests.map(test => ({ ...gap(test.name, test.name, 'shared'), test }));
+  const repair: Dispatch = async (assignment, env) => {
+    if (assignment.role === 'auditor') return verdict(assignment);
+    const files = assignment.findings.map(finding => finding.paths[0]);
+    expect(files).toEqual(assignment.attempt === 1 ? ['a', 'b'] : ['b']);
+    for (const file of files) await writeFile(join(env.cwd, file), String(assignment.attempt));
+    return result.parse({ status: 'pass', summary: 'edited', outputFiles: files });
+  };
+  const verify: Verify = async subject => {
+    const passed = await readFile(join(subject.cwd, 'b'), 'utf8') === '2';
+    return [{ name: 'suite', passed, diagnostics: '', durationMs: 1, failedTests: passed ? [] : [tests[1]] }];
+  };
+  await decide({ ...s, dispatch: checked(repair), verify }, change, 2, signal);
+  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
+});
+
 it('stops after three non-improving parity rounds even without a new finding envelope', async () => {
   const { s, change, db, signal } = await fixture();
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'unchanged', outputFiles: [] });

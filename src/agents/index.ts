@@ -46,12 +46,13 @@ function correction(error: unknown) {
 }
 
 // A malformed coverage or citation field must not erase an otherwise parseable negative verdict.
-const reported = z.object({ status: z.unknown(), findings: z.unknown() });
+const reported = z.object({ status: z.unknown().optional(), findings: z.unknown().optional() });
+const severity = z.object({ severity: issue.shape.severity });
 function rejected(attempt: Attempt, value: unknown) {
   const prior = reported.safeParse(value).data;
   if (attempt.recovery?.failed || prior?.status === 'failed') return true;
   return Array.isArray(prior?.findings) && prior.findings.some((finding: unknown) => {
-    const parsed = z.object({ severity: issue.shape.severity }).safeParse(finding);
+    const parsed = severity.safeParse(finding);
     return !parsed.success || reportsFailure(attempt.request.work, { status: 'pass', findings: [parsed.data] });
   });
 }
@@ -82,6 +83,16 @@ function start(call: Invocation, attempt: Attempt, retry: DispatchMetadata['retr
     backend, job, effort: route.effort, context: route.context, toolsHash: sha256(JSON.stringify(grants)),
     environmentHash: call.environmentHash, retry, parent: attempt.parent, sharedPrefix: sha256(system),
   });
+}
+
+async function replay({ spec, env }: Invocation, request: Request, fixture: Awaited<ReturnType<typeof loadReplay>>): Promise<ResponseOutcome> {
+  const files = Object.keys(fixture.files);
+  if (request.readOnly && files.length) throw new UnauthorizedEdit('Read-only role cannot write replay files');
+  const response = request.parse(fixture.result);
+  if (!exactMembers(files, response.outputFiles ?? [])) throw new Error('Replay files differ from outputFiles');
+  await env.validateResponse?.(response);
+  await applyReplay(env, spec, request.work.scope, fixture.files);
+  return { kind: reportsFailure(request.work, response) ? 'implementation-failure' : 'pass', response };
 }
 
 async function execute(call: Invocation, attempt: Attempt) {
@@ -119,16 +130,6 @@ async function execute(call: Invocation, attempt: Attempt) {
     const changed = checkChanges(request, subject, after);
     if (changed.length && response.failureKind) throw new ProviderFailure('Agent transport failed after edits');
     return interpret(attempt, env, after, { text: terminal(response, spec.agents.runtime), edits: attempt.recovery?.edits ?? changed });
-  }
-
-  async function replay({ spec, env }: Invocation, request: Request, fixture: Awaited<ReturnType<typeof loadReplay>>): Promise<ResponseOutcome> {
-    const files = Object.keys(fixture.files);
-    if (request.readOnly && files.length) throw new UnauthorizedEdit('Read-only role cannot write replay files');
-    const response = request.parse(fixture.result);
-    if (!exactMembers(files, response.outputFiles ?? [])) throw new Error('Replay files differ from outputFiles');
-    await env.validateResponse?.(response);
-    await applyReplay(env, spec, request.work.scope, fixture.files);
-    return { kind: reportsFailure(request.work, response) ? 'implementation-failure' : 'pass', response };
   }
 
   const outcome = await run().catch((error: unknown): ResponseOutcome =>

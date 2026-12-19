@@ -17,7 +17,8 @@ import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs
   type Batch } from '../state/rounds.ts';
 import { settle, type Debt, type Verdict } from '../verification/index.ts';
 import { invoke } from './invocation.ts';
-import { decide, packages, runGraph, seedFindings, type Services } from './operations.ts';
+import { runGraph } from './graph.ts';
+import { decide, packages, seedFindings, type Services } from './operations.ts';
 import { protectedTests } from './repair-state.ts';
 
 function failures(gates: readonly Gate[]) {
