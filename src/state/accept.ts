@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { proposal, result } from '../contracts.ts';
 import { requirements } from '../migration/policy.ts';
 import { auditWitnesses } from './audits.ts';
-import { accepted, frozen, proposed, revision, tip, unresolved, workId, type Attempt } from './facts.ts';
+import { accepted, frozen, proposed, revision, tip, unresolved, workId, type Attempt, type Decision } from './facts.ts';
 import { certify, consume, cut, type Effects } from './lineage.ts';
 import { restoreBoundary } from './recovery.ts';
 import { hash, write, type Writer } from './schema.ts';
@@ -39,6 +39,14 @@ function verifyAdministration(writer: Writer, { policy, attempt }: Attempt, { tr
 
 function passingChecks({ db, profile }: Writer, attempt: number, { tree, actual }: Subject) {
   return db.prepare(sql.PASSING_CHECKS).all(attempt, profile, tree, actual);
+}
+
+export function workspaceChecks(writer: Writer, { attempt, tree }: Decision) {
+  const check = passingChecks(writer, attempt, { tree, actual: tree }).find(row => row.kind === 'workspace');
+  if (!check) return [];
+  const gate = z.object({ name: z.string(), waiver: z.string().nullable() });
+  return writer.db.prepare('SELECT name,waiver FROM gates WHERE verification=? ORDER BY name')
+    .all(check.id).map(row => gate.parse(row));
 }
 
 function certificatesFor(job: Attempt, effects: Effects, checks: ReturnType<typeof passingChecks>) {

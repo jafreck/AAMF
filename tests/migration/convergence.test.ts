@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
+import { selectBrief } from '../../src/migration/brief.ts';
 import { accepted, required } from '../../src/state/facts.ts';
 import * as roundsState from '../../src/state/rounds.ts';
 import { READ_REVIEWS } from '../../src/state/sql.generated.ts';
@@ -256,6 +257,59 @@ it('does not settle cited witnesses on a failed shard with only advisory finding
   using db = f.db();
   expect(required(db).name).toBe('oracle');
   expect(db.prepare("SELECT * FROM shard_settlements WHERE status='satisfied'").all()).toEqual([]);
+});
+
+it('separates configured test inputs from documentation evidence on the accepted workspace', async () => {
+  const f = await fixture();
+  f.spec.source.entryPoints.push('old.js');
+  f.spec.source.assets.push({ path: 'cases.json', kind: 'fixture', role: 'fixture', notes: 'negative fractions' });
+  f.spec.target.commands.test = 'node --test app.test.js';
+  f.plan.finalization.tests.push('unused.test.js');
+  await f.run('verified');
+  const roles: string[] = [];
+  f.hooks.writer = async (a, env) => {
+    roles.push(a.role);
+    const instructions = JSON.parse(a.instructions);
+    expect(instructions.entryPoints).toEqual(['old.js']);
+    expect(instructions.workspace).toEqual({ build: 'node --check src/index.js', test: 'node --test app.test.js', testRunner: 'node' });
+    if (a.role === 'e2e-tester') {
+      expect(a.scope).toEqual(['app.test.js', 'unused.test.js']);
+      expect(instructions.assets).toEqual(f.spec.source.assets);
+      expect(instructions.owners).toEqual([{ paths: ['src/index.js'], obligations: ['behavior'] }]);
+      expect(instructions.oracle).toBeNull();
+      expect(instructions.workspaceChecks).toBeUndefined();
+    } else {
+      expect(a.scope).toEqual(['README.md']);
+      expect(instructions.tests).toEqual(['app.test.js']);
+      expect(instructions.workspaceChecks).toEqual([{ name: 'checks', waiver: null }]);
+      expect(a.instructions).not.toContain('cases.json');
+      expect(a.instructions).not.toContain('diagnostic only');
+    }
+    await writeFile(join(env.cwd, a.scope[0]), a.role);
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: [a.scope[0]] });
+  };
+  await f.run('final', 'resume');
+  expect(roles).toEqual(['e2e-tester', 'doc-writer']);
+});
+
+it('uses locked workspace commands and keeps oracle scenarios out of documentation claims', async () => {
+  const { spec, plan } = await fixture();
+  spec.target.language = 'rust';
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff', mutationCommand: 'mutate' };
+  const finalization = {
+    files: new Map([['Cargo.lock', true]]), scenarios: ['cases/negative'],
+    checks: [{ name: 'workspace-test', waiver: 'no-runner' }],
+  };
+  const brief = { design: plan, finalization };
+  const tester = selectBrief('test-owners', brief, { scope: plan.finalization.tests, findings: [] }, spec);
+  expect(JSON.parse(tester.instructions)).toMatchObject({
+    workspace: { build: 'cargo build --locked --workspace', test: expect.stringContaining('test --locked') },
+    oracle: { verify: 'compare', differential: 'diff', scenarios: ['cases/negative'] },
+  });
+  expect(tester.instructions).not.toContain('mutate');
+  const docs = selectBrief('verified-examples', brief, { scope: plan.finalization.documentation, findings: [] }, spec);
+  expect(JSON.parse(docs.instructions)).toMatchObject({ tests: [], workspaceChecks: finalization.checks });
+  expect(docs.instructions).not.toContain('cases/negative');
 });
 
 it('rejects a test failure with an unrelated identity before granting repair authority', async () => {

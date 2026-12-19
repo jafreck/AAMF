@@ -31,7 +31,7 @@ interface Invocation {
 async function buildAssignment(s: InvocationServices, request: Invocation): Promise<Assignment> {
   const { job, role, target, scope, findings = [] } = request;
   const contract = s.agentContext(role, request.brief.job);
-  const brief = selectBrief(contract.source, request.brief, { scope, findings }, s.spec.source.entryPoints);
+  const brief = selectBrief(contract.source, request.brief, { scope, findings }, s.spec);
   const evidence = contract.evidence && request.brief.evidence?.[contract.evidence];
   if (contract.evidence && !evidence) throw new Error(`Missing ${contract.evidence} evidence for ${role}`);
   const context = contract.source === 'overview'
