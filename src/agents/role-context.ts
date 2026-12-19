@@ -38,10 +38,12 @@ const contexts: Record<Role, RoleContext> = {
   },
   auditor: {
     source: 'assigned', tools: 'read',
-    criteria: 'checkedFiles must equal scope, including deletions. Cite existing one-based lines or inclusive ranges only.',
+    criteria: `checkedFiles must equal scope, including additions, manifests and deletions even if absent from a patch.
+Cite existing one-based lines or inclusive ranges only.`,
     jobs: {
       audit: { instruction: 'Pass only with all obligations witnessed and no findings.' },
-      confirmation: { evidence: 'causal', instruction: 'Pass only with all obligations witnessed, no findings and every assigned finding confirmed on a causal path.' },
+      confirmation: { evidence: 'causal', instruction: `Pass only with all obligations witnessed and no new findings.
+Confirm each assigned finding by exact id and cite at least one of that finding's exact paths.` },
       discovery: { evidence: 'parity', instruction: 'Discover shard-wide gaps including omissions, stubs and dependency seams; cite exact parity paths for proven obligations.' },
       verdict: { evidence: 'parity', instruction: 'Review all assigned files and witness every assigned obligation for certification, citing exact parity paths.' },
     },

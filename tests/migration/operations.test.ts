@@ -110,6 +110,24 @@ it('rejects duplicate files from an injected dispatcher before persistence', asy
   expect(required(db)).toEqual(change.base);
 });
 
+it('assigns the surviving repair paths and every required file independently of patch size', async () => {
+  const { s, change, signal } = await fixture();
+  change.findings = [gap('entry', 'api.js', 'unchanged.js'), gap('manifest', 'package.json')];
+  const review: Dispatch = async (assignment, env) => {
+    if (assignment.role === 'resolver') {
+      const file = assignment.scope[0];
+      await writeFile(join(env.cwd, file), file === 'api.js' ? 'x'.repeat(150_000) : '{}');
+      return result.parse({ status: 'pass', summary: 'changed', outputFiles: [file] });
+    }
+    expect(assignment.scope).toEqual(['api.js', 'package.json']);
+    expect(assignment.findings).toMatchObject([
+      { id: 'finding-1', paths: ['api.js'] }, { id: 'finding-2', paths: ['package.json'] },
+    ]);
+    return verdict(assignment);
+  };
+  await decide({ ...s, dispatch: checked(review) }, change, 1, signal);
+});
+
 it('rejects a noncausal path but accepts a causal citation with a line beyond EOF on retry', async () => {
   const { s, change, db, signal } = await fixture();
   change.findings = [gap('a', 'a'), gap('b', 'b')];
