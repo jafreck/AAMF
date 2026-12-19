@@ -91,7 +91,7 @@ export function respond(port: Port) {
   if (args.includes('--version')) console.log('1.0.0 (fixture)');
   else if (args.includes('--help')) console.log('--output-format --model --append-system-prompt --strict-mcp-config --tools --add-dir');
   else {
-    const work = JSON.parse(args[args.indexOf('-p') + 1]) as Assignment;
+    const work: Assignment = JSON.parse(args[args.indexOf('-p') + 1].split('Assignment JSON:\n')[1]);
     console.log(JSON.stringify({ result: JSON.stringify(answer(work, port)), usage: { input_tokens: 15, output_tokens: 6 } }));
   }
 }

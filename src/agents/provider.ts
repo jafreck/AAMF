@@ -5,7 +5,8 @@ import type { Spec } from '../spec.ts';
 import type { Request } from './roles.ts';
 
 export const logger = { debug() {}, info() {}, warn() {}, error() {} };
-export class TransportFailure extends Error {}
+export class ProviderFailure extends Error {}
+export class TransportFailure extends ProviderFailure {}
 
 function progressTracker() {
   let partial = '';
@@ -56,7 +57,8 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     const tools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
     return launcher.launchAgent({
       agent: work.role, workItemId: work.workId, phase: 0, contextPath: '', outputPath: '',
-      systemPrompt: input.prefix, promptSeparator: '', prompt: input.suffix, modelOverride: route.model,
+      systemPrompt: input.system, promptSeparator: '', prompt: input.prompt,
+      modelOverride: route.model,
       builtInTools: tools, allowedTools: tools, excludedTools: ['task'],
       denyTools: [...(grants.shell ? [] : ['shell']), ...(grants.write ? [] : ['write'])],
     }, cwd, {
@@ -89,19 +91,19 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
 }
 
 export function terminal(response: AgentResult, runtime: Spec['agents']['runtime']): string {
-  if (response.cancelled) throw new Error('Agent invocation cancelled');
-  if (response.timedOut) throw new Error(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})`);
+  if (response.cancelled) throw new ProviderFailure('Agent invocation cancelled');
+  if (response.timedOut) throw new ProviderFailure(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})`);
   if (!response.success || response.exitCode !== 0) {
     if (response.failureKind) throw new TransportFailure(`Agent ${response.failureKind} failure`);
-    throw new Error(`Agent provider failed (exit ${response.exitCode})`);
+    throw new ProviderFailure(`Agent provider failed (exit ${response.exitCode})`);
   }
-  if (!response.rawStdout) throw new Error('Missing provider result envelope');
+  if (!response.rawStdout) throw new ProviderFailure('Missing provider result envelope');
   if (runtime === 'claude-code') {
     const envelope = JSON.parse(response.rawStdout);
     if ((envelope.type !== undefined && envelope.type !== 'result')
       || (envelope.subtype !== undefined && envelope.subtype !== 'success')
       || (envelope.is_error !== undefined && envelope.is_error !== false)
-      || envelope.error || typeof envelope.result !== 'string') throw new Error('Invalid Claude result');
+      || envelope.error || typeof envelope.result !== 'string') throw new ProviderFailure('Invalid Claude result');
     return envelope.result;
   }
   const events = response.events ?? [];
@@ -113,7 +115,7 @@ export function terminal(response: AgentResult, runtime: Spec['agents']['runtime
     || events.some(e => e.type === 'error' || e.type === 'session.error')
     || events.filter(e => e.type === 'result').length !== 1 || last?.type !== 'result' || code !== 0
     || !message || typeof message !== 'object' || !('content' in message) || typeof message.content !== 'string') {
-    throw new Error('Invalid or incomplete Copilot terminal result');
+    throw new ProviderFailure('Invalid or incomplete Copilot terminal result');
   }
   return message.content;
 }

@@ -1,19 +1,24 @@
 import { createHash } from 'node:crypto';
 import { loop, step, type FlowNode } from '@cadre-dev/framework/flow';
-import type { Gate, Issue, Plan, Result, Revision, Unit } from '../contracts.ts';
+import { blockingFinding, exactMembers, ResponseCorrection, type Gate, type Issue, type ParityChange, type Plan,
+  type RepairFinding, type Result, type Revision, type Unit } from '../contracts.ts';
 import { readBoundFile } from '../knowledge/index.ts';
 import { isTestPath } from '../languages/index.ts';
 import { verificationProfile } from '../spec.ts';
 import { accept } from '../state/accept.ts';
+import { gateFingerprint } from '../state/audits.ts';
 import { accepted, begin, fail, frozen, packageEnd, recordCandidate, required,
   verifyEnd, verifyStart, type Attempt, type Decision } from '../state/facts.ts';
 import { hash } from '../state/schema.ts';
 import { blobId, type Entry } from '../workspace/index.ts';
 import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs, failuresInSession, outcomes, pending,
-  provisionalUnits, published, recordGrants, recordResolution, recordReview, recordSettlements, recoverResolution, resolved, review, round, rounds,
+  provisionalUnits, published, recordGrants, recordResolution, recordReview, recordSettlements, recoverResolution, resolved,
+  reuseMatchingShardReview, review, round, rounds,
   type Batch } from '../state/rounds.ts';
 import { settle, type Debt, type Verdict } from '../verification/index.ts';
-import { charter, decide, invoke, packages, runGraph, seedFindings, type Services } from './operations.ts';
+import { invoke } from './invocation.ts';
+import { decide, packages, runGraph, seedFindings, type Services } from './operations.ts';
+import { protectedTests } from './repair-state.ts';
 
 function failures(gates: readonly Gate[]) {
   return gates.filter(g => !g.passed).map(g => ({
@@ -48,7 +53,7 @@ async function inspectWorkspace(s: Services, signal: AbortSignal) {
     stage: 4, name: 'oracle', stream: 'head', base, plan: id, policy: 'oracle', scope: ['.'],
     dependencies: plan.units.map(u => `unit:${u.id}`),
   });
-  const key = round(s.writer, 'oracle', base, base, job.attempt, ['workspace', 'cold']);
+  const roundId = round(s.writer, 'oracle', base, base, job.attempt, ['workspace', 'cold']);
   recordCandidate(s.writer, job, base, base);
   const passed = await s.git.checkout(base, async cwd => {
     for (const scope of ['workspace', 'cold'] as const) {
@@ -56,7 +61,7 @@ async function inspectWorkspace(s: Services, signal: AbortSignal) {
       if (gates.every(g => g.passed)) continue;
       const findings = repairs(gates);
       const signature = hash(failures(gates));
-      blocked(s.writer, key, verification, signature, !!findings.length);
+      blocked(s.writer, roundId, verification, signature, !!findings.length);
       const reason = gates.filter(g => !g.passed).map(g => `${g.name}: ${g.diagnostics}`).join('\n');
       fail(s.writer, job, reason);
       if (!findings.length) exhausted(s.writer, 'oracle', `No authorized repair paths: ${reason}`);
@@ -78,31 +83,35 @@ function stalled(s: Services) {
   }
 }
 
-function sameFiles(a: readonly string[], b: readonly string[]) {
-  return a.length === b.length && new Set(a).size === a.length && a.every(file => b.includes(file));
-}
-
-async function resolvePackage(s: Services, batch: Batch, index: number, item: ReturnType<typeof packages>[number],
+async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeof packages>[number] & { index: number },
   signal: AbortSignal) {
   const { db } = s.writer;
-  const { plan, id } = frozen(db);
+  const { id, plan } = frozen(db);
+  const { index, findings, paths } = group;
   const name = `resolver:${batch.id}:${index}`;
   const { base } = batch;
   if (resolved(s.writer, batch, index) !== undefined || recoverResolution(s.writer, batch, index, name)) return;
   const job = begin(s.writer, {
-    stage: 4, name, stream: `private:${name}`, base, plan: id, policy: 'progress', scope: item.paths, dependencies: [],
+    stage: 4, name, stream: `private:${name}`, base, plan: id, policy: 'progress', scope: paths, dependencies: [],
   });
-  seedFindings(s.writer, job, item.findings);
+  const ids = findings.map(finding => finding.id);
+  seedFindings(s.writer, job, findings, ids);
   await s.git.checkout(base, async cwd => {
-    const response = await invoke(s, job, charter(plan), 'resolver', base, cwd, signal, item.paths, item.findings);
+    const gates = batch.gates.filter(gate => repairs([gate]).some(finding => ids.includes(finding.id)))
+      .map(({ name, exitCode, diagnostics }) => ({ name, exitCode, diagnostics }));
+    const patch = await s.git.diff(requiredScaffold(s), base, paths);
+    const response = await invoke(s, {
+      job, role: 'resolver', target: base, cwd, signal, scope: paths, findings,
+      brief: { design: plan, job: 'workspace', evidence: { workspace: JSON.stringify({ gates, patch }) } },
+    });
     const { output, id: assignment } = response;
-    if (output.scopeRequests?.length) recordGrants(s.writer, assignment, item.paths, repairs(batch.gates), output.scopeRequests);
+    if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs(batch.gates), output.scopeRequests);
     if (output.status !== 'pass' || output.findings.length || output.apiChangeRequest || output.scopeRequests?.length) {
       fail(s.writer, job, `Rejected resolver: ${output.summary}`);
     } else {
-      const edited = await s.git.snapshot(cwd, base, item.paths, name);
+      const edited = await s.git.snapshot(cwd, base, paths, name);
       const files = await s.git.changed(base, edited);
-      if (!output.outputFiles || !sameFiles(output.outputFiles, files)) {
+      if (!output.outputFiles || !exactMembers(output.outputFiles, files)) {
         fail(s.writer, job, 'Resolver output does not match the actual delta');
       } else {
         await s.git.pin(edited);
@@ -149,13 +158,13 @@ async function repairWorkspace(s: Services, batch: Batch, signal: AbortSignal) {
   const nodes: FlowNode<Services>[] = [];
   const width = s.spec.verification.stage4ParallelWidth;
   const groups = packages(expandedRepairs(s.writer, batch, repairs(batch.gates)), ['.']);
-  for (const [i, item] of groups.entries()) {
+  for (const [i, group] of groups.entries()) {
     nodes.push(step({
       id: `resolve-${i}`, dependsOn: i < width ? [] : [`resolve-${i - width}`],
-      run: ctx => resolvePackage(s, batch, i, item, ctx.signal),
+      run: ctx => resolvePackage(s, batch, { ...group, index: i }, ctx.signal),
     }), step({
       id: `accept-${i}`, dependsOn: [`resolve-${i}`, ...(i ? [`accept-${i - 1}`] : [])],
-      run: ctx => admitPackage(s, batch, i, item.paths, ctx.signal),
+      run: ctx => admitPackage(s, batch, i, group.paths, ctx.signal),
     }));
   }
   await runGraph(`workspace:${batch.id}`, nodes, s, signal, true);
@@ -183,10 +192,10 @@ async function workspace(s: Services, signal: AbortSignal) {
 interface Shard {
   key: string;
   files: string[];
-  sources: string[];
   obligations: string[];
   parity: Record<string, string>;
-  evidence: string[];
+  entries: string;
+  changes: ParityChange[];
 }
 
 interface ReviewGroup {
@@ -196,48 +205,41 @@ interface ReviewGroup {
   obligations: string[];
 }
 
-interface ParityItem {
-  key: string;
-  evidence: string;
-}
-
-function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map<string, ParityItem>) {
+function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map<string, ParityChange>) {
   const shards: Shard[] = [];
   let bytes = 0;
   for (const file of [...group.files].sort()) {
-    const item = parity?.get(file);
+    const change = parity?.get(file);
     const entry = JSON.stringify([file, entries.get(file) ?? null]);
     // Reserve half the prompt for source context and instructions. Keep a single large
     // patch intact: the provider delivers oversized individual inputs as read-only files.
-    const size = Buffer.byteLength(JSON.stringify([file, entry, JSON.stringify(file), item?.key,
-      item && JSON.stringify({ [item.key]: file }), item?.evidence]));
+    const size = Buffer.byteLength(JSON.stringify([file, entry, JSON.stringify(file), change?.key,
+      change && JSON.stringify({ [change.key]: file }), change && JSON.stringify(change)]));
     let shard = shards.at(-1);
     if (!shard || shard.files.length >= 128 || bytes + size > 60 * 1024) {
       shard = { key: shards.length ? `${group.key}:${shards.length + 1}` : group.key,
-        files: [], sources: [], obligations: [], parity: {}, evidence: [] };
+        files: [], obligations: [], parity: {}, entries: '', changes: [] };
       shards.push(shard);
       bytes = 0;
     }
     bytes += size;
     shard.files.push(file);
-    if (item) {
-      shard.obligations.push(item.key);
-      shard.parity[item.key] = file;
-      shard.evidence.push(item.evidence);
+    if (change) {
+      shard.obligations.push(change.key);
+      shard.parity[change.key] = file;
+      shard.changes.push(change);
     }
   }
   if (!shards.length) throw new Error(`No reviewable files for ${group.key}`);
   const assigned = new Set<string>();
   for (const shard of shards) {
-    shard.evidence.unshift(JSON.stringify(shard.files.map(path => [path, entries.get(path) ?? null])));
+    shard.entries = JSON.stringify(shard.files.map(path => [path, entries.get(path) ?? null]));
     const tasks = group.unit?.tasks.filter(task => task.paths.some(root =>
       shard.files.some(file => file === root || file.startsWith(`${root}/`)))) ?? [];
-    shard.sources = [...new Set(tasks.flatMap(t => t.sources))];
-    for (const task of tasks) for (const id of task.obligations) {
-      if (!assigned.has(id) && group.obligations.includes(id)) {
-        shard.obligations.push(id);
-        assigned.add(id);
-      }
+    for (const id of tasks.flatMap(task => task.obligations)) {
+      if (assigned.has(id) || !group.obligations.includes(id)) continue;
+      shard.obligations.push(id);
+      assigned.add(id);
     }
   }
   shards[0].obligations.push(...group.obligations.filter(id => !assigned.has(id)));
@@ -262,26 +264,29 @@ async function provenance(s: Services, file: string, entry: Entry | null, signal
   return { path: assets[0].path, digest, blob, mode };
 }
 
+function requiredScaffold(s: Services) {
+  const skeleton = accepted(s.writer.db, 'skeleton');
+  if (!skeleton) throw new Error('No scaffold');
+  return skeleton;
+}
+
 async function shards(s: Services, plan: Plan, subject: Revision, signal: AbortSignal) {
-  const { db } = s.writer;
   const units = [...plan.units].sort((a, b) => b.root.split('/').length - a.root.split('/').length ||
     b.root.length - a.root.length || Number(a.root === '.') - Number(b.root === '.'));
   const entries = await s.git.entries(subject);
   const files = [...entries.keys()].sort();
   const workspace: ReviewGroup = { key: 'workspace', files: new Set(), obligations: [] };
   const assignments = new Map<string, ReviewGroup>();
-  const parity = new Map<string, ParityItem>();
+  const parity = new Map<string, ParityChange>();
   const assigned = new Set<string>();
-  const skeleton = accepted(db, 'skeleton');
-  if (!skeleton) throw new Error('No scaffold');
-  let latest = skeleton;
+  let latest = requiredScaffold(s);
   const baselines = new Map<string, Decision>();
   for (const unit of plan.units) {
     const base = published(s.writer, unit.id);
     baselines.set(unit.id, base);
     if (latest.id < base.id) latest = base;
     const obligations: string[] = [];
-    for (const task of unit.tasks) for (const id of task.obligations) {
+    for (const id of unit.tasks.flatMap(task => task.obligations)) {
       if (!assigned.has(id)) obligations.push(id);
       assigned.add(id);
     }
@@ -293,11 +298,12 @@ async function shards(s: Services, plan: Plan, subject: Revision, signal: AbortS
     (unit ? assignments.get(unit.id)! : workspace).files.add(file);
   }
   const ids = new Set(plan.obligations.map(o => o.id));
-  function route(file: string, key: string, details: object) {
+  function route(file: string, change: ParityChange) {
+    const { key } = change;
     if (ids.has(key) || parity.has(file)) throw new Error('Ambiguous parity routing');
     ids.add(key);
     workspace.files.add(file);
-    parity.set(file, { key, evidence: JSON.stringify({ key, ...details }) });
+    parity.set(file, change);
   }
   const distinct = new Map([...baselines.values(), latest].map(base => [base.commit, base]));
   const declared = new Set(s.spec.source.assets.flatMap(a => a.role === 'deliverable' && a.targetPath ? [a.targetPath] : []));
@@ -311,14 +317,14 @@ async function shards(s: Services, plan: Plan, subject: Revision, signal: AbortS
       if (!patch) throw new Error(`Missing patch for ${file}`);
       const binary = /^GIT binary patch$/m.test(patch) || patch.includes('\ufffd');
       const opaque = declared.delete(file) || binary ? await provenance(s, file, delta.after, signal) : undefined;
-      route(file, `source-parity-${hash([baseline.tree, delta])}`, { delta, opaque, patch: binary ? undefined : patch });
+      route(file, { key: `source-parity-${hash([baseline.tree, delta])}`, delta, opaque, patch: binary ? undefined : patch });
       if (unit && !delta.after) assignments.get(unit.id)!.files.add(file);
     }
   }
   for (const file of declared) {
     const entry = entries.get(file) ?? null;
     const opaque = await provenance(s, file, entry, signal);
-    route(file, `source-parity-${hash([file, entry])}`, { file, opaque });
+    route(file, { key: `source-parity-${hash([file, entry])}`, file, opaque });
   }
   if (!workspace.files.size) workspace.files = new Set(files);
   return [...assignments.values()].flatMap(group => partition(group, entries)).concat(partition(workspace, entries, parity));
@@ -326,101 +332,141 @@ async function shards(s: Services, plan: Plan, subject: Revision, signal: AbortS
 
 type Review = 'discovery' | 'verdict';
 
-function validate(shard: Shard, output: Result, kind: Review) {
-  if (output.apiChangeRequest || output.scopeRequests?.length || !sameFiles(output.checkedFiles ?? [], shard.files)) {
-    throw new Error(`Invalid ${kind} coverage for ${shard.key}`);
-  }
-  const blocking = output.findings.filter(f => f.severity !== 'minor' && f.severity !== 'info');
-  if (output.status !== 'pass' && !output.findings.length) throw new Error(`Failed ${kind} for ${shard.key}`);
-  if (output.witnessed.some(id => !shard.obligations.includes(id)) ||
-    new Set(output.witnessed).size !== output.witnessed.length ||
-    output.findings.some(f => f.obligations.some(id => !shard.obligations.includes(id)))) {
-    throw new Error(`Invalid ${kind} ownership for ${shard.key}`);
-  }
-  if (kind === 'verdict' && !blocking.length && !sameFiles(output.witnessed, shard.obligations)) {
-    throw new Error(`Incomplete verdicts for ${shard.key}`);
-  }
+function validateShardClaims(shard: Shard, output: Result) {
   for (const id of output.witnessed) {
-    const citations = output.citations?.filter(c => c.id === id);
-    if (!citations?.length || citations.some(c => !shard.files.includes(c.path)) ||
-      (Object.hasOwn(shard.parity, id) && !citations.some(c => c.path === shard.parity[id]))) {
-      throw new Error(`Missing checked citation for ${id}`);
+    if (Object.hasOwn(shard.parity, id) && !output.citations?.some(c => c.id === id && c.path === shard.parity[id])) {
+      throw new ResponseCorrection(`Missing checked citation for ${id}`);
     }
   }
-  return blocking;
 }
 
-async function auditShards(s: Services, base: Decision, subject: Revision, kind: Review,
-  pass: number, signal: AbortSignal, certification?: { boundary: 'verified' | 'final'; gates: Gate[]; job: Attempt }) {
+type ShardOutcome =
+  | { kind: 'incomplete' }
+  | { kind: 'repair'; blockers: Issue[]; citations: Result['citations'] }
+  | { kind: 'discovery' }
+  | { kind: 'certified'; obligations: string[] };
+
+function shardOutcome(review: Review, output: Result): ShardOutcome {
+  const blockers = output.findings.filter(blockingFinding);
+  if (blockers.length) return { kind: 'repair', blockers, citations: output.citations };
+  if (output.status === 'failed') return { kind: 'incomplete' };
+  if (review === 'discovery') return { kind: 'discovery' };
+  return { kind: 'certified', obligations: output.witnessed };
+}
+
+function parityFinding(shard: Shard, subject: Revision, finding: Issue, citations: Result['citations']): RepairFinding {
+  const relevant = (id: string, path: string) => finding.obligations.includes(id) || finding.paths.includes(path);
+  const parity = shard.changes.filter(({ key }) => relevant(key, shard.parity[key]));
+  return {
+    ...finding,
+    id: `parity-${hash([finding.id, [...finding.paths].sort(), finding.category ?? null])}`,
+    obligations: finding.obligations.filter(id => !Object.hasOwn(shard.parity, id)),
+    evidence: { shard: shard.key, subject: subject.tree, parity, citations: citations?.filter(cite => relevant(cite.id, cite.path)) },
+  };
+}
+
+interface RoundRequest {
+  kind: Review;
+  base: Decision;
+  subject: Revision;
+  signal: AbortSignal;
+  pass: number;
+  certification?: { boundary: 'verified' | 'final'; gates: Gate[]; job: Attempt };
+}
+
+async function reviewShard(s: Services, { kind, base, subject, signal }: RoundRequest, roundId: number, shard: Shard) {
+  const previous = review(s.writer, roundId, shard.key) ?? reuseMatchingShardReview(s.writer, roundId, shard.key);
+  if (previous) return shardOutcome(kind, previous);
+  const { plan, id } = frozen(s.writer.db);
+  const name = `${kind}:${roundId}:${shard.key}`;
+  const job = begin(s.writer, {
+    name, stage: 5, plan: id, stream: `private:${name}`, dependencies: [], base, policy: 'parity', scope: shard.files,
+  });
+  const brief = {
+    design: plan, selection: {
+      paths: shard.files, obligations: shard.obligations, affected: shard.obligations,
+      details: { shard: shard.key, sourceParity: shard.parity },
+    },
+    job: kind, evidence: { parity: [shard.entries, ...shard.changes.map(change => JSON.stringify(change))].join('\n') },
+  };
+  try {
+    const response = await s.git.checkout(subject, async cwd => {
+      const verdict = await invoke(s, {
+        job, brief, role: 'auditor', target: subject, cwd, signal, scope: shard.files,
+        validate: output => validateShardClaims(shard, output),
+      });
+      const after = await s.git.snapshot(cwd, subject, [], 'check read-only parity review');
+      if (after.tree !== subject.tree) throw new Error('Auditor modified subject');
+      return verdict;
+    });
+    const outcome = shardOutcome(kind, response.output);
+    if (outcome.kind === 'incomplete') fail(s.writer, job, `Failed ${kind} for ${shard.key}: incomplete review`);
+    else recordReview(s.writer, roundId, shard.key, response.id, job.attempt);
+    return outcome;
+  } catch (error) {
+    if (error instanceof ResponseCorrection) fail(s.writer, job, error.message);
+    throw error;
+  }
+}
+
+async function auditShards(s: Services, request: RoundRequest) {
+  const { base, subject, kind, signal, pass, certification } = request;
   const { plan, id } = frozen(s.writer.db);
   const all = await shards(s, plan, subject, signal);
-  const key = round(s.writer, certification?.boundary ?? 'verified', base, subject, pass, {
-    kind, plan: id, shards: all.map(shard => ({
+  const roundId = round(s.writer, certification?.boundary ?? 'verified', base, subject, pass, {
+    kind, plan: id, profile: s.writer.profile, guidance: hash(s.spec.guidance),
+    gates: certification && gateFingerprint(certification.gates),
+    dependencies: plan.units.map(unit => required(s.writer.db, `unit:${unit.id}`).id),
+    shards: all.map(shard => ({
       key: shard.key, files: shard.files, obligations: shard.obligations, digest: hash(shard),
     })),
   });
+  const reviews = new Map<Shard, ShardOutcome>(all.map(shard => [shard, { kind: 'incomplete' }]));
   const nodes = all.map(shard => step<Services>({
     id: shard.key, run: async ctx => {
-      if (review(s.writer, key, shard.key)) return;
-      const name = `${kind}:${key}:${shard.key}`;
-      const job = begin(s.writer, {
-        name, stage: 5, plan: id, stream: `private:${name}`, dependencies: [], base,
-        policy: 'parity', scope: shard.files,
-      });
-      const brief = {
-        ...charter(plan), job: kind, sources: shard.sources, obligations: shard.obligations,
-        instructions: JSON.stringify({ files: shard.files, shard: shard.key, sourceParity: shard.parity,
-          obligations: plan.obligations.filter(o => shard.obligations.includes(o.id)),
-          contract: charter(plan).instructions, requirement: 'Cite each source parity item at its exact path, including deletions.' }),
-        evidence: shard.evidence.join('\n'),
-      };
-      const { id: assignment, output } = await s.git.checkout(subject, async cwd => {
-        const response = await invoke(s, job, brief, 'auditor', subject, cwd, ctx.signal, shard.files);
-        const after = await s.git.snapshot(cwd, subject, [], 'check read-only parity review');
-        if (after.tree !== subject.tree) throw new Error('Auditor modified subject');
-        return response;
-      });
-      try {
-        validate(shard, output, kind);
-      } catch (error) {
-        fail(s.writer, job, String(error));
-        throw error;
-      }
-      recordReview(s.writer, key, shard.key, assignment, job.attempt);
+      reviews.set(shard, await reviewShard(s, { ...request, signal: ctx.signal }, roundId, shard));
     },
   }));
-  await runGraph(`parity:${key}`, nodes, s, signal, true);
-  const issues = new Map<string, Issue>();
+  await runGraph(`parity:${roundId}`, nodes, s, signal, true);
+  const { issues, verdicts, debt } = collectReviews(s, subject, plan, reviews);
+  if (certification && !issues.size) {
+    const settlements = settle(s.spec, {
+      scope: 'cold', stage: 5, units: plan.units, tree: subject.tree, profile: s.writer.profile, baseline: s.baseline,
+      requiredTests: protectedTests(s.writer.db, certification.job),
+    }, certification.gates, debt, verdicts);
+    recordSettlements(s.writer, certification.job.attempt, roundId, settlements);
+    const open = settlements.filter(record => record.status === 'open');
+    if (open.length) throw new Error(`Outstanding obligations: ${open.map(record => record.id).join(', ')}`);
+  }
+  return [...issues.values()];
+}
+
+function collectReviews(s: Services, subject: Revision, plan: Plan, reviews: ReadonlyMap<Shard, ShardOutcome>) {
+  const issues = new Map<string, RepairFinding>();
   const provisional = provisionalUnits(s.writer);
   const pending = new Set(plan.units.filter(u => provisional.has(u.id)).flatMap(u => u.tasks.flatMap(t => t.obligations)));
   const debt: Debt[] = [];
   const verdicts: Verdict[] = [];
   const profile = verificationProfile(s.spec);
-  for (const shard of all) {
-    const output = review(s.writer, key, shard.key);
-    if (!output) throw new Error(`Incomplete parity shard ${shard.key}`);
+  for (const [shard, outcome] of reviews) {
     for (const id of shard.obligations) {
       debt.push({ id, shard: shard.key, kind: pending.has(id) ? 'provisional' : Object.hasOwn(shard.parity, id) ? 'review' : 'routed' });
     }
-    for (const id of output.witnessed) {
-      verdicts.push({ id, shard: shard.key, tree: subject.tree, profile, passed: true });
-    }
-    for (const finding of validate(shard, output, kind)) {
-      const id = `parity-${hash([finding.id, [...finding.paths].sort(), finding.category ?? null])}`;
-      const prior = issues.get(id);
-      if (!prior || finding.severity === 'critical') issues.set(id, { ...finding, id,
-        obligations: finding.obligations.filter(o => !Object.hasOwn(shard.parity, o)) });
+    switch (outcome.kind) {
+      case 'incomplete': throw new Error(`Failed shard ${shard.key}: incomplete review`);
+      case 'discovery': break;
+      case 'certified':
+        for (const id of outcome.obligations) verdicts.push({ id, shard: shard.key, tree: subject.tree, profile, passed: true });
+        break;
+      case 'repair':
+        outcome.blockers.forEach(blocker => {
+          const finding = parityFinding(shard, subject, blocker, outcome.citations);
+          if (!issues.has(finding.id) || finding.severity === 'critical') issues.set(finding.id, finding);
+        });
+        break;
     }
   }
-  if (certification && !issues.size) {
-    const answers = settle(s.spec, {
-      scope: 'cold', stage: 5, units: plan.units, tree: subject.tree, profile, baseline: s.baseline,
-    }, certification.gates, debt, verdicts);
-    recordSettlements(s.writer, certification.job.attempt, key, answers);
-    const open = answers.filter(answer => answer.status === 'open');
-    if (open.length) throw new Error(`Outstanding obligations: ${open.map(item => item.id).join(', ')}`);
-  }
-  return [...issues.values()];
+  return { issues, debt, verdicts };
 }
 
 async function parity(s: Services, signal: AbortSignal) {
@@ -428,8 +474,8 @@ async function parity(s: Services, signal: AbortSignal) {
   const { plan, id } = frozen(db);
   const oracle = accepted(db, 'oracle');
   if (!oracle) throw new Error('Parity requires a passing oracle boundary');
-  const common = {
-    ...charter(plan), stage: 5, stream: 'head', plan: id, scope: ['.'], convergence: true,
+  const parityWork = {
+    design: plan, stage: 5, stream: 'head', plan: id, scope: ['.'], convergence: true,
     dependencies: plan.units.map(u => `unit:${u.id}`),
   };
   const limit = s.spec.verification.maxConvergenceRounds;
@@ -438,20 +484,20 @@ async function parity(s: Services, signal: AbortSignal) {
     const name = `parity:${pass}`;
     if (accepted(db, name)) continue;
     const base = required(db);
-    const findings = await auditShards(s, base, base, 'discovery', pass, signal);
+    const findings = await auditShards(s, { base, subject: base, kind: 'discovery', pass, signal });
     if (!findings.length) break;
     if (--remaining < 1) exhausted(s.writer, 'verified', `No repair round for ${findings.length} blockers`);
     await decide(s, {
-      ...common, name, base, policy: 'parity', findings, effects: { disposition: 'publish' },
-      onAudit: (candidate, signal) => auditShards(s, base, candidate, 'verdict', pass, signal),
+      ...parityWork, name, base, policy: 'parity', findings, effects: { disposition: 'publish' },
+      onAudit: (subject, signal) => auditShards(s, { base, subject, kind: 'verdict', pass, signal }),
     }, remaining, signal);
     remaining -= failuresInSession(s.writer, name);
   }
   const base = required(db);
   await decide(s, {
-    ...common, name: 'verified', base, policy: 'verified', effects: { disposition: 'publish', boundary: 'verified' },
-    onAudit: (candidate, signal, gates, job) => auditShards(s, base, candidate, 'verdict', 0, signal,
-      { boundary: 'verified', gates, job }),
+    ...parityWork, name: 'verified', base, policy: 'verified', effects: { disposition: 'publish', boundary: 'verified' },
+    onAudit: (subject, signal, gates, job) => auditShards(s, { base, subject, kind: 'verdict', pass: 0, signal,
+      certification: { boundary: 'verified', gates, job } }),
   }, remaining, signal);
 }
 
@@ -469,28 +515,28 @@ export async function finalize(s: Services, signal: AbortSignal) {
   if (base.name !== 'verified') throw new Error('Finalization requires verified integration');
   const limit = 1 + s.spec.verification.maxFinalRetries;
   const stream = 'private:final';
-  const common = { ...charter(plan), stage: 5, plan: id, scope: ['.'] };
+  const finalWork = { design: plan, stage: 5, plan: id, scope: ['.'] };
   const { tests, documentation } = plan.finalization;
   if (tests.some(path => !isTestPath(s.spec, path))) throw new Error('E2E paths must be pack-declared test files');
   const e2e = await decide(s, {
-    ...common, name: 'final:e2e-tester', stream, role: 'e2e-tester', policy: 'parity', dependencies: ['head'],
+    ...finalWork, name: 'final:e2e-tester', stream, role: 'e2e-tester', job: 'test', policy: 'parity', dependencies: ['head'],
     base, authoredPaths: tests, effects: { disposition: 'retain' },
   }, limit, signal);
   const protectedPaths = (await s.git.changed(base, e2e)).filter(file => isTestPath(s.spec, file));
   const docs = await decide(s, {
-    ...common, name: 'final:doc-writer', stream, role: 'doc-writer', policy: 'parity', dependencies: ['head'],
+    ...finalWork, name: 'final:doc-writer', stream, role: 'doc-writer', job: 'examples', policy: 'parity', dependencies: ['head'],
     base: e2e, authoredPaths: documentation, protectedPaths, effects: { disposition: 'retain' },
   }, limit, signal);
   const testEntries = await s.git.entries(e2e);
   await decide(s, {
-    ...common, name: 'final', stream: 'head', base, dependencies: [stream], policy: 'final', convergence: true,
+    ...finalWork, name: 'final', stream: 'head', base, dependencies: [stream], policy: 'final', convergence: true,
     protectedPaths, deltas: [{ from: base, to: docs }], effects: { disposition: 'publish', boundary: 'final' },
     onAudit: async (candidate, signal, gates, job) => {
       const entries = await s.git.entries(candidate);
       if (protectedPaths.some(file => !testEntries.has(file) || !entries.has(file) || hash(testEntries.get(file)) !== hash(entries.get(file)))) {
         throw new Error('Cannot replace a pinned end-to-end reproducer');
       }
-      return auditShards(s, base, candidate, 'verdict', 0, signal, { boundary: 'final', gates, job });
+      return auditShards(s, { base, subject: candidate, kind: 'verdict', pass: 0, signal, certification: { boundary: 'final', gates, job } });
     },
   }, s.spec.verification.maxConvergenceRounds, signal);
 }

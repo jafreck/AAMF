@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type { Revision } from '../../src/contracts.ts';
+import { inScope, type Revision } from '../../src/contracts.ts';
 import { language } from '../../src/languages/index.ts';
 import type { Spec } from '../../src/spec.ts';
 import { files, snapshot } from '../../src/verification/tree.ts';
@@ -57,9 +57,7 @@ export function createKeyedFakeWorkspace(spec: Spec) {
     if (parent) {
       const base = load(parent);
       for (const path of differences(base, next)) {
-        if (!scope.some(root => root === '.' || path === root || path.startsWith(root + '/'))) {
-          throw new Error(`Changes outside scope: ${path}`);
-        }
+        if (!inScope(scope, path)) throw new Error(`Changes outside scope: ${path}`);
       }
       compose(base, next, base, pack);
     }
@@ -117,7 +115,7 @@ export function createKeyedFakeWorkspace(spec: Spec) {
     },
     async diff(base, head, paths) {
       const changes = await git.delta(base, head);
-      return changes.filter(({ path }) => !paths || paths.includes(path)).map(({ path, before, after }) => {
+      return changes.filter(({ path }) => !paths || inScope(paths, path)).map(({ path, before, after }) => {
         const left = before && blobs.get(before.blob);
         const right = after && blobs.get(after.blob);
         const header = `diff --git a/${path} b/${path}\n`;

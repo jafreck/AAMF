@@ -15,7 +15,6 @@ interface Recipe {
   unit: Unit;
   dag: DagPlan;
   companions: string[];
-  requirements: ReadonlyMap<string, Plan['obligations'][number]>;
 }
 
 const weight = (t: Task) => t.estimatedLines ?? 1;
@@ -27,16 +26,16 @@ const taskName = (id: string) => `task:${id}`;
 const publication = (id: string) => `publish:${id}`;
 const retain = { disposition: 'retain' } as const;
 
-function review(recipe: Recipe, units: Unit[]) {
+function review(units: Unit[], details?: object) {
   const tasks = units.flatMap(u => u.tasks);
-  const obligations = unique(tasks.flatMap(t => t.obligations));
   return {
-    sources: unique(tasks.flatMap(t => t.sources)),
-    obligations,
-    instructions: JSON.stringify({
-      units, requirements: obligations.map(id => recipe.requirements.get(id)),
+    tasks, details: {
+      ...details, units: units.map(({ id, spine, tasks }) => ({
+        id, spine, tasks: tasks.map(({ id, description, paths, dependsOn, obligations }) =>
+          ({ id, description, paths, dependsOn, obligations })),
+      })),
       review: 'Check the complete composition, including every deferred task and shared path. Never deliver temporary verification wiring.',
-    }),
+    },
   };
 }
 
@@ -45,7 +44,7 @@ function brief({ plan, id, unit, dag, companions }: Recipe) {
     stage: 3, plan: id, unit, stream: privateStream(unit),
     priority: -dag.nodes.get(unit.id)!.criticalPathTail,
     dependencies: unique([...unit.dependsOn, ...companions]).map(unitStream),
-    architecture: [plan.architecture, plan.charter].filter(Boolean).join('\n'),
+    design: plan,
   };
 }
 
@@ -74,21 +73,21 @@ async function leafBase(s: Services, recipe: Recipe, task: Task, dag: DagPlan, a
   const existing = accepted(db, name);
   if (existing) return existing;
   const prior = tip(db, stream);
-  const common = brief(recipe);
+  const inputsBrief = brief(recipe);
   return decide(s, {
-    ...common, name, stream, base: prior ?? anchor, job: 'leaf', policy: 'defer-audit',
-    dependencies: [...common.dependencies, ...inputs.map(leaf), ...(anchor.stream === common.stream ? [common.stream] : [])],
-    wiring: recipe.unit.wiring, sources: task.sources, ranges: task.ranges, instructions: `Join inputs for ${task.id}`,
+    ...inputsBrief, name, stream, base: prior ?? anchor, job: 'leaf', policy: 'defer-audit',
+    dependencies: [...inputsBrief.dependencies, ...inputs.map(leaf), ...(anchor.stream === inputsBrief.stream ? [inputsBrief.stream] : [])],
+    wiring: recipe.unit.wiring,
     deltas: prior ? [{ from: inputAnchor(s.writer, recipe.unit, prior), to: anchor }]
       : inputs.map(key => completedTask(s, key)),
-    scope: [], obligations: [], effects: retain,
+    scope: [], effects: retain,
   }, 1, signal);
 }
 
 async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: AbortSignal) {
   const { unit } = recipe;
   const { db } = s.writer;
-  const common = brief(recipe);
+  const unitWork = brief(recipe);
   const wide = unit.mode === 'wide';
   const dag = planDag({ nodes: unit.tasks.map(t => ({ ...t, weight: weight(t) })) });
   const byId = new Map(unit.tasks.map(t => [t.id, t]));
@@ -102,22 +101,22 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
   const pending = new Set(remaining);
   const nodes = remaining.map((key, index) => {
     const task = byId.get(key)!;
-    const priority = common.priority + recipe.dag.nodes.get(unit.id)!.weight - dag.nodes.get(key)!.criticalPathTail;
+    const priority = unitWork.priority + recipe.dag.nodes.get(unit.id)!.weight - dag.nodes.get(key)!.criticalPathTail;
     const dependsOn = wide ? task.dependsOn.filter(dep => pending.has(dep)) : index ? [remaining[index - 1]] : [];
     return step<Services>({
       id: taskName(key), dependsOn: dependsOn.map(taskName), priority,
       run: async ctx => {
-        const base = wide ? await leafBase(s, recipe, task, dag, anchor, ctx.signal) : tip(db, common.stream) ?? anchor;
+        const base = wide ? await leafBase(s, recipe, task, dag, anchor, ctx.signal) : tip(db, unitWork.stream) ?? anchor;
         const replay = retained(s.writer, unit.id, key);
         return decide(s, {
-          ...common, name: taskName(key), priority, base, role: replay ? undefined : 'implementer',
+          ...unitWork, name: taskName(key), priority, base, role: replay ? undefined : 'implementer',
           job: wide ? 'leaf' : 'serial', policy: !replay && deferReview(s, unit, task, split) ? 'defer-audit' : 'task',
-          stream: wide ? leaf(key) : common.stream, scope: task.paths, deltas: replay ? [replay] : [],
-          dependencies: [...common.dependencies, ...(wide ? task.dependsOn.map(leaf) : []),
-            ...(wide && anchor.stream === common.stream ? [common.stream] : [])],
-          sources: task.sources, ranges: task.ranges, obligations: task.obligations, wiring: unit.wiring,
-          instructions: JSON.stringify({ contract: unit.contract, task, requirements: task.obligations.map(id => recipe.requirements.get(id)),
-            upstream: recipe.plan.units.filter(u => unit.dependsOn.includes(u.id)).map(u => [u.id, u.contract]) }),
+          stream: wide ? leaf(key) : unitWork.stream, scope: task.paths, deltas: replay ? [replay] : [],
+          dependencies: [...unitWork.dependencies, ...(wide ? task.dependsOn.map(leaf) : []),
+            ...(wide && anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
+          selection: { tasks: [task], details: {
+            task: { id: task.id, description: task.description, dependsOn: task.dependsOn },
+          } }, wiring: unit.wiring,
           effects: retain,
         }, 1 + s.spec.verification.maxTaskRetries, ctx.signal);
       },
@@ -132,21 +131,21 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const { db } = s.writer;
   const name = `integrate:${unit.id}`;
   if (accepted(db, name)) return;
-  const common = { ...brief(recipe), ...review(recipe, [unit]) };
+  const unitWork = { ...brief(recipe), selection: review([unit]) };
   const saved = retained(s.writer, unit.id);
   const limit = 1 + s.spec.verification.maxUnitRetries;
-  const current = () => tip(db, common.stream) ?? fork;
+  const current = () => tip(db, unitWork.stream) ?? fork;
   if (!saved && unit.spine.length && !accepted(db, `spine:${unit.id}`)) {
     await decide(s, {
-      ...common, name: `spine:${unit.id}`, base: current(), job: 'spine', policy: 'task',
-      scope: unit.spine, role: 'integrator', obligations: [], effects: retain,
+      ...unitWork, name: `spine:${unit.id}`, base: current(), job: 'spine', policy: 'task',
+      scope: unit.spine, role: 'integrator', selection: { ...unitWork.selection, obligations: [] }, effects: retain,
     }, limit, signal);
   }
   const deltas = saved ? [saved] : await tasks(s, recipe, current(), signal);
   const author = !saved && unit.spine.length > 0;
   await decide(s, {
-    ...common, name, job: 'integration', policy: 'unit', base: current(), scope: [unit.root], deltas,
-    dependencies: [...common.dependencies, ...(!saved && unit.mode === 'wide' ? unit.tasks.map(t => leaf(t.id)) : [])],
+    ...unitWork, name, job: 'integration', policy: 'unit', base: current(), scope: [unit.root], deltas,
+    dependencies: [...unitWork.dependencies, ...(!saved && unit.mode === 'wide' ? unit.tasks.map(t => leaf(t.id)) : [])],
     role: author ? 'integrator' : undefined, authoredPaths: author ? unit.spine : undefined,
     effects: retain,
   }, limit, signal);
@@ -157,31 +156,30 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
 async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal) {
   const { unit, dag, plan } = recipe;
   const { db } = s.writer;
-  const common = brief(recipe);
+  const unitWork = brief(recipe);
   const { maxApiEvolutionsPerUnit, maxUnitRetries } = s.spec.verification;
   let base = fork;
   const proposals = requests(s.writer, unit.id);
-  const nested = proposals.find(item => item.origin?.startsWith('api:'));
+  const nested = proposals.find(request => request.origin?.startsWith('api:'));
   if (nested) throw new Error(`Nested API request from ${unit.id} to ${nested.upstream}: ${nested.reason}`);
-  for (const item of proposals) {
-    if (item.done) {
-      if (item.base === null) throw new Error(`Missing API reservation: ${item.name}`);
-      base = revision(db, item.base);
+  for (const request of proposals) {
+    if (request.done) {
+      if (request.base === null) throw new Error(`Missing API reservation: ${request.name}`);
+      base = revision(db, request.base);
       continue;
     }
-    const upstream = plan.units.find(u => u.id === item.upstream);
+    const upstream = plan.units.find(u => u.id === request.upstream);
     if (!upstream || !dag.nodes.get(upstream.id)!.downstreamIds.includes(unit.id)) {
-      throw new Error(`Unauthorized API request from ${unit.id} to ${item.upstream}: ${item.reason}`);
+      throw new Error(`Unauthorized API request from ${unit.id} to ${request.upstream}: ${request.reason}`);
     }
-    const head = reserveApi(s.writer, item, maxApiEvolutionsPerUnit);
-    const privateTip = tip(db, common.stream);
-    const checks = review(recipe, [upstream]);
+    const head = reserveApi(s.writer, request, maxApiEvolutionsPerUnit);
+    const privateTip = tip(db, unitWork.stream);
+    const selection = review([upstream], { requester: unit.id, reason: request.reason, contract: unit.contract });
     await decide(s, {
-      ...common, ...checks, name: item.name, job: 'api', unit: upstream, policy: 'unit',
-      dependencies: unique([...common.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),
+      ...unitWork, selection, name: request.name, job: 'api', unit: upstream, policy: 'unit',
+      dependencies: unique([...unitWork.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),
       base: privateTip ?? head, role: 'integrator', scope: [upstream.root],
       deltas: privateTip && base.id !== head.id ? [{ from: base, to: head }] : [],
-      instructions: `${JSON.stringify({ requester: unit.id, reason: item.reason, contract: unit.contract })}\n${checks.instructions}`,
       effects: retain,
     }, 1 + maxUnitRetries, signal);
     base = head;
@@ -194,10 +192,10 @@ const contains = (u: Unit, path: string) => u.root === '.' || path === u.root ||
 async function publish(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal) {
   const { unit, plan, dag } = recipe;
   const { db } = s.writer;
-  const common = brief(recipe);
-  const to = required(db, common.stream);
+  const unitWork = brief(recipe);
+  const to = required(db, unitWork.stream);
   const base = required(db);
-  const upstream = new Set([...recipe.companions, ...requests(s.writer, unit.id).map(item => item.upstream)]);
+  const upstream = new Set([...recipe.companions, ...requests(s.writer, unit.id).map(request => request.upstream)]);
   const affected = new Set([unit.id]);
   for (const key of upstream) {
     affected.add(key);
@@ -209,8 +207,8 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const expected = unique(certify.flatMap(u => [u.id, ...u.dependsOn])).filter(key => key !== unit.id);
   const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
   await decide(s, {
-    ...common, ...review(recipe, certify), name: publication(unit.id), job: 'publish', base, stream: 'head', policy: 'unit',
-    dependencies: [common.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
+    ...unitWork, selection: review(certify), name: publication(unit.id), job: 'publish', base, stream: 'head', policy: 'unit',
+    dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
     deltas: [{ from: fork, to }], certify, effects,
     effectsFor: async candidate => {
       const changed = await s.git.changed(base, candidate);
@@ -268,7 +266,6 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
     ...u, dependsOn: unique([...u.dependsOn, ...versions.get(u.id) ?? []]),
   })) }) : dag;
   const units = new Map(plan.units.map(u => [u.id, u]));
-  const requirements = new Map(plan.obligations.map(o => [o.id, o]));
   const until = stop.startsWith('unit:') ? stop.slice(5) : undefined;
   if (until !== undefined && !units.has(until)) throw new Error(`Unknown stop unit ${until}`);
   const pending = replay.topologicalOrder.filter(key => !accepted(db, publication(key)) &&
@@ -278,7 +275,7 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
   for (const key of pending) {
     const unit = units.get(key)!;
     const companions = versions.get(key) ?? [];
-    const recipe = { id, plan, dag, unit, companions, requirements };
+    const recipe = { id, plan, dag, unit, companions };
     const priority = -replay.nodes.get(key)!.criticalPathTail;
     const dependencies = unique([...unit.dependsOn, ...companions]).filter(dep => !accepted(db, publication(dep))).map(publication);
     const publishAfter = previous ? [previous] : [];

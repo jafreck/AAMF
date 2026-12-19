@@ -21,7 +21,10 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
     expect(assignment.role).toBe('architect');
     const receipt = ledger.start('test', 'test', assignment.workId);
     count++;
-    if (count > 1) expect(assignment.instructions).toContain('wrong.js');
+    if (count > 1) {
+      expect(assignment.previous?.error).toContain('wrong.js');
+      expect(assignment.previous?.proposal?.units[0].tasks[0].sources).toEqual(['wrong.js']);
+    }
     ledger.finish(receipt, { input: 1 });
     return result.parse({
       status: 'pass', summary: 'port', plan: {

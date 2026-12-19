@@ -55,7 +55,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
     fingerprint: 'source', root: env.sourceRoot, files: sources, overview: 'answer', context: async () => '42',
   }) };
   const signal = AbortSignal.timeout(110_000);
-  await expect(migrate(spec, 'run', 'verified', signal, adapters)).rejects.toThrow(/Incomplete verdicts/);
+  await expect(migrate(spec, 'run', 'verified', signal, adapters)).rejects.toThrow(/Missing obligation verdict/);
   {
     using db = open(database(spec), true);
     expect(db.prepare("SELECT count(*) n FROM current WHERE name='verified'").get()?.n).toBe(0);

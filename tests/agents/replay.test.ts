@@ -13,6 +13,12 @@ function record(value: unknown, role = work.role) {
   writeFileSync(join(dir, `${key}.json`), JSON.stringify(value));
 }
 
+it('rejects extra replay claims before applying even the matching subset', async () => {
+  record({ result: { ...pass, outputFiles: ['lib/main.rs', 'lib/extra.rs'] }, files: { 'lib/main.rs': 'edit' } });
+  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('differ from outputFiles');
+  expect(existsSync(join(env.cwd, 'lib/main.rs'))).toBe(false);
+});
+
 it('replays exact keyed files, marks usage simulated and preserves missing counters', async () => {
   const dispatch = createDispatch(spec, []);
   const usage = { input: 28, output: 3, cacheRead: 18, cacheWrite: 1 };

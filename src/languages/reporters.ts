@@ -3,6 +3,7 @@ import { basename, join, relative } from 'node:path';
 import { SaxesParser } from 'saxes';
 import { z } from 'zod';
 import type { Spec } from '../configuration.ts';
+import { testIdentity, type Attribution } from '../contracts.ts';
 import { files } from '../verification/tree.ts';
 import type { ToolJob as Job } from './model.ts';
 
@@ -11,8 +12,9 @@ const totals = z.strictObject({ total: count, passed: count, skipped: count, fai
 type Totals = z.infer<typeof totals>;
 const zero = (): Totals => ({ total: 0, passed: 0, skipped: 0, failed: 0 });
 
+class InvalidReport extends Error {}
 function check(condition: unknown, message = 'Incomplete or inconsistent test evidence'): asserts condition {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new InvalidReport(message);
 }
 
 // A loaded test file without test() calls also emits a Node "pass". Do not count that synthetic event.
@@ -23,34 +25,84 @@ const reporter = `export default async function* report(events) {
   }
 }`;
 
-function node(output: string) {
-  const result = zero();
-  let summary = false, loaded = 0;
-  for (const line of output.trim().split('\n')) {
-    const { type, data } = JSON.parse(line);
-    check(!summary);
-    if (type === 'test:summary') {
-      check(data.success === true);
-      if (data.file) continue;
-      const c = data.counts;
-      check(c.failed === 0 && c.cancelled === 0 && c.tests === result.total + loaded
-        && c.passed === result.passed + loaded && count.parse(c.skipped) + count.parse(c.todo) === result.skipped);
-      summary = true;
-    } else {
-      check(type === 'test:pass' && typeof data.name === 'string' && data.name && typeof data.file === 'string' && data.file);
-      if (data.details.type === 'suite') continue;
-      check(data.details.type === 'test');
-      if (data.line === 1 && data.column === 1 && (data.name === data.file || data.file.endsWith(`/${data.name}`))) {
-        loaded++;
-        continue;
-      }
-      result.total++;
-      if (data.skip || data.todo) result.skipped++;
-      else result.passed++;
-    }
+const nodeTest = z.object({
+  name: z.string().min(1), file: z.string().min(1), line: count.optional(), column: count.optional(),
+  skip: z.union([z.boolean(), z.string()]).optional(), todo: z.union([z.boolean(), z.string()]).optional(),
+  details: z.object({
+    type: z.enum(['suite', 'test']),
+    error: z.discriminatedUnion('failureType', [
+      z.object({ failureType: z.literal('subtestsFailed') }),
+      z.object({ failureType: z.literal('testCodeFailure'), cause: z.object({ code: z.literal('ERR_ASSERTION') }) }),
+    ]).optional(),
+  }),
+});
+const nodeSummary = z.object({
+  success: z.boolean(), file: z.string().optional(),
+  counts: z.object({ tests: count, passed: count, failed: count, skipped: count, todo: count, cancelled: count }),
+});
+const nodeEvent = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('test:summary'), data: nodeSummary }),
+  z.object({ type: z.enum(['test:pass', 'test:fail']), data: nodeTest }),
+]);
+
+function nodePass({ line, column, name, file, skip, todo }: z.infer<typeof nodeTest>) {
+  if (line === 1 && column === 1 && (file === name || file.endsWith(`/${name}`))) return 'loaded';
+  if (skip) return 'skipped';
+  return todo ? 'todo' : 'passed';
+}
+
+function nodeOutcome({ type, data }: z.infer<typeof nodeEvent>) {
+  if (type === 'test:summary') return data.file ? 'file' : 'summary';
+  if (data.details.type === 'suite') {
+    check(type === 'test:pass' || data.details.error?.failureType === 'subtestsFailed');
+    return 'suite';
   }
-  check(summary);
-  return result;
+  if (type === 'test:fail') {
+    check(data.details.error?.failureType === 'testCodeFailure');
+    return 'failed';
+  }
+  return nodePass(data);
+}
+
+function nodeReport(output: string, cwd: string) {
+  const events = output.trim().split('\n').map(line => nodeEvent.parse(JSON.parse(line)));
+  const last = events.pop();
+  check(last?.type === 'test:summary' && !last.data.file);
+  const groups = Map.groupBy(events, nodeOutcome);
+  check(!groups.has('summary'));
+  const identities = (outcome: 'passed' | 'failed' | 'skipped' | 'todo') => (groups.get(outcome) ?? []).map(({ data }) => {
+    check('name' in data);
+    return { path: relative(cwd, data.file), name: data.name };
+  });
+  const failedTests = identities('failed'), passedTests = identities('passed');
+  const size = (outcome: ReturnType<typeof nodeOutcome>) => groups.get(outcome)?.length ?? 0;
+  const passed = passedTests.length, skipped = size('skipped'), todo = size('todo'), loaded = size('loaded');
+  const { counts, success } = last.data;
+  const total = passed + skipped + todo + failedTests.length;
+  check(success === !failedTests.length && counts.cancelled === 0 && counts.failed === failedTests.length &&
+    counts.tests === total + loaded && counts.passed === passed + loaded && counts.skipped === skipped && counts.todo === todo);
+  // A leaf name shared by multiple suites cannot identify which assertion was fixed.
+  const key = (test: typeof passedTests[number]) => JSON.stringify(test);
+  const occurrences = Map.groupBy([...passedTests, ...failedTests, ...identities('skipped'), ...identities('todo')], key);
+  const unique = (test: typeof passedTests[number]) => occurrences.get(key(test))?.length === 1;
+  return { total, passed, skipped: skipped + todo, failed: failedTests.length,
+    failedTests: failedTests.filter(unique), passedTests: passedTests.filter(unique) };
+}
+
+const assertions = totals.extend({ failed: count, failedTests: z.array(testIdentity).default([]), passedTests: z.array(testIdentity).optional() });
+type Reporter = (output: string, cwd: string) => z.infer<typeof assertions>;
+const assertionReporters = new Map<string, Reporter>([['node', nodeReport], ['json', text => assertions.parse(JSON.parse(text))]]);
+
+function attributeFailure(job: Job, report: Reporter, stdout: string): Attribution {
+  try {
+    const { total, passed, skipped, failed, failedTests } = report(stdout, job.cwd);
+    check(failed && total === passed + skipped + failed && failedTests.length === failed);
+    check(failedTests.every(test => job.paths.includes(test.path)));
+    return { kind: 'attributed', tests: failedTests };
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof InvalidReport || error instanceof z.ZodError) return { kind: 'unattributable' };
+    throw error;
+  }
 }
 
 function jest(output: string) {
@@ -234,55 +286,77 @@ function adapt(command: string, runner: string) {
   return command;
 }
 
+async function suiteTotals(job: Job, runner: string, stdout: string, { reports, prior }: { reports: string; prior?: Set<string> }) {
+  switch (runner) {
+    case 'vitest':
+    case 'jest': {
+      const paths = (await files(reports)).filter(path => path.endsWith('.json'));
+      check(paths.length <= 1);
+      return totals.parse(jest(paths.length ? await readFile(join(reports, paths[0]), 'utf8') : stdout));
+    }
+    case 'cargo':
+    case 'go': return stream(stdout, runner);
+    case 'junit':
+    case 'pytest':
+    case 'dotnet': return xmlTotals(job, runner === 'dotnet', reports, prior);
+    default: throw new Error(`Unsupported test runner: ${runner}`);
+  }
+}
+
+async function xmlTotals(job: Job, dotnet: boolean, reports: string, prior?: Set<string>) {
+  const ext = dotnet ? '.trx' : '.xml';
+  const paths = (await files(reports)).filter(path => path.endsWith(ext)).map(path => join(reports, path));
+  if (prior) for (const path of await files(job.cwd)) {
+    if (/(^|\/)target\/surefire-reports\/[^/]+\.xml$/.test(path) && basename(path).startsWith('TEST-') && !prior.has(path)) {
+      paths.push(join(job.cwd, path));
+    }
+  }
+  check(paths.length, `Missing ${ext} test report in ${relative(job.root, reports)}`);
+  const result = zero();
+  for (const path of paths) {
+    const suite = xml(await readFile(path, 'utf8'), dotnet);
+    result.total += suite.total;
+    result.passed += suite.passed;
+    result.skipped += suite.skipped;
+  }
+  return result;
+}
+
+function verifyReport(job: Job, report: z.infer<typeof assertions> | Totals, runner: string,
+  { exitCode, alternateExit }: { exitCode: number | null; alternateExit?: number }) {
+  const { total, passed, skipped, failed } = report;
+  if (exitCode !== 0) check(exitCode === alternateExit && !total);
+  const passedTests = 'passedTests' in report ? report.passedTests ?? [] : [];
+  if (runner === 'json' && 'passedTests' in report) {
+    check(passedTests.length === passed);
+    check(passedTests.every(test => job.paths.includes(test.path)));
+  }
+  if ('failedTests' in report) check(!report.failedTests.length);
+  totals.parse({ total, passed, skipped, failed });
+  check(total === passed + skipped);
+  for (const required of job.requiredTests ?? []) {
+    const matches = passedTests.filter(test => test.path === required.path && test.name === required.name && job.paths.includes(test.path));
+    check(matches.length === 1, `Expected one passing reproducer: ${required.path} / ${required.name}`);
+  }
+}
+
+function mavenReports(runner: string, command: string) {
+  return runner === 'junit' && /^mvn\b/.test(command) && !/[;&|`$<>\n]/.test(command);
+}
+
 export async function tests(job: Job, spec: Spec, command: string, runner: string | undefined,
   vars: Record<string, string>, scope: string, onWaiver?: (id: string) => void) {
   check(runner, 'A structured testRunner is required');
   const reports = await mkdtemp(join(job.root, 'reports-'));
   const reporterPath = `${reports}.mjs`;
   if (runner === 'node') await writeFile(reporterPath, reporter);
-  const maven = runner === 'junit' && /^mvn\b/.test(command) && !/[;&|`$<>\n]/.test(command);
-  const prior = new Set(maven ? await files(job.cwd) : []);
+  const prior = mavenReports(runner, command) ? new Set(await files(job.cwd)) : undefined;
+  const report = assertionReporters.get(runner);
+  const alternateExit = runner === 'pytest' ? 5 : undefined;
   const { stdout, exitCode } = await job.run(adapt(command, runner), { ...vars, AAMF_NODE_REPORTER: reporterPath },
-    { reports, alternateExit: runner === 'pytest' ? 5 : undefined });
-  let result: Totals;
-  switch (runner) {
-    case 'node': result = node(stdout); break;
-    case 'vitest':
-    case 'jest': {
-      const paths = (await files(reports)).filter(path => path.endsWith('.json'));
-      check(paths.length <= 1);
-      result = totals.parse(jest(paths.length ? await readFile(join(reports, paths[0]), 'utf8') : stdout));
-      break;
-    }
-    case 'cargo':
-    case 'go': result = stream(stdout, runner); break;
-    case 'json': result = totals.parse(JSON.parse(stdout)); break;
-    case 'junit':
-    case 'pytest':
-    case 'dotnet': {
-      const ext = runner === 'dotnet' ? '.trx' : '.xml';
-      const paths = (await files(reports)).filter(path => path.endsWith(ext)).map(path => join(reports, path));
-      if (maven) {
-        for (const path of await files(job.cwd)) {
-          if (/(^|\/)target\/surefire-reports\/[^/]+\.xml$/.test(path) && basename(path).startsWith('TEST-')
-            && !prior.has(path)) paths.push(join(job.cwd, path));
-        }
-      }
-      check(paths.length, `Missing ${ext} test report in ${relative(job.root, reports)}`);
-      result = zero();
-      for (const path of paths) {
-        const suite = xml(await readFile(path, 'utf8'), runner === 'dotnet');
-        result.total += suite.total;
-        result.passed += suite.passed;
-        result.skipped += suite.skipped;
-      }
-      break;
-    }
-    default: throw new Error(`Unsupported test runner: ${runner}`);
-  }
-  totals.parse(result);
-  check(result.total === result.passed + result.skipped);
-  check(exitCode === 0 || (runner === 'pytest' && exitCode === 5 && !result.total));
+    { reports, alternateExit, failedTests: report && (stdout => attributeFailure(job, report, stdout)) });
+  const result = report ? report(stdout, job.cwd) : await suiteTotals(job, runner, stdout, { reports, prior });
+  verifyReport(job, result, runner, { exitCode, alternateExit });
   const summary = `${runner}: ${result.passed} passed, ${result.skipped} skipped`;
   if (result.passed) return summary;
   const waiver = spec.policy.waivers.find(item => item.scope === `zero-tests:${scope}`);

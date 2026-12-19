@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { issue, proposal, result, type Accounting, type Assignment, type Gate, type Issue, type Revision } from '../contracts.ts';
+import { issue, proposal, result, type Accounting, type Assignment, type Gate, type RepairFinding, type Revision } from '../contracts.ts';
+import { recordFindings } from '../migration/repair-state.ts';
 import { hash, integer, write, type Writer } from './schema.ts';
 import { storeApiRequest } from './unit-schema.ts';
 import { assignmentBinding } from './assignment.ts';
@@ -78,40 +79,46 @@ export function failures(db: DatabaseSync, name: string, generation: number) {
     WHERE w.generation=? AND w.name=? AND a.outcome IN ('failed','no-edit')`, generation, name);
 }
 export function unresolved(db: DatabaseSync, work: string) {
-  const rows = db.prepare(`WITH items AS (
-      SELECT finding,row_number() OVER (ORDER BY finding) ordinal FROM repairs WHERE work=?
-    ) SELECT f.*,r.ordinal FROM findings f JOIN items r ON r.finding=f.id
-    WHERE NOT EXISTS(SELECT 1 FROM confirmations c JOIN applicable USING(acceptance)
+  const rows = db.prepare(`SELECT f.*,r.alias FROM findings f JOIN repairs r ON r.finding=f.id
+    WHERE r.work=? AND NOT EXISTS(SELECT 1 FROM confirmations c JOIN applicable USING(acceptance)
       WHERE c.finding=f.id) ORDER BY f.id`).all(work);
   return rows.map(row => ({
     key: z.number().parse(row.id),
+    evidence: z.string().nullish().parse(row.evidence),
     finding: issue.parse({
-      id: `finding-${z.number().parse(row.ordinal)}`, message: row.message,
+      id: row.alias, message: row.message,
       severity: row.severity ?? undefined, category: row.category ?? undefined,
+      test: row.test ? JSON.parse(z.string().parse(row.test)) : undefined,
       paths: JSON.parse(z.string().parse(row.paths)), obligations: JSON.parse(z.string().parse(row.obligations)),
     }),
   }));
 }
-export function feedback(db: DatabaseSync, name: string, generation: number, work?: string) {
-  const last = db.prepare(`SELECT a.id,a.feedback,o.oid,o.tree FROM attempts a JOIN work w ON w.id=a.work
-    LEFT JOIN objects o ON o.oid=(SELECT p.authored FROM attempts p WHERE p.work=a.work AND p.id<=a.id
-      AND p.outcome IN ('failed','no-edit') AND p.authored IS NOT NULL ORDER BY p.id DESC LIMIT 1)
-    WHERE w.name=? AND w.generation=? AND (? IS NULL OR w.id=?) AND a.outcome IN ('failed','no-edit')
-    ORDER BY a.id DESC LIMIT 1`).get(name, generation, work ?? null, work ?? null);
-  if (!last) return undefined;
-  const findings = db.prepare('SELECT * FROM findings WHERE attempt=? ORDER BY id').all(z.number().parse(last.id));
+
+export function retryFeedback(writer: Writer, job: Attempt, role: Assignment['role'], ids: string[]): Assignment['previous'] {
+  const row = writer.db.prepare(`SELECT t.feedback,a.result,r.forwarded FROM response_rejections r
+    JOIN attempts t ON t.id=r.attempt JOIN assignments a ON a.id=r.assignment
+    LEFT JOIN workspace_packages p ON p.assignment=a.id LEFT JOIN convergence_rounds c ON c.id=p.round
+    LEFT JOIN package_findings f ON f.assignment=a.id LEFT JOIN repairs link ON link.finding=f.finding
+    WHERE t.id<? AND a.role=? AND (t.work=? OR c.generation=?)
+      AND (f.assignment IS NULL OR link.alias IN (SELECT value FROM json_each(?)))
+    ORDER BY t.id DESC,a.id DESC LIMIT 1`).get(job.attempt, role, job.work, writer.generation, JSON.stringify(ids));
+  if (!row) return;
+  const response = row.result ? result.parse(JSON.parse(z.string().parse(row.result))) : undefined;
   return {
-    feedback: z.string().parse(last.feedback),
-    candidate: last.oid ? { commit: z.string().parse(last.oid), tree: z.string().parse(last.tree) } : undefined,
-    findings: findings.map(row => issue.parse({
-      id: row.code, message: row.message, paths: JSON.parse(z.string().parse(row.paths)),
-      severity: row.severity ?? undefined, category: row.category ?? undefined,
-      obligations: JSON.parse(z.string().parse(row.obligations)),
-    })),
+    error: z.string().parse(row.feedback),
+    findings: !row.forwarded && response?.findings.length ? response.findings : undefined,
+    proposal: response?.plan,
   };
 }
 
-export function packageStart(writer: Writer, job: Attempt, assignment: number, base: Revision, issues: readonly Issue[]) {
+export function lastFailure(db: DatabaseSync, name: string, generation: number) {
+  const last = db.prepare(`SELECT a.feedback FROM attempts a JOIN work w ON w.id=a.work
+    WHERE w.name=? AND w.generation=? AND a.outcome IN ('failed','no-edit')
+    ORDER BY a.id DESC LIMIT 1`).get(name, generation);
+  return last && z.string().parse(last.feedback);
+}
+
+export function packageStart(writer: Writer, job: Attempt, assignment: number, base: Revision, issues: Assignment['findings']) {
   write(writer, db => {
     assertOpen(writer, job);
     if (!db.prepare("SELECT 1 FROM assignments WHERE id=? AND attempt=? AND role='resolver' AND target=?")
@@ -119,11 +126,8 @@ export function packageStart(writer: Writer, job: Attempt, assignment: number, b
     object(db, base);
     db.prepare('INSERT INTO repair_packages(assignment,base) VALUES(?,?)').run(assignment, base.commit);
     for (const issue of issues) {
-      const linked = db.prepare(`WITH items AS (
-          SELECT finding,'finding-'||row_number() OVER (ORDER BY finding) alias FROM repairs WHERE work=?
-        ) INSERT INTO package_findings SELECT ?,f.id FROM findings f JOIN items r ON r.finding=f.id
-        WHERE CASE WHEN ?='progress' THEN f.code ELSE r.alias END=?`)
-        .run(job.work, assignment, job.policy, issue.id);
+      const linked = db.prepare('INSERT INTO package_findings SELECT ?,finding FROM repairs WHERE work=? AND alias=?')
+        .run(assignment, job.work, issue.id);
       if (!linked.changes) throw new Error('Repair without a recorded finding');
     }
   });
@@ -197,21 +201,42 @@ export function begin(writer: Writer, input: Work): Attempt {
   });
 }
 
-export function fail(writer: Writer, attempt: Attempt, reason: string, issues: readonly Issue[] = [], noEdit = false) {
+function rejectAttempt(db: DatabaseSync, job: Attempt, reason: string, issues: readonly RepairFinding[], outcome = 'failed') {
+  db.prepare('UPDATE attempts SET outcome=?,ended=?,feedback=? WHERE id=?').run(outcome, Date.now(), reason, job.attempt);
+  db.prepare(`INSERT INTO response_rejections
+    SELECT id,attempt,? FROM assignments WHERE attempt=? AND role=(SELECT role FROM assignments WHERE attempt=? ORDER BY id DESC LIMIT 1)
+      AND NOT EXISTS(SELECT 1 FROM verifications v JOIN gates g ON g.verification=v.id
+        WHERE v.attempt=? AND v.kind<>'audit' AND g.passed=0)
+    UNION ALL SELECT assignment,attempt,0 FROM workspace_admissions WHERE attempt=? AND admitted=0`)
+    .run(Number(issues.length > 0), job.attempt, job.attempt, job.attempt, job.attempt);
+  db.prepare(`UPDATE repair_packages SET outcome='failed' WHERE outcome IS NULL
+    AND assignment IN (SELECT id FROM assignments WHERE attempt=?)`).run(job.attempt);
+  recordFindings(db, job, issues);
+}
+
+export function fail(writer: Writer, job: Attempt, reason: string, issues: readonly RepairFinding[] = [], outcome?: 'no-edit') {
   write(writer, db => {
-    assertOpen(writer, attempt);
-    const changed = db.prepare('UPDATE attempts SET outcome=?,ended=?,feedback=? WHERE id=? AND outcome IS NULL AND session=?')
-      .run(noEdit ? 'no-edit' : 'failed', Date.now(), reason, attempt.attempt, writer.session);
-    if (!changed.changes) throw new Error('Attempt already closed');
-    db.prepare(`UPDATE repair_packages SET outcome='failed' WHERE outcome IS NULL
-      AND assignment IN (SELECT id FROM assignments WHERE attempt=?)`).run(attempt.attempt);
-    for (const finding of issues) {
-      const inserted = db.prepare('INSERT INTO findings(attempt,code,message,paths,obligations,severity,category) VALUES(?,?,?,?,?,?,?)')
-        .run(attempt.attempt, finding.id, finding.message, JSON.stringify(finding.paths), JSON.stringify(finding.obligations),
-          finding.severity ?? null, finding.category ?? null);
-      db.prepare('INSERT INTO repairs VALUES(?,?)').run(attempt.work, inserted.lastInsertRowid);
-    }
+    assertOpen(writer, job);
+    rejectAttempt(db, job, reason, issues, outcome);
   });
+}
+
+export function retainReproducer(writer: Writer, job: Attempt, edit: { revision: Revision; protectedPaths: string[] },
+  findings: readonly RepairFinding[]) {
+  write(writer, db => {
+    assertOpen(writer, job);
+    insertCandidate(db, job, edit.revision, edit.revision, edit.protectedPaths);
+    rejectAttempt(db, job, 'Independently reproduced end-to-end failure', findings);
+  });
+}
+
+function insertCandidate(db: DatabaseSync, attempt: Attempt, pure: Revision, wired: Revision,
+  protectedPaths: string[], priorAttempt?: number) {
+  object(db, pure);
+  object(db, wired);
+  db.prepare('INSERT INTO candidates VALUES(?,?,?,?)').run(attempt.attempt, pure.commit, wired.commit, priorAttempt ?? null);
+  db.prepare('UPDATE attempts SET authored=? WHERE id=?').run(pure.commit, attempt.attempt);
+  for (const file of protectedPaths) db.prepare('INSERT INTO protected_paths VALUES(?,?,?)').run(attempt.work, file, pure.commit);
 }
 
 export function recordCandidate(writer: Writer, attempt: Attempt, pure: Revision, wired: Revision,
@@ -222,11 +247,7 @@ export function recordCandidate(writer: Writer, attempt: Attempt, pure: Revision
       WHERE c.attempt=? AND a.work=? AND c.oid=? AND a.outcome IS NOT NULL`).get(priorAttempt, attempt.work, pure.commit)) {
       throw new Error('Invalid retained candidate');
     }
-    object(db, pure);
-    object(db, wired);
-    db.prepare('INSERT INTO candidates VALUES(?,?,?,?)').run(attempt.attempt, pure.commit, wired.commit, priorAttempt ?? null);
-    db.prepare('UPDATE attempts SET authored=? WHERE id=?').run(pure.commit, attempt.attempt);
-    for (const file of protectedPaths) db.prepare('INSERT INTO protected_paths VALUES(?,?,?)').run(attempt.work, file, pure.commit);
+    insertCandidate(db, attempt, pure, wired, protectedPaths, priorAttempt);
   });
 }
 
@@ -255,7 +276,7 @@ export function assign(writer: Writer, attempt: Attempt, input: Assignment, budg
         const key = randomUUID();
         db.prepare('INSERT INTO invocations(id,assignment,started,model,prefix,prompt,metadata) VALUES(?,?,?,?,?,?,?)')
           .run(key, id, Date.now(), model, prefix, prompt,
-            JSON.stringify(metadata, ['backend', 'job', 'effort', 'context', 'toolsHash', 'environmentHash', 'retry', 'parent']) ?? null);
+            JSON.stringify(metadata, ['backend', 'job', 'effort', 'context', 'toolsHash', 'environmentHash', 'retry', 'parent', 'sharedPrefix']) ?? null);
         return key;
       });
     },

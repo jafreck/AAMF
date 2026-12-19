@@ -71,6 +71,30 @@ it.each([
   expect(waivers).toEqual(['empty']);
 });
 
+it('requires an intact Node report and a candidate file to attribute a failed assertion', async () => {
+  const { cwd, spec } = await fixture();
+  const failure = (path: string) => ({ type: 'test:fail', data: { name: 'adds', file: join(cwd, path),
+    details: { type: 'test', error: { failureType: 'testCodeFailure', cause: { code: 'ERR_ASSERTION' } } } } });
+  const pass = { type: 'test:pass', data: { name: 'subtracts', file: join(cwd, 'math.js'), details: { type: 'test' } } };
+  const summary = { type: 'test:summary', data: { success: false,
+    counts: { tests: 2, passed: 1, skipped: 0, todo: 0, failed: 1, cancelled: 0 } } };
+  const failed = failure('math.js');
+  await tests({
+    cwd, root: cwd, paths: ['math.js'],
+    async run(_command, _vars, options) {
+      const identify = options?.failedTests;
+      if (!identify) throw new Error('Missing assertion reporter');
+      expect(identify(lines(pass, failed, summary))).toEqual({ kind: 'attributed', tests: [{ path: 'math.js', name: 'adds' }] });
+      const ambiguous = { ...pass, data: { ...pass.data, name: failure('math.js').data.name } };
+      for (const invalid of [lines(ambiguous, failed, summary), lines(pass, failure('untracked.js'), summary), lines(failed, summary),
+        lines(pass, failed), `${lines(pass, failed, summary)}\n{`]) {
+        expect(identify(invalid)).toEqual({ kind: 'unattributable' });
+      }
+      return { stdout: node(1), exitCode: 0 };
+    },
+  }, spec, 'wrapper', 'node', {}, 'stage5');
+});
+
 it('rejects stale, linked or contradictory XML evidence from a previous command', async () => {
   const { cwd, spec } = await fixture();
   const stale = join(cwd, 'stale.xml');

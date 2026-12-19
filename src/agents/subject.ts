@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, readdir, readlink } from 'node:fs/promises';
 import { join, posix } from 'node:path';
-import { path, type Environment } from '../contracts.ts';
-import { contains, sha256, type Request } from './roles.ts';
+import { inScope, path, UnauthorizedEdit, type Environment } from '../contracts.ts';
+import { sha256, type Request } from './roles.ts';
 
 // An agent may fail between edits and the first Git snapshot. Include untracked files,
 // link targets and modes in the retry guard without writing unaccepted blobs to Git.
@@ -39,8 +39,8 @@ export type Subject = Awaited<ReturnType<typeof capture>>;
 export function checkChanges(request: Request, before: Subject, after: Subject) {
   const names = new Set([...before.files.keys(), ...after.files.keys()]);
   const changed = [...names].filter(name => before.files.get(name) !== after.files.get(name));
-  if (changed.some(name => name === '.git' || request.readOnly || !contains(request.work.scope, name))) {
-    throw new Error('Agent changed files outside assignment scope');
+  if (changed.some(name => name === '.git' || request.readOnly || !inScope(request.work.scope, name))) {
+    throw new UnauthorizedEdit('Agent changed files outside assignment scope');
   }
   return changed;
 }

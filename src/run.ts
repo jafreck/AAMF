@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { adopt, type Adoption } from './adoption.ts';
 import { createDispatch } from './agents/index.ts';
+import { checked } from './agents/protocol.ts';
+import { agentContext } from './agents/role-context.ts';
 import type { Dispatch, Revision, Verify } from './contracts.ts';
 import { indexSource, probeSource, releaseSource, sourceManifest } from './knowledge/index.ts';
 import { checkCapabilities, language } from './languages/index.ts';
@@ -137,7 +139,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         writer = await recover(writer, git, signal);
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
-          dispatch: adapters.dispatch ?? createDispatch(spec, language(spec, spec.target.language).hints),
+          agentContext, dispatch: adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec, language(spec, spec.target.language).hints),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
         };
         const adopting = !!(adoption || interruptedAdoption);

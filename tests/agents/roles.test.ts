@@ -49,7 +49,7 @@ it.each(role.options)('rejects unauthorized %s result', name => {
 });
 
 it('requires audit evidence tied to assigned ids and checked paths, not self-attestation', () => {
-  const request = materialize(spec, [], { ...work, role: 'auditor', job: 'confirmation',
+  const request = materialize(spec, [], { ...work, scope: ['lib/main.rs'], role: 'auditor', job: 'confirmation',
     findings: [{ id: 'defect', message: 'bad output', paths: ['lib/main.rs'], obligations: [] }] });
   const witness = { id: 'roundtrip', path: 'lib/main.rs', reason: 'Inverse operations' };
   const result = { status: 'pass', summary: 'checked', witnessed: ['roundtrip'], confirmed: ['defect'],
@@ -57,11 +57,11 @@ it('requires audit evidence tied to assigned ids and checked paths, not self-att
   expect(request.parse(result)).toMatchObject(result);
   expect(() => request.parse({ ...result, citations: [witness] })).toThrow('citation');
   expect(() => request.parse({ ...result, confirmed: ['unrelated'] })).toThrow('outside assignment');
-  expect(() => request.parse({ ...result, checkedFiles: ['lib/other.rs'] })).toThrow('citation');
+  expect(() => request.parse({ ...result, checkedFiles: [] })).toThrow('citation');
   expect(() => request.parse({ ...result, outputFiles: [] })).toThrow('outputFiles');
   expect(() => request.parse({ ...result, checkedFiles: undefined })).toThrow('checkedFiles');
   expect(() => request.parse({ ...result, confirmed: [], citations: [witness] })).toThrow('Missing finding confirmation');
-  const verdict = materialize(spec, [], { ...work, role: 'auditor', job: 'verdict' });
+  const verdict = materialize(spec, [], { ...work, role: 'auditor', job: 'verdict', scope: [witness.path] });
   expect(() => verdict.parse({ ...result, confirmed: [], witnessed: [], citations: [] })).toThrow('Missing obligation verdict');
 });
 

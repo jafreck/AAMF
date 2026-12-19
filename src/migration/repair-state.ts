@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { issue, result, type Gate, type Issue, type Revision } from '../contracts.ts';
+import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
 
 export const repairSchema = `
 CREATE TABLE repair_seeds(work TEXT PRIMARY KEY REFERENCES work, attempt INTEGER NOT NULL REFERENCES attempts,
@@ -16,6 +16,8 @@ CREATE TABLE repair_probes(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFE
 CREATE TABLE repair_rebuilds(attempt INTEGER PRIMARY KEY REFERENCES attempts, subject TEXT NOT NULL REFERENCES objects) STRICT;
 CREATE TABLE repair_exclusions(attempt INTEGER REFERENCES repair_rebuilds, assignment INTEGER REFERENCES repair_packages,
   PRIMARY KEY(attempt,assignment)) STRICT;
+CREATE TABLE repair_recurrences(assignment INTEGER, finding INTEGER, PRIMARY KEY(assignment,finding),
+  FOREIGN KEY(assignment,finding) REFERENCES package_findings) STRICT;
 CREATE TABLE repair_retentions(attempt INTEGER PRIMARY KEY REFERENCES candidates, retained INTEGER NOT NULL,
   checks TEXT NOT NULL CHECK(json_valid(checks))) STRICT;
 CREATE TABLE repair_proof_inputs(attempt INTEGER REFERENCES candidates, verification INTEGER REFERENCES verifications,
@@ -61,19 +63,25 @@ const rev = z.object({ commit: z.string(), tree: z.string() });
 const strings = z.array(z.string());
 const parsed = (value: unknown) => JSON.parse(z.string().parse(value)) as unknown;
 
-export function seed(db: DatabaseSync, job: Job, issues: readonly Issue[]) {
-  const definition = JSON.stringify(issues.map(f => issue.parse(f)));
+export function seed(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
+  const definition = JSON.stringify(issues.map(({ evidence, ...finding }) => ({ ...issue.parse(finding), evidence })));
   const prior = db.prepare('SELECT definition FROM repair_seeds WHERE work=?').get(job.work);
   if (prior) {
     if (prior.definition !== definition) throw new Error('Changed repair manifest');
     return;
   }
   db.prepare('INSERT INTO repair_seeds VALUES(?,?,?)').run(job.work, job.attempt, definition);
-  for (const finding of issues) {
-    const inserted = db.prepare(`INSERT INTO findings(attempt,code,message,paths,obligations,severity,category)
-      VALUES(?,?,?,?,?,?,?)`).run(job.attempt, finding.id, finding.message, JSON.stringify(finding.paths),
-      JSON.stringify(finding.obligations), finding.severity ?? null, finding.category ?? null);
-    db.prepare('INSERT INTO repairs VALUES(?,?)').run(job.work, inserted.lastInsertRowid);
+  recordFindings(db, job, issues, aliases);
+}
+
+export function recordFindings(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
+  for (const [index, finding] of issues.entries()) {
+    const inserted = db.prepare(`INSERT INTO findings(attempt,code,message,paths,obligations,severity,category,evidence,test)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(job.attempt, finding.id, finding.message, JSON.stringify(finding.paths),
+      JSON.stringify(finding.obligations), finding.severity ?? null, finding.category ?? null,
+      JSON.stringify(finding.evidence) ?? null, JSON.stringify(finding.test) ?? null);
+    db.prepare(`INSERT INTO repairs SELECT ?,?,coalesce(?,'finding-'||(count(*)+1)) FROM repairs WHERE work=?`)
+      .run(job.work, inserted.lastInsertRowid, aliases?.[index] ?? null, job.work);
   }
 }
 
@@ -83,6 +91,14 @@ export function active(db: DatabaseSync, job: Job) {
 
 export function protectedPaths(db: DatabaseSync, work: string) {
   return db.prepare('SELECT path FROM protected_paths WHERE work=?').all(work).map(row => z.string().parse(row.path));
+}
+
+export function protectedTests(db: DatabaseSync, job: Job) {
+  const tests = db.prepare(`SELECT DISTINCT f.test FROM repairs r JOIN findings f ON f.id=r.finding
+    JOIN protected_paths p ON p.work=r.work AND p.path=f.test->>'path'
+    WHERE r.work=? OR r.work IN (SELECT work FROM current)
+    ORDER BY f.test`).all(job.work);
+  return tests.map(row => testIdentity.parse(parsed(row.test)));
 }
 
 export function priorCandidate(db: DatabaseSync, work: string) {
@@ -95,11 +111,8 @@ export function priorCandidate(db: DatabaseSync, work: string) {
 }
 
 export function grant(db: DatabaseSync, assignment: number, id: string, paths: string[], reason: string, approved: boolean) {
-  const link = db.prepare(`SELECT r.finding id FROM package_findings p JOIN repairs r ON p.finding=r.finding
-    JOIN assignments s ON s.id=p.assignment JOIN attempts a ON a.id=s.attempt AND a.work=r.work
-    JOIN work w ON w.id=a.work JOIN findings f ON f.id=r.finding
-    WHERE p.assignment=? AND CASE WHEN w.policy='progress' THEN f.code ELSE 'finding-'||(SELECT count(*) FROM repairs x
-      WHERE x.work=r.work AND x.finding<=r.finding) END=?`).get(assignment, id);
+  const link = db.prepare(`SELECT r.finding id FROM package_findings p JOIN repairs r USING(finding)
+    WHERE p.assignment=? AND r.alias=?`).get(assignment, id);
   if (!link) throw new Error(`Unassigned scope request: ${id}`);
   db.prepare('INSERT INTO repair_scopes VALUES(?,?,?,?,?)')
     .run(assignment, z.number().parse(link.id), JSON.stringify(paths), reason, Number(approved));
@@ -161,11 +174,20 @@ export function contributions(db: DatabaseSync, attempt: number) {
   return db.prepare(`SELECT p.assignment,b.oid AS "commit",b.tree,o.oid authored,o.tree edited,f.finding
     FROM repair_inputs i JOIN repair_packages p USING(assignment) JOIN package_findings f USING(assignment)
     JOIN objects b ON p.base=b.oid JOIN objects o ON p.authored=o.oid
-    WHERE i.attempt=? AND p.outcome='edited' AND NOT EXISTS(SELECT 1 FROM repair_exclusions e
+    LEFT JOIN repair_recurrences r ON r.assignment=p.assignment AND r.finding=f.finding
+    WHERE i.attempt=? AND r.finding IS NULL AND p.outcome='edited' AND NOT EXISTS(SELECT 1 FROM repair_exclusions e
       WHERE e.attempt=i.attempt AND e.assignment=i.assignment) ORDER BY p.assignment`).all(attempt).map(row => ({
     assignment: z.number().parse(row.assignment), base: rev.parse(row), key: z.number().parse(row.finding),
     edited: rev.parse({ commit: row.authored, tree: row.edited }),
   }));
+}
+
+export function reopenAssertions(db: DatabaseSync, attempt: number, failures: Gate[]) {
+  const tests = failures.flatMap(gate => gate.failedTests ?? []);
+  return db.prepare(`INSERT OR IGNORE INTO repair_recurrences SELECT i.assignment,p.finding FROM repair_inputs i
+    JOIN package_findings p USING(assignment) JOIN findings f ON f.id=p.finding JOIN json_each(?) t
+    ON f.test->>'path'=t.value->>'path' AND f.test->>'name'=t.value->>'name' WHERE i.attempt=?`)
+    .run(JSON.stringify(tests), attempt).changes > 0;
 }
 
 export function startProbe(db: DatabaseSync, attempt: number, kind: string, subject: Revision, profile: string) {
@@ -230,18 +252,17 @@ export function assertRepairs(db: DatabaseSync, attempt: number, verification: n
     assignment.scope.some(path => !checked.has(path)) || measured.some(row => !checked.has(String(row.path)))) {
     throw new Error('Incomplete confirmation coverage');
   }
-  const causes = db.prepare(`SELECT r.finding,c.path FROM attempts a JOIN repairs r ON r.work=a.work
+  const causes = db.prepare(`SELECT r.alias,c.path FROM attempts a JOIN repairs r ON r.work=a.work
     LEFT JOIN repair_causes c ON c.attempt=a.id AND c.finding=r.finding AND EXISTS(
       SELECT 1 FROM audit_files f WHERE f.verification=? AND f.path=c.path AND f.entry IS c.postimage)
       AND EXISTS(SELECT 1 FROM repair_packages p JOIN assignments s ON s.id=p.assignment JOIN attempts j ON j.id=s.attempt
         WHERE p.assignment=c.assignment AND p.outcome='edited' AND j.work=a.work AND s.role='resolver')
     WHERE a.id=? ORDER BY r.finding`).all(verification, attempt);
-  const keys = new Set(causes.map(c => c.finding));
-  if (keys.size !== verdict.confirmed?.length || keys.size !== assignment.findings.length) throw new Error('Incorrect confirmation set');
-  for (const [index, key] of [...keys].entries()) {
-    const id = `finding-${index + 1}`;
+  const aliases = new Set(causes.map(c => String(c.alias)));
+  if (aliases.size !== verdict.confirmed?.length || aliases.size !== assignment.findings.length) throw new Error('Incorrect confirmation set');
+  for (const id of aliases) {
     if (!assignment.findings.some(f => f.id === id) || !verdict.confirmed.includes(id) || !verdict.citations?.some(c => c.id === id &&
-      verdict.checkedFiles?.includes(c.path) && causes.some(p => p.finding === key && p.path === c.path))) {
+      verdict.checkedFiles?.includes(c.path) && causes.some(p => p.alias === id && p.path === c.path))) {
       throw new Error(`Missing causal confirmation for ${id}`);
     }
   }

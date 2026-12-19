@@ -1,43 +1,32 @@
-import { FlowExecutionError, loop, step, type PriorityWorkerPool } from '@cadre-dev/framework/flow';
-import { issue, type Assignment, type Dispatch, type Gate, type Issue, type Plan, type Result, type Revision,
-  type Role, type Source, type Unit, type Verification, type Verify } from '../contracts.ts';
+import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
+import { exactMembers, inScope, issue, ResponseCorrection, type Gate, type Issue, type Plan, type RepairFinding, type Result, type Revision,
+  type Role, type Unit, type Verification, type Verify } from '../contracts.ts';
+import { overlap } from '../knowledge/plan.ts';
+import { isTestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/scaffold.ts';
-import { immutable, verificationProfile, type Spec } from '../spec.ts';
+import { verificationProfile } from '../spec.ts';
 import { accept, type Effects } from '../state/accept.ts';
-import { accepted, assign, assignmentBinding, begin, fail, feedback, frozen, object, packageEnd, packageStart, recordCandidate, unresolved,
+import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
+import { accepted, begin, fail, frozen, lastFailure, object, packageEnd, recordCandidate, retainReproducer, unresolved,
   verifyEnd, verifyStart, type Attempt, type Decision, type Work } from '../state/facts.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
-import { recordRequest } from '../state/unit-work.ts';
 import { unitAssessment } from '../verification/index.ts';
 import type { Git } from '../workspace/index.ts';
+import type { Brief } from './brief.ts';
 import { runGraph } from './graph.ts';
+import { invoke, type InvocationServices } from './invocation.ts';
 import { requirements } from './policy.ts';
 import * as repairs from './repair-state.ts';
 
 export { runGraph };
-export interface Services {
-  readonly git: Git;
-  readonly writer: Writer;
-  readonly spec: Spec;
-  readonly dispatch: Dispatch;
+export interface Services extends InvocationServices {
   readonly verify: Verify;
-  readonly source: Source;
   readonly baseline?: string;
-  readonly pool: PriorityWorkerPool;
 }
 
-interface Brief {
-  readonly architecture: string;
-  readonly instructions: string;
-  readonly sources: readonly string[];
-  readonly obligations: readonly string[];
-  readonly job?: string;
-  readonly ranges?: Assignment['ranges'];
-  readonly evidence?: string;
-  readonly priority?: number;
-}
 export interface Change extends Work, Brief {
   base: Decision;
+  design: Plan;
   role?: Role;
   author?: (cwd: string, signal: AbortSignal) => Promise<void>;
   authoredPaths?: readonly string[];
@@ -47,8 +36,8 @@ export interface Change extends Work, Brief {
   wiring?: Record<string, string>;
   certify?: readonly Unit[];
   protectedPaths?: readonly string[];
-  findings?: readonly Issue[];
-  onAudit?: (candidate: Revision, signal: AbortSignal, gates: Gate[], job: Attempt) => Promise<void | readonly Issue[]>;
+  findings?: readonly RepairFinding[];
+  onAudit?: (candidate: Revision, signal: AbortSignal, gates: Gate[], job: Attempt) => Promise<void | readonly RepairFinding[]>;
   convergence?: boolean;
   stop?: () => boolean;
 }
@@ -63,48 +52,15 @@ interface Candidate {
 interface Verified extends Candidate { checks: Gate[] }
 class RejectedEdit extends Error {}
 
-export function seedFindings(writer: Writer, job: Attempt, findings: readonly Issue[]) {
-  write(writer, db => repairs.seed(db, job, findings));
-}
-
-export async function invoke(s: Services, job: Attempt, brief: Brief, role: Role, target: Revision,
-  cwd: string, signal: AbortSignal, scope: readonly string[], findings: readonly Issue[] = []) {
-  signal.throwIfAborted();
-  const assignment: Assignment = immutable({
-    role, job: brief.job ?? role, ranges: brief.ranges, evidence: brief.evidence,
-    ...assignmentBinding(s.writer.db, job, target.tree), attempt: job.number, source: s.source.fingerprint,
-    target: target.tree, scope, obligations: brief.obligations, architecture: brief.architecture, contract: 'aamf/1',
-    instructions: brief.instructions, context: brief.sources.length
-      ? await s.source.context(brief.sources, brief.ranges) : s.source.overview,
-    findings: structuredClone(findings),
-  });
-  const receipt = assign(s.writer, job, assignment, s.spec.agents.tokenBudget);
-  if (role === 'resolver') packageStart(s.writer, job, receipt.id, target, findings);
-  const response = await s.pool.run(brief.priority ?? 0, () =>
-    s.dispatch(assignment, { cwd, sourceRoot: s.source.root, signal }, receipt.accounting), signal);
-  signal.throwIfAborted();
-  const output = receipt.complete(response);
-  if (output.apiChangeRequest) {
-    if (job.stage !== 3) throw new Error('API evolution outside unit migration');
-    recordRequest(s.writer, job, output.apiChangeRequest);
-  }
-  return { id: receipt.id, output };
-}
-
-function contains(root: string, file: string) {
-  return root === '.' || root === file || file.startsWith(`${root}/`);
-}
-
-function exact(expected: readonly string[], actual: readonly string[] | undefined) {
-  return actual && expected.length === actual.length && new Set(actual).size === expected.length &&
-    expected.every(name => actual.includes(name));
+export function seedFindings(writer: Writer, job: Attempt, findings: readonly RepairFinding[], aliases?: readonly string[]) {
+  write(writer, db => repairs.seed(db, job, findings, aliases));
 }
 
 export function packages(findings: readonly Issue[], scope: readonly string[]) {
   const groups: repairs.Package[] = [];
   for (const input of findings) {
     const finding = issue.parse(input);
-    if (finding.paths.some(path => !scope.some(root => contains(root, path)))) {
+    if (finding.paths.some(path => !inScope(scope, path))) {
       throw new Error(`Unauthorized repair scope: ${finding.id}`);
     }
     const group = { paths: [...new Set(finding.paths)], findings: [finding] };
@@ -112,7 +68,7 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
     let position = groups.length;
     for (let i = groups.length - 1; i >= 0; i--) {
       const other = groups[i];
-      if (group.paths.some(a => other.paths.some(b => contains(a, b) || contains(b, a)))) {
+      if (group.paths.some(path => other.paths.some(root => overlap(path, root)))) {
         groups.splice(i, 1);
         position = i;
         group.paths = [...new Set([...other.paths, ...group.paths])];
@@ -124,13 +80,17 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
   return groups;
 }
 
-async function gates(s: Services, change: Change, subject: Revision, cwd: string, scope: Verification['scope'],
-  signal: AbortSignal, unit?: Unit) {
+interface GateRequest extends Pick<Verification, 'cwd' | 'scope' | 'signal' | 'unit' | 'tree'> {
+  job: Attempt;
+}
+
+async function gates(s: Services, change: Change, { job, tree, cwd, scope, signal, unit }: GateRequest) {
   const binding = change.plan && (scope === 'workspace' || scope === 'cold') ? frozen(s.writer.db) : undefined;
   if (binding && binding.id !== change.plan) throw new Error('Verification plan changed');
+  const requiredTests = job.stage === 5 ? repairs.protectedTests(s.writer.db, job) : undefined;
   const checks = await s.pool.run(change.priority ?? 0, () =>
     s.verify({ scope, unit, units: binding?.plan.units, cwd, signal, stage: change.stage, sourceRoot: s.source.root, baseline: s.baseline,
-      tree: subject.tree, profile: verificationProfile(s.spec) }), signal);
+      tree, requiredTests, profile: verificationProfile(s.spec) }), signal);
   signal.throwIfAborted();
   if (!checks.length) throw new Error(`No ${scope} evidence`);
   return checks;
@@ -142,53 +102,106 @@ async function probe(s: Services, job: Attempt, change: Change, subject: Revisio
     object(db, subject);
     return repairs.startProbe(db, job.attempt, kind, subject, verificationProfile(s.spec));
   });
-  const checks = await s.git.checkout(subject, cwd => gates(s, change, subject, cwd, 'workspace', signal));
+  const checks = await s.git.checkout(subject, cwd => gates(s, change, { job, tree: subject.tree, cwd, scope: 'workspace', signal }));
   write(s.writer, db => repairs.endProbe(db, id, checks));
   return checks.filter(g => !g.passed);
 }
 
-async function author(s: Services, job: Attempt, change: Change, role: Role, base: Revision, paths: readonly string[],
-  findings: readonly Issue[], signal: AbortSignal): Promise<repairs.Contribution> {
-  return s.git.checkout(base, async cwd => {
-    const { id, output } = await invoke(s, job, change, role, base, cwd, signal, paths, findings);
-    if (output.scopeRequests?.length) {
-      if (role !== 'resolver') throw new RejectedEdit('Scope requests require a repair assignment');
-      write(s.writer, db => {
-        for (const request of output.scopeRequests ?? []) {
-          const approved = request.paths.every(file => file !== '.' && change.scope.some(root => contains(root, file))
-            && !change.protectedPaths?.includes(file) && !Object.hasOwn(change.wiring ?? {}, file));
-          repairs.grant(db, id, request.id, request.paths, request.reason, approved);
-        }
-      });
-      throw new RejectedEdit(`Scope requested: ${output.summary}`);
+interface EditRequest {
+  job: Attempt;
+  change: Change;
+  role: Role;
+  base: Revision;
+  paths: readonly string[];
+  findings: readonly Issue[];
+  signal: AbortSignal;
+}
+
+function ownsProductionPath(s: Services, plan: Plan, finding: Issue, path: string) {
+  if (isTestPath(s.spec, path)) return false;
+  return plan.units.some(unit => unit.tasks.some(task =>
+    inScope(task.paths, path) && task.obligations.some(id => finding.obligations.includes(id))));
+}
+
+function evaluateScopeRequests(s: Services, { job, change, role, findings }: EditRequest, assignment: number, output: Result) {
+  if (role !== 'resolver') throw new RejectedEdit('Scope requests require a repair assignment');
+  const protectedFiles = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
+  write(s.writer, db => {
+    for (const request of output.scopeRequests ?? []) {
+      const finding = findings.find(finding => finding.id === request.id);
+      const approved = !!finding && request.paths.every(file => file !== '.' && inScope(change.scope, file)
+        && (!finding.test || ownsProductionPath(s, change.design, finding, file))
+        && !protectedFiles.some(path => overlap(path, file)) && !Object.hasOwn(change.wiring ?? {}, file));
+      repairs.grant(db, assignment, request.id, request.paths, request.reason, approved);
     }
+  });
+  throw new RejectedEdit(`Scope requested: ${output.summary}`);
+}
+
+function reproducedFindings(s: Services, edit: { revision: Revision; protectedPaths: string[] }, findings: Issue[], failures: Gate[]): RepairFinding[] {
+  const { revision, protectedPaths: changed } = edit;
+  const [test] = failures;
+  const observed = test?.failedTests ?? [];
+  const reported = findings.flatMap(finding => finding.test ? [hash(finding.test)] : []);
+  if (failures.length !== 1 || !observed.length ||
+      reported.length !== findings.length || !exactMembers(observed.map(identity => hash(identity)), reported) ||
+      observed.some(identity => !changed.includes(identity.path))) {
+    throw new RejectedEdit('End-to-end failure not independently reproduced');
+  }
+  const evidence = { tests: observed, subject: revision.tree, gate: test.name, exitCode: test.exitCode, diagnostics: test.diagnostics };
+  const { plan } = frozen(s.writer.db);
+  return findings.map((finding, index) => {
+    const authorized = finding.paths.every(path => ownsProductionPath(s, plan, finding, path) && !changed.some(file => overlap(path, file)));
+    if (!authorized) throw new RejectedEdit('Invalid repair grant for protected end-to-end reproducer');
+    return { ...finding, id: `test-${reported[index]}`, evidence };
+  });
+}
+
+type Authored = { kind: 'edit'; contribution: repairs.Contribution } | { kind: 'reproducer' };
+
+function validateEdits(s: Services, { change, role, paths, findings }: EditRequest, output: Result, changed: string[]) {
+  if (!exactMembers(changed, output.outputFiles ?? [])) throw new RejectedEdit('Declared outputFiles differ from the actual edit');
+  if (['e2e-tester', 'doc-writer'].includes(role) && changed.some(file => !paths.includes(file))) {
+    throw new RejectedEdit('Finalization edit outside the assigned files');
+  }
+  if (changed.some(file => Object.hasOwn(change.wiring ?? {}, file))) throw new RejectedEdit('Edit to temporary wiring');
+  if (findings.some(finding => finding.test) && changed.some(file => isTestPath(s.spec, file))) {
+    throw new RejectedEdit('End-to-end repair must edit production files only');
+  }
+  if (changed.length && findings.some(finding => !changed.some(file => inScope(finding.paths, file)))) {
+    throw new RejectedEdit('Missing causal edit for assigned finding');
+  }
+}
+
+async function author(s: Services, request: EditRequest): Promise<Authored> {
+  const { job, change, role, base, paths, findings, signal } = request;
+  return s.git.checkout(base, async cwd => {
+    const { id, output } = await invoke(s, { job, brief: change, role, target: base, cwd, signal, scope: paths, findings });
+    if (output.scopeRequests?.length) evaluateScopeRequests(s, request, id, output);
     const reproducer = role === 'e2e-tester' && output.status === 'failed' && output.findings.length > 0;
     if (!reproducer && (output.status !== 'pass' || output.findings.length)) throw new RejectedEdit(`Edit rejected: ${output.summary}`);
     const edited = await s.git.snapshot(cwd, base, paths, change.name);
     const changed = await s.git.changed(base, edited);
-    if (!exact(changed, output.outputFiles)) throw new RejectedEdit('Declared outputFiles differ from the actual edit');
-    if ((role === 'e2e-tester' || role === 'doc-writer') && changed.some(file => !paths.includes(file))) {
-      throw new RejectedEdit('Finalization edit outside the assigned files');
-    }
-    if (changed.some(file => Object.hasOwn(change.wiring ?? {}, file))) throw new RejectedEdit('Edit to temporary wiring');
+    validateEdits(s, request, output, changed);
     if (reproducer) {
       if (!changed.length) throw new RejectedEdit('Missing end-to-end reproducer');
       const failures = await probe(s, job, change, edited, 'reproduction', signal);
-      const observed = failures.flatMap(f => f.findings ?? []);
-      if (output.findings.some(f => !observed.some(other => other.id === f.id && other.category === f.category))) {
-        throw new RejectedEdit('End-to-end failure not independently reproduced');
-      }
+      const edit = { revision: edited, protectedPaths: changed };
+      retainReproducer(s.writer, job, edit, reproducedFindings(s, edit, output.findings, failures));
+      return { kind: 'reproducer' };
     }
     if (role === 'resolver') {
-      if (changed.length && findings.some(f => !changed.some(file => f.paths.some(root => contains(root, file))))) {
-        throw new RejectedEdit('Missing causal edit for assigned finding');
-      }
       await s.git.pin(edited);
       signal.throwIfAborted();
       packageEnd(s.writer, id, edited);
     }
-    return { assignment: id, revision: edited };
+    return { kind: 'edit', contribution: { assignment: id, revision: edited } };
   });
+}
+
+function observations(rows: ReturnType<typeof unresolved>) {
+  const evidence = new Set(rows.flatMap(row => row.evidence ? [row.evidence] : []));
+  return [...evidence].map(text => JSON.parse(text) as unknown);
 }
 
 async function compose(s: Services, change: Change, base: Revision, edits: repairs.Contribution[]) {
@@ -205,9 +218,20 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
     repairs.manifest(db, job, base, groups);
   });
   const edits = groups.map((_, i) => repairs.recovered(s.writer.db, job, i));
-  const nodes = groups.flatMap((item, i) => edits[i] ? [] : [step<Services>({
+  const pendingEvidence = unresolved(s.writer.db, job.work);
+  const prior = change.stage === 5 ? accepted(s.writer.db, 'skeleton') : change.base;
+  const protectedPaths = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
+  const nodes = groups.flatMap((group, i) => edits[i] ? [] : [step<Services>({
     id: `package-${i}`, run: async ctx => {
-      edits[i] = await author(s, job, { ...change, job: 'repair' }, 'resolver', base, item.paths, item.findings, ctx.signal);
+      const ids = new Set(group.findings.map(finding => finding.id));
+      const relevant = pendingEvidence.filter(row => ids.has(row.finding.id));
+      const patch = prior && await s.git.diff(prior, base, group.paths.includes('.') ? undefined : group.paths);
+      const evidence = { repair: JSON.stringify({ patch, observations: observations(relevant), protectedPaths }) };
+      const authored = await author(s, {
+        job, change: { ...change, job: 'repair', evidence }, role: 'resolver', base,
+        paths: group.paths, findings: group.findings, signal: ctx.signal,
+      });
+      if (authored.kind === 'edit') edits[i] = authored.contribution;
     },
   })]);
   await runGraph('repair', nodes, s, signal, true);
@@ -225,8 +249,8 @@ async function wire(s: Services, pure: Revision, wiring: Record<string, string>)
 }
 
 function pending(s: Services, job: Attempt) {
-  return unresolved(s.writer.db, job.work).map(({ key, finding }) =>
-    ({ key, finding: repairs.expanded(s.writer.db, key, finding) }));
+  return unresolved(s.writer.db, job.work).map(({ key, finding, evidence }) =>
+    ({ key, evidence, finding: repairs.expanded(s.writer.db, key, finding) }));
 }
 
 function entry(file?: { mode: string; blob: string } | null) {
@@ -248,7 +272,7 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
     for (const { path, before } of delta) {
       const id = `${key}:${path}`;
       // Later repairs may refine the same file. Require a surviving diff from this occurrence's first preimage.
-      if (result.has(id) || !finding.paths.some(root => contains(root, path))) continue;
+      if (result.has(id) || !inScope(finding.paths, path)) continue;
       result.set(id, { key, assignment, base, path, before: entry(before), after: entry(entries.get(path)) });
     }
   }
@@ -258,7 +282,6 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
 async function edit(s: Services, change: Change, signal: AbortSignal): Promise<Candidate | undefined> {
   const job = begin(s.writer, change);
   const { db } = s.writer;
-  const last = feedback(db, job.name, s.writer.generation, job.work);
   try {
     if (change.findings?.length) seedFindings(s.writer, job, change.findings);
     const prior = repairs.priorCandidate(db, job.work);
@@ -270,15 +293,14 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     const covered = prior ? await causes(s, job, prior.attempt, pure) : [];
     const needed = pending(s, job).filter(row => !covered.some(c => c.key === row.key)).map(row => row.finding);
     const protectedFiles = new Set([...(change.protectedPaths ?? []), ...repairs.protectedPaths(db, job.work)]);
-    const brief = { ...change, instructions: [change.instructions, last?.feedback].filter(Boolean).join('\n') };
     let edits: repairs.Contribution[] = [];
     if (needed.length) {
-      if (needed.some(f => f.paths.some(path => protectedFiles.has(path)))) {
+      if (needed.some(f => f.paths.some(path => [...protectedFiles].some(file => overlap(path, file))))) {
         throw new Error('Repair targets a protected end-to-end reproducer');
       }
-      edits = await repair(s, job, brief, pure, needed, signal);
+      edits = await repair(s, job, change, pure, needed, signal);
       if (edits.some(e => e.revision.tree === before.tree)) {
-        fail(s.writer, job, 'No edit', [], true);
+        fail(s.writer, job, 'No edit', [], 'no-edit');
         return;
       }
       pure = await compose(s, change, pure, edits);
@@ -288,9 +310,13 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         return s.git.snapshot(cwd, before, change.authoredPaths ?? change.scope, change.name);
       });
     } else if (!prior && change.role) {
-      pure = (await author(s, job, brief, change.role, pure, change.authoredPaths ?? change.scope, [], signal)).revision;
+      const authored = await author(s, {
+        job, change, role: change.role, base: pure, paths: change.authoredPaths ?? change.scope, findings: [], signal,
+      });
+      if (authored.kind === 'reproducer') return;
+      pure = authored.contribution.revision;
       if (pure.tree === before.tree && change.role === 'implementer') {
-        fail(s.writer, job, 'No edit', [], true);
+        fail(s.writer, job, 'No edit', [], 'no-edit');
         return;
       }
     }
@@ -341,6 +367,19 @@ function diagnostics(failed: Gate[]) {
   return failed.map(g => `${g.name}: ${g.diagnostics}`).join('\n');
 }
 
+function gateFindings(job: Attempt, failed: Gate[]): RepairFinding[] {
+  const findings: RepairFinding[] = failed.flatMap(gate => (gate.findings ?? []).map(finding => ({
+    ...finding, id: `gate-${hash([gate.name, finding.id])}`,
+    evidence: { gate: gate.name, exitCode: gate.exitCode, diagnostics: gate.diagnostics },
+  })));
+  // Diagnostics are not authority. Only a task's own frozen local scope permits an opaque local retry.
+  if (!findings.length && (job.policy === 'task' || job.policy === 'defer-audit') && job.scope.length && !job.scope.includes('.')) {
+    findings.push({ id: `local-${job.number}`, message: 'Local verification failed', paths: [...job.scope], obligations: [],
+      evidence: { diagnostics: diagnostics(failed) } });
+  }
+  return findings;
+}
+
 async function verify(s: Services, change: Change, candidate: Candidate, signal: AbortSignal) {
   const { job, pure, wired } = candidate;
   const kind = requirements(job.policy, pending(s, job).length > 0)?.scope;
@@ -350,32 +389,25 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     const reused = write(s.writer, db => repairs.reuse(db, job, [kind, ...certify.map(unit => `unit:${unit.id}`)]));
     if (reused) return { ...candidate, checks: reused };
   }
-  const evidence: Gate[] = [];
+  const completedChecks: Gate[] = [];
   async function check(cwd: string, name: string, scope: Verification['scope'], unit?: Unit) {
     const execution = verifyStart(s.writer, job, name, pure, wired, s.writer.profile, unit?.id);
-    const checks = await gates(s, change, wired, cwd, scope, signal, unit);
+    const checks = await gates(s, change, { job, tree: wired.tree, cwd, scope, signal, unit });
     const assessment = scope === 'unit' ? unitAssessment(s.spec, {
       scope, stage: job.stage, unit, baseline: s.baseline, tree: wired.tree, profile: s.writer.profile,
     }, checks).status : undefined;
     verifyEnd(s.writer, execution, checks, undefined, assessment);
     const failed = checks.filter(g => !g.passed);
-    if (!failed.length && assessment === 'blocked') throw new Error('Invalid unit evidence');
-    evidence.push(...checks);
-    if (!failed.length) return true;
-    if (job.policy === 'parity' && candidate.edits.length > 1 && failed.every(deterministic)) {
-      const rebuilt = await isolate(s, change, candidate, signal);
-      if (rebuilt) {
-        fail(s.writer, job, `Combined: ${diagnostics(failed)}\nRebuilt: ${diagnostics(rebuilt)}`);
-        return false;
-      }
+    completedChecks.push(...checks);
+    if (!failed.length) {
+      if (assessment === 'blocked') throw new Error('Invalid unit evidence');
+      return true;
     }
-    const findings = failed.flatMap(g => (g.findings ?? []).map(f => ({ ...f, id: `gate-${hash([g.name, f.id])}` })));
-    // Diagnostics are not authority. Only a task's own frozen local scope permits an opaque local retry.
-    if (!findings.length && (job.policy === 'task' || job.policy === 'defer-audit') &&
-        job.scope.length && !job.scope.includes('.')) {
-      findings.push({ id: `local-${job.number}`, message: diagnostics(failed), paths: [...job.scope], obligations: [] });
-    }
-    fail(s.writer, job, diagnostics(failed), findings);
+    const recurring = write(s.writer, db => repairs.reopenAssertions(db, job.attempt, failed));
+    const isolateBatch = !recurring && job.policy === 'parity' && candidate.edits.length > 1 && failed.every(deterministic);
+    const rebuilt = isolateBatch && await isolate(s, change, candidate, signal);
+    if (rebuilt) fail(s.writer, job, `Combined: ${diagnostics(failed)}\nRebuilt: ${diagnostics(rebuilt)}`);
+    else fail(s.writer, job, diagnostics(failed), gateFindings(job, failed));
     return false;
   }
   // Each verification clones its own sandbox, so one pristine checkout serves every scope.
@@ -384,22 +416,53 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     for (const unit of certify) {
       if (!await check(cwd, `unit:${unit.id}`, 'unit', unit)) return;
     }
-    return { ...candidate, checks: evidence };
+    return { ...candidate, checks: completedChecks };
   });
 }
 
-function checkAudit(output: Result, files: string[], obligations: readonly string[], causes: Record<string, string[]>) {
-  const ids = Object.keys(causes);
-  const citations = output.citations ?? [];
-  if (output.status !== 'pass' || output.findings.length) return `Rejected: ${output.summary}`;
-  if (!exact(files, output.checkedFiles)) return 'Missing or unexpected checked files';
-  if (!exact(obligations, output.witnessed)) return 'Missing or unexpected witnesses';
-  if (!exact(ids, output.confirmed ?? [])) return 'Unconfirmed or unassigned repairs';
-  if (citations.some(c => !files.includes(c.path) || (!obligations.includes(c.id) && !ids.includes(c.id)))) {
-    return 'Unassigned audit citation';
+type CausalEdit = repairs.Cause & { base: Revision };
+
+async function auditFiles(git: Git, change: Change, pure: Revision, causal: CausalEdit[]) {
+  const files = new Map<string, string | null>();
+  for (const [path, file] of await git.entries(pure)) {
+    if (inScope(change.scope, path)) files.set(path, entry(file));
   }
-  if (obligations.some(id => !citations.some(c => c.id === id))) return 'Missing obligation citation';
-  if (ids.some(id => !citations.some(c => c.id === id && causes[id].includes(c.path)))) return 'Missing causal citation';
+  for (const path of await git.changed(change.base, pure)) {
+    if (inScope(change.scope, path) && !files.has(path)) files.set(path, null);
+  }
+  for (const cause of causal) files.set(cause.path, cause.after);
+  return files;
+}
+
+async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit[],
+  remaining: ReturnType<typeof pending>, causalPaths: Record<string, string[]>) {
+  const findingIds = new Map(remaining.map(({ key, finding }) => [key, finding.id]));
+  const deltas = causal.map(({ key, base, path, before, after }) => ({
+    finding: findingIds.get(key), base: base.tree, path, before, after,
+  }));
+  const patches: string[] = [];
+  for (const [commit, group] of Map.groupBy(causal, cause => cause.base.commit)) {
+    const patch = await git.diff(group[0].base, pure, [...new Set(group.map(edit => edit.path))]);
+    if (!patch) throw new Error(`Missing causal patch from ${commit}`);
+    patches.push(patch);
+  }
+  return JSON.stringify({ causes: causalPaths, deltas, patches, observations: observations(remaining) });
+}
+
+function reuseIndependentAudit(s: Services, change: Change, candidate: Verified, execution: number, files: Map<string, string | null>) {
+  const { job, pure, wired, checks } = candidate;
+  if (requirements(job.policy, false)?.settle && bindShardAudit(s.writer, job, execution)) {
+    verifyEnd(s.writer, execution, [{ name: 'shard-audit', passed: true, diagnostics: '', durationMs: 0 }]);
+    return true;
+  }
+  const assignment = bindAuditProof(s.writer, job, execution, hash({
+    tree: pure.tree, actual: wired.tree, files: [...files], checks: gateFingerprint(checks),
+    unit: change.unit, selection: change.selection,
+    guidance: s.spec.guidance, policy: s.spec.policy, source: s.source.fingerprint,
+  }));
+  if (!assignment) return false;
+  verifyEnd(s.writer, execution, [{ name: 'audit', passed: true, diagnostics: '', durationMs: 0 }], assignment);
+  return true;
 }
 
 async function audit(s: Services, change: Change, candidate: Verified, signal: AbortSignal) {
@@ -407,9 +470,9 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
   const remaining = pending(s, job);
   if (!requirements(job.policy, remaining.length > 0)?.audit) return candidate;
   const causal = (await causes(s, job, job.attempt, pure)).sort((a, b) => a.key - b.key);
-  const paths = Object.fromEntries(remaining.map(({ key, finding }) =>
+  const causalPaths = Object.fromEntries(remaining.map(({ key, finding }) =>
     [finding.id, causal.filter(c => c.key === key).map(c => c.path)]));
-  if (Object.values(paths).some(list => !list.length)) {
+  if (Object.values(causalPaths).some(list => !list.length)) {
     fail(s.writer, job, 'Missing causal diff for pending confirmation');
     return;
   }
@@ -420,41 +483,42 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
     fail(s.writer, job, 'Outstanding shard findings', blockers.map(f => ({ ...f, id: `verdict-${f.id}` })));
     return;
   }
-  const files = new Map<string, string | null>();
-  const inScope = (file: string) => change.scope.some(root => contains(root, file));
-  for (const [path, item] of await s.git.entries(pure)) if (inScope(path)) files.set(path, entry(item));
-  for (const path of await s.git.changed(change.base, pure)) if (inScope(path) && !files.has(path)) files.set(path, null);
-  for (const cause of causal) files.set(cause.path, cause.after);
-  const checkedFiles = [...files.keys()].sort();
-  const deltas = causal.map(({ key, base, path, before, after }) => ({
-    finding: remaining.find(row => row.key === key)!.finding.id, base: base.tree, path, before, after,
-  }));
-  const patches: string[] = [];
-  for (const [commit, group] of Map.groupBy(causal, cause => cause.base.commit)) {
-    const patch = await s.git.diff(group[0].base, pure, [...new Set(group.map(c => c.path))]);
-    if (!patch) throw new Error(`Missing causal patch from ${commit}`);
-    patches.push(patch);
-  }
+  const files = await auditFiles(s.git, change, pure, causal);
   const execution = verifyStart(s.writer, job, 'audit', pure, pure);
   write(s.writer, db => repairs.recordCoverage(db, execution, files));
+  if (!remaining.length && reuseIndependentAudit(s, change, candidate, execution, files)) return candidate;
+  const brief: Brief = remaining.length
+    ? { ...change, job: 'confirmation', evidence: { causal: await confirmationEvidence(s.git, pure, causal, remaining, causalPaths) } }
+    : { ...change, job: 'audit' };
   const started = performance.now();
-  const { id, output } = await s.git.checkout(pure, async cwd => {
-    const response = await invoke(s, job, {
-      ...change, job: remaining.length ? 'confirmation' : 'audit',
-      evidence: JSON.stringify({ checkedFiles, causes: paths, deltas, patches, context: change.evidence }),
-    }, 'auditor', pure, cwd, signal, checkedFiles, remaining.map(row => row.finding));
-    const after = await s.git.snapshot(cwd, pure, [], 'check read-only audit');
-    if (after.tree !== pure.tree) throw new Error('Auditor modified subject');
-    return response;
-  });
-  const reason = checkAudit(output, checkedFiles, change.obligations, paths);
-  verifyEnd(s.writer, execution, [{ name: 'audit', passed: !reason, diagnostics: reason ?? output.summary,
-    durationMs: performance.now() - started }], id);
-  if (reason) {
-    fail(s.writer, job, reason, output.findings.map(f => ({ ...f, id: `audit-${f.id}` })));
-    return;
+  try {
+    const { id, output } = await s.git.checkout(pure, async cwd => {
+      const response = await invoke(s, {
+        job, brief, role: 'auditor', target: pure, cwd, signal, scope: [...files.keys()].sort(),
+        findings: remaining.map(row => row.finding),
+        validate(verdict) {
+          if (verdict.status === 'failed' || verdict.findings.length) return;
+          for (const [id, changed] of Object.entries(causalPaths)) {
+            if (!verdict.citations?.some(cite => cite.id === id && changed.includes(cite.path))) {
+              throw new ResponseCorrection('Missing causal citation');
+            }
+          }
+        },
+      });
+      const after = await s.git.snapshot(cwd, pure, [], 'check read-only audit');
+      if (after.tree !== pure.tree) throw new Error('Auditor modified subject');
+      return response;
+    });
+    const passed = output.status === 'pass' && !output.findings.length;
+    const diagnostics = passed ? output.summary : `Rejected: ${output.summary}`;
+    verifyEnd(s.writer, execution, [{ name: 'audit', passed, diagnostics, durationMs: performance.now() - started }], id);
+    if (passed) return candidate;
+    fail(s.writer, job, diagnostics, output.findings.map(finding => ({ ...finding, id: `audit-${finding.id}` })));
+  } catch (error) {
+    if (!(error instanceof ResponseCorrection)) throw error;
+    verifyEnd(s.writer, execution, [{ name: 'audit', passed: false, diagnostics: error.message, durationMs: performance.now() - started }]);
+    fail(s.writer, job, error.message);
   }
-  return candidate;
 }
 
 export async function decide(s: Services, change: Change, limit: number, signal: AbortSignal): Promise<Decision> {
@@ -492,14 +556,7 @@ export async function decide(s: Services, change: Change, limit: number, signal:
   if (!value) {
     const reason = exhausted() ?? 'attempt limit';
     write(s.writer, tx => repairs.exhausted(tx, session, change.name, generation, reason));
-    throw new Error(`${change.name} exhausted (${reason}): ${feedback(db, change.name, generation)?.feedback ?? 'no attempts'}`);
+    throw new Error(`${change.name} exhausted (${reason}): ${lastFailure(db, change.name, generation) ?? 'no attempts'}`);
   }
   return value;
-}
-
-export function charter(plan: Plan): Brief {
-  return {
-    architecture: plan.architecture, obligations: plan.obligations.map(o => o.id), sources: [],
-    instructions: JSON.stringify({ obligations: plan.obligations, contracts: plan.units.map(u => [u.id, u.contract]) }),
-  };
 }

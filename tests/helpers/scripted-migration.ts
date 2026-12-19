@@ -1,8 +1,8 @@
 import './migration.ts';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { onTestFinished } from 'vitest';
+import { expect, onTestFinished } from 'vitest';
 import { proposal, result, type Dispatch, type Issue, type Verify } from '../../src/contracts.ts';
 import { database, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
@@ -24,7 +24,7 @@ export async function fixture(rounds = 3, width = 3) {
   });
   await mkdir(spec.source.path);
   const plan = proposal.parse({
-    architecture: 'single library', finalization: { tests: ['app.test.js'], documentation: ['README.md'] },
+    architecture: 'single library', charter: 'Preserve fractions', finalization: { tests: ['app.test.js'], documentation: ['README.md'] },
     obligations: [{ id: 'behavior', description: 'same result' }],
     units: [{ id: 'lib', root: 'src', contract: 'same output', mode: 'serial', tasks: [
       { id: 'library', description: 'port library', sources: ['old.js'], paths: ['src/index.js'], obligations: ['behavior'] },
@@ -32,7 +32,7 @@ export async function fixture(rounds = 3, width = 3) {
   });
   const logs: string[] = [];
   const options = { workspace: false, regress: false, combined: false, failShard: false, opaque: false,
-    reproduce: false, replaceTest: false, noEdit: false, binary: false };
+    reproduce: false, wrongTest: false, noEdit: false, binary: false };
   const hooks: { resolver?: Dispatch; writer?: Dispatch; workspace?: Verify; shard?: Dispatch } = {};
   const dispatch: Dispatch = async (a, env, ledger) => {
     const answer = { status: 'pass', summary: 'done' };
@@ -65,7 +65,8 @@ export async function fixture(rounds = 3, width = 3) {
     await writeFile(join(env.cwd, file), options.binary && a.role === 'resolver' ? Buffer.from([0, 255]) : `${a.role}:${file}`);
     if (options.reproduce && a.role === 'e2e-tester') {
       return result.parse({ ...answer, status: 'failed', outputFiles: [file],
-        findings: [finding(options.replaceTest ? 'app.test.js' : 'production')] });
+        findings: [{ ...finding('fractions'), test: { path: file, name: 'fractional' },
+          paths: ['src/index.js'], obligations: ['behavior'] }] });
     }
     return result.parse({ ...answer, outputFiles: [file] });
   };
@@ -81,8 +82,12 @@ export async function fixture(rounds = 3, width = 3) {
     if (subject.stage === 5 && options.combined && has('left') && has('right')) {
       return [{ ...gate, passed: false, exitCode: 1 }];
     }
-    if (options.reproduce && has('app.test.js') && !has('production')) {
-      return [{ ...gate, passed: false, findings: [finding(options.replaceTest ? 'app.test.js' : 'production')] }];
+    if (options.reproduce && has('app.test.js')) {
+      if (!readFileSync(join(subject.cwd, 'src/index.js'), 'utf8').startsWith('resolver:')) {
+        return [{ ...gate, name: 'assertions', exitCode: 101, passed: false,
+          failedTests: [{ path: 'app.test.js', name: options.wrongTest ? 'different' : 'fractional' }] }];
+      }
+      expect(subject.requiredTests).toEqual([{ path: 'app.test.js', name: 'fractional' }]);
     }
     return [gate];
   };

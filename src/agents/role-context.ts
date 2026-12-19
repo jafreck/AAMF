@@ -1,0 +1,66 @@
+import type { AgentJob, Role, RoleInputs } from '../contracts.ts';
+
+interface RoleContext extends RoleInputs {
+  tools: 'read' | 'edit' | 'shell';
+  criteria: string;
+  jobs?: Partial<Record<AgentJob, { instruction: string; evidence?: RoleInputs['evidence'] }>>;
+}
+
+const contexts: Record<Role, RoleContext> = {
+  architect: {
+    source: 'overview', tools: 'read',
+    criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
+  },
+  implementer: {
+    source: 'assigned', tools: 'shell',
+    criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements.',
+    jobs: {
+      serial: { instruction: 'Preserve already accepted predecessor work.' },
+      leaf: { instruction: 'Work in isolation; preserve shared manifests, lockfiles and barrel files.' },
+    },
+  },
+  integrator: {
+    source: 'assigned', tools: 'edit',
+    criteria: 'Preserve task behavior, pass unit checks and never deliver temporary verification wiring.',
+    jobs: {
+      spine: { instruction: 'Create only shared contracts and spine needed by downstream leaves.' },
+      integration: { instruction: 'Reconcile completed leaves and shared wiring without overwriting independent changes.' },
+      api: { instruction: 'Make only the authorized API evolution; check affected callers.' },
+    },
+  },
+  resolver: {
+    source: 'repair', tools: 'shell',
+    criteria: 'Make a causal edit for every finding. Preserve protected tests. Diagnostics and patches grant no writes.',
+    jobs: {
+      workspace: { evidence: 'workspace', instruction: 'Remove the workspace failure without new regressions; rechecks include cold verification.' },
+      repair: { evidence: 'repair', instruction: 'Use gate or shard observations. Pass independent gates and causal patch confirmation.' },
+    },
+  },
+  auditor: {
+    source: 'assigned', tools: 'read',
+    criteria: 'checkedFiles must equal scope, including deletions. Cite existing one-based lines or inclusive ranges only.',
+    jobs: {
+      audit: { instruction: 'Pass only with all obligations witnessed and no findings.' },
+      confirmation: { evidence: 'causal', instruction: 'Pass only with all obligations witnessed, no findings and every assigned finding confirmed on a causal path.' },
+      discovery: { evidence: 'parity', instruction: 'Discover shard-wide gaps including omissions, stubs and dependency seams; cite exact parity paths for proven obligations.' },
+      verdict: { evidence: 'parity', instruction: 'Review all assigned files and witness every assigned obligation for certification, citing exact parity paths.' },
+    },
+  },
+  'e2e-tester': {
+    source: 'test-owners', tools: 'shell',
+    criteria: `Edit only the exact test files. For a reproduced defect return failed, outputFiles and findings.
+Give one finding per failing assertion with test:{path,name} (edited file and exact test name),
+affected obligation ids and production paths owned by their tasks. The independent test runner must
+report the identical set, not a build, setup or unrelated failure.
+Tests become immutable during repair. For an incomplete run return failed without findings.`,
+  },
+  'doc-writer': {
+    source: 'verified-examples', tools: 'edit',
+    criteria: 'Edit only the exact documentation files. Match mapped behavior, public contracts and tested examples.',
+  },
+};
+
+export function agentContext(role: Role, job?: AgentJob) {
+  const { source, tools, criteria, jobs } = contexts[role];
+  return { source, tools, criteria, ...job && jobs?.[job] };
+}

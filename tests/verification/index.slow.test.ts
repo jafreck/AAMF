@@ -25,6 +25,46 @@ B' && test ! -e dist && mkdir dist && touch dist/cache`;
   expect(await readdir(join(spec.pipeline.stateDir, 'verification'))).toEqual([]);
 });
 
+it('binds test identities only to complete failing reports, not malformed reports or setup errors', async () => {
+  const { spec, verify, put } = await fixture();
+  await put('index.test.js', 'throw Error("setup failed");');
+  const setup = (await verify()).at(-1);
+  expect(setup?.passed).toBe(false);
+  expect(setup?.failedTests).toBeUndefined();
+  const failedTests = [{ path: 'index.test.js', name: 'preserves fractions' }];
+  await put('index.test.js', `import { describe, it } from 'node:test'; import { strictEqual } from 'node:assert';
+    describe('arithmetic', () => it('preserves fractions', () => strictEqual(0, 0.5)));`);
+  expect((await verify()).at(-1)).toMatchObject({ passed: false, exitCode: 1, failedTests });
+  spec.target.commands.testRunner = 'json';
+  const run = async (failed: number) => {
+    const report = { total: 1, passed: 0, skipped: 0, failed, failedTests };
+    spec.target.commands.test = `echo '${JSON.stringify(report)}'; exit 101`;
+    return (await verify()).at(-1);
+  };
+  expect(await run(1)).toMatchObject({ passed: false, exitCode: 101, failedTests });
+  const invalid = await run(2);
+  expect(invalid?.passed).toBe(false);
+  expect(invalid?.failedTests).toBeUndefined();
+});
+
+it('requires the protected assertion itself to pass, not just an unrelated test', async () => {
+  const { verify, put, spec } = await fixture();
+  const requiredTests = [{ path: 'index.test.js', name: 'fractions' }];
+  const check = async (skip: boolean) => {
+    await put('index.test.js', `import { test } from 'node:test';
+      test('unrelated', () => {}); test('fractions', { skip: ${skip} }, () => {});`);
+    return (await verify('cold', { requiredTests })).at(-1);
+  };
+  expect(await check(true)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('fractions') });
+  expect(await check(false)).toMatchObject({ passed: true });
+  spec.target.commands.testRunner = 'json';
+  const counts = { total: 1, passed: 1, skipped: 0, failed: 0 };
+  spec.target.commands.test = `echo '${JSON.stringify(counts)}'`;
+  expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(false);
+  spec.target.commands.test = `echo '${JSON.stringify({ ...counts, passedTests: requiredTests })}'`;
+  expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(true);
+});
+
 it('uses custom packs, manifest package selectors, explicit unit boundaries and unit oracle slices', async () => {
   const { spec, put, verify, env } = await fixture();
   spec.languages.javascript = {

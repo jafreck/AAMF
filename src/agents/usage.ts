@@ -21,6 +21,13 @@ export function simulated(usage: Usage): Receipt {
   };
 }
 
+function unpriced(tokens: { cachedInput?: number; cacheWriteInput?: number }, model: string, overrides: NonNullable<Receipt['pricing']>) {
+  if (!Object.hasOwn(overrides, model)) return true;
+  const price = overrides[model];
+  return (tokens.cachedInput === undefined && (price.cacheRead ?? price.input) !== price.input) ||
+    (tokens.cacheWriteInput === undefined && (price.cacheWrite ?? price.input) !== price.input);
+}
+
 export function measured(response: AgentResult, overrides: Spec['agents']['costOverrides']): Receipt {
   const usage: Receipt = { durationMs: response.duration, queueMs: response.queueDelayMs ?? 0, coverage: 'unknown' };
   const tokens = response.tokenUsage;
@@ -45,11 +52,10 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
       let total = 0;
       const prices: NonNullable<typeof overrides> = {};
       for (const [model, row] of Object.entries(tokens.byModel ?? { [tokens.model]: tokens })) {
-        if (!Object.hasOwn(overrides, model)) { total = NaN; break; }
+        if (unpriced(row, model, overrides)) { total = NaN; break; }
         const price = overrides[model];
         prices[model] = price;
-        const read = row.cachedInput ?? 0;
-        const write = row.cacheWriteInput ?? 0;
+        const { cachedInput: read = 0, cacheWriteInput: write = 0 } = row;
         total += (row.input - read - write) * price.input + row.output * price.output
           + read * (price.cacheRead ?? price.input) + write * (price.cacheWrite ?? price.input);
       }

@@ -2,9 +2,8 @@ import { lstatSync } from 'node:fs';
 import { mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { path, type Environment } from '../contracts.ts';
+import { inScope as authorized, path, type Environment } from '../contracts.ts';
 import type { Spec } from '../spec.ts';
-import { contains as authorized } from './roles.ts';
 
 const count = z.int().nonnegative().optional();
 const fixture = z.strictObject({
