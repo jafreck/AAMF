@@ -1,6 +1,8 @@
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { constants } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
+import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Environment, Verification } from '../contracts.ts';
 import { cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
 import type { Spec } from '../spec.ts';
@@ -23,6 +25,22 @@ export interface Job {
 
 type Lease = Environment & Partial<Pick<Verification, 'scope' | 'tree'>>;
 
+// Clone the largest subtrees that contain no excluded path, so copy-on-write filesystems
+// share candidate data instead of duplicating it.
+async function clone(src: string, dest: string, exclude: readonly string[], signal: AbortSignal) {
+  for (const entry of await readdir(src, { withFileTypes: true })) {
+    signal.throwIfAborted();
+    const from = join(src, entry.name);
+    const to = join(dest, entry.name);
+    if (exclude.includes(from)) continue;
+    if (!entry.isDirectory()) await copyFile(from, to, constants.COPYFILE_FICLONE);
+    else if (exclude.some(path => path.startsWith(from + sep))) {
+      await mkdir(to);
+      await clone(from, to, exclude, signal);
+    } else if (!await cloneDirCow(from, to, { fallbackToCopy: true })) throw new Error(`Cannot copy ${from}`);
+  }
+}
+
 export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
   env.signal.throwIfAborted();
   const state = resolve(spec.pipeline.stateDir);
@@ -37,12 +55,8 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     // Stop Node package-scope lookup before it reaches unrelated host manifests.
     await writeFile(join(root, 'package.json'), '{}');
     const paths = await files(env.cwd, state);
-    for (const path of paths) {
-      env.signal.throwIfAborted();
-      const dest = join(cwd, path);
-      await mkdir(dirname(dest), { recursive: true });
-      await copyFile(join(env.cwd, path), dest);
-    }
+    await clone(resolve(env.cwd), cwd, [join(resolve(env.cwd), '.git'), state], env.signal);
+    if ((await files(cwd)).join('\0') !== paths.join('\0')) throw new Error('Verification copy mismatch');
     const pack = language(spec, spec.target.language);
     const algorithm = env.tree?.length === 64 ? 'sha256' : 'sha1';
     let expected = await snapshot(cwd, paths, algorithm);

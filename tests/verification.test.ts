@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { result, unit, type Dispatch, type Verification } from '../src/contracts.ts';
@@ -213,6 +213,19 @@ it('round-trips binary baselines, checks both mutation controls, and rejects acc
   spec.oracle.captureCommand = 'true';
   await expect(captureBaseline(spec, env)).rejects.toThrow();
 }, 20_000);
+
+it('clones candidates without Git metadata or nested run state and preserves modes', async () => {
+  const { spec, env, put, verify } = await fixture();
+  await put('.git/HEAD', 'ref: refs/heads/main');
+  await put('nested/keep.js', 'export {};');
+  await put('nested/bin/run', '#!/bin/sh');
+  await chmod(join(env.cwd, 'nested/bin/run'), 0o755);
+  spec.pipeline.stateDir = join(env.cwd, 'nested/state');
+  await put('nested/state/leak', 'private');
+  spec.target.commands.build = 'test ! -e .git && test ! -e nested/state && test -f nested/keep.js && test -x nested/bin/run';
+  expect((await verify('scaffold')).at(-1)).toMatchObject({ name: 'scaffold-build', passed: true });
+  expect(await readdir(join(env.cwd, 'nested/state/verification'))).toEqual([]);
+});
 
 it('rejects edits, timeouts, and cancellation and leaves the candidate intact', async () => {
   const { spec, env, verify, controller } = await fixture();
