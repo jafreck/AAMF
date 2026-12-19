@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { assignedIssue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
+import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
 import * as sql from '../state/sql.generated.ts';
 
 type Job = { attempt: number; work: string };
@@ -9,7 +9,7 @@ const strings = z.array(z.string());
 const parsed = (value: unknown) => JSON.parse(z.string().parse(value)) as unknown;
 
 export function seed(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
-  const definition = JSON.stringify(issues.map(({ evidence, ...finding }) => ({ ...assignedIssue.parse(finding), evidence })));
+  const definition = JSON.stringify(issues.map(({ evidence, ...finding }) => ({ ...issue.parse(finding), evidence })));
   const prior = db.prepare('SELECT definition FROM repair_seeds WHERE work=?').get(job.work);
   if (prior) {
     if (prior.definition !== definition) throw new Error('Changed repair manifest');
@@ -183,7 +183,7 @@ export function assertRepairs(db: DatabaseSync, attempt: number, verification: n
       AND json_extract(s.input,'$.job')='confirmation'`).get(verification, attempt);
   if (!row) throw new Error('Missing independent confirmation');
   const verdict = result.parse(parsed(row.result));
-  const assignment = z.object({ scope: strings, findings: z.array(assignedIssue) }).parse(parsed(row.input));
+  const assignment = z.object({ scope: strings, findings: z.array(issue) }).parse(parsed(row.input));
   const checked = new Set(verdict.checkedFiles);
   const measured = db.prepare('SELECT path FROM audit_files WHERE verification=?').all(verification);
   if (verdict.status !== 'pass' || verdict.findings.length || checked.size !== verdict.checkedFiles?.length ||

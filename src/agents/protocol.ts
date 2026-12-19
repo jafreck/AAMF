@@ -1,9 +1,9 @@
 import { z } from 'zod';
-import { blockingFinding, citation, exactMembers, id, inScope, issue, path, proposal, ResponseCorrection, result, testIdentity,
+import { blockingFinding, citation, exactMembers, id, inScope, path, proposal, reportedIssue, ResponseCorrection, result, testIdentity,
   type Assignment, type CheckedDispatch, type CheckedResult, type Dispatch, type Issue, type Result } from '../contracts.ts';
 
 const base = result.pick({ status: true, summary: true }).extend({
-  findings: z.array(issue.omit({ test: true })).default([]),
+  findings: z.array(reportedIssue.omit({ test: true })).default([]),
   witnessed: z.array(z.never()).default([]),
 });
 const design = z.discriminatedUnion('status', [
@@ -18,7 +18,7 @@ const pass = base.extend({ status: z.literal('pass'), outputFiles: z.array(path)
 const failed = base.extend({ status: z.literal('failed'), outputFiles: z.array(path).optional() });
 const edit = z.discriminatedUnion('status', [pass, failed]);
 const e2e = z.discriminatedUnion('status', [pass, failed.extend({
-  findings: z.array(issue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
+  findings: z.array(reportedIssue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
 })]);
 const implement = z.discriminatedUnion('status', [pass, failed.extend({ apiChangeRequest: result.shape.apiChangeRequest })]);
 const repair = z.discriminatedUnion('status', [pass, failed.extend({ scopeRequests: result.shape.scopeRequests })]);

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { assignedIssue, proposal, result, type Accounting, type Assignment, type Gate, type RepairFinding, type Revision } from '../contracts.ts';
+import { issue, proposal, result, type Accounting, type Assignment, type Gate, type RepairFinding, type Revision } from '../contracts.ts';
 import { recordFindings } from '../migration/repair-state.ts';
 import { hash, integer, write, type Writer } from './schema.ts';
 import * as sql from './sql.generated.ts';
@@ -81,7 +81,7 @@ export function failures(db: DatabaseSync, name: string, generation: number) {
     WHERE w.generation=? AND w.name=? AND a.outcome IN ('failed','no-edit')`, generation, name);
 }
 const storedEvidence = z.looseObject({
-  origin: assignedIssue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
+  origin: issue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
 });
 
 export function unresolved(db: DatabaseSync, work: string) {
@@ -93,7 +93,7 @@ export function unresolved(db: DatabaseSync, work: string) {
     return {
       key: z.number().parse(row.id),
       evidence: Object.keys(observation).length ? JSON.stringify(observation) : undefined,
-      finding: assignedIssue.parse({
+      finding: issue.parse({
         ...origin, id: row.alias, rawId: origin?.rawId ?? row.code, message: row.message,
         severity: row.severity ?? undefined, category: row.category ?? undefined,
         test: row.test ? JSON.parse(z.string().parse(row.test)) : undefined,

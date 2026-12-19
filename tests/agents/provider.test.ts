@@ -42,6 +42,13 @@ it('records provider cost and measured models when the envelope has no top-level
   });
 });
 
+it('propagates the physical invocation error without recording private details', async () => {
+  const cause = new Error('PRIVATE');
+  scriptCommands(async () => { throw cause; });
+  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBe(cause);
+  expect(accounting.finish.mock.calls).toEqual([[expect.any(String), { coverage: 'unknown' }, 'Agent dispatch rejected']]);
+});
+
 it('preserves rejected task evidence and adds the current schema failure on correction', async () => {
   spec.agents.runtime = 'claude-code';
   const previous = { error: 'rejected edit', patch: { base: 'base', tree: 'rejected', diff: '+attempted change' } };
@@ -57,11 +64,4 @@ it('preserves rejected task evidence and adds the current schema failure on corr
   expect(correction).toMatchObject({
     previous, recoverySubject: { edits: [], error: expect.stringContaining('Invalid agent response schema') },
   });
-});
-
-it('propagates the physical invocation error without recording private details', async () => {
-  const cause = new Error('PRIVATE');
-  scriptCommands(async () => { throw cause; });
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBe(cause);
-  expect(accounting.finish.mock.calls).toEqual([[expect.any(String), { coverage: 'unknown' }, 'Agent dispatch rejected']]);
 });

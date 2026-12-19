@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { agentJob, assignedIssue, id, issue, path, proposal, role, scope, sourceRange, type Assignment, type Role } from '../contracts.ts';
+import { agentJob, id, issue, path, proposal, role, scope, sourceRange, type Assignment, type Role } from '../contracts.ts';
 import { dependencyGuidance } from '../policy/dependencies.ts';
 import { canonical, immutable, type Spec } from '../spec.ts';
 import { responseSchema, validateClaims } from './protocol.ts';
@@ -41,7 +41,7 @@ const assignmentSchema = z.strictObject({
   role, job: agentJob.optional(), ranges: z.array(sourceRange).optional(), evidence: z.string().optional(),
   workId: z.string().min(1), attempt: z.int().positive(), source: z.string().min(1), plan: z.string().nullable(),
   target: z.string().min(1), scope: z.array(scope), obligations: z.array(id), contract: z.string().min(1),
-  architecture: z.string(), instructions: z.string(), context: z.string(), findings: z.array(assignedIssue),
+  architecture: z.string(), instructions: z.string(), context: z.string(), findings: z.array(issue),
   previous: z.strictObject({
     error: z.string(), findings: z.array(issue).optional(), proposal: proposal.optional(),
     patch: z.strictObject({ base: z.string(), tree: z.string(), diff: z.string() }).optional(),

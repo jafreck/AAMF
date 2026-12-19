@@ -1,11 +1,11 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { assignedIssue, exactMembers, inScope, ResponseCorrection, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
+import { exactMembers, inScope, issue, ResponseCorrection, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
   type Result, type Revision, type Role, type TestIdentity, type Unit, type Verification, type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
 import { isTestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/scaffold.ts';
-import { gateObservation, gateRepairs } from '../policy/repair.ts';
 import { verificationProfile } from '../spec.ts';
+import { gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
 import { accepted, begin, fail, frozen, lastFailure, object, packageEnd, recordCandidate, rejectEdit, retainReproducer, unresolved,
@@ -69,7 +69,7 @@ export function seedFindings(writer: Writer, job: Attempt, findings: readonly Re
 export function packages(findings: readonly Issue[], scope: readonly string[]) {
   const groups: repairs.Package[] = [];
   for (const input of findings) {
-    const finding = assignedIssue.parse(input);
+    const finding = issue.parse(input);
     if (finding.paths.some(path => !inScope(scope, path))) {
       throw new Error(`Unauthorized repair scope: ${finding.id}`);
     }

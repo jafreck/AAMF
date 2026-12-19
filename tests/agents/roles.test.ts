@@ -73,6 +73,9 @@ it('keeps failed API and repair scope requests separate from edited or unrelated
     findings: [{ id: 'missing', message: 'export', paths: ['lib'], obligations: [] }] });
   const request = { id: 'missing', paths: ['helper.rs'], reason: 'must re-export' };
   expect(repair.parse({ ...failed, scopeRequests: [request] })).toMatchObject({ scopeRequests: [request] });
+  const report = { id: 'gap', message: 'missing branch', paths: ['lib'], sourceRef: 'old.ts::branch' };
+  expect(repair.parse({ ...failed, findings: [report] }).findings).toMatchObject([report]);
+  expect(() => repair.parse({ ...failed, findings: [{ ...report, rawId: 'forged' }] })).toThrow('rawId');
   expect(() => repair.parse({ ...failed, apiChangeRequest })).toThrow('apiChangeRequest');
   expect(() => repair.parse({ ...failed, scopeRequests: [{ ...request, id: 'other' }] })).toThrow('outside assignment');
   expect(() => repair.parse({ ...failed, scopeRequests: [request], outputFiles: ['lib/a.rs'] })).toThrow('edits');

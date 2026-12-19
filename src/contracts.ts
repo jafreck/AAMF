@@ -15,13 +15,13 @@ export type Attribution =
   | { kind: 'attributed'; tests: TestIdentity[] }
   | { kind: 'unattributable'; reason: 'non-assertion' | 'no-identities' | 'invalid-report' }
   | { kind: 'unattributable'; reason: 'duplicate-name'; test: TestIdentity };
-export const issue = z.strictObject({
+export const reportedIssue = z.strictObject({
   id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
   severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
   test: testIdentity.optional(), sourceRef: z.string().min(1).optional(),
 });
-export const assignedIssue = issue.extend({ rawId: id.optional(), filePath: path.optional(), line: line.optional() });
-export type Issue = z.infer<typeof assignedIssue>;
+export const issue = reportedIssue.extend({ rawId: id.optional(), filePath: path.optional(), line: line.optional() });
+export type Issue = z.infer<typeof issue>;
 export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
 type FileEntry = { blob: string; mode: string };
 export type ParityChange = { key: string; opaque?: FileEntry & { path: string; digest: string } } & (
@@ -81,7 +81,7 @@ export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().tr
 export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
 export const result = z.strictObject({
   status: z.enum(['pass', 'failed']), summary: z.string(),
-  findings: z.array(issue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
+  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
   confirmed: z.array(id).optional(),
   citations: z.array(citation).optional(), checkedFiles: z.array(path).optional(),
   apiChangeRequest: apiChangeRequest.optional(), scopeRequests: z.array(scopeRequest).optional(),
