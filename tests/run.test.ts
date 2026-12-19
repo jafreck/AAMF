@@ -1,7 +1,7 @@
 import './helpers/migration.ts';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { expect, expectTypeOf, it, vi } from 'vitest';
 import { createBackend } from '../src/backend.ts';
 import * as knowledge from '../src/knowledge/index.ts';
 import * as preflight from '../src/preflight.ts';
@@ -70,7 +70,9 @@ it('previews an existing run explicitly without claiming a session or initializi
     using db = open(file, true);
     const before = runIdentity(db);
     expect(before?.owner).toBeNull();
-    expect(await backend.run({ plan: true })).toMatchObject({ mode: 'Dry-run', executed: false, revision: before?.revision });
+    const preview = await backend.run({ plan: true });
+    expectTypeOf(preview.revision).toEqualTypeOf<number | undefined>();
+    expect(preview).toMatchObject({ mode: 'Dry-run', executed: false, revision: before?.revision, head: { name: 'init' } });
     expect(runIdentity(db)).toEqual(before);
     expect(db.prepare('SELECT count(*) n FROM sessions').get()?.n).toBe(1);
   }

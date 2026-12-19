@@ -35,6 +35,9 @@ it('exposes typed operational views and shares marker, liveness and report facts
     expect(overview).toMatchObject({ marker: service.marker(), liveness: 'unknown', counts: { sessions: 1 } });
     expect(service.snapshot()).toMatchObject({ marker: overview.marker, liveness: 'unknown' });
     expect(service.inspect('cost')).toMatchObject({ marker: overview.marker, usage: overview.usage });
+    const cost = service.cursor('cost');
+    expect(() => service.inspect('cost', { ...cost, revision: cost.revision + 1 })).toThrow(/Stale cursor/);
+    expect(() => service.inspect('status', cost)).toThrow(/cursor view/);
     expect(service.report('json')).toMatchObject({ marker: overview.marker, id: overview.runId, liveness: 'unknown' });
     expect(service.report()).toContain('liveness');
     expect(formatInspectResult({ cost: 1 })).toBe('{\n  "cost": 1\n}');
@@ -108,6 +111,8 @@ it('preserves empty and nested array records across offline pages', () => {
 it('emits only invalidations and refetches a newer snapshot without regressing', async () => {
   const updates = new SseRevisions();
   const first = { availability: 'ready', runId: 'run', revision: 1 };
+  const withRows = { ...first, attempts: ['private'] };
+  expect(event(withRows)).toBe(event(first));
   expect(updates.next(first)).toBe('id: 1\ndata: {"availability":"ready","runId":"run","revision":1}\n\n');
   expect(updates.next(first)).toBeNull();
   expect(updates.next({ availability: 'absent', runId: null, revision: null })).toBe(event({ availability: 'absent', runId: null, revision: null }));
@@ -118,6 +123,8 @@ it('emits only invalidations and refetches a newer snapshot without regressing',
   expect(await refetch(read, { id: 'run', revision: 1 }, { ...first, revision: 2 })).toEqual({ id: 'run', revision: 2 });
   expect(read).toHaveBeenCalledOnce();
   await expect(refetch(async () => ({ id: 'run', revision: 1 }), { id: 'run', revision: 1 }, { ...first, revision: 2 }))
+    .rejects.toThrow(/Stale snapshot/);
+  await expect(refetch(async () => ({ id: 'replaced', revision: 8 }), { id: 'run', revision: 1 }, { ...first, revision: 2 }))
     .rejects.toThrow(/Stale snapshot/);
   expect(await refetch(read, { id: 'run', revision: 1 }, { availability: 'absent', runId: null, revision: null })).toBeNull();
 });

@@ -7,9 +7,8 @@ export function invalidation(availability: RunAvailability, marker?: RunMarker):
   return { availability, runId: marker?.runId ?? null, revision: marker?.revision ?? null };
 }
 
-export function event(value: RunInvalidation): string {
-  const id = value.revision === null ? value.availability : value.revision;
-  return `id: ${id}\ndata: ${JSON.stringify(value)}\n\n`;
+export function event({ availability, runId, revision }: RunInvalidation): string {
+  return `id: ${revision ?? availability}\ndata: ${JSON.stringify({ availability, runId, revision })}\n\n`;
 }
 
 export class SseRevisions {

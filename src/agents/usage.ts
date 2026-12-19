@@ -74,7 +74,7 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
     usage.cost = response.providerCostUsd;
     usage.costSource = 'provider';
   }
-  if (response.cancelled || response.timedOut) {
+  if (usage.coverage !== 'estimated' && (response.cancelled || response.timedOut)) {
     usage.coverage = usage.input === undefined && usage.output === undefined ? 'unknown' : 'partial';
   }
   return usage;

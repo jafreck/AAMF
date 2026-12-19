@@ -68,19 +68,31 @@ async function recover(writer: Writer, git: Git, signal: AbortSignal) {
   return installInvalidation(writer);
 }
 
-export async function preview(spec: Spec, action: Action, until: Stop, options: PreviewOptions = {}) {
+function previewProjection(spec: Spec, until: Stop, source: Awaited<ReturnType<typeof probeSource>>) {
+  return {
+    mode: 'Dry-run' as const, until, executed: false as const, target: spec.target.outputPath, database: database(spec),
+    selectedFiles: source.files.length, assets: spec.source.assets.length, indexers: source.indexers,
+    runtime: spec.agents.runtime, concurrency: spec.agents.concurrency, tokenBudget: spec.agents.tokenBudget,
+  };
+}
+
+export type DryRunPreview = ReturnType<typeof previewProjection> & {
+  generation?: number;
+  revision?: number;
+  head?: ReturnType<typeof tip>;
+  pending?: ReturnType<typeof pendingInvalidation> | ReturnType<typeof pendingAdoption>;
+  invalidation?: ReturnType<typeof previewInvalidation>;
+};
+
+export async function preview(spec: Spec, action: Action, until: Stop, options: PreviewOptions = {}): Promise<DryRunPreview> {
   options.signal?.throwIfAborted();
   const file = database(spec);
   if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
   checkCapabilities(spec);
   await checkPaths(spec);
   options.signal?.throwIfAborted();
-  const source = await probeSource(spec, true);
-  const projection = {
-    mode: 'Dry-run' as const, until, executed: false as const, target: spec.target.outputPath, database: file,
-    selectedFiles: source.files.length, assets: spec.source.assets.length, indexers: source.indexers,
-    runtime: spec.agents.runtime, concurrency: spec.agents.concurrency, tokenBudget: spec.agents.tokenBudget,
-  };
+  const projection = previewProjection(spec, until, await probeSource(spec, true));
+  options.signal?.throwIfAborted();
   if (!existsSync(file)) return projection;
   await bindVerificationEnvironment(spec, options.signal);
   let connection: ReturnType<typeof open>;
@@ -105,8 +117,6 @@ export async function preview(spec: Spec, action: Action, until: Stop, options: 
     return { ...projection, generation, revision, head: tip(db), pending, invalidation };
   });
 }
-
-export type DryRunPreview = Awaited<ReturnType<typeof preview>>;
 
 export async function migrate(input: Spec, action: Action, until: Stop, signal: AbortSignal,
   adapters: { index?: typeof indexSource; dispatch?: Dispatch; verify?: Verify } = {}) {

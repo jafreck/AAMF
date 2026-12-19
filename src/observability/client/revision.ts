@@ -43,7 +43,7 @@ export async function refetch<T extends RevisionSnapshot>(read: () => Promise<T>
   if (event.availability !== 'ready' || event.runId === null || event.revision === null) return null;
   if (event.runId === current.id && event.revision <= current.revision) return null;
   const next = await read();
-  if (next.id === event.runId && next.revision < event.revision) throw new Error('Stale snapshot after invalidation');
+  if (next.id !== event.runId || next.revision < event.revision) throw new Error('Stale snapshot after invalidation');
   if (next.id === current.id && next.revision <= current.revision) return null;
   return next;
 }

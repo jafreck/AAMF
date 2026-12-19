@@ -71,26 +71,5 @@ export interface Flow {
   stages: StageSummary[];
 }
 
-export const maxAttempts = 64;
-
-export interface AttemptDetail {
-  id: number;
-  feedback: string | null;
-  assignments: {
-    id: number;
-    role: string;
-    input: unknown;
-    result: unknown;
-    invocations: {
-      id: string;
-      model: string | null;
-      started: number | null;
-      ended: number | null;
-      error: string | null;
-      metadata: unknown;
-      usage: unknown;
-    }[];
-  }[];
-  gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null }[];
-  findings: { id: number; code: string; severity: string | null; category: string | null; message: string; paths: unknown }[];
-}
+export { maxAttempts } from '../policy/observations.ts';
+export type { AttemptDetail } from '../state/read-model.ts';

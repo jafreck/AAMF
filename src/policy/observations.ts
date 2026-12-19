@@ -5,6 +5,11 @@ export interface ExportShape { arrays: string[]; flow: boolean }
 
 export const exportPageRecords = 25;
 export const exportPageBytes = 50 * 1024 * 1024;
+export const maxAttempts = 64;
+
+export function validAttemptSelection(ids: readonly number[]) {
+  return ids.length <= maxAttempts && ids.every(id => Number.isSafeInteger(id) && id > 0);
+}
 
 export function sessionLiveness(session: { outcome: string | null } | undefined): SessionLiveness | undefined {
   if (!session) return undefined;

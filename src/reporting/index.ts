@@ -40,6 +40,8 @@ export function markdown(run: ReportFacts) {
   table('Sessions', run.sessions.map(s => ({ ...s, liveness: sessionLiveness(s) ?? 'unknown' })));
   table(`Usage across ${usage.calls} calls`, Object.entries(usage).flatMap(([metric, value]) =>
     typeof value === 'number' ? [] : [{ metric, ...value }]));
+  table('Usage coverage', [run.coverage]);
+  table('Usage by observed model', run.byObservedModel.map(({ key, ...totals }) => ({ model: key, ...totals })));
   table('Usage by session (reported totals)', run.bySession.map(({ key: session, input, output, calls, cacheRead, cacheWrite, cost }) =>
     ({ session, calls, input: input.total, output: output.total, cacheRead: cacheRead.total,
       cacheWrite: cacheWrite.total, cost: cost.total })));

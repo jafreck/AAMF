@@ -112,6 +112,10 @@ it('keeps implementer recovery read-only and distinct without changing its durab
     grants: { read: true, write: false, shell: false, delegate: false },
   });
   expect(corrected.work.job).toBe('serial');
+  const narrowed: Assignment = { ...work, capabilities: ['write'] };
+  const retry = materialize(spec, [], narrowed, recovery);
+  expect(retry.capabilities).toEqual(['read']);
+  expect(retry.segments.task).toEqual(materialize(spec, [], narrowed).segments.task);
   expect(corrected.prefix).toBe(initial.prefix);
   expect(corrected.segments.role).toEqual(initial.segments.role);
   expect(corrected.segments.attempt).not.toEqual(initial.segments.attempt);

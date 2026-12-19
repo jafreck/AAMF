@@ -57,6 +57,7 @@ it('returns inspector marker headers and rejects stale cursors without opening a
   const attempt = candidate('detail').input.attempt;
   const marker = observations.marker();
   const cursor = observations.cursor('inspector', String(attempt));
+  expect(attemptResponse(observations, [0], null).status).toBe(400);
   const first = attemptResponse(observations, [attempt], JSON.stringify(cursor));
   expect(first.status).toBe(200);
   expect(first.headers).toMatchObject({ [detailHeaders.runId]: marker.runId, [detailHeaders.revision]: String(marker.revision) });

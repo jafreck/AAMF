@@ -39,16 +39,22 @@ function signature(db: DatabaseSync) {
   return hash(db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all());
 }
 
-export function validateSchema(db: DatabaseSync) {
+function layoutSignature() {
   const reference = new DatabaseSync(':memory:');
   try {
     reference.exec(layout);
-    const actual = db.prepare('PRAGMA user_version').get()?.user_version;
-    if (actual !== version || signature(db) !== signature(reference)) {
-      throw new Error('Incompatible run.db; use the original AAMF version or a fresh state directory');
-    }
+    return signature(reference);
   } finally {
     reference.close();
+  }
+}
+
+let expectedSignature: string | undefined;
+
+export function validateSchema(db: DatabaseSync) {
+  const actual = db.prepare('PRAGMA user_version').get()?.user_version;
+  if (actual !== version || signature(db) !== (expectedSignature ??= layoutSignature())) {
+    throw new Error('Incompatible run.db; use the original AAMF version or a fresh state directory');
   }
 }
 

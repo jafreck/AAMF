@@ -32,7 +32,7 @@ export class AgentContextService implements AgentContextCapability {
     this.diffs.clear();
   }
 
-  async build(job: AgentJob, scope: ContextScope, input: JobContextInput): Promise<PreparedPrompt> {
+  async build<J extends AgentJob>(job: J, scope: ContextScope, input: JobContextInput<NoInfer<J>>): Promise<PreparedPrompt> {
     const bound = this.bound;
     if (!bound) throw new Error('Agent context is not bound');
     const { plan, artifacts } = bound;

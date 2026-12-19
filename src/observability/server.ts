@@ -1,8 +1,9 @@
 import { once } from 'node:events';
 import { Server, type ServerResponse } from 'node:http';
+import { validAttemptSelection } from '../policy/observations.ts';
 import { markdown } from '../reporting/index.ts';
 import { CursorError } from '../state/read-model.ts';
-import { detailHeaders, maxAttempts } from './model.ts';
+import { detailHeaders } from './model.ts';
 import { createObservations, type RunObservations } from './observations.ts';
 import { page } from './page.ts';
 import type { Snapshot } from './projection.ts';
@@ -10,6 +11,7 @@ import { SseRevisions, invalidation, type RunInvalidation } from './sse.ts';
 
 export function attemptResponse(observations: Pick<RunObservations, 'inspector'>, ids: readonly number[], cursor: string | null):
   { status: number; headers: Record<string, string>; body: string } {
+  if (!ids.length || !validAttemptSelection(ids)) return { status: 400, headers: {}, body: 'Invalid attempt selection' };
   let parsed: unknown;
   let invalid = false;
   if (cursor !== null) {
@@ -102,7 +104,7 @@ export async function serve(file: string, port: number): Promise<Server> {
     const path = url.pathname;
     if (path === '/api/attempts') {
       const ids = url.searchParams.get('ids') ?? '';
-      if (!/^\d{1,15}(,\d{1,15})*$/.test(ids) || ids.split(',').length > maxAttempts) return response.writeHead(400).end();
+      if (!/^\d{1,15}(,\d{1,15})*$/.test(ids)) return response.writeHead(400).end();
       const selection = ids.split(',').map(Number);
       const result = attemptResponse(observations, selection, url.searchParams.get('cursor'));
       for (const [key, value] of Object.entries(result.headers)) response.setHeader(key, value);

@@ -39,6 +39,7 @@ it('keeps partial and estimated usage distinct while retaining model counters an
     byModel: { first: { input: 7, output: 2 }, second: { input: 4, output: 2 } } });
   expect(estimated.input).toBeUndefined();
   expect(estimated.output).toBeUndefined();
+  expect(measured(response(usage('estimated'), { timedOut: true }), undefined).coverage).toBe('estimated');
   expect(measured(response(usage(), { cancelled: true }), undefined).coverage).toBe('partial');
   const priced = measured(response(usage()), {
     first: { input: 2, output: 4 }, second: { input: 3, output: 5 }, unknown: { input: 1, output: 1 },

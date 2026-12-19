@@ -1,8 +1,9 @@
 import { CursorError, openRunReader, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
+import { validAttemptSelection } from '../policy/observations.ts';
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { observationsEvidence, type EvidenceLocator, type EvidenceOptions, type EvidenceReader, type EvidenceResult } from './evidence.ts';
 import { offline } from './export.ts';
-import { maxAttempts, type AttemptDetail } from './model.ts';
+import type { AttemptDetail } from './model.ts';
 import { offlinePage } from './page.ts';
 import { projectQueries } from './projection.ts';
 import { invalidation } from './sse.ts';
@@ -28,6 +29,9 @@ const queryView = (view: string) => view === 'safe-points' ? 'safePoints' : view
 
 function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?: RunCursor): InspectResultByView[V] {
   const operational = queries.operational;
+  if (cursor !== undefined && (view === 'overview' || view === 'status' || view === 'cost')) {
+    validateCursor(cursor, queries.marker, view);
+  }
   const result: { [V in InspectView]: () => InspectResultByView[V] } = {
     overview: () => operational.overview(), status: () => operational.overview(),
     units: () => operational.units(cursor), tasks: () => operational.tasks(cursor), obligations: () => operational.obligations(cursor),
@@ -87,7 +91,7 @@ export class RunObservations {
 
   inspector(ids: readonly number[], cursor?: unknown): EvidenceResult<AttemptDetail[]> & { marker?: RunMarker } {
     if (!ids.length) return { state: 'not-included', value: [] };
-    if (ids.length > maxAttempts || ids.some(id => !Number.isSafeInteger(id) || id < 1)) throw new Error('Invalid attempt selection');
+    if (!validAttemptSelection(ids)) throw new Error('Invalid attempt selection');
     try {
       return this.reader.snapshot(queries => {
         if (cursor !== undefined) validateCursor(cursor, queries.marker, 'inspector', ids.join(','), 'id');

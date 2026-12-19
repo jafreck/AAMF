@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import type { AgentCapability, Assignment, AssignmentFields, ContextScope, Role, RoleInputs, WorkspacePermission } from '../contracts.ts';
-import { citation, id, path, proposal, reportedIssue, result, testIdentity } from '../contract-schema.ts';
+import { citation, id, path, proposal, reportedIssue, result, testIdentity, type AgentAssignment, type AgentCapability,
+  type AssignmentFields, type ContextScope, type Role, type RoleInputs, type WorkspacePermission } from '../contract-schema.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
 type ProfileId = 'scoped' | 'wave';
@@ -77,17 +77,6 @@ const shell = ['read', 'write', 'shell'] as const satisfies readonly AgentCapabi
 
 export function capabilitiesFor(tools: Tools): readonly AgentCapability[] {
   return tools === 'read' ? read : tools === 'edit' ? write : shell;
-}
-
-const allowed = {
-  read: new Set<AgentCapability>(['read', 'search', 'source-kb', 'target-kb']),
-  edit: new Set<AgentCapability>(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit']),
-  shell: new Set<AgentCapability>(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute']),
-};
-
-export function effectiveCapabilities(tools: Tools, requested?: readonly AgentCapability[]): readonly AgentCapability[] {
-  if (requested?.some(capability => !allowed[tools].has(capability))) throw new Error(`Unauthorized capability for ${tools} tools`);
-  return requested ? [...new Set<AgentCapability>(['read', ...requested])] : capabilitiesFor(tools);
 }
 
 function contextFor(role: Role, tools: Tools, context: JobContext = {}): RoleContext {
@@ -177,7 +166,7 @@ finding id, exact proposed paths and reason. Do not infer write authority from d
     criteria: `Make a causal edit for every finding. Preserve protected tests. Diagnostics and patches grant no writes.
 Use id for responses; rawId and sourceRef identify the original report. A log identifies shared verification output in the ledger, not a file in the checkout.
 Recheck the reported gate against the mapped unit. An empty patch means no scoped delta; a missing patch means no baseline was available.`,
-  }, owned, repair, {
+  }, workspace, repair, {
     workspace: defineJob('resolver', 'workspace', 'shell', [4], workspace, repair, {
       evidence: 'workspace', instruction: 'Remove the workspace failure without new regressions; rechecks include cold verification.',
     }, 'wave', undefined, 'balanced'),
@@ -280,14 +269,14 @@ export function agentContext<R extends Role>(role: R, job?: AgentJobFor<R>, reco
   return recovery ? { ...context, tools: 'read' } : context;
 }
 
-export function jobContext(work: Assignment): JobContextRequest | undefined {
+export function jobContext(work: AgentAssignment<AgentJobId>): JobContextRequest | undefined {
   if (!work.job) return;
   const entry: JobDefinition<Role, AgentJobId> = registeredJob(work.job);
   if (entry.role !== work.role) throw new Error(`Agent job ${work.job} belongs to ${entry.role}, not ${work.role}`);
   return entry.input({ ...work, job: work.job });
 }
 
-export function responseSchema(work: Assignment, recovery = false) {
+export function responseSchema(work: AgentAssignment<AgentJobId>, recovery = false) {
   const selected = work.job && registeredJob(work.job);
   if (selected && selected.role !== work.role) throw new Error(`Agent job ${work.job} belongs to ${selected.role}, not ${work.role}`);
   if (recovery && work.role === 'implementer') return registeredJob('recover-trailer').output;

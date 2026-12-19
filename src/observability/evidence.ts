@@ -1,5 +1,5 @@
 import { open, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 export type EvidenceState = 'available' | 'absent' | 'unavailable' | 'unreadable' | 'not-included';
 export type EvidenceLocator = { kind: 'diagnostic' | 'transcript' | 'artifact'; path: string; included?: boolean };
@@ -17,7 +17,7 @@ function failure(error: unknown): EvidenceState {
 
 function within(root: string, file: string) {
   const path = relative(root, file);
-  return path !== '..' && !path.startsWith('../') && !isAbsolute(path);
+  return path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path);
 }
 
 export function fileEvidenceReader(root: string): EvidenceReader {
@@ -44,7 +44,9 @@ export function fileEvidenceReader(root: string): EvidenceReader {
             bytes += part.bytesRead;
           }
           const truncated = bytes > limit;
-          return { state: 'available', value: data.subarray(0, Math.min(bytes, limit)).toString('utf8'), bytes: Math.min(bytes, limit), truncated };
+          const value = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true })
+            .decode(data.subarray(0, Math.min(bytes, limit)), { stream: truncated });
+          return { state: 'available', value, bytes: Buffer.byteLength(value), truncated };
         } finally {
           await handle.close();
         }

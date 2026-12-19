@@ -8,23 +8,22 @@ it('binds jobs to roles, stages and effective capabilities', () => {
   expect(registeredJob('confirmation').role).toBe('auditor');
   expect(registeredJob('discovery').stages).toEqual([5]);
   expect(registeredJob('recover-trailer').tools).toBe('read');
-  expect(() => validateJobDispatch('recover-trailer', 'auditor', 3, ['lib'], ['lib'], ['read'], registeredJob('recover-trailer')))
+  expect(() => validateJobDispatch('recover-trailer', 'auditor', 3, ['lib'], ['lib'], ['read']))
     .toThrow(/implementer/);
-  expect(() => validateJobDispatch('recover-trailer', 'implementer', 3, ['lib'], ['lib'], ['write'], registeredJob('recover-trailer')))
+  expect(() => validateJobDispatch('recover-trailer', 'implementer', 3, ['lib'], ['lib'], ['write']))
     .toThrow(/Unauthorized/);
-  expect(() => validateJobDispatch('serial', 'implementer', 4, ['lib'], ['lib'], ['shell'], registeredJob('serial'))).toThrow(/stage 4/);
-  expect(() => validateJobDispatch('integration', 'integrator', 3, ['lib'], ['lib'], ['shell'], registeredJob('integration')))
+  expect(() => validateJobDispatch('serial', 'implementer', 4, ['lib'], ['lib'], ['shell'])).toThrow(/stage 4/);
+  expect(() => validateJobDispatch('integration', 'integrator', 3, ['lib'], ['lib'], ['shell']))
     .toThrow(/Unauthorized/);
 });
 
 it('rejects paths outside the declared grant without rejecting contained paths', () => {
-  const serial = registeredJob('serial');
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib/a.ts', 'lib/nested/b.ts'], ['lib'], ['read', 'write', 'shell'], serial))
+  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib/a.ts', 'lib/nested/b.ts'], ['lib'], ['read', 'write', 'shell']))
     .not.toThrow();
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['library/a.ts'], ['lib'], ['write'], serial)).toThrow(/ownership/);
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib/../private.ts'], ['lib'], ['write'], serial)).toThrow(/noncanonical/);
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib'], ['.'], ['write'], serial)).toThrow(/scoped ownership/);
-  expect(() => validateJobDispatch('workspace', 'resolver', 4, ['any/path'], ['.'], ['shell'], registeredJob('workspace'))).not.toThrow();
+  expect(() => validateJobDispatch('serial', 'implementer', 3, ['library/a.ts'], ['lib'], ['write'])).toThrow(/ownership/);
+  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib/../private.ts'], ['lib'], ['write'])).toThrow(/noncanonical/);
+  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib'], ['.'], ['write'])).toThrow(/scoped ownership/);
+  expect(() => validateJobDispatch('workspace', 'resolver', 4, ['any/path'], ['.'], ['shell'])).not.toThrow();
 });
 
 it('does not infer process liveness from a started session', () => {

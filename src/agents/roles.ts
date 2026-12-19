@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import { agentCapability, agentJob, id, inScope, issue, proposal, role, scope, sourceRange, type AgentCapability,
   type Assignment } from '../contracts.ts';
-import { validateJobDispatch } from '../policy/agent-jobs.ts';
+import { effectiveCapabilities, validateJobDispatch } from '../policy/agent-jobs.ts';
 import { projectConstraints } from '../policy/prompt.ts';
 import { canonical, immutable, type Spec } from '../spec.ts';
 import { assemblePrompt, sha256, type PromptAssembler } from './prompt-assembler.ts';
 import { responseSchema, validateClaims } from './protocol.ts';
-import { agentContext, effectiveCapabilities, jobContext, registeredJob, ROLE_REGISTRY, type Recovery } from './role-context.ts';
+import { agentContext, jobContext, registeredJob, ROLE_REGISTRY, type Recovery } from './role-context.ts';
 
 export { ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools, type JobWorkspace,
   type JobContextRequest, type Recovery, type RegisteredJob, type RegistryCoverage } from './role-context.ts';
@@ -67,7 +67,7 @@ function grantsFor(capabilities: readonly AgentCapability[]) {
   });
 }
 
-function validateAssignment(work: Assignment, capabilities: readonly AgentCapability[], effective: Assignment['job']) {
+function validateAssignment(work: Assignment, effective: Assignment['job']) {
   if (!work.job) {
     const declared = work.ownedPaths;
     if (declared && work.scope.some(path => !inScope(declared, path))) {
@@ -78,10 +78,9 @@ function validateAssignment(work: Assignment, capabilities: readonly AgentCapabi
   const declared = work.ownedPaths ?? work.scope;
   const definition = registeredJob(work.job);
   const stage = work.stage ?? definition.stages[0];
-  validateJobDispatch(work.job, work.role, stage, work.scope, declared, capabilities, definition);
+  validateJobDispatch(work.job, work.role, stage, work.scope, declared, work.capabilities);
   if (effective && effective !== work.job) {
-    const recovery = registeredJob(effective);
-    validateJobDispatch(effective, recovery.role, stage, work.scope, declared, capabilities, recovery);
+    validateJobDispatch(effective, work.role, stage, work.scope, declared);
   }
 }
 
@@ -99,13 +98,14 @@ export function materialize(spec: Spec, hints: readonly string[], assignment: As
   const recoverySchema = recovery && work.role === 'implementer' && job !== 'recover-trailer' ? renderSchema(schema) : undefined;
   const selected = effectiveJob && registeredJob(effectiveJob);
   const baseContext = jobContext(work) ?? agentContext(work.role);
-  const selectedContext = recovery ? agentContext(work.role, job, true) : baseContext;
-  validateAssignment(work, work.capabilities ?? [], effectiveJob);
-  const requested = effectiveCapabilities(selectedContext.tools, work.capabilities);
-  const grants = grantsFor(requested);
-  const capabilities = immutable<readonly AgentCapability[]>(grants.shell && !requested.includes('write') ? [...requested, 'write'] : requested);
-  const tools: 'read' | 'edit' | 'shell' = grants.shell ? 'shell' : grants.write ? 'edit' : 'read';
-  const context = recovery && job !== 'recover-trailer' ? baseContext : { ...selectedContext, tools };
+  validateAssignment(work, effectiveJob);
+  const requested = effectiveCapabilities(baseContext.tools, work.capabilities);
+  const baseGrants = grantsFor(requested);
+  const effective = recovery ? effectiveCapabilities(agentContext(work.role, job, true).tools) : requested;
+  const grants = recovery ? grantsFor(effective) : baseGrants;
+  const capabilities = immutable<readonly AgentCapability[]>(grants.shell && !effective.includes('write') ? [...effective, 'write'] : effective);
+  const tools: 'read' | 'edit' | 'shell' = baseGrants.shell ? 'shell' : baseGrants.write ? 'edit' : 'read';
+  const context = { ...baseContext, tools };
   const readOnly = !grants.write;
   const workspace = readOnly ? { kind: 'read-only', scope: work.role === 'architect' ? 'source' : 'target' } as const
     : selected?.workspace ?? ROLE_REGISTRY[work.role].workspace;

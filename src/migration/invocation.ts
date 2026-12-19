@@ -1,6 +1,7 @@
 import type { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { agentJob, ownsAgentJob, ResponseCorrection, type AgentJobFor, type Assignment, type Brief, type CheckedDispatch, type Issue,
   type Result, type Revision, type Role, type Source, type StageInput } from '../contracts.ts';
+import { validateJobDispatch } from '../policy/agent-jobs.ts';
 import { resolveContextScope, type AgentContextCapability } from '../policy/context.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { assignmentBinding } from '../state/assignment.ts';
@@ -50,7 +51,7 @@ async function buildAssignment(s: InvocationServices, request: Invocation): Prom
   const { job, role, target, scope, findings = [] } = request;
   const selected = request.brief.job;
   if (!selected || !agentJob.safeParse(selected).success) throw new Error(`Missing stage agent job for ${role}`);
-  if (!ownsAgentJob(role, selected)) throw new Error(`Agent job ${selected} does not belong to ${role}`);
+  validateJobDispatch(selected, role, job.stage, scope, request.ownedPaths ?? scope);
   const contextScope = resolveContextScope(request.brief, role, selected, job.stage, scope);
   s.contextService.bindPlan(request.brief.design, { spec: s.spec, charter: s.spec.policy.charter, patterns: s.spec.guidance });
   const retry = retryFeedback(s.writer, job, role, findings.map(finding => finding.id), target);

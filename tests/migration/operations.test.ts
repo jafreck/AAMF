@@ -53,6 +53,16 @@ it('grants resolvers concrete repair paths without inheriting the original write
   expect(JSON.parse(assignments[0].evidence!)).toMatchObject({ protectedPaths: ['api.test.js'] });
 });
 
+it('rejects a stage ownership mismatch before recording an assignment or calling the adapter', async () => {
+  const { s, change, db, plan, signal } = await planned();
+  const job = begin(s.writer, { ...change, stage: 3, name: 'task:api', policy: 'task', scope: ['api.js'] });
+  await expect(launchStageAgent(s, {
+    job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'serial' },
+    target: change.base, cwd: s.source.root, signal, scope: ['outside.js'], ownedPaths: job.scope,
+  })).rejects.toThrow(/outside its declared ownership/);
+  expect(db.prepare('SELECT id FROM assignments WHERE attempt=?').get(job.attempt)).toBeUndefined();
+});
+
 it.each([true, false])('rejects an explicit recovery API request before it can reach the ledger (dispatch validation: %s)', async validates => {
   const { s, change, db, plan, signal } = await planned();
   const job = begin(s.writer, {

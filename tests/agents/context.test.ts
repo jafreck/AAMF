@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { expect, expectTypeOf, it, vi } from 'vitest';
 import { AgentContextService } from '../../src/agents/context.ts';
 import { agentContext } from '../../src/agents/role-context.ts';
 import { proposal, type Brief, type Plan } from '../../src/contracts.ts';
@@ -38,11 +38,15 @@ function brief(selection: Brief['selection'] = { tasks: [plan.units[0].tasks[0]]
 
 it('binds plan context once and memoizes identical source requests by content', async () => {
   const { service, source, bind } = fixture();
+  expectTypeOf<Parameters<typeof service.build<'serial'>>[2]['role']>().toEqualTypeOf<'implementer'>();
   bind();
   const input = { role: 'implementer' as const, brief: brief(), target, scope: ['lib/a.ts'] };
   const first = await service.build('serial', { kind: 'unit', unitId: 'math' }, input);
-  bind();
-  const second = await service.build('serial', { kind: 'unit', unitId: 'math' }, input);
+  const rehydrated = structuredClone(plan);
+  bind(rehydrated);
+  const second = await service.build('serial', { kind: 'unit', unitId: 'math' }, {
+    ...input, brief: { design: rehydrated, selection: { tasks: [rehydrated.units[0].tasks[0]] } },
+  });
   expect(second).toEqual(first);
   expect(source.context).toHaveBeenCalledTimes(1);
   expect(first).toMatchObject({ sources: ['old.ts'], ranges: [{ path: 'old.ts', start: 1, end: 2 }], obligations: ['signed'] });

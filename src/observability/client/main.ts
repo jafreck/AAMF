@@ -367,6 +367,7 @@ function start() {
     const stream = new EventSource('/events');
     let request = 0;
     stream.onmessage = event => {
+      const current = ++request;
       let invalidation: RunInvalidation;
       try { invalidation = parseInvalidation(JSON.parse(event.data)); }
       catch { state.connection = 'Disconnected · invalid update'; header(); return; }
@@ -376,7 +377,6 @@ function start() {
         return;
       }
       state.connection = 'Live';
-      const current = ++request;
       void refetch(async () => {
         const response = await fetch('/api/snapshot', { cache: 'no-store' });
         if (!response.ok) throw new Error(String(response.status));

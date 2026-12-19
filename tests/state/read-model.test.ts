@@ -173,6 +173,8 @@ it('persists model counters and projects observed attribution separately from ro
   expect(queries.dashboard.inspector([job.input.attempt])[0].assignments[0].invocations[0].usage).toEqual(split);
   expect(JSON.parse(String(db.prepare('SELECT usage FROM invocations WHERE id=?').get(first)?.usage))).toEqual(split);
   const cost = queries.operational.cost();
+  expect(queries.dashboard.bootstrap().byObservedModel).toEqual(cost.byObservedModel);
+  expect(queries.reports.facts().coverage).toEqual(cost.coverage);
   expect(cost).toMatchObject({ calls: 5, input: { total: 19, samples: 3 }, output: { total: 6, samples: 3 },
     cost: { total: 0.85, samples: 3 }, coverage: { complete: 2, partial: 2, estimated: 1 } });
   expect(cost.byModel).toMatchObject([{ key: 'routed', calls: 4, input: { total: 14, samples: 2 } },

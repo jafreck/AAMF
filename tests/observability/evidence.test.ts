@@ -20,3 +20,12 @@ it('bounds file evidence and distinguishes absent, unavailable, unreadable and n
     .toEqual({ state: 'available', value: 'abcdef', bytes: 6, truncated: false });
   await expect(reader.read({ kind: 'diagnostic', path: 'diagnostic.log' }, { limit: 0 })).rejects.toThrow(/limit/);
 });
+
+it('returns only complete UTF-8 characters within a bounded evidence read', async () => {
+  const root = resolve('utf8-evidence');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(resolve(root, 'diagnostic.log'), 'é例');
+  const reader = fileEvidenceReader(root);
+  expect(await reader.read({ kind: 'diagnostic', path: 'diagnostic.log' }, { limit: 4 }))
+    .toEqual({ state: 'available', value: 'é', bytes: 2, truncated: true });
+});

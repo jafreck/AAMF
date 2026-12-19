@@ -1,4 +1,4 @@
-import { inScope, type AgentJob, type Assignment, type Brief, type ContextScope, type Issue, type ParityChange, type Plan, type Revision,
+import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief, type ContextScope, type Issue, type ParityChange, type Plan, type Revision,
   type Role, type RoleInputs, type Selection, type SelectionDetails, type Task, type TreeEvidence, type Unit } from '../contracts.ts';
 import { canonical, type Spec } from '../spec.ts';
 import { finalizationFacts } from './finalization.ts';
@@ -13,8 +13,8 @@ export interface TaskContextEvidence {
   readonly evidence?: string;
 }
 
-export interface JobContextInput {
-  readonly role: Role;
+export interface JobContextInput<J extends AgentJob = AgentJob> {
+  readonly role: AgentJobRole<J>;
   readonly brief: Brief;
   readonly target: Revision;
   readonly scope: readonly string[];
@@ -37,7 +37,7 @@ export interface PlanContextArtifacts {
 
 export interface AgentContextCapability {
   bindPlan(plan: Plan | undefined, artifacts: PlanContextArtifacts): void;
-  build(job: AgentJob, scope: ContextScope, input: JobContextInput): Promise<PreparedPrompt>;
+  build<J extends AgentJob>(job: J, scope: ContextScope, input: JobContextInput<NoInfer<J>>): Promise<PreparedPrompt>;
 }
 
 export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | undefined, stage?: number,
@@ -91,8 +91,8 @@ function selectTasks(plan: Plan, selection: Selection) {
 
 function mappedBrief(plan: Plan, selection: Selection = {}) {
   const tasks = selectTasks(plan, selection);
-  const selected = new Set(tasks);
-  const owners = plan.units.filter(unit => unit.tasks.some(task => selected.has(task)) ||
+  const selected = new Set(tasks.map(task => task.id));
+  const owners = plan.units.filter(unit => unit.tasks.some(task => selected.has(task.id)) ||
     selection.paths?.some(path => overlap(unit.root, path)));
   const sources = [...new Set(tasks.flatMap(task => task.sources))].sort();
   const ranges = tasks.flatMap(task => task.ranges ?? []).sort((a, b) =>

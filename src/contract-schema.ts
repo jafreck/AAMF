@@ -56,3 +56,44 @@ export const result = z.strictObject({
   outputFiles: z.array(path).optional(),
 });
 export type Result = z.infer<typeof result>;
+
+export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
+export type Role = z.infer<typeof role>;
+export const agentCapability = z.enum(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute', 'delegate']);
+export type AgentCapability = z.infer<typeof agentCapability>;
+export type WorkspacePermission =
+  | { kind: 'read-only'; scope: 'source' | 'target' }
+  | { kind: 'owned-paths'; scope: 'target' }
+  | { kind: 'workspace'; scope: 'target' };
+export type ContextScope = { kind: 'run' } | { kind: 'unit'; unitId: string } | { kind: 'workspace' };
+export interface RoleInputs {
+  source: 'overview' | 'assigned' | 'repair' | 'test-owners' | 'verified-examples';
+  evidence?: 'workspace' | 'repair' | 'causal' | 'parity';
+}
+
+export interface AssignmentFields {
+  readonly stage?: number;
+  readonly contextScope?: ContextScope;
+  readonly ownedPaths?: readonly string[];
+  readonly capabilities?: readonly AgentCapability[];
+  readonly ranges?: readonly SourceRange[];
+  readonly evidence?: string;
+  readonly workId: string;
+  readonly attempt: number;
+  readonly source: string;
+  readonly plan: string | null;
+  readonly target: string;
+  readonly scope: readonly string[];
+  readonly obligations: readonly string[];
+  readonly contract: string;
+  readonly architecture: string;
+  readonly instructions: string;
+  readonly context: string;
+  readonly findings: readonly Issue[];
+  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
+}
+
+export interface AgentAssignment<J extends string> extends AssignmentFields {
+  readonly role: Role;
+  readonly job?: J;
+}

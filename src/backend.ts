@@ -7,6 +7,7 @@ import { previewPlan, type PlanPreview, type PlanPreviewOptions } from './plan-p
 import { preflight as runPreflight } from './preflight.ts';
 import { database, deliver, migrate, preview, type Action, type DryRunPreview } from './run.ts';
 import type { Spec } from './spec.ts';
+import type { Decision } from './state/identity.ts';
 
 export { database } from './run.ts';
 export type { Action } from './run.ts';
@@ -22,35 +23,18 @@ export type { RunAvailability, RunCursor, RunMarker, RunQueries, RunReader, Cost
 
 export type MigrationSpec = Spec;
 export type PreflightReport = Awaited<ReturnType<typeof runPreflight>>;
-export type RuntimeRunResult = Awaited<ReturnType<typeof migrate>>;
+export type RuntimeRunResult = Decision;
 export type RetryResult = RuntimeRunResult;
 export type AdoptResult = RuntimeRunResult;
-export type ExportOperationResult = Awaited<ReturnType<typeof deliver>>;
+export type ExportOperationResult = Decision;
 
 export interface PreflightOptions { skipIndex?: boolean; signal?: AbortSignal }
 export interface RunOptions { until?: Stop; dryRun?: boolean; plan?: boolean; signal?: AbortSignal }
 export interface ResumeOptions extends RunOptions { fromSafePoint?: string }
 export interface RetryOptions extends RunOptions { model?: string; guidance?: readonly string[] }
 export interface AdoptOptions { message?: string; signal?: AbortSignal }
-export interface ExportOptions { ref: string; expected?: string; expect?: string; signal?: AbortSignal }
-export interface MigrationRun {
-  readonly observations: RunObservations;
-  run(options: RunOptions & { dryRun: true }): Promise<DryRunPreview>;
-  run(options: RunOptions & { plan: true }): Promise<DryRunPreview>;
-  run(options?: RunOptions & { dryRun?: false; plan?: false }): Promise<RuntimeRunResult>;
-  run(options: RunOptions): Promise<RuntimeRunResult | DryRunPreview>;
-  resume(options: ResumeOptions & { dryRun: true }): Promise<DryRunPreview>;
-  resume(options: ResumeOptions & { plan: true }): Promise<DryRunPreview>;
-  resume(options?: ResumeOptions & { dryRun?: false; plan?: false }): Promise<RuntimeRunResult>;
-  resume(options: ResumeOptions): Promise<RuntimeRunResult | DryRunPreview>;
-  retry(target: string, options: RetryOptions & { dryRun: true }): Promise<DryRunPreview>;
-  retry(target: string, options: RetryOptions & { plan: true }): Promise<DryRunPreview>;
-  retry(target: string, options?: RetryOptions & { dryRun?: false; plan?: false }): Promise<RetryResult>;
-  retry(target: string, options: RetryOptions): Promise<RetryResult | DryRunPreview>;
-  previewRetry(target: string, options?: RetryOptions): Promise<DryRunPreview>;
-  adopt(refOrPatch: string, options?: AdoptOptions): Promise<AdoptResult>;
-  export(source: string, options: ExportOptions): Promise<ExportOperationResult>;
-}
+export interface ExportOptions { ref: string; expected?: string; signal?: AbortSignal }
+export type MigrationRun = Pick<RuntimeRun, 'observations' | 'run' | 'resume' | 'retry' | 'previewRetry' | 'adopt' | 'export'>;
 
 export interface MigrationBackend {
   preflight(spec: MigrationSpec, options?: PreflightOptions): Promise<PreflightReport>;
@@ -73,7 +57,7 @@ function observationPath(path: string) {
   }
 }
 
-class RuntimeRun implements MigrationRun {
+class RuntimeRun {
   readonly observations: RunObservations;
   private readonly spec: MigrationSpec;
 
@@ -116,19 +100,18 @@ class RuntimeRun implements MigrationRun {
       stop(options), { explicit: true, signal: options.signal });
   }
 
-  adopt(refOrPatch: string, options: AdoptOptions = {}) {
+  adopt(refOrPatch: string, options: AdoptOptions = {}): Promise<AdoptResult> {
     return migrate(this.spec, { adopt: refOrPatch, message: options.message }, 'final', signal(options));
   }
 
-  export(source: string, options: ExportOptions) {
-    if (options.expected && options.expect) throw new Error('Conflicting export options');
-    if (!options.ref.startsWith('refs/')) throw new Error('Specify --ref refs/heads/<branch> or --ref refs/tags/<tag>');
-    return deliver(this.spec, source, options.ref, options.expected ?? options.expect, options.signal);
+  export(source: string, options: ExportOptions): Promise<ExportOperationResult> {
+    if (!options.ref.startsWith('refs/')) throw new Error('Expected a full destination Git ref');
+    return deliver(this.spec, source, options.ref, options.expected, options.signal);
   }
 }
 
 export class AamfRuntime implements MigrationBackend {
-  preflight(spec: MigrationSpec, options: PreflightOptions = {}) {
+  preflight(spec: MigrationSpec, options: PreflightOptions = {}): Promise<PreflightReport> {
     return runPreflight(spec, options.skipIndex ?? false, signal(options));
   }
 

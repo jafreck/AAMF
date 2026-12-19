@@ -188,16 +188,18 @@ function renderAssignment(task: AssignmentFields, attempt: AssignmentFields,
   unit?: ReturnType<typeof assignmentParts>['unit']): AssignmentChunks {
   const { inputFiles: taskFiles, ...taskFields } = task;
   const { inputFiles: attemptFiles, ...attemptFields } = attempt;
-  const split = record(taskFiles) && record(attemptFiles) ? { task: taskFiles, attempt: attemptFiles } : undefined;
-  const stableFields = objectFields(split ? taskFields : task);
+  const stableFields = objectFields(taskFields);
+  const split = record(taskFiles);
+  const stable = split ? `${stableFields},"inputFiles":{${objectFields(taskFiles)}` : stableFields;
   const volatileFields = objectFields(split ? attemptFields : attempt);
-  const stable = split ? `${stableFields},"inputFiles":{${objectFields(split.task)}` : stableFields;
-  const volatile = split ? `${objectFields(split.attempt)}}${volatileFields ? `,${volatileFields}` : ''}` : volatileFields;
+  const volatile = split
+    ? `${record(attemptFiles) ? `,${objectFields(attemptFiles)}` : ''}}${volatileFields ? `,${volatileFields}` : ''}`
+    : volatileFields ? `,${volatileFields}` : '';
   const unitText = unit ? objectFields({ unit }) : '';
   const chunks = {
     unit: unitText ? `{${unitText}` : '',
     task: `${unitText ? ',' : '{'}${stable}`,
-    attempt: `${stable && volatile ? ',' : ''}${volatile}}`,
+    attempt: `${volatile}}`,
   };
   return { ...chunks, suffix: chunks.unit + chunks.task + chunks.attempt };
 }
@@ -233,8 +235,10 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, pr
   const taskFiles: AssignmentFields = {};
   const volatileFiles: AssignmentFields = {};
   let attachedBytes = 0;
-  for (const field of ['context', 'evidence', 'instructions'] as const) {
+  const stableBytes = () => Buffer.byteLength(renderAssignment(task, {}, parts.unit).suffix);
+  for (const field of ['context', 'instructions', 'evidence'] as const) {
     const fields = Object.hasOwn(volatile, field) ? volatile : task;
+    if (fields === task && stableBytes() <= transport) continue;
     const content = fields[field];
     if (typeof content !== 'string' || !content || Buffer.byteLength(content) < 1024) continue;
     const fieldFiles: PromptAttachment[] = [];
@@ -246,7 +250,8 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, pr
     fieldFilesMap[field] = locator;
     fields.inputFiles = fieldFilesMap;
     current = render();
-    if (Buffer.byteLength(current.suffix) + attachedBytes + Buffer.byteLength(content) > logical) {
+    const inlineBytes = fields === task ? stableBytes() : Buffer.byteLength(current.suffix);
+    if (inlineBytes + attachedBytes + Buffer.byteLength(content) > logical) {
       if (field === 'context' && assignment.ranges?.length) {
         attached.delete(field);
         delete fieldFilesMap[field];
@@ -269,6 +274,18 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, pr
       for (const [key, value] of attached) selectInputFiles(key, value, selected, locators);
       return current;
     }
+  }
+  const attemptFiles: PromptAttachment[] = [];
+  const attemptFields = { ...volatile };
+  delete attemptFields.inputFiles;
+  const attempt = attachment(attemptFiles, 'attempt', canonical(attemptFields));
+  const withAttempt = renderAssignment(task, { inputFiles: { ...volatileFiles, attempt } }, parts.unit);
+  if (Buffer.byteLength(withAttempt.suffix) <= transport) {
+    files.push(...pending, ...attemptFiles);
+    for (const [key, value] of attached) selectInputFiles(key, value, selected, locators);
+    selectInputFiles('attempt', attempt, selected, locators);
+    omitted.add('attempt:inline');
+    return withAttempt;
   }
   const complete = canonical({
     ...dynamic, architecture: parts.architecture, ...(omitted.has('context:budget') ? { context: task.context } : {}),
@@ -364,20 +381,7 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   const omitted = new Set<string>();
   const locators = new Set<string>();
   const project = projectSections(request.project);
-  let fullProject: ReturnType<typeof attachment> | undefined;
-  if (Buffer.byteLength(request.project) > hostSegment / 3 && project.global !== request.project) {
-    fullProject = attachment(files, 'project', request.project);
-    selected.add('project');
-    selected.add('inputFile.project');
-    locators.add('inputFile.project');
-    locators.add(fullProject.name);
-    if (fullProject.lineView) {
-      locators.add('inputFile.project.lineView');
-      locators.add(fullProject.lineView.name);
-    }
-  }
-  const projectValue = stableFiles(files, fullProject && Buffer.byteLength(project.global) > hostSegment / 3 ? 'project-global' : 'project',
-    project.global, selected, omitted, locators);
+  const projectValue = stableFiles(files, 'project', project.global, selected, omitted, locators);
   const workspaceValue = project.workspace && Buffer.byteLength(project.workspace) > hostSegment / 3
     ? stableFiles(files, 'workspace', project.workspace, selected, omitted, locators) : project.workspace;
   const parts = assignmentParts(assignment, recovery);
@@ -417,7 +421,6 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   if (request.schema) selected.add('schema');
   const workspace = cache.render('workspace', [project.workspace ?? null, unitArchitecture(assignment) ? null : architectureValue ?? null], () => join([
     section('Workspace context', workspaceValue),
-    fullProject && section('Workspace input', canonical({ inputFile: fullProject })),
     !unitArchitecture(assignment) ? architectureLine : undefined,
   ]));
   const unit = cache.render('unit-architecture', [unitArchitecture(assignment) ? architectureValue ?? null : null], () => join([
@@ -488,10 +491,11 @@ export class PromptAssembler {
 
   fingerprint(name: SegmentName, prefix: string): { sha256: string; bytes: number } {
     if (name === 'attempt') return Object.freeze({ sha256: sha256(prefix), bytes: Buffer.byteLength(prefix) });
-    const existing = this.fingerprints.get(prefix);
+    const digest = sha256(prefix);
+    const existing = this.fingerprints.get(digest);
     if (existing) return existing;
-    const value = Object.freeze({ sha256: sha256(prefix), bytes: Buffer.byteLength(prefix) });
-    this.fingerprints.set(prefix, value);
+    const value = Object.freeze({ sha256: digest, bytes: Buffer.byteLength(prefix) });
+    this.fingerprints.set(digest, value);
     return value;
   }
 

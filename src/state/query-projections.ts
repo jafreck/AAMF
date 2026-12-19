@@ -24,8 +24,7 @@ export type ConvergenceSummary = { name: string; generation: number; attempt: nu
   findings: string[]; resolvers: number[]; candidate: string | null; session: string };
 export type Attribution<T> = Usage & { key: T };
 export type CostCoverage = Record<'complete' | 'partial' | 'estimated' | 'unknown' | 'unreported', number>;
-export interface CostSummary extends Usage {
-  marker: RunMarker;
+interface CostFacts {
   usage: Usage;
   bySession: Attribution<string>[];
   byRole: Attribution<string>[];
@@ -33,16 +32,13 @@ export interface CostSummary extends Usage {
   byObservedModel: Attribution<string>[];
   coverage: CostCoverage;
 }
+export type CostSummary = CostFacts & Usage & { marker: RunMarker };
 
-export type DashboardFacts = Omit<LedgerFacts, 'plan'> & {
+export type DashboardFacts = Omit<LedgerFacts, 'plan'> & CostFacts & {
   marker: RunMarker;
   plan: PlanGraph | null;
   assurance: Assurance[];
   convergence: ConvergenceSummary[];
-  usage: Usage;
-  bySession: Attribution<string>[];
-  byRole: Attribution<string>[];
-  byModel: Attribution<string | null>[];
 };
 export type ReportFacts = DashboardFacts;
 
@@ -179,6 +175,7 @@ export function projectFacts(facts: LedgerFacts): DashboardFacts {
     ...facts, marker: Object.freeze({ runId: facts.id, revision: facts.revision }), plan, assurance, convergence: convergence(facts),
     usage: usage(facts.invocations), bySession: by(facts.invocations, 'session', key => z.string().parse(key)),
     byRole: by(facts.invocations, 'role', key => z.string().parse(key)), byModel: by(facts.invocations, 'model', key => model.parse(key)),
+    byObservedModel: byObservedModel(facts.invocations), coverage: usageCoverage(facts.invocations),
   };
 }
 
@@ -287,17 +284,19 @@ export function operationalFailures(facts: LedgerFacts): OperationalFailure[] {
   });
 }
 
-export function costSummary(facts: LedgerFacts, projected: DashboardFacts): CostSummary {
+function usageCoverage(calls: LedgerFacts['invocations']): CostCoverage {
   const coverage: CostCoverage = { complete: 0, partial: 0, estimated: 0, unknown: 0, unreported: 0 };
-  for (const call of facts.invocations) {
+  for (const call of calls) {
     switch (call.coverage) {
       case 'complete': case 'partial': case 'estimated': case 'unknown': coverage[call.coverage]++; break;
       default: coverage.unreported++;
     }
   }
-  return { marker: projected.marker, usage: projected.usage, ...projected.usage, coverage,
-    bySession: projected.bySession, byRole: projected.byRole, byModel: projected.byModel,
-    byObservedModel: byObservedModel(facts.invocations) };
+  return coverage;
+}
+
+export function costSummary({ marker, usage, coverage, bySession, byRole, byModel, byObservedModel }: DashboardFacts): CostSummary {
+  return { marker, usage, ...usage, coverage, bySession, byRole, byModel, byObservedModel };
 }
 
 const maxText = 32 * 1024;

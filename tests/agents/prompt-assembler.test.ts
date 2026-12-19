@@ -89,6 +89,29 @@ it('changes unit boundaries for different contracts and task boundaries for diff
   expect(otherUnit.prefix).not.toContain('other contract');
 });
 
+it('keeps inline and attached task context stable when a retry needs a large rejected patch', () => {
+  const previous = { error: 'rejected', patch: { base: 'old', tree: 'new', diff: '例'.repeat(40_000) } };
+  for (const context of ['x'.repeat(3000), 'x'.repeat(110_000)]) {
+    const initial = assemblePrompt(request({ context }));
+    const retry = assemblePrompt(request({ context, previous, attempt: 2 }));
+    expect(retry.segments.task).toEqual(initial.segments.task);
+    expect(retry.segments.attempt.sha256).toBe(hash(retry.prefix + retry.suffix));
+    const locator = JSON.parse(retry.suffix).inputFiles.attempt;
+    const file = retry.files.find(file => file.name === locator.name);
+    expect(JSON.parse(file!.content)).toMatchObject({ attempt: 2, previous });
+  }
+});
+
+it('never reuses a locator for a different project with the same workspace guidance', () => {
+  const assembler = new PromptAssembler();
+  const project = (name: string) => canonical({ name, hints: ['x'.repeat(40_000)], guidance: ['same'] });
+  assembler.assemble(request({}, { project: project('first') }));
+  const next = assembler.assemble(request({}, { project: project('second') }));
+  const fresh = new PromptAssembler().assemble(request({}, { project: project('second') }));
+  expect(next.prefix).toBe(fresh.prefix);
+  expect(next.segments).toEqual(fresh.segments);
+});
+
 it('omits empty sections without adding separators and keeps global material before role-specific material', () => {
   const output = assemblePrompt(request({
     architecture: '', instructions: '', context: '', evidence: undefined, previous: undefined,

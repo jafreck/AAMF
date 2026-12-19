@@ -1,13 +1,14 @@
 import { z } from 'zod';
 import type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
 import { agentJob, ownsAgentJob } from './agents/role-context.ts';
-import type { Issue, Plan, Result, SourceRange, Task, TestIdentity, Unit } from './contract-schema.ts';
+import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInputs, SourceRange, Task, TestIdentity, Unit } from './contract-schema.ts';
 
 export { agentJob, ownsAgentJob };
 export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
-export { apiChangeRequest, citation, id, issue, path, proposal, reportedIssue, result, scope, scopeRequest, sourceRange, task,
-  testIdentity, unit } from './contract-schema.ts';
-export type { Issue, Plan, Result, SourceRange, Task, TestIdentity, Unit } from './contract-schema.ts';
+export { agentCapability, apiChangeRequest, citation, id, issue, path, proposal, reportedIssue, result, role, scope, scopeRequest,
+  sourceRange, task, testIdentity, unit } from './contract-schema.ts';
+export type { AgentCapability, ContextScope, Issue, Plan, Result, Role, RoleInputs, SourceRange, Task,
+  TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
 export type Attribution =
   | { kind: 'attributed'; tests: TestIdentity[] }
@@ -31,26 +32,13 @@ export interface Source {
   overview: string;
 }
 
-export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
-export type Role = z.infer<typeof role>;
 export type AgentJob = AgentJobId;
 export type AgentJobRole<J extends AgentJob = AgentJob> = { [R in Role]: Extract<J, AgentJobFor<R>> extends never ? never : R }[Role];
 export type QualifiedAgentJob = { [R in Role]: `${R}.${AgentJobFor<R>}` }[Role];
 export type StageInput<R extends Role = Role> = { [K in R]: { role: K; job: AgentJobFor<K> } }[R];
 export type OptionalStageInput<R extends Role = Role> = { role?: never; job?: AgentJobFor<R> } | StageInput<R>;
-export const agentCapability = z.enum(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute', 'delegate']);
-export type AgentCapability = z.infer<typeof agentCapability>;
-export type WorkspacePermission =
-  | { kind: 'read-only'; scope: 'source' | 'target' }
-  | { kind: 'owned-paths'; scope: 'target' }
-  | { kind: 'workspace'; scope: 'target' };
-export type ContextScope = { kind: 'run' } | { kind: 'unit'; unitId: string } | { kind: 'workspace' };
 export type PromptSegment = { sha256: string; bytes: number };
 export type PromptSegments = Record<'role' | 'workspace' | 'unit' | 'task' | 'attempt', PromptSegment>;
-export interface RoleInputs {
-  source: 'overview' | 'assigned' | 'repair' | 'test-owners' | 'verified-examples';
-  evidence?: 'workspace' | 'repair' | 'causal' | 'parity';
-}
 export interface TreeEvidence {
   readonly tree: string;
   readonly kind: NonNullable<RoleInputs['evidence']>;
@@ -107,31 +95,7 @@ export function inScope(paths: readonly string[], file: string) {
   return paths.some(root => root === '.' || root === file || file.startsWith(`${root}/`));
 }
 
-export interface AssignmentFields {
-  readonly stage?: number;
-  readonly contextScope?: ContextScope;
-  readonly ownedPaths?: readonly string[];
-  readonly capabilities?: readonly AgentCapability[];
-  readonly ranges?: readonly SourceRange[];
-  readonly evidence?: string;
-  readonly workId: string;
-  readonly attempt: number;
-  readonly source: string;
-  readonly plan: string | null;
-  readonly target: string;
-  readonly scope: readonly string[];
-  readonly obligations: readonly string[];
-  readonly contract: string;
-  readonly architecture: string;
-  readonly instructions: string;
-  readonly context: string;
-  readonly findings: readonly Issue[];
-  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
-}
-export interface Assignment extends AssignmentFields {
-  readonly role: Role;
-  readonly job?: AgentJob;
-}
+export type Assignment = AgentAssignment<AgentJob>;
 export const usageCoverage = z.enum(['unknown', 'complete', 'partial', 'estimated']);
 export type UsageCoverage = z.infer<typeof usageCoverage>;
 export interface Usage {

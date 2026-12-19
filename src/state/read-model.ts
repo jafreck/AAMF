@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
+import { validAttemptSelection } from '../policy/observations.ts';
 import { readAttemptDetails as attemptDetails, readFacts, readInvocation, readMarker, type AttemptDetailRows,
   type InvocationDetailRow, type LedgerFacts } from './read-facts.ts';
 import { costSummary, operationalFailures, operationalObligations, operationalOverview, operationalTasks, operationalUnits,
@@ -57,8 +58,6 @@ export interface RunReader {
   availability(): RunAvailability;
 }
 
-export const maxAttempts = 64;
-
 function markerReference(previous: RunReference): RunMarker {
   return 'runId' in previous ? previous : { runId: previous.id, revision: previous.revision };
 }
@@ -68,7 +67,7 @@ function queries(facts: LedgerFacts, details: (ids: readonly number[]) => Attemp
   const projected = projectFacts(facts);
   const marker = projected.marker;
   function inspector(ids: readonly number[]) {
-    if (ids.length > maxAttempts || ids.some(id => !Number.isSafeInteger(id) || id < 1)) throw new Error('Invalid attempt detail selection');
+    if (!validAttemptSelection(ids)) throw new Error('Invalid attempt detail selection');
     return projectAttemptDetails(details(ids));
   }
   return {
@@ -79,7 +78,7 @@ function queries(facts: LedgerFacts, details: (ids: readonly number[]) => Attemp
       tasks: cursor => page(marker, 'tasks', operationalTasks(facts, projected), cursor),
       obligations: cursor => page(marker, 'obligations', operationalObligations(facts, projected), cursor),
       safePoints: cursor => page(marker, 'safePoints', safePoints(facts), cursor),
-      cost: () => costSummary(facts, projected),
+      cost: () => costSummary(projected),
       failures: cursor => page(marker, 'failures', operationalFailures(facts), cursor),
     },
     dashboard: {
