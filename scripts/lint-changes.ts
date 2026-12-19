@@ -29,6 +29,7 @@ function findings(path: string, source: string): Finding[] {
   const report = (start: number, end: number, message: string) => {
     result.push({ line: file.getLineAndCharacterOfPosition(start).line + 1, message, text: source.slice(start, end) });
   };
+  const readModel = path.startsWith('src/observability/') || path.startsWith('src/state/read-model');
   const comments = new Set<number>();
   const comment = (start: number, end: number) => {
     if (!comments.has(start)) report(start, end, 'Use names and structure instead of comments');
@@ -43,8 +44,11 @@ function findings(path: string, source: string): Finding[] {
     const nested = node.parent && (ts.isParenthesizedExpression(node.parent)
       || (ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken));
     const value = nested ? undefined : literal(node)?.trim();
-    if (value && sqlStart.test(value) && (value.length > 240 || value.split('\n').length > 4)) {
-      reject('Move long SQL (>240 characters or >4 lines) out of inline code');
+    if (value && sqlStart.test(value)) {
+      if (readModel) reject('Keep visualizer queries in separate .sql files under src/state/sql/read-model/');
+      else if (value.length > 240 || value.split('\n').length > 4) {
+        reject(`Move long SQL (>240 characters or >4 lines) into a .sql file under ${test ? 'tests/sql/' : 'src/state/sql/'}`);
+      }
     }
     if (consumer && ts.isBinaryExpression(node) && ['===', '!==', '==', '!='].includes(node.operatorToken.getText(file))) {
       if ((identity.test(node.left.getText(file)) && ts.isStringLiteralLike(node.right))

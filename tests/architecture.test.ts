@@ -1,18 +1,22 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 import { packIds } from './behavior-corpus.ts';
 
 const source = join(import.meta.dirname, '../src');
-const { dependencies } = JSON.parse(readFileSync(join(source, '../package.json'), 'utf8')) as {
+const { dependencies, devDependencies } = JSON.parse(readFileSync(join(source, '../package.json'), 'utf8')) as {
   dependencies: Record<string, string>;
+  devDependencies: Record<string, string>;
 };
 const packages = new Set([
   'zod', 'commander', 'saxes', 'smol-toml', 'typescript', '@jafreck/lore', '@cadre-dev/framework',
   ...['flow', 'runtime', 'core', 'workspace', 'util/fs'].map(entry => `@cadre-dev/framework/${entry}`),
 ]);
+const bundled = (JSON.parse(readFileSync(join(source, '../tsconfig.json'), 'utf8')) as { exclude: string[] }).exclude
+  .map(dir => `${relative(source, join(source, '..', dir))}/`);
+const browser = new Set(['elkjs/lib/elk-api.js', 'elkjs/lib/elk-worker.min.js']);
 const languages = new Set(packIds);
 
 function violations(files: Record<string, string>): string[] {
@@ -24,6 +28,7 @@ function violations(files: Record<string, string>): string[] {
     graph.set(file, edges);
     const policy = file === 'migration/policy.ts';
     const migration = file.startsWith('migration/') && !file.endsWith('-state.ts');
+    const client = bundled.some(dir => file.startsWith(dir));
     const report = (message: string) => errors.push(`${file}: ${message}`);
     function dependency(node: ts.Node | undefined) {
       if (!node || !ts.isStringLiteralLike(node)) return report('unresolvable module expression');
@@ -32,14 +37,19 @@ function violations(files: Record<string, string>): string[] {
       const target = local ? join(dirname(file), name) : name;
       if (local) {
         if (!Object.hasOwn(files, target)) return report(`outside production graph: ${name}`);
+        if (!client && bundled.some(dir => target.startsWith(dir))) report(`server imports bundled client: ${name}`);
         edges.add(target);
-      } else if (!isBuiltin(name) && !(packages.has(name) && Object.hasOwn(dependencies,
-        name.startsWith('@cadre-dev/framework/') ? '@cadre-dev/framework' : name))) {
+      } else if (client ? !(browser.has(name) && Object.hasOwn(devDependencies, name.split('/')[0]))
+        : !isBuiltin(name) && !(packages.has(name) && Object.hasOwn(dependencies,
+          name.startsWith('@cadre-dev/framework/') ? '@cadre-dev/framework' : name))) {
         return report(`private or undeclared dependency: ${name}`);
       }
       if (policy && !['contracts.ts', 'zod'].includes(target)) report(`impure policy dependency: ${target}`);
+      if (file.startsWith('observability/') && (target === 'node:sqlite' || target === 'state/sql.generated.ts')) {
+        report(`bypasses state read model: ${target}`);
+      }
       if (/^(state|verification)\//.test(file) && target.startsWith('migration/')
-        && !['migration/policy.ts', 'migration/repair-state.ts', 'migration/convergence-state.ts'].includes(target)) {
+        && !['migration/policy.ts', 'migration/repair-state.ts'].includes(target)) {
         report(`stage dependency: ${target}`);
       }
       if (migration && /^(agents\/|(?:node:)?(?:sqlite|child_process)$|@cadre-dev\/framework\/runtime$)/.test(target)) {
@@ -107,9 +117,14 @@ it('rejects hidden dependencies and orchestration shortcuts', () => {
     'migration/policy.ts': `import type { DatabaseSync } from 'node:sqlite'`,
     'state/accept.ts': `type Services = import('../migration/stages.ts').Services`,
     'migration/stages.ts': `import type { Acceptance } from '../state/accept.ts'`,
+    'observability/index.ts': `import { scene } from './scene/scene.ts'; import * as sql from '../state/sql.generated.ts'`,
+    'state/sql.generated.ts': '',
+    'observability/scene/scene.ts': `import { readFileSync } from 'node:fs'`,
   });
   for (const rule of ['outside production', 'private or undeclared', 'unresolvable', 'language-specific',
-    'outside Cadre', 'SQL in migration', 'impure policy', 'stage dependency', 'cycle:']) {
+    'outside Cadre', 'SQL in migration', 'impure policy', 'stage dependency', 'cycle:', 'server imports bundled client']) {
     expect(findings.some(message => message.includes(rule)), rule).toBe(true);
   }
+  expect(findings).toContain('observability/scene/scene.ts: private or undeclared dependency: node:fs');
+  expect(findings).toContain('observability/index.ts: bypasses state read model: state/sql.generated.ts');
 });

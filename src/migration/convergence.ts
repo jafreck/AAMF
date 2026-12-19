@@ -380,13 +380,14 @@ async function auditShards(s: Services, base: Decision, subject: Revision, kind:
         if (after.tree !== subject.tree) throw new Error('Auditor modified subject');
         return response;
       });
+      let blockers: number;
       try {
-        validate(shard, output, kind);
+        blockers = validate(shard, output, kind).length;
       } catch (error) {
         fail(s.writer, job, String(error));
         throw error;
       }
-      recordReview(s.writer, key, shard.key, assignment, job.attempt);
+      recordReview(s.writer, key, shard.key, assignment, job.attempt, blockers);
     },
   }));
   await runGraph(`parity:${key}`, nodes, s, signal, true);

@@ -3,8 +3,11 @@ import { existsSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { Script } from 'node:vm';
 import { expect, test, vi } from 'vitest';
+import { details } from '../../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../../src/observability/index.ts';
+import { changed } from '../../src/observability/projection.ts';
 import { claim, finish, open, write } from '../../src/state/schema.ts';
+import { SEED_ACCEPTED_STREAMS, SEED_PRIVATE_DETAIL, SEED_PRIVATE_USAGE, SEED_RESTARTS } from '../sql.generated.ts';
 
 function fixture(cleanup: (fn: () => void) => void) {
   const file = `.observability-${randomUUID()}.db`;
@@ -22,26 +25,7 @@ function fixture(cleanup: (fn: () => void) => void) {
 test('a snapshot ignores uncommitted changes and follows accepted streams, not insertion order', ({ onTestFinished }) => {
   const { file, db, writer } = fixture(onTestFinished);
   write(writer, db => {
-    db.exec(`
-      INSERT INTO sources(fingerprint,baseline,digest) VALUES('src',NULL,'digest');
-      INSERT INTO objects VALUES('main','tree'),('feature','pure'),('wired','actual');
-      INSERT INTO work VALUES
-        ('p',1,1,'plan','head',NULL,NULL,NULL,'plan','[]','profile'),
-        ('t',1,3,'task:a','private:unit',NULL,NULL,NULL,'task','[]','profile'),
-        ('x',2,1,'plan','head',NULL,NULL,NULL,'plan','[]','profile');
-      INSERT INTO attempts SELECT 1,'p',owner,1,2,'accepted',NULL,'main' FROM run;
-      INSERT INTO attempts SELECT 2,'t',owner,3,4,'accepted',NULL,'feature' FROM run;
-      INSERT INTO attempts SELECT 3,'x',owner,5,6,'accepted',NULL,'wired' FROM run;
-      INSERT INTO acceptances VALUES(1,1,'administrative','main',2),(2,2,'retain','feature',4),(3,3,'administrative','wired',6);
-      INSERT INTO effects VALUES(1,'head'),(2,'private:unit'),(3,'head');
-      INSERT INTO applicable VALUES(1),(2);
-      INSERT INTO candidates(attempt,oid,wired) VALUES(2,'feature','wired');
-      INSERT INTO verifications(id,attempt,kind,subject,actual,started,ended,profile)
-        VALUES(1,2,'audit','pure','actual',3,4,'profile');
-      INSERT INTO gates(verification,name,passed,diagnostics,duration) VALUES(1,'audit',1,'PRIVATE',12);
-      INSERT INTO exports(id,oid,ref,started) VALUES(1,'main','refs/heads/result',1);
-      INSERT INTO dependencies VALUES('t','head',1);
-    `);
+    db.exec(SEED_ACCEPTED_STREAMS);
     const plan = { architecture: 'PRIVATE', obligations: [{ id: 'rule', description: 'PRIVATE' }],
       finalization: { tests: ['tests'], documentation: ['docs'] },
       units: [{ id: 'unit', mode: 'wide', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
@@ -72,20 +56,7 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
 
 test('usage preserves partial measurements and session provenance without leaking private data', ({ onTestFinished }) => {
   const { file, writer, first } = fixture(onTestFinished);
-  write(writer, db => {
-    db.exec(`
-      INSERT INTO work VALUES('w',1,4,'oracle','head',NULL,NULL,NULL,'workspace','[]','profile');
-      INSERT INTO attempts SELECT 1,'w',id,1,2,'failed','PRIVATE',NULL FROM sessions WHERE ended IS NOT NULL;
-      INSERT INTO attempts SELECT 2,'w',owner,3,NULL,NULL,NULL,NULL FROM run;
-      INSERT INTO assignments VALUES(1,1,'auditor','tree','PRIVATE','{"status":"failed","summary":"PRIVATE"}'),
-        (2,2,'resolver','tree','PRIVATE',NULL);
-      INSERT INTO invocations(id,assignment,started,ended,model,prefix,prompt,input,output,cacheRead,cacheWrite,cost,error) VALUES
-        ('a',1,1,2,'</script><script>alert(1)</script>','PRIVATE','PRIVATE',100,12,70,NULL,0.2,'PRIVATE'),
-        ('b',2,3,NULL,'model','PRIVATE','PRIVATE',NULL,NULL,NULL,NULL,NULL,NULL);
-      INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(1,1,'bad','PRIVATE','["file"]','[]');
-      INSERT INTO repairs VALUES('w',1);
-    `);
-  });
+  write(writer, db => db.exec(SEED_PRIVATE_USAGE));
   const run = inspect(file);
   expect(run.usage).toMatchObject({ calls: 2, cost: { total: 0.2, samples: 1 },
     cacheRead: { total: 70, samples: 1 }, cacheWrite: { total: null, samples: 0 } });
@@ -105,6 +76,29 @@ test('usage preserves partial measurements and session provenance without leakin
   expect(JSON.parse(embedded)).toEqual(JSON.parse(JSON.stringify(run)));
   const script = offline.match(/<script>([\s\S]+?)<\/script>/)![1];
   expect(() => new Script(script)).not.toThrow();
+});
+
+test('a snapshot names how each generation started and when a session was found interrupted', ({ onTestFinished }) => {
+  const file = `.observability-${randomUUID()}.db`;
+  const db = open(file);
+  onTestFinished(() => {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
+  });
+  const crashed = claim(db, {});
+  const writer = claim(db, {});
+  write(writer, db => db.exec(SEED_RESTARTS));
+  const run = inspect(file);
+  const session = writer.session;
+  expect(run.invalidations).toEqual([
+    { generation: 2, session, kind: 'rewind', boundary: 'skeleton', acceptance: 1, selected: null },
+    { generation: 3, session, kind: 'retry', boundary: 'skeleton', acceptance: 1, selected: 'task:a' },
+    { generation: 4, session, kind: 'adopt', boundary: 'cut:u', acceptance: 2, selected: 'adopt:u' },
+  ]);
+  expect(run.sessions).toMatchObject([
+    { id: crashed.session, ended: null, outcome: 'interrupted', interruptedAt: run.sessions[1].started },
+    { id: session, ended: null, outcome: null, interruptedAt: null },
+  ]);
 });
 
 test('loopback server rejects writes and streams complete revisions on commit', async ({ onTestFinished }) => {
@@ -145,8 +139,70 @@ test('loopback server rejects writes and streams complete revisions on commit', 
   }
 });
 
+test('attempt detail is bounded private text served only on demand by the live server', async ({ onTestFinished }) => {
+  const { file, writer } = fixture(onTestFinished);
+  write(writer, db => {
+    db.exec(SEED_PRIVATE_DETAIL);
+    db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
+      .run('x'.repeat(40_000));
+    db.exec(`INSERT INTO attempts SELECT 2,'w',owner,3,4,'failed',NULL,NULL FROM run`);
+    for (let id = 10; id < 16; id++) {
+      db.prepare(`INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(?,2,?,?,'[]','[]')`).run(id, `noisy-${id}`, 'y'.repeat(40_000));
+    }
+  });
+  const [detail] = details(file, [1]);
+  expect(details(file, [1, 2])[0]).toEqual(detail);
+  const noisy = details(file, [2])[0].findings.map(f => f.message.split('\n')[0].length);
+  expect(noisy).toEqual([32_768, 32_768, 32_768, 32_768, 0, 0]);
+  expect(details(file, [2])[0].findings[5].message).toBe('\n… 40000 more characters');
+  expect(detail.feedback).toBe('FEEDBACK');
+  expect(detail.assignments[0]).toMatchObject({ role: 'resolver', input: { task: 'BRIEF' }, result: { status: 'failed' },
+    invocations: [{ id: 'a', error: 'BOOM', metadata: { retries: 2 }, usage: { turns: 3 } }] });
+  expect(JSON.stringify(detail.assignments[0].input)).not.toContain('HIDDEN');
+  expect(detail.gates[0]).toMatchObject({ name: 'test', passed: false, exitCode: 1 });
+  expect(detail.gates[0].diagnostics).toMatch(/\n… 7232 more characters$/);
+  expect(detail.findings[0]).toMatchObject({ code: 'bad', message: 'MESSAGE', severity: 'high', paths: ['a.ts'] });
+  expect(details(file, [])).toEqual([]);
+  expect(details(file, [99])).toEqual([]);
+
+  const server = await serve(file, 0);
+  try {
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}`;
+    const served = await fetch(`${url}/api/attempts?ids=1`);
+    expect(served.status).toBe(200);
+    expect(await served.json()).toMatchObject([{ id: 1, feedback: 'FEEDBACK' }]);
+    const tooMany = Array.from({ length: 65 }, (_, i) => i + 1).join(',');
+    for (const query of ['', '?ids=', '?ids=abc', '?ids=1,,2', '?ids=1;2', '?ids=-1', `?ids=${tooMany}`]) {
+      expect((await fetch(`${url}/api/attempts${query}`)).status, query).toBe(400);
+    }
+    expect((await fetch(`${url}/api/attempts?ids=1`, { headers: { Origin: 'https://example.org' } })).status).toBe(403);
+    expect((await fetch(`${url}/api/attempts?ids=1`, { method: 'POST' })).status).toBe(405);
+    expect((await fetch(`${url}/api/snapshot?ids=1`)).status).toBe(404);
+    const response = { status: 0, setHeader() {}, writeHead(status: number) { this.status = status; return this; }, end() {} };
+    server.emit('request', { headers: { host: `127.0.0.1:${port}` }, method: 'GET', url: 'http://[' }, response);
+    expect(response.status).toBe(400);
+    expect((await fetch(`${url}/api/attempts?ids=1`)).status).toBe(200);
+    for (const path of ['/api/snapshot', '/report.md', '/']) {
+      expect(await (await fetch(url + path)).text(), path).not.toMatch(/FEEDBACK|BRIEF|BOOM|MESSAGE|xxxx/);
+    }
+  } finally {
+    await server[Symbol.asyncDispose]();
+  }
+});
+
 test('inspection cannot initialize a missing state file', () => {
   const file = `.observability-${randomUUID()}.db`;
   expect(() => inspect(file)).toThrow();
   expect(existsSync(file)).toBe(false);
+});
+
+test('a live poll relies on the validation done at startup and still rejects a replaced ledger', ({ onTestFinished }) => {
+  const { file, db } = fixture(onTestFinished);
+  const run = inspect(file);
+  db.exec("PRAGMA foreign_keys=OFF; INSERT INTO effects VALUES(999,'head'); PRAGMA foreign_keys=ON");
+  expect(changed(file, run)).toBeNull();
+  expect(() => inspect(file)).toThrow(/Corrupt/);
+  db.exec('PRAGMA user_version=0');
+  expect(() => changed(file, run)).toThrow(/Incompatible/);
 });

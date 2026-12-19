@@ -1,0 +1,7 @@
+import { expect, it } from 'vitest';
+import { sqlModule } from '../../scripts/sql.ts';
+
+it('rejects ambiguous or invalid SQL export names before writing a module', () => {
+  expect(() => sqlModule({ 'audit/review.sql': 'SELECT 1', 'repair/review.sql': 'SELECT 2' })).toThrow('Duplicate SQL name');
+  expect(() => sqlModule({ '2nd review.sql': 'SELECT 1' })).toThrow('Invalid SQL name');
+});

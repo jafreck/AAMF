@@ -94,6 +94,7 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
     using db = f.db();
     expect(required(db).name).toBe('parity:1');
     expect(accepted(db, 'verified')).toBeUndefined();
+    expect(db.prepare('SELECT shard,blockers FROM shard_reviews WHERE blockers>0').all()).toEqual([{ shard: 'unit:lib', blockers: 1 }]);
   }
   wrongOwner = false;
   await expect(f.run('verified', 'resume')).rejects.toThrow(/Missing checked citation/);

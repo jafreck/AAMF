@@ -18,6 +18,19 @@ describe('change lint', () => {
     expect(lintChanges(path, '', 'db.prepare(`SELECT id\nFROM tasks\nWHERE id = ?\nORDER BY id\nLIMIT 1`)')).toHaveLength(1);
   });
 
+  it('requires separate SQL files even for exported long statements and fixtures', () => {
+    const source = 'export const tasks = `SELECT id\nFROM tasks\nWHERE id = ?\nORDER BY id\nLIMIT 1`;';
+    expect(lintChanges('src/state/queries.ts', '', source)[0].message).toContain('src/state/sql/');
+    expect(lintChanges('tests/observability/ledgers.ts', '', source)[0].message).toContain('tests/sql/');
+  });
+
+  it('keeps visualizer SQL behind the state read-model API', () => {
+    expect(lintChanges('src/observability/projection.ts', '', "db.prepare('SELECT id FROM run')")).toHaveLength(1);
+    expect(lintChanges('src/state/read-model.ts', '', "db.prepare('SELECT id FROM run')")).toHaveLength(1);
+    expect(lintChanges('src/state/read-model-queries.ts', '', "export const run = 'SELECT id FROM run';")).toHaveLength(1);
+    expect(lintChanges('src/state/read-model.ts', '', "import * as sql from './sql.generated.ts'; db.prepare(sql.READ_RUN)")).toEqual([]);
+  });
+
   it('rejects literal identity dispatch, not ordinary capability checks', () => {
     const source = 'if ("sample" === spec.projectName) run(); switch (pack.id) {} if (pack.canBuild) build();';
     expect(lintChanges('src/migration/example.ts', '', source)).toHaveLength(2);

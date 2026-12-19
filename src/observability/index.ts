@@ -1,11 +1,13 @@
 import { once } from 'node:events';
 import { Server, type ServerResponse } from 'node:http';
 import { changed, inspect } from './projection.ts';
-import { page } from './dashboard.ts';
+import { details } from './detail.ts';
+import { maxAttempts } from './model.ts';
+import { page } from './page.ts';
 import { markdown } from './report.ts';
 
 export { inspect } from './projection.ts';
-export { html } from './dashboard.ts';
+export { html } from './page.ts';
 export { report } from './report.ts';
 
 class DashboardServer extends Server {
@@ -45,14 +47,31 @@ export async function serve(file: string, port: number): Promise<Server> {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'");
+    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'self'; frame-ancestors 'none'");
     const suffix = localPort === 80 ? '' : `:${localPort}`;
     if ((host !== `127.0.0.1${suffix}` && host !== `localhost${suffix}`) || (origin && origin !== `http://${host}`)) {
       return response.writeHead(403).end();
     }
     if (request.method !== 'GET') return response.writeHead(405, { Allow: 'GET' }).end();
-    const path = request.url;
-    if (!path || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', 'http://localhost');
+    } catch {
+      return response.writeHead(400).end();
+    }
+    const path = url.pathname;
+    if (path === '/api/attempts') {
+      const ids = url.searchParams.get('ids') ?? '';
+      if (!/^\d{1,15}(,\d{1,15})*$/.test(ids) || ids.split(',').length > maxAttempts) return response.writeHead(400).end();
+      let body: string;
+      try {
+        body = JSON.stringify(details(file, ids.split(',').map(Number)));
+      } catch {
+        return response.writeHead(503).end('Attempt detail unavailable');
+      }
+      return response.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
+    }
+    if (url.search || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
     try {
       refresh();
     } catch {
