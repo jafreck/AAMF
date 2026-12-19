@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { id, path, type Attribution, type Issue, type TestIdentity } from '../contracts.ts';
+import { id, path, type Attribution, type Issue } from '../contracts.ts';
 
 const text = z.string().trim().min(1);
 const envelope = z.strictObject({
@@ -12,13 +12,13 @@ const envelope = z.strictObject({
 export class GateFailure extends Error {
   readonly findings: Issue[];
   readonly exitCode?: number;
-  readonly failedTests?: TestIdentity[];
+  readonly attribution?: Attribution;
 
-  constructor(message: string, findings: Issue[] = [], exitCode?: number, report?: Attribution) {
+  constructor(message: string, findings: Issue[] = [], exitCode?: number, attribution?: Attribution) {
     super(message);
     this.findings = findings;
     this.exitCode = exitCode;
-    if (report?.kind === 'attributed') this.failedTests = report.tests;
+    this.attribution = attribution;
   }
 }
 

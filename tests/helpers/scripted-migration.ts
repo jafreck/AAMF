@@ -85,7 +85,7 @@ export async function fixture(rounds = 3, width = 3) {
     if (options.reproduce && has('app.test.js')) {
       if (!readFileSync(join(subject.cwd, 'src/index.js'), 'utf8').startsWith('resolver:')) {
         return [{ ...gate, name: 'assertions', exitCode: 101, passed: false,
-          failedTests: [{ path: 'app.test.js', name: options.wrongTest ? 'different' : 'fractional' }] }];
+          attribution: { kind: 'attributed', tests: [{ path: 'app.test.js', name: options.wrongTest ? 'different' : 'fractional' }] } }];
       }
       expect(subject.requiredTests).toEqual([{ path: 'app.test.js', name: 'fractional' }]);
     }

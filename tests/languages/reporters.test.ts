@@ -85,10 +85,17 @@ it('requires an intact Node report and a candidate file to attribute a failed as
       const identify = options?.failedTests;
       if (!identify) throw new Error('Missing assertion reporter');
       expect(identify(lines(pass, failed, summary))).toEqual({ kind: 'attributed', tests: [{ path: 'math.js', name: 'adds' }] });
-      const ambiguous = { ...pass, data: { ...pass.data, name: failure('math.js').data.name } };
-      for (const invalid of [lines(ambiguous, failed, summary), lines(pass, failure('untracked.js'), summary), lines(failed, summary),
-        lines(pass, failed), `${lines(pass, failed, summary)}\n{`]) {
-        expect(identify(invalid)).toEqual({ kind: 'unattributable' });
+      const ambiguous = { ...pass, data: { ...pass.data, name: failed.data.name } };
+      expect(identify(lines(ambiguous, failed, summary))).toEqual({
+        kind: 'unattributable', reason: 'duplicate-name', test: { path: 'math.js', name: 'adds' },
+      });
+      for (const failureType of ['testCodeFailure', 'hookFailed', 'testFileFailure']) {
+        const crash = { type: 'test:fail', data: { ...failed.data, details: { type: 'test', error: { failureType } } } };
+        expect(identify(lines(pass, crash, summary))).toEqual({ kind: 'unattributable', reason: 'non-assertion' });
+      }
+      for (const invalid of [lines(pass, failure('untracked.js'), summary), lines(failed, summary), lines(pass, failed),
+        `${lines(pass, failed, summary)}\n{`]) {
+        expect(identify(invalid)).toEqual({ kind: 'unattributable', reason: 'invalid-report' });
       }
       return { stdout: node(1), exitCode: 0 };
     },

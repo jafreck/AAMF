@@ -5,7 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checked } from '../../src/agents/protocol.ts';
-import { result, type Assignment, type Dispatch, type Verify } from '../../src/contracts.ts';
+import { result, type Assignment, type Attribution, type Dispatch, type Gate, type Verify } from '../../src/contracts.ts';
 import { decide, packages } from '../../src/migration/operations.ts';
 import { assertRepairs } from '../../src/migration/repair-state.ts';
 import { begin, fail, required } from '../../src/state/facts.ts';
@@ -33,6 +33,45 @@ it('merges a transitive bridge without broadening or confusing sibling paths', (
   const inputs = [gap('a', 'src/a'), gap('b', 'src/b'), gap('c', 'src/abc'), gap('d', 'src/a/impl', 'src/b/impl')];
   expect(packages(inputs, ['src']).map(p => p.findings.map(f => f.id))).toEqual([['a', 'b', 'd'], ['c']]);
   expect(() => packages([gap('invalid', 'src2/file')], ['src'])).toThrow(/Unauthorized/);
+});
+
+const assertion = { path: 'api.test.js', name: 'fractions' };
+function failedGate(attribution?: Attribution): Gate {
+  return { name: 'suite', passed: false, attribution, diagnostics: 'private gate output', durationMs: 1 };
+}
+
+it.each([
+  { gates: [{ ...failedGate(), passed: true }], reason: 'No gate failed' },
+  { gates: [failedGate(), { ...failedGate(), name: 'build' }], reason: 'Multiple gates failed: build, suite' },
+  { gates: [failedGate()], reason: 'No failing test identities from gate suite' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'non-assertion' })], reason: 'Non-assertion failure' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'no-identities' })], reason: 'Runner reported no failing test identities' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'invalid-report' })], reason: 'Invalid test report' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'duplicate-name', test: assertion })],
+    reason: 'Duplicate test name "fractions" in "api.test.js"' },
+  { gates: [failedGate({ kind: 'attributed', tests: [assertion] })], missing: true, reason: 'Missing test identity on finding bug' },
+  { gates: [failedGate({ kind: 'attributed', tests: [{ ...assertion, path: 'other.js' }] })],
+    reason: 'Failing tests outside the edited files: "fractions" in "other.js"' },
+  { gates: [failedGate({ kind: 'attributed', tests: [{ ...assertion, name: 'x'.repeat(4096) }] })],
+    reason: 'Reported tests differ from failures' },
+])('returns one bounded rejection to the next tester without granting repair: $reason', async ({ gates, reason, missing }) => {
+  const { s, change, db, signal } = await fixture();
+  const attempts: Assignment[] = [];
+  const tester: Dispatch = async (assignment, { cwd }) => {
+    attempts.push(assignment);
+    await writeFile(join(cwd, assertion.path), 'reproducer');
+    return result.parse({ status: 'failed', summary: 'defect', outputFiles: [assertion.path],
+      findings: [{ ...gap('bug', 'api.js'), test: missing ? undefined : assertion }] });
+  };
+  await expect(decide({ ...s, dispatch: checked(tester), verify: async () => gates }, {
+    ...change, role: 'e2e-tester', job: 'test', authoredPaths: [assertion.path], findings: undefined,
+  }, 2, signal)).rejects.toThrow(reason);
+  expect(attempts.map(a => a.previous?.error)).toEqual([undefined, expect.stringContaining(reason)]);
+  expect(attempts[1].previous?.error.length).toBeLessThan(1100);
+  expect(attempts[1].instructions).not.toContain(reason);
+  expect(attempts[1].previous?.error.split(reason)).toHaveLength(2);
+  expect(JSON.stringify(attempts)).not.toContain('private gate output');
+  expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
 });
 
 it('resumes a retained edit at independent confirmation, never repeating the writer or prematurely closing debt', async () => {
@@ -69,7 +108,7 @@ it('rejects duplicate files from an injected dispatcher before persistence', asy
   await expect(decide({ ...s, dispatch: checked(mutate) }, change, 1, signal)).rejects.toThrow('Duplicate checked file');
   expect(db.prepare("SELECT result FROM assignments WHERE role='auditor'").get()).toEqual({ result: null });
   expect(required(db)).toEqual(change.base);
-}, 45000);
+});
 
 it('rejects a noncausal citation and resumes with a fresh convergence allowance, not another edit', async () => {
   const { s, change, db, signal } = await fixture();
@@ -103,7 +142,7 @@ it('carries rejected audit findings once through repair and causal confirmation'
     return dispatch(a, env, accounting);
   };
   await decide({ ...s, dispatch: checked(retry) }, change, 2, signal);
-}, 45000);
+});
 
 it('records requested scope separately, authorizes only the next assignment within the frozen roots', async () => {
   const { s, change, db, signal } = await fixture();
@@ -165,7 +204,8 @@ it('reopens only the recurring assertion when one resolver handled two findings'
   };
   const verify: Verify = async subject => {
     const passed = await readFile(join(subject.cwd, 'b'), 'utf8') === '2';
-    return [{ name: 'suite', passed, diagnostics: '', durationMs: 1, failedTests: passed ? [] : [tests[1]] }];
+    return [{ name: 'suite', passed, diagnostics: '', durationMs: 1,
+      attribution: passed ? undefined : { kind: 'attributed', tests: [tests[1]] } }];
   };
   await decide({ ...s, dispatch: checked(repair), verify }, change, 2, signal);
   expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);

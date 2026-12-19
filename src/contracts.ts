@@ -11,7 +11,10 @@ export const sourceRange = z.strictObject({ path, start: line, end: line })
 export type SourceRange = z.infer<typeof sourceRange>;
 export const testIdentity = z.strictObject({ path, name: z.string().min(1) });
 export type TestIdentity = z.infer<typeof testIdentity>;
-export type Attribution = { kind: 'attributed'; tests: TestIdentity[] } | { kind: 'unattributable' };
+export type Attribution =
+  | { kind: 'attributed'; tests: TestIdentity[] }
+  | { kind: 'unattributable'; reason: 'non-assertion' | 'no-identities' | 'invalid-report' }
+  | { kind: 'unattributable'; reason: 'duplicate-name'; test: TestIdentity };
 export const issue = z.strictObject({
   id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
   severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
@@ -152,7 +155,7 @@ export interface Gate {
   durationMs: number;
   exitCode?: number;
   findings?: Issue[];
-  failedTests?: TestIdentity[];
+  attribution?: Attribution;
   waiver?: string;
 }
 export interface Verification extends Environment {

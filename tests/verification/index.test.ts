@@ -13,6 +13,51 @@ const assurance = {
   scaffold: 'build-only', task: 'tests-only', unit: 'unit', workspace: 'differential', cold: 'differential',
 };
 
+it('distinguishes missing, conflicting and incomplete identities from attributable test failures', async () => {
+  const { spec, verify } = await fixture();
+  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
+  const test = { path: 'index.test.js', name: 'the answer' };
+  const report = { total: 2, passed: 1, failed: 1, skipped: 0 };
+  let stdout = JSON.stringify(report);
+  const commands = scriptCommands(async ({ command }) => command === 'tests' ? { stdout, exitCode: 101 } : {});
+  try {
+    const failure = async () => (await verify()).at(-1)?.attribution;
+    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'no-identities' });
+    stdout = JSON.stringify({ ...report, failedTests: [test], passedTests: [test] });
+    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'duplicate-name', test });
+    stdout = JSON.stringify({ ...report, failedTests: [test], passedTests: [] });
+    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'invalid-report' });
+    stdout = JSON.stringify({ ...report, failedTests: [test] });
+    expect(await failure()).toEqual({ kind: 'attributed', tests: [test] });
+    spec.target.commands.testRunner = 'cargo';
+    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'no-identities' });
+  } finally {
+    commands.mockRestore();
+  }
+});
+
+it('requires complete passing identities on protected runs and validates them whenever supplied', async () => {
+  const { spec, verify } = await fixture();
+  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
+  const report = { total: 1, passed: 1, failed: 0, skipped: 0 };
+  const requiredTests = [{ path: 'index.test.js', name: 'the answer' }];
+  let stdout = JSON.stringify(report);
+  const commands = scriptCommands(async ({ command }) => ({ stdout: command === 'tests' ? stdout : '' }));
+  try {
+    expect((await verify()).at(-1)?.passed).toBe(true);
+    const pinned = async () => (await verify('cold', { requiredTests })).at(-1);
+    expect(await pinned()).toMatchObject({ passed: false, diagnostics: expect.stringContaining('Missing passedTests') });
+    stdout = JSON.stringify({ ...report, passedTests: [] });
+    expect((await verify()).at(-1)?.diagnostics).toContain('Incomplete passedTests');
+    stdout = JSON.stringify({ ...report, passedTests: [{ path: 'outside.js', name: 'the answer' }] });
+    expect((await verify()).at(-1)?.diagnostics).toContain('Invalid path in passedTests');
+    stdout = JSON.stringify({ ...report, passedTests: requiredTests });
+    expect(await pinned()).toMatchObject({ passed: true });
+  } finally {
+    commands.mockRestore();
+  }
+});
+
 it('waives an empty suite only at its declared stage, never skipped or malformed evidence', async () => {
   const { spec, verify } = await fixture();
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };

@@ -257,7 +257,7 @@ it('does not settle cited witnesses on a failed shard with only advisory finding
 it('rejects a test failure with an unrelated identity before granting repair authority', async () => {
   const f = await fixture();
   f.options.reproduce = f.options.wrongTest = true;
-  await expect(f.run('final')).rejects.toThrow(/not independently reproduced/);
+  await expect(f.run('final')).rejects.toThrow('Missing: "different" in "app.test.js"; unexpected: "fractional" in "app.test.js"');
   expect(f.logs.filter(line => line.startsWith('repair:'))).toEqual([]);
 });
 

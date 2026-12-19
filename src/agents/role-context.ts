@@ -48,11 +48,11 @@ const contexts: Record<Role, RoleContext> = {
   },
   'e2e-tester': {
     source: 'test-owners', tools: 'shell',
-    criteria: `Edit only the exact test files. For a reproduced defect return failed, outputFiles and findings.
-Give one finding per failing assertion with test:{path,name} (edited file and exact test name),
-affected obligation ids and production paths owned by their tasks. The independent test runner must
-report the identical set, not a build, setup or unrelated failure.
-Tests become immutable during repair. For an incomplete run return failed without findings.`,
+    criteria: `Edit only assigned tests. Use unique test names per file. Each defect needs a failing assertion.
+Assert production crashes: unasserted crashes, hook and load failures cannot be attributed.
+For defects return failed, outputFiles and one finding per failing assertion with test:{path,name},
+affected obligation ids and task-owned production paths. Match runner results. Tests are pinned during repair.
+For incomplete runs return failed without findings.`,
   },
   'doc-writer': {
     source: 'verified-examples', tools: 'edit',

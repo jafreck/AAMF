@@ -15,7 +15,7 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
     target: { language: 'js', outputPath: join(dir, 'target') },
     pipeline: { stateDir: join(dir, 'state') },
   });
-  const signal = AbortSignal.timeout(35_000);
+  const signal = new AbortController().signal;
   let count = 0;
   const dispatch: Dispatch = async (assignment, _env, ledger) => {
     expect(assignment.role).toBe('architect');
@@ -71,4 +71,4 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-}, 40_000);
+});

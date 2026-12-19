@@ -3,7 +3,7 @@ import { basename, join, relative } from 'node:path';
 import { SaxesParser } from 'saxes';
 import { z } from 'zod';
 import type { Spec } from '../configuration.ts';
-import { testIdentity, type Attribution } from '../contracts.ts';
+import { testIdentity, type Attribution, type TestIdentity } from '../contracts.ts';
 import { files } from '../verification/tree.ts';
 import type { ToolJob as Job } from './model.ts';
 
@@ -13,6 +13,7 @@ type Totals = z.infer<typeof totals>;
 const zero = (): Totals => ({ total: 0, passed: 0, skipped: 0, failed: 0 });
 
 class InvalidReport extends Error {}
+class NonAssertionFailure extends Error {}
 function check(condition: unknown, message = 'Incomplete or inconsistent test evidence'): asserts condition {
   if (!condition) throw new InvalidReport(message);
 }
@@ -30,10 +31,7 @@ const nodeTest = z.object({
   skip: z.union([z.boolean(), z.string()]).optional(), todo: z.union([z.boolean(), z.string()]).optional(),
   details: z.object({
     type: z.enum(['suite', 'test']),
-    error: z.discriminatedUnion('failureType', [
-      z.object({ failureType: z.literal('subtestsFailed') }),
-      z.object({ failureType: z.literal('testCodeFailure'), cause: z.object({ code: z.literal('ERR_ASSERTION') }) }),
-    ]).optional(),
+    error: z.object({ failureType: z.string(), cause: z.unknown().optional() }).optional(),
   }),
 });
 const nodeSummary = z.object({
@@ -51,20 +49,19 @@ function nodePass({ line, column, name, file, skip, todo }: z.infer<typeof nodeT
   return todo ? 'todo' : 'passed';
 }
 
+const assertionError = z.object({ failureType: z.literal('testCodeFailure'), cause: z.object({ code: z.literal('ERR_ASSERTION') }) });
+
 function nodeOutcome({ type, data }: z.infer<typeof nodeEvent>) {
   if (type === 'test:summary') return data.file ? 'file' : 'summary';
-  if (data.details.type === 'suite') {
-    check(type === 'test:pass' || data.details.error?.failureType === 'subtestsFailed');
-    return 'suite';
-  }
-  if (type === 'test:fail') {
-    check(data.details.error?.failureType === 'testCodeFailure');
-    return 'failed';
-  }
-  return nodePass(data);
+  const { error, type: category } = data.details;
+  if (type === 'test:pass') return category === 'suite' ? 'suite' : nodePass(data);
+  check(error);
+  if (category === 'suite' && error.failureType === 'subtestsFailed') return 'suite';
+  if (category === 'test' && assertionError.safeParse(error).success) return 'failed';
+  throw new NonAssertionFailure('Node reported a non-assertion failure');
 }
 
-function nodeReport(output: string, cwd: string) {
+function nodeReport(output: string, { cwd }: Job) {
   const events = output.trim().split('\n').map(line => nodeEvent.parse(JSON.parse(line)));
   const last = events.pop();
   check(last?.type === 'test:summary' && !last.data.file);
@@ -81,26 +78,53 @@ function nodeReport(output: string, cwd: string) {
   const total = passed + skipped + todo + failedTests.length;
   check(success === !failedTests.length && counts.cancelled === 0 && counts.failed === failedTests.length &&
     counts.tests === total + loaded && counts.passed === passed + loaded && counts.skipped === skipped && counts.todo === todo);
-  // A leaf name shared by multiple suites cannot identify which assertion was fixed.
-  const key = (test: typeof passedTests[number]) => JSON.stringify(test);
-  const occurrences = Map.groupBy([...passedTests, ...failedTests, ...identities('skipped'), ...identities('todo')], key);
-  const unique = (test: typeof passedTests[number]) => occurrences.get(key(test))?.length === 1;
-  return { total, passed, skipped: skipped + todo, failed: failedTests.length,
-    failedTests: failedTests.filter(unique), passedTests: passedTests.filter(unique) };
+  return { total, passed, skipped: skipped + todo, failed: failedTests.length, failedTests, passedTests,
+    skippedTests: identities('skipped').concat(identities('todo')) };
 }
 
-const assertions = totals.extend({ failed: count, failedTests: z.array(testIdentity).default([]), passedTests: z.array(testIdentity).optional() });
-type Reporter = (output: string, cwd: string) => z.infer<typeof assertions>;
-const assertionReporters = new Map<string, Reporter>([['node', nodeReport], ['json', text => assertions.parse(JSON.parse(text))]]);
+const assertionReport = totals.extend({
+  failed: count, failedTests: z.array(testIdentity).optional(), passedTests: z.array(testIdentity).optional(),
+});
+type TestReport = z.infer<typeof assertionReport> & { skippedTests?: TestIdentity[] };
+type Reporter = (output: string, job: Job) => TestReport;
 
-function attributeFailure(job: Job, report: Reporter, stdout: string): Attribution {
+function jsonReport(output: string, { paths }: Job) {
+  const report = assertionReport.parse(JSON.parse(output));
+  if (report.passedTests) {
+    check(report.passedTests.length === report.passed, 'Incomplete passedTests: expected one identity per passing test');
+    check(report.passedTests.every(test => paths.includes(test.path)), 'Invalid path in passedTests');
+  }
+  return report;
+}
+
+const assertionReporters = new Map<string, Reporter>([['node', nodeReport], ['json', jsonReport]]);
+
+function duplicateTest({ failedTests = [], passedTests = [], skippedTests = [] }: TestReport) {
+  const seen = new Set<string>();
+  for (const test of [...failedTests, ...passedTests, ...skippedTests]) {
+    const key = JSON.stringify([test.path, test.name]);
+    if (seen.has(key)) return test;
+    seen.add(key);
+  }
+}
+
+function attributeFailure(job: Job, report: Reporter | undefined, stdout: string): Attribution {
+  if (!report) return { kind: 'unattributable', reason: 'no-identities' };
   try {
-    const { total, passed, skipped, failed, failedTests } = report(stdout, job.cwd);
-    check(failed && total === passed + skipped + failed && failedTests.length === failed);
+    const result = report(stdout, job);
+    const { total, passed, skipped, failed, failedTests } = result;
+    check(failed && total === passed + skipped + failed);
+    if (!failedTests?.length) return { kind: 'unattributable', reason: 'no-identities' };
+    check(failedTests.length === failed);
     check(failedTests.every(test => job.paths.includes(test.path)));
+    const duplicate = duplicateTest(result);
+    if (duplicate) return { kind: 'unattributable', reason: 'duplicate-name', test: duplicate };
     return { kind: 'attributed', tests: failedTests };
   } catch (error) {
-    if (error instanceof SyntaxError || error instanceof InvalidReport || error instanceof z.ZodError) return { kind: 'unattributable' };
+    if (error instanceof NonAssertionFailure) return { kind: 'unattributable', reason: 'non-assertion' };
+    if (error instanceof SyntaxError || error instanceof InvalidReport || error instanceof z.ZodError) {
+      return { kind: 'unattributable', reason: 'invalid-report' };
+    }
     throw error;
   }
 }
@@ -322,21 +346,20 @@ async function xmlTotals(job: Job, dotnet: boolean, reports: string, prior?: Set
   return result;
 }
 
-function verifyReport(job: Job, report: z.infer<typeof assertions> | Totals, runner: string,
+function verifyReport(job: Job, report: TestReport,
   { exitCode, alternateExit }: { exitCode: number | null; alternateExit?: number }) {
   const { total, passed, skipped, failed } = report;
   if (exitCode !== 0) check(exitCode === alternateExit && !total);
-  const passedTests = 'passedTests' in report ? report.passedTests ?? [] : [];
-  if (runner === 'json' && 'passedTests' in report) {
-    check(passedTests.length === passed);
-    check(passedTests.every(test => job.paths.includes(test.path)));
-  }
-  if ('failedTests' in report) check(!report.failedTests.length);
+  check(!report.failedTests?.length);
   totals.parse({ total, passed, skipped, failed });
   check(total === passed + skipped);
-  for (const required of job.requiredTests ?? []) {
-    const matches = passedTests.filter(test => test.path === required.path && test.name === required.name && job.paths.includes(test.path));
-    check(matches.length === 1, `Expected one passing reproducer: ${required.path} / ${required.name}`);
+  if (!job.requiredTests?.length) return;
+  check(report.passedTests, 'Missing passedTests: protected reproducers require passing test identities');
+  const duplicate = duplicateTest(report);
+  if (duplicate) throw new InvalidReport(`Duplicate test name ${duplicate.name} in ${duplicate.path}`);
+  for (const required of job.requiredTests) {
+    const found = report.passedTests.some(test => test.path === required.path && test.name === required.name);
+    check(found && job.paths.includes(required.path), `Expected one passing reproducer: ${required.path} / ${required.name}`);
   }
 }
 
@@ -354,9 +377,9 @@ export async function tests(job: Job, spec: Spec, command: string, runner: strin
   const report = assertionReporters.get(runner);
   const alternateExit = runner === 'pytest' ? 5 : undefined;
   const { stdout, exitCode } = await job.run(adapt(command, runner), { ...vars, AAMF_NODE_REPORTER: reporterPath },
-    { reports, alternateExit, failedTests: report && (stdout => attributeFailure(job, report, stdout)) });
-  const result = report ? report(stdout, job.cwd) : await suiteTotals(job, runner, stdout, { reports, prior });
-  verifyReport(job, result, runner, { exitCode, alternateExit });
+    { reports, alternateExit, failedTests: stdout => attributeFailure(job, report, stdout) });
+  const result = report ? report(stdout, job) : await suiteTotals(job, runner, stdout, { reports, prior });
+  verifyReport(job, result, { exitCode, alternateExit });
   const summary = `${runner}: ${result.passed} passed, ${result.skipped} skipped`;
   if (result.passed) return summary;
   const waiver = spec.policy.waivers.find(item => item.scope === `zero-tests:${scope}`);

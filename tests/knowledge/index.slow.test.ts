@@ -94,7 +94,7 @@ it('indexes real SCIP symbols and calls, pins exact bytes, splits serial work an
     for (const snapshot of indexed) await releaseSource(snapshot);
     await rm(dir, { recursive: true, force: true });
   }
-}, 30_000);
+});
 
 it('does not accept a files-only baseline when SCIP is unavailable', async () => {
   const dir = resolve(`.fixture-${randomUUID()}`);

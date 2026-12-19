@@ -105,8 +105,8 @@ Return a single JSON object, no Markdown. Use unique ids and paths; claim only a
 `;
 
 function boundedSuffix(files: Attachment[], input: Omit<Assignment, 'architecture'>, prefix: string, recovery?: Recovery) {
-  // Claude's role prompt and assignment share one argv entry.
-  const limit = Math.min(segmentLimit, 128 * 1024 - 1 - Buffer.byteLength(prefix));
+  const remainingArgumentBytes = 128 * 1024 - 1 - Buffer.byteLength(prefix);
+  const limit = Math.min(segmentLimit, remainingArgumentBytes);
   const dynamic = { ...input, recoverySubject: recovery };
   const full = canonical({ ...dynamic, readInputs: files.length ? readInputs : undefined });
   if (Buffer.byteLength(full) <= limit) return full;

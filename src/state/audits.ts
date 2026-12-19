@@ -13,12 +13,10 @@ export function gateFingerprint(checks: Gate[]) {
 
 export function bindAuditProof(writer: Writer, job: Attempt, execution: number, fingerprint: string) {
   return write(writer, db => {
-    // A composed contribution is already bound by the subject tree. Independently
-    // versioned prerequisites, including certificates, must still match exactly.
-    const dependencies = db.prepare(`SELECT d.stream,d.version FROM dependencies d
+    const independentDependencies = db.prepare(`SELECT d.stream,d.version FROM dependencies d
       LEFT JOIN composition_inputs i ON i.work=d.work AND i.delta=d.version
       WHERE d.work=? AND i.work IS NULL ORDER BY d.stream`).all(job.work);
-    const identity = hash([writer.generation, writer.profile, job.stage, job.policy, job.plan, dependencies, fingerprint]);
+    const identity = hash([writer.generation, writer.profile, job.stage, job.policy, job.plan, independentDependencies, fingerprint]);
     const prior = db.prepare(`SELECT p.verification,v.audit FROM audit_proofs p JOIN verifications v ON v.id=p.verification
       JOIN current d ON d.attempt=v.attempt AND d.tree=v.subject
       JOIN assignments a ON a.id=v.audit AND a.attempt=v.attempt AND a.role='auditor' AND a.target=v.subject

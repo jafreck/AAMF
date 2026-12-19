@@ -30,21 +30,22 @@ it('binds test identities only to complete failing reports, not malformed report
   await put('index.test.js', 'throw Error("setup failed");');
   const setup = (await verify()).at(-1);
   expect(setup?.passed).toBe(false);
-  expect(setup?.failedTests).toBeUndefined();
+  expect(setup?.attribution).toMatchObject({ kind: 'unattributable', reason: 'non-assertion' });
   const failedTests = [{ path: 'index.test.js', name: 'preserves fractions' }];
   await put('index.test.js', `import { describe, it } from 'node:test'; import { strictEqual } from 'node:assert';
     describe('arithmetic', () => it('preserves fractions', () => strictEqual(0, 0.5)));`);
-  expect((await verify()).at(-1)).toMatchObject({ passed: false, exitCode: 1, failedTests });
+  const attribution = { kind: 'attributed', tests: failedTests };
+  expect((await verify()).at(-1)).toMatchObject({ passed: false, exitCode: 1, attribution });
   spec.target.commands.testRunner = 'json';
   const run = async (failed: number) => {
     const report = { total: 1, passed: 0, skipped: 0, failed, failedTests };
     spec.target.commands.test = `echo '${JSON.stringify(report)}'; exit 101`;
     return (await verify()).at(-1);
   };
-  expect(await run(1)).toMatchObject({ passed: false, exitCode: 101, failedTests });
+  expect(await run(1)).toMatchObject({ passed: false, exitCode: 101, attribution });
   const invalid = await run(2);
   expect(invalid?.passed).toBe(false);
-  expect(invalid?.failedTests).toBeUndefined();
+  expect(invalid?.attribution).toMatchObject({ kind: 'unattributable', reason: 'invalid-report' });
 });
 
 it('requires the protected assertion itself to pass, not just an unrelated test', async () => {

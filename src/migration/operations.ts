@@ -1,6 +1,6 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { exactMembers, inScope, issue, ResponseCorrection, type Gate, type Issue, type Plan, type RepairFinding, type Result, type Revision,
-  type Role, type Unit, type Verification, type Verify } from '../contracts.ts';
+import { exactMembers, inScope, issue, ResponseCorrection, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
+  type Result, type Revision, type Role, type TestIdentity, type Unit, type Verification, type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
 import { isTestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/scaffold.ts';
@@ -135,17 +135,62 @@ function evaluateScopeRequests(s: Services, { job, change, role, findings }: Edi
   throw new RejectedEdit(`Scope requested: ${output.summary}`);
 }
 
+function feedbackList(values: string[]) {
+  const text = values.toSorted().join(', ') || 'none';
+  return text.length <= 512 ? text : `${text.slice(0, 511)}…`;
+}
+
+function testLabel({ path, name }: TestIdentity) {
+  return `${JSON.stringify(name)} in ${JSON.stringify(path)}`;
+}
+
+function attributionError(failure: Extract<Attribution, { kind: 'unattributable' }>): string {
+  switch (failure.reason) {
+    case 'non-assertion': return 'Non-assertion failure: assert production crashes and fix hook or load failures';
+    case 'duplicate-name': return `Duplicate test name ${feedbackList([testLabel(failure.test)])}`;
+    case 'no-identities': return 'Runner reported no failing test identities';
+    case 'invalid-report': return 'Invalid test report: expected complete, consistent assertion evidence';
+  }
+}
+
+function reproducedAssertions(failures: Gate[], changed: string[]) {
+  if (!failures.length) throw new RejectedEdit('No gate failed during end-to-end reproduction');
+  if (failures.length > 1) throw new RejectedEdit(`Multiple gates failed: ${feedbackList(failures.map(gate => gate.name))}`);
+  const [gate] = failures;
+  const { attribution } = gate;
+  if (attribution?.kind === 'unattributable') throw new RejectedEdit(attributionError(attribution));
+  if (!attribution?.tests.length) throw new RejectedEdit(`No failing test identities from gate ${feedbackList([gate.name])}`);
+  const outside = attribution.tests.filter(test => !changed.includes(test.path));
+  if (outside.length) throw new RejectedEdit(`Failing tests outside the edited files: ${feedbackList(outside.map(testLabel))}`);
+  return { gate, tests: attribution.tests };
+}
+
+function matchAssertions(findings: Issue[], observed: TestIdentity[]) {
+  const missing = new Map<string, TestIdentity>();
+  for (const test of observed) {
+    const key = hash(test);
+    if (missing.has(key)) throw new RejectedEdit(`Duplicate test name ${feedbackList([testLabel(test)])}`);
+    missing.set(key, test);
+  }
+  const unexpected: string[] = [];
+  const reported = findings.map(({ id, test }) => {
+    if (!test) throw new RejectedEdit(`Missing test identity on finding ${feedbackList([id])}`);
+    const key = hash(test);
+    if (!missing.delete(key)) unexpected.push(testLabel(test));
+    return key;
+  });
+  if (missing.size || unexpected.length) {
+    const absent = feedbackList([...missing.values()].map(testLabel));
+    throw new RejectedEdit(`Reported tests differ from failures. Missing: ${absent}; unexpected: ${feedbackList(unexpected)}`);
+  }
+  return reported;
+}
+
 function reproducedFindings(s: Services, edit: { revision: Revision; protectedPaths: string[] }, findings: Issue[], failures: Gate[]): RepairFinding[] {
   const { revision, protectedPaths: changed } = edit;
-  const [test] = failures;
-  const observed = test?.failedTests ?? [];
-  const reported = findings.flatMap(finding => finding.test ? [hash(finding.test)] : []);
-  if (failures.length !== 1 || !observed.length ||
-      reported.length !== findings.length || !exactMembers(observed.map(identity => hash(identity)), reported) ||
-      observed.some(identity => !changed.includes(identity.path))) {
-    throw new RejectedEdit('End-to-end failure not independently reproduced');
-  }
-  const evidence = { tests: observed, subject: revision.tree, gate: test.name, exitCode: test.exitCode, diagnostics: test.diagnostics };
+  const { gate, tests } = reproducedAssertions(failures, changed);
+  const reported = matchAssertions(findings, tests);
+  const evidence = { tests, subject: revision.tree, gate: gate.name, exitCode: gate.exitCode, diagnostics: gate.diagnostics };
   const { plan } = frozen(s.writer.db);
   return findings.map((finding, index) => {
     const authorized = finding.paths.every(path => ownsProductionPath(s, plan, finding, path) && !changed.some(file => overlap(path, file)));

@@ -87,7 +87,7 @@ it('carries a rejected implementation question exactly once without treating it 
   };
   await f.execute('run', 'unit:lib');
   expect(f.calls.filter(a => a.role === 'implementer')).toHaveLength(2);
-}, 60000);
+});
 
 it('replays real recorded leaf assignments at width one after reversed parallel acceptance', async () => {
   const units = [{ ...unit('lib'), mode: 'wide', tasks: [

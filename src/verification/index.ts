@@ -213,7 +213,7 @@ export function createVerify(spec: Spec): Verify {
             gate.diagnostics = String(error);
             if (error instanceof GateFailure) {
               if (error.findings.length) gate.findings = error.findings;
-              if (error.failedTests?.length) gate.failedTests = error.failedTests;
+              if (error.attribution) gate.attribution = error.attribution;
               gate.exitCode = error.exitCode;
             }
           }

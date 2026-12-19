@@ -45,10 +45,9 @@ function correction(error: unknown) {
   throw error;
 }
 
-// A malformed coverage or citation field must not erase an otherwise parseable negative verdict.
 const reported = z.object({ status: z.unknown().optional(), findings: z.unknown().optional() });
 const severity = z.object({ severity: issue.shape.severity });
-function rejected(attempt: Attempt, value: unknown) {
+function preserveFailure(attempt: Attempt, value: unknown) {
   const prior = reported.safeParse(value).data;
   if (attempt.recovery?.failed || prior?.status === 'failed') return true;
   return Array.isArray(prior?.findings) && prior.findings.some((finding: unknown) => {
@@ -72,7 +71,7 @@ async function interpret(attempt: Attempt, env: DispatchEnvironment, subject: Su
     await env.validateResponse?.(parsed);
     return { kind: reportsFailure(request.work, parsed) ? 'implementation-failure' : 'pass', response: parsed };
   } catch (error) {
-    return { kind: 'correction', error: correction(error), subject, edits, failed: rejected(attempt, value) };
+    return { kind: 'correction', error: correction(error), subject, edits, failed: preserveFailure(attempt, value) };
   }
 }
 
@@ -100,8 +99,7 @@ async function execute(call: Invocation, attempt: Attempt) {
   const { request, subject } = attempt;
   let id: string | undefined;
   let usage: Receipt = { coverage: 'unknown' };
-  async function reserve() {
-    // Cadre can retry internally when an older CLI rejects --usage-output-file.
+  async function reservePhysicalInvocation() {
     const previous = id;
     if (previous) accounting.finish(previous, usage, 'Copilot CLI rejected --usage-output-file');
     id = undefined;
@@ -115,13 +113,13 @@ async function execute(call: Invocation, attempt: Attempt) {
 
   async function run(): Promise<ResponseOutcome> {
     if (!launch || !subject) {
-      await reserve();
+      await reservePhysicalInvocation();
       const fixture = await loadReplay(spec.agents.replayDir!, request.promptHash);
       usage = simulated(fixture.usage);
       return replay(call, request, fixture);
     }
     const response = await withInputs(spec, env, request.files, async root => {
-      const result = await launch(request, env, reserve, root);
+      const result = await launch(request, env, reservePhysicalInvocation, root);
       usage = measured(result, spec.agents.costOverrides);
       return result;
     });
