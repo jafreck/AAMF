@@ -99,7 +99,6 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   async function checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>) {
     const files = await load(rev);
     return pool.checkout(rev, async lease => {
-      await snapshot(run, lease.path, files);
       preimages.set(lease.path, { base: { ...rev }, files, lease });
       try {
         return await fn(lease.path);
