@@ -102,9 +102,9 @@ it('omits empty sections without adding separators and keeps global material bef
 
 it('pins complete UTF-8 context and keeps simultaneous attachment locators in valid assignment JSON', () => {
   const ranges = [{ path: 'old.ts', start: 2, end: 9 }];
-  const context = JSON.stringify([{ file: 'old.ts', ranges, text: '例'.repeat(45_000) }]);
-  const evidence = '診断'.repeat(45_000);
-  const instructions = '説明'.repeat(45_000);
+  const context = JSON.stringify([{ file: 'old.ts', ranges, text: '例'.repeat(18_000) }]);
+  const evidence = '診断'.repeat(9_000);
+  const instructions = '説明'.repeat(9_000);
   const output = assemblePrompt(request({ ranges, context, evidence, instructions }));
   const suffix = JSON.parse(output.suffix);
   expect(suffix.ranges).toEqual(ranges);
@@ -134,6 +134,18 @@ it('distinguishes the Stage 3 logical budget from host attachment limits', () =>
   const output = assemblePrompt(request({ context: '例'.repeat(40_000) }));
   expect(JSON.parse(output.suffix).inputFiles.context.sha256).toBe(hash('例'.repeat(40_000)));
   expect(Buffer.byteLength(output.suffix)).toBeLessThan(96 * 1024);
+  const retrieval = assemblePrompt(request({
+    role: 'auditor', job: 'audit', stage: 5, context: '例'.repeat(40_000),
+    ranges: [{ path: 'old.ts', start: 1, end: 2 }],
+  }));
+  expect(JSON.parse(retrieval.suffix).inputFiles?.context).toBeUndefined();
+  expect(JSON.parse(retrieval.suffix).context).toContain('source:source');
+  expect(retrieval.omitted).toContain('context:budget');
+  expect(retrieval.locators).toContain('source:source:old.ts:1-2');
+  const evidence = 'x'.repeat(193 * 1024);
+  const required = assemblePrompt(request({ evidence }));
+  expect(required.omitted).toContain('evidence:budget');
+  expect(required.files.find(file => file.name === JSON.parse(required.suffix).inputFiles.evidence.name)?.content).toBe(evidence);
 });
 
 it('content-addresses stable rendered segments and explicitly invalidates the compiler cache', () => {
@@ -160,12 +172,32 @@ it('preserves nested parity instructions in the attempt segment without moving s
   const next = assemblePrompt(parity({ obligation: 'lib/b.ts' }));
   expect(JSON.parse(first.suffix)).not.toHaveProperty('sourceParity');
   expect(JSON.parse(first.suffix).instructions).toBe(canonical({
-    shard: 'workspace', sourceParity: { obligation: 'lib/a.ts' }, contracts: [{ id: 'math' }],
+    shard: 'workspace', sourceParity: { obligation: 'lib/a.ts' },
   }));
+  expect(JSON.parse(first.suffix).taskContext).toEqual({ contracts: [{ id: 'math' }] });
   expect(first.segments.task).toEqual(next.segments.task);
   expect(first.segments.attempt).not.toEqual(next.segments.attempt);
   const empty = assemblePrompt(parity({}));
   expect(JSON.parse(JSON.parse(empty.suffix).instructions)).toEqual({
-    shard: 'workspace', sourceParity: {}, contracts: [{ id: 'math' }],
+    shard: 'workspace', sourceParity: {},
+  });
+  const unit = (contract: string) => assemblePrompt(request({
+    role: 'auditor', job: 'discovery', stage: 5, contextScope: { kind: 'unit', unitId: 'math' },
+    instructions: canonical({ contracts: [{ id: 'math', contract }], requirements: [{ id: 'same' }], sourceParity: {} }),
+  }));
+  expect(unit('first').segments.unit).not.toEqual(unit('second').segments.unit);
+  expect(JSON.parse(unit('first').suffix).unit.contracts).toEqual([{ id: 'math', contract: 'first' }]);
+  expect(JSON.parse(unit('first').suffix).taskContext).toEqual({ requirements: [{ id: 'same' }] });
+});
+
+it('places a recovery-specific schema in the attempt without changing the stable role prefix', () => {
+  const recoverySchema = canonical({ type: 'object', properties: { status: { type: 'string' } } });
+  const initial = assemblePrompt(request());
+  const corrected = assemblePrompt(request({}, { recovery: { digest: 'edited', edits: [] }, recoverySchema }));
+  expect(corrected.segments.role).toEqual(initial.segments.role);
+  expect(corrected.segments.task).toEqual(initial.segments.task);
+  expect(JSON.parse(corrected.suffix)).toMatchObject({
+    recoverySchema: JSON.parse(recoverySchema),
+    recoveryDirective: 'Use recoverySchema instead of the stable Output schema for this correction.',
   });
 });

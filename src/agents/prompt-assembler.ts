@@ -26,6 +26,7 @@ export interface PromptRequest {
   job?: AgentJob;
   assignment: Assignment;
   recovery?: Recovery;
+  recoverySchema?: string;
   context: {
     source: RoleInputs['source'];
     tools: 'read' | 'edit' | 'shell';
@@ -128,7 +129,7 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   const scopedUnit = assignment.contextScope ? assignment.contextScope.kind === 'unit'
     : assignment.job && ['serial', 'leaf', 'spine', 'integration', 'api', 'publish'].includes(assignment.job);
   const hasParity = facts?.sourceParity !== undefined;
-  const unitFacts: Record<string, unknown> | undefined = unit && scopedUnit && !hasParity ? {
+  const unitFacts: Record<string, unknown> | undefined = unit && scopedUnit ? {
     contracts: facts?.contracts, units: facts?.units,
   } : undefined;
   const parity = hasParity ? facts?.sourceParity : undefined;
@@ -140,7 +141,19 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
     if (value === undefined) continue;
     if (key === 'instructions' && facts) {
       if (hasParity) {
-        volatile.instructions = value;
+        const remaining = { ...facts };
+        delete remaining.sourceParity;
+        delete remaining.shard;
+        if (unitFacts) {
+          if (facts.contracts !== undefined) delete remaining.contracts;
+          if (facts.units !== undefined) delete remaining.units;
+        }
+        if (assignment.contextScope?.kind === 'unit' && facts.workspace !== undefined) delete remaining.workspace;
+        if (Object.keys(remaining).length) task.taskContext = remaining;
+        volatile.instructions = canonical({
+          sourceParity: facts.sourceParity,
+          ...(facts.shard !== undefined ? { shard: facts.shard } : {}),
+        });
         continue;
       }
       const remaining = { ...facts };
@@ -199,26 +212,33 @@ function assignmentText(task: Record<string, unknown>, attempt: Record<string, u
   };
 }
 
-function attachmentBudget(prefix: string, assignment: Assignment) {
-  return Math.min(contextBudget(assignment), hostSegment, hostArgument - 1 - Buffer.byteLength(prefix));
+function transportBudget(prefix: string) {
+  return Math.min(hostSegment, hostArgument - 1 - Buffer.byteLength(prefix));
+}
+
+function sourceRetrieval(assignment: Assignment) {
+  return assignment.ranges?.length ? `Read source:${assignment.source} for assigned ranges` : `Read source:${assignment.source}`;
 }
 
 function boundedAssignment(files: PromptAttachment[], assignment: Assignment, recovery: Recovery | undefined,
   prefix: string, parts: ReturnType<typeof assignmentParts>, selected: Set<string>, omitted: Set<string>,
   locators: Set<string>) {
   const { task, volatile, dynamic } = parts;
-  const limit = attachmentBudget(prefix, assignment);
+  const transport = transportBudget(prefix);
+  const logical = contextBudget(assignment);
   const full = assignmentText(task, volatile, parts.unit);
-  if (Buffer.byteLength(full.suffix) <= limit) return full;
+  if (Buffer.byteLength(full.suffix) <= transport) return full;
   const pending: PromptAttachment[] = [];
   const attached = new Map<string, ReturnType<typeof attachment>>();
   const taskFiles: Record<string, unknown> = {};
   const volatileFiles: Record<string, unknown> = {};
-  for (const field of ['evidence', 'context', 'instructions'] as const) {
+  let attachedBytes = 0;
+  for (const field of ['instructions', 'evidence', 'context'] as const) {
     const fields = Object.hasOwn(volatile, field) ? volatile : task;
-    const content = field === 'instructions' ? assignment.instructions : fields[field];
+    const content = fields[field];
     if (typeof content !== 'string' || !content || Buffer.byteLength(content) < 1024) continue;
-    const locator = attachment(pending, field, content);
+    const fieldFiles: PromptAttachment[] = [];
+    const locator = attachment(fieldFiles, field, content);
     attached.set(field, locator);
     const summary = field === 'context' ? contextSummary(content) : undefined;
     fields[field] = summary && Buffer.byteLength(summary) < hostSegment / 2 ? summary : `Read inputFiles.${field}`;
@@ -226,21 +246,42 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
     if (fields === volatile) volatile.inputFiles = volatileFiles;
     else task.inputFiles = taskFiles;
     const candidate = assignmentText(task, volatile, parts.unit);
-    if (Buffer.byteLength(candidate.suffix) <= limit) {
-      files.push(...pending);
-      for (const [key, value] of attached) {
-        selected.add(`inputFiles.${key}`);
-        locators.add(`inputFiles.${key}`);
-        locators.add(value.name);
-        if (value.lineView) {
-          locators.add(`inputFiles.${key}.lineView`);
-          locators.add(value.lineView.name);
-        }
+    if (Buffer.byteLength(candidate.suffix) + attachedBytes + Buffer.byteLength(content) > logical) {
+      if (field === 'context' && assignment.ranges?.length) {
+        attached.delete(field);
+        delete (fields === volatile ? volatileFiles : taskFiles)[field];
+        fields.context = sourceRetrieval(assignment);
+        if (!Object.keys(fields === volatile ? volatileFiles : taskFiles).length) delete fields.inputFiles;
+        omitted.add('context:budget');
+        locators.add(`source:${assignment.source}`);
+        for (const range of assignment.ranges ?? []) locators.add(`source:${assignment.source}:${range.path}:${range.start}-${range.end}`);
+      } else {
+        omitted.add(`${field}:budget`);
+        pending.push(...fieldFiles);
       }
-      return candidate;
+    } else {
+      attachedBytes += Buffer.byteLength(content);
+      pending.push(...fieldFiles);
     }
   }
-  const complete = canonical({ ...dynamic, architecture: parts.architecture });
+  const current = assignmentText(task, volatile, parts.unit);
+  if (Buffer.byteLength(current.suffix) <= transport) {
+    files.push(...pending);
+    for (const [key, value] of attached) {
+      selected.add(`inputFiles.${key}`);
+      locators.add(`inputFiles.${key}`);
+      locators.add(value.name);
+      if (value.lineView) {
+        locators.add(`inputFiles.${key}.lineView`);
+        locators.add(value.lineView.name);
+      }
+    }
+    return current;
+  }
+  const complete = canonical({
+    ...dynamic, architecture: parts.architecture, ...(omitted.has('context:budget') ? { context: task.context } : {}),
+  });
+  if (Buffer.byteLength(complete) > logical) omitted.add('assignment:budget');
   const locator = attachment(files, 'assignment', complete);
   selected.add('inputFiles.assignment');
   locators.add('inputFiles.assignment');
@@ -349,6 +390,11 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   const workspaceValue = project.workspace && Buffer.byteLength(project.workspace) > hostSegment / 3
     ? stableFiles(files, 'workspace', project.workspace, selected, omitted, locators) : project.workspace;
   const parts = assignmentParts(assignment, recovery);
+  if (request.recoverySchema) {
+    parts.volatile.recoverySchema = JSON.parse(request.recoverySchema);
+    parts.volatile.recoveryDirective = 'Use recoverySchema instead of the stable Output schema for this correction.';
+    selected.add('recovery:schema');
+  }
   const architectureValue = stableFiles(files, 'architecture', request.architecture, selected, omitted, locators);
   if (parts.unit && Buffer.byteLength(canonical(parts.unit)) > hostSegment / 3) {
     const content = canonical(parts.unit);

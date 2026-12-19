@@ -1,6 +1,7 @@
-import { expect, expectTypeOf, it } from 'vitest';
+import { expect, expectTypeOf, it, vi } from 'vitest';
 import { materialize, ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools,
   type JobWorkspace, type RegisteredJob, type RegistryCoverage } from '../../src/agents/roles.ts';
+import { assemblePrompt } from '../../src/agents/prompt-assembler.ts';
 import { agentContext, jobContext, registeredJob } from '../../src/agents/role-context.ts';
 import { checkChanges } from '../../src/agents/subject.ts';
 import type { AgentJobFor, AgentJobId, AgentJobRole, Assignment, QualifiedAgentJob, StageInput } from '../../src/contracts.ts';
@@ -127,6 +128,24 @@ it('rejects API evolution in read-only implementer trailer recovery', () => {
   const explicit = materialize(spec, [], { ...work, job: 'recover-trailer' });
   expect(() => explicit.parse(failed)).toThrow(/apiChangeRequest/);
   expect(explicit.parse({ status: 'failed', summary: 'corrected' })).toMatchObject({ status: 'failed', summary: 'corrected' });
+});
+
+it('keeps the stable writable schema and puts the strict recovery schema in the attempt', () => {
+  const recovery = { digest: 'edited', edits: [] };
+  const initial = materialize(spec, [], work);
+  const assemble = vi.fn(assemblePrompt);
+  const corrected = materialize(spec, [], work, recovery, { assemble });
+  expect(corrected.prefix).toBe(initial.prefix);
+  expect(initial.prefix).toContain('"apiChangeRequest"');
+  expect(assemble.mock.calls[0][0].recoverySchema).toEqual(expect.any(String));
+  expect(assemble.mock.calls[0][0].recoverySchema).not.toContain('apiChangeRequest');
+  const attempt = JSON.parse(corrected.suffix);
+  expect(attempt).toMatchObject({ recoverySchema: { oneOf: expect.any(Array) },
+    recoveryDirective: expect.stringMatching(/instead of.*stable/i) });
+  expect(JSON.stringify(attempt.recoverySchema)).not.toContain('apiChangeRequest');
+  const explicit = materialize(spec, [], { ...work, job: 'recover-trailer' });
+  expect(explicit.prefix).not.toContain('"apiChangeRequest"');
+  expect(JSON.parse(explicit.suffix).recoverySchema).toBeUndefined();
 });
 
 it('preserves generic auditor and resolver correction without borrowing another role', () => {

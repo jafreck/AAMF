@@ -85,13 +85,18 @@ function validateAssignment(work: Assignment, capabilities: readonly AgentCapabi
   }
 }
 
+function renderSchema(schema: z.ZodType) {
+  return canonical(z.toJSONSchema(schema, { io: 'input', reused: 'ref' }));
+}
+
 export function materialize(spec: Spec, hints: readonly string[], assignment: Assignment, recovery?: Recovery,
   assembler?: Pick<PromptAssembler, 'assemble'>) {
   const work = immutable(assignmentSchema.parse(assignment));
   const schema = responseSchema(work, recovery !== undefined);
   const { job } = work;
   const effectiveJob = jobFor(work, recovery);
-  const promptSchema = recovery && work.role === 'implementer' && job !== 'recover-trailer' ? responseSchema(work) : schema;
+  const promptSchema = responseSchema(work, false);
+  const recoverySchema = recovery && work.role === 'implementer' && job !== 'recover-trailer' ? renderSchema(schema) : undefined;
   const selected = effectiveJob && registeredJob(effectiveJob);
   const baseContext = jobContext(work) ?? agentContext(work.role);
   const selectedContext = recovery ? agentContext(work.role, job, true) : baseContext;
@@ -107,7 +112,7 @@ export function materialize(spec: Spec, hints: readonly string[], assignment: As
   const request = {
     role: work.role, job: effectiveJob, assignment: work, recovery, context, system, readInputs,
     project: canonical(projectConstraints(spec, hints)), architecture: work.architecture,
-    schema: canonical(z.toJSONSchema(promptSchema, { io: 'input', reused: 'ref' })),
+    schema: renderSchema(promptSchema), recoverySchema,
   };
   const assembled = assembler ? assembler.assemble(request) : assemblePrompt(request);
   const { rolePrompt, suffix, prefix, segments, selected: sections, omitted, locators, files } = assembled;
