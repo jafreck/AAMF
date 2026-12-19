@@ -361,9 +361,9 @@ test('a hard process exit releases locks and the next owner removes interrupted 
   await access(child.stdout);
   const release = await lock(spec);
   try {
-    await expect(access(child.stdout)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await readdir(join(spec.pipeline.stateDir, 'workspaces'))).toEqual([]);
+    expect(await readdir(join(spec.pipeline.stateDir, 'workspaces'))).toEqual(['run']);
     git = await openGit(spec, 'run');
+    await expect(access(child.stdout)).rejects.toMatchObject({ code: 'ENOENT' });
     const retained = await git.initial();
     await git.check(retained);
     await git.checkout(retained, async cwd => expect(await readFile(join(cwd, 'file'), 'utf8')).toBe('seeded'));

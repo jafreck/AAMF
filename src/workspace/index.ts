@@ -1,6 +1,7 @@
 import { PrivateWorktreePool, type PrivateWorktree } from '@cadre-dev/framework/workspace';
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { id, path, type Revision } from '../contracts.ts';
 import { language } from '../languages/index.ts';
@@ -69,7 +70,9 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   if (format !== 'sha1' && format !== 'sha256') throw new Error(`Unsupported Git format: ${format}`);
   if (await text('rev-parse', '--is-shallow-repository') !== 'false') throw new Error('Shallow target Git repository');
   const { oid, verify, ...refs } = retention(run, prefix, format);
-  const pool = await PrivateWorktreePool.open({ gitDir: common, stateDir: workspaceDirectory(spec), checkoutStrategy: 'auto' });
+  const pool = await PrivateWorktreePool.open({
+    gitDir: common, stateDir: join(workspaceDirectory(spec), id.parse(runId)), checkoutStrategy: 'auto',
+  });
   const preimages = new Map<string, { base: Revision; files: Tree; lease: PrivateWorktree }>();
   async function commit(tree: string, message: string, parent?: Revision): Promise<Revision> {
     if (parent?.tree === tree) return parent;
@@ -78,14 +81,15 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
     return { commit: oid(hash.toString().trim()), tree };
   }
   async function save(files: Tree, parent: Revision, message: string) {
-    const index = join(pool.directory, `index-${randomUUID()}`);
+    const root = await mkdtemp(join(tmpdir(), 'aamf-index-'));
     try {
+      const index = join(root, 'index');
       const data = [...files].map(([name, value]) => `${value}\t${name}\0`).join('');
       await run(['update-index', '-z', '--index-info'], data, index);
       const tree = await run(['write-tree'], undefined, index);
       return commit(tree.toString().trim(), message, parent);
     } finally {
-      await rm(index, { force: true });
+      await rm(root, { recursive: true, force: true });
     }
   }
   async function load(rev: Revision) {

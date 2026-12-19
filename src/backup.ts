@@ -50,7 +50,7 @@ function retained(db: DatabaseSync, spec: Spec) {
 export async function backup(spec: Spec, destination: string) {
   await bindVerificationEnvironment(spec);
   const root = resolve(destination);
-  const release = await lock(spec, false);
+  const release = await lock(spec);
   try {
     using db = open(join(spec.pipeline.stateDir, 'run.db'), true);
     const binding = retained(db, spec);
@@ -85,7 +85,7 @@ export async function restore(spec: Spec, directory: string) {
   const data = manifest.parse(JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8')));
   const state = resolve(spec.pipeline.stateDir);
   const target = resolve(spec.target.outputPath);
-  const release = await lock(spec, false);
+  const release = await lock(spec);
   try {
     if ((await readdir(state)).some(name => name !== 'run.lock') || (await readdir(target)).length) {
       throw new Error('Restore requires empty state and target roots');
