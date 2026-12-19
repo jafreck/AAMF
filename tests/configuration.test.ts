@@ -41,8 +41,8 @@ const config = {
     costOverrides: { example: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 } },
   },
   pipeline: {
-    stateDir: 'state', confinement: { enabled: true }, maxLinesPerTask: 200, assignedSourceInlineBytes: 300,
-    assignedSourceChunkLines: 60, coalesceSmallTasks: false, wideUnit: { minParallelWidth: 4, minEstimatedLines: 800 },
+    stateDir: 'state', confinement: { enabled: true }, maxLinesPerTask: 200,
+    coalesceSmallTasks: false, wideUnit: { minParallelWidth: 4, minEstimatedLines: 800 },
   },
   languages: {
     custom: {
