@@ -337,7 +337,8 @@ function start() {
     pending = { key, token: mine };
     graph.busy(true);
     const previous = sc ?? undefined;
-    Promise.resolve().then(() => scene(flow, open, layouts ??= engine(), previous)).then(next => {
+    const layout = layouts ??= engine();
+    Promise.resolve().then(() => scene(flow, open, layout, previous)).then(next => {
       if (mine !== token) return;
       pending = null;
       graph.busy(false);
