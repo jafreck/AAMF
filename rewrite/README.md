@@ -68,6 +68,8 @@ Compare `HEAD` with the exported commit. The two standalone oracle commands use 
 
 The [CLI](src/index.ts) loads the spec and selects a run. [Lore](src/knowledge/index.ts) supplies source declarations and relationships. [Cadre](src/migration/stages.ts) schedules dependent work; [operations](src/migration/operations.ts) use [roles](src/agents/roles.ts), Git workspaces and verification, while [policy](src/migration/policy.ts) decides what evidence is required.
 
+[Rewrite flow guide](docs/flow.md) gives a stage-by-stage overview with diagrams of unit execution, convergence, parity review and finalization.
+
 | Stage | `--until` | What has been accepted |
 | --- | --- | --- |
 | 0 · Source | `init` | Selected source and asset identities, SCIP index inputs, initial target and optional captured baseline. |

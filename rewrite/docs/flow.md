@@ -1,0 +1,228 @@
+# Rewrite flow
+
+This guide describes the standalone rewrite pipeline. It is a six-stage migration, from source indexing through final assurance. Reaching `final` does not change the user's branch; delivery is an explicit `export`.
+
+## At a glance
+
+```text
+Preflight
+   |
+   v
+0 Source --> 1 Proposal --> 2 Scaffold --> 3 Units --> 4 Functional checks --> 5 Parity --> Finalization
+  init         plan          skeleton      unit:<id>      oracle             verified     final
+                                                                                             |
+                                                                                             v
+                                                                                     explicit export
+```
+
+Each named boundary can be used to pause a run. On resume, AAMF continues from accepted state rather than treating unfinished work as successful.
+
+| Stage | Boundary | Result |
+| --- | --- | --- |
+| 0 · Source | `init` | Bound source inputs, SCIP index and optional behavioral baseline. |
+| 1 · Proposal | `plan` | Validated architecture proposal: ownership, mappings, dependencies and obligations. |
+| 2 · Scaffold | `skeleton` | Generated target scaffold and frozen executable task plan. |
+| 3 · Units | `unit:<id>` | Implemented, integrated and published units and their prerequisites. |
+| 4 · Functional checks | `oracle` | Combined workspace passes workspace and cold checks, including configured behavioral comparisons. |
+| 5 · Parity | `verified` | Audit findings resolved and required evidence obligations settled. |
+| 5 · Finalization | `final` | E2E tests and documentation included, then final checks and audit pass. |
+
+## Stage 0 — Source
+
+```text
+Selected source + assets
+          |
+          v
+    Lore / SCIP index ------> Source identity and relationships
+          |
+          +---------------> Optional oracle baseline
+          |
+          v
+   Pin initial target revision
+          |
+          v
+         init
+```
+
+AAMF snapshots the selected source and assets, runs SCIP indexing through Lore, and binds the resulting source identity to the run. If an oracle is configured, its baseline is captured from the source. It also pins the initial target revision. This stage does not ask an agent to migrate code.
+
+## Stage 1 — Proposal
+
+```text
+Source knowledge + policy
+          |
+          v
+   Architect proposes
+  units, tasks, mappings,
+  contracts, obligations
+          |
+          v
+ Runtime validates coverage,
+ ownership, dependencies,
+ scopes and contracts
+       /       \
+ invalid       valid
+   |             |
+ feedback       plan
+ to architect
+```
+
+The architect proposes how the target is organized. Runtime validation checks that every selected source file is owned, mappings stay within task scopes, dependencies are valid, and obligations and contracts are accounted for. The accepted proposal is not yet a runnable schedule; the runtime derives that in Stage 2.
+
+## Stage 2 — Scaffold and freeze
+
+```text
+Validated proposal
+       |
+       +--> Split large tasks; optionally coalesce small serial tasks
+       +--> Derive task ranges, scopes and dependency graph
+       +--> Select serial or wide mode for each unit
+       |
+       +--> Language pack generates scaffold and copies deliverable assets
+       |
+       v
+ Scaffold checks pass --> frozen plan --> skeleton
+```
+
+The language pack generates the target scaffold. The runtime decomposes work using indexed source ranges, then freezes the plan so later execution follows validated ownership and dependencies. Scaffold verification requires the configured build checks; full implementation tests come later.
+
+By default, a unit is eligible for wide mode when its task graph has effective parallel width of at least 3 and at least 10,000 estimated lines, and no task writes a shared path. Otherwise it is serial. These thresholds are configurable.
+
+## Stage 3 — Units
+
+Units have dependencies. Independent units can prepare concurrently, but their publication is ordered. Each publication is composed onto the current integrated revision and rechecked.
+
+```text
+Unit dependency DAG:
+
+       core
+      /    \
+   parser  runtime       <- may prepare concurrently
+      \    /
+   application
+
+Publication advances in a deterministic order after dependencies are ready.
+```
+
+Within a unit, the frozen mode controls task execution:
+
+```text
+Serial unit                              Wide unit
+------------                             ----------
+Accepted prerequisites                  Accepted prerequisites
+          |                                        |
+ Task A -> verify -> accept           Shared private base (if needed)
+          |                                   /     |     \
+ Task B -> verify -> accept                Task A  Task B  Task C
+          |                                   \     |     /
+ Integrate and audit complete unit         Compose contributions
+          |                                        |
+ Recheck and publish                      Integrate and audit complete unit
+                                                   |
+                                           Recheck and publish
+```
+
+Serial tasks build on a private revision advanced one accepted task at a time. Wide tasks produce isolated contributions; task dependencies determine which contributions are inputs to later tasks. Their combined integration is verified before publication, so passing individual tasks alone is not enough.
+
+If implementation reveals a needed upstream API change, the integrator coordinates it within the declared dependency and evolution limits. Affected units are rechecked before the coordinated revision is published.
+
+## Stage 4 — Functional checks
+
+```text
+Integrated workspace
+        |
+        v
+ Workspace checks --> Cold checks
+        |                  |
+        +--------+---------+
+                 |
+           all pass?
+           /       \
+         no         yes
+         |           |
+ authorized         oracle
+ repairs             |
+         |           |
+ sequential admission |
+ and rechecks         |
+         +--> repeat -+
+```
+
+AAMF checks the combined workspace, then repeats required checks in a fresh cold environment. Depending on configuration, checks include dependency and source policy, build, public boundaries, structured tests, lint, formatting and oracle comparisons.
+
+When findings grant explicit repair paths, resolver work can run concurrently in disjoint path groups. AAMF admits repairs in order and rechecks each against the current baseline. A change that introduces a new regression is not admitted. If no repair authority exists, repairs stall, or the configured convergence limit is reached, the `oracle` boundary is not accepted.
+
+## Stage 5 — Parity and finalization
+
+### Parity review: `verified`
+
+```text
+Passing functional revision
+            |
+            v
+ Partition files and obligations into review shards
+            |
+            v
+       Independent auditors
+            |
+       blockers found?
+        /         \
+      yes          no
+       |            |
+ Repair, verify   Cold evidence +
+ and confirm      obligation settlement
+       |            |
+       +-- repeat   v
+                  verified
+```
+
+Auditors review assigned files and obligations, cite the relevant target evidence, and report findings. Blocking findings go through repair, verification and independent confirmation. A passing test suite is not by itself proof of behavioral equivalence: when no oracle is configured, assurance is tests-based. If unit evidence is provisional under a configured oracle, outstanding obligations require matching full behavioral evidence or an applicable explicit waiver.
+
+### Finalization: `final`
+
+```text
+verified revision
+       |
+       v
+ E2E tester adds tests (private)
+       |
+       v
+ Doc writer adds documentation (private)
+       |
+       v
+ Cold checks + final parity audit
+      /                 \
+ failure                pass
+   |                      |
+ keep verified head      final
+```
+
+Finalization is private until its checks and audit pass. End-to-end reproducer tests are protected from being overwritten by repairs. If finalization fails, the verified revision remains the accepted boundary.
+
+## What persists, and what gets delivered
+
+```text
+Disposable agent / verification workspaces
+                    |
+            candidate content
+               /          \
+              v            v
+        Git revisions    SQLite ledger
+        stores trees     stores attempts,
+                         evidence, decisions
+               \          /
+                acceptance checks
+                       |
+                       v
+              accepted boundary
+                       |
+                 explicit export
+                       |
+                 Git branch or tag
+```
+
+Git retains immutable content; the SQLite ledger records attempts, evidence, decisions and accepted boundaries. Acceptance checks bind work to its generation, base revision, dependencies and evidence. A candidate or private edit is not accepted merely because it exists in Git.
+
+`resume`, `retry`, `rewind` and `adopt` operate on recorded migration state. Export is a separate operation: choose a source such as `head`, `safe:<name>` or `unit:<id>`, then explicitly name the destination Git ref.
+
+See the [operator guide](../README.md#operate-and-recover) for lifecycle commands and recovery procedures.
