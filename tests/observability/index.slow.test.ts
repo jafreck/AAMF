@@ -1,0 +1,152 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, rmSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { Script } from 'node:vm';
+import { expect, test, vi } from 'vitest';
+import { html, inspect, report, serve } from '../../src/observability/index.ts';
+import { claim, finish, open, write } from '../../src/state/schema.ts';
+
+function fixture(cleanup: (fn: () => void) => void) {
+  const file = `.observability-${randomUUID()}.db`;
+  const db = open(file);
+  cleanup(() => {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
+  });
+  const first = claim(db, {});
+  finish(first, 'failed', 'PRIVATE');
+  const writer = claim(db, {});
+  return { file, db, first, writer };
+}
+
+test('a snapshot ignores uncommitted changes and follows accepted streams, not insertion order', ({ onTestFinished }) => {
+  const { file, db, writer } = fixture(onTestFinished);
+  write(writer, db => {
+    db.exec(`
+      INSERT INTO sources(fingerprint,baseline,digest) VALUES('src',NULL,'digest');
+      INSERT INTO objects VALUES('main','tree'),('feature','pure'),('wired','actual');
+      INSERT INTO work VALUES
+        ('p',1,1,'plan','head',NULL,NULL,NULL,'plan','[]','profile'),
+        ('t',1,3,'task:a','private:unit',NULL,NULL,NULL,'task','[]','profile'),
+        ('x',2,1,'plan','head',NULL,NULL,NULL,'plan','[]','profile');
+      INSERT INTO attempts SELECT 1,'p',owner,1,2,'accepted',NULL,'main' FROM run;
+      INSERT INTO attempts SELECT 2,'t',owner,3,4,'accepted',NULL,'feature' FROM run;
+      INSERT INTO attempts SELECT 3,'x',owner,5,6,'accepted',NULL,'wired' FROM run;
+      INSERT INTO acceptances VALUES(1,1,'administrative','main',2),(2,2,'retain','feature',4),(3,3,'administrative','wired',6);
+      INSERT INTO effects VALUES(1,'head'),(2,'private:unit'),(3,'head');
+      INSERT INTO applicable VALUES(1),(2);
+      INSERT INTO candidates(attempt,oid,wired) VALUES(2,'feature','wired');
+      INSERT INTO verifications(id,attempt,kind,subject,actual,started,ended,profile)
+        VALUES(1,2,'audit','pure','actual',3,4,'profile');
+      INSERT INTO gates(verification,name,passed,diagnostics,duration) VALUES(1,'audit',1,'PRIVATE',12);
+      INSERT INTO exports(id,oid,ref,started) VALUES(1,'main','refs/heads/result',1);
+      INSERT INTO dependencies VALUES('t','head',1);
+    `);
+    const plan = { architecture: 'PRIVATE', obligations: [{ id: 'rule', description: 'PRIVATE' }],
+      finalization: { tests: ['tests'], documentation: ['docs'] },
+      units: [{ id: 'unit', mode: 'wide', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
+        tasks: [{ id: 'a', sources: ['source'], paths: ['out'], description: 'PRIVATE', obligations: ['rule'] }] }] };
+    db.prepare(`INSERT INTO plans VALUES('current','src',?,1),('obsolete','src',?,3)`)
+      .run(JSON.stringify(plan), JSON.stringify(plan));
+    db.exec(`UPDATE work SET plan='current' WHERE id='t';
+      INSERT INTO obligations VALUES('current','rule','PRIVATE'),('obsolete','rule','PRIVATE');
+      INSERT INTO witnesses VALUES(2,'current','rule',1)`);
+  });
+  db.exec('BEGIN IMMEDIATE; UPDATE run SET revision=500; DELETE FROM applicable');
+  const run = inspect(file);
+  db.exec('ROLLBACK');
+  expect(run.revision).toBe(4);
+  expect(run.head).toMatchObject({ id: 1, tree: 'tree', oid: 'main' });
+  expect(run.plan).toMatchObject({ id: 'current', units: [{ published: null, tasks: [{ id: 'a', acceptance: 2 }] }] });
+  expect(run.dependencies).toMatchObject([{ work: 't', version: 1 }]);
+  expect(run.verifications).toMatchObject([{ subject: 'pure', actual: 'actual' }]);
+  expect(run.gates).toMatchObject([{ durationMs: 12, passed: 1 }]);
+  expect(run.exports).toMatchObject([{ oid: 'main', ended: null }]);
+  expect(run.assurance).toEqual([{ name: 'rule', witnessed: true, atHead: false }]);
+  expect(JSON.stringify(run)).not.toContain('PRIVATE');
+  write(writer, db => db.exec('DELETE FROM applicable WHERE acceptance=2'));
+  const after = inspect(file);
+  expect(after.assurance[0].witnessed).toBe(false);
+  expect(after.plan?.units[0].tasks[0].acceptance).toBeNull();
+});
+
+test('usage preserves partial measurements and session provenance without leaking private data', ({ onTestFinished }) => {
+  const { file, writer, first } = fixture(onTestFinished);
+  write(writer, db => {
+    db.exec(`
+      INSERT INTO work VALUES('w',1,4,'oracle','head',NULL,NULL,NULL,'workspace','[]','profile');
+      INSERT INTO attempts SELECT 1,'w',id,1,2,'failed','PRIVATE',NULL FROM sessions WHERE ended IS NOT NULL;
+      INSERT INTO attempts SELECT 2,'w',owner,3,NULL,NULL,NULL,NULL FROM run;
+      INSERT INTO assignments VALUES(1,1,'auditor','tree','PRIVATE','{"status":"failed","summary":"PRIVATE"}'),
+        (2,2,'resolver','tree','PRIVATE',NULL);
+      INSERT INTO invocations(id,assignment,started,ended,model,prefix,prompt,input,output,cacheRead,cacheWrite,cost,error) VALUES
+        ('a',1,1,2,'</script><script>alert(1)</script>','PRIVATE','PRIVATE',100,12,70,NULL,0.2,'PRIVATE'),
+        ('b',2,3,NULL,'model','PRIVATE','PRIVATE',NULL,NULL,NULL,NULL,NULL,NULL);
+      INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(1,1,'bad','PRIVATE','["file"]','[]');
+      INSERT INTO repairs VALUES('w',1);
+    `);
+  });
+  const run = inspect(file);
+  expect(run.usage).toMatchObject({ calls: 2, cost: { total: 0.2, samples: 1 },
+    cacheRead: { total: 70, samples: 1 }, cacheWrite: { total: null, samples: 0 } });
+  expect(run.bySession).toMatchObject([{ key: first.session, calls: 1 }, { key: writer.session, calls: 1 }]);
+  expect(run.repairs).toMatchObject([{ finding: 1, acceptance: null }]);
+  expect(run.convergence).toMatchObject([{ attempt: 1, findings: ['bad'] }, { attempt: 2, resolvers: [2] }]);
+  const md = report(file);
+  expect(md).toContain(first.session);
+  expect(md).toContain('Convergence');
+  const offline = html(file);
+  expect(offline).toContain('data-live="false"');
+  for (const output of [md, offline]) {
+    expect(output).not.toContain('PRIVATE');
+    expect(output).not.toContain('<script>alert');
+  }
+  const embedded = offline.match(/id="snapshot">([^<]+)<\/script>/)![1];
+  expect(JSON.parse(embedded)).toEqual(JSON.parse(JSON.stringify(run)));
+  const script = offline.match(/<script>([\s\S]+?)<\/script>/)![1];
+  expect(() => new Script(script)).not.toThrow();
+});
+
+test('loopback server rejects writes and streams complete revisions on commit', async ({ onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const { file, writer } = fixture(onTestFinished);
+  const server = await serve(file, 0);
+  try {
+    const { address, port } = server.address() as AddressInfo;
+    expect(address).toBe('127.0.0.1');
+    const url = `http://${address}:${port}`;
+    expect((await fetch(url, { method: 'POST' })).status).toBe(405);
+    expect((await fetch(url, { headers: { Origin: 'https://example.org' } })).status).toBe(403);
+    expect((await fetch(url + '/run.db')).status).toBe(404);
+    expect(await (await fetch(url)).text()).toContain('data-live="true"');
+    expect(await (await fetch(url + '/report.md')).text()).toBe(report(file));
+    const snapshot = await (await fetch(url + '/api/snapshot')).json();
+    const stream = await fetch(url + '/events', { signal: AbortSignal.timeout(4000) });
+    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let data = '';
+    async function next() {
+      while (!data.includes('\n\n')) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('Unexpected end of stream');
+        data += value;
+      }
+      const event = data.slice(0, data.indexOf('\n\n'));
+      data = data.slice(event.length + 2);
+      return JSON.parse(event.split('data: ')[1]);
+    }
+    expect(await next()).toEqual(snapshot);
+    finish(writer, 'completed');
+    vi.advanceTimersToNextTimer();
+    expect(await next()).toMatchObject({ revision: inspect(file).revision, owner: null });
+    await reader.cancel();
+  } finally {
+    await server[Symbol.asyncDispose]();
+  }
+});
+
+test('inspection cannot initialize a missing state file', () => {
+  const file = `.observability-${randomUUID()}.db`;
+  expect(() => inspect(file)).toThrow();
+  expect(existsSync(file)).toBe(false);
+});

@@ -1,0 +1,109 @@
+import { scriptCommands } from '../helpers/sandbox.ts';
+import { fixture } from '../helpers/verification.ts';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { unit, type Gate, type Verification } from '../../src/contracts.ts';
+import { schema, verificationProfile, type Spec } from '../../src/spec.ts';
+import { assess, captureBaseline, createVerify } from '../../src/verification/index.ts';
+import { files, snapshot } from '../../src/verification/tree.ts';
+import { gates } from '../behavior-corpus.ts';
+
+const assurance = {
+  scaffold: 'build-only', task: 'tests-only', unit: 'unit', workspace: 'differential', cold: 'differential',
+};
+
+it('waives an empty suite only at its declared stage, never skipped or malformed evidence', async () => {
+  const { spec, verify } = await fixture();
+  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
+  let stdout = '{"total":0,"passed":0,"failed":0,"skipped":0}';
+  const commands = scriptCommands(async ({ command }) => ({ stdout: command === 'tests' ? stdout : '' }));
+  try {
+    expect((await verify()).at(-1)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('No tests passed') });
+    spec.policy.waivers.push({ id: 'w', scope: 'zero-tests:stage4', approvedBy: 'lead', reason: 'reviewed' });
+    expect((await verify()).at(-1)).toMatchObject({ passed: true, waiver: 'w', diagnostics: expect.stringContaining('waived by w') });
+    expect((await verify('cold', { stage: 4 })).at(-1)).toMatchObject({ passed: true, waiver: 'w' });
+    expect((await verify('cold')).at(-1)).toMatchObject({ name: 'cold-test', passed: false });
+    for (stdout of ['{"total":1,"passed":0,"failed":0,"skipped":1}', '1 passed']) {
+      expect((await verify()).at(-1)).toMatchObject({ name: 'workspace-test', passed: false });
+    }
+  } finally {
+    commands.mockRestore();
+  }
+});
+
+for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scope, () => {
+  let spec: Spec;
+  let subject: Verification;
+  let evidence: Gate[];
+
+  beforeAll(async () => {
+    const root = await mkdtemp(resolve('.gate-corpus-'));
+    const commands = scriptCommands(async ({ command, cwd, env }) => {
+      const expected = join(env!.AAMF_ORACLE_DIR!, 'expected');
+      switch (command) {
+        case 'capture': await writeFile(expected, await readFile(join(cwd, 'expected'))); break;
+        case 'compare':
+        case 'differential':
+          return { exitCode: await readFile(join(cwd, 'value.js'), 'utf8') === await readFile(expected, 'utf8') ? 0 : 1 };
+        case 'slice': await readFile(expected); break;
+        case 'mutate': await writeFile(join(cwd, 'value.js'), '41'); break;
+        case 'boundary': expect(env?.AAMF_UNIT_ID).toBe('lib'); break;
+        case 'tests': return { stdout: JSON.stringify({ total: 1, passed: 1, skipped: 0, failed: 0 }) };
+        case 'build':
+        case 'lint lib':
+        case 'lint':
+        case 'format':
+        case 'policy': break;
+        default: throw new Error(`Unexpected command: ${command}`);
+      }
+      return {};
+    });
+    try {
+      const sourceRoot = join(root, 'source');
+      const cwd = join(root, 'target');
+      await mkdir(sourceRoot);
+      await mkdir(cwd);
+      await writeFile(join(sourceRoot, 'expected'), '42');
+      await writeFile(join(cwd, 'value.js'), '42');
+      const scoped = scope === 'task' || scope === 'unit';
+      spec = schema.parse({
+        projectName: 'value', source: { language: 'typescript', path: sourceRoot },
+        target: { language: 'javascript', outputPath: cwd, commands: {
+          build: 'build', unitBoundaryCheck: 'boundary', test: 'tests', testRunner: 'json',
+          lint: scoped ? 'lint {unit}' : 'lint', format: 'format',
+        } },
+        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+        oracle: {
+          captureCommand: 'capture', verifyCommand: 'compare', unitCommand: 'compare',
+          sliceCommands: { lib: 'slice' }, policyCommand: 'policy',
+          differentialCommand: 'differential', mutationCommand: 'mutate',
+        },
+      });
+      const env = { cwd, sourceRoot, signal: new AbortController().signal };
+      subject = {
+        ...env, scope, tree: (await snapshot(cwd, await files(cwd), 'sha1')).tree, profile: verificationProfile(spec),
+        baseline: await captureBaseline(spec, env),
+        unit: scoped ? unit.parse({
+          id: 'lib', root: '.', contract: 'value', mode: 'serial', publicBoundary: true,
+          tasks: [{ id: 'answer', paths: ['value.js'], sources: ['expected'], description: 'Export answer' }],
+        }) : undefined,
+      };
+      evidence = await createVerify(spec)(subject);
+    } finally {
+      commands.mockRestore();
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it('runs the exact applicable suite and awards scoped assurance', () => {
+    expect(evidence, JSON.stringify(evidence)).toMatchObject(gates[scope].map(name => ({ name, passed: true })));
+    expect(assess(spec, subject, evidence)).toBe(assurance[scope]);
+  });
+
+  it.each(gates[scope])('blocks missing or failed %s', name => {
+    expect(assess(spec, subject, evidence.filter(gate => gate.name !== name))).toBe('blocked');
+    const rejected = evidence.map(gate => gate.name === name ? { ...gate, passed: false } : gate);
+    expect(assess(spec, subject, rejected)).toBe('blocked');
+  });
+});

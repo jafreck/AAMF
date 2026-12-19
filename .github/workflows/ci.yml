@@ -57,7 +57,7 @@ jobs:
         id: tests
         env:
           AAMF_COMPARE_COMPILED: '1'
-        run: npm test -- --reporter=default --reporter=json --outputFile.json=results.json
+        run: npm run test:all -- --reporter=default --reporter=json --outputFile.json=results.json
       - name: Check positive and negative capability evidence
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: node tests/capabilities.ts results.json > capabilities.json
@@ -87,4 +87,4 @@ jobs:
         env:
           AAMF_COMPARE_COMPILED: '1'
           AAMF_COMPARISON_BASE: reference
-        run: npm test -- tests/M0-comparison.test.ts
+        run: npm run test:slow -- tests/e2e/comparison.slow.test.ts

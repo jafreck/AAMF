@@ -1,0 +1,90 @@
+import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { expect, onTestFinished } from 'vitest';
+import { issue, proposal, result, type Assignment, type Dispatch, type Verify } from '../../src/contracts.ts';
+import { decide, invoke, type Change, type Services } from '../../src/migration/operations.ts';
+import { schema, verificationProfile } from '../../src/spec.ts';
+import { accept } from '../../src/state/accept.ts';
+import { begin, frozen, proposed, recordCandidate } from '../../src/state/facts.ts';
+import { claim, open } from '../../src/state/schema.ts';
+import { openGit } from '../../src/workspace/index.ts';
+
+export function gap(id: string, ...paths: string[]) {
+  return issue.parse({ id, message: `missing ${id}`, paths, severity: 'major' });
+}
+
+export function verdict(a: Assignment) {
+  const { causes } = JSON.parse(a.evidence!);
+  return result.parse({
+    status: 'pass', summary: 'inspected', checkedFiles: a.scope, confirmed: a.findings.map(f => f.id),
+    citations: a.findings.map(f => ({ id: f.id, path: causes[f.id][0], reason: 'fixed at source' })),
+  });
+}
+
+export const dispatch: Dispatch = async (a, env) => {
+  if (a.role === 'auditor') return verdict(a);
+  const file = a.scope[0];
+  await writeFile(join(env.cwd, file), 'fixed');
+  return result.parse({ status: 'pass', summary: 'done', outputFiles: [file] });
+};
+
+export async function fixture() {
+  const root = await mkdtemp(resolve('.repairs-'));
+  const spec = schema.parse({
+    projectName: 'repair', source: { path: join(root, 'source'), language: 'ts' },
+    target: { outputPath: join(root, 'target'), language: 'js', commands: {
+      build: 'node --check api.js',
+      unitBoundaryCheck: `node --input-type=module -e 'import { answer } from "./api.js"'`,
+    } },
+    pipeline: { stateDir: join(root, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+  });
+  const db = open(':memory:');
+  onTestFinished(async () => { db.close(); await rm(root, { recursive: true, force: true }); });
+  const writer = claim(db, spec);
+  const git = await openGit(spec, writer.runId);
+  onTestFinished(() => git[Symbol.asyncDispose]());
+  const initial = await git.initial();
+  await git.pin(initial);
+  const job = begin(writer, { stage: 0, policy: 'init', name: 'init', stream: 'head', dependencies: [], scope: [] });
+  recordCandidate(writer, job, initial, initial);
+  const base = accept(writer, job, { disposition: 'administrative', boundary: 'init', source: { fingerprint: 'source', baseline: null } });
+  const verify: Verify = async subject => {
+    expect(subject.tree).toMatch(/^[a-f0-9]{40,64}$/);
+    expect(subject.profile).toBe(verificationProfile(spec));
+    return [{ name: 'behavior', diagnostics: '', passed: true, durationMs: 1 }];
+  };
+  const s: Services = {
+    spec, writer, git, pool: new PriorityWorkerPool(3), dispatch, verify,
+    source: { root: spec.source.path, files: [], fingerprint: 'source', context: async () => '', overview: '' },
+  };
+  const change: Change = {
+    stage: 5, name: 'parity:1', convergence: true, policy: 'parity', base, stream: 'head', scope: ['.'],
+    dependencies: [], obligations: [], sources: [], architecture: 'test', instructions: 'repair',
+    findings: [gap('a', 'a')], effects: { disposition: 'publish' },
+  };
+  return { s, change, db, signal: new AbortController().signal };
+}
+
+export async function planned() {
+  const f = await fixture();
+  const { s, change, signal, db } = f;
+  await mkdir(s.source.root);
+  const plan = proposal.parse({
+    architecture: 'public API', obligations: [{ id: 'behavior', description: 'same' }],
+    finalization: { tests: ['api.test.js'], documentation: ['README.md'] },
+    units: [{ id: 'api', root: '.', mode: 'serial', publicBoundary: true, contract: 'stable',
+      tasks: [{ id: 'api', description: 'port', sources: ['old.ts'], paths: ['api.js'] }] }],
+  });
+  const job = begin(s.writer, { ...change, stage: 1, name: 'plan', policy: 'plan', scope: [] });
+  await invoke({ ...s, dispatch: async () => result.parse({ status: 'pass', summary: '', plan }) }, job, change,
+    'architect', change.base, s.source.root, signal, []);
+  recordCandidate(s.writer, job, change.base, change.base);
+  const base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan });
+  change.base = await decide(s, {
+    ...change, stage: 2, base, name: 'skeleton', policy: 'scaffold', plan: proposed(db).id, findings: undefined,
+    effects: { disposition: 'certify', boundary: 'skeleton', plan },
+  }, 1, signal);
+  change.plan = frozen(db).id;
+  return { ...f, plan };
+}
