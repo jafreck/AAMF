@@ -3,6 +3,7 @@ import { spec, work } from '../helpers/agent.ts';
 import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
+import { targetEvidence } from '../../src/policy/prompt.ts';
 import type { Assignment } from '../../src/contracts.ts';
 
 it('explains dependency exceptions without treating an open policy as an allowlist', () => {
@@ -67,7 +68,7 @@ it('shares a stable system prefix across roles and a longer role prefix across a
     expect(request.prefixHash).toBe(initial.prefixHash);
     expect(request.promptHash).not.toBe(initial.promptHash);
   }
-  expect(JSON.parse(attached.suffix).readInputs).toContain('inputFiles');
+  expect(attached.prefix).toContain('Read every inputFile');
   const discovery = make({ role: 'auditor', job: 'discovery' });
   const verdict = make({ role: 'auditor', job: 'verdict' });
   const schemaStart = discovery.prefix.indexOf('Output schema:');
@@ -82,4 +83,35 @@ it('shares a stable system prefix across roles and a longer role prefix across a
   for (const field of [work.workId, work.target, work.source, work.instructions, 'wrong files', 'other-tree']) {
     expect(initial.prefix).not.toContain(field);
   }
+});
+
+it('canonicalizes unordered constraints without changing guidance or commands', () => {
+  spec.guidance = ['second', 'first'];
+  spec.target.commands.build = 'compile z && compile a';
+  spec.source.languages = ['c', 'zig', 'cpp'];
+  spec.source.buildProfiles = [{ name: 'release', defines: ['ZZ', 'AA'] }];
+  spec.policy.allowedDependencies = ['z', 'a'];
+  spec.policy.prohibitedDependencies = ['y', 'b'];
+  const first = materialize(spec, [], work);
+  spec.source.languages.reverse();
+  spec.source.buildProfiles[0].defines.reverse();
+  spec.policy.allowedDependencies.reverse();
+  spec.policy.prohibitedDependencies.reverse();
+  expect(materialize(spec, [], work).prompt).toBe(first.prompt);
+  expect(first.prefix).toContain('compile z && compile a');
+  spec.guidance.reverse();
+  expect(materialize(spec, [], work).prefix).not.toBe(first.prefix);
+});
+
+it('rejects evidence from a different tree and never carries it in the shared prefix', () => {
+  const old = { tree: 'old-tree', kind: 'parity' as const, content: 'obsolete excerpt' };
+  const make = (target: string, snapshot: typeof old) => materialize(spec, [], {
+    ...work, role: 'auditor', job: 'verdict', target, evidence: targetEvidence('parity', target, snapshot),
+  });
+  const original = make(old.tree, old);
+  expect(() => make('new-tree', old)).toThrow('Stale parity evidence');
+  const next = make('new-tree', { ...old, tree: 'new-tree', content: 'current excerpt' });
+  expect(next.prefix).toBe(original.prefix);
+  expect(next.prompt).not.toContain(old.content);
+  expect(JSON.parse(next.suffix)).toMatchObject({ target: 'new-tree', evidence: 'current excerpt' });
 });

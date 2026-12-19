@@ -84,6 +84,23 @@ it('limits implementation context to the assigned task even when the unit has de
   expect(request?.instructions).not.toContain('library API');
 });
 
+it('shares the same charter and role bytes across sibling units and resumed work', async () => {
+  const run = async (resume: boolean) => {
+    const f = await fixture([unit('first'), unit('second', ['first'])]);
+    f.spec.policy.charter = 'Keep public entry points';
+    if (resume) await f.execute('run', 'unit:first');
+    await f.execute(resume ? 'resume' : 'run', 'unit:second');
+    const prompts = f.calls.map(a => materialize(f.spec, [], a));
+    for (const request of prompts) expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
+    const [first, second] = prompts.filter(p => p.work.role === 'implementer');
+    expect(first.work.target).not.toBe(second.work.target);
+    expect(first.prefix).toBe(second.prefix);
+    expect(first.prefix).not.toContain('first API');
+    return second.prefix;
+  };
+  expect(await run(true)).toBe(await run(false));
+});
+
 it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
   const f = await fixture([unit('lib'), unit('unrelated')]);
   f.intercept.writer = async a => {

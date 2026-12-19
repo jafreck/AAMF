@@ -1,13 +1,14 @@
 import type { Assignment, Issue, Plan, RoleInputs, Task, Unit } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
 import { finalizationFacts, type FinalizationEvidence } from '../policy/finalization.ts';
-import type { Spec } from '../spec.ts';
+import type { TreeEvidence } from '../policy/prompt.ts';
+import { canonical, type Spec } from '../spec.ts';
 
 export interface Brief {
   readonly design?: Plan;
   readonly instructions?: string;
   readonly job?: Assignment['job'];
-  readonly evidence?: Partial<Record<NonNullable<RoleInputs['evidence']>, string>>;
+  readonly evidence?: TreeEvidence;
   readonly priority?: number;
   readonly selection?: Selection;
   readonly finalization?: FinalizationEvidence;
@@ -38,8 +39,9 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
   const selected = new Set(tasks);
   const owners = plan.units.filter(unit => unit.tasks.some(task => selected.has(task)) ||
     selection.paths?.some(path => overlap(unit.root, path)));
-  const sources = [...new Set(tasks.flatMap(task => task.sources))];
-  const ranges = tasks.flatMap(task => task.ranges ?? []);
+  const sources = [...new Set(tasks.flatMap(task => task.sources))].sort();
+  const ranges = tasks.flatMap(task => task.ranges ?? []).sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : a.start - b.start || a.end - b.end);
   const obligations = new Set(selection.obligations ?? tasks.flatMap(task => task.obligations));
   if (!selection.obligations && !selection.tasks && !selection.paths) {
     for (const obligation of plan.obligations) obligations.add(obligation.id);
@@ -50,9 +52,8 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
     return [file, targets ?? plan.fileMappings?.[file]];
   }));
   return {
-    architecture: [plan.architecture, plan.charter].filter(Boolean).join('\n'),
-    sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations],
-    instructions: JSON.stringify({
+    sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),
+    instructions: canonical({
       ...selection.details, mappings, contracts: owners.map(unitContract),
       requirements: plan.obligations.filter(item => obligations.has(item.id)),
     }),
@@ -61,7 +62,7 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
 
 export function selectBrief(source: RoleInputs['source'], { design: plan, selection, instructions, finalization }: Brief,
   target: { scope: readonly string[]; findings: readonly Issue[] }, spec: Spec) {
-  if (source === 'overview') return { instructions: instructions ?? '', sources: [], obligations: [], ranges: undefined, architecture: undefined };
+  if (source === 'overview') return { instructions: instructions ?? '', sources: [], obligations: [], ranges: undefined };
   if (!plan) throw new Error('Missing context plan');
   if (source === 'assigned') return mappedBrief(plan, selection);
   if (source === 'repair') {

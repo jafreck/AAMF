@@ -42,6 +42,25 @@ it('records provider cost and measured models when the envelope has no top-level
   });
 });
 
+it('keeps changing tree evidence in the Claude user message only', async () => {
+  spec.agents.runtime = 'claude-code';
+  const commands = scriptCommands(async () => ({
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+  }));
+  const dispatch = createDispatch(spec, []);
+  for (const tree of ['initial-tree', 'revised-tree']) {
+    await dispatch({ ...work, role: 'resolver', job: 'repair', target: tree, evidence: `patch:${tree}` }, env, accounting);
+  }
+  const [first, second] = commands.mock.calls.map(([{ args = [] }]) => ({
+    system: args[args.indexOf('--append-system-prompt') + 1], prompt: args[args.indexOf('-p') + 1],
+  }));
+  expect(first.system).toBe(second.system);
+  expect(first.system).not.toContain('initial-tree');
+  expect(first.prompt).toContain('patch:initial-tree');
+  expect(second.prompt).not.toContain('initial-tree');
+  expect(second.prompt).toContain('patch:revised-tree');
+});
+
 it('propagates the physical invocation error without recording private details', async () => {
   const cause = new Error('PRIVATE');
   scriptCommands(async () => { throw cause; });

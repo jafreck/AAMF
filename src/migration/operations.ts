@@ -286,7 +286,8 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
       const ids = new Set(group.findings.map(finding => finding.id));
       const relevant = pendingEvidence.filter(row => ids.has(row.finding.id));
       const patch = prior && await s.git.diff(prior, base, group.paths.includes('.') ? undefined : group.paths);
-      const evidence = { repair: JSON.stringify({ patch, observations: observations(relevant), protectedPaths }) };
+      const content = JSON.stringify({ patch, observations: observations(relevant), protectedPaths });
+      const evidence = { kind: 'repair' as const, tree: base.tree, content };
       const authored = await author(s, {
         job, change: { ...change, job: 'repair', evidence }, role: 'resolver', base,
         paths: group.paths, findings: group.findings, signal: ctx.signal,
@@ -545,7 +546,9 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
   write(s.writer, db => repairs.recordCoverage(db, execution, files));
   if (!remaining.length && reuseIndependentAudit(s, change, candidate, execution, files)) return candidate;
   const brief: Brief = remaining.length
-    ? { ...change, job: 'confirmation', evidence: { causal: await confirmationEvidence(s.git, pure, causal, remaining) } }
+    ? { ...change, job: 'confirmation', evidence: {
+      kind: 'causal', tree: pure.tree, content: await confirmationEvidence(s.git, pure, causal, remaining),
+    } }
     : { ...change, job: 'audit' };
   const started = performance.now();
   try {
