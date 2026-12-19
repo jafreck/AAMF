@@ -38,7 +38,6 @@ it('indexes real SCIP symbols and calls, pins exact bytes, splits serial work an
   const dir = resolve(`.fixture-${randomUUID()}`);
   const spec = config(dir);
   spec.source.assets = [{ path: 'data.bin', kind: 'fixture' }];
-  spec.pipeline.assignedSourceInlineBytes = 1;
   const signal = new AbortController().signal;
   const text = "import { bar } from '../b';\r\nexport function run() { return bar() }\r\n";
   const indexed: Source[] = [];
@@ -58,8 +57,7 @@ it('indexes real SCIP symbols and calls, pins exact bytes, splits serial work an
     expect(await readFile(join(first.root, 'data.bin'))).toEqual(Buffer.from([0, 255]));
     await expect(first.context(['ignored.ts'])).rejects.toThrow(/unknown/i);
     const [context] = JSON.parse(await first.context(['lib/a.ts']));
-    expect(context.calls).toContainEqual(['run', 'bar', 'b.ts']);
-    expect(context.readInChunksOfLines).toBe(spec.pipeline.assignedSourceChunkLines);
+    expect(context).toEqual({ file: 'lib/a.ts', lines: 2, ranges: [{ path: 'lib/a.ts', start: 1, end: 2 }], text });
 
     const input = plan();
     const [task] = input.units[0].tasks;
@@ -80,7 +78,6 @@ it('indexes real SCIP symbols and calls, pins exact bytes, splits serial work an
     indexed.push(second);
     expect(second.fingerprint).toBe(first.fingerprint);
     await writeFile(join(dir, 'lib/a.ts'), text.replaceAll('\r\n', '\n'));
-    spec.pipeline.assignedSourceInlineBytes = 1024;
     const third = await indexSource(spec, signal);
     indexed.push(third);
     expect(third.fingerprint).not.toBe(first.fingerprint);
@@ -124,7 +121,7 @@ it('indexes JavaScript, binds profiles and binary assets, and supplies only incl
       ],
     },
     target: { outputPath: target, language: 'go' },
-    pipeline: { stateDir: join(dir, 'state'), assignedSourceChunkLines: 1 },
+    pipeline: { stateDir: join(dir, 'state') },
   });
   const signal = AbortSignal.timeout(25_000);
   const bytes = Buffer.from([0, 254, 255]);
@@ -142,11 +139,10 @@ it('indexes JavaScript, binds profiles and binary assets, and supplies only incl
     const range = { path: 'api.js', start: 2, end: 2 };
     const [context] = JSON.parse(await first.context(first.files, [range]));
     expect(context.text).toBe('export const b = 2;\r\n');
-    expect(context.symbols.map((symbol: string[]) => symbol[3])).toEqual(['b']);
+    expect(context.ranges).toEqual([range]);
     await expect(first.context(first.files, [{ ...range, end: 4 }])).rejects.toThrow(/outside/);
-    spec.pipeline.assignedSourceInlineBytes = 1;
-    const [chunked] = JSON.parse(await first.context(first.files, [{ ...range, end: 3 }]));
-    expect(chunked.chunks).toEqual([range, { ...range, start: 3, end: 3 }]);
+    const [remaining] = JSON.parse(await first.context(first.files, [{ ...range, end: 3 }]));
+    expect(remaining.text).toBe('export const b = 2;\r\nexport const c = 3;');
     const assets = deliverables(spec, ['go.mod']);
     expect(() => deliverables(spec, ['assets'])).toThrow(/conflicts/);
     expect(assets).toEqual([{ source: 'bytes.bin', target: 'assets/export.bin' }]);
@@ -168,4 +164,4 @@ it('indexes JavaScript, binds profiles and binary assets, and supplies only incl
     for (const indexed of active) await releaseSource(indexed);
     await rm(dir, { recursive: true, force: true });
   }
-}, 30_000);
+});
