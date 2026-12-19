@@ -5,7 +5,7 @@ import { blockingFinding, exactMembers, ResponseCorrection, type Gate, type Issu
 import { readBoundFile } from '../knowledge/index.ts';
 import { isTestPath } from '../languages/index.ts';
 import { verificationProfile } from '../spec.ts';
-import { accept } from '../state/accept.ts';
+import { accept, workspaceChecks } from '../state/accept.ts';
 import { gateFingerprint } from '../state/audits.ts';
 import { accepted, begin, fail, frozen, packageEnd, recordCandidate, required,
   verifyEnd, verifyStart, type Attempt, type Decision } from '../state/facts.ts';
@@ -16,6 +16,7 @@ import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs
   reuseMatchingShardReview, review, round, rounds,
   type Batch } from '../state/rounds.ts';
 import { settle, type Debt, type Verdict } from '../verification/index.ts';
+import { validateBaseline } from '../verification/oracle.ts';
 import { invoke } from './invocation.ts';
 import { runGraph } from './graph.ts';
 import { decide, packages, seedFindings, type Services } from './operations.ts';
@@ -523,16 +524,19 @@ export async function finalize(s: Services, signal: AbortSignal) {
   const finalWork = { design: plan, stage: 5, plan: id, scope: ['.'] };
   const { tests, documentation } = plan.finalization;
   if (tests.some(path => !isTestPath(s.spec, path))) throw new Error('E2E paths must be pack-declared test files');
+  const scenarios = s.baseline ? validateBaseline(s.baseline).map(([name]) => name) : [];
   const e2e = await decide(s, {
     ...finalWork, name: 'final:e2e-tester', stream, role: 'e2e-tester', job: 'test', policy: 'parity', dependencies: ['head'],
+    finalization: { files: await s.git.entries(base), scenarios },
     base, authoredPaths: tests, effects: { disposition: 'retain' },
   }, limit, signal);
   const protectedPaths = (await s.git.changed(base, e2e)).filter(file => isTestPath(s.spec, file));
+  const testEntries = await s.git.entries(e2e);
   const docs = await decide(s, {
     ...finalWork, name: 'final:doc-writer', stream, role: 'doc-writer', job: 'examples', policy: 'parity', dependencies: ['head'],
+    finalization: { files: testEntries, checks: workspaceChecks(s.writer, e2e) },
     base: e2e, authoredPaths: documentation, protectedPaths, effects: { disposition: 'retain' },
   }, limit, signal);
-  const testEntries = await s.git.entries(e2e);
   await decide(s, {
     ...finalWork, name: 'final', stream: 'head', base, dependencies: [stream], policy: 'final', convergence: true,
     protectedPaths, deltas: [{ from: base, to: docs }], effects: { disposition: 'publish', boundary: 'final' },

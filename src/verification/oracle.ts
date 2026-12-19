@@ -9,8 +9,8 @@ const baseline = z.array(z.tuple([path, z.base64()])).nonempty()
   .refine(values => values.some(([, data]) => data.length), 'Empty oracle baseline')
   .refine(values => new Set(values.map(([name]) => name)).size === values.length, 'Duplicate oracle baseline entry');
 
-export function validateBaseline(data: string): void {
-  baseline.parse(JSON.parse(data));
+export function validateBaseline(data: string) {
+  return baseline.parse(JSON.parse(data));
 }
 
 async function serialize(dir: string) {
@@ -30,7 +30,7 @@ export async function captureBaseline(spec: Spec, env: Environment): Promise<str
 
 async function restore(job: Job, subject: Verification) {
   if (!subject.baseline) throw new Error('Missing oracle baseline');
-  for (const [name, data] of baseline.parse(JSON.parse(subject.baseline))) {
+  for (const [name, data] of validateBaseline(subject.baseline)) {
     const dest = join(job.oracle, name);
     await mkdir(dirname(dest), { recursive: true });
     await writeFile(dest, data, { encoding: 'base64', flag: 'wx', mode: 0o400 });
