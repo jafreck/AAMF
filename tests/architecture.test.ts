@@ -45,8 +45,11 @@ function violations(files: Record<string, string>): string[] {
         return report(`private or undeclared dependency: ${name}`);
       }
       if (policy && !['contracts.ts', 'zod'].includes(target)) report(`impure policy dependency: ${target}`);
+      if (file.startsWith('observability/') && (target === 'node:sqlite' || target === 'state/sql.generated.ts')) {
+        report(`bypasses state read model: ${target}`);
+      }
       if (/^(state|verification)\//.test(file) && target.startsWith('migration/')
-        && !['migration/policy.ts', 'migration/repair-state.ts', 'migration/convergence-state.ts'].includes(target)) {
+        && !['migration/policy.ts', 'migration/repair-state.ts'].includes(target)) {
         report(`stage dependency: ${target}`);
       }
       if (migration && /^(agents\/|(?:node:)?(?:sqlite|child_process)$|@cadre-dev\/framework\/runtime$)/.test(target)) {
@@ -114,7 +117,8 @@ it('rejects hidden dependencies and orchestration shortcuts', () => {
     'migration/policy.ts': `import type { DatabaseSync } from 'node:sqlite'`,
     'state/accept.ts': `type Services = import('../migration/stages.ts').Services`,
     'migration/stages.ts': `import type { Acceptance } from '../state/accept.ts'`,
-    'observability/index.ts': `import { scene } from './scene/scene.ts'`,
+    'observability/index.ts': `import { scene } from './scene/scene.ts'; import * as sql from '../state/sql.generated.ts'`,
+    'state/sql.generated.ts': '',
     'observability/scene/scene.ts': `import { readFileSync } from 'node:fs'`,
   });
   for (const rule of ['outside production', 'private or undeclared', 'unresolvable', 'language-specific',
@@ -122,4 +126,5 @@ it('rejects hidden dependencies and orchestration shortcuts', () => {
     expect(findings.some(message => message.includes(rule)), rule).toBe(true);
   }
   expect(findings).toContain('observability/scene/scene.ts: private or undeclared dependency: node:fs');
+  expect(findings).toContain('observability/index.ts: bypasses state read model: state/sql.generated.ts');
 });

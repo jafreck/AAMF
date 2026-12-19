@@ -9,6 +9,8 @@ build/
 !src/observability/client/elk-worker.d.ts
 *.js.map
 src/observability/client.generated.ts
+src/state/sql.generated.ts
+tests/sql.generated.ts
 
 # Environment
 .env

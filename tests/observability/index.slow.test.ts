@@ -7,7 +7,7 @@ import { details } from '../../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../../src/observability/index.ts';
 import { changed } from '../../src/observability/projection.ts';
 import { claim, finish, open, write } from '../../src/state/schema.ts';
-import * as ledger from './ledgers.ts';
+import { SEED_ACCEPTED_STREAMS, SEED_PRIVATE_DETAIL, SEED_PRIVATE_USAGE, SEED_RESTARTS } from '../sql.generated.ts';
 
 function fixture(cleanup: (fn: () => void) => void) {
   const file = `.observability-${randomUUID()}.db`;
@@ -25,26 +25,7 @@ function fixture(cleanup: (fn: () => void) => void) {
 test('a snapshot ignores uncommitted changes and follows accepted streams, not insertion order', ({ onTestFinished }) => {
   const { file, db, writer } = fixture(onTestFinished);
   write(writer, db => {
-    db.exec(`
-      INSERT INTO sources(fingerprint,baseline,digest) VALUES('src',NULL,'digest');
-      INSERT INTO objects VALUES('main','tree'),('feature','pure'),('wired','actual');
-      INSERT INTO work VALUES
-        ('p',1,1,'plan','head',NULL,NULL,NULL,'plan','[]','profile'),
-        ('t',1,3,'task:a','private:unit',NULL,NULL,NULL,'task','[]','profile'),
-        ('x',2,1,'plan','head',NULL,NULL,NULL,'plan','[]','profile');
-      INSERT INTO attempts SELECT 1,'p',owner,1,2,'accepted',NULL,'main' FROM run;
-      INSERT INTO attempts SELECT 2,'t',owner,3,4,'accepted',NULL,'feature' FROM run;
-      INSERT INTO attempts SELECT 3,'x',owner,5,6,'accepted',NULL,'wired' FROM run;
-      INSERT INTO acceptances VALUES(1,1,'administrative','main',2),(2,2,'retain','feature',4),(3,3,'administrative','wired',6);
-      INSERT INTO effects VALUES(1,'head'),(2,'private:unit'),(3,'head');
-      INSERT INTO applicable VALUES(1),(2);
-      INSERT INTO candidates(attempt,oid,wired) VALUES(2,'feature','wired');
-      INSERT INTO verifications(id,attempt,kind,subject,actual,started,ended,profile)
-        VALUES(1,2,'audit','pure','actual',3,4,'profile');
-      INSERT INTO gates(verification,name,passed,diagnostics,duration) VALUES(1,'audit',1,'PRIVATE',12);
-      INSERT INTO exports(id,oid,ref,started) VALUES(1,'main','refs/heads/result',1);
-      INSERT INTO dependencies VALUES('t','head',1);
-    `);
+    db.exec(SEED_ACCEPTED_STREAMS);
     const plan = { architecture: 'PRIVATE', obligations: [{ id: 'rule', description: 'PRIVATE' }],
       finalization: { tests: ['tests'], documentation: ['docs'] },
       units: [{ id: 'unit', mode: 'wide', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
@@ -75,20 +56,7 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
 
 test('usage preserves partial measurements and session provenance without leaking private data', ({ onTestFinished }) => {
   const { file, writer, first } = fixture(onTestFinished);
-  write(writer, db => {
-    db.exec(`
-      INSERT INTO work VALUES('w',1,4,'oracle','head',NULL,NULL,NULL,'workspace','[]','profile');
-      INSERT INTO attempts SELECT 1,'w',id,1,2,'failed','PRIVATE',NULL FROM sessions WHERE ended IS NOT NULL;
-      INSERT INTO attempts SELECT 2,'w',owner,3,NULL,NULL,NULL,NULL FROM run;
-      INSERT INTO assignments VALUES(1,1,'auditor','tree','PRIVATE','{"status":"failed","summary":"PRIVATE"}'),
-        (2,2,'resolver','tree','PRIVATE',NULL);
-      INSERT INTO invocations(id,assignment,started,ended,model,prefix,prompt,input,output,cacheRead,cacheWrite,cost,error) VALUES
-        ('a',1,1,2,'</script><script>alert(1)</script>','PRIVATE','PRIVATE',100,12,70,NULL,0.2,'PRIVATE'),
-        ('b',2,3,NULL,'model','PRIVATE','PRIVATE',NULL,NULL,NULL,NULL,NULL,NULL);
-      INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(1,1,'bad','PRIVATE','["file"]','[]');
-      INSERT INTO repairs VALUES('w',1);
-    `);
-  });
+  write(writer, db => db.exec(SEED_PRIVATE_USAGE));
   const run = inspect(file);
   expect(run.usage).toMatchObject({ calls: 2, cost: { total: 0.2, samples: 1 },
     cacheRead: { total: 70, samples: 1 }, cacheWrite: { total: null, samples: 0 } });
@@ -119,9 +87,7 @@ test('a snapshot names how each generation started and when a session was found 
   });
   const crashed = claim(db, {});
   const writer = claim(db, {});
-  write(writer, db => {
-    db.exec(ledger.restarts);
-  });
+  write(writer, db => db.exec(SEED_RESTARTS));
   const run = inspect(file);
   const session = writer.session;
   expect(run.invalidations).toEqual([
@@ -176,7 +142,7 @@ test('loopback server rejects writes and streams complete revisions on commit', 
 test('attempt detail is bounded private text served only on demand by the live server', async ({ onTestFinished }) => {
   const { file, writer } = fixture(onTestFinished);
   write(writer, db => {
-    db.exec(ledger.privateDetail);
+    db.exec(SEED_PRIVATE_DETAIL);
     db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
       .run('x'.repeat(40_000));
     db.exec(`INSERT INTO attempts SELECT 2,'w',owner,3,4,'failed',NULL,NULL FROM run`);

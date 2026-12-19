@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { z } from 'zod';
-import * as query from './read-model-queries.ts';
+import * as sql from './sql.generated.ts';
 import { open, reopen, snapshot as readSnapshot } from './schema.ts';
 
 type Row = Record<string, SQLOutputValue>;
@@ -34,51 +34,51 @@ const identity = z.object({
 });
 
 function readFacts(db: DatabaseSync) {
-  const run = identity.parse(db.prepare(query.run).get());
-  const rows = <T = Row>(sql: string) => db.prepare(sql).all() as T[];
-  const plans = rows<{ id: string; source: string; attempt: number; acceptance: number; definition: string }>(query.applicablePlans);
+  const run = identity.parse(db.prepare(sql.READ_RUN).get());
+  const rows = <T = Row>(statement: string) => db.prepare(statement).all() as T[];
+  const plans = rows<{ id: string; source: string; attempt: number; acceptance: number; definition: string }>(sql.READ_APPLICABLE_PLANS);
   if (plans.length > 1) throw new Error('Multiple applicable plans');
-  const tips = rows<{ stream: string; id: number; oid: string; tree: string; name: string; attempt: number; generation: number }>(query.tips);
+  const tips = rows<{ stream: string; id: number; oid: string; tree: string; name: string; attempt: number; generation: number }>(sql.READ_TIPS);
 
   return {
     ...run,
     head: tips.find(t => t.stream === 'head') ?? null,
     tips,
     plan: plans[0],
-    plans: rows<{ id: string; source: string; attempt: number }>(query.plans),
-    sources: rows(query.sources),
-    sessions: rows<{ id: string; started: number; ended: number | null; outcome: string | null; interruptedAt: number | null; hasError: number }>(query.sessions),
-    work: rows(query.work),
-    dependencies: rows(query.dependencies),
-    compositions: rows(query.compositions),
-    attempts: rows<AttemptRow>(query.attempts),
-    objects: rows(query.objects),
-    assignments: rows<AssignmentRow>(query.assignments),
-    invocations: rows<InvocationRow>(query.invocations),
-    verifications: rows(query.verifications),
-    gates: rows<GateRow>(query.gates),
-    findings: rows<{ id: number; attempt: number; code: string }>(query.findings),
-    repairs: rows(query.repairs),
-    packages: rows(query.packages),
-    confirmations: rows(query.confirmations),
-    decisions: rows<{ id: number; name: string; attempt: number; applicable: number; plan: string | null }>(query.decisions),
-    effects: rows(query.effects),
-    obligations: rows(query.obligations),
-    witnesses: rows(query.witnesses),
-    boundaries: rows(query.boundaries),
-    members: rows(query.members),
-    invalidations: rows<{ generation: number; session: string; kind: 'adopt' | 'rewind' | 'retry'; boundary: string; acceptance: number; selected: string | null }>(query.invalidations),
-    retained: rows<{ generation: number; unit: string; acceptance: number }>(query.retained),
-    retainedTasks: rows<{ generation: number; unit: string; task: string; acceptance: number }>(query.retainedTasks),
-    exports: rows(query.exports),
-    rounds: rows<RoundRecord>(query.rounds),
-    shards: rows<ShardRecord>(query.shards),
-    reviews: rows<ReviewRecord>(query.reviews),
-    failures: rows<FailureRecord>(query.failures),
-    resolutions: rows<PackageRecord>(query.resolutions),
-    admissions: rows<AdmissionRecord>(query.admissions),
-    limits: rows<LimitRecord>(query.limits),
-    manifest: rows<{ attempt: number; ordinal: number; assignment: number | null; outcome: string | null }>(query.manifest),
+    plans: rows<{ id: string; source: string; attempt: number }>(sql.READ_PLANS),
+    sources: rows(sql.READ_SOURCES),
+    sessions: rows<{ id: string; started: number; ended: number | null; outcome: string | null; interruptedAt: number | null; hasError: number }>(sql.READ_SESSIONS),
+    work: rows(sql.READ_WORK),
+    dependencies: rows(sql.READ_DEPENDENCIES),
+    compositions: rows(sql.READ_COMPOSITIONS),
+    attempts: rows<AttemptRow>(sql.READ_ATTEMPTS),
+    objects: rows(sql.READ_OBJECTS),
+    assignments: rows<AssignmentRow>(sql.READ_ASSIGNMENTS),
+    invocations: rows<InvocationRow>(sql.READ_INVOCATIONS),
+    verifications: rows(sql.READ_VERIFICATIONS),
+    gates: rows<GateRow>(sql.READ_GATES),
+    findings: rows<{ id: number; attempt: number; code: string }>(sql.READ_FINDINGS),
+    repairs: rows(sql.READ_REPAIRS),
+    packages: rows(sql.READ_PACKAGES),
+    confirmations: rows(sql.READ_CONFIRMATIONS),
+    decisions: rows<{ id: number; name: string; attempt: number; applicable: number; plan: string | null }>(sql.READ_DECISIONS),
+    effects: rows(sql.READ_EFFECTS),
+    obligations: rows(sql.READ_OBLIGATIONS),
+    witnesses: rows(sql.READ_WITNESSES),
+    boundaries: rows(sql.READ_BOUNDARIES),
+    members: rows(sql.READ_MEMBERS),
+    invalidations: rows<{ generation: number; session: string; kind: 'adopt' | 'rewind' | 'retry'; boundary: string; acceptance: number; selected: string | null }>(sql.READ_INVALIDATIONS),
+    retained: rows<{ generation: number; unit: string; acceptance: number }>(sql.READ_RETAINED),
+    retainedTasks: rows<{ generation: number; unit: string; task: string; acceptance: number }>(sql.READ_RETAINED_TASKS),
+    exports: rows(sql.READ_EXPORTS),
+    rounds: rows<RoundRecord>(sql.READ_ROUNDS),
+    shards: rows<ShardRecord>(sql.READ_SHARDS),
+    reviews: rows<ReviewRecord>(sql.READ_REVIEWS),
+    failures: rows<FailureRecord>(sql.READ_FAILURES),
+    resolutions: rows<PackageRecord>(sql.READ_RESOLUTIONS),
+    admissions: rows<AdmissionRecord>(sql.READ_ADMISSIONS),
+    limits: rows<LimitRecord>(sql.READ_LIMITS),
+    manifest: rows<{ attempt: number; ordinal: number; assignment: number | null; outcome: string | null }>(sql.READ_MANIFEST),
   };
 }
 
@@ -99,13 +99,13 @@ export type AttemptDetailRows = {
 
 function attemptDetails(db: DatabaseSync, ids: readonly number[]): AttemptDetailRows {
   const list = JSON.stringify(ids);
-  const bounded = (sql: string) => db.prepare(sql).all({ ids: list, limit: maxAttemptDetailRows });
+  const bounded = (statement: string) => db.prepare(statement).all({ ids: list, limit: maxAttemptDetailRows });
   return {
-    attempts: db.prepare(query.attemptFeedback).all({ ids: list }) as AttemptDetailRows['attempts'],
-    assignments: bounded(query.attemptAssignments) as AttemptDetailRows['assignments'],
-    invocations: bounded(query.attemptInvocations) as AttemptDetailRows['invocations'],
-    gates: bounded(query.attemptGates) as AttemptDetailRows['gates'],
-    findings: bounded(query.attemptFindings) as AttemptDetailRows['findings'],
+    attempts: db.prepare(sql.READ_ATTEMPT_FEEDBACK).all({ ids: list }) as AttemptDetailRows['attempts'],
+    assignments: bounded(sql.READ_ATTEMPT_ASSIGNMENTS) as AttemptDetailRows['assignments'],
+    invocations: bounded(sql.READ_ATTEMPT_INVOCATIONS) as AttemptDetailRows['invocations'],
+    gates: bounded(sql.READ_ATTEMPT_GATES) as AttemptDetailRows['gates'],
+    findings: bounded(sql.READ_ATTEMPT_FINDINGS) as AttemptDetailRows['findings'],
   };
 }
 
@@ -122,7 +122,7 @@ export function readChangedLedgerFacts(file: string, previous: { id: string; rev
   const db = reopen(file);
   try {
     return readSnapshot(db, () => {
-      if (db.prepare(query.unchanged).get(previous.id, previous.revision)) return null;
+      if (db.prepare(sql.READ_UNCHANGED).get(previous.id, previous.revision)) return null;
       return readFacts(db);
     });
   } finally {
