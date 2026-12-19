@@ -9,11 +9,27 @@ const line = z.int().positive();
 export const sourceRange = z.strictObject({ path, start: line, end: line })
   .refine(range => range.end >= range.start, 'Source range ends before its first line');
 export type SourceRange = z.infer<typeof sourceRange>;
+export const testIdentity = z.strictObject({ path, name: z.string().min(1) });
+export type TestIdentity = z.infer<typeof testIdentity>;
+export type Attribution =
+  | { kind: 'attributed'; tests: TestIdentity[] }
+  | { kind: 'unattributable'; reason: 'non-assertion' | 'no-identities' | 'invalid-report' }
+  | { kind: 'unattributable'; reason: 'duplicate-name'; test: TestIdentity };
 export const issue = z.strictObject({
   id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
   severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
+  test: testIdentity.optional(),
 });
 export type Issue = z.infer<typeof issue>;
+export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
+type FileEntry = { blob: string; mode: string };
+export type ParityChange = { key: string; opaque?: FileEntry & { path: string; digest: string } } & (
+  | { delta: { path: string; before: FileEntry | null; after: FileEntry | null }; patch?: string }
+  | { file: string });
+export type RepairFinding = Issue & { evidence?:
+  | { diagnostics: string; gate?: string; exitCode?: number; tests?: TestIdentity[]; subject?: string }
+  | { shard: string; subject: string; citations: Result['citations']; parity: ParityChange[] }
+};
 export const task = z.strictObject({
   id, description: z.string().min(1), sources: z.array(path).min(1), paths: z.array(path).min(1),
   dependsOn: z.array(id).default([]), obligations: z.array(id).default([]),
@@ -51,6 +67,13 @@ export interface Source {
 
 export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
 export type Role = z.infer<typeof role>;
+export const agentJob = z.enum(['proposal', 'serial', 'leaf', 'spine', 'integration', 'api', 'publish',
+  'workspace', 'repair', 'audit', 'confirmation', 'discovery', 'verdict', 'test', 'examples']);
+export type AgentJob = z.infer<typeof agentJob>;
+export interface RoleInputs {
+  source: 'overview' | 'assigned' | 'repair' | 'test-owners' | 'verified-examples';
+  evidence?: 'workspace' | 'repair' | 'causal' | 'parity';
+}
 export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
 export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
 export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
@@ -63,9 +86,16 @@ export const result = z.strictObject({
   outputFiles: z.array(path).optional(),
 });
 export type Result = z.infer<typeof result>;
+export class ResponseCorrection extends Error {}
+export class UnauthorizedEdit extends Error {}
+
+export function inScope(paths: readonly string[], file: string) {
+  return paths.some(root => root === '.' || root === file || file.startsWith(`${root}/`));
+}
+
 export interface Assignment {
   readonly role: Role;
-  readonly job?: string;
+  readonly job?: AgentJob;
   readonly ranges?: readonly SourceRange[];
   readonly evidence?: string;
   readonly workId: string;
@@ -80,19 +110,21 @@ export interface Assignment {
   readonly instructions: string;
   readonly context: string;
   readonly findings: readonly Issue[];
+  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan };
 }
 export interface Usage {
   input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: number;
 }
 export interface DispatchMetadata {
   backend: string;
-  job: string;
+  job?: AgentJob;
   effort?: string;
   context?: string | null;
   toolsHash: string;
   environmentHash: string;
   retry: 'initial' | 'transport' | 'schema';
   parent?: string;
+  sharedPrefix?: string;
 }
 export interface Accounting {
   start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata): string;
@@ -103,7 +135,17 @@ export interface Environment {
   sourceRoot: string;
   signal: AbortSignal;
 }
+export interface DispatchEnvironment extends Environment {
+  validateResponse?: (response: Result) => Promise<void>;
+}
 export type Dispatch = (assignment: Assignment, env: Environment, accounting: Accounting) => Promise<Result>;
+export type CheckedResult = Result & z.$brand<'checked'>;
+export type CheckedDispatch = (assignment: Assignment, env: DispatchEnvironment, accounting: Accounting) => Promise<CheckedResult>;
+
+export function exactMembers(expected: readonly string[], actual: readonly string[]) {
+  const members = new Set(actual);
+  return expected.length === actual.length && expected.every(name => members.delete(name));
+}
 export interface Revision { commit: string; tree: string }
 export interface Gate {
   name: string;
@@ -112,9 +154,11 @@ export interface Gate {
   durationMs: number;
   exitCode?: number;
   findings?: Issue[];
+  attribution?: Attribution;
   waiver?: string;
 }
 export interface Verification extends Environment {
+  requiredTests?: readonly TestIdentity[];
   scope: 'task' | 'unit' | 'workspace' | 'cold' | 'scaffold';
   stage?: number;
   unit?: Unit;

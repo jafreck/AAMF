@@ -4,7 +4,8 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { result, type Assignment, type Dispatch, type Verify } from '../../src/contracts.ts';
+import { checked } from '../../src/agents/protocol.ts';
+import { result, type Assignment, type Attribution, type Dispatch, type Gate, type Verify } from '../../src/contracts.ts';
 import { decide, packages } from '../../src/migration/operations.ts';
 import { assertRepairs } from '../../src/migration/repair-state.ts';
 import { begin, fail, required } from '../../src/state/facts.ts';
@@ -22,7 +23,7 @@ it('keeps resolver and confirmation assignments stable despite unrelated ledger 
       prompts.push(a);
       return dispatch(a, env, accounting);
     };
-    await decide({ ...s, dispatch: capture }, change, 1, signal);
+    await decide({ ...s, dispatch: checked(capture) }, change, 1, signal);
     return prompts;
   };
   expect(await run(true)).toEqual(await run(false));
@@ -34,13 +35,52 @@ it('merges a transitive bridge without broadening or confusing sibling paths', (
   expect(() => packages([gap('invalid', 'src2/file')], ['src'])).toThrow(/Unauthorized/);
 });
 
+const assertion = { path: 'api.test.js', name: 'fractions' };
+function failedGate(attribution?: Attribution): Gate {
+  return { name: 'suite', passed: false, attribution, diagnostics: 'private gate output', durationMs: 1 };
+}
+
+it.each([
+  { gates: [{ ...failedGate(), passed: true }], reason: 'No gate failed' },
+  { gates: [failedGate(), { ...failedGate(), name: 'build' }], reason: 'Multiple gates failed: build, suite' },
+  { gates: [failedGate()], reason: 'No failing test identities from gate suite' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'non-assertion' })], reason: 'Non-assertion failure' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'no-identities' })], reason: 'Runner reported no failing test identities' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'invalid-report' })], reason: 'Invalid test report' },
+  { gates: [failedGate({ kind: 'unattributable', reason: 'duplicate-name', test: assertion })],
+    reason: 'Duplicate test name "fractions" in "api.test.js"' },
+  { gates: [failedGate({ kind: 'attributed', tests: [assertion] })], missing: true, reason: 'Missing test identity on finding bug' },
+  { gates: [failedGate({ kind: 'attributed', tests: [{ ...assertion, path: 'other.js' }] })],
+    reason: 'Failing tests outside the edited files: "fractions" in "other.js"' },
+  { gates: [failedGate({ kind: 'attributed', tests: [{ ...assertion, name: 'x'.repeat(4096) }] })],
+    reason: 'Reported tests differ from failures' },
+])('returns one bounded rejection to the next tester without granting repair: $reason', async ({ gates, reason, missing }) => {
+  const { s, change, db, signal } = await fixture();
+  const attempts: Assignment[] = [];
+  const tester: Dispatch = async (assignment, { cwd }) => {
+    attempts.push(assignment);
+    await writeFile(join(cwd, assertion.path), 'reproducer');
+    return result.parse({ status: 'failed', summary: 'defect', outputFiles: [assertion.path],
+      findings: [{ ...gap('bug', 'api.js'), test: missing ? undefined : assertion }] });
+  };
+  await expect(decide({ ...s, dispatch: checked(tester), verify: async () => gates }, {
+    ...change, role: 'e2e-tester', job: 'test', authoredPaths: [assertion.path], findings: undefined,
+  }, 2, signal)).rejects.toThrow(reason);
+  expect(attempts.map(a => a.previous?.error)).toEqual([undefined, expect.stringContaining(reason)]);
+  expect(attempts[1].previous?.error.length).toBeLessThan(1100);
+  expect(attempts[1].instructions).not.toContain(reason);
+  expect(attempts[1].previous?.error.split(reason)).toHaveLength(2);
+  expect(JSON.stringify(attempts)).not.toContain('private gate output');
+  expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
+});
+
 it('resumes a retained edit at independent confirmation, never repeating the writer or prematurely closing debt', async () => {
   const { s, change, db, signal } = await fixture();
   const interrupted: Dispatch = async (a, env, accounting) => {
     if (a.role === 'auditor') throw new Error('lost session');
     return dispatch(a, env, accounting);
   };
-  await expect(decide({ ...s, dispatch: interrupted }, change, 1, signal)).rejects.toThrow(/lost session/);
+  await expect(decide({ ...s, dispatch: checked(interrupted) }, change, 1, signal)).rejects.toThrow(/lost session/);
   const pending = db.prepare('SELECT * FROM pending_confirmations').all();
   expect(pending).toHaveLength(1);
   expect(required(db)).toEqual(change.base);
@@ -58,7 +98,19 @@ it('resumes a retained edit at independent confirmation, never repeating the wri
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });
 
-it('rejects a noncausal citation and resumes with a fresh convergence allowance, not another edit', async () => {
+it('rejects duplicate files from an injected dispatcher before persistence', async () => {
+  const { s, change, db, signal } = await fixture();
+  const mutate: Dispatch = async (assignment, env, accounting) => {
+    const answer = await dispatch(assignment, env, accounting);
+    if (assignment.role === 'auditor') answer.checkedFiles?.push('a');
+    return answer;
+  };
+  await expect(decide({ ...s, dispatch: checked(mutate) }, change, 1, signal)).rejects.toThrow('Duplicate checked file');
+  expect(db.prepare("SELECT result FROM assignments WHERE role='auditor'").get()).toEqual({ result: null });
+  expect(required(db)).toEqual(change.base);
+});
+
+it('rejects a noncausal path but accepts a causal citation with a line beyond EOF on retry', async () => {
   const { s, change, db, signal } = await fixture();
   change.findings = [gap('a', 'a'), gap('b', 'b')];
   const bad: Dispatch = async (a, env, accounting) => {
@@ -66,11 +118,32 @@ it('rejects a noncausal citation and resumes with a fresh convergence allowance,
     for (const citation of answer.citations ?? []) citation.path = 'a';
     return answer;
   };
-  await expect(decide({ ...s, dispatch: bad }, change, 1, signal)).rejects.toThrow(/causal citation/);
+  await expect(decide({ ...s, dispatch: checked(bad) }, change, 1, signal)).rejects.toThrow(/causal citation/);
   expect(db.prepare('SELECT * FROM pending_confirmations').all()).toHaveLength(2);
   await expect(decide(s, change, 1, signal)).rejects.toThrow(/round limit/);
-  await decide({ ...s, writer: claim(db, s.spec) }, change, 1, signal);
+  const retry: Dispatch = async (a, env, accounting) => {
+    expect(a.previous?.error).toBe('Missing causal citation');
+    const answer = await dispatch(a, env, accounting);
+    for (const citation of answer.citations ?? []) citation.line = 999;
+    return answer;
+  };
+  await decide({ ...s, dispatch: checked(retry), writer: claim(db, s.spec) }, change, 1, signal);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(2);
+});
+
+it('carries rejected audit findings once through repair and causal confirmation', async () => {
+  const { s, change, signal } = await fixture();
+  const retry: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'auditor' && a.attempt === 1) {
+      return result.parse({ status: 'failed', summary: 'gap remains', findings: [gap('b', 'b')] });
+    }
+    if (a.attempt === 2) {
+      expect(JSON.stringify(a).match(/missing b/g)).toHaveLength(1);
+      if (a.role === 'auditor') expect(a.previous?.error).toBe('Rejected: gap remains');
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(retry) }, change, 2, signal);
 });
 
 it('records requested scope separately, authorizes only the next assignment within the frozen roots', async () => {
@@ -87,7 +160,7 @@ it('records requested scope separately, authorizes only the next assignment with
     await writeFile(join(env.cwd, 'b'), 'new');
     return result.parse({ status: 'pass', summary: 'fixed', outputFiles: ['b'] });
   };
-  await decide({ ...s, dispatch: expand }, change, 3, signal);
+  await decide({ ...s, dispatch: checked(expand) }, change, 3, signal);
   expect(scopes).toEqual([['a'], ['a'], ['a', 'b']]);
   expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY assignment').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
 });
@@ -98,7 +171,7 @@ it('keeps semantic no-edit costs across sessions and never dispatches beyond the
   change.policy = 'task';
   change.convergence = false;
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'no change', outputFiles: [] });
-  await expect(decide({ ...s, dispatch: noEdit }, change, 1, signal)).rejects.toThrow(/No edit/);
+  await expect(decide({ ...s, dispatch: checked(noEdit) }, change, 1, signal)).rejects.toThrow(/No edit/);
   await expect(decide({ ...s, writer: claim(db, s.spec) }, change, 1, signal)).rejects.toThrow(/round limit/);
   expect(db.prepare('SELECT disposition FROM repair_dispositions').all()).toEqual([{ disposition: 'no-edit' }]);
   expect(required(db)).toEqual(change.base);
@@ -115,15 +188,35 @@ it('reuses an edited sibling when another package returns no delta', async () =>
     }
     return dispatch(a, env, accounting);
   };
-  const final = await decide({ ...s, dispatch: delayed }, change, 2, signal);
+  const final = await decide({ ...s, dispatch: checked(delayed) }, change, 2, signal);
   expect(edits.sort()).toEqual(['a', 'b', 'b']);
   expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(final.id)?.n).toBe(2);
+});
+
+it('reopens only the recurring assertion when one resolver handled two findings', async () => {
+  const { s, change, db, signal } = await fixture();
+  const tests = ['a', 'b'].map(name => ({ name, path: 'app.test.js' }));
+  change.findings = tests.map(test => ({ ...gap(test.name, test.name, 'shared'), test }));
+  const repair: Dispatch = async (assignment, env) => {
+    if (assignment.role === 'auditor') return verdict(assignment);
+    const files = assignment.findings.map(finding => finding.paths[0]);
+    expect(files).toEqual(assignment.attempt === 1 ? ['a', 'b'] : ['b']);
+    for (const file of files) await writeFile(join(env.cwd, file), String(assignment.attempt));
+    return result.parse({ status: 'pass', summary: 'edited', outputFiles: files });
+  };
+  const verify: Verify = async subject => {
+    const passed = await readFile(join(subject.cwd, 'b'), 'utf8') === '2';
+    return [{ name: 'suite', passed, diagnostics: '', durationMs: 1,
+      attribution: passed ? undefined : { kind: 'attributed', tests: [tests[1]] } }];
+  };
+  await decide({ ...s, dispatch: checked(repair), verify }, change, 2, signal);
+  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
 });
 
 it('stops after three non-improving parity rounds even without a new finding envelope', async () => {
   const { s, change, db, signal } = await fixture();
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'unchanged', outputFiles: [] });
-  await expect(decide({ ...s, dispatch: noEdit }, change, 9, signal)).rejects.toThrow(/no improvement/);
+  await expect(decide({ ...s, dispatch: checked(noEdit) }, change, 9, signal)).rejects.toThrow(/no improvement/);
   expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(3);
 });
 
@@ -142,9 +235,9 @@ it('isolates failing packages on their original base and rechecks the retained s
     const passed = !existsSync(b) || await readFile(b, 'utf8') === 'fixed';
     return [{ name: 'oracle', passed, diagnostics: 'mismatch', durationMs: 1, exitCode: passed ? 0 : 1 }];
   };
-  await expect(decide({ ...s, dispatch: flaky, verify: async () => { throw new Error('interrupted checks'); } },
+  await expect(decide({ ...s, dispatch: checked(flaky), verify: async () => { throw new Error('interrupted checks'); } },
     change, 2, signal)).rejects.toThrow(/interrupted checks/);
-  const final = await decide({ ...s, writer: claim(db, s.spec), dispatch: flaky, verify }, change, 2, signal);
+  const final = await decide({ ...s, writer: claim(db, s.spec), dispatch: checked(flaky), verify }, change, 2, signal);
   expect(await s.git.changed(change.base, final)).toEqual(['a', 'b']);
   expect(db.prepare('SELECT kind FROM repair_probes ORDER BY id').all().map(r => r.kind))
     .toEqual([expect.stringMatching(/^isolated:/), expect.stringMatching(/^isolated:/), 'rebuilt']);

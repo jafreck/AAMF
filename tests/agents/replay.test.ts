@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { createDispatch } from '../../src/agents/index.ts';
 import { materialize } from '../../src/agents/roles.ts';
+import { ResponseCorrection } from '../../src/contracts.ts';
 
 function record(value: unknown, role = work.role) {
   const dir = join(root, 'replay');
@@ -12,6 +13,21 @@ function record(value: unknown, role = work.role) {
   const key = materialize(spec, [], { ...work, role }).promptHash;
   writeFileSync(join(dir, `${key}.json`), JSON.stringify(value));
 }
+
+it('rejects extra replay claims before applying even the matching subset', async () => {
+  record({ result: { ...pass, outputFiles: ['lib/main.rs', 'lib/extra.rs'] }, files: { 'lib/main.rs': 'edit' } });
+  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('differ from outputFiles');
+  expect(existsSync(join(env.cwd, 'lib/main.rs'))).toBe(false);
+});
+
+it('does not spend correction retries on a rejected replay fixture', async () => {
+  record({ result: pass, files: { 'lib/main.rs': 'edit' } });
+  const cause = new ResponseCorrection('Rejected claim');
+  const validateResponse = async () => { throw cause; };
+  await expect(createDispatch(spec, [])(work, { ...env, validateResponse }, accounting)).rejects.toBe(cause);
+  expect(accounting.start).toHaveBeenCalledTimes(1);
+  expect(existsSync(join(env.cwd, 'lib/main.rs'))).toBe(false);
+});
 
 it('replays exact keyed files, marks usage simulated and preserves missing counters', async () => {
   const dispatch = createDispatch(spec, []);

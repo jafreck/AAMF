@@ -2,23 +2,23 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { binding, digest, pinVerificationTools, planProfile, sessionSettings, verificationProfile, type Spec } from '../spec.ts';
-import { repairSchema } from '../migration/repair-state.ts';
 import * as sql from './sql.generated.ts';
 import { unitSchema } from './unit-schema.ts';
 import { operatorSchema } from './operator-schema.ts';
 
-const version = 102;
+const version = 103;
 const immutable = ['sources', 'proposals', 'plans', 'objects', 'dependencies', 'composition_inputs',
   'candidates', 'gates', 'acceptances', 'effects', 'receipts', 'witnesses', 'confirmations', 'boundaries',
   'members', 'contributions', 'unit_versions', 'certificates', 'certificate_dependencies', 'retirements',
   'invalidations', 'recovery_inputs', 'retained', 'retained_tasks', 'unit_forks', 'api_requests', 'api_reservations',
   'workspace_admissions', 'shard_reviews', 'shard_settlements', 'workspace_packages', 'convergence_rounds', 'fork_dependencies',
   'repair_causes', 'repair_retentions', 'repair_inputs', 'repair_scopes', 'audit_files', 'repair_seeds', 'assessments',
-  'obligations', 'findings', 'protected_paths', 'package_findings'];
+  'obligations', 'findings', 'protected_paths', 'package_findings', 'audit_proofs', 'shard_uses', 'audit_rounds',
+  'response_rejections', 'repair_recurrences'];
 
 const layout = `
 ${sql.RUN_SCHEMA}
-${repairSchema}
+${sql.REPAIR_SCHEMA}
 ${sql.CONVERGENCE_SCHEMA}
 ${unitSchema}
 ${operatorSchema}

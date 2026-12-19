@@ -1,5 +1,5 @@
 import { fixture, finding } from '../helpers/scripted-migration.ts';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
 import { accepted, required } from '../../src/state/facts.ts';
 import * as roundsState from '../../src/state/rounds.ts';
+import { READ_REVIEWS } from '../../src/state/sql.generated.ts';
 
 it('bounds large parity shards without losing a deletion, splitting a patch, or repeating completed discovery', async () => {
   const f = await fixture();
@@ -22,7 +23,12 @@ it('bounds large parity shards without losing a deletion, splitting a patch, or 
     const passed = !existsSync(join(subject.cwd, deleted));
     return [{ name: 'behavior', passed, diagnostics: '', durationMs: 1, findings: passed ? [] : [finding('src')] }];
   };
-  f.hooks.resolver = async (_, env) => {
+  f.hooks.resolver = async (a, env) => {
+    expect(a.architecture).toContain('Preserve fractions');
+    expect(a.context).toContain('answer');
+    expect(a.scope).toEqual(['src']);
+    expect(a.evidence).toContain('behavior');
+    expect(JSON.parse(a.evidence!).patch).toContain('implementer:src/index.js');
     await rm(join(env.cwd, deleted));
     for (const [file, text] of changes) await writeFile(join(env.cwd, file), text);
     return result.parse({ status: 'pass', summary: 'replaced module', outputFiles: [deleted, ...changes.keys()] });
@@ -52,7 +58,7 @@ it('bounds large parity shards without losing a deletion, splitting a patch, or 
     return result.parse({ status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
       citations: a.obligations.map(id => ({ id, path: sourceParity[id] ?? a.scope[0], reason: 'Reviewed patch' })) });
   };
-  await expect(f.run('verified')).rejects.toThrow(/Invalid verdict coverage/);
+  await expect(f.run('verified')).rejects.toThrow(/coverage/);
   interrupt = false;
   const verified = await f.run('verified', 'resume');
   expect(paths.sort()).toEqual([deleted, ...changes.keys()].sort());
@@ -89,7 +95,7 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
       id, path: wrongPath ? 'left' : sourceParity[id] ?? a.scope[0], reason: 'Inspected parity',
     })) });
   };
-  await expect(f.run('verified')).rejects.toThrow(/Invalid discovery ownership for workspace/);
+  await expect(f.run('verified')).rejects.toThrow(/outside assignment/);
   {
     using db = f.db();
     expect(required(db).name).toBe('parity:1');
@@ -126,6 +132,7 @@ it('regroups only authorized scope requests, stops after two stalled rounds and 
   }
   f.hooks.resolver = async (a, env) => {
     expect(a.scope).toEqual(['a', 'b']);
+    expect(a.previous?.error).toContain('actual delta');
     for (const file of a.scope) await writeFile(join(env.cwd, file), 'repaired');
     return result.parse({ status: 'pass', summary: 'paired repair', outputFiles: a.scope });
   };
@@ -166,7 +173,7 @@ it('recovers a pinned resolver edit interrupted before its round link without re
   }
   expect((await f.run('oracle', 'resume')).name).toBe('oracle');
   using db = f.db();
-  expect(f.logs.filter(line => line === 'resolver:a')).toHaveLength(1);
+  expect(f.logs.filter(line => line === 'workspace:a')).toHaveLength(1);
   expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance IS NOT NULL').get()?.n).toBe(2);
 });
 
@@ -183,7 +190,7 @@ it('retains admitted red-baseline progress without granting oracle after a later
   }
   f.options.regress = false;
   expect((await f.run('oracle', 'resume')).name).toBe('oracle');
-  expect(f.logs.filter(line => line === 'resolver:a')).toHaveLength(1);
+  expect(f.logs.filter(line => line === 'workspace:a')).toHaveLength(1);
   const verified = await f.run('verified', 'resume');
   using db = f.db();
   expect(db.prepare(`SELECT count(*) n FROM shard_settlements
@@ -195,7 +202,7 @@ it.each([true, false])('does not infer grants from diagnostics or spend a nonexi
   f.options.workspace = true;
   f.options.opaque = opaque;
   await expect(f.run('oracle')).rejects.toThrow(opaque ? /authorized repair paths/ : /limit of 1/);
-  expect(f.logs.some(line => line.startsWith('resolver:'))).toBe(false);
+  expect(f.logs.some(line => line.startsWith('workspace:'))).toBe(false);
 });
 
 it('rejects combined-only failures without blaming either individual package', async () => {
@@ -223,15 +230,84 @@ it('requires every shard and certifies an unchanged final tree without a new com
   await expect(f.run('verified')).rejects.toThrow(/coverage/);
   f.options.failShard = false;
   const verified = await f.run('verified', 'resume');
+  const reviewed = f.logs.filter(line => line.startsWith('verdict:'));
   const final = await f.run('final', 'resume');
   expect(final.name).toBe('final');
   expect(final.commit).toBe(verified.commit);
+  expect(f.logs.filter(line => line.startsWith('verdict:'))).toEqual(reviewed);
+  using db = f.db();
+  const round = db.prepare("SELECT id FROM convergence_rounds WHERE boundary='final'").get()?.id;
+  expect(db.prepare(READ_REVIEWS).all()).toContainEqual({ round, shard: 'unit:lib', findings: 0, blockers: 0 });
+  expect(db.prepare("SELECT count(*) n FROM gates WHERE name='shard-audit'").get()?.n).toBe(2);
+  expect(db.prepare(`SELECT count(*) n FROM audit_proofs WHERE reused IS NOT NULL`).get()?.n).toBeGreaterThan(0);
+});
+
+it('does not settle cited witnesses on a failed shard with only advisory findings', async () => {
+  const f = await fixture();
+  f.hooks.shard = async a => {
+    const failed = a.job === 'verdict' && a.obligations.includes('behavior');
+    return result.parse({
+      status: failed ? 'failed' : 'pass', summary: 'review', checkedFiles: a.scope, witnessed: a.obligations,
+      citations: a.obligations.map(id => ({ id, path: a.scope[0], reason: 'checked' })),
+      findings: failed ? [{ ...finding('note'), paths: ['src/index.js'], severity: 'minor' }] : [],
+    });
+  };
+  await expect(f.run('verified')).rejects.toThrow(/incomplete review/);
+  using db = f.db();
+  expect(required(db).name).toBe('oracle');
+  expect(db.prepare("SELECT * FROM shard_settlements WHERE status='satisfied'").all()).toEqual([]);
+});
+
+it('rejects a test failure with an unrelated identity before granting repair authority', async () => {
+  const f = await fixture();
+  f.options.reproduce = f.options.wrongTest = true;
+  await expect(f.run('final')).rejects.toThrow('Missing: "different" in "app.test.js"; unexpected: "fractional" in "app.test.js"');
+  expect(f.logs.filter(line => line.startsWith('repair:'))).toEqual([]);
+});
+
+it.each(['app.test.js', 'package.json'])('denies end-to-end repair expansion to %s', async path => {
+  const f = await fixture();
+  f.options.reproduce = true;
+  f.hooks.resolver = async a => result.parse({
+    status: 'failed', summary: 'request', scopeRequests: [
+      { id: a.findings[0].id, paths: [path], reason: 'change test environment' },
+    ],
+  });
+  await expect(f.run('final')).rejects.toThrow(/round limit/);
+  using db = f.db();
+  expect(db.prepare('SELECT approved FROM repair_scopes').all()).toEqual([{ approved: 0 }]);
+  expect(required(db).name).toBe('verified');
+});
+
+it('reopens a recurring assertion on the retained candidate without duplicating its finding', async () => {
+  const f = await fixture();
+  f.spec.verification.maxFinalRetries = 2;
+  f.options.reproduce = true;
+  const attempts: number[] = [];
+  f.hooks.resolver = async (assignment, env) => {
+    const file = join(env.cwd, 'src/index.js');
+    attempts.push(assignment.attempt);
+    expect(assignment.findings).toMatchObject([{ test: { path: 'app.test.js', name: 'fractional' } }]);
+    if (attempts.length === 2) expect(readFileSync(file, 'utf8')).toBe('still wrong');
+    await writeFile(file, attempts.length === 1 ? 'still wrong' : 'resolver:fixed');
+    return result.parse({ status: 'pass', summary: 'attempted repair', outputFiles: ['src/index.js'] });
+  };
+  expect((await f.run('final')).name).toBe('final');
+  expect(attempts).toEqual([2, 3]);
+  using db = f.db();
+  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(1);
 });
 
 it('rejects a resolver replacing the independently reproduced test and leaves verified head intact', async () => {
   const f = await fixture();
-  f.options.reproduce = f.options.replaceTest = true;
-  await expect(f.run('final')).rejects.toThrow(/reproducer|protected/);
+  f.options.reproduce = true;
+  f.hooks.resolver = async (a, env) => {
+    expect(a.scope).toEqual(['src/index.js']);
+    expect(a.evidence).toContain('fractional');
+    await writeFile(join(env.cwd, 'app.test.js'), 'removed assertion');
+    return result.parse({ status: 'pass', summary: 'changed', outputFiles: ['app.test.js'] });
+  };
+  await expect(f.run('final')).rejects.toThrow(/reproducer|protected|scope/i);
   using db = f.db();
   expect(required(db).name).toBe('verified');
   expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind='reproduction' AND ended IS NOT NULL").get()?.n).toBe(1);

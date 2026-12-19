@@ -3,11 +3,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { proposal, result } from '../contracts.ts';
 import { requirements } from '../migration/policy.ts';
-import { assertRepairs } from '../migration/repair-state.ts';
-import { hash, write, type Writer } from './schema.ts';
+import { auditWitnesses } from './audits.ts';
 import { accepted, frozen, proposed, revision, tip, unresolved, workId, type Attempt } from './facts.ts';
 import { certify, consume, cut, type Effects } from './lineage.ts';
 import { restoreBoundary } from './recovery.ts';
+import { hash, write, type Writer } from './schema.ts';
+import * as sql from './sql.generated.ts';
 
 export { invalidate, previewInvalidation, prepareInvalidation, pendingInvalidation,
   installInvalidation, rejectInvalidation } from './recovery.ts';
@@ -16,17 +17,12 @@ export class Conflict extends Error {}
 
 export type { Effects };
 
-function evidence(writer: Writer, job: Attempt, tree: string, actual: string, effects: Effects) {
+type Subject = { tree: string; actual: string };
+
+function verifyAdministration(writer: Writer, { policy, attempt }: Attempt, { tree, actual }: Subject, effects: Effects) {
   const { db, profile } = writer;
-  const { policy, attempt } = job;
-  const confirmations = unresolved(db, job.work);
-  const required = requirements(policy, confirmations.length > 0);
-  const certificates = new Map<string, number>();
-  if (!required) {
-    if (effects.disposition !== 'administrative' || effects.units?.length || tree !== actual) {
-      throw new Error('Unverified administration');
-    }
-    if (policy === 'progress' && (effects.boundary || !db.prepare(`SELECT 1 FROM workspace_admissions w
+  if (effects.disposition !== 'administrative' || effects.units?.length || tree !== actual) throw new Error('Unverified administration');
+  if (policy === 'progress' && (effects.boundary || !db.prepare(`SELECT 1 FROM workspace_admissions w
       JOIN verifications v ON v.id=w.verification AND v.attempt=w.attempt
       JOIN repair_packages p ON p.assignment=w.assignment
       JOIN workspace_packages k ON k.assignment=w.assignment
@@ -36,23 +32,18 @@ function evidence(writer: Writer, job: Attempt, tree: string, actual: string, ef
         AND EXISTS(SELECT 1 FROM gates g WHERE g.verification=v.id) AND r.generation=?
         AND NOT EXISTS(SELECT 1 FROM package_decisions d WHERE d.assignment=p.assignment)`)
       .get(attempt, tree, actual, profile, writer.generation))) {
-      throw new Error('Missing workspace admission');
-    }
-    return { certificates };
+    throw new Error('Missing workspace admission');
   }
-  if (effects.disposition === 'administrative') throw new Error('Cannot bypass verification');
-  if (tree !== actual && (required.scope !== 'task' || effects.disposition !== 'retain')) throw new Error('Temporary wiring cannot publish');
-  const checks = db.prepare(`SELECT v.id,v.kind,v.unit,a.result,a.input FROM applicable_verifications v
-    LEFT JOIN assignments a ON v.audit=a.id AND a.role='auditor' AND a.attempt=v.attempt AND a.target=v.subject
-    WHERE v.consumer=? AND v.profile=? AND v.subject=? AND v.actual=CASE WHEN v.kind='audit' THEN v.subject ELSE ? END
-    AND v.ended IS NOT NULL AND (v.kind='audit' OR v.audit IS NULL)
-    AND NOT EXISTS(SELECT 1 FROM assessments WHERE verification=v.id AND status='blocked')
-    AND NOT EXISTS(SELECT 1 FROM verifications later WHERE later.attempt=v.attempt AND later.kind=v.kind AND later.id>v.id)
-    AND EXISTS(SELECT 1 FROM gates WHERE verification=v.id)
-    AND NOT EXISTS(SELECT 1 FROM gates WHERE verification=v.id AND (passed<>1 OR json_array_length(findings)>0))`)
-    .all(attempt, profile, tree, actual);
-  if (!checks.some(row => row.kind === required.scope)) throw new Error(`Missing passing ${required.scope} evidence`);
-  if (policy === 'oracle' && !checks.some(row => row.kind === 'workspace')) throw new Error('Missing workspace evidence');
+  return { certificates: new Map<string, number>(), witness: undefined };
+}
+
+function passingChecks({ db, profile }: Writer, attempt: number, { tree, actual }: Subject) {
+  return db.prepare(sql.PASSING_CHECKS).all(attempt, profile, tree, actual);
+}
+
+function certificatesFor(job: Attempt, effects: Effects, checks: ReturnType<typeof passingChecks>) {
+  const certificates = new Map<string, number>();
+  if (job.policy === 'oracle' && !checks.some(row => row.kind === 'workspace')) throw new Error('Missing workspace evidence');
   if (effects.boundary === 'adopted' && !checks.some(row => row.kind === 'cold')) throw new Error('Missing cold adoption evidence');
   for (const unit of effects.units ?? []) {
     const check = checks.find(row => row.unit === unit &&
@@ -60,34 +51,27 @@ function evidence(writer: Writer, job: Attempt, tree: string, actual: string, ef
     if (!check) throw new Error(`Missing certificate for ${unit}`);
     certificates.set(unit, Number(check.id));
   }
-  if (!required.audit) return { certificates };
+  return certificates;
+}
+
+function verifyAcceptance(writer: Writer, job: Attempt, subject: Subject, effects: Effects) {
+  const confirmations = unresolved(writer.db, job.work);
+  const required = requirements(job.policy, confirmations.length > 0);
+  if (!required) return verifyAdministration(writer, job, subject, effects);
+  if (effects.disposition === 'administrative') throw new Error('Cannot bypass verification');
+  const temporary = required.scope === 'task' && effects.disposition === 'retain';
+  if (subject.tree !== subject.actual && !temporary) throw new Error('Temporary wiring cannot publish');
+  const checks = passingChecks(writer, job.attempt, subject);
+  const certificates = certificatesFor(job, effects, checks);
+  const primary = checks.find(row => row.kind === required.scope);
+  if (!primary) throw new Error(`Missing passing ${required.scope} evidence`);
+  if (!required.audit) return { certificates, witness: undefined };
   const audit = checks.find(row => row.kind === 'audit');
-  if (!audit?.result) throw new Error('Missing independent audit');
-  const verdict = result.parse(JSON.parse(z.string().parse(audit.result)));
-  if (verdict.status !== 'pass' || verdict.findings.length) throw new Error('Unresolved audit findings');
-  const ids = new Set(verdict.witnessed);
-  const assigned = z.object({ obligations: z.array(z.string()) }).parse(JSON.parse(z.string().parse(audit.input)));
-  const obligations = required.settle ? db.prepare('SELECT name FROM obligations WHERE plan=?').all(job.plan ?? null)
-    .map(o => String(o.name)) : assigned.obligations;
-  if (ids.size !== verdict.witnessed.length || obligations.some(name => !ids.has(name))) throw new Error('Outstanding obligations');
-  if (required.settle) {
-    const settlements = db.prepare(`SELECT s.obligation,s.status,s.waiver,s.kind FROM shard_settlements s
-      JOIN convergence_rounds r ON r.id=s.round JOIN candidates c ON c.attempt=s.attempt AND c.oid=r.subject
-      JOIN shard_reviews h ON h.round=s.round AND h.shard=s.shard JOIN assignments a ON a.id=h.assignment
-      WHERE s.attempt=? AND r.generation=? AND r.boundary=? AND a.target=? AND a.role='auditor'
-        AND EXISTS(SELECT 1 FROM json_each(a.result,'$.witnessed') WHERE value=s.obligation)`)
-      .all(attempt, writer.generation, policy, tree);
-    const settled = new Set(settlements.map(s => s.obligation));
-    if (!obligations.length || obligations.some(name => !settled.has(name)) ||
-      settlements.some(s => s.status !== 'satisfied' && !(s.status === 'waived' && s.kind === 'provisional' && s.waiver))) {
-      throw new Error('Missing shard settlement');
-    }
-    if (settlements.some(s => s.kind === 'provisional' && s.status === 'satisfied') &&
-      !db.prepare(`SELECT 1 FROM gates WHERE verification=? AND name='oracle-verify' AND passed=1 AND binding IS NOT NULL`)
-        .get(checks.find(c => c.kind === 'cold')!.id)) throw new Error('Missing provisional behavioral proof');
-  }
+  if (!audit) throw new Error('Missing independent audit');
   const verification = Number(audit.id);
-  if (confirmations.length) assertRepairs(db, attempt, verification);
+  const ids = auditWitnesses(writer, job, verification, {
+    settle: required.settle, cold: Number(primary.id), tree: subject.tree, repairing: confirmations.length > 0,
+  });
   return { certificates, witness: { verification, ids, confirmations } };
 }
 
@@ -205,7 +189,7 @@ export function accept(writer: Writer, job: Attempt, effects: Effects) {
         db.prepare(`SELECT 1 FROM dependencies d LEFT JOIN tips t USING(stream)
           WHERE d.work=? AND d.version IS NOT t.id`).get(job.work)) throw new Conflict('Base or dependency changed');
     validateEffects(db, job, effects, String(row.tree));
-    const { certificates, witness } = evidence(writer, job, String(row.tree), String(row.actual), effects);
+    const { certificates, witness } = verifyAcceptance(writer, job, { tree: String(row.tree), actual: String(row.actual) }, effects);
     define(db, job, effects, String(row.tree));
     if (effects.boundary === 'adopted') adopt(writer, job, String(row.oid), effects);
     const id = Number(db.prepare('INSERT INTO acceptances(attempt,disposition,oid,decided) VALUES(?,?,?,?)')

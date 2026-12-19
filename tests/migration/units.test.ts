@@ -75,6 +75,20 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
     show: repository(spec).show };
 }
 
+it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
+  const f = await fixture([unit('lib'), unit('unrelated')]);
+  f.intercept.writer = async a => {
+    if (a.attempt === 1) return result.parse({ status: 'failed', summary: 'Clarify',
+      findings: [{ id: 'rounding', message: 'Round fractions?', paths: ['lib/module'], obligations: ['behavior'] }] });
+    expect(a.role).toBe('implementer');
+    expect(a.previous).toMatchObject({ error: 'Edit rejected: Clarify', findings: [{ message: 'Round fractions?' }] });
+    expect(JSON.stringify(a).match(/Round fractions/g)).toHaveLength(1);
+    expect(a.instructions).not.toContain('unrelated');
+  };
+  await f.execute('run', 'unit:lib');
+  expect(f.calls.filter(a => a.role === 'implementer')).toHaveLength(2);
+});
+
 it('replays real recorded leaf assignments at width one after reversed parallel acceptance', async () => {
   const units = [{ ...unit('lib'), mode: 'wide', tasks: [
     { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }, task('light', 'lib/light'),

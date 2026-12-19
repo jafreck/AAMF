@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { id, path, type Issue } from '../contracts.ts';
+import { id, path, type Attribution, type Issue } from '../contracts.ts';
 
 const text = z.string().trim().min(1);
 const envelope = z.strictObject({
@@ -12,11 +12,13 @@ const envelope = z.strictObject({
 export class GateFailure extends Error {
   readonly findings: Issue[];
   readonly exitCode?: number;
+  readonly attribution?: Attribution;
 
-  constructor(message: string, findings: Issue[] = [], exitCode?: number) {
+  constructor(message: string, findings: Issue[] = [], exitCode?: number, attribution?: Attribution) {
     super(message);
     this.findings = findings;
     this.exitCode = exitCode;
+    this.attribution = attribution;
   }
 }
 
@@ -40,6 +42,7 @@ export function commandOutput(stdout: string, oracle: boolean) {
   }
   return {
     stdout: lines.filter(line => line !== markers[0]).join('\n'), findings: scoped,
-    messages: findings.map(finding => `${finding.id}: ${finding.message}`),
+    messages: findings.map(({ id, message, filePath, line }) =>
+      `${id}: ${message}${filePath ? ` (${filePath}${line ? `:${line}` : ''})` : ''}`),
   };
 }

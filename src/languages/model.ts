@@ -1,4 +1,5 @@
 import type { Spec } from '../configuration.ts';
+import type { Attribution, TestIdentity } from '../contracts.ts';
 
 export const reporters = ['node', 'cargo', 'go', 'vitest', 'jest', 'pytest', 'dotnet', 'json', 'junit'];
 
@@ -25,9 +26,12 @@ export interface Pack {
 
 // Tool adapters receive only the verifier's confined execution capability.
 export interface ToolJob {
+  requiredTests?: readonly TestIdentity[];
   cwd: string;
   root: string;
   paths: readonly string[];
-  run(command: string, vars?: Record<string, string>, options?: { reports?: string; alternateExit?: number }):
+  run(command: string, vars?: Record<string, string>, options?: {
+    reports?: string; alternateExit?: number; failedTests?: (stdout: string) => Attribution;
+  }):
     Promise<{ stdout: string; exitCode: number | null }>;
 }

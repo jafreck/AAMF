@@ -6,7 +6,7 @@ afterEach(() => vi.restoreAllMocks());
 
 it('accepts repair scopes only from validated command envelopes, never file locations or text', async () => {
   const { verify } = await fixture();
-  const finding = { id: 'wrong', severity: 'major', category: 'behavior', message: 'see src/other.js', filePath: 'src/other.js' };
+  const finding = { id: 'wrong', severity: 'major', category: 'behavior', message: 'wrong sign', filePath: 'src/other.js', line: 7 };
   const commands = scriptCommands(async () => { throw new Error('Unexpected command'); });
   const run = async (findings: unknown[]) => {
     commands.mockResolvedValueOnce({
@@ -18,6 +18,7 @@ it('accepts repair scopes only from validated command envelopes, never file loca
   const scoped = { ...finding, repairPaths: ['src/index.js'] };
   expect(await run([scoped])).toMatchObject({
     passed: false, exitCode: 7, findings: [{ id: 'wrong', paths: ['src/index.js'], category: 'behavior' }],
+    diagnostics: expect.stringContaining('wrong sign (src/other.js:7)'),
   });
   for (const cases of [[finding], [scoped, scoped], [{ ...scoped, repairPaths: ['../escape'] }], [{ ...scoped, severity: '' }]]) {
     expect((await run(cases))?.findings).toBeUndefined();

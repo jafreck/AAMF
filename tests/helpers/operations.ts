@@ -2,8 +2,11 @@ import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, onTestFinished } from 'vitest';
+import { checked } from '../../src/agents/protocol.ts';
+import { agentContext } from '../../src/agents/role-context.ts';
 import { issue, proposal, result, type Assignment, type Dispatch, type Verify } from '../../src/contracts.ts';
-import { decide, invoke, type Change, type Services } from '../../src/migration/operations.ts';
+import { invoke } from '../../src/migration/invocation.ts';
+import { decide, type Change, type Services } from '../../src/migration/operations.ts';
 import { schema, verificationProfile } from '../../src/spec.ts';
 import { accept } from '../../src/state/accept.ts';
 import { begin, frozen, proposed, recordCandidate } from '../../src/state/facts.ts';
@@ -55,30 +58,32 @@ export async function fixture() {
     return [{ name: 'behavior', diagnostics: '', passed: true, durationMs: 1 }];
   };
   const s: Services = {
-    spec, writer, git, pool: new PriorityWorkerPool(3), dispatch, verify,
+    spec, writer, git, pool: new PriorityWorkerPool(3), agentContext, dispatch: checked(dispatch), verify,
     source: { root: spec.source.path, files: [], fingerprint: 'source', context: async () => '', overview: '' },
   };
-  const change: Change = {
-    stage: 5, name: 'parity:1', convergence: true, policy: 'parity', base, stream: 'head', scope: ['.'],
-    dependencies: [], obligations: [], sources: [], architecture: 'test', instructions: 'repair',
-    findings: [gap('a', 'a')], effects: { disposition: 'publish' },
-  };
-  return { s, change, db, signal: new AbortController().signal };
-}
-
-export async function planned() {
-  const f = await fixture();
-  const { s, change, signal, db } = f;
-  await mkdir(s.source.root);
   const plan = proposal.parse({
     architecture: 'public API', obligations: [{ id: 'behavior', description: 'same' }],
     finalization: { tests: ['api.test.js'], documentation: ['README.md'] },
     units: [{ id: 'api', root: '.', mode: 'serial', publicBoundary: true, contract: 'stable',
       tasks: [{ id: 'api', description: 'port', sources: ['old.ts'], paths: ['api.js'] }] }],
   });
+  const change: Change = {
+    stage: 5, name: 'parity:1', convergence: true, policy: 'parity', base, stream: 'head', scope: ['.'],
+    dependencies: [], design: plan, selection: { obligations: [] },
+    findings: [gap('a', 'a')], effects: { disposition: 'publish' },
+  };
+  return { s, change, db, plan, signal: new AbortController().signal };
+}
+
+export async function planned() {
+  const f = await fixture();
+  const { s, change, signal, db, plan } = f;
+  await mkdir(s.source.root);
   const job = begin(s.writer, { ...change, stage: 1, name: 'plan', policy: 'plan', scope: [] });
-  await invoke({ ...s, dispatch: async () => result.parse({ status: 'pass', summary: '', plan }) }, job, change,
-    'architect', change.base, s.source.root, signal, []);
+  const dispatch: Dispatch = async () => result.parse({ status: 'pass', summary: '', plan });
+  await invoke({ ...s, dispatch: checked(dispatch) }, {
+    job, brief: change, role: 'architect', target: change.base, cwd: s.source.root, signal, scope: [],
+  });
   recordCandidate(s.writer, job, change.base, change.base);
   const base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan });
   change.base = await decide(s, {
@@ -86,5 +91,5 @@ export async function planned() {
     effects: { disposition: 'certify', boundary: 'skeleton', plan },
   }, 1, signal);
   change.plan = frozen(db).id;
-  return { ...f, plan };
+  return f;
 }

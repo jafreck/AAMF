@@ -13,7 +13,7 @@ import { sourcePolicy } from './source.ts';
 
 export { captureBaseline, validateBaseline } from './oracle.ts';
 
-type Subject = Pick<Verification, 'scope' | 'stage' | 'unit' | 'units' | 'baseline' | 'tree' | 'profile'>;
+type Subject = Pick<Verification, 'scope' | 'stage' | 'unit' | 'units' | 'baseline' | 'tree' | 'profile' | 'requiredTests'>;
 type Selector = { AAMF_UNIT_ID: string; AAMF_UNIT_PATH: string; AAMF_UNIT_PACKAGE: string };
 
 function selector(unit: Unit, manifestName?: string): Selector {
@@ -103,7 +103,7 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     const stage = subject.stage ?? (scope === 'cold' ? 5 : 4);
     step(`${scope}-test`, async (job, waive) => {
       if (!test) throw new Error(`Missing ${scope}-test command`);
-      return tests(job, spec, expand(job, test, unit && selectors.get(unit.id)), runner, vars,
+      return tests({ ...job, requiredTests: subject.requiredTests }, spec, expand(job, test, unit && selectors.get(unit.id)), runner, vars,
         workspace ? `stage${stage}` : `${scope}-test`, waive);
     });
     if (workspace && scopedLint) {
@@ -122,9 +122,9 @@ export function requiredGates(spec: Spec, subject: Subject): string[] {
 }
 
 function binding(subject: Subject) {
-  const { scope, stage, unit, baseline, tree, profile } = subject;
+  const { scope, stage, unit, baseline, tree, profile, requiredTests } = subject;
   const units = scope === 'workspace' || scope === 'cold' ? subject.units : undefined;
-  const key = digest('verification-subject', { scope, stage, unit, units, baseline, tree, profile });
+  const key = digest('verification-subject', { scope, stage, unit, units, baseline, tree, profile, requiredTests });
   return (name: string) => digest('verification-gate', { key, name });
 }
 
@@ -213,6 +213,7 @@ export function createVerify(spec: Spec): Verify {
             gate.diagnostics = String(error);
             if (error instanceof GateFailure) {
               if (error.findings.length) gate.findings = error.findings;
+              if (error.attribution) gate.attribution = error.attribution;
               gate.exitCode = error.exitCode;
             }
           }

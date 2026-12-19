@@ -4,9 +4,23 @@ import { schema } from '../../src/spec.ts';
 import { accept, Conflict, invalidate, prepareInvalidation } from '../../src/state/accept.ts';
 import {
   accepted, begin, fail, receipt, recordCandidate,
-  required, tip, verifyEnd, verifyStart,
+  required, retainReproducer, tip, unresolved, verifyEnd, verifyStart,
 } from '../../src/state/facts.ts';
 import { claim, open, write } from '../../src/state/schema.ts';
+
+it('records retained tests and their repair obligations atomically', () => {
+  const { writer, db, init } = fixture();
+  const job = begin(writer, { name: 'final:e2e-tester', policy: 'parity', stage: 5, stream: 'private:final',
+    base: init, scope: ['.'], dependencies: [] });
+  const finding = { id: 'fraction', paths: ['src/index.js'], message: 'wrong rounding', obligations: [] };
+  const edit = { revision: { commit: 'reproducer', tree: 'test' }, protectedPaths: ['example.test.js'] };
+  expect(() => retainReproducer(writer, job, edit, [finding, finding])).toThrow(/UNIQUE/);
+  expect(db.prepare('SELECT * FROM candidates WHERE attempt=?').get(job.attempt)).toBeUndefined();
+  expect(db.prepare('SELECT * FROM protected_paths').get()).toBeUndefined();
+  retainReproducer(writer, job, edit, [finding]);
+  expect(unresolved(db, job.work)).toHaveLength(1);
+  expect(db.prepare('SELECT path,oid FROM protected_paths').get()).toEqual({ path: 'example.test.js', oid: 'reproducer' });
+});
 
 it('compares the expected head, emits one revision, and never replays partial or conflicting effects', () => {
   const { writer, db, rev, candidate } = fixture();

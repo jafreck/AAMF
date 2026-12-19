@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { issue, result, type Gate, type Issue, type Result, type Revision } from '../contracts.ts';
 import { grant } from '../migration/repair-state.ts';
 import { required, revision, type Decision } from './facts.ts';
-import { integer, write, type Writer } from './schema.ts';
+import { hash, integer, write, type Writer } from './schema.ts';
+import * as sql from './sql.generated.ts';
 
 type Boundary = 'oracle' | 'verified' | 'final';
 
@@ -18,8 +19,9 @@ export function round(writer: Writer, boundary: Boundary, base: Decision, subjec
   const { generation, session } = writer;
   const json = JSON.stringify(manifest);
   return write(writer, db => {
-    db.prepare(`INSERT INTO convergence_rounds(generation,session,boundary,base,pass,subject,manifest)
-      VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(generation, session, boundary, base.id, pass, subject.commit, json);
+    db.prepare(`INSERT INTO convergence_rounds(generation,session,boundary,base,pass,subject,manifest,fingerprint)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+      .run(generation, session, boundary, base.id, pass, subject.commit, json, hash([generation, subject.tree, manifest]));
     return z.number().parse(db.prepare(`SELECT id FROM convergence_rounds WHERE generation=? AND boundary=?
       AND base=? AND pass=? AND subject=? AND manifest=?`).get(generation, boundary, base.id, pass, subject.commit, json)?.id);
   });
@@ -35,10 +37,10 @@ export function failuresInSession(writer: Writer, name: string) {
     WHERE w.name=? AND a.session=? AND a.outcome IN ('failed','no-edit')`, name, writer.session);
 }
 
-export function blocked(writer: Writer, key: number, verification: number, signature: string, scoped: boolean) {
+export function blocked(writer: Writer, roundId: number, verification: number, signature: string, scoped: boolean) {
   write(writer, db => {
     db.prepare('INSERT INTO workspace_failures VALUES(?,?,?,?)')
-      .run(key, verification, signature, scoped ? null : 'blocked');
+      .run(roundId, verification, signature, scoped ? null : 'blocked');
   });
 }
 
@@ -171,25 +173,31 @@ interface Settlement {
   id: string; shard: string; kind: string; status: string; waiver?: string;
 }
 
-export function recordSettlements(writer: Writer, attempt: number, key: number, answers: Settlement[]) {
+export function recordSettlements(writer: Writer, attempt: number, roundId: number, settlements: Settlement[]) {
   write(writer, db => {
     const store = db.prepare('INSERT INTO shard_settlements VALUES(?,?,?,?,?,?,?)');
-    for (const answer of answers) {
-      store.run(attempt, key, answer.id, answer.shard, answer.kind, answer.status, answer.waiver ?? null);
+    for (const { id, shard, kind, status, waiver } of settlements) {
+      store.run(attempt, roundId, id, shard, kind, status, waiver ?? null);
     }
   });
 }
 
-export function review(writer: Writer, key: number, shard: string) {
-  const row = writer.db.prepare(`SELECT a.result FROM shard_reviews r JOIN assignments a ON a.id=r.assignment
-    JOIN convergence_rounds c ON c.id=r.round JOIN objects o ON o.oid=c.subject
-    WHERE r.round=? AND r.shard=? AND a.role='auditor' AND a.target=o.tree`).get(key, shard);
+export function review(writer: Writer, roundId: number, shard: string) {
+  const row = writer.db.prepare(`SELECT a.result FROM shard_uses r JOIN assignments a ON a.id=r.assignment
+    WHERE r.round=? AND r.shard=?`).get(roundId, shard);
   if (row) return result.parse(JSON.parse(z.string().parse(row.result)));
 }
 
-export function recordReview(writer: Writer, key: number, shard: string, assignment: number, attempt: number, blockers: number) {
+export function reuseMatchingShardReview(writer: Writer, roundId: number, shard: string) {
+  const matched = write(writer, db => db.prepare(sql.REUSE_SHARD_REVIEW).run(roundId, roundId, shard).changes);
+  if (matched) return review(writer, roundId, shard);
+}
+
+export function recordReview(writer: Writer, roundId: number, shard: string, assignment: number, attempt: number, blockers: number) {
   write(writer, db => {
-    db.prepare('INSERT INTO shard_reviews VALUES(?,?,?,?)').run(key, shard, assignment, blockers);
+    const recorded = db.prepare(sql.RECORD_SHARD_REVIEW).run(shard, blockers, roundId, assignment, attempt);
+    if (!recorded.changes) throw new Error('Shard review binding mismatch');
+    db.prepare('INSERT INTO shard_uses VALUES(?,?,?)').run(roundId, shard, assignment);
     db.prepare(`UPDATE attempts SET outcome='reviewed',ended=? WHERE id=? AND outcome IS NULL`).run(Date.now(), attempt);
   });
 }

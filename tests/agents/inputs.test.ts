@@ -3,6 +3,7 @@ import { spec, work } from '../helpers/agent.ts';
 import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
+import type { Assignment } from '../../src/contracts.ts';
 
 it('freezes input and tool grants, retaining all inclusive source ranges ahead of optional Lore context', () => {
   const ranges = [{ path: 'a.c', start: 2, end: 9 }, { path: 'a.c', start: 12, end: 14 }];
@@ -37,4 +38,31 @@ it('pins complete architect constraints, overview, prior answer and unbounded as
   expect(fallback.files.filter(file => file.name.endsWith('.txt'))).toHaveLength(1);
   expect(JSON.parse(fallback.files[0].content).scope).toEqual(scope);
   expect(JSON.parse(fallback.suffix).inputFiles.assignment.sha256).toBe(fallback.files[0].sha256);
+});
+
+it('shares a stable system prefix across roles and a longer role prefix across attempts and attachments', () => {
+  const make = (changes: Partial<Assignment>) => materialize(spec, [], { ...work, job: 'serial', ...changes });
+  const initial = make({});
+  const attached = make({ attempt: 2, context: '例'.repeat(50000), target: 'other-tree' });
+  const recovery = materialize(spec, [], initial.work, { digest: 'edited', edits: [], error: 'wrong files' });
+  for (const request of [make({ attempt: 2 }), attached, recovery]) {
+    expect(request.prefix).toBe(initial.prefix);
+    expect(request.prefixHash).toBe(initial.prefixHash);
+    expect(request.promptHash).not.toBe(initial.promptHash);
+  }
+  expect(JSON.parse(attached.suffix).readInputs).toContain('inputFiles');
+  const discovery = make({ role: 'auditor', job: 'discovery' });
+  const verdict = make({ role: 'auditor', job: 'verdict' });
+  const schemaStart = discovery.prefix.indexOf('Output schema:');
+  expect(schemaStart).toBeGreaterThan(0);
+  expect(verdict.prefix.startsWith(discovery.prefix.slice(0, schemaStart))).toBe(true);
+  const architect = make({ role: 'architect', job: 'proposal', architecture: '' });
+  const differentProject = materialize({ ...spec, projectName: 'different' }, ['new constraints'], work);
+  for (const request of [architect, discovery, verdict, differentProject]) {
+    expect(request.system).toBe(initial.system);
+    expect(request.prefix.startsWith(initial.system)).toBe(true);
+  }
+  for (const field of [work.workId, work.target, work.source, work.instructions, 'wrong files', 'other-tree']) {
+    expect(initial.prefix).not.toContain(field);
+  }
 });

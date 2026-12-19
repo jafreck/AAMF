@@ -1,12 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
 import { inspect } from '../../src/observability/index.ts';
 import { database, deliver, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
+import { INVOCATION_METADATA } from '../sql.generated.ts';
 
-it('ports a real indexed module through Cadre, Node tests, oracle, cold verification and export', async () => {
+it.each([
+  { title: 'ports a real indexed module through Node, oracle and export', inject: false },
+  { title: 'repairs an independently reproduced fractional defect before export', inject: true },
+])('$title', async ({ inject }) => {
   const dir = await mkdtemp(resolve('.port-'));
   const cli = join(dir, 'fixture.mjs');
   const source = join(dir, 'source');
@@ -28,6 +33,10 @@ it('ports a real indexed module through Cadre, Node tests, oracle, cold verifica
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const prompt = process.argv[process.argv.indexOf('-p') + 1];
 const assignment = JSON.parse(prompt.split('Assignment JSON:\\n').at(-1));
+const inject = ${inject};
+const correction = assignment.recoverySubject;
+if (assignment.role !== 'architect' && !Array.isArray(JSON.parse(assignment.context))) throw Error('unexpected overview');
+if (correction && process.argv[process.argv.indexOf('--tools')+1] !== 'Read,Grep,Glob') throw Error('unsafe recovery');
 const answer = { status: 'pass', summary: 'arithmetic' };
 switch (assignment.role) {
   case 'architect':
@@ -38,26 +47,52 @@ switch (assignment.role) {
           sources:['original.ts'], obligations:['even']}] }] };
     break;
   case 'implementer':
+    if (correction) {
+      if (!correction.error.includes('outputFiles')) throw Error('missing error');
+      answer.outputFiles = correction.edits;
+      break;
+    }
+    if (JSON.parse(assignment.instructions).mappings['original.ts'] !== 'src/index.js') throw Error('missing mapping');
     if (!existsSync('src/index.js')) throw Error('missing deterministic scaffold');
-    writeFileSync('src/index.js','export function double(n) { return n * 2; }');
+    writeFileSync('src/index.js',inject ? 'export function double(n) { return Math.trunc(n) * 2; }' : 'export function double(n) { return n * 2; }');
     writeFileSync('double.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('double',()=>{if(double(3)!==6)throw Error()});");
-    answer.outputFiles = ['src/index.js','double.test.js'];
+    answer.outputFiles = inject ? ['src/index.js'] : ['src/index.js','double.test.js'];
     break;
   case 'auditor': {
     answer.checkedFiles = assignment.scope.filter(existsSync);
     for (const file of answer.checkedFiles) {
       const text = readFileSync(file, 'utf8');
-      if (file === 'src/index.js' && !text.includes('return n * 2')) throw Error('missing arithmetic');
+      if (file === 'src/index.js' && !text.includes(' * 2')) throw Error('missing arithmetic');
     }
     const parity = ['discovery','verdict'].includes(assignment.job) ? JSON.parse(assignment.instructions).sourceParity : {};
     answer.witnessed = assignment.obligations;
     answer.citations = assignment.obligations.map(id => ({id, path:parity[id] ?? 'src/index.js', line:1,
       reason: parity[id] ? 'Checked examples against double' : 'double returns n * 2'}));
+    if (assignment.job === 'confirmation') {
+      answer.confirmed = assignment.findings.map(f => f.id);
+      answer.citations.push(...answer.confirmed.map(id => ({id,path:'src/index.js',line:1,reason:'Checked causal edit'})));
+    }
+    if (!inject && assignment.job === 'audit' && assignment.scope.length === 2) {
+      if (correction) {
+        if (!correction.error.includes('checked files')) throw Error('missing feedback');
+      } else answer.checkedFiles = ['src/index.js'];
+    }
     break;
   }
   case 'e2e-tester':
-    writeFileSync('example.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('zero',()=>{if(double(0)!==0)throw Error()});");
+    writeFileSync('example.test.js', "import {test} from 'node:test'; import {strictEqual} from 'node:assert'; import {double} from './src/index.js'; test('fractions',()=>strictEqual(double(0.25),0.5));");
     answer.outputFiles = ['example.test.js'];
+    if (inject) {
+      answer.status = 'failed';
+      answer.findings = [{id:'writer-id',paths:['src/index.js'],message:'Truncating input',obligations:['even'],
+        test:{path:'example.test.js',name:'fractions'}}];
+    }
+    break;
+  case 'resolver':
+    if (assignment.scope.join() !== 'src/index.js' || !assignment.evidence.includes('ERR_ASSERTION') ||
+        !assignment.evidence.includes('fractions')) throw Error('missing independent evidence');
+    writeFileSync('src/index.js', 'export function double(n) { return n * 2; }');
+    answer.outputFiles = ['src/index.js'];
     break;
   case 'doc-writer':
     writeFileSync('README.md','double(4) returns 8');
@@ -65,7 +100,7 @@ switch (assignment.role) {
     break;
   default: throw Error(JSON.stringify(assignment.findings));
 }
-console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens:11,output_tokens:4} }));
+console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens:11,output_tokens:4,cache_read_input_tokens:7,cache_creation_input_tokens:1} }));
 `, { mode: 0o755 });
     const signal = AbortSignal.timeout(55000);
     await migrate(spec, 'run', 'plan', signal);
@@ -77,7 +112,15 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     expect(snapshot.assurance).toEqual([{ name: 'even', witnessed: true, atHead: true }]);
     expect(snapshot.gates).toContainEqual(expect.objectContaining({ name: 'cold-test', passed: 1 }));
     expect(snapshot.gates).toContainEqual(expect.objectContaining({ name: 'oracle-verify', passed: 1 }));
-    expect(snapshot.usage.input.total).toBe(snapshot.invocations.length * 11);
+    expect(snapshot.usage.input.total).toBe(snapshot.invocations.length * 19);
+    using db = new DatabaseSync(database(spec), { readOnly: true });
+    const calls = db.prepare(INVOCATION_METADATA).all();
+    expect(calls.every(c => c.cacheRead === 7 && c.cacheWrite === 1 && c.backend === 'claude-code' &&
+      c.prefix && c.shared && c.model && c.job && c.attempt === (c.role === 'resolver' || c.job === 'confirmation' ? 2 : 1))).toBe(true);
+    expect(new Set(calls.map(call => call.shared)).size).toBe(1);
+    expect(calls.filter(c => c.retry === 'schema')).toHaveLength(1);
+    expect(calls.filter(c => c.role === 'resolver')).toHaveLength(inject ? 1 : 0);
+    expect(calls.filter(c => c.job === 'confirmation')).toHaveLength(inject ? 1 : 0);
     await deliver(spec, 'head', 'refs/heads/delivery');
     await deliver(spec, 'head', 'refs/heads/delivery');
     expect(execFileSync('git', ['show', 'delivery:README.md'], { cwd: target, encoding: 'utf8' })).toBe('double(4) returns 8');

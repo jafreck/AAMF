@@ -158,6 +158,31 @@ function references(db: ReturnType<typeof openReadOnly>, rootDir: string, row: F
   return { symbols, calls, types };
 }
 
+type Signatures = Map<string, Map<string, Set<string>>>;
+
+function dependencyOverview(edges: Evidence['edges']) {
+  const seams = Map.groupBy(edges.filter(edge => edge.to), edge => edge.from);
+  const unresolved = Map.groupBy(edges.filter(edge => !edge.to), edge => edge.from);
+  return {
+    seams: [...seams].map(([file, refs]) => [file, [...new Set(refs.flatMap(edge => edge.to ? [edge.to] : []))].sort()]),
+    unresolved: [...unresolved].map(([file, refs]) => [file, refs.length]),
+  };
+}
+
+function upstreamSignatures(signatures: Signatures, file: string, edges: Omit<Evidence['edges'][number], 'from'>[],
+  inScope: (line: number) => boolean) {
+  const selected = new Set<Set<string>>();
+  const upstream: [string, string, string][] = [];
+  for (const edge of edges) {
+    if (!edge.to || edge.to === file || !inScope(edge.line)) continue;
+    const matches = signatures.get(edge.to)?.get(edge.name);
+    if (!matches || selected.has(matches)) continue;
+    selected.add(matches);
+    for (const signature of matches) upstream.push([edge.to, edge.name, signature]);
+  }
+  return upstream.length ? upstream : undefined;
+}
+
 function chunks(ranges: readonly SourceRange[], size: number) {
   const result: SourceRange[] = [];
   for (const range of ranges) {
@@ -215,6 +240,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     const rows = new Map<string, FileRow>();
     const declarations: Evidence['declarations'] = new Map();
     const edges: Evidence['edges'] = [];
+    const signatures: Signatures = new Map();
     const structure = createHash('sha256');
     for (const file of files) {
       const row = getFileByPath(db, join(rootDir, file));
@@ -223,6 +249,9 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       const { symbols, calls, types } = references(db, rootDir, row);
       if (!symbols.length) throw new Error(`Missing SCIP declarations: ${file}`);
       declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => s.start_line));
+      const byName = Map.groupBy(symbols, symbol => symbol.name);
+      signatures.set(file, new Map([...byName].map(([name, declarations]) =>
+        [name, new Set(declarations.flatMap(symbol => symbol.signature ? [symbol.signature] : []))])));
       structure.update(JSON.stringify([file, symbols.map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]), calls, types]));
       for (const edge of [...calls, ...types]) {
         if (edge.to !== file) edges.push({ from: file, ...edge });
@@ -244,7 +273,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     const overview = JSON.stringify({
       files: Object.fromEntries(lines), assets, entryPoints, profiles, declarations: Object.fromEntries(declarations),
       modules: summary.modules.map(module => ({ ...module, files: module.files.map(file => local(rootDir, file)) })),
-      cycles: summary.cyclicGroups, seams: edges.filter(edge => edge.to), unresolved: edges.filter(edge => !edge.to),
+      cycles: summary.cyclicGroups, ...dependencyOverview(edges),
     });
     for (const dir of dirs) await chmod(dir, 0o500);
     signal.throwIfAborted();
@@ -275,6 +304,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
             symbols: symbols.filter(s => inScope(s.start_line)).map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]),
             calls: calls.filter(e => inScope(e.line)).map(e => [e.caller, e.name, e.to]),
             types: types.filter(e => inScope(e.line)).map(e => [e.name, e.to]),
+            upstream: upstreamSignatures(signatures, file, [...calls, ...types], inScope),
           };
           const text = slice((await readBoundFile(snapshot, file, signal)).bytes.toString('utf8'), assigned);
           const bytes = Buffer.byteLength(text);

@@ -3,7 +3,7 @@ import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promis
 import { join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
-import type { Environment, Verification } from '../contracts.ts';
+import type { Attribution, Environment, Verification } from '../contracts.ts';
 import { cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
 import type { Spec } from '../spec.ts';
 import { commandOutput, GateFailure } from './findings.ts';
@@ -20,6 +20,7 @@ export interface Job {
   run(command: string, vars?: Record<string, string>, options?: {
     oracle?: boolean; capture?: boolean; reports?: string; alternateExit?: number;
     mutation?: boolean; stdin?: string; readOnly?: boolean;
+    failedTests?: (stdout: string) => Attribution;
   }): Promise<SandboxExecResult>;
 }
 
@@ -110,15 +111,15 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         });
         env.signal.throwIfAborted();
         await integrity(options.mutation);
-        const reason = result.timedOut ? 'Timed out' : result.cancelled ? 'Cancelled' : result.signal
-          ? `Signal ${result.signal}` : result.exitCode !== 0 && options.alternateExit !== result.exitCode
-            ? `Exit ${result.exitCode}` : '';
-        if (result.timedOut || result.cancelled || result.signal) throw new GateFailure(reason);
+        if (result.timedOut) throw new GateFailure('Timed out');
+        if (result.cancelled) throw new GateFailure('Cancelled');
+        if (result.signal) throw new GateFailure(`Signal ${result.signal}`, [], undefined, { kind: 'unattributable', reason: 'non-assertion' });
+        const failed = result.exitCode !== 0 && options.alternateExit !== result.exitCode;
         const output = commandOutput(result.stdout, !!options.oracle);
-        if (reason || (output.messages.length && !result.exitCode)) {
-          const diagnostics = [reason || 'Command reported findings', result.stderr, output.stdout, ...output.messages];
+        if (failed || (output.messages.length && !result.exitCode)) {
+          const diagnostics = [failed ? `Exit ${result.exitCode}` : 'Command reported findings', result.stderr, output.stdout, ...output.messages];
           const scoped = !options.readOnly && !options.mutation && (!options.oracle || result.exitCode === 1);
-          throw new GateFailure(diagnostics.join('\n').trim(), scoped ? output.findings : [], result.exitCode);
+          throw new GateFailure(diagnostics.join('\n').trim(), scoped ? output.findings : [], result.exitCode, options.failedTests?.(output.stdout));
         }
         return { ...result, stdout: output.stdout };
       },

@@ -21,6 +21,8 @@ CREATE TABLE attempts(id INTEGER PRIMARY KEY, work TEXT NOT NULL REFERENCES work
 CREATE INDEX attempts_by_work ON attempts(work,id);
 CREATE TABLE assignments(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES attempts, role TEXT NOT NULL,
   target TEXT NOT NULL, input TEXT NOT NULL, result TEXT) STRICT;
+CREATE TABLE response_rejections(assignment INTEGER REFERENCES assignments, attempt INTEGER REFERENCES attempts,
+  forwarded INTEGER NOT NULL CHECK(forwarded IN (0,1)), PRIMARY KEY(assignment,attempt)) STRICT;
 CREATE TABLE invocations(id TEXT PRIMARY KEY, assignment INTEGER NOT NULL REFERENCES assignments, started INTEGER NOT NULL,
   ended INTEGER, model TEXT NOT NULL, prefix TEXT NOT NULL, prompt TEXT NOT NULL, input INTEGER, output INTEGER,
   cacheRead INTEGER, cacheWrite INTEGER, cost REAL, error TEXT, metadata TEXT, usage TEXT) STRICT;
@@ -29,6 +31,17 @@ CREATE TABLE candidates(attempt INTEGER PRIMARY KEY REFERENCES attempts, oid TEX
 CREATE TABLE verifications(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES candidates, kind TEXT NOT NULL,
   subject TEXT NOT NULL, actual TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, audit INTEGER REFERENCES assignments,
   profile TEXT NOT NULL, unit TEXT) STRICT;
+CREATE TABLE audit_proofs(verification INTEGER PRIMARY KEY REFERENCES verifications, identity TEXT NOT NULL,
+  reused INTEGER REFERENCES audit_proofs) STRICT;
+CREATE INDEX audit_identity ON audit_proofs(identity);
+CREATE TABLE audit_rounds(verification INTEGER PRIMARY KEY REFERENCES verifications,
+  round INTEGER NOT NULL REFERENCES convergence_rounds) STRICT;
+CREATE VIEW audit_sources AS
+  SELECT v.id verification,a.id assignment FROM verifications v JOIN assignments a ON a.id=v.audit AND a.attempt=v.attempt
+  UNION ALL SELECT p.verification,v.audit FROM audit_proofs p
+    JOIN audit_proofs origin ON origin.verification=p.reused AND origin.identity=p.identity
+    JOIN verifications v ON v.id=origin.verification JOIN current d ON d.attempt=v.attempt AND d.tree=v.subject
+  UNION ALL SELECT r.verification,u.assignment FROM audit_rounds r JOIN shard_uses u USING(round);
 CREATE TRIGGER immutable_execution BEFORE UPDATE ON verifications WHEN OLD.ended IS NOT NULL
   BEGIN SELECT RAISE(ABORT,'Immutable verification'); END;
 CREATE TRIGGER immutable_response BEFORE UPDATE ON assignments WHEN OLD.result IS NOT NULL
@@ -39,8 +52,11 @@ CREATE TABLE gates(verification INTEGER REFERENCES verifications, name TEXT, pas
 CREATE TABLE assessments(verification INTEGER PRIMARY KEY REFERENCES verifications,
   status TEXT NOT NULL CHECK(status IN ('certified','provisional','blocked'))) STRICT;
 CREATE TABLE findings(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES attempts, code TEXT NOT NULL,
-  message TEXT NOT NULL, paths TEXT NOT NULL, obligations TEXT NOT NULL, severity TEXT, category TEXT, UNIQUE(attempt,code)) STRICT;
-CREATE TABLE repairs(work TEXT REFERENCES work, finding INTEGER REFERENCES findings, PRIMARY KEY(work,finding)) STRICT;
+  message TEXT NOT NULL, paths TEXT NOT NULL, obligations TEXT NOT NULL, severity TEXT, category TEXT,
+  evidence TEXT, test TEXT CHECK(test IS NULL OR json_valid(test)),
+  UNIQUE(attempt,code)) STRICT;
+CREATE TABLE repairs(work TEXT REFERENCES work, finding INTEGER REFERENCES findings, alias TEXT NOT NULL,
+  PRIMARY KEY(work,finding), UNIQUE(work,alias)) STRICT;
 CREATE TABLE repair_packages(assignment INTEGER PRIMARY KEY REFERENCES assignments, base TEXT NOT NULL REFERENCES objects,
   authored TEXT REFERENCES objects, outcome TEXT) STRICT;
 CREATE TABLE package_findings(assignment INTEGER REFERENCES repair_packages, finding INTEGER REFERENCES findings,

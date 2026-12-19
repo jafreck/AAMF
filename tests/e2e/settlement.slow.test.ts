@@ -1,5 +1,7 @@
+import '../helpers/migration.ts';
+import { scriptCommands } from '../helpers/sandbox.ts';
 import { fixture } from '../helpers/verification.ts';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result, type Dispatch } from '../../src/contracts.ts';
@@ -10,16 +12,24 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   const { open } = await import('../../src/state/schema.ts');
   const { spec, env } = await fixture();
   spec.target.outputPath = join(dirname(env.cwd), 'integrated');
-  spec.target.commands.unitBoundaryCheck = 'test "{unit}" != api || grep -q answer "$AAMF_UNIT_PATH/export.js"';
-  spec.target.commands.lint = 'test "{unit}" = "$AAMF_UNIT_ID"';
+  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json', unitBoundaryCheck: 'boundary {unit}', lint: 'lint {unit}' };
   const sources = ['expected.c', 'api.c'];
   for (const file of sources) await writeFile(join(env.sourceRoot, file), '42');
-  const compare = `node --input-type=module -e 'import { answer } from "./api/export.js";
-    import { readFileSync } from "node:fs";
-    if (answer !== Number(readFileSync(process.env.AAMF_ORACLE_DIR + "/value"))) process.exit(1)'`;
-  spec.oracle = {
-    captureCommand: 'cp expected.c "$AAMF_ORACLE_DIR/value"', verifyCommand: compare, sliceCommands: { api: compare },
-  };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', sliceCommands: { api: 'compare' } };
+  scriptCommands(async ({ command, cwd, env }) => {
+    if (!env?.AAMF_ORACLE_DIR) throw new Error('Missing oracle directory');
+    const baseline = join(env.AAMF_ORACLE_DIR, 'value');
+    switch (command) {
+      case 'capture': await writeFile(baseline, await readFile(join(cwd, 'expected.c'))); break;
+      case 'compare': expect(await readFile(join(cwd, 'src/index.js'), 'utf8')).toContain(await readFile(baseline, 'utf8')); break;
+      case 'boundary api': expect(await readFile(join(cwd, 'api/export.js'), 'utf8')).toContain('answer'); break;
+      case 'tests': return { stdout: JSON.stringify({ total: 1, passed: 1, skipped: 0, failed: 0 }) };
+      case 'boundary math':
+      case 'build': break;
+      default: expect(command).toBe(`lint ${env.AAMF_UNIT_ID}`);
+    }
+    return {};
+  });
   let omit = true;
   const dispatch: Dispatch = async (a, { cwd }) => {
     const success = { status: 'pass', summary: 'reviewed' };
@@ -54,8 +64,8 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   const adapters = { dispatch, index: async () => ({
     fingerprint: 'source', root: env.sourceRoot, files: sources, overview: 'answer', context: async () => '42',
   }) };
-  const signal = AbortSignal.timeout(110_000);
-  await expect(migrate(spec, 'run', 'verified', signal, adapters)).rejects.toThrow(/Incomplete verdicts/);
+  const signal = env.signal;
+  await expect(migrate(spec, 'run', 'verified', signal, adapters)).rejects.toThrow(/Missing obligation verdict/);
   {
     using db = open(database(spec), true);
     expect(db.prepare("SELECT count(*) n FROM current WHERE name='verified'").get()?.n).toBe(0);
@@ -79,4 +89,4 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
     { obligation: 'surface', kind: 'routed', status: 'satisfied', shard: 'unit:api' },
     { obligation: 'value', kind: 'provisional', status: 'satisfied', shard: 'unit:math' },
   ]);
-}, 120_000);
+});

@@ -1,27 +1,37 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import '../helpers/migration.ts';
+import { source } from '../helpers/knowledge.ts';
+import { stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { result, type Dispatch, type Verify } from '../../src/contracts.ts';
+import * as knowledge from '../../src/knowledge/index.ts';
+import { validate } from '../../src/knowledge/plan.ts';
+import { database, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
+import { accepted, frozen, proposed } from '../../src/state/facts.ts';
+import { open } from '../../src/state/schema.ts';
 
 it('reopens init and a corrected proposal, then freezes the verified scaffold atomically after interruption', async () => {
-  const { database, migrate } = await import('../../src/run.ts');
-  const { open } = await import('../../src/state/schema.ts');
-  const { accepted, frozen, proposed } = await import('../../src/state/facts.ts');
-  const dir = resolve(`.fixture-${randomUUID()}`);
+  const dir = resolve('freeze');
   const spec = schema.parse({
     projectName: 'freeze', source: { path: join(dir, 'source'), language: 'js' },
     target: { language: 'js', outputPath: join(dir, 'target') },
     pipeline: { stateDir: join(dir, 'state') },
   });
-  const signal = AbortSignal.timeout(35_000);
+  const snapshot = { ...source, root: spec.source.path, files: ['api.js'] };
+  vi.spyOn(knowledge, 'validatePlan').mockImplementation((spec, input, plan) => validate(spec, input, plan, {
+    lines: new Map([['api.js', 1]]), declarations: new Map(), edges: [],
+  }));
+  const signal = new AbortController().signal;
   let count = 0;
   const dispatch: Dispatch = async (assignment, _env, ledger) => {
     expect(assignment.role).toBe('architect');
     const receipt = ledger.start('test', 'test', assignment.workId);
     count++;
-    if (count > 1) expect(assignment.instructions).toContain('wrong.js');
+    if (count > 1) {
+      expect(assignment.previous?.error).toContain('wrong.js');
+      expect(assignment.previous?.proposal?.units[0].tasks[0].sources).toEqual(['wrong.js']);
+    }
     ledger.finish(receipt, { input: 1 });
     return result.parse({
       status: 'pass', summary: 'port', plan: {
@@ -39,33 +49,24 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
     await stat(join(subject.cwd, 'src/index.js'));
     return [{ name: 'scaffold', passed: true, diagnostics: '', durationMs: 0 }];
   };
-  await mkdir(spec.source.path, { recursive: true });
-  try {
-    const original = join(spec.source.path, 'api.js');
-    await writeFile(original, 'export const api = 1;\n');
-    await migrate(spec, 'run', 'init', signal, { dispatch, verify });
-    expect(count).toBe(0);
-    await migrate(spec, 'resume', 'plan', signal, { dispatch, verify });
-    expect(count).toBe(2);
-    await expect(migrate(spec, 'resume', 'skeleton', signal, {
-      dispatch, verify: async () => { throw new Error('simulated verifier interruption'); },
-    })).rejects.toThrow(/interruption/);
-    {
-      using db = open(database(spec), true);
-      expect(proposed(db).plan.units[0].tasks[0].ranges).toBeUndefined();
-      expect(accepted(db, 'skeleton')).toBeUndefined();
-      expect(() => frozen(db)).toThrow(/applicable plan/);
-    }
-    await migrate(spec, 'resume', 'skeleton', signal, { dispatch, verify });
-    {
-      using db = open(database(spec), true);
-      expect(accepted(db, 'skeleton')).toBeDefined();
-      expect(frozen(db).plan.units[0].tasks[0].ranges).toEqual([{ path: 'api.js', start: 1, end: 1 }]);
-    }
-    await writeFile(original, 'export const api = 2;\n');
-    await expect(migrate(spec, 'resume', 'skeleton', signal, { dispatch, verify })).rejects.toThrow(/source identity/i);
-    expect(count).toBe(2);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}, 40_000);
+  const adapters = { dispatch, verify, index: async () => snapshot };
+  await migrate(spec, 'run', 'init', signal, adapters);
+  expect(count).toBe(0);
+  await migrate(spec, 'resume', 'plan', signal, adapters);
+  expect(count).toBe(2);
+  await expect(migrate(spec, 'resume', 'skeleton', signal, {
+    ...adapters, verify: async () => { throw new Error('simulated verifier interruption'); },
+  })).rejects.toThrow(/interruption/);
+  using db = open(database(spec), true);
+  expect(proposed(db).plan.units[0].tasks[0].ranges).toBeUndefined();
+  expect(accepted(db, 'skeleton')).toBeUndefined();
+  expect(() => frozen(db)).toThrow(/applicable plan/);
+
+  await migrate(spec, 'resume', 'skeleton', signal, adapters);
+  expect(accepted(db, 'skeleton')).toBeDefined();
+  expect(frozen(db).plan.units[0].tasks[0].ranges).toEqual([{ path: 'api.js', start: 1, end: 1 }]);
+  await expect(migrate(spec, 'resume', 'skeleton', signal, {
+    ...adapters, index: async () => ({ ...snapshot, fingerprint: 'changed' }),
+  })).rejects.toThrow(/source identity/i);
+  expect(count).toBe(2);
+});

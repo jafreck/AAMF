@@ -1,139 +1,174 @@
-import { RateLimitGate, RetryExecutor } from '@cadre-dev/framework/runtime';
+import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
-import type { Dispatch, DispatchMetadata, Result } from '../contracts.ts';
+import { exactMembers, issue, ResponseCorrection, UnauthorizedEdit, type Accounting, type Assignment, type CheckedDispatch,
+  type DispatchEnvironment, type DispatchMetadata } from '../contracts.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
-import { logger, provider, terminal, TransportFailure } from './provider.ts';
+import { reportsFailure } from './protocol.ts';
+import { logger, provider, ProviderFailure, terminal, TransportFailure } from './provider.ts';
 import { applyReplay, loadReplay } from './replay.ts';
-import { materialize, sha256, type Request } from './roles.ts';
+import { materialize, sha256, type Recovery, type Request } from './roles.ts';
 import { capture, checkChanges } from './subject.ts';
 import { measured, simulated, type Receipt } from './usage.ts';
 
-class InvalidResponse extends Error {}
-
-function answer(request: Request, text: string) {
-  try {
-    return request.parse(JSON.parse(text));
-  } catch (error) {
-    // Never include model output, raw provider diagnostics or JSON.parse excerpts in receipts.
-    if (error instanceof SyntaxError) throw new InvalidResponse('Invalid agent response JSON');
-    if (error instanceof z.ZodError) {
-      const fields = error.issues.map(issue => issue.path[0]).filter(Boolean);
-      throw new InvalidResponse(`Invalid agent response schema: ${fields.join(', ') || 'unknown fields'}`);
-    }
-    throw error;
-  }
+function decode(text: string): unknown {
+  try { return JSON.parse(text); }
+  catch { throw new ResponseCorrection('Invalid agent response JSON'); }
 }
 
-export function createDispatch(configuration: Spec, guidance: readonly string[]): Dispatch {
+function correction(error: unknown) {
+  if (error instanceof ResponseCorrection) return error;
+  if (error instanceof z.ZodError) {
+    const fields = error.issues.map(issue => `${issue.path.join('.') || 'response'}: ${issue.code}`);
+    return new ResponseCorrection(`Invalid agent response schema: ${fields.join(', ')}`);
+  }
+  throw error;
+}
+
+const reported = z.object({ status: z.unknown().optional(), findings: z.unknown().optional() });
+const severity = z.object({ severity: issue.shape.severity });
+function preserveFailure(request: Request, value: unknown) {
+  const prior = reported.safeParse(value).data;
+  if (prior?.status === 'failed') return true;
+  return Array.isArray(prior?.findings) && prior.findings.some((finding: unknown) => {
+    const parsed = severity.safeParse(finding);
+    return !parsed.success || reportsFailure(request.work, { status: 'pass', findings: [parsed.data] });
+  });
+}
+
+async function replay(spec: Spec, env: DispatchEnvironment, request: Request, fixture: Awaited<ReturnType<typeof loadReplay>>) {
+  const files = Object.keys(fixture.files);
+  if (request.readOnly && files.length) throw new UnauthorizedEdit('Read-only role cannot write replay files');
+  const response = request.parse(fixture.result);
+  if (!exactMembers(files, response.outputFiles ?? [])) throw new Error('Replay files differ from outputFiles');
+  await env.validateResponse?.(response);
+  await applyReplay(env, spec, request.work.scope, fixture.files);
+  return response;
+}
+
+function receiptError(error: unknown, signal: AbortSignal) {
+  if (signal.aborted) return 'Agent invocation cancelled';
+  if (error instanceof UnauthorizedEdit || error instanceof ResponseCorrection || error instanceof ProviderFailure) return error.message;
+  return 'Agent dispatch rejected';
+}
+
+function invocationReceipts({ agents, pipeline }: Spec, work: Assignment, accounting: Accounting) {
+  const { runtime } = agents;
+  const environmentHash = sha256(JSON.stringify({
+    platform: process.platform, arch: process.arch, source: work.source, target: work.target,
+    confined: pipeline.confinement.enabled, cli: agents.cliCommand, runtime, timeout: agents.timeoutMs,
+    inactivity: agents.inactivityTimeoutMs, progress: agents.progressTimeoutMs,
+  }));
+  let parent: string | undefined;
+  let active: string | undefined;
+  return {
+    start({ prefixHash, promptHash, route, grants, job, system }: Request, retry: DispatchMetadata['retry']) {
+      active = accounting.start(prefixHash, route.model ?? `${runtime}:default`, promptHash, {
+        backend: runtime, job, effort: route.effort, context: route.context, toolsHash: sha256(JSON.stringify(grants)),
+        environmentHash, retry, parent, sharedPrefix: sha256(system),
+      });
+    },
+    finish(usage: Receipt, error?: string) {
+      if (!active) return;
+      parent = active;
+      active = undefined;
+      accounting.finish(parent, usage, error);
+    },
+  };
+}
+
+export function createDispatch(configuration: Spec, guidance: readonly string[]): CheckedDispatch {
   const spec = immutable(structuredClone(configuration));
   const hints = [...guidance];
-  const { agents, pipeline } = spec;
+  const { agents } = spec;
   const { runtime, replayDir } = agents;
   if (runtime === 'replay' && !replayDir) throw new Error('agents.replayDir is required for replay');
   const gate = new RateLimitGate();
-  const retry = new RetryExecutor(logger);
+  const executor = new RetryExecutor(logger);
   const launch = runtime === 'replay' ? undefined : provider(spec, gate);
-
-  return async (assignment, environment, accounting) => {
+  return async (work, environment, accounting) => {
     const env = Object.freeze({ ...environment });
     env.signal.throwIfAborted();
-    let request = materialize(spec, hints, assignment);
-    const { work } = request;
-    const environmentHash = sha256(JSON.stringify({
-      platform: process.platform, arch: process.arch, source: work.source, target: work.target,
-      confined: pipeline.confinement.enabled, cli: agents.cliCommand, runtime, timeout: agents.timeoutMs,
-      inactivity: agents.inactivityTimeoutMs, progress: agents.progressTimeoutMs,
-    }));
-    let subject = launch ? await capture(env) : undefined;
-    let parent: string | undefined;
-    let kind: DispatchMetadata['retry'] = 'initial';
-    let edits: string[] = [];
+    const receipts = invocationReceipts(spec, work, accounting);
+    let request = materialize(spec, hints, work);
+    let subject = launch && await capture(env);
+    let recovery: Recovery | undefined;
+    let failed = false;
+    let retry: DispatchMetadata['retry'] = 'initial';
 
-    async function physical(): Promise<Result> {
-      const { prefixHash, promptHash, route, grants, job } = request;
-      let id: string | undefined;
-      let usage: Receipt = runtime === 'replay' ? simulated({}) : { coverage: 'unknown' };
-      let error: string | undefined;
-
-      function settle(reason?: string) {
-        if (id === undefined) return;
-        parent = id;
-        id = undefined;
-        accounting.finish(parent, usage, reason);
-      }
-
-      async function reserve() {
-        // Cadre can re-launch internally if the Copilot CLI rejects --usage-output-file.
-        if (id !== undefined) {
-          settle('Copilot CLI rejected --usage-output-file');
-          kind = 'transport';
-        }
-        if (parent && subject && checkChanges(request, subject, await capture(env)).length) {
-          throw new Error('Agent retry refused: subject changed');
+    async function onInvocation(event: PhysicalInvocationEvent) {
+      if (event.phase === 'before') {
+        if (retry !== 'initial' && subject && checkChanges(request, subject, await capture(env)).length) {
+          throw new UnauthorizedEdit('Agent retry refused: subject changed');
         }
         env.signal.throwIfAborted();
-        id = accounting.start(prefixHash, route.model ?? `${runtime}:default`, promptHash, {
-          backend: runtime, job, effort: route.effort, context: route.context, toolsHash: sha256(JSON.stringify(grants)),
-          environmentHash, retry: kind, parent,
-        });
+        receipts.start(request, retry);
+      } else if (event.phase === 'after' && event.fallback) {
+        receipts.finish({ coverage: 'unknown' }, event.fallback.message);
+        retry = 'transport';
       }
+    }
 
+    async function interpret(text: string, digest: string, edits: string[]) {
+      let value: unknown;
+      try {
+        value = decode(text);
+        const parsed = request.parse(value);
+        if (failed && parsed.status !== 'failed') throw new ResponseCorrection('A correction cannot reverse a reported failure');
+        if (!exactMembers(edits, parsed.outputFiles ?? [])) {
+          throw new ResponseCorrection('Declared outputFiles differ from the actual edit; report exactly recoverySubject.edits');
+        }
+        await env.validateResponse?.(parsed);
+        return parsed;
+      } catch (error) {
+        const cause = correction(error);
+        failed ||= preserveFailure(request, value);
+        recovery = { digest, edits, error: failed ? `${cause.message}. Preserve status "failed".` : cause.message };
+        throw cause;
+      }
+    }
+
+    async function execute() {
+      let usage: Receipt = { coverage: 'unknown' };
+      let failure: string | undefined;
       try {
         if (!launch || !subject) {
-          await reserve();
-          const fixture = await loadReplay(replayDir!, promptHash);
+          receipts.start(request, 'initial');
+          const fixture = await loadReplay(replayDir!, request.promptHash);
           usage = simulated(fixture.usage);
-          if (request.readOnly && Object.keys(fixture.files).length) throw new Error('Read-only role cannot write replay files');
-          const parsed = request.parse(fixture.result);
-          if (Object.keys(fixture.files).some(file => !parsed.outputFiles?.includes(file))) {
-            throw new Error('Replay edit missing from outputFiles');
-          }
-          await applyReplay(env, spec, work.scope, fixture.files);
-          env.signal.throwIfAborted();
-          return parsed;
+          return await replay(spec, env, request, fixture);
         }
         const response = await withInputs(spec, env, request.files, async root => {
-          const result = await launch(request, env, reserve, root);
+          const result = await launch(request, env, onInvocation, root);
           usage = measured(result, agents.costOverrides);
           return result;
         });
         env.signal.throwIfAborted();
         const after = await capture(env);
         const changed = checkChanges(request, subject, after);
-        if (!request.readOnly) edits = changed;
-        // A transport retry may only repeat an unchanged call; schema recovery
-        // instead freezes the edited subject and permanently removes write grants.
-        if (changed.length && response.failureKind) throw new Error('Agent transport failed after edits');
         subject = after;
-        const parsed = answer(request, terminal(response, runtime));
-        if (edits.some(file => !parsed.outputFiles?.includes(file))) throw new Error('Agent edit missing from outputFiles');
-        env.signal.throwIfAborted();
-        return parsed;
-      } catch (cause) {
-        error = env.signal.aborted ? 'Agent invocation cancelled'
-          : cause instanceof Error && /^(Invalid agent|Agent |Invalid Claude|Invalid or incomplete Copilot|Missing provider)/.test(cause.message)
-            ? cause.message : 'Agent dispatch rejected';
-        throw cause;
+        return await interpret(terminal(response, changed.length > 0), after.digest, recovery?.edits ?? changed);
+      } catch (error) {
+        failure = receiptError(error, env.signal);
+        throw error;
       } finally {
-        settle(error);
+        receipts.finish(usage, failure);
       }
     }
 
-    const outcome = await retry.execute({
-      fn: physical, signal: env.signal, rateLimitGate: gate,
-      maxAttempts: 1 + agents.schemaRetries, maxInfraRetries: agents.transportRetries,
-      isInfraFailure: cause => cause instanceof TransportFailure,
-      onInfraRetry() { kind = 'transport'; },
-      shouldRetry: cause => cause instanceof InvalidResponse,
-      computeDelay: () => 0,
+    const outcome = await executor.execute({
+      signal: env.signal, rateLimitGate: gate, maxAttempts: 1 + agents.schemaRetries, maxInfraRetries: agents.transportRetries,
+      fn: execute,
+      isInfraFailure: cause => !!launch && cause instanceof TransportFailure,
+      onInfraRetry() { retry = 'transport'; },
+      shouldRetry: cause => !!recovery && cause instanceof ResponseCorrection, computeDelay: () => 0,
       onRetry() {
-        kind = 'schema';
-        request = materialize(spec, hints, work, { digest: subject!.digest, edits });
+        request = materialize(spec, hints, request.work, recovery);
+        retry = 'schema';
       },
     });
     env.signal.throwIfAborted();
-    if (!outcome.success || !outcome.result) throw new Error(outcome.error ?? 'Agent dispatch failed');
+    if (!outcome.result) throw outcome.cause;
     return outcome.result;
   };
 }
