@@ -1,12 +1,13 @@
+import { PrivateWorktreePool, type PrivateWorktree } from '@cadre-dev/framework/workspace';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { id, path, type Revision } from '../contracts.ts';
 import { language } from '../languages/index.ts';
 import type { Spec } from '../spec.ts';
 import { retention } from './integrity.ts';
-import { leases } from './lease.ts';
-import { prepare } from './lock.ts';
+import { workspaceDirectory } from './lock.ts';
 import { repository, runner } from './repository.ts';
 import { compose, differences, entries, entry, snapshot, type Delta, type Entry, type Tree } from './trees.ts';
 
@@ -18,7 +19,7 @@ export function blobId(format: Git['format'], data: string | Buffer): string {
 }
 
 type Adoption = { commit: string } | { patch: string } | { diff: string };
-export interface Git {
+export interface Git extends AsyncDisposable {
   format: 'sha1' | 'sha256';
   initial(): Promise<Revision>;
   pin(rev: Revision): Promise<void>;
@@ -44,7 +45,6 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   const pack = language(spec, spec.target.language);
   const run = runner(spec);
   const text = async (...args: string[]) => (await run(args)).toString().trimEnd();
-  const directory = await prepare(spec);
   const prefix = `refs/aamf/runs/${id.parse(runId)}/pins/`;
   await mkdir(spec.target.outputPath, { recursive: true });
   const { common, exists } = await repository(spec);
@@ -70,15 +70,10 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   if (format !== 'sha1' && format !== 'sha256') throw new Error(`Unsupported Git format: ${format}`);
   if (await text('rev-parse', '--is-shallow-repository') !== 'false') throw new Error('Shallow target Git repository');
   const { oid, verify, ...refs } = retention(run, prefix, format);
-  const pool = leases(spec, runId, run, format);
-  async function disposable<T>(fn: (cwd: string) => Promise<T>) {
-    const cwd = await mkdtemp(join(directory, 'git-'));
-    try {
-      return await fn(cwd);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
-  }
+  const pool = await PrivateWorktreePool.open({
+    gitDir: common, stateDir: join(workspaceDirectory(spec), id.parse(runId)), checkoutStrategy: 'auto',
+  });
+  const preimages = new Map<string, { base: Revision; files: Tree; lease: PrivateWorktree }>();
   async function commit(tree: string, message: string, parent?: Revision): Promise<Revision> {
     if (parent?.tree === tree) return parent;
     const args = ['commit-tree', oid(tree), ...(parent ? ['-p', oid(parent.commit)] : [])];
@@ -86,13 +81,16 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
     return { commit: oid(hash.toString().trim()), tree };
   }
   async function save(files: Tree, parent: Revision, message: string) {
-    return disposable(async cwd => {
-      const index = join(cwd, 'index');
+    const root = await mkdtemp(join(tmpdir(), 'aamf-index-'));
+    try {
+      const index = join(root, 'index');
       const data = [...files].map(([name, value]) => `${value}\t${name}\0`).join('');
       await run(['update-index', '-z', '--index-info'], data, index);
       const tree = await run(['write-tree'], undefined, index);
       return commit(tree.toString().trim(), message, parent);
-    });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
   async function load(rev: Revision) {
     await verify(rev);
@@ -100,10 +98,22 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   }
   async function checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>) {
     const files = await load(rev);
-    return disposable(root => pool.checkout(root, rev, files, fn));
+    return pool.checkout(rev, async lease => {
+      preimages.set(lease.path, { base: { ...rev }, files, lease });
+      try {
+        return await fn(lease.path);
+      } finally {
+        preimages.delete(lease.path);
+      }
+    });
   }
   async function capture(cwd: string, parent: Revision, scope: readonly string[], message: string) {
-    const base = await pool.validate(cwd, parent);
+    const subject = preimages.get(cwd);
+    if (!subject || subject.base.commit !== parent.commit || subject.base.tree !== parent.tree) {
+      throw new Error('Workspace does not belong to the requested base revision');
+    }
+    await subject.lease.validate();
+    const base = subject.files;
     const files = await snapshot(run, cwd, base, { scope, pack });
     return files === base ? parent : save(files, parent, message);
   }
@@ -116,6 +126,7 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   }
   const revision = async (hash: string) => ({ commit: oid(hash), tree: oid(await text('rev-parse', `${hash}^{tree}`)) });
   return {
+    [Symbol.asyncDispose]: () => pool.dispose(),
     format, ...refs, checkout, snapshot: capture, diff,
     async initial() {
       let head: string;

@@ -1,0 +1,179 @@
+import { expect, it } from 'vitest';
+import { validatePlan } from '../../src/knowledge/index.ts';
+import { validate, type Evidence } from '../../src/knowledge/plan.ts';
+import { config, plan, source } from '../helpers/knowledge.ts';
+
+it('rejects production or build paths disguised as finalization assignments before freezing a plan', () => {
+  const input = plan();
+  input.finalization.documentation = ['go.mod'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/documentation target/);
+  input.finalization.documentation = ['README.md'];
+  input.finalization.tests = ['server.go'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/test file/);
+  input.finalization.tests = ['dist/server.test.js'];
+  const spec = config();
+  spec.target.language = 'javascript';
+  expect(() => validatePlan(spec, source, input)).toThrow(/build outputs/);
+});
+
+it('validates source coverage and obligation assignments', () => {
+  const input = plan();
+  const task = input.units[0].tasks[1];
+  task.sources = ['not-indexed.ts'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/unknown.*source/i);
+  task.sources = ['lib/a.ts'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/duplicate source/i);
+  task.sources = ['b.ts'];
+  expect(() => validatePlan(config(), { ...source, files: [...source.files, 'more.ts'] }, input)).toThrow(/uncovered.*more.ts/i);
+  task.obligations = [];
+  expect(() => validatePlan(config(), source, input)).toThrow(/unassigned.*compute/i);
+  task.obligations = ['missing'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/unknown obligation/i);
+  input.obligations.push({ id: 'compute', description: 'ambiguous' });
+  expect(() => validatePlan(config(), source, input)).toThrow(/duplicate obligation/i);
+});
+
+it('rejects ambiguous IDs, cycles, and missing dependencies at both DAG levels', () => {
+  const input = plan();
+  const unit = input.units[0];
+  const [a, b] = unit.tasks;
+  a.id = unit.id;
+  expect(() => validatePlan(config(), source, input)).toThrow(/duplicate/i);
+  a.id = 'a';
+  a.dependsOn = ['unknown'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/unknown/);
+  a.dependsOn = ['b'];
+  b.dependsOn = ['a'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/cycle/);
+  unit.dependsOn = ['another'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/unknown.*another/);
+  unit.dependsOn = [unit.id];
+  expect(() => validatePlan(config(), source, input)).toThrow(/cycle/);
+});
+
+it('keeps unit roots disjoint and task dependency IDs local to the unit', () => {
+  const input = plan();
+  const unit = input.units[0];
+  const task = unit.tasks.pop()!;
+  const other = { ...unit, id: 'api', root: 'pkg/api', tasks: [task], dependsOn: [unit.id] };
+  input.units.push(other);
+  expect(() => validatePlan(config(), source, input)).toThrow(/overlapping unit/i);
+  other.root = 'api';
+  task.paths = ['api/b.go'];
+  task.dependsOn = ['a'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/unknown/);
+  task.dependsOn = [];
+  expect(validatePlan(config(), source, input)).toEqual(input);
+});
+
+it('requires scoped writes and dependency-ordered conflicts in serial and wide DAGs', () => {
+  const input = plan();
+  const unit = input.units[0];
+  const [a, b] = unit.tasks;
+  b.paths = ['pkg-other/b.go'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/outside/);
+  b.paths = ['pkg/a/b.go'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/conflict/i);
+  a.dependsOn = ['b'];
+  expect(validatePlan(config(), source, input)).toEqual(input);
+  unit.mode = 'wide';
+  unit.spine = ['pkg/main.go'];
+  expect(validatePlan(config(), source, input)).toEqual(input);
+  a.dependsOn = [];
+  expect(() => validatePlan(config(), source, input)).toThrow(/conflict/i);
+  b.paths = ['pkg/main.go'];
+  expect(() => validatePlan(config(), source, input)).toThrow(/spine/);
+  b.paths = ['pkg/b.go'];
+  unit.wiring = { 'pkg/b.go': 'package pkg' };
+  expect(() => validatePlan(config(), source, input)).toThrow(/wiring/i);
+  unit.wiring = { 'pkg/main.go': 'package pkg' };
+  expect(validatePlan(config(), source, input)).toEqual(input);
+});
+
+function evidence(a: number, b: number): Evidence {
+  return {
+    lines: new Map([['lib/a.ts', a], ['b.ts', b]]),
+    declarations: new Map([['lib/a.ts', [1, 3, 5]], ['b.ts', [1]]]),
+    edges: [{ kind: 'call', from: 'lib/a.ts', to: 'b.ts', name: 'bar', line: 2 }],
+  };
+}
+
+it('maps exact split ranges, gives distinct leaves disjoint targets and waits for all parts downstream', () => {
+  const spec = config();
+  spec.pipeline.wideUnit = { minEstimatedLines: 1, minParallelWidth: 2 };
+  const input = plan();
+  const [a, b] = input.units[0].tasks;
+  b.dependsOn = [a.id];
+  a.paths = ['pkg/a'];
+  input.submoduleSplits = { 'lib/a.ts': [
+    { start: 3, end: 4, targetPath: 'pkg/a/right.go' },
+    { start: 1, end: 2, targetPath: 'pkg/a/left.go' },
+  ] };
+  const facts = evidence(4, 1);
+  const frozen = validate(spec, source, input, facts);
+  const [unit] = frozen.units;
+  expect(unit.mode).toBe('serial');
+  expect(unit.tasks.map(task => [task.id, task.paths, task.ranges, task.dependsOn])).toEqual([
+    ['a.part-1', ['pkg/a/left.go'], [{ path: 'lib/a.ts', start: 1, end: 2 }], []],
+    ['a', ['pkg/a/right.go'], [{ path: 'lib/a.ts', start: 3, end: 4 }], []],
+    ['b', ['pkg/b.go'], [{ path: 'b.ts', start: 1, end: 1 }], ['a.part-1', 'a']],
+  ]);
+  expect(validate(spec, source, frozen, facts)).toEqual(frozen);
+  b.dependsOn = [];
+  expect(validate(spec, source, input, facts).units[0].mode).toBe('wide');
+  const [right, left] = input.submoduleSplits['lib/a.ts'];
+  right.start = 2;
+  expect(() => validate(spec, source, input, facts)).toThrow(/overlap/);
+  right.start = 4;
+  expect(() => validate(spec, source, input, facts)).toThrow(/gap/i);
+  right.start = 3;
+  right.targetPath = left.targetPath;
+  expect(() => validate(spec, source, input, facts)).toThrow(/split targets/);
+  right.targetPath = 'pkg/not-owned';
+  expect(() => validate(spec, source, input, facts)).toThrow(/outside task/);
+});
+
+it('splits at indexed declaration boundaries and coalesces only independent small serial leaves', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 3;
+  const input = plan();
+  const result = validate(spec, source, input, evidence(6, 1));
+  expect(result.units[0].tasks.slice(0, 3).map(t => [t.estimatedLines, t.ranges, t.dependsOn])).toEqual([
+    [2, [{ path: 'lib/a.ts', start: 1, end: 2 }], []],
+    [2, [{ path: 'lib/a.ts', start: 3, end: 4 }], ['a.part-1']],
+    [2, [{ path: 'lib/a.ts', start: 5, end: 6 }], ['a.part-2']],
+  ]);
+  const combined = validate(spec, source, input, evidence(1, 1));
+  expect(combined.units[0].tasks).toHaveLength(1);
+  expect(combined.units[0].tasks[0]).toMatchObject({ sources: [...source.files], obligations: ['compute'], estimatedLines: 2 });
+  expect(validate(spec, source, combined, evidence(1, 1))).toEqual(combined);
+  spec.pipeline.coalesceSmallTasks = false;
+  expect(validate(spec, source, input, evidence(1, 1)).units[0].tasks).toHaveLength(2);
+  input.fileMappings = { 'lib/a.ts': 'pkg/b.go' };
+  expect(() => validate(spec, source, input, evidence(1, 1))).toThrow(/outside task/);
+});
+
+it('requires direct cross-unit edges, a witnessed cycle exception and executable public contracts', () => {
+  const spec = config();
+  const input = plan();
+  const unit = input.units[0];
+  const task = unit.tasks.pop()!;
+  task.paths = ['api/b.go'];
+  input.units.push({ ...unit, id: 'api', root: 'api', publicBoundary: true, tasks: [task] });
+  const facts = evidence(1, 1);
+  expect(() => validate(spec, source, input, facts)).toThrow(/unitBoundaryCheck/);
+  spec.target.commands.unitBoundaryCheck = 'verify-api';
+  expect(() => validate(spec, source, input, facts)).toThrow(/missing dependency/);
+  unit.dependsOn = ['api'];
+  facts.edges.push({ kind: 'type', from: 'b.ts', to: 'lib/a.ts', name: 'Model', line: 1 });
+  expect(() => validate(spec, source, input, facts)).toThrow(/inverted dependency/);
+  input.cycleBreaks = [{ from: 'api', to: 'pkg', obligation: 'missing' }];
+  expect(() => validate(spec, source, input, facts)).toThrow(/cycle obligation/);
+  input.cycleBreaks[0].obligation = 'compute';
+  spec.policy.nonFunctionalRequirements = ['p95 < 5 ms'];
+  facts.edges.push({ kind: 'call', from: 'b.ts', to: null, name: 'unknown', line: 1 });
+  const frozen = validate(spec, source, input, facts);
+  expect(frozen.units[1].tasks[0].obligations).toEqual(['compute', 'contract-api', 'nfr-1', 'seams-api']);
+  expect(frozen.units[0].tasks[0].obligations).toEqual(['nfr-1', 'contract-pkg']);
+  expect(frozen.cycleBreaks).toEqual(input.cycleBreaks);
+});

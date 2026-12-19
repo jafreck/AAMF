@@ -124,13 +124,13 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
   return groups;
 }
 
-async function gates(s: Services, change: Change, subject: Revision, scope: Verification['scope'],
+async function gates(s: Services, change: Change, subject: Revision, cwd: string, scope: Verification['scope'],
   signal: AbortSignal, unit?: Unit) {
   const binding = change.plan && (scope === 'workspace' || scope === 'cold') ? frozen(s.writer.db) : undefined;
   if (binding && binding.id !== change.plan) throw new Error('Verification plan changed');
-  const checks = await s.pool.run(change.priority ?? 0, () => s.git.checkout(subject, cwd =>
+  const checks = await s.pool.run(change.priority ?? 0, () =>
     s.verify({ scope, unit, units: binding?.plan.units, cwd, signal, stage: change.stage, sourceRoot: s.source.root, baseline: s.baseline,
-      tree: subject.tree, profile: verificationProfile(s.spec) })), signal);
+      tree: subject.tree, profile: verificationProfile(s.spec) }), signal);
   signal.throwIfAborted();
   if (!checks.length) throw new Error(`No ${scope} evidence`);
   return checks;
@@ -142,7 +142,7 @@ async function probe(s: Services, job: Attempt, change: Change, subject: Revisio
     object(db, subject);
     return repairs.startProbe(db, job.attempt, kind, subject, verificationProfile(s.spec));
   });
-  const checks = await gates(s, change, subject, 'workspace', signal);
+  const checks = await s.git.checkout(subject, cwd => gates(s, change, subject, cwd, 'workspace', signal));
   write(s.writer, db => repairs.endProbe(db, id, checks));
   return checks.filter(g => !g.passed);
 }
@@ -351,9 +351,9 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     if (reused) return { ...candidate, checks: reused };
   }
   const evidence: Gate[] = [];
-  async function check(name: string, scope: Verification['scope'], unit?: Unit) {
+  async function check(cwd: string, name: string, scope: Verification['scope'], unit?: Unit) {
     const execution = verifyStart(s.writer, job, name, pure, wired, s.writer.profile, unit?.id);
-    const checks = await gates(s, change, wired, scope, signal, unit);
+    const checks = await gates(s, change, wired, cwd, scope, signal, unit);
     const assessment = scope === 'unit' ? unitAssessment(s.spec, {
       scope, stage: job.stage, unit, baseline: s.baseline, tree: wired.tree, profile: s.writer.profile,
     }, checks).status : undefined;
@@ -378,11 +378,14 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     fail(s.writer, job, diagnostics(failed), findings);
     return false;
   }
-  if (!await check(kind, kind, change.unit)) return;
-  for (const unit of certify) {
-    if (!await check(`unit:${unit.id}`, 'unit', unit)) return;
-  }
-  return { ...candidate, checks: evidence };
+  // Each verification clones its own sandbox, so one pristine checkout serves every scope.
+  return s.git.checkout(wired, async cwd => {
+    if (!await check(cwd, kind, kind, change.unit)) return;
+    for (const unit of certify) {
+      if (!await check(cwd, `unit:${unit.id}`, 'unit', unit)) return;
+    }
+    return { ...candidate, checks: evidence };
+  });
 }
 
 function checkAudit(output: Result, files: string[], obligations: readonly string[], causes: Record<string, string[]>) {

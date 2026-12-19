@@ -42,22 +42,24 @@ export async function adopt(s: Services, action: Adoption | undefined, signal: A
     const job = begin(writer, { stage: 4, name: intent.name, stream: 'head', base, policy: 'workspace',
       plan: id, scope, dependencies: plan.units.map(unit => `unit:${unit.id}`) });
     recordCandidate(writer, job, intent, intent);
-    for (const kind of ['workspace', 'cold'] as const) {
-      signal.throwIfAborted();
-      const check = verifyStart(writer, job, kind, intent, intent);
-      const gates = await git.checkout(intent, cwd => s.pool.run(0, () => s.verify({
-        cwd, sourceRoot: s.source.root, baseline: s.baseline, stage: 4, signal, scope: kind,
-        tree: intent.tree, profile: writer.profile, units: plan.units,
-      }), signal));
-      signal.throwIfAborted();
-      verifyEnd(writer, check, gates);
-      const failed = gates.find(gate => !gate.passed);
-      if (failed || !gates.length) {
-        const error = `Adoption failed ${kind}: ${failed ? `${failed.name}: ${failed.diagnostics}` : 'missing gates'}`;
-        fail(writer, job, error);
-        throw new Error(error);
+    await git.checkout(intent, async cwd => {
+      for (const kind of ['workspace', 'cold'] as const) {
+        signal.throwIfAborted();
+        const check = verifyStart(writer, job, kind, intent, intent);
+        const gates = await s.pool.run(0, () => s.verify({
+          cwd, sourceRoot: s.source.root, baseline: s.baseline, stage: 4, signal, scope: kind,
+          tree: intent.tree, profile: writer.profile, units: plan.units,
+        }), signal);
+        signal.throwIfAborted();
+        verifyEnd(writer, check, gates);
+        const failed = gates.find(gate => !gate.passed);
+        if (failed || !gates.length) {
+          const error = `Adoption failed ${kind}: ${failed ? `${failed.name}: ${failed.diagnostics}` : 'missing gates'}`;
+          fail(writer, job, error);
+          throw new Error(error);
+        }
       }
-    }
+    });
     return accept(writer, job, { disposition: 'publish', boundary: 'adopted' });
   } catch (error) {
     signal.throwIfAborted();

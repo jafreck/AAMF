@@ -19,6 +19,7 @@ AAMF is an agent orchestration framework for large-scale language migrations, su
 **Delivery is explicit:** AAMF retains accepted revisions in Git but does not check out a result on your branch. Use `export` to publish a selected revision to a branch you choose.
 
 See the [flow guide](docs/flow.md) for the migration stages and the [verification guide](verification.md) for evidence requirements.
+For development, see [test commands and coverage](docs/configuration.md#tests-and-coverage).
 
 ## Demo
 
