@@ -156,8 +156,7 @@ export const schema = z.strictObject({
   agents: agents.prefault({}),
   pipeline: z.strictObject({
     stateDir: text.default('.aamf'), confinement: z.strictObject({ enabled: z.boolean().default(true) }).prefault({}),
-    maxLinesPerTask: positive.default(1500), assignedSourceInlineBytes: positive.default(12_288),
-    assignedSourceChunkLines: positive.default(300), coalesceSmallTasks: z.boolean().default(true),
+    maxLinesPerTask: positive.default(1500), coalesceSmallTasks: z.boolean().default(true),
     wideUnit: z.strictObject({
       minParallelWidth: positive.default(3), minEstimatedLines: positive.default(10_000),
     }).prefault({}),

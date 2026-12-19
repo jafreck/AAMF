@@ -5,11 +5,12 @@ import {
   buildCodebaseSummary, getFileByPath, IndexBuilder, listResolvedEdges, listSymbols, listTypeRefs,
   openReadOnly, resolveEffectiveScipSettings, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
-import { path, sourceRange, type Plan, type Source, type SourceRange } from '../contracts.ts';
+import { path, type Plan, type Source } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
 import { validate, type Evidence } from './plan.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
+import { assignedSnippets } from './snippets.ts';
 
 interface Snapshot extends Evidence {
   manifest: string;
@@ -158,8 +159,6 @@ function references(db: ReturnType<typeof openReadOnly>, rootDir: string, row: F
   return { symbols, calls, types };
 }
 
-type Signatures = Map<string, Map<string, Set<string>>>;
-
 function dependencyOverview(edges: Evidence['edges']) {
   const seams = Map.groupBy(edges.filter(edge => edge.to), edge => edge.from);
   const unresolved = Map.groupBy(edges.filter(edge => !edge.to), edge => edge.from);
@@ -167,35 +166,6 @@ function dependencyOverview(edges: Evidence['edges']) {
     seams: [...seams].map(([file, refs]) => [file, [...new Set(refs.flatMap(edge => edge.to ? [edge.to] : []))].sort()]),
     unresolved: [...unresolved].map(([file, refs]) => [file, refs.length]),
   };
-}
-
-function upstreamSignatures(signatures: Signatures, file: string, edges: Omit<Evidence['edges'][number], 'from'>[],
-  inScope: (line: number) => boolean) {
-  const selected = new Set<Set<string>>();
-  const upstream: [string, string, string][] = [];
-  for (const edge of edges) {
-    if (!edge.to || edge.to === file || !inScope(edge.line)) continue;
-    const matches = signatures.get(edge.to)?.get(edge.name);
-    if (!matches || selected.has(matches)) continue;
-    selected.add(matches);
-    for (const signature of matches) upstream.push([edge.to, edge.name, signature]);
-  }
-  return upstream.length ? upstream : undefined;
-}
-
-function chunks(ranges: readonly SourceRange[], size: number) {
-  const result: SourceRange[] = [];
-  for (const range of ranges) {
-    for (let start = range.start; start <= range.end; start += size) {
-      result.push({ path: range.path, start, end: Math.min(range.end, start + size - 1) });
-    }
-  }
-  return result;
-}
-
-function slice(text: string, ranges: readonly SourceRange[]) {
-  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  return ranges.map(({ start, end }) => lines.slice(start - 1, end).join('')).join('');
 }
 
 export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Source> {
@@ -237,21 +207,15 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     }
     const db = openReadOnly(dbPath);
     database = db;
-    const rows = new Map<string, FileRow>();
     const declarations: Evidence['declarations'] = new Map();
     const edges: Evidence['edges'] = [];
-    const signatures: Signatures = new Map();
     const structure = createHash('sha256');
     for (const file of files) {
       const row = getFileByPath(db, join(rootDir, file));
       if (!row || row.last_hash !== digests.get(file)) throw new Error(`Lore snapshot mismatch: ${file}`);
-      rows.set(file, row);
       const { symbols, calls, types } = references(db, rootDir, row);
       if (!symbols.length) throw new Error(`Missing SCIP declarations: ${file}`);
       declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => s.start_line));
-      const byName = Map.groupBy(symbols, symbol => symbol.name);
-      signatures.set(file, new Map([...byName].map(([name, declarations]) =>
-        [name, new Set(declarations.flatMap(symbol => symbol.signature ? [symbol.signature] : []))])));
       structure.update(JSON.stringify([file, symbols.map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]), calls, types]));
       for (const edge of [...calls, ...types]) {
         if (edge.to !== file) edges.push({ from: file, ...edge });
@@ -281,42 +245,10 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       root, files: Object.freeze(files), fingerprint: digest(manifest), overview,
       async context(requested, ranges) {
         if (!database) throw new Error('Source snapshot released');
-        let budget = spec.pipeline.assignedSourceInlineBytes;
-        const context = [];
-        const paths = new Set(requested);
-        for (const range of ranges ?? []) {
-          sourceRange.parse(range);
-          if (!paths.has(range.path) || range.end > (lines.get(range.path) ?? 0)) {
-            throw new Error(`Range outside assigned source: ${range.path}`);
-          }
-        }
-        for (const file of paths) {
+        return assignedSnippets(requested, ranges, lines, async file => {
           signal.throwIfAborted();
-          const row = rows.get(file);
-          if (!row) throw new Error(`Unknown indexed source: ${file}`);
-          const assigned = ranges?.filter(r => r.path === file) ?? [];
-          if (ranges?.length && !assigned.length) throw new Error(`Missing assigned range: ${file}`);
-          if (!assigned.length) assigned.push({ path: file, start: 1, end: lines.get(file)! });
-          const inScope = (line: number) => assigned.some(r => r.start <= line && line <= r.end);
-          const { symbols, calls, types } = references(db, rootDir, row);
-          const facts = {
-            file, lines: lines.get(file), ranges: assigned,
-            symbols: symbols.filter(s => inScope(s.start_line)).map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]),
-            calls: calls.filter(e => inScope(e.line)).map(e => [e.caller, e.name, e.to]),
-            types: types.filter(e => inScope(e.line)).map(e => [e.name, e.to]),
-            upstream: upstreamSignatures(signatures, file, [...calls, ...types], inScope),
-          };
-          const text = slice((await readBoundFile(snapshot, file, signal)).bytes.toString('utf8'), assigned);
-          const bytes = Buffer.byteLength(text);
-          if (bytes <= budget) {
-            budget -= bytes;
-            context.push({ ...facts, text });
-          } else {
-            const size = spec.pipeline.assignedSourceChunkLines;
-            context.push({ ...facts, readInChunksOfLines: size, chunks: chunks(assigned, size) });
-          }
-        }
-        return JSON.stringify(context);
+          return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
+        });
       },
     };
     snapshots.set(snapshot, { lines, declarations, edges, release, digests, manifest, executable: new Set(executable) });
