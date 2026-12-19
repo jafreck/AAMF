@@ -88,12 +88,18 @@ switch (assignment.role) {
         test:{path:'example.test.js',name:'fractions'}}];
     }
     break;
-  case 'resolver':
-    if (assignment.scope.join() !== 'src/index.js' || !assignment.evidence.includes('ERR_ASSERTION') ||
-        !assignment.evidence.includes('fractions')) throw Error('missing independent evidence');
+  case 'resolver': {
+    const { observations, protectedPaths } = JSON.parse(assignment.evidence);
+    const [observation] = observations;
+    if (assignment.scope.join() !== 'src/index.js' || protectedPaths.join() !== 'example.test.js' ||
+        observations.length !== 1 || observation.gate !== 'workspace-test' || observation.exitCode !== 1 ||
+        observation.subject !== assignment.target || !/^[a-f0-9]{64}$/.test(observation.log) ||
+        observation.tests.length !== 1 || observation.tests[0].path !== 'example.test.js' ||
+        observation.tests[0].name !== 'fractions') throw Error('missing independent evidence');
     writeFileSync('src/index.js', 'export function double(n) { return n * 2; }');
     answer.outputFiles = ['src/index.js'];
     break;
+  }
   case 'doc-writer':
     writeFileSync('README.md','double(4) returns 8');
     answer.outputFiles = ['README.md'];
