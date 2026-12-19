@@ -75,6 +75,15 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
     show: repository(spec).show };
 }
 
+it('limits implementation context to the assigned task even when the unit has dependencies', async () => {
+  const f = await fixture([unit('library'), unit('consumer', ['library'])]);
+  await f.execute('run', 'unit:consumer');
+  const request = f.calls.find(a => a.role === 'implementer' && a.scope.includes('consumer/module'));
+  expect(request?.context).toBe('make-consumer.ts');
+  expect(request?.instructions).toContain('consumer API');
+  expect(request?.instructions).not.toContain('library API');
+});
+
 it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
   const f = await fixture([unit('lib'), unit('unrelated')]);
   f.intercept.writer = async a => {

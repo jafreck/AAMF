@@ -35,7 +35,6 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
   const selected = new Set(tasks);
   const owners = plan.units.filter(unit => unit.tasks.some(task => selected.has(task)) ||
     selection.paths?.some(path => overlap(unit.root, path)));
-  const upstream = plan.units.filter(unit => !owners.includes(unit) && owners.some(owner => owner.dependsOn.includes(unit.id)));
   const sources = [...new Set(tasks.flatMap(task => task.sources))];
   const ranges = tasks.flatMap(task => task.ranges ?? []);
   const obligations = new Set(selection.obligations ?? tasks.flatMap(task => task.obligations));
@@ -52,7 +51,6 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
     sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations],
     instructions: JSON.stringify({
       ...selection.details, mappings, contracts: owners.map(unitContract),
-      upstream: upstream.length ? upstream.map(unitContract) : undefined,
       requirements: plan.obligations.filter(item => obligations.has(item.id)),
     }),
   };
