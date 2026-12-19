@@ -72,11 +72,10 @@ switch (assignment.role) {
       answer.confirmed = assignment.findings.map(f => f.id);
       answer.citations.push(...answer.confirmed.map(id => ({id,path:'src/index.js',line:1,reason:'Checked causal edit'})));
     }
-    if (assignment.job === 'audit' && assignment.scope.length === 2) {
+    if (!inject && assignment.job === 'audit' && assignment.scope.length === 2) {
       if (correction) {
-        if (!correction.error.includes(inject ? 'Citation outside' : 'checked files')) throw Error('missing feedback');
-      } else if (inject) answer.citations[0].endLine = 999999;
-      else answer.checkedFiles = ['src/index.js'];
+        if (!correction.error.includes('checked files')) throw Error('missing feedback');
+      } else answer.checkedFiles = ['src/index.js'];
     }
     break;
   }
@@ -119,7 +118,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     expect(calls.every(c => c.cacheRead === 7 && c.cacheWrite === 1 && c.backend === 'claude-code' &&
       c.prefix && c.shared && c.model && c.job && c.attempt === (c.role === 'resolver' || c.job === 'confirmation' ? 2 : 1))).toBe(true);
     expect(new Set(calls.map(call => call.shared)).size).toBe(1);
-    expect(calls.filter(c => c.retry === 'schema')).toHaveLength(inject ? 2 : 1);
+    expect(calls.filter(c => c.retry === 'schema')).toHaveLength(1);
     expect(calls.filter(c => c.role === 'resolver')).toHaveLength(inject ? 1 : 0);
     expect(calls.filter(c => c.job === 'confirmation')).toHaveLength(inject ? 1 : 0);
     await deliver(spec, 'head', 'refs/heads/delivery');

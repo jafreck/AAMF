@@ -110,7 +110,7 @@ it('rejects duplicate files from an injected dispatcher before persistence', asy
   expect(required(db)).toEqual(change.base);
 });
 
-it('rejects a noncausal citation and resumes with a fresh convergence allowance, not another edit', async () => {
+it('rejects a noncausal path but accepts a causal citation with a line beyond EOF on retry', async () => {
   const { s, change, db, signal } = await fixture();
   change.findings = [gap('a', 'a'), gap('b', 'b')];
   const bad: Dispatch = async (a, env, accounting) => {
@@ -123,7 +123,9 @@ it('rejects a noncausal citation and resumes with a fresh convergence allowance,
   await expect(decide(s, change, 1, signal)).rejects.toThrow(/round limit/);
   const retry: Dispatch = async (a, env, accounting) => {
     expect(a.previous?.error).toBe('Missing causal citation');
-    return dispatch(a, env, accounting);
+    const answer = await dispatch(a, env, accounting);
+    for (const citation of answer.citations ?? []) citation.line = 999;
+    return answer;
   };
   await decide({ ...s, dispatch: checked(retry), writer: claim(db, s.spec) }, change, 1, signal);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(2);

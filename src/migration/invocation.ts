@@ -5,11 +5,9 @@ import { immutable, type Spec } from '../spec.ts';
 import { assign, assignmentBinding, packageStart, retryFeedback, type Attempt } from '../state/facts.ts';
 import type { Writer } from '../state/schema.ts';
 import { recordRequest } from '../state/unit-work.ts';
-import type { Git } from '../workspace/index.ts';
 import { selectBrief, type Brief } from './brief.ts';
 
 export interface InvocationServices {
-  readonly git: Git;
   readonly writer: Writer;
   readonly spec: Spec;
   readonly dispatch: CheckedDispatch;
@@ -28,26 +26,6 @@ interface Invocation {
   scope: readonly string[];
   findings?: readonly Issue[];
   validate?: (output: Result) => void;
-}
-
-function textLines(bytes: Buffer) {
-  if (!bytes.length || bytes.includes(0)) return 0;
-  let lines = bytes.at(-1) === 10 ? 0 : 1;
-  for (const byte of bytes) if (byte === 10) lines++;
-  return lines;
-}
-
-async function validateCitationRanges(git: Git, target: Revision, output: Result) {
-  const ranges = output.citations?.flatMap(({ path, line, endLine }) =>
-    line === undefined ? [] : [{ path, end: endLine ?? line }]);
-  if (!ranges?.length) return;
-  const entries = await git.entries(target);
-  for (const [path, citations] of Map.groupBy(ranges, item => item.path)) {
-    const entry = entries.get(path);
-    const lines = entry ? textLines(await git.readBlob(entry.blob)) : 0;
-    const invalid = citations.find(item => item.end > lines);
-    if (invalid) throw new ResponseCorrection(`Citation outside audited file ${path}: line ${invalid.end}, ${lines} text lines`);
-  }
 }
 
 async function buildAssignment(s: InvocationServices, request: Invocation): Promise<Assignment> {
@@ -79,7 +57,6 @@ export async function invoke(s: InvocationServices, request: Invocation) {
     if (output.apiChangeRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed')) {
       throw new ResponseCorrection('API evolution requires a failed unit implementation');
     }
-    await validateCitationRanges(s.git, target, output);
   }
 
   const environment = { cwd, sourceRoot: s.source.root, signal, validateResponse };

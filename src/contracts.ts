@@ -74,8 +74,7 @@ export interface RoleInputs {
   source: 'overview' | 'assigned' | 'repair' | 'test-owners' | 'verified-examples';
   evidence?: 'workspace' | 'repair' | 'causal' | 'parity';
 }
-export const citation = z.strictObject({ id, path, line: line.optional(), endLine: line.optional(), reason: z.string().trim().min(1) })
-  .refine(c => !c.endLine || !!c.line && c.endLine >= c.line, 'A range requires line <= endLine');
+export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
 export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
 export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
 export const result = z.strictObject({

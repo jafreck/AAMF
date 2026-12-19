@@ -19,6 +19,7 @@ import { requirements } from './policy.ts';
 import * as repairs from './repair-state.ts';
 
 export interface Services extends InvocationServices {
+  readonly git: Git;
   readonly verify: Verify;
   readonly baseline?: string;
 }
