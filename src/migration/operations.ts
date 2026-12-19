@@ -4,6 +4,7 @@ import { exactMembers, inScope, issue, ResponseCorrection, type Attribution, typ
 import { overlap } from '../knowledge/plan.ts';
 import { isTestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/scaffold.ts';
+import { confirmationFindings } from '../policy/confirmation.ts';
 import { verificationProfile } from '../spec.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
@@ -478,7 +479,7 @@ async function auditFiles(git: Git, change: Change, pure: Revision, causal: Caus
 }
 
 async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit[],
-  remaining: ReturnType<typeof pending>, causalPaths: Record<string, string[]>) {
+  remaining: ReturnType<typeof pending>) {
   const findingIds = new Map(remaining.map(({ key, finding }) => [key, finding.id]));
   const deltas = causal.map(({ key, base, path, before, after }) => ({
     finding: findingIds.get(key), base: base.tree, path, before, after,
@@ -489,7 +490,7 @@ async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit
     if (!patch) throw new Error(`Missing causal patch from ${commit}`);
     patches.push(patch);
   }
-  return JSON.stringify({ causes: causalPaths, deltas, patches, observations: observations(remaining) });
+  return JSON.stringify({ deltas, patches, observations: observations(remaining) });
 }
 
 function reuseIndependentAudit(s: Services, change: Change, candidate: Verified, execution: number, files: Map<string, string | null>) {
@@ -513,9 +514,8 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
   const remaining = pending(s, job);
   if (!requirements(job.policy, remaining.length > 0)?.audit) return candidate;
   const causal = (await causes(s, job, job.attempt, pure)).sort((a, b) => a.key - b.key);
-  const causalPaths = Object.fromEntries(remaining.map(({ key, finding }) =>
-    [finding.id, causal.filter(c => c.key === key).map(c => c.path)]));
-  if (Object.values(causalPaths).some(list => !list.length)) {
+  const findings = confirmationFindings(remaining, causal);
+  if (findings.some(finding => !finding.paths.length)) {
     fail(s.writer, job, 'Missing causal diff for pending confirmation');
     return;
   }
@@ -531,22 +531,14 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
   write(s.writer, db => repairs.recordCoverage(db, execution, files));
   if (!remaining.length && reuseIndependentAudit(s, change, candidate, execution, files)) return candidate;
   const brief: Brief = remaining.length
-    ? { ...change, job: 'confirmation', evidence: { causal: await confirmationEvidence(s.git, pure, causal, remaining, causalPaths) } }
+    ? { ...change, job: 'confirmation', evidence: { causal: await confirmationEvidence(s.git, pure, causal, remaining) } }
     : { ...change, job: 'audit' };
   const started = performance.now();
   try {
     const { id, output } = await s.git.checkout(pure, async cwd => {
       const response = await invoke(s, {
         job, brief, role: 'auditor', target: pure, cwd, signal, scope: [...files.keys()].sort(),
-        findings: remaining.map(row => row.finding),
-        validate(verdict) {
-          if (verdict.status === 'failed' || verdict.findings.length) return;
-          for (const [id, changed] of Object.entries(causalPaths)) {
-            if (!verdict.citations?.some(cite => cite.id === id && changed.includes(cite.path))) {
-              throw new ResponseCorrection('Missing causal citation');
-            }
-          }
-        },
+        findings,
       });
       const after = await s.git.snapshot(cwd, pure, [], 'check read-only audit');
       if (after.tree !== pure.tree) throw new Error('Auditor modified subject');

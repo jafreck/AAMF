@@ -89,6 +89,22 @@ it('carries a rejected implementation question exactly once without treating it 
   expect(f.calls.filter(a => a.role === 'implementer')).toHaveLength(2);
 });
 
+it('shows a task re-auditor the repaired file, not the full local repair grant', async () => {
+  const f = await fixture([{ ...unit('lib'), tasks: [
+    { ...task('make-lib', 'lib/module'), paths: ['lib/module', 'lib/unused'] },
+  ] }]);
+  f.intercept.verify = async ({ scope, cwd }) => [{
+    name: scope, durationMs: 1, diagnostics: 'local check',
+    passed: scope !== 'task' || readFileSync(join(cwd, 'lib/module'), 'utf8') === 'fixed',
+  }];
+  f.intercept.writer = async a => a.role === 'resolver' ? 'fixed' : undefined;
+  await f.execute('run', 'unit:lib');
+  expect(f.calls.find(a => a.role === 'resolver')?.scope).toEqual(['lib/module', 'lib/unused']);
+  expect(f.calls.find(a => a.job === 'confirmation')).toMatchObject({
+    scope: ['lib/module'], findings: [{ id: 'finding-1', paths: ['lib/module'] }],
+  });
+});
+
 it('replays real recorded leaf assignments at width one after reversed parallel acceptance', async () => {
   const units = [{ ...unit('lib'), mode: 'wide', tasks: [
     { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }, task('light', 'lib/light'),
