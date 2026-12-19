@@ -1,0 +1,98 @@
+name: Rewrite qualification
+
+on:
+  pull_request:
+    paths: ['rewrite/**', '.github/workflows/rewrite.yml']
+  push:
+    branches: [main]
+    paths: ['rewrite/**', '.github/workflows/rewrite.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  standalone:
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: rewrite
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /rewrite/
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: rewrite/package-lock.json
+      - name: Install only the standalone package
+        run: |
+          test ! -e ../src
+          test ! -e ../package.json
+          npm ci
+          git diff --exit-code -- package-lock.json
+      - name: Verify native and indexing prerequisites
+        run: |
+          node --version
+          python3 --version
+          git --version
+          cc --version
+          cmake --version
+          ctest --version
+          sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+          node_modules/.bin/scip-typescript --version
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { DatabaseSync } from 'node:sqlite';
+          import { readFileSync } from 'node:fs';
+          import '@jafreck/lore';
+          for (const [name, version] of [['@cadre-dev/framework', '0.13.0'], ['@jafreck/lore', '0.8.1']]) {
+            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
+          }
+          new DatabaseSync(':memory:').close();
+          NODE
+      - run: npm run lint
+      - run: npm run build && node dist/index.js --help
+      - name: Qualify the distributable without the reference tree
+        run: npm run test:package
+      - name: Verify the packaged TypeScript-to-C migration and reject a bad export
+        run: npm run test:cross
+      - name: Run tests with compiled CLI comparisons
+        id: tests
+        env:
+          AAMF_COMPARE_COMPILED: '1'
+        run: npm test -- --reporter=default --reporter=json --outputFile.json=results.json
+      - name: Check positive and negative capability evidence
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: node tests/capabilities.ts results.json > capabilities.json
+      - name: Enforce release coverage thresholds
+        if: github.event_name == 'workflow_dispatch'
+        run: npm run test:coverage
+      - name: Retain evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rewrite-evidence
+          path: |
+            rewrite/results.json
+            rewrite/capabilities.json
+            rewrite/coverage/
+
+      # Only after independent qualification may the pin exist on the runner.
+      - uses: actions/checkout@v7
+        with:
+          ref: 8b54c5b506ba8f70510f0c1fbdb137022df4bdbc
+          path: reference
+          persist-credentials: false
+      - name: Build external comparison executable
+        working-directory: reference
+        run: npm ci && npm run build
+      - name: Compare compiled CLIs against independent expectations
+        env:
+          AAMF_COMPARE_COMPILED: '1'
+          AAMF_COMPARISON_BASE: ../reference
+        run: npm test -- tests/M0-comparison.test.ts

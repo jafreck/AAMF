@@ -1,10 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { access, chmod, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import type { Revision } from '../src/contracts.ts';
 import { schema, type Spec } from '../src/spec.ts';
-import { lock, openGit, type Git } from '../src/workspace/index.ts';
+import { blobId, lock, openGit, type Git } from '../src/workspace/index.ts';
 
 let root: string, target: string, spec: Spec, git: Git, empty: Revision;
 const cli = (...args: string[]) => execFileSync('git', ['-C', target, ...args], { encoding: 'utf8' }).trim();
@@ -57,8 +57,14 @@ test('concurrent materializations preserve raw bytes, executable modes and links
     await symlink('binary file', join(cwd, 'link'));
   });
   const locations = await Promise.all([1, 2].map(() => git.checkout(rev, async cwd => {
-    await expect(access(join(cwd, '.git'))).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(spawnSync('git', ['rev-parse', '--git-dir'], { cwd }).status).not.toBe(0);
+    const local = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+    expect(local('rev-parse', 'HEAD')).toBe(rev.commit);
+    expect(local('write-tree')).toBe(rev.tree);
+    expect(local('status', '--porcelain', '--ignored')).toBe('');
+    expect(local('rev-parse', '--git-common-dir')).toContain(spec.pipeline.stateDir);
+    expect(spawnSync('git', ['cat-file', '-t', empty.commit], { cwd }).status).not.toBe(0);
+    local('update-ref', 'refs/heads/private', rev.commit);
+    expect(spawnSync('git', ['-C', target, 'show-ref', '--verify', 'refs/heads/private']).status).not.toBe(0);
     expect(await readFile(join(cwd, 'binary file'))).toEqual(bytes);
     expect((await lstat(join(cwd, 'binary file'))).mode & 0o100).not.toBe(0);
     expect(await readlink(join(cwd, 'link'))).toBe('binary file');
@@ -89,11 +95,40 @@ test('checks every path including deletions, mode changes, ignored files and com
     const next = await git.snapshot(cwd, rev, ['.'], 'ok');
     expect(await git.changed(rev, next)).toEqual(['executable', 'outside', 'src.ignored', 'src/ok']);
     await symlink('../../target', join(cwd, 'src/link'));
-    await expect(git.snapshot(cwd, next, ['.'], 'escape')).rejects.toThrow(/escapes/);
+    await expect(git.snapshot(cwd, next, ['.'], 'escape')).rejects.toThrow(/base revision/);
+    await expect(git.snapshot(cwd, rev, ['.'], 'escape')).rejects.toThrow(/escapes/);
     await rm(join(cwd, 'src/link'));
     await mkdir(join(cwd, 'src/.git'));
-    await expect(git.snapshot(cwd, next, ['.'], 'metadata')).rejects.toThrow();
+    await expect(git.snapshot(cwd, rev, ['.'], 'metadata')).rejects.toThrow();
   });
+});
+
+test('rejects pack build products in authorized edits, adoption and composition without stripping tracked files', async () => {
+  const commit = () => cli('-c', 'user.name=test', '-c', 'user.email=test@local',
+    '-c', 'commit.gpgsign=false', 'commit', '-m', 'operator');
+  await writeFile(join(target, '.gitignore'), 'target/\n');
+  await mkdir(join(target, 'pkg/target'), { recursive: true });
+  await writeFile(join(target, 'pkg/target/tracked'), 'preserved');
+  cli('add', '-f', '.gitignore', 'pkg/target/tracked');
+  commit();
+  const base = await git.initial();
+  const edited = await git.checkout(base, async cwd => {
+    await writeFile(join(cwd, 'pkg/lib.rs'), 'pub fn run() {}');
+    const output = join(cwd, 'pkg/target/compiled');
+    await writeFile(output, 'build output');
+    await expect(git.snapshot(cwd, base, ['pkg'], 'edit')).rejects.toThrow(/build artifact: pkg\/target\/compiled/);
+    await rm(output);
+    return git.snapshot(cwd, base, ['pkg'], 'edit');
+  });
+  expect(await git.changed(base, edited)).toEqual(['pkg/lib.rs']);
+  expect(cli('show', `${edited.commit}:pkg/target/tracked`)).toBe('preserved');
+  await mkdir(join(target, 'pkg/target/.cache'));
+  await writeFile(join(target, 'pkg/target/.cache/output'), 'ignored');
+  cli('add', '-f', 'pkg/target/.cache/output');
+  commit();
+  const delta = await git.initial();
+  await expect(git.adopt(base, { commit: delta.commit }, ['.'])).rejects.toThrow(/build artifact/);
+  await expect(git.compose(base, delta, edited, 'replay')).rejects.toThrow(/build artifact/);
 });
 
 test('composes exact preimages, rejecting same-file changes and directory/file collisions', async () => {
@@ -106,7 +141,7 @@ test('composes exact preimages, rejecting same-file changes and directory/file c
   expect(await git.changed(onto, result)).toEqual(['a']);
   const conflict = await edit(base, cwd => writeFile(join(cwd, 'a'), 'one\nnew\n'));
   await expect(git.compose(base, delta, conflict, 'bad')).rejects.toThrow(/Preimage conflict/);
-  await expect(git.compose(base, delta, delta, 'bad')).rejects.toThrow(/Preimage conflict/);
+  await expect(git.compose(base, delta, delta, 'already present')).resolves.toEqual(delta);
   const directory = await edit(empty, async cwd => {
     await mkdir(join(cwd, 'a'));
     await writeFile(join(cwd, 'a/file'), 'keep');
@@ -124,19 +159,20 @@ test('validates named pins and trees, refusing moved refs and sweeping only this
   await other.pin(rev);
   await expect(git.pin({ commit: rev.tree, tree: rev.tree })).rejects.toThrow();
   await expect(git.check({ ...rev, tree: empty.tree })).rejects.toThrow(/tree/);
-  const ref = `refs/aamf/run/${rev.commit}`;
+  const ref = `refs/aamf/runs/run/pins/${rev.commit}`;
   cli('update-ref', ref, empty.commit);
   await expect(git.check(rev)).rejects.toThrow(/pin/);
   await expect(git.pin(rev)).rejects.toThrow();
   expect(cli('rev-parse', ref)).toBe(empty.commit);
   await git.sweep([empty.commit]);
+  expect(cli('rev-parse', ref)).toBe(empty.commit);
   await expect(git.check(rev)).rejects.toThrow(/pin/);
   await git.check(empty);
   await other.check(rev);
   const blob = cli('rev-parse', `${rev.commit}:a`);
   await rm(join(target, '.git/objects', blob.slice(0, 2), blob.slice(2)));
   await expect(other.check(rev)).rejects.toThrow();
-  cli('update-ref', '-d', `refs/aamf/run/${empty.commit}`);
+  cli('update-ref', '-d', `refs/aamf/runs/run/pins/${empty.commit}`);
   await expect(git.check(empty)).rejects.toThrow(/pin/);
 });
 
@@ -144,16 +180,131 @@ test('exports pinned revisions using compare-and-swap without touching active br
   const rev = await edit(empty, cwd => writeFile(join(cwd, 'a'), 'x'));
   const ref = 'refs/heads/result';
   await git.pin(empty);
+  const missing = await git.observeRef(ref);
   await git.exportRef(empty, ref);
+  expect(await git.observeRef(ref)).toBe(empty.commit);
   await expect(git.exportRef(rev, ref, empty.commit)).rejects.toThrow(/pin/);
   await git.pin(rev);
-  await expect(git.exportRef(rev, ref)).rejects.toThrow();
+  await expect(git.exportRef(rev, ref, missing)).rejects.toThrow(/compare-and-swap/);
   await expect(git.exportRef(rev, ref, rev.commit)).rejects.toThrow();
   expect(cli('rev-parse', ref)).toBe(empty.commit);
   await git.exportRef(rev, ref, empty.commit);
   expect(cli('rev-parse', ref)).toBe(rev.commit);
+  await git.exportRef(empty, ref);
+  expect(cli('rev-parse', ref)).toBe(empty.commit);
+  cli('symbolic-ref', 'refs/heads/alias', `refs/aamf/runs/run/pins/${empty.commit}`);
+  await expect(git.exportRef(rev, 'refs/heads/alias', empty.commit)).rejects.toThrow(/symbolic/);
+  await git.check(empty);
   await expect(git.exportRef(rev, 'refs/heads/main')).rejects.toThrow(/checked-out/);
   await expect(git.exportRef(rev, 'refs/aamf/run/fake')).rejects.toThrow(/Invalid export/);
+});
+
+test('isolates patch and commit adoption and describes binary changes, literal pathspecs and absence', async () => {
+  const base = await edit(empty, cwd => writeFile(join(cwd, 'gone'), 'old'));
+  const candidate = await edit(base, async cwd => {
+    await rm(join(cwd, 'gone'));
+    await writeFile(join(cwd, '[b]'), Buffer.from([0, 1, 2]), { mode: 0o755 });
+    await writeFile(join(cwd, 'b'), 'text\n');
+  });
+  const entries = await git.entries(candidate);
+  expect(entries.get('[b]')).toEqual({ mode: '100755', blob: cli('rev-parse', `${candidate.commit}:[b]`) });
+  expect(await git.readBlob(entries.get('[b]')!.blob)).toEqual(Buffer.from([0, 1, 2]));
+  await expect(git.readBlob(candidate.tree)).rejects.toThrow(/Not a Git blob/);
+  expect(await git.delta(base, candidate)).toEqual([
+    { path: '[b]', before: null, after: entries.get('[b]') },
+    { path: 'b', before: null, after: entries.get('b') },
+    { path: 'gone', before: (await git.entries(base)).get('gone'), after: null },
+  ]);
+  const binary = await git.diff(base, candidate, ['[b]']);
+  expect(binary).toContain('GIT binary patch');
+  expect(binary).not.toContain('+text');
+  const patch = join(root, 'change.patch');
+  await writeFile(patch, await git.diff(base, candidate));
+  await expect(git.adopt(base, { patch }, ['b'])).rejects.toThrow(/outside scope/);
+  await expect(git.adopt(base, { patch }, ['.'])).resolves.toMatchObject({ tree: candidate.tree });
+  cli('update-ref', 'refs/heads/operator', candidate.commit);
+  await expect(git.adopt(base, { commit: 'operator' }, ['.'])).resolves.toMatchObject({ tree: candidate.tree });
+  const partial = await git.adopt(base, { diff: binary }, ['[b]']);
+  expect(await git.changed(base, partial)).toEqual(['[b]']);
+  expect(cli('status', '--porcelain')).toBe('');
+});
+
+test('uses the repository hash format for raw text, blobs and retention even with checkout attributes', async () => {
+  await rm(target, { recursive: true });
+  execFileSync('git', ['init', '--quiet', '--object-format=sha256', '--template=', target]);
+  git = await openGit(spec, 'sha256');
+  const start = await git.initial();
+  const text = 'π\nraw\n';
+  const rev = await edit(start, async cwd => {
+    await writeFile(join(cwd, '.gitattributes'), '* text eol=crlf ident\n');
+    await writeFile(join(cwd, 'file'), text);
+  });
+  expect(git.format).toBe('sha256');
+  expect(blobId(git.format, text)).toEqual(cli('rev-parse', `${rev.commit}:file`));
+  await git.pin(rev);
+  await git.checkAll([rev]);
+  await git.checkout(rev, async cwd => expect(await readFile(join(cwd, 'file'), 'utf8')).toBe(text));
+});
+
+test('rejects mismatched trees, hard links to operator files and replaced lease metadata', async () => {
+  const rev = await edit(empty, cwd => writeFile(join(cwd, 'a'), '1'));
+  await expect(git.checkout({ ...empty, tree: rev.tree }, async () => {})).rejects.toThrow(/tree/);
+  const operator = join(target, 'operator');
+  await writeFile(operator, 'outside');
+  await expect(git.checkout(empty, async cwd => {
+    await link(operator, join(cwd, 'hard'));
+    await expect(git.snapshot(cwd, empty, ['.'], 'link')).rejects.toThrow(/hard link/);
+    await writeFile(join(cwd, '.git'), 'gitdir: missing\n');
+  })).rejects.toThrow(/lease metadata/);
+});
+
+test('keeps packed evidence and its ancestry through GC and validates all holders before sweeping', async () => {
+  const parent = await edit(empty, cwd => writeFile(join(cwd, 'a'), 'x'));
+  const evidence = await edit(parent, cwd => rm(join(cwd, 'a')));
+  const stale = await edit(empty, cwd => writeFile(join(cwd, 'b'), 'stale'));
+  await git.pin(evidence);
+  await git.pin(stale);
+  cli('gc', '--quiet', '--prune=now');
+  await git.checkAll([evidence]);
+  expect(cli('show', `${parent.commit}:a`)).toEqual('x');
+  const ref = `refs/aamf/runs/run/pins/${evidence.commit}`;
+  cli('update-ref', '-d', ref);
+  await expect(git.sweep([evidence.commit])).rejects.toThrow(/pin/);
+  await git.check(stale);
+  await git.pin(evidence);
+  await git.sweep([evidence.commit]);
+  await expect(git.check(stale)).rejects.toThrow(/pin/);
+  await git.check(evidence);
+});
+
+test('rejects a valid loose object under the wrong hash anywhere in retained history and refuses borrowed stores', async () => {
+  const base = await edit(empty, cwd => writeFile(join(cwd, 'value'), 'before'));
+  const head = await edit(base, cwd => writeFile(join(cwd, 'value'), 'edited'));
+  await git.pin(head);
+  const loose = (rev: Revision) => {
+    const hash = cli('rev-parse', `${rev.commit}:value`);
+    return join(target, '.git/objects', hash.slice(0, 2), hash.slice(2));
+  };
+  await rm(loose(base));
+  await copyFile(loose(head), loose(base));
+  await expect(git.checkAll([head])).rejects.toThrow(/corrupt/);
+  await writeFile(join(target, '.git/objects/info/alternates'), root);
+  await expect(openGit(spec, 'other')).rejects.toThrow(/self-contained/);
+});
+
+test('locks the repository common directory across linked worktrees and protects all active branches', async () => {
+  const other = structuredClone(spec);
+  other.pipeline.stateDir = join(root, 'other');
+  other.target.outputPath = join(root, 'linked');
+  cli('worktree', 'add', '--quiet', '-b', 'busy', other.target.outputPath, empty.commit);
+  const release = await lock(spec);
+  try {
+    await expect(lock(other)).rejects.toThrow(/locked/);
+    await expect(git.observeRef('refs/heads/busy')).rejects.toThrow(/checked-out/);
+    expect(await (await openGit(other, 'other')).initial()).toEqual(empty);
+  } finally {
+    await release();
+  }
 });
 
 test('excludes both run and canonical target aliases, releasing partial acquisitions', async () => {

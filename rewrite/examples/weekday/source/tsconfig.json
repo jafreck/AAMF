@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "module": "NodeNext", "strict": true, "noEmit": true },
+  "include": ["weekday.ts"]
+}

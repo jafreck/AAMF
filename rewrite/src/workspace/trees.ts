@@ -1,21 +1,29 @@
-import { chmod, lstat, mkdir, readdir, readlink, symlink, writeFile } from 'node:fs/promises';
-import { dirname, join, posix } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat, readdir, readlink } from 'node:fs/promises';
+import { join, posix } from 'node:path';
 import { path, scope } from '../contracts.ts';
+import { isBuildArtifact, type Pack } from '../languages/index.ts';
 
 export type Run = (args: string[], input?: string | Buffer, index?: string) => Promise<Buffer>;
 export type Tree = Map<string, string>; // path -> "<mode> <blob>"
+export type Entry = { mode: string; blob: string };
+export type Delta = { path: string; before: Entry | null; after: Entry | null };
+export const entry = (value: string): Entry => ({ mode: value.slice(0, 6), blob: value.slice(7) });
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const emptyTrees = new Set(['sha1', 'sha256'].map(format => createHash(format).update('tree 0\0').digest('hex')));
 
 export async function entries(run: Run, tree: string): Promise<Tree> {
-  const data = await run(['ls-tree', '-rz', tree]);
+  const data = await run(['ls-tree', '-rtz', tree]);
   const files: Tree = new Map();
   for (const line of utf8.decode(data).split('\0')) {
     if (!line) continue;
     const [mode, type, oid] = line.slice(0, line.indexOf('\t')).split(' ');
     const name = path.parse(line.slice(line.indexOf('\t') + 1));
-    if (type !== 'blob' || !['100644', '100755', '120000'].includes(mode)) {
+    if (type === 'tree' && !emptyTrees.has(oid)) continue;
+    if (type !== 'blob' || !['100644', '100755', '120000'].includes(mode) || files.has(name)) {
       throw new Error(`Unsupported Git entry: ${name} (${mode})`);
     }
+    if (mode === '120000') link(name, await run(['cat-file', 'blob', oid]));
     files.set(name, `${mode} ${oid}`);
   }
   return files;
@@ -25,11 +33,17 @@ export function differences(a: Tree, b: Tree): string[] {
   return [...new Set([...a.keys(), ...b.keys()])].filter(name => a.get(name) !== b.get(name)).sort();
 }
 
-export function compose(base: Tree, delta: Tree, onto: Tree): Tree {
+function assertDeliverable(pack: Pack, name: string) {
+  if (isBuildArtifact(pack, name)) throw new Error(`Cannot publish build artifact: ${name}`);
+}
+
+export function compose(base: Tree, delta: Tree, onto: Tree, pack: Pack): Tree {
   const merged = new Map(onto);
   for (const name of differences(base, delta)) {
-    if (base.get(name) !== onto.get(name)) throw new Error(`Preimage conflict: ${name}`);
     const value = delta.get(name);
+    if (value === onto.get(name)) continue;
+    assertDeliverable(pack, name);
+    if (base.get(name) !== onto.get(name)) throw new Error(`Preimage conflict: ${name}`);
     if (value) merged.set(name, value);
     else merged.delete(name);
   }
@@ -47,54 +61,29 @@ function link(name: string, data: Buffer) {
   const resolved = posix.join(posix.dirname(name), target);
   // A ".." after a named component might traverse another link before backing up.
   const ambiguous = target.replace(/^(\.\.?\/)*/, '').split('/').slice(1).includes('..');
-  if (!target || ambiguous || posix.isAbsolute(target) || resolved === '..' || resolved.startsWith('../')) {
+  if (!target || ambiguous || posix.isAbsolute(target) || resolved === '..' || resolved.startsWith('../') ||
+    resolved.toLowerCase().split('/').includes('.git')) {
     throw new Error(`Symlink escapes workspace: ${name}`);
   }
   return target;
 }
 
-// Read raw blobs rather than invoking checkout filters, EOL conversion, or hooks.
-export async function materialize(run: Run, files: Tree, cwd: string) {
-  const links = new Map<string, string>();
-  const rows = [...files];
-  for (let start = 0; start < rows.length; start += 128) {
-    const batch = rows.slice(start, start + 128);
-    const input = batch.map(([, entry]) => entry.slice(7) + '\n').join('');
-    const data = await run(['cat-file', '--batch'], input);
-    let offset = 0;
-    for (const [name, entry] of batch) {
-      const end = data.indexOf(10, offset);
-      const [oid, type, bytes] = data.toString('ascii', offset, end).split(' ');
-      if (type !== 'blob' || oid !== entry.slice(7)) throw new Error(`Missing blob: ${name}`);
-      const blob = data.subarray(end + 1, end + 1 + Number(bytes));
-      offset = end + 2 + Number(bytes);
-      const file = join(cwd, name);
-      await mkdir(dirname(file), { recursive: true });
-      if (entry.startsWith('120000')) links.set(file, link(name, blob));
-      else {
-        await writeFile(file, blob, { flag: 'wx' });
-        if (entry.startsWith('100755')) await chmod(file, 0o755);
-      }
-    }
-  }
-  // Never follow a link while populating the directory, even on case-folding filesystems.
-  for (const [file, target] of links) await symlink(target, file);
-}
-
 // Traverse the directory ourselves: git add would miss ignored files, nested
 // repositories and paths hidden by a process-controlled index or attributes.
-export async function snapshot(run: Run, cwd: string, base: Tree, allowed: readonly string[]) {
-  const prefixes = allowed.map(value => scope.parse(value));
+export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope: readonly string[]; pack: Pack }) {
+  const prefixes = (edit?.scope ?? []).map(value => scope.parse(value));
   const files: Tree = new Map();
   const links = new Map<string, Buffer>();
   const regular: string[] = [];
   async function walk(dir: string) {
     for (const item of await readdir(join(cwd, dir), { encoding: 'buffer' })) {
+      if (!dir && item.equals(Buffer.from('.git'))) continue;
       const name = path.parse(posix.join(dir, utf8.decode(item)));
       const file = join(cwd, name);
       const stat = await lstat(file);
       if (stat.isDirectory()) await walk(name);
       else if (stat.isFile()) {
+        if (stat.nlink > 1) throw new Error(`Unsupported workspace hard link: ${name}`);
         regular.push(name);
         files.set(name, stat.mode & 0o100 ? '100755' : '100644');
       } else if (stat.isSymbolicLink()) {
@@ -125,6 +114,7 @@ export async function snapshot(run: Run, cwd: string, base: Tree, allowed: reado
     !prefixes.some(prefix => prefix === '.' || name === prefix || name.startsWith(prefix + '/')));
   if (outside.length) throw new Error(`Changes outside scope: ${outside.join(', ')}`);
   if (!changed.length) return base;
+  if (edit) for (const name of changed) assertDeliverable(edit.pack, name);
   // Keep denied edits (including read-only audit output) out of the object store.
   await hash(changed.filter(name => files.has(name) && !links.has(name)), true);
   for (const name of changed) {

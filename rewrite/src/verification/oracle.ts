@@ -6,7 +6,12 @@ import type { Spec } from '../spec.ts';
 import { disposable, files, type Job } from './sandbox.ts';
 
 const baseline = z.array(z.tuple([path, z.base64()])).nonempty()
-  .refine(values => values.some(([, data]) => data.length), 'Empty oracle baseline');
+  .refine(values => values.some(([, data]) => data.length), 'Empty oracle baseline')
+  .refine(values => new Set(values.map(([name]) => name)).size === values.length, 'Duplicate oracle baseline entry');
+
+export function validateBaseline(data: string): void {
+  baseline.parse(JSON.parse(data));
+}
 
 async function serialize(dir: string) {
   const entries = [];
@@ -17,7 +22,7 @@ async function serialize(dir: string) {
 export async function captureBaseline(spec: Spec, env: Environment): Promise<string> {
   const oracle = spec.oracle;
   if (!oracle) throw new Error('No oracle configured');
-  return disposable(spec, { ...env, cwd: env.sourceRoot }, async job => {
+  return disposable(spec, { cwd: env.sourceRoot, sourceRoot: env.sourceRoot, signal: env.signal }, async job => {
     await job.run(oracle.captureCommand, {}, { oracle: true, capture: true });
     return serialize(job.oracle);
   });
@@ -28,23 +33,50 @@ async function restore(job: Job, subject: Verification) {
   for (const [name, data] of baseline.parse(JSON.parse(subject.baseline))) {
     const dest = join(job.oracle, name);
     await mkdir(dirname(dest), { recursive: true });
-    await writeFile(dest, data, { encoding: 'base64', flag: 'wx' });
+    await writeFile(dest, data, { encoding: 'base64', flag: 'wx', mode: 0o400 });
   }
 }
 
-export type RecordGate = (name: string, run: () => Promise<string>) => Promise<boolean>;
+export type RecordGate = (name: string, run: (waive: (id: string) => void) => Promise<string>) => Promise<boolean>;
 
-export async function oracleGates(spec: Spec, subject: Verification, job: Job, vars: Record<string, string>, gate: RecordGate) {
+export function oracleCommands(spec: Spec, subject: Pick<Verification, 'scope' | 'unit'>) {
   const config = spec.oracle;
-  if (!config || subject.scope === 'scaffold' || subject.scope === 'task') return;
-  const full = [['verify', config.verifyCommand], ['differential', config.differentialCommand]] as const;
+  if (!config || subject.scope === 'scaffold' || subject.scope === 'task') return [];
   const commands = subject.scope === 'unit'
     ? [['unit', config.unitCommand], ['slice', config.sliceCommands?.[subject.unit!.id]]]
-    : [...full, ['policy', config.policyCommand]];
+    : [['verify', config.verifyCommand], ['differential', config.differentialCommand], ['policy', config.policyCommand],
+      ['mutation', config.mutationCommand]];
+  return commands.filter((pair): pair is [string, string] => pair[1] !== undefined);
+}
+
+export async function oracleGates(spec: Spec, subject: Verification, job: Job, vars: Record<string, string>, gate: RecordGate,
+  builds: readonly ((job: Job) => Promise<string>)[]) {
+  const commands = oracleCommands(spec, subject);
   let loaded = false;
   for (const [name, command] of commands) {
-    if (!command) continue;
     if (!await gate(`oracle-${name}`, async () => {
+      if (name === 'mutation') {
+        const comparisons = commands.filter(([kind]) => kind === 'verify' || kind === 'differential');
+        for (const mutate of [false, true]) {
+          await disposable(spec, { ...subject, scope: 'cold', tree: job.tree }, async copy => {
+            await restore(copy, subject);
+            if (mutate) {
+              await copy.run(command, vars, { oracle: true, mutation: true });
+              if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation changed its baseline');
+            }
+            // A compile failure is not evidence that the comparator detected a behavioral defect.
+            for (const build of builds) await build(copy);
+            let mismatch = false;
+            for (const [, compare] of comparisons) {
+              const result = await copy.run(compare, vars, { oracle: true, alternateExit: mutate ? 1 : undefined });
+              if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation check changed its baseline');
+              mismatch ||= result.exitCode === 1;
+            }
+            if (mutate && !mismatch) throw new Error('Behavioral checks accepted the mutation');
+          });
+        }
+        return 'Clean control passed and a behavioral check rejected the mutation';
+      }
       if (!loaded) await restore(job, subject);
       loaded = true;
       const result = await job.run(command.replaceAll('{unit}', vars.AAMF_UNIT_PACKAGE ?? ''), vars, { oracle: true });
@@ -52,26 +84,4 @@ export async function oracleGates(spec: Spec, subject: Verification, job: Job, v
       return result.stdout.trim() || 'Passed';
     })) return;
   }
-  const mutation = config.mutationCommand;
-  if (subject.scope === 'unit' || !mutation) return;
-  await gate('oracle-mutation', async () => {
-    for (const mutate of [false, true]) {
-      await disposable(spec, subject, async copy => {
-        await restore(copy, subject);
-        if (mutate) {
-          await copy.run(mutation, vars, { oracle: true });
-          if (!(await copy.changed()).length) throw new Error('Mutation did not change a candidate file');
-        }
-        let mismatch = false;
-        for (const [, command] of full) {
-          if (!command) continue;
-          const result = await copy.run(command, vars, { oracle: true, alternateExit: mutate ? 1 : undefined });
-          mismatch ||= result.exitCode === 1;
-        }
-        if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation check changed its baseline');
-        if (mutate && !mismatch) throw new Error('Behavioral checks accepted the mutation');
-      });
-    }
-    return 'Clean control passed and a behavioral check rejected the mutation';
-  });
 }

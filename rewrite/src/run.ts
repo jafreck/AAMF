@@ -1,65 +1,157 @@
-import { join } from 'node:path';
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
-import { z } from 'zod';
+import { adopt, type Adoption } from './adoption.ts';
 import { createDispatch } from './agents/index.ts';
-import { indexSource, releaseSource } from './knowledge/index.ts';
-import { language } from './languages/index.ts';
+import type { Dispatch, Revision, Verify } from './contracts.ts';
+import { indexSource, probeSource, releaseSource, sourceManifest } from './knowledge/index.ts';
+import { checkCapabilities, language } from './languages/index.ts';
 import { execute, type Stop } from './migration/stages.ts';
-import type { Spec } from './spec.ts';
-import { invalidate } from './state/accept.ts';
-import { accepted, frozen, objects, required, revision } from './state/facts.ts';
-import { atomic, claim, finish, hash, open } from './state/schema.ts';
-import { captureBaseline, createVerify } from './verification/index.ts';
-import { lock, openGit } from './workspace/index.ts';
-import type { Dispatch, Verify } from './contracts.ts';
+import { checkPaths } from './preflight.ts';
+import { bindVerificationEnvironment, immutable, type Spec } from './spec.ts';
+import { installInvalidation, pendingInvalidation, prepareInvalidation, previewInvalidation,
+  rejectInvalidation } from './state/accept.ts';
+import { objects, revision, tip } from './state/facts.ts';
+import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
+  runIdentity, settleExport, sourceBinding } from './state/operator.ts';
+import { recoveryInputs } from './state/recovery.ts';
+import { claim, finish, open, snapshot, type Writer } from './state/schema.ts';
+import { contribution } from './state/unit-work.ts';
+import { captureBaseline, createVerify, validateBaseline } from './verification/index.ts';
+import { lock, openGit, type Git } from './workspace/index.ts';
 
-export type Action = { rewind: string } | { retry: string } | 'run' | 'resume';
+interface Retry { retry: string; model?: string; guidance?: string[] }
+export type Action = { rewind: string } | Retry | Adoption | 'run' | 'resume';
 export const database = (spec: Spec) => join(spec.pipeline.stateDir, 'run.db');
 
-export async function migrate(spec: Spec, action: Action, until: Stop, signal: AbortSignal,
+export function retrySettings(spec: Spec, action: Retry): Spec {
+  const next = structuredClone(spec);
+  if (action.model) {
+    for (const tier of ['fast', 'balanced', 'frontier'] as const) {
+      next.agents.tiers[tier] = { ...next.agents.tiers[tier], model: action.model };
+    }
+    for (const route of Object.values(next.agents.byRole)) if (route) route.model = action.model;
+    if (next.agents.retryEscalation) next.agents.retryEscalation.model = action.model;
+  }
+  next.guidance.push(...(action.guidance ?? []));
+  return immutable(next);
+}
+
+async function recover(writer: Writer, git: Git, signal: AbortSignal) {
+  const pending = pendingInvalidation(writer.db);
+  if (!pending) return writer;
+  let onto: Revision = revision(writer.db, pending.boundary);
+  await git.check(onto);
+  if (pending.selected) {
+    try {
+      // These speculative trees are never accepted. The actual replay rechecks
+      // each delta against its newly composed predecessors before verification.
+      for (const input of recoveryInputs(writer.db, pending.generation)) {
+        signal.throwIfAborted();
+        const { from, to } = contribution(writer, revision(writer.db, input.acceptance));
+        onto = await git.compose(from, to, onto, `Check retained ${to.name}`);
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      const reason = `Cannot replay retained work: ${String(error)}; resume --from-safe-point skeleton`;
+      rejectInvalidation(writer, reason);
+      throw new Error(reason, { cause: error });
+    }
+  }
+  signal.throwIfAborted();
+  return installInvalidation(writer);
+}
+
+export async function preview(spec: Spec, action: Action, until: Stop) {
+  const file = database(spec);
+  if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
+  checkCapabilities(spec);
+  await checkPaths(spec);
+  const source = await probeSource(spec, true);
+  const projection = {
+    mode: 'Dry-run', until, executed: false, target: spec.target.outputPath, database: file,
+    selectedFiles: source.files.length, assets: spec.source.assets.length, indexers: source.indexers,
+    runtime: spec.agents.runtime, concurrency: spec.agents.concurrency, tokenBudget: spec.agents.tokenBudget,
+  };
+  if (!existsSync(file)) return projection;
+  await bindVerificationEnvironment(spec);
+  using db = open(file, true);
+  return snapshot(db, () => {
+    if (action === 'run') {
+      if (runIdentity(db)) throw new Error('Run exists; use resume');
+      return projection;
+    }
+    const { generation, revision } = matchingRun(db, spec);
+    const pending = pendingInvalidation(db) ?? pendingAdoption(db);
+    if (pending && action !== 'resume') throw new Error('Pending transition; resume before requesting a new transition');
+    const invalidation = typeof action !== 'object' || 'adopt' in action ? undefined : previewInvalidation(db, action);
+    return { ...projection, generation, revision, head: tip(db), pending, invalidation };
+  });
+}
+
+export async function migrate(input: Spec, action: Action, until: Stop, signal: AbortSignal,
   adapters: { index?: typeof indexSource; dispatch?: Dispatch; verify?: Verify } = {}) {
+  signal.throwIfAborted();
+  const retry = typeof action === 'object' && 'retry' in action ? action : undefined;
+  const rewind = typeof action === 'object' && 'rewind' in action ? action : undefined;
+  const adoption = typeof action === 'object' && 'adopt' in action ? action : undefined;
+  const spec = retry ? retrySettings(input, retry) : input;
+  await bindVerificationEnvironment(spec, signal);
+  const file = database(spec);
+  if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
   const release = await lock(spec);
   try {
-    const file = database(spec);
-    if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
+    signal.throwIfAborted();
     using db = open(file);
-    const exists = db.prepare('SELECT id FROM run').get();
-    if (action === 'run' && exists) throw new Error('Run exists; use resume');
-    if (action !== 'run' && !exists) throw new Error('No run to resume');
-    let writer = claim(db, spec);
+    const run = runIdentity(db);
+    if (action === 'run' && run) throw new Error('Run exists; use resume');
+    if (action !== 'run' && !run) throw new Error('No run to resume');
+    const recovery = pendingInvalidation(db);
+    const interruptedAdoption = pendingAdoption(db);
+    if ((recovery || interruptedAdoption) && action !== 'resume') {
+      throw new Error('Pending transition; resume before requesting a new transition');
+    }
+    const selection = retry ?? rewind;
+    if (selection) previewInvalidation(db, selection);
+    let writer = claim(db, spec, rewind?.rewind);
     try {
       const git = await openGit(spec, writer.runId);
       const pins = objects(db);
-      for (const pin of pins) await git.check(pin);
+      await git.checkAll(pins);
       await git.sweep(pins.map(p => p.commit));
+      signal.throwIfAborted();
       const source = await (adapters.index ?? indexSource)(spec, signal);
       try {
-        const row = db.prepare('SELECT * FROM sources').get();
-        let baseline: string | undefined;
-        if (row) {
-          if (row.fingerprint !== source.fingerprint) throw new Error('Source identity changed');
-          if (row.digest !== hash({ fingerprint: source.fingerprint, baseline: row.baseline })) throw new Error('Invalid oracle binding');
-          if (spec.oracle) baseline = z.string().min(1).parse(row.baseline);
-          if (accepted(db, 'plan')) frozen(db);
+        const row = sourceBinding(db, source.fingerprint);
+        if (row && row.manifest !== (sourceManifest(source) ?? null)) throw new Error('Invalid source manifest binding');
+        let baseline = row?.baseline ?? undefined;
+        if (spec.oracle && row) {
+          if (!baseline) throw new Error('Missing oracle baseline');
+          validateBaseline(baseline);
         } else if (spec.oracle) {
           baseline = await captureBaseline(spec, { cwd: source.root, sourceRoot: source.root, signal });
         }
-        const dispatch = adapters.dispatch ?? createDispatch(spec, language(spec, spec.target.language).hints);
         signal.throwIfAborted();
-        if (typeof action === 'object') writer = invalidate(writer, action);
-        const head = await execute({
-          spec, writer, git, dispatch, source, baseline, verify: adapters.verify ?? createVerify(spec),
+        if (retry) recordRetry(writer, retry.retry, retry.model, retry.guidance);
+        if (selection) writer = prepareInvalidation(writer, selection);
+        writer = await recover(writer, git, signal);
+        const services = {
+          spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
+          dispatch: adapters.dispatch ?? createDispatch(spec, language(spec, spec.target.language).hints),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
-        }, until, signal);
+        };
+        const adopting = !!(adoption || interruptedAdoption);
+        const head = adopting ? await adopt(services, adoption, signal) : await execute(services, until, signal);
+        if (adopting) writer = { ...writer, generation: writer.generation + 1 };
+        signal.throwIfAborted();
         finish(writer, head.name === 'final' ? 'completed' : 'paused');
         return head;
       } finally {
         await releaseSource(source);
       }
     } catch (error) {
-      if (db.prepare('SELECT 1 FROM run WHERE owner=?').get(writer.session)) {
-        finish(writer, signal.aborted ? 'cancelled' : 'failed', String(error));
+      if (runIdentity(db)?.owner === writer.session) {
+        finish(writer, signal.aborted ? 'cancelled' : reachedLimit(writer) ? 'blocked' : 'failed', String(error));
       }
       throw error;
     }
@@ -68,32 +160,34 @@ export async function migrate(spec: Spec, action: Action, until: Stop, signal: A
   }
 }
 
-export async function deliver(spec: Spec, source: string, ref: string, expected?: string) {
+export async function deliver(spec: Spec, source: string, ref: string, expected?: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (!existsSync(database(spec))) throw new Error('No run to export');
+  await bindVerificationEnvironment(spec, signal);
   const release = await lock(spec);
   try {
-    if (!existsSync(database(spec))) throw new Error('No run to export');
-    const db = open(database(spec));
+    using db = open(database(spec));
+    const owner = matchingRun(db, spec);
+    if (pendingInvalidation(db) || pendingAdoption(db)) throw new Error('Pending transition; resume before exporting');
+    const target = exportSource(db, source);
+    const git = await openGit(spec, owner.id);
+    await git.check(target);
+    const observed = await git.observeRef(ref);
+    const old = expected ?? observed;
+    signal?.throwIfAborted();
+    const request = requestExport(db, source, target, ref, old);
     try {
-      const owner = db.prepare('SELECT id FROM run WHERE config=?').get(hash(spec));
-      if (!owner) throw new Error('No matching run');
-      const git = await openGit(spec, z.string().parse(owner.id));
-      const target = source === 'head' || source.startsWith('unit:') ? required(db, source)
-        : revision(db, z.number().parse(db.prepare(`SELECT acceptance FROM boundaries JOIN applicable USING(acceptance)
-            WHERE name=? ORDER BY acceptance DESC LIMIT 1`).get(source.replace(/^safe:/, ''))?.acceptance));
-      await git.check(target);
-      const id = atomic(db, () => db.prepare('INSERT INTO exports(oid,ref,expected,started) VALUES(?,?,?,?)')
-        .run(target.commit, ref, expected ?? null, Date.now()).lastInsertRowid);
-      try {
-        await git.exportRef(target, ref, expected);
-      } catch (error) {
-        atomic(db, () => db.prepare('UPDATE exports SET ended=?,error=? WHERE id=?').run(Date.now(), String(error), id));
-        throw error;
-      }
-      atomic(db, () => db.prepare('UPDATE exports SET ended=? WHERE id=?').run(Date.now(), id));
-      return target;
-    } finally {
-      db.close();
+      await git.exportRef(target, ref, old);
+    } catch (error) {
+      settleExport(db, request, String(error));
+      throw error;
     }
+    // A lost acknowledgement must remain visibly unconfirmed, never automatically replayed.
+    if (signal?.aborted || await git.observeRef(ref) !== target.commit) {
+      throw new Error('Unconfirmed export; check the destination and retry export explicitly');
+    }
+    settleExport(db, request);
+    return target;
   } finally {
     await release();
   }

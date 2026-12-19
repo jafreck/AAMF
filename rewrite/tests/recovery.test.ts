@@ -36,6 +36,29 @@ it('admits independent leaves together and reproduces the exact published commit
   expect(replay.tree).toBe(first.tree);
 }, 60000);
 
+it('resumes the outstanding independent confirmation without dispatching the retained repair again', () => {
+  worker('run', 'verified', 'awaiting-confirmation');
+  const resolvers = () => read(db => db.prepare(`SELECT s.id,p.authored FROM assignments s
+    JOIN repair_packages p ON p.assignment=s.id JOIN attempts a ON a.id=s.attempt
+    JOIN work w ON w.id=a.work WHERE w.stage=5 ORDER BY s.id`).all());
+  const retained = resolvers();
+  expect(retained).toHaveLength(2);
+  for (const item of retained) expect(item.authored).toBeTruthy();
+  read(db => {
+    expect(accepted(db, 'verified')).toBeUndefined();
+    expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(2);
+  });
+  rmSync(join(root, 'run/workspaces'), { recursive: true, force: true });
+  worker('resume', 'verified');
+  expect(resolvers()).toEqual(retained);
+  read(db => {
+    expect(required(db).name).toBe('verified');
+    expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(0);
+    expect(db.prepare(`SELECT DISTINCT c.finding FROM confirmations c JOIN package_findings p USING(finding)
+      WHERE p.assignment IN (?,?)`).all(retained[0].id, retained[1].id)).toHaveLength(2);
+  });
+}, 60000);
+
 it('can lose the entire process and all materializations after every individual acceptance', () => {
   const names = new Set<string>();
   for (let i = 0; i < 25; i++) {
@@ -64,14 +87,19 @@ it.each(['edit', 'orphan-pin', 'pinned', 'before-commit', 'after-commit'])('surv
   const committed = point === 'after-commit';
   read(db => {
     expect(Boolean(accepted(db, 'oracle'))).toBe(committed);
-    expect(db.prepare('SELECT count(acceptance) n FROM packages').get()?.n).toBe(Number(committed));
+    const progress = db.prepare(`SELECT id FROM current WHERE policy='progress'`).all();
+    expect(progress).toHaveLength(['before-commit', 'after-commit'].includes(point) ? 1 : 0);
+    expect(db.prepare('SELECT count(acceptance) n FROM packages').get()?.n).toBe(progress.length);
   });
   worker('resume', 'oracle');
   read(db => {
     expect(required(db).name).toBe('oracle');
-    expect(db.prepare('SELECT acceptance FROM packages').all()).toEqual([{ acceptance: required(db).id }]);
+    const progress = db.prepare(`SELECT id FROM current WHERE policy='progress'`).get();
+    expect(progress?.id).toBe(required(db).base);
+    expect(db.prepare('SELECT acceptance FROM packages WHERE acceptance IS NOT NULL').all())
+      .toEqual([{ acceptance: progress!.id }]);
     expect(db.prepare('SELECT acceptance FROM package_history WHERE acceptance IS NOT NULL').all())
-      .toEqual([{ acceptance: required(db).id }]);
+      .toEqual([{ acceptance: progress!.id }]);
     expect(required(db, 'unit:lib').id).toBe(required(db, 'unit:app').id);
     expect(db.prepare("SELECT kind FROM verifications WHERE attempt=? AND kind='unit:lib'")
       .get(required(db, 'unit:app').attempt)).toBeDefined();
@@ -87,8 +115,10 @@ it('resumes retained serial and wide edits and private finalization without a cu
   const verified = read(db => required(db));
   expect(verified.name).toBe('verified');
   read(db => {
-    expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(verified.id)?.n).toBe(2);
-    expect(db.prepare('SELECT count(*) n FROM confirmations WHERE acceptance=?').get(verified.id)?.n).toBe(2);
+    const repair = accepted(db, 'parity:1')!;
+    expect(verified.base).toBe(repair.id);
+    expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(repair.id)?.n).toBe(2);
+    expect(db.prepare('SELECT count(*) n FROM confirmations WHERE acceptance=?').get(repair.id)?.n).toBe(2);
   });
   worker('resume', 'final', 'cold');
   expect(read(db => required(db))).toEqual(verified);

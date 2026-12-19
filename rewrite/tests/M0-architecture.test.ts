@@ -1,0 +1,115 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { isBuiltin } from 'node:module';
+import { dirname, join } from 'node:path';
+import ts from 'typescript';
+import { expect, it } from 'vitest';
+import { packIds } from './behavior-corpus.ts';
+
+const source = join(import.meta.dirname, '../src');
+const { dependencies } = JSON.parse(readFileSync(join(source, '../package.json'), 'utf8')) as {
+  dependencies: Record<string, string>;
+};
+const packages = new Set([
+  'zod', 'commander', 'saxes', 'smol-toml', 'typescript', '@jafreck/lore', '@cadre-dev/framework',
+  ...['flow', 'runtime', 'core', 'workspace', 'util/fs'].map(entry => `@cadre-dev/framework/${entry}`),
+]);
+const languages = new Set(packIds);
+
+function violations(files: Record<string, string>): string[] {
+  const errors: string[] = [];
+  const graph = new Map<string, Set<string>>();
+  for (const [file, text] of Object.entries(files)) {
+    const ast = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+    const edges = new Set<string>();
+    graph.set(file, edges);
+    const policy = file === 'migration/policy.ts';
+    const migration = file.startsWith('migration/') && !file.endsWith('-state.ts');
+    const report = (message: string) => errors.push(`${file}: ${message}`);
+    function dependency(node: ts.Node | undefined) {
+      if (!node || !ts.isStringLiteralLike(node)) return report('unresolvable module expression');
+      const name = node.text;
+      const local = name.startsWith('.');
+      const target = local ? join(dirname(file), name) : name;
+      if (local) {
+        if (!Object.hasOwn(files, target)) return report(`outside production graph: ${name}`);
+        edges.add(target);
+      } else if (!isBuiltin(name) && !(packages.has(name) && Object.hasOwn(dependencies,
+        name.startsWith('@cadre-dev/framework/') ? '@cadre-dev/framework' : name))) {
+        return report(`private or undeclared dependency: ${name}`);
+      }
+      if (policy && !['contracts.ts', 'zod'].includes(target)) report(`impure policy dependency: ${target}`);
+      if (/^(state|verification)\//.test(file) && target.startsWith('migration/')
+        && !['migration/policy.ts', 'migration/repair-state.ts', 'migration/convergence-state.ts'].includes(target)) {
+        report(`stage dependency: ${target}`);
+      }
+      if (migration && /^(agents\/|(?:node:)?(?:sqlite|child_process)$|@cadre-dev\/framework\/runtime$)/.test(target)) {
+        report(`bypasses operation service: ${target}`);
+      }
+      if (/^(languages|agents|knowledge|workspace)\//.test(file) && /^(state|migration)\//.test(target)) {
+        report(`adapter imports orchestration: ${target}`);
+      }
+    }
+    function visit(node: ts.Node) {
+      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+        if (node.moduleSpecifier) dependency(node.moduleSpecifier);
+      } else if (ts.isExternalModuleReference(node)) dependency(node.expression);
+      else if (ts.isImportTypeNode(node)) dependency(ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined);
+      else if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(ast);
+        if (['import', 'require', 'require.resolve'].includes(callee)) dependency(node.arguments[0]);
+        if (migration && /^Promise\.(all|allSettled|race|any)$/.test(callee)) report(`parallel work outside Cadre: ${callee}`);
+      } else if (migration && (ts.isClassDeclaration(node) || ts.isFunctionDeclaration(node))
+        && /(?:Scheduler|WorkerPool|ReadyQueue)$/.test(node.name?.text ?? '')) report('alternate scheduler');
+      else if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node)) {
+        if (migration && /^\s*(?:SELECT\b.*\bFROM|INSERT INTO|DELETE FROM|UPDATE\s+\w+\s+SET|CREATE TABLE)/is.test(node.text)) {
+          report('SQL in migration logic');
+        }
+        const enumValue = ts.isArrayLiteralExpression(node.parent) && ts.isCallExpression(node.parent.parent)
+          && node.parent.parent.expression.getText(ast) === 'z.enum';
+        if (!file.startsWith('languages/') && !enumValue && languages.has(node.text.toLowerCase())
+          && (ts.isBinaryExpression(node.parent) || ts.isCaseClause(node.parent) || ts.isArrayLiteralExpression(node.parent))) {
+          report(`language-specific branch: ${node.text}`);
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(ast);
+  }
+  const visited = new Set<string>();
+  const stack = new Set<string>();
+  function check(file: string) {
+    if (stack.has(file)) errors.push(`cycle: ${[...stack, file].join(' -> ')}`);
+    if (visited.has(file)) return;
+    visited.add(file);
+    stack.add(file);
+    graph.get(file)?.forEach(check);
+    stack.delete(file);
+  }
+  graph.forEach((_, file) => check(file));
+  return errors;
+}
+
+it('keeps production self-contained, acyclic and within ownership boundaries, including type edges', () => {
+  const files = readdirSync(source, { recursive: true, encoding: 'utf8' }).filter(file => file.endsWith('.ts'));
+  expect(files).toEqual(expect.arrayContaining(['index.ts', 'migration/operations.ts', 'migration/policy.ts']));
+  expect(violations(Object.fromEntries(files.map(file => [file, readFileSync(join(source, file), 'utf8')])))).toEqual([]);
+});
+
+it('rejects hidden dependencies and orchestration shortcuts', () => {
+  const findings = violations({
+    'migration/operations.ts': `
+      export type { Secret } from '../../src/index.ts';
+      import('@jafreck/lore/dist/private');
+      import(path);
+      if (spec.target.language === 'rust') await Promise.all(jobs);
+      db.prepare('SELECT * FROM run');
+    `,
+    'migration/policy.ts': `import type { DatabaseSync } from 'node:sqlite'`,
+    'state/accept.ts': `type Services = import('../migration/stages.ts').Services`,
+    'migration/stages.ts': `import type { Acceptance } from '../state/accept.ts'`,
+  });
+  for (const rule of ['outside production', 'private or undeclared', 'unresolvable', 'language-specific',
+    'outside Cadre', 'SQL in migration', 'impure policy', 'stage dependency', 'cycle:']) {
+    expect(findings.some(message => message.includes(rule)), rule).toBe(true);
+  }
+});

@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { proposal, result, type Dispatch, type Verify } from '../src/contracts.ts';
@@ -11,11 +11,14 @@ const [, , root, action, until, fault] = process.argv;
 const spec = schema.parse({
   projectName: 'test', source: { language: 'typescript', path: join(root, 'source') },
   target: { language: 'typescript', outputPath: join(root, 'target') },
-  pipeline: { stateDir: join(root, 'run') }, agents: { concurrency: 3 },
+  verification: { auditMode: 'every-task' },
+  pipeline: { stateDir: join(root, 'run'), coalesceSmallTasks: false,
+    wideUnit: { minParallelWidth: 2, minEstimatedLines: 1 } },
+  agents: { concurrency: 3 },
 });
 const plan = proposal.parse({
   architecture: 'separate modules',
-  finalization: { tests: ['test'], documentation: ['README'] },
+  finalization: { tests: ['tests/example.test.ts'], documentation: ['README.md'] },
   obligations: [{ id: 'behavior', description: 'same public behavior' }],
   units: [
     { id: 'lib', root: 'lib', contract: 'library', mode: 'wide', spine: ['lib/index'], wiring: { 'lib/index': 'TEMP' },
@@ -56,7 +59,7 @@ DatabaseSync.prototype.exec = function(sql) {
   if (writing && this.prepare(`SELECT 1 FROM current WHERE name='task:left'`).get()) crash('leaf');
   if (writing && this.prepare(`SELECT 1 FROM current WHERE name='task:first'`).get()) crash('serial');
   if (writing && this.prepare(`SELECT 1 FROM candidates c JOIN attempts a ON a.id=c.attempt JOIN work w ON w.id=a.work
-    WHERE w.name='oracle' AND a.outcome IS NULL AND EXISTS(SELECT 1 FROM repairs WHERE work=w.id)`).get()) crash('pinned');
+    WHERE w.stage=4 AND w.policy='progress' AND a.outcome IS NULL`).get()) crash('pinned');
 };
 
 const overlap = Promise.withResolvers<void>();
@@ -66,13 +69,25 @@ const dispatch: Dispatch = async (a, env, ledger) => {
   try {
     if (a.role === 'architect') return result.parse({ status: 'pass', summary: '', plan });
     if (a.role === 'auditor') {
-      if (existsSync(join(env.cwd, 'fixed')) && !existsSync(join(env.cwd, 'fix-left'))) {
-        return result.parse({ status: 'failed', summary: 'two independent gaps', findings: [
-          { id: 'left', message: 'missing left', paths: ['fix-left'] },
-          { id: 'right', message: 'missing right', paths: ['fix-right'] },
+      if (a.findings.length && existsSync(join(env.cwd, 'fix-left'))) crash('awaiting-confirmation');
+      const checkedFiles = a.scope.filter(file => existsSync(join(env.cwd, file)));
+      for (const file of checkedFiles) readFileSync(join(env.cwd, file));
+      if (a.job === 'discovery' && checkedFiles.includes('fixed') && !existsSync(join(env.cwd, 'fix-left'))) {
+        return result.parse({ status: 'failed', summary: 'two independent gaps', checkedFiles, findings: [
+          { id: 'left', severity: 'critical', category: 'parity', message: 'missing left', paths: ['fix-left'] },
+          { id: 'right', severity: 'major', category: 'parity', message: 'missing right', paths: ['fix-right'] },
         ] });
       }
-      return result.parse({ status: 'pass', summary: 'witness', witnessed: a.obligations, confirmed: a.findings.map(f => f.id) });
+      const parity = a.job === 'discovery' || a.job === 'verdict' ? JSON.parse(a.instructions).sourceParity : {};
+      const citations = a.obligations.map(id => ({
+        id, path: parity[id] ?? (checkedFiles.includes('lib/left') ? 'lib/left' : checkedFiles[0]),
+        reason: 'Checked implementation against source',
+      }));
+      for (const finding of a.findings) citations.push({
+        id: finding.id, path: finding.paths[0] === '.' ? 'fixed' : finding.paths[0], reason: 'Inspected resolved change',
+      });
+      return result.parse({ status: 'pass', summary: 'witness', checkedFiles, citations,
+        witnessed: a.obligations, confirmed: a.findings.map(f => f.id) });
     }
     if (fault === 'overlap' && a.role === 'implementer' && a.scope[0].startsWith('lib/')) {
       leaves.add(a.scope[0]);
@@ -80,25 +95,27 @@ const dispatch: Dispatch = async (a, env, ledger) => {
       const timer = setTimeout(() => overlap.reject(new Error('Wide tasks were serialized')), 5000);
       try { await overlap.promise; } finally { clearTimeout(timer); }
     }
-    const file = a.role === 'scaffolder' ? 'build' : a.role === 'resolver' ? (a.scope[0] === '.' ? 'fixed' : a.scope[0]) :
-      a.role === 'e2e-tester' ? 'test' : a.role === 'doc-writer' ? 'README' :
+    const file = a.role === 'resolver' ? (a.scope[0] === '.' ? 'fixed' : a.scope[0]) :
+      a.role === 'e2e-tester' ? 'tests/example.test.ts' : a.role === 'doc-writer' ? 'README.md' :
       a.role === 'integrator' ? (a.scope[0] === 'lib' ? 'lib/api' : 'lib/index') : a.scope[0];
     const dest = join(env.cwd, file);
     await mkdir(dirname(dest), { recursive: true });
-    await writeFile(dest, file);
+    await writeFile(dest, a.job === 'integration' ? 'integrated' : file);
     if (a.role === 'resolver') crash('edit');
-    return result.parse({ status: 'pass', summary: 'edited' });
+    return result.parse({ status: 'pass', summary: 'edited', outputFiles: [file] });
   } finally {
     ledger.finish(key, { input: 7, output: 3, cost: 0.01 });
   }
 };
 const verify: Verify = async subject => {
-  const { readFileSync } = await import('node:fs');
   const has = (file: string) => existsSync(join(subject.cwd, file));
   const wired = has('lib/index') && readFileSync(join(subject.cwd, 'lib/index'), 'utf8') === 'TEMP';
   if (wired && subject.scope !== 'task') throw new Error('Published temporary wiring');
   if (subject.scope === 'cold' && fault === 'cold') throw new Error('Cold verification interrupted');
-  return [{ name: subject.scope, passed: subject.scope !== 'workspace' || has('fixed'), diagnostics: 'missing repair', durationMs: 1 }];
+  const missing = subject.stage === 4 && !has('fixed');
+  return [{ name: subject.scope, passed: !missing, diagnostics: missing ? 'missing repair' : 'passed', durationMs: 1,
+    findings: missing ? [{ id: 'missing', message: 'missing repair', paths: ['fixed'], obligations: [],
+      severity: 'major', category: 'behavior' }] : [] }];
 };
 await migrate(spec, JSON.parse(action) as Action, until as Stop, AbortSignal.timeout(45000), {
   dispatch, verify, index: async () => ({

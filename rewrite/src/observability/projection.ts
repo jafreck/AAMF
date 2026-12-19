@@ -11,7 +11,7 @@ function read(db: DatabaseSync) {
   const run = identity.parse(db.prepare('SELECT id,generation,revision,owner FROM run').get());
   const rows = (sql: string) => db.prepare(sql).all();
   const plans = rows(`SELECT p.id,p.source,p.attempt,c.id acceptance,p.definition
-    FROM plans p JOIN current c ON c.attempt=p.attempt WHERE c.name='plan'`);
+    FROM plans p JOIN current c ON c.attempt=p.attempt`);
   if (plans.length > 1) throw new Error('Multiple applicable plans');
   const tips = rows(`SELECT t.stream,d.id,d.oid,d.tree,d.name,d.attempt,d.generation
     FROM tips t JOIN decisions d USING(id) ORDER BY t.stream`);

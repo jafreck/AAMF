@@ -1,0 +1,85 @@
+import { expect, it } from 'vitest';
+import { changeMatrix, schema } from '../src/spec.ts';
+
+const commands = {
+  build: 'build', test: 'test', lint: 'lint', format: 'format', dependencyGraph: 'dependencies',
+  unitBuild: 'compile', unitTest: 'check', unitBoundaryCheck: 'abi', testRunner: 'node', unitTestRunner: 'jest',
+};
+const model = { model: 'example', effort: 'high', context: 'long_context' };
+const route = { ...model, tier: 'fast' };
+const config = {
+  version: 1, projectName: 'addition', guidance: ['Use pure functions'],
+  source: {
+    path: 'source', language: 'typescript', languages: ['typescript', 'javascript'], branch: 'release',
+    include: ['lib/**'], exclude: ['**/generated/**'], entryPoints: ['lib/index.ts'],
+    buildProfiles: [{ name: 'base', defines: ['CHECKS'], platform: 'darwin', notes: 'Host build' }],
+    assets: [{ path: 'terms.txt', targetPath: 'LICENSE', kind: 'text', role: 'deliverable', notes: 'Keep license' }],
+  },
+  target: {
+    outputPath: 'target', language: 'javascript', framework: 'node', commands,
+    git: { authorName: 'Tester', authorEmail: 'test@example.org', autoInit: false },
+  },
+  policy: {
+    style: 'safe-bindings', ffi: 'allow-internal', apiCompatibility: 'strict', charter: 'Keep API',
+    prohibitedDependencies: ['left-pad'], allowedDependencies: ['zod'], allowExternalDependencies: false,
+    nonFunctionalRequirements: ['bounded memory'], strictDeadCodeLint: false, sourcePolicyCommand: 'analyze',
+    waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
+  },
+  verification: {
+    auditMode: 'every-task', sampleRate: 0.3, maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
+    maxFinalRetries: 6, maxConvergenceRounds: 10, stage4ParallelWidth: 2, maxApiEvolutionsPerUnit: 0,
+    offlineVerify: true, commandTimeoutMs: 1000,
+  },
+  oracle: {
+    captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff', policyCommand: 'policy',
+    mutationCommand: 'mutate', unitCommand: 'probe', sliceCommands: { add: 'slice' }, timeoutMs: 2000,
+  },
+  agents: {
+    runtime: 'copilot', cliCommand: 'provider', concurrency: 2, timeoutMs: 3000, inactivityTimeoutMs: 500,
+    progressTimeoutMs: 1000, transportRetries: 2, schemaRetries: 3, tiers: { fast: model }, byRole: { resolver: route },
+    retryEscalation: { ...route, onAttempt: 2 }, tokenBudget: 10000,
+    costOverrides: { example: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 } },
+  },
+  pipeline: {
+    stateDir: 'state', confinement: { enabled: true }, maxLinesPerTask: 200, assignedSourceInlineBytes: 300,
+    assignedSourceChunkLines: 60, coalesceSmallTasks: false, wideUnit: { minParallelWidth: 4, minEstimatedLines: 800 },
+  },
+  languages: {
+    custom: {
+      aliases: ['customlang'], sourceExtension: 'xyz', sourceExtensions: ['xy'], defaultCommands: { ...commands },
+      promptHints: ['Export names'], unitRootBarrels: ['lib'], moduleEntryNames: ['index.js'], gitignore: ['build/'],
+      scaffoldFiles: { 'lib/index.js': 'export {};' }, testPatterns: ['**/*.test.js'], manifest: 'npm',
+      lockfiles: ['package-lock.json'], cacheEnv: { TOOL_CACHE: 'cache' }, cacheSeed: ['cache/seed'],
+    },
+  },
+};
+
+function locate(input: unknown, option: string) {
+  let value = input;
+  const path: string[] = [];
+  const segments = option.split('.');
+  for (const segment of segments) {
+    const container = value as Record<string, unknown>;
+    const key = segment === '*' ? Object.keys(container)[0] : segment;
+    if (!Object.hasOwn(container, key)) throw new Error(`Missing fixture for ${option}`);
+    path.push(key);
+    value = container[key];
+    if (path.length === segments.length) return { value, container, key, path };
+  }
+  throw new Error('Empty option name');
+}
+
+for (const option of Object.keys(changeMatrix)) {
+  const input = option === 'agents.replayDir' ? { ...config, agents: { runtime: 'replay', replayDir: 'captures' } } : config;
+  it(`accepts explicit ${option}`, () => {
+    expect(locate(schema.parse(input), option).value).toEqual(locate(input, option).value);
+  });
+
+  it(`rejects malformed ${option}`, () => {
+    const invalid = structuredClone(input);
+    const { container, key, path } = locate(invalid, option);
+    container[key] = { invalid: 1 };
+    const result = schema.safeParse(invalid);
+    expect(result.error?.issues.map(issue => issue.path.map(String))).toContainEqual(path);
+  });
+}

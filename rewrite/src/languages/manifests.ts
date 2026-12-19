@@ -3,10 +3,12 @@ import { dirname, join, normalize } from 'node:path';
 import { SaxesParser } from 'saxes';
 import { parse } from 'smol-toml';
 import { z } from 'zod';
-import type { Pack } from './index.ts';
+import { path as relativePath } from '../contracts.ts';
+import type { Pack } from './model.ts';
 
 interface Declaration {
   name: string;
+  alias?: string;
   local?: string;
 }
 export interface Manifest {
@@ -15,7 +17,7 @@ export interface Manifest {
 }
 interface Provider {
   pattern: RegExp;
-  inspect(text: string): Manifest;
+  inspect(text: string, file: string): Manifest;
 }
 const name = z.string().min(1);
 const attributes = z.record(z.string(), z.unknown());
@@ -26,12 +28,22 @@ const npm: Provider = {
     const json = attributes.parse(JSON.parse(text));
     const dependencies = ['dependencies', 'optionalDependencies', 'peerDependencies', 'devDependencies'].flatMap(key => {
       const versions = z.record(name, name).parse(json[key] ?? {});
-      return Object.entries(versions).flatMap(([dep, version]) => {
+      return Object.entries(versions).map(([dep, version]) => {
         const alias = /^npm:((?:@[^/]+\/)?[^@]+)/.exec(version);
-        if (alias) return [{ name: dep }, { name: alias[1] }];
-        return [{ name: dep, local: version.startsWith('file:') ? version.slice(5) : undefined }];
+        if (alias) return { name: alias[1], alias: dep };
+        return { name: dep, local: version.startsWith('file:') ? name.parse(version.slice(5)) : undefined };
       });
     });
+    return { name: name.optional().parse(json.name), dependencies };
+  },
+};
+
+const composer: Provider = {
+  pattern: /(^|\/)composer\.json$/,
+  inspect(text) {
+    const json = attributes.parse(JSON.parse(text));
+    const dependencies = ['require', 'require-dev'].flatMap(key =>
+      Object.keys(z.record(name, name).parse(json[key] ?? {})).filter(dep => dep.includes('/')).map(dep => ({ name: dep })));
     return { name: name.optional().parse(json.name), dependencies };
   },
 };
@@ -51,7 +63,7 @@ const cargo: Provider = {
         for (const [dep, value] of Object.entries(attributes.parse(section[key] ?? {}))) {
           const table = typeof value === 'string' ? {} : attributes.parse(value);
           const source = name.parse(table.package ?? dep);
-          dependencies.push({ name: source, local: name.optional().parse(table.path) });
+          dependencies.push({ name: source, alias: source === dep ? undefined : dep, local: name.optional().parse(table.path) });
         }
       }
     }
@@ -61,8 +73,8 @@ const cargo: Provider = {
 
 const python: Provider = {
   pattern: /(^|\/)(pyproject\.toml|requirements[^/]*\.txt)$/,
-  inspect(text) {
-    const toml = /^\s*\[/m.test(text) ? parse(text) : undefined;
+  inspect(text, file) {
+    const toml = file.endsWith('pyproject.toml') ? parse(text) : undefined;
     const project = attributes.parse(toml?.project ?? {});
     const specs = toml ? [
       ...z.array(name).parse(project.dependencies ?? []),
@@ -89,33 +101,46 @@ const go: Provider = {
         dependencies.push({ name: name.parse(mod) });
       }
     }
-    return { name: name.parse(/^module\s+(\S+)/m.exec(text)?.[1]), dependencies };
+    if (block) throw new Error('Unclosed require block');
+    return { name: name.parse(/^\s*module\s+(\S+)/m.exec(text)?.[1]).replaceAll('"', ''), dependencies };
   },
 };
 
-function xml(text: string) {
+function xml(text: string, file: string) {
   const parser = new SaxesParser({ xmlns: false });
   const dependencies: Declaration[] = [];
-  let tag = '', dependency = false;
+  const dotnet = file.endsWith('.csproj');
+  const stack: string[] = [];
+  let project: string | undefined;
+  let content = '';
+  parser.on('doctype', () => { throw new Error('Unsupported manifest doctype'); });
   parser.on('opentag', ({ name: element, attributes: a }) => {
-    tag = element;
-    if (tag === 'PackageReference') dependencies.push({ name: name.parse(a.Include ?? a.Update) });
-    if (tag === 'dependency') dependency = true;
+    if (!stack.length && element !== (dotnet ? 'Project' : 'project')) throw new Error('Invalid project root');
+    stack.push(element);
+    content = '';
+    if (element === 'PackageReference') dependencies.push({ name: name.parse(a.Include ?? a.Update) });
   });
-  parser.on('text', value => {
-    if (dependency && tag === 'artifactId') dependencies.push({ name: name.parse(value.trim()) });
-  });
-  parser.on('closetag', node => {
-    tag = '';
-    if (node.name === 'dependency') dependency = false;
+  parser.on('text', value => { content += value; });
+  parser.on('cdata', value => { content += value; });
+  parser.on('closetag', () => {
+    const element = stack.pop();
+    if (element === 'artifactId' && stack.at(-1) === 'dependency') dependencies.push({ name: name.parse(content.trim()) });
+    if ((dotnet && element === 'AssemblyName') || (!dotnet && element === 'artifactId' && stack.length === 1)) {
+      project = name.parse(content.trim());
+    }
+    content = '';
   });
   parser.write(text).close();
-  return { dependencies };
+  return { name: project, dependencies };
 }
 
 const providers: Record<NonNullable<Pack['manifest']>, Provider> = {
-  npm, cargo, python, go, dotnet: { pattern: /\.csproj$/, inspect: xml }, maven: { pattern: /(^|\/)pom\.xml$/, inspect: xml },
+  npm, cargo, python, go, composer, dotnet: { pattern: /\.csproj$/, inspect: xml }, maven: { pattern: /(^|\/)pom\.xml$/, inspect: xml },
 };
+
+export function manifestPath(pack: Pack, file: string): boolean {
+  return Boolean(pack.manifest && providers[pack.manifest].pattern.test(file));
+}
 
 export async function manifests(pack: Pack, cwd: string, paths: readonly string[]) {
   const result = new Map<string, Manifest>();
@@ -123,7 +148,7 @@ export async function manifests(pack: Pack, cwd: string, paths: readonly string[
   const provider = providers[pack.manifest];
   for (const path of paths.filter(path => provider.pattern.test(path))) {
     try {
-      result.set(path, provider.inspect(await readFile(join(cwd, path), 'utf8')));
+      result.set(path, provider.inspect(await readFile(join(cwd, relativePath.parse(path)), 'utf8'), path));
     } catch (error) {
       throw new Error(`Invalid manifest ${path}: ${String(error)}`, { cause: error });
     }

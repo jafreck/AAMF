@@ -25,7 +25,7 @@ it('ports a real indexed module through Cadre, Node tests, oracle, cold verifica
     await mkdir(source);
     await writeFile(join(source, 'original.ts'), 'export function double(n: number) { return n * 2; }\n');
     await writeFile(cli, `#!/usr/bin/env node
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const prompt = process.argv[process.argv.indexOf('-p') + 1];
 const assignment = JSON.parse(prompt.split('Assignment JSON:\\n').at(-1));
 const answer = { status: 'pass', summary: 'arithmetic' };
@@ -37,23 +37,40 @@ switch (assignment.role) {
         tasks: [{id:'double', description:'port double', paths:['src/index.js','double.test.js'],
           sources:['original.ts'], obligations:['even']}] }] };
     break;
-  case 'scaffolder':
-    mkdirSync('src');
-    writeFileSync('src/index.js','export function double(n) {}');
-    break;
   case 'implementer':
+    if (!existsSync('src/index.js')) throw Error('missing deterministic scaffold');
     writeFileSync('src/index.js','export function double(n) { return n * 2; }');
     writeFileSync('double.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('double',()=>{if(double(3)!==6)throw Error()});");
+    answer.outputFiles = ['src/index.js','double.test.js'];
     break;
-  case 'auditor': answer.witnessed = assignment.obligations; break;
-  case 'e2e-tester': writeFileSync('example.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('zero',()=>{if(double(0)!==0)throw Error()});"); break;
-  case 'doc-writer': writeFileSync('README.md','double(4) returns 8'); break;
+  case 'auditor': {
+    answer.checkedFiles = assignment.scope.filter(existsSync);
+    for (const file of answer.checkedFiles) {
+      const text = readFileSync(file, 'utf8');
+      if (file === 'src/index.js' && !text.includes('return n * 2')) throw Error('missing arithmetic');
+    }
+    const parity = ['discovery','verdict'].includes(assignment.job) ? JSON.parse(assignment.instructions).sourceParity : {};
+    answer.witnessed = assignment.obligations;
+    answer.citations = assignment.obligations.map(id => ({id, path:parity[id] ?? 'src/index.js', line:1,
+      reason: parity[id] ? 'Checked examples against double' : 'double returns n * 2'}));
+    break;
+  }
+  case 'e2e-tester':
+    writeFileSync('example.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('zero',()=>{if(double(0)!==0)throw Error()});");
+    answer.outputFiles = ['example.test.js'];
+    break;
+  case 'doc-writer':
+    writeFileSync('README.md','double(4) returns 8');
+    answer.outputFiles = ['README.md'];
+    break;
   default: throw Error(JSON.stringify(assignment.findings));
 }
 console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens:11,output_tokens:4} }));
 `, { mode: 0o755 });
     const signal = AbortSignal.timeout(55000);
     await migrate(spec, 'run', 'plan', signal);
+    await migrate(spec, 'resume', 'skeleton', signal);
+    expect(inspect(database(spec)).invocations).toHaveLength(1);
     const final = await migrate(spec, 'resume', 'final', signal);
     const snapshot = inspect(database(spec));
     expect(snapshot.head?.id).toBe(final.id);

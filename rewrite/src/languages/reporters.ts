@@ -1,9 +1,10 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
 import { SaxesParser } from 'saxes';
 import { z } from 'zod';
-import type { Spec } from '../spec.ts';
-import { files, type Job } from '../verification/sandbox.ts';
+import type { Spec } from '../configuration.ts';
+import { files } from '../verification/tree.ts';
+import type { ToolJob as Job } from './model.ts';
 
 const count = z.int().nonnegative();
 const totals = z.strictObject({ total: count, passed: count, skipped: count, failed: z.literal(0) });
@@ -29,14 +30,16 @@ function node(output: string) {
     const { type, data } = JSON.parse(line);
     check(!summary);
     if (type === 'test:summary') {
+      check(data.success === true);
       if (data.file) continue;
       const c = data.counts;
-      check(data.success && !c.failed && !c.cancelled && c.tests === result.total + loaded
-        && c.passed === result.passed + loaded && c.skipped + c.todo === result.skipped);
+      check(c.failed === 0 && c.cancelled === 0 && c.tests === result.total + loaded
+        && c.passed === result.passed + loaded && count.parse(c.skipped) + count.parse(c.todo) === result.skipped);
       summary = true;
     } else {
-      check(type === 'test:pass' && data.name && data.file);
+      check(type === 'test:pass' && typeof data.name === 'string' && data.name && typeof data.file === 'string' && data.file);
       if (data.details.type === 'suite') continue;
+      check(data.details.type === 'test');
       if (data.line === 1 && data.column === 1 && (data.name === data.file || data.file.endsWith(`/${data.name}`))) {
         loaded++;
         continue;
@@ -54,18 +57,23 @@ function jest(output: string) {
   const report = z.object({
     success: z.literal(true), numTotalTests: count, numPassedTests: count, numFailedTests: z.literal(0),
     numFailedTestSuites: z.literal(0), numPendingTests: count, numTodoTests: count.default(0),
-    testResults: z.array(z.object({ assertionResults: z.array(z.object({
+    testResults: z.array(z.object({ status: z.enum(['passed', 'pending', 'skipped', 'disabled']).optional(),
+      assertionResults: z.array(z.object({
       status: z.enum(['passed', 'pending', 'skipped', 'todo', 'disabled']),
     })) })),
   }).parse(JSON.parse(output));
   const tests = report.testResults.flatMap(suite => suite.assertionResults);
-  check(tests.length === report.numTotalTests && tests.filter(t => t.status === 'passed').length === report.numPassedTests);
+  check(tests.length === report.numTotalTests && tests.filter(t => t.status === 'passed').length === report.numPassedTests
+    && tests.filter(t => t.status === 'todo').length === report.numTodoTests
+    && report.numTotalTests === report.numPassedTests + report.numPendingTests + report.numTodoTests);
   return { total: tests.length, passed: report.numPassedTests, skipped: report.numPendingTests + report.numTodoTests, failed: 0 };
 }
 
 function stream(output: string, runner: 'cargo' | 'go') {
   const all = zero();
   const open = new Set<string>();
+  const finished = new Set<string>();
+  const passing = new Set<string>();
   let suites = 0, current = zero();
   for (const line of output.trim().split('\n')) {
     if (!line.trim()) continue;
@@ -74,12 +82,17 @@ function stream(output: string, runner: 'cargo' | 'go') {
       if (row.type === 'suite' && row.event === 'started') {
         check(!open.size);
         open.add('suite');
+        finished.clear();
         current = { ...zero(), total: count.parse(row.test_count) };
       } else if (row.type === 'test') {
-        check(open.has('suite') && row.name);
-        if (row.event === 'started') open.add(`test:${row.name}`);
+        check(open.has('suite') && typeof row.name === 'string' && row.name && !finished.has(row.name));
+        if (row.event === 'started') {
+          check(!open.has(`test:${row.name}`));
+          open.add(`test:${row.name}`);
+        }
         else {
           check(open.delete(`test:${row.name}`));
+          finished.add(row.name);
           if (row.event === 'ok') current.passed++;
           else if (row.event === 'ignored') current.skipped++;
           else throw new Error(`Test ${row.name}: ${row.event}`);
@@ -94,20 +107,27 @@ function stream(output: string, runner: 'cargo' | 'go') {
       }
     } else {
       const { Action, Test, Package } = row;
-      check(Package && Action !== 'fail' && Action !== 'build-fail');
+      check(typeof Package === 'string' && Package && (Test === undefined || (typeof Test === 'string' && Test)));
       const key = Test ? `${Package}:${Test}` : Package;
       if (Action === 'start' || Action === 'run') {
-        check(!open.has(key) && (!Test || open.has(Package)));
+        check(!open.has(key) && !finished.has(key) && (Test ? Action === 'run' && open.has(Package) : Action === 'start'));
         open.add(key);
       } else if (Action === 'pass' || Action === 'skip') {
-        check(open.delete(key));
-        if (!Test) suites++;
+        check(open.has(Package) && open.delete(key));
+        finished.add(key);
+        if (!Test) {
+          check(Action !== 'skip' || !passing.has(Package));
+          suites++;
+        }
         else {
           all.total++;
-          if (Action === 'pass') all.passed++;
+          if (Action === 'pass') {
+            passing.add(Package);
+            all.passed++;
+          }
           else all.skipped++;
         }
-      } else check(['output', 'pause', 'cont', 'bench'].includes(Action));
+      } else check(open.has(Package) && ['output', 'pause', 'cont', 'bench'].includes(Action));
     }
   }
   check(suites && !open.size);
@@ -117,14 +137,32 @@ function stream(output: string, runner: 'cargo' | 'go') {
 function xml(text: string, trx: boolean) {
   const result = zero();
   const parser = new SaxesParser({ xmlns: false });
-  let expected: number | undefined, inTest = false;
+  const suites: { start: Totals; counts: Record<string, string> }[] = [];
+  const ids = new Set<string>();
+  const number = (value: string) => {
+    check(/^\d+$/.test(value));
+    return count.parse(Number(value));
+  };
+  let expected: Record<string, string> | undefined;
+  let root = '', inTest = false, skipped = false, completed = 0;
+  parser.on('doctype', () => { throw new Error('Unsupported test report doctype'); });
   parser.on('opentag', ({ name, attributes: a }) => {
+    if (!root) {
+      check(trx ? name === 'TestRun' : ['testsuite', 'testsuites'].includes(name));
+      root = name;
+    }
     if (trx) {
       if (name === 'Counters') {
-        expected = Number(a.total);
-        check(Number(a.failed) === 0 && Number(a.passed) === result.passed);
+        check(!expected);
+        expected = a;
+      } else if (name === 'ResultSummary') {
+        check(!a.outcome || ['Completed', 'Passed', 'NotExecuted'].includes(a.outcome));
       } else if (name === 'UnitTestResult') {
         check(a.outcome === 'Passed' || a.outcome === 'NotExecuted');
+        if (a.executionId) {
+          check(!ids.has(a.executionId));
+          ids.add(a.executionId);
+        }
         result.total++;
         if (a.outcome === 'NotExecuted') result.skipped++;
         else result.passed++;
@@ -132,23 +170,43 @@ function xml(text: string, trx: boolean) {
     } else {
       check(name !== 'error' && name !== 'failure');
       if (name === 'testsuite' || name === 'testsuites') {
-        check(!Number(a.failures) && !Number(a.errors));
-        if (name === 'testsuite') expected = (expected ?? 0) + count.parse(Number(a.tests));
+        check(!inTest && number(a.failures ?? '0') === 0 && number(a.errors ?? '0') === 0);
+        suites.push({ start: { ...result }, counts: a });
       } else if (name === 'testcase') {
-        check(a.name && !inTest);
+        check(a.name && !inTest && suites.length);
         inTest = true;
+        skipped = false;
         result.total++;
         result.passed++;
       } else if (name === 'skipped') {
-        check(inTest);
+        check(inTest && !skipped);
+        skipped = true;
         result.passed--;
         result.skipped++;
       }
     }
   });
-  parser.on('closetag', tag => { if (tag.name === 'testcase') inTest = false; });
+  parser.on('closetag', ({ name }) => {
+    if (name === 'testcase') inTest = false;
+    if (!trx && (name === 'testsuite' || name === 'testsuites')) {
+      const { start, counts } = suites.pop()!;
+      if (name === 'testsuite' || counts.tests !== undefined) {
+        check(number(counts.tests) === result.total - start.total);
+        completed++;
+      }
+      if (counts.skipped !== undefined) check(number(counts.skipped) === result.skipped - start.skipped);
+    }
+  });
   parser.write(text).close();
-  check(expected === result.total);
+  if (trx) {
+    check(expected && number(expected.total) === result.total && number(expected.passed) === result.passed
+      && number(expected.failed) === 0);
+    for (const key of ['error', 'timeout', 'aborted', 'notRunnable', 'disconnected', 'inconclusive']) {
+      if (expected[key] !== undefined) check(number(expected[key]) === 0);
+    }
+    if (expected.notExecuted !== undefined) check(number(expected.notExecuted) === result.skipped);
+    if (expected.executed !== undefined) check(number(expected.executed) === result.passed);
+  } else check(completed > 0);
   return result;
 }
 
@@ -164,19 +222,26 @@ function adapt(command: string, runner: string) {
     const output = command.includes('--outputFile') ? '' : ' --outputFile="$AAMF_TEST_REPORT_DIR/tests.json"';
     return command + (command.includes(report) ? '' : ` ${report}`) + output;
   }
-  if (runner === 'pytest' && /^(?:python3? -m )?pytest\b/.test(prefix)) return `${command} --junitxml="$AAMF_TEST_REPORT_DIR/tests.xml"`;
-  if (runner === 'dotnet' && /^dotnet test\b/.test(prefix)) return `${command} --logger trx --results-directory "$AAMF_TEST_REPORT_DIR"`;
+  if (runner === 'pytest' && /^(?:python3? -m )?pytest\b/.test(prefix) && !/--junit-?xml\b/.test(command)) {
+    return `${command} --junitxml="$AAMF_TEST_REPORT_DIR/tests.xml"`;
+  }
+  if (runner === 'dotnet' && /^dotnet test\b/.test(prefix)) {
+    const logger = /(?:--logger|-l)\b/.test(command) ? '' : ' --logger trx';
+    const directory = command.includes('--results-directory') ? '' : ' --results-directory "$AAMF_TEST_REPORT_DIR"';
+    return command + logger + directory;
+  }
   if (runner === 'junit' && /^ctest\b/.test(prefix)) return `${command} --output-junit "$AAMF_TEST_REPORT_DIR/tests.xml"`;
   return command;
 }
 
 export async function tests(job: Job, spec: Spec, command: string, runner: string | undefined,
-  vars: Record<string, string>, scope: string) {
+  vars: Record<string, string>, scope: string, onWaiver?: (id: string) => void) {
   check(runner, 'A structured testRunner is required');
-  const reports = join(job.root, 'reports');
-  await mkdir(reports);
-  const reporterPath = join(job.root, 'reporter.mjs');
+  const reports = await mkdtemp(join(job.root, 'reports-'));
+  const reporterPath = `${reports}.mjs`;
   if (runner === 'node') await writeFile(reporterPath, reporter);
+  const maven = runner === 'junit' && /^mvn\b/.test(command) && !/[;&|`$<>\n]/.test(command);
+  const prior = new Set(maven ? await files(job.cwd) : []);
   const { stdout, exitCode } = await job.run(adapt(command, runner), { ...vars, AAMF_NODE_REPORTER: reporterPath },
     { reports, alternateExit: runner === 'pytest' ? 5 : undefined });
   let result: Totals;
@@ -197,10 +262,10 @@ export async function tests(job: Job, spec: Spec, command: string, runner: strin
     case 'dotnet': {
       const ext = runner === 'dotnet' ? '.trx' : '.xml';
       const paths = (await files(reports)).filter(path => path.endsWith(ext)).map(path => join(reports, path));
-      if (runner === 'junit' && /^mvn\b/.test(command)) {
+      if (maven) {
         for (const path of await files(job.cwd)) {
-          if (path.includes('target/surefire-reports/') && basename(path).startsWith('TEST-') && path.endsWith('.xml')
-            && !job.paths.includes(path)) paths.push(join(job.cwd, path));
+          if (/(^|\/)target\/surefire-reports\/[^/]+\.xml$/.test(path) && basename(path).startsWith('TEST-')
+            && !prior.has(path)) paths.push(join(job.cwd, path));
         }
       }
       check(paths.length, `Missing ${ext} test report in ${relative(job.root, reports)}`);
@@ -217,10 +282,11 @@ export async function tests(job: Job, spec: Spec, command: string, runner: strin
   }
   totals.parse(result);
   check(result.total === result.passed + result.skipped);
-  check(exitCode === 0 || !result.total);
+  check(exitCode === 0 || (runner === 'pytest' && exitCode === 5 && !result.total));
   const summary = `${runner}: ${result.passed} passed, ${result.skipped} skipped`;
   if (result.passed) return summary;
   const waiver = spec.policy.waivers.find(item => item.scope === `zero-tests:${scope}`);
   check(!result.total && waiver, `No tests passed (${summary})`);
+  onWaiver?.(waiver.id);
   return `${summary}; waived by ${waiver.id}: ${waiver.reason} (${waiver.approvedBy})`;
 }
