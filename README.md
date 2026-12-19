@@ -21,19 +21,6 @@ AAMF is an agent orchestration framework for large-scale language migrations, su
 See the [flow guide](docs/flow.md) for the migration stages and the [verification guide](verification.md) for evidence requirements.
 For development, see [test commands and coverage](docs/configuration.md#tests-and-coverage).
 
-## Demo
-
-<p align="center">
-  <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">
-    <img src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.webp" alt="AAMF migration dashboard showing planning, parallel agent work, and verification" width="100%">
-  </a>
-  <br>
-  <sub>
-    Watch AAMF plan a migration, coordinate parallel agent work, and verify the integrated result.
-    <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">Download full-resolution MP4 (1536×864)</a>.
-  </sub>
-</p>
-
 ## Projects Ported Using AAMF
 
 | Project | Source | Target | Repository |
@@ -63,6 +50,19 @@ For development, see [test commands and coverage](docs/configuration.md#tests-an
 
 </details>
 
+## Demo
+
+<p align="center">
+  <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">
+    <img src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.webp" alt="AAMF migration dashboard showing planning, parallel agent work, and verification" width="100%">
+  </a>
+  <br>
+  <sub>
+    Watch AAMF plan a migration, coordinate parallel agent work, and verify the integrated result.
+    <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">Download full-resolution MP4 (1536×864)</a>.
+  </sub>
+</p>
+
 ---
 
 ## Quick Start
@@ -75,6 +75,14 @@ For development, see [test commands and coverage](docs/configuration.md#tests-an
 - A **SCIP indexer** for the source language and the target's compiler, build tools, and test runner. Lore bundles the TypeScript/JavaScript and Python indexers.
 - One provider CLI: **Copilot CLI** (`copilot`, the default) or **Claude Code CLI** (`claude`, configured with `agents.runtime: "claude-code"`). For deterministic offline runs, use `agents.runtime: "replay"` with fixtures instead.
 - Keep the source, target, and state in separate directories on one host. Use a new state directory for each run. When reusing a target, use a non-shallow Git repository with its starting content committed; AAMF starts from `HEAD`, not local edits.
+
+### Installation
+
+Install the CLI globally from npm:
+
+```bash
+npm install --global aamf
+```
 
 ### Minimal Planning Configuration
 
@@ -96,52 +104,35 @@ Language packs provide available target defaults, but they do not guarantee that
 
 ### CLI Commands
 
-Build the CLI from the repository root. The examples below use `node dist/index.js`; when AAMF is installed, use `aamf` with the same arguments.
-
 ```bash
-npm ci
-npm run build
-node dist/index.js --help
+aamf --help
 
 # 1. Check the configuration and required local tools
-node dist/index.js preflight -c migration.config.json
+aamf preflight -c migration.config.json
 
 # 2. Preview the work plan without dispatching model work
-node dist/index.js run -c migration.config.json --dry-run
+aamf run -c migration.config.json --dry-run
 
 # 3. Start a migration and resume it at later boundaries
-node dist/index.js run -c migration.config.json --until plan
-node dist/index.js resume -c migration.config.json --until skeleton
-node dist/index.js resume -c migration.config.json --until verified
-node dist/index.js resume -c migration.config.json
+aamf run -c migration.config.json --until plan
+aamf resume -c migration.config.json --until skeleton
+aamf resume -c migration.config.json --until verified
+aamf resume -c migration.config.json
 
 # 4. Retry a task with new guidance
-node dist/index.js retry task:parse -c migration.config.json --guidance "Preserve invalid-input errors"
+aamf retry task:parse -c migration.config.json --guidance "Preserve invalid-input errors"
 
 # 5. Verify and adopt your own fix
-node dist/index.js adopt ./fix.patch -c migration.config.json --message "Preserve invalid-input errors"
+aamf adopt ./fix.patch -c migration.config.json --message "Preserve invalid-input errors"
 
 # 6. Inspect progress, failures, or cost
-node dist/index.js inspect overview -c migration.config.json
+aamf inspect -c migration.config.json
 
 # 7. Export an accepted revision to a branch you choose
-node dist/index.js export safe:final -c migration.config.json --ref refs/heads/my-migration
+aamf export safe:final -c migration.config.json --ref refs/heads/my-migration
 
 # 8. Watch live or historical progress
-node dist/index.js visualize -c migration.config.json --port 4173
+aamf visualize -c migration.config.json --port 4173
 ```
 
 Migration and resume commands use the configured provider unless `agents.runtime` is `replay`. A dry run is a projection, not evidence. `export` publishes a local ref; it does not push to a remote or check out the result on your branch. Start `visualize` before or during a run to follow live progress, or use it after the migration exits. For configuration fields, see the [configuration schema](src/configuration.ts); for verification and migration stages, see [verification.md](verification.md) and the [flow guide](docs/flow.md).
-
-### Watch a run
-
-`visualize` serves a read-only view of the ledger on `127.0.0.1` and refreshes every second, including while a writer is running. It checks the ledger's layout and integrity once at startup; each refresh then checks only the schema version and reads the ledger only when its revision changed. `report --html > run.html` writes a static snapshot and `report` writes Markdown.
-
-* **Graph.** Every stage is drawn from the ledger: a **Setup** group chains source, proposal and scaffold (stages 0 to 2) into the units, then the units, functional checks and parity follow. **Units** shows one card per unit and stage group; double-click a card to switch to **Tasks** with that group open, and double-click a group there to open or close it. A flow of more than 600 tasks starts with every group closed except those running, failed or interrupted; **Expand all** and **Collapse all** override this. The graph is laid out by ELK's layered algorithm in a Web Worker, so a large graph never blocks the page: groups and stages read left to right, and steps inside a group top to bottom. An edge that a longer path already implies is not drawn. When steps or groups share the same prerequisites and dependents and would form a row wider than a fixed width, they are packed into a dashed **N siblings** block, joined by one edge to each prerequisite and each dependent. Below half scale, nodes show only their titles, enlarged in powers of two so they stay legible as you zoom out.
-* **Fan-out and retries.** Stage 4 repairs are drawn as check → resolve → admit chains. A node with `↻n` was retried and `⑂n` counts its repair packages. The ledger does not record how many repair packages ran in parallel, so the graph does not show it.
-* **Inspector.** Click any node, group, stage or session. Clicking a node or group also highlights its whole dependency chain, transitively in both directions: the steps of its own group it waits for and those waiting for it, and every unit or stage on the chain as a whole. Everything else fades. **Overview** shows state and totals, **Attempts** each try with its outcome and feedback, **Agents** each call's brief, result, usage and error, and **Checks** each gate's build, lint and test output and exit code. The **Timeline** view lays every attempt on one wall-clock axis, below a **Sessions** lane that shows each session, how it ended, and the generation a rewind, retry or adoption started.
-* **Cost and timing.** The header's elapsed time, cost, tokens, agent calls and attempts cover every generation of the run, and are labelled so once there is more than one; the graph shows the current generation. Totals sum only calls that reported usage, and the page says how many did. A missing value shows `—`, never zero.
-
-The ledger stores each agent's brief, structured result, errors and usage, but **not** raw model transcripts. That private text and gate output are sent only by the live `visualize` server on demand; the snapshot, report and static HTML never contain them.
-
-`npm run sql` compiles the `.sql` files under `src/state/sql/` and `tests/sql/` into separate, gitignored modules. Only the runtime queries ship with the CLI. `npm run client` bundles the browser client into `client.generated.ts`. Build, typecheck, dev and Vitest run both generators automatically. To try the views without a provider, run `npm run sql` before `node tests/qualification/demo.ts <directory>` on a fresh checkout. The demo writes a synthetic ledger with retries and repair fan-out into a new or empty directory.
