@@ -76,8 +76,6 @@ function tables(run: Snapshot): Record<string, Table[]> {
   };
 }
 
-// The raw ledger tables behind the graph. They are a reading aid for facts the
-// graph summarizes, and the only place some tables appear.
 export class Ledger {
   readonly root: HTMLElement;
   private run!: Snapshot;

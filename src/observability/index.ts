@@ -47,7 +47,6 @@ export async function serve(file: string, port: number): Promise<Server> {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    // The graph is laid out in a worker that the page starts from a Blob of bundled code.
     response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'self'; frame-ancestors 'none'");
     const suffix = localPort === 80 ? '' : `:${localPort}`;
     if ((host !== `127.0.0.1${suffix}` && host !== `localhost${suffix}`) || (origin && origin !== `http://${host}`)) {
@@ -62,7 +61,6 @@ export async function serve(file: string, port: number): Promise<Server> {
     }
     const path = url.pathname;
     if (path === '/api/attempts') {
-      // Private attempt text: only the live loopback server serves it, on demand.
       const ids = url.searchParams.get('ids') ?? '';
       if (!/^\d{1,15}(,\d{1,15})*$/.test(ids) || ids.split(',').length > maxAttempts) return response.writeHead(400).end();
       let body: string;

@@ -18,6 +18,21 @@ describe('change lint', () => {
     expect(lintChanges(path, '', 'db.prepare(`SELECT id\nFROM tasks\nWHERE id = ?\nORDER BY id\nLIMIT 1`)')).toHaveLength(1);
   });
 
+  it('allows long SQL only in modules that export nothing but SQL constants', () => {
+    const long = `\`SELECT id FROM tasks WHERE id IN (${'?,'.repeat(120)}?)\``;
+    const module = `export const tasks = ${long};\nexport const one = 'SELECT 1 FROM run';`;
+    expect(lintChanges('src/state/queries.ts', '', module)).toEqual([]);
+    expect(lintChanges('src/state/queries.ts', '', `${module}\nexport function read() {}`)).toHaveLength(1);
+    expect(lintChanges('src/state/queries.ts', '', `const tasks = ${long};`)).toHaveLength(1);
+  });
+
+  it('keeps every visualizer query in its single query module', () => {
+    expect(lintChanges('src/observability/projection.ts', '', "db.prepare('SELECT id FROM run')")).toHaveLength(1);
+    expect(lintChanges('src/observability/queries.ts', '', "export const run = 'SELECT id FROM run';")).toEqual([]);
+    const mixed = "export const run = 'SELECT id FROM run';\nexport const label = 'run';\nconst read = () => run;";
+    expect(lintChanges('src/observability/queries.ts', '', mixed).map(item => item.line)).toEqual([2, 3]);
+  });
+
   it('rejects literal identity dispatch, not ordinary capability checks', () => {
     const source = 'if ("sample" === spec.projectName) run(); switch (pack.id) {} if (pack.canBuild) build();';
     expect(lintChanges('src/migration/example.ts', '', source)).toHaveLength(2);

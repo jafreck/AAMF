@@ -1,12 +1,7 @@
 import { maxAttempts, type AttemptDetail } from '../model.ts';
 
-// The inspector renders at most 200 attempts, so the cache holds every visible row,
-// and the server bounds each attempt's text.
 const capacity = 256;
 
-// Private attempt text, fetched on demand from the live server and never part of
-// the snapshot. An attempt's detail is final once it closes, so a cached entry is
-// fetched again only if it was read while the attempt was still open.
 export class Details {
   private cache = new Map<number, AttemptDetail>();
   private stale = new Set<number>();
@@ -19,7 +14,6 @@ export class Details {
     this.available = available;
   }
 
-  // Attempt ids belong to one run.
   bind(run: string) {
     if (run === this.run) return;
     this.run = run;
@@ -40,12 +34,10 @@ export class Details {
     return this.failed;
   }
 
-  // Read while the attempt was still open, so it may lack its final text.
   provisional(id: number) {
     return this.stale.has(id);
   }
 
-  // Resolves true when anything new arrived. `open` lists attempts that may still change.
   async load(ids: readonly number[], open: ReadonlySet<number>): Promise<boolean> {
     if (!this.available) return false;
     const run = this.run;

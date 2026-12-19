@@ -1,5 +1,3 @@
-// Builds the drawable scene: one frame per group, either a compact card or an
-// open frame holding the group's nodes, wired by the recorded edges.
 import type { Flow, FlowGroup, FlowNode } from '../model.ts';
 import { layout, type Block, type Engine, type Layout, type Route } from './layout.ts';
 
@@ -14,14 +12,11 @@ export interface Frame { group: FlowGroup; x: number; y: number; w: number; h: n
 export interface Placed { node: FlowNode; x: number; y: number; w: number; h: number }
 export interface Wire extends Route { inner: boolean }
 export interface Lot extends Block { inner: boolean }
-// The layout of each open group, keyed by its nodes and links, so the next scene
-// lays out again only the groups that changed.
 type Inner = Map<string, { key: string; result: Layout }>;
 export interface Scene { frames: Frame[]; nodes: Placed[]; wires: Wire[]; lots: Lot[]; width: number; height: number; inner: Inner }
 
 export const empty: Scene = { frames: [], nodes: [], wires: [], lots: [], width: 0, height: 0, inner: new Map() };
 
-// Few enough nodes to read at once: open everything. Otherwise open only what needs attention.
 export const openAllLimit = 600;
 
 export function defaultOpen(flow: Flow): Set<string> {
@@ -37,8 +32,6 @@ export function signature(flow: Flow, open: ReadonlySet<string>) {
     [...open].sort().join()].join('|');
 }
 
-// Reuse a layout for a newer flow with the same structure: positions stay, and
-// every frame and node points at its current state.
 export function rebind(previous: Scene, flow: Flow): Scene {
   const nodes = new Map(flow.nodes.map(n => [n.id, n]));
   const groups = new Map(flow.groups.map(g => [g.id, g]));

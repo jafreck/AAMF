@@ -1,13 +1,11 @@
 import { reopen } from '../state/schema.ts';
 import type { AttemptDetail } from './model.ts';
+import * as query from './queries.ts';
 
 const maxText = 32 * 1024;
 const maxItems = 200;
-// Each attempt's text is bounded on its own, so its detail is the same whichever batch reads it.
 const maxDetail = 128 * 1024;
 
-// Long fields stay valid JSON: strings and arrays are shortened in place. Fields
-// read once the attempt's budget is spent keep only the count of what was left out.
 function budget() {
   let left = maxDetail;
   const cap = (value: unknown): unknown => {
@@ -36,28 +34,20 @@ function budget() {
 
 type Row = { [key: string]: string | number | null };
 
-// Only the live server serves attempt detail, and it validated the ledger when it started.
 export function details(file: string, ids: readonly number[]): AttemptDetail[] {
   if (!ids.length) return [];
   const db = reopen(file);
   let rows: { attempts: Row[]; assignments: Row[]; invocations: Row[]; gates: Row[]; findings: Row[] };
   try {
     db.exec('BEGIN');
-    const marks = ids.map(() => '?').join(',');
-    const all = (sql: string) => db.prepare(sql).all(...ids) as Row[];
-    // At most maxItems rows of each kind per attempt.
-    const first = (sql: string, order: string) => all(`SELECT * FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY attempt
-      ORDER BY ${order}) ordinal FROM (${sql})) WHERE ordinal<=${maxItems} ORDER BY attempt,ordinal`);
+    const list = JSON.stringify(ids);
+    const first = (sql: string) => db.prepare(sql).all({ ids: list, limit: maxItems }) as Row[];
     rows = {
-      attempts: all(`SELECT id,feedback FROM attempts WHERE id IN (${marks}) ORDER BY id`),
-      // The assembled context is the bulk of every brief and is never shown.
-      assignments: first(`SELECT id,attempt,role,json_remove(input,'$.context') input,result FROM assignments
-        WHERE attempt IN (${marks})`, 'id'),
-      invocations: first(`SELECT i.rowid seq,i.id,i.assignment,a.attempt,i.model,i.started,i.ended,i.error,i.metadata,i.usage
-        FROM invocations i JOIN assignments a ON a.id=i.assignment WHERE a.attempt IN (${marks})`, 'seq'),
-      gates: first(`SELECT v.attempt,g.verification,g.name,g.passed,g.exitCode,g.diagnostics
-        FROM gates g JOIN verifications v ON v.id=g.verification WHERE v.attempt IN (${marks})`, 'verification,name'),
-      findings: first(`SELECT id,attempt,code,severity,category,message,paths FROM findings WHERE attempt IN (${marks})`, 'id'),
+      attempts: db.prepare(query.attemptFeedback).all({ ids: list }) as Row[],
+      assignments: first(query.attemptAssignments),
+      invocations: first(query.attemptInvocations),
+      gates: first(query.attemptGates),
+      findings: first(query.attemptFindings),
     };
   } finally {
     db.close();
@@ -69,7 +59,6 @@ export function details(file: string, ids: readonly number[]): AttemptDetail[] {
   return rows.attempts.map(a => {
     const id = Number(a.id);
     const { parse, text } = budget();
-    // The budget goes to feedback, check output and findings before the briefs and results.
     const feedback = text(a.feedback);
     const checks = (gates.get(id) ?? []).map(g => ({
       verification: Number(g.verification), name: String(g.name), passed: Boolean(g.passed),

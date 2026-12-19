@@ -1,5 +1,3 @@
-// Page styles. State colors are variables so the graph canvas, the timeline
-// canvas and the DOM all read the same palette in light and dark.
 export const style = `
 :root{color-scheme:light dark;--bg:#f5f6f8;--panel:#fff;--panel2:#eef1f5;--fg:#18202c;--muted:#65708a;--line:#d5dbe5;--accent:#6040e8;
 --done:#17996a;--running:#2a74e0;--failed:#d03c3c;--interrupted:#cc8010;--ready:#6f7d94;--waiting:#a3adbd}

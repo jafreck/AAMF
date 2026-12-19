@@ -198,8 +198,6 @@ export function open(file: string, readOnly = false): DatabaseSync {
   }
 }
 
-// Reads a ledger this process already validated with open(). The integrity checks scan the
-// whole file, so they run once; a file replaced by another AAMF version is still rejected.
 export function reopen(file: string): DatabaseSync {
   const db = new DatabaseSync(file, { readOnly: true });
   try {

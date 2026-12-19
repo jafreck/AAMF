@@ -1,6 +1,3 @@
-// Minimal DOM helpers. Ledger values reach the page only as text nodes or escaped
-// SVG text, never as markup, URLs or executable script.
-
 type Kid = Node | string | number | null | undefined | false;
 type Prop = string | number | boolean | null | undefined | ((event: Event) => void);
 

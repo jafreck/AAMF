@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
-import { connect, type AddressInfo } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { Script } from 'node:vm';
 import { expect, test, vi } from 'vitest';
 import { details } from '../../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../../src/observability/index.ts';
 import { changed } from '../../src/observability/projection.ts';
 import { claim, finish, open, write } from '../../src/state/schema.ts';
+import * as ledger from './ledgers.ts';
 
 function fixture(cleanup: (fn: () => void) => void) {
   const file = `.observability-${randomUUID()}.db`;
@@ -119,19 +120,7 @@ test('a snapshot names how each generation started and when a session was found 
   const crashed = claim(db, {});
   const writer = claim(db, {});
   write(writer, db => {
-    db.exec(`
-      INSERT INTO objects VALUES('o','tree');
-      INSERT INTO work VALUES('w',1,2,'skeleton','head',NULL,NULL,NULL,'scaffold','[]','profile');
-      INSERT INTO attempts SELECT 1,'w',owner,1,2,'accepted',NULL,'o' FROM run;
-      INSERT INTO attempts SELECT 2,'w',owner,3,4,'accepted',NULL,'o' FROM run;
-      INSERT INTO acceptances VALUES(1,1,'publish','o',2),(2,2,'publish','o',4);
-      INSERT INTO boundaries VALUES(1,'skeleton',NULL),(2,'cut:u',1);
-      INSERT INTO recovery_intents SELECT 2,1,NULL,owner,1,'profile','installed',NULL FROM run;
-      INSERT INTO recovery_intents SELECT 3,1,'task:a',owner,1,'profile','installed',NULL FROM run;
-      INSERT INTO invalidations SELECT 2,1,NULL,owner FROM run;
-      INSERT INTO invalidations SELECT 3,1,'task:a',owner FROM run;
-      INSERT INTO invalidations SELECT 4,2,'adopt:u',owner FROM run;
-    `);
+    db.exec(ledger.restarts);
   });
   const run = inspect(file);
   const session = writer.session;
@@ -187,18 +176,7 @@ test('loopback server rejects writes and streams complete revisions on commit', 
 test('attempt detail is bounded private text served only on demand by the live server', async ({ onTestFinished }) => {
   const { file, writer } = fixture(onTestFinished);
   write(writer, db => {
-    db.exec(`
-      INSERT INTO objects VALUES('main','tree'),('feature','pure'),('wired','actual');
-      INSERT INTO work VALUES('w',1,4,'oracle','head',NULL,NULL,NULL,'workspace','[]','profile');
-      INSERT INTO attempts SELECT 1,'w',owner,1,2,'failed','FEEDBACK',NULL FROM run;
-      INSERT INTO assignments VALUES(1,1,'resolver','tree','{"task":"BRIEF","context":"HIDDEN"}','{"status":"failed"}');
-      INSERT INTO invocations(id,assignment,started,ended,model,prefix,prompt,input,output,cost,error,metadata,usage)
-        VALUES('a',1,1,2,'model','p','q',1,2,0.1,'BOOM','{"retries":2}','{"turns":3}');
-      INSERT INTO candidates(attempt,oid,wired) VALUES(1,'feature','wired');
-      INSERT INTO verifications(id,attempt,kind,subject,actual,started,ended,profile)
-        VALUES(1,1,'oracle','pure','actual',1,2,'profile');
-      INSERT INTO findings(id,attempt,code,message,paths,obligations,severity) VALUES(1,1,'bad','MESSAGE','["a.ts"]','[]','high');
-    `);
+    db.exec(ledger.privateDetail);
     db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
       .run('x'.repeat(40_000));
     db.exec(`INSERT INTO attempts SELECT 2,'w',owner,3,4,'failed',NULL,NULL FROM run`);
@@ -208,7 +186,6 @@ test('attempt detail is bounded private text served only on demand by the live s
   });
   const [detail] = details(file, [1]);
   expect(details(file, [1, 2])[0]).toEqual(detail);
-  // Each attempt's text is bounded on its own; what is left out is counted.
   const noisy = details(file, [2])[0].findings.map(f => f.message.split('\n')[0].length);
   expect(noisy).toEqual([32_768, 32_768, 32_768, 32_768, 0, 0]);
   expect(details(file, [2])[0].findings[5].message).toBe('\n… 40000 more characters');
@@ -236,13 +213,9 @@ test('attempt detail is bounded private text served only on demand by the live s
     expect((await fetch(`${url}/api/attempts?ids=1`, { headers: { Origin: 'https://example.org' } })).status).toBe(403);
     expect((await fetch(`${url}/api/attempts?ids=1`, { method: 'POST' })).status).toBe(405);
     expect((await fetch(`${url}/api/snapshot?ids=1`)).status).toBe(404);
-    // A request target that is not a URL is rejected without disturbing the server.
-    const raw = await new Promise<string>((resolve, reject) => {
-      let data = '';
-      const socket = connect(port, '127.0.0.1', () => socket.write(`GET http://[ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`));
-      socket.on('data', chunk => { data += String(chunk); }).on('end', () => resolve(data)).on('error', reject);
-    });
-    expect(raw).toMatch(/^HTTP\/1\.1 400 /);
+    const response = { status: 0, setHeader() {}, writeHead(status: number) { this.status = status; return this; }, end() {} };
+    server.emit('request', { headers: { host: `127.0.0.1:${port}` }, method: 'GET', url: 'http://[' }, response);
+    expect(response.status).toBe(400);
     expect((await fetch(`${url}/api/attempts?ids=1`)).status).toBe(200);
     for (const path of ['/api/snapshot', '/report.md', '/']) {
       expect(await (await fetch(url + path)).text(), path).not.toMatch(/FEEDBACK|BRIEF|BOOM|MESSAGE|xxxx/);

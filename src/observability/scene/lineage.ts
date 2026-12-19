@@ -1,24 +1,14 @@
-// The dependency chain of a selection: everything it waits for and everything
-// waiting for it, followed transitively. A group edge makes every node of the
-// later group wait for the whole earlier group, so beyond its own group the
-// chain is made of whole groups, never of their nodes.
 import type { Flow, FlowEdge } from '../model.ts';
 
 export interface Lineage {
-  // The selected node, or null when the selection is a group.
   node: string | null;
-  // The selected group, or the group holding the selected node.
   group: string;
-  // Nodes of that group the selected node waits for, and those waiting for it.
   before: Set<string>;
   after: Set<string>;
-  // Groups the selection waits for, and those waiting for it.
   upstream: Set<string>;
   downstream: Set<string>;
 }
 
-// How the chain shows an item: the selection, on the chain, an ordinary member
-// of a group shown whole, or off the chain.
 export type Mark = 'sel' | 'lin' | '' | 'fade';
 
 function reach(start: string, edges: readonly FlowEdge[], backward: boolean) {
@@ -42,7 +32,6 @@ function reach(start: string, edges: readonly FlowEdge[], backward: boolean) {
   return seen;
 }
 
-// Null when the id is neither a node nor a group of the flow.
 export function lineage(flow: Flow, id: string): Lineage | null {
   const node = flow.nodes.find(n => n.id === id);
   const group = node?.group ?? flow.groups.find(g => g.id === id)?.id;
@@ -57,10 +46,8 @@ export function lineage(flow: Flow, id: string): Lineage | null {
   };
 }
 
-// Groups shown whole: the selected group and every group on the chain.
 const whole = (l: Lineage, group: string) => group === l.group ? l.node === null : l.upstream.has(group) || l.downstream.has(group);
 
-// A closed frame stands for its nodes, so it is selected when one of them is.
 export function markGroup(l: Lineage, id: string, open: boolean): Mark {
   if (id === l.group) return l.node === null || !open ? 'sel' : '';
   return whole(l, id) ? 'lin' : 'fade';
@@ -72,9 +59,6 @@ export function markNode(l: Lineage, id: string, group: string): Mark {
   return whole(l, group) ? '' : 'fade';
 }
 
-// A route draws every edge between the items of `from` and those of `to`. It is
-// on the chain when one of those edges leads into the selection or out of it.
-// `group` holds the route's nodes, or is null for a route between groups.
 export function markRoute(l: Lineage, from: readonly string[], to: readonly string[], group: string | null): 'hot' | '' | 'fade' {
   const [root, before, after] = group === null ? [l.group, l.upstream, l.downstream] : [l.node, l.before, l.after];
   const into = from.some(f => before.has(f)) && to.some(t => t === root || before.has(t));

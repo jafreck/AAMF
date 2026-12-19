@@ -1,20 +1,12 @@
-// Layered layout through ELK (the Eclipse Layout Kernel), plus two steps ELK does
-// not do: drawing only the transitive reduction, and packing a wide run of
-// siblings into one block. DOM-free, so the engine is injected: a Web
-// Worker in the page and the bundled build in tests.
 import type { ElkExtendedEdge, ElkNode } from 'elkjs/lib/elk-api.js';
 
 export interface Engine { layout(graph: ElkNode): Promise<ElkNode> }
 export interface Item { id: string; w: number; h: number }
 export type Edge = readonly [from: string, to: string];
 export interface Point { x: number; y: number }
-// One drawn connection. It carries every edge between the items of `from` and
-// those of `to`: several only where one end is a block.
 export interface Route { from: string[]; to: string[]; points: Point[] }
-// Siblings with the same predecessors and successors, packed into a grid.
 export interface Block { x: number; y: number; w: number; h: number; members: string[] }
 export interface Layout {
-  // Top-left corner of every item.
   pos: Map<string, Point>;
   routes: Route[];
   blocks: Block[];
@@ -22,13 +14,9 @@ export interface Layout {
   height: number;
 }
 export interface Options {
-  // Layers run down or to the right.
   direction: 'DOWN' | 'RIGHT';
-  // Space between layers, and between neighbours in a layer or block.
   layerGap: number;
   itemGap: number;
-  // A run of siblings longer than this across the layer becomes a block,
-  // whose lines are at most this long.
   wrap: number;
 }
 
@@ -36,9 +24,6 @@ export const block = { pad: 10, head: 24 };
 
 const filled = <T>(length: number, value: T): T[] => Array.from({ length }, () => value);
 
-// The edges worth drawing, by item index, in input order. Repeats, self edges and
-// unknown ends are dropped. An edge another path already implies is dropped too:
-// it adds a long route without adding reachability.
 export function reduce(ids: readonly string[], edges: readonly Edge[]): [number, number][] {
   const n = ids.length;
   const index = new Map(ids.map((id, i) => [id, i]));
@@ -54,8 +39,6 @@ export function reduce(ids: readonly string[], edges: readonly Edge[]): [number,
   const succ: number[][] = ids.map(() => []);
   for (const [u, v] of unique) succ[u].push(v);
 
-  // An edge that closes a cycle, found by depth-first search in input order, is
-  // kept as recorded and takes no part in the reduction.
   const back = new Set<string>();
   const mark = filled(n, 0);
   for (let root = 0; root < n; root++) {
@@ -81,8 +64,6 @@ export function reduce(ids: readonly string[], edges: readonly Edge[]): [number,
   }
   const forward = unique.filter(([u, v]) => !back.has(`${u}>${v}`));
 
-  // Longest-path levels bound the search: a path that implies u → v only visits
-  // levels below v's, and an edge between adjacent levels is never implied.
   const next: number[][] = ids.map(() => []);
   const indegree = filled(n, 0);
   for (const [u, v] of forward) {
@@ -116,7 +97,6 @@ export function reduce(ids: readonly string[], edges: readonly Edge[]): [number,
   return unique.filter(([u, v], i) => back.has(`${u}>${v}`) || level[v] - level[u] === 1 || !implied(i, u, v));
 }
 
-// Lines of items across the layer, each at most `wrap` long, stacked along the flow.
 function pack(items: readonly Item[], options: Options) {
   const down = options.direction === 'DOWN';
   const gap = options.itemGap;
@@ -151,8 +131,6 @@ export async function layout(engine: Engine, items: readonly Item[], edges: read
     preds[v].push(u);
   }
 
-  // Siblings are items with the same drawn predecessors and successors. A run of
-  // them longer than the wrap across the layer is laid out as one block.
   const sorted = (list: number[]) => [...list].sort((a, b) => a - b).join();
   const siblings = Map.groupBy(items.keys(), i => `${sorted(preds[i])}|${sorted(succs[i])}`);
   const down = options.direction === 'DOWN';

@@ -8,9 +8,7 @@ export interface TimelineHost {
   pick(id: string): void;
 }
 
-// `open` marks a span whose end was never recorded; it is drawn to its last known time with a dashed tail.
 interface Span { from: number; to: number; open: boolean; tone: Tone; attempt: number; outcome: string; ordinal: string }
-// A header row only folds the rows below it; group rows fold their steps too.
 interface Row {
   id: string;
   kind: 'header' | 'session' | 'group' | 'node';
@@ -20,7 +18,6 @@ interface Row {
   spans: Span[];
   item: FlowNode | FlowGroup | null;
   tip?: string[];
-  // The session started a generation; its bar begins with a marker.
   marked?: boolean;
 }
 
@@ -127,7 +124,6 @@ export class Timeline {
           ordinal: labels[i].note ? `${labels[i].label} (${labels[i].note})` : labels[i].label }];
       });
     };
-    // A group spans its attempts. An attempt with no recorded end contributes its start.
     const extent = (g: FlowGroup): Span[] => {
       if (g.started === null) return [];
       let to = g.started;
@@ -158,8 +154,6 @@ export class Timeline {
     return rows;
   }
 
-  // Every session of the run, including those of earlier generations. A session with no
-  // recorded end spans to its last attempt, as a group does, or to now while it runs.
   private sessions(c: Ctx): Row[] {
     const sessions = c.run.sessions;
     if (!sessions.length) return [];

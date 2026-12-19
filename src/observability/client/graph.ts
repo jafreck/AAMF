@@ -14,9 +14,7 @@ export interface Host {
 
 export interface Look {
   selected: string | null;
-  // True for items the filter hides from emphasis.
   dim(item: FlowNode | FlowGroup): boolean;
-  // Open frames can be collapsed only where the view lets them open.
   toggles: boolean;
 }
 
@@ -39,28 +37,20 @@ const maxZoom = 1.6;
 
 const corner = 6;
 
-// Below half size only titles are drawn, scaled by the power of two nearest the
-// inverse zoom so they keep about their normal size on screen. Sizes change only
-// at those steps, so a zoom gesture rarely redraws.
 const detailed = 0.5;
 function growth(k: number) {
   return k >= detailed ? 1 : 2 ** Math.round(Math.log2(1 / k));
 }
-// From this growth on, wires inside groups are drawn only on the selected chain.
 const bare = 8;
 
-// Average advance of a glyph of the UI font, in ems.
 const glyph = 0.62;
 
 interface Title { scale: number; text: string }
-// A title of normal size `base`, enlarged up to `most` times but only as far as
-// `room` allows, and never below normal size, where it is clipped instead.
 function title(text: string, room: number, base: number, most: number): Title {
   const fit = room / (glyph * base * text.length);
   const scale = Math.max(1, Math.min(most, fit));
   return { scale, text: scale <= fit ? text : clip(text, Math.floor(room / (glyph * base))) };
 }
-// Scaled rather than resized, so the font and its halo stay in the stylesheet.
 function scaled(cls: string, x: number, y: number, t: Title) {
   return `<text class="${cls}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${t.scale.toFixed(3)})">${esc(t.text)}</text>`;
 }
@@ -68,7 +58,6 @@ const marked = (mark: Mark | 'hot', dim = false) => `${mark ? ` ${mark}` : ''}${
 
 interface Part { shape: string; label: string }
 
-// The routed polyline, with each bend rounded.
 function path(points: readonly Point[]) {
   const at = (p: Point) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`;
   let d = `M${at(points[0])}`;
@@ -156,7 +145,6 @@ export class Graph {
     this.schedule(true);
   }
 
-  // A new layout is being computed; the current scene stays until it arrives.
   busy(on: boolean) {
     this.notice.className = `notice${on ? ' busy' : ''}`;
     this.notice.textContent = on ? 'Laying out…' : '';
@@ -167,7 +155,6 @@ export class Graph {
     this.notice.textContent = `The graph could not be laid out: ${message}`;
   }
 
-  // Forget the camera so the next scene is fitted, for example after switching views.
   reset() {
     this.fitted = false;
   }
@@ -222,7 +209,6 @@ export class Graph {
     this.schedule();
   }
 
-  // Discrete changes redraw at once; panning and zooming coalesce into animation frames.
   private schedule(force = false) {
     const need = !this.drawn || this.drawn.grow !== growth(this.view.k) || this.leaving();
     if (force) {
@@ -267,7 +253,6 @@ export class Graph {
     for (const l of this.scene.lots) if (!l.inner && hit(l.x, l.y, l.w, l.h)) back += this.lot(l, grow);
     for (const f of this.scene.frames) if (hit(f.x, f.y, f.w, f.h)) add(this.box(f, grow));
     for (const l of this.scene.lots) if (l.inner && hit(l.x, l.y, l.w, l.h)) back += this.lot(l, grow);
-    // The chain is drawn last, over the wires it crosses.
     let wires = '';
     let chain = '';
     this.scene.wires.forEach((w, i) => {
@@ -292,8 +277,6 @@ export class Graph {
     return `<path class="w${w.inner ? ' in' : ''}${marked(mark)}${done ? '' : ' open'}" d="${path(w.points)}" marker-end="url(#arrow)"/>`;
   }
 
-  // Off the chain only when every member is. The title grows only within the
-  // block's header, so it never covers a member.
   private lot(l: Lot, grow: number) {
     const chain = this.chain;
     const off = chain !== null && l.members.every(id => (l.inner
@@ -327,7 +310,6 @@ export class Graph {
       const progress = `<rect class="pt" x="14" y="${size.head - 4}" width="${f.w - 28}" height="3" rx="1.5"/>`
         + `<rect class="pf" x="14" y="${size.head - 4}" width="${(f.w - 28) * (g.total ? g.done / g.total : 0)}" height="3" rx="1.5"/>${chevron}</g>`;
       if (grow > 1) {
-        // Drawn above the nodes, which the enlarged title overlaps.
         const t = title(g.label, f.w - 28 - (chevron ? 34 : 0), 13, Math.min(grow, f.h * 0.5 / 13));
         return { shape: header + progress, label: scaled(`ft lab${mark}`, f.x + 14, f.y + 10 + 13 * t.scale * 0.8, t) };
       }
@@ -448,7 +430,6 @@ export class Graph {
         last = { id: '', at: 0 };
         this.host.toggle(id);
       } else {
-        // Pointer capture retargets click and dblclick to the svg, so a double pick is detected here.
         last = { id: kind === 'group' ? id : '', at: e.timeStamp };
         this.host.pick(id, kind === 'group' ? 'group' : 'node');
       }

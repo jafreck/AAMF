@@ -20,6 +20,15 @@ function literal(node: ts.Node): string | undefined {
 
 const sqlStart = /^(?:select\s+.+?\s+from|insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update\s+\S+\s+set|delete\s+from|with\s+(?:recursive\s+)?\w+\s+as(?=\s*\()|(?:create|alter|drop)\s+(?:unique\s+)?(?:table|index|view|trigger))\b/is;
 const identity = /(?:^|\.)(?:project|repo(?:sitory)?|fixture|language|(?:language)?pack\.id|model|provider)(?:Name|Id)?$/i;
+const sqlHomes = [{ scope: 'src/observability/', home: 'src/observability/queries.ts' }];
+
+function sqlConstant(statement: ts.Statement): boolean {
+  return ts.isVariableStatement(statement)
+    && (statement.declarationList.flags & ts.NodeFlags.Const) !== 0
+    && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword) === true
+    && statement.declarationList.declarations.every(({ initializer }) =>
+      initializer !== undefined && ts.isStringLiteralLike(initializer) && sqlStart.test(initializer.text.trim()));
+}
 
 function findings(path: string, source: string): Finding[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
@@ -29,6 +38,13 @@ function findings(path: string, source: string): Finding[] {
   const report = (start: number, end: number, message: string) => {
     result.push({ line: file.getLineAndCharacterOfPosition(start).line + 1, message, text: source.slice(start, end) });
   };
+  const sqlModule = file.statements.length > 0 && file.statements.every(sqlConstant);
+  const sqlHome = sqlHomes.find(({ scope }) => path.startsWith(scope));
+  if (sqlHome?.home === path) {
+    for (const statement of file.statements.filter(statement => !sqlConstant(statement))) {
+      report(statement.getStart(file), statement.end, `Keep only exported SQL constants in ${sqlHome.home}`);
+    }
+  }
   const comments = new Set<number>();
   const comment = (start: number, end: number) => {
     if (!comments.has(start)) report(start, end, 'Use names and structure instead of comments');
@@ -43,8 +59,11 @@ function findings(path: string, source: string): Finding[] {
     const nested = node.parent && (ts.isParenthesizedExpression(node.parent)
       || (ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken));
     const value = nested ? undefined : literal(node)?.trim();
-    if (value && sqlStart.test(value) && (value.length > 240 || value.split('\n').length > 4)) {
-      reject('Move long SQL (>240 characters or >4 lines) out of inline code');
+    if (value && sqlStart.test(value)) {
+      if (sqlHome && sqlHome.home !== path) reject(`Keep SQL under ${sqlHome.scope} in ${sqlHome.home}`);
+      else if (!sqlModule && (value.length > 240 || value.split('\n').length > 4)) {
+        reject('Move long SQL (>240 characters or >4 lines) into a module of exported SQL constants');
+      }
     }
     if (consumer && ts.isBinaryExpression(node) && ['===', '!==', '==', '!='].includes(node.operatorToken.getText(file))) {
       if ((identity.test(node.left.getText(file)) && ts.isStringLiteralLike(node.right))

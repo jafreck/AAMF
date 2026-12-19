@@ -14,8 +14,6 @@ const packages = new Set([
   'zod', 'commander', 'saxes', 'smol-toml', 'typescript', '@jafreck/lore', '@cadre-dev/framework',
   ...['flow', 'runtime', 'core', 'workspace', 'util/fs'].map(entry => `@cadre-dev/framework/${entry}`),
 ]);
-// The browser client: tsconfig.json leaves it out of the server build and
-// scripts/client.ts bundles it, so its packages are build dependencies.
 const bundled = (JSON.parse(readFileSync(join(source, '../tsconfig.json'), 'utf8')) as { exclude: string[] }).exclude
   .map(dir => `${relative(source, join(source, '..', dir))}/`);
 const browser = new Set(['elkjs/lib/elk-api.js', 'elkjs/lib/elk-worker.min.js']);

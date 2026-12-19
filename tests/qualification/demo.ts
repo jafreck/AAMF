@@ -2,7 +2,6 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { materialize } from '../../src/agents/roles.ts';
 import type { Receipt } from '../../src/agents/usage.ts';
 import { proposal, result, type Assignment, type Dispatch, type DispatchMetadata, type Gate, type Issue, type Plan,
@@ -10,10 +9,6 @@ import { proposal, result, type Assignment, type Dispatch, type DispatchMetadata
 import { language } from '../../src/languages/index.ts';
 import { database, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
-
-// Deterministic ledger generator for visualizer development: `node tests/qualification/demo.ts <dir>`.
-// Defects are scripted per file. The Nth write of a file takes its Nth state, so the same run always
-// replays the same failures, repairs, regressions and parity findings.
 
 const noise = (key: string) => createHash('sha256').update(key).digest().readUInt32BE() / 2 ** 32;
 const between = (key: string, low: number, high: number) => low + Math.floor(noise(key) * (high - low + 1));
@@ -76,7 +71,6 @@ function blueprint(scale: number) {
   return units;
 }
 
-// Per-file states by write index: 0 is the implementer, later entries are resolver edits.
 const script: Record<string, string[]> = {
   'src/parser/lexer.ts': ['task-test', 'ok'],
   'src/parser/grammar.ts': ['task-build', 'task-test', 'ok'],
@@ -222,7 +216,6 @@ const verify: Verify = async subject => {
   }
   const { scope, unit: owner } = subject;
   const files = (await scan(subject.cwd)).filter(([file]) => scope !== 'unit' || !owner || inside(owner.root, file));
-  await sleep(between(`${scope}:${files.map(([file, marker]) => `${file}${marker.edit}`).join()}`, 3, 14));
   return kinds[scope].map(kind => gate(scope, kind, files));
 };
 
@@ -232,7 +225,6 @@ const profile: Record<Role, { turns: [number, number]; output: [number, number] 
   auditor: { turns: [2, 6], output: [250, 1400] }, 'e2e-tester': { turns: [5, 9], output: [1500, 5000] },
   'doc-writer': { turns: [2, 4], output: [700, 2500] },
 };
-// USD per million tokens: input, output, cache read, cache write.
 const prices: Record<string, [number, number, number, number]> = {
   'claude-opus-4.5': [15, 75, 1.5, 18.75], 'claude-sonnet-4.5': [3, 15, 0.3, 3.75],
   'claude-haiku-4.5': [1, 5, 0.1, 1.25], 'gpt-5.1-codex': [1.25, 10, 0.125, 1.25],
@@ -324,7 +316,6 @@ function sourceText(file: string) {
 export async function demo(root: string, options: { scale?: number } = {}) {
   const scale = Math.max(1, Math.floor(options.scale ?? 1));
   const dir = resolve(root);
-  // The demo never deletes anything: it writes only into a new or empty directory.
   await mkdir(dir, { recursive: true });
   if ((await readdir(dir)).length) throw new Error(`${dir} is not empty; choose a new or empty directory for the demo`);
   await mkdir(join(dir, 'source'));
@@ -491,7 +482,6 @@ export async function demo(root: string, options: { scale?: number } = {}) {
     if (draw < 0.06) {
       const lost = performance.now();
       parent = accounting.start(request.prefixHash, model, request.promptHash, metadata('initial'));
-      await sleep(between(`${salt}:lost`, 5, 40));
       retry = draw < 0.03 ? 'transport' : 'schema';
       accounting.finish(parent, { durationMs: performance.now() - lost, queueMs: 0, coverage: 'unknown' } as Receipt,
         retry === 'transport' ? 'Transport closed before the first token (ECONNRESET)'
@@ -499,7 +489,6 @@ export async function demo(root: string, options: { scale?: number } = {}) {
     }
     const started = performance.now();
     const invocation = accounting.start(request.prefixHash, model, request.promptHash, metadata(retry, parent));
-    await sleep(between(`${salt}:latency`, 5, 40));
     const output = await respond(a, env.cwd);
     const warm = cached.has(request.prefixHash);
     cached.add(request.prefixHash);

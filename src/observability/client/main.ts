@@ -151,7 +151,6 @@ function start() {
     update();
   }
 
-  // Double-click: open or close a unit in the task view, or drill into it from the unit view.
   function drill(id: string) {
     if (!ctx.groups.has(id)) return;
     if (state.mode === 'unit') {
@@ -169,7 +168,6 @@ function start() {
     update();
   }
 
-  // The automatic open set depends only on the flow, so compute it once per revision.
   let automatic = { flow: run.flow, open: defaultOpen(run.flow) };
   function isOpen(id: string) {
     if (state.mode === 'unit') return false;
@@ -233,7 +231,6 @@ function start() {
   }
 
   function header() {
-    // The session that started the current generation, when an invalidation started it.
     const began = run.invalidations.find(i => i.generation === run.generation)?.session;
     identity.replaceChildren(`Run ${run.id.slice(0, 8)} · `,
       began ? h('button', { class: 'link', title: 'Show the session that started this generation', onclick: () => {
@@ -248,7 +245,6 @@ function start() {
     let first = Infinity;
     for (const a of run.attempts) first = Math.min(first, a.started);
     const elapsed = run.attempts.length ? (running ? ctx.now : ctx.latest) - first : null;
-    // Header totals cover every generation; the graph and stage strip show the current one.
     const retries = run.attempts.length - new Set(run.attempts.map(a => a.work)).size;
     const stat = (label: string, value: string, note = '') => h('div', { class: 'tot' }, h('small', {}, label), h('strong', {}, value), note && h('small', {}, note));
     const total = (label: string, value: string, note = '') =>
@@ -294,7 +290,6 @@ function start() {
     const m = matcher();
     matches.textContent = m.on ? plural(m.nodes, 'match', 'matches') : '';
     const l = look(m);
-    // Open or close the inspector first so centering measures the final width of the view.
     inspector.show(ctx, subject(state.selected));
     if (state.view === 'graph') {
       graphView(l);
@@ -309,8 +304,6 @@ function start() {
     focus = {};
   }
 
-  // Layouts run in a worker. The graph keeps its scene until the next one arrives,
-  // only the latest request is drawn, and the focus waits for it.
   let layouts: Engine | null = null;
   let pending: { key: string; token: number } | null = null;
   let token = 0;

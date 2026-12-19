@@ -5,7 +5,6 @@ const slow = ['tests/**/*.slow.test.ts'];
 
 export default defineConfig({
   test: {
-    // Runs once for both projects: the page embeds the bundled browser client.
     globalSetup: ['tests/client-bundle.setup.ts'],
     fileParallelism: true,
     projects: [
@@ -25,7 +24,6 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      // The browser client and its generated bundle run outside the Node coverage process.
       exclude: ['src/observability/client/**', 'src/observability/client.generated.ts'],
       thresholds: {
         ...minimum,

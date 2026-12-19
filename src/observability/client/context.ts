@@ -3,13 +3,10 @@ import type { Snapshot } from '../projection.ts';
 
 type Item<K extends keyof Snapshot> = Snapshot[K] extends readonly (infer T)[] ? T : never;
 
-// Indexes over one snapshot, rebuilt on every revision.
 export interface Ctx {
   run: Snapshot;
   live: boolean;
-  // The latest recorded timestamp, the right edge of an idle run.
   latest: number;
-  // The right edge of a span the live session is still running.
   now: number;
   attempts: Map<number, Item<'attempts'>>;
   sessions: Map<string, Item<'sessions'>>;
@@ -41,26 +38,20 @@ export function context(run: Snapshot, live: boolean): Ctx {
   };
 }
 
-// An attempt is running while the live session that owns it has not closed it.
 export function running(c: Ctx, attempt: { ended: number | null; session: string }) {
   return attempt.ended === null && attempt.session === c.run.owner;
 }
 
-// A running attempt extends to now. An attempt a stopped session left open has no recorded end.
 export function end(c: Ctx, attempt: { ended: number | null; session: string }): number | null {
   return attempt.ended ?? (running(c, attempt) ? c.now : null);
 }
 
-// A session runs while it owns the run. An open session that does not, and a cancelled one,
-// stopped early; a failed or blocked one stopped on an error; a completed or paused one is done.
 export function sessionState(c: Ctx, s: Item<'sessions'>): Extract<State, 'done' | 'running' | 'failed' | 'interrupted'> {
   if (s.ended === null) return s.outcome === null && s.id === c.run.owner ? 'running' : 'interrupted';
   if (s.outcome === 'failed' || s.outcome === 'blocked') return 'failed';
   return s.outcome === 'cancelled' ? 'interrupted' : 'done';
 }
 
-// Attempts are numbered in order. A later attempt of the same work is a retry;
-// one with a new work id ran because its inputs changed.
 export function ordinals(c: Ctx, ids: readonly number[]) {
   const seen = new Set<string>();
   return ids.map((id, i) => {
@@ -71,15 +62,12 @@ export function ordinals(c: Ctx, ids: readonly number[]) {
   });
 }
 
-// Wall time from the first start to the last end. A running node extends to now;
-// an interrupted node has no known end.
 export function wall(c: Ctx, n: { state: string; started: number | null; ended: number | null }): number | null {
   if (n.started === null) return null;
   if (n.ended !== null) return n.ended - n.started;
   return n.state === 'running' ? c.now - n.started : null;
 }
 
-// The time an attempt kept working: the sum of its closed attempt spans.
 export function active(c: Ctx, ids: readonly number[]): number {
   let total = 0;
   for (const id of ids) {

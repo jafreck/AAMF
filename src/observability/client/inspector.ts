@@ -41,10 +41,8 @@ function pre(text: string, label = '') {
 
 const json = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 
-// A tab lists at most this many attempts, so a selection never fetches more detail.
 const limit = 200;
 
-// What a section of attempts is called, and which attempts it holds.
 interface Section { title: string | null; state?: State; ids: number[] }
 interface Listed { id: number; label: string; note: string | null }
 
@@ -77,7 +75,6 @@ export class Inspector {
     this.subject = subject;
     this.root.hidden = !subject;
     if (!subject) return;
-    // Skip work when nothing this subject shows has changed, so reading is not interrupted.
     const print = [subject.id, subject.state, subject.outcome, subject.retries, subject.usage.cost.total, subject.usage.calls,
       subject.ended, subject.attempts.map(id => `${id}:${ctx.attempts.get(id)?.outcome}:${ctx.attempts.get(id)?.ended}`).join(',')].join('|');
     if (print === this.fingerprint) return;
@@ -105,7 +102,6 @@ export class Inspector {
     }));
     if (!await this.details().load(ids, open) || this.subject?.id !== subject.id) return;
     this.render();
-    // A detail read while its attempt ran can arrive after the attempt closed; then read the final one.
     const details = this.details();
     if (ids.some(id => {
       const a = this.ctx.attempts.get(id);
@@ -131,7 +127,6 @@ export class Inspector {
 
   private sections(s: Subject, c: Ctx): Section[] {
     if (s.kind === 'node') return [{ title: null, ids: s.attempts }];
-    // Setup and unit steps each own their attempts; a stage group lists its attempts by name.
     if (s.kind === 'group' && c.groups.get(s.id)?.kind !== 'stage') {
       return c.run.flow.nodes.filter(n => n.group === s.id && n.attempts.length)
         .map(n => ({ title: n.label, state: n.state, ids: n.attempts }));
@@ -300,7 +295,6 @@ export class Inspector {
     if (chips.length) li.append(h('div', { class: 'chips' }, ...chips));
     const fan = c.manifest.get(id) ?? [];
     if (fan.length) {
-      // A package has no assignment until Cadre dispatches it, and no outcome until its resolver closes.
       const status = (f: (typeof fan)[number]) => f.assignment === null ? 'not dispatched' : f.outcome ?? (live ? 'running' : 'no result');
       li.append(h('div', { class: 'fan' }, h('span', { class: 'fl' }, `⑂ Repair fan-out · ${fan.length} package${fan.length === 1 ? '' : 's'}`),
         h('div', { class: 'chips' }, ...fan.map(f => chip(`#${f.ordinal + 1} ${status(f)}`, tone(f.outcome))))));
@@ -310,7 +304,6 @@ export class Inspector {
     return li;
   }
 
-  // Every attempt of the selection in display order, labelled within its section.
   private rows(s: Subject, c: Ctx): Listed[] {
     return this.sections(s, c).flatMap(section => {
       const labels = ordinals(c, section.ids);
@@ -320,7 +313,6 @@ export class Inspector {
     });
   }
 
-  // The attempts the active tab lists, in order.
   private listed(s: Subject, c: Ctx): Listed[] {
     const rows = this.rows(s, c);
     if (this.tab === 'agents') return rows.filter(r => (c.invocations.get(r.id) ?? []).length || (c.assignments.get(r.id) ?? []).length);

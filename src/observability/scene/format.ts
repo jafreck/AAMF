@@ -1,4 +1,3 @@
-// Pure formatting helpers shared by the browser client and its tests.
 import type { Sum } from '../model.ts';
 
 export const dash = '—';
@@ -30,7 +29,6 @@ export function measured(sum: Sum, format: (value: number) => string): string {
   return sum.total === null ? dash : format(sum.total);
 }
 
-// Says so when some calls did not report a metric, so a partial total is not read as complete.
 export function coverage(calls: number, ...sums: Sum[]): string {
   const samples = Math.min(...sums.map(sum => sum.samples));
   return samples < calls ? `${samples} of ${calls} calls reported` : '';
@@ -46,7 +44,6 @@ export const plural = (n: number, word: string, many = `${word}s`) => `${n} ${n 
 
 export type Tone = 'ok' | 'bad' | 'warn' | 'run';
 
-// How an attempt or step outcome reads at a glance. A missing outcome is an open attempt.
 export function tone(outcome: string | null): Tone {
   switch (outcome) {
     case 'accepted': case 'resolved': case 'reviewed': case 'passed': case 'admitted': case 'edited': return 'ok';
