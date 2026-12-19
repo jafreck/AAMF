@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { issue, proposal, result, type Accounting, type Assignment, type Gate, type RepairFinding, type Revision } from '../contracts.ts';
+import { assignedIssue, proposal, result, type Accounting, type Assignment, type Gate, type RepairFinding, type Revision } from '../contracts.ts';
 import { recordFindings } from '../migration/repair-state.ts';
 import { hash, integer, write, type Writer } from './schema.ts';
 import * as sql from './sql.generated.ts';
@@ -56,7 +56,8 @@ export function object(db: DatabaseSync, rev: Revision) {
 }
 export function objects(db: DatabaseSync): Revision[] {
   return z.array(z.object({ commit: z.string(), tree: z.string() }))
-    .parse(db.prepare('SELECT DISTINCT oid AS "commit",tree FROM object_holders JOIN objects USING(oid)').all());
+    .parse(db.prepare(`SELECT oid AS "commit",tree FROM object_holders JOIN objects USING(oid)
+      UNION SELECT oid,tree FROM objects JOIN attempts ON authored=oid`).all());
 }
 
 export interface Work {
@@ -79,31 +80,41 @@ export function failures(db: DatabaseSync, name: string, generation: number) {
   return integer(db, `SELECT count(*) n FROM attempts a JOIN work w ON a.work=w.id
     WHERE w.generation=? AND w.name=? AND a.outcome IN ('failed','no-edit')`, generation, name);
 }
+const storedEvidence = z.looseObject({
+  origin: assignedIssue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
+});
+
 export function unresolved(db: DatabaseSync, work: string) {
   const rows = db.prepare(`SELECT f.*,r.alias FROM findings f JOIN repairs r ON r.finding=f.id
     WHERE r.work=? AND NOT EXISTS(SELECT 1 FROM confirmations c JOIN applicable USING(acceptance)
       WHERE c.finding=f.id) ORDER BY f.id`).all(work);
-  return rows.map(row => ({
-    key: z.number().parse(row.id),
-    evidence: z.string().nullish().parse(row.evidence),
-    finding: issue.parse({
-      id: row.alias, message: row.message,
-      severity: row.severity ?? undefined, category: row.category ?? undefined,
-      test: row.test ? JSON.parse(z.string().parse(row.test)) : undefined,
-      paths: JSON.parse(z.string().parse(row.paths)), obligations: JSON.parse(z.string().parse(row.obligations)),
-    }),
-  }));
+  return rows.map(row => {
+    const { origin, ...observation } = storedEvidence.parse(row.evidence ? JSON.parse(z.string().parse(row.evidence)) : {});
+    return {
+      key: z.number().parse(row.id),
+      evidence: Object.keys(observation).length ? JSON.stringify(observation) : undefined,
+      finding: assignedIssue.parse({
+        ...origin, id: row.alias, rawId: origin?.rawId ?? row.code, message: row.message,
+        severity: row.severity ?? undefined, category: row.category ?? undefined,
+        test: row.test ? JSON.parse(z.string().parse(row.test)) : undefined,
+        paths: JSON.parse(z.string().parse(row.paths)), obligations: JSON.parse(z.string().parse(row.obligations)),
+      }),
+    };
+  });
 }
 
-export function retryFeedback(writer: Writer, job: Attempt, role: Assignment['role'], ids: string[]): Assignment['previous'] {
+export function retryFeedback(writer: Writer, job: Attempt, role: Assignment['role'], ids: string[], target: Revision) {
   const row = writer.db.prepare(sql.RETRY_FEEDBACK).get(job.attempt, role, job.work, writer.generation, JSON.stringify(ids));
   if (!row?.feedback) return;
   const response = row.result ? result.parse(JSON.parse(z.string().parse(row.result))) : undefined;
-  return {
+  const base = row.base ? { commit: z.string().parse(row.base), tree: z.string().parse(row.target) } : target;
+  const edited = row.edited && base.tree === row.target && base.tree !== row.tree
+    ? { commit: z.string().parse(row.edited), tree: z.string().parse(row.tree) } : undefined;
+  return { base, edited, previous: {
     error: z.string().parse(row.feedback),
     findings: !row.forwarded && response?.findings.length ? response.findings : undefined,
     proposal: response?.plan,
-  };
+  } };
 }
 
 export function lastFailure(db: DatabaseSync, name: string, generation: number) {
@@ -196,12 +207,24 @@ export function begin(writer: Writer, input: Work): Attempt {
   });
 }
 
-function rejectAttempt(db: DatabaseSync, job: Attempt, reason: string, issues: readonly RepairFinding[], outcome = 'failed') {
+function rejectAttempt(db: DatabaseSync, job: Attempt, reason: string, issues: readonly RepairFinding[], outcome = 'failed',
+  assignment?: number) {
   db.prepare('UPDATE attempts SET outcome=?,ended=?,feedback=? WHERE id=?').run(outcome, Date.now(), reason, job.attempt);
-  db.prepare(sql.RECORD_REJECTIONS).run(Number(issues.length > 0), job.attempt, job.attempt, job.attempt);
+  db.prepare(sql.RECORD_REJECTIONS).run(Number(issues.length > 0), job.attempt, assignment ?? null, job.attempt, job.attempt);
   db.prepare(`UPDATE repair_packages SET outcome='failed' WHERE outcome IS NULL
     AND assignment IN (SELECT id FROM assignments WHERE attempt=?)`).run(job.attempt);
   recordFindings(db, job, issues);
+}
+
+export function rejectEdit(writer: Writer, job: Attempt, assignment: number, reason: string, revision?: Revision) {
+  write(writer, db => {
+    assertOpen(writer, job);
+    if (revision) {
+      object(db, revision);
+      db.prepare('UPDATE attempts SET authored=? WHERE id=?').run(revision.commit, job.attempt);
+    }
+    rejectAttempt(db, job, reason, [], 'failed', assignment);
+  });
 }
 
 export function fail(writer: Writer, job: Attempt, reason: string, issues: readonly RepairFinding[] = [], outcome?: 'no-edit') {

@@ -217,7 +217,6 @@ export function createVerify(spec: Spec): Verify {
               gate.exitCode = error.exitCode;
             }
           }
-          gate.diagnostics = gate.diagnostics.slice(-8192);
           gate.durationMs = Math.round(performance.now() - start);
           gates.push(gate);
           return gate.passed;

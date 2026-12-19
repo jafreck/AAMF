@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
+import { assignedIssue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
 import * as sql from '../state/sql.generated.ts';
 
 type Job = { attempt: number; work: string };
@@ -9,7 +9,7 @@ const strings = z.array(z.string());
 const parsed = (value: unknown) => JSON.parse(z.string().parse(value)) as unknown;
 
 export function seed(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
-  const definition = JSON.stringify(issues.map(({ evidence, ...finding }) => ({ ...issue.parse(finding), evidence })));
+  const definition = JSON.stringify(issues.map(({ evidence, ...finding }) => ({ ...assignedIssue.parse(finding), evidence })));
   const prior = db.prepare('SELECT definition FROM repair_seeds WHERE work=?').get(job.work);
   if (prior) {
     if (prior.definition !== definition) throw new Error('Changed repair manifest');
@@ -21,10 +21,12 @@ export function seed(db: DatabaseSync, job: Job, issues: readonly RepairFinding[
 
 export function recordFindings(db: DatabaseSync, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
   for (const [index, finding] of issues.entries()) {
+    const { rawId, sourceRef, filePath, line, evidence } = finding;
+    const origin = rawId || sourceRef || filePath || line ? { rawId, sourceRef, filePath, line } : undefined;
     const inserted = db.prepare(`INSERT INTO findings(attempt,code,message,paths,obligations,severity,category,evidence,test)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(job.attempt, finding.id, finding.message, JSON.stringify(finding.paths),
       JSON.stringify(finding.obligations), finding.severity ?? null, finding.category ?? null,
-      JSON.stringify(finding.evidence) ?? null, JSON.stringify(finding.test) ?? null);
+      origin || evidence ? JSON.stringify({ origin, ...evidence }) : null, JSON.stringify(finding.test) ?? null);
     db.prepare(`INSERT INTO repairs SELECT ?,?,coalesce(?,'finding-'||(count(*)+1)) FROM repairs WHERE work=?`)
       .run(job.work, inserted.lastInsertRowid, aliases?.[index] ?? null, job.work);
   }
@@ -181,7 +183,7 @@ export function assertRepairs(db: DatabaseSync, attempt: number, verification: n
       AND json_extract(s.input,'$.job')='confirmation'`).get(verification, attempt);
   if (!row) throw new Error('Missing independent confirmation');
   const verdict = result.parse(parsed(row.result));
-  const assignment = z.object({ scope: strings, findings: z.array(issue) }).parse(parsed(row.input));
+  const assignment = z.object({ scope: strings, findings: z.array(assignedIssue) }).parse(parsed(row.input));
   const checked = new Set(verdict.checkedFiles);
   const measured = db.prepare('SELECT path FROM audit_files WHERE verification=?').all(verification);
   if (verdict.status !== 'pass' || verdict.findings.length || checked.size !== verdict.checkedFiles?.length ||

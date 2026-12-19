@@ -112,6 +112,30 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
     WHERE attempt=? AND shard='workspace' AND kind='review' AND status='satisfied'`).get(verified.attempt)?.n).toBe(2);
 });
 
+it('keeps shared gate output out of sibling workspace repairs while preserving reported identities', async () => {
+  const f = await fixture();
+  const files = ['a', 'b'];
+  f.hooks.workspace = async ({ cwd }) => {
+    const missing = files.filter(file => !existsSync(join(cwd, file)));
+    const findings = missing.map(file => ({ ...finding(file), sourceRef: `old.js::${file}`, filePath: 'diagnostic.js', line: 7 }));
+    return [{ name: 'behavior', durationMs: 1, passed: !missing.length, findings, diagnostics: 'Missing a\nMissing b\nshared log' }];
+  };
+  const resolved: string[] = [];
+  f.hooks.resolver = async (a, { cwd }) => {
+    const [file] = a.scope;
+    resolved.push(file);
+    expect(a.findings).toMatchObject([{ rawId: file, sourceRef: `old.js::${file}`, filePath: 'diagnostic.js', line: 7 }]);
+    expect(JSON.stringify(a).split(`Missing ${file}`)).toHaveLength(2);
+    expect(JSON.stringify(a)).not.toContain(file === 'a' ? 'Missing b' : 'Missing a');
+    expect(a.evidence).not.toContain('shared log');
+    expect(JSON.parse(a.evidence!).gates).toMatchObject([{ gate: 'behavior', log: expect.any(String), subject: a.target }]);
+    await writeFile(join(cwd, file), 'fixed');
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: [file] });
+  };
+  await f.run('oracle');
+  expect(resolved.sort()).toEqual(files);
+});
+
 it('regroups only authorized scope requests, stops after two stalled rounds and resumes the pending group', async () => {
   const f = await fixture(8, 1);
   f.options.workspace = true;

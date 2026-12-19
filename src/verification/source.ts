@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { id, path, type Issue, type Verification } from '../contracts.ts';
+import { id, issue, path, type Issue, type Verification } from '../contracts.ts';
 import { capabilities, type Pack } from '../languages/index.ts';
 import { applicableProfiles, digest, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
@@ -9,7 +9,7 @@ import { inspectScript, type Rule } from './javascript.ts';
 import type { Job } from './sandbox.ts';
 
 const text = z.string().trim().min(1);
-const finding = z.strictObject({ id, path, line: z.int().positive().optional(), message: text });
+const finding = z.strictObject({ id, path, line: z.int().positive().optional(), message: text, sourceRef: issue.shape.sourceRef });
 const check = z.strictObject({
   profile: id, rule: z.enum(['stub', 'ffi', 'lint-suppression']),
   status: z.enum(['complete', 'unavailable']), reason: text.optional(),
@@ -96,6 +96,7 @@ export async function sourcePolicy(spec: Spec, subject: Pick<Verification, 'scop
       ids.add(result.id);
       issues.push({
         id: `${item.profile}.${item.rule}.${result.id}`, severity: 'major', category: item.rule,
+        rawId: result.id, sourceRef: result.sourceRef, filePath: result.path, line: result.line,
         paths: [result.path], obligations: [], message: `${result.path}${result.line ? `:${result.line}` : ''}: ${result.message}`,
       });
     }

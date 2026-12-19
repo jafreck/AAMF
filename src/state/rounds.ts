@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { issue, result, type Gate, type Issue, type Result, type Revision } from '../contracts.ts';
+import { assignedIssue, result, type Gate, type Issue, type Result, type Revision } from '../contracts.ts';
 import { grant } from '../migration/repair-state.ts';
 import { required, revision, type Decision } from './facts.ts';
 import { hash, integer, write, type Writer } from './schema.ts';
@@ -53,7 +53,7 @@ export interface Batch {
 
 const recordedGates = z.array(z.object({
   name: z.string(), passed: z.boolean(), diagnostics: z.string(), durationMs: z.number(),
-  findings: z.array(issue).optional(), exitCode: z.number().optional(),
+  findings: z.array(assignedIssue).optional(), exitCode: z.number().optional(),
 })).min(1);
 
 function checks(writer: Writer, verification: number) {

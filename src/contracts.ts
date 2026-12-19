@@ -18,16 +18,18 @@ export type Attribution =
 export const issue = z.strictObject({
   id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
   severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
-  test: testIdentity.optional(),
+  test: testIdentity.optional(), sourceRef: z.string().min(1).optional(),
 });
-export type Issue = z.infer<typeof issue>;
+export const assignedIssue = issue.extend({ rawId: id.optional(), filePath: path.optional(), line: line.optional() });
+export type Issue = z.infer<typeof assignedIssue>;
 export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
 type FileEntry = { blob: string; mode: string };
 export type ParityChange = { key: string; opaque?: FileEntry & { path: string; digest: string } } & (
   | { delta: { path: string; before: FileEntry | null; after: FileEntry | null }; patch?: string }
   | { file: string });
 export type RepairFinding = Issue & { evidence?:
-  | { diagnostics: string; gate?: string; exitCode?: number; tests?: TestIdentity[]; subject?: string }
+  | { diagnostics: string; subject: string }
+  | { gate: string; exitCode?: number; subject: string; log: string; tests?: TestIdentity[] }
   | { shard: string; subject: string; citations: Result['citations']; parity: ParityChange[] }
 };
 export const task = z.strictObject({
@@ -61,7 +63,7 @@ export interface Source {
   fingerprint: string;
   root: string;
   files: readonly string[];
-  context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
+  context(files: readonly string[], ranges?: readonly SourceRange[], references?: readonly string[]): Promise<string>;
   overview: string;
 }
 
@@ -110,7 +112,7 @@ export interface Assignment {
   readonly instructions: string;
   readonly context: string;
   readonly findings: readonly Issue[];
-  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan };
+  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
 }
 export interface Usage {
   input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: number;

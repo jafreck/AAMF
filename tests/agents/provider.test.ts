@@ -42,6 +42,23 @@ it('records provider cost and measured models when the envelope has no top-level
   });
 });
 
+it('preserves rejected task evidence and adds the current schema failure on correction', async () => {
+  spec.agents.runtime = 'claude-code';
+  const previous = { error: 'rejected edit', patch: { base: 'base', tree: 'rejected', diff: '+attempted change' } };
+  const prompts: string[] = [];
+  scriptCommands(async ({ args = [] }) => {
+    prompts.push(args[args.indexOf('-p') + 1]);
+    const response = prompts.length === 1 ? { status: 'pass' } : { status: 'pass', summary: 'fixed', outputFiles: [] };
+    return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
+  });
+  await createDispatch(spec, [])({ ...work, previous }, env, accounting);
+  const [initial, correction] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
+  expect(initial.recoverySubject).toBeUndefined();
+  expect(correction).toMatchObject({
+    previous, recoverySubject: { edits: [], error: expect.stringContaining('Invalid agent response schema') },
+  });
+});
+
 it('propagates the physical invocation error without recording private details', async () => {
   const cause = new Error('PRIVATE');
   scriptCommands(async () => { throw cause; });
