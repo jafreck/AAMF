@@ -1,0 +1,325 @@
+import type { FlowGroup, FlowNode, State } from '../model.ts';
+import type { Snapshot } from '../projection.ts';
+import { count, coverage, duration, measured, money, plural } from '../scene/format.ts';
+import { defaultOpen, rebind, scene, signature, type Scene } from '../scene/scene.ts';
+import { context } from './context.ts';
+import { Details } from './details.ts';
+import { h } from './dom.ts';
+import { Graph, type Look } from './graph.ts';
+import { Inspector, type Subject } from './inspector.ts';
+import { Ledger } from './ledger.ts';
+import { Timeline } from './timeline.ts';
+
+type View = 'graph' | 'timeline' | 'ledger';
+type Mode = 'unit' | 'task';
+type Bulk = 'auto' | 'all' | 'none';
+type Filter = State | 'retried';
+
+const views: [View, string][] = [['graph', 'Graph'], ['timeline', 'Timeline'], ['ledger', 'Ledger']];
+const modes: [Mode, string][] = [['unit', 'Units'], ['task', 'Tasks']];
+const filters: Filter[] = ['running', 'failed', 'interrupted', 'waiting', 'done', 'retried'];
+
+function seg<T extends string>(items: [T, string][], title: string, on: (value: T) => void) {
+  const buttons = new Map<T, HTMLButtonElement>();
+  const root = h('div', { class: 'seg', role: 'group', 'aria-label': title });
+  for (const [value, label] of items) {
+    const button = h('button', { onclick: () => { on(value); } }, label);
+    buttons.set(value, button);
+    root.append(button);
+  }
+  return {
+    root,
+    set(value: T) {
+      for (const [key, button] of buttons) {
+        button.classList.toggle('on', key === value);
+        button.setAttribute('aria-pressed', String(key === value));
+      }
+    },
+  };
+}
+
+function start() {
+  const app = document.getElementById('app')!;
+  let run: Snapshot = JSON.parse(document.getElementById('snapshot')!.textContent!);
+  const live = document.body.dataset.live === 'true' && location.protocol === 'http:';
+  const details = new Details(live);
+  let ctx = context(run, live);
+
+  const state = {
+    view: 'graph' as View,
+    mode: 'unit' as Mode,
+    bulk: 'auto' as Bulk,
+    overrides: new Map<string, boolean>(),
+    query: '',
+    filters: new Set<Filter>(),
+    selected: null as string | null,
+    connection: live ? 'Connecting' : 'Offline snapshot',
+  };
+  let sc: Scene | null = null;
+  let sceneKey = '';
+  let focus: { center?: string; fit?: string[]; all?: boolean } = { all: true };
+
+  const hash = new URLSearchParams(location.hash.slice(1));
+  if (hash.get('view') === 'timeline' || hash.get('view') === 'ledger') state.view = hash.get('view') as View;
+  if (hash.get('mode') === 'task') state.mode = 'task';
+  const wanted = hash.get('sel');
+  if (wanted && (ctx.nodes.has(wanted) || ctx.groups.has(wanted) || /^phase:\d$/.test(wanted))) state.selected = wanted;
+
+  const graph = new Graph({
+    pick: id => { select(id); },
+    clear: () => { select(null); },
+    toggle: id => { drill(id); },
+  });
+  const timeline = new Timeline({ pick: id => { select(id); } });
+  const ledger = new Ledger();
+  const inspector = new Inspector({ pick: id => { select(id, true); }, close: () => { select(null); } }, () => details);
+
+  const identity = h('div', { class: 'ident' });
+  const connection = h('span', { class: 'live' });
+  const totals = h('div', { class: 'totals' });
+  const strip = h('nav', { class: 'strip', 'aria-label': 'Stages' });
+  const viewSeg = seg(views, 'View', value => { state.view = value; focus = { all: true }; sync(); update(); });
+  const modeSeg = seg(modes, 'Graph level', value => { state.mode = value; state.bulk = 'auto'; state.overrides.clear(); graph.reset(); focus = { all: true }; sync(); update(); });
+  const search = h('input', { type: 'search', class: 'search', placeholder: 'Search steps  ( / )', 'aria-label': 'Search steps',
+    oninput: () => { state.query = search.value.trim().toLowerCase(); update(); } });
+  const chips = h('div', { class: 'filters', role: 'group', 'aria-label': 'Filter by state' });
+  const matches = h('span', { class: 'muted matches' });
+  const expand = h('button', { class: 'btn', title: 'Open every unit', onclick: () => { state.bulk = 'all'; state.overrides.clear(); focus = { all: true }; update(); } }, 'Expand all');
+  const collapse = h('button', { class: 'btn', title: 'Collapse every unit', onclick: () => { state.bulk = 'none'; state.overrides.clear(); focus = { all: true }; update(); } }, 'Collapse all');
+  const fit = h('button', { class: 'btn', title: 'Fit everything (0)', onclick: () => { if (state.view === 'timeline') timeline.fit(); else graph.fit(); } }, 'Fit');
+  const zoomIn = h('button', { class: 'btn icon', title: 'Zoom in (+)', 'aria-label': 'Zoom in', onclick: () => { if (state.view === 'timeline') timeline.zoom(1.5); else graph.zoom(1.25); } }, '+');
+  const zoomOut = h('button', { class: 'btn icon', title: 'Zoom out (−)', 'aria-label': 'Zoom out', onclick: () => { if (state.view === 'timeline') timeline.zoom(1 / 1.5); else graph.zoom(0.8); } }, '−');
+  const graphTools = h('div', { class: 'tools graph-only' }, modeSeg.root, expand, collapse);
+  const viewTools = h('div', { class: 'tools nav-only' }, fit, zoomOut, zoomIn);
+  const filterBar = h('div', { class: 'tools filter-bar' }, search, chips, matches);
+  const toolbar = h('div', { class: 'toolbar' }, viewSeg.root, graphTools, filterBar, viewTools);
+
+  const legend = h('div', { class: 'legend', 'aria-hidden': 'true' },
+    ...(['done', 'running', 'failed', 'interrupted', 'ready', 'waiting'] as State[]).map(s => h('span', {}, h('i', { class: `sd s-${s}` }), s)),
+    h('span', {}, h('b', { class: 'b-retry' }, '↻'), 'retries'),
+    h('span', {}, h('b', { class: 'b-fan' }, '⑂'), 'repair fan-out'),
+    h('span', { class: 'hint' }, 'drag or scroll to pan · ctrl/⌘+scroll to zoom · double-click a unit to open it'));
+  const empty = h('div', { class: 'empty', hidden: true });
+  const area = h('div', { class: 'area' }, graph.root, timeline.root, ledger.root, legend, empty);
+  const save = h('button', { class: 'btn', title: 'Download this snapshot as JSON', onclick: () => {
+    const link = h('a', { download: `aamf-${run.revision}.json`, href: URL.createObjectURL(new Blob([JSON.stringify(run, null, 2)], { type: 'application/json' })) });
+    link.click();
+    setTimeout(() => { URL.revokeObjectURL(link.href); }, 1000);
+  } }, 'Save JSON');
+  app.replaceChildren(h('header', { class: 'top' },
+    h('div', { class: 'brand' }, h('strong', {}, 'AAMF'), identity, connection, h('span', { class: 'grow' }), live ? h('a', { class: 'btn', href: '/report.md' }, 'Report') : null, save),
+    totals, strip),
+    toolbar, h('div', { class: 'main' }, area, inspector.root));
+
+  function sync() {
+    viewSeg.set(state.view);
+    modeSeg.set(state.mode);
+    area.dataset.view = state.view;
+    graph.root.hidden = state.view !== 'graph';
+    timeline.root.hidden = state.view !== 'timeline';
+    ledger.root.hidden = state.view !== 'ledger';
+    legend.hidden = state.view !== 'graph';
+    graphTools.hidden = state.view !== 'graph';
+    viewTools.hidden = state.view === 'ledger';
+    filterBar.hidden = state.view === 'ledger';
+    expand.hidden = collapse.hidden = state.mode !== 'task';
+    const next = new URLSearchParams({ view: state.view, mode: state.mode });
+    if (state.selected) next.set('sel', state.selected);
+    history.replaceState(null, '', `#${next.toString()}`);
+  }
+
+  function kind(id: string): 'node' | 'group' | 'stage' | null {
+    if (/^phase:\d$/.test(id)) return 'stage';
+    if (ctx.groups.has(id)) return 'group';
+    return ctx.nodes.has(id) ? 'node' : null;
+  }
+
+  function select(id: string | null, reveal = false) {
+    state.selected = id;
+    if (id && reveal) {
+      const node = ctx.nodes.get(id);
+      if (node && state.view === 'graph') {
+        if (state.mode === 'unit') { state.mode = 'task'; state.bulk = 'auto'; state.overrides.clear(); graph.reset(); }
+        if (!isOpen(node.group)) state.overrides.set(node.group, true);
+      }
+      focus = { center: id };
+    }
+    sync();
+    update();
+  }
+
+  // Double-click: open or close a unit in the task view, or drill into it from the unit view.
+  function drill(id: string) {
+    if (!ctx.groups.has(id)) return;
+    if (state.mode === 'unit') {
+      state.mode = 'task';
+      state.bulk = 'auto';
+      state.overrides.clear();
+      graph.reset();
+      state.overrides.set(id, true);
+      focus = { fit: [id] };
+      sync();
+    } else {
+      state.overrides.set(id, !isOpen(id));
+      focus = { fit: [id] };
+    }
+    update();
+  }
+
+  const automatic = () => defaultOpen(run.flow);
+  function isOpen(id: string) {
+    if (state.mode === 'unit') return false;
+    const override = state.overrides.get(id);
+    if (override !== undefined) return override;
+    return state.bulk === 'all' ? true : state.bulk === 'none' ? false : automatic().has(id);
+  }
+
+  function subject(id: string | null): Subject | null {
+    if (!id) return null;
+    const type = kind(id);
+    if (type === 'node') {
+      const n = ctx.nodes.get(id)!;
+      const g = ctx.groups.get(n.group);
+      return { id, kind: 'node', title: n.label, subtitle: `${n.kind}${g ? ` · ${g.label}` : ''}`, state: n.state, outcome: n.outcome,
+        attempts: n.attempts, retries: n.retries, findings: n.findings, usage: n.usage, started: n.started, ended: n.ended };
+    }
+    if (type === 'group') {
+      const g = ctx.groups.get(id)!;
+      const ids = g.kind === 'stage'
+        ? run.attempts.filter(a => a.stage === g.stage).map(a => a.id)
+        : run.flow.nodes.filter(n => n.group === id).flatMap(n => n.attempts).sort((a, b) => a - b);
+      return { id, kind: 'group', title: g.kind === 'unit' ? `Unit ${g.label}` : `Stage ${g.stage} · ${g.label}`,
+        subtitle: g.caption, state: g.state, outcome: null, attempts: ids, retries: g.retries, findings: g.findings,
+        usage: g.usage, started: g.started, ended: g.ended };
+    }
+    if (type === 'stage') {
+      const s = run.flow.stages[Number(id.slice(6))];
+      if (!s) return null;
+      const ids = run.attempts.filter(a => a.stage === s.stage).map(a => a.id);
+      return { id, kind: 'stage', title: `Stage ${s.stage} · ${s.label}`, subtitle: plural(s.attempts, 'attempt'), state: s.state, outcome: null,
+        attempts: ids, retries: s.retries, findings: ids.reduce((sum, a) => sum + (ctx.findings.get(a)?.length ?? 0), 0),
+        usage: s.usage, started: s.started, ended: s.ended };
+    }
+    return null;
+  }
+
+  function matcher() {
+    const q = state.query;
+    const active = state.filters;
+    const on = Boolean(q) || active.size > 0;
+    const stateHit = (item: { state: string; retries: number }) => !active.size
+      || [...active].some(f => f === 'retried' ? item.retries > 0 : item.state === f);
+    const textHit = (...parts: string[]) => !q || parts.some(p => p.toLowerCase().includes(q));
+    const node = (n: FlowNode) => stateHit(n) && textHit(n.label, n.id, n.caption, n.outcome ?? '');
+    const hit = new Set<string>();
+    let nodes = 0;
+    for (const n of run.flow.nodes) if (node(n)) { nodes++; hit.add(n.group); }
+    const group = (g: FlowGroup) => hit.has(g.id) || (stateHit(g) && textHit(g.label, g.id, g.caption) && (Boolean(q) || !run.flow.nodes.some(n => n.group === g.id)));
+    return { on, node, group, nodes };
+  }
+
+  function look(m: ReturnType<typeof matcher>): Look {
+    return {
+      selected: state.selected,
+      toggles: state.mode === 'task',
+      dim: item => m.on && !('group' in item ? m.node(item) : m.group(item)),
+    };
+  }
+
+  function header() {
+    identity.textContent = `Run ${run.id.slice(0, 8)} · generation ${run.generation} · revision ${run.revision}`;
+    const running = run.flow.nodes.some(n => n.state === 'running');
+    connection.className = `live ${live ? (running ? 'run' : 'idle') : 'off'}`;
+    connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? (running ? ' · running' : ' · idle') : ''}` : state.connection;
+    const u = run.usage;
+    const first = Math.min(...run.attempts.map(a => a.started));
+    const elapsed = run.attempts.length ? (running ? ctx.now : ctx.latest) - first : null;
+    const unsuccessful = run.flow.stages.reduce((sum, s) => sum + s.retries, 0);
+    const stat = (label: string, value: string, note = '') => h('div', { class: 'tot' }, h('small', {}, label), h('strong', {}, value), note && h('small', {}, note));
+    totals.replaceChildren(
+      stat('Elapsed', duration(elapsed)),
+      stat('Cost', measured(u.cost, money), coverage(u.calls, u.cost)),
+      stat('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`, coverage(u.calls, u.input, u.output)),
+      stat('Agent calls', String(u.calls)),
+      stat('Attempts', String(run.attempts.length), unsuccessful ? `${unsuccessful} unsuccessful` : ''),
+      stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head'),
+    );
+    strip.replaceChildren(...run.flow.stages.map(s => h('button', {
+      class: `stg s-${s.state}${state.selected === (s.stage >= 4 ? `stage:${s.stage}` : `phase:${s.stage}`) ? ' sel' : ''}`,
+      title: `${s.label}: ${s.state}`,
+      onclick: () => {
+        if (s.stage === 3) { state.view = 'graph'; focus = { all: true }; sync(); update(); }
+        else if (s.stage >= 4) select(`stage:${s.stage}`, true);
+        else select(`phase:${s.stage}`);
+      },
+    }, h('i', { class: `sd s-${s.state}` }), h('span', { class: 'sn' }, `${s.stage} ${s.label}`),
+    h('small', {}, [s.attempts ? plural(s.attempts, 'attempt') : null, s.retries ? `↻${s.retries}` : null, s.usage.cost.total === null ? null : money(s.usage.cost.total)].filter(Boolean).join(' · ')))));
+  }
+
+  let chipKey = '';
+  function chipBar() {
+    const counts = Map.groupBy(run.flow.nodes, n => n.state);
+    const retried = run.flow.nodes.filter(n => n.retries > 0).length;
+    const key = filters.map(f => `${f}${f === 'retried' ? retried : counts.get(f)?.length ?? 0}${state.filters.has(f)}`).join();
+    if (key === chipKey) return;
+    chipKey = key;
+    chips.replaceChildren(...filters.filter(f => f === 'retried' ? retried : counts.get(f)?.length || state.filters.has(f)).map(f => h('button', {
+      class: `chip fl s-${f}${state.filters.has(f) ? ' on' : ''}`, 'aria-pressed': String(state.filters.has(f)),
+      onclick: () => { if (state.filters.has(f)) state.filters.delete(f); else state.filters.add(f); chipKey = ''; update(); },
+    }, f === 'retried' ? `↻ retried ${retried}` : `${f} ${counts.get(f)?.length ?? 0}`)));
+  }
+
+  function update() {
+    ctx = context(run, live);
+    if (state.selected && !kind(state.selected)) state.selected = null;
+    header();
+    chipBar();
+    const m = matcher();
+    matches.textContent = m.on ? plural(m.nodes, 'match', 'matches') : '';
+    const l = look(m);
+    const none = !run.flow.nodes.length;
+    empty.hidden = !none || state.view === 'ledger';
+    empty.textContent = run.plan ? 'No steps recorded yet.' : 'There is no applicable plan yet. Stages 3 to 5 appear here once planning is accepted.';
+    if (state.view === 'graph') {
+      const open = new Set(run.flow.groups.filter(g => isOpen(g.id)).map(g => g.id));
+      const key = signature(run.flow, open);
+      sc = sc && key === sceneKey ? rebind(sc, run.flow) : scene(run.flow, open);
+      sceneKey = key;
+      graph.show(sc, ctx, l);
+      if (focus.fit) graph.fit(focus.fit);
+      else if (focus.center) graph.center(focus.center);
+      else if (focus.all) graph.fit();
+    } else if (state.view === 'timeline') {
+      timeline.show(ctx, l);
+      if (focus.center) timeline.center(focus.center);
+    } else {
+      ledger.show(run);
+    }
+    focus = {};
+    inspector.show(ctx, subject(state.selected));
+  }
+
+  window.addEventListener('keydown', event => {
+    const target = event.target as HTMLElement;
+    const typing = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA';
+    if (event.key === '/' && !typing) { event.preventDefault(); search.focus(); }
+    else if (event.key === 'Escape') {
+      if (typing) target.blur();
+      else if (state.selected) select(null);
+    }
+  });
+
+  sync();
+  update();
+  if (live) {
+    const stream = new EventSource('/events');
+    stream.onmessage = event => {
+      run = JSON.parse(event.data) as Snapshot;
+      state.connection = 'Live';
+      update();
+    };
+    stream.onerror = () => { state.connection = 'Disconnected · retrying'; header(); };
+  }
+}
+
+start();

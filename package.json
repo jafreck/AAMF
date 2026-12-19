@@ -17,9 +17,12 @@
   },
   "scripts": {
     "build": "node --eval \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node --eval \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
+    "client": "node scripts/client.ts",
+    "prebuild": "npm run client",
     "prepack": "npm run build",
+    "pretypecheck": "npm run client",
     "typecheck": "tsc -p tsconfig.test.json",
-    "lint": "npm run typecheck && oxlint --type-aware src tests vitest.config.ts",
+    "lint": "npm run typecheck && oxlint --type-aware src tests scripts vitest.config.ts",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:native": "vitest run tests/M13-native.test.ts tests/git.test.ts tests/recovery.test.ts",
@@ -45,6 +48,7 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "5.1.2",
+    "esbuild": "^0.28.2",
     "oxlint": "^1.98.0",
     "oxlint-tsgolint": "^7.1.2000",
     "vitest": "5.1.2"

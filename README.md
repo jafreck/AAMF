@@ -131,3 +131,16 @@ node dist/index.js visualize -c migration.config.json --port 4173
 ```
 
 Migration and resume commands use the configured provider unless `agents.runtime` is `replay`. A dry run is a projection, not evidence. `export` publishes a local ref; it does not push to a remote or check out the result on your branch. Start `visualize` before or during a run to follow live progress, or use it after the migration exits. For configuration fields, see the [configuration schema](src/configuration.ts); for verification and migration stages, see [verification.md](verification.md) and the [flow guide](docs/flow.md).
+
+### Watch a run
+
+`visualize` serves a read-only view of the ledger on `127.0.0.1` and refreshes every second, including while a writer is running. `report --html > run.html` writes a static snapshot and `report` writes Markdown.
+
+* **Graph.** Stages 3, 4 and 5 are drawn from the ledger. **Units** shows one card per unit and stage group; double-click a card to switch to **Tasks** with that group open, and double-click a group there to open or close it. A flow of more than 600 tasks starts with every group closed except those running, failed or interrupted; **Expand all** and **Collapse all** override this.
+* **Fan-out and retries.** Stage 4 repairs are drawn as check → resolve → admit chains. A node with `↻n` was retried and `⑂n` counts its repair packages. The ledger does not record how many repair packages ran in parallel, so the graph does not show it.
+* **Inspector.** Click any node, group or stage. **Overview** shows state and totals, **Attempts** each try with its outcome and feedback, **Agents** each call's brief, result, usage and error, and **Checks** each gate's build, lint and test output and exit code. The **Timeline** view lays every attempt on one wall-clock axis.
+* **Cost and timing.** Totals sum only calls that reported usage, and the page says how many did. A missing value shows `—`, never zero.
+
+The ledger stores each agent's brief, structured result, errors and usage, but **not** raw model transcripts. That private text and gate output are sent only by the live `visualize` server on demand; the snapshot, report and static HTML never contain them.
+
+The browser client in `src/observability/client/` is bundled by `npm run client` into the gitignored `client.generated.ts`; `npm run build`, `npm run typecheck` and `npm test` run it first. `node tests/qualification/demo.ts <directory>` writes a synthetic ledger with retries and repair fan-out, for trying the views without a provider.

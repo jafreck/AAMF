@@ -1,11 +1,13 @@
 import { once } from 'node:events';
 import { Server, type ServerResponse } from 'node:http';
 import { changed, inspect } from './projection.ts';
-import { page } from './dashboard.ts';
+import { details } from './detail.ts';
+import { maxAttempts } from './model.ts';
+import { page } from './page.ts';
 import { markdown } from './report.ts';
 
 export { inspect } from './projection.ts';
-export { html } from './dashboard.ts';
+export { html } from './page.ts';
 export { report } from './report.ts';
 
 class DashboardServer extends Server {
@@ -51,8 +53,21 @@ export async function serve(file: string, port: number): Promise<Server> {
       return response.writeHead(403).end();
     }
     if (request.method !== 'GET') return response.writeHead(405, { Allow: 'GET' }).end();
-    const path = request.url;
-    if (!path || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    const path = url.pathname;
+    if (path === '/api/attempts') {
+      // Private attempt text: only the live loopback server serves it, on demand.
+      const ids = url.searchParams.get('ids') ?? '';
+      if (!/^\d{1,15}(,\d{1,15})*$/.test(ids) || ids.split(',').length > maxAttempts) return response.writeHead(400).end();
+      let body: string;
+      try {
+        body = JSON.stringify(details(file, ids.split(',').map(Number)));
+      } catch {
+        return response.writeHead(503).end('Attempt detail unavailable');
+      }
+      return response.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
+    }
+    if (url.search || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
     try {
       refresh();
     } catch {

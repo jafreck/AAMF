@@ -226,3 +226,15 @@ Git retains immutable content; the SQLite ledger records attempts, evidence, dec
 `resume`, `retry`, `rewind` and `adopt` operate on recorded migration state. Export is a separate operation: choose a source such as `head`, `safe:<name>` or `unit:<id>`, then explicitly name the destination Git ref.
 
 See the [operator guide](../README.md#operate-and-recover) for lifecycle commands and recovery procedures.
+
+## Seeing the flow in the visualizer
+
+`aamf visualize` draws stages 3, 4 and 5 of this flow from the ledger. The mapping is exact: nothing is inferred.
+
+| Stage | Graph groups | Nodes |
+| --- | --- | --- |
+| 3 Units | One group per unit | A node per planned task, then the unit's `spine` (when it has one), `integrate` and `publish` steps. Edges follow the plan's task dependencies. |
+| 4 Functional checks | One group, `stage:4` | A `check` per oracle attempt, a `resolve` per repair package, and an `admit` per progress attempt, chained check → resolve → admit → next check |
+| 5 Parity and finalization | One group, `stage:5` | A `round` hub per audit round fanning out to a shard node per auditor, the parity `repair` rounds that exist, then `verified`, the final tests and docs, and `final`. Steps are chained in their fixed order. |
+
+A failed attempt that is tried again adds a `↻` count to its node, and each repair package a `⑂` count. Edges come from the plan's dependencies and from the fixed order of the steps. Cadre's concurrency width and which repair packages ran in parallel are not recorded, so the graph shows neither.
