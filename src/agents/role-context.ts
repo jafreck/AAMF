@@ -40,17 +40,21 @@ Recheck the reported gate against the mapped unit. An empty patch means no scope
   },
   auditor: {
     source: 'assigned', tools: 'read',
-    criteria: 'checkedFiles must equal scope, including deletions. Cite existing one-based lines or inclusive ranges only.',
+    criteria: `checkedFiles must equal scope, including additions, manifests and deletions even if absent from a patch.
+Cite existing one-based lines or inclusive ranges only.`,
     jobs: {
       audit: { instruction: 'Pass only with all obligations witnessed and no findings.' },
-      confirmation: { evidence: 'causal', instruction: 'Pass only with all obligations witnessed, no findings and every assigned finding confirmed on a causal path.' },
+      confirmation: { evidence: 'causal', instruction: `Pass only with all obligations witnessed and no new findings.
+Confirm each assigned finding by exact id and cite at least one of that finding's exact paths.` },
       discovery: { evidence: 'parity', instruction: 'Discover shard-wide gaps including omissions, stubs and dependency seams; cite exact parity paths for proven obligations.' },
       verdict: { evidence: 'parity', instruction: 'Review all assigned files and witness every assigned obligation for certification, citing exact parity paths.' },
     },
   },
   'e2e-tester': {
     source: 'test-owners', tools: 'shell',
-    criteria: `Edit only assigned tests. Use unique test names per file. Each defect needs a failing assertion.
+    criteria: `Edit only the exact tests in scope. Use workspace commands and the configured entry points and assets.
+Oracle scenarios describe independent verification, not files or commands available in the checkout.
+Use unique test names per file. Each defect needs a failing assertion.
 Assert production crashes: unasserted crashes, hook and load failures cannot be attributed.
 For defects return failed, outputFiles and one finding per failing assertion with test:{path,name},
 affected obligation ids and task-owned production paths. Match runner results. Tests are pinned during repair.
@@ -58,7 +62,9 @@ For incomplete runs return failed without findings.`,
   },
   'doc-writer': {
     source: 'verified-examples', tools: 'edit',
-    criteria: 'Edit only the exact documentation files. Match mapped behavior, public contracts and tested examples.',
+    criteria: `Edit only the exact documentation files in scope. Use workspace commands and public contracts.
+Read the listed tests for examples. Workspace checks are suite evidence, not proof of individual examples.
+Do not claim waived checks, missing tests or unconfigured usage as verified.`,
   },
 };
 

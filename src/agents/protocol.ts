@@ -91,8 +91,13 @@ export function validateClaims(work: Assignment, value: Result): asserts value i
 }
 
 function validateVerdict(work: Assignment, value: Result, findings: string[]) {
-  if (work.job === 'confirmation' && !exactMembers(findings, value.confirmed ?? [])) {
-    throw new ResponseCorrection('Missing finding confirmation');
+  if (work.job === 'confirmation') {
+    if (!exactMembers(findings, value.confirmed ?? [])) throw new ResponseCorrection('Missing finding confirmation');
+    for (const { id, paths } of work.findings) {
+      if (!value.citations?.some(cite => cite.id === id && paths.includes(cite.path))) {
+        throw new ResponseCorrection('Missing causal citation');
+      }
+    }
   }
   if (work.job !== 'discovery' && !exactMembers(work.obligations, value.witnessed)) {
     throw new ResponseCorrection('Missing obligation verdict');

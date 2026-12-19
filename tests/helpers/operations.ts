@@ -18,10 +18,9 @@ export function gap(id: string, ...paths: string[]) {
 }
 
 export function verdict(a: Assignment) {
-  const { causes } = JSON.parse(a.evidence!);
   return result.parse({
     status: 'pass', summary: 'inspected', checkedFiles: a.scope, confirmed: a.findings.map(f => f.id),
-    citations: a.findings.map(f => ({ id: f.id, path: causes[f.id][0], reason: 'fixed at source' })),
+    citations: a.findings.map(f => ({ id: f.id, path: f.paths[0], reason: 'fixed at source' })),
   });
 }
 
