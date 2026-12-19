@@ -235,14 +235,15 @@ function start() {
     const elapsed = run.attempts.length ? (running ? ctx.now : ctx.latest) - first : null;
     // Header totals cover every generation; the graph and stage strip show the current one.
     const retries = run.attempts.length - new Set(run.attempts.map(a => a.work)).size;
-    const scope = run.generation > 1 ? 'all generations' : '';
     const stat = (label: string, value: string, note = '') => h('div', { class: 'tot' }, h('small', {}, label), h('strong', {}, value), note && h('small', {}, note));
+    const total = (label: string, value: string, note = '') =>
+      stat(label, value, [note, run.generation > 1 ? 'all generations' : ''].filter(Boolean).join(' · '));
     totals.replaceChildren(
-      stat('Elapsed', duration(elapsed)),
-      stat('Cost', measured(u.cost, money), [coverage(u.calls, u.cost), scope].filter(Boolean).join(' · ')),
-      stat('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`, coverage(u.calls, u.input, u.output)),
-      stat('Agent calls', String(u.calls)),
-      stat('Attempts', String(run.attempts.length), [retries ? plural(retries, 'retry', 'retries') : '', scope].filter(Boolean).join(' · ')),
+      total('Elapsed', duration(elapsed)),
+      total('Cost', measured(u.cost, money), coverage(u.calls, u.cost)),
+      total('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`, coverage(u.calls, u.input, u.output)),
+      total('Agent calls', String(u.calls)),
+      total('Attempts', String(run.attempts.length), retries ? plural(retries, 'retry', 'retries') : ''),
       stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head'),
     );
     strip.replaceChildren(...run.flow.stages.map(s => h('button', {

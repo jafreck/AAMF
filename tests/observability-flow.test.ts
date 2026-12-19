@@ -200,12 +200,12 @@ test('an exhausted convergence limit of the latest session fails a stage that ha
     rounds: [{ id: 1, generation: 1, boundary: 'oracle' as const, pass: 10, kind: null }],
     failures: [{ round: 1, conclusion: 'stalled' }],
   };
-  const f = flow(facts({ ...over, limits: [{ session: owner, boundary: 'oracle' }] }));
+  const f = flow(facts({ ...over, limits: [{ session: owner, name: 'oracle' }] }));
   expect(group(f, 'stage:4')).toMatchObject({ state: 'failed', caption: 'exhausted' });
   expect(byId(f).get('check:10')).toMatchObject({ state: 'failed', outcome: 'stalled' });
 
   // A later session starts with a fresh budget.
-  const resumed = flow(facts({ ...over, sessions: [{ id: 'old' }, { id: owner }], limits: [{ session: 'old', boundary: 'oracle' }] }));
+  const resumed = flow(facts({ ...over, sessions: [{ id: 'old' }, { id: owner }], limits: [{ session: 'old', name: 'oracle' }] }));
   expect(group(resumed, 'stage:4')).toMatchObject({ state: 'failed', caption: '' });
 });
 
@@ -218,18 +218,20 @@ test('stage 5 fans discovery rounds out into shard reviews ahead of their parity
     ],
     rounds: [{ id: 2, generation: 1, boundary: 'verified', pass: 1, kind: 'discovery' }],
     shards: [{ round: 2, key: 's1', files: 3, obligations: 1 }, { round: 2, key: 's2', files: 1, obligations: 2 }],
-    reviews: [{ round: 2, shard: 's1', findings: 2 }],
+    reviews: [{ round: 2, shard: 's1', findings: 2, blockers: 1 }],
     decisions: [oracle],
   }));
   const nodes = byId(f);
-  expect(nodes.get('round:2')).toMatchObject({ kind: 'round', label: 'discovery 1', caption: '2 shards', state: 'running', findings: 2 });
+  expect(nodes.get('round:2')).toMatchObject({ kind: 'round', label: 'discovery 1', caption: '2 shards · 1 blocking', state: 'running', findings: 2 });
   expect(nodes.get('shard:2:s1')).toMatchObject({ state: 'done', findings: 2, caption: '3 files · 1 obligation' });
   expect(nodes.get('shard:2:s2')!.state).toBe('running');
   expect(nodes.get('repair:parity:1')).toMatchObject({ kind: 'repair', state: 'failed' });
   expect(nodes.has('repair:parity:2')).toBe(false);
   expect(edge(f, 'round:2', 'shard:2:s1')).toBe(true);
   expect(edge(f, 'shard:2:s1', 'repair:parity:1')).toBe(true);
-  expect(edge(f, 'repair:parity:1', 'verified')).toBe(true);
+  // The second discovery round, which follows the repair, has not recorded its shards yet.
+  expect(edge(f, 'repair:parity:1', 'discovery:2')).toBe(true);
+  expect(edge(f, 'discovery:2', 'verified')).toBe(true);
   expect(edge(f, 'verified', 'final:e2e-tester')).toBe(true);
   expect(edge(f, 'final:e2e-tester', 'final:doc-writer')).toBe(true);
   expect(edge(f, 'final:doc-writer', 'final')).toBe(true);
@@ -241,27 +243,97 @@ test('verdict audits hang off the decision that runs them, and each step waits f
     plan,
     attempts: [
       attempt(20, 'discovery:2:s1', 5, 'reviewed'), attempt(22, 'parity:1', 5, 'accepted'), attempt(23, 'verdict:3:s1', 5, 'reviewed'),
-      attempt(24, 'verified', 5, null), attempt(25, 'verdict:4:s1', 5, null),
+      attempt(24, 'discovery:4:s1', 5, 'reviewed'), attempt(25, 'verified', 5, null), attempt(26, 'verdict:5:s1', 5, null),
     ],
     rounds: [
       { id: 2, generation: 1, boundary: 'verified', pass: 1, kind: 'discovery' },
       { id: 3, generation: 1, boundary: 'verified', pass: 1, kind: 'verdict' },
-      { id: 4, generation: 1, boundary: 'verified', pass: 0, kind: 'verdict' },
+      { id: 4, generation: 1, boundary: 'verified', pass: 2, kind: 'discovery' },
+      { id: 5, generation: 1, boundary: 'verified', pass: 0, kind: 'verdict' },
     ],
-    shards: [{ round: 2, key: 's1', files: 1, obligations: 1 }, { round: 3, key: 's1', files: 1, obligations: 1 }, { round: 4, key: 's1', files: 1, obligations: 1 }],
-    reviews: [{ round: 2, shard: 's1', findings: 1 }, { round: 3, shard: 's1', findings: 0 }],
+    shards: [2, 3, 4, 5].map(round => ({ round, key: 's1', files: 1, obligations: 1 })),
+    reviews: [
+      { round: 2, shard: 's1', findings: 1, blockers: 1 }, { round: 3, shard: 's1', findings: 0, blockers: 0 },
+      { round: 4, shard: 's1', findings: 1, blockers: 0 },
+    ],
     decisions: [oracle, accepted(6, 'parity:1', 22)],
   }));
   const nodes = byId(f);
   expect(nodes.get('round:3')).toMatchObject({ label: 'verdict 1', state: 'done' });
-  expect(nodes.get('round:4')).toMatchObject({ label: 'verdict 1', state: 'running' });
+  expect(nodes.get('round:5')).toMatchObject({ label: 'verdict 1', state: 'running' });
   expect(edge(f, 'repair:parity:1', 'round:3')).toBe(true);
   expect(edge(f, 'shard:3:s1', 'verified')).toBe(false);
-  expect(edge(f, 'repair:parity:1', 'verified')).toBe(true);
-  expect(edge(f, 'verified', 'round:4')).toBe(true);
+  // The second discovery round follows the first repair. It found no blocker, so no second repair runs.
+  expect(nodes.get('round:4')).toMatchObject({ label: 'discovery 2', caption: '1 shard', state: 'done' });
+  expect(edge(f, 'repair:parity:1', 'round:4')).toBe(true);
+  expect(nodes.has('repair:parity:2')).toBe(false);
+  expect(edge(f, 'shard:4:s1', 'verified')).toBe(true);
+  expect(edge(f, 'verified', 'round:5')).toBe(true);
   expect(edge(f, 'verified', 'final:e2e-tester')).toBe(true);
   expect(nodes.get('verified')!.state).toBe('running');
   expect(nodes.get('final:e2e-tester')!.state).toBe('waiting');
+});
+
+test('stage 5 shows the step the parity loop runs next before it records any attempt', () => {
+  const discovery = { id: 2, generation: 1, boundary: 'verified' as const, pass: 1, kind: 'discovery' };
+  const shards = [{ round: 2, key: 's1', files: 1, obligations: 1 }, { round: 2, key: 's2', files: 1, obligations: 1 }];
+  const attempts = [attempt(20, 'discovery:2:s1', 5, 'reviewed'), attempt(21, 'discovery:2:s2', 5, 'reviewed')];
+  const reviewed = (blockers: number) => ({ plan, decisions: [oracle], rounds: [discovery], shards, attempts,
+    reviews: [{ round: 2, shard: 's1', findings: 3, blockers }, { round: 2, shard: 's2', findings: 0, blockers: 0 }] });
+
+  // A discovery round has not recorded its shards yet.
+  let f = flow(facts({ plan, decisions: [oracle] }));
+  expect(byId(f).get('discovery:1')).toMatchObject({ kind: 'round', label: 'discovery 1', state: 'ready', attempts: [] });
+  expect(edge(f, 'discovery:1', 'verified')).toBe(true);
+  expect(byId(f).get('verified')!.state).toBe('waiting');
+
+  // A blocking finding starts the repair, which the second discovery round follows.
+  f = flow(facts(reviewed(2)));
+  expect(byId(f).get('repair:parity:1')).toMatchObject({ kind: 'repair', state: 'ready', attempts: [] });
+  expect(edge(f, 'shard:2:s1', 'repair:parity:1')).toBe(true);
+  expect(edge(f, 'repair:parity:1', 'discovery:2')).toBe(true);
+  expect(edge(f, 'discovery:2', 'verified')).toBe(true);
+  expect(byId(f).get('verified')!.state).toBe('waiting');
+  expect(group(f, 'stage:5').state).toBe('ready');
+
+  // Findings that are not blocking end the loop.
+  f = flow(facts(reviewed(0)));
+  expect(byId(f).has('repair:parity:1')).toBe(false);
+  expect(byId(f).has('discovery:2')).toBe(false);
+  expect(byId(f).get('verified')!.state).toBe('ready');
+
+  // A rewind to the verified boundary keeps it accepted, so the new generation runs no parity pass.
+  f = flow(facts({ plan, generation: 2, decisions: [oracle, accepted(7, 'verified', 30)],
+    attempts: [attempt(30, 'verified', 5, 'accepted')] }));
+  expect(f.nodes.filter(n => n.stage === 5 && n.kind !== 'verified').map(n => n.id))
+    .toEqual(['final:e2e-tester', 'final:doc-writer', 'final']);
+  expect(byId(f).get('final:e2e-tester')!.state).toBe('ready');
+});
+
+test('a budget exhausted by the latest session stops stage 5 at the step it could not run', () => {
+  const over = {
+    plan, decisions: [oracle],
+    attempts: [attempt(20, 'discovery:2:s1', 5, 'reviewed')],
+    rounds: [{ id: 2, generation: 1, boundary: 'verified' as const, pass: 1, kind: 'discovery' }],
+    shards: [{ round: 2, key: 's1', files: 1, obligations: 1 }],
+  };
+  const blocked = [{ round: 2, shard: 's1', findings: 1, blockers: 1 }];
+
+  // No convergence round was left for the repair.
+  let f = flow(facts({ ...over, reviews: blocked, limits: [{ session: owner, name: 'verified' }] }));
+  expect(byId(f).get('repair:parity:1')).toMatchObject({ state: 'waiting', outcome: 'budget exhausted', attempts: [] });
+  expect(byId(f).get('verified')).toMatchObject({ state: 'waiting', outcome: null });
+  expect(group(f, 'stage:5')).toMatchObject({ state: 'failed', caption: 'exhausted' });
+
+  // The verified decision had no attempt left after the repairs.
+  f = flow(facts({ ...over, reviews: [{ round: 2, shard: 's1', findings: 0, blockers: 0 }], limits: [{ session: owner, name: 'verified' }] }));
+  expect(byId(f).get('verified')).toMatchObject({ state: 'waiting', outcome: 'budget exhausted' });
+  expect(group(f, 'stage:5').state).toBe('failed');
+
+  // A later session starts with a fresh budget.
+  f = flow(facts({ ...over, reviews: blocked, sessions: [{ id: 'old' }, { id: owner }], limits: [{ session: 'old', name: 'verified' }] }));
+  expect(byId(f).get('repair:parity:1')).toMatchObject({ state: 'ready', outcome: null });
+  expect(group(f, 'stage:5')).toMatchObject({ state: 'ready', caption: '' });
 });
 
 test('before a plan is accepted only the early stages are reported', () => {

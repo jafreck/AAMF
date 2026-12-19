@@ -5,6 +5,7 @@ import { Script } from 'node:vm';
 import { expect, test } from 'vitest';
 import { details } from '../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../src/observability/index.ts';
+import { changed } from '../src/observability/projection.ts';
 import { claim, finish, open, write } from '../src/state/schema.ts';
 
 function fixture(cleanup: (fn: () => void) => void) {
@@ -215,4 +216,14 @@ test('inspection cannot initialize a missing state file', () => {
   const file = `.observability-${randomUUID()}.db`;
   expect(() => inspect(file)).toThrow();
   expect(existsSync(file)).toBe(false);
+});
+
+test('a live poll relies on the validation done at startup and still rejects a replaced ledger', ({ onTestFinished }) => {
+  const { file, db } = fixture(onTestFinished);
+  const run = inspect(file);
+  db.exec("PRAGMA foreign_keys=OFF; INSERT INTO effects VALUES(999,'head'); PRAGMA foreign_keys=ON");
+  expect(changed(file, run)).toBeNull();
+  expect(() => inspect(file)).toThrow(/Corrupt/);
+  db.exec('PRAGMA user_version=0');
+  expect(() => changed(file, run)).toThrow(/Incompatible/);
 });

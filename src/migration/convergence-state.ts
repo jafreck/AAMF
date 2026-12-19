@@ -22,7 +22,7 @@ CREATE TABLE workspace_admissions(
 ) STRICT;
 CREATE TABLE shard_reviews(
   round INTEGER REFERENCES convergence_rounds, shard TEXT, assignment INTEGER NOT NULL UNIQUE REFERENCES assignments,
-  PRIMARY KEY(round,shard)
+  blockers INTEGER NOT NULL CHECK(blockers>=0), PRIMARY KEY(round,shard)
 ) STRICT;
 CREATE TABLE shard_settlements(
   attempt INTEGER REFERENCES candidates, round INTEGER NOT NULL, obligation TEXT, shard TEXT NOT NULL,

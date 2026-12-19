@@ -134,12 +134,12 @@ Migration and resume commands use the configured provider unless `agents.runtime
 
 ### Watch a run
 
-`visualize` serves a read-only view of the ledger on `127.0.0.1` and refreshes every second, including while a writer is running. `report --html > run.html` writes a static snapshot and `report` writes Markdown.
+`visualize` serves a read-only view of the ledger on `127.0.0.1` and refreshes every second, including while a writer is running. It checks the ledger's layout and integrity once at startup; each refresh then checks only the schema version and reads the ledger only when its revision changed. `report --html > run.html` writes a static snapshot and `report` writes Markdown.
 
 * **Graph.** Stages 3, 4 and 5 are drawn from the ledger. **Units** shows one card per unit and stage group; double-click a card to switch to **Tasks** with that group open, and double-click a group there to open or close it. A flow of more than 600 tasks starts with every group closed except those running, failed or interrupted; **Expand all** and **Collapse all** override this.
 * **Fan-out and retries.** Stage 4 repairs are drawn as check → resolve → admit chains. A node with `↻n` was retried and `⑂n` counts its repair packages. The ledger does not record how many repair packages ran in parallel, so the graph does not show it.
 * **Inspector.** Click any node, group or stage. **Overview** shows state and totals, **Attempts** each try with its outcome and feedback, **Agents** each call's brief, result, usage and error, and **Checks** each gate's build, lint and test output and exit code. The **Timeline** view lays every attempt on one wall-clock axis.
-* **Cost and timing.** Totals sum only calls that reported usage, and the page says how many did. A missing value shows `—`, never zero.
+* **Cost and timing.** The header's elapsed time, cost, tokens, agent calls and attempts cover every generation of the run, and are labelled so once there is more than one; the graph shows the current generation. Totals sum only calls that reported usage, and the page says how many did. A missing value shows `—`, never zero.
 
 The ledger stores each agent's brief, structured result, errors and usage, but **not** raw model transcripts. That private text and gate output are sent only by the live `visualize` server on demand; the snapshot, report and static HTML never contain them.
 

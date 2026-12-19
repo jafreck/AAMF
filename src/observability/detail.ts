@@ -1,4 +1,4 @@
-import { open } from '../state/schema.ts';
+import { reopen } from '../state/schema.ts';
 import type { AttemptDetail } from './model.ts';
 
 const maxText = 32 * 1024;
@@ -36,9 +36,10 @@ function budget() {
 
 type Row = { [key: string]: string | number | null };
 
+// Only the live server serves attempt detail, and it validated the ledger when it started.
 export function details(file: string, ids: readonly number[]): AttemptDetail[] {
   if (!ids.length) return [];
-  const db = open(file, true);
+  const db = reopen(file);
   let rows: { attempts: Row[]; assignments: Row[]; invocations: Row[]; gates: Row[]; findings: Row[] };
   try {
     db.exec('BEGIN');

@@ -11,11 +11,12 @@ export type Metered = {
 };
 export type Round = { id: number; generation: number; boundary: 'oracle' | 'verified' | 'final'; pass: number; kind: string | null };
 export type Shard = { round: number; key: string; files: number; obligations: number };
-export type Review = { round: number; shard: string; findings: number };
+export type Review = { round: number; shard: string; findings: number; blockers: number };
 export type Failure = { round: number; conclusion: string | null };
 export type Package = { round: number; ordinal: number; outcome: string | null };
 export type Admission = { attempt: number; admitted: number };
-export type Limit = { session: string; boundary: string };
+// An exhausted convergence boundary ('oracle', 'verified', 'final') or decision, by name.
+export type Limit = { session: string; name: string };
 
 export interface PlanView {
   id: string;
@@ -291,6 +292,8 @@ export function flow(f: FlowFacts): Flow {
   // their parity repair; a decision's verdict audits run inside its attempts,
   // so they hang off the decision, and the next step waits for its acceptance.
   const reviews = new Map(f.reviews.map(r => [`${r.round}:${r.shard}`, r]));
+  const blockers = new Map<number, number>();
+  for (const r of f.reviews) blockers.set(r.round, (blockers.get(r.round) ?? 0) + r.blockers);
   const shards = Map.groupBy(f.shards, s => s.round);
   const audits = f.rounds.filter(r => r.boundary !== 'oracle' && r.generation === generation).sort((a, b) => a.id - b.id);
   const roundsOf = (boundary: Round['boundary'], pass: number, kind: string) =>
@@ -308,8 +311,9 @@ export function flow(f: FlowFacts): Flow {
       });
     });
     const hub = node({
-      id: `round:${round.id}`, kind: 'round', stage: 5, group: 'stage:5', label, caption: plural(reviewers.length, 'shard'),
-      attempts: reviewers.flatMap(m => rowsOf.get(m.id)!), outcome: null,
+      id: `round:${round.id}`, kind: 'round', stage: 5, group: 'stage:5', label, outcome: null,
+      caption: `${plural(reviewers.length, 'shard')}${blockers.get(round.id) ? ` · ${blockers.get(round.id)} blocking` : ''}`,
+      attempts: reviewers.flatMap(m => rowsOf.get(m.id)!),
       state: reviewers.length ? rollup(reviewers.map(m => m.state)) : 'done', findings: reviewers.reduce((n, m) => n + m.findings, 0),
     });
     for (const shard of reviewers) link(hub.id, shard.id);
@@ -320,22 +324,35 @@ export function flow(f: FlowFacts): Flow {
     for (const from of chain) link(from, entry);
     chain = exits;
   };
+  // Stage 5's convergence boundaries, then the name of each decision it shows.
+  const budgets = new Set(['verified', 'final']);
   const decision = (name: string, kind: Kind, label: string, id = name, verdicts: Round[] = []) => {
+    budgets.add(name);
     node({ id, kind, stage: 5, group: 'stage:5', label, attempts: byName.get(name)?.filter(a => a.stage === 5), acceptance: applicable.get(name) });
     follow(id, [id]);
     verdicts.forEach((round, i) => { link(id, audit(round, `verdict ${i + 1}`).hub); });
   };
   if (plan) {
+    // The parity loop: each pass without an accepted repair runs a discovery round.
+    // A blocker recorded by its latest round starts the repair; none ends the loop.
+    // An accepted verified boundary, kept by a rewind, skips the loop entirely.
     for (const pass of [1, 2]) {
-      for (const round of roundsOf('verified', pass, 'discovery')) {
+      const name = `parity:${pass}`;
+      const discovered = roundsOf('verified', pass, 'discovery');
+      for (const round of discovered) {
         const { hub, exits } = audit(round, `discovery ${pass}`);
         follow(hub, exits);
       }
-      // A parity repair runs only when its discovery round found blockers.
-      const name = `parity:${pass}`;
-      if (byName.get(name)?.some(a => a.stage === 5) || applicable.has(name)) {
-        decision(name, 'repair', `repair ${pass}`, `repair:${name}`, roundsOf('verified', pass, 'verdict'));
+      if (!applicable.has(name) && !byName.get(name)?.some(a => a.stage === 5)) {
+        const last = discovered.at(-1);
+        if (applicable.has('verified') || last && !blockers.get(last.id)) break;
+        if (!last) {
+          node({ id: `discovery:${pass}`, kind: 'round', stage: 5, group: 'stage:5', label: `discovery ${pass}`, state: null });
+          follow(`discovery:${pass}`, [`discovery:${pass}`]);
+          break;
+        }
       }
+      decision(name, 'repair', `repair ${pass}`, `repair:${name}`, roundsOf('verified', pass, 'verdict'));
     }
     decision('verified', 'verified', 'verified', 'verified', roundsOf('verified', 0, 'verdict'));
     decision('final:e2e-tester', 'e2e', 'end-to-end tests');
@@ -343,21 +360,27 @@ export function flow(f: FlowFacts): Flow {
     decision('final', 'final', 'final', 'final', roundsOf('final', 0, 'verdict'));
   }
 
-  // A node with no attempt is ready once every prerequisite is done.
+  // A later session starts fresh budgets. Once the latest session exhausts a stage's
+  // boundary or one of its decisions, the stage runs nothing more in that session.
+  const session = f.sessions.at(-1)?.id;
+  const spent = new Set(f.limits.filter(l => l.session === session).map(l => l.name));
+  const stopped = new Map([[4, spent.has('oracle')], [5, [...budgets].some(name => spent.has(name))]]);
+
+  // A node with no attempt is ready once every prerequisite is done, unless its stage stopped.
   const entry = new Map(units.map(u => [`unit:${u.id}`, u.dependsOn.every(published)]));
   entry.set('stage:5', applicable.has('oracle'));
   const incoming = Map.groupBy(links, l => l.to);
   for (const id of pending) {
     const n = nodes.get(id)!;
     const before = incoming.get(id);
-    n.state = (before ? before.every(l => nodes.get(l.from)?.state === 'done') : entry.get(n.group)) ? 'ready' : 'waiting';
+    const ready = before ? before.every(l => nodes.get(l.from)?.state === 'done') : entry.get(n.group);
+    const halted = ready && stopped.get(n.stage);
+    n.state = ready && !halted ? 'ready' : 'waiting';
+    if (halted) n.outcome = 'budget exhausted';
   }
 
   const groups: FlowGroup[] = [];
   if (plan) {
-    const session = f.sessions.at(-1)?.id;
-    // A later session starts a fresh convergence budget.
-    const exhausted = (boundaries: string[]) => f.limits.some(l => l.session === session && boundaries.includes(l.boundary));
     // Only the acceptance finishes a group; until then finished steps leave it ready for the next.
     const settle = (done: boolean, spent: boolean, states: State[]): State => {
       if (done) return 'done';
@@ -370,11 +393,11 @@ export function flow(f: FlowFacts): Flow {
         settle(published(unit.id), false, own.map(n => n.state)),
         own.flatMap(n => rowsOf.get(n.id)!).sort((a, b) => a.id - b.id)));
     }
-    const spent4 = exhausted(['oracle']);
+    const spent4 = stopped.get(4)!;
     const states4: State[] = latest.length ? latest.map(n => n.state) : [units.every(u => published(u.id)) ? 'ready' : 'waiting'];
     groups.push(group('stage:4', 'stage', 4, 'oracle', spent4 ? 'exhausted' : '',
       settle(applicable.has('oracle'), spent4, states4), stage4));
-    const spent5 = exhausted(['verified', 'final']);
+    const spent5 = stopped.get(5)!;
     groups.push(group('stage:5', 'stage', 5, 'parity', spent5 ? 'exhausted' : '',
       settle(applicable.has('final'), spent5, (members.get('stage:5') ?? []).map(n => n.state)), byStage.get(5) ?? []));
     const upstream = new Set(units.flatMap(u => u.dependsOn));

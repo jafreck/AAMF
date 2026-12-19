@@ -187,9 +187,10 @@ export function review(writer: Writer, key: number, shard: string) {
   if (row) return result.parse(JSON.parse(z.string().parse(row.result)));
 }
 
-export function recordReview(writer: Writer, key: number, shard: string, assignment: number, attempt: number) {
+// Blockers counts the review's blocking findings; any blocker in a discovery round starts its parity repair.
+export function recordReview(writer: Writer, key: number, shard: string, assignment: number, attempt: number, blockers: number) {
   write(writer, db => {
-    db.prepare('INSERT INTO shard_reviews VALUES(?,?,?)').run(key, shard, assignment);
+    db.prepare('INSERT INTO shard_reviews VALUES(?,?,?,?)').run(key, shard, assignment, blockers);
     db.prepare(`UPDATE attempts SET outcome='reviewed',ended=? WHERE id=? AND outcome IS NULL`).run(Date.now(), attempt);
   });
 }

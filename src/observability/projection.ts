@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { z } from 'zod';
 import { proposal } from '../contracts.ts';
-import { open } from '../state/schema.ts';
+import { open, reopen } from '../state/schema.ts';
 import { flow, usage, type Admission, type Attempt, type Failure, type Limit, type Metered, type Package, type Review, type Round, type Shard } from './flow.ts';
 
 const identity = z.object({
@@ -82,13 +82,14 @@ function read(db: DatabaseSync) {
     shards: rows<Shard>(`SELECT r.id round,json_extract(s.value,'$.key') key,json_array_length(s.value,'$.files') files,
       json_array_length(s.value,'$.obligations') obligations FROM convergence_rounds r, json_each(r.manifest,'$.shards') s
       WHERE r.boundary<>'oracle' ORDER BY r.id,s.key`),
-    reviews: rows<Review>(`SELECT s.round,s.shard,coalesce(json_array_length(json_extract(a.result,'$.findings')),0) findings
+    reviews: rows<Review>(`SELECT s.round,s.shard,coalesce(json_array_length(json_extract(a.result,'$.findings')),0) findings,s.blockers
       FROM shard_reviews s JOIN assignments a ON a.id=s.assignment`),
     failures: rows<Failure>('SELECT round,conclusion FROM workspace_failures ORDER BY round'),
     resolutions: rows<Package>(`SELECT w.round,w.ordinal,p.outcome FROM workspace_packages w
       JOIN repair_packages p ON p.assignment=w.assignment ORDER BY w.round,w.ordinal`),
     admissions: rows<Admission>('SELECT attempt,admitted FROM workspace_admissions ORDER BY attempt'),
-    limits: rows<Limit>('SELECT session,boundary FROM convergence_limits ORDER BY rowid'),
+    // Exhausted convergence boundaries and exhausted decisions, each named as the runtime names it.
+    limits: rows<Limit>('SELECT session,boundary name FROM convergence_limits UNION ALL SELECT session,name FROM repair_limits'),
     // The assignment is null until Cadre dispatches the package.
     manifest: rows<{ attempt: number; ordinal: number; assignment: number | null; outcome: string | null }>(`SELECT m.attempt,m.ordinal,m.assignment,p.outcome
       FROM repair_manifest m LEFT JOIN repair_packages p ON p.assignment=m.assignment ORDER BY m.attempt,m.ordinal`),
@@ -148,10 +149,8 @@ function project(facts: Facts) {
   };
 }
 
-// An unchanged live poll only reads the identity. End the read transaction
-// before decoding plans, aggregating or rendering so WAL writers can checkpoint.
-export function changed(file: string, previous?: { id: string; revision: number }) {
-  const db = open(file, true);
+// End the read transaction before decoding plans, aggregating or rendering so WAL writers can checkpoint.
+function snapshot(db: DatabaseSync, previous?: { id: string; revision: number }) {
   let facts: Facts;
   try {
     db.exec('BEGIN');
@@ -165,8 +164,14 @@ export function changed(file: string, previous?: { id: string; revision: number 
   return project(facts);
 }
 
+// Checks the ledger's layout and integrity, then projects it.
 export function inspect(file: string) {
-  return changed(file)!;
+  return snapshot(open(file, true))!;
+}
+
+// A live poll of a ledger inspect() validated. An unchanged poll only reads the identity.
+export function changed(file: string, previous: { id: string; revision: number }) {
+  return snapshot(reopen(file), previous);
 }
 
 export type Snapshot = ReturnType<typeof inspect>;

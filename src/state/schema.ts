@@ -7,7 +7,7 @@ import { convergenceSchema } from '../migration/convergence-state.ts';
 import { unitSchema } from './unit-schema.ts';
 import { operatorSchema } from './operator-schema.ts';
 
-const version = 101;
+const version = 102;
 const immutable = ['sources', 'proposals', 'plans', 'objects', 'dependencies', 'composition_inputs',
   'candidates', 'gates', 'acceptances', 'effects', 'receipts', 'witnesses', 'confirmations', 'boundaries',
   'members', 'contributions', 'unit_versions', 'certificates', 'certificate_dependencies', 'retirements',
@@ -195,6 +195,22 @@ export function open(file: string, readOnly = false): DatabaseSync {
     throw error;
   } finally {
     reference.close();
+  }
+}
+
+// Reads a ledger this process already validated with open(). The integrity checks scan the
+// whole file, so they run once; a file replaced by another AAMF version is still rejected.
+export function reopen(file: string): DatabaseSync {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    if (db.prepare('PRAGMA user_version').get()?.user_version !== version) {
+      throw new Error('Incompatible run.db; use the original AAMF version or a fresh state directory');
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
   }
 }
 
