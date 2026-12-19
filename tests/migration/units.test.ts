@@ -84,6 +84,23 @@ it('limits implementation context to the assigned task even when the unit has de
   expect(request?.instructions).not.toContain('library API');
 });
 
+it('shares the same charter and role bytes across sibling units and resumed work', async () => {
+  const run = async (resume: boolean) => {
+    const f = await fixture([unit('first'), unit('second', ['first'])]);
+    f.spec.policy.charter = 'Keep public entry points';
+    if (resume) await f.execute('run', 'unit:first');
+    await f.execute(resume ? 'resume' : 'run', 'unit:second');
+    const prompts = f.calls.map(a => materialize(f.spec, [], a));
+    for (const request of prompts) expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
+    const [first, second] = prompts.filter(p => p.work.role === 'implementer');
+    expect(first.work.target).not.toBe(second.work.target);
+    expect(first.prefix).toBe(second.prefix);
+    expect(first.prefix).not.toContain('first API');
+    return second.prefix;
+  };
+  expect(await run(true)).toBe(await run(false));
+});
+
 it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
   const f = await fixture([unit('lib'), unit('unrelated')]);
   f.intercept.writer = async a => {
@@ -222,7 +239,9 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
   const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['client'])]);
   const abort = new AbortController();
   f.intercept.writer = async (a, cwd) => {
-    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) return request('lib');
+    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) {
+      return { ...request('lib'), findings: [{ id: 'missing', message: 'needs a typed export', paths: ['consumer/module'], obligations: [] }] };
+    }
     if (a.job === 'api' && !abort.signal.aborted) abort.abort();
     return undefined;
   };
@@ -234,6 +253,12 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
       .toEqual([{ upstream: 'lib' }]);
   }
   const final = await f.execute('resume', 'unit:consumer');
+  const resumed = f.calls.filter(a => a.job === 'api').at(-1);
+  expect(JSON.parse(resumed!.instructions)).toMatchObject({
+    reason: 'Add a typed entry point',
+    proposal: { summary: 'missing upstream function', findings: [{ id: 'missing', message: 'needs a typed export' }] },
+  });
+  expect(resumed?.findings).toEqual([]);
   expect(f.show(final.commit, 'lib/api')).toBe('lib/api');
   using db = f.read();
   expect(required(db, 'unit:lib').id).toBe(final.id);

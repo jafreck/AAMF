@@ -30,7 +30,9 @@ const contexts: Record<Role, RoleContext> = {
   },
   resolver: {
     source: 'repair', tools: 'shell',
-    criteria: 'Make a causal edit for every finding. Preserve protected tests. Diagnostics and patches grant no writes.',
+    criteria: `Make a causal edit for every finding. Preserve protected tests. Diagnostics and patches grant no writes.
+Use id for responses; rawId and sourceRef identify the original report. A log identifies shared verification output in the ledger, not a file in the checkout.
+Recheck the reported gate against the mapped unit. An empty patch means no scoped delta; a missing patch means no baseline was available.`,
     jobs: {
       workspace: { evidence: 'workspace', instruction: 'Remove the workspace failure without new regressions; rechecks include cold verification.' },
       repair: { evidence: 'repair', instruction: 'Use gate or shard observations. Pass independent gates and causal patch confirmation.' },

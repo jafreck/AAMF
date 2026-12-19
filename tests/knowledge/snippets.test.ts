@@ -3,6 +3,26 @@ import { expect, it } from 'vitest';
 import { spec, work } from '../helpers/agent.ts';
 import { materialize } from '../../src/agents/roles.ts';
 import { assignedSnippets } from '../../src/knowledge/snippets.ts';
+import { sourceReferences } from '../../src/policy/source-references.ts';
+
+it('uses only exact unambiguous source references and never clamps a missing range', async () => {
+  const lines = new Map([['dir/a', 4], ['dir/b', 2]]);
+  const references = sourceReferences(['dir/a::pick', 'dir/a:2-3', 'dir/b::many', 'a::pick', 'dir/b:2-3', 'dir/b:0'], lines, () => [
+    { name: 'other.pick', start_line: 1, end_line: 1 }, { name: 'pick', start_line: 2, end_line: 2 },
+    { name: 'many', start_line: 1, end_line: 1 }, { name: 'many', start_line: 2, end_line: 2 },
+  ]);
+  const snippets = await assignedSnippets([], undefined, lines, async file => {
+    expect(file).toBe('dir/a');
+    return 'neighbor\npicked\nalso assigned\nneighbor';
+  }, references);
+  expect(JSON.parse(snippets)).toMatchObject([
+    { file: 'dir/a', text: 'picked\nalso assigned\n' },
+    { sourceRef: 'dir/b::many', error: 'Ambiguous source symbol' },
+    { sourceRef: 'a::pick', error: expect.stringContaining('Unknown source path') },
+    { sourceRef: 'dir/b:2-3', error: 'Invalid source range' },
+    { sourceRef: 'dir/b:0', error: 'Invalid source range' },
+  ]);
+});
 
 it.each([6000, 50000])('delivers complete assigned snippets with %i multibyte characters and no neighbors', async size => {
   const large = `${'例'.repeat(size)}\r\n`;

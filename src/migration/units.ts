@@ -32,9 +32,8 @@ function review(units: Unit[], details?: object) {
     tasks, details: {
       ...details, units: units.map(({ id, spine, tasks }) => ({
         id, spine, tasks: tasks.map(({ id, description, paths, dependsOn, obligations }) =>
-          ({ id, description, paths, dependsOn, obligations })),
+          ({ id, description, paths, dependsOn: dependsOn.toSorted(), obligations })),
       })),
-      review: 'Check the complete composition, including every deferred task and shared path. Never deliver temporary verification wiring.',
     },
   };
 }
@@ -115,7 +114,7 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
           dependencies: [...unitWork.dependencies, ...(wide ? task.dependsOn.map(leaf) : []),
             ...(wide && anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
           selection: { tasks: [task], details: {
-            task: { id: task.id, description: task.description, dependsOn: task.dependsOn },
+            task: { id: task.id, description: task.description, dependsOn: task.dependsOn.toSorted() },
           } }, wiring: unit.wiring,
           effects: retain,
         }, 1 + s.spec.verification.maxTaskRetries, ctx.signal);
@@ -174,7 +173,9 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
     }
     const head = reserveApi(s.writer, request, maxApiEvolutionsPerUnit);
     const privateTip = tip(db, unitWork.stream);
-    const selection = review([upstream], { requester: unit.id, reason: request.reason, contract: unit.contract });
+    const selection = review([upstream], {
+      requester: unit.id, reason: request.reason, contract: unit.contract, proposal: request.proposal,
+    });
     await decide(s, {
       ...unitWork, selection, name: request.name, job: 'api', unit: upstream, policy: 'unit',
       dependencies: unique([...unitWork.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),

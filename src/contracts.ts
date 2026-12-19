@@ -15,11 +15,12 @@ export type Attribution =
   | { kind: 'attributed'; tests: TestIdentity[] }
   | { kind: 'unattributable'; reason: 'non-assertion' | 'no-identities' | 'invalid-report' }
   | { kind: 'unattributable'; reason: 'duplicate-name'; test: TestIdentity };
-export const issue = z.strictObject({
+export const reportedIssue = z.strictObject({
   id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
   severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
-  test: testIdentity.optional(),
+  test: testIdentity.optional(), sourceRef: z.string().min(1).optional(),
 });
+export const issue = reportedIssue.extend({ rawId: id.optional(), filePath: path.optional(), line: line.optional() });
 export type Issue = z.infer<typeof issue>;
 export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
 type FileEntry = { blob: string; mode: string };
@@ -27,7 +28,8 @@ export type ParityChange = { key: string; opaque?: FileEntry & { path: string; d
   | { delta: { path: string; before: FileEntry | null; after: FileEntry | null }; patch?: string }
   | { file: string });
 export type RepairFinding = Issue & { evidence?:
-  | { diagnostics: string; gate?: string; exitCode?: number; tests?: TestIdentity[]; subject?: string }
+  | { diagnostics: string; subject: string }
+  | { gate: string; exitCode?: number; subject: string; log: string; tests?: TestIdentity[] }
   | { shard: string; subject: string; citations: Result['citations']; parity: ParityChange[] }
 };
 export const task = z.strictObject({
@@ -61,7 +63,7 @@ export interface Source {
   fingerprint: string;
   root: string;
   files: readonly string[];
-  context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
+  context(files: readonly string[], ranges?: readonly SourceRange[], references?: readonly string[]): Promise<string>;
   overview: string;
 }
 
@@ -79,7 +81,7 @@ export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().tr
 export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
 export const result = z.strictObject({
   status: z.enum(['pass', 'failed']), summary: z.string(),
-  findings: z.array(issue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
+  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
   confirmed: z.array(id).optional(),
   citations: z.array(citation).optional(), checkedFiles: z.array(path).optional(),
   apiChangeRequest: apiChangeRequest.optional(), scopeRequests: z.array(scopeRequest).optional(),
@@ -110,7 +112,7 @@ export interface Assignment {
   readonly instructions: string;
   readonly context: string;
   readonly findings: readonly Issue[];
-  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan };
+  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
 }
 export interface Usage {
   input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: number;

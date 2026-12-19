@@ -5,6 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checked } from '../../src/agents/protocol.ts';
+import { materialize } from '../../src/agents/roles.ts';
 import { result, type Assignment, type Attribution, type Dispatch, type Gate, type Verify } from '../../src/contracts.ts';
 import { decide, packages } from '../../src/migration/operations.ts';
 import { assertRepairs } from '../../src/migration/repair-state.ts';
@@ -54,7 +55,7 @@ it.each([
     reason: 'Failing tests outside the edited files: "fractions" in "other.js"' },
   { gates: [failedGate({ kind: 'attributed', tests: [{ ...assertion, name: 'x'.repeat(4096) }] })],
     reason: 'Reported tests differ from failures' },
-])('returns one bounded rejection to the next tester without granting repair: $reason', async ({ gates, reason, missing }) => {
+])('returns the complete rejection once to the next tester without granting repair: $reason', async ({ gates, reason, missing }) => {
   const { s, change, db, signal } = await fixture();
   const attempts: Assignment[] = [];
   const tester: Dispatch = async (assignment, { cwd }) => {
@@ -67,11 +68,86 @@ it.each([
     ...change, role: 'e2e-tester', job: 'test', authoredPaths: [assertion.path], findings: undefined,
   }, 2, signal)).rejects.toThrow(reason);
   expect(attempts.map(a => a.previous?.error)).toEqual([undefined, expect.stringContaining(reason)]);
-  expect(attempts[1].previous?.error.length).toBeLessThan(1100);
+  if (gates[0].attribution?.kind === 'attributed' && reason === 'Reported tests differ from failures') {
+    expect(attempts[1].previous?.error).toContain(gates[0].attribution.tests[0].name);
+  }
   expect(attempts[1].instructions).not.toContain(reason);
   expect(attempts[1].previous?.error.split(reason)).toHaveLength(2);
   expect(JSON.stringify(attempts)).not.toContain('private gate output');
   expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
+});
+
+it('resumes a rejected implementation with its failure and only the actual changed files', async () => {
+  const { s, change, db, signal } = await fixture();
+  const task = { ...change, stage: 3, policy: 'defer-audit' as const, job: 'serial' as const, role: 'implementer' as const,
+    scope: ['a', 'b'], findings: undefined, convergence: false };
+  const implement: Dispatch = async (a, env, accounting) => {
+    if (a.attempt === 1) {
+      await writeFile(join(env.cwd, 'a'), 'rejected edit');
+      return result.parse({ status: 'failed', summary: 'missing case', outputFiles: ['a'] });
+    }
+    expect(a.previous?.error).toContain('missing case');
+    expect(a.previous?.patch?.base).toBe(a.target);
+    expect(a.previous?.patch?.diff).toContain('+rejected edit');
+    expect(a.previous?.patch?.diff).not.toContain('b/b');
+    expect(existsSync(join(env.cwd, 'a'))).toBe(false);
+    return dispatch(a, env, accounting);
+  };
+  const services = { ...s, dispatch: checked(implement) };
+  await expect(decide(services, task, 1, signal)).rejects.toThrow('missing case');
+  await decide({ ...services, writer: claim(db, s.spec) }, task, 2, signal);
+});
+
+it('carries one package rejection and its scoped patch for multiple original findings', async () => {
+  const { s, change, signal } = await fixture();
+  change.findings = [gap('first', 'a'), gap('second', 'a')];
+  const edit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'resolver') {
+      if (a.attempt === 1) {
+        await writeFile(join(env.cwd, 'a'), 'wrong approach');
+        return result.parse({ status: 'failed', summary: 'incomplete repair', outputFiles: ['a'] });
+      }
+      const prompt = materialize(s.spec, [], a).prompt;
+      for (const text of ['missing first', 'missing second', 'incomplete repair', '+wrong approach']) {
+        expect(prompt.split(text)).toHaveLength(2);
+      }
+      expect(a.findings.map(f => f.rawId)).toEqual(['first', 'second']);
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit) }, change, 2, signal);
+});
+
+it('routes structured local findings and prior patches without duplicating gate output', async () => {
+  const { s, change, signal } = await fixture();
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+    scope: ['a', 'b'], findings: undefined, convergence: false };
+  const findings = ['a', 'b'].map(file => ({ ...gap(`original-${file}`, file), sourceRef: `old.ts::${file}` }));
+  let checks = 0;
+  const verify: Verify = async () => checks++ ? [{ ...failedGate(), passed: true }] : [{
+    ...failedGate(), findings, diagnostics: findings.map(f => f.message).join('\n'),
+  }];
+  const packages: string[] = [];
+  const edit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'implementer') {
+      for (const file of a.scope) await writeFile(join(env.cwd, file), `candidate-${file}`);
+      return result.parse({ status: 'pass', summary: 'first pass', outputFiles: a.scope });
+    }
+    if (a.role === 'resolver') {
+      const [file] = a.scope;
+      packages.push(file);
+      const sibling = file === 'a' ? 'b' : 'a';
+      expect(a.findings).toMatchObject([{ rawId: `original-${file}`, sourceRef: `old.ts::${file}` }]);
+      expect(JSON.stringify(a).split(`missing original-${file}`)).toHaveLength(2);
+      expect(JSON.stringify(a)).not.toContain(`original-${sibling}`);
+      expect(a.evidence).toContain(`candidate-${file}`);
+      expect(a.evidence).not.toContain(`candidate-${sibling}`);
+      expect(a.evidence).toContain('suite');
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit), verify }, task, 2, signal);
+  expect(packages.sort()).toEqual(['a', 'b']);
 });
 
 it('resumes a retained edit at independent confirmation, never repeating the writer or prematurely closing debt', async () => {

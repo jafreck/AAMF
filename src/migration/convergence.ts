@@ -4,10 +4,11 @@ import { blockingFinding, exactMembers, ResponseCorrection, type Gate, type Issu
   type RepairFinding, type Result, type Revision, type Unit } from '../contracts.ts';
 import { readBoundFile } from '../knowledge/index.ts';
 import { isTestPath } from '../languages/index.ts';
+import { gateRepairs } from '../policy/repair.ts';
 import { verificationProfile } from '../spec.ts';
 import { accept, workspaceChecks } from '../state/accept.ts';
 import { gateFingerprint } from '../state/audits.ts';
-import { accepted, begin, fail, frozen, packageEnd, recordCandidate, required,
+import { accepted, begin, fail, frozen, packageEnd, recordCandidate, rejectEdit, required,
   verifyEnd, verifyStart, type Attempt, type Decision } from '../state/facts.ts';
 import { hash } from '../state/schema.ts';
 import { blobId, type Entry } from '../workspace/index.ts';
@@ -27,12 +28,6 @@ function failures(gates: readonly Gate[]) {
     gate: g.name, exit: g.exitCode ?? null,
     findings: (g.findings ?? []).map(f => hash([f.id, f.category ?? null, f.severity ?? null, [...f.paths].sort()])).sort(),
   })).sort((a, b) => a.gate.localeCompare(b.gate));
-}
-
-function repairs(gates: readonly Gate[]) {
-  return gates.filter(g => !g.passed).flatMap(g => (g.findings ?? []).map(f => ({
-    ...f, id: `gate-${hash([g.name, f.id])}`,
-  })));
 }
 
 async function check(s: Services, job: Attempt, subject: Revision, cwd: string, scope: 'workspace' | 'cold', signal: AbortSignal) {
@@ -61,12 +56,12 @@ async function inspectWorkspace(s: Services, signal: AbortSignal) {
     for (const scope of ['workspace', 'cold'] as const) {
       const { gates, verification } = await check(s, job, base, cwd, scope, signal);
       if (gates.every(g => g.passed)) continue;
-      const findings = repairs(gates);
+      const scoped = gates.some(gate => !gate.passed && gate.findings?.length);
       const signature = hash(failures(gates));
-      blocked(s.writer, roundId, verification, signature, !!findings.length);
+      blocked(s.writer, roundId, verification, signature, scoped);
       const reason = gates.filter(g => !g.passed).map(g => `${g.name}: ${g.diagnostics}`).join('\n');
       fail(s.writer, job, reason);
-      if (!findings.length) exhausted(s.writer, 'oracle', `No authorized repair paths: ${reason}`);
+      if (!scoped) exhausted(s.writer, 'oracle', `No authorized repair paths: ${reason}`);
       return false;
     }
     return true;
@@ -86,7 +81,7 @@ function stalled(s: Services) {
 }
 
 async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeof packages>[number] & { index: number },
-  signal: AbortSignal) {
+  repairs: ReturnType<typeof gateRepairs>, signal: AbortSignal) {
   const { db } = s.writer;
   const { id, plan } = frozen(db);
   const { index, findings, paths } = group;
@@ -99,27 +94,23 @@ async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeo
   const ids = findings.map(finding => finding.id);
   seedFindings(s.writer, job, findings, ids);
   await s.git.checkout(base, async cwd => {
-    const gates = batch.gates.filter(gate => repairs([gate]).some(finding => ids.includes(finding.id)))
-      .map(({ name, exitCode, diagnostics }) => ({ name, exitCode, diagnostics }));
+    const gates = [...new Set(ids.map(repairs.observation))];
     const patch = await s.git.diff(requiredScaffold(s), base, paths);
     const response = await invoke(s, {
       job, role: 'resolver', target: base, cwd, signal, scope: paths, findings,
-      brief: { design: plan, job: 'workspace', evidence: { workspace: JSON.stringify({ gates, patch }) } },
+      brief: { design: plan, job: 'workspace', evidence: { kind: 'workspace', tree: base.tree, content: JSON.stringify({ gates, patch }) } },
     });
     const { output, id: assignment } = response;
-    if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs(batch.gates), output.scopeRequests);
-    if (output.status !== 'pass' || output.findings.length || output.apiChangeRequest || output.scopeRequests?.length) {
-      fail(s.writer, job, `Rejected resolver: ${output.summary}`);
-    } else {
-      const edited = await s.git.snapshot(cwd, base, paths, name);
-      const files = await s.git.changed(base, edited);
-      if (!output.outputFiles || !exactMembers(output.outputFiles, files)) {
-        fail(s.writer, job, 'Resolver output does not match the actual delta');
-      } else {
-        await s.git.pin(edited);
-        packageEnd(s.writer, assignment, edited);
-      }
-    }
+    if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs.findings, output.scopeRequests);
+    const edited = await s.git.snapshot(cwd, base, paths, name);
+    const files = await s.git.changed(base, edited);
+    const rejected = output.status !== 'pass' || output.findings.length || output.apiChangeRequest || output.scopeRequests?.length;
+    const invalid = !output.outputFiles || !exactMembers(output.outputFiles, files);
+    await s.git.pin(edited);
+    if (rejected || invalid) {
+      const reason = rejected ? `Rejected resolver: ${output.summary}` : 'Resolver output does not match the actual delta';
+      rejectEdit(s.writer, job, assignment, reason, files.length ? edited : undefined);
+    } else packageEnd(s.writer, assignment, edited);
     recordResolution(s.writer, batch, index, assignment, job.attempt);
   });
 }
@@ -159,11 +150,12 @@ async function admitPackage(s: Services, batch: Batch, index: number, scope: str
 async function repairWorkspace(s: Services, batch: Batch, signal: AbortSignal) {
   const nodes: FlowNode<Services>[] = [];
   const width = s.spec.verification.stage4ParallelWidth;
-  const groups = packages(expandedRepairs(s.writer, batch, repairs(batch.gates)), ['.']);
+  const repairs = gateRepairs(batch.gates, batch.base.tree);
+  const groups = packages(expandedRepairs(s.writer, batch, repairs.findings), ['.']);
   for (const [i, group] of groups.entries()) {
     nodes.push(step({
       id: `resolve-${i}`, dependsOn: i < width ? [] : [`resolve-${i - width}`],
-      run: ctx => resolvePackage(s, batch, { ...group, index: i }, ctx.signal),
+      run: ctx => resolvePackage(s, batch, { ...group, index: i }, repairs, ctx.signal),
     }), step({
       id: `accept-${i}`, dependsOn: [`resolve-${i}`, ...(i ? [`accept-${i - 1}`] : [])],
       run: ctx => admitPackage(s, batch, i, group.paths, ctx.signal),
@@ -361,7 +353,7 @@ function parityFinding(shard: Shard, subject: Revision, finding: Issue, citation
   const parity = shard.changes.filter(({ key }) => relevant(key, shard.parity[key]));
   return {
     ...finding,
-    id: `parity-${hash([finding.id, [...finding.paths].sort(), finding.category ?? null])}`,
+    id: `parity-${hash([finding.id, [...finding.paths].sort(), finding.category ?? null])}`, rawId: finding.id,
     obligations: finding.obligations.filter(id => !Object.hasOwn(shard.parity, id)),
     evidence: { shard: shard.key, subject: subject.tree, parity, citations: citations?.filter(cite => relevant(cite.id, cite.path)) },
   };
@@ -389,7 +381,9 @@ async function reviewShard(s: Services, { kind, base, subject, signal }: RoundRe
       paths: shard.files, obligations: shard.obligations, affected: shard.obligations,
       details: { shard: shard.key, sourceParity: shard.parity },
     },
-    job: kind, evidence: { parity: [shard.entries, ...shard.changes.map(change => JSON.stringify(change))].join('\n') },
+    job: kind, evidence: {
+      kind: 'parity' as const, tree: subject.tree, content: [shard.entries, ...shard.changes.map(change => JSON.stringify(change))].join('\n'),
+    },
   };
   try {
     const response = await s.git.checkout(subject, async cwd => {
