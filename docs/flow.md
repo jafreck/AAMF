@@ -1,6 +1,6 @@
-# Rewrite flow
+# Migration flow
 
-This guide describes the standalone rewrite pipeline. It is a six-stage migration, from source indexing through final assurance. Reaching `final` does not change the user's branch; delivery is an explicit `export`.
+This guide describes the migration pipeline. It is a six-stage migration, from source indexing through final assurance. Reaching `final` does not change the user's branch; delivery is an explicit `export`.
 
 ## At a glance
 

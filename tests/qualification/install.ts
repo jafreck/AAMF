@@ -21,7 +21,7 @@ export function install() {
     assert.deepEqual(packages[''].dependencies, dependencies);
     const files: string[] = artifact.files.map(({ path }: { path: string }) => path);
     const required = [
-      bin.aamf, 'package.json', 'README.md', 'verification.md', 'examples/weekday/migration.config.json',
+      bin.aamf, 'package.json', 'README.md', 'LICENSE', 'verification.md', 'examples/weekday/migration.config.json',
       ...['weekday.ts', 'oracle.mjs', 'package.json', 'tsconfig.json'].map(file => `examples/weekday/source/${file}`),
     ];
     for (const file of required) assert(files.includes(file), `Missing packaged file ${file}`);

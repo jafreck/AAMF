@@ -1,38 +1,30 @@
-name: Rewrite qualification
+name: CI
 
 on:
   pull_request:
-    paths: ['rewrite/**', '.github/workflows/rewrite.yml']
+    branches: [main]
   push:
     branches: [main]
-    paths: ['rewrite/**', '.github/workflows/rewrite.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  standalone:
+  qualify:
     runs-on: macos-15
     timeout-minutes: 35
-    defaults:
-      run:
-        working-directory: rewrite
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /rewrite/
       - uses: actions/setup-node@v7
         with:
           node-version: '26.13.0'
           cache: npm
-          cache-dependency-path: rewrite/package-lock.json
-      - name: Install only the standalone package
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies
         run: |
-          test ! -e ../src
-          test ! -e ../package.json
           npm ci
           git diff --exit-code -- package-lock.json
       - name: Verify native and indexing prerequisites
@@ -76,11 +68,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: rewrite-evidence
+          name: test-evidence
           path: |
-            rewrite/results.json
-            rewrite/capabilities.json
-            rewrite/coverage/
+            results.json
+            capabilities.json
+            coverage/
 
       # Only after independent qualification may the pin exist on the runner.
       - uses: actions/checkout@v7
@@ -94,5 +86,5 @@ jobs:
       - name: Compare compiled CLIs against independent expectations
         env:
           AAMF_COMPARE_COMPILED: '1'
-          AAMF_COMPARISON_BASE: ../reference
+          AAMF_COMPARISON_BASE: reference
         run: npm test -- tests/M0-comparison.test.ts

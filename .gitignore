@@ -34,6 +34,11 @@ coverage/
 **/.aamf/**
 tmp/
 
+# Qualification scratch directories
+.aamf-install-*/
+.comparison-*/
+/reference/
+
 # Migration output artifacts (produced by agent runs)
 *.rlib
 *.rmeta
@@ -41,21 +46,7 @@ tmp/
 *.o
 *.a
 
-# Downloaded source tarballs (fetched at e2e test time)
-sqlite-src/
-jq-src/
-lz4-src/
-tests/fixtures/zstd-c-project/zstd-src/
-tests/fixtures/coreclr-cpp-project/runtime-src/
-tests/fixtures/sqlite-rust-project/sqlite-src/
-tests/fixtures/joltphysics-rust-project/jolt-src/
-tests/fixtures/mujoco-rust-project/mujoco-src/
-
 # Misc
 *.tgz
 .cache/
 .cadre/
-
-# Scenario prompts are compiled in memory; provider agent directories are not generated.
-# Bundled templates under agents/templates remain tracked source files.
-# No generated prompt artifacts need ignore rules.

@@ -4,7 +4,7 @@ AAMF migrates a selected source tree into a Git repository. You supply a source 
 
 ## Install and prepare a host
 
-Run these commands from this standalone package directory. Use Node.js 26 with npm, Git 2.36 or newer, and a local filesystem that supports SQLite WAL, file locking and Git worktrees. Cadre requires working OS confinement: `/usr/bin/sandbox-exec` on macOS or `/usr/bin/bwrap` (bubblewrap with usable namespaces) on Linux. Do not disable confinement to bypass a failed probe.
+Run these commands from the repository root. Use Node.js 26 with npm, Git 2.36 or newer, and a local filesystem that supports SQLite WAL, file locking and Git worktrees. Cadre requires working OS confinement: `/usr/bin/sandbox-exec` on macOS or `/usr/bin/bwrap` (bubblewrap with usable namespaces) on Linux. Do not disable confinement to bypass a failed probe.
 
 ```sh
 node --version
@@ -68,7 +68,7 @@ Compare `HEAD` with the exported commit. The two standalone oracle commands use 
 
 The [CLI](src/index.ts) loads the spec and selects a run. [Lore](src/knowledge/index.ts) supplies source declarations and relationships. [Cadre](src/migration/stages.ts) schedules dependent work; [operations](src/migration/operations.ts) use [roles](src/agents/roles.ts), Git workspaces and verification, while [policy](src/migration/policy.ts) decides what evidence is required.
 
-[Rewrite flow guide](docs/flow.md) gives a stage-by-stage overview with diagrams of unit execution, convergence, parity review and finalization.
+[Flow guide](docs/flow.md) gives a stage-by-stage overview with diagrams of unit execution, convergence, parity review and finalization.
 
 | Stage | `--until` | What has been accepted |
 | --- | --- | --- |
@@ -207,7 +207,7 @@ By default the expected destination is the value observed at request creation, *
 
 ## Validate a build
 
-From this package directory run `npm run lint`, `npm run build` and `npm test`. Use `npm run test:coverage` for coverage, `npm run test:native` for native Git and recovery, `npm run test:replay` for controlled agent execution, `npm run test:quality` for migration and verification, `npm run test:scale` for scale fixtures and `npm run test:package` for the packaged CLI. [Migration](tests/migration.test.ts) and [recovery](tests/recovery.test.ts) tests exercise controlled scenarios, not live model quality.
+From the repository root run `npm run lint`, `npm run build` and `npm test`. Use `npm run test:coverage` for coverage, `npm run test:native` for native Git and recovery, `npm run test:replay` for controlled agent execution, `npm run test:quality` for migration and verification, `npm run test:scale` for scale fixtures and `npm run test:package` for the packaged CLI. [Migration](tests/migration.test.ts) and [recovery](tests/recovery.test.ts) tests exercise controlled scenarios, not live model quality.
 
 `npm run test:cross` exercises the [packaged TypeScript-to-C migration](tests/qualification/cross.ts) with a local fixture agent. Install CMake 3.21+, CTest with JUnit output and `cc`. Only the TypeScript source needs SCIP. The test checks the oracle, clones the export and confirms independent C checks reject a faulty implementation. It waives unavailable C analysis for `stub`, `ffi` and `lint-suppression` **only for this synthetic fixture**.
 
