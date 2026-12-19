@@ -7,8 +7,9 @@ import {
   accept, installInvalidation, pendingInvalidation, prepareInvalidation,
   rejectInvalidation,
 } from '../../src/state/accept.ts';
-import { begin, required } from '../../src/state/facts.ts';
+import { required } from '../../src/state/identity.ts';
 import { claim, open, snapshot, write } from '../../src/state/schema.ts';
+import { begin } from '../../src/state/work.ts';
 
 function filePath() {
   const root = mkdtempSync('.schema-');

@@ -116,6 +116,14 @@ async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal:
   return { runtime, version: (await request('--version')).split('\n')[0] };
 }
 
+interface ConfinementReport {
+  ok: boolean;
+  confined: boolean;
+  platform: NodeJS.Platform;
+  mechanism: string;
+  reason?: string;
+}
+
 export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSignal) {
   signal.throwIfAborted();
   checkCapabilities(spec);
@@ -128,8 +136,9 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   await mkdir(scratch, { mode: 0o700 });
   try {
     const sandbox = new SandboxService({ scratchBaseDir: scratch });
-    const confinement = await sandbox.verifyConfinement();
-    if (!confinement.confined || !confinement.ok) throw new Error('OS confinement is required');
+    const { ok, confined, platform, mechanism, reason } = await sandbox.verifyConfinement();
+    if (!confined || !ok) throw new Error('OS confinement is required');
+    const confinement: ConfinementReport = { ok, confined, platform, mechanism, reason };
     const provider = await backend(spec, sandbox, scratch, signal);
     signal.throwIfAborted();
     const checks = ['paths', 'git', 'source', 'toolchain', 'confinement', 'backend'].map(name => ({ name, ok: true }));

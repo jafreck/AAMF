@@ -1,7 +1,9 @@
 import { join } from 'node:path';
 import { schema } from '../../src/spec.ts';
-import { assign, assignmentBinding, begin } from '../../src/state/facts.ts';
+import { assignmentBinding } from '../../src/state/assignment.ts';
+import { assign } from '../../src/state/dispatch.ts';
 import { claim, finish, open } from '../../src/state/schema.ts';
+import { begin } from '../../src/state/work.ts';
 import { lock } from '../../src/workspace/index.ts';
 
 const [root, action] = process.argv.slice(2);

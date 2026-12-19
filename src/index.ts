@@ -1,15 +1,27 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { Command, CommanderError, Option } from 'commander';
 import { z } from 'zod';
 import { backup, restore } from './backup.ts';
+import { createBackend, database, inspectViews, type Action, type RunOptions } from './backend.ts';
 import { id } from './contracts.ts';
-import { preflight } from './preflight.ts';
-import { database, deliver, migrate, preview, type Action } from './run.ts';
 import { ConfigurationError, load } from './spec.ts';
-import { html, inspect, report, serve } from './observability/index.ts';
+import { serve } from './observability/server.ts';
 
 const version = z.object({ version: z.string() }).parse(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))).version;
+const backend = createBackend();
+
+export function formatInspectResult(value: unknown): string {
+  return JSON.stringify(value, null, 2);
+}
+
+function openBrowser(url: string) {
+  const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
+  const child = spawn(command, [url], { detached: true, stdio: 'ignore' });
+  child.once('error', error => console.error(JSON.stringify({ error: error.message })));
+  child.unref();
+}
 
 export async function main(argv: string[]) {
   let code = 0;
@@ -46,28 +58,47 @@ export async function main(argv: string[]) {
     }
   }
 
-  function run(action: Action, opts: { until?: string; dryRun?: boolean }) {
+  function run(action: Action, opts: { until?: string; dryRun?: boolean; plan?: boolean }) {
     return controlled(async signal => {
       const until = stop.safeParse(opts.until ?? 'final');
       if (!until.success) throw new Error(`Invalid --until boundary: ${opts.until}`);
       const spec = config();
+      const run = backend.open(spec);
+      const options: RunOptions = { until: until.data, dryRun: opts.dryRun, plan: opts.plan, signal };
       log('debug', { database: database(spec), until: until.data });
-      if (opts.dryRun) return preview(spec, action, until.data);
-      if (action === 'run') await preflight(spec, false, signal);
-      if (typeof action === 'object' && 'retry' in action) {
-        const projection = await preview(spec, action, until.data);
-        if ('invalidation' in projection) log('info', { invalidation: projection.invalidation });
+      if (action === 'run') {
+        if (options.dryRun || options.plan) return run.run(options);
+        await backend.preflight(spec, { signal });
+        return run.run(options);
       }
-      return migrate(spec, action, until.data, signal);
+      if (action === 'resume' || typeof action === 'object' && 'rewind' in action) {
+        return run.resume({ ...options, fromSafePoint: typeof action === 'object' ? action.rewind : undefined });
+      }
+      if (typeof action === 'object' && 'retry' in action) {
+        const retry = { ...options, model: action.model, guidance: action.guidance };
+        if (options.dryRun || options.plan) return run.retry(action.retry, retry);
+        const projection = await run.previewRetry(action.retry, retry);
+        if ('invalidation' in projection) log('info', { invalidation: projection.invalidation });
+        return run.retry(action.retry, retry);
+      }
+      return run.adopt(action.adopt, { message: action.message, signal });
     });
   }
   function lifecycle(name: string) {
     return cli.command(name).option('--until <boundary>', 'init, plan, skeleton, unit:<id>, oracle, verified, final', 'final')
-      .option('--dry-run', 'show projected work without starting a migration or changing the target');
+      .option('--dry-run', 'show projected work without starting a migration or changing the target')
+      .option('--plan', 'preview without starting a migration, even when a run exists');
   }
   cli.command('preflight').description('Check source, Git, confinement, indexers, toolchain and backend without running agents')
     .option('--skip-index', 'skip only the SCIP executable check; Stage 0 still requires SCIP')
-    .action(opts => controlled(signal => preflight(config(), !!opts.skipIndex, signal)));
+    .action(opts => controlled(signal => backend.preflight(config(), { skipIndex: !!opts.skipIndex, signal })));
+  cli.command('plan [path]').description('Preview the configured migration without starting it')
+    .option('--until <boundary>', 'init, plan, skeleton, unit:<id>, oracle, verified, final', 'final')
+    .action((path, opts) => controlled(signal => {
+      const until = stop.safeParse(opts.until);
+      if (!until.success) throw new Error(`Invalid --until boundary: ${opts.until}`);
+      return backend.open(load(path ?? cli.opts().config)).run({ plan: true, until: until.data, signal });
+    }));
   lifecycle('run').description('Start a fresh migration').action(opts => run('run', opts));
   lifecycle('resume').option('--from-safe-point <name>', 'rewind to an active safe point before continuing')
     .action(opts => run(opts.fromSafePoint ? { rewind: opts.fromSafePoint } : 'resume', opts));
@@ -89,7 +120,7 @@ export async function main(argv: string[]) {
       if (opts.ref && opts.from || opts.expect && opts.expected) throw new Error('Conflicting export options');
       const ref = opts.ref ?? source;
       if (!ref?.startsWith('refs/')) throw new Error('Specify --ref refs/heads/<branch> or --ref refs/tags/<tag>');
-      return deliver(config(), (opts.ref ? source : opts.from) ?? 'head', ref, opts.expect ?? opts.expected, signal);
+      return backend.open(config()).export((opts.ref ? source : opts.from) ?? 'head', { ref, expected: opts.expect ?? opts.expected, signal });
     }));
   for (const [name, operation] of [['backup', backup], ['restore', restore]] as const) {
     cli.command(`${name} <directory>`).action(async directory => {
@@ -97,12 +128,50 @@ export async function main(argv: string[]) {
       print({ ok: true, directory });
     });
   }
-  cli.command('inspect').alias('status').action(() => print(inspect(database(config()))));
-  cli.command('report').option('--html').action(opts => console.log((opts.html ? html : report)(database(config()))));
-  cli.command('visualize').option('--port <port>', 'localhost HTTP port', '0').action(async opts => {
+  cli.command('inspect [view]').alias('status').option('--view <view>', 'overview, units, tasks, obligations, safe-points, cost or failures')
+    .action((view, opts) => {
+      const observations = backend.inspect(database(config()));
+      const selected = opts.view ?? view;
+      if (selected === undefined) return console.log(formatInspectResult(observations.snapshot()));
+      const parsed = z.enum(inspectViews).safeParse(selected);
+      if (!parsed.success) throw new Error(`Invalid inspection view: ${selected}`);
+      return console.log(formatInspectResult(observations.inspect(parsed.data)));
+    });
+  cli.command('report').option('--html').option('--json', 'JSON report facts').action(opts => {
+    if (opts.html && opts.json) throw new Error('Conflicting report formats');
+    const observations = backend.inspect(database(config()));
+    if (opts.html) return console.log(observations.exportHtml());
+    if (opts.json || cli.opts().json) return print(observations.report('json'));
+    return console.log(observations.report());
+  });
+  cli.command('visualize').option('--port <port>', 'localhost HTTP port', '0')
+    .option('--output <path>', 'export static HTML instead of serving HTTP')
+    .option('--plan <path>', 'preview a frozen plan file without opening a run ledger')
+    .option('--json', 'print typed plan facts')
+    .option('--open', 'open the live page in the default browser').action(async opts => {
+    if (opts.plan) {
+      if (opts.open) throw new Error('Cannot open a static plan preview');
+      if (opts.json || cli.opts().json) {
+        if (opts.output) throw new Error('Conflicting plan output formats');
+        return print(await backend.previewPlan(opts.plan));
+      }
+      const html = await backend.planHtml(opts.plan);
+      if (!opts.output || opts.output === '-') return console.log(html);
+      return writeFileSync(opts.output, html);
+    }
+    if (opts.output) {
+      if (opts.open) throw new Error('Cannot open a static export');
+      const html = backend.exportHtml(database(config()));
+      if (opts.output === '-') return console.log(html);
+      return writeFileSync(opts.output, html);
+    }
     const server = await serve(database(config()), z.coerce.number().int().min(0).max(65535).parse(opts.port));
     const address = server.address();
-    if (address && typeof address === 'object') console.log(`http://127.0.0.1:${address.port}`);
+    if (address && typeof address === 'object') {
+      const url = `http://127.0.0.1:${address.port}`;
+      console.log(url);
+      if (opts.open) openBrowser(url);
+    }
   });
   try {
     await cli.parseAsync(argv, { from: 'user' });

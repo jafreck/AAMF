@@ -1,10 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { hash } from './schema.ts';
+import type { Statements } from './transaction.ts';
 
 // Some durable slot names embed a row key. Resolve those keys before building
 // a prompt: unrelated workers can reserve or finish their rows in either order.
-function slot(db: DatabaseSync, name: string) {
+function slot(db: Statements, name: string) {
   const round = /^(discovery|verdict|resolver|progress):(\d+):(.+)$/.exec(name);
   if (round) {
     const binding = db.prepare(`SELECT r.boundary,o.tree,f.signature,
@@ -24,7 +24,7 @@ function slot(db: DatabaseSync, name: string) {
   return name.replace(/^(inputs:[^:]+):\d+$/, '$1').replace(/^adopt:.+$/, 'adopt');
 }
 
-export function assignmentBinding(db: DatabaseSync, job: { work: string }, target: string) {
+export function assignmentBinding(db: Statements, job: { work: string }, target: string) {
   const row = db.prepare(`SELECT w.stage,w.name,w.stream,w.policy,w.scope,w.profile,w.expected IS NOT NULL continued,
     w.plan IS NOT NULL planned,coalesce(p.definition,q.definition) definition,
     (SELECT fingerprint FROM sources) source FROM work w

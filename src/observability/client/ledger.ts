@@ -10,8 +10,8 @@ const flags = new Set(['applicable', 'passed', 'hasError', 'hasBaseline', 'witne
 function text(value: unknown): string {
   if (value === null || value === undefined) return '—';
   if (Array.isArray(value)) return value.join(', ') || '—';
-  if (typeof value === 'object') {
-    const { total, samples } = value as { total: number | null; samples: number };
+  if (typeof value === 'object' && 'total' in value && 'samples' in value && typeof value.samples === 'number') {
+    const { total, samples } = value;
     return `${text(total)} (${samples})`;
   }
   return typeof value === 'string' ? value : JSON.stringify(value);
@@ -38,13 +38,16 @@ function tables(run: Snapshot): Record<string, Table[]> {
     ],
     Usage: [
       { title: 'All sessions', rows: [run.usage] },
-      { title: 'By model', rows: run.byModel },
+      { title: 'Usage coverage', rows: [run.coverage] },
+      { title: 'By routed model', rows: run.byModel },
+      { title: 'By observed model', rows: run.byObservedModel },
       { title: 'By role', rows: run.byRole },
       { title: 'By session', rows: run.bySession },
       { title: 'Invocations', rows: run.invocations },
     ],
     Assurance: [
       { title: 'Current obligations', rows: run.assurance },
+      { title: 'Assurance settlements', rows: run.settlements },
       { title: 'Verification trees · subject vs actual', rows: run.verifications },
       { title: 'Gates', rows: run.gates },
       { title: 'Witnesses', rows: run.witnesses },

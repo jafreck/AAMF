@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { result, type Gate } from '../contracts.ts';
 import { assertRepairs } from '../migration/repair-state.ts';
-import type { Attempt } from './facts.ts';
-import { hash, write, type Writer } from './schema.ts';
+import type { Attempt } from './work.ts';
+import { hash } from './schema.ts';
+import { write, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
 
 export function gateFingerprint(checks: Gate[]) {

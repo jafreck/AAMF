@@ -1,12 +1,12 @@
-import { maxAttempts, type AttemptDetail } from '../model.ts';
+import { detailHeaders, maxAttempts, type AttemptDetail, type DetailMarker } from '../model.ts';
 
 const capacity = 256;
 
 export class Details {
   private cache = new Map<number, AttemptDetail>();
   private stale = new Set<number>();
-  private pending = new Set<number>();
-  private run: string | null = null;
+  private pending = new Map<number, symbol>();
+  private marker: DetailMarker | null = null;
   private failed = false;
   readonly available: boolean;
 
@@ -14,11 +14,17 @@ export class Details {
     this.available = available;
   }
 
-  bind(run: string) {
-    if (run === this.run) return;
-    this.run = run;
-    this.cache.clear();
-    this.stale.clear();
+  bind(marker: DetailMarker) {
+    if (!marker.runId || !Number.isSafeInteger(marker.revision) || marker.revision < 0) throw new Error('Invalid run marker');
+    const next = { runId: marker.runId, revision: marker.revision };
+    if (next.runId === this.marker?.runId && next.revision === this.marker.revision) return;
+    if (next.runId !== this.marker?.runId) {
+      this.cache.clear();
+      this.stale.clear();
+    }
+    this.marker = next;
+    this.pending.clear();
+    this.failed = false;
   }
 
   get(id: number) {
@@ -39,18 +45,24 @@ export class Details {
   }
 
   async load(ids: readonly number[], open: ReadonlySet<number>): Promise<boolean> {
-    if (!this.available) return false;
-    const run = this.run;
+    if (!this.available || !this.marker) return false;
+    const marker = this.marker;
     const want = ids.filter(id => !this.pending.has(id) && (!this.cache.has(id) || this.stale.has(id) || open.has(id)));
     let changed = false;
     for (let i = 0; i < want.length; i += maxAttempts) {
       const batch = want.slice(i, i + maxAttempts);
-      for (const id of batch) this.pending.add(id);
+      const token = Symbol();
+      for (const id of batch) this.pending.set(id, token);
       try {
-        const response = await fetch(`/api/attempts?ids=${batch.join(',')}`);
+        const scope = batch.join(',');
+        const cursor = { ...marker, view: 'inspector', scope, ordering: 'id', offset: 0 };
+        const response = await fetch(`/api/attempts?${new URLSearchParams({ ids: scope, cursor: JSON.stringify(cursor) })}`);
+        if (marker !== this.marker || response.status === 409) return changed;
         if (!response.ok) throw new Error(String(response.status));
+        const returned = responseMarker(response);
+        if (returned.runId !== marker.runId || returned.revision !== marker.revision) return changed;
         const rows = await response.json() as AttemptDetail[];
-        if (run !== this.run) return changed;
+        if (marker !== this.marker) return changed;
         for (const row of rows) {
           this.cache.delete(row.id);
           this.cache.set(row.id, row);
@@ -65,12 +77,22 @@ export class Details {
         this.failed = false;
         changed = true;
       } catch {
+        if (marker !== this.marker) return changed;
         this.failed = true;
         return changed;
       } finally {
-        for (const id of batch) this.pending.delete(id);
+        for (const id of batch) if (this.pending.get(id) === token) this.pending.delete(id);
       }
     }
     return changed;
   }
+}
+
+function responseMarker(response: Response): DetailMarker {
+  const runId = response.headers.get(detailHeaders.runId);
+  const revision = response.headers.get(detailHeaders.revision);
+  if (!runId || revision === null || !/^\d+$/.test(revision) || !Number.isSafeInteger(Number(revision))) {
+    throw new Error('Invalid detail marker');
+  }
+  return { runId, revision: Number(revision) };
 }

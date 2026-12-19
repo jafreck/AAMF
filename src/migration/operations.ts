@@ -1,22 +1,26 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
 import { exactMembers, inScope, issue, ResponseCorrection, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
-  type Result, type Revision, type Role, type TestIdentity, type Unit, type Verification, type Verify } from '../contracts.ts';
+  type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
+  type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
 import { isTestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/scaffold.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
+import { causalEvidence, repairEvidence } from '../policy/context.ts';
 import { verificationProfile } from '../spec.ts';
 import { gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
-import { accepted, begin, fail, frozen, lastFailure, object, packageEnd, recordCandidate, rejectEdit, retainReproducer, unresolved,
-  verifyEnd, verifyStart, type Attempt, type Decision, type Work } from '../state/facts.ts';
+import { accepted, frozen, object, type Decision } from '../state/identity.ts';
+import { packageEnd, retainReproducer, unresolved } from '../state/repair.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
+import { verifyEnd, verifyStart } from '../state/verification.ts';
+import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
 import { unitAssessment } from '../verification/index.ts';
 import type { Git } from '../workspace/index.ts';
-import type { Brief } from './brief.ts';
+import type { Brief } from '../contracts.ts';
 import { runGraph } from './graph.ts';
-import { invoke, type InvocationServices } from './invocation.ts';
+import { launchStageAgent, stageBrief, type InvocationServices } from './invocation.ts';
 import { requirements } from './policy.ts';
 import * as repairs from './repair-state.ts';
 
@@ -26,10 +30,9 @@ export interface Services extends InvocationServices {
   readonly baseline?: string;
 }
 
-export interface Change extends Work, Brief {
+export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & OptionalStageInput<R> & {
   base: Decision;
   design: Plan;
-  role?: Role;
   author?: (cwd: string, signal: AbortSignal) => Promise<void>;
   authoredPaths?: readonly string[];
   unit?: Unit;
@@ -42,7 +45,7 @@ export interface Change extends Work, Brief {
   onAudit?: (candidate: Revision, signal: AbortSignal, gates: Gate[], job: Attempt) => Promise<void | readonly RepairFinding[]>;
   convergence?: boolean;
   stop?: () => boolean;
-}
+};
 
 interface Candidate {
   job: Attempt;
@@ -119,7 +122,7 @@ async function probe(s: Services, job: Attempt, change: Change, subject: Revisio
 interface EditRequest {
   job: Attempt;
   change: Change;
-  role: Role;
+  agent: StageInput;
   base: Revision;
   paths: readonly string[];
   findings: readonly Issue[];
@@ -132,7 +135,7 @@ function ownsProductionPath(s: Services, plan: Plan, finding: Issue, path: strin
     inScope(task.paths, path) && task.obligations.some(id => finding.obligations.includes(id))));
 }
 
-function evaluateScopeRequests(s: Services, { job, change, role, findings }: EditRequest, assignment: number, output: Result) {
+function evaluateScopeRequests(s: Services, { job, change, agent: { role }, findings }: EditRequest, assignment: number, output: Result) {
   if (role !== 'resolver') throw new RejectedEdit('Scope requests require a repair assignment');
   const protectedFiles = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
   write(s.writer, db => {
@@ -213,7 +216,7 @@ function reproducedFindings(s: Services, edit: { revision: Revision; protectedPa
 
 type Authored = { kind: 'edit'; contribution: repairs.Contribution } | { kind: 'reproducer' };
 
-function validateEdits(s: Services, { change, role, paths, findings }: EditRequest, output: Result, changed: string[]) {
+function validateEdits(s: Services, { change, agent: { role }, paths, findings }: EditRequest, output: Result, changed: string[]) {
   if (!output.outputFiles || !exactMembers(changed, output.outputFiles)) throw new RejectedEdit('Declared outputFiles differ from the actual edit');
   if (['e2e-tester', 'doc-writer'].includes(role) && changed.some(file => !paths.includes(file))) {
     throw new RejectedEdit('Finalization edit outside the assigned files');
@@ -228,9 +231,13 @@ function validateEdits(s: Services, { change, role, paths, findings }: EditReque
 }
 
 async function author(s: Services, request: EditRequest): Promise<Authored> {
-  const { job, change, role, base, paths, findings, signal } = request;
+  const { job, change, agent, base, paths, findings, signal } = request;
+  const { role } = agent;
   return s.git.checkout(base, async cwd => {
-    const { id, output } = await invoke(s, { job, brief: change, role, target: base, cwd, signal, scope: paths, findings });
+    const { id, output } = await launchStageAgent(s, {
+      job, ...stageBrief(agent, change), target: base, cwd, signal, scope: paths,
+      ownedPaths: role === 'resolver' ? paths : change.authoredPaths ?? paths, findings,
+    });
     const reproducer = role === 'e2e-tester' && output.status === 'failed' && output.findings.length > 0;
     const edited = await s.git.snapshot(cwd, base, paths, change.name);
     const changed = await s.git.changed(base, edited);
@@ -259,9 +266,9 @@ async function author(s: Services, request: EditRequest): Promise<Authored> {
   });
 }
 
-function observations(rows: ReturnType<typeof unresolved>) {
+function observations(rows: ReturnType<typeof unresolved>): unknown[] {
   const evidence = new Set(rows.flatMap(row => row.evidence ? [row.evidence] : []));
-  return [...evidence].map(text => JSON.parse(text) as unknown);
+  return [...evidence].map(text => JSON.parse(text));
 }
 
 async function compose(s: Services, change: Change, base: Revision, edits: repairs.Contribution[]) {
@@ -286,10 +293,9 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
       const ids = new Set(group.findings.map(finding => finding.id));
       const relevant = pendingEvidence.filter(row => ids.has(row.finding.id));
       const patch = prior && await s.git.diff(prior, base, group.paths.includes('.') ? undefined : group.paths);
-      const content = JSON.stringify({ patch, observations: observations(relevant), protectedPaths });
-      const evidence = { kind: 'repair' as const, tree: base.tree, content };
+      const evidence = repairEvidence(base.tree, patch, observations(relevant), protectedPaths);
       const authored = await author(s, {
-        job, change: { ...change, job: 'repair', evidence }, role: 'resolver', base,
+        job, change: { ...change, evidence }, agent: { role: 'resolver', job: 'repair' }, base,
         paths: group.paths, findings: group.findings, signal: ctx.signal,
       });
       if (authored.kind === 'edit') edits[i] = authored.contribution;
@@ -372,7 +378,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
       });
     } else if (!prior && change.role) {
       const authored = await author(s, {
-        job, change, role: change.role, base: pure, paths: change.authoredPaths ?? change.scope, findings: [], signal,
+        job, change, agent: change, base: pure, paths: change.authoredPaths ?? change.scope, findings: [], signal,
       });
       if (authored.kind === 'reproducer') return;
       pure = authored.contribution.revision;
@@ -505,7 +511,7 @@ async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit
     if (!patch) throw new Error(`Missing causal patch from ${commit}`);
     patches.push(patch);
   }
-  return JSON.stringify({ deltas, patches, observations: observations(remaining) });
+  return causalEvidence(pure.tree, deltas, patches, observations(remaining));
 }
 
 function reuseIndependentAudit(s: Services, change: Change, candidate: Verified, execution: number, files: Map<string, string | null>) {
@@ -545,15 +551,13 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
   const execution = verifyStart(s.writer, job, 'audit', pure, pure);
   write(s.writer, db => repairs.recordCoverage(db, execution, files));
   if (!remaining.length && reuseIndependentAudit(s, change, candidate, execution, files)) return candidate;
-  const brief: Brief = remaining.length
-    ? { ...change, job: 'confirmation', evidence: {
-      kind: 'causal', tree: pure.tree, content: await confirmationEvidence(s.git, pure, causal, remaining),
-    } }
+  const brief: Brief & { job: 'confirmation' | 'audit' } = remaining.length
+    ? { ...change, job: 'confirmation', evidence: await confirmationEvidence(s.git, pure, causal, remaining) }
     : { ...change, job: 'audit' };
   const started = performance.now();
   try {
     const { id, output } = await s.git.checkout(pure, async cwd => {
-      const response = await invoke(s, {
+      const response = await launchStageAgent(s, {
         job, brief, role: 'auditor', target: pure, cwd, signal, scope: [...files.keys()].sort(),
         findings,
       });

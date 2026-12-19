@@ -1,18 +1,19 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { planDag } from '@cadre-dev/framework/flow';
 import { z } from 'zod';
-import { accepted, frozen, required } from './facts.ts';
-import { integer, write, type Writer } from './schema.ts';
+import { accepted, frozen, required } from './identity.ts';
+import { integer } from './schema.ts';
+import { write, type Statements, type Writer } from './transaction.ts';
 import { retrySelection } from './retry.ts';
 
 type Action = { rewind: string } | { retry: string };
 const intent = z.object({ generation: z.number(), boundary: z.number(), selected: z.string().nullable() });
 
-export function pendingInvalidation(db: DatabaseSync) {
+export function pendingInvalidation(db: Statements) {
   return intent.optional().parse(db.prepare('SELECT * FROM recovery_intents WHERE outcome IS NULL').get());
 }
 
-function selection(db: DatabaseSync, target: string) {
+function selection(db: Statements, target: string) {
   const cut = /^cut-([1-9][0-9]*)$/.exec(target);
   const exact = db.prepare(`SELECT b.acceptance FROM boundaries b JOIN applicable USING(acceptance)
     WHERE b.name=? ORDER BY b.acceptance DESC LIMIT 1`).get(target);
@@ -22,7 +23,7 @@ function selection(db: DatabaseSync, target: string) {
   return Number(boundary.acceptance);
 }
 
-function orderInputs(db: DatabaseSync, rows: { unit: string; task: string; acceptance: number }[]) {
+function orderInputs(db: Statements, rows: { unit: string; task: string; acceptance: number }[]) {
   if (!rows.length) return [];
   const { plan } = frozen(db);
   const byUnit = new Map(plan.units.map(unit => [unit.id, unit]));
@@ -33,12 +34,12 @@ function orderInputs(db: DatabaseSync, rows: { unit: string; task: string; accep
   return ordered;
 }
 
-export function recoveryInputs(db: DatabaseSync, generation: number) {
+export function recoveryInputs(db: Statements, generation: number) {
   const rows = db.prepare('SELECT unit,task,acceptance FROM recovery_inputs WHERE generation=?').all(generation);
   return orderInputs(db, z.array(z.object({ unit: z.string(), task: z.string(), acceptance: z.number() })).parse(rows));
 }
 
-function retryInputs(db: DatabaseSync, selection: ReturnType<typeof retrySelection>) {
+function retryInputs(db: Statements, selection: ReturnType<typeof retrySelection>) {
   const { plan } = frozen(db);
   const affected = new Set(selection.units);
   const discarded = new Set(selection.tasks);
@@ -58,7 +59,7 @@ function retryInputs(db: DatabaseSync, selection: ReturnType<typeof retrySelecti
   return orderInputs(db, inputs);
 }
 
-export function previewInvalidation(db: DatabaseSync, action: Action) {
+export function previewInvalidation(db: Statements, action: Action) {
   const selectionInfo = 'retry' in action ? retrySelection(db, action.retry) : undefined;
   const boundary = selection(db, 'retry' in action ? 'skeleton' : action.rewind);
   const generation = integer(db, 'SELECT generation+1 n FROM run');

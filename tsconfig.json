@@ -4,6 +4,7 @@
     "target": "ES2024",
     "types": ["node"],
     "strict": true,
+    "declaration": true,
     "noEmitOnError": true,
     "skipLibCheck": true,
     "rootDir": "src",

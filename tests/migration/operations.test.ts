@@ -6,11 +6,13 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checked } from '../../src/agents/protocol.ts';
 import { materialize } from '../../src/agents/roles.ts';
-import { result, type Assignment, type Attribution, type Dispatch, type Gate, type Verify } from '../../src/contracts.ts';
+import { result, type Assignment, type Attribution, type CheckedDispatch, type Dispatch, type Gate, type Verify } from '../../src/contracts.ts';
+import { launchStageAgent } from '../../src/migration/invocation.ts';
 import { decide, packages } from '../../src/migration/operations.ts';
 import { assertRepairs } from '../../src/migration/repair-state.ts';
-import { begin, fail, required } from '../../src/state/facts.ts';
+import { required } from '../../src/state/identity.ts';
 import { claim } from '../../src/state/schema.ts';
+import { begin, fail } from '../../src/state/work.ts';
 
 it('keeps resolver and confirmation assignments stable despite unrelated ledger activity', async () => {
   const run = async (unrelated: boolean) => {
@@ -34,6 +36,52 @@ it('merges a transitive bridge without broadening or confusing sibling paths', (
   const inputs = [gap('a', 'src/a'), gap('b', 'src/b'), gap('c', 'src/abc'), gap('d', 'src/a/impl', 'src/b/impl')];
   expect(packages(inputs, ['src']).map(p => p.findings.map(f => f.id))).toEqual([['a', 'b', 'd'], ['c']]);
   expect(() => packages([gap('invalid', 'src2/file')], ['src'])).toThrow(/Unauthorized/);
+});
+
+it('grants resolvers concrete repair paths without inheriting the original writer ownership', async () => {
+  const { s, change, signal } = await fixture();
+  const assignments: Assignment[] = [];
+  const edit: Dispatch = async (assignment, env, accounting) => {
+    if (assignment.role === 'resolver') assignments.push(assignment);
+    return dispatch(assignment, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit) }, {
+    ...change, role: 'doc-writer', job: 'examples', authoredPaths: ['README.md'], protectedPaths: ['api.test.js'],
+  }, 1, signal);
+  expect(assignments).toHaveLength(1);
+  expect(assignments[0]).toMatchObject({ role: 'resolver', job: 'repair', scope: ['a'], ownedPaths: ['a'] });
+  expect(JSON.parse(assignments[0].evidence!)).toMatchObject({ protectedPaths: ['api.test.js'] });
+});
+
+it('rejects a stage ownership mismatch before recording an assignment or calling the adapter', async () => {
+  const { s, change, db, plan, signal } = await planned();
+  const job = begin(s.writer, { ...change, stage: 3, name: 'task:api', policy: 'task', scope: ['api.js'] });
+  await expect(launchStageAgent(s, {
+    job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'serial' },
+    target: change.base, cwd: s.source.root, signal, scope: ['outside.js'], ownedPaths: job.scope,
+  })).rejects.toThrow(/outside its declared ownership/);
+  expect(db.prepare('SELECT id FROM assignments WHERE attempt=?').get(job.attempt)).toBeUndefined();
+});
+
+it.each([true, false])('rejects an explicit recovery API request before it can reach the ledger (dispatch validation: %s)', async validates => {
+  const { s, change, db, plan, signal } = await planned();
+  const job = begin(s.writer, {
+    ...change, stage: 3, name: 'task:api', stream: 'private:unit:api', policy: 'task', scope: ['api.js'],
+  });
+  const invented: Dispatch = async () => result.parse({
+    status: 'failed', summary: 'corrected', apiChangeRequest: { unit: 'api', reason: 'invented export' },
+  });
+  const checkedDispatch = checked(invented);
+  const dispatch: CheckedDispatch = validates ? checkedDispatch
+    : (a, { cwd, sourceRoot, signal }, accounting) => checkedDispatch(a, { cwd, sourceRoot, signal }, accounting);
+  await expect(s.git.checkout(change.base, cwd => launchStageAgent({ ...s, dispatch }, {
+    job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'recover-trailer' },
+    target: change.base, cwd, signal, scope: ['api.js'],
+  }))).rejects.toThrow(/API evolution requires a failed unit implementation/);
+  const assignment = db.prepare("SELECT input,result FROM assignments WHERE role='implementer'").get();
+  expect(JSON.parse(String(assignment?.input))).toMatchObject({ job: 'recover-trailer', scope: ['api.js'] });
+  expect(assignment?.result).toBeNull();
+  expect(db.prepare('SELECT * FROM api_requests').all()).toEqual([]);
 });
 
 const assertion = { path: 'api.test.js', name: 'fractions' };
@@ -60,6 +108,7 @@ it.each([
   const attempts: Assignment[] = [];
   const tester: Dispatch = async (assignment, { cwd }) => {
     attempts.push(assignment);
+    expect(assignment.ownedPaths).toEqual([assertion.path]);
     await writeFile(join(cwd, assertion.path), 'reproducer');
     return result.parse({ status: 'failed', summary: 'defect', outputFiles: [assertion.path],
       findings: [{ ...gap('bug', 'api.js'), test: missing ? undefined : assertion }] });

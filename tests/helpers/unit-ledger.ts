@@ -2,12 +2,13 @@ import { fixture } from './ledger.ts';
 import { expect } from 'vitest';
 import { proposal, type Revision } from '../../src/contracts.ts';
 import { accept, type Effects } from '../../src/state/accept.ts';
-import {
-  assign, assignmentBinding, begin, fail, frozen, proposed, recordCandidate,
-  required, verifyEnd, verifyStart, type Attempt,
-} from '../../src/state/facts.ts';
+import { assignmentBinding } from '../../src/state/assignment.ts';
+import { assign } from '../../src/state/dispatch.ts';
+import { frozen, proposed, required } from '../../src/state/identity.ts';
 import type { Writer } from '../../src/state/schema.ts';
 import { forkUnit, requests, reserveApi } from '../../src/state/unit-work.ts';
+import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
+import { begin, fail, recordCandidate, type Attempt } from '../../src/state/work.ts';
 
 export function assignment(writer: Writer, job: Attempt, role: 'architect' | 'auditor' | 'resolver', subject: Revision, budget?: number) {
   return assign(writer, job, {

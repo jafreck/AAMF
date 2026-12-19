@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { adopt, type Adoption } from './adoption.ts';
+import { AgentContextService } from './agents/context.ts';
 import { createDispatch } from './agents/index.ts';
 import { checked } from './agents/protocol.ts';
 import { agentContext } from './agents/role-context.ts';
@@ -13,9 +14,10 @@ import { checkPaths } from './preflight.ts';
 import { bindVerificationEnvironment, immutable, type Spec } from './spec.ts';
 import { installInvalidation, pendingInvalidation, prepareInvalidation, previewInvalidation,
   rejectInvalidation } from './state/accept.ts';
-import { objects, revision, tip } from './state/facts.ts';
+import { objects, revision, tip } from './state/identity.ts';
 import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
   runIdentity, settleExport, sourceBinding } from './state/operator.ts';
+import { runAvailability } from './state/read-model.ts';
 import { recoveryInputs } from './state/recovery.ts';
 import { claim, finish, open, snapshot, type Writer } from './state/schema.ts';
 import { contribution } from './state/unit-work.ts';
@@ -25,6 +27,8 @@ import { lock, openGit, type Git } from './workspace/index.ts';
 interface Retry { retry: string; model?: string; guidance?: string[] }
 export type Action = { rewind: string } | Retry | Adoption | 'run' | 'resume';
 export const database = (spec: Spec) => join(spec.pipeline.stateDir, 'run.db');
+
+export interface PreviewOptions { explicit?: boolean; signal?: AbortSignal }
 
 export function retrySettings(spec: Spec, action: Retry): Spec {
   const next = structuredClone(spec);
@@ -64,24 +68,47 @@ async function recover(writer: Writer, git: Git, signal: AbortSignal) {
   return installInvalidation(writer);
 }
 
-export async function preview(spec: Spec, action: Action, until: Stop) {
+function previewProjection(spec: Spec, until: Stop, source: Awaited<ReturnType<typeof probeSource>>) {
+  return {
+    mode: 'Dry-run' as const, until, executed: false as const, target: spec.target.outputPath, database: database(spec),
+    selectedFiles: source.files.length, assets: spec.source.assets.length, indexers: source.indexers,
+    runtime: spec.agents.runtime, concurrency: spec.agents.concurrency, tokenBudget: spec.agents.tokenBudget,
+  };
+}
+
+export type DryRunPreview = ReturnType<typeof previewProjection> & {
+  generation?: number;
+  revision?: number;
+  head?: ReturnType<typeof tip>;
+  pending?: ReturnType<typeof pendingInvalidation> | ReturnType<typeof pendingAdoption>;
+  invalidation?: ReturnType<typeof previewInvalidation>;
+};
+
+export async function preview(spec: Spec, action: Action, until: Stop, options: PreviewOptions = {}): Promise<DryRunPreview> {
+  options.signal?.throwIfAborted();
   const file = database(spec);
   if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
   checkCapabilities(spec);
   await checkPaths(spec);
-  const source = await probeSource(spec, true);
-  const projection = {
-    mode: 'Dry-run', until, executed: false, target: spec.target.outputPath, database: file,
-    selectedFiles: source.files.length, assets: spec.source.assets.length, indexers: source.indexers,
-    runtime: spec.agents.runtime, concurrency: spec.agents.concurrency, tokenBudget: spec.agents.tokenBudget,
-  };
+  options.signal?.throwIfAborted();
+  const projection = previewProjection(spec, until, await probeSource(spec, true));
+  options.signal?.throwIfAborted();
   if (!existsSync(file)) return projection;
-  await bindVerificationEnvironment(spec);
-  using db = open(file, true);
+  await bindVerificationEnvironment(spec, options.signal);
+  let connection: ReturnType<typeof open>;
+  try {
+    connection = open(file, true);
+  } catch (error) {
+    if (runAvailability(file) !== 'uninitialized') throw error;
+    if (action !== 'run') throw new Error('No run to resume');
+    return projection;
+  }
+  using db = connection;
   return snapshot(db, () => {
     if (action === 'run') {
-      if (runIdentity(db)) throw new Error('Run exists; use resume');
-      return projection;
+      const run = runIdentity(db);
+      if (run && !options.explicit) throw new Error('Run exists; use resume');
+      return run ? { ...projection, generation: run.generation, revision: run.revision, head: tip(db) } : projection;
     }
     const { generation, revision } = matchingRun(db, spec);
     const pending = pendingInvalidation(db) ?? pendingAdoption(db);
@@ -139,7 +166,8 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         writer = await recover(writer, git, signal);
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
-          agentContext, dispatch: adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec, language(spec, spec.target.language).hints),
+          contextService: new AgentContextService({ source, git, role: agentContext }),
+          dispatch: adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec, language(spec, spec.target.language).hints),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
         };
         const adopting = !!(adoption || interruptedAdoption);
