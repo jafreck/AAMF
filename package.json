@@ -1,7 +1,15 @@
 {
-  "name": "aamf",
-  "version": "0.2.0-dev",
-  "private": true,
+  "name": "@jafreck/aamf",
+  "version": "0.1.0",
+  "description": "Autonomous Agent Migration Framework",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jafreck/AAMF.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "files": [
     "dist",
