@@ -16,6 +16,8 @@ export interface PromptAttachment {
 }
 
 type SegmentName = 'role' | 'workspace' | 'unit' | 'task' | 'attempt';
+type AssignmentFields = Record<string, unknown>;
+type AssignmentChunks = Record<'unit' | 'task' | 'attempt' | 'suffix', string>;
 type PromptCache = {
   render(name: string, key: unknown, value: () => string): string;
   fingerprint(name: SegmentName, prefix: string): { sha256: string; bytes: number };
@@ -135,40 +137,29 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   const parity = hasParity ? facts?.sourceParity : undefined;
   const parityIds = new Set(Object.keys(parity ?? {}));
   const targetObligations = dynamic.obligations.some(id => parityIds.has(id));
-  const task: Record<string, unknown> = {};
-  const volatile: Record<string, unknown> = {};
+  const task: AssignmentFields = {};
+  const volatile: AssignmentFields = {};
   for (const [key, value] of Object.entries({ ...dynamic, recoverySubject: recovery })) {
     if (value === undefined) continue;
     if (key === 'instructions' && facts) {
-      if (hasParity) {
-        const remaining = { ...facts };
-        delete remaining.sourceParity;
-        delete remaining.shard;
-        if (unitFacts) {
-          if (facts.contracts !== undefined) delete remaining.contracts;
-          if (facts.units !== undefined) delete remaining.units;
-        }
-        if (assignment.contextScope?.kind === 'unit' && facts.workspace !== undefined) delete remaining.workspace;
-        if (Object.keys(remaining).length) task.taskContext = remaining;
-        volatile.instructions = canonical({
-          sourceParity: facts.sourceParity,
-          ...(facts.shard !== undefined ? { shard: facts.shard } : {}),
-        });
-        continue;
-      }
       const remaining = { ...facts };
       const { shard } = facts;
       delete remaining.shard;
-      if (assignment.contextScope?.kind === 'unit' && facts.workspace !== undefined) delete remaining.workspace;
+      if (hasParity) delete remaining.sourceParity;
       if (unitFacts) {
         if (facts.contracts !== undefined) delete remaining.contracts;
         if (facts.units !== undefined) delete remaining.units;
       }
-      const taskInstructions = Object.keys(remaining).length ? canonical(remaining) : '';
-      task.instructions = taskInstructions;
-      if (shard !== undefined) {
-        task.instructions = canonical({ ...remaining, shard });
+      if (assignment.contextScope?.kind === 'unit' && facts.workspace !== undefined) delete remaining.workspace;
+      if (hasParity) {
+        if (Object.keys(remaining).length) task.taskContext = remaining;
+        volatile.instructions = canonical({
+          sourceParity: facts.sourceParity, ...(shard !== undefined ? { shard } : {}),
+        });
+        continue;
       }
+      task.instructions = shard !== undefined ? canonical({ ...remaining, shard })
+        : Object.keys(remaining).length ? canonical(remaining) : '';
       continue;
     }
     if (key === 'obligations' && targetObligations) {
@@ -189,49 +180,58 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   return { task, volatile, unit: unitFacts, parity, dynamic: { ...dynamic, recoverySubject: recovery }, architecture };
 }
 
-function record(value: unknown): value is Record<string, unknown> {
+function record(value: unknown): value is AssignmentFields {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function assignmentText(task: Record<string, unknown>, attempt: Record<string, unknown>, unit?: ReturnType<typeof assignmentParts>['unit']) {
+function renderAssignment(task: AssignmentFields, attempt: AssignmentFields,
+  unit?: ReturnType<typeof assignmentParts>['unit']): AssignmentChunks {
   const { inputFiles: taskFiles, ...taskFields } = task;
   const { inputFiles: attemptFiles, ...attemptFields } = attempt;
-  const split = record(taskFiles) && record(attemptFiles);
+  const split = record(taskFiles) && record(attemptFiles) ? { task: taskFiles, attempt: attemptFiles } : undefined;
   const stableFields = objectFields(split ? taskFields : task);
   const volatileFields = objectFields(split ? attemptFields : attempt);
-  const stable = split && record(taskFiles) ? `${stableFields},${JSON.stringify('inputFiles')}:{${objectFields(taskFiles)}`
-    : stableFields;
-  const volatile = split && record(attemptFiles) ? `${objectFields(attemptFiles)}}${volatileFields ? `,${volatileFields}` : ''}`
-    : volatileFields;
+  const stable = split ? `${stableFields},"inputFiles":{${objectFields(split.task)}` : stableFields;
+  const volatile = split ? `${objectFields(split.attempt)}}${volatileFields ? `,${volatileFields}` : ''}` : volatileFields;
   const unitText = unit ? objectFields({ unit }) : '';
-  const taskText = `${unitText ? ',' : '{'}${stable}`;
-  const attemptText = `${stable && volatile ? ',' : ''}${volatile}}`;
-  return {
+  const chunks = {
     unit: unitText ? `{${unitText}` : '',
-    task: taskText, attempt: attemptText, suffix: (unitText ? `{${unitText}` : '') + taskText + attemptText,
+    task: `${unitText ? ',' : '{'}${stable}`,
+    attempt: `${stable && volatile ? ',' : ''}${volatile}}`,
   };
+  return { ...chunks, suffix: chunks.unit + chunks.task + chunks.attempt };
 }
 
 function transportBudget(prefix: string) {
   return Math.min(hostSegment, hostArgument - 1 - Buffer.byteLength(prefix));
 }
 
+function selectInputFiles(field: string, locator: ReturnType<typeof attachment>, selected: Set<string>, locators: Set<string>) {
+  selected.add(`inputFiles.${field}`);
+  locators.add(`inputFiles.${field}`);
+  locators.add(locator.name);
+  if (locator.lineView) {
+    locators.add(`inputFiles.${field}.lineView`);
+    locators.add(locator.lineView.name);
+  }
+}
+
 function sourceRetrieval(assignment: Assignment) {
   return assignment.ranges?.length ? `Read source:${assignment.source} for assigned ranges` : `Read source:${assignment.source}`;
 }
 
-function boundedAssignment(files: PromptAttachment[], assignment: Assignment, recovery: Recovery | undefined,
-  prefix: string, parts: ReturnType<typeof assignmentParts>, selected: Set<string>, omitted: Set<string>,
-  locators: Set<string>) {
+function boundedAssignment(files: PromptAttachment[], assignment: Assignment, prefix: string,
+  parts: ReturnType<typeof assignmentParts>, selected: Set<string>, omitted: Set<string>, locators: Set<string>): AssignmentChunks {
   const { task, volatile, dynamic } = parts;
   const transport = transportBudget(prefix);
   const logical = contextBudget(assignment);
-  const full = assignmentText(task, volatile, parts.unit);
-  if (Buffer.byteLength(full.suffix) <= transport) return full;
+  const render = () => renderAssignment(task, volatile, parts.unit);
+  let current = render();
+  if (Buffer.byteLength(current.suffix) <= transport) return current;
   const pending: PromptAttachment[] = [];
   const attached = new Map<string, ReturnType<typeof attachment>>();
-  const taskFiles: Record<string, unknown> = {};
-  const volatileFiles: Record<string, unknown> = {};
+  const taskFiles: AssignmentFields = {};
+  const volatileFiles: AssignmentFields = {};
   let attachedBytes = 0;
   for (const field of ['context', 'evidence', 'instructions'] as const) {
     const fields = Object.hasOwn(volatile, field) ? volatile : task;
@@ -242,19 +242,20 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
     attached.set(field, locator);
     const summary = field === 'context' ? contextSummary(content) : undefined;
     fields[field] = summary && Buffer.byteLength(summary) < hostSegment / 2 ? summary : `Read inputFiles.${field}`;
-    (fields === volatile ? volatileFiles : taskFiles)[field] = locator;
-    if (fields === volatile) volatile.inputFiles = volatileFiles;
-    else task.inputFiles = taskFiles;
-    const candidate = assignmentText(task, volatile, parts.unit);
-    if (Buffer.byteLength(candidate.suffix) + attachedBytes + Buffer.byteLength(content) > logical) {
+    const fieldFilesMap = fields === volatile ? volatileFiles : taskFiles;
+    fieldFilesMap[field] = locator;
+    fields.inputFiles = fieldFilesMap;
+    current = render();
+    if (Buffer.byteLength(current.suffix) + attachedBytes + Buffer.byteLength(content) > logical) {
       if (field === 'context' && assignment.ranges?.length) {
         attached.delete(field);
-        delete (fields === volatile ? volatileFiles : taskFiles)[field];
+        delete fieldFilesMap[field];
         fields.context = sourceRetrieval(assignment);
-        if (!Object.keys(fields === volatile ? volatileFiles : taskFiles).length) delete fields.inputFiles;
+        if (!Object.keys(fieldFilesMap).length) delete fields.inputFiles;
         omitted.add('context:budget');
         locators.add(`source:${assignment.source}`);
         for (const range of assignment.ranges ?? []) locators.add(`source:${assignment.source}:${range.path}:${range.start}-${range.end}`);
+        current = render();
       } else {
         omitted.add(`${field}:budget`);
         pending.push(...fieldFiles);
@@ -263,18 +264,9 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
       attachedBytes += Buffer.byteLength(content);
       pending.push(...fieldFiles);
     }
-    const current = assignmentText(task, volatile, parts.unit);
     if (Buffer.byteLength(current.suffix) <= transport) {
       files.push(...pending);
-      for (const [key, value] of attached) {
-        selected.add(`inputFiles.${key}`);
-        locators.add(`inputFiles.${key}`);
-        locators.add(value.name);
-        if (value.lineView) {
-          locators.add(`inputFiles.${key}.lineView`);
-          locators.add(value.lineView.name);
-        }
-      }
+      for (const [key, value] of attached) selectInputFiles(key, value, selected, locators);
       return current;
     }
   }
@@ -285,15 +277,9 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
   });
   if (Buffer.byteLength(complete) > logical) omitted.add('assignment:budget');
   const locator = attachment(files, 'assignment', complete);
-  selected.add('inputFiles.assignment');
-  locators.add('inputFiles.assignment');
-  locators.add(locator.name);
-  if (locator.lineView) {
-    locators.add('inputFiles.assignment.lineView');
-    locators.add(locator.lineView.name);
-  }
+  selectInputFiles('assignment', locator, selected, locators);
   omitted.add('assignment:inline');
-  return assignmentText({ role: assignment.role }, {
+  return renderAssignment({ role: assignment.role }, {
     inputFiles: { assignment: locator },
     ...(volatile.recoveryDirective !== undefined ? { recoveryDirective: volatile.recoveryDirective } : {}),
   }, parts.unit);
@@ -456,7 +442,7 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   if (Buffer.byteLength(system) > hostSegment || Buffer.byteLength(rolePrompt) > hostSegment || Buffer.byteLength(prefix) >= hostArgument) {
     throw new Error('Prompt prefix exceeds host argv limits');
   }
-  const rendered = boundedAssignment(files, assignment, recovery, prefix, parts, selected, omitted, locators);
+  const rendered = boundedAssignment(files, assignment, prefix, parts, selected, omitted, locators);
   selected.add('attempt');
   selected.add('assignment');
   locators.add(`tree:${assignment.target}`);

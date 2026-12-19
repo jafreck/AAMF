@@ -11,9 +11,11 @@ import { verificationProfile } from '../spec.ts';
 import { gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
-import { accepted, begin, fail, frozen, lastFailure, object, packageEnd, recordCandidate, rejectEdit, retainReproducer, unresolved,
-  verifyEnd, verifyStart, type Attempt, type Decision, type Work } from '../state/facts.ts';
+import { accepted, frozen, object, type Decision } from '../state/identity.ts';
+import { packageEnd, retainReproducer, unresolved } from '../state/repair.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
+import { verifyEnd, verifyStart } from '../state/verification.ts';
+import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
 import { unitAssessment } from '../verification/index.ts';
 import type { Git } from '../workspace/index.ts';
 import type { Brief } from '../contracts.ts';

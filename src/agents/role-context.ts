@@ -1,7 +1,6 @@
 import { z } from 'zod';
-import { citation, id, path, proposal, reportedIssue, result, testIdentity,
-  type AgentCapability, type AgentJobFor, type AgentJobId, type Assignment, type ContextScope, type Role, type RoleInputs,
-  type WorkspacePermission } from '../contracts.ts';
+import type { AgentCapability, Assignment, AssignmentFields, ContextScope, Role, RoleInputs, WorkspacePermission } from '../contracts.ts';
+import { citation, id, path, proposal, reportedIssue, result, testIdentity } from '../contract-schema.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
 type ProfileId = 'scoped' | 'wave';
@@ -14,16 +13,16 @@ export interface RoleContext extends RoleInputs {
   instruction?: string;
 }
 
-export interface JobContextRequest extends RoleContext {
+export interface JobContextRequest<J extends string = AgentJobId> extends RoleContext {
   role: Role;
-  job: AgentJobId;
+  job: J;
   scope?: ContextScope;
 }
 
 type JobContext = Pick<RoleContext, 'instruction' | 'evidence'> & Partial<Pick<RoleContext, 'criteria'>>;
-type PlanFor<J extends AgentJobId> = AgentJobId extends J ? { plan: string | null }
-  : J extends 'proposal' ? { plan: null } : { plan: string };
-type JobFacts<R extends Role, J extends AgentJobId> = Assignment & { role: R; job: J } &
+type PlanFor<J extends string> = string extends J ? { plan: string | null } : [J] extends ['proposal'] ? { plan: null }
+  : [Extract<J, 'proposal'>] extends [never] ? { plan: string } : { plan: string | null };
+type JobFacts<R extends Role, J extends string> = AssignmentFields & { role: R; job: J } &
   PlanFor<J> & (J extends 'recover-trailer' ? { recovery?: Recovery } : unknown);
 
 type WorkspaceFor<R extends Role> = R extends 'architect' ? { kind: 'read-only'; scope: 'source' }
@@ -34,14 +33,14 @@ type WorkspaceFor<R extends Role> = R extends 'architect' ? { kind: 'read-only';
 type ToolsFor<R extends Role> = R extends 'architect' | 'auditor' ? 'read'
   : R extends 'integrator' | 'doc-writer' ? 'read' | 'edit' : Tools;
 
-export interface JobDefinition<R extends Role, J extends AgentJobFor<R>, O extends z.ZodType = z.ZodType,
+export interface JobDefinition<R extends Role, J extends string, O extends z.ZodType = z.ZodType,
   W extends WorkspacePermission = WorkspacePermission, T extends Tools = Tools, P extends ProfileId | undefined = ProfileId | undefined> {
   role: R;
   id: J;
   qualifiedId: `${R}.${J}`;
   profile?: P;
   tier?: Tier;
-  input(facts: JobFacts<R, J>): JobContextRequest;
+  input(facts: JobFacts<R, J>): JobContextRequest<J>;
   output: O;
   workspace: W;
   allowWorkspaceRoot?: boolean;
@@ -95,7 +94,7 @@ function contextFor(role: Role, tools: Tools, context: JobContext = {}): RoleCon
   return { ...ROLE_REGISTRY[role].context, tools, ...context };
 }
 
-function defineJob<R extends Role, J extends AgentJobFor<R>, O extends z.ZodType, W extends WorkspaceFor<R>,
+function defineJob<R extends Role, J extends string, O extends z.ZodType, W extends WorkspaceFor<R>,
   T extends ToolsFor<R>, P extends ProfileId | undefined = undefined>(
   role: R, id: J, tools: T, stages: readonly number[], workspace: W, output: O,
   context: JobContext = {}, profile?: P, allowWorkspaceRoot?: boolean, tier?: Tier,
@@ -112,9 +111,9 @@ function defineJob<R extends Role, J extends AgentJobFor<R>, O extends z.ZodType
 }
 
 function defineRole<R extends Role, O extends z.ZodType, W extends WorkspaceFor<R>,
-  J extends { [K in AgentJobFor<R>]: JobDefinition<R, K> }>(
+  J extends Record<string, JobDefinition<R, string>>>(
   role: R, duties: string, context: RoleContext, workspace: W, output: O,
-  jobs: J & Record<Exclude<keyof J, AgentJobFor<R>>, never>,
+  jobs: J & { [K in keyof J]: { id: K; role: R } },
 ) {
   return { role, duties, context, workspace, output, jobs, capabilities: capabilitiesFor(context.tools) };
 }
@@ -238,9 +237,11 @@ Do not claim waived checks, missing tests or unconfigured usage as verified.`,
 
 type RegistryJobs = { [R in Role]: keyof (typeof ROLE_REGISTRY)[R]['jobs'] }[Role];
 type Complete<T extends readonly never[]> = T;
-export type RegistryCoverage = Complete<[Exclude<AgentJobId, RegistryJobs>, Exclude<RegistryJobs, AgentJobId>]>[number];
 export type RegisteredJob = RegistryJobs;
+export type AgentJobId = RegisteredJob;
+export type AgentJobFor<R extends Role = Role> = R extends Role ? keyof (typeof ROLE_REGISTRY)[R]['jobs'] : never;
 type Entries = { [R in Role]: (typeof ROLE_REGISTRY)[R]['jobs'][keyof (typeof ROLE_REGISTRY)[R]['jobs']] }[Role];
+export type RegistryCoverage = Complete<[Exclude<RegistryJobs, Entries['id']>, Exclude<Entries['id'], RegistryJobs>]>[number];
 type Entry<J extends RegisteredJob> = Extract<Entries, { id: J }>;
 export type JobRole<J extends RegisteredJob> = Entry<J>['role'];
 export type JobInput<J extends RegisteredJob> = Entry<J> extends { input(facts: infer I): JobContextRequest } ? I : never;
@@ -249,9 +250,19 @@ export type JobWorkspace<J extends RegisteredJob> = Entry<J>['workspace'];
 export type JobTools<J extends RegisteredJob> = Entry<J>['tools'];
 export type JobProfile<J extends RegisteredJob | undefined = undefined> = J extends RegisteredJob ? NonNullable<Entry<J>['profile']> : ProfileId;
 
+type Values<T> = T extends object ? T[keyof T] : never;
+function values<T extends object>(object: T): Values<T>[];
+function values(object: object): unknown[] { return Object.values(object); }
+
+export const agentJob = z.enum(values(ROLE_REGISTRY).flatMap(entry => values(entry.jobs).map(job => job.id)));
+
+export function ownsAgentJob(role: Role, job: AgentJobId) {
+  return Object.hasOwn(ROLE_REGISTRY[role].jobs, job);
+}
+
 export function registeredJob<J extends RegisteredJob>(job: J): Entry<J>;
 export function registeredJob(job: AgentJobId): JobDefinition<Role, AgentJobId> {
-  const entries = Object.values(ROLE_REGISTRY).flatMap(entry => Object.values(entry.jobs));
+  const entries = values(ROLE_REGISTRY).flatMap(entry => values(entry.jobs));
   const match = entries.find(entry => entry.id === job);
   if (!match) throw new Error(`Unknown agent job ${job}`);
   return match;

@@ -1,6 +1,6 @@
 import { step, type FlowNode } from '@cadre-dev/framework/flow';
 import type { Stop } from '../contracts.ts';
-import { accepted, frozen, required } from '../state/facts.ts';
+import { accepted, frozen, required } from '../state/identity.ts';
 import { snapshot } from '../state/schema.ts';
 import { converge, finalize } from './convergence.ts';
 import { runGraph } from './graph.ts';

@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
-import { selectBrief } from '../../src/policy/context.ts';
-import { accepted, required } from '../../src/state/facts.ts';
+import { jobContext } from '../../src/policy/context.ts';
+import { accepted, required } from '../../src/state/identity.ts';
 import * as roundsState from '../../src/state/rounds.ts';
 import { READ_REVIEWS } from '../../src/state/sql.generated.ts';
 
@@ -325,13 +325,13 @@ it('uses locked workspace commands and keeps oracle scenarios out of documentati
     checks: [{ name: 'workspace-test', waiver: 'no-runner' }],
   };
   const brief = { design: plan, finalization };
-  const tester = selectBrief('test-owners', brief, { scope: plan.finalization.tests, findings: [] }, spec);
+  const tester = jobContext('test', 'test-owners', brief, { scope: plan.finalization.tests, findings: [] }, spec);
   expect(JSON.parse(tester.instructions)).toMatchObject({
     workspace: { build: 'cargo build --locked --workspace', test: expect.stringContaining('test --locked') },
     oracle: { verify: 'compare', differential: 'diff', scenarios: ['cases/negative'] },
   });
   expect(tester.instructions).not.toContain('mutate');
-  const docs = selectBrief('verified-examples', brief, { scope: plan.finalization.documentation, findings: [] }, spec);
+  const docs = jobContext('examples', 'verified-examples', brief, { scope: plan.finalization.documentation, findings: [] }, spec);
   expect(JSON.parse(docs.instructions)).toMatchObject({ tests: [], workspaceChecks: finalization.checks });
   expect(docs.instructions).not.toContain('cases/negative');
 });

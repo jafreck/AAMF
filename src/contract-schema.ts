@@ -1,0 +1,58 @@
+import { z } from 'zod';
+
+export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
+export const path = z.string().min(1).refine(value => !/[\0\\:\r\n]/.test(value)
+  && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'));
+export const scope = z.union([path, z.literal('.')]);
+const line = z.int().positive();
+export const sourceRange = z.strictObject({ path, start: line, end: line })
+  .refine(range => range.end >= range.start, 'Source range ends before its first line');
+export type SourceRange = z.infer<typeof sourceRange>;
+export const testIdentity = z.strictObject({ path, name: z.string().min(1) });
+export type TestIdentity = z.infer<typeof testIdentity>;
+export const reportedIssue = z.strictObject({
+  id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
+  severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
+  test: testIdentity.optional(), sourceRef: z.string().min(1).optional(),
+});
+export const issue = reportedIssue.extend({ rawId: id.optional(), filePath: path.optional(), line: line.optional() });
+export type Issue = z.infer<typeof issue>;
+export const task = z.strictObject({
+  id, description: z.string().min(1), sources: z.array(path).min(1), paths: z.array(path).min(1),
+  dependsOn: z.array(id).default([]), obligations: z.array(id).default([]),
+  ranges: z.array(sourceRange).min(1).optional(), estimatedLines: line.optional(),
+});
+export const unit = z.strictObject({
+  id, root: scope, contract: z.string().min(1), dependsOn: z.array(id).default([]),
+  mode: z.enum(['serial', 'wide']), tasks: z.array(task).min(1),
+  spine: z.array(path).default([]), wiring: z.record(path, z.string()).default({}),
+  evolves: z.array(id).optional(),
+  packageName: z.string().min(1).optional(),
+  publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
+});
+const splitTarget = z.strictObject({ targetPath: path, start: line, end: line })
+  .refine(split => split.end >= split.start, 'Invalid split range');
+export const proposal = z.strictObject({
+  architecture: z.string().min(1), units: z.array(unit).min(1),
+  obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).min(1),
+  finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
+  charter: z.string().min(1).optional(),
+  fileMappings: z.record(path, path).optional(),
+  submoduleSplits: z.record(path, z.array(splitTarget).min(1)).optional(),
+  cycleBreaks: z.array(z.strictObject({ from: id, to: id, obligation: id })).optional(),
+});
+export type Plan = z.infer<typeof proposal>;
+export type Unit = z.infer<typeof unit>;
+export type Task = z.infer<typeof task>;
+export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
+export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
+export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
+export const result = z.strictObject({
+  status: z.enum(['pass', 'failed']), summary: z.string(),
+  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
+  confirmed: z.array(id).optional(),
+  citations: z.array(citation).optional(), checkedFiles: z.array(path).optional(),
+  apiChangeRequest: apiChangeRequest.optional(), scopeRequests: z.array(scopeRequest).optional(),
+  outputFiles: z.array(path).optional(),
+});
+export type Result = z.infer<typeof result>;

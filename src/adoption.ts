@@ -3,8 +3,10 @@ import { resolve } from 'node:path';
 import { isBuildArtifact, language } from './languages/index.ts';
 import type { Services } from './migration/operations.ts';
 import { accept } from './state/accept.ts';
-import { accepted, begin, fail, frozen, recordCandidate, required, verifyEnd, verifyStart } from './state/facts.ts';
+import { accepted, frozen, required } from './state/identity.ts';
 import { pendingAdoption, rejectAdoption, requestAdoption } from './state/operator.ts';
+import { verifyEnd, verifyStart } from './state/verification.ts';
+import { begin, fail, recordCandidate } from './state/work.ts';
 
 export interface Adoption { adopt: string; message?: string }
 

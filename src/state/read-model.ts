@@ -8,6 +8,7 @@ import { costSummary, operationalFailures, operationalObligations, operationalOv
   type OperationalUnit, type ReportFacts, type RunCursor, type RunMarker, type RunPage, type SafePoint } from './query-projections.ts';
 import { open, reopen, snapshot, validateIntegrity, validateSchema } from './schema.ts';
 import * as sql from './sql.generated.ts';
+import type { Statements } from './transaction.ts';
 
 export { maxAttemptDetailRows } from './read-facts.ts';
 export type { AdmissionRecord, AttemptDetailRows, AttemptRecord, DecisionRecord, FailureRecord, LedgerFacts, LimitRecord,
@@ -99,7 +100,7 @@ function queries(facts: LedgerFacts, details: (ids: readonly number[]) => Attemp
   };
 }
 
-function sameMarker(db: DatabaseSync, marker: RunMarker) {
+function sameMarker(db: Statements, marker: RunMarker) {
   const current = readMarker(db);
   if (current.runId !== marker.runId || current.revision !== marker.revision) throw new Error('Stale query revision');
 }
@@ -151,7 +152,7 @@ export function queryRun(db: DatabaseSync): RunQueries {
   });
 }
 
-function empty(db: DatabaseSync) {
+function empty(db: Statements) {
   return db.prepare(sql.READ_VERSION).get()?.user_version === 0 && !db.prepare(sql.READ_SCHEMA_PRESENT).get();
 }
 
@@ -197,7 +198,7 @@ function unavailable(status: RunAvailability, error: unknown) {
   return new Error(`Run state ${status}${detail}`, { cause: error });
 }
 
-function requireRun(db: DatabaseSync) {
+function requireRun(db: Statements) {
   if (!db.prepare(sql.READ_RUN).get()) throw new Error('Run state uninitialized');
 }
 
@@ -267,42 +268,6 @@ export function readRunQueries(file: string): RunQueries {
   return openRunReader(file).snapshot(queries => queries);
 }
 
-export function readReportFacts(db: DatabaseSync): ReportFacts;
-export function readReportFacts(file: string): ReportFacts;
-export function readReportFacts(source: DatabaseSync | string): ReportFacts {
-  return typeof source === 'string' ? readRunQueries(source).reports.facts() : queryRun(source).reports.facts();
-}
-
-export function readOperationalOverview(db: DatabaseSync): OperationalOverview;
-export function readOperationalOverview(file: string): OperationalOverview;
-export function readOperationalOverview(source: DatabaseSync | string): OperationalOverview {
-  return typeof source === 'string' ? readRunQueries(source).operational.overview() : queryRun(source).operational.overview();
-}
-
-export function readLedgerFacts(file: string): LedgerFacts {
-  const db = open(file, true);
-  try { return snapshot(db, () => readFacts(db)); }
-  finally { db.close(); }
-}
-
-export function readChangedLedgerFacts(file: string, previous: RunReference): LedgerFacts | null {
-  const db = reopen(file);
-  try {
-    return snapshot(db, () => {
-      validateSchema(db);
-      const marker = markerReference(previous);
-      if (db.prepare(sql.READ_UNCHANGED).get(marker.runId, marker.revision)) return null;
-      validateIntegrity(db);
-      return readFacts(db);
-    });
-  } finally {
-    db.close();
-  }
-}
-
-export function readAttemptDetails(file: string, ids: readonly number[]): AttemptDetailRows {
-  if (!ids.length) return { attempts: [], assignments: [], invocations: [], gates: [], findings: [] };
-  const db = reopen(file);
-  try { return snapshot(db, () => attemptDetails(db, ids)); }
-  finally { db.close(); }
+export function readReportFacts(db: DatabaseSync): ReportFacts {
+  return queryRun(db).reports.facts();
 }

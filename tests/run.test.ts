@@ -7,7 +7,7 @@ import * as knowledge from '../src/knowledge/index.ts';
 import * as preflight from '../src/preflight.ts';
 import { database, migrate, retrySettings } from '../src/run.ts';
 import { schema } from '../src/spec.ts';
-import { accepted } from '../src/state/facts.ts';
+import { accepted } from '../src/state/identity.ts';
 import { runIdentity } from '../src/state/operator.ts';
 import { open } from '../src/state/schema.ts';
 

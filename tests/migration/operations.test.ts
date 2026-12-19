@@ -10,8 +10,9 @@ import { result, type Assignment, type Attribution, type CheckedDispatch, type D
 import { launchStageAgent } from '../../src/migration/invocation.ts';
 import { decide, packages } from '../../src/migration/operations.ts';
 import { assertRepairs } from '../../src/migration/repair-state.ts';
-import { begin, fail, required } from '../../src/state/facts.ts';
+import { required } from '../../src/state/identity.ts';
 import { claim } from '../../src/state/schema.ts';
+import { begin, fail } from '../../src/state/work.ts';
 
 it('keeps resolver and confirmation assignments stable despite unrelated ledger activity', async () => {
   const run = async (unrelated: boolean) => {

@@ -10,8 +10,9 @@ import { launchStageAgent } from '../../src/migration/invocation.ts';
 import { decide, type Change, type Services } from '../../src/migration/operations.ts';
 import { schema, verificationProfile } from '../../src/spec.ts';
 import { accept } from '../../src/state/accept.ts';
-import { begin, frozen, proposed, recordCandidate } from '../../src/state/facts.ts';
+import { frozen, proposed } from '../../src/state/identity.ts';
 import { claim, open } from '../../src/state/schema.ts';
+import { begin, recordCandidate } from '../../src/state/work.ts';
 import { openGit } from '../../src/workspace/index.ts';
 
 export function gap(id: string, ...paths: string[]) {
@@ -59,7 +60,7 @@ export async function fixture() {
   };
   const source = { root: spec.source.path, files: [], fingerprint: 'source', context: async () => '', overview: '' };
   const s: Services = {
-    spec, writer, git, pool: new PriorityWorkerPool(3), agentContext, dispatch: checked(dispatch), verify,
+    spec, writer, git, pool: new PriorityWorkerPool(3), dispatch: checked(dispatch), verify,
     source, contextService: new AgentContextService({ source, git, role: agentContext }),
   };
   const plan = proposal.parse({

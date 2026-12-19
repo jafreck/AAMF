@@ -113,6 +113,13 @@ it('pins complete UTF-8 context and keeps simultaneous attachment locators in va
     evidence: expect.objectContaining({ sha256: hash(evidence) }),
     context: expect.objectContaining({ sha256: hash(context) }),
   }));
+  const inputFiles = output.suffix.indexOf('"inputFiles":');
+  const contextField = output.suffix.indexOf('"context":', inputFiles);
+  const evidenceField = output.suffix.indexOf(',"evidence":', inputFiles);
+  expect(contextField).toBeGreaterThan(inputFiles);
+  expect(evidenceField).toBeGreaterThan(contextField);
+  const task = output.prefix + output.suffix.slice(0, evidenceField);
+  expect(output.segments.task).toEqual({ sha256: hash(task), bytes: Buffer.byteLength(task) });
   expect(suffix.inputFiles.instructions).toBeUndefined();
   expect(suffix.instructions).toBe(instructions);
   for (const [field, content] of Object.entries({ context, evidence })) {

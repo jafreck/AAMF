@@ -1,9 +1,9 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { planDag } from '@cadre-dev/framework/flow';
 import { id } from '../contracts.ts';
 import { frozen } from './identity.ts';
+import type { Statements } from './transaction.ts';
 
-export function retrySelection(db: DatabaseSync, target: string) {
+export function retrySelection(db: Statements, target: string) {
   const { plan } = frozen(db);
   const key = id.parse(target.replace(/^(task|unit):/, ''));
   const matches = plan.units.flatMap(unit => [

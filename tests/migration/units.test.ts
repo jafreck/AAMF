@@ -9,7 +9,7 @@ import { proposal, result, type Assignment, type Result, type Stop, type Verify 
 import { language } from '../../src/languages/index.ts';
 import { database, migrate, type Action } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
-import { accepted, required, tip } from '../../src/state/facts.ts';
+import { accepted, required, tip } from '../../src/state/identity.ts';
 import { open } from '../../src/state/schema.ts';
 
 const task = (id: string, path: string, dependsOn: string[] = []) =>

@@ -2,11 +2,11 @@ import { fixture, publish } from '../helpers/ledger.ts';
 import { expect, it } from 'vitest';
 import { schema } from '../../src/spec.ts';
 import { accept, Conflict, invalidate, prepareInvalidation } from '../../src/state/accept.ts';
-import {
-  accepted, begin, fail, receipt, recordCandidate,
-  required, retainReproducer, tip, unresolved, verifyEnd, verifyStart,
-} from '../../src/state/facts.ts';
+import { accepted, receipt, required, tip } from '../../src/state/identity.ts';
+import { retainReproducer, unresolved } from '../../src/state/repair.ts';
 import { claim, open, write } from '../../src/state/schema.ts';
+import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
+import { begin, fail, recordCandidate } from '../../src/state/work.ts';
 
 it('records retained tests and their repair obligations atomically', () => {
   const { writer, db, init } = fixture();

@@ -3,8 +3,9 @@ import { AamfRuntime, createBackend, type CostSummary, type MigrationBackend } f
 import { formatInspectResult, main } from '../../src/index.ts';
 import { offline } from '../../src/observability/export.ts';
 import { RunObservations } from '../../src/observability/observations.ts';
-import { parseInvalidation, refetch } from '../../src/observability/client/revision.ts';
+import { offlineSnapshot, parseInvalidation, refetch } from '../../src/observability/client/revision.ts';
 import { event, SseRevisions } from '../../src/observability/sse.ts';
+import { restoreExportRecords } from '../../src/policy/observations.ts';
 import { queryRun, type RunReader } from '../../src/state/read-model.ts';
 import { claim, open, snapshot } from '../../src/state/schema.ts';
 
@@ -53,7 +54,11 @@ it('exposes bounded evidence availability separately from snapshots and offline 
     const output = service.exportOffline();
     expect(output.marker).toEqual(service.marker());
     expect(output.html).not.toContain('private.log');
+    expect(output.html).toContain('data-export-page="0"');
     expect(output.pages.every(page => page.marker.revision === output.marker.revision)).toBe(true);
+    const manifest = JSON.parse(output.html.match(/id="snapshot">([^<]+)<\/script>/)![1]);
+    const pages = [...output.html.matchAll(/data-export-page="\d+">([^<]+)<\/script>/g)].map(match => JSON.parse(match[1]));
+    expect(offlineSnapshot(manifest, pages)).toEqual(JSON.parse(JSON.stringify(service.snapshot())));
   } finally {
     db.close();
   }
@@ -65,6 +70,7 @@ it('checks start, every offline page and completion without merging revisions', 
   const check = vi.fn(() => marker);
   const output = offline({ start: () => ({ marker, value: { items } }), marker: check }, value => JSON.stringify(value));
   expect(output.pages.map(page => page.records.length)).toEqual([25, 1]);
+  expect(restoreExportRecords(output.pages.flatMap(page => page.records), output.shape)).toEqual({ items });
   expect(check).toHaveBeenCalledTimes(3);
   let revision = 1;
   expect(() => offline({
@@ -78,6 +84,25 @@ it('checks start, every offline page and completion without merging revisions', 
     start: () => ({ marker, value: { items } }),
     marker: () => ({ runId: 'other', revision: 1 }),
   }, value => JSON.stringify(value))).toThrow(/Mixed export revisions/);
+  let checks = 0;
+  expect(() => offline({
+    start: () => ({ marker, value: { items } }),
+    marker: () => ({ runId: 'run', revision: ++checks === 2 ? 2 : 1 }),
+  }, value => JSON.stringify(value))).toThrow(/Mixed export revisions/);
+  const mutable = { runId: 'run', revision: 1 };
+  expect(() => offline({
+    start: () => ({ marker: mutable, value: { items } }),
+    marker: () => { mutable.revision = 2; return mutable; },
+  }, value => JSON.stringify(value))).toThrow(/Mixed export revisions/);
+});
+
+it('preserves empty and nested array records across offline pages', () => {
+  const marker = { runId: 'run', revision: 1 };
+  const value = { items: [[1, 2]], empty: [], flow: { groups: [], nodes: Array.from({ length: 26 }, (_, index) => index), label: 'flow' } };
+  const output = offline({ start: () => ({ marker, value }), marker: () => marker }, (_marker, pages, shape) =>
+    JSON.stringify({ pages, shape }));
+  expect(output.pages.map(page => page.records.length)).toEqual([25, 3]);
+  expect(restoreExportRecords(output.pages.flatMap(page => page.records), output.shape)).toEqual(value);
 });
 
 it('emits only invalidations and refetches a newer snapshot without regressing', async () => {

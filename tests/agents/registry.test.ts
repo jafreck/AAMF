@@ -4,7 +4,8 @@ import { materialize, ROLE_REGISTRY, type JobInput, type JobOutput, type JobProf
 import { assemblePrompt } from '../../src/agents/prompt-assembler.ts';
 import { agentContext, jobContext, registeredJob } from '../../src/agents/role-context.ts';
 import { checkChanges } from '../../src/agents/subject.ts';
-import type { AgentJobFor, AgentJobId, AgentJobRole, Assignment, QualifiedAgentJob, StageInput } from '../../src/contracts.ts';
+import { agentJob, ownsAgentJob, type AgentJobFor, type AgentJobId, type AgentJobRole, type Assignment,
+  type QualifiedAgentJob, type StageInput } from '../../src/contracts.ts';
 import type { Invocation } from '../../src/migration/invocation.ts';
 import type { Change } from '../../src/migration/operations.ts';
 import { schema } from '../../src/spec.ts';
@@ -21,6 +22,7 @@ const work: Assignment = {
 
 it('derives typed jobs, inputs and outputs from the role registry', () => {
   expectTypeOf<RegisteredJob>().toEqualTypeOf<AgentJobId>();
+  expectTypeOf<ReturnType<typeof agentJob.parse>>().toEqualTypeOf<AgentJobId>();
   expectTypeOf<RegistryCoverage>().toBeNever();
   expectTypeOf<AgentJobFor<'auditor'>>().toEqualTypeOf<'audit' | 'confirmation' | 'discovery' | 'verdict'>();
   expectTypeOf<AgentJobRole<'serial' | 'audit'>>().toEqualTypeOf<'implementer' | 'auditor'>();
@@ -47,6 +49,9 @@ it('derives typed jobs, inputs and outputs from the role registry', () => {
   expect(ROLE_REGISTRY.integrator.jobs.spine.allowWorkspaceRoot).toBeUndefined();
   expect(ROLE_REGISTRY.auditor.jobs.confirmation.output).not.toBe(ROLE_REGISTRY.auditor.jobs.audit.output);
   expect(ROLE_REGISTRY.implementer.jobs['recover-trailer'].output).not.toBe(ROLE_REGISTRY.implementer.output);
+  expect(agentJob.safeParse('missing').success).toBe(false);
+  expect(ownsAgentJob('auditor', 'audit')).toBe(true);
+  expect(ownsAgentJob('auditor', 'serial')).toBe(false);
   expect(jobContext({ ...work, contextScope: { kind: 'unit', unitId: 'unit' } })).toMatchObject({
     role: 'implementer', job: 'serial', scope: { kind: 'unit', unitId: 'unit' }, source: 'assigned',
   });

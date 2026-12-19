@@ -2,9 +2,11 @@ import { assignment, unitFixture } from '../helpers/unit-ledger.ts';
 import { fixture, publish } from '../helpers/ledger.ts';
 import { expect, it } from 'vitest';
 import { accept } from '../../src/state/accept.ts';
-import { accepted, begin, frozen, recordCandidate, required, verifyEnd, verifyStart } from '../../src/state/facts.ts';
+import { accepted, frozen, required } from '../../src/state/identity.ts';
 import { write } from '../../src/state/schema.ts';
 import { exportSource, requestAdoption, requestExport, settleExport } from '../../src/state/operator.ts';
+import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
+import { begin, recordCandidate } from '../../src/state/work.ts';
 
 it('cannot export a stale selection or overwrite the outcome of a settled delivery', () => {
   const { writer, candidate, init, db } = fixture();

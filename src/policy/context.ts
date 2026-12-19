@@ -127,18 +127,6 @@ function proposalBrief({ proposal }: Brief) {
   return { instructions, sources: [], obligations: [], ranges: undefined };
 }
 
-function taskBrief(plan: Plan, selection?: Selection) {
-  return mappedBrief(plan, selection);
-}
-
-function unitBrief(plan: Plan, selection?: Selection) {
-  return mappedBrief(plan, selection);
-}
-
-function auditBrief(plan: Plan, selection?: Selection) {
-  return mappedBrief(plan, selection);
-}
-
 function repairBrief(plan: Plan, target: { scope: readonly string[]; findings: readonly Issue[] }) {
   return mappedBrief(plan, { paths: target.scope, affected: target.findings.flatMap(finding => finding.obligations) });
 }
@@ -147,16 +135,6 @@ function finalizationBrief(source: Extract<RoleInputs['source'], 'test-owners' |
   plan: Plan, brief: Brief, spec: Spec) {
   const tasks = finalizationTasks(plan, spec);
   return mappedBrief(plan, { tasks, details: finalizationFacts(source, spec, plan, tasks, brief.finalization) });
-}
-
-export function selectBrief(source: RoleInputs['source'], brief: Brief,
-  target: { scope: readonly string[]; findings: readonly Issue[] }, spec: Spec) {
-  const { design: plan, selection } = brief;
-  if (source === 'overview') return proposalBrief(brief);
-  if (!plan) throw new Error('Missing context plan');
-  if (source === 'assigned') return taskBrief(plan, selection);
-  if (source === 'repair') return repairBrief(plan, target);
-  return finalizationBrief(source, plan, brief, spec);
 }
 
 export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: Brief,
@@ -168,17 +146,15 @@ export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: B
     case 'serial':
     case 'leaf':
     case 'recover-trailer':
-      return taskBrief(plan, brief.selection);
     case 'spine':
     case 'integration':
     case 'api':
     case 'publish':
-      return unitBrief(plan, brief.selection);
     case 'audit':
     case 'confirmation':
     case 'discovery':
     case 'verdict':
-      return auditBrief(plan, brief.selection);
+      return mappedBrief(plan, brief.selection);
     case 'workspace':
     case 'repair':
       return repairBrief(plan, target);

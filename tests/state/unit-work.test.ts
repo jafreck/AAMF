@@ -1,8 +1,9 @@
 import { unitFixture } from '../helpers/unit-ledger.ts';
 import { expect, it } from 'vitest';
 import { accept, Conflict, type Effects } from '../../src/state/accept.ts';
-import { begin, frozen, recordCandidate, required, tip } from '../../src/state/facts.ts';
+import { frozen, required, tip } from '../../src/state/identity.ts';
 import { exportSource } from '../../src/state/operator.ts';
+import { begin, recordCandidate } from '../../src/state/work.ts';
 
 it('rejects public authority without a live plan, private contribution and complete dependency vector', () => {
   const { writer, db, publishUnit, check } = unitFixture();

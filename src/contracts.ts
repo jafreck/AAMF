@@ -1,27 +1,18 @@
 import { z } from 'zod';
+import type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
+import { agentJob, ownsAgentJob } from './agents/role-context.ts';
+import type { Issue, Plan, Result, SourceRange, Task, TestIdentity, Unit } from './contract-schema.ts';
 
-export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
+export { agentJob, ownsAgentJob };
+export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
+export { apiChangeRequest, citation, id, issue, path, proposal, reportedIssue, result, scope, scopeRequest, sourceRange, task,
+  testIdentity, unit } from './contract-schema.ts';
+export type { Issue, Plan, Result, SourceRange, Task, TestIdentity, Unit } from './contract-schema.ts';
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
-export const path = z.string().min(1).refine(value => !/[\0\\:\r\n]/.test(value)
-  && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'));
-export const scope = z.union([path, z.literal('.')]);
-const line = z.int().positive();
-export const sourceRange = z.strictObject({ path, start: line, end: line })
-  .refine(range => range.end >= range.start, 'Source range ends before its first line');
-export type SourceRange = z.infer<typeof sourceRange>;
-export const testIdentity = z.strictObject({ path, name: z.string().min(1) });
-export type TestIdentity = z.infer<typeof testIdentity>;
 export type Attribution =
   | { kind: 'attributed'; tests: TestIdentity[] }
   | { kind: 'unattributable'; reason: 'non-assertion' | 'no-identities' | 'invalid-report' }
   | { kind: 'unattributable'; reason: 'duplicate-name'; test: TestIdentity };
-export const reportedIssue = z.strictObject({
-  id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
-  severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
-  test: testIdentity.optional(), sourceRef: z.string().min(1).optional(),
-});
-export const issue = reportedIssue.extend({ rawId: id.optional(), filePath: path.optional(), line: line.optional() });
-export type Issue = z.infer<typeof issue>;
 export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
 type FileEntry = { blob: string; mode: string };
 export type ParityChange = { key: string; opaque?: FileEntry & { path: string; digest: string } } & (
@@ -32,33 +23,6 @@ export type RepairFinding = Issue & { evidence?:
   | { gate: string; exitCode?: number; subject: string; log: string; tests?: TestIdentity[] }
   | { shard: string; subject: string; citations: Result['citations']; parity: ParityChange[] }
 };
-export const task = z.strictObject({
-  id, description: z.string().min(1), sources: z.array(path).min(1), paths: z.array(path).min(1),
-  dependsOn: z.array(id).default([]), obligations: z.array(id).default([]),
-  ranges: z.array(sourceRange).min(1).optional(), estimatedLines: line.optional(),
-});
-export const unit = z.strictObject({
-  id, root: scope, contract: z.string().min(1), dependsOn: z.array(id).default([]),
-  mode: z.enum(['serial', 'wide']), tasks: z.array(task).min(1),
-  spine: z.array(path).default([]), wiring: z.record(path, z.string()).default({}),
-  evolves: z.array(id).optional(),
-  packageName: z.string().min(1).optional(),
-  publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
-});
-const splitTarget = z.strictObject({ targetPath: path, start: line, end: line })
-  .refine(split => split.end >= split.start, 'Invalid split range');
-export const proposal = z.strictObject({
-  architecture: z.string().min(1), units: z.array(unit).min(1),
-  obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).min(1),
-  finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
-  charter: z.string().min(1).optional(),
-  fileMappings: z.record(path, path).optional(),
-  submoduleSplits: z.record(path, z.array(splitTarget).min(1)).optional(),
-  cycleBreaks: z.array(z.strictObject({ from: id, to: id, obligation: id })).optional(),
-});
-export type Plan = z.infer<typeof proposal>;
-export type Unit = z.infer<typeof unit>;
-export type Task = z.infer<typeof task>;
 export interface Source {
   fingerprint: string;
   root: string;
@@ -69,27 +33,11 @@ export interface Source {
 
 export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
 export type Role = z.infer<typeof role>;
-const jobIds = {
-  architect: ['proposal'],
-  implementer: ['serial', 'leaf', 'recover-trailer'],
-  integrator: ['spine', 'integration', 'api', 'publish'],
-  resolver: ['workspace', 'repair'],
-  auditor: ['audit', 'confirmation', 'discovery', 'verdict'],
-  'e2e-tester': ['test'],
-  'doc-writer': ['examples'],
-} as const satisfies Record<Role, readonly [string, ...string[]]>;
-export const agentJob = z.enum([...jobIds.architect, ...jobIds.implementer, ...jobIds.integrator, ...jobIds.resolver,
-  ...jobIds.auditor, ...jobIds['e2e-tester'], ...jobIds['doc-writer']]);
-export type AgentJobId = z.infer<typeof agentJob>;
 export type AgentJob = AgentJobId;
-export type AgentJobFor<R extends Role = Role> = R extends Role ? (typeof jobIds)[R][number] : never;
 export type AgentJobRole<J extends AgentJob = AgentJob> = { [R in Role]: Extract<J, AgentJobFor<R>> extends never ? never : R }[Role];
 export type QualifiedAgentJob = { [R in Role]: `${R}.${AgentJobFor<R>}` }[Role];
 export type StageInput<R extends Role = Role> = { [K in R]: { role: K; job: AgentJobFor<K> } }[R];
 export type OptionalStageInput<R extends Role = Role> = { role?: never; job?: AgentJobFor<R> } | StageInput<R>;
-export function ownsAgentJob(role: Role, job: AgentJob) {
-  return jobIds[role].some(id => id === job);
-}
 export const agentCapability = z.enum(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute', 'delegate']);
 export type AgentCapability = z.infer<typeof agentCapability>;
 export type WorkspacePermission =
@@ -152,18 +100,6 @@ export interface Brief<J extends AgentJob = AgentJob> {
   readonly contextScope?: ContextScope;
   readonly proposal?: { testPatterns: readonly string[] };
 }
-export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
-export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
-export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
-export const result = z.strictObject({
-  status: z.enum(['pass', 'failed']), summary: z.string(),
-  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
-  confirmed: z.array(id).optional(),
-  citations: z.array(citation).optional(), checkedFiles: z.array(path).optional(),
-  apiChangeRequest: apiChangeRequest.optional(), scopeRequests: z.array(scopeRequest).optional(),
-  outputFiles: z.array(path).optional(),
-});
-export type Result = z.infer<typeof result>;
 export class ResponseCorrection extends Error {}
 export class UnauthorizedEdit extends Error {}
 
@@ -171,9 +107,7 @@ export function inScope(paths: readonly string[], file: string) {
   return paths.some(root => root === '.' || root === file || file.startsWith(`${root}/`));
 }
 
-export interface Assignment {
-  readonly role: Role;
-  readonly job?: AgentJob;
+export interface AssignmentFields {
   readonly stage?: number;
   readonly contextScope?: ContextScope;
   readonly ownedPaths?: readonly string[];
@@ -193,6 +127,10 @@ export interface Assignment {
   readonly context: string;
   readonly findings: readonly Issue[];
   readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
+}
+export interface Assignment extends AssignmentFields {
+  readonly role: Role;
+  readonly job?: AgentJob;
 }
 export const usageCoverage = z.enum(['unknown', 'complete', 'partial', 'estimated']);
 export type UsageCoverage = z.infer<typeof usageCoverage>;

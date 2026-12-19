@@ -9,7 +9,7 @@ import { engine } from './engine.ts';
 import { Graph, type Look } from './graph.ts';
 import { Inspector, type Subject } from './inspector.ts';
 import { Ledger } from './ledger.ts';
-import { dashboardSnapshot, parseInvalidation, refetch } from './revision.ts';
+import { dashboardSnapshot, offlineSnapshot, parseInvalidation, refetch } from './revision.ts';
 import { Timeline } from './timeline.ts';
 
 type View = 'graph' | 'timeline' | 'ledger';
@@ -44,7 +44,10 @@ function seg<T extends string>(items: [T, string][], title: string, on: (value: 
 
 function start() {
   const app = document.getElementById('app')!;
-  const initial: unknown = JSON.parse(document.getElementById('snapshot')!.textContent!);
+  const embedded = document.getElementById('snapshot')!;
+  const pages = Array.from(document.querySelectorAll('script[data-export-page]'), page => JSON.parse(page.textContent!));
+  const value: unknown = JSON.parse(embedded.textContent!);
+  const initial = pages.length ? offlineSnapshot(value, pages) : value;
   if (!dashboardSnapshot(initial)) throw new Error('Invalid dashboard snapshot');
   let run = initial;
   const live = document.body.dataset.live === 'true' && location.protocol === 'http:';

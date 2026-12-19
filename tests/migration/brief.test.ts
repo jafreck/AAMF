@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { proposal } from '../../src/contracts.ts';
-import { jobContext, resolveContextScope, reviewSelection, selectBrief, taskSelection } from '../../src/policy/context.ts';
+import { jobContext, resolveContextScope, reviewSelection, taskSelection } from '../../src/policy/context.ts';
 import { schema } from '../../src/spec.ts';
 
 const spec = schema.parse({
@@ -22,7 +22,7 @@ it('renders proposal facts in the job builder and preserves assigned source cove
   const proposalBrief = jobContext('proposal', 'overview', { proposal: { testPatterns: ['*.test.js'] } }, { scope: [], findings: [] }, spec);
   expect(proposalBrief.instructions).toContain('*.test.js');
   expect(proposalBrief.sources).toEqual([]);
-  const selected = selectBrief('assigned', { design: plan, selection: taskSelection(plan.units[0].tasks[0]) }, { scope: ['lib/a.ts'], findings: [] }, spec);
+  const selected = jobContext('serial', 'assigned', { design: plan, selection: taskSelection(plan.units[0].tasks[0]) }, { scope: ['lib/a.ts'], findings: [] }, spec);
   expect(selected.sources).toEqual(['old.ts']);
   expect(selected.obligations).toEqual(['signed']);
   expect(JSON.parse(selected.instructions)).toMatchObject({ task: { id: 'one' }, contracts: [{ id: 'math' }] });

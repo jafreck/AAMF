@@ -4,11 +4,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
 import { fixture } from '../helpers/ledger.ts';
 import { assignment, unitFixture } from '../helpers/unit-ledger.ts';
-import { fail, frozen } from '../../src/state/facts.ts';
-import { openRunReader, queryRun, readChangedLedgerFacts, readReportFacts, readRunQueries, runAvailability, runCursor,
+import { frozen } from '../../src/state/identity.ts';
+import { openRunReader, queryRun, readReportFacts, readRunQueries, runAvailability, runCursor,
   validateCursor } from '../../src/state/read-model.ts';
 import { claim, finish, open, write } from '../../src/state/schema.ts';
-import { begin } from '../../src/state/work.ts';
+import { begin, fail } from '../../src/state/work.ts';
 import { recordSettlements, round } from '../../src/state/rounds.ts';
 
 it('shares committed operational, dashboard and report facts and recorded assurance', () => {
@@ -69,7 +69,6 @@ it('binds reader markers to committed snapshots and rejects stale or mismatched 
   expect(() => validateCursor(cursor, changed!.marker, 'timeline')).toThrow(/Stale cursor/);
   expect(() => detached.dashboard.inspector([initial.facts.attempts[0].id])).toThrow(/Stale query revision/);
   expect(readRunQueries(file).reports.facts()).toEqual(changed?.reports.facts());
-  expect(readReportFacts(file)).toEqual(changed?.reports.facts());
 });
 
 it('reports absence and uninitialized state without creating a ledger', ({ onTestFinished }) => {
@@ -104,7 +103,6 @@ it('validates same-version schema drift before unchanged markers without changin
   db.exec('CREATE INDEX drift ON invocations(model)');
   expect(reader.availability()).toBe('unsupported');
   expect(() => reader.changed(marker)).toThrow(/Incompatible/);
-  expect(() => readChangedLedgerFacts(file, marker)).toThrow(/Incompatible/);
   expect(() => reader.snapshot(queries => queries.marker)).toThrow(/Incompatible/);
   db.exec('DROP INDEX drift');
   expect(reader.changed(marker)).toBeNull();

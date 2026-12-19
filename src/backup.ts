@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { backup as sqliteBackup, type DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { bindVerificationEnvironment, type Spec } from './spec.ts';
-import { objects } from './state/facts.ts';
+import { objects } from './state/identity.ts';
 import { backupSource, matchingRun, sourceBinding } from './state/operator.ts';
 import { hash, open } from './state/schema.ts';
 import { validateBaseline } from './verification/oracle.ts';

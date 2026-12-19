@@ -1,5 +1,7 @@
 export type SessionLiveness = 'unknown' | 'stopped';
 export interface ObservationMarker { runId: string; revision: number }
+export interface ExportRecord { key: string; value: unknown }
+export interface ExportShape { arrays: string[]; flow: boolean }
 
 export const exportPageRecords = 25;
 export const exportPageBytes = 50 * 1024 * 1024;
@@ -36,4 +38,85 @@ export function exportPages<T>(records: readonly T[], limit = exportPageRecords,
   }
   if (page.length) pages.push(page);
   return pages;
+}
+
+export function exportShape(value: object): ExportShape {
+  const arrays: string[] = [];
+  let flow = false;
+  for (const [key, item] of Object.entries(value)) {
+    if (Array.isArray(item)) arrays.push(key);
+    else if (key === 'flow' && item && typeof item === 'object') {
+      flow = true;
+      for (const [name, rows] of Object.entries(item)) if (Array.isArray(rows)) arrays.push(`${key}.${name}`);
+    }
+  }
+  return { arrays, flow };
+}
+
+export function exportRecords(value: object): ExportRecord[] {
+  const records: ExportRecord[] = [];
+  for (const [key, item] of Object.entries(value)) {
+    if (Array.isArray(item)) {
+      for (const value of item) records.push({ key, value });
+    } else if (key === 'flow' && item && typeof item === 'object') {
+      for (const [name, rows] of Object.entries(item)) {
+        if (Array.isArray(rows)) for (const value of rows) records.push({ key: `${key}.${name}`, value });
+        else records.push({ key: `${key}.${name}`, value: rows });
+      }
+    } else {
+      records.push({ key, value: item });
+    }
+  }
+  return records;
+}
+
+export function restoreExportRecords(records: readonly ExportRecord[], shape: ExportShape): Record<string, unknown> {
+  const fields = new Map<string, unknown>();
+  const flow = new Map<string, unknown>();
+  const arrays = new Set(shape.arrays);
+  for (const key of arrays) {
+    if (shape.flow && key.startsWith('flow.')) flow.set(key.slice(5), []);
+    else fields.set(key, []);
+  }
+  for (const record of records) {
+    const nested = shape.flow && record.key.startsWith('flow.');
+    const target = nested ? flow : fields;
+    const key = nested ? record.key.slice(5) : record.key;
+    const value = record.value;
+    if (arrays.has(record.key)) {
+      const items = target.get(key);
+      if (!Array.isArray(items)) throw new Error('Invalid export array');
+      items.push(value === undefined ? null : value);
+    } else if (value !== undefined) {
+      target.set(key, value);
+    }
+  }
+  if (shape.flow) fields.set('flow', Object.fromEntries(flow));
+  return Object.fromEntries(fields);
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function parseExportMarker(value: unknown): ObservationMarker {
+  if (!object(value) || typeof value.runId !== 'string' || typeof value.revision !== 'number' ||
+    !Number.isInteger(value.revision) || value.revision < 0) throw new Error('Invalid export revision');
+  return { runId: value.runId, revision: value.revision };
+}
+
+export function parseExportManifest(value: unknown) {
+  if (!object(value) || !object(value.shape) || !Array.isArray(value.shape.arrays) ||
+    !value.shape.arrays.every((key): key is string => typeof key === 'string') || typeof value.shape.flow !== 'boolean' ||
+    typeof value.pages !== 'number' || !Number.isInteger(value.pages) || value.pages < 1) throw new Error('Invalid export manifest');
+  return { marker: parseExportMarker(value.marker), pages: value.pages, shape: { arrays: value.shape.arrays, flow: value.shape.flow } };
+}
+
+export function parseExportPage(value: unknown) {
+  if (!object(value) || !Array.isArray(value.records) || value.records.length > exportPageRecords) throw new Error('Invalid export page');
+  const records = value.records.map((record): ExportRecord => {
+    if (!object(record) || typeof record.key !== 'string') throw new Error('Invalid export record');
+    return { key: record.key, value: record.value };
+  });
+  return { marker: parseExportMarker(value.marker), records };
 }

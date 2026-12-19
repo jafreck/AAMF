@@ -4,6 +4,7 @@ import { digest } from '../spec.ts';
 import * as sql from './sql.generated.ts';
 import { unitSchema } from './unit-schema.ts';
 import { operatorSchema } from './operator-schema.ts';
+import type { Statements } from './transaction.ts';
 
 export { claim, configDigest, finish } from './session.ts';
 export { atomic, write, type Writer } from './transaction.ts';
@@ -104,6 +105,6 @@ export function snapshot<T>(db: DatabaseSync, body: (db: DatabaseSync) => T): T 
   }
 }
 
-export function integer(db: DatabaseSync, sql: string, ...values: SQLInputValue[]) {
+export function integer(db: Statements, sql: string, ...values: SQLInputValue[]) {
   return z.number().parse(db.prepare(sql).get(...values)?.n);
 }

@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { proposal, result } from '../contracts.ts';
 import { requirements } from '../migration/policy.ts';
@@ -10,7 +9,7 @@ import { workId, type Attempt } from './work.ts';
 import { certify, consume, cut, type Effects } from './lineage.ts';
 import { restoreBoundary } from './recovery.ts';
 import { hash } from './schema.ts';
-import { write, type Writer } from './transaction.ts';
+import { write, type Statements, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
 
 export { invalidate, previewInvalidation, prepareInvalidation, pendingInvalidation,
@@ -86,7 +85,7 @@ function verifyAcceptance(writer: Writer, job: Attempt, subject: Subject, effect
   return { certificates, witness: { verification, ids, confirmations } };
 }
 
-function define(db: DatabaseSync, job: Attempt, effects: Effects, tree: string) {
+function define(db: Statements, job: Attempt, effects: Effects, tree: string) {
   if (job.policy === 'init') {
     if (!effects.source || db.prepare('SELECT 1 FROM sources').get()) throw new Error('Invalid source initialization');
     const { fingerprint, baseline, manifest } = effects.source;
@@ -113,7 +112,7 @@ function define(db: DatabaseSync, job: Attempt, effects: Effects, tree: string) 
   }
 }
 
-function validateEffects(db: DatabaseSync, job: Attempt, effects: Effects, tree: string) {
+function validateEffects(db: Statements, job: Attempt, effects: Effects, tree: string) {
   const { policy, name, stream, plan } = job;
   const { disposition, boundary } = effects;
   if (stream === 'head' && disposition === 'retain') throw new Conflict('Invalid integration base');

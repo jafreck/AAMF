@@ -2,7 +2,7 @@ import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/fra
 import type { Plan, Stop, Task, Unit } from '../contracts.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
-import { accepted, frozen, required, revision, tip, type Decision } from '../state/facts.ts';
+import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
 import { hash } from '../state/schema.ts';
 import { ApiChangeRequested, contribution, forkUnit, inputAnchor, requests, reserveApi, retained,
   retainedVersions } from '../state/unit-work.ts';

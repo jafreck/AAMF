@@ -1,11 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { RepairFinding, Revision } from '../contracts.ts';
 import type { Policy } from '../migration/policy.ts';
 import { recordFindings } from '../migration/repair-state.ts';
 import { accepted, object, required, tip, type Decision } from './identity.ts';
 import { hash, integer } from './schema.ts';
-import { write, type Writer } from './transaction.ts';
+import { write, type Statements, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
 
 export interface Work {
@@ -26,12 +25,12 @@ export interface Attempt extends Work {
   number: number;
 }
 
-export function failures(db: DatabaseSync, name: string, generation: number) {
+export function failures(db: Statements, name: string, generation: number) {
   return integer(db, `SELECT count(*) n FROM attempts a JOIN work w ON a.work=w.id
     WHERE w.generation=? AND w.name=? AND a.outcome IN ('failed','no-edit')`, generation, name);
 }
 
-export function lastFailure(db: DatabaseSync, name: string, generation: number) {
+export function lastFailure(db: Statements, name: string, generation: number) {
   const last = db.prepare(`SELECT a.feedback FROM attempts a JOIN work w ON w.id=a.work
     WHERE w.name=? AND w.generation=? AND a.outcome IN ('failed','no-edit')
     ORDER BY a.id DESC LIMIT 1`).get(name, generation);
@@ -92,7 +91,7 @@ export function begin(writer: Writer, input: Work): Attempt {
   });
 }
 
-export function rejectAttempt(db: DatabaseSync, job: Attempt, reason: string, issues: readonly RepairFinding[], outcome = 'failed',
+export function rejectAttempt(db: Statements, job: Attempt, reason: string, issues: readonly RepairFinding[], outcome = 'failed',
   assignment?: number) {
   db.prepare('UPDATE attempts SET outcome=?,ended=?,feedback=? WHERE id=?').run(outcome, Date.now(), reason, job.attempt);
   db.prepare(sql.RECORD_REJECTIONS).run(Number(issues.length > 0), job.attempt, assignment ?? null, job.attempt, job.attempt);
@@ -119,7 +118,7 @@ export function fail(writer: Writer, job: Attempt, reason: string, issues: reado
   });
 }
 
-export function insertCandidate(db: DatabaseSync, attempt: Attempt, pure: Revision, wired: Revision,
+export function insertCandidate(db: Statements, attempt: Attempt, pure: Revision, wired: Revision,
   protectedPaths: string[], priorAttempt?: number) {
   object(db, pure);
   object(db, wired);

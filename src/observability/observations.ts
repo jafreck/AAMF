@@ -3,7 +3,7 @@ import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { observationsEvidence, type EvidenceLocator, type EvidenceOptions, type EvidenceReader, type EvidenceResult } from './evidence.ts';
 import { offline } from './export.ts';
 import { maxAttempts, type AttemptDetail } from './model.ts';
-import { page } from './page.ts';
+import { offlinePage } from './page.ts';
 import { projectQueries } from './projection.ts';
 import { invalidation } from './sse.ts';
 
@@ -137,7 +137,7 @@ export class RunObservations {
     return offline({
       start: () => this.reader.snapshot(queries => ({ marker: queries.marker, value: projectQueries(queries) })),
       marker: () => this.reader.marker(),
-    }, snapshot => page(snapshot));
+    }, (snapshot, pages, shape) => offlinePage(snapshot.marker, pages, shape));
   }
 
   exportHtml() {

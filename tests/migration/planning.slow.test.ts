@@ -8,7 +8,7 @@ import * as knowledge from '../../src/knowledge/index.ts';
 import { validate } from '../../src/knowledge/plan.ts';
 import { database, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
-import { accepted, frozen, proposed } from '../../src/state/facts.ts';
+import { accepted, frozen, proposed } from '../../src/state/identity.ts';
 import { open } from '../../src/state/schema.ts';
 
 it('reopens init and a corrected proposal, then freezes the verified scaffold atomically after interruption', async () => {

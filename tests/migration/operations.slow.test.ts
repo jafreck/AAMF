@@ -3,7 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { decide } from '../../src/migration/operations.ts';
-import { required } from '../../src/state/facts.ts';
+import { required } from '../../src/state/identity.ts';
 import { createVerify } from '../../src/verification/index.ts';
 
 it('blocks both workspace and cold publication on an actual public contract regression', async () => {

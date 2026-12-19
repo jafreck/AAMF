@@ -1,6 +1,6 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { proposal } from '../contracts.ts';
+import type { Statements } from './transaction.ts';
 
 export const unitSchema = `
 CREATE TABLE unit_forks(generation INTEGER, unit TEXT, plan TEXT NOT NULL REFERENCES plans,
@@ -20,7 +20,7 @@ CREATE TABLE api_reservations(request INTEGER PRIMARY KEY REFERENCES api_request
 
 // Store the request in the same transaction as the response. A crash immediately
 // afterwards must not turn a blocked upstream change into another local edit.
-export function storeApiRequest(db: DatabaseSync, job: { attempt: number; name: string; plan?: string },
+export function storeApiRequest(db: Statements, job: { attempt: number; name: string; plan?: string },
   request: { unit: string; reason: string }) {
   const row = db.prepare(`SELECT p.definition,w.generation FROM plans p JOIN work w ON p.id=w.plan
     JOIN attempts a ON a.work=w.id WHERE a.id=? AND w.name=? AND w.stage=3 AND w.plan=?`)

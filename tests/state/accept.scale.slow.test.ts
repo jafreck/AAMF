@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { accept, invalidate } from '../../src/state/accept.ts';
-import { accepted, begin, recordCandidate, required, verifyEnd, verifyStart } from '../../src/state/facts.ts';
+import { accepted, required } from '../../src/state/identity.ts';
 import { claim, open } from '../../src/state/schema.ts';
+import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
+import { begin, recordCandidate } from '../../src/state/work.ts';
 
 function measure(count: number) {
   const root = mkdtempSync(resolve('.scale-'));

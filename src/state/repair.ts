@@ -1,8 +1,7 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { issue, result, type Assignment, type RepairFinding, type Revision } from '../contracts.ts';
 import { object } from './identity.ts';
-import { write, type Writer } from './transaction.ts';
+import { write, type Statements, type Writer } from './transaction.ts';
 import { assertOpen, insertCandidate, rejectAttempt, type Attempt } from './work.ts';
 import * as sql from './sql.generated.ts';
 
@@ -10,7 +9,7 @@ const storedEvidence = z.looseObject({
   origin: issue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
 });
 
-export function unresolved(db: DatabaseSync, work: string) {
+export function unresolved(db: Statements, work: string) {
   const rows = db.prepare(`SELECT f.*,r.alias FROM findings f JOIN repairs r ON r.finding=f.id
     WHERE r.work=? AND NOT EXISTS(SELECT 1 FROM confirmations c JOIN applicable USING(acceptance)
       WHERE c.finding=f.id) ORDER BY f.id`).all(work);

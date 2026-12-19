@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { accepted, required } from '../../src/state/facts.ts';
+import { accepted, required } from '../../src/state/identity.ts';
 import { fixture } from '../helpers/recovery.ts';
 
 it('resumes the outstanding independent confirmation without dispatching the retained repair again', () => {

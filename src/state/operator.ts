@@ -4,23 +4,23 @@ import { z } from 'zod';
 import { id, type Revision } from '../contracts.ts';
 import { hash } from './schema.ts';
 import { configDigest } from './session.ts';
-import { atomic, write, type Writer } from './transaction.ts';
+import { atomic, write, type Statements, type Writer } from './transaction.ts';
 import { accepted, frozen, object, proposed, required, revision, type Decision } from './identity.ts';
 import { previewInvalidation } from './recovery.ts';
 
-export function runIdentity(db: DatabaseSync) {
+export function runIdentity(db: Statements) {
   return z.object({ id: z.string(), generation: z.number(), config: z.string(), profile: z.string(),
     owner: z.string().nullable(), revision: z.number() }).optional().parse(db.prepare('SELECT * FROM run').get());
 }
 
-export function matchingRun(db: DatabaseSync, config: unknown) {
+export function matchingRun(db: Statements, config: unknown) {
   const row = runIdentity(db);
   if (!row) throw new Error('No run to resume');
   if (row.config !== configDigest(config)) throw new Error('Migration configuration changed; use a fresh run');
   return row;
 }
 
-export function backupSource(db: DatabaseSync) {
+export function backupSource(db: Statements) {
   const row = z.object({ fingerprint: z.string(), baseline: z.string().min(1).nullable(), manifest: z.string().nullable(),
     digest: z.string() }).parse(db.prepare('SELECT * FROM sources').get());
   if (row.digest !== hash({ fingerprint: row.fingerprint, baseline: row.baseline })) throw new Error('Invalid oracle binding');
@@ -30,7 +30,7 @@ export function backupSource(db: DatabaseSync) {
   return row;
 }
 
-export function sourceBinding(db: DatabaseSync, fingerprint: string) {
+export function sourceBinding(db: Statements, fingerprint: string) {
   if (!accepted(db, 'init')) {
     if (db.prepare('SELECT 1 FROM sources').get()) throw new Error('Missing source initialization');
     return;
@@ -52,7 +52,7 @@ export function reachedLimit(writer: Writer) {
     UNION ALL SELECT 1 FROM convergence_limits WHERE session=? LIMIT 1`).get(writer.session, writer.session);
 }
 
-export function pendingAdoption(db: DatabaseSync) {
+export function pendingAdoption(db: Statements) {
   return z.object({ id: z.number(), generation: z.number(), name: z.string(), base: z.number(),
     commit: z.string(), tree: z.string() }).optional().parse(db.prepare(`
       SELECT id,generation,name,base,oid AS "commit",tree FROM adoptions JOIN objects USING(oid)
@@ -75,7 +75,7 @@ export function rejectAdoption(writer: Writer, request: number, error: string) {
     .run(error, request));
 }
 
-export function exportSource(db: DatabaseSync, source: string) {
+export function exportSource(db: Statements, source: string) {
   if (source === 'head') return required(db);
   if (source.startsWith('unit:')) {
     const match = /^unit:([^@]+)(?:@v([1-9]\d*))?$/.exec(source);

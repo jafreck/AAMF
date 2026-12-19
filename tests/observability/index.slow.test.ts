@@ -6,6 +6,7 @@ import { expect, test, vi } from 'vitest';
 import { details } from '../../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../../src/observability/index.ts';
 import { changed } from '../../src/observability/projection.ts';
+import { parseExportManifest, parseExportPage, restoreExportRecords } from '../../src/policy/observations.ts';
 import { claim, finish, open, write } from '../../src/state/schema.ts';
 import { SEED_ACCEPTED_STREAMS, SEED_PRIVATE_DETAIL, SEED_PRIVATE_USAGE, SEED_RESTARTS } from '../sql.generated.ts';
 
@@ -73,7 +74,10 @@ test('usage preserves partial measurements and session provenance without leakin
     expect(output).not.toContain('<script>alert');
   }
   const embedded = offline.match(/id="snapshot">([^<]+)<\/script>/)![1];
-  expect(JSON.parse(embedded)).toEqual(JSON.parse(JSON.stringify(run)));
+  const manifest = parseExportManifest(JSON.parse(embedded));
+  const pages = [...offline.matchAll(/data-export-page="\d+">([^<]+)<\/script>/g)].map(match => parseExportPage(JSON.parse(match[1])));
+  expect(pages).toHaveLength(manifest.pages);
+  expect(restoreExportRecords(pages.flatMap(page => page.records), manifest.shape)).toEqual(JSON.parse(JSON.stringify(run)));
   const script = offline.match(/<script>([\s\S]+?)<\/script>/)![1];
   expect(() => new Script(script)).not.toThrow();
 });

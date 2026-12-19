@@ -9,9 +9,11 @@ import { parityEvidence, workspaceEvidence } from '../policy/context.ts';
 import { verificationProfile } from '../spec.ts';
 import { accept, workspaceChecks } from '../state/accept.ts';
 import { gateFingerprint } from '../state/audits.ts';
-import { accepted, begin, fail, frozen, packageEnd, recordCandidate, rejectEdit, required,
-  verifyEnd, verifyStart, type Attempt, type Decision } from '../state/facts.ts';
+import { accepted, frozen, required, type Decision } from '../state/identity.ts';
+import { packageEnd } from '../state/repair.ts';
 import { hash } from '../state/schema.ts';
+import { verifyEnd, verifyStart } from '../state/verification.ts';
+import { begin, fail, recordCandidate, rejectEdit, type Attempt } from '../state/work.ts';
 import { blobId, type Entry } from '../workspace/index.ts';
 import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs, failuresInSession, outcomes, pending,
   provisionalUnits, published, recordGrants, recordResolution, recordReview, recordSettlements, recoverResolution, resolved,

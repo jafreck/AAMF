@@ -1,5 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 
+export type Statements = Pick<DatabaseSync, 'prepare'>;
+
 export interface Writer {
   readonly db: DatabaseSync;
   readonly session: string;

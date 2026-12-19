@@ -14,7 +14,7 @@ import { checkPaths } from './preflight.ts';
 import { bindVerificationEnvironment, immutable, type Spec } from './spec.ts';
 import { installInvalidation, pendingInvalidation, prepareInvalidation, previewInvalidation,
   rejectInvalidation } from './state/accept.ts';
-import { objects, revision, tip } from './state/facts.ts';
+import { objects, revision, tip } from './state/identity.ts';
 import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
   runIdentity, settleExport, sourceBinding } from './state/operator.ts';
 import { runAvailability } from './state/read-model.ts';
@@ -156,7 +156,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         writer = await recover(writer, git, signal);
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
-          agentContext, contextService: new AgentContextService({ source, git, role: agentContext }),
+          contextService: new AgentContextService({ source, git, role: agentContext }),
           dispatch: adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec, language(spec, spec.target.language).hints),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
         };

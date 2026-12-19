@@ -1,7 +1,7 @@
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { modelUsage } from './invocation.ts';
 import * as sql from './sql.generated.ts';
+import type { Statements } from './transaction.ts';
 
 export const maxAttemptDetailRows = 200;
 
@@ -96,11 +96,11 @@ export type AttemptDetailRows = {
   findings: z.infer<typeof detailFinding>[];
 };
 
-function rows<T>(db: DatabaseSync, statement: string, schema: z.ZodType<T>): T[] {
+function rows<T>(db: Statements, statement: string, schema: z.ZodType<T>): T[] {
   return z.array(schema).parse(db.prepare(statement).all());
 }
 
-export function readFacts(db: DatabaseSync) {
+export function readFacts(db: Statements) {
   const run = identity.parse(db.prepare(sql.READ_RUN).get());
   const plans = rows(db, sql.READ_APPLICABLE_PLANS, plan.extend({ acceptance: number, definition: text }));
   if (plans.length > 1) throw new Error('Multiple applicable plans');
@@ -150,7 +150,7 @@ export function readFacts(db: DatabaseSync) {
 
 export type LedgerFacts = ReturnType<typeof readFacts>;
 
-export function readAttemptDetails(db: DatabaseSync, ids: readonly number[]): AttemptDetailRows {
+export function readAttemptDetails(db: Statements, ids: readonly number[]): AttemptDetailRows {
   if (!ids.length) return { attempts: [], assignments: [], invocations: [], gates: [], findings: [] };
   const list = JSON.stringify(ids);
   const bounded = <T>(statement: string, schema: z.ZodType<T>) =>
@@ -165,12 +165,12 @@ export function readAttemptDetails(db: DatabaseSync, ids: readonly number[]): At
   };
 }
 
-export function readInvocation(db: DatabaseSync, attempt: number, id: string): InvocationDetailRow | undefined {
+export function readInvocation(db: Statements, attempt: number, id: string): InvocationDetailRow | undefined {
   const row = db.prepare(sql.READ_ATTEMPT_INVOCATIONS).get({ ids: JSON.stringify([attempt]), limit: maxAttemptDetailRows, invocation: id });
   return row && detailInvocation.parse(row);
 }
 
-export function readMarker(db: DatabaseSync) {
+export function readMarker(db: Statements) {
   const row = z.object({ runId: text, revision: number }).parse(db.prepare(sql.READ_MARKER).get());
   return Object.freeze(row);
 }
