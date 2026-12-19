@@ -5,6 +5,23 @@ import { expect, it } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
 import type { Assignment } from '../../src/contracts.ts';
 
+it('explains dependency exceptions without treating an open policy as an allowlist', () => {
+  spec.policy.prohibitedDependencies = ['blocked'];
+  spec.policy.allowedDependencies = ['permitted'];
+  const constraints = () => JSON.parse(materialize(spec, [], work).prompt.split('\n')[0].slice('Project constraints: '.length));
+  expect(constraints().dependencyGuidance).toContain('allowedDependencies is not a restriction');
+  spec.policy.allowExternalDependencies = false;
+  const restricted = constraints();
+  expect(restricted.policy).toMatchObject({
+    allowExternalDependencies: false, allowedDependencies: ['permitted'], prohibitedDependencies: ['blocked'],
+  });
+  expect(restricted.dependencyGuidance).toContain('Only external dependencies named in allowedDependencies');
+  expect(restricted.dependencyGuidance).toContain('not workspace-local dependencies');
+  expect(restricted.dependencyGuidance).toContain('prohibitedDependencies always takes precedence');
+  spec.policy.allowedDependencies = [];
+  expect(constraints().dependencyGuidance).toContain('No external dependencies are permitted');
+});
+
 it('freezes input and tool grants, retaining all inclusive source ranges ahead of optional Lore context', () => {
   const ranges = [{ path: 'a.c', start: 2, end: 9 }, { path: 'a.c', start: 12, end: 14 }];
   const context = JSON.stringify([{ file: 'a.c', ranges, text: '例'.repeat(50000), symbols: ['optional'] }]);
