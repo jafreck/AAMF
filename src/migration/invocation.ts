@@ -1,6 +1,6 @@
 import type { PriorityWorkerPool } from '@cadre-dev/framework/flow';
-import { agentJob, ResponseCorrection, type Assignment, type Brief, type CheckedDispatch, type Issue, type Result, type Revision, type Role,
-  type RoleInputs, type Source } from '../contracts.ts';
+import { agentJob, ownsAgentJob, ResponseCorrection, type AgentJobFor, type Assignment, type Brief, type CheckedDispatch, type Issue,
+  type Result, type Revision, type Role, type RoleInputs, type Source, type StageInput } from '../contracts.ts';
 import { resolveContextScope, type AgentContextCapability } from '../policy/context.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { assign, assignmentBinding, packageStart, retryFeedback, type Attempt } from '../state/facts.ts';
@@ -19,10 +19,8 @@ export interface InvocationServices {
   readonly pool: PriorityWorkerPool;
 }
 
-interface Invocation {
+interface InvocationFields {
   job: Attempt;
-  role: Role;
-  brief: Brief & { job: NonNullable<Brief['job']> };
   target: Revision;
   cwd: string;
   signal: AbortSignal;
@@ -32,10 +30,27 @@ interface Invocation {
   validate?: (output: Result) => void;
 }
 
+type InvocationSelection<R extends Role = Role> = {
+  [K in R]: { role: K; brief: Brief<AgentJobFor<K>> & { job: AgentJobFor<K> } };
+}[R];
+
+export type Invocation<R extends Role = Role> = InvocationFields & InvocationSelection<R>;
+
+function boundSelection(value: { role: Role; brief: Brief & { job: NonNullable<Brief['job']> } }): value is InvocationSelection {
+  return ownsAgentJob(value.role, value.brief.job);
+}
+
+export function stageBrief(agent: StageInput, brief: Brief): InvocationSelection {
+  const selection = { role: agent.role, brief: { ...brief, job: agent.job } };
+  if (!boundSelection(selection)) throw new Error(`Agent job ${agent.job} does not belong to ${agent.role}`);
+  return selection;
+}
+
 async function buildAssignment(s: InvocationServices, request: Invocation): Promise<Assignment> {
   const { job, role, target, scope, findings = [] } = request;
   const selected = request.brief.job;
   if (!selected || !agentJob.safeParse(selected).success) throw new Error(`Missing stage agent job for ${role}`);
+  if (!ownsAgentJob(role, selected)) throw new Error(`Agent job ${selected} does not belong to ${role}`);
   if (!s.contextService) throw new Error('Missing agent context service');
   const contextScope = resolveContextScope(request.brief, role, selected, job.stage, scope);
   s.contextService.bindPlan(request.brief.design, { spec: s.spec, charter: s.spec.policy.charter, patterns: s.spec.guidance });
@@ -59,16 +74,22 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
   const receipt = assign(s.writer, job, assignment, s.spec.agents.tokenBudget);
   if (role === 'resolver') packageStart(s.writer, job, receipt.id, target, assignment.findings);
 
-  async function validateResponse(output: Result) {
-    request.validate?.(output);
-    if (output.apiChangeRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed')) {
+  function validateApiRequest(output: Result) {
+    if (output.apiChangeRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed'
+      || assignment.job === 'recover-trailer')) {
       throw new ResponseCorrection('API evolution requires a failed unit implementation');
     }
+  }
+
+  async function validateResponse(output: Result) {
+    request.validate?.(output);
+    validateApiRequest(output);
   }
 
   const environment = { cwd, sourceRoot: s.source.root, signal, validateResponse };
   const response = await s.pool.run(request.brief.priority ?? 0, () => s.dispatch(assignment, environment, receipt.accounting), signal);
   signal.throwIfAborted();
+  validateApiRequest(response);
   const output = receipt.complete(response);
   if (output.apiChangeRequest) recordRequest(s.writer, job, output.apiChangeRequest);
   return { id: receipt.id, output };

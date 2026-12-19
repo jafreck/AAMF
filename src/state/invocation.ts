@@ -2,6 +2,8 @@ import { z } from 'zod';
 import { agentJob, role, type DispatchMetadata } from '../contracts.ts';
 
 const segment = z.object({ sha256: z.string(), bytes: z.int().nonnegative() });
+const count = z.int().nonnegative().optional();
+export const modelUsage = z.object({ input: count, output: count, cacheRead: count, cacheWrite: count });
 export const invocationMetadata = z.object({
   backend: z.string(), job: agentJob.optional(), jobId: z.templateLiteral([role, '.', agentJob]).optional(), effort: z.string().optional(),
   context: z.string().nullable().optional(),

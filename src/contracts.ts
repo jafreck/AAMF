@@ -69,11 +69,27 @@ export interface Source {
 
 export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
 export type Role = z.infer<typeof role>;
-export const agentJob = z.enum(['proposal', 'serial', 'leaf', 'spine', 'integration', 'api', 'publish',
-  'workspace', 'repair', 'audit', 'confirmation', 'discovery', 'verdict', 'test', 'examples', 'recover-trailer']);
+const jobIds = {
+  architect: ['proposal'],
+  implementer: ['serial', 'leaf', 'recover-trailer'],
+  integrator: ['spine', 'integration', 'api', 'publish'],
+  resolver: ['workspace', 'repair'],
+  auditor: ['audit', 'confirmation', 'discovery', 'verdict'],
+  'e2e-tester': ['test'],
+  'doc-writer': ['examples'],
+} as const satisfies Record<Role, readonly [string, ...string[]]>;
+export const agentJob = z.enum([...jobIds.architect, ...jobIds.implementer, ...jobIds.integrator, ...jobIds.resolver,
+  ...jobIds.auditor, ...jobIds['e2e-tester'], ...jobIds['doc-writer']]);
 export type AgentJobId = z.infer<typeof agentJob>;
 export type AgentJob = AgentJobId;
-export type QualifiedAgentJob = `${Role}.${AgentJob}`;
+export type AgentJobFor<R extends Role = Role> = R extends Role ? (typeof jobIds)[R][number] : never;
+export type AgentJobRole<J extends AgentJob = AgentJob> = { [R in Role]: Extract<J, AgentJobFor<R>> extends never ? never : R }[Role];
+export type QualifiedAgentJob = { [R in Role]: `${R}.${AgentJobFor<R>}` }[Role];
+export type StageInput<R extends Role = Role> = { [K in R]: { role: K; job: AgentJobFor<K> } }[R];
+export type OptionalStageInput<R extends Role = Role> = { role?: never; job?: AgentJobFor<R> } | StageInput<R>;
+export function ownsAgentJob(role: Role, job: AgentJob) {
+  return jobIds[role].some(id => id === job);
+}
 export const agentCapability = z.enum(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute', 'delegate']);
 export type AgentCapability = z.infer<typeof agentCapability>;
 export type WorkspacePermission =
@@ -125,9 +141,9 @@ export interface Selection {
   readonly affected?: readonly string[];
   readonly details?: SelectionDetails;
 }
-export interface Brief {
+export interface Brief<J extends AgentJob = AgentJob> {
   readonly design?: Plan;
-  readonly job?: AgentJob;
+  readonly job?: J;
   readonly unit?: Unit;
   readonly evidence?: TreeEvidence;
   readonly priority?: number;
@@ -178,8 +194,12 @@ export interface Assignment {
   readonly findings: readonly Issue[];
   readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
 }
+export const usageCoverage = z.enum(['unknown', 'complete', 'partial', 'estimated']);
+export type UsageCoverage = z.infer<typeof usageCoverage>;
 export interface Usage {
   input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: number;
+  byModel?: Record<string, { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }>;
+  coverage?: UsageCoverage; observedModel?: string; costSource?: 'provider' | 'estimated' | 'simulated';
 }
 export interface DispatchMetadata {
   backend: string;

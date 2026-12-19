@@ -46,7 +46,7 @@ it('exposes bounded evidence availability separately from snapshots and offline 
   const { db, service, evidence } = observations();
   try {
     expect(service.inspector([])).toEqual({ state: 'not-included', value: [] });
-    expect(service.inspector([99])).toEqual({ state: 'absent', value: [] });
+    expect(service.inspector([99])).toEqual({ state: 'absent', value: [], marker: service.marker() });
     await expect(service.evidence({ kind: 'transcript', path: 'private.log' }, { offline: true }))
       .resolves.toEqual({ state: 'not-included' });
     expect(evidence.read).toHaveBeenCalledOnce();

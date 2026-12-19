@@ -1,11 +1,37 @@
 import { once } from 'node:events';
 import { Server, type ServerResponse } from 'node:http';
 import { markdown } from '../reporting/index.ts';
-import { maxAttempts } from './model.ts';
-import { createObservations } from './observations.ts';
+import { CursorError } from '../state/read-model.ts';
+import { detailHeaders, maxAttempts } from './model.ts';
+import { createObservations, type RunObservations } from './observations.ts';
 import { page } from './page.ts';
 import type { Snapshot } from './projection.ts';
 import { SseRevisions, invalidation, type RunInvalidation } from './sse.ts';
+
+export function attemptResponse(observations: Pick<RunObservations, 'inspector'>, ids: readonly number[], cursor: string | null):
+  { status: number; headers: Record<string, string>; body: string } {
+  let parsed: unknown;
+  let invalid = false;
+  if (cursor !== null) {
+    try { parsed = JSON.parse(cursor); }
+    catch { invalid = true; parsed = null; }
+  }
+  try {
+    const result = observations.inspector(ids, parsed);
+    const headers: Record<string, string> = { 'X-Evidence-State': result.state };
+    if (result.marker) {
+      headers[detailHeaders.runId] = result.marker.runId;
+      headers[detailHeaders.revision] = String(result.marker.revision);
+    }
+    if (invalid) return { status: 409, headers, body: 'Invalid cursor' };
+    if (result.state === 'unreadable' || result.state === 'unavailable') return { status: 503, headers, body: 'Attempt detail unavailable' };
+    return { status: 200, headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(result.value ?? []) };
+  } catch (error) {
+    if (!(error instanceof CursorError)) throw error;
+    return { status: 409, headers: { [detailHeaders.runId]: error.marker.runId, [detailHeaders.revision]: String(error.marker.revision) },
+      body: invalid ? 'Invalid cursor' : error.message };
+  }
+}
 
 class DashboardServer extends Server {
   readonly streams = new Set<ServerResponse>();
@@ -78,18 +104,9 @@ export async function serve(file: string, port: number): Promise<Server> {
       const ids = url.searchParams.get('ids') ?? '';
       if (!/^\d{1,15}(,\d{1,15})*$/.test(ids) || ids.split(',').length > maxAttempts) return response.writeHead(400).end();
       const selection = ids.split(',').map(Number);
-      const cursor = url.searchParams.get('cursor');
-      if (cursor !== null) {
-        try {
-          observations.validateCursor(JSON.parse(cursor), 'inspector', selection.join(','), 'id');
-        } catch {
-          return response.writeHead(409).end('Stale cursor');
-        }
-      }
-      const result = observations.inspector(selection);
-      response.setHeader('X-Evidence-State', result.state);
-      if (result.state === 'unreadable' || result.state === 'unavailable') return response.writeHead(503).end('Attempt detail unavailable');
-      return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result.value ?? []));
+      const result = attemptResponse(observations, selection, url.searchParams.get('cursor'));
+      for (const [key, value] of Object.entries(result.headers)) response.setHeader(key, value);
+      return response.writeHead(result.status).end(result.body);
     }
     if (url.search || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
     try {

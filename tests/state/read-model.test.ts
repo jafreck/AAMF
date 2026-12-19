@@ -5,7 +5,7 @@ import { expect, it } from 'vitest';
 import { fixture } from '../helpers/ledger.ts';
 import { assignment, unitFixture } from '../helpers/unit-ledger.ts';
 import { fail, frozen } from '../../src/state/facts.ts';
-import { openRunReader, queryRun, readReportFacts, readRunQueries, runAvailability, runCursor,
+import { openRunReader, queryRun, readChangedLedgerFacts, readReportFacts, readRunQueries, runAvailability, runCursor,
   validateCursor } from '../../src/state/read-model.ts';
 import { claim, finish, open, write } from '../../src/state/schema.ts';
 import { begin } from '../../src/state/work.ts';
@@ -95,6 +95,28 @@ it('reports absence and uninitialized state without creating a ledger', ({ onTes
   expect(reader.availability()).toBe('unsupported');
 });
 
+it('validates same-version schema drift before unchanged markers without changing baseline corruption behavior', ({ onTestFinished }) => {
+  const file = `.state-query-${randomUUID()}.db`;
+  const { db } = fixture(file);
+  onTestFinished(() => { for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true }); });
+  const reader = openRunReader(file);
+  const marker = reader.marker();
+  db.exec('CREATE INDEX drift ON invocations(model)');
+  expect(reader.availability()).toBe('unsupported');
+  expect(() => reader.changed(marker)).toThrow(/Incompatible/);
+  expect(() => readChangedLedgerFacts(file, marker)).toThrow(/Incompatible/);
+  expect(() => reader.snapshot(queries => queries.marker)).toThrow(/Incompatible/);
+  db.exec('DROP INDEX drift');
+  expect(reader.changed(marker)).toBeNull();
+  db.exec("PRAGMA foreign_keys=OFF; INSERT INTO effects VALUES(999,'head'); PRAGMA foreign_keys=ON");
+  expect(reader.availability()).toBe('unreadable');
+  expect(reader.changed(marker)).toBeNull();
+  expect(() => reader.snapshot(queries => queries.marker)).toThrow(/Corrupt/);
+  expect(() => reader.changed({ ...marker, revision: marker.revision + 1 })).toThrow(/Corrupt/);
+  db.exec('PRAGMA user_version=0');
+  expect(() => reader.changed(marker)).toThrow(/Incompatible/);
+});
+
 it('persists prompt segment metadata and keeps invocation facts separate from metered usage', () => {
   const { db, writer, candidate, init } = fixture();
   const job = candidate('dispatch');
@@ -109,7 +131,7 @@ it('persists prompt segment metadata and keeps invocation facts separate from me
   };
   const id = answer.accounting.start('prefix', 'model', 'prompt', metadata);
   const metered = { input: 10, output: 2, cacheRead: 3, cacheWrite: 1, cost: 0.5,
-    coverage: 'partial' as const, costSource: 'provider', observedModel: 'reported' };
+    coverage: 'partial' as const, costSource: 'provider' as const, observedModel: 'reported' };
   answer.accounting.finish(id, metered);
   const queries = queryRun(db);
   expect(queries.dashboard.invocation(id)).toMatchObject({
@@ -124,6 +146,49 @@ it('persists prompt segment metadata and keeps invocation facts separate from me
   });
   expect(queries.dashboard.inspector([job.input.attempt])[0].assignments[0].invocations[0].metadata).toEqual(metadata);
   expect(db.prepare('SELECT metadata FROM invocations WHERE id=?').get(id)?.metadata).toBe(JSON.stringify(metadata));
+});
+
+it('persists model counters and projects observed attribution separately from routed and aggregate usage', () => {
+  const { db, writer, candidate, init } = fixture();
+  const job = candidate('dispatch');
+  const answer = assignment(writer, job.input, 'auditor', init);
+  const first = answer.accounting.start('first', 'routed', 'prompt');
+  const split = { input: 12, output: 4, cacheRead: 2, cacheWrite: 1, cost: 0.5, coverage: 'partial' as const,
+    byModel: { a: { input: 7, output: 2, cacheRead: 2 }, b: { input: 3, output: 1, cacheWrite: 1 },
+      unknown: { input: 2, output: 1 } } };
+  answer.accounting.finish(first, split);
+  const second = answer.accounting.start('second', 'other-route', 'prompt');
+  const single = { input: 5, output: 1, cost: 0.25, coverage: 'complete' as const, observedModel: 'a',
+    byModel: { a: { input: 5, output: 1 } } };
+  answer.accounting.finish(second, single);
+  const third = answer.accounting.start('third', 'routed', 'prompt');
+  const estimated = { coverage: 'estimated' as const, byModel: { b: { input: 30, output: 6 } } };
+  answer.accounting.finish(third, estimated);
+  const fourth = answer.accounting.start('fourth', 'routed', 'prompt');
+  const fallback = { input: 2, output: 1, cost: 0.1, coverage: 'complete' as const, observedModel: 'legacy' };
+  answer.accounting.finish(fourth, fallback);
+  const fifth = answer.accounting.start('fifth', 'routed', 'prompt');
+  answer.accounting.finish(fifth, { coverage: 'partial', byModel: { zero: { input: 0, output: 0, cacheRead: 0 } } });
+  const queries = queryRun(db);
+  expect(queries.dashboard.invocation(first)).toMatchObject({ model: 'routed', coverage: 'partial', byModel: split.byModel, usage: split });
+  expect(queries.dashboard.invocation(third)).toMatchObject({ model: 'routed', coverage: 'estimated', byModel: estimated.byModel, usage: estimated });
+  expect(queries.dashboard.inspector([job.input.attempt])[0].assignments[0].invocations[0].usage).toEqual(split);
+  expect(JSON.parse(String(db.prepare('SELECT usage FROM invocations WHERE id=?').get(first)?.usage))).toEqual(split);
+  const cost = queries.operational.cost();
+  expect(cost).toMatchObject({ calls: 5, input: { total: 19, samples: 3 }, output: { total: 6, samples: 3 },
+    cost: { total: 0.85, samples: 3 }, coverage: { complete: 2, partial: 2, estimated: 1 } });
+  expect(cost.byModel).toMatchObject([{ key: 'routed', calls: 4, input: { total: 14, samples: 2 } },
+    { key: 'other-route', calls: 1, input: { total: 5, samples: 1 } }]);
+  expect(cost.byObservedModel).toEqual([
+    { key: 'a', calls: 2, input: { total: 12, samples: 2 }, output: { total: 3, samples: 2 },
+      cacheRead: { total: 2, samples: 1 }, cacheWrite: { total: null, samples: 0 }, cost: { total: 0.25, samples: 1 } },
+    { key: 'b', calls: 2, input: { total: 3, samples: 1 }, output: { total: 1, samples: 1 },
+      cacheRead: { total: null, samples: 0 }, cacheWrite: { total: 1, samples: 1 }, cost: { total: null, samples: 0 } },
+    { key: 'legacy', calls: 1, input: { total: 2, samples: 1 }, output: { total: 1, samples: 1 },
+      cacheRead: { total: null, samples: 0 }, cacheWrite: { total: null, samples: 0 }, cost: { total: 0.1, samples: 1 } },
+    { key: 'zero', calls: 1, input: { total: null, samples: 0 }, output: { total: null, samples: 0 },
+      cacheRead: { total: 0, samples: 1 }, cacheWrite: { total: null, samples: 0 }, cost: { total: null, samples: 0 } },
+  ]);
 });
 
 it('exposes applicable recorded settlements with their plan and source binding', () => {

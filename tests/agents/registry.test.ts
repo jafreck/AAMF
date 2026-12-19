@@ -1,9 +1,11 @@
 import { expect, expectTypeOf, it } from 'vitest';
 import { materialize, ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools,
-  type JobWorkspace } from '../../src/agents/roles.ts';
+  type JobWorkspace, type RegisteredJob, type RegistryCoverage } from '../../src/agents/roles.ts';
 import { agentContext, jobContext, registeredJob } from '../../src/agents/role-context.ts';
 import { checkChanges } from '../../src/agents/subject.ts';
-import type { Assignment } from '../../src/contracts.ts';
+import type { AgentJobFor, AgentJobId, AgentJobRole, Assignment, QualifiedAgentJob, StageInput } from '../../src/contracts.ts';
+import type { Invocation } from '../../src/migration/invocation.ts';
+import type { Change } from '../../src/migration/operations.ts';
 import { schema } from '../../src/spec.ts';
 
 const spec = schema.parse({
@@ -17,6 +19,10 @@ const work: Assignment = {
 };
 
 it('derives typed jobs, inputs and outputs from the role registry', () => {
+  expectTypeOf<RegisteredJob>().toEqualTypeOf<AgentJobId>();
+  expectTypeOf<RegistryCoverage>().toBeNever();
+  expectTypeOf<AgentJobFor<'auditor'>>().toEqualTypeOf<'audit' | 'confirmation' | 'discovery' | 'verdict'>();
+  expectTypeOf<AgentJobRole<'serial' | 'audit'>>().toEqualTypeOf<'implementer' | 'auditor'>();
   expectTypeOf<JobRole<'serial'>>().toEqualTypeOf<'implementer'>();
   expectTypeOf<JobInput<'serial'>['role']>().toEqualTypeOf<'implementer'>();
   expectTypeOf<Omit<JobInput<'serial'>, 'role'> & { role: 'auditor' }>().not.toMatchTypeOf<JobInput<'serial'>>();
@@ -43,6 +49,17 @@ it('derives typed jobs, inputs and outputs from the role registry', () => {
   expect(jobContext({ ...work, contextScope: { kind: 'unit', unitId: 'unit' } })).toMatchObject({
     role: 'implementer', job: 'serial', scope: { kind: 'unit', unitId: 'unit' }, source: 'assigned',
   });
+});
+
+it('rejects mismatched roles and jobs in generic stage inputs at compile time', () => {
+  type Mismatched = Omit<Invocation<'auditor'>, 'brief'> & { brief: { job: 'serial' } };
+  expectTypeOf<{ role: 'auditor'; job: 'serial' }>().not.toMatchTypeOf<StageInput>();
+  expectTypeOf<Mismatched>().not.toMatchTypeOf<Invocation>();
+  expectTypeOf<{ role: 'auditor'; job: 'serial' }>().not.toMatchTypeOf<Pick<Change<'auditor'>, 'role' | 'job'>>();
+  expectTypeOf<Invocation<'implementer'>['brief']['job']>().toEqualTypeOf<'serial' | 'leaf' | 'recover-trailer'>();
+  expectTypeOf<Parameters<typeof agentContext<'auditor'>>[1]>().toEqualTypeOf<AgentJobFor<'auditor'> | undefined>();
+  expectTypeOf<'auditor.serial'>().not.toMatchTypeOf<QualifiedAgentJob>();
+  expectTypeOf<'implementer.serial'>().toMatchTypeOf<QualifiedAgentJob>();
 });
 
 it('enforces job role, stage, ownership and capabilities without widening role grants', () => {
@@ -100,6 +117,16 @@ it('keeps implementer recovery read-only and distinct without changing its durab
   expect(explicit).toMatchObject({ job: 'recover-trailer', jobId: 'implementer.recover-trailer', readOnly: true });
   expect(explicit.prefix).toContain('Correct only the response trailer');
   expect(() => materialize(spec, [], { ...work, job: 'recover-trailer', capabilities: ['shell'] })).toThrow(/Unauthorized/);
+});
+
+it('rejects API evolution in read-only implementer trailer recovery', () => {
+  const recovery = { digest: 'edited', edits: [] };
+  const failed = { status: 'failed', summary: 'corrected', apiChangeRequest: { unit: 'core', reason: 'invented export' } };
+  expect(materialize(spec, [], work).parse(failed)).toMatchObject(failed);
+  expect(() => materialize(spec, [], work, recovery).parse(failed)).toThrow(/apiChangeRequest/);
+  const explicit = materialize(spec, [], { ...work, job: 'recover-trailer' });
+  expect(() => explicit.parse(failed)).toThrow(/apiChangeRequest/);
+  expect(explicit.parse({ status: 'failed', summary: 'corrected' })).toMatchObject({ status: 'failed', summary: 'corrected' });
 });
 
 it('preserves generic auditor and resolver correction without borrowing another role', () => {

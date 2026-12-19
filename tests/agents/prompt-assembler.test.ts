@@ -149,3 +149,23 @@ it('content-addresses stable rendered segments and explicitly invalidates the co
   expect(refreshed.segments.role).toEqual(first.segments.role);
   expect(refreshed.segments.role).not.toBe(first.segments.role);
 });
+
+it('preserves nested parity instructions in the attempt segment without moving stable task facts', () => {
+  const parity = (sourceParity: Record<string, string>) => request({
+    role: 'auditor', job: 'discovery', stage: 5, contextScope: { kind: 'workspace' },
+    instructions: canonical({ shard: 'workspace', sourceParity, contracts: [{ id: 'math' }] }),
+    obligations: [], scope: ['lib/a.ts'],
+  });
+  const first = assemblePrompt(parity({ obligation: 'lib/a.ts' }));
+  const next = assemblePrompt(parity({ obligation: 'lib/b.ts' }));
+  expect(JSON.parse(first.suffix)).not.toHaveProperty('sourceParity');
+  expect(JSON.parse(first.suffix).instructions).toBe(canonical({
+    shard: 'workspace', sourceParity: { obligation: 'lib/a.ts' }, contracts: [{ id: 'math' }],
+  }));
+  expect(first.segments.task).toEqual(next.segments.task);
+  expect(first.segments.attempt).not.toEqual(next.segments.attempt);
+  const empty = assemblePrompt(parity({}));
+  expect(JSON.parse(JSON.parse(empty.suffix).instructions)).toEqual({
+    shard: 'workspace', sourceParity: {}, contracts: [{ id: 'math' }],
+  });
+});

@@ -75,7 +75,7 @@ export class Inspector {
     this.subject = subject;
     this.root.hidden = !subject;
     if (!subject) return;
-    const print = [subject.id, subject.state, subject.outcome, subject.retries, subject.usage.cost.total, subject.usage.calls,
+    const print = [ctx.run.id, ctx.run.revision, subject.id, subject.state, subject.outcome, subject.retries, subject.usage.cost.total, subject.usage.calls,
       subject.ended, subject.attempts.map(id => `${id}:${ctx.attempts.get(id)?.outcome}:${ctx.attempts.get(id)?.ended}`).join(',')].join('|');
     if (print === this.fingerprint) return;
     this.fingerprint = print;

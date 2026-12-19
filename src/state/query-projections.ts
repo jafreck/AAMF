@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { proposal } from '../contracts.ts';
 import { sessionLiveness } from '../policy/observations.ts';
-import { usage, type Usage } from '../policy/usage.ts';
+import { usage, type Usage, type UsageCall } from '../policy/usage.ts';
 import type { AttemptDetailRows, InvocationDetailRow, LedgerFacts, SettlementRecord } from './read-facts.ts';
 import { maxAttemptDetailRows } from './read-facts.ts';
 
@@ -100,8 +100,35 @@ export type InvocationDetail = LedgerFacts['invocations'][number] & {
 const failureOutcomes = new Set(['failed', 'no-edit', 'error', 'blocked']);
 const model = z.string().nullable();
 
-function by<T>(calls: LedgerFacts['invocations'], field: 'session' | 'role' | 'model' | 'observedModel', key: (value: string | null) => T) {
+function by<T>(calls: LedgerFacts['invocations'], field: 'session' | 'role' | 'model', key: (value: string | null) => T) {
   return [...Map.groupBy(calls, call => key(call[field]))].map(([key, rows]) => ({ key, ...usage(rows) }));
+}
+
+function byObservedModel(calls: LedgerFacts['invocations']): Attribution<string>[] {
+  const models = new Map<string, UsageCall[]>();
+  for (const call of calls) {
+    const add = (key: string, row: UsageCall) => {
+      const values = models.get(key) ?? [];
+      values.push(row);
+      models.set(key, values);
+    };
+    const keys = Object.keys(call.byModel ?? {});
+    const named = keys.filter(key => key !== 'unknown');
+    if (call.byModel && named.length) {
+      for (const [key, row] of Object.entries(call.byModel)) {
+        if (key === 'unknown') continue;
+        const estimated = call.coverage === 'estimated';
+        const primary = (value: number | undefined) => estimated || (value === 0 && (call.coverage === 'partial' || call.coverage === 'unknown'))
+          ? null : value ?? null;
+        add(key, { input: primary(row.input), output: primary(row.output),
+          cacheRead: estimated ? null : row.cacheRead ?? null, cacheWrite: estimated ? null : row.cacheWrite ?? null,
+          cost: keys.length === 1 ? call.cost : null });
+      }
+    } else if (call.observedModel !== null) {
+      add(call.observedModel, call);
+    }
+  }
+  return [...models].map(([key, rows]) => ({ key, ...usage(rows) }));
 }
 
 function graph(facts: LedgerFacts, active?: z.infer<typeof proposal>): PlanGraph | null {
@@ -270,7 +297,7 @@ export function costSummary(facts: LedgerFacts, projected: DashboardFacts): Cost
   }
   return { marker: projected.marker, usage: projected.usage, ...projected.usage, coverage,
     bySession: projected.bySession, byRole: projected.byRole, byModel: projected.byModel,
-    byObservedModel: by(facts.invocations.filter(call => call.observedModel !== null), 'observedModel', key => z.string().parse(key)) };
+    byObservedModel: byObservedModel(facts.invocations) };
 }
 
 const maxText = 32 * 1024;
@@ -337,16 +364,25 @@ const cursorSchema = z.object({ runId: z.string(), revision: z.int().nonnegative
   scope: z.string(), ordering: z.string().min(1), offset: z.int().nonnegative().optional() });
 export type RunCursor = z.infer<typeof cursorSchema>;
 
+export class CursorError extends Error {
+  readonly marker: RunMarker;
+
+  constructor(message: string, marker: RunMarker) {
+    super(message);
+    this.marker = marker;
+  }
+}
+
 export function runCursor(marker: RunMarker, view: string, scope = '', ordering = 'id', offset = 0): RunCursor {
   return cursorSchema.parse({ ...marker, view, scope, ordering, offset });
 }
 
 export function validateCursor(cursor: unknown, marker: RunMarker, view: string, scope = '', ordering = 'id'): asserts cursor is RunCursor {
   const parsed = cursorSchema.safeParse(cursor);
-  if (!parsed.success) throw new Error('Invalid cursor');
+  if (!parsed.success) throw new CursorError('Invalid cursor', marker);
   const value = parsed.data;
-  if (value.runId !== marker.runId || value.revision !== marker.revision) throw new Error('Stale cursor: run or revision changed');
-  if (value.view !== view || value.scope !== scope || value.ordering !== ordering) throw new Error('Invalid cursor view, scope or ordering');
+  if (value.runId !== marker.runId || value.revision !== marker.revision) throw new CursorError('Stale cursor: run or revision changed', marker);
+  if (value.view !== view || value.scope !== scope || value.ordering !== ordering) throw new CursorError('Invalid cursor view, scope or ordering', marker);
 }
 
 export function page<T>(marker: RunMarker, view: string, items: T[], cursor?: RunCursor, scope = '', ordering = 'id'): RunPage<T> {

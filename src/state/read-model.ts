@@ -6,13 +6,13 @@ import { costSummary, operationalFailures, operationalObligations, operationalOv
   page, projectAttemptDetails, projectFacts, projectInvocation, safePoints, type AttemptDetail, type CostSummary, type DashboardFacts,
   type InvocationDetail, type OperationalFailure, type OperationalObligation, type OperationalOverview, type OperationalTask,
   type OperationalUnit, type ReportFacts, type RunCursor, type RunMarker, type RunPage, type SafePoint } from './query-projections.ts';
-import { open, reopen, snapshot, validate } from './schema.ts';
+import { open, reopen, snapshot, validateIntegrity, validateSchema } from './schema.ts';
 import * as sql from './sql.generated.ts';
 
 export { maxAttemptDetailRows } from './read-facts.ts';
 export type { AdmissionRecord, AttemptDetailRows, AttemptRecord, DecisionRecord, FailureRecord, LedgerFacts, LimitRecord,
   MeteredRecord, PackageRecord, ReviewRecord, RoundRecord, SettlementRecord, ShardRecord } from './read-facts.ts';
-export { runCursor, usage, validateCursor } from './query-projections.ts';
+export { CursorError, runCursor, usage, validateCursor } from './query-projections.ts';
 export type { Assurance, AttemptDetail, Attribution, ConvergenceSummary, CostCoverage, CostSummary, DashboardFacts,
   InvocationDetail, OperationalFailure, OperationalObligation, OperationalOverview, OperationalTask, OperationalUnit,
   PlanGraph, ReportFacts, RunCursor, RunMarker, RunPage, SafePoint, Sum, Usage, UsageCall } from './query-projections.ts';
@@ -188,8 +188,13 @@ function openAvailable(file: string) {
   catch (error) {
     const status = runAvailability(file);
     if (status === 'ready') throw error;
-    throw new Error(`Run state ${status}`, { cause: error });
+    throw unavailable(status, error);
   }
+}
+
+function unavailable(status: RunAvailability, error: unknown) {
+  const detail = (status === 'unreadable' || status === 'unsupported') && error instanceof Error ? `: ${error.message}` : '';
+  return new Error(`Run state ${status}${detail}`, { cause: error });
 }
 
 function requireRun(db: DatabaseSync) {
@@ -220,15 +225,16 @@ export function openRunReader(file: string): RunReader {
         const status = runAvailability(file);
         if (status === 'absent' || status === 'uninitialized') return null;
         if (status === 'ready') throw error;
-        throw new Error(`Run state ${status}`, { cause: error });
+        throw unavailable(status, error);
       }
       let close: (() => void) | undefined;
       try {
         return snapshot(db, () => {
+          validateSchema(db);
           const marker = markerReference(previous);
           if (db.prepare(sql.READ_UNCHANGED).get(marker.runId, marker.revision)) return null;
           if (!db.prepare(sql.READ_RUN).get()) return null;
-          validate(db);
+          validateIntegrity(db);
           const loaded = fileQueries(file, db);
           close = loaded.close;
           return loaded.value;
@@ -283,9 +289,10 @@ export function readChangedLedgerFacts(file: string, previous: RunReference): Le
   const db = reopen(file);
   try {
     return snapshot(db, () => {
+      validateSchema(db);
       const marker = markerReference(previous);
       if (db.prepare(sql.READ_UNCHANGED).get(marker.runId, marker.revision)) return null;
-      validate(db);
+      validateIntegrity(db);
       return readFacts(db);
     });
   } finally {

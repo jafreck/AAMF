@@ -1,4 +1,4 @@
-import { openRunReader, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
+import { CursorError, openRunReader, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { observationsEvidence, type EvidenceLocator, type EvidenceOptions, type EvidenceReader, type EvidenceResult } from './evidence.ts';
 import { offline } from './export.ts';
@@ -85,13 +85,17 @@ export class RunObservations {
     return this.reader.snapshot(queries => queries.dashboard.convergence(cursor));
   }
 
-  inspector(ids: readonly number[]): EvidenceResult<AttemptDetail[]> {
+  inspector(ids: readonly number[], cursor?: unknown): EvidenceResult<AttemptDetail[]> & { marker?: RunMarker } {
     if (!ids.length) return { state: 'not-included', value: [] };
     if (ids.length > maxAttempts || ids.some(id => !Number.isSafeInteger(id) || id < 1)) throw new Error('Invalid attempt selection');
     try {
-      const value = this.reader.snapshot(queries => queries.dashboard.inspector(ids));
-      return { state: value.length ? 'available' : 'absent', value };
+      return this.reader.snapshot(queries => {
+        if (cursor !== undefined) validateCursor(cursor, queries.marker, 'inspector', ids.join(','), 'id');
+        const value = queries.dashboard.inspector(ids);
+        return { state: value.length ? 'available' : 'absent', value, marker: queries.marker };
+      });
     } catch (error) {
+      if (error instanceof CursorError) throw error;
       const availability = this.reader.availability();
       return { state: availability === 'absent' ? 'absent' : availability === 'uninitialized' ? 'unavailable' : 'unreadable',
         reason: error instanceof Error ? error.message : String(error) };

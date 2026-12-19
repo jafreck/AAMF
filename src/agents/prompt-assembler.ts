@@ -127,10 +127,11 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   const unit = Array.isArray(facts?.contracts) && facts.contracts.length > 0 || Array.isArray(facts?.units) && facts.units.length > 0;
   const scopedUnit = assignment.contextScope ? assignment.contextScope.kind === 'unit'
     : assignment.job && ['serial', 'leaf', 'spine', 'integration', 'api', 'publish'].includes(assignment.job);
-  const unitFacts: Record<string, unknown> | undefined = unit && scopedUnit ? {
+  const hasParity = facts?.sourceParity !== undefined;
+  const unitFacts: Record<string, unknown> | undefined = unit && scopedUnit && !hasParity ? {
     contracts: facts?.contracts, units: facts?.units,
   } : undefined;
-  const parity = facts?.sourceParity && Object.keys(facts.sourceParity).length ? facts.sourceParity : undefined;
+  const parity = hasParity ? facts?.sourceParity : undefined;
   const parityIds = new Set(Object.keys(parity ?? {}));
   const targetObligations = dynamic.obligations.some(id => parityIds.has(id));
   const task: Record<string, unknown> = {};
@@ -138,9 +139,12 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   for (const [key, value] of Object.entries({ ...dynamic, recoverySubject: recovery })) {
     if (value === undefined) continue;
     if (key === 'instructions' && facts) {
+      if (hasParity) {
+        volatile.instructions = value;
+        continue;
+      }
       const remaining = { ...facts };
-      const { sourceParity, shard } = facts;
-      delete remaining.sourceParity;
+      const { shard } = facts;
       delete remaining.shard;
       if (assignment.contextScope?.kind === 'unit' && facts.workspace !== undefined) delete remaining.workspace;
       if (unitFacts) {
@@ -149,9 +153,7 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
       }
       const taskInstructions = Object.keys(remaining).length ? canonical(remaining) : '';
       task.instructions = taskInstructions;
-      if (sourceParity && Object.keys(sourceParity).length) volatile.sourceParity = sourceParity;
-      if (shard !== undefined && parity) volatile.shard = shard;
-      else if (shard !== undefined) {
+      if (shard !== undefined) {
         task.instructions = canonical({ ...remaining, shard });
       }
       continue;
@@ -213,15 +215,15 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, re
   const taskFiles: Record<string, unknown> = {};
   const volatileFiles: Record<string, unknown> = {};
   for (const field of ['evidence', 'context', 'instructions'] as const) {
-    const fields = field === 'evidence' ? volatile : task;
+    const fields = Object.hasOwn(volatile, field) ? volatile : task;
     const content = field === 'instructions' ? assignment.instructions : fields[field];
     if (typeof content !== 'string' || !content || Buffer.byteLength(content) < 1024) continue;
     const locator = attachment(pending, field, content);
     attached.set(field, locator);
     const summary = field === 'context' ? contextSummary(content) : undefined;
     fields[field] = summary && Buffer.byteLength(summary) < hostSegment / 2 ? summary : `Read inputFiles.${field}`;
-    (field === 'evidence' ? volatileFiles : taskFiles)[field] = locator;
-    if (field === 'evidence') volatile.inputFiles = volatileFiles;
+    (fields === volatile ? volatileFiles : taskFiles)[field] = locator;
+    if (fields === volatile) volatile.inputFiles = volatileFiles;
     else task.inputFiles = taskFiles;
     const candidate = assignmentText(task, volatile, parts.unit);
     if (Buffer.byteLength(candidate.suffix) <= limit) {

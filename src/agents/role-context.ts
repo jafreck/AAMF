@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { citation, id, path, proposal, reportedIssue, result, testIdentity,
-  type AgentCapability, type AgentJobId, type Assignment, type ContextScope, type Role, type RoleInputs,
+  type AgentCapability, type AgentJobFor, type AgentJobId, type Assignment, type ContextScope, type Role, type RoleInputs,
   type WorkspacePermission } from '../contracts.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
@@ -34,7 +34,7 @@ type WorkspaceFor<R extends Role> = R extends 'architect' ? { kind: 'read-only';
 type ToolsFor<R extends Role> = R extends 'architect' | 'auditor' ? 'read'
   : R extends 'integrator' | 'doc-writer' ? 'read' | 'edit' : Tools;
 
-export interface JobDefinition<R extends Role, J extends AgentJobId, O extends z.ZodType = z.ZodType,
+export interface JobDefinition<R extends Role, J extends AgentJobFor<R>, O extends z.ZodType = z.ZodType,
   W extends WorkspacePermission = WorkspacePermission, T extends Tools = Tools, P extends ProfileId | undefined = ProfileId | undefined> {
   role: R;
   id: J;
@@ -70,7 +70,6 @@ const e2e = z.discriminatedUnion('status', [pass, failed.extend({
   findings: z.array(reportedIssue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
 })]);
 const implement = z.discriminatedUnion('status', [pass, failed.extend({ apiChangeRequest: result.shape.apiChangeRequest })]);
-const recovery = z.discriminatedUnion('status', [pass, failed.extend({ apiChangeRequest: result.shape.apiChangeRequest })]);
 const repair = z.discriminatedUnion('status', [pass, failed.extend({ scopeRequests: result.shape.scopeRequests })]);
 
 const read = ['read'] as const satisfies readonly AgentCapability[];
@@ -96,7 +95,7 @@ function contextFor(role: Role, tools: Tools, context: JobContext = {}): RoleCon
   return { ...ROLE_REGISTRY[role].context, tools, ...context };
 }
 
-function defineJob<R extends Role, J extends AgentJobId, O extends z.ZodType, W extends WorkspaceFor<R>,
+function defineJob<R extends Role, J extends AgentJobFor<R>, O extends z.ZodType, W extends WorkspaceFor<R>,
   T extends ToolsFor<R>, P extends ProfileId | undefined = undefined>(
   role: R, id: J, tools: T, stages: readonly number[], workspace: W, output: O,
   context: JobContext = {}, profile?: P, allowWorkspaceRoot?: boolean, tier?: Tier,
@@ -113,8 +112,9 @@ function defineJob<R extends Role, J extends AgentJobId, O extends z.ZodType, W 
 }
 
 function defineRole<R extends Role, O extends z.ZodType, W extends WorkspaceFor<R>,
-  J extends Partial<{ [K in AgentJobId]: JobDefinition<R, K> }>>(
-  role: R, duties: string, context: RoleContext, workspace: W, output: O, jobs: J,
+  J extends { [K in AgentJobFor<R>]: JobDefinition<R, K> }>(
+  role: R, duties: string, context: RoleContext, workspace: W, output: O,
+  jobs: J & Record<Exclude<keyof J, AgentJobFor<R>>, never>,
 ) {
   return { role, duties, context, workspace, output, jobs, capabilities: capabilitiesFor(context.tools) };
 }
@@ -150,9 +150,9 @@ is essential, stop without edits and return failed with apiChangeRequest identif
     leaf: defineJob('implementer', 'leaf', 'shell', [3], owned, implement, {
       instruction: 'Work in isolation; preserve shared manifests, lockfiles and barrel files.',
     }),
-    'recover-trailer': defineJob('implementer', 'recover-trailer', 'read', [3], target, recovery, {
+    'recover-trailer': defineJob('implementer', 'recover-trailer', 'read', [3], target, edit, {
       criteria: 'Correct only the response trailer. Preserve the frozen subject and the original edits; do not make new edits.',
-      instruction: 'Correct only the response trailer on the frozen subject. Preserve the original edits; do not make new edits or request scope.',
+      instruction: 'Correct only the response trailer on the frozen subject. Preserve the original edits; do not make new edits or request scope or API evolution.',
     }),
   }),
   integrator: defineRole('integrator', `Compose the completed work into a coherent unit. Connect the public API and shared spine.
@@ -237,8 +237,8 @@ Do not claim waived checks, missing tests or unconfigured usage as verified.`,
 };
 
 type RegistryJobs = { [R in Role]: keyof (typeof ROLE_REGISTRY)[R]['jobs'] }[Role];
-type Complete<T extends never> = T;
-export type RegistryCoverage = Complete<Exclude<AgentJobId, RegistryJobs>>;
+type Complete<T extends readonly never[]> = T;
+export type RegistryCoverage = Complete<[Exclude<AgentJobId, RegistryJobs>, Exclude<RegistryJobs, AgentJobId>]>[number];
 export type RegisteredJob = RegistryJobs;
 type Entries = { [R in Role]: (typeof ROLE_REGISTRY)[R]['jobs'][keyof (typeof ROLE_REGISTRY)[R]['jobs']] }[Role];
 type Entry<J extends RegisteredJob> = Extract<Entries, { id: J }>;
@@ -257,7 +257,7 @@ export function registeredJob(job: AgentJobId): JobDefinition<Role, AgentJobId> 
   return match;
 }
 
-export function agentContext(role: Role, job?: AgentJobId, recovery = false): RoleContext {
+export function agentContext<R extends Role>(role: R, job?: AgentJobFor<R>, recovery = false): RoleContext {
   const selected = job && registeredJob(job);
   if (selected && selected.role !== role) throw new Error(`Agent job ${job} belongs to ${selected.role}, not ${role}`);
   if (recovery && role === 'implementer') return contextFor(role, 'read', registeredJob('recover-trailer').context);

@@ -9,8 +9,8 @@ import { responseSchema, validateClaims } from './protocol.ts';
 import { agentContext, effectiveCapabilities, jobContext, registeredJob, ROLE_REGISTRY, type Recovery } from './role-context.ts';
 
 export { ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools, type JobWorkspace,
-  type JobContextRequest, type Recovery, type RegisteredJob } from './role-context.ts';
-export type { AgentJobId } from '../contracts.ts';
+  type JobContextRequest, type Recovery, type RegisteredJob, type RegistryCoverage } from './role-context.ts';
+export type { AgentJobFor, AgentJobId, AgentJobRole, QualifiedAgentJob, StageInput } from '../contracts.ts';
 export { sha256 };
 
 const assignmentSchema = z.strictObject({
@@ -91,6 +91,7 @@ export function materialize(spec: Spec, hints: readonly string[], assignment: As
   const schema = responseSchema(work, recovery !== undefined);
   const { job } = work;
   const effectiveJob = jobFor(work, recovery);
+  const promptSchema = recovery && work.role === 'implementer' && job !== 'recover-trailer' ? responseSchema(work) : schema;
   const selected = effectiveJob && registeredJob(effectiveJob);
   const baseContext = jobContext(work) ?? agentContext(work.role);
   const selectedContext = recovery ? agentContext(work.role, job, true) : baseContext;
@@ -106,7 +107,7 @@ export function materialize(spec: Spec, hints: readonly string[], assignment: As
   const request = {
     role: work.role, job: effectiveJob, assignment: work, recovery, context, system, readInputs,
     project: canonical(projectConstraints(spec, hints)), architecture: work.architecture,
-    schema: canonical(z.toJSONSchema(schema, { io: 'input', reused: 'ref' })),
+    schema: canonical(z.toJSONSchema(promptSchema, { io: 'input', reused: 'ref' })),
   };
   const assembled = assembler ? assembler.assemble(request) : assemblePrompt(request);
   const { rolePrompt, suffix, prefix, segments, selected: sections, omitted, locators, files } = assembled;

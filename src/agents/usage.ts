@@ -1,13 +1,11 @@
-import type { AgentResult } from '@cadre-dev/framework/runtime';
-import type { Usage } from '../contracts.ts';
+import type { AgentResult, TokenUsageDetail } from '@cadre-dev/framework/runtime';
+import type { Usage, UsageCoverage } from '../contracts.ts';
 import type { Spec } from '../spec.ts';
 
 export interface Receipt extends Usage {
-  coverage: 'unknown' | 'complete' | 'partial' | 'estimated';
-  observedModel?: string;
+  coverage: UsageCoverage;
   simulated?: boolean;
   pricing?: Spec['agents']['costOverrides'];
-  costSource?: 'provider' | 'estimated' | 'simulated';
   durationMs?: number;
   queueMs?: number;
 }
@@ -28,16 +26,25 @@ function unpriced(tokens: { cachedInput?: number; cacheWriteInput?: number }, mo
     (tokens.cacheWriteInput === undefined && (price.cacheWrite ?? price.input) !== price.input);
 }
 
+function modelUsage(rows: NonNullable<TokenUsageDetail['byModel']>): NonNullable<Receipt['byModel']> {
+  return Object.fromEntries(Object.entries(rows).map(([model, row]) => [model, {
+    input: row.input, output: row.output,
+    ...(row.cachedInput !== undefined && { cacheRead: row.cachedInput }),
+    ...(row.cacheWriteInput !== undefined && { cacheWrite: row.cacheWriteInput }),
+  }]));
+}
+
 export function measured(response: AgentResult, overrides: Spec['agents']['costOverrides']): Receipt {
   const usage: Receipt = { durationMs: response.duration, queueMs: response.queueDelayMs ?? 0, coverage: 'unknown' };
   const tokens = response.tokenUsage;
   if (response.observedModel) usage.observedModel = response.observedModel;
   else if (tokens && typeof tokens === 'object' && tokens.byModel) {
     const models = Object.keys(tokens.byModel).filter(m => m !== 'unknown');
-    if (models.length) usage.observedModel = models.join(',');
+    if (models.length === 1) usage.observedModel = models[0];
   }
   if (tokens && typeof tokens === 'object') {
     usage.coverage = tokens.status ?? 'partial';
+    if (tokens.byModel) usage.byModel = modelUsage(tokens.byModel);
     // Cadre normalizes absent primary counters to zero on partial receipts.
     if (usage.coverage !== 'estimated') {
       if (tokens.status === 'complete' || tokens.input > 0) usage.input = tokens.input;

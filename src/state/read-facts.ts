@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { modelUsage } from './invocation.ts';
 import * as sql from './sql.generated.ts';
 
 export const maxAttemptDetailRows = 200;
@@ -26,7 +27,8 @@ const assignment = z.object({ id: number, attempt: number, role: text, target: t
 const metered = z.object({ attempt: number, input: nullable(number), output: nullable(number), cacheRead: nullable(number),
   cacheWrite: nullable(number), cost: nullable(number) });
 const invocation = metered.extend({ id: text, session: text, role: text, model: text, started: number, ended: nullable(number),
-  hasError: flag, assignment: number, coverage: nullable(text), costSource: nullable(text), observedModel: nullable(text) });
+  hasError: flag, assignment: number, coverage: nullable(text), costSource: nullable(text), observedModel: nullable(text),
+  byModel: nullable(z.string().transform(value => JSON.parse(value)).pipe(z.record(text, modelUsage))) });
 const verification = z.object({ id: number, attempt: number, kind: text, subject: text, actual: text, started: number,
   ended: nullable(number), audit: nullable(number) });
 const gate = z.object({ attempt: number, verification: number, name: text, passed: flag, durationMs: number });

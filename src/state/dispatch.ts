@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { result, type Accounting, type Assignment } from '../contracts.ts';
+import { result, usageCoverage, type Accounting, type Assignment } from '../contracts.ts';
 import { assignmentBinding } from './assignment.ts';
-import { encodeInvocationMetadata } from './invocation.ts';
+import { encodeInvocationMetadata, modelUsage } from './invocation.ts';
 import { integer } from './schema.ts';
 import { write, type Writer } from './transaction.ts';
 import { storeApiRequest } from './unit-schema.ts';
@@ -14,7 +14,8 @@ const rate = z.number().nonnegative().optional();
 const meter = z.object({
   input: count, output: count, cacheRead: count, cacheWrite: count, cost: rate, durationMs: rate, queueMs: rate,
   observedModel: z.string().optional(), simulated: z.boolean().optional(), costSource: z.string().optional(),
-  coverage: z.enum(['unknown', 'complete', 'partial', 'estimated']).optional(),
+  coverage: usageCoverage.optional(),
+  byModel: z.record(z.string(), modelUsage).optional(),
   pricing: z.record(z.string(), z.object({ input: rate, output: rate, cacheRead: rate, cacheWrite: rate })).optional(),
 });
 

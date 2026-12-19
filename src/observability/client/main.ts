@@ -286,7 +286,7 @@ function start() {
 
   function update() {
     ctx = context(run, live);
-    details.bind(run.id);
+    details.bind({ runId: run.id, revision: run.revision });
     if (state.selected && !kind(state.selected)) state.selected = null;
     header();
     chipBar();

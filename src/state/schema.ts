@@ -38,7 +38,7 @@ function signature(db: DatabaseSync) {
   return hash(db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all());
 }
 
-export function validate(db: DatabaseSync) {
+export function validateSchema(db: DatabaseSync) {
   const reference = new DatabaseSync(':memory:');
   try {
     reference.exec(layout);
@@ -46,12 +46,20 @@ export function validate(db: DatabaseSync) {
     if (actual !== version || signature(db) !== signature(reference)) {
       throw new Error('Incompatible run.db; use the original AAMF version or a fresh state directory');
     }
-    if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) {
-      throw new Error('Corrupt run.db; restore a known good backup');
-    }
   } finally {
     reference.close();
   }
+}
+
+export function validateIntegrity(db: DatabaseSync) {
+  if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) {
+    throw new Error('Corrupt run.db; restore a known good backup');
+  }
+}
+
+export function validate(db: DatabaseSync) {
+  validateSchema(db);
+  validateIntegrity(db);
 }
 
 export function open(file: string, readOnly = false): DatabaseSync {
