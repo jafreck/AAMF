@@ -1,5 +1,7 @@
 import type { Assignment, Issue, Plan, RoleInputs, Task, Unit } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
+import { finalizationFacts, type FinalizationEvidence } from '../policy/finalization.ts';
+import type { Spec } from '../spec.ts';
 
 export interface Brief {
   readonly design?: Plan;
@@ -8,6 +10,7 @@ export interface Brief {
   readonly evidence?: Partial<Record<NonNullable<RoleInputs['evidence']>, string>>;
   readonly priority?: number;
   readonly selection?: Selection;
+  readonly finalization?: FinalizationEvidence;
 }
 
 interface Selection {
@@ -58,8 +61,8 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
   };
 }
 
-export function selectBrief(source: RoleInputs['source'], { design: plan, selection, instructions }: Brief,
-  target: { scope: readonly string[]; findings: readonly Issue[] }, entryPoints: readonly string[]) {
+export function selectBrief(source: RoleInputs['source'], { design: plan, selection, instructions, finalization }: Brief,
+  target: { scope: readonly string[]; findings: readonly Issue[] }, spec: Spec) {
   if (source === 'overview') return { instructions: instructions ?? '', sources: [], obligations: [], ranges: undefined, architecture: undefined };
   if (!plan) throw new Error('Missing context plan');
   if (source === 'assigned') return mappedBrief(plan, selection);
@@ -67,11 +70,6 @@ export function selectBrief(source: RoleInputs['source'], { design: plan, select
     return mappedBrief(plan, { paths: target.scope, affected: target.findings.flatMap(finding => finding.obligations) });
   }
   const tasks = plan.units.flatMap(unit => unit.tasks.filter(task =>
-    unit.publicBoundary || unit.externalContract || task.obligations.length || task.sources.some(s => entryPoints.includes(s))));
-  return mappedBrief(plan, {
-    tasks,
-    details: source === 'test-owners'
-      ? { owners: tasks.filter(task => task.obligations.length).map(({ obligations, paths }) => ({ obligations, paths })) }
-      : { tests: plan.finalization.tests },
-  });
+    unit.publicBoundary || unit.externalContract || task.obligations.length || task.sources.some(s => spec.source.entryPoints.includes(s))));
+  return mappedBrief(plan, { tasks, details: finalizationFacts(source, spec, plan, tasks, finalization) });
 }

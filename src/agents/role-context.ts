@@ -48,7 +48,9 @@ const contexts: Record<Role, RoleContext> = {
   },
   'e2e-tester': {
     source: 'test-owners', tools: 'shell',
-    criteria: `Edit only assigned tests. Use unique test names per file. Each defect needs a failing assertion.
+    criteria: `Edit only the exact tests in scope. Use workspace commands and the configured entry points and assets.
+Oracle scenarios describe independent verification, not files or commands available in the checkout.
+Use unique test names per file. Each defect needs a failing assertion.
 Assert production crashes: unasserted crashes, hook and load failures cannot be attributed.
 For defects return failed, outputFiles and one finding per failing assertion with test:{path,name},
 affected obligation ids and task-owned production paths. Match runner results. Tests are pinned during repair.
@@ -56,7 +58,9 @@ For incomplete runs return failed without findings.`,
   },
   'doc-writer': {
     source: 'verified-examples', tools: 'edit',
-    criteria: 'Edit only the exact documentation files. Match mapped behavior, public contracts and tested examples.',
+    criteria: `Edit only the exact documentation files in scope. Use workspace commands and public contracts.
+Read the listed tests for examples. Workspace checks are suite evidence, not proof of individual examples.
+Do not claim waived checks, missing tests or unconfigured usage as verified.`,
   },
 };
 
