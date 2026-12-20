@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Attribution, Environment, Verification } from '../contracts.ts';
@@ -54,7 +54,6 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     const scratch = join(root, 'scratch');
     for (const dir of [cwd, oracle, scratch]) await mkdir(dir);
     const oracleAssets = spec.oracle?.assetsPath;
-    const oraclePolicyConfig = spec.oracle?.policyConfigPath;
     const oracleNetworkDir = spec.oracle?.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
     const oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
     if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
@@ -102,16 +101,14 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
           command, cwd, shell: true, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
           writableRoots: [scratch, ...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
             ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
-          readableRoots: [env.sourceRoot, oracle, root,
-            ...(oracleAssets ? [oracleAssets] : []),
-            ...(oraclePolicyConfig ? [dirname(oraclePolicyConfig)] : [])],
+          readableRoots: [env.sourceRoot, oracle, root, ...(oracleAssets ? [oracleAssets] : [])],
           timeoutMs: (options.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           loopbackListeners: options.oracle ? spec.oracle?.loopbackListeners : undefined,
           env: {
             CI: '1', AAMF_SOURCE_PATH: env.sourceRoot, AAMF_TARGET_PATH: cwd,
             AAMF_ORACLE_DIR: oracle, AAMF_TEST_REPORT_DIR: options.reports,
-            AAMF_ORACLE_ASSETS: oracleAssets, AAMF_ORACLE_POLICY_CONFIG: oraclePolicyConfig,
+            AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...cacheEnvironment(pack, scratch),
             PATH: `${join(cwd, 'node_modules', '.bin')}:${process.env.PATH}`,

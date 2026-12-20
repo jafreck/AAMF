@@ -77,7 +77,7 @@ it.each(ids)('rejects invalid %s overrides', id => {
   spec.source.languages = [];
   if (!language(spec, id).scip) expect(() => checkCapabilities(spec)).toThrow(/SCIP/);
   else if (!language(spec, id).commands.testRunner) expect(() => checkCapabilities(spec)).toThrow(/testRunner/);
-  else if (capabilities(language(spec, id)).policy === 'external') expect(() => checkCapabilities(spec)).toThrow(/sourcePolicyCommand/);
+  else if (!capabilities(language(spec, id)).sourceChecks.length) expect(() => checkCapabilities(spec)).toThrow(/source-checks support/);
   else expect(() => checkCapabilities(spec)).not.toThrow();
 });
 
@@ -90,7 +90,11 @@ it('selects mixed source languages in order and admits a synthetic target withou
     cacheEnv: { DEMO_CACHE: '.cache' }, cacheSeed: ['.cache/vendor'],
   } });
   spec.source.languages = ['ts', 'python', 'typescript', 'js'];
-  spec.policy.sourcePolicyCommand = 'demo verify';
+  spec.policy.waivers.push(
+    { id: 'stub', scope: 'source-checks-unavailable:stub', approvedBy: 'lead', reason: 'custom language' },
+    { id: 'ffi', scope: 'source-checks-unavailable:ffi', approvedBy: 'lead', reason: 'custom language' },
+    { id: 'lint', scope: 'source-checks-unavailable:lint-suppression', approvedBy: 'lead', reason: 'custom language' },
+  );
   expect(sourcePacks(spec).map(pack => pack.id)).toEqual(['typescript', 'python', 'javascript']);
   checkCapabilities(spec);
   const cwd = await lease();

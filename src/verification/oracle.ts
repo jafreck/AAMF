@@ -43,7 +43,7 @@ export function oracleCommands(spec: Spec, subject: Pick<Verification, 'scope'>)
   const config = spec.oracle;
   if (!config || (subject.scope !== 'workspace' && subject.scope !== 'cold')) return [];
   const commands = [['verify', config.verifyCommand], ['differential', config.differentialCommand],
-    ['policy', config.policyCommand], ['mutation', config.mutationCommand]];
+    ['mutation', config.mutationCommand]];
   return commands.filter((pair): pair is [string, string] => pair[1] !== undefined);
 }
 

@@ -119,7 +119,7 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
         } },
         pipeline: { stateDir: join(root, 'state'), confinement: { enabled: process.platform === 'darwin' } },
         oracle: {
-          captureCommand: 'capture', verifyCommand: 'compare', policyCommand: 'policy',
+          captureCommand: 'capture', verifyCommand: 'compare',
           differentialCommand: 'differential', mutationCommand: 'mutate',
         },
       });

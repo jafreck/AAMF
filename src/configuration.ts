@@ -79,7 +79,7 @@ const policy = z.strictObject({
   ffi: z.enum(['forbid', 'allow-internal', 'allow']).default('forbid'),
   apiCompatibility: z.enum(['idiomatic', 'strict', 'contract-defined']).default('idiomatic'),
   prohibitedDependencies: dependencies, allowedDependencies: dependencies, allowExternalDependencies: z.boolean().default(true),
-  strictDeadCodeLint: z.boolean().default(true), sourcePolicyCommand: text.optional(),
+  strictDeadCodeLint: z.boolean().default(true),
   waivers: z.array(z.strictObject({ id, scope: text, reason: text, approvedBy: text })).default([]),
 }).superRefine((value, ctx) => {
   if (value.prohibitedDependencies.some(name => value.allowedDependencies.includes(name))) {
@@ -148,10 +148,10 @@ export const schema = z.strictObject({
     offlineVerify: z.boolean().default(false), commandTimeoutMs: timeout.default(300_000),
   }).prefault({}),
   oracle: z.strictObject({
-    captureCommand: text, verifyCommand: text, differentialCommand: text.optional(), policyCommand: text.optional(),
+    captureCommand: text, verifyCommand: text, differentialCommand: text.optional(),
     mutationCommand: text.optional(),
     timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
-    assetsPath: path.optional(), policyConfigPath: path.optional(),
+    assetsPath: path.optional(),
     loopbackListeners: z.array(z.strictObject({
       name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
       host: z.literal('127.0.0.1').default('127.0.0.1'),

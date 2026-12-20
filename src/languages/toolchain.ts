@@ -164,7 +164,7 @@ export function toolchain(spec: Spec, commands: Spec['target']['commands']) {
     capture: oracle && identify([oracle.captureCommand]),
     verification: identify([
       ...Object.entries(commands).filter(([key]) => !key.endsWith('Runner')).map(([, value]) => value),
-      spec.policy.sourcePolicyCommand, oracle?.verifyCommand, oracle?.differentialCommand, oracle?.policyCommand,
+      oracle?.verifyCommand, oracle?.differentialCommand,
       oracle?.mutationCommand,
     ]),
   };

@@ -9,7 +9,7 @@ import { GateFailure } from './findings.ts';
 import { graphProvider } from './graph.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
 import { disposable, type Job } from './sandbox.ts';
-import { sourcePolicy } from './source.ts';
+import { sourceChecks } from './source-checks.ts';
 
 export { captureBaseline, validateBaseline } from './oracle.ts';
 
@@ -65,7 +65,7 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     }
     return result.diagnostics;
   });
-  if (scope !== 'scaffold') step('source-policy', (job, waive) => sourcePolicy(spec, subject, job, pack, profile, waive));
+  if (scope !== 'scaffold') step('source-checks', (job, waive) => sourceChecks(spec, subject, job, pack, waive));
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
     if (pack.lockedCommand) value = pack.lockedCommand(value, job.paths);

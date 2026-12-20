@@ -100,7 +100,7 @@ npm install --global @jafreck/aamf
 }
 ```
 
-Language packs provide available target defaults, but they do not guarantee that a particular project builds or has all required verification evidence. Before certification, configure a source-policy analyzer and any required dependency graph provider, or add explicit scoped waivers where permitted. See the [source-policy verification contract](verification.md#source-policy).
+Language packs provide available target defaults and source checks, but they do not guarantee that a particular project builds or has all required verification evidence. Before certification, configure any required dependency graph provider or add explicit scoped waivers where permitted. See the [source-checks verification contract](verification.md#source-checks).
 
 ### CLI Commands
 
