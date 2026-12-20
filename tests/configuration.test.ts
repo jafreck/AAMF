@@ -14,6 +14,9 @@ const config = {
     path: 'source', language: 'typescript', languages: ['typescript', 'javascript'], branch: 'release',
     include: ['lib/**'], exclude: ['**/generated/**'], entryPoints: ['lib/index.ts'],
     buildProfiles: [{ name: 'base', defines: ['CHECKS'], platform: 'darwin', notes: 'Host build' }],
+    indexers: { typescript: {
+      command: 'scip-ts', args: ['index', '--output', '{output}'], cwd: '.', env: { INDEX_MODE: 'strict' },
+    } },
     assets: [{ path: 'terms.txt', targetPath: 'LICENSE', kind: 'text', role: 'deliverable', notes: 'Keep license' }],
   },
   target: {

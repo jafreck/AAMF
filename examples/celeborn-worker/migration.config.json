@@ -3,7 +3,10 @@
   "projectName": "celeborn-worker-rs",
   "source": {
     "path": "./source",
-    "language": ["scala", "java"],
+    "language": [
+      "scala",
+      "java"
+    ],
     "branch": "v0.7.0",
     "include": [
       "worker/src/main/**",
@@ -13,22 +16,70 @@
       "multipart-uploader/multipart-uploader-s3/src/main/**",
       "multipart-uploader/multipart-uploader-oss/src/main/**"
     ],
-    "exclude": [".git", "target"],
+    "exclude": [
+      ".git",
+      "target"
+    ],
     "entryPoints": [
       "worker/src/main/scala/org/apache/celeborn/service/deploy/worker/Worker.scala"
     ],
+    "indexers": {
+      "scala": {
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "set -eu\nscip=\"${SCIP_JAVA:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-java >/dev/null 2>&1; then scip=\"$(command -v scip-java)\"; else scip=\"$HOME/.lore/bin/scip-java\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/aamf-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nSBT_MAVEN_PROFILES=aws \"$scip\" index --build-tool sbt --output \"$tmp/aws.scip\"\nSBT_MAVEN_PROFILES=aliyun \"$scip\" index --build-tool sbt --output \"$tmp/aliyun.scip\"\n\"$scip\" index-semanticdb --output \"$out\" \"$PWD\"",
+          "sh",
+          "{output}"
+        ]
+      },
+      "java": {
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "set -eu\nscip=\"${SCIP_JAVA:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-java >/dev/null 2>&1; then scip=\"$(command -v scip-java)\"; else scip=\"$HOME/.lore/bin/scip-java\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/aamf-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nSBT_MAVEN_PROFILES=aws \"$scip\" index --build-tool sbt --output \"$tmp/aws.scip\"\nSBT_MAVEN_PROFILES=aliyun \"$scip\" index --build-tool sbt --output \"$tmp/aliyun.scip\"\n\"$scip\" index-semanticdb --output \"$out\" \"$PWD\"",
+          "sh",
+          "{output}"
+        ]
+      }
+    },
     "assets": [
-      { "path": "common/src/main/proto/TransportMessages.proto", "role": "schema" },
-      { "path": "openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml", "role": "schema" },
-      { "path": "docs/configuration/worker.md", "role": "reference" },
-      { "path": "conf/celeborn-defaults.conf.template", "role": "reference" },
-      { "path": "conf/metrics.properties.template", "role": "reference" },
-      { "path": "assets/grafana/celeborn-dashboard.json", "role": "reference" },
-      { "path": "assets/grafana/celeborn-jvm-dashboard.json", "role": "reference" },
-      { "path": "worker/src/test/scala/org/apache/celeborn/service/deploy/worker/WorkerSuite.scala", "role": "reference" },
-      { "path": "tests/spark-it/src/test/scala/org/apache/celeborn/tests/spark/CelebornIntegrityCheckSuite.scala", "role": "reference" },
-      { "path": "aamf-oracle/oracle.mjs", "role": "fixture" },
-      { "path": "aamf-oracle/baseline.tar", "role": "fixture" }
+      {
+        "path": "common/src/main/proto/TransportMessages.proto",
+        "role": "schema"
+      },
+      {
+        "path": "openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml",
+        "role": "schema"
+      },
+      {
+        "path": "docs/configuration/worker.md",
+        "role": "reference"
+      },
+      {
+        "path": "conf/celeborn-defaults.conf.template",
+        "role": "reference"
+      },
+      {
+        "path": "conf/metrics.properties.template",
+        "role": "reference"
+      },
+      {
+        "path": "assets/grafana/celeborn-dashboard.json",
+        "role": "reference"
+      },
+      {
+        "path": "assets/grafana/celeborn-jvm-dashboard.json",
+        "role": "reference"
+      },
+      {
+        "path": "worker/src/test/scala/org/apache/celeborn/service/deploy/worker/WorkerSuite.scala",
+        "role": "reference"
+      },
+      {
+        "path": "tests/spark-it/src/test/scala/org/apache/celeborn/tests/spark/CelebornIntegrityCheckSuite.scala",
+        "role": "reference"
+      }
     ]
   },
   "target": {
@@ -54,19 +105,52 @@
     "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence."
   ],
   "requirements": [
-    { "id": "safe-rust", "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings." },
-    { "id": "durability", "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data." },
-    { "id": "performance", "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement." },
-    { "id": "settings-validation", "description": "Reject unknown or unsupported Worker settings at startup." }
+    {
+      "id": "rust-native-architecture",
+      "description": "The Worker's externally observable contract, durability, safety, resource bounds and measured performance targets are the migration requirements. Design a Rust-native Worker rather than translating the JVM implementation's structure: internal JVM mechanisms are not requirements unless they are necessary to satisfy those properties. Keep a JVM-specific mechanism such as GC or off-heap memory management, object or byte-buffer pools, thread-pool layout, or allocation or synchronization patterns that exist only to avoid JVM costs only when its observable effects are required by the external contract or a configured measurable requirement; otherwise choose the simplest safe-Rust design and re-derive optimization choices against Rust's cost model. In the proposal architecture and affected unit contracts, identify consequential source-structure departures and the Rust mechanisms replacing them."
+    },
+    {
+      "id": "safe-rust",
+      "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings."
+    },
+    {
+      "id": "durability",
+      "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data."
+    },
+    {
+      "id": "performance",
+      "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement."
+    },
+    {
+      "id": "settings-validation",
+      "description": "Reject unknown or unsupported Worker settings at startup."
+    }
   ],
   "policy": {
     "ffi": "forbid",
     "apiCompatibility": "contract-defined",
     "prohibitedDependencies": [
-      "jni", "j4rs", "bindgen", "cxx", "cc", "cmake",
-      "rocksdb", "librocksdb-sys", "leveldb", "memmap2", "memmap",
-      "io-uring", "tokio-uring", "glommio", "nix",
-      "hdfs-sys", "libhdfs3-sys", "fs-hdfs3", "openssl", "openssl-sys", "native-tls"
+      "jni",
+      "j4rs",
+      "bindgen",
+      "cxx",
+      "cc",
+      "cmake",
+      "rocksdb",
+      "librocksdb-sys",
+      "leveldb",
+      "memmap2",
+      "memmap",
+      "io-uring",
+      "tokio-uring",
+      "glommio",
+      "nix",
+      "hdfs-sys",
+      "libhdfs3-sys",
+      "fs-hdfs3",
+      "openssl",
+      "openssl-sys",
+      "native-tls"
     ]
   },
   "verification": {
@@ -77,28 +161,114 @@
     "commandTimeoutMs": 1800000
   },
   "oracle": {
-    "captureCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" capture --bundle \"$AAMF_SOURCE_PATH/aamf-oracle/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "verifyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "captureCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" capture --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
     "timeoutMs": 3600000,
     "loopbackListeners": [
-      { "name": "master-rpc", "host": "127.0.0.1" },
-      { "name": "worker-rpc", "host": "127.0.0.1" },
-      { "name": "worker-push", "host": "127.0.0.1" },
-      { "name": "worker-fetch", "host": "127.0.0.1" },
-      { "name": "worker-replicate", "host": "127.0.0.1" },
-      { "name": "worker-http", "host": "127.0.0.1" }
-    ]
+      {
+        "name": "master-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-push",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-fetch",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-replicate",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-http",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-push",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-fetch",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-replicate",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-http",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-push",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-fetch",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-replicate",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-http",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "master1-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "master2-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-internal",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "master-internal-rpc",
+        "host": "127.0.0.1"
+      }
+    ],
+    "assetsPath": "oracle"
   },
   "agents": {
     "runtime": "deepseek",
     "concurrency": 4,
     "tiers": {
-      "fast": { "model": "deepseek-v4.1-flash", "effort": "high" },
-      "balanced": { "model": "deepseek-v4.1-flash", "effort": "high" },
-      "frontier": { "model": "deepseek-v4.1-flash", "effort": "high" }
+      "fast": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "balanced": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "frontier": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      }
     },
     "byRole": {
-      "architect": { "model": "deepseek-v4-pro" }
+      "architect": {
+        "model": "deepseek-v4-pro"
+      }
     }
   },
   "pipeline": {
