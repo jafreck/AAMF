@@ -739,7 +739,18 @@ async function readPolicyConfig(configPath) {
 
 async function policy(options) {
   const target = resolve(optionString(options.target, 'target'));
-  const configPath = resolve(options.config ?? join(process.env.AAMF_ORACLE_ASSETS ?? here, 'migration.config.json'));
+  const configCandidates = [
+    options.config,
+    process.env.AAMF_ORACLE_POLICY_CONFIG,
+    join(here, '..', 'migration.config.json'),
+    join(process.env.AAMF_ORACLE_ASSETS ?? here, 'migration.config.json'),
+    join(here, 'migration.config.json'),
+  ].filter(Boolean);
+  let configPath;
+  for (const candidate of configCandidates) {
+    if (await fileExists(resolve(candidate))) { configPath = resolve(candidate); break; }
+  }
+  if (!configPath) throw new SetupError('Cannot find migration.config.json for policy verification');
   const { prohibited } = await readPolicyConfig(configPath);
   const manifests = await walkFiles(target, path => path.endsWith('/Cargo.toml') || path === join(target, 'Cargo.toml'));
   if (manifests.length === 0) throw new SetupError('No Cargo manifests found in target for policy verification');
@@ -828,7 +839,7 @@ async function policy(options) {
 async function capture(options) {
   const baseline = resolve(optionString(options.baseline, 'baseline'));
   const assets = resolve(options.assets ?? process.env.AAMF_ORACLE_ASSETS ?? here);
-  const bundle = resolve(optionString(options.bundle, 'bundle') ?? join(assets, 'oracle', 'baseline.tar'));
+  const bundle = resolve(options.bundle ?? join(assets, 'baseline.tar'));
   await mkdir(baseline, { recursive: true });
   if (!await fileExists(bundle)) throw new SetupError(`Oracle bundle not found: ${bundle}`);
   const digest = sha256(await readFile(bundle));
