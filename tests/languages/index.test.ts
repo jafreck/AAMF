@@ -32,6 +32,12 @@ async function lease() {
   return cwd;
 }
 const ids = builtins.map(pack => pack.id);
+
+it('does not attach prompt hints to language packs', () => {
+  for (const pack of builtins) expect('hints' in pack).toBe(false);
+  expect(capabilities(language(config('rust'), 'rust'))).not.toHaveProperty('hints');
+});
+
 it('excludes build artifacts through hidden ancestors without matching similarly named sources', () => {
   const pack = language(config('rust'), 'rust');
   expect(isBuildArtifact(pack, 'target/.hidden/new')).toBe(true);

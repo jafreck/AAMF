@@ -1,7 +1,12 @@
 import { expect, it } from 'vitest';
+import { proposal } from '../../src/contracts.ts';
 import { validatePlan } from '../../src/knowledge/index.ts';
 import { validate, type Evidence } from '../../src/knowledge/plan.ts';
 import { config, plan, source } from '../helpers/knowledge.ts';
+
+it('rejects a planner charter because requirements carry the binding intent', () => {
+  expect(proposal.safeParse({ ...plan(), charter: 'Preserve behavior' }).success).toBe(false);
+});
 
 it('rejects production or build paths disguised as finalization assignments before freezing a plan', () => {
   const input = plan();
