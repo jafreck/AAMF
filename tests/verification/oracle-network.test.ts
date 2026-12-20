@@ -41,7 +41,7 @@ it('offers configured network channels only to oracle commands', async () => {
 });
 
 it('exposes configured oracle assets to verification commands', async () => {
-  const { mkdir, writeFile } = await import('node:fs/promises');
+  const { mkdir } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { spec, env } = await fixture();
   const assets = join(env.cwd, '..', 'oracle-assets');
