@@ -118,6 +118,9 @@ export function checkCapabilities(spec: Spec): void {
   for (const runner of [commands.testRunner, commands.unitTestRunner]) {
     if (runner && !reporters.includes(runner)) throw new Error(`Unsupported test runner: ${runner}`);
   }
+  if (spec.policy.apiCompatibility === 'contract-defined' && !commands.unitBoundaryCheck?.trim()) {
+    throw new Error('Contract-defined compatibility requires target.commands.unitBoundaryCheck');
+  }
   if (support.policy === 'external' && !spec.policy.sourcePolicyCommand) {
     const required = ['stub'];
     if (spec.policy.ffi !== 'allow') required.push('ffi');

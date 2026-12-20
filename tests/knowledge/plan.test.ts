@@ -177,6 +177,7 @@ it('requires direct cross-unit edges, a witnessed cycle exception and executable
   input.cycleBreaks[0].obligation = 'compute';
   spec.requirements = [{ id: 'latency', description: 'p95 < 5 ms' }];
   facts.edges.push({ kind: 'call', from: 'b.ts', to: null, name: 'unknown', line: 1 });
+  facts.edges.push({ kind: 'call', from: 'b.ts', to: 'ghost.ts', name: 'ghost', line: 2 });
   const frozen = validate(spec, source, input, facts);
   expect(frozen.units[1].tasks[0].obligations).toEqual(['compute', 'contract-api', 'latency', 'seams-api']);
   expect(frozen.units[0].tasks[0].obligations).toEqual(['latency', 'contract-pkg']);
