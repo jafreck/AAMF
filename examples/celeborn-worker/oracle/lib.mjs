@@ -340,26 +340,39 @@ export function rebuildJavaTransportPayload(content, found, payload) {
   return Buffer.concat([head, length, payload, content.subarray(found.start + found.length)]);
 }
 
-export function rewriteReserveSlotsPayload(payload, baselinePorts, nextPorts) {
-  const portRoles = { 5: 'worker-rpc', 6: 'worker-push', 7: 'worker-fetch', 8: 'worker-replicate' };
+const portRolesByField = { 5: 'rpc', 6: 'push', 7: 'fetch', 8: 'replicate' };
+
+export function rewriteReserveSlotsPayload(payload, portPairs) {
+  const candidateByRole = { rpc: new Map(), push: new Map(), fetch: new Map(), replicate: new Map() };
+  const tuples = new Map();
+  for (const pair of portPairs) {
+    for (const role of ['rpc', 'push', 'fetch', 'replicate']) {
+      candidateByRole[role].set(pair.baseline[role], pair.candidate[role]);
+    }
+    tuples.set(
+      [pair.baseline.rpc, pair.baseline.push, pair.baseline.fetch, pair.baseline.replicate].join(':'),
+      [pair.candidate.rpc, pair.candidate.push, pair.candidate.fetch, pair.candidate.replicate].join(':'));
+  }
   function rewriteValueString(text) {
     const match = /^([^:]+):(\d+):(\d+):(\d+):(\d+)$/.exec(text);
     if (!match) return null;
-    const ports = [match[2], match[3], match[4], match[5]].map(Number);
-    if (ports[0] !== baselinePorts['worker-rpc'] || ports[1] !== baselinePorts['worker-push'] ||
-        ports[2] !== baselinePorts['worker-fetch'] || ports[3] !== baselinePorts['worker-replicate']) return null;
-    return `${match[1]}:${nextPorts['worker-rpc']}:${nextPorts['worker-push']}:${nextPorts['worker-fetch']}:${nextPorts['worker-replicate']}`;
+    const replacement = tuples.get([match[2], match[3], match[4], match[5]].join(':'));
+    if (replacement === undefined) return null;
+    return `${match[1]}:${replacement}`;
   }
   function rewriteTree(buffer) {
     const fields = parseProto(buffer);
     const parts = [];
     let changed = false;
     for (const item of fields) {
-      const role = portRoles[item.field];
-      if (role && item.wire === 0 && item.value === baselinePorts[role]) {
-        parts.push(encodeVarintField(item.field, nextPorts[role]));
-        changed = true;
-        continue;
+      const role = portRolesByField[item.field];
+      if (role && item.wire === 0) {
+        const replacement = candidateByRole[role].get(item.value);
+        if (replacement !== undefined && replacement !== item.value) {
+          parts.push(encodeVarintField(item.field, replacement));
+          changed = true;
+          continue;
+        }
       }
       if (item.wire === 2) {
         const text = item.valueBuffer.toString('utf8');
@@ -389,13 +402,13 @@ export function rewriteReserveSlotsPayload(payload, baselinePorts, nextPorts) {
 }
 
 export function rewriteContentForCandidate(content, options) {
-  const { appId, baselinePorts, candidatePorts, baselineStreamId, candidateStreamId } = options;
+  const { appId, portPairs, baselineStreamId, candidateStreamId } = options;
   if (content.length >= 4 && content.readUInt32BE(0) === 0xaced0005) {
     const type = javaTransportType(content);
     if (type === 28) {
       const found = findJavaTransportPayload(content, appId);
       if (!found) throw new Error('Cannot locate ReserveSlots payload in captured frame');
-      const payload = rewriteReserveSlotsPayload(found.payload, baselinePorts, candidatePorts);
+      const payload = rewriteReserveSlotsPayload(found.payload, portPairs);
       return rebuildJavaTransportPayload(content, found, payload);
     }
     return content;
@@ -432,19 +445,39 @@ export function rewriteResponseForComparison(frameBytes, context) {
   return frameBytes;
 }
 
-export function normalizeTranscriptForDeterminism(evidence) {
-  const events = evidence.transcript.filter(event => event.endpoint !== 'master');
-  let streamId = null;
-  for (const event of events) {
-    if (event.direction !== 's2c') continue;
-    const handler = streamHandlerFromFrame(Buffer.from(event.bytes, 'base64'));
-    if (handler) { streamId = handler.streamId; break; }
+function normalizeCommitEpochPayload(payload) {
+  let changed = false;
+  const parts = [];
+  for (const item of parseProto(payload)) {
+    if (item.field === 6 && item.wire === 0) {
+      parts.push(encodeVarintField(6, 0));
+      changed = true;
+      continue;
+    }
+    parts.push(item.raw);
   }
-  const zeroPorts = Object.fromEntries(Object.keys(evidence.ports).map(key => [key, 0]));
-  const basePorts = evidence.ports;
-  const result = events.map(event => {
+  return changed ? Buffer.concat(parts) : payload;
+}
+
+export function normalizeTranscriptEvents(events, options) {
+  const { appId, portPairs, masterIds } = options;
+  const relevant = events.filter(event => !masterIds.includes(event.endpoint));
+  const streamIds = new Map();
+  const zeroPairs = portPairs.map(pair => ({
+    baseline: pair.baseline,
+    candidate: { rpc: 0, push: 0, fetch: 0, replicate: 0 },
+  }));
+  const result = relevant.map(event => {
     let bytes = Buffer.from(event.bytes, 'base64');
     const { direction, type } = event;
+    let streamId = streamIds.get(event.connection) ?? null;
+    if (direction === 's2c' && type === 4) {
+      const handler = streamHandlerFromFrame(bytes);
+      if (handler) {
+        streamId = handler.streamId;
+        streamIds.set(event.connection, streamId);
+      }
+    }
     if (direction === 'c2s' && type === 3) {
       const raw = parseRpcBody(bytes);
       if (isDirectTransportBody(raw.body)) {
@@ -454,10 +487,16 @@ export function normalizeTranscriptForDeterminism(evidence) {
       } else {
         const parsed = parseRpcRequest(bytes);
         let content = parsed.content;
-        if (javaTransportType(content) === 28) {
-          const found = findJavaTransportPayload(content, evidence.appId);
+        const javaType = javaTransportType(content);
+        if (javaType === 28) {
+          const found = findJavaTransportPayload(content, appId);
           if (!found) throw new Error('Missing ReserveSlots payload during normalization');
-          const payload = rewriteReserveSlotsPayload(found.payload, basePorts, zeroPorts);
+          const payload = rewriteReserveSlotsPayload(found.payload, zeroPairs);
+          content = rebuildJavaTransportPayload(content, found, payload);
+        } else if (javaType === 30) {
+          const found = findJavaTransportPayload(content, appId);
+          if (!found) throw new Error('Missing CommitFiles payload during normalization');
+          const payload = normalizeCommitEpochPayload(found.payload);
           content = rebuildJavaTransportPayload(content, found, payload);
         } else if (streamId !== null) {
           content = rewriteStreamIdContent(content, streamId, 0);
@@ -492,9 +531,9 @@ export function normalizeTranscriptForDeterminism(evidence) {
   return result;
 }
 
-export function extractMasterTemplates(evidence) {
-  const templates = new Map();
-  const events = evidence.transcript.filter(event => event.endpoint === 'master');
+function extractMasterTemplatesFor(events) {
+  const frames = new Map();
+  const order = new Map();
   const pending = new Map();
   for (const event of events) {
     const bytes = Buffer.from(event.bytes, 'base64');
@@ -512,20 +551,51 @@ export function extractMasterTemplates(evidence) {
       if (!key) continue;
       const template = Buffer.from(bytes);
       template.fill(0, 9, 17);
-      templates.set(key, template.toString('base64'));
+      const encoded = template.toString('base64');
+      if (!frames.has(key)) { frames.set(key, []); order.set(key, []); }
+      if (!order.get(key).includes(encoded)) order.get(key).push(encoded);
       pending.delete(parsed.requestId.toString('hex'));
     }
   }
-  return Object.fromEntries(templates);
+  const result = {};
+  const heartbeatKey = 'MasterEndpoint:2';
+  for (const key of [...frames.keys()].sort()) {
+    const variants = order.get(key);
+    if (key === heartbeatKey) {
+      if (variants.length === 1) result[key] = { registered: variants[0] };
+      else if (variants.length === 2) result[key] = { unregistered: variants[0], registered: variants[1] };
+      else throw new Error(`Unexpected heartbeat response variants for ${key}`);
+    } else if (variants.length === 1) {
+      result[key] = variants[0];
+    } else {
+      throw new Error(`Nondeterministic master templates for ${key}`);
+    }
+  }
+  return result;
+}
+
+export function extractMasterTemplates(events, masterIds) {
+  const result = {};
+  for (const masterId of masterIds) {
+    result[masterId] = extractMasterTemplatesFor(events.filter(event => event.endpoint === masterId));
+  }
+  return result;
 }
 
 export function canonicalRestBody(body, options) {
   let value = body;
-  const { ports = {}, storage = null } = options ?? {};
-  if (storage) value = value.split(storage).join('{{storageRoot}}');
+  const { ports = {}, storages = {} } = options ?? {};
+  for (const [workerId, storage] of Object.entries(storages)) {
+    if (storage) value = value.split(storage).join(`{{storage:${workerId}}}`);
+  }
   value = value.replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '{{timestamp}}');
   value = value.replace(/\b(LastHeartbeat:\s*)\d+/g, '$1{{timestamp}}');
   value = value.replace(/\b(HeartbeatElapsedSeconds:\s*)\d+/g, '$1{{duration}}');
+  value = value.replace(/\b(stateStartTime=)\d+/g, '$1{{timestamp}}');
+  value = value.replace(/\b(usableSpace:\s*)[^,)\n]+/g, '$1{{diskUsableSpace}}');
+  value = value.replace(/\b(totalSpace:\s*)[^,)\n]+/g, '$1{{diskTotalSpace}}');
+  value = value.replace(/\b(avgFlushTime:\s*)[^,)\n]+/g, '$1{{duration}}');
+  value = value.replace(/\b(avgFetchTime:\s*)[^,)\n]+/g, '$1{{duration}}');
   const replacements = [];
   for (const [role, rawPorts] of Object.entries(ports)) {
     for (const port of Array.isArray(rawPorts) ? rawPorts : [rawPorts]) {

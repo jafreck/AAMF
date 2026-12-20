@@ -118,7 +118,8 @@ async function main() {
     ];
     const scenarios = args.scenarios ? args.scenarios.split(',') : [
       'reduce-none', 'reduce-lz4', 'reduce-zstd', 'reduce-sort-fetch', 'map-credit-fetch',
-      'reduce-memory-hdd', 'rest-metrics',
+      'reduce-memory-hdd', 'rest-metrics', 'replication-two-workers', 'drain-graceful-exit',
+      'crash-recovery', 'ha-master-failover', 'tls-transport',
     ];
     const captures = [];
     for (const scenario of scenarios) {
@@ -132,7 +133,8 @@ async function main() {
         const masterPort = await freePort();
         console.log(`Running JVM control scenario ${scenario} run ${label} (master port ${masterPort})...`);
         const logs = spawnSync('java', [...jvmFlags, '-cp', runtimeClasspath,
-          'org.apache.celeborn.oracle.CelebornControl', out, storage, String(masterPort), scenario], {
+          'org.apache.celeborn.oracle.CelebornControl', out, storage, String(masterPort), scenario,
+          join(here, '..', 'fixtures', 'tls')], {
           cwd: source, encoding: 'utf8', env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
           stdio: 'pipe', timeout: 900000,
         });

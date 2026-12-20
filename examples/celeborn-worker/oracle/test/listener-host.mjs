@@ -4,7 +4,13 @@ import { argv, env, exit, cwd } from 'node:process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const names = ['master-rpc', 'worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate', 'worker-http'];
+const defaultNames = [
+  'master-rpc', 'master1-rpc', 'master2-rpc',
+  'worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate', 'worker-http',
+  'worker1-rpc', 'worker1-push', 'worker1-fetch', 'worker1-replicate', 'worker1-http',
+  'worker2-rpc', 'worker2-push', 'worker2-fetch', 'worker2-replicate', 'worker2-http',
+];
+const names = env.CELEBORN_ORACLE_LISTENERS ? env.CELEBORN_ORACLE_LISTENERS.split(':') : defaultNames;
 const servers = [];
 const ports = {};
 for (const name of names) {
