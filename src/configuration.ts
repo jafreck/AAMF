@@ -151,7 +151,7 @@ export const schema = z.strictObject({
   oracle: z.strictObject({
     captureCommand: text, verifyCommand: text, differentialCommand: text.optional(), policyCommand: text.optional(),
     mutationCommand: text.optional(), unitCommand: text.optional(), sliceCommands: z.record(id, text).optional(),
-    timeoutMs: timeout.optional(),
+    timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
   }).optional(),
   agents: agents.prefault({}),
   pipeline: z.strictObject({
