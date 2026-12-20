@@ -116,27 +116,36 @@ async function main() {
       '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED',
       '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
     ];
-    const runs = [];
-    for (const label of ['a', 'b']) {
-      const directory = join(work, `run-${label}`);
-      const out = join(directory, 'out');
-      const storage = join(directory, 'storage');
-      await mkdir(out, { recursive: true });
-      await mkdir(storage, { recursive: true });
-      const masterPort = await freePort();
-      console.log(`Running JVM control run ${label} (master port ${masterPort})...`);
-      const logs = spawnSync('java', [...jvmFlags, '-cp', runtimeClasspath,
-        'org.apache.celeborn.oracle.CelebornControl', out, storage, String(masterPort)], {
-        cwd: source, encoding: 'utf8', env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
-        stdio: 'pipe', timeout: 900000,
-      });
-      if (logs.status !== 0) {
-        throw new Error(`JVM control run ${label} failed (${logs.status}):\n${logs.stderr}\n${logs.stdout}`);
+    const scenarios = args.scenarios ? args.scenarios.split(',') : [
+      'reduce-none', 'reduce-lz4', 'reduce-zstd', 'reduce-sort-fetch', 'map-credit-fetch',
+    ];
+    const captures = [];
+    for (const scenario of scenarios) {
+      const runs = [];
+      for (const label of ['a', 'b']) {
+        const directory = join(work, `${scenario}-${label}`);
+        const out = join(directory, 'out');
+        const storage = join(directory, 'storage');
+        await mkdir(out, { recursive: true });
+        await mkdir(storage, { recursive: true });
+        const masterPort = await freePort();
+        console.log(`Running JVM control scenario ${scenario} run ${label} (master port ${masterPort})...`);
+        const logs = spawnSync('java', [...jvmFlags, '-cp', runtimeClasspath,
+          'org.apache.celeborn.oracle.CelebornControl', out, storage, String(masterPort), scenario], {
+          cwd: source, encoding: 'utf8', env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
+          stdio: 'pipe', timeout: 900000,
+        });
+        if (logs.status !== 0) {
+          throw new Error(`JVM control scenario ${scenario} run ${label} failed (${logs.status}):\n${logs.stderr}\n${logs.stdout}`);
+        }
+        runs.push(out);
       }
-      runs.push(out);
+      captures.push({ scenario, runA: runs[0], runB: runs[1] });
     }
+    const capturesFile = join(work, 'captures.json');
+    await writeFile(capturesFile, JSON.stringify(captures));
     run(process.execPath, [join(here, 'build-baseline.mjs'),
-      '--run-a', runs[0], '--run-b', runs[1], '--source', source, '--bundle', bundle], { stdio: 'inherit' });
+      '--captures', capturesFile, '--source', source, '--bundle', bundle], { stdio: 'inherit' });
     console.log(`JVM control baseline rebuilt at ${bundle}`);
   } finally {
     await rm(work, { recursive: true, force: true });

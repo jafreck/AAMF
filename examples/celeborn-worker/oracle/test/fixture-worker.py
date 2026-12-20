@@ -36,13 +36,15 @@ def main():
     mutate = os.environ.get('CELEBORN_FIXTURE_MUTATION') == '1'
     names = os.environ['LISTEN_FDNAMES'].split(':')
     ports = json.loads(os.environ['CADRE_LOOPBACK_PORTS'])
-    with open(os.path.join(baseline, 'transcript.json'), encoding='utf-8') as handle:
+    with open(os.path.join(baseline, 'manifest.json'), encoding='utf-8') as handle:
+        manifest = json.load(handle)
+    case_id = os.environ.get('CELEBORN_FIXTURE_CASE', 'worker-reduce-push-commit-fetch')
+    case = next(item for item in manifest['cases'] if item['id'] == case_id)
+    with open(os.path.join(baseline, case['transcript']), encoding='utf-8') as handle:
         loaded = json.load(handle)
     events = loaded['events']
     with open(os.path.join(baseline, 'handshake.json'), encoding='utf-8') as handle:
         handshake = json.load(handle)['events']
-    with open(os.path.join(baseline, 'manifest.json'), encoding='utf-8') as handle:
-        manifest = json.load(handle)
     storage_root = None
     arguments = sys.argv[1:]
     if '--properties-file' in arguments:
@@ -53,13 +55,13 @@ def main():
                     storage_root = line.split('=', 1)[1].strip()
     if storage_root is None:
         raise SystemExit('missing storage directory')
-    chunk = next(event for event in events if event['direction'] == 's2c' and event['type'] == 1)
-    chunk_body = base64.b64decode(chunk['bytes'])[29:]
-    for entry in manifest['cases'][1]['storage']:
+    for entry in case['storageFiles']:
+        with open(os.path.join(baseline, entry['file']), 'rb') as handle:
+            contents = handle.read()
         destination = os.path.join(storage_root, entry['path'])
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         with open(destination, 'wb') as handle:
-            handle.write(chunk_body)
+            handle.write(contents)
 
     # Register with the oracle master using the captured handshake exchange.
     master = socket.create_connection(('127.0.0.1', ports['master-rpc']))
@@ -103,6 +105,8 @@ def main():
                     response = bytearray(base64.b64decode(item['bytes']))
                     if mutate and response[4] == 1 and response[15] != 0xFF:
                         response[15] ^= 0x01
+                    elif mutate and response[4] == 17 and len(response) > 22:
+                        response[22] ^= 0x01
                     conn.sendall(response)
         except Exception:
             pass

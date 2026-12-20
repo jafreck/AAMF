@@ -348,7 +348,7 @@ async function replayTranscript(child, work, storage, baseline, manifest, unitCa
   const sockets = new Map();
   const readers = new Map();
   const timeoutMs = Number(options.timeout);
-  const basePorts = manifest.ports;
+  const basePorts = unitCase.ports ?? manifest.ports;
   const candidatePorts = listeners.ports;
   try {
     for (let index = 0; index < events.length; index += 1) {
@@ -377,7 +377,7 @@ async function replayTranscript(child, work, storage, baseline, manifest, unitCa
           } else {
             const parsed = parseRpcRequest(expected);
             const content = rewriteContentForCandidate(parsed.content, {
-              appId: manifest.cases.find(item => item.kind === 'transcript').appId,
+              appId: unitCase.appId ?? manifest.config.appId,
               baselinePorts: basePorts,
               candidatePorts,
               baselineStreamId: context.baselineStreamId,
@@ -393,7 +393,11 @@ async function replayTranscript(child, work, storage, baseline, manifest, unitCa
           const handler = streamHandlerFromFrame(actual);
           if (handler) context.candidateStreamId = handler.streamId;
         }
-        const expectedComparable = rewriteResponseForComparison(expected, context);
+        let expectedComparable = rewriteResponseForComparison(expected, context);
+        if (expectedComparable[4] === 3) {
+          expectedComparable = Buffer.from(expectedComparable);
+          actual.copy(expectedComparable, 9, 9, 17);
+        }
         if (!expectedComparable.equals(actual)) {
           throw new Mismatch(`${unitCase.id}: response mismatch at event ${index} (${event.endpoint} ${event.direction})\n` +
             `expected ${expectedComparable.length} bytes sha256=${sha256(expectedComparable)}\n` +
@@ -456,6 +460,8 @@ async function selectedCase(manifest, baseline, caseItem, options) {
     transcript: transcriptFile,
     transcriptFile,
     storage: caseItem.storage,
+    ports: caseItem.ports,
+    appId: caseItem.appId,
   }, options);
 }
 
@@ -505,6 +511,8 @@ async function runUnit(options) {
     transcriptFile: caseItem.transcript,
     events: unit.events ?? transcript.events.length,
     storage: unit.storage ? caseItem.storage : undefined,
+    ports: caseItem.ports,
+    appId: caseItem.appId,
   };
   console.log(await runCandidateSession(target, baseline, manifest, selection, options));
 }

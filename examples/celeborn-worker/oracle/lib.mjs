@@ -297,13 +297,18 @@ export function rewriteStreamIdContent(content, oldId, newId) {
   return rebuildTransportMessage(transport.type, payload);
 }
 
-export function rewriteChunkSuccessStreamId(frameBytes, oldId, newId) {
+export function rewriteFixedStreamIdFrame(frameBytes, oldId, newId) {
   if (oldId === newId) return frameBytes;
   const parsed = frameOf(frameBytes);
-  if (parsed.type !== 1) return frameBytes;
+  if (parsed.type !== 1 && parsed.type !== 17 && parsed.type !== 19) return frameBytes;
   const output = Buffer.from(frameBytes);
   output.writeBigInt64BE(BigInt(newId), 9);
   return output;
+}
+
+export function rewriteChunkSuccessStreamId(frameBytes, oldId, newId) {
+  const parsed = frameOf(frameBytes);
+  return parsed.type === 1 ? rewriteFixedStreamIdFrame(frameBytes, oldId, newId) : frameBytes;
 }
 
 export function javaTransportType(content) {
@@ -403,9 +408,17 @@ export function rewriteContentForCandidate(content, options) {
 
 export function rewriteResponseForComparison(frameBytes, context) {
   const parsed = frameOf(frameBytes);
-  if (parsed.type === 1) {
+  if (parsed.type === 1 || parsed.type === 17 || parsed.type === 19) {
     if (context.baselineStreamId === null || context.candidateStreamId === null) return frameBytes;
-    return rewriteChunkSuccessStreamId(frameBytes, context.baselineStreamId, context.candidateStreamId);
+    return rewriteFixedStreamIdFrame(frameBytes, context.baselineStreamId, context.candidateStreamId);
+  }
+  if (parsed.type === 3) {
+    const raw = parseRpcBody(frameBytes);
+    if (isDirectTransportBody(raw.body) && context.baselineStreamId !== null && context.candidateStreamId !== null) {
+      const body = rewriteStreamIdContent(raw.body, context.baselineStreamId, context.candidateStreamId);
+      if (body !== raw.body) return rebuildRpcBodyFrame(frameBytes, body);
+    }
+    return frameBytes;
   }
   if (parsed.type === 4) {
     const handler = streamHandlerFromFrame(frameBytes);
@@ -462,8 +475,17 @@ export function normalizeTranscriptForDeterminism(evidence) {
         const body = rebuildTransportMessage(52, payload);
         bytes = rebuildRpcResponse(bytes, body);
       }
-    } else if (direction === 's2c' && type === 1 && streamId !== null) {
-      bytes = rewriteChunkSuccessStreamId(bytes, streamId, 0);
+    } else if (direction === 's2c' && (type === 1 || type === 17 || type === 19) && streamId !== null) {
+      bytes = rewriteFixedStreamIdFrame(bytes, streamId, 0);
+    } else if (direction === 's2c' && type === 3) {
+      const raw = parseRpcBody(bytes);
+      if (isDirectTransportBody(raw.body) && streamId !== null) {
+        bytes = rebuildRpcBodyFrame(bytes, rewriteStreamIdContent(raw.body, streamId, 0));
+      }
+    }
+    if (type === 3 || type === 4 || type === 11 || type === 12) {
+      bytes = Buffer.from(bytes);
+      bytes.fill(0, 9, 17);
     }
     return { ...event, bytes: bytes.toString('base64') };
   });

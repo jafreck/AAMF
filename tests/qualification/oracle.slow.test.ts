@@ -74,18 +74,22 @@ it('replays the frozen Celeborn JVM control, rejects a mutated response, and ref
   const captured = celebornCommand([celebornOracle, 'capture', '--bundle', join(celeborn, 'oracle', 'baseline.tar'), '--baseline', baseline]);
   expect(captured.status, captured.stderr).toBe(0);
 
-  const clean = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline,
+  const fixtureCase = 'worker-reduce-push-commit-fetch';
+  const clean = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', fixtureCase,
+    '--target', target, '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
   });
   expect(clean.status, clean.stderr).toBe(0);
-  expect(clean.stdout).toContain('worker-listener-handoff');
+  expect(clean.stdout).toContain(fixtureCase);
   expect(clean.stdout).toContain('17 transcript events matched');
 
-  const mutated = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_MUTATION: '1',
+  const mutated = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', fixtureCase,
+    '--target', target, '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase, CELEBORN_FIXTURE_MUTATION: '1',
   });
   expect(mutated.status).toBe(1);
   expect(mutated.stderr).toContain('response mismatch at event 15');
+
 
   const missing = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', join(root, 'missing'), '--baseline', baseline], {
     CELEBORN_FIXTURE_BASELINE: baseline,
@@ -93,13 +97,15 @@ it('replays the frozen Celeborn JVM control, rejects a mutated response, and ref
   expect(missing.status).toBe(2);
 
   const unknown = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit', '--package', 'x',
-    '--unit-path', 'x', '--target', target, '--baseline', baseline], { CELEBORN_FIXTURE_BASELINE: baseline });
+    '--unit-path', 'x', '--target', target, '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
+  });
   expect(unknown.status).toBe(2);
   expect(unknown.stderr).toContain('Unknown oracle unit');
 
   const unit = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'worker-push', '--package', 'worker-push',
     '--unit-path', 'crates/worker-push', '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline,
+    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
   });
   expect(unit.status, unit.stderr).toBe(0);
   expect(unit.stdout).toContain('10 transcript events matched');
@@ -151,4 +157,33 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
   expect(findingCount(report, 'ffi')).toBe(1);
   expect(findingCount(report, 'lint-suppression')).toBe(1);
   for (const check of report.checks) expect(check.status).toBe('complete');
+});
+
+
+it('replays the compression, sorting and credit-stream cases from the frozen JVM baseline', async () => {
+  const root = await mkdtemp(resolve('.celeborn-cases-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const baseline = join(root, 'baseline');
+  const target = join(root, 'target');
+  await mkdir(join(target, 'target', 'debug'), { recursive: true });
+  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
+  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
+  const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
+  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', join(celeborn, 'oracle', 'baseline.tar'), '--baseline', baseline]);
+  expect(captured.status, captured.stderr).toBe(0);
+  for (const caseId of ['worker-reduce-push-commit-fetch-lz4', 'worker-reduce-push-commit-fetch-zstd',
+    'worker-reduce-sort-range-fetch', 'worker-map-credit-stream-fetch']) {
+    const added = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', caseId,
+      '--target', target, '--baseline', baseline], {
+      CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: caseId,
+    });
+    expect(added.status, added.stderr).toBe(0);
+  }
+  const creditMutation = celebornCommand([listenerHost, celebornOracle, 'differential',
+    '--case', 'worker-map-credit-stream-fetch', '--target', target, '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline,
+    CELEBORN_FIXTURE_CASE: 'worker-map-credit-stream-fetch',
+    CELEBORN_FIXTURE_MUTATION: '1',
+  });
+  expect(creditMutation.status).toBe(1);
 });
