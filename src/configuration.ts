@@ -157,6 +157,7 @@ export const schema = z.strictObject({
     captureCommand: text, verifyCommand: text, differentialCommand: text.optional(), policyCommand: text.optional(),
     mutationCommand: text.optional(), unitCommand: text.optional(), sliceCommands: z.record(id, text).optional(),
     timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
+    assetsPath: path.optional(), policyConfigPath: path.optional(),
     loopbackListeners: z.array(z.strictObject({
       name: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
       host: z.literal('127.0.0.1').default('127.0.0.1'),

@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { binary, implementation, mutation, unitTest } from './fixture.ts';
@@ -39,4 +40,106 @@ it('distinguishes a defective test from a missing public symbol', () => {
   writeFileSync(join(cwd, 'src/index.js'), implementation.replace('twice', 'renamed'));
   execFileSync(process.execPath, ['--check', 'src/index.js'], { cwd });
   expect(() => checkExport(cwd)).toThrow(/does not provide an export named 'twice'/);
+});
+
+
+const celeborn = resolve('examples/celeborn-worker');
+const celebornOracle = join(celeborn, 'oracle', 'oracle.mjs');
+
+function celebornCommand(args: string[], env: NodeJS.ProcessEnv = {}, input?: string, cwd?: string) {
+  return spawnSync(process.execPath, args, {
+    encoding: 'utf8', env: { ...process.env, ...env }, input, cwd,
+  });
+}
+
+it('replays the frozen Celeborn JVM control, rejects a mutated response, and refuses unknown units', async () => {
+  const root = await mkdtemp(resolve('.celeborn-oracle-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const baseline = join(root, 'baseline');
+  const target = join(root, 'target');
+  await mkdir(join(target, 'target', 'debug'), { recursive: true });
+  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
+  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
+  const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
+
+  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', join(celeborn, 'oracle', 'baseline.tar'), '--baseline', baseline]);
+  expect(captured.status, captured.stderr).toBe(0);
+
+  const clean = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', target, '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline,
+  });
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('worker-listener-handoff');
+  expect(clean.stdout).toContain('17 transcript events matched');
+
+  const mutated = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', target, '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_MUTATION: '1',
+  });
+  expect(mutated.status).toBe(1);
+  expect(mutated.stderr).toContain('response mismatch at event 15');
+
+  const missing = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', join(root, 'missing'), '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline,
+  });
+  expect(missing.status).toBe(2);
+
+  const unknown = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit', '--package', 'x',
+    '--unit-path', 'x', '--target', target, '--baseline', baseline], { CELEBORN_FIXTURE_BASELINE: baseline });
+  expect(unknown.status).toBe(2);
+  expect(unknown.stderr).toContain('Unknown oracle unit');
+
+  const unit = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'worker-push', '--package', 'worker-push',
+    '--unit-path', 'crates/worker-push', '--target', target, '--baseline', baseline], {
+    CELEBORN_FIXTURE_BASELINE: baseline,
+  });
+  expect(unit.status, unit.stderr).toBe(0);
+  expect(unit.stdout).toContain('10 transcript events matched');
+});
+
+it('enforces prohibited dependencies and reports stable Celeborn source-policy findings', async () => {
+  const root = await mkdtemp(resolve('.celeborn-policy-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'src'));
+  const config = join(celeborn, 'migration.config.json');
+  const setUp = async (lock: string, source: string) => {
+    await writeFile(join(root, 'Cargo.toml'), '[package]\nname = "worker"\nversion = "0.1.0"\n');
+    await writeFile(join(root, 'Cargo.lock'), lock);
+    await writeFile(join(root, 'src', 'lib.rs'), source);
+  };
+  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n', '#![forbid(unsafe_code)]\npub fn value() -> u32 { 7 }\n');
+  const clean = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
+  expect(clean.status, clean.stderr).toBe(0);
+
+  const request = JSON.stringify({
+    version: 1, requestId: 'request-1', treeOid: 'tree-1', profileId: 'default', language: 'rust',
+    ffi: 'forbid', paths: ['src/lib.rs'], profiles: [{ id: 'default', defines: [] }],
+    rules: ['stub', 'ffi', 'lint-suppression'],
+  });
+  const codeClean = celebornCommand([celebornOracle, 'source-policy'], {}, request, root);
+  expect(codeClean.status, codeClean.stderr).toBe(0);
+  const cleanReport = JSON.parse(codeClean.stdout);
+  expect(cleanReport.requestId).toBe('request-1');
+  expect(cleanReport.treeOid).toBe('tree-1');
+  expect(cleanReport.profileId).toBe('default');
+  expect(cleanReport.checks.map(check => check.status)).toEqual(['complete', 'complete', 'complete']);
+  expect(cleanReport.checks.every(check => JSON.stringify(check.coveredPaths) === JSON.stringify(['src/lib.rs']))).toBe(true);
+
+  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n\n[[package]]\nname = "nix"\nversion = "0.1.0"\n',
+    '#![forbid(unsafe_code)]\npub fn value() -> u32 { todo!() }\nunsafe fn bad() {}\n#[allow(dead_code)]\nfn x() {}\n');
+  const prohibited = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
+  expect(prohibited.status).toBe(1);
+  expect(prohibited.stdout).toContain('Prohibited resolved dependency: nix');
+
+  const dirtyRequest = JSON.stringify({
+    version: 1, requestId: 'request-2', treeOid: 'tree-2', profileId: 'default', language: 'rust',
+    ffi: 'forbid', paths: ['src/lib.rs'], profiles: [{ id: 'default', defines: [] }],
+    rules: ['stub', 'ffi', 'lint-suppression'],
+  });
+  const dirty = celebornCommand([celebornOracle, 'source-policy'], {}, dirtyRequest, root);
+  expect(dirty.status, dirty.stderr).toBe(0);
+  const report = JSON.parse(dirty.stdout);
+  expect(report.checks.find(check => check.rule === 'stub').findings).toHaveLength(1);
+  expect(report.checks.find(check => check.rule === 'ffi').findings).toHaveLength(1);
+  expect(report.checks.find(check => check.rule === 'lint-suppression').findings).toHaveLength(1);
+  for (const check of report.checks) expect(check.status).toBe('complete');
 });

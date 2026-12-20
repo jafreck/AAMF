@@ -33,7 +33,8 @@ const config = {
   oracle: {
     captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff', policyCommand: 'policy',
     mutationCommand: 'mutate', unitCommand: 'probe', sliceCommands: { add: 'slice' }, timeoutMs: 2000,
-    network: 'unix-socket', loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
+    network: 'unix-socket', assetsPath: 'oracle-assets', policyConfigPath: 'policy.config.json',
+    loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
   },
   agents: {
     runtime: 'copilot', cliCommand: 'provider', concurrency: 2, timeoutMs: 3000, inactivityTimeoutMs: 500,

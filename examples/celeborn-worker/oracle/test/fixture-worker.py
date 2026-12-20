@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+
+
+def read_exact(conn, length):
+    data = bytearray()
+    while len(data) < length:
+        chunk = conn.recv(length - len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
+
+
+def read_frame(conn):
+    header = read_exact(conn, 9)
+    if header is None:
+        return None
+    message_size = struct.unpack('>i', header[0:4])[0]
+    frame_type = header[4]
+    body_size = struct.unpack('>i', header[5:9])[0]
+    rest = read_exact(conn, message_size + body_size)
+    if rest is None:
+        return None
+    return header + rest
+
+
+def main():
+    baseline = os.environ['CELEBORN_FIXTURE_BASELINE']
+    mutate = os.environ.get('CELEBORN_FIXTURE_MUTATION') == '1'
+    names = os.environ['LISTEN_FDNAMES'].split(':')
+    ports = json.loads(os.environ['CADRE_LOOPBACK_PORTS'])
+    with open(os.path.join(baseline, 'transcript.json'), encoding='utf-8') as handle:
+        loaded = json.load(handle)
+    events = loaded['events']
+    with open(os.path.join(baseline, 'handshake.json'), encoding='utf-8') as handle:
+        handshake = json.load(handle)['events']
+    with open(os.path.join(baseline, 'manifest.json'), encoding='utf-8') as handle:
+        manifest = json.load(handle)
+    storage_root = None
+    arguments = sys.argv[1:]
+    if '--properties-file' in arguments:
+        properties_file = arguments[arguments.index('--properties-file') + 1]
+        with open(properties_file, encoding='utf-8') as handle:
+            for line in handle:
+                if line.startswith('celeborn.worker.storage.dirs='):
+                    storage_root = line.split('=', 1)[1].strip()
+    if storage_root is None:
+        raise SystemExit('missing storage directory')
+    chunk = next(event for event in events if event['direction'] == 's2c' and event['type'] == 1)
+    chunk_body = base64.b64decode(chunk['bytes'])[29:]
+    for entry in manifest['cases'][1]['storage']:
+        destination = os.path.join(storage_root, entry['path'])
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        with open(destination, 'wb') as handle:
+            handle.write(chunk_body)
+
+    # Register with the oracle master using the captured handshake exchange.
+    master = socket.create_connection(('127.0.0.1', ports['master-rpc']))
+    for event in handshake:
+        raw = base64.b64decode(event['bytes'])
+        if event['direction'] == 'c2s':
+            master.sendall(raw)
+        else:
+            header = read_exact(master, 9)
+            if header is None:
+                break
+            rest = read_exact(master, struct.unpack('>i', header[0:4])[0] + struct.unpack('>i', header[5:9])[0])
+            if rest is None:
+                break
+
+    listeners = {}
+    for index, name in enumerate(names):
+        sock = socket.socket(fileno=3 + index)
+        listeners[name] = sock
+
+    state = {name: {'events': [event for event in events if event['endpoint'] == name], 'pointer': 0} for name in names}
+    locks = {name: threading.Lock() for name in names}
+
+    def handle(name, conn, lock):
+        try:
+            while True:
+                raw = read_frame(conn)
+                if raw is None:
+                    return
+                if raw[4] == 127:
+                    return
+                with lock:
+                    current = state[name]
+                    event = current['events'][current['pointer']]
+                    current['pointer'] += 1
+                    outgoing = []
+                    while current['pointer'] < len(current['events']) and current['events'][current['pointer']]['direction'] == 's2c':
+                        outgoing.append(current['events'][current['pointer']])
+                        current['pointer'] += 1
+                for item in outgoing:
+                    response = bytearray(base64.b64decode(item['bytes']))
+                    if mutate and response[4] == 1 and response[15] != 0xFF:
+                        response[15] ^= 0x01
+                    conn.sendall(response)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def accept(name):
+        listener = listeners[name]
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            thread = threading.Thread(target=handle, args=(name, conn, locks[name]), daemon=True)
+            thread.start()
+
+    threads = [threading.Thread(target=accept, args=(name,), daemon=True) for name in names]
+    for thread in threads:
+        thread.start()
+    while True:
+        threading.Event().wait(3600)
+
+
+if __name__ == '__main__':
+    main()

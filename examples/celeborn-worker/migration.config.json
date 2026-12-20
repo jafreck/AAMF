@@ -3,7 +3,10 @@
   "projectName": "celeborn-worker-rs",
   "source": {
     "path": "./source",
-    "language": ["scala", "java"],
+    "language": [
+      "scala",
+      "java"
+    ],
     "branch": "v0.7.0",
     "include": [
       "worker/src/main/**",
@@ -13,22 +16,50 @@
       "multipart-uploader/multipart-uploader-s3/src/main/**",
       "multipart-uploader/multipart-uploader-oss/src/main/**"
     ],
-    "exclude": [".git", "target"],
+    "exclude": [
+      ".git",
+      "target"
+    ],
     "entryPoints": [
       "worker/src/main/scala/org/apache/celeborn/service/deploy/worker/Worker.scala"
     ],
     "assets": [
-      { "path": "common/src/main/proto/TransportMessages.proto", "role": "schema" },
-      { "path": "openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml", "role": "schema" },
-      { "path": "docs/configuration/worker.md", "role": "reference" },
-      { "path": "conf/celeborn-defaults.conf.template", "role": "reference" },
-      { "path": "conf/metrics.properties.template", "role": "reference" },
-      { "path": "assets/grafana/celeborn-dashboard.json", "role": "reference" },
-      { "path": "assets/grafana/celeborn-jvm-dashboard.json", "role": "reference" },
-      { "path": "worker/src/test/scala/org/apache/celeborn/service/deploy/worker/WorkerSuite.scala", "role": "reference" },
-      { "path": "tests/spark-it/src/test/scala/org/apache/celeborn/tests/spark/CelebornIntegrityCheckSuite.scala", "role": "reference" },
-      { "path": "aamf-oracle/oracle.mjs", "role": "fixture" },
-      { "path": "aamf-oracle/baseline.tar", "role": "fixture" }
+      {
+        "path": "common/src/main/proto/TransportMessages.proto",
+        "role": "schema"
+      },
+      {
+        "path": "openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml",
+        "role": "schema"
+      },
+      {
+        "path": "docs/configuration/worker.md",
+        "role": "reference"
+      },
+      {
+        "path": "conf/celeborn-defaults.conf.template",
+        "role": "reference"
+      },
+      {
+        "path": "conf/metrics.properties.template",
+        "role": "reference"
+      },
+      {
+        "path": "assets/grafana/celeborn-dashboard.json",
+        "role": "reference"
+      },
+      {
+        "path": "assets/grafana/celeborn-jvm-dashboard.json",
+        "role": "reference"
+      },
+      {
+        "path": "worker/src/test/scala/org/apache/celeborn/service/deploy/worker/WorkerSuite.scala",
+        "role": "reference"
+      },
+      {
+        "path": "tests/spark-it/src/test/scala/org/apache/celeborn/tests/spark/CelebornIntegrityCheckSuite.scala",
+        "role": "reference"
+      }
     ]
   },
   "target": {
@@ -57,12 +88,29 @@
     "style": "native-rewrite",
     "ffi": "forbid",
     "apiCompatibility": "contract-defined",
-    "sourcePolicyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" source-policy",
+    "sourcePolicyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" source-policy",
     "prohibitedDependencies": [
-      "jni", "j4rs", "bindgen", "cxx", "cc", "cmake",
-      "rocksdb", "librocksdb-sys", "leveldb", "memmap2", "memmap",
-      "io-uring", "tokio-uring", "glommio", "nix",
-      "hdfs-sys", "libhdfs3-sys", "fs-hdfs3", "openssl", "openssl-sys", "native-tls"
+      "jni",
+      "j4rs",
+      "bindgen",
+      "cxx",
+      "cc",
+      "cmake",
+      "rocksdb",
+      "librocksdb-sys",
+      "leveldb",
+      "memmap2",
+      "memmap",
+      "io-uring",
+      "tokio-uring",
+      "glommio",
+      "nix",
+      "hdfs-sys",
+      "libhdfs3-sys",
+      "fs-hdfs3",
+      "openssl",
+      "openssl-sys",
+      "native-tls"
     ],
     "nonFunctionalRequirements": [
       "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings.",
@@ -79,30 +127,61 @@
     "commandTimeoutMs": 1800000
   },
   "oracle": {
-    "captureCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" capture --bundle \"$AAMF_SOURCE_PATH/aamf-oracle/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "verifyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "unitCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" unit --unit \"$AAMF_UNIT_ID\" --package \"$AAMF_UNIT_PACKAGE\" --unit-path \"$AAMF_UNIT_PATH\" --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "policyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" policy --target \"$AAMF_TARGET_PATH\"",
+    "captureCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" capture --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "unitCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" unit --unit \"$AAMF_UNIT_ID\" --package \"$AAMF_UNIT_PACKAGE\" --unit-path \"$AAMF_UNIT_PATH\" --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "policyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" policy --target \"$AAMF_TARGET_PATH\" --config \"$AAMF_ORACLE_POLICY_CONFIG\"",
     "timeoutMs": 3600000,
     "loopbackListeners": [
-      { "name": "master-rpc", "host": "127.0.0.1" },
-      { "name": "worker-rpc", "host": "127.0.0.1" },
-      { "name": "worker-push", "host": "127.0.0.1" },
-      { "name": "worker-fetch", "host": "127.0.0.1" },
-      { "name": "worker-replicate", "host": "127.0.0.1" },
-      { "name": "worker-http", "host": "127.0.0.1" }
-    ]
+      {
+        "name": "master-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-push",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-fetch",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-replicate",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-http",
+        "host": "127.0.0.1"
+      }
+    ],
+    "assetsPath": "oracle",
+    "policyConfigPath": "migration.config.json"
   },
   "agents": {
     "runtime": "deepseek",
     "concurrency": 4,
     "tiers": {
-      "fast": { "model": "deepseek-v4.1-flash", "effort": "high" },
-      "balanced": { "model": "deepseek-v4.1-flash", "effort": "high" },
-      "frontier": { "model": "deepseek-v4.1-flash", "effort": "high" }
+      "fast": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "balanced": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      },
+      "frontier": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high"
+      }
     },
     "byRole": {
-      "architect": { "model": "deepseek-v4-pro" }
+      "architect": {
+        "model": "deepseek-v4-pro"
+      }
     }
   },
   "pipeline": {

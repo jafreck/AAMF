@@ -39,3 +39,38 @@ it('offers configured network channels only to oracle commands', async () => {
   expect(seen[1]?.env?.AAMF_ORACLE_SOCKET_DIR).toBeUndefined();
   expect(seen[1]?.writableRoots).not.toContain(dirname(socketDir!));
 });
+
+it('exposes configured oracle assets and policy config to verification commands', async () => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { spec, env } = await fixture();
+  const assets = join(env.cwd, '..', 'oracle-assets');
+  const policy = join(env.cwd, '..', 'policy.config.json');
+  await mkdir(assets, { recursive: true });
+  await writeFile(policy, '{}');
+  spec.oracle = {
+    captureCommand: 'capture',
+    verifyCommand: 'verify',
+    assetsPath: assets,
+    policyConfigPath: policy,
+  };
+  const seen: SandboxExecRequest[] = [];
+  const commands = scriptCommands(async request => {
+    seen.push(request);
+    return {};
+  });
+  try {
+    await disposable(spec, env, async job => {
+      await job.run('oracle', {}, { oracle: true });
+      await job.run('build');
+    });
+  } finally {
+    commands.mockRestore();
+  }
+  expect(seen[0]?.env?.AAMF_ORACLE_ASSETS).toBe(assets);
+  expect(seen[0]?.env?.AAMF_ORACLE_POLICY_CONFIG).toBe(policy);
+  expect(seen[0]?.readableRoots).toContain(assets);
+  expect(seen[1]?.env?.AAMF_ORACLE_ASSETS).toBe(assets);
+  expect(seen[1]?.env?.AAMF_ORACLE_POLICY_CONFIG).toBe(policy);
+  expect(seen[1]?.readableRoots).toContain(assets);
+});

@@ -82,6 +82,7 @@ const rules = {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
     policyCommand: 'verification', mutationCommand: 'verification', unitCommand: 'verification',
     sliceCommands: { '*': 'verification' }, timeoutMs: 'verification', network: 'verification',
+    assetsPath: 'verification', policyConfigPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },
   agents: {
@@ -287,6 +288,8 @@ export function load(file: string): Spec {
   spec.source.path = absolute(root, spec.source.path);
   spec.target.outputPath = absolute(root, spec.target.outputPath);
   spec.pipeline.stateDir = absolute(root, spec.pipeline.stateDir);
+  if (spec.oracle?.assetsPath) spec.oracle.assetsPath = absolute(root, spec.oracle.assetsPath);
+  if (spec.oracle?.policyConfigPath) spec.oracle.policyConfigPath = absolute(root, spec.oracle.policyConfigPath);
   if (spec.agents.replayDir) spec.agents.replayDir = absolute(root, spec.agents.replayDir);
   try {
     const sources = sourcePacks(spec);

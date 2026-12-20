@@ -1,0 +1,146 @@
+#!/usr/bin/env node
+import { access, mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pinnedCommit = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
+
+function parseArgs(argv) {
+  const result = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const key = argv[index];
+    if (!key.startsWith('--')) throw new Error(`Unexpected argument: ${key}`);
+    if (key === '--skip-build') { result.skipBuild = true; continue; }
+    const value = argv[index + 1];
+    if (value === undefined) throw new Error(`Missing value for ${key}`);
+    result[key.slice(2)] = value;
+    index += 1;
+  }
+  return result;
+}
+
+function requireOption(args, name) {
+  if (!args[name]) throw new Error(`Missing --${name}`);
+  return args[name];
+}
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: 'utf8', stdio: 'pipe', ...options });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`${command} ${args.join(' ')} failed (${result.status}):\n${result.stderr}\n${result.stdout}`);
+  }
+  return result;
+}
+
+async function freePort() {
+  const server = createServer();
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(0, '127.0.0.1', resolveListen);
+  });
+  const port = server.address().port;
+  await new Promise(resolveClose => server.close(resolveClose));
+  return port;
+}
+
+async function findFile(root, name) {
+  const entries = await readdir(root, { withFileTypes: true });
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const path = join(root, entry.name);
+    if (entry.isDirectory()) {
+      const found = await findFile(path, name);
+      if (found) return found;
+    } else if (entry.name === name) return path;
+  }
+  return null;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const source = resolve(requireOption(args, 'source'));
+  const bundle = resolve(requireOption(args, 'bundle'));
+  const work = await mkdtemp(join(tmpdir(), 'celeborn-capture-'));
+  try {
+    const commit = run('git', ['-C', source, 'rev-parse', 'HEAD']).stdout.trim();
+    if (commit !== pinnedCommit) throw new Error(`Source checkout is not at ${pinnedCommit}: ${commit}`);
+    if (!args.skipBuild) {
+      console.log('Building pinned Celeborn Worker test classpath with Maven...');
+      run('mvn', ['-q', '-DskipTests', '-pl', 'worker', '-am', 'package'], { cwd: source, stdio: 'inherit' });
+    }
+    const scalaRoot = join(homedir(), '.m2', 'repository', 'org', 'scala-lang');
+    const scalaVersion = '2.12.18';
+    const scalaCompiler = join(scalaRoot, 'scala-compiler', scalaVersion, `scala-compiler-${scalaVersion}.jar`);
+    const scalaLibrary = join(scalaRoot, 'scala-library', scalaVersion, `scala-library-${scalaVersion}.jar`);
+    const scalaReflect = join(scalaRoot, 'scala-reflect', scalaVersion, `scala-reflect-${scalaVersion}.jar`);
+    for (const jar of [scalaCompiler, scalaLibrary, scalaReflect]) await access(jar, constants.R_OK);
+    const m2 = join(homedir(), '.m2', 'repository');
+    const codecJars = [];
+    for (const name of ['lz4-java-1.10.4.jar', 'zstd-jni-1.5.7-1.jar', 'snappy-java-1.1.10.5.jar']) {
+      const found = await findFile(m2, name);
+      if (!found) throw new Error(`Missing JVM codec dependency in the local Maven repository: ${name}`);
+      codecJars.push(found);
+    }
+    const moduleClasses = [
+      'worker/target/test-classes', 'worker/target/classes',
+      'master/target/test-classes', 'master/target/classes',
+      'client/target/test-classes', 'client/target/classes',
+      'service/target/test-classes', 'service/target/classes',
+      'common/target/test-classes', 'common/target/classes',
+      'spi/target/test-classes', 'spi/target/classes',
+      'multipart-uploader/multipart-uploader-s3/target/classes',
+      'multipart-uploader/multipart-uploader-oss/target/classes',
+    ].map(relativePath => join(source, relativePath));
+    const projectClasspath = [
+      ...moduleClasses,
+      join(source, 'worker/target/scala-2.12/jars/*'),
+      join(source, 'master/target/celeborn-master_2.12-0.7.0.jar'),
+      join(source, 'client/target/celeborn-client_2.12-0.7.0.jar'),
+      ...codecJars,
+    ].join(':');
+    const classes = join(work, 'classes');
+    await mkdir(classes, { recursive: true });
+    run('java', ['-cp', [scalaCompiler, scalaLibrary, scalaReflect].join(':'), 'scala.tools.nsc.Main',
+      '-classpath', projectClasspath, '-d', classes, join(here, 'CelebornControl.scala')], { stdio: 'inherit' });
+    const runtimeClasspath = [classes, projectClasspath].join(':');
+    const jvmFlags = [
+      '-Xmx2g', '--add-opens=java.base/java.nio=ALL-UNNAMED',
+      '--add-opens=java.base/java.lang=ALL-UNNAMED', '--add-opens=java.base/java.util=ALL-UNNAMED',
+      '--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED',
+      '--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED',
+      '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED',
+      '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
+    ];
+    const runs = [];
+    for (const label of ['a', 'b']) {
+      const directory = join(work, `run-${label}`);
+      const out = join(directory, 'out');
+      const storage = join(directory, 'storage');
+      await mkdir(out, { recursive: true });
+      await mkdir(storage, { recursive: true });
+      const masterPort = await freePort();
+      console.log(`Running JVM control run ${label} (master port ${masterPort})...`);
+      const logs = spawnSync('java', [...jvmFlags, '-cp', runtimeClasspath,
+        'org.apache.celeborn.oracle.CelebornControl', out, storage, String(masterPort)], {
+        cwd: source, encoding: 'utf8', env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
+        stdio: 'pipe', timeout: 900000,
+      });
+      if (logs.status !== 0) {
+        throw new Error(`JVM control run ${label} failed (${logs.status}):\n${logs.stderr}\n${logs.stdout}`);
+      }
+      runs.push(out);
+    }
+    run(process.execPath, [join(here, 'build-baseline.mjs'),
+      '--run-a', runs[0], '--run-b', runs[1], '--source', source, '--bundle', bundle], { stdio: 'inherit' });
+    console.log(`JVM control baseline rebuilt at ${bundle}`);
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
+main().catch(error => { console.error(error.stack || error.message); process.exitCode = 2; });
