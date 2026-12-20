@@ -6,6 +6,7 @@ import { proposal, result, type Dispatch, type Verify } from '../../src/contract
 import { schema } from '../../src/spec.ts';
 import { migrate, type Action } from '../../src/run.ts';
 import type { Stop } from '../../src/migration/stages.ts';
+import { createKeyedFakeWorkspace } from './fake-git-workspace.ts';
 
 const [, , root, action, until, fault] = process.argv;
 const spec = schema.parse({
@@ -117,8 +118,9 @@ const verify: Verify = async subject => {
     findings: missing ? [{ id: 'missing', message: 'missing repair', paths: ['fixed'], obligations: [],
       severity: 'major', category: 'behavior' }] : [] }];
 };
+const workspace = createKeyedFakeWorkspace(spec, join(spec.pipeline.stateDir, 'workspace-store.json'));
 await migrate(spec, JSON.parse(action) as Action, until as Stop, AbortSignal.timeout(45000), {
-  dispatch, verify, index: async () => ({
+  dispatch, verify, git: workspace.git, index: async () => ({
     root: spec.source.path, fingerprint: fault === 'drift' ? 'changed' : 'source', overview: 'overview',
     files: ['left', 'right', 'first', 'second'], context: async paths => paths.join(', '),
   }),

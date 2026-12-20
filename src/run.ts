@@ -118,7 +118,7 @@ export async function preview(spec: Spec, action: Action, until: Stop, options: 
 }
 
 export async function migrate(input: Spec, action: Action, until: Stop, signal: AbortSignal,
-  adapters: { index?: typeof indexSource; dispatch?: Dispatch; verify?: Verify } = {}) {
+  adapters: { index?: typeof indexSource; dispatch?: Dispatch; verify?: Verify; git?: Git } = {}) {
   signal.throwIfAborted();
   const retry = typeof action === 'object' && 'retry' in action ? action : undefined;
   const rewind = typeof action === 'object' && 'rewind' in action ? action : undefined;
@@ -143,7 +143,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
     if (selection) previewInvalidation(db, selection);
     let writer = claim(db, spec, rewind?.rewind);
     try {
-      await using git = await openGit(spec, writer.runId);
+      await using git = adapters.git ?? await openGit(spec, writer.runId);
       const pins = objects(db);
       await git.checkAll(pins);
       await git.sweep(pins.map(p => p.commit));
