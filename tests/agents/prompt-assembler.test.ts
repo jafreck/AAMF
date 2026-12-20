@@ -123,7 +123,7 @@ it('omits empty sections without adding separators and keeps global material bef
   expect(output.prefix.indexOf('Project constraints:')).toBeLessThan(output.prefix.indexOf('AAMF role:'));
 });
 
-it('pins complete UTF-8 context and keeps simultaneous attachment locators in valid assignment JSON', () => {
+it('replaces oversized source context with ranges and keeps remaining attachments in valid assignment JSON', () => {
   const ranges = [{ path: 'old.ts', start: 2, end: 9 }];
   const context = JSON.stringify([{ file: 'old.ts', ranges, text: '例'.repeat(18_000) }]);
   const evidence = '診断'.repeat(9_000);
@@ -132,20 +132,13 @@ it('pins complete UTF-8 context and keeps simultaneous attachment locators in va
   const suffix = JSON.parse(output.suffix);
   expect(suffix.ranges).toEqual(ranges);
   expect(JSON.parse(suffix.context)).toEqual([{ file: 'old.ts', ranges }]);
-  expect(suffix.inputFiles).toEqual(expect.objectContaining({
-    evidence: expect.objectContaining({ sha256: hash(evidence) }),
-    context: expect.objectContaining({ sha256: hash(context) }),
-  }));
-  const inputFiles = output.suffix.indexOf('"inputFiles":');
-  const contextField = output.suffix.indexOf('"context":', inputFiles);
-  const evidenceField = output.suffix.indexOf(',"evidence":', inputFiles);
-  expect(contextField).toBeGreaterThan(inputFiles);
-  expect(evidenceField).toBeGreaterThan(contextField);
-  const task = output.prefix + output.suffix.slice(0, evidenceField);
-  expect(output.segments.task).toEqual({ sha256: hash(task), bytes: Buffer.byteLength(task) });
+  expect(suffix.inputFiles.evidence).toEqual(expect.objectContaining({ sha256: hash(evidence) }));
+  expect(suffix.inputFiles.context).toBeUndefined();
+  expect(output.files.some(file => file.content === context)).toBe(false);
+  expect(output.omitted).toContain('context:ranges');
   expect(suffix.inputFiles.instructions).toBeUndefined();
   expect(suffix.instructions).toBe(instructions);
-  for (const [field, content] of Object.entries({ context, evidence })) {
+  for (const [field, content] of Object.entries({ evidence })) {
     const file = output.files.find(file => file.name === suffix.inputFiles[field].name);
     expect(file?.content).toBe(content);
     expect(file?.lineView?.content.split('\n').map(line => JSON.parse(line)).join('')).toBe(content);
@@ -158,20 +151,22 @@ it('pins complete UTF-8 context and keeps simultaneous attachment locators in va
   expect(Buffer.byteLength(output.prefix) + Buffer.byteLength(output.suffix)).toBeLessThan(128 * 1024);
 });
 
-it('distinguishes the Stage 3 logical budget from host attachment limits', () => {
+it('uses range-only source context before attaching oversized evidence', () => {
   expect(contextBudget({ role: 'implementer', job: 'serial', stage: 3 })).toBe(192 * 1024);
   expect(contextBudget({ role: 'implementer', job: 'serial' })).toBe(192 * 1024);
   expect(contextBudget({ role: 'resolver', job: 'repair', stage: 5 })).toBe(96 * 1024);
   const output = assemblePrompt(request({ context: '例'.repeat(40_000) }));
   expect(JSON.parse(output.suffix).inputFiles.context.sha256).toBe(hash('例'.repeat(40_000)));
   expect(Buffer.byteLength(output.suffix)).toBeLessThan(96 * 1024);
+  const ranges = [{ path: 'old.ts', start: 1, end: 2 }];
+  const source = JSON.stringify([{ file: 'old.ts', ranges, text: '例'.repeat(40_000) }]);
   const retrieval = assemblePrompt(request({
-    role: 'auditor', job: 'audit', stage: 5, context: '例'.repeat(40_000),
-    ranges: [{ path: 'old.ts', start: 1, end: 2 }],
+    role: 'auditor', job: 'audit', stage: 5, context: source, ranges,
   }));
+  expect(JSON.parse(JSON.parse(retrieval.suffix).context)).toEqual([{ file: 'old.ts', ranges }]);
   expect(JSON.parse(retrieval.suffix).inputFiles?.context).toBeUndefined();
-  expect(JSON.parse(retrieval.suffix).context).toContain('source:source');
-  expect(retrieval.omitted).toContain('context:budget');
+  expect(retrieval.files.some(file => file.content === source)).toBe(false);
+  expect(retrieval.omitted).toContain('context:ranges');
   expect(retrieval.locators).toContain('source:source:old.ts:1-2');
   const evidence = 'x'.repeat(193 * 1024);
   const required = assemblePrompt(request({ evidence }));
@@ -243,7 +238,7 @@ it('places a recovery-specific schema in the attempt without changing the stable
   });
 });
 
-it('offloads source context before small required instructions and diagnostics', () => {
+it('offloads non-source context before small required instructions and diagnostics', () => {
   const output = assemblePrompt(request({
     context: '例'.repeat(40_000), evidence: 'diagnostic', instructions: 'contract',
   }));

@@ -43,9 +43,8 @@ export class AgentContextService implements AgentContextCapability {
     const target = { scope: input.scope, findings: input.findings ?? [] };
     const selected = jobContext(job, contract.source, brief, target, artifacts.spec);
     const evidence = targetEvidence(contract.evidence, input.target.tree, brief.evidence);
-    const references = target.findings.flatMap(finding => finding.sourceRef ? [finding.sourceRef] : []);
     const context = contract.source === 'overview' ? this.capabilities.source.overview
-      : await this.source(selected.sources, selected.ranges, references);
+      : await this.source(selected.sources, selected.ranges);
     const diff = input.retry?.edited && await this.diff(input.retry.base, input.retry.edited, input.scope);
     const patch = diff && input.retry?.edited ? { base: input.retry.base.tree, tree: input.retry.edited.tree, diff } : undefined;
     return {
@@ -54,11 +53,11 @@ export class AgentContextService implements AgentContextCapability {
     };
   }
 
-  private source(sources: readonly string[], ranges: Assignment['ranges'], references: readonly string[]) {
-    const key = canonical({ fingerprint: this.capabilities.source.fingerprint, sources, ranges, references });
+  private source(sources: readonly string[], ranges: Assignment['ranges']) {
+    const key = canonical({ fingerprint: this.capabilities.source.fingerprint, sources, ranges });
     let context = this.contexts.get(key);
     if (!context) {
-      context = this.capabilities.source.context(sources, ranges, references);
+      context = this.capabilities.source.context(sources, ranges);
       this.contexts.set(key, context);
       void context.catch(() => {
         if (this.contexts.get(key) === context) this.contexts.delete(key);

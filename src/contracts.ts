@@ -28,7 +28,7 @@ export interface Source {
   fingerprint: string;
   root: string;
   files: readonly string[];
-  context(files: readonly string[], ranges?: readonly SourceRange[], references?: readonly string[]): Promise<string>;
+  context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
   overview: string;
 }
 
@@ -129,8 +129,14 @@ export interface Environment {
   sourceRoot: string;
   signal: AbortSignal;
 }
+export interface SourceRetrieval {
+  command: string;
+  args: readonly string[];
+  readable: readonly string[];
+}
 export interface DispatchEnvironment extends Environment {
   validateResponse?: (response: Result) => Promise<void>;
+  retrieval?: SourceRetrieval;
 }
 export type Dispatch = (assignment: Assignment, env: Environment, accounting: Accounting) => Promise<Result>;
 export type CheckedResult = Result & z.$brand<'checked'>;

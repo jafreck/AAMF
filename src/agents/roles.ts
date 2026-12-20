@@ -47,7 +47,7 @@ These immutable UTF-8 fields supersede inline summaries. assignment is the compl
 For truncated lines use lineView: concatenate its JSON strings without separators.`;
 
 const system = `The target is the working directory. Read original sources in the additional directory ($AAMF_SOURCE_PATH); never write there.
-Use the supplied source snippets for the assignment. Source line numbers are one-based and inclusive.
+Use the supplied source snippets for the assignment. When only source ranges are supplied, use lore_snippet to retrieve those exact ranges. Source line numbers are one-based and inclusive.
 previous.patch is the prior attempt's rejected delta, not current checkout content or additional write authority.
 If recoverySubject is present: read only, no shell. Correct the reported error on the frozen subject; preserve the original edits.
 Otherwise obey role grants. Edit only scope. Report exactly the changed and deleted paths in outputFiles. Pass edits without findings.
