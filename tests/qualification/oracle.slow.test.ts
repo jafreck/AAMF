@@ -49,6 +49,12 @@ type SourcePolicyReport = { requestId: string; treeOid: string; profileId: strin
 const celeborn = resolve('examples/celeborn-worker');
 const celebornOracle = join(celeborn, 'oracle', 'oracle.mjs');
 
+function findingCount(report: SourcePolicyReport, rule: string) {
+  const check = report.checks.find(candidate => candidate.rule === rule);
+  if (!check) throw new Error(`Missing source-policy check: ${rule}`);
+  return check.findings.length;
+}
+
 function celebornCommand(args: string[], env: NodeJS.ProcessEnv = {}, input?: string, cwd?: string) {
   return spawnSync(process.execPath, args, {
     encoding: 'utf8', env: { ...process.env, ...env }, input, cwd,
@@ -141,8 +147,8 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
   const dirty = celebornCommand([celebornOracle, 'source-policy'], {}, dirtyRequest, root);
   expect(dirty.status, dirty.stderr).toBe(0);
   const report = JSON.parse(dirty.stdout) as SourcePolicyReport;
-  expect(report.checks.find(check => check.rule === 'stub').findings).toHaveLength(1);
-  expect(report.checks.find(check => check.rule === 'ffi').findings).toHaveLength(1);
-  expect(report.checks.find(check => check.rule === 'lint-suppression').findings).toHaveLength(1);
+  expect(findingCount(report, 'stub')).toBe(1);
+  expect(findingCount(report, 'ffi')).toBe(1);
+  expect(findingCount(report, 'lint-suppression')).toBe(1);
   for (const check of report.checks) expect(check.status).toBe('complete');
 });
