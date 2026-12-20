@@ -125,7 +125,8 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
     await writeFile(join(root, 'Cargo.lock'), lock);
     await writeFile(join(root, 'src', 'lib.rs'), source);
   };
-  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n', '#![forbid(unsafe_code)]\npub fn value() -> u32 { 7 }\n');
+  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n',
+    '#![forbid(unsafe_code)]\nconst RAW: &str = r#"unsafe extern crate nix;"#;\npub fn value() -> u32 { 7 }\n');
   const clean = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
   expect(clean.status, clean.stderr).toBe(0);
 
@@ -148,6 +149,22 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
   const prohibited = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
   expect(prohibited.status).toBe(1);
   expect(prohibited.stdout).toContain('Prohibited resolved dependency: nix');
+
+  const cleanLock = 'version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n';
+  await setUp(cleanLock, '#![forbid(unsafe_code)]\nextern crate nix;\npub fn value() -> u32 { 7 }\n');
+  const externCrate = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
+  expect(externCrate.status).toBe(1);
+  expect(externCrate.stdout).toContain('Prohibited native crate referenced: nix');
+  await setUp(cleanLock, '#![forbid(unsafe_code)]\nfn value() { let _ = nix :: unistd::getpid(); }\n');
+  const spacedCrate = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
+  expect(spacedCrate.status).toBe(1);
+  expect(spacedCrate.stdout).toContain('Prohibited native crate referenced: nix');
+  await setUp(cleanLock, '// #![forbid(unsafe_code)]\npub fn value() -> u32 { 7 }\n');
+  const fakeForbid = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
+  expect(fakeForbid.status).toBe(1);
+  expect(fakeForbid.stdout).toContain('Crate root must contain #![forbid(unsafe_code)]');
+  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n\n[[package]]\nname = "nix"\nversion = "0.1.0"\n',
+    '#![forbid(unsafe_code)]\npub fn value() -> u32 { todo!() }\nunsafe fn bad() {}\n#[allow(dead_code)]\nfn x() {}\n');
 
   const dirtyRequest = JSON.stringify({
     version: 1, requestId: 'request-2', treeOid: 'tree-2', profileId: 'default', language: 'rust',

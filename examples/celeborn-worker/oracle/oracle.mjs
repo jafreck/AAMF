@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { connect, createServer } from 'node:net';
+import { constants, existsSync } from 'node:fs';
+import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -14,13 +13,12 @@ import { fileURLToPath } from 'node:url';
 import {
   frameOf, parseRpcRequest, rebuildRpcRequest, parseRpcBody, rebuildRpcBodyFrame,
   isDirectTransportBody, rewriteContentForCandidate, rewriteStreamIdContent,
-  rewriteResponseForComparison, streamHandlerFromFrame, javaTransportType,
-  rewriteStreamIdPayload, rebuildTransportMessage, sha256, parseProto,
-  frameOf as inspectFrame,
-  canonicalRestBody, metricIdentity, selectPrometheusSamples,
+  rewriteResponseForComparison, streamHandlerFromFrame, writeVarint, frame,
+  rebuildTransportMessage, sha256, canonicalRestBody, metricIdentity, selectPrometheusSamples,
 } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
+const WORKER_ROLES = ['rpc', 'push', 'fetch', 'replicate', 'http'];
 
 class Mismatch extends Error { exitCode = 1; }
 class SetupError extends Error { exitCode = 2; }
@@ -115,7 +113,7 @@ function validateTopology(caseItem, fail) {
       fail(`Oracle case ${caseItem.id} has an invalid worker topology entry`);
     }
     if (!isPlainObject(worker.listeners)) fail(`Oracle case ${caseItem.id} worker ${worker.id} has no listeners`);
-    for (const role of ['rpc', 'push', 'fetch', 'replicate', 'http']) {
+    for (const role of WORKER_ROLES) {
       if (!isNonEmptyString(worker.listeners[role])) {
         fail(`Oracle case ${caseItem.id} worker ${worker.id} has no ${role} listener`);
       }
@@ -123,7 +121,7 @@ function validateTopology(caseItem, fail) {
     }
     if (worker.listeners.internal !== undefined) registerListener(worker.listeners.internal);
     for (const key of Object.keys(worker.listeners)) {
-      if (!['rpc', 'push', 'fetch', 'replicate', 'http', 'internal'].includes(key)) {
+      if (![...WORKER_ROLES, 'internal'].includes(key)) {
         fail(`Oracle case ${caseItem.id} worker ${worker.id} has an unsupported listener role ${key}`);
       }
     }
@@ -515,10 +513,9 @@ async function candidateBinary(target, override) {
   candidates.push(join(target, 'target', 'debug', 'celeborn-worker'));
   candidates.push(join(target, 'debug', 'celeborn-worker'));
   for (const candidate of candidates) {
-    try { await access(candidate, constants.X_OK); return candidate; } catch { void candidate; }
+    try { await access(candidate, constants.X_OK); return candidate; } catch { continue; }
   }
-  throw new SetupError(
-    `Missing Celeborn Worker executable; expected ${join(target, 'target', 'debug', 'celeborn-worker')}`);
+  throw new SetupError(`Missing Celeborn Worker executable; tried ${candidates.join(', ')}`);
 }
 
 function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
@@ -533,7 +530,7 @@ async function waitForFile(path, timeoutMs, child) {
   return false;
 }
 
-function probeRejectsInvalidFrame(port, timeoutMs) {
+function probeRejectsInvalidFrame(port, timeoutMs, messageType) {
   return new Promise(resolve => {
     const socket = connect({ host: '127.0.0.1', port });
     let settled = false;
@@ -548,10 +545,24 @@ function probeRejectsInvalidFrame(port, timeoutMs) {
     const timer = setTimeout(() => finish(false), timeoutMs);
     socket.once('connect', () => {
       connected = true;
-      socket.write(Buffer.from([0, 0, 0, 0, 127, 0, 0, 0, 0]));
+      const frame = Buffer.alloc(9);
+      frame[4] = messageType;
+      socket.write(frame);
     });
     socket.once('close', () => finish(true));
     socket.once('error', () => finish(connected));
+  });
+}
+
+function connectTcp(port, timeoutMs) {
+  return new Promise((resolveConnect, rejectConnect) => {
+    const socket = connect({ host: '127.0.0.1', port });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      rejectConnect(new Mismatch(`Timed out connecting to candidate listener on port ${port}`));
+    }, timeoutMs);
+    socket.once('connect', () => { clearTimeout(timer); resolveConnect(socket); });
+    socket.once('error', error => { clearTimeout(timer); rejectConnect(error); });
   });
 }
 
@@ -623,7 +634,7 @@ async function stopProcessGroup(child) {
 }
 
 function workerListenerNames(worker) {
-  const roles = ['rpc', 'push', 'fetch', 'replicate', 'http'];
+  const roles = [...WORKER_ROLES];
   if (worker.listeners.internal !== undefined) roles.push('internal');
   return roles.map(role => worker.listeners[role]);
 }
@@ -722,13 +733,15 @@ async function writeControl(runtime, phase) {
   }
   const masterIds = {};
   for (const master of runtime.caseItem.topology.masters) masterIds[master.id] = master.listeners;
-  await writeFile(runtime.controlFile, JSON.stringify({
+  const temporary = `${runtime.controlFile}.tmp`;
+  await writeFile(temporary, JSON.stringify({
     phase: phase ? phase.id : '',
     templateSet: phase?.templates ?? 'default',
     workers,
     masters: masterIds,
     disabledMasters: [...(runtime.disabledMasters ?? [])],
   }));
+  await rename(temporary, runtime.controlFile);
 }
 
 function spawnWorker(runtime, worker, phaseId, transcriptStart = 0) {
@@ -786,9 +799,11 @@ async function waitForRegistration(runtime, worker, phaseId) {
     if (existsSync(marker)) {
       try {
         const info = JSON.parse(await readFile(marker, 'utf8'));
-        if (typeof info.master === 'string') runtime.workerMaster.set(worker.id, info.master);
+        if (typeof info.master === 'string') {
+          runtime.workerMaster.set(worker.id, info.master);
+          return;
+        }
       } catch { void 0; }
-      return;
     }
     const entry = runtime.workers.get(worker.id);
     if (entry?.error) throw new SetupError(`Candidate ${worker.id} could not start: ${entry.error.message}`);
@@ -833,7 +848,8 @@ async function listFiles(root) {
   const result = [];
   async function visit(directory) {
     let entries;
-    try { entries = await readdir(directory, { withFileTypes: true }); } catch { return; }
+    try { entries = await readdir(directory, { withFileTypes: true }); }
+    catch (error) { throw new SetupError(`Cannot read storage directory ${directory}: ${error.message}`); }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const path = join(directory, entry.name);
@@ -884,6 +900,12 @@ function requestExchange(port, exchange, timeoutMs) {
     request.on('error', reject);
     request.end(payload ?? undefined);
   });
+}
+
+function exchangeResponseMatches(expected, actual, context) {
+  return actual.status === expected.status &&
+    (expected.contentType === undefined || actual.contentType === expected.contentType) &&
+    canonicalRestBody(actual.body, context) === expected.body;
 }
 
 function compareExchange(caseId, exchange, port, context, timeoutMs) {
@@ -953,30 +975,41 @@ async function compareMetrics(caseId, worker, metrics, context, runtime) {
   return `${metrics.selected.length} metric samples matched`;
 }
 
-function openTlsSocket(port, tlsOptions) {
-  return new Promise((resolve, reject) => {
-    const socket = tlsConnect({
+function openTlsSocket(port, tlsOptions, timeoutMs) {
+  return new Promise((resolveSocket, rejectSocket) => {
+    let settled = false;
+    let timer = null;
+    let socket = null;
+    const settle = (value, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        socket.destroy();
+        rejectSocket(error);
+      } else resolveSocket(value);
+    };
+    socket = tlsConnect({
       host: '127.0.0.1', port, servername: 'MyServer',
       ca: tlsOptions.ca, cert: tlsOptions.cert, key: tlsOptions.key,
       minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', rejectUnauthorized: false,
     });
+    timer = setTimeout(() => settle(null, new Mismatch(`TLS handshake with candidate timed out on port ${port}`)), timeoutMs);
     socket.once('secureConnect', () => {
       const peer = socket.getPeerCertificate();
       const fingerprint = String(peer.fingerprint256 ?? '').replace(/:/g, '').toLowerCase();
       if (fingerprint !== tlsOptions.serverCertificateSha256) {
-        socket.destroy();
-        reject(new Mismatch(`TLS server certificate identity differs: ${fingerprint}`));
+        settle(null, new Mismatch(`TLS server certificate identity differs: ${fingerprint}`));
         return;
       }
       const protocol = socket.getProtocol();
       if (protocol !== tlsOptions.protocol) {
-        socket.destroy();
-        reject(new Mismatch(`TLS protocol ${protocol} differed from ${tlsOptions.protocol}`));
+        settle(null, new Mismatch(`TLS protocol ${protocol} differed from ${tlsOptions.protocol}`));
         return;
       }
-      resolve(socket);
+      settle(socket);
     });
-    socket.once('error', error => reject(error));
+    socket.once('error', error => settle(null, error));
   });
 }
 
@@ -1003,14 +1036,12 @@ async function replayTranscript(runtime, phase, eventLimit, tlsOptions = null, c
       if (!socket) {
         const port = runtime.listeners.ports[event.endpoint];
         if (!Number.isInteger(port)) throw new SetupError(`Oracle transcript references listener ${event.endpoint}`);
-        if (tlsOptions && (!tlsOptions.listeners || tlsOptions.listeners.has(event.endpoint))) {
-          socket = await openTlsSocket(port, tlsOptions);
-        } else {
-          socket = connect({ host: '127.0.0.1', port });
-          await new Promise((resolveSocket, rejectSocket) => {
-            socket.once('connect', resolveSocket);
-            socket.once('error', rejectSocket);
-          });
+        try {
+          socket = tlsOptions && (!tlsOptions.listeners || tlsOptions.listeners.has(event.endpoint))
+            ? await openTlsSocket(port, tlsOptions, timeoutMs)
+            : await connectTcp(port, timeoutMs);
+        } catch (error) {
+          throw new Mismatch(`${runtime.caseItem.id}: candidate connection failed at event ${index} (${event.endpoint}): ${error.message}`);
         }
         sockets.set(event.connection, socket);
         readers.set(event.connection, createSocketReader(socket));
@@ -1101,13 +1132,12 @@ async function drainWorker(runtime, caseItem, phase, context) {
     let actual;
     try {
       actual = await requestExchange(port, phase.status, Math.min(1000, Math.max(1, deadline - Date.now())));
-    } catch (error) {
+    } catch {
       if (entry?.exited) break;
       await delay(20);
       continue;
     }
-    const body = canonicalRestBody(actual.body, context);
-    if (actual.status === phase.status.status && body === phase.status.body) {
+    if (exchangeResponseMatches(phase.status, actual, context)) {
       observed = true;
       break;
     }
@@ -1194,29 +1224,12 @@ async function runTlsSemanticPhase(runtime, phase) {
   return `decoded records matched (${records.length} records); TLS identity matched (${semantic.tls.protocol}); rejected identity matched`;
 }
 
-function saslVarint(value) {
-  const bytes = [];
-  let current = value;
-  do {
-    let byte = current & 0x7f;
-    current >>= 7;
-    if (current > 0) byte |= 0x80;
-    bytes.push(byte);
-  } while (current > 0);
-  return Buffer.from(bytes);
-}
-
-function saslProtoString(field, text) {
-  const body = Buffer.from(text, 'utf8');
-  return Buffer.concat([Buffer.from([(field << 3) | 2]), saslVarint(body.length), body]);
-}
-
 function saslProtoBytes(field, body) {
-  return Buffer.concat([Buffer.from([(field << 3) | 2]), saslVarint(body.length), body]);
+  return Buffer.concat([Buffer.from([(field << 3) | 2]), writeVarint(body.length), body]);
 }
 
 function saslProtoVarint(field, value) {
-  return Buffer.concat([Buffer.from([(field << 3) | 0]), saslVarint(value)]);
+  return Buffer.concat([Buffer.from([(field << 3) | 0]), writeVarint(value)]);
 }
 
 function saslDigestMd5Response(challenge, appId, secret) {
@@ -1254,76 +1267,57 @@ function saslRpcRequestFrame(requestId, transport) {
   rest.writeBigUInt64BE(BigInt(requestId), 0);
   rest.writeInt32BE(transport.length, 8);
   transport.copy(rest, 12);
-  const header = Buffer.alloc(9);
-  header.writeInt32BE(12, 0);
-  header[4] = 3;
-  header.writeInt32BE(transport.length, 5);
-  return Buffer.concat([header, rest]);
-}
-
-function saslTransportMessage(type, payload) {
-  const message = Buffer.alloc(8 + payload.length);
-  message.writeInt32BE(type, 0);
-  message.writeInt32BE(payload.length, 4);
-  payload.copy(message, 8);
-  return message;
+  return frame(3, rest);
 }
 
 async function saslConnect(port, appId, secret, timeoutMs) {
   let socket = null;
+  let stage = 'initial';
   try {
-    socket = connect({ host: '127.0.0.1', port });
-    await new Promise((resolveConnect, rejectConnect) => {
-      socket.once('connect', resolveConnect);
-      socket.once('error', rejectConnect);
-    });
+    socket = await connectTcp(port, timeoutMs);
     const reader = createSocketReader(socket);
     let requestId = 11;
-    let challengeSent = false;
-    let responseSent = false;
     let response = null;
     while (true) {
-      let pb;
-      if (!challengeSent) {
-        pb = Buffer.concat([
-          saslProtoString(1, 'DIGEST-MD5'),
+      const payload = stage === 'initial'
+        ? Buffer.concat([
+          saslProtoBytes(1, Buffer.from('DIGEST-MD5', 'utf8')),
           saslProtoVarint(2, 2),
           saslProtoBytes(3, Buffer.alloc(0)),
-        ]);
-        challengeSent = true;
-      } else if (!responseSent) {
-        pb = Buffer.concat([
+        ])
+        : Buffer.concat([
           saslProtoVarint(2, 2),
           saslProtoBytes(3, Buffer.from(response.response, 'utf8')),
         ]);
-        responseSent = true;
-      } else {
-        pb = Buffer.concat([
-          saslProtoVarint(2, 2),
-          saslProtoBytes(3, Buffer.alloc(0)),
-        ]);
-      }
-      socket.write(saslRpcRequestFrame(requestId, saslTransportMessage(71, pb)));
+      socket.write(saslRpcRequestFrame(requestId, rebuildTransportMessage(71, payload)));
       requestId += 1;
-      const frame = await reader.readFrame(timeoutMs);
-      if (frame[4] === 5) return { ok: false, reason: 'rpc-failure' };
+      let frame;
+      try {
+        frame = await reader.readFrame(timeoutMs);
+      } catch (error) {
+        if (stage === 'response' && error instanceof Mismatch && error.message.startsWith('Connection closed')) {
+          return { ok: false, reason: 'rejected' };
+        }
+        throw error;
+      }
+      if (frame[4] === 5) return { ok: false, reason: 'rejected' };
       if (frame[4] !== 4) return { ok: false, reason: `frame-${frame[4]}` };
       const rest = frame.subarray(9);
       const length = rest.readInt32BE(8);
       const body = rest.subarray(12, 12 + length).toString('utf8');
-      if (!responseSent) {
+      if (stage === 'initial') {
         response = saslDigestMd5Response(body, appId, secret);
+        stage = 'response';
         continue;
       }
       const match = /(?:^|,)\s*rspauth=([0-9a-fA-F]+)/.exec(body);
       if (!match) return { ok: false, reason: 'missing-rspauth' };
-      if (match[1].toLowerCase() !== response.expectedRspauth) {
-        return { ok: false, reason: 'bad-rspauth' };
-      }
+      if (match[1].toLowerCase() !== response.expectedRspauth) return { ok: false, reason: 'bad-rspauth' };
       return { ok: true };
     }
   } catch (error) {
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    if (error instanceof Mismatch && error.message.startsWith('Timed out')) return { ok: false, reason: 'timeout' };
+    return { ok: false, reason: `transport:${error instanceof Error ? error.message : String(error)}` };
   } finally {
     try { socket?.destroy(); } catch { void 0; }
   }
@@ -1331,22 +1325,34 @@ async function saslConnect(port, appId, secret, timeoutMs) {
 
 async function runSaslSemanticPhase(runtime, phase) {
   const semantic = JSON.parse(await readFile(join(runtime.baseline, phase.evidence), 'utf8'));
+  if (semantic.driver !== 'sasl-digest-md5' || !Array.isArray(semantic.accepted) || semantic.accepted.length === 0 ||
+      !isPlainObject(semantic.rejected) || !isNonEmptyString(semantic.rejected.listener) ||
+      semantic.rejected.outcome !== 'rejected') {
+    throw new SetupError(`${runtime.caseItem.id}: SASL semantic evidence is incomplete`);
+  }
   const worker = runtime.caseItem.topology.workers[0];
   const timeoutMs = Number(runtime.options.timeout);
-  for (const role of semantic.accepted) {
+  const listenerPort = role => {
     const listener = worker.listeners[role];
-    if (!listener) throw new SetupError(`Oracle SASL evidence references missing listener role ${role}`);
-    const outcome = await saslConnect(runtime.listeners.ports[listener], semantic.appId, semantic.secret, timeoutMs);
+    if (!isNonEmptyString(listener)) throw new SetupError(`Oracle SASL evidence references missing listener role ${role}`);
+    const port = runtime.listeners.ports[listener];
+    if (!Number.isInteger(port)) throw new SetupError(`Oracle has no port for listener ${listener}`);
+    return port;
+  };
+  for (const role of semantic.accepted) {
+    const outcome = await saslConnect(listenerPort(role), semantic.appId, semantic.secret, timeoutMs);
     if (!outcome.ok) {
       throw new Mismatch(`${runtime.caseItem.id}: SASL authentication failed for ${role}: ${outcome.reason}`);
     }
   }
   const rejectedRole = semantic.rejected.listener;
   const rejectedOutcome = await saslConnect(
-    runtime.listeners.ports[worker.listeners[rejectedRole]], semantic.appId,
-    `${semantic.secret}-wrong`, timeoutMs);
+    listenerPort(rejectedRole), semantic.appId, `${semantic.secret}-wrong`, timeoutMs);
   if (rejectedOutcome.ok) {
     throw new Mismatch(`${runtime.caseItem.id}: SASL accepted the wrong secret on ${rejectedRole}`);
+  }
+  if (rejectedOutcome.reason !== 'rejected') {
+    throw new Mismatch(`${runtime.caseItem.id}: SASL rejected-identity probe did not reach an authentication rejection on ${rejectedRole} (${rejectedOutcome.reason})`);
   }
   return `SASL identity matched (${semantic.mechanism} on ${semantic.accepted.join(', ')}); rejected identity matched`;
 }
@@ -1433,6 +1439,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
         }
         messages.push(`${ids.length} worker startup registrations observed`);
       } else if (phase.kind === 'gate') {
+        const invalidMessageType = caseItem.stimulus?.invalidMessageType ?? 127;
         const deadline = Date.now() + Number(options.timeout);
         let ready = false;
         while (Date.now() < deadline) {
@@ -1441,20 +1448,20 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
               throw new Mismatch(`Candidate ${entry.child.pid} exited before accepting listeners with code ${entry.exit.code}\n${runtime.output}`);
             }
           }
-          const probes = await Promise.all(phase.listeners.map(name => probeRejectsInvalidFrame(listeners.ports[name], 1000)));
+          const probes = await Promise.all(phase.listeners.map(name => probeRejectsInvalidFrame(listeners.ports[name], 1000, invalidMessageType)));
           if (probes.every(Boolean)) { ready = true; break; }
           await delay(50);
         }
         if (!ready) {
           const missing = [];
           for (const name of phase.listeners) {
-            if (!await probeRejectsInvalidFrame(listeners.ports[name], 1000)) missing.push(name);
+            if (!await probeRejectsInvalidFrame(listeners.ports[name], 1000, invalidMessageType)) missing.push(name);
           }
           throw new Mismatch(`Worker did not reject an invalid frame on inherited listeners: ${missing.join(', ')}\n${runtime.output}`);
         }
         messages.push('listener gate passed');
       } else if (phase.kind === 'transcript') {
-        const limit = remainingEvents;
+        const limit = remainingEvents ?? phase.events;
         const message = await replayTranscript(runtime, phase, limit);
         if (remainingEvents !== undefined) {
           const transcript = JSON.parse(await readFile(join(baseline, phase.transcript), 'utf8'));
@@ -1534,7 +1541,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
       }
       if (selection.through !== undefined && phase.id === selection.through) break;
     }
-    return { message: `${selection.id ?? caseItem.id}: ${messages.join('; ')}`, messages };
+    return `${selection.id ?? caseItem.id}: ${messages.join('; ')}`;
   } finally {
     for (const entry of runtime.workers.values()) await stopProcessGroup(entry.child);
     await stopProcessGroup(helper);
@@ -1559,10 +1566,7 @@ async function differential(options) {
   const manifest = await loadManifest(baseline);
   const cases = implementCase(manifest, options.case);
   const messages = [];
-  for (const item of cases) {
-    const result = await runCase(item, baseline, manifest, target, options);
-    messages.push(result.message);
-  }
+  for (const item of cases) messages.push(await runCase(item, baseline, manifest, target, options));
   console.log(messages.join('\n'));
 }
 
@@ -1588,10 +1592,10 @@ async function runUnit(options) {
   const id = options.unit ?? options.slice;
   if (!id) throw new SetupError('Missing required option: unit');
   const { unit, caseItem } = unitSelection(manifest, id);
-  const result = await runCase(caseItem, baseline, manifest, target, options, {
+  const message = await runCase(caseItem, baseline, manifest, target, options, {
     id, events: unit.events, through: unit.through,
   });
-  console.log(result.message);
+  console.log(message);
 }
 
 async function walkFiles(root, matcher) {
@@ -1600,7 +1604,8 @@ async function walkFiles(root, matcher) {
   while (stack.length) {
     const directory = stack.pop();
     let entries;
-    try { entries = await readdir(directory, { withFileTypes: true }); } catch { continue; }
+    try { entries = await readdir(directory, { withFileTypes: true }); }
+    catch (error) { throw new SetupError(`Cannot read directory ${directory}: ${error.message}`); }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (entry.name === 'target' || entry.name === '.git' || entry.name === 'node_modules') continue;
@@ -1616,22 +1621,41 @@ function stripCommentsAndStrings(text) {
   const masked = [];
   let index = 0;
   let mode = 'code';
+  let blockDepth = 0;
   while (index < text.length) {
     const char = text[index];
     const next = text[index + 1];
     if (mode === 'code') {
       if (char === '/' && next === '/') { masked.push('  '); index += 2; mode = 'line'; continue; }
-      if (char === '/' && next === '*') { masked.push('  '); index += 2; mode = 'block'; continue; }
+      if (char === '/' && next === '*') { masked.push('  '); index += 2; mode = 'block'; blockDepth = 1; continue; }
+      const raw = /^(?:b|c)?r(#*)"/.exec(text.slice(index));
+      if (raw && (index === 0 || !/[A-Za-z0-9_]/.test(text[index - 1]))) {
+        const close = text.indexOf(`"${raw[1]}`, index + raw[0].length);
+        const finish = close < 0 ? text.length : close + 1 + raw[1].length;
+        for (let cursor = index; cursor < finish; cursor += 1) masked.push(text[cursor] === '\n' ? '\n' : ' ');
+        index = finish;
+        continue;
+      }
       if (char === '"') { masked.push(' '); index += 1; mode = 'string'; continue; }
-      if (char === "'" && text[index + 2] === "'") { masked.push('   '); index += 3; continue; }
+      if (char === "'") {
+        const literal = /^'(?:\\.|[^'\\])'/.exec(text.slice(index));
+        if (literal) {
+          for (let cursor = 0; cursor < literal[0].length; cursor += 1) masked.push(' ');
+          index += literal[0].length;
+          continue;
+        }
+      }
       masked.push(char);
       index += 1;
     } else if (mode === 'line') {
       if (char === '\n') { masked.push('\n'); mode = 'code'; } else masked.push(' ');
       index += 1;
     } else if (mode === 'block') {
-      if (char === '*' && next === '/') { masked.push('  '); index += 2; mode = 'code'; }
-      else { masked.push(char === '\n' ? '\n' : ' '); index += 1; }
+      if (char === '/' && next === '*') { masked.push('  '); index += 2; blockDepth += 1; }
+      else if (char === '*' && next === '/') {
+        masked.push('  '); index += 2; blockDepth -= 1;
+        if (blockDepth === 0) mode = 'code';
+      } else { masked.push(char === '\n' ? '\n' : ' '); index += 1; }
     } else if (mode === 'string') {
       if (char === '\\') { masked.push('  '); index += 2; }
       else if (char === '"') { masked.push(' '); index += 1; mode = 'code'; }
@@ -1639,6 +1663,20 @@ function stripCommentsAndStrings(text) {
     }
   }
   return masked.join('');
+}
+
+function hasCrateUnsafeForbid(masked) {
+  const pattern = /#!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]/g;
+  let match;
+  while ((match = pattern.exec(masked)) !== null) {
+    let depth = 0;
+    for (let index = 0; index < match.index; index += 1) {
+      if (masked[index] === '{') depth += 1;
+      else if (masked[index] === '}') depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0) return true;
+  }
+  return false;
 }
 
 function lineOf(text, offset) {
@@ -1656,8 +1694,7 @@ function stableFindingId(rule, path, line, message, seen) {
   return id;
 }
 
-function scanRustSource(path, text) {
-  const masked = stripCommentsAndStrings(text);
+function scanRustSource(text, masked = stripCommentsAndStrings(text)) {
   const findings = [];
   const push = (rule, offset, message) => findings.push({ rule, line: lineOf(text, offset), message });
   for (const match of masked.matchAll(/\b(?:todo|unimplemented)\s*!/g)) {
@@ -1666,7 +1703,7 @@ function scanRustSource(path, text) {
   for (const match of text.matchAll(/panic\s*!\s*\(\s*"(?:[^"\\]|\\.)*(?:not implemented|unimplemented|todo|stub|placeholder)/gi)) {
     if (masked[match.index] === text[match.index]) push('stub', match.index, 'Placeholder implementation');
   }
-  for (const match of masked.matchAll(/\bunsafe\b|\bextern\s+"(?:C|C\+\+|system|cdecl|stdcall)"|\b(?:global_)?asm\s*!|\bmmap\b|\bsendfile\b|\bio_uring\b|#\s*!?\s*\[\s*link\b/g)) {
+  for (const match of masked.matchAll(/\bunsafe\b|\bextern\s+"(?!Rust\b)[^"]*"|\bextern\s+fn\b|\b(?:global_)?asm\s*!|\bmmap\b|\bsendfile\b|\bio_uring\b|#\s*!?\s*\[\s*link\b/g)) {
     push('ffi', match.index, 'Forbidden Rust unsafe or native linkage');
   }
   for (const match of masked.matchAll(/#\s*!?\s*\[\s*(?:cfg_attr\s*\([^\]]*?)?(?:allow|expect)\s*\(/g)) {
@@ -1675,7 +1712,7 @@ function scanRustSource(path, text) {
   return findings;
 }
 
-async function sourcePolicy(args) {
+async function sourcePolicy() {
   let raw = '';
   try {
     const chunks = [];
@@ -1714,7 +1751,7 @@ async function sourcePolicy(args) {
       let text;
       try { text = await readFile(path, 'utf8'); }
       catch (error) { throw new SetupError(`Cannot read source-policy path ${path}: ${error.message}`); }
-      scanned.push({ path, text, findings: scanRustSource(path, text) });
+      scanned.push({ path, text, findings: scanRustSource(text) });
     }
     for (const profile of request.profiles) {
       for (const rule of request.rules) {
@@ -1749,7 +1786,6 @@ function cargoDependencySections(manifestText) {
   const declared = new Map();
   const packages = [];
   let section = '';
-  let pendingPackage = null;
   for (const rawLine of manifestText.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, '');
     const header = /^\s*\[([^\]]+)\]\s*$/.exec(line);
@@ -1760,15 +1796,14 @@ function cargoDependencySections(manifestText) {
         parts.includes('dev-dependencies') || parts.includes('build-dependencies') || parts.includes('patch');
       if (isDepSection) {
         const last = parts[parts.length - 1];
-        if (last !== 'dependencies' && last !== 'dev-dependencies' && last !== 'build-dependencies' && parts[0] !== 'patch') {
+        if (parts[0] === 'patch' && parts.length >= 3) declared.set(last, section);
+        else if (last !== 'dependencies' && last !== 'dev-dependencies' && last !== 'build-dependencies' && parts[0] !== 'patch') {
           declared.set(last, section);
         }
       }
-      if (parts[0] === 'package' && parts.length === 2) pendingPackage = parts[1];
-      if (section === 'package') pendingPackage = null;
       continue;
     }
-    const assignment = /^\s*(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*=\s*(.*)$/.exec(line);
+    const assignment = /^\s*(?:"([^"]+)"|([A-Za-z0-9_.-]+))\s*=\s*(.*)$/.exec(line);
     if (!assignment) continue;
     const key = assignment[1] ?? assignment[2];
     const value = assignment[3].trim();
@@ -1781,13 +1816,15 @@ function cargoDependencySections(manifestText) {
     const isDependency = parts.some(part => ['dependencies', 'dev-dependencies', 'build-dependencies'].includes(part)) ||
       parts[0] === 'patch';
     if (!isDependency) continue;
-    if (key === 'package') continue;
+    if (parts[0] === 'patch' && parts.length >= 3) continue;
+    const dependencyName = key.split('.')[0];
+    if (dependencyName === 'package') continue;
     if (parts.length >= 2 && ['dependencies', 'dev-dependencies', 'build-dependencies'].includes(parts[parts.length - 2])) {
       continue;
     }
     const renamed = /(?:^|[{,\s])package\s*=\s*"([^"]+)"/.exec(value);
     if (renamed) declared.set(renamed[1], section);
-    else declared.set(key, section);
+    else declared.set(dependencyName, section);
   }
   return { declared, packages };
 }
@@ -1871,24 +1908,23 @@ async function policy(options) {
   const rustFiles = await walkFiles(target, path => path.endsWith('.rs'));
   for (const file of rustFiles) {
     const text = await readFile(file, 'utf8');
-    for (const finding of scanRustSource(file, text)) {
+    const masked = stripCommentsAndStrings(text);
+    for (const finding of scanRustSource(text, masked)) {
       if (finding.rule === 'ffi') {
         findings.push({ path: relative(target, file), line: finding.line, message: finding.message });
       }
     }
-    const masked = stripCommentsAndStrings(text);
     for (const name of prohibited) {
       if (!/^[a-z0-9_]+$/.test(name.replace(/-/g, '_'))) continue;
       const identifier = name.replace(/-/g, '_');
-      const pattern = new RegExp(`(?:^|[^A-Za-z0-9_])${identifier}\s*::`);
+      const pattern = new RegExp(`(?:^|[^A-Za-z0-9_])${identifier}\\s*::`);
       const match = pattern.exec(masked);
       if (match) findings.push({ path: relative(target, file), line: lineOf(text, match.index), message: `Prohibited native crate referenced: ${name}` });
-      const externPattern = new RegExp(`\bextern\s+crate\s+${identifier}\b`);
+      const externPattern = new RegExp(`\\bextern\\s+crate\\s+${identifier}\\b`);
       const externMatch = externPattern.exec(masked);
       if (externMatch) findings.push({ path: relative(target, file), line: lineOf(text, externMatch.index), message: `Prohibited native crate referenced: ${name}` });
     }
   }
-  let missingRoots = 0;
   for (const directory of packageDirs) {
     const candidates = [join(directory, 'src', 'lib.rs'), join(directory, 'src', 'main.rs'), join(directory, 'build.rs')];
     try {
@@ -1899,9 +1935,8 @@ async function policy(options) {
     for (const root of candidates) {
       if (!await fileExists(root)) continue;
       const text = await readFile(root, 'utf8');
-      if (!/#\s*!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]/.test(text)) {
+      if (!hasCrateUnsafeForbid(stripCommentsAndStrings(text))) {
         findings.push({ path: relative(target, root), line: 1, message: 'Crate root must contain #![forbid(unsafe_code)]' });
-        missingRoots += 1;
       }
     }
   }
@@ -1913,9 +1948,6 @@ async function policy(options) {
   const stable = [...dedup.values()].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.message.localeCompare(b.message));
   if (stable.length > 0) {
     console.log(stable.map(item => `${item.path}:${item.line}: ${item.message}`).join('\n'));
-    for (const item of stable) {
-      if (item.path.startsWith('/') || item.path.split('/').includes('..')) continue;
-    }
     throw new Mismatch(`Celeborn Worker policy failed with ${stable.length} findings`);
   }
   console.log(`policy passed: ${manifests.length} Cargo manifests, ${crateCount} packages, ${resolved.size} resolved dependencies, ${rustFiles.length} Rust files`);
@@ -1943,7 +1975,7 @@ async function main() {
   const raw = process.argv.slice(2);
   const command = raw[0];
   if (!command || command === '--help') { console.log(usage()); return; }
-  if (command === 'source-policy') { await sourcePolicy(raw.slice(1)); return; }
+  if (command === 'source-policy') { await sourcePolicy(); return; }
   const parsed = readInput(raw.slice(1));
   const options = parsed.values;
   if (options.help) { console.log(usage()); return; }

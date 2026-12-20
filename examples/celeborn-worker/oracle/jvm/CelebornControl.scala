@@ -690,6 +690,13 @@ object CelebornControl {
     val masterPort = args(2).toInt
     val scenario = if (args.length > 3) args(3) else "reduce-none"
     val fixturesDir = if (args.length > 4) new File(args(4)) else new File(".")
+    val supportedScenarios = Set(
+      "reduce-none", "reduce-lz4", "reduce-zstd", "reduce-sort-fetch", "map-credit-fetch",
+      "reduce-memory-hdd", "rest-metrics", "replication-two-workers", "drain-graceful-exit",
+      "crash-recovery", "ha-master-failover", "tls-transport", "sasl-auth")
+    if (!supportedScenarios.contains(scenario)) {
+      throw new IllegalArgumentException(s"Unsupported oracle scenario: $scenario")
+    }
     val isMapPartition = scenario == "map-credit-fetch"
     val isSort = scenario == "reduce-sort-fetch"
     val isMemoryHdd = scenario == "reduce-memory-hdd"
@@ -1520,7 +1527,10 @@ object CelebornControl {
         original.userResourceConsumption)
       replaced.networkLocation = original.networkLocation
       val map = master.statusSystem.workersMap
-      map.synchronized { map.put(replaced.toUniqueId, replaced) }
+      map.synchronized {
+        map.remove(original.toUniqueId)
+        map.put(replaced.toUniqueId, replaced)
+      }
       val availableField = classOf[AbstractMetaManager].getDeclaredField("availableWorkers")
       availableField.setAccessible(true)
       val availableOrdered = new java.util.LinkedHashSet[WorkerInfo]()
@@ -1602,7 +1612,10 @@ object CelebornControl {
         }
         statuses.put("failoverReRegistration", "SUCCESS")
         Thread.sleep(2500L)
-        map.synchronized { map.put(replaced.toUniqueId, replaced) }
+        map.synchronized {
+          map.remove(original.toUniqueId)
+          map.put(replaced.toUniqueId, replaced)
+        }
         val restoredAvailable = new java.util.LinkedHashSet[WorkerInfo]()
         restoredAvailable.add(replaced)
         availableField.set(master.statusSystem, restoredAvailable)

@@ -1,8 +1,6 @@
 import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { argv, env, exit, cwd } from 'node:process';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const defaultNames = [
   'master-rpc', 'master1-rpc', 'master2-rpc', 'master-internal-rpc',
@@ -35,4 +33,5 @@ const child = spawn(process.execPath, argv.slice(2), {
   stdio: ['ignore', 'inherit', 'inherit', ...fds],
 });
 for (const server of servers) server.close();
+child.on('error', error => { console.error(error.message); exit(2); });
 child.on('exit', code => { exit(code ?? 2); });

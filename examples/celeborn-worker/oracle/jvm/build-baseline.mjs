@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
-  sha256, normalizeTranscriptEvents, extractMasterTemplates, streamHandlerFromFrame,
+  sha256, normalizeTranscriptEvents, extractMasterTemplates,
   canonicalRestBody, selectPrometheusSamples, metricIdentity, parseRpcRequest, javaTransportType,
 } from '../lib.mjs';
 
@@ -15,6 +14,7 @@ function parseArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     if (!key.startsWith('--')) throw new Error(`Unexpected argument: ${key}`);
+    if (key === '--skip-build') { result.skipBuild = true; continue; }
     const value = argv[index + 1];
     if (value === undefined) throw new Error(`Missing value for ${key}`);
     result[key.slice(2)] = value;
@@ -35,7 +35,6 @@ const caseIds = {
   'reduce-sort-fetch': 'worker-reduce-sort-range-fetch',
   'map-credit-fetch': 'worker-map-credit-stream-fetch',
   'reduce-memory-hdd': 'worker-memory-hdd-tiering',
-  'rest-metrics': 'worker-rest-metrics',
   'replication-two-workers': 'worker-replication',
   'drain-graceful-exit': 'worker-drain',
   'crash-recovery': 'worker-crash-recovery',
@@ -74,14 +73,17 @@ function canonicalStorages(evidence) {
     if (typeof root !== 'string' || root.length === 0) {
       throw new Error(`Missing JVM storage root for worker ${worker.id}`);
     }
-    storages[worker.id] = root;
+    const paths = [root];
+    let resolved = root;
+    try { resolved = realpathSync(root); } catch { resolved = root; }
+    if (resolved !== root) paths.push(resolved);
+    storages[worker.id] = paths;
   }
   return storages;
 }
 
 function workerPortPairs(evidence) {
   return evidence.topology.workers.map(worker => ({
-    workerId: worker.id,
     baseline: {
       rpc: evidence.ports[worker.listeners.rpc],
       push: evidence.ports[worker.listeners.push],
@@ -110,19 +112,18 @@ function normalizeProperties(evidence, ports, storages) {
     for (const [name, path] of Object.entries(tlsFixtures)) {
       value = value.split(path).join(`{{tls:${name}}}`);
     }
-    let ownStorage = null;
     let ownWorker = null;
     const workerMatch = /^worker:([^:]+):(.+)$/.exec(key);
     if (workerMatch) {
       ownWorker = workerMatch[1];
-      ownStorage = storages[ownWorker];
       if (recoveryRoots[ownWorker]) {
         value = value.split(recoveryRoots[ownWorker]).join('{{recovery}}');
       }
     }
-    for (const [workerId, storage] of Object.entries(storages)) {
-      const placeholder = ownStorage === storage ? '{{storage}}' : `{{storage:${workerId}}}`;
-      value = value.split(storage).join(placeholder);
+    for (const [workerId, candidates] of Object.entries(storages)) {
+      const placeholder = workerId === ownWorker ? '{{storage}}' : `{{storage:${workerId}}}`;
+      const ordered = [...candidates].sort((left, right) => right.length - left.length);
+      for (const candidate of ordered) value = value.split(candidate).join(placeholder);
     }
     for (const [port, placeholder] of replacements) {
       value = value.replace(new RegExp(`(?<!\\d)${port}(?!\\d)`, 'g'), placeholder);
@@ -183,7 +184,11 @@ function workerEvents(evidence, masterIds) {
 }
 
 function canonicalRest(evidence, ports, storages) {
-  return (evidence.rest ?? []).map(item => ({
+  if (!Array.isArray(evidence.rest)) throw new Error(`JVM evidence has no REST exchanges for ${evidence.scenario}`);
+  if (evidence.scenario === 'rest-metrics' && evidence.rest.length === 0) {
+    throw new Error('JVM REST/metrics scenario recorded no REST exchanges');
+  }
+  return evidence.rest.map(item => ({
     id: item.id,
     method: item.method,
     path: item.path,
@@ -194,7 +199,8 @@ function canonicalRest(evidence, ports, storages) {
 }
 
 function canonicalExchanges(exchanges, ports, storages) {
-  return (exchanges ?? []).map(item => ({
+  if (!Array.isArray(exchanges)) throw new Error('JVM evidence has no REST exchanges');
+  return exchanges.map(item => ({
     ...item,
     contentType: String(item.contentType ?? '').split(';')[0].trim().toLowerCase(),
     body: canonicalRestBody(String(item.body ?? ''), { ports, storages }),
@@ -235,14 +241,21 @@ const selectedMetricNames = [
 
 function canonicalMetrics(evidence, ports, storages) {
   const samples = selectPrometheusSamples(String(evidence.prometheus ?? ''), selectedMetricNames)
-    .filter(sample => typeof sample.value === 'number')
-    .map(sample => ({
-      name: sample.name,
-      labels: canonicalRestBody(sample.labels, { ports, storages }),
-      value: sample.value,
-    }));
-  samples.sort((left, right) => metricIdentity(left).localeCompare(metricIdentity(right)));
-  return samples;
+    .filter(sample => typeof sample.value === 'number');
+  if (evidence.scenario === 'rest-metrics') {
+    for (const name of selectedMetricNames) {
+      if (!samples.some(sample => sample.name === name)) {
+        throw new Error(`JVM metrics scrape is missing selected metric ${name}`);
+      }
+    }
+  }
+  const normalized = samples.map(sample => ({
+    name: sample.name,
+    labels: canonicalRestBody(sample.labels, { ports, storages }),
+    value: sample.value,
+  }));
+  normalized.sort((left, right) => metricIdentity(left).localeCompare(metricIdentity(right)));
+  return normalized;
 }
 
 function storageEntries(evidence, workerId) {
@@ -282,7 +295,9 @@ function handshakeSessions(evidence, topology, masterIds) {
         if (parsed.endpoint === 'MasterEndpoint' && javaTransportType(parsed.content) === 1) {
           hasRegistration = true;
         }
-      } catch { void 0; }
+      } catch (error) {
+        throw new Error(`Cannot parse master handshake event for connection ${connection}: ${error.message}`);
+      }
     }
     if (workerId === null && topology.workers.length === 1) workerId = topology.workers[0].id;
     if (workerId === null) throw new Error(`Cannot attribute master handshake connection ${connection} to a worker`);
@@ -329,10 +344,10 @@ function findPrimaryWorker(evidence) {
 function relabelWorkerEvidence(evidence, primary) {
   const workerIds = evidence.topology.workers.map(worker => worker.id);
   if (workerIds.length === 1) return evidence;
+  if (workerIds.length !== 2) throw new Error(`Cannot relabel ${workerIds.length} workers for scenario ${evidence.scenario}`);
   if (primary === null) throw new Error(`Cannot determine the primary worker for scenario ${evidence.scenario}`);
-  const canonical = workerIds;
   const replica = workerIds.find(id => id !== primary);
-  const mapping = { [primary]: canonical[0], [replica]: canonical[1] };
+  const mapping = { [primary]: workerIds[0], [replica]: workerIds[1] };
   const clone = structuredClone(evidence);
   const renameEndpoint = name => {
     for (const oldId of Object.keys(mapping)) {
@@ -411,10 +426,9 @@ function canonicalTranscriptOrder(normalizedA, normalizedB, scenario) {
     if (JSON.stringify(signaturesA) === JSON.stringify(signaturesB)) {
       canonicalIndices = indicesA.map(item => item.index);
     } else {
-      const hasStreamHandler = indicesA.some(item => item.event.direction === 's2c' &&
-        streamHandlerFromFrame(Buffer.from(item.event.bytes, 'base64')) !== null);
-      if (hasStreamHandler) {
-        throw new Error(`Cannot deterministically merge stream-bearing connection ${connection} for ${scenario}`);
+      const hasDataFrames = indicesA.some(item => item.event.type !== 3 && item.event.type !== 4);
+      if (hasDataFrames) {
+        throw new Error(`Cannot deterministically reorder data-bearing connection ${connection} for ${scenario}`);
       }
       const direction = which => indicesA.filter(item => item.event.direction === which)
         .sort((left, right) => {
@@ -425,12 +439,6 @@ function canonicalTranscriptOrder(normalizedA, normalizedB, scenario) {
         }).map(item => item.index);
       const c2s = direction('c2s');
       const s2c = direction('s2c');
-      const canonicalSignatures = [...c2s, ...s2c].map(index => signature(normalizedA[index]));
-      const sortedA = canonicalSignatures.slice().sort();
-      const sortedB = signaturesB.slice().sort();
-      if (JSON.stringify(sortedA) !== JSON.stringify(sortedB)) {
-        throw new Error(`Normalized JVM event content differs on ${connection} for ${scenario}`);
-      }
       canonicalIndices = [...c2s, ...s2c];
     }
     sequences.set(connection, canonicalIndices);
@@ -487,7 +495,10 @@ function mergeTemplateEntry(target, key, entry, context) {
   if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new Error(`Unsupported JVM master template entry for ${key} (${context})`);
   }
-  if (target[key] === undefined || typeof target[key] === 'string') target[key] = {};
+  if (target[key] !== undefined && (typeof target[key] !== 'object' || target[key] === null || Array.isArray(target[key]))) {
+    throw new Error(`JVM master template conflict for ${key} (${context})`);
+  }
+  if (target[key] === undefined) target[key] = {};
   for (const [state, frame] of Object.entries(entry)) {
     if (target[key][state] === undefined) target[key][state] = frame;
     else if (target[key][state] !== frame) {
@@ -515,6 +526,9 @@ async function readScenario(capture, stage) {
   const scenario = capture.scenario ?? evidenceA.scenario ?? 'reduce-none';
   if (evidenceA.scenario !== scenario || evidenceB.scenario !== scenario) {
     throw new Error(`Scenario mismatch for ${scenario}`);
+  }
+  if (!Array.isArray(evidenceA.transcript) || !Array.isArray(evidenceB.transcript)) {
+    throw new Error(`JVM transcript evidence is missing for ${scenario}`);
   }
   if (!evidenceA.topology || !evidenceB.topology) throw new Error(`JVM evidence has no topology for ${scenario}`);
   if (JSON.stringify(evidenceA.topology) !== JSON.stringify(evidenceB.topology)) {
@@ -577,6 +591,12 @@ async function readScenario(capture, stage) {
   let recoveryRestA = null;
   let recoveryRestB = null;
   if (scenario === 'crash-recovery') {
+    if (!Number.isInteger(evidenceA.transcriptBoundary) || !Number.isInteger(evidenceB.transcriptBoundary)) {
+      throw new Error(`JVM recovery transcript boundary is missing for ${scenario}`);
+    }
+    if (!Array.isArray(evidenceA.recoveryRest) || evidenceA.recoveryRest.length === 0) {
+      throw new Error(`JVM recovery REST evidence is missing for ${scenario}`);
+    }
     for (const field of ['transcriptBoundary', 'firstOutputSha256', 'rejections']) {
       if (JSON.stringify(evidenceA[field]) !== JSON.stringify(evidenceB[field])) {
         throw new Error(`JVM recovery ${field} is not deterministic for ${scenario}`);
@@ -592,18 +612,26 @@ async function readScenario(capture, stage) {
     }
   }
   if (scenario === 'tls-transport') {
-    if (JSON.stringify(evidenceA.tls) !== JSON.stringify(evidenceB.tls)) {
-      throw new Error(`JVM TLS identity evidence is not deterministic for ${scenario}`);
+    if (!evidenceA.tls || !evidenceB.tls ||
+        JSON.stringify(evidenceA.tls) !== JSON.stringify(evidenceB.tls)) {
+      throw new Error(`JVM TLS identity evidence is missing or not deterministic for ${scenario}`);
     }
   }
   if (scenario === 'sasl-auth') {
-    if (JSON.stringify(evidenceA.sasl) !== JSON.stringify(evidenceB.sasl)) {
-      throw new Error(`JVM SASL identity evidence is not deterministic for ${scenario}`);
+    if (!evidenceA.sasl || !evidenceB.sasl ||
+        JSON.stringify(evidenceA.sasl) !== JSON.stringify(evidenceB.sasl)) {
+      throw new Error(`JVM SASL identity evidence is missing or not deterministic for ${scenario}`);
     }
   }
   let haRestA = null;
   let haRestB = null;
   if (scenario === 'ha-master-failover') {
+    if (!Number.isInteger(evidenceA.transcriptBoundary) || !Number.isInteger(evidenceB.transcriptBoundary)) {
+      throw new Error(`JVM HA transcript boundary is missing for ${scenario}`);
+    }
+    if (!Array.isArray(evidenceA.haRest) || evidenceA.haRest.length === 0) {
+      throw new Error(`JVM HA REST evidence is missing for ${scenario}`);
+    }
     if (evidenceA.transcriptBoundary !== evidenceB.transcriptBoundary) {
       throw new Error(`JVM HA transcript boundary is not deterministic for ${scenario}`);
     }
@@ -634,6 +662,13 @@ async function readScenario(capture, stage) {
     throw new Error(`Normalized JVM configuration is not deterministic for ${scenario}: ${differing.join('; ')}`);
   }
   const handshakeA = handshakeSessions(evidenceA, topology, masterIds);
+  const handshakeB = handshakeSessions(evidenceB, topology, masterIds);
+  const handshakeShape = sessions => Object.fromEntries(Object.entries(sessions).map(([workerId, events]) => [
+    workerId, events.map(event => [event.endpoint, event.direction, event.type, event.bytes.length]),
+  ]));
+  if (JSON.stringify(handshakeShape(handshakeA)) !== JSON.stringify(handshakeShape(handshakeB))) {
+    throw new Error(`JVM master handshake sequence is not deterministic for ${scenario}`);
+  }
   if (scenario === 'rest-metrics') {
     return {
       scenario, id: 'worker-rest-metrics', support: true, caseValue: null,
@@ -658,7 +693,7 @@ async function readScenario(capture, stage) {
       fetchedFile = { sha256: sha256(body), length: body.length };
     }
   }
-  if (fetchedFile === null) {
+  if (fetchedFile === null && scenario === 'map-credit-fetch') {
     fetchedFile = { sha256: evidenceA.outputSha256, length: evidenceA.outputLength, creditStream: true };
   }
   const order = recordOrder(outputA, records);
@@ -793,7 +828,6 @@ async function readScenario(capture, stage) {
     creditFetch: evidenceA.creditFetch ?? null,
   }, null, 2) + '\n');
   await writeFile(join(directory, 'output.bin'), outputA);
-  const workerId = topology.workers[0].id;
   const caseValue = {
     id,
     kind: 'phased',
@@ -821,7 +855,8 @@ async function readScenario(capture, stage) {
       storage: scenario === 'reduce-memory-hdd' ? 'memory+hdd' : 'local-disk',
       masters: topology.masters.length,
       workers: topology.workers.length,
-      replication: JSON.stringify(propertiesA).includes('celeborn.client.push.replicate.enabled":"true"'),
+      replication: Object.entries(propertiesA).some(([key, value]) =>
+        key.split(':').pop() === 'celeborn.client.push.replicate.enabled' && value === 'true'),
       partitionType: evidenceA.partitionType,
       scenario,
       appId: evidenceA.appId,
@@ -850,14 +885,17 @@ function addHttpCase(baseCase, support, kind) {
   const value = cloneCase(baseCase);
   value.topology = topologyForManifest(support.evidence, support.normalizedProperties);
   value.config.properties = support.normalizedProperties;
+  value.config.scenario = support.evidence.scenario;
+  value.config.masters = value.topology.masters.length;
+  value.config.workers = value.topology.workers.length;
+  const storageIndex = value.phases.findIndex(phase => phase.kind === 'storage');
+  if (storageIndex < 0) throw new Error(`HTTP support case ${baseCase.id} has no storage phase`);
   if (kind === 'rest') {
     value.id = 'worker-rest-endpoints';
-    const storageIndex = value.phases.findIndex(phase => phase.kind === 'storage');
     const phase = { id: 'http', kind: 'http', worker: value.topology.workers[0].id, exchanges: support.rest };
     value.phases.splice(storageIndex, 0, phase);
   } else {
     value.id = 'worker-metrics';
-    const storageIndex = value.phases.findIndex(phase => phase.kind === 'storage');
     const phase = {
       id: 'metrics', kind: 'metrics', worker: value.topology.workers[0].id,
       path: '/metrics/prometheus', status: support.evidence.prometheusStatus, selected: support.metrics,
@@ -905,13 +943,12 @@ async function main() {
     const transcriptScenarios = produced.filter(scenario => !scenario.support);
     const support = produced.find(scenario => scenario.support);
     if (transcriptScenarios.length === 0) throw new Error('Baseline capture has no transcript scenario');
-    const first = transcriptScenarios[0].caseValue;
-    const cases = [...transcriptScenarios.map(scenario => scenario.caseValue)];
+    const cases = transcriptScenarios.map(scenario => scenario.caseValue);
     const handshakeCases = {};
     for (const scenario of transcriptScenarios) handshakeCases[scenario.id] = scenario.handshake;
     const baseCase = cases.find(item => item.id === 'worker-reduce-push-commit-fetch');
+    if (!baseCase) throw new Error('Baseline capture requires worker-reduce-push-commit-fetch');
     if (support) {
-      if (!baseCase) throw new Error('REST support scenario has no base transcript case');
       const restCase = addHttpCase(baseCase, support, 'rest');
       const metricsCase = addHttpCase(baseCase, support, 'metrics');
       cases.push(restCase, metricsCase);
@@ -940,7 +977,7 @@ async function main() {
       expect: 'connection closed by the Worker transport decoder',
     };
     cases.unshift(listenerCase);
-    handshakeCases[listenerCase.id] = handshakeCases[transcriptScenarios[0].id];
+    handshakeCases[listenerCase.id] = handshakeCases[baseCase.id];
     await writeFile(join(stage, 'handshake.json'), JSON.stringify({
       version: 3, cases: handshakeCases,
     }, null, 2) + '\n');
@@ -1092,6 +1129,7 @@ async function main() {
     const gitStatus = spawnSync('git', ['-C', source, 'status', '--porcelain', '--untracked-files=no'], { encoding: 'utf8' });
     if (gitStatus.status !== 0) throw new Error(gitStatus.stderr);
     const trackedTreeClean = gitStatus.stdout.trim() === '';
+    if (!trackedTreeClean) throw new Error('Pinned source checkout has tracked modifications');
     const artifactPaths = [
       'pom.xml',
       'worker/target/celeborn-worker_2.12-0.7.0.jar',
@@ -1117,6 +1155,7 @@ async function main() {
         deterministic: true,
         harness: 'oracle/jvm/CelebornControl.scala',
         build: 'mvn -q -DskipTests -pl worker -am package',
+        buildSkipped: args.skipBuild === true,
         command: 'node oracle/jvm/capture-control.mjs (host-only; JVM MiniClusterFeature + ShuffleClientImpl)',
       },
       reference: {
@@ -1127,7 +1166,7 @@ async function main() {
         jvm: {},
         artifacts,
       },
-      config: first.config,
+      config: baseCase.config,
       templates: 'templates.json',
       handshake: 'handshake.json',
       files,

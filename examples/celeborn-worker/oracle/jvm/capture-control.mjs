@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
-import { constants, existsSync } from 'node:fs';
+import { access, copyFile, mkdir, mkdtemp, rm, writeFile, readdir } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -69,6 +69,9 @@ async function main() {
   try {
     const commit = run('git', ['-C', source, 'rev-parse', 'HEAD']).stdout.trim();
     if (commit !== pinnedCommit) throw new Error(`Source checkout is not at ${pinnedCommit}: ${commit}`);
+    const dirty = run('git', ['-C', source, 'status', '--porcelain', '--untracked-files=no']).stdout.trim();
+    if (dirty) throw new Error(`Pinned source checkout has tracked modifications:\n${dirty}`);
+    if (args.scenarios !== undefined) throw new Error('--scenarios is not supported; capture requires all scenarios');
     if (!args.skipBuild) {
       console.log('Building pinned Celeborn Worker test classpath with Maven...');
       run('mvn', ['-q', '-DskipTests', '-pl', 'worker', '-am', 'package'], { cwd: source, stdio: 'inherit' });
@@ -79,10 +82,12 @@ async function main() {
     for (const name of ['server.jks', 'server_another.jks', 'truststore.jks', 'truststore-without-ca.jks']) {
       await copyFile(join(sourceSsl, name), join(fixturesDir, name));
     }
-    for (const [alias, name] of [['cacert', 'ca.pem'], ['cacertanother', 'ca-another.pem'],
-      ['servercert', 'server.pem'], ['servercert', 'server-another.pem']]) {
-      const store = alias === 'cacert' || alias === 'cacertanother' ? 'truststore.jks'
-        : alias === 'servercert' && name === 'server-another.pem' ? 'server_another.jks' : 'server.jks';
+    for (const [store, alias, name] of [
+      ['truststore.jks', 'cacert', 'ca.pem'],
+      ['truststore.jks', 'cacertanother', 'ca-another.pem'],
+      ['server.jks', 'servercert', 'server.pem'],
+      ['server_another.jks', 'servercert', 'server-another.pem'],
+    ]) {
       const exported = run('keytool', ['-exportcert', '-rfc', '-alias', alias,
         '-keystore', join(fixturesDir, store), '-storepass', 'password']);
       await writeFile(join(fixturesDir, name), exported.stdout);
@@ -138,7 +143,7 @@ async function main() {
       '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED',
       '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
     ];
-    const scenarios = args.scenarios ? args.scenarios.split(',') : [
+    const scenarios = [
       'reduce-none', 'reduce-lz4', 'reduce-zstd', 'reduce-sort-fetch', 'map-credit-fetch',
       'reduce-memory-hdd', 'rest-metrics', 'replication-two-workers', 'drain-graceful-exit',
       'crash-recovery', 'ha-master-failover', 'tls-transport', 'sasl-auth',
@@ -169,9 +174,11 @@ async function main() {
     }
     const capturesFile = join(work, 'captures.json');
     await writeFile(capturesFile, JSON.stringify(captures));
-    run(process.execPath, [join(here, 'build-baseline.mjs'),
+    const builderArgs = [join(here, 'build-baseline.mjs'),
       '--captures', capturesFile, '--source', source, '--bundle', bundle,
-      '--fixtures', fixturesDir], { stdio: 'inherit' });
+      '--fixtures', fixturesDir];
+    if (args.skipBuild) builderArgs.push('--skip-build');
+    run(process.execPath, builderArgs, { stdio: 'inherit' });
     console.log(`JVM control baseline rebuilt at ${bundle}`);
   } finally {
     await rm(work, { recursive: true, force: true });

@@ -252,18 +252,6 @@ function mapProtoFields(buffer, mapping) {
   return Buffer.concat(parts);
 }
 
-export function rewriteStreamSlicePayload(payload, oldId, newId) {
-  if (oldId === newId) return payload;
-  return mapProtoFields(payload, item => {
-    if (item.field !== 1 || item.wire !== 2) return null;
-    const nested = mapProtoFields(item.valueBuffer, inner => {
-      if (inner.field === 1 && inner.wire === 0 && inner.value === oldId) return encodeVarintField(1, newId);
-      return null;
-    });
-    return encodeLengthField(1, nested);
-  });
-}
-
 export function rewriteStreamIdPayload(type, payload, oldId, newId) {
   if (oldId === newId) return payload;
   if (type === 52) {
@@ -304,11 +292,6 @@ export function rewriteFixedStreamIdFrame(frameBytes, oldId, newId) {
   const output = Buffer.from(frameBytes);
   output.writeBigInt64BE(BigInt(newId), 9);
   return output;
-}
-
-export function rewriteChunkSuccessStreamId(frameBytes, oldId, newId) {
-  const parsed = frameOf(frameBytes);
-  return parsed.type === 1 ? rewriteFixedStreamIdFrame(frameBytes, oldId, newId) : frameBytes;
 }
 
 export function javaTransportType(content) {
@@ -586,7 +569,9 @@ export function canonicalRestBody(body, options) {
   let value = body;
   const { ports = {}, storages = {} } = options ?? {};
   for (const [workerId, storage] of Object.entries(storages)) {
-    if (storage) value = value.split(storage).join(`{{storage:${workerId}}}`);
+    const candidates = (Array.isArray(storage) ? storage : [storage])
+      .filter(Boolean).sort((left, right) => right.length - left.length);
+    for (const candidate of candidates) value = value.split(candidate).join(`{{storage:${workerId}}}`);
   }
   value = value.replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '{{timestamp}}');
   value = value.replace(/\b(LastHeartbeat:\s*)\d+/g, '$1{{timestamp}}');

@@ -56,7 +56,10 @@ def parse_request(data):
 
 
 def message_type_value(tail):
-    marker = tail.find(b'\x78\x70')
+    magic = tail.find(b'\xac\xed\x00\x05')
+    if magic < 0:
+        return None
+    marker = tail.find(b'\x78\x70', magic + 4)
     while marker >= 0:
         candidate = tail[marker + 2:marker + 6]
         if len(candidate) == 4 and tail[marker + 6:marker + 8] == b'\x75\x72':
@@ -144,26 +147,29 @@ def main():
                     raise ValueError('No template for %s on master %s in set %s' % (
                         key, master_id, state.get('templateSet', 'default')))
                 worker_id = worker_for(state, sender_port)
+                is_registration = key in ('MasterEndpoint:1', 'MasterInternalEndpoint:1')
+                if is_registration and worker_id is None:
+                    raise ValueError('Registration from unknown worker port: %s' % sender_port)
                 with state_lock:
                     is_registered = (master_id, worker_id) in registered
-                template_base64 = select_template(entry, is_registered)
+                    template_base64 = select_template(entry, is_registered)
+                    if is_registration:
+                        registered.add((master_id, worker_id))
                 response = bytearray(base64.b64decode(template_base64))
                 if len(response) < 17:
                     raise ValueError('Template %s is shorter than an RPC response' % key)
                 response[9:17] = request_id
                 conn.sendall(response)
-                if key in ('MasterEndpoint:1', 'MasterInternalEndpoint:1'):
-                    if worker_id is None:
-                        raise ValueError('Registration from unknown worker rpc port: %s' % sender_port)
-                    with state_lock:
-                        registered.add((master_id, worker_id))
+                if is_registration:
                     phase = state.get('phase', 'start')
                     marker = os.path.join(ready_dir, 'registered.%s.%s' % (phase, worker_id))
-                    with open(marker, 'w', encoding='utf-8') as handle:
+                    temporary = marker + '.tmp'
+                    with open(temporary, 'w', encoding='utf-8') as handle:
                         json.dump({
                             'worker': worker_id, 'phase': phase, 'master': master_id,
                             'senderPort': sender_port,
                         }, handle)
+                    os.replace(temporary, marker)
         except Exception as error:
             try:
                 sys.stderr.write('master-stub connection failed: %s\n' % error)

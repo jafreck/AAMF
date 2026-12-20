@@ -9,6 +9,13 @@ import ssl
 import struct
 import sys
 import threading
+import traceback
+
+
+def report_error(context, error):
+    sys.stderr.write('fixture worker %s failed: %s\n' % (context, error))
+    traceback.print_exc()
+    sys.stderr.flush()
 
 
 def read_exact(conn, length):
@@ -275,6 +282,8 @@ def main():
                 password = base64.b64encode(sasl_secret.encode('utf-8')).decode('ascii')
                 realm = attributes.get('realm', 'default')
                 client_nonce = attributes.get('nonce', '')
+                if client_nonce != nonce or realm != 'default':
+                    return False
                 cnonce = attributes.get('cnonce', '')
                 nc = attributes.get('nc', '')
                 qop = attributes.get('qop', '')
@@ -297,7 +306,8 @@ def main():
                 conn.sendall(rpc_response(request_id, ('rspauth=%s' % rspauth).encode('utf-8')))
                 return True
             return False
-        except Exception:
+        except Exception as error:
+            report_error('SASL handshake', error)
             return False
 
     def send_session(events, override_port=None):
@@ -409,13 +419,13 @@ def main():
                         current['pointer'] += 1
                 for item in outgoing:
                     response = bytearray(base64.b64decode(item['bytes']))
-                    if mutation == '1' and response[4] == 1 and response[15] != 0xFF:
+                    if mutation == '1' and response[4] == 1:
                         response[15] ^= 0x01
                     elif mutation == '1' and response[4] == 17 and len(response) > 22:
                         response[22] ^= 0x01
                     conn.sendall(response)
-        except Exception:
-            pass
+        except Exception as error:
+            report_error('connection handling', error)
         finally:
             try:
                 conn.close()
@@ -510,8 +520,8 @@ def main():
                 if mutation == 'drain' and exit_code is not None:
                     exit_code += 1
                 threading.Timer(0.05, lambda: os._exit(exit_code or 0)).start()
-        except Exception:
-            pass
+        except Exception as error:
+            report_error('HTTP handling', error)
         finally:
             try:
                 conn.close()
