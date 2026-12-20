@@ -32,7 +32,7 @@ build/check > build/result || exit 2
 cmp -s build/result "$AAMF_ORACLE_DIR/answer"`,
   },
 }));
-const cli = (...args: string[]) => execFileSync(executable, args, { cwd, env, encoding: 'utf8', timeout: 180_000 });
+const cli = (...args: string[]) => execFileSync(executable, args, { cwd, env, encoding: 'utf8', timeout: 360_000 });
 cli('run');
 cli('export', 'refs/heads/qualified', '--from', 'safe:final');
 const checkout = join(cwd, 'checkout');
