@@ -61,6 +61,7 @@ const rules = {
     path: 'immutable', language: 'immutable', languages: 'immutable', branch: 'immutable', include: 'immutable',
     exclude: 'immutable', entryPoints: 'immutable',
     buildProfiles: { '*': { name: 'immutable', defines: 'immutable', platform: 'immutable', notes: 'presentation' } },
+    indexers: { '*': { command: 'immutable', args: 'immutable', cwd: 'immutable', env: { '*': 'immutable' } } },
     assets: { '*': { path: 'immutable', targetPath: 'immutable', kind: 'immutable', role: 'immutable', notes: 'presentation' } },
   },
   target: {
@@ -239,7 +240,7 @@ function origin(input: unknown, spec: Spec, path: string[]): Origin {
 
 export function sessionSettings(spec: Spec) {
   return settings(spec).map(({ path, value, rule }) => {
-    const sensitive = path.some(part => /command|guidance|notes|defines|reason|requirements|scaffoldFiles/i.test(part));
+    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements|scaffoldFiles/i.test(part));
     return {
       path, rule, origin: origins.get(spec)?.get(JSON.stringify(path)) ?? 'derived',
       value: sensitive ? { digest: digest('setting', value) } : value,

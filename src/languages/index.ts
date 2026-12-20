@@ -111,8 +111,12 @@ export function requiredSourceRules(spec: Pick<Spec, 'policy'>): SourceRule[] {
 }
 
 export function checkCapabilities(spec: Spec): void {
-  for (const pack of sourcePacks(spec)) {
+  const sources = sourcePacks(spec);
+  for (const pack of sources) {
     if (!pack.scip) throw new Error(`Missing SCIP source support for ${pack.id}`);
+  }
+  for (const language of Object.keys(spec.source.indexers)) {
+    if (!sources.some(pack => pack.id === language)) throw new Error(`Unknown SCIP indexer language: ${language}`);
   }
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };

@@ -23,6 +23,16 @@
     "entryPoints": [
       "worker/src/main/scala/org/apache/celeborn/service/deploy/worker/Worker.scala"
     ],
+    "indexers": {
+      "scala": {
+        "args": ["index", "--build-tool", "sbt", "--output", "{output}"],
+        "env": { "SBT_MAVEN_PROFILES": "aws,aliyun" }
+      },
+      "java": {
+        "args": ["index", "--build-tool", "sbt", "--output", "{output}"],
+        "env": { "SBT_MAVEN_PROFILES": "aws,aliyun" }
+      }
+    },
     "assets": [
       {
         "path": "common/src/main/proto/TransportMessages.proto",

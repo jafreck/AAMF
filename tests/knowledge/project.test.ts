@@ -40,6 +40,13 @@ it('mirrors project context and activates Maven profiles for selected modules', 
     await expect(readFile(join(mirror.root, 'project/build.properties'))).rejects.toThrow();
     expect(inputs['shared/src/main/java/B.java']).toMatch(/^[a-f0-9]{64}$/);
     expect(await projectInputs(root, [selected], ['java'], signal, undefined, exclude)).toEqual(inputs);
+    const explicit = { root: join(dir, 'mirror-explicit'), snapshot: join(dir, 'snapshot') };
+    const explicitInputs = await projectInputs(root, [selected], ['java'], signal, explicit, exclude,
+      { explicitIndexing: true });
+    expect(await readFile(join(explicit.root, 'build.sbt'), 'utf8')).toBe('name := "ignored"');
+    expect(await readFile(join(explicit.root, 'project/build.properties'), 'utf8')).toBe('sbt.version=1');
+    await expect(readFile(join(explicit.root, '.mvn/maven.config'))).rejects.toThrow();
+    expect(explicitInputs['build.sbt']).toMatch(/^[a-f0-9]{64}$/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
