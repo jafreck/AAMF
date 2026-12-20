@@ -8,6 +8,8 @@ Verification runs through Cadre in a fresh copy of the requested Git tree. The c
 - Unit selectors supply `AAMF_UNIT_ID`, `AAMF_UNIT_PACKAGE` and `AAMF_UNIT_PATH`. The `{unit}` selector uses the parsed manifest name, then the unit's `packageName`, then its ID. Public boundaries and external contracts require `unitBoundaryCheck` in addition to the build. Workspace and cold checks rerun these boundaries on the current tree. They run lint once per unit when `lint` contains `{unit}`, otherwise once for the workspace. A configured format check runs once.
 - Test adapters require a complete, consistent machine report. For a custom `json` runner, emit just `{"total":1,"passed":1,"failed":0,"skipped":0}` with the actual counts on stdout. File reporters use the newly allocated `$AAMF_TEST_REPORT_DIR`. An exact `zero-tests:task-test`, `zero-tests:unit-test`, `zero-tests:stage4` or `zero-tests:stage5` waiver permits a **verified empty** suite, never a skipped, failed or unparseable suite.
 - Evidence binds the exact tree, verification profile, stage, scope, unit and oracle baseline. Unit verification without an oracle comparison is provisional when a workspace oracle is configured. Unwaived provisional obligations require a passing full cold comparison and individual verdicts on the certified tree. A `provisional:<obligation-id>` waiver is not a behavioral pass. Without an oracle, verification provides tests-only assurance.
+- Obligations settle per shard. When a requirement or other obligation is owned by tasks in several units, every owning unit's shard must witness it; a first-unit witness does not settle the other shards.
+- Finalization requires every path declared in `plan.finalization.tests` and `plan.finalization.documentation` to exist in the final tree; missing planned artifacts fail finalization while `verified` remains the accepted head. Only end-to-end tests actually retained as reproducers are pinned and protected from repair; other e2e-authored tests can be repaired.
 
 ## Findings and repair authority
 
@@ -17,7 +19,9 @@ A failed command may print one line on stdout beginning with `AAMF_GATE_FINDINGS
 AAMF_GATE_FINDINGS_V1 {"findings":[{"id":"wrong-sign","severity":"major","category":"behavior","message":"Negative inputs return a negative remainder","repairPaths":["src/index.js"]}]}
 ```
 
-Use unique, stable IDs consisting of letters, digits, `.`, `_` and `-`, starting with a letter or digit. Severity is `critical`, `major`, `minor` or `info`. `filePath` and a positive `line` are optional diagnostic locations. Only explicit repository-relative `repairPaths` request repair authority; they cannot expand an assignment. Logs, stack traces and malformed envelopes grant no paths.
+Use unique, stable IDs consisting of letters, digits, `.`, `_` and `-`, starting with a letter or digit. Severity is `critical`, `major`, `minor` or `info`. `filePath` and a positive `line` are optional diagnostic locations.
+
+Explicit repository-relative `repairPaths` in `AAMF_GATE_FINDINGS_V1` or `AAMF_ORACLE_FINDINGS_V1` grant repair authority only within the frozen change scope: paths outside that scope are discarded, and a finding whose paths all fall outside it does not expand authority. A gate failure that reports no `repairPaths` within the frozen scope — including one with no findings envelope — authorizes only a local retry inside that scope for task, defer-audit and unit decisions, and for Stage 4 workspace convergence; the retry cannot edit files outside that scope. Logs, stack traces, diagnostic locations and malformed envelopes grant no paths.
 
 ## Source checks
 
@@ -51,4 +55,8 @@ Report every tracked project manifest exactly once. Roots must be local package 
 
 Capture immutable, nonempty files beneath `$AAMF_ORACLE_DIR` using `oracle.captureCommand`. The command runs on a disposable copy of the source. Subsequent commands run in the target with the read-only baseline, `$AAMF_SOURCE_PATH` and `$AAMF_TARGET_PATH`. Return **0** for a match, **1** for a behavioral mismatch and **2 or higher** for setup or execution failure. Translate tool failures to exit 2 explicitly, rather than forwarding an ambiguous exit 1.
 
-`verifyCommand` and optional `differentialCommand` are behavioral comparisons. Optional `mutationCommand` must alter an existing deliverable on an isolated copy. Both copies must build. Every comparison must pass on a fresh clean control, and at least one comparison must return 1 on the changed copy. Timeout, setup failure, verifier edits or baseline drift invalidate the result.
+`verifyCommand` and optional `differentialCommand` are behavioral comparisons. The `differential` assurance label is awarded only when `mutationCommand` is configured and its check passes: the mutation alters an existing deliverable on an isolated copy, both the clean control and the mutated copy build, every comparison passes on the fresh clean control, and at least one comparison exits 1 on the mutated copy. Timeout, setup failure, verifier edits or baseline drift invalidate the result. Without `mutationCommand`, configured comparisons are tests-only or provisional for assurance, even when the oracle boundary passes its configured gates.
+
+`oracle.loopbackListeners` requires macOS; configuration loading fails on other platforms with a clear error rather than failing later at oracle verification.
+
+The shipped Celeborn oracle (`examples/celeborn-worker/oracle/oracle.mjs`) emits `AAMF_ORACLE_FINDINGS_V1` on a behavioral mismatch (exit 1) with concrete target repair paths; setup or execution errors exit 2 and emit no findings. It honors `CARGO_TARGET_DIR` (and `CARGO_BUILD_TARGET_DIR`) when locating the built Worker.

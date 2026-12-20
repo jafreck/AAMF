@@ -15,7 +15,7 @@ Preflight
                                                                                      explicit export
 ```
 
-Each named boundary can be used to pause a run. On resume, AAMF continues from accepted state rather than treating unfinished work as successful.
+Each named boundary can be used to pause a run with `--until <boundary>`. On resume, AAMF continues from accepted state rather than treating unfinished work as successful. A requested boundary that is already behind the current head is an error; rewind first.
 
 | Stage | Boundary | Result |
 | --- | --- | --- |
@@ -124,6 +124,8 @@ Accepted prerequisites                  Accepted prerequisites
 
 Serial tasks build on a private revision advanced one accepted task at a time. Wide tasks produce isolated contributions; task dependencies determine which contributions are inputs to later tasks. Their combined integration is verified before publication, so passing individual tasks alone is not enough.
 
+`wiring` is a temporary verification override, not deliverable content. Keep its text distinct from the intended final content: publication rejects a delivered file whose bytes equal its wiring value.
+
 If implementation reveals a needed upstream API change, the integrator coordinates it within the declared dependency and evolution limits. Affected units are rechecked before the coordinated revision is published.
 
 ## Stage 4 — Functional checks
@@ -150,7 +152,7 @@ Integrated workspace
 
 AAMF checks the combined workspace, then repeats required checks in a fresh cold environment. Depending on configuration, checks include dependency and source policy, build, public boundaries, structured tests, lint, formatting and oracle comparisons.
 
-When findings grant explicit repair paths, resolver work can run concurrently in disjoint path groups. AAMF admits repairs in order and rechecks each against the current baseline. A change that introduces a new regression is not admitted. If no repair authority exists, repairs stall, or the configured convergence limit is reached, the `oracle` boundary is not accepted.
+When findings grant explicit repair paths, resolver work can run concurrently in disjoint path groups; repair paths cannot expand the frozen scope. A gate failure that reports no repair paths authorizes a local retry inside the frozen scope. AAMF admits repairs in order and rechecks each against the current baseline. A change that introduces a new regression is not admitted. If no repair authority exists, repairs stall, or the configured convergence limit is reached, the `oracle` boundary is not accepted.
 
 ## Stage 5 — Parity and finalization
 
@@ -176,7 +178,7 @@ Passing functional revision
                   verified
 ```
 
-Auditors review assigned files and obligations, cite the relevant target evidence, and report findings. Blocking findings go through repair, verification and independent confirmation. A passing test suite is not by itself proof of behavioral equivalence: when no oracle is configured, assurance is tests-based. If unit evidence is provisional under a configured oracle, outstanding obligations require matching full behavioral evidence or an applicable explicit waiver.
+Auditors review assigned files and obligations, cite the relevant target evidence, and report findings. Blocking findings go through repair, verification and independent confirmation. A passing test suite is not by itself proof of behavioral equivalence: when no oracle is configured, assurance is tests-based. If unit evidence is provisional under a configured oracle, outstanding obligations require matching full behavioral evidence or an applicable explicit waiver. Settlement is per shard and obligation: when a requirement or other obligation is owned by tasks in several units, each owning unit's shard must witness it; a witness from one shard does not settle the rest.
 
 ### Finalization: `final`
 
@@ -197,7 +199,7 @@ verified revision
  keep verified head      final
 ```
 
-Finalization is private until its checks and audit pass. End-to-end reproducer tests are protected from being overwritten by repairs. If finalization fails, the verified revision remains the accepted boundary.
+Finalization is private until its checks and audit pass. Every path declared in `plan.finalization.tests` and `plan.finalization.documentation` must exist in the final tree; a missing planned artifact, including a deleted plan-listed test, fails finalization. Only end-to-end tests actually retained as reproducers are pinned and protected from repair; other e2e-authored tests can be repaired. A repair that targets or replaces a pinned reproducer is a failed attempt, not an unrecoverable error. If finalization fails, the verified revision remains the accepted boundary.
 
 ## What persists, and what gets delivered
 
@@ -238,7 +240,7 @@ See the [operator guide](../README.md#operate-and-recover) for lifecycle command
 | 4 Functional checks | One group, `stage:4` | A `check` per oracle attempt, a `resolve` per repair package, and an `admit` per progress attempt, chained check → resolve → admit → next check |
 | 5 Parity and finalization | One group, `stage:5` | A `round` hub per audit round fanning out to a shard node per auditor, then `verified`, the final tests and docs, and `final`. Each parity pass shows its discovery round, which is pending until its shards are recorded, and the pass's `repair` once that round records a blocking finding. Steps are chained in their fixed order. |
 
-A failed attempt that is tried again adds a `↻` count to its node, and each repair package a `⑂` count. Edges come from the plan's dependencies and from the fixed order of the steps. Once the latest session exhausts a stage's convergence budget or a decision's attempts, the step it could not run is labelled `budget exhausted` and the stage shows `exhausted`; a later session starts with fresh budgets. Cadre's concurrency width and which repair packages ran in parallel are not recorded, so the graph shows neither.
+A failed attempt that is tried again adds a `↻` count to its node, and each repair package a `⑂` count. Edges come from the plan's dependencies and from the fixed order of the steps. Once the latest session exhausts a stage's convergence budget or a decision's attempts, the step it could not run is labelled `budget exhausted` and the stage shows `exhausted`. Only the convergence budgets (`oracle`, `parity`, `verified` and `final`) reset for a later session; decision attempts — the Stage 3 task, spine, integrate, API and publish decisions, and the `final:e2e-tester` and `final:doc-writer` attempts — persist for the generation, so retrying them needs a new generation (a `rewind` or `retry`). Cadre's concurrency width and which repair packages ran in parallel are not recorded, so the graph shows neither.
 
 The layout draws the transitive reduction: an edge that a longer path already implies is left out, because it adds a long route without adding reachability. An edge that closes a cycle is always drawn. Steps or groups with the same drawn prerequisites and dependents are siblings; a run of them wider than a fixed width is packed into a dashed **N siblings** grid block, which is laid out as one box joined by one edge to each prerequisite and each dependent. Being siblings says nothing about whether they ran at the same time.
 
