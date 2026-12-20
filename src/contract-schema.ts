@@ -38,7 +38,7 @@ export const proposal = z.strictObject({
   finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
   fileMappings: z.record(path, path).optional(),
   submoduleSplits: z.record(path, z.array(splitTarget).min(1)).optional(),
-  cycleBreaks: z.array(z.strictObject({ from: id, to: id, obligation: id })).optional(),
+  seamBreaks: z.array(z.strictObject({ from: id, to: id, obligation: id })).optional(),
 });
 export type Plan = z.infer<typeof proposal>;
 export type Unit = z.infer<typeof unit>;
