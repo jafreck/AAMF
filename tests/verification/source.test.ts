@@ -32,7 +32,7 @@ it('analyzes actual JS syntax and fails closed on unresolved native delegation',
 
 it('validates pack source-checks results against profiles, rules and covered paths', async () => {
   const { spec, env } = await fixture();
-  spec.source.buildProfiles = [{ name: 'debug' }, { name: 'prod' }];
+  spec.source.buildProfiles = [{ name: 'debug', defines: [] }, { name: 'prod', defines: [] }];
   const base = language(spec, 'javascript');
   let report: SourceCheckReport = { analyzer: 'fixture/v1', results: [] };
   const custom: Pack = {
