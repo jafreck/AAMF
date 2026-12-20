@@ -23,7 +23,7 @@ const config = {
   policy: {
     ffi: 'allow-internal', apiCompatibility: 'strict',
     prohibitedDependencies: ['left-pad'], allowedDependencies: ['zod'], allowExternalDependencies: false,
-    strictDeadCodeLint: false, sourcePolicyCommand: 'analyze',
+    strictDeadCodeLint: false,
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
   },
   verification: {
@@ -32,9 +32,10 @@ const config = {
     offlineVerify: true, commandTimeoutMs: 1000,
   },
   oracle: {
-    captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff', policyCommand: 'policy',
-    mutationCommand: 'mutate', unitCommand: 'probe', sliceCommands: { add: 'slice' }, timeoutMs: 2000,
-    network: 'unix-socket', loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
+    captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff',
+    mutationCommand: 'mutate', timeoutMs: 2000,
+    network: 'unix-socket', assetsPath: 'oracle-assets',
+    loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
   },
   agents: {
     runtime: 'copilot', cliCommand: 'provider', concurrency: 2, timeoutMs: 3000, inactivityTimeoutMs: 500,

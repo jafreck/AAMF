@@ -9,7 +9,7 @@ it('round-trips binary baselines, checks both mutation controls, and rejects acc
   spec.oracle = {
     captureCommand: 'mkdir "$AAMF_ORACLE_DIR/nested" && cp input "$AAMF_ORACLE_DIR/nested/data"',
     verifyCommand: 'cmp "$AAMF_SOURCE_PATH/input" "$AAMF_ORACLE_DIR/nested/data" && grep -q 42 src/index.js',
-    differentialCommand: 'test "$AAMF_TARGET_PATH" = "$PWD"', policyCommand: 'test -f src/index.js',
+    differentialCommand: 'test "$AAMF_TARGET_PATH" = "$PWD"',
     mutationCommand: 'echo broken > src/index.js',
   };
   const baseline = await captureBaseline(spec, env);
@@ -22,7 +22,7 @@ it('round-trips binary baselines, checks both mutation controls, and rejects acc
   expect((await verify()).at(-1)).toMatchObject({ name: 'oracle-verify', passed: false });
   spec.oracle.captureCommand = 'true';
   await expect(captureBaseline(spec, env)).rejects.toThrow();
-}, 20_000);
+});
 
 it('distinguishes behavioral mismatch from oracle setup failure and verifier edits', async () => {
   const { spec, env, verify } = await fixture();

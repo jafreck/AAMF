@@ -16,7 +16,7 @@ B' && test ! -e dist && mkdir dist && touch dist/cache`;
   for (const scope of ['workspace', 'cold'] as const) {
     const gates = await verify(scope);
     expect(gates).toMatchObject([
-      { name: 'manifest-policy', passed: true }, { name: 'source-policy', passed: true },
+      { name: 'manifest-policy', passed: true }, { name: 'source-checks', passed: true },
       { name: `${scope}-build:debug`, passed: true },
       { name: `${scope}-test`, passed: true, diagnostics: 'node: 1 passed, 0 skipped' },
     ]);
@@ -66,7 +66,7 @@ it('requires the protected assertion itself to pass, not just an unrelated test'
   expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(true);
 });
 
-it('uses custom packs, manifest package selectors, explicit unit boundaries and unit oracle slices', async () => {
+it('uses custom packs, manifest package selectors and explicit unit boundaries', async () => {
   const { spec, put, verify, env } = await fixture();
   spec.languages.javascript = {
     aliases: ['es'], sourceExtension: 'js', sourceExtensions: ['.mjs'], defaultCommands: {
@@ -80,18 +80,14 @@ it('uses custom packs, manifest package selectors, explicit unit boundaries and 
   await put('lib/x.js', 'export const answer = 42');
   const member = unit.parse({ id: 'u', root: 'lib', packageName: 'declared', contract: 'api', mode: 'serial',
     publicBoundary: true, tasks: [{ id: 't', paths: ['lib/x.js'], sources: ['input'], description: 'port' }] });
-  spec.oracle = {
-    captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'exit 3',
-    unitCommand: 'test "$AAMF_UNIT_ID" = u', sliceCommands: { u: 'test -f "$AAMF_ORACLE_DIR/data"', other: 'exit 3' },
-  };
-  const baseline = await captureBaseline(spec, env);
-  const gates = await verify('unit', { unit: member, baseline });
+  spec.oracle = { captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'exit 3' };
+  const gates = await verify('unit', { unit: member });
   expect(gates.filter(g => g.passed).map(g => g.name)).toEqual([
-    'manifest-policy', 'source-policy', 'unit-build', 'unit-boundary', 'unit-test', 'oracle-unit', 'oracle-slice',
+    'manifest-policy', 'source-checks', 'unit-build', 'unit-boundary', 'unit-test',
   ]);
   expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
   delete spec.languages.javascript.defaultCommands.unitBoundaryCheck;
-  expect((await verify('unit', { unit: member, baseline })).at(-1)).toMatchObject({ name: 'unit-boundary', passed: false });
+  expect((await verify('unit', { unit: member })).at(-1)).toMatchObject({ name: 'unit-boundary', passed: false });
   await put('lib/package.json', '{}');
   spec.target.commands.unitBuild = 'test {unit} = declared';
   expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
@@ -124,7 +120,7 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
     const gates = await verify(scope, subject);
     expect(assess(spec, subject, gates)).toBe('tests-only');
     expect(gates.map(gate => gate.name)).toEqual([
-      'manifest-policy', 'source-policy', `${scope}-build`, `${scope}-boundary:core`, `${scope}-boundary:api`,
+      'manifest-policy', 'source-checks', `${scope}-build`, `${scope}-boundary:core`, `${scope}-boundary:api`,
       `${scope}-test`, `${scope}-lint:core`, `${scope}-lint:api`, `${scope}-lint:internal`,
     ]);
     expect(assess(spec, subject, gates.filter(g => g.name !== `${scope}-boundary:api`))).toBe('blocked');
@@ -137,7 +133,7 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
   expect((await verify('cold', { units, tree: changed, profile })).at(-1))
     .toMatchObject({ name: 'cold-boundary:api', passed: false });
   expect((await verify('workspace')).at(-1)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('Scoped lint') });
-}, 20_000);
+});
 
 it('binds exact proof to the tree, profile, baseline, stage, unit and complete suite', async () => {
   const { spec, verify, env } = await fixture();

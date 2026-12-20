@@ -2,7 +2,7 @@ import { basename, matchesGlob, relative } from 'node:path/posix';
 import type { Spec } from '../configuration.ts';
 import { path } from '../contracts.ts';
 import { builtins } from './packs.ts';
-import { reporters, type Pack } from './model.ts';
+import { reporters, type Pack, type SourceRule } from './model.ts';
 import { manifestPath } from './manifests.ts';
 
 export { builtins };
@@ -99,9 +99,15 @@ export function capabilities(pack: Pack) {
     id: pack.id, scip: pack.scip ?? null, scaffold: Object.keys(pack.scaffoldFiles).length > 0,
     commands: Boolean(pack.commands.build && pack.commands.test), manifest: pack.manifest ?? null,
     wiring: true, lockfiles: pack.lockfiles, reporter: pack.commands.testRunner ?? null,
-    policy: pack.manifest === 'npm' && pack.scip === 'scip-typescript' ? 'builtin' : 'external',
-    cache: Object.keys(pack.cacheEnv),
+    sourceChecks: pack.sourceChecks?.rules ?? [], cache: Object.keys(pack.cacheEnv),
   };
+}
+
+export function requiredSourceRules(spec: Pick<Spec, 'policy'>): SourceRule[] {
+  const rules: SourceRule[] = ['stub'];
+  if (spec.policy.ffi !== 'allow') rules.push('ffi');
+  if (spec.policy.strictDeadCodeLint) rules.push('lint-suppression');
+  return rules;
 }
 
 export function checkCapabilities(spec: Spec): void {
@@ -118,13 +124,13 @@ export function checkCapabilities(spec: Spec): void {
   for (const runner of [commands.testRunner, commands.unitTestRunner]) {
     if (runner && !reporters.includes(runner)) throw new Error(`Unsupported test runner: ${runner}`);
   }
-  if (support.policy === 'external' && !spec.policy.sourcePolicyCommand) {
-    const required = ['stub'];
-    if (spec.policy.ffi !== 'allow') required.push('ffi');
-    if (spec.policy.strictDeadCodeLint) required.push('lint-suppression');
-    const missing = required.filter(rule => !spec.policy.waivers.some(w => w.scope === `source-policy-unavailable:${rule}`));
-    if (missing.length) throw new Error(`Missing ${pack.id} policy.sourcePolicyCommand for ${missing.join(', ')}`);
+  if (spec.policy.apiCompatibility === 'contract-defined' && !commands.unitBoundaryCheck?.trim()) {
+    throw new Error('Contract-defined compatibility requires target.commands.unitBoundaryCheck');
   }
+  const supported = new Set(pack.sourceChecks?.rules ?? []);
+  const missing = requiredSourceRules(spec).filter(rule => !supported.has(rule) &&
+    !spec.policy.waivers.some(waiver => waiver.scope === `source-checks-unavailable:${rule}`));
+  if (missing.length) throw new Error(`Missing ${pack.id} source-checks support for ${missing.join(', ')}`);
   if (commands.dependencyGraph && !support.manifest) throw new Error(`Missing manifest parser for ${pack.id} dependency graph`);
   if ((!spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length)
     && !commands.dependencyGraph && !spec.policy.waivers.some(w => w.scope === 'resolved-dependencies')

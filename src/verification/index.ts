@@ -9,7 +9,7 @@ import { GateFailure } from './findings.ts';
 import { graphProvider } from './graph.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
 import { disposable, type Job } from './sandbox.ts';
-import { sourcePolicy } from './source.ts';
+import { sourceChecks } from './source-checks.ts';
 
 export { captureBaseline, validateBaseline } from './oracle.ts';
 
@@ -65,7 +65,7 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     }
     return result.diagnostics;
   });
-  if (scope !== 'scaffold') step('source-policy', (job, waive) => sourcePolicy(spec, subject, job, pack, profile, waive));
+  if (scope !== 'scaffold') step('source-checks', (job, waive) => sourceChecks(spec, subject, job, pack, waive));
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
     if (pack.lockedCommand) value = pack.lockedCommand(value, job.paths);
@@ -136,13 +136,11 @@ export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   if (gates.length !== expected.length || gates.some((gate, i) => !gate.passed || gate.name !== expected[i]
     || gate.findings?.length || !('binding' in gate) || gate.binding !== key(gate.name))) return 'blocked';
   if (expected.includes('oracle-verify')) return 'differential';
-  if (expected.includes('oracle-unit') || expected.includes('oracle-slice')) return 'unit';
   return subject.scope === 'scaffold' ? 'build-only' : 'tests-only';
 }
 
 export function unitAssessment(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   const evidence = subject.scope === 'unit' ? assess(spec, subject, gates) : 'blocked';
-  if (evidence === 'unit') return { status: 'certified', evidence } as const;
   if (evidence === 'tests-only') return { status: spec.oracle ? 'provisional' : 'certified', evidence } as const;
   // An external adapter can supply its own unclassified results, not an AAMF certificate.
   if (!spec.oracle && subject.scope === 'unit' && subject.unit && subject.tree && subject.profile === verificationProfile(spec)

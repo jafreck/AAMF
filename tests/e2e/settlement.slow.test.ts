@@ -15,7 +15,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json', unitBoundaryCheck: 'boundary {unit}', lint: 'lint {unit}' };
   const sources = ['expected.c', 'api.c'];
   for (const file of sources) await writeFile(join(env.sourceRoot, file), '42');
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', sliceCommands: { api: 'compare' } };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare' };
   scriptCommands(async ({ command, cwd, env }) => {
     if (!env?.AAMF_ORACLE_DIR) throw new Error('Missing oracle directory');
     const baseline = join(env.AAMF_ORACLE_DIR, 'value');
@@ -70,7 +70,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
     using db = open(database(spec), true);
     expect(db.prepare("SELECT count(*) n FROM current WHERE name='verified'").get()?.n).toBe(0);
     expect(db.prepare(`SELECT unit,status FROM certificates c JOIN assessments a ON a.verification=c.verification
-      ORDER BY unit`).all()).toEqual([{ unit: 'api', status: 'certified' }, { unit: 'math', status: 'provisional' }]);
+      ORDER BY unit`).all()).toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
   }
   omit = false;
   const accepted = await migrate(spec, 'resume', 'verified', signal, adapters);
@@ -85,8 +85,8 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
     WHERE s.attempt=? AND v.subject=? AND v.kind='cold' AND v.profile=? ORDER BY s.obligation`)
     .all(accepted.attempt, accepted.tree, verificationProfile(spec));
   expect(settlements).toEqual([
-    { obligation: 'contract-api', kind: 'routed', status: 'satisfied', shard: 'unit:api' },
-    { obligation: 'surface', kind: 'routed', status: 'satisfied', shard: 'unit:api' },
+    { obligation: 'contract-api', kind: 'provisional', status: 'satisfied', shard: 'unit:api' },
+    { obligation: 'surface', kind: 'provisional', status: 'satisfied', shard: 'unit:api' },
     { obligation: 'value', kind: 'provisional', status: 'satisfied', shard: 'unit:math' },
   ]);
 });
