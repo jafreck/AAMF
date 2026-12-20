@@ -426,20 +426,15 @@ function canonicalTranscriptOrder(normalizedA, normalizedB, scenario) {
     if (JSON.stringify(signaturesA) === JSON.stringify(signaturesB)) {
       canonicalIndices = indicesA.map(item => item.index);
     } else {
-      const hasDataFrames = indicesA.some(item => item.event.type !== 3 && item.event.type !== 4);
-      if (hasDataFrames) {
-        throw new Error(`Cannot deterministically reorder data-bearing connection ${connection} for ${scenario}`);
+      const c2s = indicesA.filter(item => item.event.direction === 'c2s');
+      const s2c = indicesA.filter(item => item.event.direction === 's2c');
+      const sameDirection = (items, direction) => JSON.stringify(items.map(item => signature(item.event))) ===
+        JSON.stringify(normalizedB.filter(event => event.connection === connection && event.direction === direction)
+          .map(signature));
+      if (!sameDirection(c2s, 'c2s') || !sameDirection(s2c, 's2c')) {
+        throw new Error(`Cannot deterministically reorder same-direction events on ${connection} for ${scenario}`);
       }
-      const direction = which => indicesA.filter(item => item.event.direction === which)
-        .sort((left, right) => {
-          if (left.event.type !== right.event.type) return left.event.type - right.event.type;
-          const leftText = signature(left.event);
-          const rightText = signature(right.event);
-          return leftText < rightText ? -1 : leftText > rightText ? 1 : left.index - right.index;
-        }).map(item => item.index);
-      const c2s = direction('c2s');
-      const s2c = direction('s2c');
-      canonicalIndices = [...c2s, ...s2c];
+      canonicalIndices = [...c2s.map(item => item.index), ...s2c.map(item => item.index)];
     }
     sequences.set(connection, canonicalIndices);
   }
