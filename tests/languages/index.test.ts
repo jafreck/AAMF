@@ -32,6 +32,12 @@ async function lease() {
   return cwd;
 }
 const ids = builtins.map(pack => pack.id);
+
+it('does not attach prompt hints to language packs', () => {
+  for (const pack of builtins) expect('hints' in pack).toBe(false);
+  expect(capabilities(language(config('rust'), 'rust'))).not.toHaveProperty('hints');
+});
+
 it('excludes build artifacts through hidden ancestors without matching similarly named sources', () => {
   const pack = language(config('rust'), 'rust');
   expect(isBuildArtifact(pack, 'target/.hidden/new')).toBe(true);
@@ -80,7 +86,7 @@ it('selects mixed source languages in order and admits a synthetic target withou
     aliases: ['x'], sourceExtension: 'demo', sourceExtensions: ['.dm'], testPatterns: ['**/*.check.dm'],
     scaffoldFiles: { 'app.demo': 'entry {project}' }, gitignore: ['.cache/'],
     defaultCommands: { build: 'demo compile', test: 'demo report', testRunner: 'json' },
-    promptHints: ['Use check files'], moduleEntryNames: ['app.demo'], unitRootBarrels: ['api.demo'],
+    moduleEntryNames: ['app.demo'], unitRootBarrels: ['api.demo'],
     cacheEnv: { DEMO_CACHE: '.cache' }, cacheSeed: ['.cache/vendor'],
   } });
   spec.source.languages = ['ts', 'python', 'typescript', 'js'];

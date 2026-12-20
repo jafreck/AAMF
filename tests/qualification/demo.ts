@@ -6,7 +6,6 @@ import { materialize } from '../../src/agents/roles.ts';
 import type { Receipt } from '../../src/agents/usage.ts';
 import { proposal, result, type Assignment, type Dispatch, type DispatchMetadata, type Gate, type Issue, type Plan,
   type Result, type Role, type Verify } from '../../src/contracts.ts';
-import { language } from '../../src/languages/index.ts';
 import { database, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
 
@@ -340,7 +339,6 @@ export async function demo(root: string, options: { scale?: number } = {}) {
   const units = blueprint(scale);
   const plan: Plan = proposal.parse({
     architecture: 'Layered ES modules: core underpins parser and codec, io composes both for streaming, cli exposes the toolkit.',
-    charter: 'Preserve observable behavior, wire formats and exit codes.',
     units,
     obligations: [
       { id: 'error-model', description: 'Errors keep their names, codes and messages' },
@@ -354,7 +352,6 @@ export async function demo(root: string, options: { scale?: number } = {}) {
   });
   const sources = plan.units.flatMap(u => u.tasks.flatMap(t => t.sources));
   const home = new Map(plan.units.flatMap(u => u.tasks.flatMap(t => t.obligations.map(id => [id, t.paths[0]] as const))));
-  const hints = language(spec, spec.target.language).hints;
   const visits = new Map<string, number>();
   const cached = new Set<string>();
   let proposals = 0;
@@ -467,7 +464,7 @@ export async function demo(root: string, options: { scale?: number } = {}) {
   }
 
   const dispatch: Dispatch = async (a, env, accounting) => {
-    const request = materialize(spec, hints, a);
+    const request = materialize(spec, a);
     const model = request.route.model ?? 'claude-sonnet-4.5';
     const salt = `${a.workId}:${a.role}:${a.job}:${a.attempt}`;
     const metadata = (retry: DispatchMetadata['retry'], parent?: string): DispatchMetadata => ({

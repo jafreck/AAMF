@@ -31,8 +31,6 @@ export interface PreparedPrompt extends TaskContextEvidence {
 
 export interface PlanContextArtifacts {
   readonly spec: Spec;
-  readonly charter?: string;
-  readonly patterns?: readonly string[];
 }
 
 export interface AgentContextCapability {

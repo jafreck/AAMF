@@ -24,7 +24,7 @@ export async function fixture(rounds = 3, width = 3) {
   });
   await mkdir(spec.source.path);
   const plan = proposal.parse({
-    architecture: 'single library', charter: 'Preserve fractions', finalization: { tests: ['app.test.js'], documentation: ['README.md'] },
+    architecture: 'single library; Preserve fractions', finalization: { tests: ['app.test.js'], documentation: ['README.md'] },
     obligations: [{ id: 'behavior', description: 'same result' }],
     units: [{ id: 'lib', root: 'src', contract: 'same output', mode: 'serial', tasks: [
       { id: 'library', description: 'port library', sources: ['old.js'], paths: ['src/index.js'], obligations: ['behavior'] },
@@ -91,12 +91,16 @@ export async function fixture(rounds = 3, width = 3) {
     }
     return [gate];
   };
+  const adapters = {
+    verify, dispatch, index: async () => ({
+      fingerprint: 'source', root: spec.source.path, overview: 'library',
+      files: ['old.js'], context: async () => 'export const answer = 42;' }),
+  };
   function run(stop: Stop, action: 'run' | 'resume' = 'run') {
-    return migrate(spec, action, stop, new AbortController().signal, {
-      verify, dispatch, index: async () => ({
-        fingerprint: 'source', root: spec.source.path, overview: 'library',
-        files: ['old.js'], context: async () => 'export const answer = 42;' }),
-    });
+    return migrate(spec, action, stop, new AbortController().signal, adapters);
   }
-  return { run, logs, options, hooks, plan, spec, db: () => open(database(spec), true) };
+  function rewind(stop: Stop) {
+    return migrate(spec, { rewind: 'init' }, stop, new AbortController().signal, adapters);
+  }
+  return { run, rewind, logs, options, hooks, plan, spec, db: () => open(database(spec), true) };
 }

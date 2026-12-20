@@ -139,9 +139,6 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
     }
     if (!unit.tasks.some(t => t.obligations.includes(id))) unit.tasks.at(-1)!.obligations.push(id);
   }
-  const configured = spec.policy.charter;
-  if (configured && plan.charter && configured !== plan.charter) throw new Error('Proposal changes the configured charter');
-  if (configured || evidence) plan.charter ??= configured ?? plan.architecture;
   const pack = language(spec, spec.target.language);
   for (const unit of plan.units) {
     if (!unit.contract.trim()) throw new Error(`Missing contract: ${unit.id}`);
@@ -158,8 +155,8 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
   if (spec.policy.apiCompatibility === 'strict') {
     for (const unit of plan.units) requireReview(unit, `compatibility-${unit.id}`, `Preserve API exactly: ${unit.contract}`);
   }
-  for (const [i, requirement] of spec.policy.nonFunctionalRequirements.entries()) {
-    for (const unit of plan.units) requireReview(unit, `nfr-${i + 1}`, requirement);
+  for (const requirement of spec.requirements) {
+    for (const unit of plan.units) requireReview(unit, requirement.id, requirement.description);
   }
   const units = new Map(plan.units.map(unit => [unit.id, unit]));
   const breaks = new Map<string, string>();

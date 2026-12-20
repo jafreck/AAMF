@@ -17,7 +17,7 @@ export function initialize(root: string, agents: object) {
   writeFileSync(join(root, 'source/twice.ts'), source);
   writeFileSync(join(root, 'source/fixture.bin'), binary);
   const config = {
-    version: 1, projectName: 'qualification',
+    version: 2, projectName: 'qualification',
     guidance: 'Provide the named ES module export twice in src/index.js. Preserve signed and fractional inputs.',
     source: { path: './source', language: 'typescript',
       assets: [{ path: 'fixture.bin', targetPath: 'data/fixture.bin', role: 'deliverable' }] },
@@ -46,7 +46,7 @@ function answer(work: Assignment, port: Port) {
   const pass = { status: 'pass', summary: 'Signed arithmetic' };
   if (work.role === 'architect') return {
     ...pass, plan: {
-      architecture: port.architecture, charter: 'Preserve numeric behavior', fileMappings: { 'twice.ts': port.entry },
+      architecture: port.architecture, fileMappings: { 'twice.ts': port.entry },
       obligations: [{ id: 'signed', description: 'Double signed numbers' }],
       finalization: { tests: Object.keys(port.tests), documentation: ['README.md'] },
       units: [{

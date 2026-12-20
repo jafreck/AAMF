@@ -57,7 +57,7 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
     }
   `);
   spec.pipeline.confinement.enabled = process.platform === 'darwin';
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   const first = await dispatch(assignment, env, accounting);
   const second = await dispatch(assignment, env, accounting);
   expect(JSON.parse(first.summary).patch).toBe(createHash('sha256').update(patch).digest('hex'));
@@ -71,7 +71,7 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
   spec.agents.replayDir = join(root, 'replay');
   mkdirSync(spec.agents.replayDir);
   writeFileSync(join(spec.agents.replayDir, `${key}.json`), JSON.stringify({ result: first }));
-  const replay = createDispatch(spec, []);
+  const replay = createDispatch(spec);
   await expect(replay(assignment, env, accounting)).resolves.toEqual(first);
   await expect(replay({ ...assignment, evidence: `${evidence} ` }, env, accounting)).rejects.toThrow('ENOENT');
 }, 15000);
@@ -86,7 +86,7 @@ it('rejects mutation of pinned overflow files even by a test adapter and cleans 
     chmodSync(file, 0o400);
     console.log(JSON.stringify({result:'{}',usage:{input_tokens:3,output_tokens:1}}));
   `);
-  await expect(createDispatch(spec, [])({ ...work, context: 'x'.repeat(150000) }, env, accounting))
+  await expect(createDispatch(spec)({ ...work, context: 'x'.repeat(150000) }, env, accounting))
     .rejects.toThrow('input changed');
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({ input: 3, output: 1 });
   expect(readdirSync(spec.pipeline.stateDir).filter(name => name.startsWith('aamf-input-'))).toEqual([]);
@@ -102,9 +102,7 @@ it('passes the exact immutable prefix and assignment through Cadre Claude, with 
   spec.agents.byRole = { implementer: { tier: 'fast', effort: 'low' } };
   spec.agents.retryEscalation = { tier: 'frontier', onAttempt: 2 };
   spec.agents.costOverrides = { small: { input: 2, output: 10, cacheRead: 1, cacheWrite: 3 } };
-  const hints = ['Use unit tests'];
-  const dispatch = createDispatch(spec, hints);
-  hints.push('unstable');
+  const dispatch = createDispatch(spec);
   const digest = (s: string) => createHash('sha256').update(s).digest('hex');
   for (const [index, model] of ['small', 'large'].entries()) {
     const assignment = { ...work, job: 'serial' as const, attempt: index + 1 };
@@ -117,10 +115,9 @@ it('passes the exact immutable prefix and assignment through Cadre Claude, with 
     const { architecture, ...variable } = assignment;
     expect(suffix).toContain(`Frozen architecture: ${JSON.stringify(architecture)}\n`);
     expect(JSON.parse(suffix.split('Assignment JSON:\n').at(-1)!)).toEqual(variable);
-    const request = materialize(spec, ['Use unit tests'], assignment);
+    const request = materialize(spec, assignment);
     expect(prefix).toBe(request.system);
     expect(prefix + suffix).toBe(request.prefix + request.suffix);
-    expect(prefix).not.toContain('unstable');
     expect(accounting.start.mock.calls[index]).toEqual([digest(request.prefix), model, digest(prefix + suffix),
       expect.objectContaining({ backend: 'claude-code', effort: 'low', job: 'serial', retry: 'initial', sharedPrefix: digest(prefix) })]);
   }
@@ -145,9 +142,9 @@ it('counts Cadre’s physical Copilot fallback separately and reads the final as
     console.log(JSON.stringify({type:'result',exitCode:0,usage:{inputTokens:7,outputTokens:1,cacheReadTokens:2}}));
   `);
   spec.agents.byRole = { implementer: { model: 'chosen', context: 'long_context', effort: 'medium' } };
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   const { args, stdin } = JSON.parse((await dispatch(work, env, accounting)).summary);
-  const { prefix, suffix } = materialize(spec, [], work);
+  const { prefix, suffix } = materialize(spec, work);
   expect(stdin).toBe(prefix + suffix);
   expect(args).not.toContain('-p');
   expect(args).not.toContain('--allow-all-tools');
@@ -177,7 +174,7 @@ it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentati
       console.log(JSON.stringify({type:'result',data:{exitCode:0}}));
     }
   `);
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   const audit = JSON.parse((await dispatch({ ...work, role: 'auditor', scope: [], obligations: [] }, env, accounting)).summary);
   const docs = JSON.parse((await dispatch({ ...work, role: 'doc-writer' }, env, accounting)).summary);
   if (runtime === 'copilot') {
@@ -197,7 +194,7 @@ it('retains provider usage on invalid output without billing cancelled or budget
   spec.agents.byRole = { implementer: { model: 'small' } };
   spec.agents.costOverrides = { small: { input: 2, output: 10, cacheRead: 1, cacheWrite: 3 } };
   spec.agents.schemaRetries = 0;
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   await expect(dispatch(work, { ...env, signal: AbortSignal.abort() }, accounting)).rejects.toThrow();
   expect(accounting.start).not.toHaveBeenCalled();
   accounting.start.mockImplementationOnce(() => { throw new Error('budget exhausted'); });
@@ -219,7 +216,7 @@ it('reserves a schema retry separately and never launches when the remaining bud
     console.log(JSON.stringify({result:'{}',usage:{input_tokens:12,output_tokens:1}}));
   `);
   accounting.start.mockReturnValueOnce('writer').mockImplementationOnce(() => { throw new Error('Token budget exhausted'); });
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('Token budget exhausted');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('Token budget exhausted');
   expect(accounting.start).toHaveBeenCalledTimes(2);
   expect(accounting.start.mock.calls[1][3]).toMatchObject({ retry: 'schema', parent: 'writer' });
   expect(accounting.finish.mock.calls).toEqual([['writer', expect.objectContaining({ input: 12, output: 1 }),
@@ -243,7 +240,7 @@ it('recovers malformed writer output read-only against the edited subject and fr
     }
   `);
   spec.agents.costOverrides = { reported: { input: 1, output: 2 } };
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   spec.agents.costOverrides.reported.input = 99;
   expect(await dispatch(work, env, accounting)).toMatchObject({ summary: 'recovered', outputFiles: ['lib/main.rs'] });
   expect(accounting.start).toHaveBeenCalledTimes(2);
@@ -272,7 +269,7 @@ it('corrects extra edit claims and missing audit citations without repeating edi
     console.log(JSON.stringify({type:'assistant.message',data:{content}}));
     console.log(JSON.stringify({type:'result',exitCode:0}));
   `);
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   await expect(dispatch(work, env, accounting)).resolves.toMatchObject({ outputFiles: ['lib'] });
   await expect(dispatch({ ...work, role: 'auditor', job: 'audit' }, env, accounting)).resolves.toMatchObject({
     citations: [{ id: 'roundtrip' }],
@@ -287,7 +284,7 @@ it('fails closed before correction after an unauthorized change', async () => {
     writeFileSync('outside','edit');
     console.log(JSON.stringify({result:'not JSON'}));
   `);
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('outside assignment');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('outside assignment');
   expect(accounting.start).toHaveBeenCalledTimes(1);
 });
 
@@ -305,7 +302,7 @@ it.each([
       summary:'review',checkedFiles:data.scope,witnessed:data.obligations,
       citations:correction ? [{id:'roundtrip',path:'lib',reason:'checked'}] : []})}));
   `);
-  const review = createDispatch(spec, [])({ ...work, role: 'auditor', job: 'verdict' }, env, accounting);
+  const review = createDispatch(spec)({ ...work, role: 'auditor', job: 'verdict' }, env, accounting);
   await expect(review).rejects.toBeInstanceOf(ResponseCorrection);
   await expect(review).rejects.toThrow('cannot reverse a reported failure');
   expect(accounting.start).toHaveBeenCalledTimes(2);
@@ -324,7 +321,7 @@ it('retries a transport interruption only on an unchanged checkout, not as a sem
   `);
   spec.agents.byRole = { implementer: { model: 'initial' } };
   spec.agents.retryEscalation = { onAttempt: 2, model: 'other' };
-  await createDispatch(spec, [])(work, env, accounting);
+  await createDispatch(spec)(work, env, accounting);
   expect(accounting.start.mock.calls.map(call => call[1])).toEqual(['initial', 'initial']);
   expect(accounting.start.mock.calls[0][2]).toBe(accounting.start.mock.calls[1][2]);
   expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({ retry: 'transport' }));
@@ -334,7 +331,7 @@ it('retries a transport interruption only on an unchanged checkout, not as a sem
     console.error('ECONNRESET');
     process.exit(1);
   `);
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('after edits');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('after edits');
   expect(accounting.start).toHaveBeenCalledTimes(3);
 });
 
@@ -344,14 +341,14 @@ it.each(['', '{"type":"result","exitCode":1}', '{"type":"result","exitCode":0}\\
     console.log(JSON.stringify({type:'assistant.message',data:{content:JSON.stringify({status:'pass',summary:'ok',outputFiles:[]})}}));
     console.log('${tail}');
   `);
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('Invalid or incomplete agent terminal result');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('Invalid or incomplete agent terminal result');
   expect(accounting.start).toHaveBeenCalledTimes(1);
 });
 
 it('terminates timed-out children and leaves unreported usage unknown', async () => {
   cli('claude-code', 'setInterval(() => {}, 1000);');
   spec.agents.timeoutMs = 100;
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('timed out');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('timed out');
   expect(accounting.finish).toHaveBeenCalledTimes(1);
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({ coverage: 'unknown' });
 });
@@ -366,7 +363,7 @@ it('cancels a running provider, drains its child process and settles exactly onc
     setInterval(() => {}, 1000);
   `);
   const controller = new AbortController();
-  const running = createDispatch(spec, [])({ ...work, context: 'z'.repeat(150000) }, { ...env, signal: controller.signal }, accounting);
+  const running = createDispatch(spec)({ ...work, context: 'z'.repeat(150000) }, { ...env, signal: controller.signal }, accounting);
   try {
     await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 3000 });
   } finally {
@@ -395,7 +392,7 @@ it.runIf(process.platform === 'darwin')('confines live CLI writes to the checkou
     console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:summary.join(' '),...fields})}));
   `);
   spec.pipeline.confinement.enabled = true;
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   expect((await dispatch({ ...work, scope: ['target'] }, env, accounting)).summary).toBe('original blocked wrote');
   expect((await dispatch({ ...work, role: 'auditor', scope: ['target'], obligations: [] }, env, accounting)).summary).toBe('original blocked blocked');
 });

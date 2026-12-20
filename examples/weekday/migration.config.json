@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "projectName": "weekday",
   "source": {
     "path": "./source",
@@ -26,7 +26,6 @@
     "Reserve weekday.e2e.test.js and README.md for finalization. The oracle is a source-only fixture."
   ],
   "policy": {
-    "style": "native-rewrite",
     "apiCompatibility": "strict"
   },
   "verification": { "auditMode": "every-task", "offlineVerify": true },

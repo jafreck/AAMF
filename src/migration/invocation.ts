@@ -54,7 +54,7 @@ async function buildAssignment(s: InvocationServices, request: Invocation): Prom
   if (!selected || !agentJob.safeParse(selected).success) throw new Error(`Missing stage agent job for ${role}`);
   validateJobDispatch(selected, role, job.stage, scope, request.ownedPaths ?? scope);
   const contextScope = resolveContextScope(request.brief, role, selected, job.stage, scope);
-  s.contextService.bindPlan(request.brief.design, { spec: s.spec, charter: s.spec.policy.charter, patterns: s.spec.guidance });
+  s.contextService.bindPlan(request.brief.design, { spec: s.spec });
   const retry = retryFeedback(s.writer, job, role, findings.map(finding => finding.id), target);
   const brief = await s.contextService.build(selected, contextScope, {
     role, brief: request.brief, target, scope, findings, retry,

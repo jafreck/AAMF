@@ -25,7 +25,7 @@ export class AgentContextService implements AgentContextCapability {
   }
 
   bindPlan(plan: Plan | undefined, artifacts: PlanContextArtifacts) {
-    const key = canonical({ plan, charter: artifacts.charter, patterns: artifacts.patterns, spec: artifacts.spec });
+    const key = canonical({ plan, spec: artifacts.spec });
     if (this.bound?.key === key) return;
     this.bound = { key, plan, artifacts };
     this.contexts.clear();
@@ -49,7 +49,7 @@ export class AgentContextService implements AgentContextCapability {
     const patch = diff && input.retry?.edited ? { base: input.retry.base.tree, tree: input.retry.edited.tree, diff } : undefined;
     return {
       scope, sources: selected.sources, ranges: selected.ranges, obligations: selected.obligations,
-      context, evidence, patch, architecture: frozenArchitecture(plan, artifacts.charter), instructions: selected.instructions,
+      context, evidence, patch, architecture: frozenArchitecture(plan), instructions: selected.instructions,
     };
   }
 

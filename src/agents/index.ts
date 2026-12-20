@@ -80,9 +80,8 @@ function invocationReceipts({ agents, pipeline }: Spec, work: Assignment, accoun
   };
 }
 
-export function createDispatch(configuration: Spec, guidance: readonly string[]): CheckedDispatch {
+export function createDispatch(configuration: Spec): CheckedDispatch {
   const spec = immutable(structuredClone(configuration));
-  const hints = [...guidance];
   const { agents } = spec;
   const { runtime, replayDir } = agents;
   if (runtime === 'replay' && !replayDir) throw new Error('agents.replayDir is required for replay');
@@ -94,7 +93,7 @@ export function createDispatch(configuration: Spec, guidance: readonly string[])
     const env = Object.freeze({ ...environment });
     env.signal.throwIfAborted();
     const receipts = invocationReceipts(spec, work, accounting);
-    let request = materialize(spec, hints, work, undefined, assembler);
+    let request = materialize(spec, work, undefined, assembler);
     let subject = launch && await capture(env);
     let recovery: Recovery | undefined;
     let failed = false;
@@ -167,7 +166,7 @@ export function createDispatch(configuration: Spec, guidance: readonly string[])
       onInfraRetry() { retry = 'transport'; },
       shouldRetry: cause => !!recovery && cause instanceof ResponseCorrection, computeDelay: () => 0,
       onRetry() {
-        request = materialize(spec, hints, request.work, recovery, assembler);
+        request = materialize(spec, request.work, recovery, assembler);
         retry = 'schema';
       },
     });

@@ -10,13 +10,13 @@ import { ResponseCorrection } from '../../src/contracts.ts';
 function record(value: unknown, role = work.role) {
   const dir = join(root, 'replay');
   mkdirSync(dir, { recursive: true });
-  const key = materialize(spec, [], { ...work, role }).promptHash;
+  const key = materialize(spec, { ...work, role }).promptHash;
   writeFileSync(join(dir, `${key}.json`), JSON.stringify(value));
 }
 
 it('rejects extra replay claims before applying even the matching subset', async () => {
   record({ result: { ...pass, outputFiles: ['lib/main.rs', 'lib/extra.rs'] }, files: { 'lib/main.rs': 'edit' } });
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('differ from outputFiles');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('differ from outputFiles');
   expect(existsSync(join(env.cwd, 'lib/main.rs'))).toBe(false);
 });
 
@@ -24,13 +24,13 @@ it('does not spend correction retries on a rejected replay fixture', async () =>
   record({ result: pass, files: { 'lib/main.rs': 'edit' } });
   const cause = new ResponseCorrection('Rejected claim');
   const validateResponse = async () => { throw cause; };
-  await expect(createDispatch(spec, [])(work, { ...env, validateResponse }, accounting)).rejects.toBe(cause);
+  await expect(createDispatch(spec)(work, { ...env, validateResponse }, accounting)).rejects.toBe(cause);
   expect(accounting.start).toHaveBeenCalledTimes(1);
   expect(existsSync(join(env.cwd, 'lib/main.rs'))).toBe(false);
 });
 
 it('replays exact keyed files, marks usage simulated and preserves missing counters', async () => {
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   const usage = { input: 28, output: 3, cacheRead: 18, cacheWrite: 1 };
   record({ result: pass, files: { 'lib/main.rs': 'fn main() {}' }, usage });
   await expect(dispatch(work, env, accounting)).resolves.toMatchObject(pass);
@@ -46,7 +46,7 @@ it('replays exact keyed files, marks usage simulated and preserves missing count
 });
 
 it('rejects write-through links, read-only writes and invalid role outputs before applying edits', async () => {
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   symlinkSync(env.sourceRoot, join(env.cwd, 'lib'), 'dir');
   record({ result: pass, files: { 'lib/main.rs': 'escaped' } });
   await expect(dispatch(work, env, accounting)).rejects.toThrow('Unsafe replay directory');
@@ -64,9 +64,9 @@ it('rejects write-through links, read-only writes and invalid role outputs befor
 it('refuses an entire replay before applying any unauthorized edit', async () => {
   record({ result: { ...pass, outputFiles: ['lib/main.rs', 'library/other.rs'] },
     files: { 'lib/main.rs': 'allowed', 'library/other.rs': 'forbidden' } });
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('outside assignment scope');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('outside assignment scope');
   record({ result: pass, files: { 'lib/main.rs': 'authorized in a lease only' } });
   spec.target.outputPath = env.cwd;
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toThrow('protected inputs');
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('protected inputs');
   expect(existsSync(join(env.cwd, 'lib/main.rs'))).toBe(false);
 });
