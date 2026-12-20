@@ -2,7 +2,7 @@ import { lstat, mkdir } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 import { AgentLauncher, createCopilotProgressTracker, SandboxService, type AgentInvocationOptions,
   type AgentResult, type RateLimitGate } from '@cadre-dev/framework/runtime';
-import type { Environment } from '../contracts.ts';
+import type { DispatchEnvironment } from '../contracts.ts';
 import type { Spec } from '../spec.ts';
 import { sha256 } from './prompt-assembler.ts';
 import type { Request } from './roles.ts';
@@ -66,11 +66,12 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
   }, logger, { rateLimitGate });
   let health: ReturnType<SandboxService['verifyConfinement']> | undefined;
 
-  return async (input: Request, env: Environment, onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>, inputRoot?: string) => {
-    const { cwd, sourceRoot, signal } = env;
+  return async (input: Request, env: DispatchEnvironment, onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>, inputRoot?: string) => {
+    const { cwd, sourceRoot, signal, retrieval } = env;
     const { route, readOnly, work, grants } = input;
-    const readableRoots = inputRoot ? [sourceRoot, inputRoot] : [sourceRoot];
+    const readableRoots = [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(retrieval?.readable ?? [])];
     const roots = readOnly ? [] : await writableRoots(cwd, work);
+    const mcpServers = retrieval ? { lore: { command: retrieval.command, args: [...retrieval.args] } } : undefined;
     const sandbox = new SandboxService({
       confinementEnabled: pipeline.confinement.enabled,
       scratchBaseDir: join(pipeline.stateDir, 'sandbox'),
@@ -88,12 +89,14 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
       agent: work.role, workItemId: work.workId, phase: 0, contextPath: '', outputPath: '',
       systemPrompt: runtime === 'deepseek' ? undefined : input.system, promptSeparator: '', prompt,
       modelOverride: route.model, effort: route.effort, addDirs: readableRoots,
+      mcpServers,
       copilot: {
         promptTransport: 'stdin', context: route.context ?? undefined,
         availableTools: ['view', 'grep', 'glob', ...(grants.write ? ['edit', 'create'] : []), ...(grants.shell ? ['bash'] : [])],
-        allowTools: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : [])],
+        allowTools: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(retrieval ? ['lore'] : [])],
       },
-      builtInTools: tools, allowedTools: tools, excludedTools: ['task'],
+      builtInTools: tools, allowedTools: [...tools, ...(retrieval ? ['mcp__lore__lore_snippet'] : [])],
+      excludedTools: ['task'],
       denyTools: [...(grants.shell ? [] : ['shell']), ...(grants.write ? [] : ['write'])],
     }, cwd, {
       signal, inactivityTimeoutMs, progressTimeoutMs, onInvocation,

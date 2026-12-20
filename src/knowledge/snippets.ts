@@ -1,8 +1,7 @@
 import { sourceRange, type SourceRange } from '../contracts.ts';
-import { includeReferences, type sourceReferences } from '../policy/source-references.ts';
 
 export async function assignedSnippets(requested: readonly string[], ranges: readonly SourceRange[] | undefined,
-  lines: ReadonlyMap<string, number>, read: (file: string) => Promise<string>, references?: ReturnType<typeof sourceReferences>) {
+  lines: ReadonlyMap<string, number>, read: (file: string) => Promise<string>) {
   const paths = new Set(requested);
   const assignments = new Map<string, SourceRange[]>();
   for (const range of ranges ?? []) {
@@ -14,15 +13,12 @@ export async function assignedSnippets(requested: readonly string[], ranges: rea
     assigned.push(range);
     assignments.set(range.path, assigned);
   }
-  const referenced = Map.groupBy(references?.ranges ?? [], range => range.path);
   const context = [];
-  for (const file of new Set([...paths, ...referenced.keys()])) {
+  for (const file of paths) {
     const count = lines.get(file);
     if (count === undefined) throw new Error(`Unknown indexed source: ${file}`);
-    let assigned = assignments.get(file);
+    const assigned = assignments.get(file);
     if (paths.has(file) && ranges?.length && !assigned) throw new Error(`Missing assigned range: ${file}`);
-    const extra = referenced.get(file);
-    if (extra && (assigned || !paths.has(file))) assigned = includeReferences(assigned ?? [], extra);
     const source = await read(file);
     let text = source;
     if (assigned && !(assigned.length === 1 && assigned[0].start === 1 && assigned[0].end === count)) {
@@ -31,5 +27,5 @@ export async function assignedSnippets(requested: readonly string[], ranges: rea
     }
     context.push({ file, lines: count, ranges: assigned ?? [{ path: file, start: 1, end: count }], text });
   }
-  return JSON.stringify([...context, ...references?.errors ?? []]);
+  return JSON.stringify(context);
 }

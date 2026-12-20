@@ -218,10 +218,6 @@ function selectInputFiles(field: string, locator: ReturnType<typeof attachment>,
   }
 }
 
-function sourceRetrieval(assignment: Assignment) {
-  return assignment.ranges?.length ? `Read source:${assignment.source} for assigned ranges` : `Read source:${assignment.source}`;
-}
-
 function boundedAssignment(files: PromptAttachment[], assignment: Assignment, prefix: string,
   parts: ReturnType<typeof assignmentParts>, selected: Set<string>, omitted: Set<string>, locators: Set<string>): AssignmentChunks {
   const { task, volatile, dynamic } = parts;
@@ -241,30 +237,28 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, pr
     if (fields === task && stableBytes() <= transport) continue;
     const content = fields[field];
     if (typeof content !== 'string' || !content || Buffer.byteLength(content) < 1024) continue;
+    if (field === 'context') {
+      const summary = contextSummary(content);
+      if (summary) {
+        fields[field] = summary;
+        omitted.add('context:ranges');
+        current = render();
+        if (Buffer.byteLength(current.suffix) <= transport) return current;
+        continue;
+      }
+    }
     const fieldFiles: PromptAttachment[] = [];
     const locator = attachment(fieldFiles, field, content);
     attached.set(field, locator);
-    const summary = field === 'context' ? contextSummary(content) : undefined;
-    fields[field] = summary && Buffer.byteLength(summary) < hostSegment / 2 ? summary : `Read inputFiles.${field}`;
+    fields[field] = `Read inputFiles.${field}`;
     const fieldFilesMap = fields === volatile ? volatileFiles : taskFiles;
     fieldFilesMap[field] = locator;
     fields.inputFiles = fieldFilesMap;
     current = render();
     const inlineBytes = fields === task ? stableBytes() : Buffer.byteLength(current.suffix);
     if (inlineBytes + attachedBytes + Buffer.byteLength(content) > logical) {
-      if (field === 'context' && assignment.ranges?.length) {
-        attached.delete(field);
-        delete fieldFilesMap[field];
-        fields.context = sourceRetrieval(assignment);
-        if (!Object.keys(fieldFilesMap).length) delete fields.inputFiles;
-        omitted.add('context:budget');
-        locators.add(`source:${assignment.source}`);
-        for (const range of assignment.ranges ?? []) locators.add(`source:${assignment.source}:${range.path}:${range.start}-${range.end}`);
-        current = render();
-      } else {
-        omitted.add(`${field}:budget`);
-        pending.push(...fieldFiles);
-      }
+      omitted.add(`${field}:budget`);
+      pending.push(...fieldFiles);
     } else {
       attachedBytes += Buffer.byteLength(content);
       pending.push(...fieldFiles);
@@ -288,7 +282,7 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, pr
     return withAttempt;
   }
   const complete = canonical({
-    ...dynamic, architecture: parts.architecture, ...(omitted.has('context:budget') ? { context: task.context } : {}),
+    ...dynamic, architecture: parts.architecture,
     ...(volatile.recoverySchema !== undefined ? { recoverySchema: volatile.recoverySchema } : {}),
     ...(volatile.recoveryDirective !== undefined ? { recoveryDirective: volatile.recoveryDirective } : {}),
   });

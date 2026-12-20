@@ -71,8 +71,8 @@ it('requires a resolvable explicit unit and selects run/workspace jobs without a
   expect(source.context).not.toHaveBeenCalled();
 });
 
-it('gathers retry evidence independently of failure classification and memoizes exact Git diffs', async () => {
-  const { service, git, bind } = fixture();
+it('keeps retry evidence independent of finding source references and memoizes exact Git diffs', async () => {
+  const { service, source, git, bind } = fixture();
   bind();
   const base = { commit: 'base', tree: 'base-tree' };
   const edited = { commit: 'edited', tree: 'edited-tree' };
@@ -83,9 +83,10 @@ it('gathers retry evidence independently of failure classification and memoizes 
   };
   const first = await service.build('repair', { kind: 'unit', unitId: 'math' }, input);
   const second = await service.build('repair', { kind: 'unit', unitId: 'math' }, {
-    ...input, findings: [{ ...finding, severity: 'minor' }],
+    ...input, findings: [{ ...finding, sourceRef: 'old.ts:2-2', severity: 'minor' }],
   });
   expect(second).toEqual(first);
+  expect(source.context).toHaveBeenCalledTimes(1);
   expect(first.patch).toEqual({ base: base.tree, tree: edited.tree, diff: 'scoped diff' });
   expect(git.diff).toHaveBeenCalledTimes(1);
   expect(git.diff).toHaveBeenCalledWith(base, edited, ['lib/a.ts']);

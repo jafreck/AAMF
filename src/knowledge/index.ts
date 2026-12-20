@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   buildCodebaseSummary, getFileByPath, IndexBuilder, listResolvedEdges, listSymbols, listTypeRefs,
   openReadOnly, resolveEffectiveScipSettings, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
-import { path, type Plan, type Source } from '../contracts.ts';
+import { path, type Plan, type Source, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
-import { sourceReferences } from '../policy/source-references.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
 import { validate, type Evidence } from './plan.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
@@ -17,11 +17,15 @@ interface Snapshot extends Evidence {
   manifest: string;
   digests: Map<string, string>;
   executable: Set<string>;
+  retrieval: SourceRetrieval;
   release(): Promise<void>;
 }
 const snapshots = new WeakMap<Source, Snapshot>();
 const released = new WeakSet<Source>();
 const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+const loreCli = join(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))), 'cli.js');
+const lorePackage = dirname(dirname(loreCli));
+const loreModules = dirname(dirname(lorePackage));
 
 export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
   if (released.has(source)) throw new Error('Source snapshot released');
@@ -30,6 +34,10 @@ export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
 
 export function sourceManifest(source: Source) {
   return snapshots.get(source)?.manifest;
+}
+
+export function sourceRetrieval(source: Source) {
+  return snapshots.get(source)?.retrieval;
 }
 
 export async function releaseSource(source: Source): Promise<void> {
@@ -247,20 +255,22 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     signal.throwIfAborted();
     const snapshot: Source = {
       root, files: Object.freeze(files), fingerprint: digest(manifest), overview,
-      async context(requested, ranges, refs = []) {
+      async context(requested, ranges) {
         if (!database) throw new Error('Source snapshot released');
-        const resolved = sourceReferences(refs, lines, file => {
-          const row = getFileByPath(db, join(rootDir, file));
-          if (!row) return [];
-          return declarationsFor(db, row);
-        });
         return assignedSnippets(requested, ranges, lines, async file => {
           signal.throwIfAborted();
           return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
-        }, resolved);
+        });
       },
     };
-    snapshots.set(snapshot, { lines, declarations, edges, release, digests, manifest, executable: new Set(executable) });
+    snapshots.set(snapshot, {
+      lines, declarations, edges, release, digests, manifest, executable: new Set(executable),
+      retrieval: {
+        command: process.execPath,
+        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', '/dev/null'],
+        readable: [run, loreModules],
+      },
+    });
     return Object.freeze(snapshot);
   } catch (error) {
     await release();
