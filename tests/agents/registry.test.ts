@@ -102,6 +102,27 @@ it('uses resolver job routing only when no explicit role or retry route override
   expect(materialize(override, [], repair).route.model).toBe('operator');
 });
 
+it('routes DeepSeek work to flash with high effort and planning to pro', () => {
+  const routed = schema.parse({
+    ...spec,
+    agents: {
+      runtime: 'deepseek',
+      tiers: {
+        fast: { model: 'deepseek-v4.1-flash', effort: 'high' },
+        balanced: { model: 'deepseek-v4.1-flash', effort: 'high' },
+        frontier: { model: 'deepseek-v4.1-flash', effort: 'high' },
+      },
+      byRole: { architect: { model: 'deepseek-v4-pro' } },
+    },
+  });
+  expect(materialize(routed, [], work).route).toMatchObject({
+    model: 'deepseek-v4.1-flash', effort: 'high',
+  });
+  expect(materialize(routed, [], {
+    ...work, role: 'architect', job: 'proposal', stage: 1, architecture: '',
+  }).route).toMatchObject({ model: 'deepseek-v4-pro', effort: 'high' });
+});
+
 it('keeps implementer recovery read-only and distinct without changing its durable assignment', () => {
   const recovery = { digest: 'edited', edits: ['lib/a.ts'], error: 'invalid trailer' };
   const initial = materialize(spec, [], work);

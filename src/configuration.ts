@@ -101,8 +101,9 @@ const effort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max
 const context = z.literal('long_context').nullish();
 const model = z.strictObject({ model: text, effort, context });
 const override = z.strictObject({ tier: tier.optional(), model: text.optional(), effort, context });
+const deepseekEfforts = new Set(['low', 'high', 'max']);
 const agents = z.strictObject({
-  runtime: z.enum(['copilot', 'claude-code', 'replay']).default('copilot'), cliCommand: text.optional(),
+  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'replay']).default('copilot'), cliCommand: text.optional(),
   replayDir: text.optional(), concurrency: positive.default(4), timeoutMs: timeout.default(600_000),
   inactivityTimeoutMs: timeout.optional(), progressTimeoutMs: timeout.optional(),
   transportRetries: retries.default(1), schemaRetries: retries.default(1),
@@ -122,6 +123,10 @@ const agents = z.strictObject({
     if (!route.model && !route.tier && !route.effort && route.context === undefined) invalid(path, 'Empty route');
     if (value.runtime === 'claude-code' && (route.context || route.effort === 'none' || route.effort === 'minimal')) {
       invalid(path, 'Unsupported Claude context or effort');
+    }
+    if (value.runtime === 'deepseek' && route.context) invalid(path, 'Unsupported DeepSeek context');
+    if (value.runtime === 'deepseek' && route.effort !== undefined && !deepseekEfforts.has(route.effort)) {
+      invalid(path, 'Unsupported DeepSeek effort');
     }
   }
   for (const [name, route] of Object.entries(value.tiers)) validate(route, ['tiers', name]);

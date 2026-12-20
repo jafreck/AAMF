@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "projectName": "celeborn-worker-rs",
+  "source": {
+    "path": "./source",
+    "language": ["scala", "java"],
+    "branch": "v0.7.0",
+    "include": [
+      "worker/src/main/**",
+      "common/src/main/**",
+      "service/src/main/**",
+      "spi/src/main/**",
+      "multipart-uploader/multipart-uploader-s3/src/main/**",
+      "multipart-uploader/multipart-uploader-oss/src/main/**"
+    ],
+    "exclude": [".git", "target"],
+    "entryPoints": [
+      "worker/src/main/scala/org/apache/celeborn/service/deploy/worker/Worker.scala"
+    ],
+    "assets": [
+      { "path": "common/src/main/proto/TransportMessages.proto", "role": "schema" },
+      { "path": "openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml", "role": "schema" },
+      { "path": "docs/configuration/worker.md", "role": "reference" },
+      { "path": "conf/celeborn-defaults.conf.template", "role": "reference" },
+      { "path": "conf/metrics.properties.template", "role": "reference" },
+      { "path": "assets/grafana/celeborn-dashboard.json", "role": "reference" },
+      { "path": "assets/grafana/celeborn-jvm-dashboard.json", "role": "reference" },
+      { "path": "worker/src/test/scala/org/apache/celeborn/service/deploy/worker/WorkerSuite.scala", "role": "reference" },
+      { "path": "tests/spark-it/src/test/scala/org/apache/celeborn/tests/spark/CelebornIntegrityCheckSuite.scala", "role": "reference" },
+      { "path": "aamf-oracle/oracle.mjs", "role": "fixture" },
+      { "path": "aamf-oracle/baseline.tar", "role": "fixture" }
+    ]
+  },
+  "target": {
+    "outputPath": "./target",
+    "language": "rust",
+    "framework": "tokio",
+    "commands": {
+      "build": "cargo build --workspace --all-targets --all-features --locked",
+      "test": "cargo +nightly test --workspace --all-features --locked -- -Z unstable-options --format json",
+      "testRunner": "cargo",
+      "unitBuild": "cargo build -p {unit} --all-targets --all-features --locked",
+      "unitTest": "cargo +nightly test -p {unit} --all-features --locked -- -Z unstable-options --format json",
+      "lint": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D unsafe_code",
+      "format": "cargo fmt --all --check"
+    }
+  },
+  "guidance": [
+    "Replace the full Apache Celeborn 0.7.0 Worker from commit 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23. Unchanged JVM Masters, JVM Workers and shipped Spark, Flink, MapReduce, Tez and C++ clients must interoperate with the Rust Worker. Do not port or fork the Master, LifecycleManager or clients.",
+    "Cover reduce and map partitions, ordinary and merged push, replication, commit, chunk and credit-stream fetch, partition sorting, memory/HDD/SSD/HDFS/S3/OSS storage, tiering, multipart upload, same-directory crash recovery, HA Master registration, TLS/SASL, v1 REST, metrics and graceful drain. Do not omit, stub or silently downgrade any mode.",
+    "Use a Cargo workspace with a package per migration unit. Keep Cargo.lock committed and preserve the operator's offline oracle, fixtures and policy checks. Route replay through the same codecs and state handlers as the live Worker; do not create an adapter that can answer independently of production code.",
+    "Match JVM wire bytes, statuses, ordering and side effects; use actual JVM traces, not just protobuf declarations. Normalize only explicitly nondeterministic fields such as addresses, process IDs and timestamps. Bound all queues, buffers, file handles and connections, and reject malformed input without panicking.",
+    "If the safe-Rust policy or a required gate cannot be met, stop and report the blocker. Offline certification does not replace independent Linux live interoperability, crash/durability, storage, rollover, performance and soak qualification before release.",
+    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence."
+  ],
+  "policy": {
+    "style": "native-rewrite",
+    "ffi": "forbid",
+    "apiCompatibility": "contract-defined",
+    "sourcePolicyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" source-policy",
+    "prohibitedDependencies": [
+      "jni", "j4rs", "bindgen", "cxx", "cc", "cmake",
+      "rocksdb", "librocksdb-sys", "leveldb", "memmap2", "memmap",
+      "io-uring", "tokio-uring", "glommio", "nix",
+      "hdfs-sys", "libhdfs3-sys", "fs-hdfs3", "openssl", "openssl-sys", "native-tls"
+    ],
+    "nonFunctionalRequirements": [
+      "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings.",
+      "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data.",
+      "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement.",
+      "Reject unknown or unsupported Worker settings at startup."
+    ]
+  },
+  "verification": {
+    "auditMode": "every-task",
+    "maxAuditRounds": 3,
+    "maxFinalRetries": 5,
+    "offlineVerify": true,
+    "commandTimeoutMs": 1800000
+  },
+  "oracle": {
+    "captureCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" capture --bundle \"$AAMF_SOURCE_PATH/aamf-oracle/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "verifyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "unitCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" unit --unit \"$AAMF_UNIT_ID\" --package \"$AAMF_UNIT_PACKAGE\" --unit-path \"$AAMF_UNIT_PATH\" --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "policyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" policy --target \"$AAMF_TARGET_PATH\"",
+    "timeoutMs": 3600000,
+    "loopbackListeners": [
+      { "name": "master-rpc", "host": "127.0.0.1" },
+      { "name": "worker-rpc", "host": "127.0.0.1" },
+      { "name": "worker-push", "host": "127.0.0.1" },
+      { "name": "worker-fetch", "host": "127.0.0.1" },
+      { "name": "worker-replicate", "host": "127.0.0.1" },
+      { "name": "worker-http", "host": "127.0.0.1" }
+    ]
+  },
+  "agents": {
+    "runtime": "deepseek",
+    "concurrency": 4,
+    "tiers": {
+      "fast": { "model": "deepseek-v4.1-flash", "effort": "high" },
+      "balanced": { "model": "deepseek-v4.1-flash", "effort": "high" },
+      "frontier": { "model": "deepseek-v4.1-flash", "effort": "high" }
+    },
+    "byRole": {
+      "architect": { "model": "deepseek-v4-pro" }
+    }
+  },
+  "pipeline": {
+    "stateDir": "./state",
+    "maxLinesPerTask": 3000
+  }
+}

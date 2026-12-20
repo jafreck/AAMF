@@ -51,11 +51,16 @@ async function writableRoots(cwd: string, work: Request['work']) {
 export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
   const { agents, pipeline } = spec;
   const { runtime, cliCommand, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
+  const backend = runtime === 'copilot' ? 'copilot' : runtime === 'claude-code' ? 'claude' : 'deepseek';
   const launcher = new AgentLauncher({
     agent: {
-      backend: runtime === 'copilot' ? 'copilot' : 'claude', timeout: timeoutMs,
+      backend, timeout: timeoutMs,
       copilot: { cliCommand, noCustomInstructions: true, disableBuiltinMcps: true, structuredUsageOnly: true },
       claude: { cliCommand, strictMcpConfig: true, structuredUsageOnly: true },
+      deepseek: {
+        cliCommand, agentDir: join(pipeline.stateDir, '.aamf-agent-instructions'),
+        approvalPolicy: 'never', permissionMode: 'workspace-write', structuredUsageOnly: true,
+      },
     },
     environment: { extraPath: [] },
   }, logger, { rateLimitGate });
@@ -78,9 +83,10 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     await launcher.init();
     signal.throwIfAborted();
     const tools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
+    const prompt = runtime === 'deepseek' ? input.system + input.prompt : input.prompt;
     return launcher.launchAgent({
       agent: work.role, workItemId: work.workId, phase: 0, contextPath: '', outputPath: '',
-      systemPrompt: input.system, promptSeparator: '', prompt: input.prompt,
+      systemPrompt: runtime === 'deepseek' ? undefined : input.system, promptSeparator: '', prompt,
       modelOverride: route.model, effort: route.effort, addDirs: readableRoots,
       copilot: {
         promptTransport: 'stdin', context: route.context ?? undefined,
