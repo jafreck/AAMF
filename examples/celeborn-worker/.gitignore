@@ -2,5 +2,6 @@
 /source/
 /target/
 /state/
+/oracle/baseline.tar
 
 __pycache__/

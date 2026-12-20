@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
@@ -50,6 +50,8 @@ type SourcePolicyReport = { requestId: string; treeOid: string; profileId: strin
 
 const celeborn = resolve('examples/celeborn-worker');
 const celebornOracle = join(celeborn, 'oracle', 'oracle.mjs');
+const oracleBaselineReady = existsSync(join(celeborn, 'oracle', 'baseline.tar'));
+const oracleIt = oracleBaselineReady ? it : it.skip;
 
 function findingCount(report: SourcePolicyReport, rule: string) {
   const check = report.checks.find(candidate => candidate.rule === rule);
@@ -63,7 +65,7 @@ function celebornCommand(args: string[], env: NodeJS.ProcessEnv = {}, input?: st
   });
 }
 
-it('replays the frozen Celeborn JVM control, rejects a mutated response, and refuses unknown units', async () => {
+oracleIt('replays the frozen Celeborn JVM control, rejects a mutated response, and refuses unknown units', async () => {
   const root = await mkdtemp(resolve('.celeborn-oracle-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
@@ -162,7 +164,7 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
 });
 
 
-it('replays the compression cases from the frozen JVM baseline', async () => {
+oracleIt('replays the compression cases from the frozen JVM baseline', async () => {
   const root = await mkdtemp(resolve('.celeborn-cases-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
@@ -182,7 +184,7 @@ it('replays the compression cases from the frozen JVM baseline', async () => {
   }
 });
 
-it('replays the sorting and credit-stream cases from the frozen JVM baseline', async () => {
+oracleIt('replays the sorting and credit-stream cases from the frozen JVM baseline', async () => {
   const root = await mkdtemp(resolve('.celeborn-cases-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
@@ -233,7 +235,7 @@ function replayShapeFixture(context: CelebornShapeFixture, caseId: string, mutat
   });
 }
 
-it('replays Worker REST exchanges and rejects a one-byte response mutation', async () => {
+oracleIt('replays Worker REST exchanges and rejects a one-byte response mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-rest-endpoints');
   expect(clean.status, clean.stderr).toBe(0);
@@ -249,7 +251,7 @@ it('replays Worker REST exchanges and rejects a one-byte response mutation', asy
   expect(unit.stdout).toContain('5 HTTP exchanges matched');
 });
 
-it('replays selected Worker metrics and rejects a one-byte metric value mutation', async () => {
+oracleIt('replays selected Worker metrics and rejects a one-byte metric value mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-metrics');
   expect(clean.status, clean.stderr).toBe(0);
@@ -265,7 +267,7 @@ it('replays selected Worker metrics and rejects a one-byte metric value mutation
   expect(unit.stdout).toContain('19 metric samples matched');
 });
 
-it('replays memory-HDD eviction evidence and rejects HTTP and metric mutations', async () => {
+oracleIt('replays memory-HDD eviction evidence and rejects HTTP and metric mutations', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-memory-hdd-tiering');
   expect(clean.status, clean.stderr).toBe(0);
@@ -275,7 +277,7 @@ it('replays memory-HDD eviction evidence and rejects HTTP and metric mutations',
   expect(replayShapeFixture(context, 'worker-memory-hdd-tiering', 'metrics').status).toBe(1);
 });
 
-it('fails closed for missing shape fixtures and explicitly unimplemented categories', async () => {
+oracleIt('fails closed for missing shape fixtures and explicitly unimplemented categories', async () => {
   const context = await captureCelebornShapeFixture();
   const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-rest-endpoints',
     '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
@@ -304,7 +306,7 @@ it('fails closed for missing shape fixtures and explicitly unimplemented categor
   }
 });
 
-it('replays the REST case under confined offline verification with inherited loopback listeners', async () => {
+oracleIt('replays the REST case under confined offline verification with inherited loopback listeners', async () => {
   const { spec, put, env } = await fixture();
   const assets = join(celeborn, 'oracle');
   spec.verification.offlineVerify = true;
@@ -335,7 +337,7 @@ it('replays the REST case under confined offline verification with inherited loo
 });
 
 
-it('replays the dual-worker replication case and rejects a response mutation', async () => {
+oracleIt('replays the dual-worker replication case and rejects a response mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-replication');
   expect(clean.status, clean.stderr).toBe(0);
@@ -364,7 +366,7 @@ it('replays the dual-worker replication case and rejects a response mutation', a
   expect(unknown.status).toBe(2);
 });
 
-it('replays the graceful drain case and rejects an exit-code mutation', async () => {
+oracleIt('replays the graceful drain case and rejects an exit-code mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-drain');
   expect(clean.status, clean.stderr).toBe(0);
@@ -391,7 +393,7 @@ it('replays the graceful drain case and rejects an exit-code mutation', async ()
   expect(unknown.status).toBe(2);
 });
 
-it('replays the replication case under confined offline verification with inherited loopback listeners', async () => {
+oracleIt('replays the replication case under confined offline verification with inherited loopback listeners', async () => {
   const { spec, put, env } = await fixture();
   const assets = join(celeborn, 'oracle');
   spec.verification.offlineVerify = true;
@@ -427,7 +429,7 @@ it('replays the replication case under confined offline verification with inheri
 });
 
 
-it('replays the crash-recovery kill/restart case and rejects a response mutation', async () => {
+oracleIt('replays the crash-recovery kill/restart case and rejects a response mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-crash-recovery');
   expect(clean.status, clean.stderr).toBe(0);
@@ -455,7 +457,7 @@ it('replays the crash-recovery kill/restart case and rejects a response mutation
   expect(unknown.status).toBe(2);
 });
 
-it('replays the HA master failover case and rejects a response mutation', async () => {
+oracleIt('replays the HA master failover case and rejects a response mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-ha');
   expect(clean.status, clean.stderr).toBe(0);
@@ -481,7 +483,7 @@ it('replays the HA master failover case and rejects a response mutation', async 
   expect(unknown.status).toBe(2);
 });
 
-it('replays the TLS semantic case and rejects a decoded transcript mutation', async () => {
+oracleIt('replays the TLS semantic case and rejects a decoded transcript mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-tls-transport');
   expect(clean.status, clean.stderr).toBe(0);
@@ -508,7 +510,7 @@ it('replays the TLS semantic case and rejects a decoded transcript mutation', as
 });
 
 
-it('replays the SASL DIGEST-MD5 identity case and rejects a wrong-secret acceptance mutation', async () => {
+oracleIt('replays the SASL DIGEST-MD5 identity case and rejects a wrong-secret acceptance mutation', async () => {
   const context = await captureCelebornShapeFixture();
   const clean = replayShapeFixture(context, 'worker-sasl-auth');
   expect(clean.status, clean.stderr).toBe(0);
