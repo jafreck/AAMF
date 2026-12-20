@@ -82,6 +82,7 @@ const rules = {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
     policyCommand: 'verification', mutationCommand: 'verification', unitCommand: 'verification',
     sliceCommands: { '*': 'verification' }, timeoutMs: 'verification', network: 'verification',
+    loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },
   agents: {
     runtime: 'assignment', cliCommand: 'assignment', replayDir: 'assignment', concurrency: 'assignment',

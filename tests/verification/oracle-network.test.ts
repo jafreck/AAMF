@@ -5,12 +5,13 @@ import { scriptCommands } from '../helpers/sandbox.ts';
 import { fixture } from '../helpers/verification.ts';
 import { disposable } from '../../src/verification/sandbox.ts';
 
-it('offers a Unix socket directory only to oracle commands', async () => {
+it('offers configured network channels only to oracle commands', async () => {
   const { spec, env } = await fixture();
   spec.oracle = {
     captureCommand: 'capture',
     verifyCommand: 'verify',
     network: 'unix-socket',
+    loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
   };
   const seen: SandboxExecRequest[] = [];
   const commands = scriptCommands(async request => {
@@ -28,11 +29,13 @@ it('offers a Unix socket directory only to oracle commands', async () => {
   expect(seen).toHaveLength(2);
   expect(seen[0]?.unixSocketDir).toBe(seen[0]?.env?.AAMF_ORACLE_SOCKET_DIR);
   expect(seen[0]?.unixSocketDir?.endsWith('/oracle-network/sockets')).toBe(true);
+  expect(seen[0]?.loopbackListeners).toEqual([{ name: 'worker-rpc', host: '127.0.0.1' }]);
   const socketDir = seen[0]?.unixSocketDir;
   expect(socketDir).toBeDefined();
   expect(seen[0]?.writableRoots).toContain(dirname(socketDir!));
   expect(seen[0]?.writableRoots).not.toContain(socketDir);
   expect(seen[1]?.unixSocketDir).toBeUndefined();
+  expect(seen[1]?.loopbackListeners).toBeUndefined();
   expect(seen[1]?.env?.AAMF_ORACLE_SOCKET_DIR).toBeUndefined();
   expect(seen[1]?.writableRoots).not.toContain(dirname(socketDir!));
 });

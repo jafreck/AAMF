@@ -103,6 +103,7 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
           readableRoots: [env.sourceRoot, oracle, root],
           timeoutMs: (options.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
+          loopbackListeners: options.oracle ? spec.oracle?.loopbackListeners : undefined,
           env: {
             CI: '1', AAMF_SOURCE_PATH: env.sourceRoot, AAMF_TARGET_PATH: cwd,
             AAMF_ORACLE_DIR: oracle, AAMF_TEST_REPORT_DIR: options.reports,
