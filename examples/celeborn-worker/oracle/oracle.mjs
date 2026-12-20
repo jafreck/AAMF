@@ -593,14 +593,31 @@ function createSocketReader(socket) {
   };
 }
 
+function waitForExitOrTimeout(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise(resolve => {
+    let timer = null;
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    timer = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      resolve(false);
+    }, timeoutMs);
+    child.once('exit', onExit);
+  });
+}
+
 async function stopProcessGroup(child) {
   if (!child || !child.pid) return;
   if (child.exitCode !== null || child.signalCode !== null) return;
   try { process.kill(-child.pid, 'SIGTERM'); }
   catch { try { child.kill('SIGTERM'); } catch { void 0; } }
-  await Promise.race([new Promise(resolve => child.once('exit', resolve)), delay(1200)]);
+  if (await waitForExitOrTimeout(child, 1200)) return;
   try { process.kill(-child.pid, 'SIGKILL'); }
   catch { try { child.kill('SIGKILL'); } catch { void 0; } }
+  await waitForExitOrTimeout(child, 1200);
 }
 
 function workerListenerNames(worker) {
