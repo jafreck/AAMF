@@ -288,7 +288,7 @@ it('fails closed for missing shape fixtures and explicitly unimplemented categor
   });
   expect(unknown.status).toBe(2);
   expect(unknown.stderr).toContain('Unknown oracle unit');
-  for (const category of ['worker-tls-sasl', 'worker-remote-storage']) {
+  for (const category of ['worker-remote-storage']) {
     const unimplementedUnit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', category,
       '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
       CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
@@ -503,6 +503,34 @@ it('replays the TLS semantic case and rejects a decoded transcript mutation', as
   const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
     '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
     CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-tls-transport',
+  });
+  expect(unknown.status).toBe(2);
+});
+
+
+it('replays the SASL DIGEST-MD5 identity case and rejects a wrong-secret acceptance mutation', async () => {
+  const context = await captureCelebornShapeFixture();
+  const clean = replayShapeFixture(context, 'worker-sasl-auth');
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('SASL identity matched (DIGEST-MD5 on rpc, push, fetch)');
+  expect(clean.stdout).toContain('rejected identity matched');
+  const mutated = replayShapeFixture(context, 'worker-sasl-auth', 'sasl');
+  expect(mutated.status).toBe(1);
+  expect(mutated.stderr).toContain('SASL accepted the wrong secret');
+  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-sasl',
+    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-sasl-auth',
+  });
+  expect(unit.status, unit.stderr).toBe(0);
+  expect(unit.stdout).toContain('SASL identity matched');
+  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-sasl-auth',
+    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-sasl-auth',
+  });
+  expect(missing.status).toBe(2);
+  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
+    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-sasl-auth',
   });
   expect(unknown.status).toBe(2);
 });

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import base64
+import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -30,6 +32,19 @@ def read_frame(conn):
     if rest is None:
         return None
     return header + rest
+
+
+def read_frame_with_type(conn):
+    header = read_exact(conn, 9)
+    if header is None:
+        return None, None, None
+    message_size = struct.unpack('>i', header[0:4])[0]
+    frame_type = header[4]
+    body_size = struct.unpack('>i', header[5:9])[0]
+    rest = read_exact(conn, message_size + body_size)
+    if rest is None:
+        return None, None, None
+    return frame_type, header, rest
 
 
 def read_http_request(conn):
@@ -97,7 +112,7 @@ def main():
             raise SystemExit('missing CELEBORN_ORACLE_WORKER_ID for multi-worker case')
         worker_id = workers[0]['id']
     worker = next(item for item in workers if item['id'] == worker_id)
-    listener_names = [worker['listeners'][role] for role in ['rpc', 'push', 'fetch', 'replicate', 'http']]
+    listener_names = list(worker['listeners'].values())
     names = os.environ['LISTEN_FDNAMES'].split(':')
     ports = json.loads(os.environ['CADRE_LOOPBACK_PORTS'])
     storage_root = None
@@ -163,6 +178,127 @@ def main():
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile=cert_file, keyfile=key_file)
         ssl_contexts[listener_name] = context
+
+    sasl_app_id = None
+    sasl_secret = None
+    for phase in case['phases']:
+        if phase.get('kind') == 'semantic' and phase.get('driver') == 'sasl-digest-md5':
+            with open(os.path.join(baseline, phase['evidence']), encoding='utf-8') as handle:
+                semantic = json.load(handle)
+            sasl_app_id = semantic['appId']
+            sasl_secret = semantic['secret']
+    sasl_listeners = set()
+    if property_values.get('celeborn.auth.enabled') == 'true' and \
+            property_values.get('celeborn.internal.port.enabled') == 'true':
+        for role in ['rpc', 'push', 'fetch']:
+            listener_name = worker['listeners'].get(role)
+            if listener_name is not None:
+                sasl_listeners.add(listener_name)
+
+    def read_varint(data, offset):
+        value = 0
+        shift = 0
+        while True:
+            byte = data[offset]
+            offset += 1
+            value |= (byte & 0x7f) << shift
+            if byte & 0x80 == 0:
+                return value, offset
+            shift += 7
+
+    def parse_proto_fields(data):
+        fields = []
+        offset = 0
+        while offset < len(data):
+            tag, offset = read_varint(data, offset)
+            field = tag >> 3
+            wire = tag & 7
+            if wire == 0:
+                value, offset = read_varint(data, offset)
+                fields.append((field, value))
+            elif wire == 2:
+                length, offset = read_varint(data, offset)
+                fields.append((field, data[offset:offset + length]))
+                offset += length
+            else:
+                return None
+        return fields
+
+    def rpc_response(request_id, body):
+        rest = request_id + struct.pack('>i', len(body)) + body
+        return struct.pack('>i', 12) + bytes([4]) + struct.pack('>i', len(body)) + rest
+
+    def parse_digest_attributes(text):
+        attributes = {}
+        for match in re.finditer(r'([a-zA-Z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s]+))', text):
+            attributes[match.group(1).lower()] = match.group(2) if match.group(2) is not None else match.group(3)
+        return attributes
+
+    def sasl_handshake(conn):
+        if sasl_app_id is None:
+            return False
+        nonce = 'aamfcelebornoraclesaslnonce'
+        try:
+            frame_type, header, rest = read_frame_with_type(conn)
+            if frame_type != 3:
+                return False
+            request_id = rest[0:8]
+            length = struct.unpack('>i', rest[8:12])[0]
+            body = rest[12:12 + length]
+            if len(body) < 8 or struct.unpack('>i', body[0:4])[0] != 71:
+                return False
+            payload_length = struct.unpack('>i', body[4:8])[0]
+            fields = parse_proto_fields(body[8:8 + payload_length])
+            if fields is None:
+                return False
+            if any(field == 1 for field, _ in fields):
+                challenge = ('realm="default",nonce="%s",qop="auth",charset=utf-8,'
+                             'algorithm=md5-sess') % nonce
+                conn.sendall(rpc_response(request_id, challenge.encode('utf-8')))
+                frame_type, header, rest = read_frame_with_type(conn)
+                if frame_type != 3:
+                    return False
+                request_id = rest[0:8]
+                length = struct.unpack('>i', rest[8:12])[0]
+                body = rest[12:12 + length]
+                if len(body) < 8 or struct.unpack('>i', body[0:4])[0] != 71:
+                    return False
+                payload_length = struct.unpack('>i', body[4:8])[0]
+                fields = parse_proto_fields(body[8:8 + payload_length])
+                if fields is None:
+                    return False
+                token = next((value for field, value in fields if field == 3), None)
+                if token is None:
+                    return False
+                attributes = parse_digest_attributes(token.decode('utf-8'))
+                username = base64.b64encode(sasl_app_id.encode('utf-8')).decode('ascii')
+                password = base64.b64encode(sasl_secret.encode('utf-8')).decode('ascii')
+                realm = attributes.get('realm', 'default')
+                client_nonce = attributes.get('nonce', '')
+                cnonce = attributes.get('cnonce', '')
+                nc = attributes.get('nc', '')
+                qop = attributes.get('qop', '')
+                digest_uri = attributes.get('digest-uri', '')
+                inner = hashlib.md5(('%s:%s:%s' % (username, realm, password)).encode('utf-8')).digest()
+                ha1 = hashlib.md5(inner + (':%s:%s' % (client_nonce, cnonce)).encode('utf-8')).digest()
+                ha2 = hashlib.md5(('AUTHENTICATE:%s' % digest_uri).encode('utf-8')).digest()
+                expected = hashlib.md5(('%s:%s:%s:%s:%s:%s' % (
+                    ha1.hex(), client_nonce, nc, cnonce, qop, ha2.hex())).encode('utf-8')).hexdigest()
+                valid = attributes.get('response', '').lower() == expected
+                if not valid and mutation != 'sasl':
+                    return False
+                if not valid and mutation == 'sasl':
+                    wrong_password = base64.b64encode((sasl_secret + '-wrong').encode('utf-8')).decode('ascii')
+                    inner = hashlib.md5(('%s:%s:%s' % (username, realm, wrong_password)).encode('utf-8')).digest()
+                    ha1 = hashlib.md5(inner + (':%s:%s' % (client_nonce, cnonce)).encode('utf-8')).digest()
+                rspauth_ha2 = hashlib.md5((':%s' % digest_uri).encode('utf-8')).digest()
+                rspauth = hashlib.md5(('%s:%s:%s:%s:%s:%s' % (
+                    ha1.hex(), client_nonce, nc, cnonce, qop, rspauth_ha2.hex())).encode('utf-8')).hexdigest()
+                conn.sendall(rpc_response(request_id, ('rspauth=%s' % rspauth).encode('utf-8')))
+                return True
+            return False
+        except Exception:
+            return False
 
     def send_session(events, override_port=None):
         socket_by_master = {}
@@ -292,6 +428,13 @@ def main():
             try:
                 conn = context.wrap_socket(conn, server_side=True)
             except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return
+        if name in sasl_listeners:
+            if not sasl_handshake(conn):
                 try:
                     conn.close()
                 except Exception:

@@ -41,6 +41,7 @@ const caseIds = {
   'crash-recovery': 'worker-crash-recovery',
   'ha-master-failover': 'worker-ha',
   'tls-transport': 'worker-tls-transport',
+  'sasl-auth': 'worker-sasl-auth',
 };
 
 function caseId(scenario) {
@@ -52,6 +53,7 @@ function topologyListenerNames(topology) {
   for (const master of topology.masters) for (const name of master.listeners) names.push(name);
   for (const worker of topology.workers) {
     for (const role of ['rpc', 'push', 'fetch', 'replicate', 'http']) names.push(worker.listeners[role]);
+    if (worker.listeners.internal !== undefined) names.push(worker.listeners.internal);
   }
   return names;
 }
@@ -594,6 +596,11 @@ async function readScenario(capture, stage) {
       throw new Error(`JVM TLS identity evidence is not deterministic for ${scenario}`);
     }
   }
+  if (scenario === 'sasl-auth') {
+    if (JSON.stringify(evidenceA.sasl) !== JSON.stringify(evidenceB.sasl)) {
+      throw new Error(`JVM SASL identity evidence is not deterministic for ${scenario}`);
+    }
+  }
   let haRestA = null;
   let haRestB = null;
   if (scenario === 'ha-master-failover') {
@@ -677,6 +684,20 @@ async function readScenario(capture, stage) {
     phases.push({
       id: 'semantic-tls', kind: 'semantic', driver: 'tls-transport',
       evidence: `cases/${id}/semantic.json`, transcript: `cases/${id}/transcript.json`,
+    });
+  } else if (scenario === 'sasl-auth') {
+    await writeFile(join(directory, 'semantic.json'), JSON.stringify({
+      driver: 'sasl-digest-md5',
+      mechanism: evidenceA.sasl.mechanism,
+      appId: evidenceA.sasl.appId,
+      secret: evidenceA.sasl.secret,
+      accepted: evidenceA.sasl.accepted,
+      rejected: evidenceA.sasl.rejected,
+      statuses: evidenceA.statuses,
+    }, null, 2) + '\n');
+    phases.push({
+      id: 'semantic-sasl', kind: 'semantic', driver: 'sasl-digest-md5',
+      evidence: `cases/${id}/semantic.json`,
     });
   } else if (scenario === 'crash-recovery') {
     const boundary = evidenceA.transcriptBoundary;
@@ -984,6 +1005,11 @@ async function main() {
       units['worker-tls'] = { case: tlsCase.id };
       units['worker-tls-identity'] = { case: tlsCase.id, through: 'semantic-tls' };
     }
+    const saslCase = cases.find(item => item.id === 'worker-sasl-auth');
+    if (saslCase) {
+      units['worker-sasl'] = { case: saslCase.id };
+      units['worker-sasl-identity'] = { case: saslCase.id, through: 'semantic-sasl' };
+    }
     const coverage = [
       ...(restCase ? [{ category: 'rest', implemented: true, cases: [restCase.id], units: ['worker-rest'] }] : []),
       ...(metricsCase ? [{ category: 'metrics', implemented: true, cases: [metricsCase.id], units: ['worker-metrics'] }] : []),
@@ -1022,14 +1048,17 @@ async function main() {
         category: 'ha', implemented: false, unit: 'worker-ha',
         reason: 'no deterministic multi-master failover scenario with per-master templates and re-registration evidence has been captured',
       }]),
-      ...(tlsCase ? [{
-        category: 'tls', implemented: true, cases: [tlsCase.id],
-        units: ['worker-tls', 'worker-tls-identity'],
-      }] : []),
-      {
+      ...(tlsCase || saslCase ? [{
+        category: 'tls-sasl', implemented: true,
+        cases: [tlsCase?.id, saslCase?.id].filter(Boolean),
+        units: [
+          ...(tlsCase ? ['worker-tls', 'worker-tls-identity'] : []),
+          ...(saslCase ? ['worker-sasl', 'worker-sasl-identity'] : []),
+        ],
+      }] : [{
         category: 'tls-sasl', implemented: false, unit: 'worker-tls-sasl',
-        reason: 'TLS transport semantic driver is implemented in the tls category; SASL DIGEST-MD5 identity case and driver are not implemented',
-      },
+        reason: 'TLS/SASL semantic cases are not implemented',
+      }]),
       {
         category: 'remote-storage', implemented: false, unit: 'worker-remote-storage',
         reason: 'no deterministic offline S3/OSS/HDFS backend on additional loopback listeners is implemented',

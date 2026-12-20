@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -120,8 +121,9 @@ function validateTopology(caseItem, fail) {
       }
       registerListener(worker.listeners[role]);
     }
+    if (worker.listeners.internal !== undefined) registerListener(worker.listeners.internal);
     for (const key of Object.keys(worker.listeners)) {
-      if (!['rpc', 'push', 'fetch', 'replicate', 'http'].includes(key)) {
+      if (!['rpc', 'push', 'fetch', 'replicate', 'http', 'internal'].includes(key)) {
         fail(`Oracle case ${caseItem.id} worker ${worker.id} has an unsupported listener role ${key}`);
       }
     }
@@ -621,7 +623,9 @@ async function stopProcessGroup(child) {
 }
 
 function workerListenerNames(worker) {
-  return ['rpc', 'push', 'fetch', 'replicate', 'http'].map(role => worker.listeners[role]);
+  const roles = ['rpc', 'push', 'fetch', 'replicate', 'http'];
+  if (worker.listeners.internal !== undefined) roles.push('internal');
+  return roles.map(role => worker.listeners[role]);
 }
 
 function topologyListenerNames(topology) {
@@ -712,6 +716,9 @@ async function writeControl(runtime, phase) {
   const workers = {};
   for (const worker of runtime.caseItem.topology.workers) {
     workers[worker.id] = { rpc: runtime.listeners.ports[worker.listeners.rpc] };
+    if (worker.listeners.internal !== undefined) {
+      workers[worker.id].internal = runtime.listeners.ports[worker.listeners.internal];
+    }
   }
   const masterIds = {};
   for (const master of runtime.caseItem.topology.masters) masterIds[master.id] = master.listeners;
@@ -1187,8 +1194,166 @@ async function runTlsSemanticPhase(runtime, phase) {
   return `decoded records matched (${records.length} records); TLS identity matched (${semantic.tls.protocol}); rejected identity matched`;
 }
 
+function saslVarint(value) {
+  const bytes = [];
+  let current = value;
+  do {
+    let byte = current & 0x7f;
+    current >>= 7;
+    if (current > 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (current > 0);
+  return Buffer.from(bytes);
+}
+
+function saslProtoString(field, text) {
+  const body = Buffer.from(text, 'utf8');
+  return Buffer.concat([Buffer.from([(field << 3) | 2]), saslVarint(body.length), body]);
+}
+
+function saslProtoBytes(field, body) {
+  return Buffer.concat([Buffer.from([(field << 3) | 2]), saslVarint(body.length), body]);
+}
+
+function saslProtoVarint(field, value) {
+  return Buffer.concat([Buffer.from([(field << 3) | 0]), saslVarint(value)]);
+}
+
+function saslDigestMd5Response(challenge, appId, secret) {
+  const attributes = {};
+  const pattern = /([a-zA-Z-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s]+))/g;
+  let match;
+  while ((match = pattern.exec(challenge)) !== null) {
+    attributes[match[1].toLowerCase()] = match[2] !== undefined ? match[2] : match[3];
+  }
+  const realm = attributes.realm ?? 'default';
+  const nonce = attributes.nonce;
+  if (!nonce) throw new Error('DIGEST-MD5 challenge is missing a nonce');
+  const qop = (attributes.qop ?? 'auth').split(',')[0];
+  const cnonce = 'aamfcelebornoraclecnonce';
+  const nc = '00000001';
+  const digestUri = 'null/default';
+  const username = Buffer.from(appId, 'utf8').toString('base64');
+  const password = Buffer.from(secret, 'utf8').toString('base64');
+  const hex = value => Buffer.from(value).toString('hex');
+  const inner = createHash('md5').update(`${username}:${realm}:${password}`).digest();
+  const ha1 = createHash('md5').update(Buffer.concat([inner, Buffer.from(`:${nonce}:${cnonce}`)])).digest();
+  const ha2 = createHash('md5').update(`AUTHENTICATE:${digestUri}`).digest();
+  const response = createHash('md5')
+    .update(`${hex(ha1)}:${nonce}:${nc}:${cnonce}:${qop}:${hex(ha2)}`).digest('hex');
+  return {
+    response: `username="${username}",realm="${realm}",nonce="${nonce}",cnonce="${cnonce}",nc=${nc},qop=${qop},digest-uri="${digestUri}",response=${response},charset=utf-8`,
+    expectedRspauth: createHash('md5')
+      .update(`${hex(ha1)}:${nonce}:${nc}:${cnonce}:${qop}:${hex(createHash('md5').update(`:${digestUri}`).digest())}`)
+      .digest('hex'),
+  };
+}
+
+function saslRpcRequestFrame(requestId, transport) {
+  const rest = Buffer.alloc(12 + transport.length);
+  rest.writeBigUInt64BE(BigInt(requestId), 0);
+  rest.writeInt32BE(transport.length, 8);
+  transport.copy(rest, 12);
+  const header = Buffer.alloc(9);
+  header.writeInt32BE(12, 0);
+  header[4] = 3;
+  header.writeInt32BE(transport.length, 5);
+  return Buffer.concat([header, rest]);
+}
+
+function saslTransportMessage(type, payload) {
+  const message = Buffer.alloc(8 + payload.length);
+  message.writeInt32BE(type, 0);
+  message.writeInt32BE(payload.length, 4);
+  payload.copy(message, 8);
+  return message;
+}
+
+async function saslConnect(port, appId, secret, timeoutMs) {
+  let socket = null;
+  try {
+    socket = connect({ host: '127.0.0.1', port });
+    await new Promise((resolveConnect, rejectConnect) => {
+      socket.once('connect', resolveConnect);
+      socket.once('error', rejectConnect);
+    });
+    const reader = createSocketReader(socket);
+    let requestId = 11;
+    let challengeSent = false;
+    let responseSent = false;
+    let response = null;
+    while (true) {
+      let pb;
+      if (!challengeSent) {
+        pb = Buffer.concat([
+          saslProtoString(1, 'DIGEST-MD5'),
+          saslProtoVarint(2, 2),
+          saslProtoBytes(3, Buffer.alloc(0)),
+        ]);
+        challengeSent = true;
+      } else if (!responseSent) {
+        pb = Buffer.concat([
+          saslProtoVarint(2, 2),
+          saslProtoBytes(3, Buffer.from(response.response, 'utf8')),
+        ]);
+        responseSent = true;
+      } else {
+        pb = Buffer.concat([
+          saslProtoVarint(2, 2),
+          saslProtoBytes(3, Buffer.alloc(0)),
+        ]);
+      }
+      socket.write(saslRpcRequestFrame(requestId, saslTransportMessage(71, pb)));
+      requestId += 1;
+      const frame = await reader.readFrame(timeoutMs);
+      if (frame[4] === 5) return { ok: false, reason: 'rpc-failure' };
+      if (frame[4] !== 4) return { ok: false, reason: `frame-${frame[4]}` };
+      const rest = frame.subarray(9);
+      const length = rest.readInt32BE(8);
+      const body = rest.subarray(12, 12 + length).toString('utf8');
+      if (!responseSent) {
+        response = saslDigestMd5Response(body, appId, secret);
+        continue;
+      }
+      const match = /(?:^|,)\s*rspauth=([0-9a-fA-F]+)/.exec(body);
+      if (!match) return { ok: false, reason: 'missing-rspauth' };
+      if (match[1].toLowerCase() !== response.expectedRspauth) {
+        return { ok: false, reason: 'bad-rspauth' };
+      }
+      return { ok: true };
+    }
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+  } finally {
+    try { socket?.destroy(); } catch { void 0; }
+  }
+}
+
+async function runSaslSemanticPhase(runtime, phase) {
+  const semantic = JSON.parse(await readFile(join(runtime.baseline, phase.evidence), 'utf8'));
+  const worker = runtime.caseItem.topology.workers[0];
+  const timeoutMs = Number(runtime.options.timeout);
+  for (const role of semantic.accepted) {
+    const listener = worker.listeners[role];
+    if (!listener) throw new SetupError(`Oracle SASL evidence references missing listener role ${role}`);
+    const outcome = await saslConnect(runtime.listeners.ports[listener], semantic.appId, semantic.secret, timeoutMs);
+    if (!outcome.ok) {
+      throw new Mismatch(`${runtime.caseItem.id}: SASL authentication failed for ${role}: ${outcome.reason}`);
+    }
+  }
+  const rejectedRole = semantic.rejected.listener;
+  const rejectedOutcome = await saslConnect(
+    runtime.listeners.ports[worker.listeners[rejectedRole]], semantic.appId,
+    `${semantic.secret}-wrong`, timeoutMs);
+  if (rejectedOutcome.ok) {
+    throw new Mismatch(`${runtime.caseItem.id}: SASL accepted the wrong secret on ${rejectedRole}`);
+  }
+  return `SASL identity matched (${semantic.mechanism} on ${semantic.accepted.join(', ')}); rejected identity matched`;
+}
+
 async function runSemanticPhase(runtime, phase) {
   if (phase.driver === 'tls-transport') return runTlsSemanticPhase(runtime, phase);
+  if (phase.driver === 'sasl-digest-md5') return runSaslSemanticPhase(runtime, phase);
   throw new SetupError(`Oracle semantic driver is not implemented: ${phase.driver}`);
 }
 

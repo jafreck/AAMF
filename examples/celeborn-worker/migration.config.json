@@ -204,6 +204,14 @@
       {
         "name": "master2-rpc",
         "host": "127.0.0.1"
+      },
+      {
+        "name": "worker-internal",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "master-internal-rpc",
+        "host": "127.0.0.1"
       }
     ],
     "assetsPath": "oracle",

@@ -23,10 +23,10 @@ import org.apache.celeborn.client.{LifecycleManager, ShuffleClientImpl}
 import org.apache.celeborn.client.read.MetricsCallback
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.meta.WorkerInfo
+import org.apache.celeborn.common.meta.{ApplicationMeta, WorkerInfo}
 import org.apache.celeborn.common.protocol.PartitionLocation
 import org.apache.celeborn.common.network.protocol.TransportMessage
-import org.apache.celeborn.common.protocol.{CompressionCodec, MessageType, PbBufferStreamEnd, PbOpenStream, PbPushDataHandShake, PbReadAddCredit, PbRegionFinish, PbRegionStart, PbStreamHandler, StreamType}
+import org.apache.celeborn.common.protocol.{CompressionCodec, MessageType, PbAuthType, PbBufferStreamEnd, PbOpenStream, PbPushDataHandShake, PbReadAddCredit, PbRegionFinish, PbRegionStart, PbSaslRequest, PbStreamHandler, StreamType}
 import org.apache.celeborn.common.rpc.RpcAddress
 import org.apache.celeborn.common.util.Utils
 import org.apache.celeborn.service.deploy.MiniClusterFeature
@@ -777,6 +777,10 @@ object CelebornControl {
     }
     if (scenario == "tls-transport") {
       runTlsScenario(outDir, storageDir, masterPort, masterConf, workerConf, captureLog, scenario, fixturesDir)
+      return
+    }
+    if (scenario == "sasl-auth") {
+      runSaslScenario(outDir, storageDir, masterPort, masterConf, workerConf, captureLog, scenario)
       return
     }
     val cluster = new MiniClusterFeature {}
@@ -1732,6 +1736,228 @@ object CelebornControl {
       Files.write(outFile.toPath, output)
       root.put("outputSha256", sha256(output))
       root.put("outputLength", java.lang.Integer.valueOf(output.length))
+      val transcript = new java.util.ArrayList[java.util.Map[String, Object]]()
+      captureLog.ordered.foreach { frame =>
+        val item = new java.util.LinkedHashMap[String, Object]()
+        item.put("endpoint", frame.endpoint)
+        item.put("connection", frame.connection)
+        item.put("direction", frame.direction)
+        item.put("type", java.lang.Integer.valueOf(frame.frameType))
+        item.put("bytes", Base64.getEncoder.encodeToString(frame.bytes))
+        transcript.add(item)
+      }
+      root.put("transcript", transcript)
+      mapper.writeValue(new File(outDir, "evidence.json"), root)
+    } finally {
+      try { cluster.shutdownMiniCluster() } catch { case _: Throwable => () }
+    }
+  }
+
+  private def saslProbe(port: Int, appId: String, secret: String): (Boolean, String) = {
+    val socket = new FrameSocket("127.0.0.1", port)
+    var requestId = 7000L
+    try {
+      val encoder = java.util.Base64.getEncoder
+      val handler = new javax.security.auth.callback.CallbackHandler {
+        override def handle(callbacks: Array[javax.security.auth.callback.Callback]): Unit = {
+          callbacks.foreach {
+            case callback: javax.security.auth.callback.NameCallback =>
+              callback.setName(encoder.encodeToString(appId.getBytes(StandardCharsets.UTF_8)))
+            case callback: javax.security.auth.callback.PasswordCallback =>
+              callback.setPassword(
+                encoder.encodeToString(secret.getBytes(StandardCharsets.UTF_8)).toCharArray)
+            case callback: javax.security.sasl.RealmCallback =>
+              callback.setText(callback.getDefaultText)
+            case _: javax.security.sasl.RealmChoiceCallback => ()
+            case other =>
+              throw new javax.security.auth.callback.UnsupportedCallbackException(other)
+          }
+        }
+      }
+      val props = new java.util.HashMap[String, String]()
+      props.put(javax.security.sasl.Sasl.QOP, "auth")
+      val client = javax.security.sasl.Sasl.createSaslClient(
+        Array("DIGEST-MD5"), null, null, "default", props, handler)
+      var token = Array.emptyByteArray
+      var first = true
+      while (!client.isComplete) {
+        val builder = PbSaslRequest.newBuilder()
+        if (first) builder.setMethod("DIGEST-MD5")
+        builder.setAuthType(PbAuthType.CONNECTION_AUTH)
+        builder.setPayload(com.google.protobuf.ByteString.copyFrom(token))
+        val transport = transportMessageBytes(MessageType.SASL_REQUEST, builder.build().toByteArray)
+        socket.send(rpcRequestFrame(requestId, transport))
+        requestId += 1
+        val frame = socket.readFrame()
+        val frameType = frame(4) & 0xff
+        if (frameType != 4) return (false, s"frame-type-$frameType")
+        val rest = frame.drop(9)
+        val length = readInt(rest, 8)
+        val body = rest.slice(12, 12 + length)
+        val next = client.evaluateChallenge(body)
+        token = if (next == null) Array.emptyByteArray else next
+        first = false
+      }
+      (true, "authenticated")
+    } catch {
+      case error: Throwable => (false, "exception-" + error.getClass.getSimpleName)
+    } finally {
+      try socket.close() catch { case _: Throwable => () }
+    }
+  }
+
+  private def runSaslScenario(
+      outDir: File,
+      storageDir: File,
+      masterPort: Int,
+      masterConf: mutable.LinkedHashMap[String, String],
+      workerConf: mutable.LinkedHashMap[String, String],
+      captureLog: CaptureLog,
+      scenario: String): Unit = {
+    val cluster = new MiniClusterFeature {}
+    try {
+      val appId = "aamf-celeborn-oracle-sasl"
+      val secret = "aamf-celeborn-oracle-sasl-secret"
+      def freePort(): Int = {
+        val server = new ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
+        try server.getLocalPort finally server.close()
+      }
+      val masterInternalPort = freePort()
+      val workerInternalPort = freePort()
+      val masterConfSasl = new mutable.LinkedHashMap[String, String]()
+      masterConfSasl ++= masterConf
+      masterConfSasl.put("celeborn.internal.port.enabled", "true")
+      masterConfSasl.put("celeborn.auth.enabled", "true")
+      masterConfSasl.put("celeborn.master.internal.port", masterInternalPort.toString)
+      masterConfSasl.put("celeborn.master.internal.endpoints", s"127.0.0.1:$masterInternalPort")
+      val internalProxy = new TcpProxy("master", masterInternalPort, captureLog)
+      val workerConfSasl = new mutable.LinkedHashMap[String, String]()
+      workerConfSasl ++= workerConf
+      workerConfSasl.put("celeborn.internal.port.enabled", "true")
+      workerConfSasl.put("celeborn.auth.enabled", "true")
+      workerConfSasl.put("celeborn.worker.internal.port", workerInternalPort.toString)
+      workerConfSasl.put("celeborn.master.internal.endpoints", s"127.0.0.1:${internalProxy.port}")
+
+      val (master, workers) = cluster.setupMiniClusterWithRandomPorts(
+        masterConfSasl.toMap, workerConfSasl.toMap, 1)
+      val worker = workers.head
+      master.statusSystem.applicationMetas.put(appId, ApplicationMeta(appId, secret))
+
+      val accepted = new java.util.ArrayList[String]()
+      val probeRoles = Seq(
+        ("rpc", worker.workerInfo.rpcPort),
+        ("push", worker.workerInfo.pushPort),
+        ("fetch", worker.workerInfo.fetchPort))
+      probeRoles.foreach { case (role, port) =>
+        val (ok, outcome) = saslProbe(port, appId, secret)
+        if (!ok) throw new IllegalStateException(s"SASL authentication failed for $role: $outcome")
+        accepted.add(role)
+      }
+      val (rejectedAccepted, rejectedOutcome) =
+        saslProbe(worker.workerInfo.pushPort, appId, secret + "-wrong")
+      if (rejectedAccepted) {
+        throw new IllegalStateException("SASL wrong-secret probe unexpectedly authenticated")
+      }
+
+      val storageSnapshot = snapshotStorage(storageDir, storageDir.toPath)
+      exportStorage(storageDir, new File(outDir, "storage/worker"), storageDir.toPath)
+
+      val root = new java.util.LinkedHashMap[String, Object]()
+      root.put("sourceCommit", "90d79ff96ed26d3ce9ccac0b0d4f653601d73c23")
+      root.put("celebornVersion", "0.7.0")
+      root.put("javaVersion", System.getProperty("java.version"))
+      root.put("javaVendor", System.getProperty("java.vendor"))
+      root.put("osName", System.getProperty("os.name"))
+      root.put("osArch", System.getProperty("os.arch"))
+      root.put("scenario", scenario)
+      root.put("compressionCodec", CompressionCodec.NONE.name)
+      root.put("partitionType", "REDUCE")
+      root.put("appId", appId)
+      root.put("shuffleId", java.lang.Integer.valueOf(1))
+      root.put("mapId", java.lang.Integer.valueOf(0))
+      root.put("attemptId", java.lang.Integer.valueOf(0))
+      root.put("partitionId", java.lang.Integer.valueOf(0))
+      root.put("numMappers", java.lang.Integer.valueOf(0))
+      root.put("numPartitions", java.lang.Integer.valueOf(0))
+      root.put("workerStorage", storageDir.getAbsolutePath)
+      root.put("workerHost", "127.0.0.1")
+
+      val topology = new java.util.LinkedHashMap[String, Object]()
+      val masterList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      val masterTopology = new java.util.LinkedHashMap[String, Object]()
+      masterTopology.put("id", "master")
+      masterTopology.put("listeners", java.util.Arrays.asList("master-rpc", "master-internal-rpc"))
+      masterList.add(masterTopology)
+      val workerList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      val workerTopology = new java.util.LinkedHashMap[String, Object]()
+      workerTopology.put("id", "worker")
+      val listenerMap = new java.util.LinkedHashMap[String, Object]()
+      listenerMap.put("rpc", "worker-rpc")
+      listenerMap.put("push", "worker-push")
+      listenerMap.put("fetch", "worker-fetch")
+      listenerMap.put("replicate", "worker-replicate")
+      listenerMap.put("http", "worker-http")
+      listenerMap.put("internal", "worker-internal")
+      workerTopology.put("listeners", listenerMap)
+      workerTopology.put("storage", "worker")
+      workerList.add(workerTopology)
+      topology.put("masters", masterList)
+      topology.put("workers", workerList)
+      root.put("topology", topology)
+
+      val masterProxyPort = workerConf("celeborn.master.endpoints").split(":").last.toInt
+      val ports = new java.util.LinkedHashMap[String, Object]()
+      ports.put("master-rpc", java.lang.Integer.valueOf(masterProxyPort))
+      ports.put("master-rpc-actual", java.lang.Integer.valueOf(masterPort))
+      ports.put("master-internal-rpc", java.lang.Integer.valueOf(internalProxy.port))
+      ports.put("master-internal-rpc-actual", java.lang.Integer.valueOf(masterInternalPort))
+      ports.put("worker-rpc", java.lang.Integer.valueOf(worker.workerInfo.rpcPort))
+      ports.put("worker-push", java.lang.Integer.valueOf(worker.workerInfo.pushPort))
+      ports.put("worker-fetch", java.lang.Integer.valueOf(worker.workerInfo.fetchPort))
+      ports.put("worker-replicate", java.lang.Integer.valueOf(worker.workerInfo.replicatePort))
+      ports.put("worker-http", java.lang.Integer.valueOf(worker.conf.workerHttpPort))
+      ports.put("worker-internal", java.lang.Integer.valueOf(workerInternalPort))
+      root.put("ports", ports)
+
+      val storageRoots = new java.util.LinkedHashMap[String, Object]()
+      storageRoots.put("worker", storageDir.getAbsolutePath)
+      root.put("storageRoots", storageRoots)
+      val storageByWorker = new java.util.LinkedHashMap[String, Object]()
+      storageByWorker.put("worker", storageSnapshot.asJava)
+      root.put("storageByWorker", storageByWorker)
+
+      val properties = new java.util.LinkedHashMap[String, Object]()
+      masterConfSasl.foreach { case (key, value) => properties.put(s"master:master:$key", value) }
+      workerConfSasl.foreach { case (key, value) => properties.put(s"worker:worker:$key", value) }
+      root.put("properties", properties)
+      root.put("rest", new java.util.ArrayList[java.util.Map[String, Object]]())
+      root.put("prometheus", "")
+      root.put("prometheusStatus", java.lang.Integer.valueOf(0))
+      root.put("prometheusContentType", "")
+      val statuses = new java.util.LinkedHashMap[String, Object]()
+      statuses.put("saslAccepted", accepted.size().toString)
+      statuses.put("saslRejected", "1")
+      root.put("statuses", statuses)
+      root.put("evictedFileCount", java.lang.Long.valueOf(0L))
+      root.put("evictedLocalFileCount", java.lang.Long.valueOf(0L))
+      root.put("inputRecords", new java.util.ArrayList[java.util.Map[String, Object]]())
+      root.put("pushResults", new java.util.ArrayList[java.util.Map[String, Object]]())
+      val outFile = new File(outDir, "output.bin")
+      Files.write(outFile.toPath, Array.emptyByteArray)
+      root.put("outputSha256", sha256(Array.emptyByteArray))
+      root.put("outputLength", java.lang.Integer.valueOf(0))
+      root.put("sasl", {
+        val item = new java.util.LinkedHashMap[String, Object]()
+        item.put("mechanism", "DIGEST-MD5")
+        item.put("appId", appId)
+        item.put("secret", secret)
+        item.put("accepted", accepted)
+        val rejectedItem = new java.util.LinkedHashMap[String, Object]()
+        rejectedItem.put("listener", "push")
+        rejectedItem.put("outcome", "rejected")
+        item.put("rejected", rejectedItem)
+        item
+      })
       val transcript = new java.util.ArrayList[java.util.Map[String, Object]]()
       captureLog.ordered.foreach { frame =>
         val item = new java.util.LinkedHashMap[String, Object]()

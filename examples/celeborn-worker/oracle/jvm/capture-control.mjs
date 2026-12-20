@@ -119,7 +119,7 @@ async function main() {
     const scenarios = args.scenarios ? args.scenarios.split(',') : [
       'reduce-none', 'reduce-lz4', 'reduce-zstd', 'reduce-sort-fetch', 'map-credit-fetch',
       'reduce-memory-hdd', 'rest-metrics', 'replication-two-workers', 'drain-graceful-exit',
-      'crash-recovery', 'ha-master-failover', 'tls-transport',
+      'crash-recovery', 'ha-master-failover', 'tls-transport', 'sasl-auth',
     ];
     const captures = [];
     for (const scenario of scenarios) {

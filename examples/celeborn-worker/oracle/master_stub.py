@@ -102,7 +102,7 @@ def main():
 
     def worker_for(state, sender_port):
         for candidate_id, ports in state.get('workers', {}).items():
-            if ports.get('rpc') == sender_port:
+            if sender_port in ports.values():
                 return candidate_id
         return None
 
@@ -132,9 +132,9 @@ def main():
                 endpoint, sender_port = parse_request(rest)
                 if endpoint == 'endpoint-verifier':
                     key = 'endpoint-verifier'
-                elif endpoint == 'MasterEndpoint':
+                elif endpoint in ('MasterEndpoint', 'MasterInternalEndpoint'):
                     type_value = message_type_value(rest)
-                    key = 'MasterEndpoint:%s' % type_value
+                    key = '%s:%s' % (endpoint, type_value)
                 else:
                     raise ValueError('Unsupported master endpoint: %s' % endpoint)
                 state = control()
@@ -152,7 +152,7 @@ def main():
                     raise ValueError('Template %s is shorter than an RPC response' % key)
                 response[9:17] = request_id
                 conn.sendall(response)
-                if key == 'MasterEndpoint:1':
+                if key in ('MasterEndpoint:1', 'MasterInternalEndpoint:1'):
                     if worker_id is None:
                         raise ValueError('Registration from unknown worker rpc port: %s' % sender_port)
                     with state_lock:

@@ -540,9 +540,9 @@ function extractMasterTemplatesFor(events) {
     if (event.direction === 'c2s' && event.type === 3) {
       const parsed = parseRpcRequest(bytes);
       let key = parsed.endpoint;
-      if (key === 'MasterEndpoint') {
+      if (key === 'MasterEndpoint' || key === 'MasterInternalEndpoint') {
         const type = javaTransportType(parsed.content);
-        key = `MasterEndpoint:${type}`;
+        key = `${key}:${type}`;
       }
       pending.set(parsed.requestId.toString('hex'), key);
     } else if (event.direction === 's2c' && event.type === 4) {
