@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -101,15 +102,21 @@ def main():
     ports = json.loads(os.environ['CADRE_LOOPBACK_PORTS'])
     storage_root = None
     master_endpoints = []
+    property_values = {}
     arguments = sys.argv[1:]
     if '--properties-file' in arguments:
         properties_file = arguments[arguments.index('--properties-file') + 1]
         with open(properties_file, encoding='utf-8') as handle:
             for line in handle:
-                if line.startswith('celeborn.worker.storage.dirs='):
-                    storage_root = line.split('=', 1)[1].strip()
-                elif line.startswith('celeborn.master.endpoints='):
-                    for endpoint in line.split('=', 1)[1].strip().split(','):
+                line = line.strip()
+                if '=' not in line or line.startswith('#'):
+                    continue
+                key, value = line.split('=', 1)
+                property_values[key] = value
+                if key == 'celeborn.worker.storage.dirs':
+                    storage_root = value.strip()
+                elif key == 'celeborn.master.endpoints':
+                    for endpoint in value.strip().split(','):
                         master_endpoints.append(int(endpoint.rsplit(':', 1)[1]))
     if storage_root is None:
         raise SystemExit('missing storage directory')
@@ -136,31 +143,99 @@ def main():
     for master in case['topology']['masters']:
         master_listener_port[master['id']] = master_endpoints[endpoint_index]
         endpoint_index += len(master['listeners'])
-    socket_by_master = {}
-    if session:
-        for event in session:
-            master_id = event.get('endpoint', 'master')
-            conn = socket_by_master.get(master_id)
-            if conn is None:
-                conn = socket.create_connection(('127.0.0.1', master_listener_port[master_id]))
-                socket_by_master[master_id] = conn
-            raw = base64.b64decode(event['bytes'])
-            if event['direction'] == 'c2s':
-                conn.sendall(patch_sender_port(raw, rpc_port))
-            else:
-                header = read_exact(conn, 9)
-                if header is None:
-                    break
-                message_size = struct.unpack('>i', header[0:4])[0]
-                body_size = struct.unpack('>i', header[5:9])[0]
-                if read_exact(conn, message_size + body_size) is None:
-                    break
-
-    events = []
-    for phase in case['phases']:
-        if phase['kind'] != 'transcript':
+    ssl_contexts = {}
+    for role in ['rpc', 'push', 'fetch', 'replicate']:
+        listener_name = worker['listeners'].get(role)
+        if listener_name is None:
             continue
-        with open(os.path.join(baseline, phase['transcript']), encoding='utf-8') as handle:
+        if property_values.get('celeborn.ssl.%s.enabled' % role) != 'true':
+            continue
+        key_store = property_values.get('celeborn.ssl.%s.keyStore' % role)
+        if not key_store:
+            continue
+        if key_store.endswith('.jks'):
+            cert_file = key_store[:-4] + '.pem'
+            key_file = key_store[:-4] + '.key.pem'
+        else:
+            cert_file = key_store
+            key_file = property_values.get('celeborn.ssl.%s.keyFile' % role, key_store)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certfile=cert_file, keyfile=key_file)
+        ssl_contexts[listener_name] = context
+
+    def send_session(events, override_port=None):
+        socket_by_master = {}
+        try:
+            for event in events:
+                master_id = event.get('endpoint', 'master')
+                port = override_port if override_port is not None else master_listener_port.get(master_id)
+                if port is None:
+                    continue
+                conn = socket_by_master.get(port)
+                if conn is None:
+                    conn = socket.create_connection(('127.0.0.1', port))
+                    socket_by_master[port] = conn
+                raw = base64.b64decode(event['bytes'])
+                if event['direction'] == 'c2s':
+                    conn.sendall(patch_sender_port(raw, rpc_port))
+                else:
+                    header = read_exact(conn, 9)
+                    if header is None:
+                        break
+                    message_size = struct.unpack('>i', header[0:4])[0]
+                    body_size = struct.unpack('>i', header[5:9])[0]
+                    if read_exact(conn, message_size + body_size) is None:
+                        break
+        finally:
+            for conn in socket_by_master.values():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if session:
+        send_session(session)
+
+    control_path = os.environ.get('CELEBORN_ORACLE_CONTROL_PATH')
+    if control_path:
+        def watch_failover():
+            last_signature = ''
+            while True:
+                threading.Event().wait(0.03)
+                try:
+                    with open(control_path, encoding='utf-8') as handle:
+                        state = json.load(handle)
+                except Exception:
+                    continue
+                disabled = state.get('disabledMasters', [])
+                signature = ','.join(sorted(disabled))
+                if not disabled or signature == last_signature:
+                    continue
+                last_signature = signature
+                target = None
+                for master in case['topology']['masters']:
+                    if master['id'] not in disabled:
+                        target = master['id']
+                        break
+                if target is not None and session:
+                    try:
+                        send_session(session, master_listener_port.get(target))
+                    except Exception:
+                        pass
+        threading.Thread(target=watch_failover, daemon=True).start()
+
+    transcript_start = int(os.environ.get('CELEBORN_ORACLE_TRANSCRIPT_START', '0'))
+    events = []
+    for phase_index, phase in enumerate(case['phases']):
+        transcript_file = None
+        if phase['kind'] == 'transcript':
+            transcript_file = phase.get('transcript')
+        elif phase['kind'] == 'semantic':
+            transcript_file = phase.get('transcript')
+        if transcript_file is None or phase_index < transcript_start:
+            continue
+        with open(os.path.join(baseline, transcript_file), encoding='utf-8') as handle:
             loaded = json.load(handle)
         events.extend(event for event in loaded['events'] if event['endpoint'] in listener_names)
     state = {name: {'events': [event for event in events if event['endpoint'] == name], 'pointer': 0}
@@ -211,6 +286,19 @@ def main():
             except Exception:
                 pass
 
+    def serve_connection(name, conn):
+        context = ssl_contexts.get(name)
+        if context is not None:
+            try:
+                conn = context.wrap_socket(conn, server_side=True)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return
+        handle(name, conn, locks[name])
+
     def accept(name):
         listener = listeners[name]
         while True:
@@ -218,7 +306,7 @@ def main():
                 conn, _ = listener.accept()
             except OSError:
                 return
-            thread = threading.Thread(target=handle, args=(name, conn, locks[name]), daemon=True)
+            thread = threading.Thread(target=serve_connection, args=(name, conn), daemon=True)
             thread.start()
 
     def handle_http(conn):

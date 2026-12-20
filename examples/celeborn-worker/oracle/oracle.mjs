@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -206,10 +207,10 @@ function validatePhase(id, phase, context, phaseIds, fail) {
     fail(`Oracle case ${id} has an invalid or duplicate phase id`);
   }
   if (!['start', 'gate', 'transcript', 'http', 'metrics', 'storage', 'signal', 'restart',
-    'wait-exit', 'drain', 'semantic'].includes(phase.kind)) {
+    'wait-exit', 'drain', 'semantic', 'failover'].includes(phase.kind)) {
     fail(`Unsupported oracle phase kind in case ${id}: ${phase.kind}`);
   }
-  const { workerIds, listenerNames } = context;
+  const { workerIds, listenerNames, masterIds } = context;
   const requireWorker = () => {
     if (!isNonEmptyString(phase.worker) || !workerIds.has(phase.worker)) {
       fail(`Oracle case ${id} phase ${phase.id} has no valid worker`);
@@ -268,6 +269,15 @@ function validatePhase(id, phase, context, phaseIds, fail) {
     validateExchange(id, phase.status, new Set(), fail);
     if (!isPlainObject(phase.exit) || (!Number.isInteger(phase.exit.exitCode) && phase.exit.exitCode !== null)) {
       fail(`Oracle case ${id} drain phase ${phase.id} has no exit expectation`);
+    }
+  } else if (phase.kind === 'failover') {
+    requireWorker();
+    if (phase.master !== undefined && (!isNonEmptyString(phase.master) || !masterIds.has(phase.master))) {
+      fail(`Oracle case ${id} failover phase ${phase.id} has an invalid master`);
+    }
+    if (phase.expectRegistration !== undefined &&
+        (!isNonEmptyString(phase.expectRegistration) || !masterIds.has(phase.expectRegistration))) {
+      fail(`Oracle case ${id} failover phase ${phase.id} has an invalid expectRegistration`);
     }
   } else if (phase.kind === 'semantic') {
     if (!isNonEmptyString(phase.driver) || !isNonEmptyString(phase.evidence)) {
@@ -397,8 +407,13 @@ async function loadManifest(baseline) {
       if (phase.kind === 'transcript' && !Object.hasOwn(manifest.files ?? {}, phase.transcript)) {
         throw new SetupError(`Oracle case ${item.id} references an unhashed transcript: ${phase.transcript}`);
       }
-      if (phase.kind === 'semantic' && !Object.hasOwn(manifest.files ?? {}, phase.evidence)) {
-        throw new SetupError(`Oracle case ${item.id} references unhashed semantic evidence: ${phase.evidence}`);
+      if (phase.kind === 'semantic') {
+        if (!Object.hasOwn(manifest.files ?? {}, phase.evidence)) {
+          throw new SetupError(`Oracle case ${item.id} references unhashed semantic evidence: ${phase.evidence}`);
+        }
+        if (phase.transcript !== undefined && !Object.hasOwn(manifest.files ?? {}, phase.transcript)) {
+          throw new SetupError(`Oracle case ${item.id} references an unhashed semantic transcript: ${phase.transcript}`);
+        }
       }
       if (phase.kind === 'storage') {
         for (const entry of phase.files) {
@@ -420,13 +435,26 @@ async function loadManifest(baseline) {
       if (!isNonEmptyString(masterId) || !isPlainObject(entries)) {
         throw new SetupError(`Invalid oracle templates for master ${masterId}`);
       }
-      for (const [key, frame] of Object.entries(entries)) {
-        if (!isNonEmptyString(key) || typeof frame !== 'string' || frame.length === 0) {
+      for (const [key, entry] of Object.entries(entries)) {
+        if (!isNonEmptyString(key)) throw new SetupError(`Invalid oracle template key for master ${masterId}`);
+        let frames;
+        if (typeof entry === 'string') frames = [entry];
+        else if (isPlainObject(entry)) {
+          for (const state of Object.keys(entry)) {
+            if (!['registered', 'unregistered'].includes(state)) {
+              throw new SetupError(`Invalid oracle template state ${state} for ${key}`);
+            }
+          }
+          frames = Object.values(entry);
+        } else throw new SetupError(`Invalid oracle template ${key} for master ${masterId}`);
+        if (frames.length === 0 || frames.some(frame => typeof frame !== 'string' || frame.length === 0)) {
           throw new SetupError(`Invalid oracle template ${key} for master ${masterId}`);
         }
-        let bytes;
-        try { bytes = Buffer.from(frame, 'base64'); } catch { throw new SetupError(`Invalid oracle template bytes ${key}`); }
-        if (bytes.length < 9) throw new SetupError(`Oracle template ${key} is shorter than a frame`);
+        for (const frame of frames) {
+          let bytes;
+          try { bytes = Buffer.from(frame, 'base64'); } catch { throw new SetupError(`Invalid oracle template bytes ${key}`); }
+          if (bytes.length < 9) throw new SetupError(`Oracle template ${key} is shorter than a frame`);
+        }
       }
     }
   }
@@ -586,13 +614,14 @@ function topologyListenerNames(topology) {
   return names;
 }
 
-function candidateConfigText(worker, topology, listeners, storage, recovery) {
+function candidateConfigText(worker, topology, listeners, storage, recovery, fixturesDir) {
   const ports = listeners.ports;
   const properties = {};
   for (const [key, raw] of Object.entries(worker.properties ?? {})) {
     properties[key] = String(raw)
       .replace(/\{\{storage\}\}/g, storage)
       .replace(/\{\{recovery\}\}/g, recovery)
+      .replace(/\{\{tls:([^}]+)\}\}/g, (match, name) => join(fixturesDir, name))
       .replace(/\{\{([a-z0-9-]+)\}\}/g, (match, name) => Number.isInteger(ports[name]) ? String(ports[name]) : match);
   }
   const masterListeners = topology.masters.flatMap(master => master.listeners);
@@ -674,10 +703,11 @@ async function writeControl(runtime, phase) {
     templateSet: phase?.templates ?? 'default',
     workers,
     masters: masterIds,
+    disabledMasters: [...(runtime.disabledMasters ?? [])],
   }));
 }
 
-function spawnWorker(runtime, worker, phaseId) {
+function spawnWorker(runtime, worker, phaseId, transcriptStart = 0) {
   const names = workerListenerNames(worker);
   const ports = {};
   for (const name of names) {
@@ -695,6 +725,8 @@ function spawnWorker(runtime, worker, phaseId) {
     LISTEN_FDNAMES: names.join(':'),
     CADRE_LOOPBACK_PORTS: JSON.stringify(ports),
     CELEBORN_ORACLE_WORKER_ID: worker.id,
+    CELEBORN_ORACLE_TRANSCRIPT_START: String(transcriptStart),
+    CELEBORN_ORACLE_CONTROL_PATH: runtime.controlFile,
   };
   const stdio = ['ignore', 'pipe', 'pipe', ...names.map(name => 3 + runtime.listeners.names.indexOf(name))];
   const entry = {
@@ -727,7 +759,13 @@ async function waitForRegistration(runtime, worker, phaseId) {
   const marker = join(runtime.readyDir, `registered.${phaseId}.${worker.id}`);
   const deadline = Date.now() + Number(runtime.options.timeout);
   while (Date.now() < deadline) {
-    if (existsSync(marker)) return;
+    if (existsSync(marker)) {
+      try {
+        const info = JSON.parse(await readFile(marker, 'utf8'));
+        if (typeof info.master === 'string') runtime.workerMaster.set(worker.id, info.master);
+      } catch { void 0; }
+      return;
+    }
     const entry = runtime.workers.get(worker.id);
     if (entry?.error) throw new SetupError(`Candidate ${worker.id} could not start: ${entry.error.message}`);
     if (entry?.exited) {
@@ -891,7 +929,34 @@ async function compareMetrics(caseId, worker, metrics, context, runtime) {
   return `${metrics.selected.length} metric samples matched`;
 }
 
-async function replayTranscript(runtime, phase, eventLimit) {
+function openTlsSocket(port, tlsOptions) {
+  return new Promise((resolve, reject) => {
+    const socket = tlsConnect({
+      host: '127.0.0.1', port, servername: 'MyServer',
+      ca: tlsOptions.ca, cert: tlsOptions.cert, key: tlsOptions.key,
+      minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', rejectUnauthorized: false,
+    });
+    socket.once('secureConnect', () => {
+      const peer = socket.getPeerCertificate();
+      const fingerprint = String(peer.fingerprint256 ?? '').replace(/:/g, '').toLowerCase();
+      if (fingerprint !== tlsOptions.serverCertificateSha256) {
+        socket.destroy();
+        reject(new Mismatch(`TLS server certificate identity differs: ${fingerprint}`));
+        return;
+      }
+      const protocol = socket.getProtocol();
+      if (protocol !== tlsOptions.protocol) {
+        socket.destroy();
+        reject(new Mismatch(`TLS protocol ${protocol} differed from ${tlsOptions.protocol}`));
+        return;
+      }
+      resolve(socket);
+    });
+    socket.once('error', error => reject(error));
+  });
+}
+
+async function replayTranscript(runtime, phase, eventLimit, tlsOptions = null, capture = null) {
   const transcript = JSON.parse(await readFile(join(runtime.baseline, phase.transcript), 'utf8'));
   let events = transcript.events;
   if (eventLimit !== undefined) events = events.slice(0, eventLimit);
@@ -914,11 +979,15 @@ async function replayTranscript(runtime, phase, eventLimit) {
       if (!socket) {
         const port = runtime.listeners.ports[event.endpoint];
         if (!Number.isInteger(port)) throw new SetupError(`Oracle transcript references listener ${event.endpoint}`);
-        socket = connect({ host: '127.0.0.1', port });
-        await new Promise((resolveSocket, rejectSocket) => {
-          socket.once('connect', resolveSocket);
-          socket.once('error', rejectSocket);
-        });
+        if (tlsOptions && (!tlsOptions.listeners || tlsOptions.listeners.has(event.endpoint))) {
+          socket = await openTlsSocket(port, tlsOptions);
+        } else {
+          socket = connect({ host: '127.0.0.1', port });
+          await new Promise((resolveSocket, rejectSocket) => {
+            socket.once('connect', resolveSocket);
+            socket.once('error', rejectSocket);
+          });
+        }
         sockets.set(event.connection, socket);
         readers.set(event.connection, createSocketReader(socket));
       }
@@ -951,10 +1020,23 @@ async function replayTranscript(runtime, phase, eventLimit) {
         }
         socket.write(next);
       } else {
-        const actual = await readers.get(event.connection).readFrame(timeoutMs);
+        let actual;
+        try {
+          actual = await readers.get(event.connection).readFrame(timeoutMs);
+        } catch (error) {
+          if (error instanceof Mismatch) {
+            throw new Mismatch(`${runtime.caseItem.id}: ${error.message} at event ${index} (${event.endpoint} ${event.direction})\n${runtime.output}`);
+          }
+          throw error;
+        }
+        if (capture) {
+          if (actual[4] === 5) capture.failures += 1;
+          if (actual[4] === 1) capture.chunks.push(Buffer.from(actual.subarray(29)));
+          else if (actual[4] === 17) capture.chunks.push(Buffer.from(actual.subarray(17)));
+        }
         if (expected[4] === 4) {
           const handler = streamHandlerFromFrame(expected);
-          if (handler && context.baselineStreamId === null) context.baselineStreamId = handler.streamId;
+          if (handler) context.baselineStreamId = handler.streamId;
         }
         if (actual[4] === 4) {
           const handler = streamHandlerFromFrame(actual);
@@ -1016,6 +1098,83 @@ async function drainWorker(runtime, caseItem, phase, context) {
   return `drain request, shutdown status and exit matched`;
 }
 
+function ongoingMaster(runtime, worker, phase, masterIds) {
+  if (phase.master !== undefined) return phase.master;
+  const recorded = runtime.workerMaster.get(worker.id);
+  if (recorded !== undefined) return recorded;
+  return masterIds[0];
+}
+
+function probeRejectedTls(port) {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = outcome => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    const socket = tlsConnect({
+      host: '127.0.0.1', port, servername: 'MyServer',
+      rejectUnauthorized: true, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2',
+    });
+    const timer = setTimeout(() => { socket.destroy(); finish('accepted'); }, 5000);
+    socket.once('secureConnect', () => { socket.destroy(); finish('accepted'); });
+    socket.once('error', () => { socket.destroy(); finish('rejected'); });
+  });
+}
+
+async function runTlsSemanticPhase(runtime, phase) {
+  const semantic = JSON.parse(await readFile(join(runtime.baseline, phase.evidence), 'utf8'));
+  if (semantic.driver !== 'tls-transport') {
+    throw new SetupError(`Unknown oracle semantic driver: ${semantic.driver}`);
+  }
+  const fixtures = join(runtime.baseline, 'fixtures', 'tls');
+  const workerTopology = runtime.caseItem.topology.workers[0];
+  const tlsListeners = new Set(['push', 'fetch']
+    .filter(role => workerTopology.properties?.[`celeborn.ssl.${role}.enabled`] === 'true')
+    .map(role => workerTopology.listeners[role]));
+  const tlsOptions = {
+    ca: await readFile(join(fixtures, 'ca.pem'), 'utf8'),
+    cert: await readFile(join(fixtures, 'server.pem'), 'utf8'),
+    key: await readFile(join(fixtures, 'server.key.pem'), 'utf8'),
+    protocol: semantic.tls.protocol,
+    serverCertificateSha256: semantic.tls.serverCertificateSha256,
+    listeners: tlsListeners,
+  };
+  const capture = { chunks: [], failures: 0 };
+  await replayTranscript(runtime, { transcript: phase.transcript }, undefined, tlsOptions, capture);
+  if (capture.failures > 0) {
+    throw new Mismatch(`${runtime.caseItem.id}: TLS replay received ${capture.failures} RPC failure frames`);
+  }
+  const fetched = Buffer.concat(capture.chunks);
+  if (fetched.length !== semantic.fetchedFile.length ||
+      sha256(fetched) !== semantic.fetchedFile.sha256) {
+    throw new Mismatch(`${runtime.caseItem.id}: decoded fetched file differs from the JVM control`);
+  }
+  const input = JSON.parse(await readFile(join(runtime.baseline, semantic.input), 'utf8'));
+  const records = input.records.map(record => Buffer.from(record.base64, 'base64'));
+  const order = semantic.recordOrderIndexes;
+  if (!Array.isArray(order) || order.some(index => !Number.isInteger(index) || index < 0 || index >= records.length)) {
+    throw new SetupError(`${runtime.caseItem.id}: semantic evidence has no valid record order`);
+  }
+  const decoded = Buffer.concat(order.map(index => records[index]));
+  if (sha256(decoded) !== semantic.outputSha256 || decoded.length !== semantic.outputLength) {
+    throw new Mismatch(`${runtime.caseItem.id}: decoded records differ from the JVM control output`);
+  }
+  const worker = runtime.caseItem.topology.workers[0];
+  const rejection = await probeRejectedTls(runtime.listeners.ports[worker.listeners.push]);
+  if (rejection !== semantic.tls.rejectedIdentity.outcome) {
+    throw new Mismatch(`${runtime.caseItem.id}: TLS rejected identity probe returned ${rejection}`);
+  }
+  return `decoded records matched (${records.length} records); TLS identity matched (${semantic.tls.protocol}); rejected identity matched`;
+}
+
+async function runSemanticPhase(runtime, phase) {
+  if (phase.driver === 'tls-transport') return runTlsSemanticPhase(runtime, phase);
+  throw new SetupError(`Oracle semantic driver is not implemented: ${phase.driver}`);
+}
+
 async function runCase(caseItem, baseline, manifest, target, options, selection = {}) {
   const listeners = listenerInfo();
   for (const name of topologyListenerNames(caseItem.topology)) {
@@ -1033,7 +1192,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
     const recovery = join(work, 'recovery', worker.storage);
     await mkdir(recovery, { recursive: true });
     await writeFile(join(work, `${worker.id}.conf`),
-      candidateConfigText(worker, caseItem.topology, listeners, root, recovery));
+      candidateConfigText(worker, caseItem.topology, listeners, root, recovery, join(baseline, 'fixtures', 'tls')));
   }
   const templates = JSON.parse(await readFile(join(baseline, manifest.templates), 'utf8'));
   const templatesFile = join(work, 'templates.json');
@@ -1055,6 +1214,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
   const runtime = {
     listeners, work, readyDir, controlFile: join(work, 'control.json'), storageRoots,
     binary, target, options, manifest, baseline, caseItem, output: '', workers: new Map(),
+    disabledMasters: new Set(), workerMaster: new Map(),
   };
   await writeControl(runtime, null);
   let helper = null;
@@ -1074,7 +1234,8 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
     }
     const messages = [];
     let remainingEvents = selection.events;
-    for (const phase of caseItem.phases) {
+    for (let phaseIndex = 0; phaseIndex < caseItem.phases.length; phaseIndex += 1) {
+      const phase = caseItem.phases[phaseIndex];
       await writeControl(runtime, phase);
       if (phase.kind === 'start') {
         const ids = phase.workers ?? caseItem.topology.workers.map(worker => worker.id);
@@ -1082,7 +1243,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
           const worker = caseItem.topology.workers.find(candidate => candidate.id === workerId);
           const marker = join(readyDir, `registered.${phase.id}.${worker.id}`);
           await rm(marker, { force: true });
-          spawnWorker(runtime, worker, phase.id);
+          spawnWorker(runtime, worker, phase.id, 0);
         }
         for (const workerId of ids) {
           const worker = caseItem.topology.workers.find(candidate => candidate.id === workerId);
@@ -1138,9 +1299,43 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
         if (entry && !entry.exited) throw new Mismatch(`${caseItem.id}: worker ${worker.id} is still running before restart`);
         const marker = join(readyDir, `registered.${phase.id}.${worker.id}`);
         await rm(marker, { force: true });
-        spawnWorker(runtime, worker, phase.id);
+        let transcriptStart = caseItem.phases.length;
+        for (let index = phaseIndex + 1; index < caseItem.phases.length; index += 1) {
+          if (caseItem.phases[index].kind === 'transcript') { transcriptStart = index; break; }
+        }
+        spawnWorker(runtime, worker, phase.id, transcriptStart);
         await waitForRegistration(runtime, worker, phase.id);
         messages.push(`${worker.id} restart registration observed`);
+      } else if (phase.kind === 'failover') {
+        const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
+        const masterIds = caseItem.topology.masters.map(master => master.id);
+        const current = ongoingMaster(runtime, worker, phase, masterIds);
+        const target = phase.expectRegistration ?? masterIds.find(id => id !== current);
+        if (!target || target === current) throw new SetupError('Oracle failover requires two distinct masters');
+        runtime.disabledMasters.add(current);
+        await writeControl(runtime, phase);
+        const marker = join(readyDir, `registered.${phase.id}.${worker.id}`);
+        await rm(marker, { force: true });
+        const failoverDeadline = Date.now() + Number(options.timeout);
+        let markerState = null;
+        while (Date.now() < failoverDeadline) {
+          const entry = runtime.workers.get(worker.id);
+          if (entry?.exited) {
+            throw new Mismatch(`Candidate ${worker.id} exited during master failover with code ${entry.exit.code}\n${runtime.output}`);
+          }
+          if (existsSync(marker)) {
+            try {
+              markerState = JSON.parse(await readFile(marker, 'utf8'));
+              if (markerState.master === target) break;
+            } catch { markerState = null; }
+          }
+          await delay(50);
+        }
+        if (markerState?.master !== target) {
+          throw new Mismatch(`Candidate ${worker.id} did not re-register on ${target} after ${current} failover\n${runtime.output}`);
+        }
+        runtime.workerMaster.set(worker.id, target);
+        messages.push(`${worker.id} re-registered on ${target} after ${current} failover`);
       } else if (phase.kind === 'wait-exit') {
         const worker = caseItem.topology.workers.find(candidate => candidate.id === phase.worker);
         const exit = await waitForExit(runtime, worker, Number(options.timeout));
@@ -1153,7 +1348,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
       } else if (phase.kind === 'drain') {
         messages.push(await drainWorker(runtime, caseItem, phase, exchangeContext(runtime)));
       } else if (phase.kind === 'semantic') {
-        throw new SetupError(`Oracle semantic driver is not implemented: ${phase.driver}`);
+        messages.push(await runSemanticPhase(runtime, phase));
       }
       if (selection.through !== undefined && phase.id === selection.through) break;
     }

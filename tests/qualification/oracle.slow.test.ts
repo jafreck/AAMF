@@ -288,7 +288,7 @@ it('fails closed for missing shape fixtures and explicitly unimplemented categor
   });
   expect(unknown.status).toBe(2);
   expect(unknown.stderr).toContain('Unknown oracle unit');
-  for (const category of ['worker-crash-recovery', 'worker-ha', 'worker-tls-sasl', 'worker-remote-storage']) {
+  for (const category of ['worker-tls-sasl', 'worker-remote-storage']) {
     const unimplementedUnit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', category,
       '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
       CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
@@ -424,4 +424,85 @@ it('replays the replication case under confined offline verification with inheri
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('29 transcript events matched');
   });
+});
+
+
+it('replays the crash-recovery kill/restart case and rejects a response mutation', async () => {
+  const context = await captureCelebornShapeFixture();
+  const clean = replayShapeFixture(context, 'worker-crash-recovery');
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('23 transcript events matched');
+  expect(clean.stdout).toContain('SIGKILL sent to worker');
+  expect(clean.stdout).toContain('worker exit matched');
+  expect(clean.stdout).toContain('worker restart registration observed');
+  expect(clean.stdout).toContain('3 HTTP exchanges matched');
+  const mutated = replayShapeFixture(context, 'worker-crash-recovery', '1');
+  expect(mutated.status).toBe(1);
+  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-crash-recovery',
+    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-crash-recovery',
+  });
+  expect(unit.status, unit.stderr).toBe(0);
+  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-crash-recovery',
+    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-crash-recovery',
+  });
+  expect(missing.status).toBe(2);
+  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
+    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-crash-recovery',
+  });
+  expect(unknown.status).toBe(2);
+});
+
+it('replays the HA master failover case and rejects a response mutation', async () => {
+  const context = await captureCelebornShapeFixture();
+  const clean = replayShapeFixture(context, 'worker-ha');
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('16 transcript events matched');
+  expect(clean.stdout).toContain('re-registered on');
+  expect(clean.stdout).toContain('3 HTTP exchanges matched');
+  const mutated = replayShapeFixture(context, 'worker-ha', '1');
+  expect(mutated.status).toBe(1);
+  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-ha-failover',
+    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-ha',
+  });
+  expect(unit.status, unit.stderr).toBe(0);
+  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-ha',
+    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-ha',
+  });
+  expect(missing.status).toBe(2);
+  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
+    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-ha',
+  });
+  expect(unknown.status).toBe(2);
+});
+
+it('replays the TLS semantic case and rejects a decoded transcript mutation', async () => {
+  const context = await captureCelebornShapeFixture();
+  const clean = replayShapeFixture(context, 'worker-tls-transport');
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('decoded records matched');
+  expect(clean.stdout).toContain('TLS identity matched (TLSv1.2)');
+  expect(clean.stdout).toContain('rejected identity matched');
+  const mutated = replayShapeFixture(context, 'worker-tls-transport', '1');
+  expect(mutated.status).toBe(1);
+  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-tls',
+    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-tls-transport',
+  });
+  expect(unit.status, unit.stderr).toBe(0);
+  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-tls-transport',
+    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-tls-transport',
+  });
+  expect(missing.status).toBe(2);
+  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
+    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-tls-transport',
+  });
+  expect(unknown.status).toBe(2);
 });

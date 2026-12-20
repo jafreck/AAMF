@@ -463,11 +463,6 @@ export function normalizeTranscriptEvents(events, options) {
   const { appId, portPairs, masterIds } = options;
   const relevant = events.filter(event => !masterIds.includes(event.endpoint));
   const streamIds = new Map();
-  for (const event of relevant) {
-    if (event.direction !== 's2c' || streamIds.has(event.connection)) continue;
-    const handler = streamHandlerFromFrame(Buffer.from(event.bytes, 'base64'));
-    if (handler) streamIds.set(event.connection, handler.streamId);
-  }
   const zeroPairs = portPairs.map(pair => ({
     baseline: pair.baseline,
     candidate: { rpc: 0, push: 0, fetch: 0, replicate: 0 },
@@ -475,7 +470,14 @@ export function normalizeTranscriptEvents(events, options) {
   const result = relevant.map(event => {
     let bytes = Buffer.from(event.bytes, 'base64');
     const { direction, type } = event;
-    const streamId = streamIds.get(event.connection) ?? null;
+    let streamId = streamIds.get(event.connection) ?? null;
+    if (direction === 's2c' && type === 4) {
+      const handler = streamHandlerFromFrame(bytes);
+      if (handler) {
+        streamId = handler.streamId;
+        streamIds.set(event.connection, streamId);
+      }
+    }
     if (direction === 'c2s' && type === 3) {
       const raw = parseRpcBody(bytes);
       if (isDirectTransportBody(raw.body)) {
@@ -530,7 +532,8 @@ export function normalizeTranscriptEvents(events, options) {
 }
 
 function extractMasterTemplatesFor(events) {
-  const templates = new Map();
+  const frames = new Map();
+  const order = new Map();
   const pending = new Map();
   for (const event of events) {
     const bytes = Buffer.from(event.bytes, 'base64');
@@ -548,11 +551,27 @@ function extractMasterTemplatesFor(events) {
       if (!key) continue;
       const template = Buffer.from(bytes);
       template.fill(0, 9, 17);
-      templates.set(key, template.toString('base64'));
+      const encoded = template.toString('base64');
+      if (!frames.has(key)) { frames.set(key, []); order.set(key, []); }
+      if (!order.get(key).includes(encoded)) order.get(key).push(encoded);
       pending.delete(parsed.requestId.toString('hex'));
     }
   }
-  return Object.fromEntries(templates);
+  const result = {};
+  const heartbeatKey = 'MasterEndpoint:2';
+  for (const key of [...frames.keys()].sort()) {
+    const variants = order.get(key);
+    if (key === heartbeatKey) {
+      if (variants.length === 1) result[key] = { registered: variants[0] };
+      else if (variants.length === 2) result[key] = { unregistered: variants[0], registered: variants[1] };
+      else throw new Error(`Unexpected heartbeat response variants for ${key}`);
+    } else if (variants.length === 1) {
+      result[key] = variants[0];
+    } else {
+      throw new Error(`Nondeterministic master templates for ${key}`);
+    }
+  }
+  return result;
 }
 
 export function extractMasterTemplates(events, masterIds) {

@@ -196,6 +196,14 @@
       {
         "name": "worker2-http",
         "host": "127.0.0.1"
+      },
+      {
+        "name": "master1-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "master2-rpc",
+        "host": "127.0.0.1"
       }
     ],
     "assetsPath": "oracle",

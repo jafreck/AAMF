@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const defaultNames = [
-  'master-rpc',
+  'master-rpc', 'master1-rpc', 'master2-rpc',
   'worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate', 'worker-http',
   'worker1-rpc', 'worker1-push', 'worker1-fetch', 'worker1-replicate', 'worker1-http',
   'worker2-rpc', 'worker2-push', 'worker2-fetch', 'worker2-replicate', 'worker2-http',

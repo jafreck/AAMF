@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
   sha256, normalizeTranscriptEvents, extractMasterTemplates, streamHandlerFromFrame,
@@ -37,6 +38,9 @@ const caseIds = {
   'rest-metrics': 'worker-rest-metrics',
   'replication-two-workers': 'worker-replication',
   'drain-graceful-exit': 'worker-drain',
+  'crash-recovery': 'worker-crash-recovery',
+  'ha-master-failover': 'worker-ha',
+  'tls-transport': 'worker-tls-transport',
 };
 
 function caseId(scenario) {
@@ -97,9 +101,13 @@ function portPlaceholders(ports) {
 function normalizeProperties(evidence, ports, storages) {
   const replacements = portPlaceholders(ports);
   const recoveryRoots = evidence.recoveryRoots ?? {};
+  const tlsFixtures = evidence.tlsFixtures ?? {};
   const result = {};
   for (const key of Object.keys(evidence.properties ?? {}).sort()) {
     let value = String(evidence.properties[key]);
+    for (const [name, path] of Object.entries(tlsFixtures)) {
+      value = value.split(path).join(`{{tls:${name}}}`);
+    }
     let ownStorage = null;
     let ownWorker = null;
     const workerMatch = /^worker:([^:]+):(.+)$/.exec(key);
@@ -245,37 +253,50 @@ function storageEntries(evidence, workerId) {
 function handshakeSessions(evidence, topology, masterIds) {
   const events = evidence.transcript.filter(event => masterIds.includes(event.endpoint));
   const byConnection = new Map();
-  for (const event of events) {
-    if (!byConnection.has(event.connection)) byConnection.set(event.connection, []);
+  const firstIndex = new Map();
+  events.forEach((event, index) => {
+    if (!byConnection.has(event.connection)) {
+      byConnection.set(event.connection, []);
+      firstIndex.set(event.connection, index);
+    }
     byConnection.get(event.connection).push(event);
-  }
-  const sessions = {};
+  });
   const workerRpcActual = {};
   for (const worker of topology.workers) {
     workerRpcActual[evidence.ports[`${worker.listeners.rpc}-actual`]] = worker.id;
   }
+  const candidates = [];
   for (const connection of [...byConnection.keys()].sort()) {
     const connectionEvents = byConnection.get(connection);
     let workerId = null;
+    let hasRegistration = false;
     for (const event of connectionEvents) {
       if (event.direction !== 'c2s' || event.type !== 3) continue;
       try {
         const parsed = parseRpcRequest(Buffer.from(event.bytes, 'base64'));
         if (parsed.senderPort !== null && workerRpcActual[parsed.senderPort] !== undefined) {
           workerId = workerRpcActual[parsed.senderPort];
-          break;
+        }
+        if (parsed.endpoint === 'MasterEndpoint' && javaTransportType(parsed.content) === 1) {
+          hasRegistration = true;
         }
       } catch { void 0; }
     }
     if (workerId === null && topology.workers.length === 1) workerId = topology.workers[0].id;
     if (workerId === null) throw new Error(`Cannot attribute master handshake connection ${connection} to a worker`);
-    if (!sessions[workerId]) sessions[workerId] = [];
-    for (const event of connectionEvents) {
-      sessions[workerId].push({
-        endpoint: event.endpoint, connection: event.connection, direction: event.direction,
-        type: event.type, bytes: event.bytes,
-      });
-    }
+    candidates.push({ workerId, connection, connectionEvents, hasRegistration, index: firstIndex.get(connection) });
+  }
+  const sessions = {};
+  for (const worker of topology.workers) {
+    const forWorker = candidates.filter(candidate => candidate.workerId === worker.id);
+    if (forWorker.length === 0) throw new Error(`No master handshake connection for worker ${worker.id}`);
+    const withRegistration = forWorker.filter(candidate => candidate.hasRegistration);
+    const pool = withRegistration.length > 0 ? withRegistration : forWorker;
+    pool.sort((left, right) => left.index - right.index || left.connection.localeCompare(right.connection));
+    sessions[worker.id] = pool[0].connectionEvents.map(event => ({
+      endpoint: event.endpoint, connection: event.connection, direction: event.direction,
+      type: event.type, bytes: event.bytes,
+    }));
   }
   return sessions;
 }
@@ -455,6 +476,35 @@ function canonicalTranscriptOrder(normalizedA, normalizedB, scenario) {
   return order;
 }
 
+function mergeTemplateEntry(target, key, entry, context) {
+  if (typeof entry === 'string') {
+    if (target[key] === undefined) target[key] = entry;
+    else if (target[key] !== entry) throw new Error(`JVM master template conflict for ${key} (${context})`);
+    return;
+  }
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`Unsupported JVM master template entry for ${key} (${context})`);
+  }
+  if (target[key] === undefined || typeof target[key] === 'string') target[key] = {};
+  for (const [state, frame] of Object.entries(entry)) {
+    if (target[key][state] === undefined) target[key][state] = frame;
+    else if (target[key][state] !== frame) {
+      throw new Error(`JVM master template state conflict for ${key}.${state} (${context})`);
+    }
+  }
+}
+
+function symmetrizeTemplates(templates, masterIds) {
+  const union = {};
+  for (const masterId of masterIds) {
+    const entries = templates[masterId] ?? {};
+    for (const [key, entry] of Object.entries(entries)) mergeTemplateEntry(union, key, entry, masterId);
+  }
+  const result = {};
+  for (const masterId of masterIds) result[masterId] = JSON.parse(JSON.stringify(union));
+  return result;
+}
+
 async function readScenario(capture, stage) {
   const runA = resolve(capture.runA);
   const runB = resolve(capture.runB);
@@ -494,8 +544,12 @@ async function readScenario(capture, stage) {
     appId: evidenceB.appId, portPairs: pairsB, masterIds,
   });
   const transcriptOrder = canonicalTranscriptOrder(normalizedA, normalizedB, scenario);
-  const templatesA = extractMasterTemplates(evidenceA.transcript, masterIds);
-  const templatesB = extractMasterTemplates(evidenceB.transcript, masterIds);
+  let templatesA = extractMasterTemplates(evidenceA.transcript, masterIds);
+  let templatesB = extractMasterTemplates(evidenceB.transcript, masterIds);
+  if (scenario === 'ha-master-failover') {
+    templatesA = symmetrizeTemplates(templatesA, masterIds);
+    templatesB = symmetrizeTemplates(templatesB, masterIds);
+  }
   if (JSON.stringify(templatesA) !== JSON.stringify(templatesB)) {
     throw new Error(`JVM master response templates are not deterministic for ${scenario}`);
   }
@@ -516,6 +570,40 @@ async function readScenario(capture, stage) {
     drainB = canonicalDrain(evidenceB, portsB, storagesB);
     if (JSON.stringify(drainA) !== JSON.stringify(drainB)) {
       throw new Error(`JVM drain barrier is not deterministic for ${scenario}`);
+    }
+  }
+  let recoveryRestA = null;
+  let recoveryRestB = null;
+  if (scenario === 'crash-recovery') {
+    for (const field of ['transcriptBoundary', 'firstOutputSha256', 'rejections']) {
+      if (JSON.stringify(evidenceA[field]) !== JSON.stringify(evidenceB[field])) {
+        throw new Error(`JVM recovery ${field} is not deterministic for ${scenario}`);
+      }
+    }
+    if (JSON.stringify(evidenceA.preCrashStorageByWorker) !== JSON.stringify(evidenceB.preCrashStorageByWorker)) {
+      throw new Error(`JVM pre-crash storage is not deterministic for ${scenario}`);
+    }
+    recoveryRestA = canonicalExchanges(evidenceA.recoveryRest, portsA, storagesA);
+    recoveryRestB = canonicalExchanges(evidenceB.recoveryRest, portsB, storagesB);
+    if (JSON.stringify(recoveryRestA) !== JSON.stringify(recoveryRestB)) {
+      throw new Error(`JVM recovery REST exchanges are not deterministic for ${scenario}`);
+    }
+  }
+  if (scenario === 'tls-transport') {
+    if (JSON.stringify(evidenceA.tls) !== JSON.stringify(evidenceB.tls)) {
+      throw new Error(`JVM TLS identity evidence is not deterministic for ${scenario}`);
+    }
+  }
+  let haRestA = null;
+  let haRestB = null;
+  if (scenario === 'ha-master-failover') {
+    if (evidenceA.transcriptBoundary !== evidenceB.transcriptBoundary) {
+      throw new Error(`JVM HA transcript boundary is not deterministic for ${scenario}`);
+    }
+    haRestA = canonicalExchanges(evidenceA.haRest, portsA, storagesA);
+    haRestB = canonicalExchanges(evidenceB.haRest, portsB, storagesB);
+    if (JSON.stringify(haRestA) !== JSON.stringify(haRestB)) {
+      throw new Error(`JVM HA REST exchanges are not deterministic for ${scenario}`);
     }
   }
   for (const field of ['outputLength', 'outputSha256', 'statuses', 'pushResults', 'inputRecords',
@@ -572,8 +660,74 @@ async function readScenario(capture, stage) {
     throw new Error(`JVM output does not equal the pushed records for ${scenario}`);
   }
   const phases = [{ id: 'start', kind: 'start' }];
-  await writeFile(join(directory, 'transcript.json'), JSON.stringify({ events: transcript }, null, 2) + '\n');
-  phases.push({ id: 'transcript', kind: 'transcript', transcript: `cases/${id}/transcript.json` });
+  if (scenario === 'tls-transport') {
+    await writeFile(join(directory, 'transcript.json'), JSON.stringify({ events: transcript }, null, 2) + '\n');
+    await writeFile(join(directory, 'semantic.json'), JSON.stringify({
+      driver: 'tls-transport',
+      transcript: `cases/${id}/transcript.json`,
+      input: `cases/${id}/input.json`,
+      tls: evidenceA.tls,
+      outputSha256: evidenceA.outputSha256,
+      outputLength: evidenceA.outputLength,
+      recordOrderIndexes: order,
+      records: recordSummary(records),
+      statuses: evidenceA.statuses,
+      fetchedFile,
+    }, null, 2) + '\n');
+    phases.push({
+      id: 'semantic-tls', kind: 'semantic', driver: 'tls-transport',
+      evidence: `cases/${id}/semantic.json`, transcript: `cases/${id}/transcript.json`,
+    });
+  } else if (scenario === 'crash-recovery') {
+    const boundary = evidenceA.transcriptBoundary;
+    const firstEvents = transcriptOrder.filter(index => index < boundary).map(index => allWorkerEvents[index]);
+    const recoveredEvents = transcriptOrder.filter(index => index >= boundary).map(index => allWorkerEvents[index]);
+    await writeFile(join(directory, 'transcript-crash1.json'),
+      JSON.stringify({ events: firstEvents }, null, 2) + '\n');
+    await writeFile(join(directory, 'transcript-crash2.json'),
+      JSON.stringify({ events: recoveredEvents }, null, 2) + '\n');
+    phases.push({ id: 'transcript-crash1', kind: 'transcript', transcript: `cases/${id}/transcript-crash1.json` });
+    const preStorageFiles = [];
+    for (const entry of evidenceA.preCrashStorageByWorker[topology.workers[0].id]) {
+      const relativePath = entry.path;
+      const sourcePath = join(runA, 'storage-pre', topology.workers[0].id, ...relativePath.split('/'));
+      const data = await readFile(sourcePath);
+      if (data.length !== entry.size || sha256(data) !== entry.sha256) {
+        throw new Error(`JVM pre-crash storage file changed for ${scenario}: ${relativePath}`);
+      }
+      const target = join(directory, 'storage-pre', topology.workers[0].id, ...relativePath.split('/'));
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, data);
+      preStorageFiles.push({ ...entry, file: `cases/${id}/storage-pre/${topology.workers[0].id}/${relativePath}` });
+    }
+    phases.push({
+      id: 'storage-pre-crash', kind: 'storage', worker: topology.workers[0].id, files: preStorageFiles,
+    });
+    phases.push({ id: 'crash', kind: 'signal', worker: topology.workers[0].id, signal: 'SIGKILL' });
+    phases.push({ id: 'wait-crash', kind: 'wait-exit', worker: topology.workers[0].id, signal: 'SIGKILL' });
+    phases.push({ id: 'restart', kind: 'restart', worker: topology.workers[0].id });
+    phases.push({ id: 'transcript-recovered', kind: 'transcript', transcript: `cases/${id}/transcript-crash2.json` });
+    phases.push({
+      id: 'recovery-http', kind: 'http', worker: topology.workers[0].id, exchanges: recoveryRestA,
+    });
+  } else if (scenario === 'ha-master-failover') {
+    const boundary = evidenceA.transcriptBoundary;
+    const firstEvents = transcriptOrder.filter(index => index < boundary).map(index => allWorkerEvents[index]);
+    const recoveredEvents = transcriptOrder.filter(index => index >= boundary).map(index => allWorkerEvents[index]);
+    await writeFile(join(directory, 'transcript-ha1.json'),
+      JSON.stringify({ events: firstEvents }, null, 2) + '\n');
+    await writeFile(join(directory, 'transcript-ha2.json'),
+      JSON.stringify({ events: recoveredEvents }, null, 2) + '\n');
+    phases.push({ id: 'transcript-ha1', kind: 'transcript', transcript: `cases/${id}/transcript-ha1.json` });
+    phases.push({ id: 'failover', kind: 'failover', worker: topology.workers[0].id });
+    phases.push({ id: 'transcript-ha2', kind: 'transcript', transcript: `cases/${id}/transcript-ha2.json` });
+    phases.push({
+      id: 'ha-http', kind: 'http', worker: topology.workers[0].id, exchanges: haRestA,
+    });
+  } else {
+    await writeFile(join(directory, 'transcript.json'), JSON.stringify({ events: transcript }, null, 2) + '\n');
+    phases.push({ id: 'transcript', kind: 'transcript', transcript: `cases/${id}/transcript.json` });
+  }
   if (scenario === 'drain-graceful-exit') {
     phases.push({
       id: 'before-drain', kind: 'http', worker: topology.workers[0].id, exchanges: drainA.before,
@@ -707,17 +861,20 @@ async function main() {
     : [{ runA: resolve(requireOption(args, 'run-a')), runB: resolve(requireOption(args, 'run-b')) }];
   const stage = await mkdtemp(join(tmpdir(), 'celeborn-baseline-'));
   try {
+    const fixturesSource = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'tls');
+    const fixtureNames = (await readdir(fixturesSource)).sort();
+    await mkdir(join(stage, 'fixtures', 'tls'), { recursive: true });
+    for (const fixtureName of fixtureNames) {
+      await copyFile(join(fixturesSource, fixtureName), join(stage, 'fixtures', 'tls', fixtureName));
+    }
     const produced = [];
     for (const capture of captures) produced.push(await readScenario(capture, stage));
     const templates = {};
     for (const scenario of produced) {
       for (const [masterId, entries] of Object.entries(scenario.templates)) {
         if (templates[masterId] === undefined) templates[masterId] = {};
-        for (const [key, frame] of Object.entries(entries)) {
-          if (templates[masterId][key] !== undefined && templates[masterId][key] !== frame) {
-            throw new Error(`JVM master template ${key} differs across scenarios for ${masterId}: ${scenario.scenario}`);
-          }
-          templates[masterId][key] = frame;
+        for (const [key, entry] of Object.entries(entries)) {
+          mergeTemplateEntry(templates[masterId], key, entry, `${masterId}:${scenario.scenario}`);
         }
       }
     }
@@ -808,6 +965,25 @@ async function main() {
       units['worker-drain-transcript'] = { case: drainCase.id, through: 'transcript' };
       units['worker-drain-shutdown'] = { case: drainCase.id, through: 'drain' };
     }
+    const crashCase = cases.find(item => item.id === 'worker-crash-recovery');
+    if (crashCase) {
+      units['worker-crash-recovery'] = { case: crashCase.id };
+      units['worker-crash-recovery-commit'] = { case: crashCase.id, through: 'storage-pre-crash' };
+      units['worker-crash-recovery-restart'] = { case: crashCase.id, through: 'restart' };
+      units['worker-crash-recovery-fetch'] = { case: crashCase.id, through: 'recovery-http' };
+    }
+    const haCase = cases.find(item => item.id === 'worker-ha');
+    if (haCase) {
+      units['worker-ha'] = { case: haCase.id };
+      units['worker-ha-transcript'] = { case: haCase.id, through: 'transcript-ha1' };
+      units['worker-ha-failover'] = { case: haCase.id, through: 'failover' };
+      units['worker-ha-recovery'] = { case: haCase.id, through: 'ha-http' };
+    }
+    const tlsCase = cases.find(item => item.id === 'worker-tls-transport');
+    if (tlsCase) {
+      units['worker-tls'] = { case: tlsCase.id };
+      units['worker-tls-identity'] = { case: tlsCase.id, through: 'semantic-tls' };
+    }
     const coverage = [
       ...(restCase ? [{ category: 'rest', implemented: true, cases: [restCase.id], units: ['worker-rest'] }] : []),
       ...(metricsCase ? [{ category: 'metrics', implemented: true, cases: [metricsCase.id], units: ['worker-metrics'] }] : []),
@@ -824,10 +1000,14 @@ async function main() {
         category: 'replication', implemented: false, unit: 'worker-replication',
         reason: 'multi-worker topology, dual transcript capture and per-worker inherited fd subsets are not implemented',
       }]),
-      {
+      ...(crashCase ? [{
+        category: 'crash-recovery', implemented: true, cases: [crashCase.id],
+        units: ['worker-crash-recovery', 'worker-crash-recovery-commit',
+          'worker-crash-recovery-restart', 'worker-crash-recovery-fetch'],
+      }] : [{
         category: 'crash-recovery', implemented: false, unit: 'worker-crash-recovery',
         reason: 'no separate-JVM SIGKILL/restart scenario with deterministic recovery metadata and post-recovery fetch/rejection evidence has been captured',
-      },
+      }]),
       ...(drainCase ? [{
         category: 'drain', implemented: true, cases: [drainCase.id],
         units: ['worker-drain', 'worker-drain-transcript', 'worker-drain-shutdown'],
@@ -835,13 +1015,20 @@ async function main() {
         category: 'drain', implemented: false, unit: 'worker-drain',
         reason: 'no captured drain barrier with final storage and status evidence is implemented',
       }]),
-      {
+      ...(haCase ? [{
+        category: 'ha', implemented: true, cases: [haCase.id],
+        units: ['worker-ha', 'worker-ha-transcript', 'worker-ha-failover', 'worker-ha-recovery'],
+      }] : [{
         category: 'ha', implemented: false, unit: 'worker-ha',
         reason: 'no deterministic multi-master failover scenario with per-master templates and re-registration evidence has been captured',
-      },
+      }]),
+      ...(tlsCase ? [{
+        category: 'tls', implemented: true, cases: [tlsCase.id],
+        units: ['worker-tls', 'worker-tls-identity'],
+      }] : []),
       {
         category: 'tls-sasl', implemented: false, unit: 'worker-tls-sasl',
-        reason: 'no deterministic certificate/SASL fixtures and semantic decoded-record driver are available in the confined oracle environment',
+        reason: 'TLS transport semantic driver is implemented in the tls category; SASL DIGEST-MD5 identity case and driver are not implemented',
       },
       {
         category: 'remote-storage', implemented: false, unit: 'worker-remote-storage',
@@ -850,9 +1037,16 @@ async function main() {
     ];
     const files = {};
     await registerFiles(stage, ['templates.json', 'handshake.json'], files);
+    for (const fixtureName of fixtureNames) {
+      await registerFiles(stage, [`fixtures/tls/${fixtureName}`], files);
+    }
     for (const item of cases) {
       for (const phase of item.phases) {
         if (phase.kind === 'transcript') await registerFiles(stage, [phase.transcript], files);
+        if (phase.kind === 'semantic') {
+          await registerFiles(stage, [phase.evidence], files);
+          if (phase.transcript) await registerFiles(stage, [phase.transcript], files);
+        }
         if (phase.kind === 'storage') {
           for (const entry of phase.files) if (entry.file) await registerFiles(stage, [entry.file], files);
         }

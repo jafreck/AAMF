@@ -78,6 +78,11 @@ def main():
     sets = template_document['sets']
     listener_specs = config['listeners']
     stopping = threading.Event()
+    state_lock = threading.Lock()
+    registered = set()
+    active_connections = {}
+    listeners = {}
+    disabled = set()
     os.makedirs(ready_dir, exist_ok=True)
     with open(os.path.join(ready_dir, 'started'), 'w', encoding='utf-8') as handle:
         handle.write('started\n')
@@ -94,6 +99,26 @@ def main():
         if entries is None:
             raise ValueError('No templates for master: %s' % master_id)
         return entries
+
+    def worker_for(state, sender_port):
+        for candidate_id, ports in state.get('workers', {}).items():
+            if ports.get('rpc') == sender_port:
+                return candidate_id
+        return None
+
+    def select_template(entry, is_registered):
+        if isinstance(entry, list):
+            if len(entry) == 1:
+                return entry[0]
+            return entry[-1] if is_registered else entry[0]
+        if isinstance(entry, dict):
+            state = 'registered' if is_registered else 'unregistered'
+            if state in entry:
+                return entry[state]
+            if len(entry) == 1:
+                return next(iter(entry.values()))
+            raise ValueError('No template variant for registered=%s' % is_registered)
+        return entry
 
     def handle(conn, master_id):
         try:
@@ -114,23 +139,24 @@ def main():
                     raise ValueError('Unsupported master endpoint: %s' % endpoint)
                 state = control()
                 entries = templates_for(state, master_id)
-                template_base64 = entries.get(key)
-                if template_base64 is None:
+                entry = entries.get(key)
+                if entry is None:
                     raise ValueError('No template for %s on master %s in set %s' % (
                         key, master_id, state.get('templateSet', 'default')))
+                worker_id = worker_for(state, sender_port)
+                with state_lock:
+                    is_registered = (master_id, worker_id) in registered
+                template_base64 = select_template(entry, is_registered)
                 response = bytearray(base64.b64decode(template_base64))
                 if len(response) < 17:
                     raise ValueError('Template %s is shorter than an RPC response' % key)
                 response[9:17] = request_id
                 conn.sendall(response)
                 if key == 'MasterEndpoint:1':
-                    worker_id = None
-                    for candidate_id, ports in state.get('workers', {}).items():
-                        if ports.get('rpc') == sender_port:
-                            worker_id = candidate_id
-                            break
                     if worker_id is None:
                         raise ValueError('Registration from unknown worker rpc port: %s' % sender_port)
+                    with state_lock:
+                        registered.add((master_id, worker_id))
                     phase = state.get('phase', 'start')
                     marker = os.path.join(ready_dir, 'registered.%s.%s' % (phase, worker_id))
                     with open(marker, 'w', encoding='utf-8') as handle:
@@ -145,23 +171,37 @@ def main():
             except Exception:
                 pass
         finally:
+            with state_lock:
+                connections = active_connections.get(master_id)
+                if connections is not None:
+                    try:
+                        connections.remove(conn)
+                    except ValueError:
+                        pass
             try:
                 conn.close()
             except Exception:
                 pass
 
     def serve(spec):
+        master_id = spec['master']
         listener = socket.socket(fileno=spec['fd'])
         listener.settimeout(0.2)
+        with state_lock:
+            listeners[master_id] = listener
         try:
             while not stopping.is_set():
+                if master_id in disabled:
+                    break
                 try:
                     conn, _ = listener.accept()
                 except socket.timeout:
                     continue
                 except OSError:
                     break
-                thread = threading.Thread(target=handle, args=(conn, spec['master']), daemon=True)
+                with state_lock:
+                    active_connections.setdefault(master_id, []).append(conn)
+                thread = threading.Thread(target=handle, args=(conn, master_id), daemon=True)
                 thread.start()
         finally:
             try:
@@ -169,11 +209,38 @@ def main():
             except Exception:
                 pass
 
+    def monitor():
+        while not stopping.is_set():
+            try:
+                state = control()
+                disabled_masters = state.get('disabledMasters', [])
+            except Exception:
+                disabled_masters = []
+            with state_lock:
+                for master_id in disabled_masters:
+                    if master_id in disabled:
+                        continue
+                    disabled.add(master_id)
+                    listener = listeners.get(master_id)
+                    if listener is not None:
+                        try:
+                            listener.close()
+                        except Exception:
+                            pass
+                    for conn in list(active_connections.get(master_id, [])):
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            stopping.wait(0.05)
+
     threads = []
     for spec in listener_specs:
         thread = threading.Thread(target=serve, args=(spec,), daemon=True)
         thread.start()
         threads.append(thread)
+    monitor_thread = threading.Thread(target=monitor, daemon=True)
+    monitor_thread.start()
     for thread in threads:
         thread.join()
 
