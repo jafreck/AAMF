@@ -79,7 +79,7 @@ function fingerprint(file: string) {
 
 const script = /\.(?:[cm]?[jt]sx?|py|pl|rb|php|lua|r|sh|bash|zsh|ps1|jar|dll|wasm)$/i;
 const interpreter = /^(?:node|deno|bun|python[\d.]*|perl|ruby|php|lua|Rscript|(?:ba|z|da)?sh|pwsh|dotnet)$/;
-const local = /^\$\{?AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_DIR|TEST_REPORT_DIR|UNIT_PATH)\}?(?:\/|$)/;
+const local = /^\$\{?AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_DIR|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)\}?(?:\/|$)/;
 const helpers: Record<string, string[]> = {
   cargo: ['rustc'], cmake: ['cc', 'c++'], mvn: ['java', 'javac'], npm: ['node'], npx: ['node'],
 };
