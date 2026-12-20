@@ -67,7 +67,7 @@ it('requires the protected assertion itself to pass, not just an unrelated test'
 });
 
 it('uses custom packs, manifest package selectors and explicit unit boundaries', async () => {
-  const { spec, put, verify, env } = await fixture();
+  const { spec, put, verify } = await fixture();
   spec.languages.javascript = {
     aliases: ['es'], sourceExtension: 'js', sourceExtensions: ['.mjs'], defaultCommands: {
       unitBuild: 'test {unit} = @org/mod', unitBoundaryCheck: 'test "$AAMF_UNIT_PATH" = lib',
@@ -137,7 +137,8 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
 
 it('binds exact proof to the tree, profile, baseline, stage, unit and complete suite', async () => {
   const { spec, verify, env } = await fixture();
-  spec.oracle = { captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'grep -q 42 src/index.js' };
+  spec.oracle = { captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'grep -q 42 src/index.js',
+    mutationCommand: 'echo broken > src/index.js' };
   const tree = (await snapshot(env.cwd, await files(env.cwd), 'sha1')).tree;
   const baseline = await captureBaseline(spec, env);
   const subject = { ...env, scope: 'cold' as const, tree, baseline, stage: 5, profile: verificationProfile(spec) };

@@ -1,6 +1,6 @@
 import '../helpers/migration.ts';
 import { dispatch, fixture, gap, planned, verdict } from '../helpers/operations.ts';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
@@ -253,7 +253,7 @@ it('assigns the surviving repair paths and every required file independently of 
   await decide({ ...s, dispatch: checked(review) }, change, 1, signal);
 });
 
-it('rejects a noncausal path but accepts a causal citation with a line beyond EOF on retry', async () => {
+it('rejects a noncausal path and accepts a valid causal citation on retry', async () => {
   const { s, change, db, signal } = await fixture();
   change.findings = [gap('a', 'a'), gap('b', 'b')];
   const bad: Dispatch = async (a, env, accounting) => {
@@ -267,7 +267,7 @@ it('rejects a noncausal path but accepts a causal citation with a line beyond EO
   const retry: Dispatch = async (a, env, accounting) => {
     expect(a.previous?.error).toBe('Missing causal citation');
     const answer = await dispatch(a, env, accounting);
-    for (const citation of answer.citations ?? []) citation.line = 999;
+    for (const citation of answer.citations ?? []) citation.line = 1;
     return answer;
   };
   await decide({ ...s, dispatch: checked(retry), writer: claim(db, s.spec) }, change, 1, signal);
@@ -386,4 +386,41 @@ it('isolates failing packages on their original base and rechecks the retained s
     .toEqual([expect.stringMatching(/^isolated:/), expect.stringMatching(/^isolated:/), 'rebuilt']);
   expect(db.prepare('SELECT * FROM repair_exclusions').all()).toHaveLength(1);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(3);
+});
+
+it('clamps an out-of-scope gate finding to the frozen task scope and repairs locally', async () => {
+  const { s, change, signal, db } = await fixture();
+  const verify: Verify = async subject => {
+    const file = join(subject.cwd, 'a');
+    if (existsSync(file) && readFileSync(file, 'utf8') === 'resolved') {
+      return [{ name: 'suite', passed: true, diagnostics: '', durationMs: 1 }];
+    }
+    return [{ name: 'suite', passed: false, diagnostics: 'dependency failed in b', durationMs: 1, exitCode: 1,
+      findings: [{ id: 'outside', message: 'dependency failed in b', paths: ['b'], obligations: [] }] }];
+  };
+  const scopes: (readonly string[])[] = [];
+  const custom: Dispatch = async (assignment, env) => {
+    if (assignment.role === 'auditor') return verdict(assignment);
+    await writeFile(join(env.cwd, 'a'), assignment.role === 'resolver' ? 'resolved' : 'implemented');
+    if (assignment.role === 'resolver') scopes.push(assignment.scope);
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: ['a'] });
+  };
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+    stream: 'private:test-scope', scope: ['a'], findings: undefined, convergence: false, selection: { obligations: [] },
+    effects: { disposition: 'retain' as const } };
+  await decide({ ...s, verify, dispatch: checked(custom) }, task, 3, signal);
+  expect(scopes).toEqual([['a']]);
+  expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get(change.name)).toBeDefined();
+});
+
+it('counts a finding that targets a pinned end-to-end reproducer as a refusal instead of throwing', async () => {
+  const { s, change, signal, db } = await fixture();
+  const guarded = { ...change, stage: 5, name: 'final:e2e-tester', policy: 'parity' as const, role: 'e2e-tester' as const,
+    job: 'test' as const, stream: 'private:final', scope: ['.'], authoredPaths: ['app.test.js'],
+    protectedPaths: ['app.test.js'], convergence: false, findings: [gap('pinned', 'app.test.js')],
+    selection: { obligations: [] }, effects: { disposition: 'retain' as const } };
+  await expect(decide(s, guarded, 1, signal)).rejects.toThrow(/exhausted \(round limit\): Repair targets a protected end-to-end reproducer/);
+  expect(db.prepare("SELECT outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='final:e2e-tester' ORDER BY a.id").all())
+    .toEqual([{ outcome: 'failed' }]);
+  expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get('final:e2e-tester')).toBeUndefined();
 });

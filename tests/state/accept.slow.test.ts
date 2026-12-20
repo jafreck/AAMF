@@ -8,6 +8,7 @@ import {
   rejectInvalidation,
 } from '../../src/state/accept.ts';
 import { required } from '../../src/state/identity.ts';
+import { runIdentity } from '../../src/state/operator.ts';
 import { claim, open, snapshot, write } from '../../src/state/schema.ts';
 import { begin } from '../../src/state/work.ts';
 
@@ -64,10 +65,17 @@ it('recovers a fenced but not installed rewind without exposing a partial select
   using reopened = open(file);
   const owner = claim(reopened, {});
   expect(pendingInvalidation(reopened)).toMatchObject({ generation: next.generation, boundary: init.id });
-  rejectInvalidation(owner, 'missing preparation');
-  expect(() => rejectInvalidation(owner, 'overwrite')).toThrow(/Invalid recovery intent/);
+  const rolled = rejectInvalidation(owner, 'missing preparation');
+  expect(rolled.generation).toBe(1);
+  expect(runIdentity(reopened)?.generation).toBe(1);
+  expect(db.prepare('SELECT generation FROM invalidations').all()).toEqual([]);
+  expect(() => rejectInvalidation(rolled, 'overwrite')).toThrow(/Invalid recovery intent/);
   expect(required(reopened)).toEqual(before);
-  const resumed = installInvalidation(prepareInvalidation(owner, { rewind: 'init' }));
+  const resumed = installInvalidation(prepareInvalidation(rolled, { rewind: 'init' }));
+  expect(resumed.generation).toBe(next.generation + 1);
+  expect(runIdentity(reopened)?.generation).toBe(resumed.generation);
+  expect(db.prepare('SELECT generation FROM invalidations ORDER BY generation').all())
+    .toEqual([{ generation: resumed.generation }]);
   expect(required(db)).toEqual(init);
   expect(() => installInvalidation(resumed)).toThrow(/intent/);
   expect(db.prepare('SELECT outcome FROM recovery_intents ORDER BY generation').all())

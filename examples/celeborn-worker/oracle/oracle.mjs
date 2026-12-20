@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { connect as tlsConnect } from 'node:tls';
 import { request as httpRequest } from 'node:http';
@@ -22,6 +22,8 @@ const WORKER_ROLES = ['rpc', 'push', 'fetch', 'replicate', 'http'];
 
 class Mismatch extends Error { exitCode = 1; }
 class SetupError extends Error { exitCode = 2; }
+
+let activeTarget = null;
 
 const flags = {
   bundle: { type: 'string' },
@@ -504,9 +506,232 @@ function listenerInfo() {
   return { count, names, ports };
 }
 
+const REPAIR_IGNORED_DIRECTORIES = new Set(['.git', '.aamf', 'node_modules', 'target']);
+
+function normalizeRepoPath(value) {
+  if (typeof value !== 'string') return null;
+  const normalized = value.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!normalized || normalized.startsWith('/') || normalized.includes(':') || /[\0\r\n]/.test(normalized)) return null;
+  const parts = normalized.split('/');
+  if (parts.some(part => part === '' || part === '.' || part === '..')) return null;
+  return normalized;
+}
+
+async function existingRepoPath(target, targetReal, value) {
+  const normalized = normalizeRepoPath(value);
+  if (!normalized) return null;
+  const absolute = resolve(target, normalized);
+  if (absolute !== target && !absolute.startsWith(`${target}${sep}`)) return null;
+  let real;
+  try { real = await realpath(absolute); } catch { return null; }
+  if (real !== targetReal && !real.startsWith(`${targetReal}${sep}`)) return null;
+  return normalized;
+}
+
+function stripTomlComment(line) {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (char === '\\' && quote === '"') index += 1;
+      else if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === '#') return line.slice(0, index);
+  }
+  return line;
+}
+
+function tomlStrings(text) {
+  const values = [];
+  const pattern = /"((?:[^"\\]|\\.)*)"|'([^']*)'/g;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    values.push(match[1] !== undefined ? match[1].replace(/\\(["\\])/g, '$1') : match[2]);
+  }
+  return values;
+}
+
+function workspaceMembers(manifest) {
+  const members = [];
+  let section = '';
+  let collecting = null;
+  for (const raw of manifest.split(/\r?\n/)) {
+    const line = stripTomlComment(raw);
+    if (collecting !== null) {
+      collecting += `\n${line}`;
+      if (line.includes(']')) {
+        members.push(...tomlStrings(collecting));
+        collecting = null;
+      }
+      continue;
+    }
+    const header = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (section !== 'workspace') continue;
+    const entry = /^\s*members\s*=\s*(.*)$/.exec(line);
+    if (!entry) continue;
+    const value = entry[1].trim();
+    if (!value.startsWith('[')) continue;
+    if (value.includes(']')) members.push(...tomlStrings(value));
+    else collecting = value;
+  }
+  return members;
+}
+
+async function expandWorkspaceMember(target, member) {
+  if (!/[*?]/.test(member)) return [member];
+  const escapeLiteral = part => part.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  let current = [''];
+  for (const part of member.split('/')) {
+    const next = [];
+    const pattern = part.includes('*') || part.includes('?')
+      ? new RegExp(`^${escapeLiteral(part).replace(/\*/g, '.*').replace(/\?/g, '.')}$`)
+      : null;
+    for (const base of current) {
+      if (!pattern) {
+        next.push(base ? `${base}/${part}` : part);
+        continue;
+      }
+      let entries;
+      try { entries = await readdir(base ? join(target, base) : target, { withFileTypes: true }); }
+      catch { continue; }
+      for (const entry of entries) {
+        if (entry.isDirectory() && pattern.test(entry.name)) next.push(base ? `${base}/${entry.name}` : entry.name);
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+async function cargoManifestDirectories(target, targetReal) {
+  const directories = [];
+  const queue = [{ rel: '', depth: 0 }];
+  let visited = 0;
+  while (queue.length > 0 && visited < 4000) {
+    const { rel, depth } = queue.shift();
+    visited += 1;
+    let entries;
+    try { entries = await readdir(rel ? join(target, rel) : target, { withFileTypes: true }); }
+    catch { continue; }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (depth >= 4 || REPAIR_IGNORED_DIRECTORIES.has(entry.name) || entry.name.startsWith('.')) continue;
+        queue.push({ rel: child, depth: depth + 1 });
+      } else if (entry.isFile() && entry.name === 'Cargo.toml' && rel) {
+        const existing = await existingRepoPath(target, targetReal, rel);
+        if (existing && !directories.includes(existing)) directories.push(existing);
+      }
+    }
+  }
+  return directories.sort((left, right) => left.localeCompare(right));
+}
+
+async function repairPathsFor(target) {
+  let targetReal;
+  let targetStat;
+  try {
+    targetStat = await stat(target);
+    targetReal = await realpath(target);
+  } catch { return []; }
+  if (!targetStat.isDirectory()) return [];
+  const paths = [];
+  const add = async value => {
+    const existing = await existingRepoPath(target, targetReal, value);
+    if (existing && !paths.includes(existing)) paths.push(existing);
+  };
+  let manifest = null;
+  try { manifest = await readFile(join(target, 'Cargo.toml'), 'utf8'); }
+  catch { manifest = null; }
+  let derived = false;
+  if (manifest !== null) {
+    await add('Cargo.toml');
+    await add('Cargo.lock');
+    for (const raw of workspaceMembers(manifest)) {
+      const member = normalizeRepoPath(raw);
+      if (!member) continue;
+      for (const expanded of await expandWorkspaceMember(target, member)) {
+        const normalized = normalizeRepoPath(expanded);
+        if (!normalized) continue;
+        const directory = await existingRepoPath(target, targetReal, normalized);
+        if (!directory) continue;
+        await add(directory);
+        await add(`${directory}/Cargo.toml`);
+        derived = true;
+      }
+    }
+    const uncommented = manifest.split(/\r?\n/).map(stripTomlComment).join('\n');
+    if (/^\s*\[package\]\s*$/m.test(uncommented)) {
+      await add('src');
+      await add('tests');
+      if (paths.includes('src') || paths.includes('tests')) derived = true;
+    }
+  }
+  if (!derived) {
+    for (const directory of await cargoManifestDirectories(target, targetReal)) {
+      await add(directory);
+      await add(`${directory}/Cargo.toml`);
+      derived = true;
+    }
+  }
+  if (!derived) {
+    for (const name of ['src', 'crates', 'packages', 'lib', 'apps', 'tests', 'benches']) {
+      await add(name);
+      if (paths.includes(name)) derived = true;
+    }
+  }
+  if (!derived) {
+    let entries = [];
+    try { entries = await readdir(target, { withFileTypes: true }); } catch { entries = []; }
+    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+      if (entry.name === '.git') continue;
+      await add(entry.name);
+      if (paths.includes(entry.name)) derived = true;
+    }
+  }
+  return paths;
+}
+
+function mismatchFindingId(error) {
+  const parts = ['oracle-mismatch'];
+  if (isNonEmptyString(error.caseId)) parts.push(error.caseId);
+  if (isNonEmptyString(error.phaseId)) parts.push(error.phaseId);
+  const cleaned = parts.join('.').replace(/[^a-zA-Z0-9_.-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '');
+  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(cleaned) ? cleaned : 'oracle-mismatch';
+}
+
+async function reportMismatch(error) {
+  if (!activeTarget) return;
+  let repairPaths = [];
+  try { repairPaths = await repairPathsFor(activeTarget); }
+  catch (repairError) {
+    console.error(`Cannot derive oracle repair paths: ${repairError instanceof Error ? repairError.message : String(repairError)}`);
+  }
+  const context = [error.caseId, error.phaseId].filter(isNonEmptyString).join('/');
+  const finding = {
+    id: mismatchFindingId(error),
+    severity: 'major',
+    category: 'behavior',
+    message: `${context ? `Oracle mismatch in ${context}: ` : ''}${String(error.message ?? 'Oracle behavior differs from the JVM control').trim()}`,
+  };
+  if (repairPaths.length > 0) finding.repairPaths = repairPaths;
+  console.log(`AAMF_ORACLE_FINDINGS_V1 ${JSON.stringify({ findings: [finding] })}`);
+}
+
 async function candidateBinary(target, override) {
   const candidates = [];
   if (override) candidates.push(resolve(override));
+  for (const variable of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR']) {
+    const directory = process.env[variable];
+    if (!directory) continue;
+    candidates.push(resolve(directory, 'debug', 'celeborn-worker'));
+    candidates.push(resolve(target, directory, 'debug', 'celeborn-worker'));
+  }
   candidates.push(join(target, 'target', 'debug', 'celeborn-worker'));
   candidates.push(join(target, 'debug', 'celeborn-worker'));
   for (const candidate of candidates) {
@@ -1404,6 +1629,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
   await writeControl(runtime, null);
   let helper = null;
   let helperOutput = '';
+  let currentPhase = null;
   try {
     const helperFds = masterListeners.map(name => 3 + listeners.names.indexOf(name));
     helper = spawn(process.env.CELEBORN_ORACLE_PYTHON ?? 'python3', [join(here, 'master_stub.py'), helperConfig], {
@@ -1421,6 +1647,7 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
     let remainingEvents = selection.events;
     for (let phaseIndex = 0; phaseIndex < caseItem.phases.length; phaseIndex += 1) {
       const phase = caseItem.phases[phaseIndex];
+      currentPhase = phase;
       await writeControl(runtime, phase);
       if (phase.kind === 'start') {
         const ids = phase.workers ?? caseItem.topology.workers.map(worker => worker.id);
@@ -1539,6 +1766,13 @@ async function runCase(caseItem, baseline, manifest, target, options, selection 
       if (selection.through !== undefined && phase.id === selection.through) break;
     }
     return `${selection.id ?? caseItem.id}: ${messages.join('; ')}`;
+  } catch (error) {
+    if (error instanceof Mismatch) {
+      error.caseId ??= caseItem.id;
+      error.phaseId ??= currentPhase?.id;
+      error.phaseKind ??= currentPhase?.kind;
+    }
+    throw error;
   } finally {
     for (const entry of runtime.workers.values()) await stopProcessGroup(entry.child);
     await stopProcessGroup(helper);
@@ -1620,6 +1854,7 @@ async function main() {
   const parsed = readInput(raw.slice(1));
   const options = parsed.values;
   if (options.help) { console.log(usage()); return; }
+  if (typeof options.target === 'string') activeTarget = resolve(options.target);
   if (command === 'capture') await capture(options);
   else if (command === 'differential') await differential(options);
   else if (command === 'unit') await runUnit(options);
@@ -1630,6 +1865,7 @@ async function main() {
 try {
   await main();
 } catch (error) {
+  if (error instanceof Mismatch) await reportMismatch(error);
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = error instanceof Error && 'exitCode' in error ? error.exitCode : 2;
 }

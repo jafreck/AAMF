@@ -30,7 +30,7 @@ interface InvocationFields {
   scope: readonly string[];
   ownedPaths?: readonly string[];
   findings?: readonly Issue[];
-  validate?: (output: Result) => void;
+  validate?: (output: Result) => void | Promise<void>;
 }
 
 type InvocationSelection<R extends Role = Role> = {
@@ -86,7 +86,7 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
   }
 
   async function validateResponse(output: Result) {
-    request.validate?.(output);
+    await request.validate?.(output);
     validateApiRequest(output);
   }
 

@@ -41,8 +41,10 @@ it('requires a rewind before changed planning inputs can replace the accepted pl
   spec.requirements = [{ id: 'bounded-memory', description: 'Keep memory use bounded.' }];
 
   await expect(run('plan', 'resume')).rejects.toThrow(/requirements changed; rewind to init/);
-  await rewind('skeleton');
-  await expect(run('plan', 'resume')).resolves.toBeDefined();
+  const rewound = await rewind('skeleton');
+  expect(rewound.name).toBe('skeleton');
+  await expect(run('plan', 'resume')).rejects.toThrow(/Requested boundary plan is behind the current head skeleton/);
+  expect((await run('skeleton', 'resume')).name).toBe('skeleton');
 
   using ledger = db();
   expect(frozen(ledger).plan.units[0].tasks[0].obligations).toContain('bounded-memory');

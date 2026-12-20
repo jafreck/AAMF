@@ -5,10 +5,11 @@ import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
 import { hash } from '../state/schema.ts';
 import { ApiChangeRequested, contribution, forkUnit, inputAnchor, requests, reserveApi, retained,
-  retainedVersions } from '../state/unit-work.ts';
+  retainedUnit, retainedVersions } from '../state/unit-work.ts';
 import { blobId } from '../workspace/index.ts';
 import { runGraph } from './graph.ts';
 import { decide, type Services } from './operations.ts';
+import { contributions } from './repair-state.ts';
 
 interface Recipe {
   plan: Plan;
@@ -62,14 +63,16 @@ async function leafBase(s: Services, recipe: Recipe, task: Task, dag: DagPlan, a
   if (existing) return existing;
   const prior = tip(db, stream);
   const inputsBrief = brief(recipe);
+  const ancestors = inputs.map(key => recipe.unit.tasks.find(candidate => candidate.id === key)!);
   return decide(s, {
     ...inputsBrief, name, stream, base: prior ?? anchor, job: 'leaf', policy: 'defer-audit',
     dependencies: [...inputsBrief.dependencies, ...inputs.map(leaf), ...(anchor.stream === inputsBrief.stream ? [inputsBrief.stream] : [])],
     wiring: recipe.unit.wiring,
     deltas: prior ? [{ from: inputAnchor(s.writer, recipe.unit, prior), to: anchor }]
       : inputs.map(key => completedTask(s, key)),
-    scope: [], effects: retain,
-  }, 1, signal);
+    scope: unique(ancestors.flatMap(candidate => candidate.paths)),
+    selection: reviewSelection([{ ...recipe.unit, tasks: ancestors }]), effects: retain,
+  }, 1 + s.spec.verification.maxTaskRetries, signal);
 }
 
 async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: AbortSignal) {
@@ -109,7 +112,13 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
     });
   });
   await runGraph(`tasks:${unit.id}:${hash([recipe.id, anchor.id, remaining])}`, nodes, s, signal, true);
-  return wide ? dag.topologicalOrder.map(key => completedTask(s, key)) : [];
+  if (!wide) return [];
+  const sinks = dag.topologicalOrder.filter(key => dag.nodes.get(key)!.downstreamIds.length === 0);
+  const preimage = sinks.length === 1 ? accepted(db, `inputs:${sinks[0]}:${anchor.id}`) : undefined;
+  if (preimage && preimage.base === anchor.id && contributions(db, preimage.attempt).length) {
+    return [contribution(s.writer, preimage), completedTask(s, sinks[0])];
+  }
+  return dag.topologicalOrder.map(key => completedTask(s, key));
 }
 
 async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal) {
@@ -140,7 +149,7 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
 // API proposals run in publication order. Rebase private work before authoring
 // the proposal, never after verifying it against an older upstream certificate.
 async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal) {
-  const { unit, dag, plan } = recipe;
+  const { unit, plan } = recipe;
   const { db } = s.writer;
   const unitWork = brief(recipe);
   const { maxApiEvolutionsPerUnit, maxUnitRetries } = s.spec.verification;
@@ -155,8 +164,9 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
       continue;
     }
     const upstream = plan.units.find(u => u.id === request.upstream);
-    if (!upstream || !dag.nodes.get(upstream.id)!.downstreamIds.includes(unit.id)) {
-      throw new Error(`Unauthorized API request from ${unit.id} to ${request.upstream}: ${request.reason}`);
+    if (!upstream || !unit.dependsOn.includes(upstream.id)) {
+      throw new Error(`Unauthorized API request from ${unit.id} to ${request.upstream}: ${request.reason}; ` +
+        'API evolution requires a direct dependency');
     }
     const head = reserveApi(s.writer, request, maxApiEvolutionsPerUnit);
     const privateTip = tip(db, unitWork.stream);
@@ -246,6 +256,15 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
   const { db } = s.writer;
   const { plan, id } = frozen(db);
   const versions = retainedVersions(s.writer);
+  for (const unit of plan.units) {
+    const prior = retainedUnit(db, s.writer.generation, unit.id);
+    if (!prior || prior.base === null) continue;
+    const predecessor = revision(db, prior.base).name;
+    if (!predecessor.startsWith('publish:')) continue;
+    const base = predecessor.slice('publish:'.length);
+    const companions = versions.get(unit.id) ?? [];
+    if (base !== unit.id && !companions.includes(base)) versions.set(unit.id, [...companions, base].sort());
+  }
   const weighted = plan.units.map(u => ({ ...u, weight: u.tasks.reduce((sum, t) => sum + weight(t), 0) }));
   const dag = planDag({ nodes: weighted });
   // A retained publication can include coordinated changes to a previously

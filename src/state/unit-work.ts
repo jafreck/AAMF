@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { result, type Unit } from '../contracts.ts';
 import { accepted, required, revision, type Decision } from './identity.ts';
 import type { Attempt } from './work.ts';
-import { write, type Writer } from './transaction.ts';
+import { write, type Statements, type Writer } from './transaction.ts';
 import { API_PROPOSALS } from './sql.generated.ts';
 
 export function forkUnit(writer: Writer, unit: Unit, plan: string, companions: readonly string[] = []) {
@@ -52,6 +52,11 @@ export function retained(writer: Writer, unit: string, task?: string) {
     ? db.prepare('SELECT acceptance FROM retained WHERE generation=? AND unit=?').get(generation, unit)
     : db.prepare('SELECT acceptance FROM retained_tasks WHERE generation=? AND unit=? AND task=?').get(generation, unit, task);
   return row && contribution(writer, revision(db, z.number().parse(row.acceptance)));
+}
+
+export function retainedUnit(db: Statements, generation: number, unit: string) {
+  const row = db.prepare('SELECT acceptance FROM retained WHERE generation=? AND unit=?').get(generation, unit);
+  return row && revision(db, z.number().parse(row.acceptance));
 }
 
 export function retainedVersions(writer: Writer) {

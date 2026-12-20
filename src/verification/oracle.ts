@@ -13,6 +13,20 @@ export function validateBaseline(data: string) {
   return baseline.parse(JSON.parse(data));
 }
 
+export function baselineScenarios(data: string) {
+  const manifest = validateBaseline(data).find(([name]) => name === 'manifest.json');
+  if (!manifest) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(manifest[1], 'base64').toString('utf8'));
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { cases?: unknown }).cases)) return [];
+  return (parsed as { cases: unknown[] }).cases.flatMap(item =>
+    item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string' ? [(item as { id: string }).id] : []);
+}
+
 async function serialize(dir: string) {
   const entries = [];
   for (const name of await files(dir)) entries.push([name, await readFile(join(dir, name), 'base64')]);

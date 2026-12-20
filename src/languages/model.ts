@@ -69,7 +69,7 @@ export interface ToolJob {
   root: string;
   paths: readonly string[];
   run(command: string, vars?: Record<string, string>, options?: {
-    reports?: string; alternateExit?: number; failedTests?: (stdout: string) => Attribution;
+    reports?: string; alternateExit?: number; failedTests?: (stdout: string, stderr?: string) => Attribution;
   }):
-    Promise<{ stdout: string; exitCode: number | null }>;
+    Promise<{ stdout: string; stderr?: string; exitCode: number | null }>;
 }

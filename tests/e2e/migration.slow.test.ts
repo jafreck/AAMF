@@ -22,6 +22,7 @@ it.each([
     oracle: {
       captureCommand: `node --input-type=module -e "import { double } from './original.ts'; console.log(double(4))" > "$AAMF_ORACLE_DIR/answer"`,
       verifyCommand: `node --input-type=module -e "import { double } from './src/index.js'; import { readFileSync } from 'node:fs'; if (String(double(4)) !== readFileSync(process.env.AAMF_ORACLE_DIR + '/answer','utf8').trim()) process.exit(1)"`,
+      mutationCommand: `node --input-type=module -e "import { writeFileSync } from 'node:fs'; writeFileSync('src/index.js', 'export function double(n) { return n * 3; }\\n')"`,
     },
     agents: { runtime: 'claude-code', cliCommand: cli },
     pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: process.platform === 'darwin' } },

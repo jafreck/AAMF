@@ -1,7 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { planDag } from '@cadre-dev/framework/flow';
 import { z } from 'zod';
-import { accepted, frozen, required } from './identity.ts';
+import { accepted, frozen, required, revision } from './identity.ts';
 import { integer } from './schema.ts';
 import { write, type Statements, type Writer } from './transaction.ts';
 import { retrySelection } from './retry.ts';
@@ -26,11 +25,33 @@ function selection(db: Statements, target: string) {
 function orderInputs(db: Statements, rows: { unit: string; task: string; acceptance: number }[]) {
   if (!rows.length) return [];
   const { plan } = frozen(db);
-  const byUnit = new Map(plan.units.map(unit => [unit.id, unit]));
-  const byKey = new Map(rows.map(row => [`${row.unit}:${row.task}`, row]));
-  const ordered = planDag({ nodes: plan.units }).topologicalOrder.flatMap(unit =>
-    ['', ...planDag({ nodes: byUnit.get(unit)!.tasks }).topologicalOrder].flatMap(task => byKey.get(`${unit}:${task}`) ?? []));
-  if (ordered.length !== rows.length) throw new Error('Invalid recovery input binding');
+  const known = new Set(plan.units.flatMap(unit => [unit.id, ...unit.tasks.map(task => `${unit.id}:${task.id}`)]));
+  if (rows.some(row => !known.has(row.task ? `${row.unit}:${row.task}` : row.unit))) {
+    throw new Error('Invalid recovery input binding');
+  }
+  const pending = new Map(rows.map(row => [row.acceptance, row]));
+  const resolved = new Set<number>();
+  const ordered: typeof rows = [];
+  while (pending.size) {
+    const ready = [...pending.values()].filter(row => {
+      const seen = new Set<number>();
+      let current = row.acceptance;
+      for (;;) {
+        const base = revision(db, current).base;
+        if (base === null) return true;
+        current = base;
+        if (pending.has(current)) return false;
+        if (resolved.has(current)) return true;
+        if (seen.has(current)) throw new Error('Invalid recovery input binding');
+        seen.add(current);
+      }
+    }).sort((a, b) => a.acceptance - b.acceptance);
+    const next = ready[0];
+    if (!next) throw new Error('Invalid recovery input binding');
+    pending.delete(next.acceptance);
+    resolved.add(next.acceptance);
+    ordered.push(next);
+  }
   return ordered;
 }
 
@@ -62,7 +83,8 @@ function retryInputs(db: Statements, selection: ReturnType<typeof retrySelection
 export function previewInvalidation(db: Statements, action: Action) {
   const selectionInfo = 'retry' in action ? retrySelection(db, action.retry) : undefined;
   const boundary = selection(db, 'retry' in action ? 'skeleton' : action.rewind);
-  const generation = integer(db, 'SELECT generation+1 n FROM run');
+  const generation = integer(db, `SELECT max(generation, coalesce((SELECT max(generation) FROM recovery_intents), 0)) + 1 n
+    FROM run`);
   return { generation, boundary, selected: selectionInfo?.retry ?? null, ...selectionInfo,
     inputs: selectionInfo ? retryInputs(db, selectionInfo) : [] };
 }
@@ -123,7 +145,9 @@ export function rejectInvalidation(writer: Writer, error: string): Writer {
   return write(writer, db => {
     if (!db.prepare(`UPDATE recovery_intents SET outcome='rejected',error=? WHERE generation=? AND outcome IS NULL`)
       .run(error, writer.generation).changes) throw new Error('Invalid recovery intent');
-    return writer;
+    const generation = integer(db, 'SELECT coalesce(max(generation),1) n FROM invalidations');
+    db.prepare('UPDATE run SET generation=?').run(generation);
+    return { ...writer, generation };
   });
 }
 

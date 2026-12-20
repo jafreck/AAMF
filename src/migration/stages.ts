@@ -50,5 +50,9 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
   await runGraph('migration', remaining, s, signal);
   const expected = unit ? `publish:${unit}` : stop;
   if (!accepted(db, expected)) throw new Error(`Requested boundary not reached: ${stop}`);
-  return required(db);
+  const head = required(db);
+  if (head.name !== expected) {
+    throw new Error(`Requested boundary ${stop} is behind the current head ${head.name}; rewind to request it`);
+  }
+  return head;
 }

@@ -135,7 +135,7 @@ export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   const key = binding(subject);
   if (gates.length !== expected.length || gates.some((gate, i) => !gate.passed || gate.name !== expected[i]
     || gate.findings?.length || !('binding' in gate) || gate.binding !== key(gate.name))) return 'blocked';
-  if (expected.includes('oracle-verify')) return 'differential';
+  if (expected.includes('oracle-verify') && expected.includes('oracle-mutation')) return 'differential';
   return subject.scope === 'scaffold' ? 'build-only' : 'tests-only';
 }
 
@@ -164,19 +164,25 @@ export interface Verdict {
 }
 
 export function settle(spec: Spec, subject: Subject, gates: readonly Gate[], debt: readonly Debt[], verdicts: readonly Verdict[]) {
-  const owners = new Map(debt.map(item => [item.id, item.shard]));
-  if (owners.size !== debt.length) throw new Error('Duplicate debt ownership');
+  const owners = new Map<string, Set<string>>();
+  for (const item of debt) {
+    const shards = owners.get(item.id) ?? new Set<string>();
+    if (shards.has(item.shard)) throw new Error('Duplicate debt ownership');
+    shards.add(item.shard);
+    owners.set(item.id, shards);
+  }
   const answers = new Map<string, Verdict>();
   for (const answer of verdicts) {
-    if (owners.get(answer.id) !== answer.shard || answers.has(answer.id)) throw new Error(`Invalid verdict for ${answer.id}`);
-    answers.set(answer.id, answer);
+    const key = `${answer.shard}\u0000${answer.id}`;
+    if (!owners.get(answer.id)?.has(answer.shard) || answers.has(key)) throw new Error(`Invalid verdict for ${answer.id}`);
+    answers.set(key, answer);
   }
   const evidence = assess(spec, subject, gates);
   const full = subject.scope === 'cold' && evidence === 'differential';
   const valid = !!subject.tree && subject.profile === verificationProfile(spec) && gates.length > 0
     && gates.every(gate => gate.passed) && (!gates.some(gate => 'binding' in gate) || evidence !== 'blocked');
   return debt.map(item => {
-    const verdict = answers.get(item.id);
+    const verdict = answers.get(`${item.shard}\u0000${item.id}`);
     const waiver = item.kind === 'provisional'
       ? spec.policy.waivers.find(w => w.scope === `provisional:${item.id}`) : undefined;
     const passed = valid && verdict?.passed && verdict.tree === subject.tree && verdict.profile === subject.profile;

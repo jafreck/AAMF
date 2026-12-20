@@ -255,7 +255,7 @@ const request = (unit: string) => result.parse({
 });
 
 it('recovers an interrupted API reservation, rechecks dependents and advances certificates without inventing edits', async () => {
-  const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['client'])]);
+  const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['client', 'lib'])]);
   const abort = new AbortController();
   f.intercept.writer = async (a, cwd) => {
     if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) {
@@ -346,4 +346,90 @@ it('does not overwrite a newer upstream when resuming a conflicting retained pro
   expect(required(db).id).toBe(head.id);
   expect(f.show(head.commit, 'lib/api')).toBe('new');
   expect(accepted(db, 'publish:a')).toBeUndefined();
+});
+
+it('orders retained replay by the publication chain after out-of-order unit checkpoints', async () => {
+  const f = await fixture([unit('later', ['a', 'b']), unit('lib'), { ...unit('a', ['lib']), evolves: ['lib'] },
+    { ...unit('b', ['lib']), evolves: ['lib'] }], 2);
+  f.intercept.writer = async a => a.job === 'api' ? `api:${JSON.parse(a.instructions).requester}` : undefined;
+  await f.execute('run', 'unit:b');
+  await f.execute('resume', 'unit:a');
+  const before = f.calls.length;
+  const head = await f.execute({ retry: 'task:make-later' }, 'unit:later');
+  expect(f.show(head.commit, 'lib/api')).toBe('api:a');
+  expect(f.calls.slice(before).some(a => a.role === 'implementer' && a.scope[0] === 'later/module')).toBe(true);
+});
+
+it('repairs a failing wide join preimage with the composed dependency scope', async () => {
+  const f = await fixture([{ ...unit('a'), mode: 'wide', tasks: [
+    task('seed', 'a/seed'), task('left', 'a/left', ['seed']), task('right', 'a/right', ['seed']), task('join', 'a/join', ['right', 'left']),
+  ] }]);
+  f.intercept.verify = async ({ scope, cwd }) => {
+    const combined = existsSync(join(cwd, 'a/left')) && existsSync(join(cwd, 'a/right'));
+    const passed = !combined || readFileSync(join(cwd, 'a/left'), 'utf8') === 'fixed';
+    return [{ name: scope, passed, diagnostics: 'combined preimage fails task gate', durationMs: 1 }];
+  };
+  const scopes: string[][] = [];
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role !== 'resolver') return undefined;
+    scopes.push([...a.scope]);
+    await writeFile(join(cwd, 'a/left'), 'fixed');
+    return result.parse({ status: 'pass', summary: 'fixed the preimage', outputFiles: ['a/left'] });
+  };
+  const head = await f.execute('run', 'unit:a');
+  expect(scopes).toEqual([['a/seed', 'a/left', 'a/right']]);
+  expect(f.show(head.commit, 'a/left')).toBe('fixed');
+  expect(f.show(head.commit, 'a/join')).toBe('a/join');
+  expect(f.calls.some(a => a.role === 'implementer' && a.scope.includes('a/join'))).toBe(true);
+  const confirmation = f.calls.find(a => a.job === 'confirmation');
+  expect(JSON.parse(confirmation!.instructions).units[0].tasks.map((t: { id: string }) => t.id))
+    .toEqual(['seed', 'left', 'right']);
+  expect((await f.execute('resume', 'unit:a')).name).toBe('publish:a');
+});
+
+it.each(['compatible', 'rewritten'])('retries a client task after a coordinated API revision with %s content', async content => {
+  const f = await fixture([unit('lib'), unit('client', ['lib']), { ...unit('consumer', ['lib', 'client']), evolves: ['lib'] },
+    unit('later')]);
+  await f.execute('run', 'unit:client');
+  let repaired = 'compatible';
+  f.intercept.verify = async ({ scope, unit, cwd }) => {
+    const broken = scope === 'unit' && unit?.id === 'client' && existsSync(join(cwd, 'lib/api')) &&
+      readFileSync(join(cwd, 'client/module'), 'utf8') !== repaired;
+    return [{ name: scope, passed: !broken, diagnostics: 'signature changed', durationMs: 1,
+      findings: broken ? [{ id: 'call', message: 'stale call', paths: ['client/module'], obligations: [] }] : [] }];
+  };
+  f.intercept.writer = async a => {
+    if (a.role !== 'resolver') return undefined;
+    expect(a.scope).toEqual(['client/module']);
+    return repaired;
+  };
+  const head = await f.execute('resume', 'unit:consumer');
+  expect(f.show(head.commit, 'client/module')).toBe('compatible');
+  repaired = content;
+  const retried = await f.execute({ retry: 'task:make-client' }, 'unit:consumer');
+  expect(f.show(retried.commit, 'client/module')).toBe(content);
+  using db = f.read();
+  expect(db.prepare('SELECT unit FROM unit_versions WHERE acceptance=? ORDER BY unit').all(retried.id))
+    .toEqual([{ unit: 'client' }, { unit: 'consumer' }, { unit: 'lib' }]);
+  expect(db.prepare("SELECT version FROM certificates WHERE acceptance=? AND unit='client'").get(retried.id)?.version)
+    .toBe(retried.id);
+  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+});
+
+it('rejects a dynamic API request to a transitive ancestor', async () => {
+  const f = await fixture([unit('lib'), unit('mid', ['lib']), unit('consumer', ['mid'])]);
+  f.intercept.writer = async a => a.scope[0] === 'consumer/module' ? request('lib') : undefined;
+  await expect(f.execute('run', 'unit:consumer'))
+    .rejects.toThrow(/Unauthorized API request from consumer to lib.*direct dependency/);
+  using db = f.read();
+  expect(accepted(db, 'publish:consumer')).toBeUndefined();
+  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(0);
+});
+
+it('rejects a stop boundary behind the current head while keeping the exact boundary idempotent', async () => {
+  const f = await fixture([unit('lib')]);
+  await f.execute('run', 'unit:lib');
+  await expect(f.execute('resume', 'plan'))
+    .rejects.toThrow(/Requested boundary plan is behind the current head publish:lib/);
+  expect((await f.execute('resume', 'unit:lib')).name).toBe('publish:lib');
 });

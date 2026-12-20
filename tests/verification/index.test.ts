@@ -14,12 +14,13 @@ const assurance = {
 };
 
 it('distinguishes missing, conflicting and incomplete identities from attributable test failures', async () => {
-  const { spec, verify } = await fixture();
+  const { spec, verify, env, put } = await fixture();
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
   const test = { path: 'index.test.js', name: 'the answer' };
   const report = { total: 2, passed: 1, failed: 1, skipped: 0 };
   let stdout = JSON.stringify(report);
-  const commands = scriptCommands(async ({ command }) => command === 'tests' ? { stdout, exitCode: 101 } : {});
+  let stderr = '';
+  const commands = scriptCommands(async ({ command }) => command === 'tests' ? { stdout, stderr, exitCode: 101 } : {});
   try {
     const failure = async () => (await verify()).at(-1)?.attribution;
     expect(await failure()).toEqual({ kind: 'unattributable', reason: 'no-identities' });
@@ -29,8 +30,20 @@ it('distinguishes missing, conflicting and incomplete identities from attributab
     expect(await failure()).toEqual({ kind: 'unattributable', reason: 'invalid-report' });
     stdout = JSON.stringify({ ...report, failedTests: [test] });
     expect(await failure()).toEqual({ kind: 'attributed', tests: [test] });
+    await put('crates/a/tests/e2e.rs', '#[test] fn e2e_fails() {}');
+    const executable = join(env.cwd, 'target/debug/deps/e2e-1234');
+    stdout = [
+      JSON.stringify({ reason: 'compiler-artifact', executable,
+        target: { name: 'e2e', kind: ['test'], doc: false, src_path: join(env.cwd, 'crates/a/tests/e2e.rs') } }),
+      JSON.stringify({ type: 'suite', event: 'started', test_count: 1 }),
+      JSON.stringify({ type: 'test', event: 'started', name: 'e2e_fails' }),
+      JSON.stringify({ type: 'test', event: 'failed', name: 'e2e_fails',
+        stdout: "thread 'e2e_fails' panicked at crates/a/tests/e2e.rs:1:1:\nassertion failed" }),
+      JSON.stringify({ type: 'suite', event: 'failed', passed: 0, failed: 1, ignored: 0 }),
+    ].join('\n');
+    stderr = '     Running tests/e2e.rs (target/debug/deps/e2e-1234)';
     spec.target.commands.testRunner = 'cargo';
-    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'no-identities' });
+    expect(await failure()).toEqual({ kind: 'attributed', tests: [{ path: 'crates/a/tests/e2e.rs', name: 'e2e_fails' }] });
   } finally {
     commands.mockRestore();
   }
@@ -53,6 +66,31 @@ it('requires complete passing identities on protected runs and validates them wh
     expect((await verify()).at(-1)?.diagnostics).toContain('Invalid path in passedTests');
     stdout = JSON.stringify({ ...report, passedTests: requiredTests });
     expect(await pinned()).toMatchObject({ passed: true });
+  } finally {
+    commands.mockRestore();
+  }
+});
+
+it('binds protected reproducers to passing cargo identities through the sandbox', async () => {
+  const { spec, verify, env, put } = await fixture();
+  await put('crates/a/src/lib.rs', 'pub fn add() {}');
+  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'cargo' };
+  const requiredTests = [{ path: 'crates/a/src/lib.rs', name: 'tests::unit_ok' }];
+  const stdout = [
+    JSON.stringify({ reason: 'compiler-artifact', executable: join(env.cwd, 'target/debug/deps/a-1'),
+      target: { name: 'a', kind: ['lib'], doc: true, src_path: join(env.cwd, 'crates/a/src/lib.rs') } }),
+    JSON.stringify({ type: 'suite', event: 'started', test_count: 1 }),
+    JSON.stringify({ type: 'test', event: 'started', name: 'tests::unit_ok' }),
+    JSON.stringify({ type: 'test', event: 'ok', name: 'tests::unit_ok' }),
+    JSON.stringify({ type: 'suite', event: 'ok', passed: 1, failed: 0, ignored: 0 }),
+  ].join('\n');
+  const stderr = '     Running unittests src/lib.rs (target/debug/deps/a-1)';
+  const commands = scriptCommands(async ({ command }) => command === 'tests' ? { stdout, stderr } : {});
+  try {
+    expect((await verify('cold', { requiredTests })).at(-1)).toMatchObject({ name: 'cold-test', passed: true });
+    expect((await verify('cold', { requiredTests: [{ ...requiredTests[0], name: 'absent' }] })).at(-1)).toMatchObject({
+      name: 'cold-test', passed: false, diagnostics: expect.stringContaining('Expected one passing reproducer'),
+    });
   } finally {
     commands.mockRestore();
   }

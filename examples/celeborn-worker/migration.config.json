@@ -163,6 +163,7 @@
   "oracle": {
     "captureCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" capture --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
     "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "mutationCommand": "node \"$AAMF_ORACLE_ASSETS/mutate.mjs\"",
     "timeoutMs": 3600000,
     "loopbackListeners": [
       {

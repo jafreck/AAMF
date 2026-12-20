@@ -58,7 +58,9 @@ export function auditWitnesses(writer: Writer, job: Attempt, verification: numbe
   const assigned = z.object({ obligations: z.array(z.string()) });
   const obligations = proof.settle ? db.prepare('SELECT name FROM obligations WHERE plan=?').all(job.plan ?? null).map(row => String(row.name))
     : sources.flatMap(row => assigned.parse(JSON.parse(String(row.input))).obligations);
-  if (witnessed.size !== witnesses.length || obligations.some(name => !witnessed.has(name))) throw new Error('Outstanding obligations');
+  if ((!proof.settle && witnessed.size !== witnesses.length) || obligations.some(name => !witnessed.has(name))) {
+    throw new Error('Outstanding obligations');
+  }
   if (proof.settle) assertSettlements(writer, job, obligations, proof);
   if (proof.repairing) assertRepairs(db, job.attempt, verification);
   return obligations;

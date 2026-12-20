@@ -26,12 +26,13 @@ writeFileSync(join(cwd, 'migration.config.json'), JSON.stringify({
   guidance: 'Provide the signed double twice(double) API in src/library.c.',
   oracle: {
     captureCommand: config.oracle.captureCommand,
+    mutationCommand: "printf '%s\\n' 'double twice(double n) { return n * 3; }' > src/library.c",
     verifyCommand: `mkdir -p build && printf '%s' '${compare}' | cc -x c - src/library.c -o build/check || exit 2
 build/check > build/result || exit 2
 cmp -s build/result "$AAMF_ORACLE_DIR/answer"`,
   },
 }));
-const cli = (...args: string[]) => execFileSync(executable, args, { cwd, env, encoding: 'utf8', timeout: 180_000 });
+const cli = (...args: string[]) => execFileSync(executable, args, { cwd, env, encoding: 'utf8', timeout: 360_000 });
 cli('run');
 cli('export', 'refs/heads/qualified', '--from', 'safe:final');
 const checkout = join(cwd, 'checkout');

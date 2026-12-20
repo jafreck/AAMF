@@ -1,13 +1,22 @@
 import type { Gate, Issue } from '../contracts.ts';
 import { hash } from '../state/schema.ts';
 
+export interface GateRepairObservation {
+  gate: string;
+  exitCode?: number;
+  subject: string;
+  log: string;
+  diagnostics?: string;
+}
+
 export function gateObservation(gate: Gate, subject: string) {
   return { gate: gate.name, exitCode: gate.exitCode, subject, log: hash(gate.diagnostics) };
 }
 
-export function gateRepairs(gates: readonly Gate[], subject: string) {
+export function gateRepairs(gates: readonly Gate[], subject: string,
+  fallback?: { paths: readonly string[]; id: string }) {
   const findings: Issue[] = [];
-  const evidence = new Map<string, ReturnType<typeof gateObservation>>();
+  const evidence = new Map<string, GateRepairObservation>();
   for (const gate of gates) {
     if (gate.passed || !gate.findings?.length) continue;
     const observation = gateObservation(gate, subject);
@@ -16,6 +25,18 @@ export function gateRepairs(gates: readonly Gate[], subject: string) {
       if (evidence.has(id)) throw new Error(`Duplicate finding: ${gate.name}/${finding.id}`);
       findings.push({ ...finding, id, rawId: finding.rawId ?? finding.id });
       evidence.set(id, observation);
+    }
+  }
+  if (!findings.length && fallback?.paths.length) {
+    const failed = gates.filter(gate => !gate.passed);
+    if (failed.length) {
+      findings.push({ id: fallback.id, rawId: fallback.id, message: 'Local verification failed',
+        paths: [...fallback.paths], obligations: [] });
+      evidence.set(fallback.id, {
+        ...gateObservation(failed[0], subject), gate: failed.map(gate => gate.name).join('+'),
+        log: hash(failed.map(gate => gate.diagnostics)),
+        diagnostics: failed.map(gate => `${gate.name}: ${gate.diagnostics}`).join('\n'),
+      });
     }
   }
   function observation(id: string) {

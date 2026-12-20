@@ -56,16 +56,73 @@ function lineOf(text: string, offset: number) {
   return line;
 }
 
-function hasCrateUnsafeForbid(masked: string) {
-  const pattern = /#!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(masked)) !== null) {
-    let depth = 0;
-    for (let index = 0; index < match.index; index += 1) {
-      if (masked[index] === '{') depth += 1;
-      else if (masked[index] === '}') depth = Math.max(0, depth - 1);
+function matchingDelimiter(text: string, open: number) {
+  const closing: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+  const stack: string[] = [];
+  for (let index = open; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '(' || char === '[' || char === '{') stack.push(closing[char]);
+    else if (char === ')' || char === ']' || char === '}') {
+      if (stack.pop() !== char) return -1;
+      if (stack.length === 0) return index;
     }
-    if (depth === 0) return true;
+  }
+  return -1;
+}
+
+function splitTopLevel(text: string) {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '(' || char === '[' || char === '{') depth += 1;
+    else if (char === ')' || char === ']' || char === '}') depth = Math.max(0, depth - 1);
+    else if (char === ',' && depth === 0) {
+      parts.push(text.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function attributeForbidsUnsafeCode(attribute: string): boolean {
+  const match = /^([A-Za-z_][A-Za-z0-9_:]*)\s*(?:\(([\s\S]*)\))?$/.exec(attribute.trim());
+  if (!match || !match[2]) return false;
+  const name = match[1];
+  const args = match[2];
+  if (name === 'forbid') return splitTopLevel(args).some(lint => lint.trim() === 'unsafe_code');
+  if (name !== 'cfg_attr') return false;
+  const parts = splitTopLevel(args);
+  if (parts.length < 2) return false;
+  return parts.slice(1).some(part => attributeForbidsUnsafeCode(part));
+}
+
+function hasCrateUnsafeForbid(masked: string) {
+  let depth = 0;
+  let index = 0;
+  while (index < masked.length) {
+    const char = masked[index];
+    if (char === '{') { depth += 1; index += 1; continue; }
+    if (char === '}') { depth = Math.max(0, depth - 1); index += 1; continue; }
+    if (depth === 0 && char === '#') {
+      let cursor = index + 1;
+      while (cursor < masked.length && /\s/.test(masked[cursor])) cursor += 1;
+      if (masked[cursor] === '!') {
+        cursor += 1;
+        while (cursor < masked.length && /\s/.test(masked[cursor])) cursor += 1;
+        if (masked[cursor] === '[') {
+          const close = matchingDelimiter(masked, cursor);
+          if (close < 0) return false;
+          const content = masked.slice(cursor + 1, close);
+          if (splitTopLevel(content).some(attributeForbidsUnsafeCode)) return true;
+          index = close + 1;
+          continue;
+        }
+      }
+    }
+    index += 1;
   }
   return false;
 }
