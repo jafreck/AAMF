@@ -419,7 +419,7 @@ async function auditShards(s: Services, request: RoundRequest) {
   const { plan, id } = frozen(s.writer.db);
   const all = await shards(s, plan, subject, signal);
   const roundId = round(s.writer, certification?.boundary ?? 'verified', base, subject, pass, {
-    kind, plan: id, profile: s.writer.profile, guidance: hash(s.spec.guidance),
+    kind, plan: id, profile: s.writer.profile,
     gates: certification && gateFingerprint(certification.gates),
     dependencies: plan.units.map(unit => required(s.writer.db, `unit:${unit.id}`).id),
     shards: all.map(shard => ({

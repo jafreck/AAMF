@@ -8,7 +8,7 @@ import type { Assignment } from '../../src/contracts.ts';
 it('explains dependency exceptions without treating an open policy as an allowlist', () => {
   spec.policy.prohibitedDependencies = ['blocked'];
   spec.policy.allowedDependencies = ['permitted'];
-  const constraints = () => JSON.parse(materialize(spec, [], work).prompt.split('\n')[0].slice('Project constraints: '.length));
+  const constraints = () => JSON.parse(materialize(spec, work).prompt.split('\n')[0].slice('Project constraints: '.length));
   expect(constraints().dependencyGuidance).toContain('allowedDependencies is not a restriction');
   spec.policy.allowExternalDependencies = false;
   const restricted = constraints();
@@ -25,7 +25,7 @@ it('explains dependency exceptions without treating an open policy as an allowli
 it('freezes input and tool grants when oversized source context becomes range-only', () => {
   const ranges = [{ path: 'a.c', start: 2, end: 9 }, { path: 'a.c', start: 12, end: 14 }];
   const context = JSON.stringify([{ file: 'a.c', ranges, text: '例'.repeat(50000), symbols: ['optional'] }]);
-  const request = materialize(spec, [], { ...work, ranges, context });
+  const request = materialize(spec, { ...work, ranges, context });
   ranges[0].end = 100;
   const suffix = JSON.parse(request.suffix);
   expect(JSON.parse(suffix.context)).toEqual([{ file: 'a.c', ranges: request.work.ranges }]);
@@ -40,7 +40,7 @@ it('pins complete architect constraints, overview, prior answer and unbounded as
   const large = '例'.repeat(50000);
   const assignment = { ...work, role: 'architect' as const, architecture: `design ${large}`,
     context: `overview ${large}`, instructions: `previous answer ${large}` };
-  const request = materialize(spec, [large], assignment);
+  const request = materialize({ ...spec, guidance: [large] }, assignment);
   const suffix = JSON.parse(request.suffix);
   expect(Buffer.byteLength(request.prefix)).toBeLessThan(120 * 1024);
   expect(Buffer.byteLength(request.suffix)).toBeLessThan(120 * 1024);
@@ -48,19 +48,19 @@ it('pins complete architect constraints, overview, prior answer and unbounded as
     expect(request.files.find(f => f.name === suffix.inputFiles[key].name)?.content).toBe(assignment[key]);
   }
   expect(request.files.find(f => f.name.startsWith('architecture-'))?.content).toBe(assignment.architecture);
-  expect(JSON.parse(request.files.find(f => f.name.startsWith('project-'))!.content).hints).toEqual([large]);
+  expect(JSON.parse(request.files.find(f => f.name.startsWith('workspace-'))!.content).guidance).toEqual([large]);
   const scope = Array.from({ length: 10000 }, (_, i) => `file-${i}.txt`);
-  const fallback = materialize(spec, [], { ...work, scope });
+  const fallback = materialize(spec, { ...work, scope });
   expect(fallback.files.filter(file => file.name.endsWith('.txt'))).toHaveLength(1);
   expect(JSON.parse(fallback.files[0].content).scope).toEqual(scope);
   expect(JSON.parse(fallback.suffix).inputFiles.assignment.sha256).toBe(fallback.files[0].sha256);
 });
 
 it('shares a stable system prefix across roles and a longer role prefix across attempts and attachments', () => {
-  const make = (changes: Partial<Assignment>) => materialize(spec, [], { ...work, job: 'serial', ...changes });
+  const make = (changes: Partial<Assignment>) => materialize(spec, { ...work, job: 'serial', ...changes });
   const initial = make({});
   const attached = make({ attempt: 2, context: '例'.repeat(50000), target: 'other-tree' });
-  const recovery = materialize(spec, [], initial.work, { digest: 'edited', edits: [], error: 'wrong files' });
+  const recovery = materialize(spec, initial.work, { digest: 'edited', edits: [], error: 'wrong files' });
   for (const request of [make({ attempt: 2 }), attached, recovery]) {
     expect(request.prefix).toBe(initial.prefix);
     expect(request.prefixHash).toBe(initial.prefixHash);
@@ -73,7 +73,7 @@ it('shares a stable system prefix across roles and a longer role prefix across a
   expect(schemaStart).toBeGreaterThan(0);
   expect(verdict.prefix.startsWith(discovery.prefix.slice(0, schemaStart))).toBe(true);
   const architect = make({ role: 'architect', job: 'proposal', architecture: '' });
-  const differentProject = materialize({ ...spec, projectName: 'different' }, ['new constraints'], work);
+  const differentProject = materialize({ ...spec, projectName: 'different' }, work);
   for (const request of [architect, discovery, verdict, differentProject]) {
     expect(request.system).toBe(initial.system);
     expect(request.prefix.startsWith(initial.system)).toBe(true);
@@ -90,20 +90,31 @@ it('canonicalizes unordered constraints without changing guidance or commands', 
   spec.source.buildProfiles = [{ name: 'release', defines: ['ZZ', 'AA'] }];
   spec.policy.allowedDependencies = ['z', 'a'];
   spec.policy.prohibitedDependencies = ['y', 'b'];
-  const first = materialize(spec, [], work);
+  const design = { ...work, role: 'architect' as const };
+  const first = materialize(spec, design);
   spec.source.languages.reverse();
   spec.source.buildProfiles[0].defines.reverse();
   spec.policy.allowedDependencies.reverse();
   spec.policy.prohibitedDependencies.reverse();
-  expect(materialize(spec, [], work).prompt).toBe(first.prompt);
+  expect(materialize(spec, design).prompt).toBe(first.prompt);
   expect(first.prefix).toContain('compile z && compile a');
   spec.guidance.reverse();
-  expect(materialize(spec, [], work).prefix).not.toBe(first.prefix);
+  expect(materialize(spec, design).prefix).not.toBe(first.prefix);
+});
+
+it('provides planning guidance only to the architect and requirements to every role', () => {
+  const constrained = { ...spec, guidance: ['Use one crate per worker role.'],
+    requirements: [{ id: 'latency', description: 'Keep p99 latency bounded.' }] };
+  const architect = materialize(constrained, { ...work, role: 'architect' });
+  const implementer = materialize(constrained, work);
+  expect(architect.prompt).toContain('Use one crate per worker role.');
+  expect(implementer.prompt).not.toContain('Use one crate per worker role.');
+  expect(implementer.prompt).toContain('Keep p99 latency bounded.');
 });
 
 it('rejects evidence from a different tree and never carries it in the shared prefix', () => {
   const old = { tree: 'old-tree', kind: 'parity' as const, content: 'obsolete excerpt' };
-  const make = (target: string, snapshot: typeof old) => materialize(spec, [], {
+  const make = (target: string, snapshot: typeof old) => materialize(spec, {
     ...work, role: 'auditor', job: 'verdict', target, evidence: targetEvidence('parity', target, snapshot),
   });
   const original = make(old.tree, old);

@@ -8,7 +8,7 @@ import { checked } from './agents/protocol.ts';
 import { agentContext } from './agents/role-context.ts';
 import type { Dispatch, Revision, Verify } from './contracts.ts';
 import { indexSource, probeSource, releaseSource, sourceManifest } from './knowledge/index.ts';
-import { checkCapabilities, language } from './languages/index.ts';
+import { checkCapabilities } from './languages/index.ts';
 import { execute, type Stop } from './migration/stages.ts';
 import { checkPaths } from './preflight.ts';
 import { bindVerificationEnvironment, immutable, type Spec } from './spec.ts';
@@ -39,7 +39,6 @@ export function retrySettings(spec: Spec, action: Retry): Spec {
     for (const route of Object.values(next.agents.byRole)) if (route) route.model = action.model;
     if (next.agents.retryEscalation) next.agents.retryEscalation.model = action.model;
   }
-  next.guidance.push(...(action.guidance ?? []));
   return immutable(next);
 }
 
@@ -167,7 +166,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
           contextService: new AgentContextService({ source, git, role: agentContext }),
-          dispatch: adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec, language(spec, spec.target.language).hints),
+          dispatch: adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
         };
         const adopting = !!(adoption || interruptedAdoption);

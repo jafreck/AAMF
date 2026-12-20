@@ -69,13 +69,13 @@ it('requires the protected assertion itself to pass, not just an unrelated test'
 it('uses custom packs, manifest package selectors, explicit unit boundaries and unit oracle slices', async () => {
   const { spec, put, verify, env } = await fixture();
   spec.languages.javascript = {
-    aliases: ['es'], sourceExtension: 'js', sourceExtensions: ['.mjs'], promptHints: ['ESM'], defaultCommands: {
+    aliases: ['es'], sourceExtension: 'js', sourceExtensions: ['.mjs'], defaultCommands: {
       unitBuild: 'test {unit} = @org/mod', unitBoundaryCheck: 'test "$AAMF_UNIT_PATH" = lib',
       unitTestRunner: 'json', unitTest: `echo '{"total":1,"passed":1,"failed":0,"skipped":0}'`,
     },
   };
   spec.target.language = 'ES';
-  expect(language(spec, 'es')).toMatchObject({ hints: ['ESM'], extensions: ['.js', '.mjs'] });
+  expect(language(spec, 'es')).toMatchObject({ extensions: ['.js', '.mjs'] });
   await put('lib/package.json', '{"name":"@org/mod"}');
   await put('lib/x.js', 'export const answer = 42');
   const member = unit.parse({ id: 'u', root: 'lib', packageName: 'declared', contract: 'api', mode: 'serial',
@@ -95,7 +95,7 @@ it('uses custom packs, manifest package selectors, explicit unit boundaries and 
   await put('lib/package.json', '{}');
   spec.target.commands.unitBuild = 'test {unit} = declared';
   expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
-}, 15_000);
+});
 
 it('rechecks public and external boundaries and scoped lint on workspace and cold heads', async () => {
   const { spec, env, put, verify } = await fixture();

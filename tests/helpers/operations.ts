@@ -87,7 +87,8 @@ export async function planned() {
     job, brief: { ...change, job: 'proposal' }, role: 'architect', target: change.base, cwd: s.source.root, signal, scope: [],
   });
   recordCandidate(s.writer, job, change.base, change.base);
-  const base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan });
+  const base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan,
+    requirements: [], guidance: [] });
   change.base = await decide(s, {
     ...change, stage: 2, base, name: 'skeleton', policy: 'scaffold', plan: proposed(db).id, findings: undefined,
     effects: { disposition: 'certify', boundary: 'skeleton', plan },

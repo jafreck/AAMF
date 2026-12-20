@@ -12,6 +12,8 @@ export interface Effects {
   source?: { fingerprint: string; baseline: string | null; manifest?: string };
   proposal?: Plan;
   plan?: Plan;
+  requirements?: readonly { readonly id: string; readonly description: string }[];
+  guidance?: readonly string[];
   commandId?: string;
 }
 

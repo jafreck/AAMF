@@ -70,7 +70,7 @@ export function sha256(data: string | Buffer) {
 
 const projectShape = z.looseObject({
   guidance: z.array(z.string()).optional(),
-  policy: z.looseObject({ charter: z.string().optional() }).optional(),
+  requirements: z.array(z.unknown()).optional(),
 });
 const sourceContext = z.array(z.looseObject({ file: path, ranges: z.array(sourceRange).min(1) }));
 const instructionShape = z.looseObject({
@@ -86,11 +86,10 @@ function json(text: string): unknown {
 function projectSections(project: string) {
   const parsed = projectShape.safeParse(json(project));
   if (!parsed.success) return { global: project, workspace: undefined };
-  const { guidance, policy, ...global } = parsed.data;
-  const { charter, ...rules } = policy ?? {};
-  if (!charter && !guidance?.length) return { global: project, workspace: undefined };
-  if (policy) global.policy = rules;
-  return { global: canonical(global), workspace: canonical({ charter, guidance: guidance?.length ? guidance : undefined }) };
+  const { guidance, requirements, ...global } = parsed.data;
+  if (!guidance?.length && !requirements?.length) return { global: project, workspace: undefined };
+  return { global: canonical(global), workspace: canonical({ guidance: guidance?.length ? guidance : undefined,
+    requirements: requirements?.length ? requirements : undefined }) };
 }
 
 function contextSummary(text: string) {
@@ -124,7 +123,7 @@ function objectFields(value: Record<string, unknown>) {
 function assignmentParts(assignment: Assignment, recovery: Recovery | undefined) {
   const { architecture, ...dynamic } = assignment;
   const stable = new Set(['contract', 'job', 'plan', 'ranges', 'role', 'source']);
-  const attempt = new Set(['attempt', 'evidence', 'findings', 'previous', 'target', 'workId', 'recoverySubject']);
+  const attempt = new Set(['attempt', 'evidence', 'findings', 'previous', 'retryGuidance', 'target', 'workId', 'recoverySubject']);
   const instructions = instructionShape.safeParse(json(dynamic.instructions));
   const facts = instructions.success ? instructions.data : undefined;
   const unit = Array.isArray(facts?.contracts) && facts.contracts.length > 0 || Array.isArray(facts?.units) && facts.units.length > 0;
@@ -429,7 +428,7 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   optional(assignment.previous, selected, omitted, 'previous');
   optional(recovery, selected, omitted, 'recovery');
   optional(assignment.findings, selected, omitted, 'findings');
-  if (project.workspace) selected.add('workspace:charter');
+  if (project.workspace) selected.add('workspace:project');
   if (parts.unit) selected.add('unit:contracts');
   if (parts.parity) selected.add('attempt:parity');
   const body = join([role, workspace, unit, header.trimEnd()]);

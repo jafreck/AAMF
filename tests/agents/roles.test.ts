@@ -20,7 +20,7 @@ const plan = {
 };
 
 function request(name: Role) {
-  return materialize(spec, [], {
+  return materialize(spec, {
     role: name, workId: 'math/sum', attempt: 1, source: 'revision', plan: name === 'architect' ? null : 'frozen',
     target: 'candidate', scope: [path], obligations: ['signed'], contract: 'Add numbers',
     architecture: 'Pure functions', instructions: 'Check signs', context: 'return a + b;', findings: [],
@@ -34,7 +34,7 @@ it.each(role.options)('accepts authorized %s result', name => {
     : { outputFiles: [path] };
   const shell = ['implementer', 'resolver', 'e2e-tester'].includes(name);
   expect(job.grants).toEqual({ read: true, write: 'outputFiles' in fields, shell, delegate: false });
-  expect(materialize(spec, [], job.work, { digest: 'candidate', edits: [] }).grants).toMatchObject({ write: false, shell: false });
+  expect(materialize(spec, job.work, { digest: 'candidate', edits: [] }).grants).toMatchObject({ write: false, shell: false });
   expect(job.parse({ status: 'pass', summary: 'Signed addition', ...fields })).toMatchObject(fields);
 });
 
@@ -49,7 +49,7 @@ it.each(role.options)('rejects unauthorized %s result', name => {
 });
 
 it('requires audit evidence tied to assigned ids and checked paths, not self-attestation', () => {
-  const request = materialize(spec, [], { ...work, scope: ['lib/main.rs'], role: 'auditor', job: 'confirmation',
+  const request = materialize(spec, { ...work, scope: ['lib/main.rs'], role: 'auditor', job: 'confirmation',
     findings: [{ id: 'defect', message: 'bad output', paths: ['lib/main.rs'], obligations: [] }] });
   const witness = { id: 'roundtrip', path: 'lib/main.rs', reason: 'Inverse operations' };
   const result = { status: 'pass', summary: 'checked', witnessed: ['roundtrip'], confirmed: ['defect'],
@@ -61,15 +61,15 @@ it('requires audit evidence tied to assigned ids and checked paths, not self-att
   expect(() => request.parse({ ...result, outputFiles: [] })).toThrow('outputFiles');
   expect(() => request.parse({ ...result, checkedFiles: undefined })).toThrow('checkedFiles');
   expect(() => request.parse({ ...result, confirmed: [], citations: [witness] })).toThrow('Missing finding confirmation');
-  const verdict = materialize(spec, [], { ...work, role: 'auditor', job: 'verdict', scope: [witness.path] });
+  const verdict = materialize(spec, { ...work, role: 'auditor', job: 'verdict', scope: [witness.path] });
   expect(() => verdict.parse({ ...result, confirmed: [], witnessed: [], citations: [] })).toThrow('Missing obligation verdict');
 });
 
 it('keeps failed API and repair scope requests separate from edited or unrelated work', () => {
   const failed = { status: 'failed', summary: 'more authority needed' };
   const apiChangeRequest = { unit: 'core', reason: 'missing export' };
-  expect(materialize(spec, [], work).parse({ ...failed, apiChangeRequest })).toMatchObject({ apiChangeRequest });
-  const repair = materialize(spec, [], { ...work, role: 'resolver', job: 'repair',
+  expect(materialize(spec, work).parse({ ...failed, apiChangeRequest })).toMatchObject({ apiChangeRequest });
+  const repair = materialize(spec, { ...work, role: 'resolver', job: 'repair',
     findings: [{ id: 'missing', message: 'export', paths: ['lib'], obligations: [] }] });
   const request = { id: 'missing', paths: ['helper.rs'], reason: 'must re-export' };
   expect(repair.parse({ ...failed, scopeRequests: [request] })).toMatchObject({ scopeRequests: [request] });

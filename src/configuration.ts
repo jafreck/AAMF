@@ -18,7 +18,7 @@ const commands = z.strictObject({
 });
 const pack = z.strictObject({
   aliases: z.array(names).default([]), sourceExtension: extension.optional(),
-  sourceExtensions: z.array(extension).default([]), defaultCommands: commands.prefault({}), promptHints: strings,
+  sourceExtensions: z.array(extension).default([]), defaultCommands: commands.prefault({}),
   unitRootBarrels: z.array(path).optional(), moduleEntryNames: z.array(path).optional(),
   gitignore: z.array(text).optional(), cacheSeed: z.array(path).optional(), testPatterns: z.array(text).optional(),
   scaffoldFiles: z.record(path, z.string()).optional(), lockfiles: z.array(path).optional(),
@@ -74,26 +74,18 @@ const source = z.strictObject({
   return { ...value, language: languages[0], languages };
 });
 
-const style = z.enum(['native-rewrite', 'idiomatic-redesign', 'safe-bindings', 'incremental-strangler', 'framework-upgrade']);
 const dependencies = strings.transform(values => [...new Set(values)].sort());
 const policy = z.strictObject({
-  style: style.default('native-rewrite'), ffi: z.enum(['forbid', 'allow-internal', 'allow']).optional(),
-  apiCompatibility: z.enum(['idiomatic', 'strict', 'contract-defined']).default('idiomatic'), charter: text.optional(),
+  ffi: z.enum(['forbid', 'allow-internal', 'allow']).default('forbid'),
+  apiCompatibility: z.enum(['idiomatic', 'strict', 'contract-defined']).default('idiomatic'),
   prohibitedDependencies: dependencies, allowedDependencies: dependencies, allowExternalDependencies: z.boolean().default(true),
-  nonFunctionalRequirements: strings, strictDeadCodeLint: z.boolean().default(true), sourcePolicyCommand: text.optional(),
+  strictDeadCodeLint: z.boolean().default(true), sourcePolicyCommand: text.optional(),
   waivers: z.array(z.strictObject({ id, scope: text, reason: text, approvedBy: text })).default([]),
-}).transform((value, ctx) => {
-  const ffi: NonNullable<typeof value.ffi> = value.style === 'safe-bindings' ? 'allow-internal'
-    : value.style === 'incremental-strangler' ? 'allow' : 'forbid';
-  if (value.ffi && value.ffi !== ffi) {
-    ctx.addIssue({ code: 'custom', path: ['ffi'], message: `${value.style} requires ffi=${ffi}` });
-  }
+}).superRefine((value, ctx) => {
   if (value.prohibitedDependencies.some(name => value.allowedDependencies.includes(name))) {
     ctx.addIssue({ code: 'custom', path: ['allowedDependencies'], message: 'Cannot allow a prohibited dependency' });
   }
   unique(value.waivers.map(item => item.id), 'waiver id', ctx);
-  unique(value.nonFunctionalRequirements, 'nonfunctional requirement', ctx);
-  return { ...value, ffi };
 });
 
 const tier = z.enum(['fast', 'balanced', 'frontier']);
@@ -135,11 +127,13 @@ const agents = z.strictObject({
 });
 
 export const schema = z.strictObject({
-  version: z.literal(1).default(1), projectName: id,
+  version: z.literal(2).default(2), projectName: id,
   guidance: z.union([text, z.array(text)]).default([]).transform(value => Array.isArray(value) ? value : [value]),
+  requirements: z.array(z.strictObject({ id, description: text })).default([])
+    .superRefine((value, ctx) => unique(value.map(item => item.id), 'requirement id', ctx)),
   source,
   target: z.strictObject({
-    outputPath: text, language: names, framework: text.optional(), commands: commands.prefault({}),
+    outputPath: text, language: names, commands: commands.prefault({}),
     git: z.strictObject({
       authorName: text.default('AAMF Migration Bot'), authorEmail: text.default('aamf@local.invalid'),
       autoInit: z.boolean().default(true),

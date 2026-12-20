@@ -6,7 +6,6 @@ import { dirname, join, resolve } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
 import { proposal, result, type Assignment, type Result, type Stop, type Verify } from '../../src/contracts.ts';
-import { language } from '../../src/languages/index.ts';
 import { database, migrate, type Action } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
 import { accepted, required, tip } from '../../src/state/identity.ts';
@@ -29,7 +28,8 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
   });
   await mkdir(spec.source.path);
   const plan = proposal.parse({
-    units, architecture: 'modules', obligations: [{ id: 'behavior', description: 'preserve behavior' }],
+    units, architecture: 'Keep public entry points',
+    obligations: [{ id: 'behavior', description: 'preserve behavior' }],
     finalization: { tests: ['tests/end.test.ts'], documentation: ['README.md'] },
   });
   plan.units[0].tasks[0].obligations.push('behavior');
@@ -84,14 +84,15 @@ it('limits implementation context to the assigned task even when the unit has de
   expect(request?.instructions).not.toContain('library API');
 });
 
-it('shares the same charter and role bytes across sibling units and resumed work', async () => {
+it('shares the same architecture and role bytes across sibling units and resumed work', async () => {
   const run = async (resume: boolean) => {
     const f = await fixture([unit('first'), unit('second', ['first'])]);
-    f.spec.policy.charter = 'Keep public entry points';
     if (resume) await f.execute('run', 'unit:first');
     await f.execute(resume ? 'resume' : 'run', 'unit:second');
-    const prompts = f.calls.map(a => materialize(f.spec, [], a));
-    for (const request of prompts) expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
+    const prompts = f.calls.map(a => materialize(f.spec, a));
+    for (const request of prompts.filter(p => p.work.role !== 'architect')) {
+      expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
+    }
     const [first, second] = prompts.filter(p => p.work.role === 'implementer');
     expect(first.work.target).not.toBe(second.work.target);
     expect(first.prefix).toBe(second.prefix);
@@ -99,6 +100,25 @@ it('shares the same charter and role bytes across sibling units and resumed work
     return second.prefix;
   };
   expect(await run(true)).toBe(await run(false));
+});
+
+it('scopes retry guidance to the retry session as an explicit assignment instruction', async () => {
+  const f = await fixture([unit('lib')]);
+  f.spec.guidance = ['Design one crate for the library.'];
+  await f.execute('run', 'unit:lib');
+  const initial = f.calls.map(a => materialize(f.spec, a));
+  expect(initial.find(p => p.work.role === 'architect')?.prompt).toContain('Design one crate for the library.');
+  expect(initial.find(p => p.work.role === 'implementer')?.prompt).not.toContain('Design one crate for the library.');
+
+  const before = f.calls.length;
+  await f.execute({ retry: 'unit:lib', guidance: ['Prefer atomic file replacement.'] }, 'unit:lib');
+  const retried = f.calls.slice(before).map(a => materialize(f.spec, a));
+  expect(retried.length).toBeGreaterThan(0);
+  for (const request of retried) {
+    expect(request.work.retryGuidance).toEqual(['Prefer atomic file replacement.']);
+  }
+  expect(retried[0].prompt).toContain('Prefer atomic file replacement.');
+  expect(f.spec.guidance).toEqual(['Design one crate for the library.']);
 });
 
 it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
@@ -152,10 +172,9 @@ it('replays real recorded leaf assignments at width one after reversed parallel 
   expect(accepted(db, 'task:light')!.id).toBeLessThan(accepted(db, 'task:heavy')!.id);
   const replayDir = join(parallel.spec.pipeline.stateDir, 'recordings');
   await mkdir(replayDir);
-  const pack = language(parallel.spec, parallel.spec.target.language);
   const records = db.prepare('SELECT input,result FROM assignments').all();
   for (const row of records) {
-    const prompt = materialize(parallel.spec, pack.hints, JSON.parse(String(row.input)));
+    const prompt = materialize(parallel.spec, JSON.parse(String(row.input)));
     const answer = result.parse(JSON.parse(String(row.result)));
     const files = Object.fromEntries((answer.outputFiles ?? []).map(path => [path, parallel.show(expected.commit, path)]));
     await writeFile(join(replayDir, `${prompt.promptHash}.json`), JSON.stringify({ result: answer, files }));

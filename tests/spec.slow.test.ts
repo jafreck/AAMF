@@ -60,19 +60,14 @@ it('normalizes ordered input, canonicalizes roots and resolves frozen pack/host 
   const provenance = Object.fromEntries(report.settings.map(item => [item.path.join('.'), item.origin]));
   expect(provenance).toMatchObject({
     'target.commands.build': 'explicit', 'target.commands.test': 'pack override', 'target.commands.testRunner': 'pack',
-    'pipeline.stateDir': 'default', 'policy.ffi': 'derived',
+    'pipeline.stateDir': 'default', 'policy.ffi': 'default',
   });
   expect(JSON.stringify(sessionSettings(spec))).not.toMatch(/custom build|custom test|Preserve wire format/);
 });
 
-it('resolves delegation by migration style and rejects conflicts', () => {
-  for (const [style, ffi] of Object.entries({
-    'native-rewrite': 'forbid', 'framework-upgrade': 'forbid', 'idiomatic-redesign': 'forbid',
-    'safe-bindings': 'allow-internal', 'incremental-strangler': 'allow',
-  })) {
-    expect(schema.parse({ ...minimal, policy: { style } }).policy.ffi).toBe(ffi);
-    expect(() => config({ policy: { style, ffi: ffi === 'forbid' ? 'allow' : 'forbid' } })).toThrow(/ffi/);
-  }
+it('defaults foreign-function policy to forbid and allows an explicit policy', () => {
+  expect(schema.parse(minimal).policy.ffi).toBe('forbid');
+  expect(schema.parse({ ...minimal, policy: { ffi: 'allow-internal' } }).policy.ffi).toBe('allow-internal');
 });
 
 it('fails closed on invalid cross-field settings, ambiguous identities and production confinement bypasses', () => {
@@ -85,7 +80,7 @@ it('fails closed on invalid cross-field settings, ambiguous identities and produ
     { policy: { prohibitedDependencies: ['bad'], allowedDependencies: ['bad'] } },
     { agents: { runtime: 'replay' } }, { agents: { runtime: 'claude-code', byRole: { auditor: { effort: 'minimal' } } } },
     { agents: { runtime: 'claude-code', retryEscalation: { onAttempt: 2, context: 'long_context' } } },
-    { pipeline: { confinement: { enabled: false } } }, { version: 2 },
+    { pipeline: { confinement: { enabled: false } } }, { version: 3 },
   ]) expect(() => config(overrides)).toThrow(ConfigurationError);
   expect(() => config({ target: { ...target, commands: { biuld: 'no' } } })).toThrow(/target.commands.*biuld/);
   writeFileSync(file, '{');
@@ -199,7 +194,7 @@ it('refuses unverifiable command substitutions, unbound script variables and pat
 it('binds effective pack settings and overrides without invalidating for unused declarations', () => {
   const baseline = config();
   const defaults = config({ target: { ...target, commands: baseline.target.commands } });
-  const unused = config({ languages: { python: { promptHints: ['hint'], defaultCommands: { build: 'other' } } } });
+  const unused = config({ languages: { python: { defaultCommands: { build: 'other' } } } });
   const structure = config({ languages: { rust: { unitRootBarrels: ['api.rs'] } } });
   const compiler = config({ languages: { rust: { defaultCommands: { build: 'different' } } } });
   const selection = config({ languages: { typescript: { sourceExtensions: ['.custom'] } } });

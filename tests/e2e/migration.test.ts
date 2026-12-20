@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result } from '../../src/contracts.ts';
-import { accepted, required } from '../../src/state/identity.ts';
+import { accepted, frozen, required } from '../../src/state/identity.ts';
 
 it('ports a module from proposal through audited finalization without external tools', async () => {
   const { hooks, run, spec, db } = await fixture();
@@ -30,4 +30,20 @@ it('ports a module from proposal through audited finalization without external t
   expect(ledger.prepare('SELECT obligation FROM witnesses WHERE acceptance=?').all(final.id))
     .toEqual([{ obligation: 'behavior' }]);
   for (const [path, contents] of output) expect(repository(spec).show(final.commit, path)).toBe(contents);
+});
+
+it('requires a rewind before changed planning inputs can replace the accepted plan', async () => {
+  const { run, rewind, spec, db } = await fixture();
+  await run('plan');
+  spec.guidance = ['Plan around short-lived buffers.'];
+
+  await expect(run('plan', 'resume')).rejects.toThrow(/planning guidance changed; rewind to init/);
+  spec.requirements = [{ id: 'bounded-memory', description: 'Keep memory use bounded.' }];
+
+  await expect(run('plan', 'resume')).rejects.toThrow(/requirements changed; rewind to init/);
+  await rewind('skeleton');
+  await expect(run('plan', 'resume')).resolves.toBeDefined();
+
+  using ledger = db();
+  expect(frozen(ledger).plan.units[0].tasks[0].obligations).toContain('bounded-memory');
 });

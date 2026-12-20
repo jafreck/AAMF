@@ -21,7 +21,7 @@ it('rejects incompatible and altered schemas for readers and writers without upg
   const file = filePath();
   const db = new DatabaseSync(file);
   db.exec("CREATE TABLE old(value TEXT); INSERT INTO old VALUES('intact')");
-  for (const version of [0, 12, 101, 102, 103]) {
+  for (const version of [0, 12, 101, 102, 103, 104]) {
     db.exec(`PRAGMA user_version=${version}`);
     for (const readOnly of [false, true]) expect(() => open(file, readOnly)).toThrow(/Incompatible/);
     expect(db.prepare('SELECT value FROM old').get()?.value).toBe('intact');
