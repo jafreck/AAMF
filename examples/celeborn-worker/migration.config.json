@@ -25,12 +25,22 @@
     ],
     "indexers": {
       "scala": {
-        "args": ["index", "--build-tool", "sbt", "--output", "{output}"],
-        "env": { "SBT_MAVEN_PROFILES": "aws,aliyun" }
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "set -eu\nscip=\"${SCIP_JAVA:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-java >/dev/null 2>&1; then scip=\"$(command -v scip-java)\"; else scip=\"$HOME/.lore/bin/scip-java\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/aamf-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nSBT_MAVEN_PROFILES=aws \"$scip\" index --build-tool sbt --output \"$tmp/aws.scip\"\nSBT_MAVEN_PROFILES=aliyun \"$scip\" index --build-tool sbt --output \"$tmp/aliyun.scip\"\n\"$scip\" index-semanticdb --output \"$out\" \"$PWD\"",
+          "sh",
+          "{output}"
+        ]
       },
       "java": {
-        "args": ["index", "--build-tool", "sbt", "--output", "{output}"],
-        "env": { "SBT_MAVEN_PROFILES": "aws,aliyun" }
+        "command": "/bin/sh",
+        "args": [
+          "-c",
+          "set -eu\nscip=\"${SCIP_JAVA:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-java >/dev/null 2>&1; then scip=\"$(command -v scip-java)\"; else scip=\"$HOME/.lore/bin/scip-java\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/aamf-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nSBT_MAVEN_PROFILES=aws \"$scip\" index --build-tool sbt --output \"$tmp/aws.scip\"\nSBT_MAVEN_PROFILES=aliyun \"$scip\" index --build-tool sbt --output \"$tmp/aliyun.scip\"\n\"$scip\" index-semanticdb --output \"$out\" \"$PWD\"",
+          "sh",
+          "{output}"
+        ]
       }
     },
     "assets": [
@@ -95,11 +105,26 @@
     "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence."
   ],
   "requirements": [
-    { "id": "rust-native-architecture", "description": "The Worker's externally observable contract, durability, safety, resource bounds and measured performance targets are the migration requirements. Design a Rust-native Worker rather than translating the JVM implementation's structure: internal JVM mechanisms are not requirements unless they are necessary to satisfy those properties. Keep a JVM-specific mechanism such as GC or off-heap memory management, object or byte-buffer pools, thread-pool layout, or allocation or synchronization patterns that exist only to avoid JVM costs only when its observable effects are required by the external contract or a configured measurable requirement; otherwise choose the simplest safe-Rust design and re-derive optimization choices against Rust's cost model. In the proposal architecture and affected unit contracts, identify consequential source-structure departures and the Rust mechanisms replacing them." },
-    { "id": "safe-rust", "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings." },
-    { "id": "durability", "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data." },
-    { "id": "performance", "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement." },
-    { "id": "settings-validation", "description": "Reject unknown or unsupported Worker settings at startup." }
+    {
+      "id": "rust-native-architecture",
+      "description": "The Worker's externally observable contract, durability, safety, resource bounds and measured performance targets are the migration requirements. Design a Rust-native Worker rather than translating the JVM implementation's structure: internal JVM mechanisms are not requirements unless they are necessary to satisfy those properties. Keep a JVM-specific mechanism such as GC or off-heap memory management, object or byte-buffer pools, thread-pool layout, or allocation or synchronization patterns that exist only to avoid JVM costs only when its observable effects are required by the external contract or a configured measurable requirement; otherwise choose the simplest safe-Rust design and re-derive optimization choices against Rust's cost model. In the proposal architecture and affected unit contracts, identify consequential source-structure departures and the Rust mechanisms replacing them."
+    },
+    {
+      "id": "safe-rust",
+      "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings."
+    },
+    {
+      "id": "durability",
+      "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data."
+    },
+    {
+      "id": "performance",
+      "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement."
+    },
+    {
+      "id": "settings-validation",
+      "description": "Reject unknown or unsupported Worker settings at startup."
+    }
   ],
   "policy": {
     "ffi": "forbid",
