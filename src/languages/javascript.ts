@@ -1,6 +1,9 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import ts from 'typescript';
+import type { SourceCheckFinding, SourceChecks, SourceRule } from './model.ts';
 
-export type Rule = 'stub' | 'ffi' | 'lint-suppression';
+export type Rule = SourceRule;
 
 export function inspectScript(path: string, text: string, allowInternal: boolean) {
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
@@ -65,3 +68,27 @@ export function inspectScript(path: string, text: string, allowInternal: boolean
     }),
   });
 }
+
+
+export const javascriptSourceChecks: SourceChecks = {
+  rules: ['stub', 'ffi', 'lint-suppression'],
+  async analyze(job, request) {
+    const findings: Record<SourceRule, SourceCheckFinding[]> = { stub: [], ffi: [], 'lint-suppression': [] };
+    const unavailable = new Map<SourceRule, string>();
+    for (const path of request.paths) {
+      const text = new TextDecoder('utf8', { fatal: true }).decode(await readFile(join(job.cwd, path)));
+      const inspect = inspectScript(path, text, request.ffi === 'allow-internal');
+      for (const rule of request.rules) {
+        const result = inspect(rule);
+        if (result.unavailable) unavailable.set(rule, 'Non-literal module resolution');
+        findings[rule].push(...result.findings.map(({ path: file, line, message }) => ({ path: file, line, message })));
+      }
+    }
+    return {
+      analyzer: 'javascript/1',
+      results: request.rules.map(rule => ({
+        rule, findings: findings[rule], ...(unavailable.has(rule) ? { unavailable: unavailable.get(rule) } : {}),
+      })),
+    };
+  },
+};

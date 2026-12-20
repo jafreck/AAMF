@@ -175,12 +175,17 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
   const unresolved = new Set<Unit>();
   const providers = new Set<Unit>();
   for (const edge of evidence?.edges ?? []) {
-    const consumer = owners.get(edge.from)!;
+    const consumer = owners.get(edge.from);
+    if (!consumer) throw new Error(`Unindexed edge source: ${edge.from}`);
     if (!edge.to) {
       unresolved.add(consumer);
       continue;
     }
-    const provider = owners.get(edge.to)!;
+    const provider = owners.get(edge.to);
+    if (!provider) {
+      unresolved.add(consumer);
+      continue;
+    }
     if (consumer === provider) continue;
     providers.add(provider);
     if (consumer.dependsOn.includes(provider.id)) continue;

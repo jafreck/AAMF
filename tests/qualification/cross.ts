@@ -14,7 +14,7 @@ const cliCommand = join(root, 'native.ts');
 chmodSync(cliCommand, 0o755);
 const config = initialize(cwd, { runtime: 'claude-code', cliCommand });
 const waivers = ['stub', 'ffi', 'lint-suppression'].map(rule => ({
-  id: `fixture-${rule}`, scope: `source-policy-unavailable:${rule}`, approvedBy: 'qualification',
+  id: `fixture-${rule}`, scope: `source-checks-unavailable:${rule}`, approvedBy: 'qualification',
   reason: 'Synthetic C fixture only; no external source analyzer is configured.',
 }));
 const compare = `#include <stdio.h>
@@ -49,8 +49,8 @@ assert.equal(check(), 0);
 writeFileSync(join(checkout, 'src/library.c'), 'double twice(double n) { return n < -1 ? 0 : n + n; }\n');
 assert.equal(check(), 1);
 using db = new DatabaseSync(join(cwd, 'state/run.db'), { readOnly: true });
-const proof = db.prepare(`SELECT name,passed,waiver FROM gates WHERE name IN ('cold-test','source-policy','oracle-verify')`).all();
+const proof = db.prepare(`SELECT name,passed,waiver FROM gates WHERE name IN ('cold-test','source-checks','oracle-verify')`).all();
 assert(proof.some(g => g.name === 'cold-test' && g.passed === 1));
 assert(proof.some(g => g.name === 'oracle-verify' && g.passed === 1));
-assert(proof.some(g => g.name === 'source-policy' && g.waiver));
+assert(proof.some(g => g.name === 'source-checks' && g.waiver));
 console.log(JSON.stringify({ port: 'TypeScript to C', integrity: product.integrity, waivers: waivers.map(w => w.id) }));

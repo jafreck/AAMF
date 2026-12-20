@@ -7,7 +7,7 @@ Verification runs through Cadre in a fresh copy of the requested Git tree. The c
 - Manifest policy precedes every build. Scaffolding requires the builds, not completed implementations or tests. Other scopes require source policy and structured tests. Applicable build profiles run separately, with `AAMF_BUILD_PROFILE` and newline-separated `AAMF_BUILD_PROFILE_DEFINES`. `AAMF_SCOPE` is `scaffold`, `task`, `unit`, `workspace` or `cold`.
 - Unit selectors supply `AAMF_UNIT_ID`, `AAMF_UNIT_PACKAGE` and `AAMF_UNIT_PATH`. The `{unit}` selector uses the parsed manifest name, then the unit's `packageName`, then its ID. Public boundaries and external contracts require `unitBoundaryCheck` in addition to the build. Workspace and cold checks rerun these boundaries on the current tree. They run lint once per unit when `lint` contains `{unit}`, otherwise once for the workspace. A configured format check runs once.
 - Test adapters require a complete, consistent machine report. For a custom `json` runner, emit just `{"total":1,"passed":1,"failed":0,"skipped":0}` with the actual counts on stdout. File reporters use the newly allocated `$AAMF_TEST_REPORT_DIR`. An exact `zero-tests:task-test`, `zero-tests:unit-test`, `zero-tests:stage4` or `zero-tests:stage5` waiver permits a **verified empty** suite, never a skipped, failed or unparseable suite.
-- Evidence binds the exact tree, verification profile, stage, scope, unit and oracle baseline. A unit with tests but no applicable unit comparison is provisional when a workspace oracle is configured. Unwaived provisional obligations require a passing full cold comparison and individual verdicts on the certified tree. A `provisional:<obligation-id>` waiver is not a behavioral pass. Without an oracle, verification provides tests-only assurance.
+- Evidence binds the exact tree, verification profile, stage, scope, unit and oracle baseline. Unit verification without an oracle comparison is provisional when a workspace oracle is configured. Unwaived provisional obligations require a passing full cold comparison and individual verdicts on the certified tree. A `provisional:<obligation-id>` waiver is not a behavioral pass. Without an oracle, verification provides tests-only assurance.
 
 ## Findings and repair authority
 
@@ -19,25 +19,13 @@ AAMF_GATE_FINDINGS_V1 {"findings":[{"id":"wrong-sign","severity":"major","catego
 
 Use unique, stable IDs consisting of letters, digits, `.`, `_` and `-`, starting with a letter or digit. Severity is `critical`, `major`, `minor` or `info`. `filePath` and a positive `line` are optional diagnostic locations. Only explicit repository-relative `repairPaths` request repair authority; they cannot expand an assignment. Logs, stack traces and malformed envelopes grant no paths.
 
-## Source policy
+## Source checks
 
-JavaScript and TypeScript use the built-in syntax analyzer by default. It checks placeholder exceptions and calls, explicit native delegation and suppression directives in comments. Nonliteral module resolution can make FFI checking unavailable. These checks do not prove semantic equivalence. Other packs need a trusted `policy.sourcePolicyCommand` or exact `source-policy-unavailable:<rule>` waivers for unsupported checks.
+Each language pack owns its source checks. AAMF supplies the pack with the files in scope, active profiles, active rules, the FFI policy and the prohibited dependency names; the pack returns findings per rule. Rules are `stub` (placeholder implementations), `ffi` (unsafe or native linkage, prohibited crate references, and crate-root unsafe policy where the pack defines one), and `lint-suppression` when strict lint is enabled.
 
-The analyzer reads a single JSON request on stdin. It includes `version: 1`, `requestId`, `treeOid`, `profileId`, `language`, `ffi`, effective `commands`, repository-relative `paths`, `profiles` (each with `id` and `defines`) and `rules`. The default profile ID is `default`. Rules are `stub`, `ffi` unless unrestricted, and `lint-suppression` when strict lint is enabled. Pin the analyzer version in the command or tree.
+The Node/TypeScript pack uses its built-in syntax analyzer for placeholder exceptions and calls, explicit native delegation, and suppression directives in comments; nonliteral module resolution can make `ffi` checking unavailable. The Rust pack scans comment- and string-masked source for placeholders, unsafe/FFI/native linkage, prohibited crate references and crate-root `#![forbid(unsafe_code)]`, plus lint suppression. These checks are lexical/structural, not full parsing or macro expansion, and do not prove semantic equivalence.
 
-Write one JSON object to stdout. Echo the four identity fields exactly. Return a nonempty `analyzer` name and one check per requested profile/rule pair. Example for one rule and one file:
-
-```json
-{
-  "version": 1, "requestId": "<requestId>", "treeOid": "<treeOid>", "profileId": "<profileId>",
-  "analyzer": "company-check/2",
-  "checks": [
-    {"profile":"default","rule":"stub","status":"complete","coveredPaths":["src/index.js"],"findings":[]}
-  ]
-}
-```
-
-Every complete check must cover exactly the requested paths. Each finding needs a unique `id`, a covered `path`, a `message` and optionally a positive `line`. For missing capability use `status: "unavailable"` with a nonempty `reason`. An unavailable-check waiver does not excuse a reported violation, a missing check or a stale response.
+Rules a pack does not support, and checks a pack marks unavailable, require exact `source-checks-unavailable:<rule>` waivers. A waiver does not excuse a reported violation, a missing result or a stale response. Findings need unique stable IDs, a covered path, a message and optionally a positive line.
 
 ## Resolved dependencies
 
@@ -63,4 +51,4 @@ Report every tracked project manifest exactly once. Roots must be local package 
 
 Capture immutable, nonempty files beneath `$AAMF_ORACLE_DIR` using `oracle.captureCommand`. The command runs on a disposable copy of the source. Subsequent commands run in the target with the read-only baseline, `$AAMF_SOURCE_PATH` and `$AAMF_TARGET_PATH`. Return **0** for a match, **1** for a behavioral mismatch and **2 or higher** for setup or execution failure. Translate tool failures to exit 2 explicitly, rather than forwarding an ambiguous exit 1.
 
-`verifyCommand` and optional `differentialCommand` are behavioral comparisons. `policyCommand`, `unitCommand` and per-unit `sliceCommands` cannot substitute for full comparisons. Optional `mutationCommand` must alter an existing deliverable on an isolated copy. Both copies must build. Every comparison must pass on a fresh clean control, and at least one comparison must return 1 on the changed copy. Timeout, setup failure, verifier edits or baseline drift invalidate the result.
+`verifyCommand` and optional `differentialCommand` are behavioral comparisons. Optional `mutationCommand` must alter an existing deliverable on an isolated copy. Both copies must build. Every comparison must pass on a fresh clean control, and at least one comparison must return 1 on the changed copy. Timeout, setup failure, verifier edits or baseline drift invalidate the result.

@@ -5,12 +5,12 @@ export const packIds = [
 ];
 export const gates = {
   scaffold: ['manifest-policy', 'scaffold-build'],
-  task: ['manifest-policy', 'source-policy', 'task-build', 'task-test', 'task-lint'],
-  unit: ['manifest-policy', 'source-policy', 'unit-build', 'unit-boundary', 'unit-test', 'unit-lint', 'oracle-unit', 'oracle-slice'],
-  workspace: ['manifest-policy', 'source-policy', 'workspace-build', 'workspace-test', 'workspace-lint', 'workspace-format',
-    'oracle-verify', 'oracle-differential', 'oracle-policy', 'oracle-mutation'],
-  cold: ['manifest-policy', 'source-policy', 'cold-build', 'cold-test', 'cold-lint', 'cold-format',
-    'oracle-verify', 'oracle-differential', 'oracle-policy', 'oracle-mutation'],
+  task: ['manifest-policy', 'source-checks', 'task-build', 'task-test', 'task-lint'],
+  unit: ['manifest-policy', 'source-checks', 'unit-build', 'unit-boundary', 'unit-test', 'unit-lint'],
+  workspace: ['manifest-policy', 'source-checks', 'workspace-build', 'workspace-test', 'workspace-lint', 'workspace-format',
+    'oracle-verify', 'oracle-differential', 'oracle-mutation'],
+  cold: ['manifest-policy', 'source-checks', 'cold-build', 'cold-test', 'cold-lint', 'cold-format',
+    'oracle-verify', 'oracle-differential', 'oracle-mutation'],
 };
 export const options = {
   preflight: ['--json', '--skip-index'],

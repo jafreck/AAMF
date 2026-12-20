@@ -70,7 +70,7 @@ const rules = {
   policy: {
     ffi: 'plan', apiCompatibility: 'plan',
     prohibitedDependencies: 'verification', allowedDependencies: 'verification', allowExternalDependencies: 'verification',
-    strictDeadCodeLint: 'verification', sourcePolicyCommand: 'verification',
+    strictDeadCodeLint: 'verification',
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
   },
   verification: {
@@ -81,8 +81,8 @@ const rules = {
   },
   oracle: {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
-    policyCommand: 'verification', mutationCommand: 'verification', unitCommand: 'verification',
-    sliceCommands: { '*': 'verification' }, timeoutMs: 'verification', network: 'verification',
+    mutationCommand: 'verification', timeoutMs: 'verification', network: 'verification',
+    assetsPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },
   agents: {
@@ -288,6 +288,7 @@ export function load(file: string): Spec {
   spec.source.path = absolute(root, spec.source.path);
   spec.target.outputPath = absolute(root, spec.target.outputPath);
   spec.pipeline.stateDir = absolute(root, spec.pipeline.stateDir);
+  if (spec.oracle?.assetsPath) spec.oracle.assetsPath = absolute(root, spec.oracle.assetsPath);
   if (spec.agents.replayDir) spec.agents.replayDir = absolute(root, spec.agents.replayDir);
   try {
     const sources = sourcePacks(spec);

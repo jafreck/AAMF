@@ -10,7 +10,7 @@ import { files, snapshot } from '../../src/verification/tree.ts';
 import { gates } from '../behavior-corpus.ts';
 
 const assurance = {
-  scaffold: 'build-only', task: 'tests-only', unit: 'unit', workspace: 'differential', cold: 'differential',
+  scaffold: 'build-only', task: 'tests-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
 };
 
 it('distinguishes missing, conflicting and incomplete identities from attributable test failures', async () => {
@@ -91,7 +91,6 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
         case 'compare':
         case 'differential':
           return { exitCode: await readFile(join(cwd, 'value.js'), 'utf8') === await readFile(expected, 'utf8') ? 0 : 1 };
-        case 'slice': await readFile(expected); break;
         case 'mutate': await writeFile(join(cwd, 'value.js'), '41'); break;
         case 'boundary': expect(env?.AAMF_UNIT_ID).toBe('lib'); break;
         case 'tests': return { stdout: JSON.stringify({ total: 1, passed: 1, skipped: 0, failed: 0 }) };
@@ -120,8 +119,7 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
         } },
         pipeline: { stateDir: join(root, 'state'), confinement: { enabled: process.platform === 'darwin' } },
         oracle: {
-          captureCommand: 'capture', verifyCommand: 'compare', unitCommand: 'compare',
-          sliceCommands: { lib: 'slice' }, policyCommand: 'policy',
+          captureCommand: 'capture', verifyCommand: 'compare',
           differentialCommand: 'differential', mutationCommand: 'mutate',
         },
       });
