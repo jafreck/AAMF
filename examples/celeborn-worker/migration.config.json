@@ -156,6 +156,46 @@
       {
         "name": "worker-http",
         "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-push",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-fetch",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-replicate",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker1-http",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-rpc",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-push",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-fetch",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-replicate",
+        "host": "127.0.0.1"
+      },
+      {
+        "name": "worker2-http",
+        "host": "127.0.0.1"
       }
     ],
     "assetsPath": "oracle",

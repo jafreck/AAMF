@@ -1,13 +1,16 @@
 package org.apache.celeborn.oracle
 
-import java.io.{BufferedInputStream, BufferedOutputStream, ByteArrayOutputStream, File, FileInputStream, InputStream, OutputStream}
+import java.io.{BufferedInputStream, BufferedOutputStream, ByteArrayOutputStream, File, FileInputStream, FileOutputStream, InputStream, OutputStream}
 import java.net.{HttpURLConnection, InetAddress, ServerSocket, Socket, URL}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.Properties
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.lang.management.ManagementFactory
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
@@ -25,6 +28,8 @@ import org.apache.celeborn.common.protocol.{CompressionCodec, MessageType, PbBuf
 import org.apache.celeborn.common.rpc.RpcAddress
 import org.apache.celeborn.common.util.Utils
 import org.apache.celeborn.service.deploy.MiniClusterFeature
+import org.apache.celeborn.service.deploy.master.clustermeta.AbstractMetaManager
+import org.apache.celeborn.service.deploy.worker.Worker
 
 final case class CapturedFrame(endpoint: String, connection: String, direction: String, frameType: Int, bytes: Array[Byte])
 
@@ -447,13 +452,20 @@ object CelebornControl {
     result.toSeq
   }
 
-  private def httpExchange(port: Int, method: String, path: String): (Int, String, String) = {
+  private def httpExchange(port: Int, method: String, path: String, formBody: String = null): (Int, String, String) = {
     val connection = new URL(s"http://127.0.0.1:$port$path").openConnection().asInstanceOf[HttpURLConnection]
     try {
       connection.setRequestMethod(method)
       connection.setConnectTimeout(10000)
       connection.setReadTimeout(30000)
       connection.setInstanceFollowRedirects(false)
+      if (formBody != null) {
+        connection.setDoOutput(true)
+        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        val body = formBody.getBytes(StandardCharsets.UTF_8)
+        val output = connection.getOutputStream
+        try { output.write(body) } finally { output.close() }
+      }
       val status = connection.getResponseCode
       val stream =
         if (status >= 400) connection.getErrorStream else connection.getInputStream
@@ -480,12 +492,14 @@ object CelebornControl {
       port: Int,
       id: String,
       method: String,
-      path: String): java.util.Map[String, Object] = {
-    val (status, contentType, body) = httpExchange(port, method, path)
+      path: String,
+      requestBody: String = null): java.util.Map[String, Object] = {
+    val (status, contentType, body) = httpExchange(port, method, path, requestBody)
     val item = new java.util.LinkedHashMap[String, Object]()
     item.put("id", id)
     item.put("method", method)
     item.put("path", path)
+    if (requestBody != null) item.put("requestBody", requestBody)
     item.put("status", java.lang.Integer.valueOf(status))
     item.put("contentType", contentType)
     item.put("body", body)
@@ -538,7 +552,7 @@ object CelebornControl {
     workerConf.put("celeborn.port.maxRetry", "0")
     workerConf.put("celeborn.worker.register.timeout", "180s")
     workerConf.put("celeborn.worker.heartbeat.timeout", "3600000")
-    workerConf.put("celeborn.client.push.replicate.enabled", "false")
+    workerConf.put("celeborn.client.push.replicate.enabled", if (scenario == "replication-two-workers") "true" else "false")
     if (isMemoryHdd) {
       val memorySettings = Seq(
         "celeborn.storage.availableTypes" -> "MEMORY,HDD",
@@ -570,6 +584,14 @@ object CelebornControl {
       workerConf.put(prometheusSink._1, prometheusSink._2)
     }
 
+    if (scenario == "replication-two-workers") {
+      runReplicationScenario(outDir, storageDir, masterPort, masterConf, workerConf, captureLog, scenario)
+      return
+    }
+    if (scenario == "drain-graceful-exit") {
+      runDrainScenario(outDir, storageDir, masterPort, masterConf, workerConf, captureLog, scenario)
+      return
+    }
     val cluster = new MiniClusterFeature {}
     val (master, workers) = cluster.setupMiniClusterWithRandomPorts(masterConf.toMap, workerConf.toMap, 1)
     val worker = workers.head
@@ -732,7 +754,7 @@ object CelebornControl {
       val metricsResponse = restEvidence(restPort, "prometheus", "GET", "/metrics/prometheus")
 
       val storage = snapshotStorage(storageDir, storageDir.toPath)
-      exportStorage(storageDir, new File(outDir, "storage"), storageDir.toPath)
+      exportStorage(storageDir, new File(outDir, "storage/worker"), storageDir.toPath)
       statuses.put("fetchedLength", java.lang.Integer.valueOf(output.length))
       val root = new java.util.LinkedHashMap[String, Object]()
       root.put("sourceCommit", "90d79ff96ed26d3ce9ccac0b0d4f653601d73c23")
@@ -753,8 +775,8 @@ object CelebornControl {
       root.put("numPartitions", java.lang.Integer.valueOf(numPartitions))
       root.put("workerStorage", storageDir.getAbsolutePath)
       val ports = new java.util.LinkedHashMap[String, Object]()
-      ports.put("master", java.lang.Integer.valueOf(masterPort))
-      ports.put("master-proxy", java.lang.Integer.valueOf(masterProxy.port))
+      ports.put("master-rpc", java.lang.Integer.valueOf(masterProxy.port))
+      ports.put("master-rpc-actual", java.lang.Integer.valueOf(masterPort))
       ports.put("worker-rpc", java.lang.Integer.valueOf(rpcProxy.port))
       ports.put("worker-push", java.lang.Integer.valueOf(pushProxy.port))
       ports.put("worker-fetch", java.lang.Integer.valueOf(fetchProxy.port))
@@ -763,12 +785,39 @@ object CelebornControl {
       ports.put("worker-push-actual", java.lang.Integer.valueOf(original.pushPort))
       ports.put("worker-fetch-actual", java.lang.Integer.valueOf(original.fetchPort))
       ports.put("worker-replicate-actual", java.lang.Integer.valueOf(original.replicatePort))
-      ports.put("worker-http-actual", java.lang.Integer.valueOf(worker.conf.workerHttpPort))
+      ports.put("worker-http", java.lang.Integer.valueOf(worker.conf.workerHttpPort))
       root.put("ports", ports)
       root.put("workerHost", original.host)
+      val topology = new java.util.LinkedHashMap[String, Object]()
+      val masterTopologyList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      val masterTopology = new java.util.LinkedHashMap[String, Object]()
+      masterTopology.put("id", "master")
+      masterTopology.put("listeners", java.util.Arrays.asList("master-rpc"))
+      masterTopologyList.add(masterTopology)
+      val workerTopologyList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      val workerTopology = new java.util.LinkedHashMap[String, Object]()
+      workerTopology.put("id", "worker")
+      val workerListenerMap = new java.util.LinkedHashMap[String, Object]()
+      workerListenerMap.put("rpc", "worker-rpc")
+      workerListenerMap.put("push", "worker-push")
+      workerListenerMap.put("fetch", "worker-fetch")
+      workerListenerMap.put("replicate", "worker-replicate")
+      workerListenerMap.put("http", "worker-http")
+      workerTopology.put("listeners", workerListenerMap)
+      workerTopology.put("storage", "worker")
+      workerTopologyList.add(workerTopology)
+      topology.put("masters", masterTopologyList)
+      topology.put("workers", workerTopologyList)
+      root.put("topology", topology)
+      val storageRoots = new java.util.LinkedHashMap[String, Object]()
+      storageRoots.put("worker", storageDir.getAbsolutePath)
+      root.put("storageRoots", storageRoots)
+      val storageByWorker = new java.util.LinkedHashMap[String, Object]()
+      storageByWorker.put("worker", storage.asJava)
+      root.put("storageByWorker", storageByWorker)
       val properties = new java.util.LinkedHashMap[String, Object]()
-      masterConf.foreach { case (key, value) => properties.put(s"master:$key", value) }
-      workerConf.foreach { case (key, value) => properties.put(s"worker:$key", value) }
+      masterConf.foreach { case (key, value) => properties.put(s"master:master:$key", value) }
+      workerConf.foreach { case (key, value) => properties.put(s"worker:worker:$key", value) }
       properties.put("client:celeborn.master.endpoints", s"127.0.0.1:$masterPort")
       properties.put("client:celeborn.shuffle.compression.codec", codec.name)
       properties.put("client:celeborn.client.push.replicate.enabled", "false")
@@ -813,6 +862,586 @@ object CelebornControl {
       }
       root.put("transcript", transcript)
       root.put("storage", storage.asJava)
+      mapper.writeValue(new File(outDir, "evidence.json"), root)
+    } finally {
+      try { cluster.shutdownMiniCluster() } catch { case _: Throwable => () }
+    }
+  }
+
+  private def runDrainScenario(
+      outDir: File,
+      storageDir: File,
+      masterPort: Int,
+      masterConf: mutable.LinkedHashMap[String, String],
+      workerConf: mutable.LinkedHashMap[String, String],
+      captureLog: CaptureLog,
+      scenario: String): Unit = {
+    val cluster = new MiniClusterFeature {}
+    var process: Process = null
+    try {
+      val (master, _) = cluster.setupMiniClusterWithRandomPorts(masterConf.toMap, workerConf.toMap, 0)
+      val workerStorage = new File(storageDir, "worker")
+      workerStorage.mkdirs()
+      val recoveryDir = new File(storageDir, "recovery")
+      recoveryDir.mkdirs()
+      def freePort(): Int = {
+        val server = new ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))
+        try server.getLocalPort finally server.close()
+      }
+      val rpcPort = freePort()
+      val pushPort = freePort()
+      val fetchPort = freePort()
+      val replicatePort = freePort()
+      val httpPort = freePort()
+      val propsFile = new File(outDir, "worker.properties")
+      val props = new Properties()
+      workerConf.foreach { case (key, value) => props.setProperty(key, value) }
+      props.setProperty("celeborn.worker.rpc.port", rpcPort.toString)
+      props.setProperty("celeborn.worker.push.port", pushPort.toString)
+      props.setProperty("celeborn.worker.fetch.port", fetchPort.toString)
+      props.setProperty("celeborn.worker.replicate.port", replicatePort.toString)
+      props.setProperty("celeborn.worker.http.port", httpPort.toString)
+      props.setProperty("celeborn.worker.http.host", "127.0.0.1")
+      props.setProperty("celeborn.worker.storage.dirs", workerStorage.getAbsolutePath)
+      props.setProperty("celeborn.worker.graceful.shutdown.enabled", "true")
+      props.setProperty("celeborn.worker.graceful.shutdown.recoverPath", recoveryDir.getAbsolutePath)
+      props.setProperty("celeborn.worker.graceful.shutdown.checkSlotsFinished.interval", "100ms")
+      props.setProperty("celeborn.worker.graceful.shutdown.checkSlotsFinished.timeout", "2s")
+      props.setProperty("celeborn.worker.graceful.shutdown.timeout", "5s")
+      props.setProperty("celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval", "500ms")
+      val stream = new java.io.FileOutputStream(propsFile)
+      try props.store(stream, null) finally stream.close()
+      val javaBin = new File(System.getProperty("java.home"), "bin/java").getAbsolutePath
+      val jvmArgs = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+      val command = mutable.ArrayBuffer[String]()
+      command += javaBin
+      command ++= jvmArgs
+      command ++= Seq("-cp", System.getProperty("java.class.path"),
+        "org.apache.celeborn.service.deploy.worker.Worker", "--host", "127.0.0.1",
+        "--properties-file", propsFile.getAbsolutePath)
+      val builder = new ProcessBuilder(command.asJava)
+      builder.redirectErrorStream(true)
+      process = builder.start()
+      val logFile = new File(outDir, "worker.log")
+      val logThread = new Thread(new Runnable {
+        override def run(): Unit = {
+          val in = process.getInputStream
+          val out = new BufferedOutputStream(new FileOutputStream(logFile))
+          try {
+            val buffer = new Array[Byte](8192)
+            var read = in.read(buffer)
+            while (read >= 0) {
+              out.write(buffer, 0, read)
+              read = in.read(buffer)
+            }
+          } finally {
+            try out.close() finally try in.close() catch { case _: Throwable => () }
+          }
+        }
+      })
+      logThread.setDaemon(true)
+      logThread.start()
+      val registerDeadline = System.currentTimeMillis() + 120000L
+      while (master.statusSystem.workersMap.isEmpty && System.currentTimeMillis() < registerDeadline && process.isAlive) {
+        Thread.sleep(100)
+      }
+      if (master.statusSystem.workersMap.isEmpty) {
+        throw new IllegalStateException("drain worker did not register")
+      }
+      val original = master.statusSystem.workersMap.values().asScala.head
+      val rpcProxy = new TcpProxy("worker-rpc", original.rpcPort, captureLog)
+      val pushProxy = new TcpProxy("worker-push", original.pushPort, captureLog)
+      val fetchProxy = new TcpProxy("worker-fetch", original.fetchPort, captureLog)
+      val replicateProxy = new TcpProxy("worker-replicate", original.replicatePort, captureLog)
+      val replaced = new WorkerInfo(
+        original.host,
+        rpcProxy.port,
+        pushProxy.port,
+        fetchProxy.port,
+        replicateProxy.port,
+        original.internalPort,
+        original.diskInfos,
+        original.userResourceConsumption)
+      replaced.networkLocation = original.networkLocation
+      val map = master.statusSystem.workersMap
+      map.synchronized {
+        map.remove(original.toUniqueId)
+        map.put(replaced.toUniqueId, replaced)
+      }
+      val available = master.statusSystem.availableWorkers
+      available.remove(original)
+      available.add(replaced)
+
+      val appId = "aamf-celeborn-oracle"
+      val shuffleId = 1
+      val attemptId = 0
+      val partitionId = 0
+      val numMappers = 1
+      val numPartitions = 1
+      val clientConf = new CelebornConf()
+        .set(CelebornConf.MASTER_ENDPOINTS.key, s"127.0.0.1:$masterPort")
+        .set(CelebornConf.SHUFFLE_COMPRESSION_CODEC.key, CompressionCodec.NONE.name)
+        .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED.key, "false")
+        .set(CelebornConf.CLIENT_PUSH_BUFFER_MAX_SIZE.key, "256K")
+        .set(CelebornConf.CLIENT_SHUFFLE_INTEGRITY_CHECK_ENABLED.key, "false")
+        .set("celeborn.data.io.numConnectionsPerPeer", "1")
+        .set("celeborn.push.io.threads", "1")
+        .set("celeborn.fetch.io.threads", "1")
+      val records = Seq(fixedRecord("A", 1024), fixedRecord("B", 32768), fixedRecord("A", 1024), fixedRecord("C", 16384))
+      val lifecycleManager = new LifecycleManager(appId, clientConf)
+      val shuffleClient = new ShuffleClientImpl(appId, clientConf, UserIdentifier("aamf", "oracle"))
+      shuffleClient.setupLifecycleManagerRef(lifecycleManager.self)
+      var output: Array[Byte] = Array.emptyByteArray
+      val pushResults = new mutable.ArrayBuffer[java.util.Map[String, Object]]()
+      val statuses = new java.util.LinkedHashMap[String, Object]()
+      try {
+        val metricsCallback = new MetricsCallback {
+          override def incBytesRead(bytesWritten: Long): Unit = {}
+          override def incReadTime(time: Long): Unit = {}
+        }
+        val r1 = shuffleClient.pushData(shuffleId, 0, attemptId, partitionId, records(0), 0, records(0).length, numMappers, numPartitions)
+        pushResults += resultEntry("pushData", 0, r1)
+        val r2 = shuffleClient.pushData(shuffleId, 0, attemptId, partitionId, records(1), 0, records(1).length, numMappers, numPartitions)
+        pushResults += resultEntry("pushData", 1, r2)
+        shuffleClient.mergeData(shuffleId, 0, attemptId, partitionId, records(2), 0, records(2).length, numMappers, numPartitions)
+        shuffleClient.mergeData(shuffleId, 0, attemptId, partitionId, records(3), 0, records(3).length, numMappers, numPartitions)
+        shuffleClient.pushMergedData(shuffleId, 0, attemptId)
+        shuffleClient.mapperEnd(shuffleId, 0, attemptId, numMappers, numPartitions)
+        statuses.put("pushData", "SUCCESS")
+        statuses.put("mergeData", "SUCCESS")
+        statuses.put("pushMergedData", "SUCCESS")
+        statuses.put("mapperEnd", "SUCCESS")
+        val inputStream = shuffleClient.readPartition(
+          shuffleId, shuffleId, partitionId, 0, 0, 0, Integer.MAX_VALUE,
+          null, null, null, null, null, null, metricsCallback, true)
+        val buffer = new ByteArrayOutputStream()
+        val chunk = new Array[Byte](8192)
+        var read = inputStream.read(chunk)
+        while (read >= 0) {
+          buffer.write(chunk, 0, read)
+          read = inputStream.read(chunk)
+        }
+        inputStream.close()
+        output = buffer.toByteArray
+        statuses.put("readPartition", "SUCCESS")
+      } finally {
+        try { shuffleClient.shutdown() } catch { case _: Throwable => () }
+        try { lifecycleManager.rpcEnv.shutdown() } catch { case _: Throwable => () }
+      }
+      Thread.sleep(1000L)
+
+      val before = new java.util.ArrayList[java.util.Map[String, Object]]()
+      before.add(restEvidence(httpPort, "is-shutdown-before", "GET", "/isShutdown"))
+      before.add(restEvidence(httpPort, "is-registered", "GET", "/isRegistered"))
+      val exitRequest = restEvidence(httpPort, "exit", "POST", "/exit", "type=Graceful")
+      val shutdownStatus = restEvidence(httpPort, "is-shutdown", "GET", "/isShutdown")
+      val exited = process.waitFor(60000L, TimeUnit.MILLISECONDS)
+      if (!exited) throw new IllegalStateException("drain worker did not exit")
+      val exitCode = process.exitValue()
+
+      val storageSnapshot = snapshotStorage(workerStorage, workerStorage.toPath)
+      exportStorage(workerStorage, new File(outDir, "storage/worker"), workerStorage.toPath)
+
+      val root = new java.util.LinkedHashMap[String, Object]()
+      root.put("sourceCommit", "90d79ff96ed26d3ce9ccac0b0d4f653601d73c23")
+      root.put("celebornVersion", "0.7.0")
+      root.put("javaVersion", System.getProperty("java.version"))
+      root.put("javaVendor", System.getProperty("java.vendor"))
+      root.put("osName", System.getProperty("os.name"))
+      root.put("osArch", System.getProperty("os.arch"))
+      root.put("scenario", scenario)
+      root.put("compressionCodec", CompressionCodec.NONE.name)
+      root.put("partitionType", "REDUCE")
+      root.put("appId", appId)
+      root.put("shuffleId", java.lang.Integer.valueOf(shuffleId))
+      root.put("mapId", java.lang.Integer.valueOf(0))
+      root.put("attemptId", java.lang.Integer.valueOf(attemptId))
+      root.put("partitionId", java.lang.Integer.valueOf(partitionId))
+      root.put("numMappers", java.lang.Integer.valueOf(numMappers))
+      root.put("numPartitions", java.lang.Integer.valueOf(numPartitions))
+      root.put("workerStorage", workerStorage.getAbsolutePath)
+      root.put("workerHost", "127.0.0.1")
+
+      val topology = new java.util.LinkedHashMap[String, Object]()
+      val masterList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      val masterTopology = new java.util.LinkedHashMap[String, Object]()
+      masterTopology.put("id", "master")
+      masterTopology.put("listeners", java.util.Arrays.asList("master-rpc"))
+      masterList.add(masterTopology)
+      val workerList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      val workerTopology = new java.util.LinkedHashMap[String, Object]()
+      workerTopology.put("id", "worker")
+      val listenerMap = new java.util.LinkedHashMap[String, Object]()
+      listenerMap.put("rpc", "worker-rpc")
+      listenerMap.put("push", "worker-push")
+      listenerMap.put("fetch", "worker-fetch")
+      listenerMap.put("replicate", "worker-replicate")
+      listenerMap.put("http", "worker-http")
+      workerTopology.put("listeners", listenerMap)
+      workerTopology.put("storage", "worker")
+      workerList.add(workerTopology)
+      topology.put("masters", masterList)
+      topology.put("workers", workerList)
+      root.put("topology", topology)
+
+      val masterProxyPort = workerConf("celeborn.master.endpoints").split(":").last.toInt
+      val ports = new java.util.LinkedHashMap[String, Object]()
+      ports.put("master-rpc", java.lang.Integer.valueOf(masterProxyPort))
+      ports.put("master-rpc-actual", java.lang.Integer.valueOf(masterPort))
+      ports.put("worker-rpc", java.lang.Integer.valueOf(rpcProxy.port))
+      ports.put("worker-push", java.lang.Integer.valueOf(pushProxy.port))
+      ports.put("worker-fetch", java.lang.Integer.valueOf(fetchProxy.port))
+      ports.put("worker-replicate", java.lang.Integer.valueOf(replicateProxy.port))
+      ports.put("worker-rpc-actual", java.lang.Integer.valueOf(rpcPort))
+      ports.put("worker-push-actual", java.lang.Integer.valueOf(pushPort))
+      ports.put("worker-fetch-actual", java.lang.Integer.valueOf(fetchPort))
+      ports.put("worker-replicate-actual", java.lang.Integer.valueOf(replicatePort))
+      ports.put("worker-http", java.lang.Integer.valueOf(httpPort))
+      root.put("ports", ports)
+
+      val storageRoots = new java.util.LinkedHashMap[String, Object]()
+      storageRoots.put("worker", workerStorage.getAbsolutePath)
+      root.put("storageRoots", storageRoots)
+      val recoveryRoots = new java.util.LinkedHashMap[String, Object]()
+      recoveryRoots.put("worker", recoveryDir.getAbsolutePath)
+      root.put("recoveryRoots", recoveryRoots)
+      val storageByWorker = new java.util.LinkedHashMap[String, Object]()
+      storageByWorker.put("worker", storageSnapshot.asJava)
+      root.put("storageByWorker", storageByWorker)
+
+      val properties = new java.util.LinkedHashMap[String, Object]()
+      masterConf.foreach { case (key, value) => properties.put(s"master:master:$key", value) }
+      props.stringPropertyNames().asScala.toSeq.sorted.foreach { key =>
+        properties.put(s"worker:worker:$key", props.getProperty(key))
+      }
+      properties.put("client:celeborn.master.endpoints", s"127.0.0.1:$masterPort")
+      properties.put("client:celeborn.shuffle.compression.codec", CompressionCodec.NONE.name)
+      properties.put("client:celeborn.client.push.replicate.enabled", "false")
+      properties.put("client:celeborn.client.push.buffer.max.size", "256K")
+      properties.put("client:celeborn.client.shuffle.integrity.check.enabled", "false")
+      properties.put("client:celeborn.data.io.numConnectionsPerPeer", "1")
+      properties.put("client:celeborn.push.io.threads", "1")
+      properties.put("client:celeborn.fetch.io.threads", "1")
+      root.put("properties", properties)
+      root.put("rest", new java.util.ArrayList[java.util.Map[String, Object]]())
+      root.put("prometheus", "")
+      root.put("prometheusStatus", java.lang.Integer.valueOf(0))
+      root.put("prometheusContentType", "")
+      root.put("statuses", statuses)
+      root.put("evictedFileCount", java.lang.Long.valueOf(0L))
+      root.put("evictedLocalFileCount", java.lang.Long.valueOf(0L))
+      root.put("inputRecords", records.map { bytes =>
+        val item = new java.util.LinkedHashMap[String, Object]()
+        item.put("sha256", sha256(bytes))
+        item.put("length", java.lang.Integer.valueOf(bytes.length))
+        item.put("base64", Base64.getEncoder.encodeToString(bytes))
+        item
+      }.asJava)
+      root.put("pushResults", pushResults.asJava)
+      val outFile = new File(outDir, "output.bin")
+      Files.write(outFile.toPath, output)
+      root.put("outputSha256", sha256(output))
+      root.put("outputLength", java.lang.Integer.valueOf(output.length))
+      val transcript = new java.util.ArrayList[java.util.Map[String, Object]]()
+      captureLog.ordered.foreach { frame =>
+        val item = new java.util.LinkedHashMap[String, Object]()
+        item.put("endpoint", frame.endpoint)
+        item.put("connection", frame.connection)
+        item.put("direction", frame.direction)
+        item.put("type", java.lang.Integer.valueOf(frame.frameType))
+        item.put("bytes", Base64.getEncoder.encodeToString(frame.bytes))
+        transcript.add(item)
+      }
+      root.put("transcript", transcript)
+      val drain = new java.util.LinkedHashMap[String, Object]()
+      drain.put("before", before)
+      drain.put("request", exitRequest)
+      drain.put("status", shutdownStatus)
+      drain.put("exitCode", java.lang.Integer.valueOf(exitCode))
+      root.put("drain", drain)
+      mapper.writeValue(new File(outDir, "evidence.json"), root)
+    } finally {
+      if (process != null && process.isAlive) {
+        process.destroyForcibly()
+        process.waitFor(5000L, TimeUnit.MILLISECONDS)
+      }
+      try { cluster.shutdownMiniCluster() } catch { case _: Throwable => () }
+    }
+  }
+
+  private def runReplicationScenario(
+      outDir: File,
+      storageDir: File,
+      masterPort: Int,
+      masterConf: mutable.LinkedHashMap[String, String],
+      workerConf: mutable.LinkedHashMap[String, String],
+      captureLog: CaptureLog,
+      scenario: String): Unit = {
+    val cluster = new MiniClusterFeature {}
+    try {
+      val (master, _) = cluster.setupMiniClusterWithRandomPorts(masterConf.toMap, workerConf.toMap, 0)
+      val storage1 = new File(storageDir, "worker1")
+      val storage2 = new File(storageDir, "worker2")
+      storage1.mkdirs()
+      storage2.mkdirs()
+      def workerConfFor(storage: File): Map[String, String] = {
+        workerConf.toMap + ("celeborn.worker.storage.dirs" -> storage.getAbsolutePath)
+      }
+      def startWorker(storage: File): Worker = {
+        val worker = cluster.createWorker(workerConfFor(storage), storage.getAbsolutePath)
+        val thread = new Thread(new Runnable {
+          override def run(): Unit = { worker.initialize() }
+        })
+        thread.setDaemon(true)
+        thread.setName("oracle-worker-" + worker.workerInfo.rpcPort)
+        thread.start()
+        val deadline = System.currentTimeMillis() + 120000L
+        while (!worker.registered.get() && System.currentTimeMillis() < deadline) Thread.sleep(100)
+        if (!worker.registered.get()) throw new IllegalStateException("oracle worker did not register")
+        cluster.workerInfos.put(worker, thread)
+        worker
+      }
+      val worker1 = startWorker(storage1)
+      val worker2 = startWorker(storage2)
+
+      def replaceWithProxies(worker: Worker, prefix: String): WorkerInfo = {
+        val original = worker.workerInfo
+        val rpcProxy = new TcpProxy(s"$prefix-rpc", original.rpcPort, captureLog)
+        val pushProxy = new TcpProxy(s"$prefix-push", original.pushPort, captureLog)
+        val fetchProxy = new TcpProxy(s"$prefix-fetch", original.fetchPort, captureLog)
+        val replicateProxy = new TcpProxy(s"$prefix-replicate", original.replicatePort, captureLog)
+        val replaced = new WorkerInfo(
+          original.host,
+          rpcProxy.port,
+          pushProxy.port,
+          fetchProxy.port,
+          replicateProxy.port,
+          original.internalPort,
+          original.diskInfos,
+          original.userResourceConsumption)
+        replaced.networkLocation = original.networkLocation
+        val map = master.statusSystem.workersMap
+        map.synchronized {
+          map.remove(original.toUniqueId)
+          map.put(replaced.toUniqueId, replaced)
+        }
+        replaced
+      }
+      val replaced1 = replaceWithProxies(worker1, "worker1")
+      val replaced2 = replaceWithProxies(worker2, "worker2")
+      val availableField = classOf[AbstractMetaManager].getDeclaredField("availableWorkers")
+      availableField.setAccessible(true)
+      val orderedWorkers = new java.util.LinkedHashSet[WorkerInfo]()
+      orderedWorkers.add(replaced1)
+      orderedWorkers.add(replaced2)
+      availableField.set(master.statusSystem, orderedWorkers)
+
+      val appId = "aamf-celeborn-oracle"
+      val shuffleId = 1
+      val attemptId = 0
+      val partitionId = 0
+      val numMappers = 1
+      val numPartitions = 1
+      val clientConf = new CelebornConf()
+        .set(CelebornConf.MASTER_ENDPOINTS.key, s"127.0.0.1:$masterPort")
+        .set(CelebornConf.SHUFFLE_COMPRESSION_CODEC.key, CompressionCodec.NONE.name)
+        .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED.key, "true")
+        .set(CelebornConf.CLIENT_PUSH_BUFFER_MAX_SIZE.key, "256K")
+        .set(CelebornConf.CLIENT_SHUFFLE_INTEGRITY_CHECK_ENABLED.key, "false")
+        .set("celeborn.data.io.numConnectionsPerPeer", "1")
+        .set("celeborn.push.io.threads", "1")
+        .set("celeborn.fetch.io.threads", "1")
+      val record1 = fixedRecord("A", 1024)
+      val record2 = fixedRecord("B", 32768)
+      val record3 = fixedRecord("A", 1024)
+      val record4 = fixedRecord("C", 16384)
+      val records = Seq(record1, record2, record3, record4)
+      val lifecycleManager = new LifecycleManager(appId, clientConf)
+      val shuffleClient = new ShuffleClientImpl(appId, clientConf, UserIdentifier("aamf", "oracle"))
+      shuffleClient.setupLifecycleManagerRef(lifecycleManager.self)
+      var output: Array[Byte] = Array.emptyByteArray
+      val pushResults = new mutable.ArrayBuffer[java.util.Map[String, Object]]()
+      val statuses = new java.util.LinkedHashMap[String, Object]()
+      try {
+        val metricsCallback = new MetricsCallback {
+          override def incBytesRead(bytesWritten: Long): Unit = {}
+          override def incReadTime(time: Long): Unit = {}
+        }
+        val r1 = shuffleClient.pushData(shuffleId, 0, attemptId, partitionId, record1, 0, record1.length, numMappers, numPartitions)
+        pushResults += resultEntry("pushData", 0, r1)
+        val r2 = shuffleClient.pushData(shuffleId, 0, attemptId, partitionId, record2, 0, record2.length, numMappers, numPartitions)
+        pushResults += resultEntry("pushData", 1, r2)
+        shuffleClient.mergeData(shuffleId, 0, attemptId, partitionId, record3, 0, record3.length, numMappers, numPartitions)
+        shuffleClient.mergeData(shuffleId, 0, attemptId, partitionId, record4, 0, record4.length, numMappers, numPartitions)
+        shuffleClient.pushMergedData(shuffleId, 0, attemptId)
+        shuffleClient.mapperEnd(shuffleId, 0, attemptId, numMappers, numPartitions)
+        statuses.put("pushData", "SUCCESS")
+        statuses.put("mergeData", "SUCCESS")
+        statuses.put("pushMergedData", "SUCCESS")
+        statuses.put("mapperEnd", "SUCCESS")
+        val inputStream = shuffleClient.readPartition(
+          shuffleId, shuffleId, partitionId, 0, 0, 0, Integer.MAX_VALUE,
+          null, null, null, null, null, null, metricsCallback, true)
+        val buffer = new ByteArrayOutputStream()
+        val chunk = new Array[Byte](8192)
+        var read = inputStream.read(chunk)
+        while (read >= 0) {
+          buffer.write(chunk, 0, read)
+          read = inputStream.read(chunk)
+        }
+        inputStream.close()
+        output = buffer.toByteArray
+        statuses.put("readPartition", "SUCCESS")
+      } finally {
+        try { shuffleClient.shutdown() } catch { case _: Throwable => () }
+        try { lifecycleManager.rpcEnv.shutdown() } catch { case _: Throwable => () }
+      }
+      Thread.sleep(1000L)
+      var stableRounds = 0
+      var lastSignature = ""
+      val settleDeadline = System.currentTimeMillis() + 60000L
+      while (stableRounds < 5 && System.currentTimeMillis() < settleDeadline) {
+        val snapshotA = snapshotStorage(storage1, storage1.toPath)
+        val snapshotB = snapshotStorage(storage2, storage2.toPath)
+        val sizeA = snapshotA.map(_.get("size").asInstanceOf[Long]).sum
+        val sizeB = snapshotB.map(_.get("size").asInstanceOf[Long]).sum
+        val signature = snapshotA.toString + "|" + snapshotB.toString
+        if (sizeA > 0 && sizeA == sizeB && signature == lastSignature) stableRounds += 1
+        else stableRounds = 0
+        lastSignature = signature
+        Thread.sleep(200L)
+      }
+      if (stableRounds < 5) throw new IllegalStateException("replica storage did not settle")
+
+      val storageSnapshot1 = snapshotStorage(storage1, storage1.toPath)
+      val storageSnapshot2 = snapshotStorage(storage2, storage2.toPath)
+      exportStorage(storage1, new File(outDir, "storage/worker1"), storage1.toPath)
+      exportStorage(storage2, new File(outDir, "storage/worker2"), storage2.toPath)
+
+      val root = new java.util.LinkedHashMap[String, Object]()
+      root.put("sourceCommit", "90d79ff96ed26d3ce9ccac0b0d4f653601d73c23")
+      root.put("celebornVersion", "0.7.0")
+      root.put("javaVersion", System.getProperty("java.version"))
+      root.put("javaVendor", System.getProperty("java.vendor"))
+      root.put("osName", System.getProperty("os.name"))
+      root.put("osArch", System.getProperty("os.arch"))
+      root.put("scenario", scenario)
+      root.put("compressionCodec", CompressionCodec.NONE.name)
+      root.put("partitionType", "REDUCE")
+      root.put("appId", appId)
+      root.put("shuffleId", java.lang.Integer.valueOf(shuffleId))
+      root.put("mapId", java.lang.Integer.valueOf(0))
+      root.put("attemptId", java.lang.Integer.valueOf(attemptId))
+      root.put("partitionId", java.lang.Integer.valueOf(partitionId))
+      root.put("numMappers", java.lang.Integer.valueOf(numMappers))
+      root.put("numPartitions", java.lang.Integer.valueOf(numPartitions))
+      root.put("workerStorage", storageDir.getAbsolutePath)
+      root.put("workerHost", "127.0.0.1")
+
+      val topology = new java.util.LinkedHashMap[String, Object]()
+      val masterList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      val masterTopology = new java.util.LinkedHashMap[String, Object]()
+      masterTopology.put("id", "master")
+      masterTopology.put("listeners", java.util.Arrays.asList("master-rpc"))
+      masterList.add(masterTopology)
+      val workerList = new java.util.ArrayList[java.util.Map[String, Object]]()
+      for (index <- 1 to 2) {
+        val workerTopology = new java.util.LinkedHashMap[String, Object]()
+        val workerId = s"worker$index"
+        workerTopology.put("id", workerId)
+        val listenerMap = new java.util.LinkedHashMap[String, Object]()
+        listenerMap.put("rpc", s"$workerId-rpc")
+        listenerMap.put("push", s"$workerId-push")
+        listenerMap.put("fetch", s"$workerId-fetch")
+        listenerMap.put("replicate", s"$workerId-replicate")
+        listenerMap.put("http", s"$workerId-http")
+        workerTopology.put("listeners", listenerMap)
+        workerTopology.put("storage", workerId)
+        workerList.add(workerTopology)
+      }
+      topology.put("masters", masterList)
+      topology.put("workers", workerList)
+      root.put("topology", topology)
+
+      val masterProxyPort = workerConf("celeborn.master.endpoints").split(":").last.toInt
+      val ports = new java.util.LinkedHashMap[String, Object]()
+      ports.put("master-rpc", java.lang.Integer.valueOf(masterProxyPort))
+      ports.put("master-rpc-actual", java.lang.Integer.valueOf(masterPort))
+      ports.put("worker1-rpc", java.lang.Integer.valueOf(replaced1.rpcPort))
+      ports.put("worker1-push", java.lang.Integer.valueOf(replaced1.pushPort))
+      ports.put("worker1-fetch", java.lang.Integer.valueOf(replaced1.fetchPort))
+      ports.put("worker1-replicate", java.lang.Integer.valueOf(replaced1.replicatePort))
+      ports.put("worker1-rpc-actual", java.lang.Integer.valueOf(worker1.workerInfo.rpcPort))
+      ports.put("worker1-push-actual", java.lang.Integer.valueOf(worker1.workerInfo.pushPort))
+      ports.put("worker1-fetch-actual", java.lang.Integer.valueOf(worker1.workerInfo.fetchPort))
+      ports.put("worker1-replicate-actual", java.lang.Integer.valueOf(worker1.workerInfo.replicatePort))
+      ports.put("worker1-http", java.lang.Integer.valueOf(worker1.conf.workerHttpPort))
+      ports.put("worker2-rpc", java.lang.Integer.valueOf(replaced2.rpcPort))
+      ports.put("worker2-push", java.lang.Integer.valueOf(replaced2.pushPort))
+      ports.put("worker2-fetch", java.lang.Integer.valueOf(replaced2.fetchPort))
+      ports.put("worker2-replicate", java.lang.Integer.valueOf(replaced2.replicatePort))
+      ports.put("worker2-rpc-actual", java.lang.Integer.valueOf(worker2.workerInfo.rpcPort))
+      ports.put("worker2-push-actual", java.lang.Integer.valueOf(worker2.workerInfo.pushPort))
+      ports.put("worker2-fetch-actual", java.lang.Integer.valueOf(worker2.workerInfo.fetchPort))
+      ports.put("worker2-replicate-actual", java.lang.Integer.valueOf(worker2.workerInfo.replicatePort))
+      ports.put("worker2-http", java.lang.Integer.valueOf(worker2.conf.workerHttpPort))
+      root.put("ports", ports)
+
+      val storageRoots = new java.util.LinkedHashMap[String, Object]()
+      storageRoots.put("worker1", storage1.getAbsolutePath)
+      storageRoots.put("worker2", storage2.getAbsolutePath)
+      root.put("storageRoots", storageRoots)
+      val storageByWorker = new java.util.LinkedHashMap[String, Object]()
+      storageByWorker.put("worker1", storageSnapshot1.asJava)
+      storageByWorker.put("worker2", storageSnapshot2.asJava)
+      root.put("storageByWorker", storageByWorker)
+
+      val properties = new java.util.LinkedHashMap[String, Object]()
+      masterConf.foreach { case (key, value) => properties.put(s"master:master:$key", value) }
+      workerConfFor(storage1).foreach { case (key, value) => properties.put(s"worker:worker1:$key", value) }
+      workerConfFor(storage2).foreach { case (key, value) => properties.put(s"worker:worker2:$key", value) }
+      properties.put("client:celeborn.master.endpoints", s"127.0.0.1:$masterPort")
+      properties.put("client:celeborn.shuffle.compression.codec", CompressionCodec.NONE.name)
+      properties.put("client:celeborn.client.push.replicate.enabled", "true")
+      properties.put("client:celeborn.client.push.buffer.max.size", "256K")
+      properties.put("client:celeborn.client.shuffle.integrity.check.enabled", "false")
+      properties.put("client:celeborn.data.io.numConnectionsPerPeer", "1")
+      properties.put("client:celeborn.push.io.threads", "1")
+      properties.put("client:celeborn.fetch.io.threads", "1")
+      root.put("properties", properties)
+      val emptyRest = new java.util.ArrayList[java.util.Map[String, Object]]()
+      root.put("rest", emptyRest)
+      root.put("prometheus", "")
+      root.put("prometheusStatus", java.lang.Integer.valueOf(0))
+      root.put("prometheusContentType", "")
+      root.put("statuses", statuses)
+      root.put("evictedFileCount", java.lang.Long.valueOf(
+        worker1.storageManager.evictedFileCount.get() + worker2.storageManager.evictedFileCount.get()))
+      root.put("evictedLocalFileCount", java.lang.Long.valueOf(
+        worker1.storageManager.evictedLocalFileCount.get() + worker2.storageManager.evictedLocalFileCount.get()))
+      root.put("inputRecords", records.map { bytes =>
+        val item = new java.util.LinkedHashMap[String, Object]()
+        item.put("sha256", sha256(bytes))
+        item.put("length", java.lang.Integer.valueOf(bytes.length))
+        item.put("base64", Base64.getEncoder.encodeToString(bytes))
+        item
+      }.asJava)
+      root.put("pushResults", pushResults.asJava)
+      val outFile = new File(outDir, "output.bin")
+      Files.write(outFile.toPath, output)
+      root.put("outputSha256", sha256(output))
+      root.put("outputLength", java.lang.Integer.valueOf(output.length))
+      val transcript = new java.util.ArrayList[java.util.Map[String, Object]]()
+      captureLog.ordered.foreach { frame =>
+        val item = new java.util.LinkedHashMap[String, Object]()
+        item.put("endpoint", frame.endpoint)
+        item.put("connection", frame.connection)
+        item.put("direction", frame.direction)
+        item.put("type", java.lang.Integer.valueOf(frame.frameType))
+        item.put("bytes", Base64.getEncoder.encodeToString(frame.bytes))
+        transcript.add(item)
+      }
+      root.put("transcript", transcript)
       mapper.writeValue(new File(outDir, "evidence.json"), root)
     } finally {
       try { cluster.shutdownMiniCluster() } catch { case _: Throwable => () }

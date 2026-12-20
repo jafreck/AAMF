@@ -1,5 +1,7 @@
+#!/usr/bin/env python3
 import base64
 import json
+import os
 import socket
 import struct
 import sys
@@ -39,8 +41,10 @@ def parse_request(data):
     offset = 12
     sender_flag = data[offset]
     offset += 1
+    sender_port = None
     if sender_flag:
         _, offset = read_utf(data, offset)
+        sender_port = struct.unpack('>i', data[offset:offset + 4])[0]
         offset += 4
     receiver_flag = data[offset]
     offset += 1
@@ -48,7 +52,7 @@ def parse_request(data):
         _, offset = read_utf(data, offset)
         offset += 4
     endpoint, offset = read_utf(data, offset)
-    return endpoint
+    return endpoint, sender_port
 
 
 def message_type_value(tail):
@@ -61,20 +65,37 @@ def message_type_value(tail):
     return None
 
 
+def load_json(path):
+    with open(path, 'r', encoding='utf-8') as handle:
+        return json.load(handle)
+
+
 def main():
-    fd = int(sys.argv[1])
-    templates_path = sys.argv[2]
-    ready_path = sys.argv[3]
-    with open(templates_path, 'r', encoding='utf-8') as handle:
-        templates = json.load(handle)
-    by_key = {entry['key']: base64.b64decode(entry['frame']) for entry in templates}
-    listener = socket.socket(fileno=fd)
-    listener.settimeout(0.2)
+    config = load_json(sys.argv[1])
+    ready_dir = config['readyDir']
+    control_path = config['control']
+    template_document = load_json(config['templates'])
+    sets = template_document['sets']
+    listener_specs = config['listeners']
     stopping = threading.Event()
-    with open(ready_path + '.started', 'w', encoding='utf-8') as handle:
+    os.makedirs(ready_dir, exist_ok=True)
+    with open(os.path.join(ready_dir, 'started'), 'w', encoding='utf-8') as handle:
         handle.write('started\n')
 
-    def handle(conn):
+    def control():
+        return load_json(control_path)
+
+    def templates_for(state, master_id):
+        set_name = state.get('templateSet', 'default')
+        template_set = sets.get(set_name)
+        if template_set is None:
+            raise ValueError('Unknown template set: %s' % set_name)
+        entries = template_set.get(master_id)
+        if entries is None:
+            raise ValueError('No templates for master: %s' % master_id)
+        return entries
+
+    def handle(conn, master_id):
         try:
             while not stopping.is_set():
                 frame_type, header, rest = read_frame(conn)
@@ -83,23 +104,40 @@ def main():
                 if frame_type != 3:
                     continue
                 request_id = rest[0:8]
-                endpoint = parse_request(rest)
+                endpoint, sender_port = parse_request(rest)
                 if endpoint == 'endpoint-verifier':
                     key = 'endpoint-verifier'
                 elif endpoint == 'MasterEndpoint':
                     type_value = message_type_value(rest)
                     key = 'MasterEndpoint:%s' % type_value
                 else:
-                    continue
-                template = by_key.get(key) or by_key.get('MasterEndpoint:1')
-                if template is None:
-                    continue
-                response = bytearray(template)
+                    raise ValueError('Unsupported master endpoint: %s' % endpoint)
+                state = control()
+                entries = templates_for(state, master_id)
+                template_base64 = entries.get(key)
+                if template_base64 is None:
+                    raise ValueError('No template for %s on master %s in set %s' % (
+                        key, master_id, state.get('templateSet', 'default')))
+                response = bytearray(base64.b64decode(template_base64))
+                if len(response) < 17:
+                    raise ValueError('Template %s is shorter than an RPC response' % key)
                 response[9:17] = request_id
                 conn.sendall(response)
                 if key == 'MasterEndpoint:1':
-                    with open(ready_path, 'w', encoding='utf-8') as handle:
-                        handle.write('registered\n')
+                    worker_id = None
+                    for candidate_id, ports in state.get('workers', {}).items():
+                        if ports.get('rpc') == sender_port:
+                            worker_id = candidate_id
+                            break
+                    if worker_id is None:
+                        raise ValueError('Registration from unknown worker rpc port: %s' % sender_port)
+                    phase = state.get('phase', 'start')
+                    marker = os.path.join(ready_dir, 'registered.%s.%s' % (phase, worker_id))
+                    with open(marker, 'w', encoding='utf-8') as handle:
+                        json.dump({
+                            'worker': worker_id, 'phase': phase, 'master': master_id,
+                            'senderPort': sender_port,
+                        }, handle)
         except Exception as error:
             try:
                 sys.stderr.write('master-stub connection failed: %s\n' % error)
@@ -112,21 +150,32 @@ def main():
             except Exception:
                 pass
 
-    try:
-        while not stopping.is_set():
-            try:
-                conn, _ = listener.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            thread = threading.Thread(target=handle, args=(conn,), daemon=True)
-            thread.start()
-    finally:
+    def serve(spec):
+        listener = socket.socket(fileno=spec['fd'])
+        listener.settimeout(0.2)
         try:
-            listener.close()
-        except Exception:
-            pass
+            while not stopping.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                thread = threading.Thread(target=handle, args=(conn, spec['master']), daemon=True)
+                thread.start()
+        finally:
+            try:
+                listener.close()
+            except Exception:
+                pass
+
+    threads = []
+    for spec in listener_specs:
+        thread = threading.Thread(target=serve, args=(spec,), daemon=True)
+        thread.start()
+        threads.append(thread)
+    for thread in threads:
+        thread.join()
 
 
 if __name__ == '__main__':
