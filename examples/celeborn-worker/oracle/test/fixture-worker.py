@@ -31,16 +31,43 @@ def read_frame(conn):
     return header + rest
 
 
+def read_http_request(conn):
+    data = bytearray()
+    while b'\r\n\r\n' not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return None
+        data.extend(chunk)
+        if len(data) > 65536:
+            return None
+    line = bytes(data).split(b'\r\n', 1)[0].decode('utf-8')
+    parts = line.split(' ')
+    if len(parts) != 3:
+        return None
+    return parts[0], parts[1]
+
+
+def prometheus_body(metrics):
+    lines = []
+    for sample in metrics.get('selected', []):
+        lines.append('%s%s %s' % (sample['name'], sample['labels'], sample['value']))
+    return '\n'.join(lines) + '\n'
+
+
 def main():
     baseline = os.environ['CELEBORN_FIXTURE_BASELINE']
-    mutate = os.environ.get('CELEBORN_FIXTURE_MUTATION') == '1'
+    mutation = os.environ.get('CELEBORN_FIXTURE_MUTATION', '')
+    mutate = mutation == '1'
     names = os.environ['LISTEN_FDNAMES'].split(':')
     ports = json.loads(os.environ['CADRE_LOOPBACK_PORTS'])
     with open(os.path.join(baseline, 'manifest.json'), encoding='utf-8') as handle:
         manifest = json.load(handle)
     case_id = os.environ.get('CELEBORN_FIXTURE_CASE', 'worker-reduce-push-commit-fetch')
     case = next(item for item in manifest['cases'] if item['id'] == case_id)
-    with open(os.path.join(baseline, case['transcript']), encoding='utf-8') as handle:
+    base = case
+    if case.get('kind') in ('rest', 'metrics'):
+        base = next(item for item in manifest['cases'] if item['id'] == case['base'])
+    with open(os.path.join(baseline, base['transcript']), encoding='utf-8') as handle:
         loaded = json.load(handle)
     events = loaded['events']
     with open(os.path.join(baseline, 'handshake.json'), encoding='utf-8') as handle:
@@ -55,7 +82,7 @@ def main():
                     storage_root = line.split('=', 1)[1].strip()
     if storage_root is None:
         raise SystemExit('missing storage directory')
-    for entry in case['storageFiles']:
+    for entry in base['storageFiles']:
         with open(os.path.join(baseline, entry['file']), 'rb') as handle:
             contents = handle.read()
         destination = os.path.join(storage_root, entry['path'])
@@ -126,8 +153,66 @@ def main():
             thread = threading.Thread(target=handle, args=(name, conn, locks[name]), daemon=True)
             thread.start()
 
-    threads = [threading.Thread(target=accept, args=(name,), daemon=True) for name in names]
-    for thread in threads:
+    exchanges = case.get('exchanges', [])
+    metrics = case.get('metrics')
+
+    def handle_http(conn):
+        try:
+            request = read_http_request(conn)
+            if request is None:
+                return
+            method, path = request
+            status = 404
+            body = json.dumps({'message': 'HTTP 404 Not Found'})
+            if metrics is not None and method == 'GET' and path == metrics['path']:
+                status = metrics.get('status', 200)
+                body = prometheus_body(metrics)
+                if mutation == 'metrics' and metrics.get('selected'):
+                    lines = body.splitlines()
+                    sample = metrics['selected'][-1]
+                    replacement = '%s%s %s' % (sample['name'], sample['labels'], sample['value'] + 1)
+                    original = '%s%s %s' % (sample['name'], sample['labels'], sample['value'])
+                    lines = [replacement if line == original else line for line in lines]
+                    body = '\n'.join(lines) + '\n'
+            else:
+                for exchange in exchanges:
+                    if exchange['method'] == method and exchange['path'] == path:
+                        status = exchange['status']
+                        body = exchange['body']
+                        if mutation == 'http' and body:
+                            index = len(body) // 2
+                            body = body[:index] + chr(ord(body[index]) ^ 1) + body[index + 1:]
+                        break
+            encoded = body.encode('utf-8')
+            reason = 'OK' if status == 200 else 'Not Found'
+            response = (
+                'HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n'
+                'Connection: close\r\n\r\n' % (status, reason, len(encoded))
+            ).encode('ascii') + encoded
+            conn.sendall(response)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def accept_http(listener):
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            thread = threading.Thread(target=handle_http, args=(conn,), daemon=True)
+            thread.start()
+
+    for name in names:
+        if name == 'worker-http':
+            thread = threading.Thread(target=accept_http, args=(listeners[name],), daemon=True)
+            thread.start()
+            continue
+        thread = threading.Thread(target=accept, args=(name,), daemon=True)
         thread.start()
     while True:
         threading.Event().wait(3600)

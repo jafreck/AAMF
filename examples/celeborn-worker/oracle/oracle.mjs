@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -14,6 +15,7 @@ import {
   rewriteResponseForComparison, streamHandlerFromFrame, javaTransportType,
   rewriteStreamIdPayload, rebuildTransportMessage, sha256, parseProto,
   frameOf as inspectFrame,
+  canonicalRestBody, metricIdentity, selectPrometheusSamples,
 } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -94,7 +96,7 @@ async function loadManifest(baseline) {
 }
 
 function validateManifestShape(manifest) {
-  if (!manifest || manifest.version !== 1 || manifest.kind !== 'celeborn-worker-jvm-control') {
+  if (!manifest || manifest.version !== 2 || manifest.kind !== 'celeborn-worker-jvm-control') {
     throw new SetupError('Invalid oracle manifest');
   }
   if (!manifest.reference || manifest.reference.commit !== '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23' ||
@@ -107,17 +109,78 @@ function validateManifestShape(manifest) {
     if (!item || typeof item.id !== 'string' || !item.id || ids.has(item.id)) {
       throw new SetupError('Invalid or duplicate oracle case id');
     }
-    if (item.kind !== 'listener-handoff' && item.kind !== 'transcript') {
+    if (!['listener-handoff', 'transcript', 'rest', 'metrics'].includes(item.kind)) {
       throw new SetupError(`Unsupported oracle case kind: ${item.kind}`);
     }
-    if (!Array.isArray(item.listeners) || item.listeners.length === 0 ||
-        item.listeners.some(name => typeof name !== 'string' || !name)) {
-      throw new SetupError(`Invalid oracle case listeners: ${item.id}`);
+    if (item.kind === 'listener-handoff' || item.kind === 'transcript') {
+      if (!Array.isArray(item.listeners) || item.listeners.length === 0 ||
+          item.listeners.some(name => typeof name !== 'string' || !name)) {
+        throw new SetupError(`Invalid oracle case listeners: ${item.id}`);
+      }
+    } else if (typeof item.base !== 'string' || !item.base) {
+      throw new SetupError(`Oracle ${item.kind} case ${item.id} has no base transcript case`);
+    }
+    if (item.kind === 'rest') validateExchanges(item.id, item.exchanges);
+    if (item.kind === 'metrics') validateMetrics(item.id, item.metrics);
+    if (item.kind === 'transcript') {
+      if (item.exchanges !== undefined) validateExchanges(item.id, item.exchanges);
+      if (item.metrics !== undefined) validateMetrics(item.id, item.metrics);
     }
     ids.add(item.id);
   }
+  for (const item of manifest.cases) {
+    if (item.kind !== 'rest' && item.kind !== 'metrics') continue;
+    const base = manifest.cases.find(candidate => candidate.id === item.base);
+    if (!base || base.kind !== 'transcript') {
+      throw new SetupError(`Oracle ${item.kind} case ${item.id} has no transcript base: ${item.base}`);
+    }
+  }
+  if (!Array.isArray(manifest.coverage) || manifest.coverage.length === 0) {
+    throw new SetupError('Oracle manifest has no category coverage declaration');
+  }
+  for (const item of manifest.coverage) {
+    if (!item || typeof item.category !== 'string' || typeof item.implemented !== 'boolean') {
+      throw new SetupError('Invalid oracle coverage entry');
+    }
+    if (item.implemented) {
+      if (!Array.isArray(item.cases) || item.cases.length === 0 ||
+          item.cases.some(id => !ids.has(id))) {
+        throw new SetupError(`Oracle coverage ${item.category} references a missing case`);
+      }
+    } else if (typeof item.reason !== 'string' || !item.reason || typeof item.unit !== 'string' || !item.unit) {
+      throw new SetupError(`Unimplemented oracle coverage ${item.category} must name its unit and reason`);
+    }
+  }
   if (!manifest.files || typeof manifest.files !== 'object' || Object.keys(manifest.files).length === 0) {
     throw new SetupError('Oracle manifest has no baseline file hashes');
+  }
+}
+
+function validateExchanges(id, exchanges) {
+  if (!Array.isArray(exchanges) || exchanges.length === 0) {
+    throw new SetupError(`Oracle case ${id} has no HTTP exchanges`);
+  }
+  const seen = new Set();
+  for (const exchange of exchanges) {
+    if (!exchange || typeof exchange.id !== 'string' || !exchange.id || seen.has(exchange.id) ||
+        exchange.method !== 'GET' || typeof exchange.path !== 'string' || !exchange.path.startsWith('/') ||
+        !Number.isInteger(exchange.status) || typeof exchange.body !== 'string') {
+      throw new SetupError(`Invalid HTTP exchange in oracle case ${id}`);
+    }
+    seen.add(exchange.id);
+  }
+}
+
+function validateMetrics(id, metrics) {
+  if (!metrics || typeof metrics.path !== 'string' || !metrics.path.startsWith('/') ||
+      !Array.isArray(metrics.selected) || metrics.selected.length === 0) {
+    throw new SetupError(`Invalid metrics observation in oracle case ${id}`);
+  }
+  for (const sample of metrics.selected) {
+    if (!sample || typeof sample.name !== 'string' || typeof sample.labels !== 'string' ||
+        typeof sample.value !== 'number' || !Number.isFinite(sample.value)) {
+      throw new SetupError(`Invalid selected metric in oracle case ${id}`);
+    }
   }
 }
 
@@ -327,11 +390,31 @@ async function runCandidateSession(target, baseline, manifest, caseSelection, op
     if (caseSelection.transcript) {
       replayMessage = await replayTranscript(child, work, storage, baseline, manifest, caseSelection, listeners, output, options);
     }
+    const observations = [];
+    const observationContext = {
+      timeout: Number(options.timeout),
+      ports: candidatePortRoles(listeners),
+      storage,
+    };
+    if (caseSelection.exchanges) {
+      if (!Number.isInteger(listeners.ports['worker-http'])) {
+        throw new SetupError('Oracle case requires a worker-http listener');
+      }
+      observations.push(await compareHttpExchanges(
+        caseSelection.id, listeners.ports['worker-http'], caseSelection.exchanges, observationContext));
+    }
+    if (caseSelection.metrics) {
+      if (!Number.isInteger(listeners.ports['worker-http'])) {
+        throw new SetupError('Oracle case requires a worker-http listener');
+      }
+      observations.push(await compareMetrics(
+        caseSelection.id, listeners.ports['worker-http'], caseSelection.metrics, observationContext));
+    }
     if (caseSelection.storage) {
       await compareStorage(storage, caseSelection.storage);
     }
     if (child.exitCode !== null) throw new Mismatch(`Candidate exited during replay with code ${child.exitCode}\n${output}`);
-    return `${caseSelection.id}: listener gate passed; ${replayMessage}`;
+    return `${caseSelection.id}: listener gate passed; ${replayMessage}${observations.length > 0 ? `; ${observations.join('; ')}` : ''}`;
   } finally {
     await stopProcessGroup(child);
     await stopProcessGroup(helper);
@@ -438,8 +521,100 @@ async function compareStorage(storage, expected) {
   }
 }
 
+function candidatePortRoles(listeners) {
+  const roles = {};
+  for (const name of ['worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate', 'worker-http']) {
+    if (Number.isInteger(listeners.ports[name])) roles[name] = listeners.ports[name];
+  }
+  return roles;
+}
+
+function requestExchange(port, exchange, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({
+      host: '127.0.0.1', port, method: exchange.method, path: exchange.path,
+      headers: { connection: 'close' },
+    }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('end', () => resolve({
+        status: response.statusCode,
+        contentType: String(response.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase(),
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    request.setTimeout(timeoutMs, () => {
+      request.destroy(new Error(`timed out after ${timeoutMs}ms`));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+async function compareHttpExchanges(caseId, port, exchanges, context) {
+  for (const exchange of exchanges) {
+    let actual;
+    try {
+      actual = await requestExchange(port, exchange, context.timeout);
+    } catch (error) {
+      throw new Mismatch(`${caseId}: HTTP exchange ${exchange.id} failed: ${error.message}`);
+    }
+    if (actual.status !== exchange.status) {
+      throw new Mismatch(`${caseId}: HTTP ${exchange.method} ${exchange.path} returned status ${actual.status}, expected ${exchange.status}`);
+    }
+    if (exchange.contentType !== undefined && actual.contentType !== exchange.contentType) {
+      throw new Mismatch(`${caseId}: HTTP ${exchange.method} ${exchange.path} returned content type ${actual.contentType}, expected ${exchange.contentType}`);
+    }
+    const body = canonicalRestBody(actual.body, { ports: context.ports, storage: context.storage });
+    if (body !== exchange.body) {
+      throw new Mismatch(`${caseId}: HTTP ${exchange.method} ${exchange.path} body differs from the JVM control\n` +
+        `expected sha256=${sha256(Buffer.from(exchange.body))} length=${Buffer.byteLength(exchange.body)}\n` +
+        `actual   sha256=${sha256(Buffer.from(body))} length=${Buffer.byteLength(body)}`);
+    }
+  }
+  return `${exchanges.length} HTTP exchanges matched`;
+}
+
+async function compareMetrics(caseId, port, metrics, context) {
+  let actual;
+  try {
+    actual = await requestExchange(port, { method: 'GET', path: metrics.path }, context.timeout);
+  } catch (error) {
+    throw new Mismatch(`${caseId}: metrics scrape failed: ${error.message}`);
+  }
+  if (metrics.status !== undefined && actual.status !== metrics.status) {
+    throw new Mismatch(`${caseId}: metrics scrape returned status ${actual.status}, expected ${metrics.status}`);
+  }
+  const names = [...new Set(metrics.selected.map(sample => sample.name))];
+  const actualSamples = selectPrometheusSamples(actual.body, names).map(sample => ({
+    name: sample.name,
+    labels: canonicalRestBody(sample.labels, { ports: context.ports, storage: context.storage }),
+    value: sample.value,
+  }));
+  const actualByIdentity = new Map(actualSamples.map(sample => [metricIdentity(sample), sample.value]));
+  for (const sample of metrics.selected) {
+    const identity = metricIdentity(sample);
+    if (!actualByIdentity.has(identity)) {
+      throw new Mismatch(`${caseId}: metrics scrape is missing ${identity}`);
+    }
+    const value = actualByIdentity.get(identity);
+    if (typeof value !== 'number' || value !== sample.value) {
+      throw new Mismatch(`${caseId}: metric ${identity} is ${value}, expected ${sample.value}`);
+    }
+    actualByIdentity.delete(identity);
+  }
+  if (actualByIdentity.size > 0) {
+    throw new Mismatch(`${caseId}: metrics scrape has unexpected selected samples: ${[...actualByIdentity.keys()].join(', ')}`);
+  }
+  return `${metrics.selected.length} metric samples matched`;
+}
+
 function implementCase(manifest, id) {
-  if (!id) return manifest.cases.filter(item => item.kind === 'listener-handoff' || item.kind === 'transcript');
+  if (!id) return manifest.cases;
+  const unavailable = manifest.coverage.find(item => !item.implemented && item.unit === id);
+  if (unavailable) {
+    throw new SetupError(`Oracle category ${unavailable.category} is explicitly unimplemented: ${unavailable.reason}`);
+  }
   const item = manifest.cases.find(candidate => candidate.id === id);
   if (!item) throw new SetupError(`Unknown oracle case: ${id}`);
   return [item];
@@ -451,17 +626,26 @@ async function selectedCase(manifest, baseline, caseItem, options) {
       id: caseItem.id, gateListeners: caseItem.listeners, listeners: caseItem.listeners, transcript: null,
     }, options);
   }
-  if (!Object.hasOwn(manifest.files ?? {}, caseItem.transcript)) throw new SetupError(`Case ${caseItem.id} has no transcript`);
-  const transcriptFile = caseItem.transcript;
+  const sessionCase = caseItem.kind === 'rest' || caseItem.kind === 'metrics'
+    ? manifest.cases.find(candidate => candidate.id === caseItem.base)
+    : caseItem;
+  if (!sessionCase || sessionCase.kind !== 'transcript') {
+    throw new SetupError(`Case ${caseItem.id} has no transcript base`);
+  }
+  if (!Object.hasOwn(manifest.files ?? {}, sessionCase.transcript)) {
+    throw new SetupError(`Case ${caseItem.id} has no transcript`);
+  }
   return runCandidateSession(resolve(options.target), baseline, manifest, {
     id: caseItem.id,
     gateListeners: manifest.gate?.listeners ?? ['worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate'],
-    listeners: caseItem.listeners,
-    transcript: transcriptFile,
-    transcriptFile,
+    listeners: sessionCase.listeners,
+    transcript: sessionCase.transcript,
+    transcriptFile: sessionCase.transcript,
     storage: caseItem.storage,
-    ports: caseItem.ports,
-    appId: caseItem.appId,
+    ports: sessionCase.ports,
+    appId: sessionCase.appId,
+    exchanges: caseItem.kind === 'metrics' ? undefined : caseItem.exchanges,
+    metrics: caseItem.kind === 'rest' ? undefined : caseItem.metrics,
   }, options);
 }
 
@@ -478,6 +662,10 @@ async function differential(options) {
 }
 
 function unitSelection(manifest, id) {
+  const unavailable = (manifest.coverage ?? []).find(item => !item.implemented && item.unit === id);
+  if (unavailable) {
+    throw new SetupError(`Oracle category ${unavailable.category} is explicitly unimplemented: ${unavailable.reason}`);
+  }
   const units = manifest.units ?? {};
   if (!Object.hasOwn(units, id)) {
     throw new SetupError(`Unknown oracle unit: ${id}; defined units: ${Object.keys(units).join(', ')}`);
@@ -502,17 +690,25 @@ async function runUnit(options) {
     console.log(message);
     return;
   }
-  const transcript = JSON.parse(await readFile(join(baseline, caseItem.transcript), 'utf8'));
+  const baseCase = caseItem.kind === 'rest' || caseItem.kind === 'metrics'
+    ? manifest.cases.find(candidate => candidate.id === caseItem.base)
+    : caseItem;
+  if (!baseCase || baseCase.kind !== 'transcript') {
+    throw new SetupError(`Oracle unit ${id} has no transcript base`);
+  }
+  const transcript = JSON.parse(await readFile(join(baseline, baseCase.transcript), 'utf8'));
   const selection = {
     id,
     gateListeners: manifest.gate?.listeners ?? ['worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate'],
-    listeners: caseItem.listeners,
-    transcript: caseItem.transcript,
-    transcriptFile: caseItem.transcript,
+    listeners: baseCase.listeners,
+    transcript: baseCase.transcript,
+    transcriptFile: baseCase.transcript,
     events: unit.events ?? transcript.events.length,
-    storage: unit.storage ? caseItem.storage : undefined,
-    ports: caseItem.ports,
-    appId: caseItem.appId,
+    storage: unit.storage ? baseCase.storage : undefined,
+    ports: baseCase.ports,
+    appId: baseCase.appId,
+    exchanges: caseItem.kind === 'metrics' ? undefined : caseItem.exchanges,
+    metrics: caseItem.kind === 'rest' ? undefined : caseItem.metrics,
   };
   console.log(await runCandidateSession(target, baseline, manifest, selection, options));
 }
@@ -851,7 +1047,7 @@ async function capture(options) {
   await mkdir(baseline, { recursive: true });
   if (!await fileExists(bundle)) throw new SetupError(`Oracle bundle not found: ${bundle}`);
   const digest = sha256(await readFile(bundle));
-  const result = spawnSync('/usr/bin/tar', ['-xf', bundle, '-C', baseline], { encoding: 'utf8' });
+  const result = spawnSync('/usr/bin/tar', ['-m', '-xf', bundle, '-C', baseline], { encoding: 'utf8' });
   if (result.status !== 0) throw new SetupError(result.stderr.trim() || 'Cannot extract oracle bundle');
   const manifest = await loadManifest(baseline);
   if (manifest.provenance?.kind !== 'jvm-control' || manifest.provenance?.controlRuns !== 2 ||

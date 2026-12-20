@@ -518,3 +518,49 @@ export function extractMasterTemplates(evidence) {
   }
   return Object.fromEntries(templates);
 }
+
+export function canonicalRestBody(body, options) {
+  let value = body;
+  const { ports = {}, storage = null } = options ?? {};
+  if (storage) value = value.split(storage).join('{{storageRoot}}');
+  value = value.replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '{{timestamp}}');
+  value = value.replace(/\b(LastHeartbeat:\s*)\d+/g, '$1{{timestamp}}');
+  value = value.replace(/\b(HeartbeatElapsedSeconds:\s*)\d+/g, '$1{{duration}}');
+  const replacements = [];
+  for (const [role, rawPorts] of Object.entries(ports)) {
+    for (const port of Array.isArray(rawPorts) ? rawPorts : [rawPorts]) {
+      if (Number.isInteger(port)) replacements.push([String(port), `{{${role}}}`]);
+    }
+  }
+  replacements.sort((left, right) => right[0].length - left[0].length);
+  for (const [port, placeholder] of replacements) {
+    value = value.replace(new RegExp(`(?<!\\d)${port}(?!\\d)`, 'g'), placeholder);
+  }
+  return value;
+}
+
+export function parsePrometheusSamples(text) {
+  const samples = [];
+  for (const rawLine of String(text).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+(\S+)(?:\s+\S+)?$/.exec(line);
+    if (!match) continue;
+    const numeric = Number(match[3]);
+    samples.push({
+      name: match[1],
+      labels: match[2] ?? '',
+      value: Number.isFinite(numeric) ? numeric : match[3],
+    });
+  }
+  return samples;
+}
+
+export function metricIdentity(sample) {
+  return `${sample.name}${sample.labels ?? ''}`;
+}
+
+export function selectPrometheusSamples(text, names) {
+  const wanted = new Set(names);
+  return parsePrometheusSamples(text).filter(sample => wanted.has(sample.name));
+}

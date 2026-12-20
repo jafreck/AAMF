@@ -1,7 +1,7 @@
 package org.apache.celeborn.oracle
 
 import java.io.{BufferedInputStream, BufferedOutputStream, ByteArrayOutputStream, File, FileInputStream, InputStream, OutputStream}
-import java.net.{InetAddress, ServerSocket, Socket}
+import java.net.{HttpURLConnection, InetAddress, ServerSocket, Socket, URL}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
@@ -447,6 +447,51 @@ object CelebornControl {
     result.toSeq
   }
 
+  private def httpExchange(port: Int, method: String, path: String): (Int, String, String) = {
+    val connection = new URL(s"http://127.0.0.1:$port$path").openConnection().asInstanceOf[HttpURLConnection]
+    try {
+      connection.setRequestMethod(method)
+      connection.setConnectTimeout(10000)
+      connection.setReadTimeout(30000)
+      connection.setInstanceFollowRedirects(false)
+      val status = connection.getResponseCode
+      val stream =
+        if (status >= 400) connection.getErrorStream else connection.getInputStream
+      val body =
+        if (stream == null) ""
+        else {
+          val bytes = new ByteArrayOutputStream()
+          val buffer = new Array[Byte](8192)
+          var read = stream.read(buffer)
+          while (read >= 0) {
+            bytes.write(buffer, 0, read)
+            read = stream.read(buffer)
+          }
+          stream.close()
+          new String(bytes.toByteArray, StandardCharsets.UTF_8)
+        }
+      (status, Option(connection.getContentType).getOrElse(""), body)
+    } finally {
+      connection.disconnect()
+    }
+  }
+
+  private def restEvidence(
+      port: Int,
+      id: String,
+      method: String,
+      path: String): java.util.Map[String, Object] = {
+    val (status, contentType, body) = httpExchange(port, method, path)
+    val item = new java.util.LinkedHashMap[String, Object]()
+    item.put("id", id)
+    item.put("method", method)
+    item.put("path", path)
+    item.put("status", java.lang.Integer.valueOf(status))
+    item.put("contentType", contentType)
+    item.put("body", body)
+    item
+  }
+
   def main(args: Array[String]): Unit = {
     try {
       runMain(args)
@@ -513,6 +558,16 @@ object CelebornControl {
         masterConf.put(key, value)
         workerConf.put(key, value)
       }
+    }
+    val enablesMetrics = isMemoryHdd || scenario == "rest-metrics"
+    if (enablesMetrics) {
+      masterConf.put("celeborn.metrics.enabled", "true")
+      workerConf.put("celeborn.metrics.enabled", "true")
+      val prometheusSink =
+        "celeborn.metrics.conf.*.sink.prometheusServlet.class" ->
+          "org.apache.celeborn.common.metrics.sink.PrometheusServlet"
+      masterConf.put(prometheusSink._1, prometheusSink._2)
+      workerConf.put(prometheusSink._1, prometheusSink._2)
     }
 
     val cluster = new MiniClusterFeature {}
@@ -667,6 +722,15 @@ object CelebornControl {
       }
       Thread.sleep(1000L)
 
+      val restPort = worker.conf.workerHttpPort
+      val rest = new java.util.ArrayList[java.util.Map[String, Object]]()
+      rest.add(restEvidence(restPort, "ping", "GET", "/ping"))
+      rest.add(restEvidence(restPort, "is-registered", "GET", "/isRegistered"))
+      rest.add(restEvidence(restPort, "shuffle", "GET", "/shuffle"))
+      rest.add(restEvidence(restPort, "applications", "GET", "/applications"))
+      rest.add(restEvidence(restPort, "partition-locations", "GET", "/listPartitionLocationInfo"))
+      val metricsResponse = restEvidence(restPort, "prometheus", "GET", "/metrics/prometheus")
+
       val storage = snapshotStorage(storageDir, storageDir.toPath)
       exportStorage(storageDir, new File(outDir, "storage"), storageDir.toPath)
       statuses.put("fetchedLength", java.lang.Integer.valueOf(output.length))
@@ -716,6 +780,10 @@ object CelebornControl {
       if (isMapPartition) properties.put("client:celeborn.client.shuffle.partition.type", "MAP")
       if (isMemoryHdd) properties.put("client:celeborn.storage.availableTypes", "MEMORY,HDD")
       root.put("properties", properties)
+      root.put("rest", rest)
+      root.put("prometheus", metricsResponse.get("body"))
+      root.put("prometheusStatus", metricsResponse.get("status"))
+      root.put("prometheusContentType", metricsResponse.get("contentType"))
       root.put("statuses", statuses)
       root.put("evictedFileCount", java.lang.Long.valueOf(worker.storageManager.evictedFileCount.get()))
       root.put("evictedLocalFileCount", java.lang.Long.valueOf(worker.storageManager.evictedLocalFileCount.get()))

@@ -118,6 +118,7 @@ async function main() {
     ];
     const scenarios = args.scenarios ? args.scenarios.split(',') : [
       'reduce-none', 'reduce-lz4', 'reduce-zstd', 'reduce-sort-fetch', 'map-credit-fetch',
+      'reduce-memory-hdd', 'rest-metrics',
     ];
     const captures = [];
     for (const scenario of scenarios) {

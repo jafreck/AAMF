@@ -3,7 +3,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { sha256, normalizeTranscriptForDeterminism, extractMasterTemplates, streamHandlerFromFrame } from '../lib.mjs';
+import {
+  sha256, normalizeTranscriptForDeterminism, extractMasterTemplates, streamHandlerFromFrame,
+  canonicalRestBody, selectPrometheusSamples, metricIdentity,
+} from '../lib.mjs';
 
 function parseArgs(argv) {
   const result = {};
@@ -29,6 +32,8 @@ const caseIds = {
   'reduce-zstd': 'worker-reduce-push-commit-fetch-zstd',
   'reduce-sort-fetch': 'worker-reduce-sort-range-fetch',
   'map-credit-fetch': 'worker-map-credit-stream-fetch',
+  'reduce-memory-hdd': 'worker-memory-hdd-tiering',
+  'rest-metrics': 'worker-rest-metrics',
 };
 
 function caseId(scenario) {
@@ -88,6 +93,62 @@ function workerEvents(evidence) {
   }));
 }
 
+function restPortRoles(ports) {
+  const roles = {};
+  for (const role of ['worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate', 'worker-http']) {
+    const values = [ports[role], ports[`${role}-actual`]];
+    roles[role] = [...new Set(values.filter(Number.isInteger))];
+  }
+  return roles;
+}
+
+function canonicalRest(evidence) {
+  const ports = restPortRoles(evidence.ports);
+  return (evidence.rest ?? []).map(item => ({
+    id: item.id,
+    method: item.method,
+    path: item.path,
+    status: item.status,
+    contentType: String(item.contentType ?? '').split(';')[0].trim().toLowerCase(),
+    body: canonicalRestBody(String(item.body ?? ''), { ports, storage: evidence.workerStorage }),
+  }));
+}
+
+const selectedMetricNames = [
+  'metrics_ActiveChunkStreamCount_Value',
+  'metrics_ActiveSlotsCount_Value',
+  'metrics_CommitFilesFailCount_Count',
+  'metrics_EvictedDfsFileCount_Value',
+  'metrics_EvictedFileCount_Value',
+  'metrics_EvictedLocalFileCount_Value',
+  'metrics_FetchLocalChunkFailCount_Count',
+  'metrics_FetchLocalChunkSuccessCount_Count',
+  'metrics_FetchMemoryChunkFailCount_Count',
+  'metrics_FetchMemoryChunkSuccessCount_Count',
+  'metrics_LocalFlushCount_Count',
+  'metrics_LocalFlushSize_Count',
+  'metrics_MemoryFileStorageSize_Value',
+  'metrics_MemoryStorageFileCount_Value',
+  'metrics_OpenStreamFailCount_Count',
+  'metrics_OpenStreamSuccessCount_Count',
+  'metrics_SlotsAllocated_Count',
+  'metrics_WriteDataFailCount_Count',
+  'metrics_WriteDataSuccessCount_Count',
+];
+
+function canonicalMetrics(evidence) {
+  const ports = restPortRoles(evidence.ports);
+  const samples = selectPrometheusSamples(String(evidence.prometheus ?? ''), selectedMetricNames)
+    .filter(sample => typeof sample.value === 'number')
+    .map(sample => ({
+      name: sample.name,
+      labels: canonicalRestBody(sample.labels, { ports, storage: evidence.workerStorage }),
+      value: sample.value,
+    }));
+  samples.sort((left, right) => metricIdentity(left).localeCompare(metricIdentity(right)));
+  return samples;
+}
+
 async function readScenario(capture, stage) {
   const runA = resolve(capture.runA);
   const runB = resolve(capture.runB);
@@ -116,7 +177,18 @@ async function readScenario(capture, stage) {
   if (JSON.stringify(templatesA) !== JSON.stringify(templatesB)) {
     throw new Error(`JVM master response templates are not deterministic for ${scenario}`);
   }
-  for (const field of ['outputLength', 'outputSha256', 'statuses', 'pushResults', 'storage', 'inputRecords']) {
+  const restA = canonicalRest(evidenceA);
+  const restB = canonicalRest(evidenceB);
+  if (JSON.stringify(restA) !== JSON.stringify(restB)) {
+    throw new Error(`JVM REST exchanges are not deterministic for ${scenario}`);
+  }
+  const metricsA = canonicalMetrics(evidenceA);
+  const metricsB = canonicalMetrics(evidenceB);
+  if (JSON.stringify(metricsA) !== JSON.stringify(metricsB)) {
+    throw new Error(`JVM selected metrics are not deterministic for ${scenario}`);
+  }
+  for (const field of ['outputLength', 'outputSha256', 'statuses', 'pushResults', 'storage', 'inputRecords',
+    'evictedFileCount', 'evictedLocalFileCount']) {
     if (JSON.stringify(evidenceA[field]) !== JSON.stringify(evidenceB[field])) {
       throw new Error(`JVM control ${field} is not deterministic for ${scenario}`);
     }
@@ -125,6 +197,19 @@ async function readScenario(capture, stage) {
   const propertiesB = normalizeProperties(evidenceB.properties, evidenceB.ports, evidenceB.workerStorage);
   if (JSON.stringify(propertiesA) !== JSON.stringify(propertiesB)) {
     throw new Error(`Normalized JVM configuration is not deterministic for ${scenario}`);
+  }
+  if (scenario === 'rest-metrics') {
+    return {
+      scenario,
+      id: 'worker-rest-metrics',
+      support: true,
+      caseValue: null,
+      templates: templatesA,
+      handshake: evidenceA.transcript.filter(event => event.endpoint === 'master'),
+      rest: restA,
+      metrics: metricsA,
+      workerEventCount: 0,
+    };
   }
   const id = caseId(scenario);
   const directory = join(stage, 'cases', id);
@@ -209,7 +294,7 @@ async function readScenario(capture, stage) {
     ports: evidenceA.ports,
     config: {
       compressionCodec: evidenceA.compressionCodec,
-      storage: 'local-disk',
+      storage: scenario === 'reduce-memory-hdd' ? 'memory+hdd' : 'local-disk',
       masters: 1,
       workers: 1,
       replication: false,
@@ -226,6 +311,14 @@ async function readScenario(capture, stage) {
       properties: propertiesA,
     },
   };
+  if (scenario === 'reduce-memory-hdd') {
+    caseValue.exchanges = restA;
+    caseValue.metrics = {
+      path: '/metrics/prometheus',
+      status: evidenceA.prometheusStatus,
+      selected: metricsA,
+    };
+  }
   if (evidenceA.creditFetch) caseValue.creditFetch = evidenceA.creditFetch;
   return { scenario, id, caseValue, templates: templatesA, handshake: evidenceA.transcript.filter(event => event.endpoint === 'master'), workerEventCount: transcript.length };
 }
@@ -278,14 +371,17 @@ async function main() {
       const data = await readFile(join(source, relativePath));
       artifacts.push({ path: relativePath, sha256: sha256(data), length: data.length });
     }
-    const first = scenarios[0].caseValue;
+    const transcriptScenarios = scenarios.filter(scenario => !scenario.support);
+    const support = scenarios.find(scenario => scenario.support);
+    if (transcriptScenarios.length === 0) throw new Error('Baseline capture has no transcript scenario');
+    const first = transcriptScenarios[0].caseValue;
     const files = {};
     async function register(name) {
       files[name] = sha256(await readFile(join(stage, ...name.split('/'))));
     }
     await register('templates.json');
     await register('handshake.json');
-    for (const scenario of scenarios) {
+    for (const scenario of transcriptScenarios) {
       const id = scenario.id;
       for (const name of [`cases/${id}/input.json`, `cases/${id}/output.bin`, `cases/${id}/transcript.json`]) await register(name);
       for (const entry of scenario.caseValue.storageFiles) await register(entry.file);
@@ -297,7 +393,24 @@ async function main() {
       stimulus: { invalidMessageType: 127 },
       expect: 'connection closed by the Worker transport decoder',
     };
-    const cases = [listenerCase, ...scenarios.map(scenario => scenario.caseValue)];
+    const restCase = support ? {
+      id: 'worker-rest-endpoints',
+      kind: 'rest',
+      base: 'worker-reduce-push-commit-fetch',
+      exchanges: support.rest,
+    } : null;
+    const metricsCase = support ? {
+      id: 'worker-metrics',
+      kind: 'metrics',
+      base: 'worker-reduce-push-commit-fetch',
+      metrics: { path: '/metrics/prometheus', status: 200, selected: support.metrics },
+    } : null;
+    const cases = [
+      listenerCase,
+      ...transcriptScenarios.map(scenario => scenario.caseValue),
+      ...(restCase ? [restCase] : []),
+      ...(metricsCase ? [metricsCase] : []),
+    ];
     const units = {
       'worker-listener-handoff': { case: 'worker-listener-handoff' },
       'worker-transport': { case: 'worker-listener-handoff' },
@@ -307,7 +420,7 @@ async function main() {
       'worker-fetch': { case: 'worker-reduce-push-commit-fetch', events: 17 },
       'worker-storage': { case: 'worker-reduce-push-commit-fetch', events: 17, storage: true },
     };
-    for (const scenario of scenarios) {
+    for (const scenario of transcriptScenarios) {
       if (scenario.id === 'worker-reduce-push-commit-fetch') continue;
       const eventCount = scenario.workerEventCount;
       if (scenario.scenario === 'reduce-lz4') units['worker-compression-lz4'] = { case: scenario.id, events: eventCount };
@@ -317,9 +430,61 @@ async function main() {
         units['worker-credit-fetch'] = { case: scenario.id, events: eventCount };
         units['worker-map-partition'] = { case: scenario.id, events: eventCount };
       }
+      if (scenario.scenario === 'reduce-memory-hdd') {
+        units['worker-memory-hdd-tiering'] = { case: scenario.id, events: eventCount };
+        units['worker-tiering'] = { case: scenario.id, events: eventCount };
+      }
     }
+    if (restCase) units['worker-rest'] = { case: restCase.id };
+    if (metricsCase) units['worker-metrics'] = { case: metricsCase.id };
+    const coverage = [
+      ...(restCase ? [{ category: 'rest', implemented: true, cases: [restCase.id], units: ['worker-rest'] }] : []),
+      ...(metricsCase ? [{ category: 'metrics', implemented: true, cases: [metricsCase.id], units: ['worker-metrics'] }] : []),
+      ...(units['worker-tiering'] ? [{
+        category: 'rollover-tiering',
+        implemented: true,
+        cases: [units['worker-memory-hdd-tiering'].case],
+        units: ['worker-tiering', 'worker-memory-hdd-tiering'],
+      }] : []),
+      {
+        category: 'replication',
+        implemented: false,
+        unit: 'worker-replication',
+        reason: 'multi-worker topology, dual transcript capture and per-worker inherited fd subsets are not implemented',
+      },
+      {
+        category: 'crash-recovery',
+        implemented: false,
+        unit: 'worker-crash-recovery',
+        reason: 'multi-phase kill/restart on the same storage and power-loss failpoint durability evidence are not implemented',
+      },
+      {
+        category: 'drain',
+        implemented: false,
+        unit: 'worker-drain',
+        reason: 'no captured drain barrier with final storage and status evidence is implemented',
+      },
+      {
+        category: 'ha',
+        implemented: false,
+        unit: 'worker-ha',
+        reason: 'multi-master leader failover, re-registration and per-master response templates are not implemented',
+      },
+      {
+        category: 'tls-sasl',
+        implemented: false,
+        unit: 'worker-tls-sasl',
+        reason: 'no semantic decoded-record driver with deterministic certificate/config fixtures is implemented',
+      },
+      {
+        category: 'remote-storage',
+        implemented: false,
+        unit: 'worker-remote-storage',
+        reason: 'no deterministic offline S3/OSS/HDFS backend on additional loopback listeners is implemented',
+      },
+    ];
     const manifest = {
-      version: 1,
+      version: 2,
       kind: 'celeborn-worker-jvm-control',
       provenance: {
         kind: 'jvm-control',
@@ -345,6 +510,7 @@ async function main() {
       gate: { listeners: ['worker-rpc', 'worker-push', 'worker-fetch', 'worker-replicate'] },
       cases,
       units,
+      coverage,
     };
     const evidenceMeta = JSON.parse(await readFile(join(resolve(captures[0].runA), 'evidence.json'), 'utf8'));
     manifest.reference.jvm = {
