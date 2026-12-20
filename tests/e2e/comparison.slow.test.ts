@@ -64,13 +64,13 @@ function exercise(cli: string, scenario: typeof corpus[number]) {
   }
 }
 
-it.each(corpus)('CLI: $name', scenario => {
+it.concurrent.each(corpus)('CLI: $name', scenario => {
   // Compare semantics, not volatile paths, release numbers or presentation.
   const [actual, expected] = executables.map(cli => exercise(cli, scenario));
   if (reference) expect(actual).toEqual(expected);
 }, 35_000);
 
-it.each(Object.entries(options))('advertises %s controls', (command, flags) => {
+it.concurrent.each(Object.entries(options))('advertises %s controls', (command, flags) => {
   for (const cli of executables) {
     const text = execFileSync(process.execPath, [cli, command, '--help'], { encoding: 'utf8', timeout: 10_000 });
     expect(text).toContain(`aamf ${command}`);

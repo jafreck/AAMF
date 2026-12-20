@@ -1,5 +1,9 @@
+import { mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
+process.env.NODE_COMPILE_CACHE ??= resolve('.cache/node-compile-cache');
+mkdirSync(process.env.NODE_COMPILE_CACHE, { recursive: true });
 const minimum = { lines: 90, branches: 76, functions: 90, statements: 89 };
 const slow = ['tests/**/*.slow.test.ts'];
 
