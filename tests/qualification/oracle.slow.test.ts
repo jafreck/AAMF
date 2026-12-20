@@ -1,10 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
+import { fixture } from '../helpers/verification.ts';
 import { binary, implementation, mutation, unitTest } from './fixture.ts';
 import { checkExport } from './oracle.ts';
+import { disposable } from '../../src/verification/sandbox.ts';
 
 function checkout() {
   const cwd = mkdtempSync(resolve('.quality-'));
@@ -205,4 +207,127 @@ it('replays the sorting and credit-stream cases from the frozen JVM baseline', a
     CELEBORN_FIXTURE_MUTATION: '1',
   });
   expect(creditMutation.status).toBe(1);
+});
+
+async function captureCelebornShapeFixture() {
+  const root = await mkdtemp(resolve('.celeborn-shape-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const baseline = join(root, 'baseline');
+  const target = join(root, 'target');
+  await mkdir(join(target, 'target', 'debug'), { recursive: true });
+  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
+  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
+  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', join(celeborn, 'oracle', 'baseline.tar'), '--baseline', baseline]);
+  expect(captured.status, captured.stderr).toBe(0);
+  return { root, baseline, target, listenerHost: join(celeborn, 'oracle', 'test', 'listener-host.mjs') };
+}
+
+type CelebornShapeFixture = Awaited<ReturnType<typeof captureCelebornShapeFixture>>;
+
+function replayShapeFixture(context: CelebornShapeFixture, caseId: string, mutation = '') {
+  return celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', caseId,
+    '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline,
+    CELEBORN_FIXTURE_CASE: caseId,
+    ...(mutation ? { CELEBORN_FIXTURE_MUTATION: mutation } : {}),
+  });
+}
+
+it('replays Worker REST exchanges and rejects a one-byte response mutation', async () => {
+  const context = await captureCelebornShapeFixture();
+  const clean = replayShapeFixture(context, 'worker-rest-endpoints');
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('5 HTTP exchanges matched');
+  const mutated = replayShapeFixture(context, 'worker-rest-endpoints', 'http');
+  expect(mutated.status).toBe(1);
+  expect(mutated.stderr).toContain('HTTP GET /ping body differs from the JVM control');
+  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-rest',
+    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+  });
+  expect(unit.status, unit.stderr).toBe(0);
+  expect(unit.stdout).toContain('5 HTTP exchanges matched');
+});
+
+it('replays selected Worker metrics and rejects a one-byte metric value mutation', async () => {
+  const context = await captureCelebornShapeFixture();
+  const clean = replayShapeFixture(context, 'worker-metrics');
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('19 metric samples matched');
+  const mutated = replayShapeFixture(context, 'worker-metrics', 'metrics');
+  expect(mutated.status).toBe(1);
+  expect(mutated.stderr).toContain('expected 3');
+  const unit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-metrics',
+    '--package', 'worker', '--unit-path', 'crates/worker', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-metrics',
+  });
+  expect(unit.status, unit.stderr).toBe(0);
+  expect(unit.stdout).toContain('19 metric samples matched');
+});
+
+it('replays memory-HDD eviction evidence and rejects HTTP and metric mutations', async () => {
+  const context = await captureCelebornShapeFixture();
+  const clean = replayShapeFixture(context, 'worker-memory-hdd-tiering');
+  expect(clean.status, clean.stderr).toBe(0);
+  expect(clean.stdout).toContain('5 HTTP exchanges matched');
+  expect(clean.stdout).toContain('19 metric samples matched');
+  expect(replayShapeFixture(context, 'worker-memory-hdd-tiering', 'http').status).toBe(1);
+  expect(replayShapeFixture(context, 'worker-memory-hdd-tiering', 'metrics').status).toBe(1);
+});
+
+it('fails closed for missing shape fixtures and explicitly unimplemented categories', async () => {
+  const context = await captureCelebornShapeFixture();
+  const missing = celebornCommand([context.listenerHost, celebornOracle, 'differential', '--case', 'worker-rest-endpoints',
+    '--target', join(context.root, 'missing'), '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+  });
+  expect(missing.status).toBe(2);
+  const unknown = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit',
+    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+  });
+  expect(unknown.status).toBe(2);
+  expect(unknown.stderr).toContain('Unknown oracle unit');
+  const unimplementedUnit = celebornCommand([context.listenerHost, celebornOracle, 'unit', '--unit', 'worker-replication',
+    '--package', 'x', '--unit-path', 'x', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+  });
+  expect(unimplementedUnit.status).toBe(2);
+  expect(unimplementedUnit.stderr).toContain('explicitly unimplemented');
+  const unimplementedCase = celebornCommand([context.listenerHost, celebornOracle, 'differential',
+    '--case', 'worker-replication', '--target', context.target, '--baseline', context.baseline], {
+    CELEBORN_FIXTURE_BASELINE: context.baseline, CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+  });
+  expect(unimplementedCase.status).toBe(2);
+  expect(unimplementedCase.stderr).toContain('explicitly unimplemented');
+});
+
+it('replays the REST case under confined offline verification with inherited loopback listeners', async () => {
+  const { spec, put, env } = await fixture();
+  const assets = join(celeborn, 'oracle');
+  spec.verification.offlineVerify = true;
+  spec.oracle = {
+    captureCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" capture --bundle "$AAMF_ORACLE_ASSETS/baseline.tar" --baseline "$AAMF_ORACLE_DIR"',
+    verifyCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" differential --case worker-rest-endpoints --target "$AAMF_TARGET_PATH" --baseline "$AAMF_ORACLE_DIR"',
+    assetsPath: assets,
+    loopbackListeners: [
+      { name: 'master-rpc', host: '127.0.0.1' },
+      { name: 'worker-rpc', host: '127.0.0.1' },
+      { name: 'worker-push', host: '127.0.0.1' },
+      { name: 'worker-fetch', host: '127.0.0.1' },
+      { name: 'worker-replicate', host: '127.0.0.1' },
+      { name: 'worker-http', host: '127.0.0.1' },
+    ],
+  };
+  await put('target/debug/celeborn-worker', await readFile(join(assets, 'test', 'fixture-worker.py'), 'utf8'));
+  await chmod(join(env.cwd, 'target', 'debug', 'celeborn-worker'), 0o755);
+  await disposable(spec, { cwd: env.cwd, sourceRoot: env.sourceRoot, signal: env.signal }, async job => {
+    await job.run(spec.oracle!.captureCommand, {}, { oracle: true, capture: true });
+    const result = await job.run(spec.oracle!.verifyCommand, {
+      CELEBORN_FIXTURE_BASELINE: job.oracle,
+      CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
+    }, { oracle: true });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain('5 HTTP exchanges matched');
+  });
 });
