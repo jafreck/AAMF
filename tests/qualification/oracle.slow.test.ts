@@ -160,7 +160,7 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
 });
 
 
-it('replays the compression, sorting and credit-stream cases from the frozen JVM baseline', async () => {
+it('replays the compression cases from the frozen JVM baseline', async () => {
   const root = await mkdtemp(resolve('.celeborn-cases-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
@@ -171,8 +171,27 @@ it('replays the compression, sorting and credit-stream cases from the frozen JVM
   const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
   const captured = celebornCommand([celebornOracle, 'capture', '--bundle', join(celeborn, 'oracle', 'baseline.tar'), '--baseline', baseline]);
   expect(captured.status, captured.stderr).toBe(0);
-  for (const caseId of ['worker-reduce-push-commit-fetch-lz4', 'worker-reduce-push-commit-fetch-zstd',
-    'worker-reduce-sort-range-fetch', 'worker-map-credit-stream-fetch']) {
+  for (const caseId of ['worker-reduce-push-commit-fetch-lz4', 'worker-reduce-push-commit-fetch-zstd']) {
+    const added = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', caseId,
+      '--target', target, '--baseline', baseline], {
+      CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: caseId,
+    });
+    expect(added.status, added.stderr).toBe(0);
+  }
+});
+
+it('replays the sorting and credit-stream cases from the frozen JVM baseline', async () => {
+  const root = await mkdtemp(resolve('.celeborn-cases-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const baseline = join(root, 'baseline');
+  const target = join(root, 'target');
+  await mkdir(join(target, 'target', 'debug'), { recursive: true });
+  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
+  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
+  const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
+  const captured = celebornCommand([celebornOracle, 'capture', '--bundle', join(celeborn, 'oracle', 'baseline.tar'), '--baseline', baseline]);
+  expect(captured.status, captured.stderr).toBe(0);
+  for (const caseId of ['worker-reduce-sort-range-fetch', 'worker-map-credit-stream-fetch']) {
     const added = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', caseId,
       '--target', target, '--baseline', baseline], {
       CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: caseId,
