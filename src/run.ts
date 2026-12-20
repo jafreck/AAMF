@@ -179,8 +179,10 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         await releaseSource(source);
       }
     } catch (error) {
-      if (runIdentity(db)?.owner === writer.session) {
-        finish(writer, signal.aborted ? 'cancelled' : reachedLimit(writer) ? 'blocked' : 'failed', String(error));
+      const current = runIdentity(db);
+      if (current?.owner === writer.session) {
+        finish({ ...writer, generation: current.generation },
+          signal.aborted ? 'cancelled' : reachedLimit(writer) ? 'blocked' : 'failed', String(error));
       }
       throw error;
     }
