@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { access, mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import { constants, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -73,6 +73,28 @@ async function main() {
       console.log('Building pinned Celeborn Worker test classpath with Maven...');
       run('mvn', ['-q', '-DskipTests', '-pl', 'worker', '-am', 'package'], { cwd: source, stdio: 'inherit' });
     }
+    const fixturesDir = join(work, 'fixtures', 'tls');
+    await mkdir(fixturesDir, { recursive: true });
+    const sourceSsl = join(source, 'common', 'src', 'test', 'resources', 'ssl');
+    for (const name of ['server.jks', 'server_another.jks', 'truststore.jks', 'truststore-without-ca.jks']) {
+      await copyFile(join(sourceSsl, name), join(fixturesDir, name));
+    }
+    for (const [alias, name] of [['cacert', 'ca.pem'], ['cacertanother', 'ca-another.pem'],
+      ['servercert', 'server.pem'], ['servercert', 'server-another.pem']]) {
+      const store = alias === 'cacert' || alias === 'cacertanother' ? 'truststore.jks'
+        : alias === 'servercert' && name === 'server-another.pem' ? 'server_another.jks' : 'server.jks';
+      const exported = run('keytool', ['-exportcert', '-rfc', '-alias', alias,
+        '-keystore', join(fixturesDir, store), '-storepass', 'password']);
+      await writeFile(join(fixturesDir, name), exported.stdout);
+    }
+    for (const [store, keyName] of [['server.jks', 'server.key.pem'],
+      ['server_another.jks', 'server-another.key.pem']]) {
+      const p12 = run('openssl', ['pkcs12', '-legacy', '-in', join(fixturesDir, store), '-nocerts', '-nodes',
+        '-passin', 'pass:password']).stdout;
+      const key = spawnSync('openssl', ['pkey'], { encoding: 'utf8', input: p12 });
+      if (key.status !== 0) throw new Error(`openssl pkey failed: ${key.stderr}`);
+      await writeFile(join(fixturesDir, keyName), key.stdout);
+    }
     const scalaRoot = join(homedir(), '.m2', 'repository', 'org', 'scala-lang');
     const scalaVersion = '2.12.18';
     const scalaCompiler = join(scalaRoot, 'scala-compiler', scalaVersion, `scala-compiler-${scalaVersion}.jar`);
@@ -134,7 +156,7 @@ async function main() {
         console.log(`Running JVM control scenario ${scenario} run ${label} (master port ${masterPort})...`);
         const logs = spawnSync('java', [...jvmFlags, '-cp', runtimeClasspath,
           'org.apache.celeborn.oracle.CelebornControl', out, storage, String(masterPort), scenario,
-          join(here, '..', 'fixtures', 'tls')], {
+          fixturesDir], {
           cwd: source, encoding: 'utf8', env: { ...process.env, CELEBORN_LOCAL_HOSTNAME: '127.0.0.1' },
           stdio: 'pipe', timeout: 900000,
         });
@@ -148,7 +170,8 @@ async function main() {
     const capturesFile = join(work, 'captures.json');
     await writeFile(capturesFile, JSON.stringify(captures));
     run(process.execPath, [join(here, 'build-baseline.mjs'),
-      '--captures', capturesFile, '--source', source, '--bundle', bundle], { stdio: 'inherit' });
+      '--captures', capturesFile, '--source', source, '--bundle', bundle,
+      '--fixtures', fixturesDir], { stdio: 'inherit' });
     console.log(`JVM control baseline rebuilt at ${bundle}`);
   } finally {
     await rm(work, { recursive: true, force: true });

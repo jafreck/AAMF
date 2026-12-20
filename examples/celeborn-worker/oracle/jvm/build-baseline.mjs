@@ -882,7 +882,7 @@ async function main() {
     : [{ runA: resolve(requireOption(args, 'run-a')), runB: resolve(requireOption(args, 'run-b')) }];
   const stage = await mkdtemp(join(tmpdir(), 'celeborn-baseline-'));
   try {
-    const fixturesSource = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'tls');
+    const fixturesSource = resolve(requireOption(args, 'fixtures'));
     const fixtureNames = (await readdir(fixturesSource)).sort();
     await mkdir(join(stage, 'fixtures', 'tls'), { recursive: true });
     for (const fixtureName of fixtureNames) {
