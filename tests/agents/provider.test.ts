@@ -138,6 +138,41 @@ it('grants parent directories for file paths and does not grant redundant descen
   ]);
 });
 
+it('gives agents read-only access to Lore snippet retrieval', async () => {
+  spec.agents.runtime = 'claude-code';
+  const directory = join(env.sourceRoot, 'index');
+  mkdirSync(directory);
+  const retrieval = { command: process.execPath, args: ['lore-cli.js', 'mcp', '--db', 'lore.db'], readable: [directory] };
+  const commands = scriptCommands(async () => ({
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+  }));
+  await createDispatch(spec, [])(work, { ...env, retrieval }, accounting);
+  const [{ args = [], readableRoots = [] }] = commands.mock.calls.at(-1)!;
+  expect(readableRoots).toContain(directory);
+  expect(JSON.parse(args[args.indexOf('--mcp-config') + 1]!)).toEqual({
+    lore: { command: retrieval.command, args: retrieval.args },
+  });
+  expect(args[args.indexOf('--allowedTools') + 1]).toContain('mcp__lore__lore_snippet');
+});
+
+it('allows the Lore retrieval server in Copilot invocations', async () => {
+  const retrieval = { command: process.execPath, args: ['lore-cli.js', 'mcp'], readable: [env.sourceRoot] };
+  const commands = scriptCommands(async () => ({
+    stdout: [
+      JSON.stringify({ type: 'assistant.message', data: { content: JSON.stringify({
+        status: 'pass', summary: 'done', outputFiles: [],
+      }) } }),
+      JSON.stringify({ type: 'result', exitCode: 0 }),
+    ].join('\n'),
+  }));
+  await createDispatch(spec, [])(work, { ...env, retrieval }, accounting);
+  const [{ args = [] }] = commands.mock.calls[0];
+  expect(args).toContain('--allow-tool=lore');
+  expect(JSON.parse(args[args.indexOf('--additional-mcp-config') + 1]!)).toEqual({
+    mcpServers: { lore: { command: retrieval.command, args: retrieval.args } },
+  });
+});
+
 it('reuses one prompt assembler across assignments and schema retries in a runtime', async () => {
   spec.agents.runtime = 'claude-code';
   const assemble = vi.spyOn(PromptAssembler.prototype, 'assemble');

@@ -1,6 +1,7 @@
 import type { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { agentJob, ownsAgentJob, ResponseCorrection, type AgentJobFor, type Assignment, type Brief, type CheckedDispatch, type Issue,
   type Result, type Revision, type Role, type Source, type StageInput } from '../contracts.ts';
+import { sourceRetrieval } from '../knowledge/index.ts';
 import { validateJobDispatch } from '../policy/agent-jobs.ts';
 import { resolveContextScope, type AgentContextCapability } from '../policy/context.ts';
 import { immutable, type Spec } from '../spec.ts';
@@ -86,7 +87,7 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
     validateApiRequest(output);
   }
 
-  const environment = { cwd, sourceRoot: s.source.root, signal, validateResponse };
+  const environment = { cwd, sourceRoot: s.source.root, signal, validateResponse, retrieval: sourceRetrieval(s.source) };
   const response = await s.pool.run(request.brief.priority ?? 0, () => s.dispatch(assignment, environment, receipt.accounting), signal);
   signal.throwIfAborted();
   validateApiRequest(response);
