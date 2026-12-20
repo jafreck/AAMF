@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "projectName": "celeborn-worker-rs",
   "source": {
     "path": "./source",
@@ -65,7 +65,6 @@
   "target": {
     "outputPath": "./target",
     "language": "rust",
-    "framework": "tokio",
     "commands": {
       "build": "cargo build --workspace --all-targets --all-features --locked",
       "test": "cargo +nightly test --workspace --all-features --locked -- -Z unstable-options --format json",
@@ -82,14 +81,18 @@
     "Use a Cargo workspace with a package per migration unit. Keep Cargo.lock committed and preserve the operator's offline oracle, fixtures and policy checks. Route replay through the same codecs and state handlers as the live Worker; do not create an adapter that can answer independently of production code.",
     "Match JVM wire bytes, statuses, ordering and side effects; use actual JVM traces, not just protobuf declarations. Normalize only explicitly nondeterministic fields such as addresses, process IDs and timestamps. Bound all queues, buffers, file handles and connections, and reject malformed input without panicking.",
     "If the safe-Rust policy or a required gate cannot be met, stop and report the blocker. Offline certification does not replace independent Linux live interoperability, crash/durability, storage, rollover, performance and soak qualification before release.",
-    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence.",
-    "Design a Rust-native Worker rather than translating the JVM implementation's structure. JVM-specific mechanisms such as GC or off-heap memory management, object or byte-buffer pools, thread-pool layout, and allocation or synchronization patterns that exist only to avoid JVM costs are not target requirements. Keep such a mechanism only when its observable effects are required by the external contract or a configured measurable requirement; otherwise choose the simplest safe-Rust design and re-derive optimization choices against Rust's cost model. In the proposal architecture and affected unit contracts, identify consequential source-structure departures and the Rust mechanisms replacing them."
+    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence."
+  ],
+  "requirements": [
+    { "id": "rust-native-architecture", "description": "The Worker's externally observable contract, durability, safety, resource bounds and measured performance targets are the migration requirements. Design a Rust-native Worker rather than translating the JVM implementation's structure: internal JVM mechanisms are not requirements unless they are necessary to satisfy those properties. Keep a JVM-specific mechanism such as GC or off-heap memory management, object or byte-buffer pools, thread-pool layout, or allocation or synchronization patterns that exist only to avoid JVM costs only when its observable effects are required by the external contract or a configured measurable requirement; otherwise choose the simplest safe-Rust design and re-derive optimization choices against Rust's cost model. In the proposal architecture and affected unit contracts, identify consequential source-structure departures and the Rust mechanisms replacing them." },
+    { "id": "safe-rust", "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings." },
+    { "id": "durability", "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data." },
+    { "id": "performance", "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement." },
+    { "id": "settings-validation", "description": "Reject unknown or unsupported Worker settings at startup." }
   ],
   "policy": {
-    "style": "native-rewrite",
     "ffi": "forbid",
     "apiCompatibility": "contract-defined",
-    "charter": "The Worker's externally observable contract, durability, safety, resource bounds and measured performance targets are the migration requirements. Internal JVM implementation mechanisms are not requirements unless they are necessary to satisfy those properties.",
     "sourcePolicyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" source-policy",
     "prohibitedDependencies": [
       "jni",
@@ -113,12 +116,6 @@
       "openssl",
       "openssl-sys",
       "native-tls"
-    ],
-    "nonFunctionalRequirements": [
-      "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings.",
-      "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data.",
-      "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement.",
-      "Reject unknown or unsupported Worker settings at startup."
     ]
   },
   "verification": {
