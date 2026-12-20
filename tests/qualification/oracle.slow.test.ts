@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { fixture } from '../helpers/verification.ts';
@@ -56,15 +56,49 @@ function celebornCommand(args: string[], env: NodeJS.ProcessEnv = {}, input?: st
   });
 }
 
+async function writeCargoWorkspace(target: string) {
+  await mkdir(join(target, 'crates', 'worker', 'src'), { recursive: true });
+  await writeFile(join(target, 'Cargo.toml'), '[workspace]\nmembers = ["crates/worker"]\nresolver = "2"\n');
+  await writeFile(join(target, 'Cargo.lock'),
+    'version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n');
+  await writeFile(join(target, 'crates', 'worker', 'Cargo.toml'),
+    '[package]\nname = "worker"\nversion = "0.1.0"\nedition = "2021"\n');
+}
+
+it('mutates a Rust binary entrypoint and reports a missing entrypoint as a setup failure', async () => {
+  const root = await mkdtemp(resolve('.celeborn-mutate-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  await writeCargoWorkspace(root);
+  const entrypoint = join(root, 'crates', 'worker', 'src', 'main.rs');
+  await writeFile(entrypoint, '#![deny(warnings)]\n\nfn main() {\n    println!("serving");\n}\n');
+  const mutated = celebornCommand([join(celeborn, 'oracle', 'mutate.mjs')], { AAMF_TARGET_PATH: root });
+  expect(mutated.status, mutated.stderr).toBe(0);
+  expect(mutated.stdout).toContain('Mutated 1 Rust binary entrypoint');
+  const source = await readFile(entrypoint, 'utf8');
+  expect(source).toContain('#![allow(unreachable_code)]');
+  expect(source.indexOf('std::process::exit(0);')).toBeGreaterThan(-1);
+  expect(source.indexOf('std::process::exit(0);')).toBeLessThan(source.indexOf('println!("serving")'));
+
+  const empty = await mkdtemp(resolve('.celeborn-mutate-'));
+  onTestFinished(() => rm(empty, { recursive: true, force: true }));
+  await writeFile(join(empty, 'Cargo.toml'), '[package]\nname = "worker"\nversion = "0.1.0"\nedition = "2021"\n');
+  const failed = celebornCommand([join(celeborn, 'oracle', 'mutate.mjs')], { AAMF_TARGET_PATH: empty });
+  expect(failed.status).toBe(2);
+  expect(failed.stderr).toContain('no Rust binary entrypoint');
+});
+
 oracleIt('replays the frozen Celeborn JVM control, rejects a mutated response, and refuses unknown units', async () => {
   const root = await mkdtemp(resolve('.celeborn-oracle-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
   const target = join(root, 'target');
-  await mkdir(join(target, 'target', 'debug'), { recursive: true });
-  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
-  await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
+  await writeCargoWorkspace(target);
+  const cargoTarget = join(root, 'cargo-target');
+  await mkdir(join(cargoTarget, 'debug'), { recursive: true });
+  await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(cargoTarget, 'debug', 'celeborn-worker'));
+  await chmod(join(cargoTarget, 'debug', 'celeborn-worker'), 0o755);
   const listenerHost = join(celeborn, 'oracle', 'test', 'listener-host.mjs');
+  const cargoEnv = { CARGO_TARGET_DIR: cargoTarget };
 
   const captured = celebornCommand([celebornOracle, 'capture', '--bundle', join(celeborn, 'oracle', 'baseline.tar'), '--baseline', baseline]);
   expect(captured.status, captured.stderr).toBe(0);
@@ -72,24 +106,39 @@ oracleIt('replays the frozen Celeborn JVM control, rejects a mutated response, a
   const fixtureCase = 'worker-reduce-push-commit-fetch';
   const clean = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', fixtureCase,
     '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
+    ...cargoEnv, CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
   });
   expect(clean.status, clean.stderr).toBe(0);
   expect(clean.stdout).toContain(fixtureCase);
   expect(clean.stdout).toContain('17 transcript events matched');
+  expect(clean.stdout).not.toContain('AAMF_ORACLE_FINDINGS_V1');
 
   const mutated = celebornCommand([listenerHost, celebornOracle, 'differential', '--case', fixtureCase,
     '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase, CELEBORN_FIXTURE_MUTATION: '1',
+    ...cargoEnv, CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase, CELEBORN_FIXTURE_MUTATION: '1',
   });
   expect(mutated.status).toBe(1);
   expect(mutated.stderr).toContain('response mismatch at event 15');
-
+  const markers = mutated.stdout.split('\n').filter(line => line.startsWith('AAMF_ORACLE_FINDINGS_V1 '));
+  expect(markers).toHaveLength(1);
+  const { findings } = JSON.parse(markers[0].slice('AAMF_ORACLE_FINDINGS_V1 '.length));
+  expect(findings).toHaveLength(1);
+  const [finding] = findings;
+  expect(finding.id).toBe('oracle-mismatch.worker-reduce-push-commit-fetch.transcript');
+  expect(finding.severity).toBe('major');
+  expect(finding.category).toBe('behavior');
+  expect(finding.message).toContain('response mismatch at event 15');
+  expect(finding.repairPaths).toEqual(['Cargo.toml', 'Cargo.lock', 'crates/worker', 'crates/worker/Cargo.toml']);
+  for (const repairPath of finding.repairPaths) {
+    expect(repairPath).not.toBe('.');
+    expect(existsSync(join(target, repairPath))).toBe(true);
+  }
 
   const missing = celebornCommand([listenerHost, celebornOracle, 'differential', '--target', join(root, 'missing'), '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline,
+    CELEBORN_FIXTURE_BASELINE: baseline, CARGO_TARGET_DIR: join(root, 'missing-target'),
   });
   expect(missing.status).toBe(2);
+  expect(missing.stdout).not.toContain('AAMF_ORACLE_FINDINGS_V1');
 
   const unknown = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'not-a-defined-unit', '--package', 'x',
     '--unit-path', 'x', '--target', target, '--baseline', baseline], {
@@ -100,7 +149,7 @@ oracleIt('replays the frozen Celeborn JVM control, rejects a mutated response, a
 
   const unit = celebornCommand([listenerHost, celebornOracle, 'unit', '--unit', 'worker-push', '--package', 'worker-push',
     '--unit-path', 'crates/worker-push', '--target', target, '--baseline', baseline], {
-    CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
+    ...cargoEnv, CELEBORN_FIXTURE_BASELINE: baseline, CELEBORN_FIXTURE_CASE: fixtureCase,
   });
   expect(unit.status, unit.stderr).toBe(0);
   expect(unit.stdout).toContain('10 transcript events matched');
@@ -111,6 +160,7 @@ oracleIt('replays the compression cases from the frozen JVM baseline', async () 
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
   const target = join(root, 'target');
+  await writeCargoWorkspace(target);
   await mkdir(join(target, 'target', 'debug'), { recursive: true });
   await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
   await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
@@ -131,6 +181,7 @@ oracleIt('replays the sorting and credit-stream cases from the frozen JVM baseli
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
   const target = join(root, 'target');
+  await writeCargoWorkspace(target);
   await mkdir(join(target, 'target', 'debug'), { recursive: true });
   await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
   await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);
@@ -158,6 +209,7 @@ async function captureCelebornShapeFixture() {
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const baseline = join(root, 'baseline');
   const target = join(root, 'target');
+  await writeCargoWorkspace(target);
   await mkdir(join(target, 'target', 'debug'), { recursive: true });
   await copyFile(join(celeborn, 'oracle', 'test', 'fixture-worker.py'), join(target, 'target', 'debug', 'celeborn-worker'));
   await chmod(join(target, 'target', 'debug', 'celeborn-worker'), 0o755);

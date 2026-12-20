@@ -8,7 +8,6 @@ import * as knowledge from '../../src/knowledge/index.ts';
 import { jobContext } from '../../src/policy/context.ts';
 import { accepted, required } from '../../src/state/identity.ts';
 import * as roundsState from '../../src/state/rounds.ts';
-import { READ_REVIEWS } from '../../src/state/sql.generated.ts';
 
 it('bounds large parity shards without losing a deletion, splitting a patch, or repeating completed discovery', async () => {
   const f = await fixture();
@@ -222,12 +221,25 @@ it('retains admitted red-baseline progress without granting oracle after a later
     WHERE attempt=? AND kind='review' AND shard='workspace' AND status='satisfied'`).get(verified.attempt)?.n).toBe(2);
 });
 
-it.each([true, false])('does not infer grants from diagnostics or spend a nonexistent repair round (opaque=%s)', async opaque => {
-  const f = await fixture(opaque ? 3 : 1);
+it('does not spend a nonexistent repair round when explicit findings reach the round limit', async () => {
+  const f = await fixture(1);
   f.options.workspace = true;
-  f.options.opaque = opaque;
-  await expect(f.run('oracle')).rejects.toThrow(opaque ? /authorized repair paths/ : /limit of 1/);
+  await expect(f.run('oracle')).rejects.toThrow(/limit of 1/);
   expect(f.logs.some(line => line.startsWith('workspace:'))).toBe(false);
+});
+
+it('authorizes an opaque workspace failure within the frozen workspace scope', async () => {
+  const f = await fixture(3);
+  f.options.workspace = true;
+  f.options.opaque = true;
+  const scopes: (readonly string[])[] = [];
+  f.hooks.resolver = async (assignment, env) => {
+    scopes.push(assignment.scope);
+    for (const file of ['a', 'b']) await writeFile(join(env.cwd, file), 'repaired');
+    return result.parse({ status: 'pass', summary: 'repaired opaque failure', outputFiles: ['a', 'b'] });
+  };
+  expect((await f.run('oracle')).name).toBe('oracle');
+  expect(scopes).toEqual([['.']]);
 });
 
 it('rejects combined-only failures without blaming either individual package', async () => {
@@ -249,22 +261,16 @@ it('does not let a passing oracle or broad review certify undeclared binary chan
   expect(accepted(db, 'verified')).toBeUndefined();
 });
 
-it('requires every shard and certifies an unchanged final tree without a new commit', async () => {
+it('requires every shard and rejects finalization without the planned artifacts', async () => {
   const f = await fixture();
   f.options.failShard = f.options.noEdit = true;
   await expect(f.run('verified')).rejects.toThrow(/coverage/);
   f.options.failShard = false;
   const verified = await f.run('verified', 'resume');
-  const reviewed = f.logs.filter(line => line.startsWith('verdict:'));
-  const final = await f.run('final', 'resume');
-  expect(final.name).toBe('final');
-  expect(final.commit).toBe(verified.commit);
-  expect(f.logs.filter(line => line.startsWith('verdict:'))).toEqual(reviewed);
+  await expect(f.run('final', 'resume')).rejects.toThrow(/Finalization is missing planned files: README\.md, app\.test\.js/);
   using db = f.db();
-  const round = db.prepare("SELECT id FROM convergence_rounds WHERE boundary='final'").get()?.id;
-  expect(db.prepare(READ_REVIEWS).all()).toContainEqual({ round, shard: 'unit:lib', findings: 0, blockers: 0 });
-  expect(db.prepare("SELECT count(*) n FROM gates WHERE name='shard-audit'").get()?.n).toBe(2);
-  expect(db.prepare(`SELECT count(*) n FROM audit_proofs WHERE reused IS NOT NULL`).get()?.n).toBeGreaterThan(0);
+  expect(required(db)).toEqual(verified);
+  expect(accepted(db, 'final')).toBeUndefined();
 });
 
 it('does not settle cited witnesses on a failed shard with only advisory findings', async () => {
@@ -304,13 +310,13 @@ it('separates configured test inputs from documentation evidence on the accepted
       expect(instructions.workspaceChecks).toBeUndefined();
     } else {
       expect(a.scope).toEqual(['README.md']);
-      expect(instructions.tests).toEqual(['app.test.js']);
+      expect(instructions.tests).toEqual(['app.test.js', 'unused.test.js']);
       expect(instructions.workspaceChecks).toEqual([{ name: 'checks', waiver: null }]);
       expect(a.instructions).not.toContain('cases.json');
       expect(a.instructions).not.toContain('diagnostic only');
     }
-    await writeFile(join(env.cwd, a.scope[0]), a.role);
-    return result.parse({ status: 'pass', summary: 'done', outputFiles: [a.scope[0]] });
+    for (const file of a.scope) await writeFile(join(env.cwd, file), a.role);
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: a.scope });
   };
   await f.run('final', 'resume');
   expect(roles).toEqual(['e2e-tester', 'doc-writer']);
@@ -390,4 +396,70 @@ it('rejects a resolver replacing the independently reproduced test and leaves ve
   expect(required(db).name).toBe('verified');
   expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind='reproduction' AND ended IS NOT NULL").get()?.n).toBe(1);
   expect(accepted(db, 'final')).toBeUndefined();
+});
+
+it('admits a repair that exposes a later gate and repairs the newly exposed failure next', async () => {
+  const f = await fixture(4);
+  f.options.workspace = true;
+  f.hooks.workspace = async subject => {
+    const body = readFileSync(join(subject.cwd, 'src/index.js'), 'utf8');
+    const build = body.startsWith('resolver:')
+      ? { name: 'build', passed: true, diagnostics: '', durationMs: 1 }
+      : { name: 'build', passed: false, exitCode: 1, diagnostics: 'build failed', durationMs: 1, findings: [finding('src')] };
+    if (!build.passed) return [build];
+    if (body !== 'resolver:tests') {
+      return [build, { name: 'tests', passed: false, exitCode: 1, diagnostics: 'tests failed', durationMs: 1, findings: [finding('src')] }];
+    }
+    return [build, { name: 'tests', passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  const edits: string[] = [];
+  f.hooks.resolver = async (assignment, env) => {
+    const body = readFileSync(join(env.cwd, 'src/index.js'), 'utf8');
+    const next = body.startsWith('resolver:') ? 'resolver:tests' : 'resolver:build';
+    edits.push(next);
+    await writeFile(join(env.cwd, 'src/index.js'), next);
+    return result.parse({ status: 'pass', summary: 'fixed gate', outputFiles: ['src/index.js'] });
+  };
+  expect((await f.run('oracle')).name).toBe('oracle');
+  expect(edits).toEqual(['resolver:build', 'resolver:tests']);
+  using db = f.db();
+  expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
+    .toEqual([{ admitted: 1 }, { admitted: 1 }]);
+});
+
+it('admits a same-id finding whose severity improved after repair', async () => {
+  const f = await fixture(4);
+  f.options.workspace = true;
+  f.hooks.workspace = async subject => {
+    const body = readFileSync(join(subject.cwd, 'src/index.js'), 'utf8');
+    if (body === 'fixed') return [{ name: 'behavior', passed: true, diagnostics: '', durationMs: 1 }];
+    return [{ name: 'behavior', passed: false, exitCode: 1, diagnostics: 'mismatch', durationMs: 1,
+      findings: [{ ...finding('src'), severity: body.startsWith('resolver:') ? 'minor' : 'major', category: 'mismatch' }] }];
+  };
+  let calls = 0;
+  f.hooks.resolver = async (assignment, env) => {
+    calls++;
+    await writeFile(join(env.cwd, 'src/index.js'), calls === 1 ? 'resolver:minor' : 'fixed');
+    return result.parse({ status: 'pass', summary: 'improved mismatch', outputFiles: ['src/index.js'] });
+  };
+  expect((await f.run('oracle')).name).toBe('oracle');
+  expect(calls).toBe(2);
+  using db = f.db();
+  expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
+    .toEqual([{ admitted: 1 }, { admitted: 1 }]);
+});
+
+it('stops with unchanged failures when edited and stalled rounds alternate', async () => {
+  const f = await fixture(8);
+  let calls = 0;
+  f.hooks.workspace = async () => [{ name: 'behavior', passed: false, exitCode: 1, diagnostics: 'same', durationMs: 1,
+    findings: [finding('src')] }];
+  f.hooks.resolver = async (assignment, env) => {
+    calls++;
+    if (calls % 2 === 0) return result.parse({ status: 'failed', summary: 'made no edit' });
+    await writeFile(join(env.cwd, 'src/index.js'), `no-progress-${calls}`);
+    return result.parse({ status: 'pass', summary: 'edited', outputFiles: ['src/index.js'] });
+  };
+  await expect(f.run('oracle')).rejects.toThrow(/four unchanged failures after edits/);
+  expect(calls).toBeLessThan(8);
 });

@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result, type Dispatch } from '../../src/contracts.ts';
 import { verificationProfile } from '../../src/spec.ts';
+import { SETTLED_SHARDS } from '../sql.generated.ts';
 
 it('requires a provisional unit verdict and exact cold oracle proof before recording both settlements', async () => {
   const { database, migrate } = await import('../../src/run.ts');
@@ -15,13 +16,15 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json', unitBoundaryCheck: 'boundary {unit}', lint: 'lint {unit}' };
   const sources = ['expected.c', 'api.c'];
   for (const file of sources) await writeFile(join(env.sourceRoot, file), '42');
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare' };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', mutationCommand: 'mutate' };
+  spec.requirements = [{ id: 'durability', description: 'Keep committed data durable.' }];
   scriptCommands(async ({ command, cwd, env }) => {
     if (!env?.AAMF_ORACLE_DIR) throw new Error('Missing oracle directory');
     const baseline = join(env.AAMF_ORACLE_DIR, 'value');
     switch (command) {
       case 'capture': await writeFile(baseline, await readFile(join(cwd, 'expected.c'))); break;
-      case 'compare': expect(await readFile(join(cwd, 'src/index.js'), 'utf8')).toContain(await readFile(baseline, 'utf8')); break;
+      case 'compare': return { exitCode: (await readFile(join(cwd, 'src/index.js'), 'utf8')).includes(await readFile(baseline, 'utf8')) ? 0 : 1 };
+      case 'mutate': await writeFile(join(cwd, 'src/index.js'), 'export const answer = 0;'); break;
       case 'boundary api': expect(await readFile(join(cwd, 'api/export.js'), 'utf8')).toContain('answer'); break;
       case 'tests': return { stdout: JSON.stringify({ total: 1, passed: 1, skipped: 0, failed: 0 }) };
       case 'boundary math':
@@ -75,17 +78,11 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   omit = false;
   const accepted = await migrate(spec, 'resume', 'verified', signal, adapters);
   using db = open(database(spec), true);
-  const settlements = db.prepare(`SELECT s.obligation,s.kind,s.status,s.shard FROM shard_settlements s
-    JOIN shard_reviews r ON s.round=r.round AND s.shard=r.shard
-    JOIN assignments a ON a.id=r.assignment
-    JOIN verifications v ON v.attempt=s.attempt AND v.subject=a.target AND v.actual=a.target
-    JOIN gates g ON g.verification=v.id AND g.name='oracle-verify' AND g.passed=1
-    JOIN gates b ON b.verification=v.id AND b.name='cold-boundary:api' AND b.passed=1
-    JOIN gates l ON l.verification=v.id AND l.name='cold-lint:math' AND l.passed=1
-    WHERE s.attempt=? AND v.subject=? AND v.kind='cold' AND v.profile=? ORDER BY s.obligation`)
-    .all(accepted.attempt, accepted.tree, verificationProfile(spec));
+  const settlements = db.prepare(SETTLED_SHARDS).all(accepted.attempt, accepted.tree, verificationProfile(spec));
   expect(settlements).toEqual([
     { obligation: 'contract-api', kind: 'provisional', status: 'satisfied', shard: 'unit:api' },
+    { obligation: 'durability', kind: 'provisional', status: 'satisfied', shard: 'unit:api' },
+    { obligation: 'durability', kind: 'provisional', status: 'satisfied', shard: 'unit:math' },
     { obligation: 'surface', kind: 'provisional', status: 'satisfied', shard: 'unit:api' },
     { obligation: 'value', kind: 'provisional', status: 'satisfied', shard: 'unit:math' },
   ]);

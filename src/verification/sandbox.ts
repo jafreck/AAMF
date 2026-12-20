@@ -20,7 +20,7 @@ export interface Job {
   run(command: string, vars?: Record<string, string>, options?: {
     oracle?: boolean; capture?: boolean; reports?: string; alternateExit?: number;
     mutation?: boolean; stdin?: string; readOnly?: boolean;
-    failedTests?: (stdout: string) => Attribution;
+    failedTests?: (stdout: string, stderr?: string) => Attribution;
   }): Promise<SandboxExecResult>;
 }
 
@@ -127,7 +127,8 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         if (failed || (output.messages.length && !result.exitCode)) {
           const diagnostics = [failed ? `Exit ${result.exitCode}` : 'Command reported findings', result.stderr, output.stdout, ...output.messages];
           const scoped = !options.readOnly && !options.mutation && (!options.oracle || result.exitCode === 1);
-          throw new GateFailure(diagnostics.join('\n').trim(), scoped ? output.findings : [], result.exitCode, options.failedTests?.(output.stdout));
+          throw new GateFailure(diagnostics.join('\n').trim(), scoped ? output.findings : [], result.exitCode,
+            options.failedTests?.(output.stdout, result.stderr));
         }
         return { ...result, stdout: output.stdout };
       },

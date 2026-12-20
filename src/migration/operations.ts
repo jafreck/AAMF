@@ -23,6 +23,7 @@ import { runGraph } from './graph.ts';
 import { launchStageAgent, stageBrief, type InvocationServices } from './invocation.ts';
 import { requirements } from './policy.ts';
 import * as repairs from './repair-state.ts';
+import { validateCitationLines } from '../verification/citations.ts';
 
 export interface Services extends InvocationServices {
   readonly git: Git;
@@ -42,6 +43,7 @@ export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & Optional
   certify?: readonly Unit[];
   protectedPaths?: readonly string[];
   findings?: readonly RepairFinding[];
+  auditScope?: readonly string[];
   onAudit?: (candidate: Revision, signal: AbortSignal, gates: Gate[], job: Attempt) => Promise<void | readonly RepairFinding[]>;
   convergence?: boolean;
   stop?: () => boolean;
@@ -92,6 +94,19 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
     groups.splice(position, 0, group);
   }
   return groups;
+}
+
+function scopedFindings(findings: readonly RepairFinding[], scope: readonly string[]): RepairFinding[] {
+  return findings.flatMap(finding => {
+    const paths = finding.paths.filter(path => inScope(scope, path));
+    return paths.length ? [{ ...finding, paths }] : [];
+  });
+}
+
+function localFinding(job: Attempt, paths: readonly string[], message: string, subject?: string,
+  diagnostics?: string): RepairFinding {
+  return { id: `local-${job.number}`, rawId: `local-${job.number}`, message, paths: [...paths], obligations: [],
+    ...(subject === undefined ? {} : { evidence: { subject, diagnostics: diagnostics ?? message } }) };
 }
 
 type GateRequest = Pick<Verification, 'cwd' | 'scope' | 'signal' | 'unit' | 'tree'> & { job: Attempt };
@@ -363,7 +378,8 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     let edits: repairs.Contribution[] = [];
     if (needed.length) {
       if (needed.some(f => f.paths.some(path => [...protectedFiles].some(file => overlap(path, file))))) {
-        throw new Error('Repair targets a protected end-to-end reproducer');
+        fail(s.writer, job, 'Repair targets a protected end-to-end reproducer');
+        return;
       }
       edits = await repair(s, job, change, pure, needed, signal);
       if (edits.some(e => e.revision.tree === before.tree)) {
@@ -388,7 +404,8 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
       }
     }
     if (protectedFiles.size && (await s.git.changed(before, pure)).some(file => protectedFiles.has(file))) {
-      throw new Error('Cannot replace a pinned end-to-end reproducer');
+      fail(s.writer, job, 'Cannot replace a pinned end-to-end reproducer');
+      return;
     }
     if (change.stream === 'head' && pure.commit !== change.base.commit && !prior?.resume) {
       pure = await s.git.compose(change.base, pure, change.base, change.name);
@@ -396,11 +413,10 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     const wired = change.wiring && Object.keys(change.wiring).length ? await wire(s, pure, change.wiring) : pure;
     await s.git.pin(pure);
     if (wired !== pure) await s.git.pin(wired);
-    const reproducer = change.role === 'e2e-tester' && !prior ? await s.git.changed(before, pure) : [];
     signal.throwIfAborted();
     write(s.writer, tx => repairs.attach(tx, job, prior?.attempt, edits));
     const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
-    recordCandidate(s.writer, job, pure, wired, reproducer, reused);
+    recordCandidate(s.writer, job, pure, wired, [], reused);
     const batch = reused ? repairs.resumeBatch(db, reused) : undefined;
     return { job, pure, wired, ...(batch ?? { before, edits }) };
   } catch (error) {
@@ -436,13 +452,11 @@ function diagnostics(failed: Gate[]) {
 
 function gateFindings(job: Attempt, failed: Gate[], subject: string): RepairFinding[] {
   const repairs = gateRepairs(failed, subject);
-  const findings: RepairFinding[] = repairs.findings.map(finding => ({ ...finding, evidence: repairs.observation(finding.id) }));
-  // Diagnostics are not authority. Only a task's own frozen local scope permits an opaque local retry.
-  if (!findings.length && (job.policy === 'task' || job.policy === 'defer-audit') && job.scope.length && !job.scope.includes('.')) {
-    findings.push({ id: `local-${job.number}`, message: 'Local verification failed', paths: [...job.scope], obligations: [],
-      evidence: { subject, diagnostics: diagnostics(failed) } });
-  }
-  return findings;
+  const findings: RepairFinding[] = scopedFindings(repairs.findings
+    .map(finding => ({ ...finding, evidence: repairs.observation(finding.id) })), job.scope);
+  if (findings.length || !job.scope.length) return findings;
+  if (job.policy !== 'task' && job.policy !== 'defer-audit' && job.policy !== 'unit') return findings;
+  return [localFinding(job, job.scope, 'Local verification failed', subject, diagnostics(failed))];
 }
 
 async function verify(s: Services, change: Change, candidate: Candidate, signal: AbortSignal) {
@@ -488,12 +502,13 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
 type CausalEdit = repairs.Cause & { base: Revision };
 
 async function auditFiles(git: Git, change: Change, pure: Revision, causal: CausalEdit[]) {
+  const scope = change.auditScope ?? change.scope;
   const files = new Map<string, string | null>();
   for (const [path, file] of await git.entries(pure)) {
-    if (inScope(change.scope, path)) files.set(path, entry(file));
+    if (inScope(scope, path)) files.set(path, entry(file));
   }
   for (const path of await git.changed(change.base, pure)) {
-    if (inScope(change.scope, path) && !files.has(path)) files.set(path, null);
+    if (inScope(scope, path) && !files.has(path)) files.set(path, null);
   }
   for (const cause of causal) files.set(cause.path, cause.after);
   return files;
@@ -559,7 +574,7 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
     const { id, output } = await s.git.checkout(pure, async cwd => {
       const response = await launchStageAgent(s, {
         job, brief, role: 'auditor', target: pure, cwd, signal, scope: [...files.keys()].sort(),
-        findings,
+        findings, validate: output => validateCitationLines(cwd, output),
       });
       const after = await s.git.snapshot(cwd, pure, [], 'check read-only audit');
       if (after.tree !== pure.tree) throw new Error('Auditor modified subject');
@@ -569,7 +584,13 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
     const diagnostics = passed ? output.summary : `Rejected: ${output.summary}`;
     verifyEnd(s.writer, execution, [{ name: 'audit', passed, diagnostics, durationMs: performance.now() - started }], id);
     if (passed) return candidate;
-    fail(s.writer, job, diagnostics, output.findings.map(finding => ({ ...finding, rawId: finding.id, id: `audit-${finding.id}` })));
+    const reported = output.findings.map(finding => ({ ...finding, rawId: finding.id, id: `audit-${finding.id}` }));
+    const scoped = scopedFindings(reported, change.scope);
+    const failures = reported.length && !scoped.length && change.scope.length
+      ? [localFinding(job, change.scope, `Audit findings outside the assigned scope: ${output.summary}`,
+        pure.tree, reported.map(finding => `${finding.id}: ${finding.message}`).join('\n'))]
+      : scoped;
+    fail(s.writer, job, diagnostics, failures);
   } catch (error) {
     if (!(error instanceof ResponseCorrection)) throw error;
     verifyEnd(s.writer, execution, [{ name: 'audit', passed: false, diagnostics: error.message, durationMs: performance.now() - started }]);

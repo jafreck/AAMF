@@ -61,3 +61,31 @@ it('requires a real crate-level forbid attribute and detects bypasses', async ()
   const rootless = await analyze('pub fn value() {}\n', 'src/main.rs');
   expect(rootless.get('ffi')!.findings.map(finding => finding.message)).toContain('Crate root must contain #![forbid(unsafe_code)]');
 });
+
+it('accepts multi-lint and cfg_attr crate-level unsafe_code forbids', async () => {
+  for (const source of [
+    '#![forbid(unsafe_code, unused)]\npub fn value() {}\n',
+    '#![forbid(unused, unsafe_code)]\npub fn value() {}\n',
+    '#![cfg_attr(not(test), forbid(unsafe_code))]\npub fn value() {}\n',
+    '#![cfg_attr(all(unix, not(test)), forbid(unused, unsafe_code), deny(warnings))]\npub fn value() {}\n',
+  ]) {
+    const ffi = (await analyze(source)).get('ffi')!;
+    expect(ffi.findings, source).toEqual([]);
+  }
+});
+
+it('rejects unsafe_code attributes that are not crate-level forbids', async () => {
+  const rejection = 'Crate root must contain #![forbid(unsafe_code)]';
+  for (const source of [
+    '/* #![forbid(unsafe_code)] */\npub fn value() {}\n',
+    'const S: &str = "#![forbid(unsafe_code)]";\npub fn value() {}\n',
+    'mod nested { #![forbid(unsafe_code)] }\npub fn value() {}\n',
+    '#![deny(unsafe_code)]\npub fn value() {}\n',
+    '#![forbid(unused)]\npub fn value() {}\n',
+    '#[forbid(unsafe_code)]\nfn value() {}\n',
+    '#![cfg_attr(test, allow(unsafe_code))]\npub fn value() {}\n',
+  ]) {
+    const ffi = (await analyze(source)).get('ffi')!;
+    expect(ffi.findings.map(finding => finding.message), source).toContain(rejection);
+  }
+});

@@ -13,7 +13,7 @@ vi.mock('@cadre-dev/framework/workspace', async importOriginal => ({
 
 // Keep real gate construction, evidence validation and integrity checks. Only
 // the external command and the native directory clone are simulated.
-export function scriptCommands(run: (request: SandboxExecRequest) => Promise<{ stdout?: string; exitCode?: number }>) {
+export function scriptCommands(run: (request: SandboxExecRequest) => Promise<{ stdout?: string; stderr?: string; exitCode?: number }>) {
   return vi.spyOn(SandboxService.prototype, 'exec').mockImplementation(async request => ({
     durationMs: 0, timedOut: false, exitCode: 0, stdout: '', stderr: '', ...await run(request),
   }));

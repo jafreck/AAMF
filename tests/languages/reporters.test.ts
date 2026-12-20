@@ -5,6 +5,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { schema } from '../../src/configuration.ts';
 import { tests } from '../../src/languages/reporters.ts';
 import type { ToolJob } from '../../src/languages/model.ts';
+import { GateFailure } from '../../src/verification/findings.ts';
 
 const lines = (...events: unknown[]) => events.map(event => JSON.stringify(event)).join('\n');
 const node = (n: number) => lines(...(n ? [{ type: 'test:pass',
@@ -26,6 +27,60 @@ const junit = (n: number) => `<testsuites tests="${n}"><testsuite tests="${n}" f
 const trx = (n: number) => `<TestRun><Results>
   ${n ? '<UnitTestResult executionId="001" testName="adds" outcome="Passed"/>' : ''}
 </Results><ResultSummary outcome="Completed"><Counters total="${n}" passed="${n}" failed="0"/></ResultSummary></TestRun>`;
+
+function cargoSuite(tests: { name: string; event: 'ok' | 'failed' | 'ignored'; stdout?: string }[]): Record<string, unknown>[] {
+  return [
+    { type: 'suite', event: 'started', test_count: tests.length },
+    ...tests.flatMap(({ name, event, stdout }) => [
+      { type: 'test', event: 'started', name },
+      { type: 'test', event, name, ...(stdout === undefined ? {} : { stdout }) },
+    ]),
+    {
+      type: 'suite', event: tests.some(test => test.event === 'failed') ? 'failed' : 'ok',
+      passed: tests.filter(test => test.event === 'ok').length,
+      failed: tests.filter(test => test.event === 'failed').length,
+      ignored: tests.filter(test => test.event === 'ignored').length,
+    },
+  ];
+}
+
+function cargoWorkspace(cwd: string) {
+  const sources = { unit: 'crates/a/src/lib.rs', integration: 'crates/a/tests/e2e.rs' };
+  const artifact = (name: string, kind: string[], source: string, executable: string | null, doc = false) => ({
+    reason: 'compiler-artifact',
+    target: { name, kind, src_path: join(cwd, source), doc },
+    executable,
+  });
+  const artifacts = [
+    artifact('a', ['lib'], sources.unit, null, true),
+    artifact('a', ['lib'], sources.unit, join(cwd, 'target/debug/deps/a-1111'), true),
+    artifact('e2e', ['test'], sources.integration, join(cwd, 'target/debug/deps/e2e-2222')),
+    { reason: 'build-finished', success: true },
+  ];
+  const targets = {
+    unit: '     Running unittests src/lib.rs (target/debug/deps/a-1111)',
+    integration: '     Running tests/e2e.rs (target/debug/deps/e2e-2222)',
+    doc: '   Doc-tests a',
+  };
+  return {
+    sources, artifacts,
+    stdout: (events: unknown[]) => lines(...artifacts, ...events),
+    stderr: (...names: (keyof typeof targets)[]) => names.map(name => targets[name]).join('\n'),
+  };
+}
+
+function cargoJob(cwd: string, paths: readonly string[], stdout: string, stderr: string, exitCode = 0) {
+  const commands: string[] = [];
+  const job: ToolJob = {
+    root: cwd, cwd, paths,
+    async run(command, _vars, options) {
+      commands.push(command);
+      if (!exitCode) return { stdout, stderr, exitCode };
+      throw new GateFailure(`Exit ${exitCode}`, [], exitCode, options?.failedTests?.(stdout, stderr));
+    },
+  };
+  return { job, commands };
+}
 
 async function fixture() {
   const spec = schema.parse({ projectName: 'math', source: { language: 'ts', path: '.' },
@@ -164,4 +219,168 @@ it.each([
   };
   for (let i = 0; i < 2; i++) await expect(tests(job, spec, original, runner, {}, 'stage5')).resolves.toContain('1 passed');
   expect(reports.size).toBe(2);
+});
+
+it('reports cargo passing identities for unit, integration and doctest targets', async () => {
+  const { cwd, spec } = await fixture();
+  const workspace = cargoWorkspace(cwd);
+  const paths = [workspace.sources.unit, workspace.sources.integration];
+  const events = [
+    ...cargoSuite([{ name: 'tests::unit_ok', event: 'ok' }, { name: 'tests::unit_ignored', event: 'ignored' }]),
+    ...cargoSuite([{ name: 'e2e_ok', event: 'ok' }]),
+    ...cargoSuite([{ name: 'crates/a/src/lib.rs - add (line 3)', event: 'ok' }]),
+  ];
+  const stdout = workspace.stdout(events);
+  const stderr = workspace.stderr('unit', 'integration', 'doc');
+  const requiredTests = [
+    { path: 'crates/a/src/lib.rs', name: 'tests::unit_ok' },
+    { path: 'crates/a/tests/e2e.rs', name: 'e2e_ok' },
+    { path: 'crates/a/src/lib.rs', name: 'crates/a/src/lib.rs - add (line 3)' },
+  ];
+  const { job, commands } = cargoJob(cwd, paths, stdout, stderr);
+  job.requiredTests = requiredTests;
+  await expect(tests(job, spec, 'cargo +nightly test --workspace -- -Z unstable-options --format json', 'cargo', {}, 'stage5'))
+    .resolves.toBe('cargo: 3 passed, 1 skipped');
+  expect(commands).toEqual(['cargo +nightly test --workspace --message-format=json -- -Z unstable-options --format json']);
+
+  const fallback = cargoJob(cwd, paths, lines(...events), stderr);
+  fallback.job.requiredTests = requiredTests;
+  await expect(tests(fallback.job, spec, 'cargo +nightly test', 'cargo', {}, 'stage5'))
+    .resolves.toBe('cargo: 3 passed, 1 skipped');
+
+  for (const missing of [
+    [{ path: 'crates/a/tests/e2e.rs', name: 'missing' }],
+    [{ path: 'crates/a/src/lib.rs', name: 'tests::unit_ignored' }],
+  ]) {
+    const absent = cargoJob(cwd, paths, stdout, stderr);
+    absent.job.requiredTests = missing;
+    await expect(tests(absent.job, spec, 'cargo +nightly test', 'cargo', {}, 'stage5'))
+      .rejects.toThrow(/Expected one passing reproducer/);
+  }
+
+  const legacy = cargoJob(cwd, [], cargo(1), '');
+  legacy.job.requiredTests = [{ path: 'crates/a/src/lib.rs', name: 'tests::unit_ok' }];
+  await expect(tests(legacy.job, spec, 'cargo +nightly test', 'cargo', {}, 'stage5')).rejects.toThrow(/Missing passedTests/);
+});
+
+it('attributes cargo failures from target paths, stderr fallback and panicked-at locations', async () => {
+  const { cwd, spec } = await fixture();
+  const workspace = cargoWorkspace(cwd);
+  const paths = [workspace.sources.unit, workspace.sources.integration];
+  const panic = "thread 'e2e_bad' panicked at crates/a/tests/e2e.rs:4:16:\nassertion failed";
+  const failed = [
+    ...cargoSuite([{ name: 'tests::unit_ok', event: 'ok' }]),
+    ...cargoSuite([
+      { name: 'e2e_ok', event: 'ok' },
+      { name: 'e2e_bad', event: 'failed', stdout: panic },
+      { name: 'e2e_worse', event: 'failed', stdout: "thread 'e2e_worse' panicked at crates/a/tests/e2e.rs:8:16:\nassertion failed" },
+      { name: 'e2e_ignored', event: 'ignored' },
+    ]),
+  ];
+  const attributed = [
+    { path: 'crates/a/tests/e2e.rs', name: 'e2e_bad' },
+    { path: 'crates/a/tests/e2e.rs', name: 'e2e_worse' },
+  ];
+  const single = [{ path: 'crates/a/tests/e2e.rs', name: 'e2e_bad' }];
+  const failure = async (stdout: string, stderr: string, jobPaths = paths) => {
+    const { job } = cargoJob(cwd, jobPaths, stdout, stderr, 101);
+    return tests(job, spec, 'cargo +nightly test --workspace -- -Z unstable-options --format json', 'cargo', {}, 'stage5')
+      .catch(error => error);
+  };
+  expect(await failure(workspace.stdout(failed), workspace.stderr('unit', 'integration'))).toMatchObject({
+    exitCode: 101, attribution: { kind: 'attributed', tests: attributed },
+  });
+
+  const unit = workspace.stdout(cargoSuite([
+    { name: 'tests::unit_ok', event: 'ok' },
+    { name: 'tests::unit_bad', event: 'failed', stdout: 'panicked at crates/a/src/lib.rs:13:21:\nassertion failed' },
+  ]));
+  expect(await failure(unit, workspace.stderr('unit'))).toMatchObject({
+    attribution: { kind: 'attributed', tests: [{ path: 'crates/a/src/lib.rs', name: 'tests::unit_bad' }] },
+  });
+
+  const panicOnly = lines(...cargoSuite([{ name: 'e2e_bad', event: 'failed', stdout: panic }]));
+  expect(await failure(panicOnly, '')).toMatchObject({ attribution: { kind: 'attributed', tests: single } });
+
+  const stderrOnly = lines(...cargoSuite([{ name: 'e2e_bad', event: 'failed' }]));
+  expect(await failure(stderrOnly, workspace.stderr('integration'))).toMatchObject({
+    attribution: { kind: 'attributed', tests: single },
+  });
+});
+
+it('rejects malformed or incomplete cargo evidence and duplicate identities', async () => {
+  const { cwd, spec } = await fixture();
+  const workspace = cargoWorkspace(cwd);
+  const paths = [workspace.sources.unit, workspace.sources.integration];
+  const panic = "thread 'e2e_bad' panicked at crates/a/tests/e2e.rs:4:16:\nassertion failed";
+  const suite = cargoSuite([{ name: 'e2e_bad', event: 'failed', stdout: panic }]);
+  const full = workspace.stdout(suite);
+  const attribution = async (stdout: string, stderr: string, jobPaths = paths) => {
+    const { job } = cargoJob(cwd, jobPaths, stdout, stderr, 101);
+    const error = await tests(job, spec, 'cargo +nightly test', 'cargo', {}, 'stage5').catch(error => error);
+    return error.attribution;
+  };
+  expect(await attribution(full, workspace.stderr('integration'))).toEqual({
+    kind: 'attributed', tests: [{ path: 'crates/a/tests/e2e.rs', name: 'e2e_bad' }],
+  });
+  expect(await attribution(full, workspace.stderr('unit', 'integration'))).toEqual({ kind: 'unattributable', reason: 'invalid-report' });
+  expect(await attribution(full, workspace.stderr('integration'), [])).toEqual({ kind: 'unattributable', reason: 'invalid-report' });
+  expect(await attribution(`${full}\n{"type":`, workspace.stderr('integration'))).toEqual({ kind: 'unattributable', reason: 'invalid-report' });
+  expect(await attribution(workspace.stdout(suite.slice(0, -1)), workspace.stderr('integration')))
+    .toEqual({ kind: 'unattributable', reason: 'invalid-report' });
+
+  const inconsistent = cargoSuite([{ name: 'e2e_bad', event: 'failed', stdout: panic }]);
+  inconsistent[inconsistent.length - 1] = { ...inconsistent[inconsistent.length - 1], passed: 1 };
+  expect(await attribution(workspace.stdout(inconsistent), workspace.stderr('integration'))).toEqual({
+    kind: 'unattributable', reason: 'invalid-report',
+  });
+
+  const nameless = suite.map(event => event.type === 'test' && event.event === 'failed' ? { ...event, name: '' } : event);
+  expect(await attribution(workspace.stdout(nameless), workspace.stderr('integration'))).toEqual({
+    kind: 'unattributable', reason: 'invalid-report',
+  });
+
+  const anonymous = lines(...cargoSuite([{ name: 'e2e_bad', event: 'failed' }]));
+  expect(await attribution(anonymous, '')).toEqual({ kind: 'unattributable', reason: 'no-identities' });
+
+  const duplicateArtifact = (executable: string) => ({
+    reason: 'compiler-artifact',
+    target: { name: 'a', kind: ['lib'], src_path: join(cwd, workspace.sources.unit), doc: false },
+    executable: join(cwd, `target/debug/deps/${executable}`),
+  });
+  const duplicateStderr = [
+    '     Running unittests src/lib.rs (target/debug/deps/a-one)',
+    '     Running unittests src/lib.rs (target/debug/deps/a-two)',
+  ].join('\n');
+  const duplicate = lines(
+    duplicateArtifact('a-one'), duplicateArtifact('a-two'),
+    ...cargoSuite([{ name: 'same', event: 'failed', stdout: 'panicked at crates/a/src/lib.rs:1:1:' }]),
+    ...cargoSuite([{ name: 'same', event: 'failed', stdout: 'panicked at crates/a/src/lib.rs:1:1:' }]),
+  );
+  expect(await attribution(duplicate, duplicateStderr, [workspace.sources.unit])).toEqual({
+    kind: 'unattributable', reason: 'duplicate-name', test: { path: 'crates/a/src/lib.rs', name: 'same' },
+  });
+
+  const duplicatePass = lines(
+    duplicateArtifact('a-one'), duplicateArtifact('a-two'),
+    ...cargoSuite([{ name: 'same', event: 'ok' }]),
+    ...cargoSuite([{ name: 'same', event: 'ok' }]),
+  );
+  const pass = cargoJob(cwd, [workspace.sources.unit], duplicatePass, duplicateStderr);
+  pass.job.requiredTests = [{ path: 'crates/a/src/lib.rs', name: 'same' }];
+  await expect(tests(pass.job, spec, 'cargo test', 'cargo', {}, 'stage5')).rejects.toThrow(/Duplicate test name/);
+});
+
+it('adds cargo JSON messages only when missing and keeps other adapters unchanged', async () => {
+  const { cwd, spec } = await fixture();
+  const explicit = cargoJob(cwd, [], cargo(1), '');
+  await expect(tests(explicit.job, spec, 'cargo +nightly test --workspace --message-format=json -- -Z unstable-options --format json',
+    'cargo', {}, 'stage5')).resolves.toContain('1 passed');
+  expect(explicit.commands).toEqual(['cargo +nightly test --workspace --message-format=json -- -Z unstable-options --format json']);
+  const plain = cargoJob(cwd, [], cargo(1), '');
+  await expect(tests(plain.job, spec, 'cargo +nightly test', 'cargo', {}, 'stage5')).resolves.toContain('1 passed');
+  expect(plain.commands).toEqual(['cargo +nightly test --message-format=json']);
+  const goRunner = cargoJob(cwd, [], go(1), '');
+  await expect(tests(goRunner.job, spec, 'go test ./...', 'go', {}, 'stage5')).resolves.toContain('1 passed');
+  expect(goRunner.commands).toEqual(['go test -json ./...']);
 });

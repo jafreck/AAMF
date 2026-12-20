@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { loop, step, type FlowNode } from '@cadre-dev/framework/flow';
+import { validateCitationLines } from '../verification/citations.ts';
 import { blockingFinding, exactMembers, ResponseCorrection, type Gate, type Issue, type ParityChange, type Plan,
   type RepairFinding, type Result, type Revision, type Unit } from '../contracts.ts';
 import { readBoundFile } from '../knowledge/index.ts';
@@ -20,16 +21,16 @@ import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs
   reuseMatchingShardReview, review, round, rounds,
   type Batch } from '../state/rounds.ts';
 import { settle, type Debt, type Verdict } from '../verification/index.ts';
-import { validateBaseline } from '../verification/oracle.ts';
+import { baselineScenarios } from '../verification/oracle.ts';
 import { launchStageAgent } from './invocation.ts';
 import { runGraph } from './graph.ts';
 import { decide, packages, seedFindings, type Services } from './operations.ts';
-import { protectedTests } from './repair-state.ts';
+import { protectedPaths as storedProtectedPaths, protectedTests } from './repair-state.ts';
 
 function failures(gates: readonly Gate[]) {
   return gates.filter(g => !g.passed).map(g => ({
     gate: g.name, exit: g.exitCode ?? null,
-    findings: (g.findings ?? []).map(f => hash([f.id, f.category ?? null, f.severity ?? null, [...f.paths].sort()])).sort(),
+    findings: (g.findings ?? []).map(f => f.id).sort(),
   })).sort((a, b) => a.gate.localeCompare(b.gate));
 }
 
@@ -59,7 +60,8 @@ async function inspectWorkspace(s: Services, signal: AbortSignal) {
     for (const scope of ['workspace', 'cold'] as const) {
       const { gates, verification } = await check(s, job, base, cwd, scope, signal);
       if (gates.every(g => g.passed)) continue;
-      const scoped = gates.some(gate => !gate.passed && gate.findings?.length);
+      const scoped = gates.some(gate => !gate.passed && (gate.findings?.length
+        || gate.name !== 'verification' && (!gate.name.startsWith('oracle-') || gate.exitCode === 1)));
       const signature = hash(failures(gates));
       blocked(s.writer, roundId, verification, signature, scoped);
       const reason = gates.filter(g => !g.passed).map(g => `${g.name}: ${g.diagnostics}`).join('\n');
@@ -78,7 +80,7 @@ function stalled(s: Services) {
   const rows = outcomes(s.writer);
   const preceding = rows.slice(1);
   if (preceding.length >= 2 && preceding.slice(0, 2).every(r => r.conclusion === 'stalled')) return 'two rounds without progress';
-  if (preceding.length === 4 && preceding.every(r => r.conclusion === 'edited' && r.signature === rows[0].signature)) {
+  if (preceding.length >= 4 && preceding.slice(0, 4).every(r => r.signature === rows[0].signature)) {
     return 'four unchanged failures after edits';
   }
 }
@@ -121,9 +123,11 @@ async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeo
 
 function admits(previous: Gate[], next: Gate[]) {
   const failing = failures(previous);
+  const observed = new Set(previous.map(gate => gate.name));
   return failures(next).every(failure => {
     const before = failing.find(f => f.gate === failure.gate);
-    return before && failure.exit === before.exit && !!failure.findings.length &&
+    if (!before) return !observed.has(failure.gate);
+    return failure.exit === before.exit && !!failure.findings.length &&
       failure.findings.every(id => before.findings.includes(id));
   });
 }
@@ -154,7 +158,7 @@ async function admitPackage(s: Services, batch: Batch, index: number, scope: str
 async function repairWorkspace(s: Services, batch: Batch, signal: AbortSignal) {
   const nodes: FlowNode<Services>[] = [];
   const width = s.spec.verification.stage4ParallelWidth;
-  const repairs = gateRepairs(batch.gates, batch.base.tree);
+  const repairs = gateRepairs(batch.gates, batch.base.tree, { paths: ['.'], id: `local-${batch.id}` });
   const groups = packages(expandedRepairs(s.writer, batch, repairs.findings), ['.']);
   for (const [i, group] of groups.entries()) {
     nodes.push(step({
@@ -276,21 +280,18 @@ async function shards(s: Services, plan: Plan, subject: Revision, signal: AbortS
   const workspace: ReviewGroup = { key: 'workspace', files: new Set(), obligations: [] };
   const assignments = new Map<string, ReviewGroup>();
   const parity = new Map<string, ParityChange>();
-  const assigned = new Set<string>();
+  const owned = new Set<string>();
   let latest = requiredScaffold(s);
   const baselines = new Map<string, Decision>();
   for (const unit of plan.units) {
     const base = published(s.writer, unit.id);
     baselines.set(unit.id, base);
     if (latest.id < base.id) latest = base;
-    const obligations: string[] = [];
-    for (const id of unit.tasks.flatMap(task => task.obligations)) {
-      if (!assigned.has(id)) obligations.push(id);
-      assigned.add(id);
-    }
+    const obligations = [...new Set(unit.tasks.flatMap(task => task.obligations))];
+    for (const id of obligations) owned.add(id);
     assignments.set(unit.id, { key: `unit:${unit.id}`, unit, files: new Set(), obligations });
   }
-  workspace.obligations = plan.obligations.map(o => o.id).filter(id => !assigned.has(id));
+  workspace.obligations = plan.obligations.map(o => o.id).filter(id => !owned.has(id));
   for (const file of files) {
     const unit = owner(units, file);
     (unit ? assignments.get(unit.id)! : workspace).files.add(file);
@@ -394,7 +395,10 @@ async function reviewShard(s: Services, { kind, base, subject, signal }: RoundRe
     const response = await s.git.checkout(subject, async cwd => {
       const verdict = await launchStageAgent(s, {
         job, brief, role: 'auditor', target: subject, cwd, signal, scope: shard.files,
-        validate: output => validateShardClaims(shard, output),
+        validate: async output => {
+          validateShardClaims(shard, output);
+          await validateCitationLines(cwd, output);
+        },
       });
       const after = await s.git.snapshot(cwd, subject, [], 'check read-only parity review');
       if (after.tree !== subject.tree) throw new Error('Auditor modified subject');
@@ -523,19 +527,24 @@ export async function finalize(s: Services, signal: AbortSignal) {
   const finalWork = { design: plan, stage: 5, plan: id, scope: ['.'], contextScope: { kind: 'workspace' as const } };
   const { tests, documentation } = plan.finalization;
   if (tests.some(path => !isTestPath(s.spec, path))) throw new Error('E2E paths must be pack-declared test files');
-  const scenarios = s.baseline ? validateBaseline(s.baseline).map(([name]) => name) : [];
+  const scenarios = s.baseline ? baselineScenarios(s.baseline) : [];
   const e2e = await decide(s, {
     ...finalWork, name: 'final:e2e-tester', stream, role: 'e2e-tester', job: 'test', policy: 'parity', dependencies: ['head'],
     finalization: { files: await s.git.entries(base), scenarios },
+    selection: { paths: tests, obligations: [] }, auditScope: tests,
     base, authoredPaths: tests, effects: { disposition: 'retain' },
   }, limit, signal);
-  const protectedPaths = (await s.git.changed(base, e2e)).filter(file => isTestPath(s.spec, file));
   const testEntries = await s.git.entries(e2e);
+  const protectedPaths = storedProtectedPaths(s.writer.db, e2e.work).filter(file => testEntries.has(file));
   const docs = await decide(s, {
     ...finalWork, name: 'final:doc-writer', stream, role: 'doc-writer', job: 'examples', policy: 'parity', dependencies: ['head'],
     finalization: { files: testEntries, checks: workspaceChecks(s.writer, e2e) },
+    selection: { paths: documentation, obligations: [] }, auditScope: documentation,
     base: e2e, authoredPaths: documentation, protectedPaths, effects: { disposition: 'retain' },
   }, limit, signal);
+  const finalEntries = await s.git.entries(docs);
+  const missing = [...tests, ...documentation].filter(file => !finalEntries.has(file));
+  if (missing.length) throw new Error(`Finalization is missing planned files: ${missing.sort().join(', ')}`);
   await decide(s, {
     ...finalWork, name: 'final', stream: 'head', base, dependencies: [stream], policy: 'final', convergence: true,
     protectedPaths, deltas: [{ from: base, to: docs }], effects: { disposition: 'publish', boundary: 'final' },
