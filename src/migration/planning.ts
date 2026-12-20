@@ -63,7 +63,7 @@ export async function plan(s: Services, signal: AbortSignal) {
         }
         recordCandidate(writer, job, base, base);
         accept(writer, job, { disposition: 'administrative', boundary: 'plan', proposal: output.plan,
-          requirements: s.spec.requirements });
+          requirements: s.spec.requirements, guidance: s.spec.guidance });
       },
     })],
   })], s, signal);

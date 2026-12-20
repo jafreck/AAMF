@@ -102,6 +102,25 @@ it('shares the same architecture and role bytes across sibling units and resumed
   expect(await run(true)).toBe(await run(false));
 });
 
+it('scopes retry guidance to the retry session as an explicit assignment instruction', async () => {
+  const f = await fixture([unit('lib')]);
+  f.spec.guidance = ['Design one crate for the library.'];
+  await f.execute('run', 'unit:lib');
+  const initial = f.calls.map(a => materialize(f.spec, a));
+  expect(initial.find(p => p.work.role === 'architect')?.prompt).toContain('Design one crate for the library.');
+  expect(initial.find(p => p.work.role === 'implementer')?.prompt).not.toContain('Design one crate for the library.');
+
+  const before = f.calls.length;
+  await f.execute({ retry: 'unit:lib', guidance: ['Prefer atomic file replacement.'] }, 'unit:lib');
+  const retried = f.calls.slice(before).map(a => materialize(f.spec, a));
+  expect(retried.length).toBeGreaterThan(0);
+  for (const request of retried) {
+    expect(request.work.retryGuidance).toEqual(['Prefer atomic file replacement.']);
+  }
+  expect(retried[0].prompt).toContain('Prefer atomic file replacement.');
+  expect(f.spec.guidance).toEqual(['Design one crate for the library.']);
+});
+
 it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
   const f = await fixture([unit('lib'), unit('unrelated')]);
   f.intercept.writer = async a => {

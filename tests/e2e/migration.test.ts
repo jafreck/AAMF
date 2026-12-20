@@ -32,9 +32,12 @@ it('ports a module from proposal through audited finalization without external t
   for (const [path, contents] of output) expect(repository(spec).show(final.commit, path)).toBe(contents);
 });
 
-it('requires a rewind before a changed requirement can replace the accepted plan', async () => {
+it('requires a rewind before changed planning inputs can replace the accepted plan', async () => {
   const { run, rewind, spec, db } = await fixture();
   await run('plan');
+  spec.guidance = ['Plan around short-lived buffers.'];
+
+  await expect(run('plan', 'resume')).rejects.toThrow(/planning guidance changed; rewind to init/);
   spec.requirements = [{ id: 'bounded-memory', description: 'Keep memory use bounded.' }];
 
   await expect(run('plan', 'resume')).rejects.toThrow(/requirements changed; rewind to init/);

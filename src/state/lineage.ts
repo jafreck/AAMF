@@ -13,6 +13,7 @@ export interface Effects {
   proposal?: Plan;
   plan?: Plan;
   requirements?: readonly { readonly id: string; readonly description: string }[];
+  guidance?: readonly string[];
   commandId?: string;
 }
 

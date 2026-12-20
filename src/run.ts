@@ -39,7 +39,6 @@ export function retrySettings(spec: Spec, action: Retry): Spec {
     for (const route of Object.values(next.agents.byRole)) if (route) route.model = action.model;
     if (next.agents.retryEscalation) next.agents.retryEscalation.model = action.model;
   }
-  next.guidance.push(...(action.guidance ?? []));
   return immutable(next);
 }
 

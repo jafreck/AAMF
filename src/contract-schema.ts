@@ -89,6 +89,7 @@ export interface AssignmentFields {
   readonly instructions: string;
   readonly context: string;
   readonly findings: readonly Issue[];
+  readonly retryGuidance?: readonly string[];
   readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
 }
 

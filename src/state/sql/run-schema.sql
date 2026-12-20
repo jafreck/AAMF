@@ -8,8 +8,9 @@ CREATE TABLE proposals(id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES sour
   attempt INTEGER NOT NULL UNIQUE REFERENCES attempts, assignment INTEGER NOT NULL REFERENCES assignments) STRICT;
 CREATE TABLE plans(id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES sources, definition TEXT NOT NULL,
   attempt INTEGER NOT NULL UNIQUE REFERENCES attempts) STRICT;
-CREATE TABLE plan_requirements(acceptance INTEGER PRIMARY KEY REFERENCES acceptances,
-  requirements TEXT NOT NULL CHECK(json_valid(requirements))) STRICT;
+CREATE TABLE plan_inputs(acceptance INTEGER PRIMARY KEY REFERENCES acceptances,
+  requirements TEXT NOT NULL CHECK(json_valid(requirements)),
+  guidance TEXT NOT NULL CHECK(json_valid(guidance))) STRICT;
 CREATE TABLE objects(oid TEXT PRIMARY KEY, tree TEXT NOT NULL) STRICT;
 CREATE TABLE work(id TEXT PRIMARY KEY, generation INTEGER NOT NULL, stage INTEGER NOT NULL,
   name TEXT NOT NULL, stream TEXT NOT NULL, base INTEGER REFERENCES acceptances, expected INTEGER REFERENCES acceptances,

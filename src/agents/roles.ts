@@ -23,6 +23,7 @@ const assignmentSchema = z.strictObject({
   workId: z.string().min(1), attempt: z.int().positive(), source: z.string().min(1), plan: z.string().nullable(),
   target: z.string().min(1), scope: z.array(scope), obligations: z.array(id), contract: z.string().min(1),
   architecture: z.string(), instructions: z.string(), context: z.string(), findings: z.array(issue),
+  retryGuidance: z.array(z.string().min(1)).optional(),
   previous: z.strictObject({
     error: z.string(), findings: z.array(issue).optional(), proposal: proposal.optional(),
     patch: z.strictObject({ base: z.string(), tree: z.string(), diff: z.string() }).optional(),
@@ -111,7 +112,7 @@ export function materialize(spec: Spec, assignment: Assignment, recovery?: Recov
     : selected?.workspace ?? ROLE_REGISTRY[work.role].workspace;
   const request = {
     role: work.role, job: effectiveJob, assignment: work, recovery, context, system, readInputs,
-    project: canonical(projectConstraints(spec)), architecture: work.architecture,
+    project: canonical(projectConstraints(spec, work.role === 'architect')), architecture: work.architecture,
     schema: renderSchema(promptSchema), recoverySchema,
   };
   const assembled = assembler ? assembler.assemble(request) : assemblePrompt(request);
