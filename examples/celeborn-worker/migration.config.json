@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "projectName": "celeborn-worker-rs",
   "source": {
     "path": "./source",
@@ -34,7 +34,6 @@
   "target": {
     "outputPath": "./target",
     "language": "rust",
-    "framework": "tokio",
     "commands": {
       "build": "cargo build --workspace --all-targets --all-features --locked",
       "test": "cargo +nightly test --workspace --all-features --locked -- -Z unstable-options --format json",
@@ -53,8 +52,13 @@
     "If the safe-Rust policy or a required gate cannot be met, stop and report the blocker. Offline certification does not replace independent Linux live interoperability, crash/durability, storage, rollover, performance and soak qualification before release.",
     "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence."
   ],
+  "requirements": [
+    { "id": "safe-rust", "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings." },
+    { "id": "durability", "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data." },
+    { "id": "performance", "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement." },
+    { "id": "settings-validation", "description": "Reject unknown or unsupported Worker settings at startup." }
+  ],
   "policy": {
-    "style": "native-rewrite",
     "ffi": "forbid",
     "apiCompatibility": "contract-defined",
     "sourcePolicyCommand": "node \"$AAMF_SOURCE_PATH/aamf-oracle/oracle.mjs\" source-policy",
@@ -63,12 +67,6 @@
       "rocksdb", "librocksdb-sys", "leveldb", "memmap2", "memmap",
       "io-uring", "tokio-uring", "glommio", "nix",
       "hdfs-sys", "libhdfs3-sys", "fs-hdfs3", "openssl", "openssl-sys", "native-tls"
-    ],
-    "nonFunctionalRequirements": [
-      "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings.",
-      "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data.",
-      "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement.",
-      "Reject unknown or unsupported Worker settings at startup."
     ]
   },
   "verification": {

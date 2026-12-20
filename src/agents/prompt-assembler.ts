@@ -70,7 +70,7 @@ export function sha256(data: string | Buffer) {
 
 const projectShape = z.looseObject({
   guidance: z.array(z.string()).optional(),
-  policy: z.looseObject({ charter: z.string().optional() }).optional(),
+  requirements: z.array(z.unknown()).optional(),
 });
 const sourceContext = z.array(z.looseObject({ file: path, ranges: z.array(sourceRange).min(1) }));
 const instructionShape = z.looseObject({
@@ -86,11 +86,10 @@ function json(text: string): unknown {
 function projectSections(project: string) {
   const parsed = projectShape.safeParse(json(project));
   if (!parsed.success) return { global: project, workspace: undefined };
-  const { guidance, policy, ...global } = parsed.data;
-  const { charter, ...rules } = policy ?? {};
-  if (!charter && !guidance?.length) return { global: project, workspace: undefined };
-  if (policy) global.policy = rules;
-  return { global: canonical(global), workspace: canonical({ charter, guidance: guidance?.length ? guidance : undefined }) };
+  const { guidance, requirements, ...global } = parsed.data;
+  if (!guidance?.length && !requirements?.length) return { global: project, workspace: undefined };
+  return { global: canonical(global), workspace: canonical({ guidance: guidance?.length ? guidance : undefined,
+    requirements: requirements?.length ? requirements : undefined }) };
 }
 
 function contextSummary(text: string) {
@@ -429,7 +428,7 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   optional(assignment.previous, selected, omitted, 'previous');
   optional(recovery, selected, omitted, 'recovery');
   optional(assignment.findings, selected, omitted, 'findings');
-  if (project.workspace) selected.add('workspace:charter');
+  if (project.workspace) selected.add('workspace:project');
   if (parts.unit) selected.add('unit:contracts');
   if (parts.parity) selected.add('attempt:parity');
   const body = join([role, workspace, unit, header.trimEnd()]);

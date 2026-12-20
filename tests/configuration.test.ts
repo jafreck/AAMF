@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { changeMatrix, schema } from '../src/spec.ts';
+import { changeMatrix, planProfile, schema } from '../src/spec.ts';
 
 const commands = {
   build: 'build', test: 'test', lint: 'lint', format: 'format', dependencyGraph: 'dependencies',
@@ -8,7 +8,8 @@ const commands = {
 const model = { model: 'example', effort: 'high', context: 'long_context' };
 const route = { ...model, tier: 'fast' };
 const config = {
-  version: 1, projectName: 'addition', guidance: ['Use pure functions'],
+  version: 2, projectName: 'addition', guidance: ['Use pure functions'],
+  requirements: [{ id: 'bounded-memory', description: 'Bounded memory use' }],
   source: {
     path: 'source', language: 'typescript', languages: ['typescript', 'javascript'], branch: 'release',
     include: ['lib/**'], exclude: ['**/generated/**'], entryPoints: ['lib/index.ts'],
@@ -16,13 +17,13 @@ const config = {
     assets: [{ path: 'terms.txt', targetPath: 'LICENSE', kind: 'text', role: 'deliverable', notes: 'Keep license' }],
   },
   target: {
-    outputPath: 'target', language: 'javascript', framework: 'node', commands,
+    outputPath: 'target', language: 'javascript', commands,
     git: { authorName: 'Tester', authorEmail: 'test@example.org', autoInit: false },
   },
   policy: {
-    style: 'safe-bindings', ffi: 'allow-internal', apiCompatibility: 'strict', charter: 'Keep API',
+    ffi: 'allow-internal', apiCompatibility: 'strict',
     prohibitedDependencies: ['left-pad'], allowedDependencies: ['zod'], allowExternalDependencies: false,
-    nonFunctionalRequirements: ['bounded memory'], strictDeadCodeLint: false, sourcePolicyCommand: 'analyze',
+    strictDeadCodeLint: false, sourcePolicyCommand: 'analyze',
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
   },
   verification: {
@@ -48,7 +49,7 @@ const config = {
   languages: {
     custom: {
       aliases: ['customlang'], sourceExtension: 'xyz', sourceExtensions: ['xy'], defaultCommands: { ...commands },
-      promptHints: ['Export names'], unitRootBarrels: ['lib'], moduleEntryNames: ['index.js'], gitignore: ['build/'],
+      unitRootBarrels: ['lib'], moduleEntryNames: ['index.js'], gitignore: ['build/'],
       scaffoldFiles: { 'lib/index.js': 'export {};' }, testPatterns: ['**/*.test.js'], manifest: 'npm',
       lockfiles: ['package-lock.json'], cacheEnv: { TOOL_CACHE: 'cache' }, cacheSeed: ['cache/seed'],
     },
@@ -115,4 +116,28 @@ it('rejects DeepSeek routes with unsupported context or effort', () => {
     const result = schema.safeParse({ ...base, agents: { runtime: 'deepseek', tiers: { balanced: route } } });
     expect(result.success).toBe(false);
   }
+});
+
+it('does not bind mutable requirements or guidance into the plan identity', () => {
+  const original = schema.parse(config);
+  const changed = schema.parse({
+    ...config,
+    guidance: [...config.guidance, 'Use a different approach'],
+    requirements: [{ id: 'latency', description: 'Keep latency bounded' }],
+  });
+  expect(planProfile(changed)).toBe(planProfile(original));
+});
+
+it('rejects duplicate requirement ids and removed planning fields', () => {
+  expect(schema.safeParse({
+    ...config,
+    requirements: [{ id: 'same', description: 'first' }, { id: 'same', description: 'second' }],
+  }).success).toBe(false);
+  for (const invalid of [
+    { ...config, target: { ...config.target, framework: 'tokio' } },
+    { ...config, policy: { ...config.policy, style: 'native-rewrite' } },
+    { ...config, policy: { ...config.policy, charter: 'Keep the architecture' } },
+    { ...config, policy: { ...config.policy, nonFunctionalRequirements: ['Bounded memory'] } },
+    { ...config, languages: { custom: { ...config.languages.custom, promptHints: ['Use exports'] } } },
+  ]) expect(schema.safeParse(invalid).success).toBe(false);
 });

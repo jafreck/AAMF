@@ -17,7 +17,7 @@ export function initialize(root: string, agents: object) {
   writeFileSync(join(root, 'source/twice.ts'), source);
   writeFileSync(join(root, 'source/fixture.bin'), binary);
   const config = {
-    version: 1, projectName: 'qualification',
+    version: 2, projectName: 'qualification',
     guidance: 'Provide the named ES module export twice in src/index.js. Preserve signed and fractional inputs.',
     source: { path: './source', language: 'typescript',
       assets: [{ path: 'fixture.bin', targetPath: 'data/fixture.bin', role: 'deliverable' }] },

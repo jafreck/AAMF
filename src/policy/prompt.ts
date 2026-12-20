@@ -5,20 +5,20 @@ import { dependencyGuidance } from './dependencies.ts';
 export function projectConstraints(spec: Spec, hints: readonly string[]) {
   const { source, target, policy } = spec;
   return {
-    project: spec.projectName, guidance: spec.guidance, hints, dependencyGuidance: dependencyGuidance(policy),
+    project: spec.projectName, guidance: spec.guidance, requirements: spec.requirements, hints, dependencyGuidance: dependencyGuidance(policy),
     policy: { ...policy, allowedDependencies: policy.allowedDependencies.toSorted(), prohibitedDependencies: policy.prohibitedDependencies.toSorted() },
     source: {
       language: source.language, languages: source.languages.toSorted(),
       buildProfiles: source.buildProfiles.map(profile => ({ ...profile, defines: profile.defines.toSorted() })),
     },
-    target: { language: target.language, framework: target.framework, commands: target.commands },
+    target: { language: target.language, commands: target.commands },
     maxLinesPerTask: spec.pipeline.maxLinesPerTask,
   };
 }
 
-export function frozenArchitecture(plan: Plan | undefined, charter?: string) {
+export function frozenArchitecture(plan: Plan | undefined) {
   if (!plan) return '';
-  return [...new Set([plan.architecture, plan.charter])].filter(text => text && text !== charter).join('\n');
+  return [...new Set([plan.architecture, plan.charter])].filter(Boolean).join('\n');
 }
 
 export interface TreeEvidence {

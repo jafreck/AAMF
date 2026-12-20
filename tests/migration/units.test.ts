@@ -29,7 +29,8 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
   });
   await mkdir(spec.source.path);
   const plan = proposal.parse({
-    units, architecture: 'modules', obligations: [{ id: 'behavior', description: 'preserve behavior' }],
+    units, architecture: 'modules', charter: 'Keep public entry points',
+    obligations: [{ id: 'behavior', description: 'preserve behavior' }],
     finalization: { tests: ['tests/end.test.ts'], documentation: ['README.md'] },
   });
   plan.units[0].tasks[0].obligations.push('behavior');
@@ -87,11 +88,12 @@ it('limits implementation context to the assigned task even when the unit has de
 it('shares the same charter and role bytes across sibling units and resumed work', async () => {
   const run = async (resume: boolean) => {
     const f = await fixture([unit('first'), unit('second', ['first'])]);
-    f.spec.policy.charter = 'Keep public entry points';
     if (resume) await f.execute('run', 'unit:first');
     await f.execute(resume ? 'resume' : 'run', 'unit:second');
     const prompts = f.calls.map(a => materialize(f.spec, [], a));
-    for (const request of prompts) expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
+    for (const request of prompts.filter(p => p.work.role !== 'architect')) {
+      expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
+    }
     const [first, second] = prompts.filter(p => p.work.role === 'implementer');
     expect(first.work.target).not.toBe(second.work.target);
     expect(first.prefix).toBe(second.prefix);

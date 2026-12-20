@@ -120,7 +120,7 @@ dependencies and intra-unit task dependencies. Specify cycleBreaks with the asso
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
 Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary wiring
 only for spine paths. Reserve disjoint finalization test and documentation paths. Define observable obligations
-and assign them to tasks, including policy, compatibility, build profiles and nonfunctional requirements.`, {
+and assign them to tasks, including policy, compatibility and build profiles. Address every configured requirement.`, {
     source: 'overview', tools: 'read',
     criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
   }, source, design, {

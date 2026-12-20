@@ -29,7 +29,7 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): Pack {
       ...base, id: key, aliases: [...(base?.aliases ?? []), ...custom.aliases],
       extensions: [...new Set([...primary, ...custom.sourceExtensions.map(extension)])],
       commands: { ...base?.commands, ...custom.defaultCommands },
-      hints: custom.promptHints.length ? custom.promptHints : base?.hints ?? [],
+      hints: base?.hints ?? [],
       manifest: custom.manifest ?? base?.manifest,
       scaffoldFiles: { ...base?.scaffoldFiles, ...custom.scaffoldFiles },
       cacheEnv: { ...base?.cacheEnv, ...custom.cacheEnv },

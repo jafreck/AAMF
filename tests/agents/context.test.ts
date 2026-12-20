@@ -28,7 +28,7 @@ function fixture() {
   const source = { fingerprint: 'source', overview: 'overview', context: vi.fn(async (files: readonly string[]) => files.join(',')) };
   const git = { diff: vi.fn(async () => 'scoped diff') };
   const service = new AgentContextService({ source, git, role: agentContext });
-  const bind = (value: Plan | undefined = plan, charter = 'charter') => service.bindPlan(value, { spec, charter, patterns: ['pattern'] });
+  const bind = (value: Plan | undefined = plan, current = spec) => service.bindPlan(value, { spec: current });
   return { service, source, git, bind };
 }
 
@@ -51,7 +51,7 @@ it('binds plan context once and memoizes identical source requests by content', 
   expect(source.context).toHaveBeenCalledTimes(1);
   expect(first).toMatchObject({ sources: ['old.ts'], ranges: [{ path: 'old.ts', start: 1, end: 2 }], obligations: ['signed'] });
   expect(JSON.parse(first.instructions)).toMatchObject({ contracts: [{ id: 'math', contract: 'math contract' }] });
-  bind(plan, 'changed charter');
+  bind(plan, { ...spec, requirements: [{ id: 'memory', description: 'Bound memory' }] });
   await service.build('serial', { kind: 'unit', unitId: 'math' }, input);
   expect(source.context).toHaveBeenCalledTimes(2);
 });

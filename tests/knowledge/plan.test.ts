@@ -170,10 +170,10 @@ it('requires direct cross-unit edges, a witnessed cycle exception and executable
   input.cycleBreaks = [{ from: 'api', to: 'pkg', obligation: 'missing' }];
   expect(() => validate(spec, source, input, facts)).toThrow(/cycle obligation/);
   input.cycleBreaks[0].obligation = 'compute';
-  spec.policy.nonFunctionalRequirements = ['p95 < 5 ms'];
+  spec.requirements = [{ id: 'latency', description: 'p95 < 5 ms' }];
   facts.edges.push({ kind: 'call', from: 'b.ts', to: null, name: 'unknown', line: 1 });
   const frozen = validate(spec, source, input, facts);
-  expect(frozen.units[1].tasks[0].obligations).toEqual(['compute', 'contract-api', 'nfr-1', 'seams-api']);
-  expect(frozen.units[0].tasks[0].obligations).toEqual(['nfr-1', 'contract-pkg']);
+  expect(frozen.units[1].tasks[0].obligations).toEqual(['compute', 'contract-api', 'latency', 'seams-api']);
+  expect(frozen.units[0].tasks[0].obligations).toEqual(['latency', 'contract-pkg']);
   expect(frozen.cycleBreaks).toEqual(input.cycleBreaks);
 });

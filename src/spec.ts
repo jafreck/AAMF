@@ -56,6 +56,7 @@ const route = { ...model, tier: 'assignment' } as const;
 // until they have an applicability rule. Dynamic keys are not dotted paths.
 const rules = {
   version: 'immutable', projectName: 'immutable', guidance: 'assignment',
+  requirements: { '*': { id: 'assignment', description: 'assignment' } },
   source: {
     path: 'immutable', language: 'immutable', languages: 'immutable', branch: 'immutable', include: 'immutable',
     exclude: 'immutable', entryPoints: 'immutable',
@@ -63,11 +64,11 @@ const rules = {
     assets: { '*': { path: 'immutable', targetPath: 'immutable', kind: 'immutable', role: 'immutable', notes: 'presentation' } },
   },
   target: {
-    outputPath: 'immutable', language: 'plan', framework: 'plan', commands,
+    outputPath: 'immutable', language: 'plan', commands,
     git: { authorName: 'assignment', authorEmail: 'assignment', autoInit: 'immutable' },
   },
   policy: {
-    style: 'plan', ffi: 'plan', apiCompatibility: 'plan', charter: 'plan', nonFunctionalRequirements: 'plan',
+    ffi: 'plan', apiCompatibility: 'plan',
     prohibitedDependencies: 'verification', allowedDependencies: 'verification', allowExternalDependencies: 'verification',
     strictDeadCodeLint: 'verification', sourcePolicyCommand: 'verification',
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
@@ -97,7 +98,7 @@ const rules = {
   },
   languages: { '*': {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,
-    promptHints: 'assignment', unitRootBarrels: 'plan', moduleEntryNames: 'plan', gitignore: 'plan',
+    unitRootBarrels: 'plan', moduleEntryNames: 'plan', gitignore: 'plan',
     scaffoldFiles: { '*': 'plan' }, testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
     cacheEnv: { '*': 'verification' }, cacheSeed: 'verification',
   } },
@@ -189,7 +190,7 @@ function evaluate(spec: Spec, sources: Pack[], target: Pack) {
     tools: pinned, modules: installed.get(spec)?.verification,
     commands: { ...target.commands, ...spec.target.commands }, capture: spec.oracle?.captureCommand,
     pack: id, manifest, lockfiles, extensions, cacheEnv: target.cacheEnv, cacheSeed: target.cacheSeed,
-    environment: target.unitEnv?.(spec), framework: spec.target.framework, policy: spec.policy,
+    environment: target.unitEnv?.(spec), policy: spec.policy,
     confined: spec.pipeline.confinement.enabled,
     profiles: profiles.map(({ name, defines, platform }) => ({ name, defines, platform })),
   });
@@ -228,7 +229,7 @@ function origin(input: unknown, spec: Spec, path: string[]): Origin {
         const custom = spec.languages[spec.target.language]?.defaultCommands;
         return custom && Object.hasOwn(custom, path[2]) ? 'pack override' : 'pack';
       }
-      if (path[1] === 'ffi' || path[1] === 'languages' || path.at(-1) === 'role') return 'derived';
+      if (path[1] === 'languages' || path.at(-1) === 'role') return 'derived';
       return 'default';
     }
     node = (node as Record<string, unknown>)[key];
@@ -238,7 +239,7 @@ function origin(input: unknown, spec: Spec, path: string[]): Origin {
 
 export function sessionSettings(spec: Spec) {
   return settings(spec).map(({ path, value, rule }) => {
-    const sensitive = path.some(part => /command|guidance|charter|notes|defines|reason|promptHints|scaffoldFiles|nonFunctionalRequirements/i.test(part));
+    const sensitive = path.some(part => /command|guidance|notes|defines|reason|requirements|scaffoldFiles/i.test(part));
     return {
       path, rule, origin: origins.get(spec)?.get(JSON.stringify(path)) ?? 'derived',
       value: sensitive ? { digest: digest('setting', value) } : value,

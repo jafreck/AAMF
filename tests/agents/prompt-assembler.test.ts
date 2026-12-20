@@ -19,7 +19,8 @@ function request(overrides: Partial<Assignment> = {}, changes: Partial<PromptReq
   const work = { ...assignment, ...overrides };
   return {
     role: work.role, job: work.job, assignment: work, context: agentContext(work.role, work.job),
-    system: 'system\n', project: canonical({ hints: ['hint'], guidance: ['pattern'], policy: { charter: 'charter' } }),
+    system: 'system\n', project: canonical({ hints: ['hint'], guidance: ['pattern'],
+      requirements: [{ id: 'compatibility', description: 'Preserve compatibility' }] }),
     schema: '{}', architecture: work.architecture, readInputs: 'read inputs', ...changes,
   };
 }
