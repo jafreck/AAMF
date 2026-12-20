@@ -160,17 +160,21 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
   }
   const units = new Map(plan.units.map(unit => [unit.id, unit]));
   const breaks = new Map<string, string>();
-  for (const item of plan.cycleBreaks ?? []) {
+  const breakObligations = new Set<string>();
+  for (const item of plan.seamBreaks ?? []) {
     const unit = units.get(item.from);
     const key = `${item.from}:${item.to}`;
-    if (!unit || !units.has(item.to) || item.from === item.to || breaks.has(key) || unit.dependsOn.includes(item.to)) {
-      throw new Error(`Invalid cycle break: ${key}`);
+    if (!unit || !units.has(item.to) || item.from === item.to || breaks.has(key) || unit.dependsOn.includes(item.to)
+      || breakObligations.has(item.obligation)) {
+      throw new Error(`Invalid seam break: ${key}`);
     }
     if (!unit.tasks.some(t => t.obligations.includes(item.obligation))) {
-      throw new Error(`Missing cycle obligation ${item.obligation} in ${unit.id}`);
+      throw new Error(`Missing seam obligation ${item.obligation} in ${unit.id}`);
     }
     breaks.set(key, item.obligation);
+    breakObligations.add(item.obligation);
   }
+  if (plan.seamBreaks?.length && !evidence) throw new Error('Seam breaks require SCIP evidence');
   const used = new Set<string>();
   const unresolved = new Set<Unit>();
   const providers = new Set<Unit>();
@@ -192,12 +196,12 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
     const key = `${consumer.id}:${provider.id}`;
     if (!breaks.has(key)) {
       const inverted = provider.dependsOn.includes(consumer.id) ? 'inverted' : 'missing';
-      throw new Error(`${inverted} dependency ${key} (${edge.kind} ${edge.name} at ${edge.from}:${edge.line}); add an edge or cycleBreaks obligation`);
+      throw new Error(`${inverted} dependency ${key} (${edge.kind} ${edge.name} at ${edge.from}:${edge.line}); add an edge or seamBreaks obligation`);
     }
     used.add(key);
   }
   if (evidence) for (const key of breaks.keys()) {
-    if (!used.has(key)) throw new Error(`Cycle break without a source seam: ${key}`);
+    if (!used.has(key)) throw new Error(`Seam break without a source seam: ${key}`);
   }
   for (const unit of providers) {
     requireReview(unit, `contract-${unit.id}`, [unit.contract, unit.externalContract].filter(Boolean).join('\n'));
