@@ -125,6 +125,15 @@ it('requires an executable unit boundary check for contract-defined compatibilit
   expect(() => checkCapabilities(spec)).not.toThrow();
 });
 
+it('rejects indexer overrides for unselected source languages', () => {
+  const spec = schema.parse({
+    projectName: 'indexed',
+    source: { path: 'source', language: 'typescript', indexers: { python: { command: 'scip-python' } } },
+    target: { outputPath: 'target', language: 'javascript' },
+  });
+  expect(() => checkCapabilities(spec)).toThrow(/Unknown SCIP indexer language: python/);
+});
+
 it('guards scaffold and temporary wiring paths and leaves existing manifests unmodified', async () => {
   const cwd = await lease();
   const external = await lease();

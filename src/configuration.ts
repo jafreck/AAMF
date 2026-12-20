@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { id, path, role } from './contracts.ts';
+import { id, path, role, scope } from './contracts.ts';
 
 const positive = z.int().positive();
 const timeout = positive.max(2_147_483_647);
@@ -39,6 +39,14 @@ const asset = z.strictObject({
   return item;
 }).refine(item => item.role !== 'deliverable' || !!item.targetPath, 'Deliverable assets require targetPath');
 
+const indexer = z.strictObject({
+  command: text.optional(),
+  args: z.array(text).optional().refine(value => value === undefined || value.some(arg => arg.includes('{output}')),
+    'Indexer args require {output}'),
+  cwd: scope.optional(),
+  env: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), text).default({}),
+});
+
 const glob = text.refine(value => !value.startsWith('/') && !value.split('/').includes('..') &&
   !value.includes('\\') && !value.includes('\n'), 'Expected a relative POSIX glob');
 const exclude = z.array(glob).default(['.git', 'node_modules']).transform(patterns => {
@@ -63,6 +71,7 @@ const source = z.strictObject({
     name: id, defines: z.array(text.refine(value => !/[\r\n]/.test(value))).default([]),
     platform: text.optional(), notes: text.optional(),
   })).default([]),
+  indexers: z.record(z.string().regex(/^[a-z0-9][a-z0-9.+#_-]*$/), indexer).default({}),
   assets: z.array(asset).default([]),
 }).superRefine((value, ctx) => {
   unique(value.buildProfiles.map(profile => profile.name), 'build profile', ctx);

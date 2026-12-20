@@ -4,12 +4,13 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildCodebaseSummary, getFileByPath, IndexBuilder, listResolvedEdges, listSymbols, listTypeRefs,
-  openReadOnly, resolveEffectiveScipSettings, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
+  openReadOnly, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
 import { path, type Plan, type Source, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
 import { validate, type Evidence } from './plan.ts';
+import { indexerConfiguration } from './indexers.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
 
@@ -76,6 +77,10 @@ async function selection(spec: Spec, skipIndex: boolean) {
   for (const asset of source.assets) excludeGlobs.push(asset.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
   const packs = sourcePacks(spec);
   for (const pack of packs) if (!pack.scip) throw new Error(`No SCIP indexer for ${pack.id}`);
+  for (const language of Object.keys(spec.source.indexers)) {
+    if (!packs.some(pack => pack.id === language)) throw new Error(`Unknown SCIP indexer language: ${language}`);
+  }
+  const indexer = indexerConfiguration(spec);
   const walker: WalkerConfig = {
     rootDir, branch: source.branch, includeGlobs: source.include, excludeGlobs,
     extensions: [...new Set(packs.flatMap(pack => pack.extensions))],
@@ -88,20 +93,23 @@ async function selection(spec: Spec, skipIndex: boolean) {
   }
   for (const asset of source.assets) await regular(rootDir, asset.path);
   const languages = [...new Set(entries.map(entry => entry.language))].sort();
-  const { indexers } = resolveEffectiveScipSettings();
   const commands = new Set<string>();
   for (const id of languages) {
-    const command = indexers[id]?.command;
+    const command = indexer.effective[id]?.command;
     if (!command) throw new Error(`No SCIP indexer for ${id}`);
     if (!skipIndex && !resolveScipExecutablePath(command)) throw new Error(`Missing SCIP indexer for ${id}: ${command}`);
     commands.add(command);
   }
-  return { walker, files, languages, indexers: [...commands], packs: packs.map(pack => pack.id), projectExclude };
+  return {
+    walker, files, languages, indexers: [...commands], packs: packs.map(pack => pack.id), projectExclude,
+    indexerArgs: Object.fromEntries(languages.map(id => [id, indexer.effective[id].args])),
+    explicitIndexing: Object.keys(spec.source.indexers).length > 0,
+  };
 }
 
 export async function probeSource(spec: Spec, skipIndex = false) {
-  const { files, indexers, walker, languages } = await selection(spec, skipIndex);
-  nativeDatabase(walker.rootDir, languages, files);
+  const { files, indexers, walker, languages, indexerArgs } = await selection(spec, skipIndex);
+  nativeDatabase(walker.rootDir, languages, files, indexerArgs);
   for (const file of files) await regular(walker.rootDir, file);
   return { files, indexers };
 }
@@ -184,6 +192,36 @@ function dependencyOverview(edges: Evidence['edges']) {
   };
 }
 
+let environmentLock = Promise.resolve();
+
+async function withIndexerEnvironment<T>(
+  environment: Record<string, string>, signal: AbortSignal, run: () => Promise<T>,
+): Promise<T> {
+  if (!Object.keys(environment).length) {
+    signal.throwIfAborted();
+    return run();
+  }
+  const priorLock = environmentLock;
+  let release = () => {};
+  environmentLock = new Promise<void>(resolve => { release = resolve; });
+  await priorLock;
+  try {
+    signal.throwIfAborted();
+    const previous = Object.entries(environment).map(([name]) => [name, process.env[name]] as const);
+    for (const [name, value] of Object.entries(environment)) process.env[name] = value;
+    try {
+      return await run();
+    } finally {
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  } finally {
+    release();
+  }
+}
+
 export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Source> {
   signal.throwIfAborted();
   const state = resolve(spec.pipeline.stateDir);
@@ -206,21 +244,27 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
   await mkdir(root, { recursive: true, mode: 0o700 });
   try {
     const { lines, digests, executable, verify } = await capture(spec, selected, root, dirs, signal);
+    const indexer = indexerConfiguration(spec);
     const inputs = await projectInputs(walker.rootDir, files, languages, signal,
-      { root: rootDir, snapshot: root }, selected.projectExclude);
+      { root: rootDir, snapshot: root }, selected.projectExclude,
+      { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing });
     const builder = new IndexBuilder(dbPath, { ...walker, rootDir }, undefined, {
       signal, lsp: false, embeddings: false, history: false,
-      scip: { enabled: true, indexDir: null }, execution: { allowSubprocessExecution: true },
+      scip: { enabled: true, indexDir: null, indexers: indexer.overrides },
+      execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
       scipScope: { languages },
       validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
     });
-    const config = await builder.resolveConfiguration();
-    if (config.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
-    await builder.build();
+    const config = await withIndexerEnvironment(indexer.environment, signal, async () => {
+      const resolved = await builder.resolveConfiguration();
+      if (resolved.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
+      await builder.build();
+      return resolved;
+    });
     signal.throwIfAborted();
     await verify();
     if (canonical(inputs) !== canonical(await projectInputs(walker.rootDir, files, languages, signal, undefined,
-      selected.projectExclude))) {
+      selected.projectExclude, { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing }))) {
       throw new Error('SCIP project configuration changed during indexing');
     }
     const db = openReadOnly(dbPath);

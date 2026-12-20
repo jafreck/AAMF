@@ -9,9 +9,12 @@ import { path } from '../contracts.ts';
 const metadata = /^(?:\.lore\.config|(?:tsconfig|jsconfig)(?:\..+)?\.json|(?:package|package-lock|composer|global|pyrightconfig)\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|setup\.(?:cfg|py)|pom\.xml|(?:build|settings)\.gradle(?:\.kts)?|.+\.(?:sln|csproj|props|targets)|Gemfile(?:\.lock)?|pubspec\.yaml|yarn\.lock|pnpm-(?:lock|workspace)\.yaml)$/;
 const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
-export function nativeDatabase(root: string, languages: string[], files: string[]) {
+export function nativeDatabase(
+  root: string, languages: string[], files: string[],
+  indexerArgs: Record<string, readonly string[]> = {},
+) {
   const { indexers } = resolveEffectiveScipSettings();
-  if (!languages.some(id => indexers[id].args.some(arg => arg.includes('{compdb}')))) return;
+  if (!languages.some(id => (indexerArgs[id] ?? indexers[id]?.args ?? []).some(arg => arg.includes('{compdb}')))) return;
   const selectedFiles = files.map(file => join(root, file));
   const { database } = discoverCompilationDatabase(root, undefined, { selectedFiles });
   if (!database?.validation.viableEntries) throw new Error('SCIP requires a usable compile_commands.json');
@@ -127,6 +130,7 @@ async function applyMavenProfiles(mirror: string, profiles: readonly string[], s
 export async function projectInputs(
   root: string, files: string[], languages: string[], signal: AbortSignal, mirror?: { root: string; snapshot: string },
   exclude: readonly string[] = [],
+  options: { indexerArgs?: Record<string, readonly string[]>; explicitIndexing?: boolean } = {},
 ) {
   const dirs = new Set(['.']);
   for (const file of files) {
@@ -153,7 +157,7 @@ export async function projectInputs(
       if (mirror) await writeFile(join(mirror.root, file), bytes, { flag: 'wx', signal, mode: 0o400 });
     }
   }
-  const native = nativeDatabase(root, languages, files);
+  const native = nativeDatabase(root, languages, files, options.indexerArgs);
   if (native) {
     inputs.set('compile_commands.json', hash(JSON.stringify(native)));
     if (mirror) {
@@ -170,7 +174,7 @@ export async function projectInputs(
       await writeFile(join(mirror.root, 'compile_commands.json'), JSON.stringify(commands), { flag: 'wx', signal });
     }
   }
-  const contextExclude = await hasRootPom(root)
+  const contextExclude = !options.explicitIndexing && await hasRootPom(root)
     ? [...exclude, '*.sbt', 'project/**', '*.gradle', '*.gradle.kts', 'gradlew', 'gradlew.bat', 'gradle/**',
         'build.sc', '.bsp/**', 'mill/**']
     : exclude;
@@ -187,6 +191,8 @@ export async function projectInputs(
     const executable = Boolean(fileInfo.mode & 0o100);
     await writeFile(dest, bytes, { flag: 'wx', signal, mode: executable ? 0o500 : 0o400 });
   }
-  if (mirror) await applyMavenProfiles(mirror.root, await selectedMavenProfiles(root, files), signal);
+  if (mirror && !options.explicitIndexing) {
+    await applyMavenProfiles(mirror.root, await selectedMavenProfiles(root, files), signal);
+  }
   return Object.fromEntries(inputs);
 }
