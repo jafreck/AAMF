@@ -1,4 +1,6 @@
 import type { Pack } from './model.ts';
+import { javascriptSourceChecks } from './javascript.ts';
+import { rustSourceChecks } from './rust.ts';
 
 function pack(id: string, extensions: string, aliases: string,
   options: Partial<Pack> & Pick<Pack, 'commands' | 'scaffoldFiles'>): Pack {
@@ -53,7 +55,7 @@ function jvm(id: string, extensions: string, aliases: string, plugin = '', runti
 const node = {
   scip: 'scip-typescript', manifest: 'npm', gitignore: ['node_modules/', 'coverage/', 'dist/'],
   lockfiles: ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock'],
-  cacheEnv: { npm_config_cache: 'npm' },
+  cacheEnv: { npm_config_cache: 'npm' }, sourceChecks: javascriptSourceChecks,
 } as const;
 
 export const builtins: readonly Pack[] = [
@@ -61,7 +63,7 @@ export const builtins: readonly Pack[] = [
   native('cpp', 'cpp cc cxx c++ h hpp hh hxx ipp inl', 'c++ cxx', 'CXX'),
   native('objective-c', 'm mm h', 'objc objectivec', 'OBJC'),
   pack('rust', 'rs', 'rs', {
-    scip: 'rust-analyzer', manifest: 'cargo', lockfiles: ['Cargo.lock'], gitignore: ['target/'],
+    scip: 'rust-analyzer', manifest: 'cargo', lockfiles: ['Cargo.lock'], gitignore: ['target/'], sourceChecks: rustSourceChecks,
     cacheEnv: { CARGO_TARGET_DIR: 'target' }, moduleEntryNames: ['mod.rs', 'lib.rs', 'main.rs'],
     unitEnv: (spec): Record<string, string> => spec.policy.strictDeadCodeLint ? {} : { RUSTFLAGS: '-A dead_code' },
     lockedCommand: (value, paths) => paths.includes('Cargo.lock') && !/\s--(?:locked|frozen)\b/.test(value)

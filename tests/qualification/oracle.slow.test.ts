@@ -45,19 +45,10 @@ it('distinguishes a defective test from a missing public symbol', () => {
 });
 
 
-type SourcePolicyCheck = { rule: string; status: string; coveredPaths?: string[]; findings: unknown[] };
-type SourcePolicyReport = { requestId: string; treeOid: string; profileId: string; checks: SourcePolicyCheck[] };
-
 const celeborn = resolve('examples/celeborn-worker');
 const celebornOracle = join(celeborn, 'oracle', 'oracle.mjs');
 const oracleBaselineReady = existsSync(join(celeborn, 'oracle', 'baseline.tar'));
 const oracleIt = oracleBaselineReady ? it : it.skip;
-
-function findingCount(report: SourcePolicyReport, rule: string) {
-  const check = report.checks.find(candidate => candidate.rule === rule);
-  if (!check) throw new Error(`Missing source-policy check: ${rule}`);
-  return check.findings.length;
-}
 
 function celebornCommand(args: string[], env: NodeJS.ProcessEnv = {}, input?: string, cwd?: string) {
   return spawnSync(process.execPath, args, {
@@ -114,72 +105,6 @@ oracleIt('replays the frozen Celeborn JVM control, rejects a mutated response, a
   expect(unit.status, unit.stderr).toBe(0);
   expect(unit.stdout).toContain('10 transcript events matched');
 });
-
-it('enforces prohibited dependencies and reports stable Celeborn source-policy findings', async () => {
-  const root = await mkdtemp(resolve('.celeborn-policy-'));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
-  await mkdir(join(root, 'src'));
-  const config = join(celeborn, 'migration.config.json');
-  const setUp = async (lock: string, source: string) => {
-    await writeFile(join(root, 'Cargo.toml'), '[package]\nname = "worker"\nversion = "0.1.0"\n');
-    await writeFile(join(root, 'Cargo.lock'), lock);
-    await writeFile(join(root, 'src', 'lib.rs'), source);
-  };
-  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n',
-    '#![forbid(unsafe_code)]\nconst RAW: &str = r#"unsafe extern crate nix;"#;\npub fn value() -> u32 { 7 }\n');
-  const clean = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
-  expect(clean.status, clean.stderr).toBe(0);
-
-  const request = JSON.stringify({
-    version: 1, requestId: 'request-1', treeOid: 'tree-1', profileId: 'default', language: 'rust',
-    ffi: 'forbid', paths: ['src/lib.rs'], profiles: [{ id: 'default', defines: [] }],
-    rules: ['stub', 'ffi', 'lint-suppression'],
-  });
-  const codeClean = celebornCommand([celebornOracle, 'source-policy'], {}, request, root);
-  expect(codeClean.status, codeClean.stderr).toBe(0);
-  const cleanReport = JSON.parse(codeClean.stdout) as SourcePolicyReport;
-  expect(cleanReport.requestId).toBe('request-1');
-  expect(cleanReport.treeOid).toBe('tree-1');
-  expect(cleanReport.profileId).toBe('default');
-  expect(cleanReport.checks.map(check => check.status)).toEqual(['complete', 'complete', 'complete']);
-  expect(cleanReport.checks.every(check => JSON.stringify(check.coveredPaths) === JSON.stringify(['src/lib.rs']))).toBe(true);
-
-  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n\n[[package]]\nname = "nix"\nversion = "0.1.0"\n',
-    '#![forbid(unsafe_code)]\npub fn value() -> u32 { todo!() }\nunsafe fn bad() {}\n#[allow(dead_code)]\nfn x() {}\n');
-  const prohibited = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
-  expect(prohibited.status).toBe(1);
-  expect(prohibited.stdout).toContain('Prohibited resolved dependency: nix');
-
-  const cleanLock = 'version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n';
-  await setUp(cleanLock, '#![forbid(unsafe_code)]\nextern crate nix;\npub fn value() -> u32 { 7 }\n');
-  const externCrate = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
-  expect(externCrate.status).toBe(1);
-  expect(externCrate.stdout).toContain('Prohibited native crate referenced: nix');
-  await setUp(cleanLock, '#![forbid(unsafe_code)]\nfn value() { let _ = nix :: unistd::getpid(); }\n');
-  const spacedCrate = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
-  expect(spacedCrate.status).toBe(1);
-  expect(spacedCrate.stdout).toContain('Prohibited native crate referenced: nix');
-  await setUp(cleanLock, '// #![forbid(unsafe_code)]\npub fn value() -> u32 { 7 }\n');
-  const fakeForbid = celebornCommand([celebornOracle, 'policy', '--target', root, '--config', config]);
-  expect(fakeForbid.status).toBe(1);
-  expect(fakeForbid.stdout).toContain('Crate root must contain #![forbid(unsafe_code)]');
-  await setUp('version = 4\n\n[[package]]\nname = "worker"\nversion = "0.1.0"\n\n[[package]]\nname = "nix"\nversion = "0.1.0"\n',
-    '#![forbid(unsafe_code)]\npub fn value() -> u32 { todo!() }\nunsafe fn bad() {}\n#[allow(dead_code)]\nfn x() {}\n');
-
-  const dirtyRequest = JSON.stringify({
-    version: 1, requestId: 'request-2', treeOid: 'tree-2', profileId: 'default', language: 'rust',
-    ffi: 'forbid', paths: ['src/lib.rs'], profiles: [{ id: 'default', defines: [] }],
-    rules: ['stub', 'ffi', 'lint-suppression'],
-  });
-  const dirty = celebornCommand([celebornOracle, 'source-policy'], {}, dirtyRequest, root);
-  expect(dirty.status, dirty.stderr).toBe(0);
-  const report = JSON.parse(dirty.stdout) as SourcePolicyReport;
-  expect(findingCount(report, 'stub')).toBe(1);
-  expect(findingCount(report, 'ffi')).toBe(1);
-  expect(findingCount(report, 'lint-suppression')).toBe(1);
-  for (const check of report.checks) expect(check.status).toBe('complete');
-});
-
 
 oracleIt('replays the compression cases from the frozen JVM baseline', async () => {
   const root = await mkdtemp(resolve('.celeborn-cases-'));

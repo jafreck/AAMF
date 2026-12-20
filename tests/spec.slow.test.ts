@@ -185,12 +185,6 @@ it('pins PATH executables but does not inspect relative target files or credenti
   }
 });
 
-it('refuses unverifiable command substitutions, unbound script variables and path escapes', () => {
-  for (const sourcePolicyCommand of ['"$TOOL" --check', 'node "$CHECKER"', 'node "$(which checker)"', 'node ../checker.js']) {
-    expect(() => config({ policy: { sourcePolicyCommand } })).toThrow(/Cannot pin/);
-  }
-});
-
 it('binds effective pack settings and overrides without invalidating for unused declarations', () => {
   const baseline = config();
   const defaults = config({ target: { ...target, commands: baseline.target.commands } });

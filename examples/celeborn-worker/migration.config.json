@@ -93,7 +93,6 @@
   "policy": {
     "ffi": "forbid",
     "apiCompatibility": "contract-defined",
-    "sourcePolicyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" source-policy",
     "prohibitedDependencies": [
       "jni",
       "j4rs",
@@ -129,7 +128,6 @@
     "captureCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" capture --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
     "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
     "unitCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" unit --unit \"$AAMF_UNIT_ID\" --package \"$AAMF_UNIT_PACKAGE\" --unit-path \"$AAMF_UNIT_PATH\" --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "policyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" policy --target \"$AAMF_TARGET_PATH\" --config \"$AAMF_ORACLE_POLICY_CONFIG\"",
     "timeoutMs": 3600000,
     "loopbackListeners": [
       {
@@ -213,8 +211,7 @@
         "host": "127.0.0.1"
       }
     ],
-    "assetsPath": "oracle",
-    "policyConfigPath": "migration.config.json"
+    "assetsPath": "oracle"
   },
   "agents": {
     "runtime": "deepseek",

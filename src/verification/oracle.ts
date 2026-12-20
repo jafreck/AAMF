@@ -44,8 +44,7 @@ export function oracleCommands(spec: Spec, subject: Pick<Verification, 'scope' |
   if (!config || subject.scope === 'scaffold' || subject.scope === 'task') return [];
   const commands = subject.scope === 'unit'
     ? [['unit', config.unitCommand], ['slice', config.sliceCommands?.[subject.unit!.id]]]
-    : [['verify', config.verifyCommand], ['differential', config.differentialCommand], ['policy', config.policyCommand],
-      ['mutation', config.mutationCommand]];
+    : [['verify', config.verifyCommand], ['differential', config.differentialCommand], ['mutation', config.mutationCommand]];
   return commands.filter((pair): pair is [string, string] => pair[1] !== undefined);
 }
 
