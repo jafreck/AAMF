@@ -40,7 +40,7 @@ it('cancels before acceptance, releases ownership and resumes with no invented d
   expect((await migrate(spec, { rewind: 'init' }, 'init', signal, adapters)).id).toBe(init.id);
 });
 
-it('overrides model routing and appends guidance for the retry session only', () => {
+it('overrides model routing without folding retry guidance into planning guidance', () => {
   const original = setup().spec;
   original.agents.byRole.implementer = { model: 'old' };
   original.agents.retryEscalation = { model: 'old-escalation', onAttempt: 2 };
@@ -49,7 +49,7 @@ it('overrides model routing and appends guidance for the retry session only', ()
   expect(next.agents.byRole.implementer?.model).toBe('new');
   expect(next.agents.retryEscalation?.model).toBe('new');
   expect(next.agents.tiers.balanced?.model).toBe('new');
-  expect(next.guidance).toEqual(['first', 'second']);
+  expect(next.guidance).toEqual(['first']);
   expect(original.agents.byRole.implementer.model).toBe('old');
   expect(original.guidance).toEqual(['first']);
 });

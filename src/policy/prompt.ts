@@ -2,10 +2,11 @@ import type { Plan, RoleInputs } from '../contracts.ts';
 import type { Spec } from '../configuration.ts';
 import { dependencyGuidance } from './dependencies.ts';
 
-export function projectConstraints(spec: Spec) {
+export function projectConstraints(spec: Spec, planning: boolean) {
   const { source, target, policy } = spec;
   return {
-    project: spec.projectName, guidance: spec.guidance, requirements: spec.requirements, dependencyGuidance: dependencyGuidance(policy),
+    project: spec.projectName, ...(planning ? { guidance: spec.guidance } : {}),
+    requirements: spec.requirements, dependencyGuidance: dependencyGuidance(policy),
     policy: { ...policy, allowedDependencies: policy.allowedDependencies.toSorted(), prohibitedDependencies: policy.prohibitedDependencies.toSorted() },
     source: {
       language: source.language, languages: source.languages.toSorted(),

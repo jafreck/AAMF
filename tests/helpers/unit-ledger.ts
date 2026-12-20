@@ -34,7 +34,8 @@ export function unitFixture(architecture = 'modules', interrupted = false) {
   const planJob = begin(writer, { stage: 1, name: 'plan', stream: 'head', policy: 'plan', base: init, scope: [], dependencies: [] });
   assignment(writer, planJob, 'architect', init).complete({ status: 'pass', summary: '', plan });
   recordCandidate(writer, planJob, init, init);
-  const proposalTip = accept(writer, planJob, { disposition: 'administrative', boundary: 'plan', proposal: plan, requirements: [] });
+  const proposalTip = accept(writer, planJob, { disposition: 'administrative', boundary: 'plan', proposal: plan,
+    requirements: [], guidance: [] });
   expect(() => frozen(db)).toThrow(/No applicable plan/);
   const scaffold = begin(writer, {
     stage: 2, name: 'skeleton', stream: 'head', policy: 'scaffold', base: proposalTip,

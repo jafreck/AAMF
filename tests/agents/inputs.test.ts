@@ -90,15 +90,26 @@ it('canonicalizes unordered constraints without changing guidance or commands', 
   spec.source.buildProfiles = [{ name: 'release', defines: ['ZZ', 'AA'] }];
   spec.policy.allowedDependencies = ['z', 'a'];
   spec.policy.prohibitedDependencies = ['y', 'b'];
-  const first = materialize(spec, work);
+  const design = { ...work, role: 'architect' as const };
+  const first = materialize(spec, design);
   spec.source.languages.reverse();
   spec.source.buildProfiles[0].defines.reverse();
   spec.policy.allowedDependencies.reverse();
   spec.policy.prohibitedDependencies.reverse();
-  expect(materialize(spec, work).prompt).toBe(first.prompt);
+  expect(materialize(spec, design).prompt).toBe(first.prompt);
   expect(first.prefix).toContain('compile z && compile a');
   spec.guidance.reverse();
-  expect(materialize(spec, work).prefix).not.toBe(first.prefix);
+  expect(materialize(spec, design).prefix).not.toBe(first.prefix);
+});
+
+it('provides planning guidance only to the architect and requirements to every role', () => {
+  const constrained = { ...spec, guidance: ['Use one crate per worker role.'],
+    requirements: [{ id: 'latency', description: 'Keep p99 latency bounded.' }] };
+  const architect = materialize(constrained, { ...work, role: 'architect' });
+  const implementer = materialize(constrained, work);
+  expect(architect.prompt).toContain('Use one crate per worker role.');
+  expect(implementer.prompt).not.toContain('Use one crate per worker role.');
+  expect(implementer.prompt).toContain('Keep p99 latency bounded.');
 });
 
 it('rejects evidence from a different tree and never carries it in the shared prefix', () => {

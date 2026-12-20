@@ -127,8 +127,9 @@ function validateEffects(db: Statements, job: Attempt, effects: Effects, tree: s
   if (effects.proposal && policy !== 'plan' || effects.plan && policy !== 'scaffold' || effects.source && policy !== 'init') {
     throw new Error('Invalid definition effect');
   }
-  if (policy === 'plan' && !effects.requirements || policy !== 'plan' && effects.requirements) {
-    throw new Error('Invalid requirements snapshot');
+  if (policy === 'plan' && (!effects.requirements || !effects.guidance) ||
+      policy !== 'plan' && (effects.requirements || effects.guidance)) {
+    throw new Error('Invalid planning inputs snapshot');
   }
   if (effects.units?.length || effects.changedUnits?.length) {
     if (policy !== 'unit' || disposition !== 'publish') throw new Error('Invalid unit publication');
@@ -207,7 +208,8 @@ export function accept(writer: Writer, job: Attempt, effects: Effects) {
     if (effects.boundary === 'adopted') adopt(writer, job, String(row.oid), effects);
     const id = Number(db.prepare('INSERT INTO acceptances(attempt,disposition,oid,decided) VALUES(?,?,?,?)')
       .run(job.attempt, effects.disposition, row.oid, Date.now()).lastInsertRowid);
-    if (job.policy === 'plan') db.prepare('INSERT INTO plan_requirements VALUES(?,?)').run(id, JSON.stringify(effects.requirements));
+    if (job.policy === 'plan') db.prepare('INSERT INTO plan_inputs VALUES(?,?,?)').run(
+      id, JSON.stringify(effects.requirements), JSON.stringify(effects.guidance));
     if (effects.units?.length) certify(db, job, effects, id, certificates);
     if (effects.units?.length || job.policy === 'final') consume(db, job, id);
     db.prepare('INSERT INTO receipts VALUES(?,?,?)').run(id, command, request);

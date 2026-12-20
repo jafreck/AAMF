@@ -123,7 +123,7 @@ function objectFields(value: Record<string, unknown>) {
 function assignmentParts(assignment: Assignment, recovery: Recovery | undefined) {
   const { architecture, ...dynamic } = assignment;
   const stable = new Set(['contract', 'job', 'plan', 'ranges', 'role', 'source']);
-  const attempt = new Set(['attempt', 'evidence', 'findings', 'previous', 'target', 'workId', 'recoverySubject']);
+  const attempt = new Set(['attempt', 'evidence', 'findings', 'previous', 'retryGuidance', 'target', 'workId', 'recoverySubject']);
   const instructions = instructionShape.safeParse(json(dynamic.instructions));
   const facts = instructions.success ? instructions.data : undefined;
   const unit = Array.isArray(facts?.contracts) && facts.contracts.length > 0 || Array.isArray(facts?.units) && facts.units.length > 0;

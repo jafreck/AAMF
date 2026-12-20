@@ -9,6 +9,7 @@ import { assignmentBinding } from '../state/assignment.ts';
 import { assign } from '../state/dispatch.ts';
 import { packageStart, retryFeedback } from '../state/repair.ts';
 import type { Writer } from '../state/schema.ts';
+import { retryGuidance } from '../state/operator.ts';
 import { recordRequest } from '../state/unit-work.ts';
 import type { Attempt } from '../state/work.ts';
 
@@ -59,11 +60,13 @@ async function buildAssignment(s: InvocationServices, request: Invocation): Prom
   const brief = await s.contextService.build(selected, contextScope, {
     role, brief: request.brief, target, scope, findings, retry,
   });
+  const guidance = retryGuidance(s.writer.db, s.writer.session);
   return immutable({
     role, job: selected, stage: job.stage, contextScope, ownedPaths: request.ownedPaths, ranges: brief.ranges, evidence: brief.evidence,
     ...assignmentBinding(s.writer.db, job, target.tree), attempt: job.number, source: s.source.fingerprint,
     target: target.tree, scope, obligations: brief.obligations, contract: 'aamf/1',
     architecture: brief.architecture, instructions: brief.instructions, context: brief.context, findings: structuredClone(findings),
+    ...(guidance.length ? { retryGuidance: guidance } : {}),
     previous: retry && { ...retry.previous, patch: brief.patch },
   });
 }

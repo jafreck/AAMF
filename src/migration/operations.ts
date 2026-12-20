@@ -523,7 +523,7 @@ function reuseIndependentAudit(s: Services, change: Change, candidate: Verified,
   const assignment = bindAuditProof(s.writer, job, execution, hash({
     tree: pure.tree, actual: wired.tree, files: [...files], checks: gateFingerprint(checks),
     unit: change.unit, selection: change.selection,
-    guidance: s.spec.guidance, policy: s.spec.policy, source: s.source.fingerprint,
+    policy: s.spec.policy, source: s.source.fingerprint,
   }));
   if (!assignment) return false;
   verifyEnd(s.writer, execution, [{ name: 'audit', passed: true, diagnostics: '', durationMs: 0 }], assignment);

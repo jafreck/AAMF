@@ -17,7 +17,8 @@ export function claim(db: DatabaseSync, config: unknown, rewindName?: string): W
   const profile = isSpec(config) ? verificationProfile(config) : key;
   const planning = isSpec(config) ? planProfile(config) : key;
   const settings = JSON.stringify(isSpec(config) ? sessionSettings(config) : {});
-  const requested = isSpec(config) ? canonical(config.requirements) : key;
+  const requirements = isSpec(config) ? canonical(config.requirements) : key;
+  const guidance = isSpec(config) ? canonical(config.guidance) : key;
   return atomic(db, () => {
     const session = randomUUID();
     if (!db.prepare('SELECT 1 FROM run').get()) {
@@ -28,13 +29,17 @@ export function claim(db: DatabaseSync, config: unknown, rewindName?: string): W
     if (identity.planning !== planning && db.prepare('SELECT 1 FROM proposals').get()) {
       throw new Error('Migration plan configuration changed');
     }
-    const snapshot = db.prepare(`SELECT r.requirements FROM plan_requirements r
-      JOIN slots s ON s.acceptance=r.acceptance WHERE s.name='plan'`).get();
+    const snapshot = db.prepare(`SELECT i.requirements,i.guidance FROM plan_inputs i
+      JOIN slots s ON s.acceptance=i.acceptance WHERE s.name='plan'`).get();
     const replanning = rewindName === 'init' || !!db.prepare(`SELECT 1 FROM recovery_intents r
       JOIN boundaries b ON b.acceptance=r.boundary WHERE r.outcome IS NULL AND b.name='init'`).get();
-    if (snapshot && !replanning &&
-        canonical(JSON.parse(String(snapshot.requirements))) !== requested) {
-      throw new Error('Migration requirements changed; rewind to init before continuing');
+    if (snapshot && !replanning) {
+      if (canonical(JSON.parse(String(snapshot.requirements))) !== requirements) {
+        throw new Error('Migration requirements changed; rewind to init before continuing');
+      }
+      if (canonical(JSON.parse(String(snapshot.guidance))) !== guidance) {
+        throw new Error('Migration planning guidance changed; rewind to init before continuing');
+      }
     }
     const pending = db.prepare('SELECT profile FROM recovery_intents WHERE outcome IS NULL').get();
     const affected = identity.profile !== profile && db.prepare('SELECT 1 FROM verifications').get();

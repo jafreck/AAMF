@@ -47,6 +47,11 @@ export function recordRetry(writer: Writer, target: string, model?: string, guid
     .run(writer.session, target, model ?? null, JSON.stringify(guidance)));
 }
 
+export function retryGuidance(db: Statements, session: string): readonly string[] {
+  const row = db.prepare('SELECT guidance FROM retry_options WHERE session=?').get(session);
+  return row ? z.array(z.string()).parse(JSON.parse(String(row.guidance))) : [];
+}
+
 export function reachedLimit(writer: Writer) {
   return !!writer.db.prepare(`SELECT 1 FROM repair_limits WHERE session=?
     UNION ALL SELECT 1 FROM convergence_limits WHERE session=? LIMIT 1`).get(writer.session, writer.session);
