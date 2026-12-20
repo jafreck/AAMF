@@ -81,7 +81,7 @@ const rules = {
   oracle: {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
     policyCommand: 'verification', mutationCommand: 'verification', unitCommand: 'verification',
-    sliceCommands: { '*': 'verification' }, timeoutMs: 'verification',
+    sliceCommands: { '*': 'verification' }, timeoutMs: 'verification', network: 'verification',
   },
   agents: {
     runtime: 'assignment', cliCommand: 'assignment', replayDir: 'assignment', concurrency: 'assignment',

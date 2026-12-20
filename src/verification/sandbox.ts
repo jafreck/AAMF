@@ -53,6 +53,9 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     const oracle = join(root, 'oracle');
     const scratch = join(root, 'scratch');
     for (const dir of [cwd, oracle, scratch]) await mkdir(dir);
+    const oracleNetworkDir = spec.oracle?.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
+    const oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
+    if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
     // Stop Node package-scope lookup before it reaches unrelated host manifests.
     await writeFile(join(root, 'package.json'), '{}');
     const paths = await files(env.cwd, state);
@@ -96,12 +99,14 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         const result = await sandbox.exec({
           command, cwd, shell: true, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
           writableRoots: [scratch, ...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
-            ...(options.reports ? [options.reports] : [])],
+            ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
           readableRoots: [env.sourceRoot, oracle, root],
           timeoutMs: (options.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
+          unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           env: {
             CI: '1', AAMF_SOURCE_PATH: env.sourceRoot, AAMF_TARGET_PATH: cwd,
             AAMF_ORACLE_DIR: oracle, AAMF_TEST_REPORT_DIR: options.reports,
+            AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...cacheEnvironment(pack, scratch),
             PATH: `${join(cwd, 'node_modules', '.bin')}:${process.env.PATH}`,
             ...(!sandbox.confined && { TMPDIR: scratch }),
