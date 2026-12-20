@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { inScope, type Revision } from '../../src/contracts.ts';
@@ -14,12 +15,35 @@ function nativeOnly(): never {
 
 // Only regular files are needed for scripted migrations. Use the verifier's
 // Git tree hashing and the real preimage rules; never shell out or run Cadre.
-export function createKeyedFakeWorkspace(spec: Spec) {
+export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
   const pack = language(spec, spec.target.language);
   const blobs = new Map<string, Buffer>();
   const revisions = new Map<string, { tree: string; files: Tree }>();
   const leases = new Map<string, Revision>();
   const pins = new Set<string>();
+  type Saved = {
+    pins: string[];
+    blobs: [string, string][];
+    revisions: [string, { tree: string; files: [string, string][] }][];
+  };
+  if (store && existsSync(store)) {
+    const saved = JSON.parse(readFileSync(store, 'utf8')) as Saved;
+    for (const pin of saved.pins) pins.add(pin);
+    for (const [oid, data] of saved.blobs) blobs.set(oid, Buffer.from(data, 'base64'));
+    for (const [commit, revision] of saved.revisions) revisions.set(commit, { tree: revision.tree, files: new Map(revision.files) });
+  }
+  if (store) rmSync(join(spec.pipeline.stateDir, 'workspaces'), { recursive: true, force: true });
+  function persist() {
+    if (!store) return;
+    mkdirSync(dirname(store), { recursive: true });
+    const saved: Saved = {
+      pins: [...pins], blobs: [...blobs].map(([oid, data]) => [oid, data.toString('base64')]),
+      revisions: [...revisions].map(([commit, revision]) => [commit, { tree: revision.tree, files: [...revision.files] }]),
+    };
+    const temporary = `${store}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify(saved));
+    renameSync(temporary, store);
+  }
 
   function load(rev: Revision) {
     const saved = revisions.get(rev.commit);
@@ -63,6 +87,7 @@ export function createKeyedFakeWorkspace(spec: Spec) {
     }
     const commit = createHash('sha1').update(JSON.stringify([tree, parent?.commit, message])).digest('hex');
     revisions.set(commit, { tree, files: next });
+    persist();
     return { tree, commit };
   }
 
@@ -73,6 +98,7 @@ export function createKeyedFakeWorkspace(spec: Spec) {
     async pin(rev) {
       load(rev);
       pins.add(rev.commit);
+      persist();
     },
     async check(rev) {
       load(rev);
@@ -83,6 +109,7 @@ export function createKeyedFakeWorkspace(spec: Spec) {
     },
     async sweep(retained) {
       for (const pin of pins) if (!retained.includes(pin)) pins.delete(pin);
+      persist();
     },
     checkout: (rev, body) => materialize(load(rev), cwd => {
       leases.set(cwd, rev);
