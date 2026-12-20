@@ -81,8 +81,7 @@ const rules = {
   },
   oracle: {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
-    mutationCommand: 'verification', unitCommand: 'verification',
-    sliceCommands: { '*': 'verification' }, timeoutMs: 'verification', network: 'verification',
+    mutationCommand: 'verification', timeoutMs: 'verification', network: 'verification',
     assetsPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },

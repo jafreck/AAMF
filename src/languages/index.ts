@@ -124,6 +124,9 @@ export function checkCapabilities(spec: Spec): void {
   for (const runner of [commands.testRunner, commands.unitTestRunner]) {
     if (runner && !reporters.includes(runner)) throw new Error(`Unsupported test runner: ${runner}`);
   }
+  if (spec.policy.apiCompatibility === 'contract-defined' && !commands.unitBoundaryCheck?.trim()) {
+    throw new Error('Contract-defined compatibility requires target.commands.unitBoundaryCheck');
+  }
   const supported = new Set(pack.sourceChecks?.rules ?? []);
   const missing = requiredSourceRules(spec).filter(rule => !supported.has(rule) &&
     !spec.policy.waivers.some(waiver => waiver.scope === `source-checks-unavailable:${rule}`));

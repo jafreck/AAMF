@@ -149,7 +149,7 @@ export const schema = z.strictObject({
   }).prefault({}),
   oracle: z.strictObject({
     captureCommand: text, verifyCommand: text, differentialCommand: text.optional(),
-    mutationCommand: text.optional(), unitCommand: text.optional(), sliceCommands: z.record(id, text).optional(),
+    mutationCommand: text.optional(),
     timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
     assetsPath: path.optional(),
     loopbackListeners: z.array(z.strictObject({

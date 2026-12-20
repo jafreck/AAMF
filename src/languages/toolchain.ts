@@ -165,7 +165,7 @@ export function toolchain(spec: Spec, commands: Spec['target']['commands']) {
     verification: identify([
       ...Object.entries(commands).filter(([key]) => !key.endsWith('Runner')).map(([, value]) => value),
       oracle?.verifyCommand, oracle?.differentialCommand,
-      oracle?.unitCommand, oracle?.mutationCommand, ...Object.values(oracle?.sliceCommands ?? {}),
+      oracle?.mutationCommand,
     ]),
   };
 }

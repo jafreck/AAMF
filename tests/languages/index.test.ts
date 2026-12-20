@@ -117,6 +117,14 @@ it('selects mixed source languages in order and admits a synthetic target withou
   expect(() => language(config('x', { x: {} }), 'x')).toThrow(/sourceExtension/);
 });
 
+it('requires an executable unit boundary check for contract-defined compatibility', () => {
+  const spec = config('js');
+  spec.policy.apiCompatibility = 'contract-defined';
+  expect(() => checkCapabilities(spec)).toThrow(/unitBoundaryCheck/);
+  spec.target.commands.unitBoundaryCheck = 'check-boundary';
+  expect(() => checkCapabilities(spec)).not.toThrow();
+});
+
 it('guards scaffold and temporary wiring paths and leaves existing manifests unmodified', async () => {
   const cwd = await lease();
   const external = await lease();

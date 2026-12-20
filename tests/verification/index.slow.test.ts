@@ -66,7 +66,7 @@ it('requires the protected assertion itself to pass, not just an unrelated test'
   expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(true);
 });
 
-it('uses custom packs, manifest package selectors, explicit unit boundaries and unit oracle slices', async () => {
+it('uses custom packs, manifest package selectors and explicit unit boundaries', async () => {
   const { spec, put, verify, env } = await fixture();
   spec.languages.javascript = {
     aliases: ['es'], sourceExtension: 'js', sourceExtensions: ['.mjs'], defaultCommands: {
@@ -80,18 +80,14 @@ it('uses custom packs, manifest package selectors, explicit unit boundaries and 
   await put('lib/x.js', 'export const answer = 42');
   const member = unit.parse({ id: 'u', root: 'lib', packageName: 'declared', contract: 'api', mode: 'serial',
     publicBoundary: true, tasks: [{ id: 't', paths: ['lib/x.js'], sources: ['input'], description: 'port' }] });
-  spec.oracle = {
-    captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'exit 3',
-    unitCommand: 'test "$AAMF_UNIT_ID" = u', sliceCommands: { u: 'test -f "$AAMF_ORACLE_DIR/data"', other: 'exit 3' },
-  };
-  const baseline = await captureBaseline(spec, env);
-  const gates = await verify('unit', { unit: member, baseline });
+  spec.oracle = { captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'exit 3' };
+  const gates = await verify('unit', { unit: member });
   expect(gates.filter(g => g.passed).map(g => g.name)).toEqual([
-    'manifest-policy', 'source-checks', 'unit-build', 'unit-boundary', 'unit-test', 'oracle-unit', 'oracle-slice',
+    'manifest-policy', 'source-checks', 'unit-build', 'unit-boundary', 'unit-test',
   ]);
   expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
   delete spec.languages.javascript.defaultCommands.unitBoundaryCheck;
-  expect((await verify('unit', { unit: member, baseline })).at(-1)).toMatchObject({ name: 'unit-boundary', passed: false });
+  expect((await verify('unit', { unit: member })).at(-1)).toMatchObject({ name: 'unit-boundary', passed: false });
   await put('lib/package.json', '{}');
   spec.target.commands.unitBuild = 'test {unit} = declared';
   expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
