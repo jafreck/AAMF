@@ -43,6 +43,9 @@ it('distinguishes a defective test from a missing public symbol', () => {
 });
 
 
+type SourcePolicyCheck = { rule: string; status: string; coveredPaths?: string[]; findings: unknown[] };
+type SourcePolicyReport = { requestId: string; treeOid: string; profileId: string; checks: SourcePolicyCheck[] };
+
 const celeborn = resolve('examples/celeborn-worker');
 const celebornOracle = join(celeborn, 'oracle', 'oracle.mjs');
 
@@ -117,7 +120,7 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
   });
   const codeClean = celebornCommand([celebornOracle, 'source-policy'], {}, request, root);
   expect(codeClean.status, codeClean.stderr).toBe(0);
-  const cleanReport = JSON.parse(codeClean.stdout);
+  const cleanReport = JSON.parse(codeClean.stdout) as SourcePolicyReport;
   expect(cleanReport.requestId).toBe('request-1');
   expect(cleanReport.treeOid).toBe('tree-1');
   expect(cleanReport.profileId).toBe('default');
@@ -137,7 +140,7 @@ it('enforces prohibited dependencies and reports stable Celeborn source-policy f
   });
   const dirty = celebornCommand([celebornOracle, 'source-policy'], {}, dirtyRequest, root);
   expect(dirty.status, dirty.stderr).toBe(0);
-  const report = JSON.parse(dirty.stdout);
+  const report = JSON.parse(dirty.stdout) as SourcePolicyReport;
   expect(report.checks.find(check => check.rule === 'stub').findings).toHaveLength(1);
   expect(report.checks.find(check => check.rule === 'ffi').findings).toHaveLength(1);
   expect(report.checks.find(check => check.rule === 'lint-suppression').findings).toHaveLength(1);
