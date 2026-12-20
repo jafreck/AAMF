@@ -156,7 +156,7 @@ it('carries one package rejection and its scoped patch for multiple original fin
         await writeFile(join(env.cwd, 'a'), 'wrong approach');
         return result.parse({ status: 'failed', summary: 'incomplete repair', outputFiles: ['a'] });
       }
-      const prompt = materialize(s.spec, [], a).prompt;
+      const prompt = materialize(s.spec, a).prompt;
       for (const text of ['missing first', 'missing second', 'incomplete repair', '+wrong approach']) {
         expect(prompt.split(text)).toHaveLength(2);
       }

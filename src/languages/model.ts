@@ -7,7 +7,6 @@ export interface Pack {
   id: string;
   aliases: readonly string[];
   extensions: readonly string[];
-  hints: readonly string[];
   commands: Spec['target']['commands'];
   scip?: string;
   unitEnv?: (spec: Spec) => Record<string, string>;

@@ -14,7 +14,7 @@ it('delivers complete assigned snippets when they fit without neighbors', async 
     return file === 'a' ? `unassigned\n${large}unassigned\nend` : 'second file';
   });
   expect(reads).toEqual(['a', 'b']);
-  const request = materialize(spec, [], { ...work, ranges, context });
+  const request = materialize(spec, { ...work, ranges, context });
   const suffix = JSON.parse(request.suffix);
   expect(JSON.parse(suffix.context)).toEqual([
     { file: 'a', lines: 4, ranges: ranges.slice(0, 2), text: `${large}end` },
@@ -27,7 +27,7 @@ it('replaces oversized assigned snippets with their source ranges', async () => 
   const lines = new Map([['a', 2], ['b', 1]]);
   const context = await assignedSnippets(['a', 'b'], ranges, lines,
     async file => file === 'a' ? '例'.repeat(50_000) : 'second file');
-  const request = materialize(spec, [], { ...work, ranges, context });
+  const request = materialize(spec, { ...work, ranges, context });
   const suffix = JSON.parse(request.suffix);
   expect(JSON.parse(suffix.context)).toEqual([
     { file: 'a', ranges: [ranges[0]] },

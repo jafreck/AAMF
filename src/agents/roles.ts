@@ -88,7 +88,7 @@ function renderSchema(schema: z.ZodType) {
   return canonical(z.toJSONSchema(schema, { io: 'input', reused: 'ref' }));
 }
 
-export function materialize(spec: Spec, hints: readonly string[], assignment: Assignment, recovery?: Recovery,
+export function materialize(spec: Spec, assignment: Assignment, recovery?: Recovery,
   assembler?: Pick<PromptAssembler, 'assemble'>) {
   const work = immutable(assignmentSchema.parse(assignment));
   const schema = responseSchema(work, recovery !== undefined);
@@ -111,7 +111,7 @@ export function materialize(spec: Spec, hints: readonly string[], assignment: As
     : selected?.workspace ?? ROLE_REGISTRY[work.role].workspace;
   const request = {
     role: work.role, job: effectiveJob, assignment: work, recovery, context, system, readInputs,
-    project: canonical(projectConstraints(spec, hints)), architecture: work.architecture,
+    project: canonical(projectConstraints(spec)), architecture: work.architecture,
     schema: renderSchema(promptSchema), recoverySchema,
   };
   const assembled = assembler ? assembler.assemble(request) : assemblePrompt(request);

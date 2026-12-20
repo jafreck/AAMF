@@ -46,7 +46,7 @@ function answer(work: Assignment, port: Port) {
   const pass = { status: 'pass', summary: 'Signed arithmetic' };
   if (work.role === 'architect') return {
     ...pass, plan: {
-      architecture: port.architecture, charter: 'Preserve numeric behavior', fileMappings: { 'twice.ts': port.entry },
+      architecture: port.architecture, fileMappings: { 'twice.ts': port.entry },
       obligations: [{ id: 'signed', description: 'Double signed numbers' }],
       finalization: { tests: Object.keys(port.tests), documentation: ['README.md'] },
       units: [{

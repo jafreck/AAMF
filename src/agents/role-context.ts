@@ -113,7 +113,7 @@ const owned = { kind: 'owned-paths', scope: 'target' } as const;
 const workspace = { kind: 'workspace', scope: 'target' } as const;
 
 export const ROLE_REGISTRY = {
-  architect: defineRole('architect', `Design a target architecture and return the complete proposed plan. Include a charter, fileMappings
+  architect: defineRole('architect', `Design a target architecture and return the complete proposed plan. Include fileMappings
 and submoduleSplits for split sources. Partition all indexed source lines among tasks exactly once using
 inclusive ranges for splits. Respect maxLinesPerTask. Use unique IDs, disjoint unit roots, acyclic unit
 dependencies and intra-unit task dependencies. Specify cycleBreaks with the associated obligations.

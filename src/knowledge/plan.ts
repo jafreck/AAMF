@@ -139,7 +139,6 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
     }
     if (!unit.tasks.some(t => t.obligations.includes(id))) unit.tasks.at(-1)!.obligations.push(id);
   }
-  if (evidence) plan.charter ??= plan.architecture;
   const pack = language(spec, spec.target.language);
   for (const unit of plan.units) {
     if (!unit.contract.trim()) throw new Error(`Missing contract: ${unit.id}`);

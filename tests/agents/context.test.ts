@@ -9,7 +9,7 @@ const spec = schema.parse({
   target: { outputPath: 'target', language: 'javascript' },
 });
 const plan = proposal.parse({
-  architecture: 'architecture', charter: 'charter',
+  architecture: 'architecture',
   units: [
     { id: 'math', root: 'lib', contract: 'math contract', mode: 'serial', tasks: [
       { id: 'one', description: 'first', sources: ['old.ts'], paths: ['lib/a.ts'], ranges: [{ path: 'old.ts', start: 1, end: 2 }], obligations: ['signed'] },

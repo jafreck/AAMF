@@ -82,7 +82,7 @@ it('preserves replay prompt identity across different plan rows and leaf arrival
     const deltas = dependencies.map(stream => ({ from: skeleton, to: required(db, stream) }));
     const job = begin(writer, { ...common, name: 'integrate:a', stream: 'private:unit:a', policy: 'unit', dependencies, deltas });
     const binding = assignmentBinding(db, job, skeleton.tree);
-    const request = materialize(spec, [], {
+    const request = materialize(spec, {
       ...binding, role: 'integrator', attempt: job.number, target: skeleton.tree, scope: job.scope, source: 'source',
       obligations: [], architecture: '', context: '', instructions: '', contract: 'aamf/1', findings: [],
     });

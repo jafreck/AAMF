@@ -2,10 +2,10 @@ import type { Plan, RoleInputs } from '../contracts.ts';
 import type { Spec } from '../configuration.ts';
 import { dependencyGuidance } from './dependencies.ts';
 
-export function projectConstraints(spec: Spec, hints: readonly string[]) {
+export function projectConstraints(spec: Spec) {
   const { source, target, policy } = spec;
   return {
-    project: spec.projectName, guidance: spec.guidance, requirements: spec.requirements, hints, dependencyGuidance: dependencyGuidance(policy),
+    project: spec.projectName, guidance: spec.guidance, requirements: spec.requirements, dependencyGuidance: dependencyGuidance(policy),
     policy: { ...policy, allowedDependencies: policy.allowedDependencies.toSorted(), prohibitedDependencies: policy.prohibitedDependencies.toSorted() },
     source: {
       language: source.language, languages: source.languages.toSorted(),
@@ -17,8 +17,7 @@ export function projectConstraints(spec: Spec, hints: readonly string[]) {
 }
 
 export function frozenArchitecture(plan: Plan | undefined) {
-  if (!plan) return '';
-  return [...new Set([plan.architecture, plan.charter])].filter(Boolean).join('\n');
+  return plan?.architecture ?? '';
 }
 
 export interface TreeEvidence {

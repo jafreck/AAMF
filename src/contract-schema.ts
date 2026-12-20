@@ -36,7 +36,6 @@ export const proposal = z.strictObject({
   architecture: z.string().min(1), units: z.array(unit).min(1),
   obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).min(1),
   finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
-  charter: z.string().min(1).optional(),
   fileMappings: z.record(path, path).optional(),
   submoduleSplits: z.record(path, z.array(splitTarget).min(1)).optional(),
   cycleBreaks: z.array(z.strictObject({ from: id, to: id, obligation: id })).optional(),

@@ -21,7 +21,7 @@ it('settles the fallback before reserving its replacement and never bills a refu
     expect(accounting.finish.mock.calls).toEqual([['first', { coverage: 'unknown' }, 'Copilot CLI rejected --usage-output-file']]);
     throw refusal;
   });
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBe(refusal);
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toBe(refusal);
   expect(commands).toHaveBeenCalledTimes(1);
   expect(accounting.finish).toHaveBeenCalledTimes(1);
 });
@@ -29,7 +29,7 @@ it('settles the fallback before reserving its replacement and never bills a refu
 it('preserves the transport error when its budget is exhausted without spending schema retries', async () => {
   spec.agents.transportRetries = 0;
   const commands = scriptCommands(async () => ({ exitCode: 1, stderr: 'ECONNRESET PRIVATE' }));
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBeInstanceOf(TransportFailure);
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toBeInstanceOf(TransportFailure);
   expect(commands).toHaveBeenCalledTimes(1);
   expect(accounting.finish.mock.calls).toEqual([[expect.any(String), expect.any(Object), 'Agent transport failure']]);
 });
@@ -40,7 +40,7 @@ it('records provider cost and measured models when the envelope has no top-level
     result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }),
     modelUsage: { measured: { inputTokens: 7, outputTokens: 2 } }, total_cost_usd: 0.02,
   }) }));
-  await createDispatch(spec, [])(work, env, accounting);
+  await createDispatch(spec)(work, env, accounting);
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({
     observedModel: 'measured', input: 7, output: 2, cost: 0.02, costSource: 'provider',
   });
@@ -51,7 +51,7 @@ it('keeps changing tree evidence in the Claude user message only', async () => {
   const commands = scriptCommands(async () => ({
     stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
   }));
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   for (const tree of ['initial-tree', 'revised-tree']) {
     await dispatch({ ...work, role: 'resolver', job: 'repair', target: tree, evidence: `patch:${tree}` }, env, accounting);
   }
@@ -68,7 +68,7 @@ it('keeps changing tree evidence in the Claude user message only', async () => {
 it('propagates the physical invocation error without recording private details', async () => {
   const cause = new Error('PRIVATE');
   scriptCommands(async () => { throw cause; });
-  await expect(createDispatch(spec, [])(work, env, accounting)).rejects.toBe(cause);
+  await expect(createDispatch(spec)(work, env, accounting)).rejects.toBe(cause);
   expect(accounting.finish.mock.calls).toEqual([[expect.any(String), { coverage: 'unknown' }, 'Agent dispatch rejected']]);
 });
 
@@ -81,7 +81,7 @@ it('preserves rejected task evidence and adds the current schema failure on corr
     const response = prompts.length === 1 ? { status: 'pass' } : { status: 'pass', summary: 'fixed', outputFiles: [] };
     return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
   });
-  await createDispatch(spec, [])({ ...work, previous }, env, accounting);
+  await createDispatch(spec)({ ...work, previous }, env, accounting);
   const [initial, correction] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
   expect(initial.recoverySubject).toBeUndefined();
   expect(correction).toMatchObject({
@@ -97,7 +97,7 @@ it('records qualified jobs, segment manifests and backend framing separately fro
     return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'fixed', outputFiles: [] }),
       usage: { input_tokens: 4, output_tokens: 1 } }) };
   });
-  await createDispatch(spec, [])({ ...work, job: 'serial', stage: 3 }, env, accounting);
+  await createDispatch(spec)({ ...work, job: 'serial', stage: 3 }, env, accounting);
   const [initial, correction] = accounting.start.mock.calls.map(call => call[3]);
   expect(initial).toMatchObject({
     job: 'serial', jobId: 'implementer.serial', retry: 'initial', transportHash: expect.any(String),
@@ -116,7 +116,7 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
   const commands = scriptCommands(async () => ({
     stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
   }));
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'serial', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   await dispatch({ ...work, role: 'resolver', job: 'workspace', scope: ['.'] }, env, accounting);
   await dispatch({ ...work, job: 'recover-trailer', scope: ['lib'] }, env, accounting);
@@ -130,7 +130,7 @@ it('grants parent directories for file paths and does not grant redundant descen
   const commands = scriptCommands(async () => ({
     stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
   }));
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'serial', scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
   await dispatch({ ...work, job: 'serial', scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
   expect(commands.mock.calls.map(([request]) => request.writableRoots)).toEqual([
@@ -146,7 +146,7 @@ it('gives agents read-only access to Lore snippet retrieval', async () => {
   const commands = scriptCommands(async () => ({
     stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
   }));
-  await createDispatch(spec, [])(work, { ...env, retrieval }, accounting);
+  await createDispatch(spec)(work, { ...env, retrieval }, accounting);
   const [{ args = [], readableRoots = [] }] = commands.mock.calls.at(-1)!;
   expect(readableRoots).toContain(directory);
   expect(JSON.parse(args[args.indexOf('--mcp-config') + 1]!)).toEqual({
@@ -165,7 +165,7 @@ it('allows the Lore retrieval server in Copilot invocations', async () => {
       JSON.stringify({ type: 'result', exitCode: 0 }),
     ].join('\n'),
   }));
-  await createDispatch(spec, [])(work, { ...env, retrieval }, accounting);
+  await createDispatch(spec)(work, { ...env, retrieval }, accounting);
   const [{ args = [] }] = commands.mock.calls[0];
   expect(args).toContain('--allow-tool=lore');
   expect(JSON.parse(args[args.indexOf('--additional-mcp-config') + 1]!)).toEqual({
@@ -181,7 +181,7 @@ it('reuses one prompt assembler across assignments and schema retries in a runti
     calls++;
     return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done', outputFiles: [] }) }) };
   });
-  const dispatch = createDispatch(spec, []);
+  const dispatch = createDispatch(spec);
   try {
     await dispatch(work, env, accounting);
     await dispatch(work, env, accounting);
@@ -219,9 +219,9 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
       ].join('\n'),
     };
   });
-  const request = materialize(spec, [], work);
+  const request = materialize(spec, work);
 
-  await expect(createDispatch(spec, [])(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
+  await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
 
   const [{ args, stdin }] = commands.mock.calls[0];
   expect(args).toEqual(expect.arrayContaining([

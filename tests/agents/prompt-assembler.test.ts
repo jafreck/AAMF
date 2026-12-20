@@ -19,7 +19,7 @@ function request(overrides: Partial<Assignment> = {}, changes: Partial<PromptReq
   const work = { ...assignment, ...overrides };
   return {
     role: work.role, job: work.job, assignment: work, context: agentContext(work.role, work.job),
-    system: 'system\n', project: canonical({ hints: ['hint'], guidance: ['pattern'],
+    system: 'system\n', project: canonical({ guidance: ['pattern'],
       requirements: [{ id: 'compatibility', description: 'Preserve compatibility' }] }),
     schema: '{}', architecture: work.architecture, readInputs: 'read inputs', ...changes,
   };
@@ -105,7 +105,8 @@ it('keeps inline and attached task context stable when a retry needs a large rej
 
 it('never reuses a locator for a different project with the same workspace guidance', () => {
   const assembler = new PromptAssembler();
-  const project = (name: string) => canonical({ name, hints: ['x'.repeat(40_000)], guidance: ['same'] });
+  const project = (name: string) => canonical({ name, guidance: ['same'],
+    requirements: [{ id: 'large', description: 'x'.repeat(40_000) }] });
   assembler.assemble(request({}, { project: project('first') }));
   const next = assembler.assemble(request({}, { project: project('second') }));
   const fresh = new PromptAssembler().assemble(request({}, { project: project('second') }));
@@ -116,7 +117,7 @@ it('never reuses a locator for a different project with the same workspace guida
 it('omits empty sections without adding separators and keeps global material before role-specific material', () => {
   const output = assemblePrompt(request({
     architecture: '', instructions: '', context: '', evidence: undefined, previous: undefined,
-  }, { project: canonical({ hints: [] }), architecture: '' }));
+  }, { project: canonical({}), architecture: '' }));
   expect(output.segments.workspace).toEqual(output.segments.role);
   expect(output.segments.unit).toEqual(output.segments.workspace);
   expect(output.omitted).toEqual(expect.arrayContaining(['workspace', 'unit', 'evidence', 'previous', 'recovery']));

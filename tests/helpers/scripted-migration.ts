@@ -24,7 +24,7 @@ export async function fixture(rounds = 3, width = 3) {
   });
   await mkdir(spec.source.path);
   const plan = proposal.parse({
-    architecture: 'single library', charter: 'Preserve fractions', finalization: { tests: ['app.test.js'], documentation: ['README.md'] },
+    architecture: 'single library; Preserve fractions', finalization: { tests: ['app.test.js'], documentation: ['README.md'] },
     obligations: [{ id: 'behavior', description: 'same result' }],
     units: [{ id: 'lib', root: 'src', contract: 'same output', mode: 'serial', tasks: [
       { id: 'library', description: 'port library', sources: ['old.js'], paths: ['src/index.js'], obligations: ['behavior'] },

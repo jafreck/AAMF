@@ -29,7 +29,6 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): Pack {
       ...base, id: key, aliases: [...(base?.aliases ?? []), ...custom.aliases],
       extensions: [...new Set([...primary, ...custom.sourceExtensions.map(extension)])],
       commands: { ...base?.commands, ...custom.defaultCommands },
-      hints: base?.hints ?? [],
       manifest: custom.manifest ?? base?.manifest,
       scaffoldFiles: { ...base?.scaffoldFiles, ...custom.scaffoldFiles },
       cacheEnv: { ...base?.cacheEnv, ...custom.cacheEnv },
@@ -101,7 +100,7 @@ export function capabilities(pack: Pack) {
     commands: Boolean(pack.commands.build && pack.commands.test), manifest: pack.manifest ?? null,
     wiring: true, lockfiles: pack.lockfiles, reporter: pack.commands.testRunner ?? null,
     policy: pack.manifest === 'npm' && pack.scip === 'scip-typescript' ? 'builtin' : 'external',
-    cache: Object.keys(pack.cacheEnv), hints: pack.hints.length > 0,
+    cache: Object.keys(pack.cacheEnv),
   };
 }
 
