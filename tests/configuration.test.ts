@@ -84,3 +84,35 @@ for (const option of Object.keys(changeMatrix)) {
     expect(result.error?.issues.map(issue => issue.path.map(String))).toContainEqual(path);
   });
 }
+
+it('accepts the DeepSeek runtime and its supported model routes', () => {
+  const parsed = schema.parse({
+    projectName: 'deepseek', source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'javascript' },
+    agents: {
+      runtime: 'deepseek',
+      tiers: { balanced: { model: 'deepseek-v4.1-flash', effort: 'high' } },
+      byRole: { architect: { model: 'deepseek-v4-pro' } },
+    },
+  });
+  expect(parsed.agents.runtime).toBe('deepseek');
+  for (const effort of ['low', 'high', 'max'] as const) {
+    expect(schema.safeParse({
+      ...parsed, agents: { runtime: 'deepseek', tiers: { balanced: { model: 'deepseek-v4.1-flash', effort } } },
+    }).success).toBe(true);
+  }
+});
+
+it('rejects DeepSeek routes with unsupported context or effort', () => {
+  const base = {
+    projectName: 'deepseek', source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'javascript' },
+  };
+  for (const route of [
+    { model: 'deepseek-v4.1-flash', context: 'long_context' as const },
+    { model: 'deepseek-v4.1-flash', effort: 'medium' as const },
+  ]) {
+    const result = schema.safeParse({ ...base, agents: { runtime: 'deepseek', tiers: { balanced: route } } });
+    expect(result.success).toBe(false);
+  }
+});

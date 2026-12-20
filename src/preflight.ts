@@ -97,23 +97,29 @@ async function tools(spec: Spec) {
 async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal: AbortSignal) {
   const { runtime, cliCommand, tiers, byRole } = spec.agents;
   if (runtime === 'replay') return { runtime };
-  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : 'claude');
-  const request = async (arg: string) => {
-    const result = await sandbox.exec({ command, args: [arg], cwd, profile: 'offline-verify',
+  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : runtime === 'deepseek' ? 'dsh' : 'claude');
+  const request = async (args: string[]) => {
+    const result = await sandbox.exec({ command, args, cwd, profile: 'offline-verify',
       writableRoots: [], readableRoots: [dirname(resolve(command))], timeoutMs: 10000, signal });
     signal.throwIfAborted();
-    if (result.exitCode !== 0 || result.timedOut) throw new Error(`Cannot probe ${runtime}; check ${command} ${arg}`);
+    if (result.exitCode !== 0 || result.timedOut) {
+      throw new Error(`Cannot probe ${runtime}; check ${command} ${args.join(' ')}`);
+    }
     return `${result.stdout}\n${result.stderr}`.trim();
   };
-  const help = await request('--help');
-  const flags = ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
-    ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user'] : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
-  if ([...Object.values(tiers), ...Object.values(byRole)].some(route => route?.effort)) {
+  const deepseek = runtime === 'deepseek';
+  const help = await request(deepseek ? ['--profile', 'headless', '--help'] : ['--help']);
+  const flags = deepseek
+    ? ['--json', '--permission-mode', '--approval-policy', '--add-dir']
+    : ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
+      ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user']
+      : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
+  if (!deepseek && [...Object.values(tiers), ...Object.values(byRole)].some(route => route?.effort)) {
     flags.push(runtime === 'copilot' ? '--reasoning-effort' : '--effort');
   }
   const missing = flags.filter(flag => !help.includes(flag));
   if (missing.length) throw new Error(`Upgrade ${runtime}; missing CLI capabilities: ${missing.join(', ')}`);
-  return { runtime, version: (await request('--version')).split('\n')[0] };
+  return { runtime, version: (await request(['--version'])).split('\n')[0] };
 }
 
 interface ConfinementReport {

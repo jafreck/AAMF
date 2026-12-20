@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../src/agents/index.ts';
 import { PromptAssembler } from '../../src/agents/prompt-assembler.ts';
+import { materialize } from '../../src/agents/roles.ts';
 import { TransportFailure } from '../../src/agents/provider.ts';
 
 beforeEach(() => {
@@ -155,4 +156,50 @@ it('reuses one prompt assembler across assignments and schema retries in a runti
   } finally {
     assemble.mockRestore();
   }
+});
+
+it('runs DeepSeek through the DSH headless JSON stream and reports measured usage', async () => {
+  spec.agents.runtime = 'deepseek';
+  spec.agents.tiers = {
+    fast: { model: 'deepseek-v4.1-flash', effort: 'high' },
+    balanced: { model: 'deepseek-v4.1-flash', effort: 'high' },
+    frontier: { model: 'deepseek-v4.1-flash', effort: 'high' },
+  };
+  spec.agents.byRole = { architect: { model: 'deepseek-v4-pro' } };
+  const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
+  let patch: unknown;
+  const commands = scriptCommands(async ({ args = [] }) => {
+    const index = args.indexOf('--patch');
+    if (index >= 0) {
+      patch = JSON.parse(process.getBuiltinModule('node:fs').readFileSync(args[index + 1]!, 'utf8'));
+    }
+    return {
+      stdout: [
+        JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: env.cwd }),
+        JSON.stringify({
+          type: 'status', phase: 'step_end', turn: 1, step: 1,
+          usage: { inputTokens: 4, outputTokens: 1, cacheReadTokens: 2 },
+        }),
+        JSON.stringify({ type: 'final', sessionId: 'session-1', reason: { kind: 'completed' }, text: result }),
+      ].join('\n'),
+    };
+  });
+  const request = materialize(spec, [], work);
+
+  await expect(createDispatch(spec, [])(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
+
+  const [{ args, stdin }] = commands.mock.calls[0];
+  expect(args).toEqual(expect.arrayContaining([
+    '--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never',
+  ]));
+  expect(args?.at(-1)).toBe('-');
+  expect(stdin).toBe(request.prefix + request.suffix);
+  expect(patch).toEqual([{
+    id: 'agent-default-model',
+    config: { provider: 'deepseek-official', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+  }]);
+  expect(accounting.start.mock.calls[0][3]).toMatchObject({ backend: 'deepseek', effort: 'high' });
+  expect(accounting.finish.mock.calls[0][1]).toMatchObject({
+    coverage: 'complete', input: 6, output: 1, cacheRead: 2,
+  });
 });
