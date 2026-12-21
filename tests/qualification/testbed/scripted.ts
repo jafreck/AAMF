@@ -1,11 +1,14 @@
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Plan } from '../../../src/contracts.ts'
-import { acceptanceTest, documentation, compiledSample } from './fixture.ts'
+import { acceptanceTest, documentation, compiledSample, documentSpine } from './fixture.ts'
 
 export interface ScriptedFailures {
   readonly responseCorrection: boolean
   readonly gateFailure: boolean
+  readonly apiEvolution: boolean
+  readonly workspaceRepair: boolean
+  readonly parityFinding: boolean
 }
 
 export function scriptedAgent(plan: Plan, failures: ScriptedFailures): string {
@@ -15,6 +18,7 @@ export function scriptedAgent(plan: Plan, failures: ScriptedFailures): string {
     ports: compiledSample(),
     acceptance: acceptanceTest(),
     documentation: documentation(),
+    spines: documentSpine(),
     failures,
   }
   return template.replace("'__MODEL_DATA__'", () => JSON.stringify(model))

@@ -71,7 +71,19 @@ function paths(directory: string, name: string) {
   }
 }
 
-export function plan(): Plan {
+export function documentSpine(): Readonly<Record<string, string>> {
+  return Object.freeze({
+    'src/documents/api.js': [
+      "export * from './csv.js'",
+      "export * from './accounts.js'",
+      "export * from './imports.js'",
+      "export * from './journal.js'",
+      '',
+    ].join('\n'),
+  })
+}
+
+export function plan(options: { wideDocuments?: boolean } = {}): Plan {
   const mappings: Record<string, string> = {}
   const units: Unit[] = definitions.map(unit => ({
     id: unit.id,
@@ -79,7 +91,7 @@ export function plan(): Plan {
     contract: unit.contract,
     dependsOn: [...unit.dependencies],
     mode: 'serial',
-    spine: [],
+    spine: options.wideDocuments && unit.id === 'documents' ? ['src/documents/api.js'] : [],
     wiring: {},
     tasks: unit.tasks.map(spec => {
       const target = paths(unit.directory, spec.id)
