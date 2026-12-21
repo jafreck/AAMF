@@ -116,9 +116,10 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
 function proposalBrief({ proposal }: Brief) {
   const instructions = proposal ? [
       'Assign every source file to exactly one unit; choose unit boundaries around the target architecture, not source structure.',
-      'A unit may own multiple source files. Map every call and type seam to a direct dependency or a seam break.',
-      'For seamBreaks use consuming unit id (from), provider id (to), and an obligation assigned to the consumer that describes the target-native replacement.',
-      'seams lists [consumer,providers]; unresolved lists [file,count]. Use fileMappings or contiguous inclusive submoduleSplits, not both per source.',
+      'A unit may own multiple source files. seams lists each indexed cross-file call or type seam as {id, from, to, kind, name, lines}; from and to are source files.',
+      'For seamBreaks use consuming unit id (from), provider id (to), an obligation assigned to the consumer that describes the target-native replacement, and the replaced seam ids in seams.',
+      'Every seam not named by a seamBreak becomes a consumer-to-provider unit dependency; the validator adds missing dependsOn edges, so declare only dependencies not implied by seams. Seam breaks may coexist with a dependency for other seams between the same units.',
+      'unresolved lists [file,count]. Use fileMappings or contiguous inclusive submoduleSplits, not both per source.',
       'Every split target must be writable by its task. Leave decomposition, estimates and mode selection to the runtime.',
       `Reserve test files matching the target patterns: ${proposal.testPatterns.join(', ')}.`,
       'Reserve Markdown docs under docs/ or use README.md, ARCHITECTURE.md, API.md, MIGRATION.md or migration-notes.md.',

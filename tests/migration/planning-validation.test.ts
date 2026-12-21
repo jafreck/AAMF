@@ -2,7 +2,7 @@ import '../helpers/migration.ts';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { result } from '../../src/contracts.ts';
+import { proposal, result, type Plan } from '../../src/contracts.ts';
 import { scriptCommands } from '../helpers/sandbox.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
 import { source } from '../helpers/knowledge.ts';
@@ -12,7 +12,7 @@ import { accepted } from '../../src/state/identity.ts';
 import { open } from '../../src/state/schema.ts';
 import { schema } from '../../src/spec.ts';
 
-it('feeds plan validation failures back into the same architect attempt', async () => {
+it('starts a new plan attempt with the rejected proposal after semantic validation failure', async () => {
   const dir = resolve(`plan-validation-${randomUUID()}`);
   const spec = schema.parse({
     projectName: 'plan-validation', source: { path: `${dir}/source`, language: 'js' },
@@ -56,5 +56,71 @@ it('feeds plan validation failures back into the same architect attempt', async 
   expect(accepted(db, 'plan')).toBeDefined();
   const attempts = db.prepare(`SELECT count(*) AS n FROM attempts a JOIN work w ON w.id=a.work
     WHERE w.name='plan'`).get() as { n: number };
-  expect(attempts.n).toBe(1);
+  expect(attempts.n).toBe(2);
+  const feedback = db.prepare(`SELECT feedback FROM attempts a JOIN work w ON w.id=a.work
+    WHERE w.name='plan' ORDER BY a.id`).all() as { feedback: string }[];
+  expect(feedback[0].feedback).toContain('wrong.js');
+});
+
+it('converges a large synthetic seam graph with aggregated semantic repair', async () => {
+  const dir = resolve(`plan-validation-${randomUUID()}`);
+  const spec = schema.parse({
+    projectName: 'plan-validation-large', source: { path: `${dir}/source`, language: 'js' },
+    target: { language: 'js', outputPath: `${dir}/target` },
+    pipeline: { stateDir: `${dir}/state` },
+  });
+  spec.agents.runtime = 'claude-code';
+  spec.pipeline.confinement.enabled = false;
+  const files = Array.from({ length: 60 }, (_, index) => `unit-${String(index).padStart(2, '0')}.js`);
+  const snapshot = { ...source, root: spec.source.path, files };
+  const evidence = {
+    lines: new Map(files.map(file => [file, 2])),
+    declarations: new Map(files.map(file => [file, [1]])),
+    edges: Array.from({ length: files.length - 1 }, (_, index) => [
+      { kind: 'call', from: files[index], to: files[index + 1], name: `read${index}`, line: 1 },
+      { kind: 'call', from: files[index], to: files[index + 1], name: `write${index}`, line: 2 },
+      { kind: 'type', from: files[index], to: files[index + 1], name: `Value${index}`, line: 2 },
+    ]).flat(),
+  };
+  vi.spyOn(knowledge, 'validatePlan').mockImplementation((spec, _source, plan) => validate(spec, _source, plan, evidence));
+  const base: Plan = proposal.parse({
+    architecture: 'linear', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+    obligations: [{ id: 'value', description: 'same result' }],
+    units: files.map((file, index) => ({
+      id: `u${index}`, mode: 'serial', root: `pkg/u${index}`, contract: `unit ${index}`,
+      tasks: [{ id: `t${index}`, description: 'port', paths: [`pkg/u${index}/index.js`], sources: [file], obligations: ['value'] }],
+    })),
+  });
+  const invalid = structuredClone(base);
+  invalid.seamBreaks = [
+    { from: 'u0', to: 'u1', obligation: 'value', seams: ['aaaaaaaaaaaa', 'bbbbbbbbbbbb'] },
+    { from: 'missing-unit', to: 'u1', obligation: 'value', seams: ['cccccccccccc'] },
+    { from: 'u2', to: 'u3', obligation: 'value', seams: ['dddddddddddd'] },
+  ];
+  const replies = [invalid, base].map(plan => result.parse({ status: 'pass', summary: 'port', plan }));
+  let calls = 0;
+  const prompts: string[] = [];
+  const commands = scriptCommands(async request => {
+    const reply = replies[calls++];
+    prompts.push(request.args?.[request.args.indexOf('-p') + 1] ?? '');
+    return { stdout: JSON.stringify({ result: JSON.stringify(reply), usage: { input_tokens: 1, output_tokens: 1 } }) };
+  });
+  const signal = new AbortController().signal;
+  try {
+    await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
+    await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot });
+  } finally {
+    commands.mockRestore();
+  }
+  expect(calls).toBe(2);
+  expect(prompts[1]).toContain('aaaaaaaaaaaa');
+  using db = open(database(spec), true);
+  expect(accepted(db, 'plan')).toBeDefined();
+  const rows = db.prepare(`SELECT feedback FROM attempts a JOIN work w ON w.id=a.work
+    WHERE w.name='plan' ORDER BY a.id`).all() as { feedback: string }[];
+  expect(rows).toHaveLength(2);
+  expect(rows[0].feedback).toContain('aaaaaaaaaaaa');
+  expect(rows[0].feedback).toContain('bbbbbbbbbbbb');
+  expect(rows[0].feedback).toContain('Unknown seam break units: missing-unit:u1');
+  expect(rows[0].feedback).toContain('Duplicate seam obligation: value');
 });

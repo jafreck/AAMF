@@ -95,6 +95,7 @@ export class ResponseCorrection extends Error {
     this.response = response;
   }
 }
+export class SemanticCorrection extends ResponseCorrection {}
 export class UnauthorizedEdit extends Error {}
 
 export function inScope(paths: readonly string[], file: string) {

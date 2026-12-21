@@ -1,5 +1,5 @@
 import { loop, step } from '@cadre-dev/framework/flow';
-import { ResponseCorrection, type Plan, type Result } from '../contracts.ts';
+import { ResponseCorrection, SemanticCorrection, type Plan, type Result } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
 import { sourceManifest, validatePlan } from '../knowledge/index.ts';
 import { language } from '../languages/index.ts';
@@ -35,7 +35,7 @@ function validateProposal(s: Services, output: Result) {
   try {
     prepare(s, output.plan);
   } catch (error) {
-    throw new ResponseCorrection(error instanceof Error ? error.message : String(error), output);
+    throw new SemanticCorrection(error instanceof Error ? error.message : String(error), output);
   }
 }
 

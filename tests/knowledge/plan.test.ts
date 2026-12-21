@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { proposal } from '../../src/contracts.ts';
 import { validatePlan } from '../../src/knowledge/index.ts';
-import { validate, type Evidence } from '../../src/knowledge/plan.ts';
+import { seamId, validate, type Evidence } from '../../src/knowledge/plan.ts';
 import { config, plan, source } from '../helpers/knowledge.ts';
 
 it('rejects a planner charter because requirements carry the binding intent', () => {
@@ -158,7 +158,7 @@ it('splits at indexed declaration boundaries and coalesces only independent smal
   expect(() => validate(spec, source, input, evidence(1, 1))).toThrow(/outside task/);
 });
 
-it('requires direct cross-unit edges, a witnessed cycle exception and executable public contracts', () => {
+it('derives cross-unit dependencies, retains seam breaks and requires executable public contracts', () => {
   const spec = config();
   const input = plan();
   const unit = input.units[0];
@@ -168,11 +168,12 @@ it('requires direct cross-unit edges, a witnessed cycle exception and executable
   const facts = evidence(1, 1);
   expect(() => validate(spec, source, input, facts)).toThrow(/unitBoundaryCheck/);
   spec.target.commands.unitBoundaryCheck = 'verify-api';
-  expect(() => validate(spec, source, input, facts)).toThrow(/missing dependency/);
+  expect(validate(spec, source, input, facts).units.find(unit => unit.id === 'pkg')?.dependsOn).toEqual(['api']);
   unit.dependsOn = ['api'];
   facts.edges.push({ kind: 'type', from: 'b.ts', to: 'lib/a.ts', name: 'Model', line: 1 });
   expect(() => validate(spec, source, input, facts)).toThrow(/inverted dependency/);
-  input.seamBreaks = [{ from: 'api', to: 'pkg', obligation: 'missing' }];
+  const typeSeam = seamId(facts.edges.at(-1)!);
+  input.seamBreaks = [{ from: 'api', to: 'pkg', obligation: 'missing', seams: [typeSeam] }];
   expect(() => validate(spec, source, input, facts)).toThrow(/seam obligation/);
   input.seamBreaks[0].obligation = 'compute';
   expect(() => validate(spec, source, input)).toThrow(/Seam breaks require SCIP evidence/);
@@ -183,4 +184,66 @@ it('requires direct cross-unit edges, a witnessed cycle exception and executable
   expect(frozen.units[1].tasks[0].obligations).toEqual(['compute', 'contract-api', 'latency', 'seams-api']);
   expect(frozen.units[0].tasks[0].obligations).toEqual(['latency', 'contract-pkg']);
   expect(frozen.seamBreaks).toEqual(input.seamBreaks);
+});
+
+it('breaks individual seams and derives dependencies for every remaining seam', () => {
+  const spec = config();
+  const input = plan();
+  const unit = input.units[0];
+  const task = unit.tasks.pop()!;
+  task.paths = ['api/b.go'];
+  input.units.push({ ...unit, id: 'api', root: 'api', tasks: [task] });
+  const facts: Evidence = {
+    lines: new Map([['lib/a.ts', 1], ['b.ts', 1]]),
+    declarations: new Map([['lib/a.ts', [1]], ['b.ts', [1]]]),
+    edges: [
+      { kind: 'call', from: 'lib/a.ts', to: 'b.ts', name: 'bar', line: 1 },
+      { kind: 'type', from: 'lib/a.ts', to: 'b.ts', name: 'Model', line: 1 },
+    ],
+  };
+  const [callEdge, typeEdge] = facts.edges;
+  const callSeam = seamId(callEdge);
+  const typeSeam = seamId(typeEdge);
+  input.obligations.push({ id: 'replace-seam', description: 'replaces the source seam' });
+  unit.tasks[0].obligations.push('replace-seam');
+  unit.dependsOn = ['api'];
+  input.seamBreaks = [{ from: unit.id, to: 'api', obligation: 'replace-seam', seams: [callSeam] }];
+  expect(validate(spec, source, input, facts).seamBreaks).toEqual(input.seamBreaks);
+  unit.dependsOn = [];
+  expect(validate(spec, source, input, facts).units[0].dependsOn).toEqual(['api']);
+  unit.evolves = ['api'];
+  expect(validate(spec, source, input, facts).units[0].dependsOn).toEqual(['api']);
+  unit.evolves = undefined;
+  input.seamBreaks[0].seams = [callSeam, typeSeam];
+  expect(validate(spec, source, input, facts).units[0].dependsOn).toEqual([]);
+  input.seamBreaks[0].seams = [callSeam, typeSeam, 'ffffffffffff', 'eeeeeeeeeeee'];
+  const invalid = (() => {
+    try {
+      validate(spec, source, input, facts);
+      return '';
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  })();
+  expect(invalid).toContain('references unknown seam ffffffffffff');
+  expect(invalid).toContain('references unknown seam eeeeeeeeeeee');
+  input.seamBreaks[0].seams = [callSeam, callSeam];
+  expect(() => validate(spec, source, input, facts)).toThrow(/Duplicate seam break/);
+});
+
+it('reports independent validation failures in one message', () => {
+  const input = plan();
+  input.finalization.documentation = ['go.mod'];
+  input.finalization.tests = ['server.go'];
+  input.units[0].tasks[1].obligations = ['missing'];
+  let message = '';
+  try {
+    validatePlan(config(), source, input);
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  expect(message).toContain('Invalid documentation target: go.mod');
+  expect(message).toContain('Expected a go test file outside build outputs: server.go');
+  expect(message).toContain('Unknown obligation in b: missing');
+  expect(message).toContain('Unassigned obligation: compute');
 });

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/flow';
 import { proposal, type Plan, type Source, type SourceRange, type Task, type Unit } from '../contracts.ts';
 import { isBuildArtifact, isSharedPath, isTestPath, language } from '../languages/index.ts';
@@ -9,10 +10,14 @@ export interface Evidence {
   edges: { from: string; to: string | null; kind: string; name: string; line: number }[];
 }
 
-function unique(values: string[], label: string): Set<string> {
+export function seamId(edge: Pick<Evidence['edges'][number], 'from' | 'to' | 'kind' | 'name'>) {
+  return createHash('sha256').update(JSON.stringify([edge.from, edge.to, edge.kind, edge.name])).digest('hex').slice(0, 12);
+}
+
+function unique(values: string[], label: string, problems: string[]): Set<string> {
   const seen = new Set<string>();
   for (const value of values) {
-    if (seen.has(value)) throw new Error(`Duplicate ${label}: ${value}`);
+    if (seen.has(value)) problems.push(`Duplicate ${label}: ${value}`);
     seen.add(value);
   }
   return seen;
@@ -26,81 +31,100 @@ export function overlap(a: string, b: string): boolean {
   return contains(a, b) || contains(b, a);
 }
 
-function disjoint(paths: string[], label: string) {
+function disjoint(paths: string[], label: string, problems: string[]) {
   const seen: string[] = [];
   for (const path of paths) {
-    if (seen.some(other => overlap(path, other))) throw new Error(`Overlapping ${label}: ${path}`);
+    if (seen.some(other => overlap(path, other))) problems.push(`Overlapping ${label}: ${path}`);
     seen.push(path);
   }
 }
 
-function checkScopes(unit: Unit) {
-  const dag = planDag({ nodes: unit.tasks, label: `Tasks in ${unit.id}` });
-  disjoint(unit.spine, 'spine paths');
+function checkScopes(unit: Unit, problems: string[]) {
+  let dag: ReturnType<typeof planDag>;
+  try {
+    dag = planDag({ nodes: unit.tasks, label: `Tasks in ${unit.id}` });
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
+    return;
+  }
+  disjoint(unit.spine, 'spine paths', problems);
   for (const file of Object.keys(unit.wiring)) {
-    if (!unit.spine.includes(file)) throw new Error(`Wiring outside spine: ${file}`);
+    if (!unit.spine.includes(file)) problems.push(`Wiring outside spine: ${file}`);
   }
   for (const file of [...unit.spine, ...unit.tasks.flatMap(task => task.paths)]) {
-    if (!contains(unit.root, file)) throw new Error(`Path outside unit ${unit.id}: ${file}`);
+    if (!contains(unit.root, file)) problems.push(`Path outside unit ${unit.id}: ${file}`);
   }
   const owners: Task[] = [];
   for (const task of unit.tasks) {
-    unique(task.paths, 'task path');
-    unique(task.dependsOn, 'task dependency');
+    unique(task.paths, 'task path', problems);
+    unique(task.dependsOn, 'task dependency', problems);
     if (task.paths.some(file => unit.spine.some(other => overlap(file, other)))) {
-      throw new Error(`Task ${task.id} conflicts with shared spine`);
+      problems.push(`Task ${task.id} conflicts with shared spine`);
     }
     for (const prior of owners) {
       if (!task.paths.some(file => prior.paths.some(other => overlap(file, other)))) continue;
       if (!(dag.nodes.get(prior.id)!.downstreamIds.includes(task.id)
         || dag.nodes.get(task.id)!.downstreamIds.includes(prior.id))) {
-        throw new Error(`Conflicting task paths: ${prior.id} and ${task.id}`);
+        problems.push(`Conflicting task paths: ${prior.id} and ${task.id}`);
       }
     }
     owners.push(task);
   }
 }
 
-function cover(file: string, ranges: { start: number; end: number }[], size: number) {
+function cover(file: string, ranges: { start: number; end: number }[], size: number, problems: string[]) {
   let next = 1;
   for (const range of ranges.toSorted((a, b) => a.start - b.start)) {
-    if (range.start !== next) throw new Error(`Gap or overlap in source ranges for ${file} at line ${next}`);
+    if (range.start !== next) problems.push(`Gap or overlap in source ranges for ${file} at line ${next}`);
     next = range.end + 1;
   }
-  if (next !== size + 1) throw new Error(`Invalid source coverage for ${file}: expected ${size} lines`);
+  if (next !== size + 1) problems.push(`Invalid source coverage for ${file}: expected ${size} lines`);
 }
 
-function ownership(plan: Plan, source: Source, evidence?: Evidence) {
+function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, problems: string[]) {
   const files = new Set(source.files);
   const owners = new Map<string, Unit>();
   const ranges = new Map<string, SourceRange[]>();
   const splits = plan.submoduleSplits ?? {};
   const mappings = new Map(Object.entries(plan.fileMappings ?? {}));
   for (const file of [...mappings.keys(), ...Object.keys(splits)]) {
-    if (!files.has(file)) throw new Error(`Unknown mapped source: ${file}`);
+    if (!files.has(file)) problems.push(`Unknown mapped source: ${file}`);
   }
   for (const [file, parts] of Object.entries(splits)) {
-    if (mappings.has(file)) throw new Error(`Ambiguous file and submodule mappings: ${file}`);
+    if (mappings.has(file)) {
+      problems.push(`Ambiguous file and submodule mappings: ${file}`);
+      continue;
+    }
     const size = evidence?.lines.get(file);
-    if (!size) throw new Error(`Cannot split without an indexed range: ${file}`);
-    cover(file, parts, size);
-    disjoint(parts.map(p => p.targetPath), 'split targets');
+    if (!size) {
+      problems.push(`Cannot split without an indexed range: ${file}`);
+      continue;
+    }
+    cover(file, parts, size, problems);
+    disjoint(parts.map(p => p.targetPath), 'split targets', problems);
     parts.sort((a, b) => a.start - b.start);
   }
   for (const unit of plan.units) {
     for (const task of unit.tasks) {
-      const inputs = unique(task.sources, 'source');
-      if (task.ranges?.some(r => !inputs.has(r.path))) throw new Error(`Unassigned source range in ${task.id}`);
+      const inputs = unique(task.sources, 'source', problems);
+      if (task.ranges?.some(r => !inputs.has(r.path))) problems.push(`Unassigned source range in ${task.id}`);
       for (const [i, file] of task.sources.entries()) {
         const prior = owners.get(file);
         if (!files.has(file) || (prior && (prior !== unit || !task.ranges || !ranges.has(file)))) {
-          throw new Error(`Unknown or duplicate source in ${task.id}: ${file}`);
+          problems.push(`Unknown or duplicate source in ${task.id}: ${file}`);
+          continue;
         }
         owners.set(file, unit);
         const size = evidence?.lines.get(file);
-        if (!size && task.ranges) throw new Error(`Unindexed range in ${task.id}: ${file}`);
+        if (!size && task.ranges) {
+          problems.push(`Unindexed range in ${task.id}: ${file}`);
+          continue;
+        }
         const assigned = task.ranges?.filter(range => range.path === file);
-        if (assigned && !assigned.length) throw new Error(`Missing source range for ${file}`);
+        if (assigned && !assigned.length) {
+          problems.push(`Missing source range for ${file}`);
+          continue;
+        }
         if (size) {
           const slices = assigned ?? [{ path: file, start: 1, end: size }];
           ranges.set(file, [...(ranges.get(file) ?? []), ...slices]);
@@ -112,27 +136,30 @@ function ownership(plan: Plan, source: Source, evidence?: Evidence) {
           range.start <= part.end && range.end >= part.start)).map(part => part.targetPath)
           ?? (mappings.has(file) ? [mappings.get(file)!] : []);
         for (const target of targets) {
-          if (!task.paths.some(scope => contains(scope, target))) throw new Error(`Mapping outside task ${task.id}: ${target}`);
+          if (!task.paths.some(scope => contains(scope, target))) problems.push(`Mapping outside task ${task.id}: ${target}`);
         }
       }
     }
   }
   const missing = source.files.filter(file => !owners.has(file));
-  if (missing.length) throw new Error(`Uncovered source files: ${missing.join(', ')}`);
-  for (const [file, assigned] of ranges) cover(file, assigned, evidence!.lines.get(file)!);
+  if (missing.length) problems.push(`Uncovered source files: ${missing.join(', ')}`);
+  for (const [file, assigned] of ranges) cover(file, assigned, evidence!.lines.get(file)!, problems);
   const targets = Object.values(splits).flatMap(parts => parts.map(p => p.targetPath));
-  disjoint(targets, 'split targets');
+  disjoint(targets, 'split targets', problems);
   for (const target of mappings.values()) {
-    if (targets.some(split => overlap(split, target))) throw new Error(`Split and file mappings overlap: ${target}`);
+    if (targets.some(split => overlap(split, target))) problems.push(`Split and file mappings overlap: ${target}`);
   }
   if (mappings.size) plan.fileMappings = Object.fromEntries(mappings);
   return owners;
 }
 
-function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?: Evidence) {
+function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence: Evidence | undefined, problems: string[]) {
   const obligations = new Map(plan.obligations.map(o => [o.id, o.description]));
   function requireReview(unit: Unit, id: string, description: string) {
-    if (obligations.has(id) && obligations.get(id) !== description) throw new Error(`Conflicting review obligation: ${id}`);
+    if (obligations.has(id) && obligations.get(id) !== description) {
+      problems.push(`Conflicting review obligation: ${id}`);
+      return;
+    }
     if (!obligations.has(id)) {
       plan.obligations.push({ id, description });
       obligations.set(id, description);
@@ -141,16 +168,16 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
   }
   const pack = language(spec, spec.target.language);
   for (const unit of plan.units) {
-    if (!unit.contract.trim()) throw new Error(`Missing contract: ${unit.id}`);
+    if (!unit.contract.trim()) problems.push(`Missing contract: ${unit.id}`);
     if (unit.publicBoundary || unit.externalContract) {
       if (!(spec.target.commands.unitBoundaryCheck ?? pack.commands.unitBoundaryCheck)?.trim()) {
-        throw new Error(`Missing executable unitBoundaryCheck for ${unit.id}`);
+        problems.push(`Missing executable unitBoundaryCheck for ${unit.id}`);
       }
       requireReview(unit, `contract-${unit.id}`, [unit.contract, unit.externalContract].filter(Boolean).join('\n'));
     }
   }
   if (spec.policy.apiCompatibility === 'contract-defined' && !plan.units.some(unit => unit.externalContract)) {
-    throw new Error('Contract-defined compatibility requires an external contract');
+    problems.push('Contract-defined compatibility requires an external contract');
   }
   if (spec.policy.apiCompatibility === 'strict') {
     for (const unit of plan.units) requireReview(unit, `compatibility-${unit.id}`, `Preserve API exactly: ${unit.contract}`);
@@ -159,49 +186,79 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
     for (const unit of plan.units) requireReview(unit, requirement.id, requirement.description);
   }
   const units = new Map(plan.units.map(unit => [unit.id, unit]));
-  const breaks = new Map<string, string>();
+  const broken = new Map<string, string>();
   const breakObligations = new Set<string>();
   for (const item of plan.seamBreaks ?? []) {
-    const unit = units.get(item.from);
+    const consumer = units.get(item.from);
     const key = `${item.from}:${item.to}`;
-    if (!unit || !units.has(item.to) || item.from === item.to || breaks.has(key) || unit.dependsOn.includes(item.to)
-      || breakObligations.has(item.obligation)) {
-      throw new Error(`Invalid seam break: ${key}`);
+    if (!consumer || !units.has(item.to)) {
+      problems.push(`Unknown seam break units: ${key}`);
+      continue;
     }
-    if (!unit.tasks.some(t => t.obligations.includes(item.obligation))) {
-      throw new Error(`Missing seam obligation ${item.obligation} in ${unit.id}`);
+    if (item.from === item.to) {
+      problems.push(`Self seam break: ${key}`);
+      continue;
     }
-    breaks.set(key, item.obligation);
+    let valid = true;
+    if (!consumer.tasks.some(t => t.obligations.includes(item.obligation))) {
+      problems.push(`Missing seam obligation ${item.obligation} in ${consumer.id}`);
+      valid = false;
+    }
+    if (breakObligations.has(item.obligation)) {
+      problems.push(`Duplicate seam obligation: ${item.obligation}`);
+      valid = false;
+    }
+    if (!valid) continue;
     breakObligations.add(item.obligation);
+    for (const id of item.seams) {
+      if (broken.has(id)) {
+        problems.push(`Duplicate seam break: ${id}`);
+        continue;
+      }
+      broken.set(id, key);
+    }
   }
-  if (plan.seamBreaks?.length && !evidence) throw new Error('Seam breaks require SCIP evidence');
-  const used = new Set<string>();
+  if (plan.seamBreaks?.length && !evidence) problems.push('Seam breaks require SCIP evidence');
   const unresolved = new Set<Unit>();
   const providers = new Set<Unit>();
-  for (const edge of evidence?.edges ?? []) {
-    const consumer = owners.get(edge.from);
-    if (!consumer) throw new Error(`Unindexed edge source: ${edge.from}`);
-    if (!edge.to) {
-      unresolved.add(consumer);
-      continue;
+  if (evidence) {
+    const observed = new Map<string, { consumer: Unit; provider: Unit; edge: Evidence['edges'][number] }>();
+    for (const edge of evidence.edges) {
+      const consumer = owners.get(edge.from);
+      if (!consumer) {
+        problems.push(`Unindexed edge source: ${edge.from}`);
+        continue;
+      }
+      if (!edge.to) {
+        unresolved.add(consumer);
+        continue;
+      }
+      const provider = owners.get(edge.to);
+      if (!provider) {
+        unresolved.add(consumer);
+        continue;
+      }
+      if (consumer === provider) continue;
+      providers.add(provider);
+      observed.set(seamId(edge), { consumer, provider, edge });
     }
-    const provider = owners.get(edge.to);
-    if (!provider) {
-      unresolved.add(consumer);
-      continue;
+    for (const [id, key] of broken) {
+      const seam = observed.get(id);
+      if (!seam) problems.push(`Seam break ${key} references unknown seam ${id}`);
+      else if (`${seam.consumer.id}:${seam.provider.id}` !== key) {
+        problems.push(`Seam ${id} belongs to ${seam.consumer.id}:${seam.provider.id}, not ${key}`);
+      }
     }
-    if (consumer === provider) continue;
-    providers.add(provider);
-    if (consumer.dependsOn.includes(provider.id)) continue;
-    const key = `${consumer.id}:${provider.id}`;
-    if (!breaks.has(key)) {
-      const inverted = provider.dependsOn.includes(consumer.id) ? 'inverted' : 'missing';
-      throw new Error(`${inverted} dependency ${key} (${edge.kind} ${edge.name} at ${edge.from}:${edge.line}); add an edge or seamBreaks obligation`);
+    for (const [id, { consumer, provider, edge }] of observed) {
+      const key = `${consumer.id}:${provider.id}`;
+      if (broken.get(id) === key) continue;
+      if (consumer.dependsOn.includes(provider.id)) continue;
+      if (provider.dependsOn.includes(consumer.id)) {
+        problems.push(`inverted dependency ${key} (${edge.kind} ${edge.name} at ${edge.from}:${edge.line}); seamBreak ${id} is required`);
+        continue;
+      }
+      consumer.dependsOn.push(provider.id);
     }
-    used.add(key);
-  }
-  if (evidence) for (const key of breaks.keys()) {
-    if (!used.has(key)) throw new Error(`Seam break without a source seam: ${key}`);
   }
   for (const unit of providers) {
     requireReview(unit, `contract-${unit.id}`, [unit.contract, unit.externalContract].filter(Boolean).join('\n'));
@@ -261,7 +318,7 @@ function split(plan: Plan, task: Task, evidence: Evidence, limit: number): Task[
   return parts;
 }
 
-function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence) {
+function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, problems: string[]) {
   const { maxLinesPerTask: limit, coalesceSmallTasks, wideUnit } = spec.pipeline;
   const parts = new Map(unit.tasks.map(task => [task.id, split(plan, task, evidence, limit)]));
   const expanded = unit.tasks.flatMap(task => parts.get(task.id)!.map(part => ({
@@ -289,59 +346,77 @@ function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence) {
       prior.obligations = [...new Set([...prior.obligations, ...task.obligations])];
     } else unit.tasks.push(task);
   }
-  checkScopes(unit);
+  checkScopes(unit, problems);
 }
 
 export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evidence): Plan {
   const plan = proposal.parse(input);
+  const problems: string[] = [];
   const { tests, documentation } = plan.finalization;
   const pack = language(spec, spec.target.language);
   for (const file of tests) {
     if (!isTestPath(spec, file) || isBuildArtifact(pack, file)) {
-      throw new Error(`Expected a ${pack.id} test file outside build outputs: ${file}`);
+      problems.push(`Expected a ${pack.id} test file outside build outputs: ${file}`);
     }
   }
   for (const file of documentation) {
     if (!/^(?:(?:README|ARCHITECTURE|API|MIGRATION|migration-notes)|docs\/.+)\.md$/.test(file) ||
         isBuildArtifact(pack, file)) {
-      throw new Error(`Invalid documentation target: ${file}`);
+      problems.push(`Invalid documentation target: ${file}`);
     }
   }
   const owned = plan.units.flatMap(u => [...u.spine, ...u.tasks.flatMap(t => t.paths)]);
   const assets = spec.source.assets.filter(a => a.role === 'deliverable').map(a => a.targetPath!);
-  disjoint([...tests, ...documentation, ...assets], 'finalization or asset scopes');
+  disjoint([...tests, ...documentation, ...assets], 'finalization or asset scopes', problems);
   for (const file of [...tests, ...documentation, ...assets]) {
-    if (owned.some(other => overlap(file, other))) throw new Error(`Finalization or asset overlaps implementation: ${file}`);
+    if (owned.some(other => overlap(file, other))) problems.push(`Finalization or asset overlaps implementation: ${file}`);
   }
-  const obligations = unique(plan.obligations.map(item => item.id), 'obligation');
-  const assigned = new Set<string>();
-  const ids = () => unique(plan.units.flatMap(unit => [unit.id, ...unit.tasks.map(task => task.id)]), 'work ID');
+  const obligations = unique(plan.obligations.map(item => item.id), 'obligation', problems);
+  const ids = () => unique(plan.units.flatMap(unit => [unit.id, ...unit.tasks.map(task => task.id)]), 'work ID', problems);
   ids();
-  planDag({ nodes: plan.units, label: 'Units' });
-  disjoint(plan.units.map(unit => unit.root), 'unit roots');
-  const evolutions = new Map<string, number>();
+  disjoint(plan.units.map(unit => unit.root), 'unit roots', problems);
   for (const unit of plan.units) {
-    unique(unit.dependsOn, 'unit dependency');
-    for (const key of unique(unit.evolves ?? [], 'API evolution')) {
-      if (!unit.dependsOn.includes(key)) throw new Error(`API evolution requires a direct dependency on ${key}`);
-      const count = (evolutions.get(key) ?? 0) + 1;
-      if (count > spec.verification.maxApiEvolutionsPerUnit) throw new Error(`API evolution budget exceeded: ${key}`);
-      evolutions.set(key, count);
-    }
-    checkScopes(unit);
+    checkScopes(unit, problems);
     for (const task of unit.tasks) {
-      for (const id of unique(task.obligations, 'task obligation')) {
-        if (!obligations.has(id)) throw new Error(`Unknown obligation in ${task.id}: ${id}`);
-        assigned.add(id);
+      for (const id of unique(task.obligations, 'task obligation', problems)) {
+        if (!obligations.has(id)) problems.push(`Unknown obligation in ${task.id}: ${id}`);
       }
     }
   }
-  const owners = ownership(plan, source, evidence);
-  for (const id of obligations) {
-    if (!assigned.has(id)) throw new Error(`Unassigned obligation: ${id}`);
+  const owners = ownership(plan, source, evidence, problems);
+  contracts(spec, plan, owners, evidence, problems);
+  try {
+    planDag({ nodes: plan.units, label: 'Units' });
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
   }
-  contracts(spec, plan, owners, evidence);
-  if (evidence) for (const unit of plan.units) decompose(spec, plan, unit, evidence);
+  const evolutions = new Map<string, number>();
+  for (const unit of plan.units) {
+    unique(unit.dependsOn, 'unit dependency', problems);
+    for (const key of unique(unit.evolves ?? [], 'API evolution', problems)) {
+      if (!unit.dependsOn.includes(key)) problems.push(`API evolution requires a direct dependency on ${key}`);
+      const count = (evolutions.get(key) ?? 0) + 1;
+      if (count > spec.verification.maxApiEvolutionsPerUnit) problems.push(`API evolution budget exceeded: ${key}`);
+      evolutions.set(key, count);
+    }
+  }
+  const assigned = new Set<string>();
+  for (const unit of plan.units) for (const task of unit.tasks) {
+    for (const id of task.obligations) if (obligations.has(id)) assigned.add(id);
+  }
+  for (const id of obligations) {
+    if (!assigned.has(id)) problems.push(`Unassigned obligation: ${id}`);
+  }
+  if (evidence && problems.length === 0) {
+    for (const unit of plan.units) {
+      try {
+        decompose(spec, plan, unit, evidence, problems);
+      } catch (error) {
+        problems.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+  }
   ids();
+  if (problems.length) throw new Error([...new Set(problems)].join('\n'));
   return proposal.parse(plan);
 }

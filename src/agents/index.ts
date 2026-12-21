@@ -1,7 +1,7 @@
 import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
-import { exactMembers, issue, ResponseCorrection, UnauthorizedEdit, type Accounting, type Assignment, type CheckedDispatch,
-  type DispatchEnvironment, type DispatchMetadata } from '../contracts.ts';
+import { exactMembers, issue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
+  type CheckedDispatch, type DispatchEnvironment, type DispatchMetadata } from '../contracts.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
 import { PromptAssembler } from './prompt-assembler.ts';
@@ -126,7 +126,10 @@ export function createDispatch(configuration: Spec): CheckedDispatch {
       } catch (error) {
         const cause = correction(error);
         failed ||= preserveFailure(request, value);
-        recovery = { digest, edits, error: failed ? `${cause.message}. Preserve status "failed".` : cause.message };
+        recovery = {
+          digest, edits, error: failed ? `${cause.message}. Preserve status "failed".` : cause.message,
+          ...(cause.response === undefined ? {} : { response: cause.response }),
+        };
         throw cause;
       }
     }
@@ -164,7 +167,7 @@ export function createDispatch(configuration: Spec): CheckedDispatch {
       fn: execute,
       isInfraFailure: cause => !!launch && cause instanceof TransportFailure,
       onInfraRetry() { retry = 'transport'; },
-      shouldRetry: cause => !!recovery && cause instanceof ResponseCorrection, computeDelay: () => 0,
+      shouldRetry: cause => !!recovery && cause instanceof ResponseCorrection && !(cause instanceof SemanticCorrection),
       onRetry() {
         request = materialize(spec, request.work, recovery, assembler);
         retry = 'schema';
