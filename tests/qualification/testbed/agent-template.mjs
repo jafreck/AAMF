@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 const model = '__MODEL_DATA__'
@@ -35,6 +35,25 @@ function write(cwd, files) {
   }
 }
 
+function completeAssignment(summary) {
+  const input = process.env.AAMF_INPUT_PATH
+  const load = locator => {
+    if (!locator || typeof locator.name !== 'string') throw new Error('Invalid input attachment')
+    if (!input) throw new Error('The assignment attachment has no input directory')
+    return readFileSync(join(input, locator.name), 'utf8')
+  }
+  const full = summary?.inputFiles?.assignment
+  if (full) return JSON.parse(load(full))
+  const attempt = summary?.inputFiles?.attempt
+  if (!attempt) return summary
+  const completed = { ...summary, ...JSON.parse(load(attempt)) }
+  const files = { ...completed.inputFiles }
+  delete files.attempt
+  if (Object.keys(files).length) completed.inputFiles = files
+  else delete completed.inputFiles
+  return completed
+}
+
 function pass(extra = {}) {
   return { status: 'pass', summary: 'Scripted migration step completed', ...extra }
 }
@@ -55,13 +74,15 @@ function evidence(work) {
   const parity = instructions !== null && typeof instructions === 'object' ? instructions.sourceParity ?? {} : {}
   const checkedFiles = [...work.scope]
   const first = checkedFiles.find(path => path !== '.') ?? checkedFiles[0] ?? '.'
-  const citations = work.obligations.map(id => ({
+  const obligations = work.obligations ?? []
+  const findings = work.findings ?? []
+  const citations = obligations.map(id => ({
     id,
     path: checkedFiles.includes(parity[id]) ? parity[id] : first,
     reason: 'Inspected the assigned target behavior and its source parity.',
   }))
-  const confirmed = work.findings.map(finding => finding.id)
-  for (const finding of work.findings) {
+  const confirmed = findings.map(finding => finding.id)
+  for (const finding of findings) {
     citations.push({
       id: finding.id,
       path: finding.paths.find(path => checkedFiles.includes(path)) ?? first,
@@ -71,7 +92,7 @@ function evidence(work) {
   return pass({
     summary: 'Audited the assigned files',
     checkedFiles,
-    witnessed: [...work.obligations],
+    witnessed: [...obligations],
     confirmed,
     citations,
   })
@@ -79,10 +100,32 @@ function evidence(work) {
 
 function respond(work, cwd) {
   if (work.recoverySubject) {
+    if (work.role === 'auditor') return evidence(work)
     return pass({ summary: 'Corrected only the response trailer', outputFiles: [...work.recoverySubject.edits] })
   }
   if (work.role === 'architect') return pass({ summary: 'Proposed the ledger modules', plan: model.plan })
-  if (work.role === 'auditor') return evidence(work)
+  if (work.role === 'auditor') {
+    if (model.failures.parityFinding && work.job === 'discovery'
+      && work.scope.includes('src/analysis/reports.js')
+      && readFileSync(join(cwd, 'src/analysis/reports.js'), 'utf8').includes('parity-repair-sentinel')) {
+      return {
+        status: 'failed',
+        summary: 'Reports retain an unreviewed drift marker',
+        checkedFiles: [...work.scope],
+        witnessed: [],
+        citations: [],
+        findings: [{
+          id: 'parity-report-gap',
+          message: 'Reports carry an unreviewed line',
+          paths: ['src/analysis/reports.js'],
+          obligations: work.obligations.includes('report-balance') ? ['report-balance'] : [],
+          severity: 'major',
+          category: 'behavior',
+        }],
+      }
+    }
+    return evidence(work)
+  }
   if (work.role === 'e2e-tester') {
     write(cwd, { 'tests/acceptance.test.js': model.acceptance })
     return pass({ outputFiles: ['tests/acceptance.test.js'] })
@@ -92,6 +135,15 @@ function respond(work, cwd) {
     return pass({ outputFiles: ['README.md'] })
   }
   if (work.role === 'implementer') {
+    const accountsPath = join(cwd, 'src/documents/accounts.js')
+    if (model.failures.apiEvolution && work.scope.includes('src/analysis/rules.js')
+      && !(existsSync(accountsPath) && readFileSync(accountsPath, 'utf8').includes('export function accountByName'))) {
+      return {
+        status: 'failed',
+        summary: 'Rules need an account lookup by name',
+        apiChangeRequest: { unit: 'documents', reason: 'Expose accountByName for classification.' },
+      }
+    }
     const result = contribution(work, cwd)
     if (model.failures.responseCorrection && work.attempt === 1
       && work.scope.includes('src/foundations/decimal.js')) {
@@ -107,9 +159,42 @@ function respond(work, cwd) {
       if (broken === original) throw new Error('The date fault did not apply')
       write(cwd, { 'src/foundations/dates.js': broken })
     }
+    if (model.failures.workspaceRepair && work.attempt === 1
+      && work.scope.includes('src/foundations/money.js')) {
+      const original = model.ports['src/foundations/money.js']
+      const marker = '    const parts = shares.map(share => Object.freeze({'
+      const broken = original.replace(marker, [
+        '    if (ratios.length === 2 && ratios[0] === ratios[1]) {',
+        '        const first = Object.freeze({ amount: value.amount, currency: selected.code })',
+        '        return Object.freeze({',
+        '            parts: Object.freeze([first, zeroMoney(selected.code)]),',
+        '            remainder: zeroMoney(selected.code),',
+        '        })',
+        '    }',
+        marker,
+      ].join('\n'))
+      if (broken === original) throw new Error('The workspace fault did not apply')
+      write(cwd, { 'src/foundations/money.js': broken })
+    }
+    if (model.failures.parityFinding && work.scope.includes('src/analysis/reports.js')) {
+      const path = join(cwd, 'src/analysis/reports.js')
+      write(cwd, { 'src/analysis/reports.js': `${readFileSync(path, 'utf8')}// parity-repair-sentinel\n` })
+    }
     return result
   }
-  if (work.role === 'integrator') return pass({ summary: 'Accepted the composed unit without edits' })
+  if (work.role === 'integrator' && work.job === 'spine') {
+    const files = Object.fromEntries(Object.entries(model.spines)
+      .filter(([path]) => work.scope.includes(path)))
+    write(cwd, files)
+    return pass({ outputFiles: Object.keys(files) })
+  }
+  if (work.role === 'integrator' && work.job === 'api') {
+    const path = 'src/documents/accounts.js'
+    const contents = `${model.ports[path]}\nexport function accountByName(accounts, name) {\n    return accounts.find(item => item.name === name)\n}\n`
+    write(cwd, { [path]: contents })
+    return pass({ outputFiles: [path] })
+  }
+  if (work.role === 'integrator') return pass({ summary: 'Accepted the composed unit without edits', outputFiles: [] })
   if (work.role === 'resolver') {
     return contribution(work, cwd)
   }
@@ -124,7 +209,7 @@ if (args.includes('--version')) {
 } else {
   const position = args.indexOf('-p')
   if (position < 0 || !args[position + 1]) throw new Error('The scripted provider needs a prompt')
-  const work = assignment(args[position + 1])
+  const work = completeAssignment(assignment(args[position + 1]))
   try {
     const answer = respond(work, process.cwd())
     console.log(JSON.stringify({

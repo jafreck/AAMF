@@ -1,5 +1,6 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { z } from 'zod'
 import type { Stop } from '../../../src/migration/stages.ts'
 import type { Revision } from '../../../src/contracts.ts'
 import { backup, restore } from '../../../src/backup.ts'
@@ -13,10 +14,16 @@ import { plan } from './fixture.ts'
 import { installScriptedAgent, type ScriptedFailures } from './scripted.ts'
 
 const build = 'find src -name "*.js" -type f -exec node --check {} \\;'
+const captureAllocation = 'printf "0.03,0.02\\n" > "$AAMF_ORACLE_DIR/allocation.txt"'
+const verifyAllocation = 'node --input-type=module -e "import { allocateMoney, money, formatMoney } from \'./src/analysis/index.js\'; import { readFileSync } from \'node:fs\'; const got=allocateMoney(money(\'0.05\',\'USD\'),[1,1]).parts.map(formatMoney).join(\',\'); const want=readFileSync(process.env.AAMF_ORACLE_DIR+\'/allocation.txt\',\'utf8\').trim(); if (got===want) process.exit(0); console.log(\'AAMF_ORACLE_FINDINGS_V1 \'+JSON.stringify({findings:[{id:\'two-way-allocation\',severity:\'major\',category:\'behavior\',message:\'Two-way allocation loses a cent\',repairPaths:[\'src/foundations/money.js\']}]})); process.exit(1)"'
 
 export interface WorldOptions {
   readonly responseCorrection?: boolean
   readonly gateFailure?: boolean
+  readonly wideDocuments?: boolean
+  readonly apiEvolution?: boolean
+  readonly workspaceRepair?: boolean
+  readonly parityFinding?: boolean
   readonly maxConvergenceRounds?: number
 }
 
@@ -50,8 +57,11 @@ export function createWorld(options: WorldOptions = {}): World {
   const failures = {
     responseCorrection: options.responseCorrection ?? true,
     gateFailure: options.gateFailure ?? false,
+    apiEvolution: options.apiEvolution ?? false,
+    workspaceRepair: options.workspaceRepair ?? false,
+    parityFinding: options.parityFinding ?? false,
   }
-  installScriptedAgent(agent, plan(), failures)
+  installScriptedAgent(agent, plan({ wideDocuments: options.wideDocuments }), failures)
   const settings = {
     version: 2,
     projectName: 'ledger-testbed',
@@ -65,7 +75,12 @@ export function createWorld(options: WorldOptions = {}): World {
       maxAuditRounds: 1,
       maxConvergenceRounds: options.maxConvergenceRounds ?? 3,
     },
-    pipeline: { stateDir: state, maxLinesPerTask: 500, confinement: { enabled: false } },
+    pipeline: {
+      stateDir: state,
+      maxLinesPerTask: 500,
+      confinement: { enabled: false },
+      ...(options.wideDocuments ? { coalesceSmallTasks: false, wideUnit: { minParallelWidth: 1, minEstimatedLines: 1 } } : {}),
+    },
     agents: {
       runtime: 'claude-code',
       cliCommand: agent,
@@ -73,6 +88,7 @@ export function createWorld(options: WorldOptions = {}): World {
       schemaRetries: 2,
       transportRetries: 0,
     },
+    ...(options.workspaceRepair ? { oracle: { captureCommand: captureAllocation, verifyCommand: verifyAllocation } } : {}),
   }
   writeFileSync(config, JSON.stringify(settings, null, 2))
   return { root, source, target, state, config, agent, checkpoints, spec: schema.parse(settings), failures }
@@ -144,4 +160,11 @@ export function currentHead(world: World) {
 
 export function stateEntries(world: World): readonly string[] {
   return readdirSync(world.state)
+}
+
+export function promptJobs(world: World): readonly string[] {
+  using db = open(database(world.spec), true)
+  return z.object({ job: z.string() }).array().parse(db.prepare(
+    "SELECT DISTINCT json_extract(metadata,'$.jobId') job FROM invocations WHERE metadata IS NOT NULL ORDER BY job",
+  ).all()).map(row => row.job)
 }

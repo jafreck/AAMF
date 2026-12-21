@@ -206,6 +206,7 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
   await decide(s, {
     ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'publish', base, stream: 'head', policy: 'unit',
+    role: unit.spine.length ? 'integrator' : undefined,
     dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
     deltas: [{ from: fork, to }], certify, effects,
     effectsFor: async candidate => {
