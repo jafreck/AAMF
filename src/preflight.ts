@@ -108,7 +108,7 @@ async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal:
     return `${result.stdout}\n${result.stderr}`.trim();
   };
   const deepseek = runtime === 'deepseek';
-  const help = await request(deepseek ? ['--profile', 'headless', '--help'] : ['--help']);
+  const help = await request(deepseek ? ['--profile', spec.agents.deepseek.profile ?? 'headless', '--help'] : ['--help']);
   const flags = deepseek
     ? ['--json', '--permission-mode', '--approval-policy', '--add-dir']
     : ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'

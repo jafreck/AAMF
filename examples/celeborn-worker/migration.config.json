@@ -251,18 +251,22 @@
   },
   "agents": {
     "runtime": "deepseek",
+    "deepseek": {
+      "auth": "account",
+      "permissionMode": "workspace-write"
+    },
     "concurrency": 4,
     "tiers": {
       "fast": {
-        "model": "deepseek-v4.1-flash",
+        "model": "deepseek-flash",
         "effort": "high"
       },
       "balanced": {
-        "model": "deepseek-v4.1-flash",
+        "model": "deepseek-flash",
         "effort": "high"
       },
       "frontier": {
-        "model": "deepseek-v4.1-flash",
+        "model": "deepseek-flash",
         "effort": "high"
       }
     },

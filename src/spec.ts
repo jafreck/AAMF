@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { schema, type Spec } from './configuration.ts';
 import { language, sourcePacks, type Pack } from './languages/index.ts';
@@ -92,6 +93,8 @@ const rules = {
     transportRetries: 'assignment', schemaRetries: 'assignment', tokenBudget: 'assignment',
     tiers: { '*': model }, byRole: { '*': route }, retryEscalation: { ...route, onAttempt: 'assignment' },
     costOverrides: { '*': { input: 'assignment', output: 'assignment', cacheRead: 'assignment', cacheWrite: 'assignment' } },
+    deepseek: { auth: 'assignment', provider: 'assignment', profile: 'assignment', permissionMode: 'assignment',
+      home: 'assignment', extraArgs: 'assignment' },
   },
   pipeline: {
     stateDir: 'immutable', confinement: { enabled: 'immutable' }, maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
@@ -295,6 +298,11 @@ export function load(file: string): Spec {
   spec.pipeline.stateDir = absolute(root, spec.pipeline.stateDir);
   if (spec.oracle?.assetsPath) spec.oracle.assetsPath = absolute(root, spec.oracle.assetsPath);
   if (spec.agents.replayDir) spec.agents.replayDir = absolute(root, spec.agents.replayDir);
+  if (spec.agents.deepseek.home) {
+    const home = spec.agents.deepseek.home;
+    spec.agents.deepseek.home = absolute(root, home === '~' ? homedir()
+      : home.startsWith('~/') ? resolve(homedir(), home.slice(2)) : home);
+  }
   try {
     const sources = sourcePacks(spec);
     spec.source.languages = sources.map(pack => pack.id);

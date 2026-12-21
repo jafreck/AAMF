@@ -7,6 +7,15 @@ const commands = {
 };
 const model = { model: 'example', effort: 'high', context: 'long_context' };
 const route = { ...model, tier: 'fast' };
+const deepseek = {
+  auth: 'account', provider: 'deepseek-account', profile: 'headless', permissionMode: 'danger-full-access',
+  home: '~/.dsh', extraArgs: ['--verbose'],
+};
+const deepseekConfig = {
+  projectName: 'deepseek', source: { path: 'source', language: 'typescript' },
+  target: { outputPath: 'target', language: 'javascript' },
+  agents: { runtime: 'deepseek', deepseek },
+};
 const config = {
   version: 2, projectName: 'addition', guidance: ['Use pure functions'],
   requirements: [{ id: 'bounded-memory', description: 'Bounded memory use' }],
@@ -76,7 +85,11 @@ function locate(input: unknown, option: string) {
 }
 
 for (const option of Object.keys(changeMatrix)) {
-  const input = option === 'agents.replayDir' ? { ...config, agents: { runtime: 'replay', replayDir: 'captures' } } : config;
+  const input = option === 'agents.replayDir'
+    ? { ...config, agents: { runtime: 'replay', replayDir: 'captures' } }
+    : option.startsWith('agents.deepseek.')
+      ? deepseekConfig
+      : config;
   it(`accepts explicit ${option}`, () => {
     expect(locate(schema.parse(input), option).value).toEqual(locate(input, option).value);
   });
@@ -96,14 +109,14 @@ it('accepts the DeepSeek runtime and its supported model routes', () => {
     target: { outputPath: 'target', language: 'javascript' },
     agents: {
       runtime: 'deepseek',
-      tiers: { balanced: { model: 'deepseek-v4.1-flash', effort: 'high' } },
+      tiers: { balanced: { model: 'deepseek-flash', effort: 'high' } },
       byRole: { architect: { model: 'deepseek-v4-pro' } },
     },
   });
   expect(parsed.agents.runtime).toBe('deepseek');
   for (const effort of ['low', 'high', 'max'] as const) {
     expect(schema.safeParse({
-      ...parsed, agents: { runtime: 'deepseek', tiers: { balanced: { model: 'deepseek-v4.1-flash', effort } } },
+      ...parsed, agents: { runtime: 'deepseek', tiers: { balanced: { model: 'deepseek-flash', effort } } },
     }).success).toBe(true);
   }
 });
@@ -114,8 +127,8 @@ it('rejects DeepSeek routes with unsupported context or effort', () => {
     target: { outputPath: 'target', language: 'javascript' },
   };
   for (const route of [
-    { model: 'deepseek-v4.1-flash', context: 'long_context' as const },
-    { model: 'deepseek-v4.1-flash', effort: 'medium' as const },
+    { model: 'deepseek-flash', context: 'long_context' as const },
+    { model: 'deepseek-flash', effort: 'medium' as const },
   ]) {
     const result = schema.safeParse({ ...base, agents: { runtime: 'deepseek', tiers: { balanced: route } } });
     expect(result.success).toBe(false);
