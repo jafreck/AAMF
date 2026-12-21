@@ -196,9 +196,9 @@ it('reuses one prompt assembler across assignments and schema retries in a runti
 it('runs DeepSeek through the DSH headless JSON stream and reports measured usage', async () => {
   spec.agents.runtime = 'deepseek';
   spec.agents.tiers = {
-    fast: { model: 'deepseek-v4.1-flash', effort: 'high' },
-    balanced: { model: 'deepseek-v4.1-flash', effort: 'high' },
-    frontier: { model: 'deepseek-v4.1-flash', effort: 'high' },
+    fast: { model: 'deepseek-flash', effort: 'high' },
+    balanced: { model: 'deepseek-flash', effort: 'high' },
+    frontier: { model: 'deepseek-flash', effort: 'high' },
   };
   spec.agents.byRole = { architect: { model: 'deepseek-v4-pro' } };
   const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
@@ -231,7 +231,7 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
   expect(stdin).toBe(request.prefix + request.suffix);
   expect(patch).toEqual([{
     id: 'agent-default-model',
-    config: { provider: 'deepseek-official', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+    config: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
   }]);
   expect(accounting.start.mock.calls[0][3]).toMatchObject({ backend: 'deepseek', effort: 'high' });
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({
@@ -242,9 +242,9 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
 it('writes raw DeepSeek output and metadata to the run agent log directory', async () => {
   spec.agents.runtime = 'deepseek';
   spec.agents.tiers = {
-    fast: { model: 'deepseek-v4.1-flash', effort: 'high' },
-    balanced: { model: 'deepseek-v4.1-flash', effort: 'high' },
-    frontier: { model: 'deepseek-v4.1-flash', effort: 'high' },
+    fast: { model: 'deepseek-flash', effort: 'high' },
+    balanced: { model: 'deepseek-flash', effort: 'high' },
+    frontier: { model: 'deepseek-flash', effort: 'high' },
   };
   const stdout = [
     JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: env.cwd }),
@@ -267,6 +267,6 @@ it('writes raw DeepSeek output and metadata to the run agent log directory', asy
   expect(meta).toBeDefined();
   expect(actual.readFileSync(join(directory, log!), 'utf8')).toContain('"type":"final"');
   expect(JSON.parse(actual.readFileSync(join(directory, meta!), 'utf8'))).toMatchObject({
-    role: 'implementer', model: 'deepseek-v4.1-flash', status: 'ok',
+    role: 'implementer', model: 'deepseek-flash', status: 'ok',
   });
 });
