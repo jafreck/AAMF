@@ -49,6 +49,7 @@
     "test:scale": "vitest run --reporter=verbose tests/state/accept.scale tests/migration/graph",
     "test:replay": "vitest run tests/agents/replay tests/migration/units tests/e2e/migration.test.ts",
     "test:testbed": "vitest run --config vitest.testbed.config.ts",
+    "test:testbed:live": "node tests/qualification/testbed/live.ts",
     "test:package": "node tests/qualification/package.ts",
     "test:cross": "node tests/qualification/cross.ts",
     "test:paired": "npm run build && node tests/qualification/paired.ts",
