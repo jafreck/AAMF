@@ -17,7 +17,7 @@ export default defineConfig({
         // Forks also keep per-file fs mocks and ledger handles isolated.
         test: {
           name: 'fast', pool: 'forks', isolate: true,
-          include: ['tests/**/*.test.ts'], exclude: slow,
+          include: ['tests/**/*.test.ts'], exclude: [...slow, 'tests/qualification/testbed/sample/**'],
         },
       },
       {
