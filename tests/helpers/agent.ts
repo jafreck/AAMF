@@ -30,7 +30,9 @@ beforeEach(() => {
     agents: { runtime: 'replay', replayDir: join(root, 'replay') },
   });
 });
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  actual.rmSync(root, { recursive: true, force: true });
 });

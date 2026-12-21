@@ -108,15 +108,15 @@ it('routes DeepSeek work to flash with high effort and planning to pro', () => {
     agents: {
       runtime: 'deepseek',
       tiers: {
-        fast: { model: 'deepseek-v4.1-flash', effort: 'high' },
-        balanced: { model: 'deepseek-v4.1-flash', effort: 'high' },
-        frontier: { model: 'deepseek-v4.1-flash', effort: 'high' },
+        fast: { model: 'deepseek-flash', effort: 'high' },
+        balanced: { model: 'deepseek-flash', effort: 'high' },
+        frontier: { model: 'deepseek-flash', effort: 'high' },
       },
       byRole: { architect: { model: 'deepseek-v4-pro' } },
     },
   });
   expect(materialize(routed, work).route).toMatchObject({
-    model: 'deepseek-v4.1-flash', effort: 'high',
+    model: 'deepseek-flash', effort: 'high',
   });
   expect(materialize(routed, {
     ...work, role: 'architect', job: 'proposal', stage: 1, architecture: '',
