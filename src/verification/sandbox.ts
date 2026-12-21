@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
@@ -39,6 +39,24 @@ async function clone(src: string, dest: string, exclude: readonly string[], sign
       await mkdir(to);
       await clone(from, to, exclude, signal);
     } else if (!await cloneDirCow(from, to, { fallbackToCopy: true })) throw new Error(`Cannot copy ${from}`);
+  }
+}
+
+async function makeWritable(directory: string) {
+  await chmod(directory, 0o700).catch(() => undefined);
+  for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
+    if (entry.isDirectory()) await makeWritable(join(directory, entry.name));
+  }
+}
+
+async function removeTree(root: string) {
+  try {
+    await rm(root, { recursive: true, force: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EACCES' && code !== 'EPERM') throw error;
+    await makeWritable(root);
+    await rm(root, { recursive: true, force: true });
   }
 }
 
@@ -134,6 +152,6 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
       },
     });
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await removeTree(root);
   }
 }
