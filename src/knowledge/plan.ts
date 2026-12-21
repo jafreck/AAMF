@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/flow';
 import { proposal, type Plan, type Source, type SourceRange, type Task, type Unit } from '../contracts.ts';
 import { isBuildArtifact, isSharedPath, isTestPath, language } from '../languages/index.ts';
+import { scaffoldPaths } from '../languages/scaffold.ts';
 import type { Spec } from '../spec.ts';
 
 export interface Evidence {
@@ -359,6 +360,21 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
   }
   const { tests, documentation } = plan.finalization;
   const pack = language(spec, spec.target.language);
+  let scaffolded: string[] = [];
+  try {
+    scaffolded = scaffoldPaths(spec, plan);
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
+  }
+  for (const unit of plan.units) {
+    for (const file of scaffolded) {
+      if (!contains(unit.root, file) || !pack.extensions.some(extension => file.endsWith(extension))
+        || !isSharedPath(pack, unit.root, file) || unit.spine.includes(file)
+        || unit.tasks.some(task => task.paths.some(scope => contains(scope, file)))) continue;
+      unit.spine.push(file);
+    }
+    unit.spine.sort();
+  }
   for (const file of tests) {
     if (!isTestPath(spec, file) || isBuildArtifact(pack, file)) {
       problems.push(`Expected a ${pack.id} test file outside build outputs: ${file}`);
