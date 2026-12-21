@@ -42,7 +42,7 @@ function render(spec: Spec, plan: Plan) {
       const pkg = { ...packages[i], edition: '2021' };
       const root = unit.root;
       files.set(join(root, 'Cargo.toml'), stringify(root === '.' ? { workspace, package: pkg } : { package: pkg }));
-      files.set(join(root, 'src/lib.rs'), '//! Public library API.\n');
+      files.set(join(root, 'src/lib.rs'), '#![forbid(unsafe_code)]\n//! Public library API.\n');
     }
     if (pack.lockfiles.includes('Cargo.lock')) {
       files.set('Cargo.lock', stringify({ version: 4, package: packages }));
