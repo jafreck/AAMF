@@ -103,6 +103,10 @@ const context = z.literal('long_context').nullish();
 const model = z.strictObject({ model: text, effort, context });
 const override = z.strictObject({ tier: tier.optional(), model: text.optional(), effort, context });
 const deepseekEfforts = new Set(['low', 'high', 'max']);
+const deepseek = z.strictObject({
+  auth: z.enum(['api-key', 'account']).default('api-key'), provider: text.optional(), profile: text.optional(),
+  permissionMode: text.optional(), home: text.optional(), extraArgs: z.array(text).default([]),
+}).prefault({});
 const agents = z.strictObject({
   runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'replay']).default('copilot'), cliCommand: text.optional(),
   replayDir: text.optional(), concurrency: positive.default(4), timeoutMs: timeout.default(600_000),
@@ -113,13 +117,18 @@ const agents = z.strictObject({
   retryEscalation: override.extend({ onAttempt: positive }).optional(), tokenBudget: positive.optional(),
   costOverrides: z.record(key, z.strictObject({
     input: price, output: price, cacheRead: price.optional(), cacheWrite: price.optional(),
-  })).optional(),
+  })).optional(), deepseek,
 }).superRefine((value, ctx) => {
   function invalid(path: string[], message: string) { ctx.addIssue({ code: 'custom', path, message }); }
   if (value.runtime === 'replay' && !value.replayDir) invalid(['replayDir'], 'Replay requires replayDir');
   if (value.runtime === 'replay' && value.cliCommand) invalid(['cliCommand'], 'Replay does not launch a CLI');
   if (value.runtime !== 'replay' && value.replayDir) invalid(['replayDir'], 'replayDir is only supported for replay');
   if (value.runtime !== 'copilot' && value.progressTimeoutMs) invalid(['progressTimeoutMs'], 'Requires Copilot');
+  if (value.runtime !== 'deepseek' && (value.deepseek.auth === 'account' || value.deepseek.provider
+    || value.deepseek.profile || value.deepseek.permissionMode || value.deepseek.home
+    || value.deepseek.extraArgs.length)) {
+    invalid(['deepseek'], 'Requires DeepSeek runtime');
+  }
   function validate(route: z.infer<typeof override>, path: string[]) {
     if (!route.model && !route.tier && !route.effort && route.context === undefined) invalid(path, 'Empty route');
     if (value.runtime === 'claude-code' && (route.context || route.effort === 'none' || route.effort === 'minimal')) {

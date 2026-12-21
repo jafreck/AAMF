@@ -1,6 +1,6 @@
 import { scriptCommands } from '../helpers/sandbox.ts';
-import { accounting, env, spec, work } from '../helpers/agent.ts';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { accounting, env, root, spec, work } from '../helpers/agent.ts';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../src/agents/index.ts';
@@ -191,6 +191,50 @@ it('reuses one prompt assembler across assignments and schema retries in a runti
   } finally {
     assemble.mockRestore();
   }
+});
+
+it('selects the DSH provider, profile, home and extra arguments from agent config', async () => {
+  spec.agents.runtime = 'deepseek';
+  spec.agents.tiers = { balanced: { model: 'deepseek-flash', effort: 'high' } };
+  const home = join(root, 'dsh');
+  mkdirSync(home, { recursive: true });
+  spec.agents.deepseek = {
+    auth: 'account', profile: 'custom', permissionMode: 'danger-full-access', home, extraArgs: ['--from-config'],
+  };
+  const patches: unknown[] = [];
+  const commands = scriptCommands(async ({ args = [] }) => {
+    for (let index = 0; index < args.length; index++) {
+      if (args[index] !== '--patch') continue;
+      const path = args[index + 1]!;
+      const text = path === join(spec.pipeline.stateDir, '.aamf-deepseek', 'patch.json')
+        ? readFileSync(path, 'utf8')
+        : process.getBuiltinModule('node:fs').readFileSync(path, 'utf8');
+      patches.push(JSON.parse(text));
+      index++;
+    }
+    return {
+      stdout: [
+        JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: env.cwd }),
+        JSON.stringify({ type: 'final', sessionId: 'session-1', reason: { kind: 'completed' },
+          text: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+      ].join('\n'),
+    };
+  });
+
+  await createDispatch(spec)(work, env, accounting);
+
+  const request = commands.mock.calls[0][0];
+  expect(request.args).toEqual(expect.arrayContaining([
+    '--profile', 'custom', '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '--from-config',
+  ]));
+  expect(patches).toEqual(expect.arrayContaining([
+    [{ id: 'agent-default-model', config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } }],
+    [{ id: 'credentials', disabled: false }, { id: 'authorization', disabled: false },
+      { id: 'deepseek-account', disabled: false }],
+  ]));
+  expect(request.env?.DSH_HOME).toBe(home);
+  expect(request.writableRoots).toContain(home);
+  expect(request.readableRoots).toContain(join(spec.pipeline.stateDir, '.aamf-deepseek'));
 });
 
 it('runs DeepSeek through the DSH headless JSON stream and reports measured usage', async () => {

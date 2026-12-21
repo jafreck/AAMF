@@ -7,6 +7,15 @@ const commands = {
 };
 const model = { model: 'example', effort: 'high', context: 'long_context' };
 const route = { ...model, tier: 'fast' };
+const deepseek = {
+  auth: 'account', provider: 'deepseek-account', profile: 'headless', permissionMode: 'danger-full-access',
+  home: '~/.dsh', extraArgs: ['--verbose'],
+};
+const deepseekConfig = {
+  projectName: 'deepseek', source: { path: 'source', language: 'typescript' },
+  target: { outputPath: 'target', language: 'javascript' },
+  agents: { runtime: 'deepseek', deepseek },
+};
 const config = {
   version: 2, projectName: 'addition', guidance: ['Use pure functions'],
   requirements: [{ id: 'bounded-memory', description: 'Bounded memory use' }],
@@ -76,7 +85,11 @@ function locate(input: unknown, option: string) {
 }
 
 for (const option of Object.keys(changeMatrix)) {
-  const input = option === 'agents.replayDir' ? { ...config, agents: { runtime: 'replay', replayDir: 'captures' } } : config;
+  const input = option === 'agents.replayDir'
+    ? { ...config, agents: { runtime: 'replay', replayDir: 'captures' } }
+    : option.startsWith('agents.deepseek.')
+      ? deepseekConfig
+      : config;
   it(`accepts explicit ${option}`, () => {
     expect(locate(schema.parse(input), option).value).toEqual(locate(input, option).value);
   });

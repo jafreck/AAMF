@@ -1,4 +1,5 @@
-import { lstat, mkdir } from 'node:fs/promises';
+import { lstat, mkdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { AgentLauncher, createCopilotProgressTracker, SandboxService, type AgentInvocationOptions,
   type AgentResult, type RateLimitGate } from '@cadre-dev/framework/runtime';
@@ -50,8 +51,14 @@ async function writableRoots(cwd: string, work: Request['work']) {
 
 export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
   const { agents, pipeline } = spec;
-  const { runtime, cliCommand, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
+  const { runtime, cliCommand, timeoutMs, inactivityTimeoutMs, progressTimeoutMs, deepseek } = agents;
   const backend = runtime === 'copilot' ? 'copilot' : runtime === 'claude-code' ? 'claude' : 'deepseek';
+  const provider = deepseek.provider ?? (deepseek.auth === 'account' ? 'deepseek-account' : undefined);
+  const dshHome = runtime === 'deepseek'
+    ? deepseek.home ?? (deepseek.auth === 'account' ? join(homedir(), '.dsh') : undefined)
+    : undefined;
+  const dshPatch = dshHome ? join(pipeline.stateDir, '.aamf-deepseek', 'patch.json') : undefined;
+  const dshExtraArgs = dshPatch ? [...deepseek.extraArgs, '--patch', dshPatch] : deepseek.extraArgs;
   const launcher = new AgentLauncher({
     agent: {
       backend, timeout: timeoutMs,
@@ -59,28 +66,37 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
       claude: { cliCommand, strictMcpConfig: true, structuredUsageOnly: true },
       deepseek: {
         cliCommand, agentDir: join(pipeline.stateDir, '.aamf-agent-instructions'),
-        approvalPolicy: 'never', permissionMode: 'workspace-write', structuredUsageOnly: true,
+        approvalPolicy: 'never', permissionMode: deepseek.permissionMode ?? 'workspace-write', structuredUsageOnly: true,
+        provider, profile: deepseek.profile, extraArgs: dshExtraArgs,
       },
     },
     environment: { extraPath: [] },
   }, logger, { rateLimitGate, agentLogDir: join(pipeline.stateDir, '.aamf-agent-logs') });
   let health: ReturnType<SandboxService['verifyConfinement']> | undefined;
+  let patch: Promise<void> | undefined;
 
   return async (input: Request, env: DispatchEnvironment, onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>, inputRoot?: string) => {
     const { cwd, sourceRoot, signal, retrieval } = env;
     const { route, readOnly, work, grants } = input;
     const readableRoots = [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(retrieval?.readable ?? [])];
+    const sandboxReadableRoots = dshPatch ? [...readableRoots, dirname(dshPatch)] : readableRoots;
     const roots = readOnly ? [] : await writableRoots(cwd, work);
+    if (dshHome) roots.push(dshHome);
     const mcpServers = retrieval ? { lore: { command: retrieval.command, args: [...retrieval.args] } } : undefined;
     const sandbox = new SandboxService({
       confinementEnabled: pipeline.confinement.enabled,
       scratchBaseDir: join(pipeline.stateDir, 'sandbox'),
+      extraAuthEnvKeys: ['DEEPSEEK_API_KEY'],
       protectedRoots: {
-        readOnlyRoots: readableRoots, defaultDenyParentRoots: [pipeline.stateDir],
+        readOnlyRoots: sandboxReadableRoots, defaultDenyParentRoots: [pipeline.stateDir],
         deniedWriteRoots: [spec.target.outputPath],
       },
     });
     await (health ??= sandbox.verifyConfinement());
+    if (dshPatch) await (patch ??= (async () => {
+      await mkdir(dirname(dshPatch), { recursive: true });
+      await writeFile(dshPatch, JSON.stringify(deepseekPatch(deepseek.auth)), { encoding: 'utf8', mode: 0o600 });
+    })());
     await launcher.init();
     signal.throwIfAborted();
     const tools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
@@ -101,10 +117,18 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     }, cwd, {
       signal, inactivityTimeoutMs, progressTimeoutMs, onInvocation,
       isProgressChunk: progressTimeoutMs ? createCopilotProgressTracker() : undefined,
-      sandbox, writableRoots: roots, readableRoots,
-      env: { AAMF_SOURCE_PATH: sourceRoot, AAMF_INPUT_PATH: inputRoot },
+      sandbox, writableRoots: roots, readableRoots: sandboxReadableRoots,
+      env: { AAMF_SOURCE_PATH: sourceRoot, AAMF_INPUT_PATH: inputRoot, ...(dshHome ? { DSH_HOME: dshHome } : {}) },
     });
   };
+}
+
+function deepseekPatch(auth: 'api-key' | 'account') {
+  return [
+    { id: 'credentials', disabled: false },
+    ...(auth === 'account'
+      ? [{ id: 'authorization', disabled: false }, { id: 'deepseek-account', disabled: false }] : []),
+  ];
 }
 
 export function terminal(response: AgentResult, edited: boolean): string {

@@ -251,6 +251,10 @@
   },
   "agents": {
     "runtime": "deepseek",
+    "deepseek": {
+      "auth": "account",
+      "permissionMode": "workspace-write"
+    },
     "concurrency": 4,
     "timeoutMs": 3600000,
     "tiers": {
