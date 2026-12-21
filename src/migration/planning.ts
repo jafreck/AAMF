@@ -1,5 +1,5 @@
 import { loop, step } from '@cadre-dev/framework/flow';
-import type { Plan } from '../contracts.ts';
+import { ResponseCorrection, type Plan, type Result } from '../contracts.ts';
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
 import { sourceManifest, validatePlan } from '../knowledge/index.ts';
 import { language } from '../languages/index.ts';
@@ -30,6 +30,15 @@ function prepare(s: Services, input: Plan) {
   return { plan, assets, scope: [...generated, ...assets.map(asset => asset.target)].sort() };
 }
 
+function validateProposal(s: Services, output: Result) {
+  if (output.status !== 'pass' || output.findings.length || !output.plan) return;
+  try {
+    prepare(s, output.plan);
+  } catch (error) {
+    throw new ResponseCorrection(error instanceof Error ? error.message : String(error), output);
+  }
+}
+
 export async function plan(s: Services, signal: AbortSignal) {
   const { writer } = s;
   const { db, generation } = writer;
@@ -40,18 +49,33 @@ export async function plan(s: Services, signal: AbortSignal) {
       id: 'architect', run: async ctx => {
         const base = required(db);
         const job = begin(writer, { stage: 1, name: 'plan', policy: 'plan', stream: 'head', base, scope: [], dependencies: [] });
-        const { output } = await s.git.checkout(base, async cwd => {
+        const result = await s.git.checkout(base, async cwd => {
           const brief = {
             job: 'proposal' as const,
             contextScope: { kind: 'run' as const },
             proposal: { testPatterns: language(s.spec, s.spec.target.language).testPatterns },
           };
-          const response = await launchStageAgent(s, { job, brief, role: 'architect', target: base, cwd, signal: ctx.signal, scope: [] });
-          const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
-          if (after.tree !== base.tree) throw new Error('Architect modified the target');
-          return response;
+          try {
+            const response = await launchStageAgent(s, {
+              job, brief, role: 'architect', target: base, cwd, signal: ctx.signal, scope: [],
+              validate: output => validateProposal(s, output),
+            });
+            const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
+            if (after.tree !== base.tree) throw new Error('Architect modified the target');
+            return response;
+          } catch (error) {
+            if (!(error instanceof ResponseCorrection)) throw error;
+            const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
+            if (after.tree !== base.tree) throw new Error('Architect modified the target');
+            return { error: error.message };
+          }
         });
         ctx.signal.throwIfAborted();
+        if ('error' in result) {
+          fail(writer, job, result.error);
+          return;
+        }
+        const { output } = result;
         if (output.status !== 'pass' || output.findings.length || !output.plan) {
           return fail(writer, job, output.summary);
         }

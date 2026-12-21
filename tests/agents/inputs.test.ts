@@ -108,7 +108,9 @@ it('provides planning guidance only to the architect and requirements to every r
   const architect = materialize(constrained, { ...work, role: 'architect' });
   const implementer = materialize(constrained, work);
   expect(architect.prompt).toContain('Use one crate per worker role.');
+  expect(architect.prompt).toContain('"maxApiEvolutionsPerUnit":1');
   expect(implementer.prompt).not.toContain('Use one crate per worker role.');
+  expect(implementer.prompt).not.toContain('"maxApiEvolutionsPerUnit":1');
   expect(implementer.prompt).toContain('Keep p99 latency bounded.');
 });
 

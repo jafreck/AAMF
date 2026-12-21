@@ -115,8 +115,11 @@ const workspace = { kind: 'workspace', scope: 'target' } as const;
 export const ROLE_REGISTRY = {
   architect: defineRole('architect', `Design a target architecture and return the complete proposed plan. Include fileMappings
 and submoduleSplits for split sources. Partition all indexed source lines among tasks exactly once using
-inclusive ranges for splits. Respect maxLinesPerTask. Use unique IDs, disjoint unit roots, acyclic unit
-dependencies and intra-unit task dependencies. Specify seamBreaks with obligations for source seams replaced by the target architecture.
+inclusive ranges for splits. Respect maxLinesPerTask. Use unique IDs (unit and task IDs share one global
+namespace), disjoint unit roots, acyclic unit dependencies and intra-unit task dependencies. Keep every task
+path inside its unit root; use a unit rooted at "." for workspace-level files. Each unit's evolves may name
+only direct dependencies, and across the plan each dependency may be evolved by at most maxApiEvolutionsPerUnit
+units. Specify seamBreaks with obligations for source seams replaced by the target architecture.
 Choose unit boundaries around the target architecture, not source structure.
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
 Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary wiring

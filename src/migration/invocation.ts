@@ -91,7 +91,13 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
   }
 
   const environment = { cwd, sourceRoot: s.source.root, signal, validateResponse, retrieval: sourceRetrieval(s.source) };
-  const response = await s.pool.run(request.brief.priority ?? 0, () => s.dispatch(assignment, environment, receipt.accounting), signal);
+  let response: Result;
+  try {
+    response = await s.pool.run(request.brief.priority ?? 0, () => s.dispatch(assignment, environment, receipt.accounting), signal);
+  } catch (error) {
+    if (error instanceof ResponseCorrection && error.response !== undefined) receipt.complete(error.response);
+    throw error;
+  }
   signal.throwIfAborted();
   validateApiRequest(response);
   const output = receipt.complete(response);
