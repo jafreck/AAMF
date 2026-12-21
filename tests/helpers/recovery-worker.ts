@@ -96,6 +96,9 @@ const dispatch: Dispatch = async (a, env, ledger) => {
       const timer = setTimeout(() => overlap.reject(new Error('Wide tasks were serialized')), 5000);
       try { await overlap.promise; } finally { clearTimeout(timer); }
     }
+    if (a.role === 'integrator' && a.job === 'publish') {
+      return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
+    }
     const file = a.role === 'resolver' ? (a.scope[0] === '.' ? 'fixed' : a.scope[0]) :
       a.role === 'e2e-tester' ? 'tests/example.test.ts' : a.role === 'doc-writer' ? 'README.md' :
       a.role === 'integrator' ? (a.scope[0] === 'lib' ? 'lib/api' : 'lib/index') : a.scope[0];
