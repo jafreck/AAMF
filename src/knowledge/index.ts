@@ -9,7 +9,7 @@ import {
 import { path, type Plan, type Source, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
-import { validate, type Evidence } from './plan.ts';
+import { seamId, validate, type Evidence } from './plan.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
@@ -184,10 +184,23 @@ function references(db: ReturnType<typeof openReadOnly>, rootDir: string, row: F
 }
 
 function dependencyOverview(edges: Evidence['edges']) {
-  const seams = Map.groupBy(edges.filter(edge => edge.to), edge => edge.from);
+  const seams = new Map<string, { id: string; from: string; to: string; kind: string; name: string; lines: number[] }>();
+  for (const edge of edges) {
+    if (!edge.to) continue;
+    const id = seamId(edge);
+    let seam = seams.get(id);
+    if (!seam) {
+      seam = { id, from: edge.from, to: edge.to, kind: edge.kind, name: edge.name, lines: [] };
+      seams.set(id, seam);
+    }
+    if (!seam.lines.includes(edge.line)) seam.lines.push(edge.line);
+  }
+  for (const seam of seams.values()) seam.lines.sort((a, b) => a - b);
   const unresolved = Map.groupBy(edges.filter(edge => !edge.to), edge => edge.from);
+  const order = (seam: { from: string; to: string; kind: string; name: string; id: string }) =>
+    `${seam.from}\0${seam.to}\0${seam.kind}\0${seam.name}\0${seam.id}`;
   return {
-    seams: [...seams].map(([file, refs]) => [file, [...new Set(refs.flatMap(edge => edge.to ? [edge.to] : []))].sort()]),
+    seams: [...seams.values()].sort((a, b) => order(a) < order(b) ? -1 : order(a) > order(b) ? 1 : 0),
     unresolved: [...unresolved].map(([file, refs]) => [file, refs.length]),
   };
 }

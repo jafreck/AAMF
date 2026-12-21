@@ -126,7 +126,10 @@ export function createDispatch(configuration: Spec): CheckedDispatch {
       } catch (error) {
         const cause = correction(error);
         failed ||= preserveFailure(request, value);
-        recovery = { digest, edits, error: failed ? `${cause.message}. Preserve status "failed".` : cause.message };
+        recovery = {
+          digest, edits, error: failed ? `${cause.message}. Preserve status "failed".` : cause.message,
+          ...(cause.response === undefined ? {} : { response: cause.response }),
+        };
         throw cause;
       }
     }

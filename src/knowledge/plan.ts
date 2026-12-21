@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/flow';
 import { proposal, type Plan, type Source, type SourceRange, type Task, type Unit } from '../contracts.ts';
 import { isBuildArtifact, isSharedPath, isTestPath, language } from '../languages/index.ts';
@@ -7,6 +8,10 @@ export interface Evidence {
   lines: Map<string, number>;
   declarations: Map<string, number[]>;
   edges: { from: string; to: string | null; kind: string; name: string; line: number }[];
+}
+
+export function seamId(edge: Pick<Evidence['edges'][number], 'from' | 'to' | 'kind' | 'name'>) {
+  return createHash('sha256').update(JSON.stringify([edge.from, edge.to, edge.kind, edge.name])).digest('hex').slice(0, 12);
 }
 
 function unique(values: string[], label: string): Set<string> {
@@ -159,20 +164,22 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
     for (const unit of plan.units) requireReview(unit, requirement.id, requirement.description);
   }
   const units = new Map(plan.units.map(unit => [unit.id, unit]));
-  const breaks = new Map<string, string>();
+  const broken = new Map<string, string>();
   const breakObligations = new Set<string>();
   for (const item of plan.seamBreaks ?? []) {
-    const unit = units.get(item.from);
+    const consumer = units.get(item.from);
     const key = `${item.from}:${item.to}`;
-    if (!unit || !units.has(item.to) || item.from === item.to || breaks.has(key) || unit.dependsOn.includes(item.to)
-      || breakObligations.has(item.obligation)) {
-      throw new Error(`Invalid seam break: ${key}`);
+    if (!consumer || !units.has(item.to)) throw new Error(`Unknown seam break units: ${key}`);
+    if (item.from === item.to) throw new Error(`Self seam break: ${key}`);
+    if (!consumer.tasks.some(t => t.obligations.includes(item.obligation))) {
+      throw new Error(`Missing seam obligation ${item.obligation} in ${consumer.id}`);
     }
-    if (!unit.tasks.some(t => t.obligations.includes(item.obligation))) {
-      throw new Error(`Missing seam obligation ${item.obligation} in ${unit.id}`);
-    }
-    breaks.set(key, item.obligation);
+    if (breakObligations.has(item.obligation)) throw new Error(`Duplicate seam obligation: ${item.obligation}`);
     breakObligations.add(item.obligation);
+    for (const id of item.seams) {
+      if (broken.has(id)) throw new Error(`Duplicate seam break: ${id}`);
+      broken.set(id, key);
+    }
   }
   if (plan.seamBreaks?.length && !evidence) throw new Error('Seam breaks require SCIP evidence');
   const used = new Set<string>();
@@ -192,16 +199,20 @@ function contracts(spec: Spec, plan: Plan, owners: Map<string, Unit>, evidence?:
     }
     if (consumer === provider) continue;
     providers.add(provider);
-    if (consumer.dependsOn.includes(provider.id)) continue;
+    const id = seamId(edge);
     const key = `${consumer.id}:${provider.id}`;
-    if (!breaks.has(key)) {
-      const inverted = provider.dependsOn.includes(consumer.id) ? 'inverted' : 'missing';
-      throw new Error(`${inverted} dependency ${key} (${edge.kind} ${edge.name} at ${edge.from}:${edge.line}); add an edge or seamBreaks obligation`);
+    const declared = broken.get(id);
+    if (declared !== undefined) {
+      if (declared !== key) throw new Error(`Seam ${id} belongs to ${key}, not ${declared}`);
+      used.add(id);
+      continue;
     }
-    used.add(key);
+    if (consumer.dependsOn.includes(provider.id)) continue;
+    const inverted = provider.dependsOn.includes(consumer.id) ? 'inverted' : 'missing';
+    throw new Error(`${inverted} dependency ${key} (${edge.kind} ${edge.name} at ${edge.from}:${edge.line}); add an edge or seamBreaks obligation for seam ${id}`);
   }
-  if (evidence) for (const key of breaks.keys()) {
-    if (!used.has(key)) throw new Error(`Seam break without a source seam: ${key}`);
+  if (evidence) for (const [id, key] of broken) {
+    if (!used.has(id)) throw new Error(`Seam break ${key} references unknown seam ${id}`);
   }
   for (const unit of providers) {
     requireReview(unit, `contract-${unit.id}`, [unit.contract, unit.externalContract].filter(Boolean).join('\n'));

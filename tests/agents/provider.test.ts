@@ -7,6 +7,7 @@ import { createDispatch } from '../../src/agents/index.ts';
 import { PromptAssembler } from '../../src/agents/prompt-assembler.ts';
 import { materialize } from '../../src/agents/roles.ts';
 import { TransportFailure } from '../../src/agents/provider.ts';
+import { ResponseCorrection } from '../../src/contracts.ts';
 
 beforeEach(() => {
   spec.agents.runtime = 'copilot';
@@ -87,6 +88,30 @@ it('preserves rejected task evidence and adds the current schema failure on corr
   expect(correction).toMatchObject({
     previous, recoverySubject: { edits: [], error: expect.stringContaining('Invalid agent response schema') },
   });
+});
+
+it('returns the rejected response in the correction prompt', async () => {
+  spec.agents.runtime = 'claude-code';
+  const prompts: string[] = [];
+  scriptCommands(async ({ args = [] }) => {
+    prompts.push(args[args.indexOf('-p') + 1]);
+    return { stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }) };
+  });
+  let rejected: unknown;
+  let calls = 0;
+  await createDispatch(spec)(work, {
+    ...env,
+    validateResponse: async value => {
+      if (calls++ === 0) {
+        rejected = value;
+        throw new ResponseCorrection('invalid seam break', value);
+      }
+    },
+  }, accounting);
+  const [, correction] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
+  expect(correction.recoverySubject).toMatchObject({ error: 'invalid seam break' });
+  expect(correction.recoverySubject.response).toEqual(rejected);
+  expect(calls).toBe(2);
 });
 
 it('records qualified jobs, segment manifests and backend framing separately from usage', async () => {

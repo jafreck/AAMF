@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { proposal } from '../../src/contracts.ts';
 import { validatePlan } from '../../src/knowledge/index.ts';
-import { validate, type Evidence } from '../../src/knowledge/plan.ts';
+import { seamId, validate, type Evidence } from '../../src/knowledge/plan.ts';
 import { config, plan, source } from '../helpers/knowledge.ts';
 
 it('rejects a planner charter because requirements carry the binding intent', () => {
@@ -172,7 +172,8 @@ it('requires direct cross-unit edges, a witnessed cycle exception and executable
   unit.dependsOn = ['api'];
   facts.edges.push({ kind: 'type', from: 'b.ts', to: 'lib/a.ts', name: 'Model', line: 1 });
   expect(() => validate(spec, source, input, facts)).toThrow(/inverted dependency/);
-  input.seamBreaks = [{ from: 'api', to: 'pkg', obligation: 'missing' }];
+  const typeSeam = seamId(facts.edges.at(-1)!);
+  input.seamBreaks = [{ from: 'api', to: 'pkg', obligation: 'missing', seams: [typeSeam] }];
   expect(() => validate(spec, source, input, facts)).toThrow(/seam obligation/);
   input.seamBreaks[0].obligation = 'compute';
   expect(() => validate(spec, source, input)).toThrow(/Seam breaks require SCIP evidence/);
@@ -183,4 +184,37 @@ it('requires direct cross-unit edges, a witnessed cycle exception and executable
   expect(frozen.units[1].tasks[0].obligations).toEqual(['compute', 'contract-api', 'latency', 'seams-api']);
   expect(frozen.units[0].tasks[0].obligations).toEqual(['latency', 'contract-pkg']);
   expect(frozen.seamBreaks).toEqual(input.seamBreaks);
+});
+
+it('breaks individual seams within a dependency and requires every remaining seam to be covered', () => {
+  const spec = config();
+  const input = plan();
+  const unit = input.units[0];
+  const task = unit.tasks.pop()!;
+  task.paths = ['api/b.go'];
+  input.units.push({ ...unit, id: 'api', root: 'api', tasks: [task] });
+  const facts: Evidence = {
+    lines: new Map([['lib/a.ts', 1], ['b.ts', 1]]),
+    declarations: new Map([['lib/a.ts', [1]], ['b.ts', [1]]]),
+    edges: [
+      { kind: 'call', from: 'lib/a.ts', to: 'b.ts', name: 'bar', line: 1 },
+      { kind: 'type', from: 'lib/a.ts', to: 'b.ts', name: 'Model', line: 1 },
+    ],
+  };
+  const [callEdge, typeEdge] = facts.edges;
+  const callSeam = seamId(callEdge);
+  const typeSeam = seamId(typeEdge);
+  input.obligations.push({ id: 'replace-seam', description: 'replaces the source seam' });
+  unit.tasks[0].obligations.push('replace-seam');
+  unit.dependsOn = ['api'];
+  input.seamBreaks = [{ from: unit.id, to: 'api', obligation: 'replace-seam', seams: [callSeam] }];
+  expect(validate(spec, source, input, facts).seamBreaks).toEqual(input.seamBreaks);
+  unit.dependsOn = [];
+  expect(() => validate(spec, source, input, facts)).toThrow(new RegExp(`missing dependency pkg:api.*type Model.*seam ${typeSeam}`));
+  input.seamBreaks[0].seams = [callSeam, typeSeam];
+  expect(validate(spec, source, input, facts).seamBreaks).toEqual(input.seamBreaks);
+  input.seamBreaks[0].seams = [callSeam, typeSeam, 'ffffffffffff'];
+  expect(() => validate(spec, source, input, facts)).toThrow(/references unknown seam ffffffffffff/);
+  input.seamBreaks[0].seams = [callSeam, callSeam];
+  expect(() => validate(spec, source, input, facts)).toThrow(/Duplicate seam break/);
 });

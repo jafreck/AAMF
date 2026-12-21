@@ -5,7 +5,7 @@ import { citation, id, path, proposal, reportedIssue, result, testIdentity, type
 type Tools = 'read' | 'edit' | 'shell';
 type ProfileId = 'scoped' | 'wave';
 type Tier = 'fast' | 'balanced' | 'frontier';
-export type Recovery = { digest: string; edits: string[]; error?: string };
+export type Recovery = { digest: string; edits: string[]; error?: string; response?: unknown };
 
 export interface RoleContext extends RoleInputs {
   tools: Tools;
@@ -119,7 +119,7 @@ inclusive ranges for splits. Respect maxLinesPerTask. Use unique IDs (unit and t
 namespace), disjoint unit roots, acyclic unit dependencies and intra-unit task dependencies. Keep every task
 path inside its unit root; use a unit rooted at "." for workspace-level files. Each unit's evolves may name
 only direct dependencies, and across the plan each dependency may be evolved by at most maxApiEvolutionsPerUnit
-units. Specify seamBreaks with obligations for source seams replaced by the target architecture.
+units. Specify seamBreaks with obligations and explicit source seam ids for seams replaced by the target architecture.
 Choose unit boundaries around the target architecture, not source structure.
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
 Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary wiring

@@ -50,7 +50,9 @@ it('indexes real SCIP symbols and calls, pins exact bytes, splits serial work an
     const first = await indexSource(spec, signal);
     indexed.push(first);
     expect(first.files).toEqual(['b.ts', 'lib/a.ts']);
-    expect(JSON.parse(first.overview).seams).toEqual([['lib/a.ts', ['b.ts']]]);
+    expect(JSON.parse(first.overview).seams).toEqual([
+      expect.objectContaining({ id: expect.any(String), from: 'lib/a.ts', to: 'b.ts', lines: [2] }),
+    ]);
     expect(first.overview).not.toContain(dir);
     expect((await stat(first.root)).mode & 0o222).toBe(0);
     expect((await stat(join(first.root, 'lib/a.ts'))).mode & 0o222).toBe(0);
