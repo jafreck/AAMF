@@ -180,6 +180,19 @@ it('generates a locked Cargo workspace and resolves selectors from package manif
   await expect(policy(spec, pack, job)).rejects.toThrow(/Unresolved Cargo package/);
 });
 
+it('scaffolds Rust crate roots with the required unsafe-code forbid', async () => {
+  const spec = config('rust');
+  const cwd = await lease();
+  const workspace = structuredClone(plan);
+  workspace.units.push({ ...workspace.units[0], root: 'crates/util', id: 'util' });
+  await scaffold(spec, workspace, cwd, signal);
+  const roots = scaffoldPaths(spec, workspace).filter(file => file.endsWith('src/lib.rs'));
+  expect(roots).toEqual(['crates/util/src/lib.rs', 'src/lib.rs']);
+  for (const root of roots) {
+    expect(await readFile(join(cwd, root), 'utf8')).toContain('#![forbid(unsafe_code)]');
+  }
+});
+
 it('requires npm lock edges at a resolvable location and checks the original manifest specifier', async () => {
   const spec = config();
   spec.policy.prohibitedDependencies = ['forbidden'];
