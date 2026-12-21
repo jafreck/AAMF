@@ -15,6 +15,8 @@ This starts with a scripted prefix, routes only invocations matching every suppl
 
 Every CLI process, including schema and transport retries, consumes one unit of `--max-calls` before it can start. A call beyond the limit is refused. The runner reports routed assignments, attempted invocations, launched calls, token totals, and provider cost when available. Keep the world with `--keep`; failed runs keep it automatically.
 
+The live runner refuses to start when `CI` is set. CI does not invoke this script; the default scripts contain no real-provider entry point.
+
 To use the real provider for every agent invocation in the migration:
 
 ```sh

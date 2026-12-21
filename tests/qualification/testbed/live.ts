@@ -38,6 +38,10 @@ export interface LiveGuard {
   count(): number
 }
 
+export function liveModeBlocked(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.CI)
+}
+
 export interface LiveStats {
   routed: number
   attempts: number
@@ -214,6 +218,7 @@ async function main(): Promise<void> {
     console.log(usage())
     return
   }
+  if (liveModeBlocked(process.env)) throw new Error('Live agent mode is disabled in CI')
   if (!values.authorize) throw new Error(`Live calls require explicit authorization.\\n${usage()}`)
   if (typeof values.runtime !== 'string' || typeof values.model !== 'string' || typeof values['max-calls'] !== 'string') {
     throw new Error(`Missing live provider arguments.\\n${usage()}`)
