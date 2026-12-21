@@ -252,6 +252,7 @@
   "agents": {
     "runtime": "deepseek",
     "concurrency": 4,
+    "timeoutMs": 3600000,
     "tiers": {
       "fast": {
         "model": "deepseek-v4.1-flash",
