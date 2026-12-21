@@ -119,6 +119,7 @@ function proposalBrief({ proposal }: Brief) {
       'A unit may own multiple source files. seams lists each indexed cross-file call or type seam as {id, from, to, kind, name, lines}; from and to are source files.',
       'For seamBreaks use consuming unit id (from), provider id (to), an obligation assigned to the consumer that describes the target-native replacement, and the replaced seam ids in seams.',
       'Every seam not named by a seamBreak becomes a consumer-to-provider unit dependency; the validator adds missing dependsOn edges, so declare only dependencies not implied by seams. Seam breaks may coexist with a dependency for other seams between the same units.',
+      'Configured requirements are runtime-managed: the validator adds their canonical obligations to every unit; do not declare or paraphrase them.',
       'unresolved lists [file,count]. Use fileMappings or contiguous inclusive submoduleSplits, not both per source.',
       'Every split target must be writable by its task. Leave decomposition, estimates and mode selection to the runtime.',
       `Reserve test files matching the target patterns: ${proposal.testPatterns.join(', ')}.`,
