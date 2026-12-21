@@ -38,6 +38,25 @@ it('validates source coverage and obligation assignments', () => {
   expect(() => validatePlan(config(), source, input)).toThrow(/duplicate obligation/i);
 });
 
+it('makes configured requirements runtime obligations instead of planner-authored text', () => {
+  const spec = config();
+  spec.requirements = [{ id: 'privacy', description: 'Keep data local.' }];
+  const omitted = validatePlan(spec, source, plan());
+  expect(omitted.obligations).toContainEqual({ id: 'privacy', description: 'Keep data local.' });
+  expect(omitted.units.every(unit => unit.tasks.some(task => task.obligations.includes('privacy')))).toBe(true);
+
+  const paraphrased = plan();
+  paraphrased.obligations.push({ id: 'privacy', description: 'Do not send data off the host.' });
+  const normalized = validatePlan(spec, source, paraphrased);
+  expect(normalized.obligations.find(item => item.id === 'privacy')?.description).toBe('Keep data local.');
+
+  const referenced = plan();
+  referenced.units[0].tasks[0].obligations.push('privacy');
+  expect(validatePlan(spec, source, referenced).obligations).toContainEqual({
+    id: 'privacy', description: 'Keep data local.',
+  });
+});
+
 it('rejects ambiguous IDs, cycles, and missing dependencies at both DAG levels', () => {
   const input = plan();
   const unit = input.units[0];

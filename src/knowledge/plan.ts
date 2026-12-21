@@ -352,6 +352,11 @@ function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, probl
 export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evidence): Plan {
   const plan = proposal.parse(input);
   const problems: string[] = [];
+  for (const requirement of spec.requirements) {
+    const obligation = plan.obligations.find(item => item.id === requirement.id);
+    if (obligation) obligation.description = requirement.description;
+    else plan.obligations.push({ id: requirement.id, description: requirement.description });
+  }
   const { tests, documentation } = plan.finalization;
   const pack = language(spec, spec.target.language);
   for (const file of tests) {

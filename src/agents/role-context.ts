@@ -125,7 +125,9 @@ Choose unit boundaries around the target architecture, not source structure.
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
 Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary wiring
 only for spine paths. Reserve disjoint finalization test and documentation paths. Define observable obligations
-and assign them to tasks, including policy, compatibility and build profiles. Address every configured requirement.`, {
+and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured
+requirement obligations are added by the validator to every unit; do not declare or paraphrase them. Address every
+configured requirement in the design.`, {
     source: 'overview', tools: 'read',
     criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
   }, source, design, {
