@@ -76,7 +76,7 @@ export const builtins: readonly Pack[] = [
     },
     scaffoldFiles: {
       'Cargo.toml': '[package]\nname = "{project}"\nversion = "0.1.0"\nedition = "2021"\n',
-      'src/lib.rs': '//! Public library API.\n',
+      'src/lib.rs': '#![forbid(unsafe_code)]\n//! Public library API.\n',
     },
   }),
   pack('zig', 'zig', '', {
