@@ -33,7 +33,7 @@ function prepare(s: Services, input: Plan) {
 function validateProposal(s: Services, output: Result) {
   if (output.status !== 'pass' || output.findings.length || !output.plan) return;
   try {
-    output.plan = prepare(s, output.plan).plan;
+    prepare(s, output.plan);
   } catch (error) {
     throw new SemanticCorrection(error instanceof Error ? error.message : String(error), output);
   }

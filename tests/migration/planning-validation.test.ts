@@ -123,8 +123,4 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   expect(rows[0].feedback).toContain('bbbbbbbbbbbb');
   expect(rows[0].feedback).toContain('Unknown seam break units: missing-unit:u1');
   expect(rows[0].feedback).toContain('Duplicate seam obligation: value');
-  const planned = db.prepare('SELECT definition FROM proposals ORDER BY rowid DESC LIMIT 1').get() as { definition: string };
-  const units = JSON.parse(planned.definition).units as { id: string; dependsOn: string[] }[];
-  expect(units[0].dependsOn).toEqual(['u1']);
-  expect(units[58].dependsOn).toEqual(['u59']);
 });
