@@ -59,6 +59,9 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
         }
         peak = Math.max(peak, ++active);
         try {
+          if (a.role === 'integrator' && a.job === 'publish') {
+            return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
+          }
           const custom = await intercept.writer?.(a, cwd);
           if (typeof custom === 'object') return custom;
           const file = a.job === 'api' ? `${a.scope[0]}/api` : a.scope[0];
