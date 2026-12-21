@@ -5,7 +5,8 @@ import { dependencyGuidance } from './dependencies.ts';
 export function projectConstraints(spec: Spec, planning: boolean) {
   const { source, target, policy } = spec;
   return {
-    project: spec.projectName, ...(planning ? { guidance: spec.guidance } : {}),
+    project: spec.projectName,
+    ...(planning ? { guidance: spec.guidance, maxApiEvolutionsPerUnit: spec.verification.maxApiEvolutionsPerUnit } : {}),
     requirements: spec.requirements, dependencyGuidance: dependencyGuidance(policy),
     policy: { ...policy, allowedDependencies: policy.allowedDependencies.toSorted(), prohibitedDependencies: policy.prohibitedDependencies.toSorted() },
     source: {
