@@ -29,6 +29,8 @@ export interface LiveOptions {
   readonly cliCommand?: string
   readonly maxCalls: number
   readonly selector?: LiveSelector
+  readonly deepseekAuth?: Spec['agents']['deepseek']['auth']
+  readonly deepseekHome?: string
 }
 
 export interface LiveGuard {
@@ -117,6 +119,8 @@ function liveSpec(world: World, guard: LiveGuard, options: LiveOptions): Spec {
   spec.agents.runtime = options.runtime
   spec.agents.cliCommand = guard.command
   spec.agents.concurrency = 1
+  if (options.deepseekAuth !== undefined) spec.agents.deepseek.auth = options.deepseekAuth
+  if (options.deepseekHome !== undefined) spec.agents.deepseek.home = options.deepseekHome
   for (const tier of ['fast', 'balanced', 'frontier'] as const) {
     spec.agents.tiers[tier] = { ...spec.agents.tiers[tier], model: options.model }
   }
@@ -197,6 +201,7 @@ function usage(): string {
     'Usage: npm run test:testbed:live -- --authorize --runtime <copilot|claude-code|deepseek>',
     '  --model <model> --max-calls <n> [--cli <executable>] [--from <boundary>] [--until <boundary>]',
     '  [--all | --role <role> --job <job> [--stage <n>] [--scope <path>]] [--keep]',
+    '  [--deepseek-auth <api-key|account>] [--dsh-home <path>]',
     '',
     'With --all every agent invocation uses the real provider from the starting boundary.',
     'Otherwise only matching invocations use it; the rest remain scripted.',
@@ -210,6 +215,7 @@ async function main(): Promise<void> {
       cli: { type: 'string' }, 'max-calls': { type: 'string' }, from: { type: 'string', default: 'init' },
       until: { type: 'string', default: 'final' }, all: { type: 'boolean', default: false },
       role: { type: 'string' }, job: { type: 'string' }, stage: { type: 'string' }, scope: { type: 'string' },
+      'deepseek-auth': { type: 'string' }, 'dsh-home': { type: 'string' },
       keep: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
     },
     allowPositionals: false,
@@ -233,6 +239,8 @@ async function main(): Promise<void> {
   if (values.all && Object.keys(selected).length) throw new Error('--all cannot be combined with a selector')
   if (!values.all && !Object.keys(selected).length) throw new Error('Choose --all or at least one selector')
   const maxCalls = z.int().positive().parse(Number(values['max-calls']))
+  const deepseekAuth = values['deepseek-auth'] === undefined
+    ? undefined : z.enum(['api-key', 'account']).parse(values['deepseek-auth'])
   const world = createWorld({ responseCorrection: false })
   let session: LiveSession | undefined
   let head: Awaited<ReturnType<typeof start>> | undefined
@@ -242,6 +250,8 @@ async function main(): Promise<void> {
     session = createLiveSession(world, {
       runtime: liveRuntime, model: values.model, maxCalls,
       ...(values.cli === undefined ? {} : { cliCommand: values.cli }),
+      ...(deepseekAuth === undefined ? {} : { deepseekAuth }),
+      ...(values['dsh-home'] === undefined ? {} : { deepseekHome: z.string().min(1).parse(values['dsh-home']) }),
       ...(values.all ? {} : { selector: selected }),
     })
     head = await migrateWithLive(world, 'resume', parseStop(values.until), session)
