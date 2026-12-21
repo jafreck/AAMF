@@ -256,6 +256,7 @@
       "permissionMode": "workspace-write"
     },
     "concurrency": 4,
+    "timeoutMs": 3600000,
     "tiers": {
       "fast": {
         "model": "deepseek-flash",

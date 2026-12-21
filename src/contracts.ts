@@ -88,7 +88,13 @@ export interface Brief<J extends AgentJob = AgentJob> {
   readonly contextScope?: ContextScope;
   readonly proposal?: { testPatterns: readonly string[] };
 }
-export class ResponseCorrection extends Error {}
+export class ResponseCorrection extends Error {
+  readonly response?: unknown;
+  constructor(message: string, response?: unknown) {
+    super(message);
+    this.response = response;
+  }
+}
 export class UnauthorizedEdit extends Error {}
 
 export function inScope(paths: readonly string[], file: string) {

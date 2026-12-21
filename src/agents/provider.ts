@@ -71,7 +71,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
       },
     },
     environment: { extraPath: [] },
-  }, logger, { rateLimitGate });
+  }, logger, { rateLimitGate, agentLogDir: join(pipeline.stateDir, '.aamf-agent-logs') });
   let health: ReturnType<SandboxService['verifyConfinement']> | undefined;
   let patch: Promise<void> | undefined;
 
