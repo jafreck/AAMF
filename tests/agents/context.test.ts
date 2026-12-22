@@ -71,6 +71,21 @@ it('requires a resolvable explicit unit and selects run/workspace jobs without a
   expect(source.context).not.toHaveBeenCalled();
 });
 
+it('narrows repair source context to sources mapped from the failed target paths', async () => {
+  const { service, source, bind } = fixture();
+  const mapped = structuredClone(plan);
+  mapped.fileMappings = { 'old.ts': 'lib/a.ts', 'other.ts': 'lib/b.ts', 'third.ts': 'other/a.ts' };
+  bind(mapped);
+  const result = await service.build('repair', { kind: 'unit', unitId: 'math' }, {
+    role: 'resolver', target, scope: ['lib/a.ts'],
+    brief: { design: mapped, evidence: { kind: 'repair', tree: target.tree, content: 'evidence' } },
+    findings: [{ id: 'bad', message: 'broken', paths: ['lib/a.ts'], obligations: [] }],
+  });
+  expect(result.sources).toEqual(['old.ts']);
+  expect(result.ranges).toEqual([{ path: 'old.ts', start: 1, end: 2 }]);
+  expect(source.context).toHaveBeenCalledWith(['old.ts'], [{ path: 'old.ts', start: 1, end: 2 }]);
+});
+
 it('keeps retry evidence independent of finding source references and memoizes exact Git diffs', async () => {
   const { service, source, git, bind } = fixture();
   bind();
