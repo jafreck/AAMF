@@ -129,7 +129,24 @@ function proposalBrief({ proposal }: Brief) {
 }
 
 function repairBrief(plan: Plan, target: { scope: readonly string[]; findings: readonly Issue[] }) {
-  return mappedBrief(plan, { paths: target.scope, affected: target.findings.flatMap(finding => finding.obligations) });
+  const affected = target.findings.flatMap(finding => finding.obligations);
+  const sources = new Set<string>();
+  for (const [source, mapped] of Object.entries(plan.fileMappings ?? {})) {
+    if (target.scope.some(path => overlap(mapped, path))) sources.add(source);
+  }
+  for (const [source, parts] of Object.entries(plan.submoduleSplits ?? {})) {
+    if (parts.some(part => target.scope.some(path => overlap(part.targetPath, path)))) sources.add(source);
+  }
+  if (!sources.size) return mappedBrief(plan, { paths: target.scope, affected });
+  const tasks = selectTasks(plan, { paths: target.scope, affected }).flatMap(task => {
+    const selected = task.sources.filter(source => sources.has(source));
+    return selected.length ? [{
+      ...task, sources: selected,
+      ...(task.ranges ? { ranges: task.ranges.filter(range => sources.has(range.path)) } : {}),
+    }] : [];
+  });
+  if (!tasks.length) return mappedBrief(plan, { paths: target.scope, affected });
+  return mappedBrief(plan, { tasks, affected });
 }
 
 function finalizationBrief(source: Extract<RoleInputs['source'], 'test-owners' | 'verified-examples'>,

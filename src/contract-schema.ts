@@ -92,7 +92,8 @@ export interface AssignmentFields {
   readonly context: string;
   readonly findings: readonly Issue[];
   readonly retryGuidance?: readonly string[];
-  readonly previous?: { error: string; findings?: Issue[]; proposal?: Plan; patch?: { base: string; tree: string; diff: string } };
+  readonly previous?: { error?: string; summary?: string; findings?: Issue[]; proposal?: Plan;
+    patch?: { base: string; tree: string; diff: string } };
 }
 
 export interface AgentAssignment<J extends string> extends AssignmentFields {

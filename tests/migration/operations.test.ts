@@ -121,7 +121,7 @@ it.each([
     expect(attempts[1].previous?.error).toContain(gates[0].attribution.tests[0].name);
   }
   expect(attempts[1].instructions).not.toContain(reason);
-  expect(attempts[1].previous?.error.split(reason)).toHaveLength(2);
+  expect(attempts[1].previous?.error?.split(reason)).toHaveLength(2);
   expect(JSON.stringify(attempts)).not.toContain('private gate output');
   expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
 });
@@ -197,6 +197,32 @@ it('routes structured local findings and prior patches without duplicating gate 
   };
   await decide({ ...s, dispatch: checked(edit), verify }, task, 2, signal);
   expect(packages.sort()).toEqual(['a', 'b']);
+});
+
+it('carries the previous repair summary into the next resolver retry', async () => {
+  const { s, change, signal } = await fixture();
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+    scope: ['a'], findings: [gap('initial', 'a')], convergence: false };
+  const previous: (string | undefined)[] = [];
+  let checks = 0;
+  let repairs = 0;
+  const verify: Verify = async () => {
+    checks += 1;
+    return checks < 2
+      ? [{ name: 'suite', passed: false, diagnostics: 'still failing', durationMs: 1, exitCode: 1 }]
+      : [{ name: 'suite', passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  const edit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'resolver') {
+      previous.push(a.previous?.summary);
+      await writeFile(join(env.cwd, a.scope[0]), `fixed-${a.attempt}`);
+      const summary = repairs++ === 0 ? 'first repair' : 'second repair';
+      return result.parse({ status: 'pass', summary, outputFiles: a.scope });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit), verify }, task, 2, signal);
+  expect(previous).toEqual([undefined, 'first repair']);
 });
 
 it('resumes a retained edit at independent confirmation, never repeating the writer or prematurely closing debt', async () => {
