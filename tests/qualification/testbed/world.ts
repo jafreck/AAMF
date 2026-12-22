@@ -2,7 +2,9 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeF
 import { join, resolve } from 'node:path'
 import { z } from 'zod'
 import type { Stop } from '../../../src/migration/stages.ts'
-import type { Revision } from '../../../src/contracts.ts'
+import type { CheckedDispatch, Revision } from '../../../src/contracts.ts'
+import { createDispatch } from '../../../src/agents/index.ts'
+import { simulated } from '../../../src/agents/usage.ts'
 import { backup, restore } from '../../../src/backup.ts'
 import { database, migrate } from '../../../src/run.ts'
 import { schema, type Spec } from '../../../src/spec.ts'
@@ -14,6 +16,7 @@ import { plan } from './fixture.ts'
 import { installScriptedAgent, type ScriptedFailures } from './scripted.ts'
 
 const build = 'find src -name "*.js" -type f -exec node --check {} \\;'
+const unitBoundaryCheck = 'find "$AAMF_UNIT_PATH" -name "*.js" -type f -exec node --check {} \\;'
 const captureAllocation = 'printf "0.03,0.02\\n" > "$AAMF_ORACLE_DIR/allocation.txt"'
 const verifyAllocation = 'node --input-type=module -e "import { allocateMoney, money, formatMoney } from \'./src/analysis/index.js\'; import { readFileSync } from \'node:fs\'; const got=allocateMoney(money(\'0.05\',\'USD\'),[1,1]).parts.map(formatMoney).join(\',\'); const want=readFileSync(process.env.AAMF_ORACLE_DIR+\'/allocation.txt\',\'utf8\').trim(); if (got===want) process.exit(0); console.log(\'AAMF_ORACLE_FINDINGS_V1 \'+JSON.stringify({findings:[{id:\'two-way-allocation\',severity:\'major\',category:\'behavior\',message:\'Two-way allocation loses a cent\',repairPaths:[\'src/foundations/money.js\']}]})); process.exit(1)"'
 
@@ -66,7 +69,10 @@ export function createWorld(options: WorldOptions = {}): World {
     version: 2,
     projectName: 'ledger-testbed',
     source: { path: source, language: 'typescript', include: ['src/**/*.ts'] },
-    target: { outputPath: target, language: 'javascript', commands: { build, test: 'node --test', testRunner: 'node' } },
+    target: {
+      outputPath: target, language: 'javascript',
+      commands: { build, unitBoundaryCheck, test: 'node --test', testRunner: 'node' },
+    },
     verification: {
       auditMode: 'every-task',
       offlineVerify: true,
@@ -94,20 +100,29 @@ export function createWorld(options: WorldOptions = {}): World {
   return { root, source, target, state, config, agent, checkpoints, spec: schema.parse(settings), failures }
 }
 
+export function scriptedDispatch(world: World): CheckedDispatch {
+  const dispatch = createDispatch(world.spec)
+  return (work, env, accounting) => dispatch(work, env, {
+    start: (prefix, model, prompt, metadata) => accounting.start(prefix, model, prompt, metadata),
+    finish: (id, usage, error) => accounting.finish(id, simulated(usage), error),
+  })
+}
+
 export async function start(world: World, until: Stop) {
-  return migrate(world.spec, 'run', until, new AbortController().signal)
+  return migrate(world.spec, 'run', until, new AbortController().signal, { checkedDispatch: scriptedDispatch(world) })
 }
 
 export async function resume(world: World, until: Stop) {
-  return migrate(world.spec, 'resume', until, new AbortController().signal)
+  return migrate(world.spec, 'resume', until, new AbortController().signal, { checkedDispatch: scriptedDispatch(world) })
 }
 
 export async function rewind(world: World, to: Stop, until: Stop = to) {
-  return migrate(world.spec, { rewind: to }, until, new AbortController().signal)
+  return migrate(world.spec, { rewind: to }, until, new AbortController().signal, { checkedDispatch: scriptedDispatch(world) })
 }
 
 export async function retry(world: World, target: string, until: Stop) {
-  return migrate(world.spec, { retry: target }, until, new AbortController().signal)
+  return migrate(world.spec, { retry: target }, until, new AbortController().signal,
+    { checkedDispatch: scriptedDispatch(world) })
 }
 
 export async function saveCheckpoint(world: World, name: string): Promise<string> {

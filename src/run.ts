@@ -6,7 +6,7 @@ import { AgentContextService } from './agents/context.ts';
 import { createDispatch } from './agents/index.ts';
 import { checked } from './agents/protocol.ts';
 import { agentContext } from './agents/role-context.ts';
-import type { Dispatch, Revision, Verify } from './contracts.ts';
+import type { CheckedDispatch, Dispatch, Revision, Verify } from './contracts.ts';
 import { indexSource, probeSource, releaseSource, sourceManifest } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
 import { execute, type Stop } from './migration/stages.ts';
@@ -118,7 +118,8 @@ export async function preview(spec: Spec, action: Action, until: Stop, options: 
 }
 
 export async function migrate(input: Spec, action: Action, until: Stop, signal: AbortSignal,
-  adapters: { index?: typeof indexSource; dispatch?: Dispatch; verify?: Verify; git?: Git } = {}) {
+  adapters: { index?: typeof indexSource; dispatch?: Dispatch; checkedDispatch?: CheckedDispatch;
+    verify?: Verify; git?: Git } = {}) {
   signal.throwIfAborted();
   const retry = typeof action === 'object' && 'retry' in action ? action : undefined;
   const rewind = typeof action === 'object' && 'rewind' in action ? action : undefined;
@@ -166,7 +167,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
           contextService: new AgentContextService({ source, git, role: agentContext }),
-          dispatch: adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec),
+          dispatch: adapters.checkedDispatch ?? (adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec)),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
         };
         const adopting = !!(adoption || interruptedAdoption);
