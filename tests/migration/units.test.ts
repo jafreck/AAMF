@@ -17,12 +17,12 @@ const unit = (id: string, dependsOn: string[] = []) => ({
   id, root: id, mode: 'serial', tasks: [task(`make-${id}`, `${id}/module`)], dependsOn, contract: `${id} API`,
 });
 
-async function fixture(units: unknown[], budget = 1, concurrency = 2) {
+async function fixture(units: unknown[], budget = 1, concurrency = 2, targetLanguage = 'typescript') {
   const root = await mkdtemp(resolve('.unit-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const spec = schema.parse({
     projectName: 'units', source: { language: 'typescript', path: join(root, 'source') },
-    target: { language: 'typescript', outputPath: join(root, 'target') },
+    target: { language: targetLanguage, outputPath: join(root, 'target') },
     verification: { sampleRate: 0, maxApiEvolutionsPerUnit: budget },
     pipeline: { stateDir: join(root, 'state') }, agents: { concurrency },
   });
@@ -30,7 +30,7 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
   const plan = proposal.parse({
     units, architecture: 'Keep public entry points',
     obligations: [{ id: 'behavior', description: 'preserve behavior' }],
-    finalization: { tests: ['tests/end.test.ts'], documentation: ['README.md'] },
+    finalization: { tests: [targetLanguage === 'rust' ? 'tests/end_test.rs' : 'tests/end.test.ts'], documentation: ['README.md'] },
   });
   plan.units[0].tasks[0].obligations.push('behavior');
   const files = plan.units.flatMap(u => u.tasks.flatMap(t => t.sources));
@@ -435,4 +435,63 @@ it('rejects a stop boundary behind the current head while keeping the exact boun
   await expect(f.execute('resume', 'plan'))
     .rejects.toThrow(/Requested boundary plan is behind the current head publish:lib/);
   expect((await f.execute('resume', 'unit:lib')).name).toBe('publish:lib');
+});
+
+it('runs spine with build-only policy and empty source context before serial Rust tasks and scopes integration edits to spine', async () => {
+  const f = await fixture([{
+    ...unit('lib'), mode: 'serial',
+    tasks: [task('first', 'lib/src/nested/a.rs'), task('second', 'lib/src/nested/b.rs', ['first'])],
+  }], 1, 1, 'rust');
+  const scopes: string[] = [];
+  f.intercept.verify = async subject => {
+    scopes.push(subject.scope);
+    return [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  let rejectedOutside = false;
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role === 'integrator' && a.job === 'spine') {
+      expect(a.scope).toEqual(['lib/src/lib.rs', 'lib/src/nested/mod.rs']);
+      expect(a.ownedPaths).toEqual(['lib/src/lib.rs', 'lib/src/nested/mod.rs']);
+      expect(a.obligations).toEqual([]);
+      expect(a.context).toBe('');
+      expect(readFileSync(join(cwd, 'lib/src/lib.rs'), 'utf8')).toContain('#![forbid(unsafe_code)]');
+      expect(readFileSync(join(cwd, 'lib/src/lib.rs'), 'utf8')).toContain('pub mod nested;');
+      expect(readFileSync(join(cwd, 'lib/src/nested/mod.rs'), 'utf8')).toBe('pub mod a;\npub mod b;\n');
+      expect(materialize(f.spec, a).grants).toMatchObject({ read: true, write: true, shell: false });
+      return result.parse({ status: 'pass', summary: 'kept scaffolded root', outputFiles: [] });
+    }
+    if (a.role === 'integrator' && a.job === 'integration') {
+      expect(a.scope).toEqual(['lib/src/lib.rs', 'lib/src/nested/mod.rs']);
+      expect(a.ownedPaths).toEqual(['lib/src/lib.rs', 'lib/src/nested/mod.rs']);
+      if (!rejectedOutside) {
+        rejectedOutside = true;
+        return result.parse({ status: 'pass', summary: 'attempted leaf edit', outputFiles: ['lib/src/nested/a.rs'] });
+      }
+      await writeFile(join(cwd, 'lib/src/lib.rs'), '#![forbid(unsafe_code)]\npub mod nested;\npub use nested::a;\n');
+      return result.parse({ status: 'pass', summary: 're-exported nested module', outputFiles: ['lib/src/lib.rs'] });
+    }
+    return undefined;
+  };
+  await expect(f.execute('run', 'unit:lib')).rejects.toThrow(/outside assignment scope/);
+  expect(scopes).toEqual(['scaffold', 'spine', 'task', 'task']);
+  const spineCalls = f.calls.filter(a => a.role === 'integrator' && a.job === 'spine');
+  expect(spineCalls).toHaveLength(1);
+  expect(f.calls.map(a => `${a.role}.${a.job}`)).toEqual([
+    'architect.proposal',
+    'integrator.spine',
+    'implementer.serial',
+    'auditor.audit',
+    'implementer.serial',
+    'auditor.audit',
+    'integrator.integration',
+  ]);
+  const head = await f.execute('resume', 'unit:lib');
+  expect(f.calls.filter(a => a.role === 'integrator' && a.job === 'spine')).toHaveLength(1);
+  expect(f.show(head.commit, 'lib/src/lib.rs')).toBe('#![forbid(unsafe_code)]\npub mod nested;\npub use nested::a;\n');
+  expect(f.calls.slice(7).map(a => `${a.role}.${a.job}`)).toEqual([
+    'integrator.integration',
+    'auditor.audit',
+    'integrator.publish',
+  ]);
+  expect(f.calls.at(-1)).toMatchObject({ role: 'integrator', job: 'publish', scope: ['lib'] });
 });

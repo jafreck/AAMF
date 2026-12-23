@@ -136,6 +136,11 @@ export function installInvalidation(writer: Writer): Writer {
       WHERE generation=? AND task<>''`).run(generation);
     restoreBoundary(db, boundary);
     db.prepare("UPDATE recovery_intents SET outcome='installed' WHERE generation=?").run(generation);
+    const target = db.prepare('SELECT name FROM boundaries WHERE acceptance=?').get(boundary);
+    if (target && (target.name === 'init' || target.name === 'plan')) {
+      const planned = db.prepare('SELECT planning FROM sessions WHERE id=?').get(writer.session);
+      if (planned) db.prepare('UPDATE run SET planning=?').run(planned.planning);
+    }
     db.prepare('UPDATE run SET profile=?').run(writer.profile);
     return writer;
   });

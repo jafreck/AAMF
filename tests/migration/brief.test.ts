@@ -43,3 +43,23 @@ it('keeps review and task facts typed without leaking sibling units', () => {
   const selected = jobContext('audit', 'assigned', { design: plan, selection: review }, { scope: ['lib'], findings: [] }, spec);
   expect(JSON.parse(selected.instructions).contracts).toEqual([{ contract: 'math', id: 'math', root: 'lib' }]);
 });
+
+it('builds spine and integration briefs from the selected unit review without obligations on spine', () => {
+  const review = reviewSelection([{ ...plan.units[0], spine: ['lib/index.js'] }]);
+  const spine = jobContext('spine', 'assigned', {
+    design: plan,
+    selection: { tasks: [], paths: ['lib/index.js'], obligations: [], details: { units: review.details?.units } },
+  }, { scope: ['lib/index.js'], findings: [] }, spec);
+  expect(spine.obligations).toEqual([]);
+  expect(spine.sources).toEqual([]);
+  expect(JSON.parse(spine.instructions)).toMatchObject({
+    contracts: [{ id: 'math', root: 'lib' }],
+    units: [{ id: 'math', spine: ['lib/index.js'] }],
+  });
+  const integration = jobContext('integration', 'assigned', { design: plan, selection: review },
+    { scope: ['lib'], findings: [] }, spec);
+  expect(integration.obligations).toEqual(['signed']);
+  expect(JSON.parse(integration.instructions)).toMatchObject({
+    units: [{ id: 'math', spine: ['lib/index.js'] }],
+  });
+});

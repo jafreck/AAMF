@@ -24,7 +24,7 @@ function selector(unit: Unit, manifestName?: string): Selector {
 
 function suite(spec: Spec, subject: Subject, profile: string) {
   const { scope, unit } = subject;
-  const scoped = scope === 'unit' || scope === 'task';
+  const scoped = scope === 'unit' || scope === 'task' || scope === 'spine';
   const workspace = scope === 'workspace' || scope === 'cold';
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
@@ -91,7 +91,7 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     extra: { AAMF_BUILD_PROFILE: item.name, AAMF_BUILD_PROFILE_DEFINES: item.defines.join('\n') },
   }));
   if (!builds.length) builds.push(command(`${scope}-build`, build));
-  if (scope !== 'scaffold') {
+  if (scope !== 'scaffold' && scope !== 'spine') {
     if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary || unit?.externalContract)) {
       command('unit-boundary', commands.unitBoundaryCheck);
     }
@@ -130,13 +130,13 @@ function binding(subject: Subject) {
 
 export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   if (!subject.tree || subject.profile !== verificationProfile(spec)
-    || (subject.scope === 'unit' || subject.scope === 'task') !== !!subject.unit) return 'blocked';
+    || (subject.scope === 'unit' || subject.scope === 'task' || subject.scope === 'spine') !== !!subject.unit) return 'blocked';
   const expected = requiredGates(spec, subject);
   const key = binding(subject);
   if (gates.length !== expected.length || gates.some((gate, i) => !gate.passed || gate.name !== expected[i]
     || gate.findings?.length || !('binding' in gate) || gate.binding !== key(gate.name))) return 'blocked';
   if (expected.includes('oracle-verify') && expected.includes('oracle-mutation')) return 'differential';
-  return subject.scope === 'scaffold' ? 'build-only' : 'tests-only';
+  return subject.scope === 'scaffold' || subject.scope === 'spine' ? 'build-only' : 'tests-only';
 }
 
 export function unitAssessment(spec: Spec, subject: Subject, gates: readonly Gate[]) {

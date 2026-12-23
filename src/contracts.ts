@@ -166,7 +166,7 @@ export interface Gate {
 }
 export interface Verification extends Environment {
   requiredTests?: readonly TestIdentity[];
-  scope: 'task' | 'unit' | 'workspace' | 'cold' | 'scaffold';
+  scope: 'task' | 'unit' | 'workspace' | 'cold' | 'scaffold' | 'spine';
   stage?: number;
   unit?: Unit;
   units?: readonly Unit[];

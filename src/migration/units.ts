@@ -132,8 +132,10 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const current = () => tip(db, unitWork.stream) ?? fork;
   if (!saved && unit.spine.length && !accepted(db, `spine:${unit.id}`)) {
     await decide(s, {
-      ...unitWork, name: `spine:${unit.id}`, base: current(), job: 'spine', policy: 'task',
-      scope: unit.spine, role: 'integrator', selection: { ...unitWork.selection, obligations: [] }, effects: retain,
+      ...unitWork, name: `spine:${unit.id}`, base: current(), job: 'spine', policy: 'spine',
+      scope: unit.spine, role: 'integrator',
+      selection: { tasks: [], paths: unit.spine, obligations: [], details: { units: unitWork.selection.details?.units } },
+      effects: retain,
     }, limit, signal);
   }
   const deltas = saved ? [saved] : await tasks(s, recipe, current(), signal);

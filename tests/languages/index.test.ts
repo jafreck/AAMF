@@ -1,6 +1,7 @@
 import '../helpers/memory-workspace-fs.ts';
 import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { parse } from 'smol-toml';
 import { expect, it, onTestFinished } from 'vitest';
 import { proposal } from '../../src/contracts.ts';
 import { schema } from '../../src/configuration.ts';
@@ -191,6 +192,57 @@ it('scaffolds Rust crate roots with the required unsafe-code forbid', async () =
   for (const root of roots) {
     expect(await readFile(join(cwd, root), 'utf8')).toContain('#![forbid(unsafe_code)]');
   }
+});
+
+it('scaffolds Rust module trees, internal workspace dependencies, package names, and matching Cargo.lock edges', async () => {
+  const spec = config('rust');
+  const cwd = await lease();
+  const workspace = proposal.parse({
+    architecture: 'workspace',
+    obligations: [{ id: 'o', description: 'same behavior' }],
+    finalization: { tests: ['tests/e2e_test.rs'], documentation: ['README.md'] },
+    units: [
+      {
+        id: 'proto', root: 'crates/celeborn-proto', packageName: 'celeborn-proto', contract: 'proto', mode: 'wide',
+        tasks: [
+          { id: 'msgs', description: 'messages', paths: ['crates/celeborn-proto/src/common/protocol/ControlMessages.rs'], sources: ['a.ts'], obligations: ['o'] },
+          { id: 'kw', description: 'keyword', paths: ['crates/celeborn-proto/src/type/mod.rs', 'crates/celeborn-proto/src/type/Item.rs'], sources: ['b.ts'] },
+          { id: 'conflict', description: 'file+dir', paths: ['crates/celeborn-proto/src/common/foo.rs', 'crates/celeborn-proto/src/common/foo/bar.rs'], sources: ['c.ts'] },
+        ],
+      },
+      {
+        id: 'config', root: 'crates/celeborn-config', contract: 'config', dependsOn: ['proto'], mode: 'serial',
+        tasks: [{ id: 'cfg', description: 'config', paths: ['crates/celeborn-config/src/conf.rs'], sources: ['d.ts'] }],
+      },
+    ],
+  });
+  await scaffold(spec, workspace, cwd, signal);
+  expect(await readFile(join(cwd, 'crates/celeborn-proto/src/lib.rs'), 'utf8')).toBe(
+    '#![forbid(unsafe_code)]\n//! Public library API.\n\npub mod common;\n#[path = "type/mod.rs"]\npub mod r#type;\n',
+  );
+  expect(await readFile(join(cwd, 'crates/celeborn-proto/src/common/mod.rs'), 'utf8')).toBe(
+    'pub mod foo;\npub mod protocol;\n',
+  );
+  expect(await readFile(join(cwd, 'crates/celeborn-proto/src/common/protocol/mod.rs'), 'utf8')).toBe(
+    '#[path = "ControlMessages.rs"]\npub mod control_messages;\n',
+  );
+  expect(await readFile(join(cwd, 'crates/celeborn-proto/src/common/protocol/ControlMessages.rs'), 'utf8')).toBe('');
+  expect(scaffoldPaths(spec, workspace)).not.toContain('crates/celeborn-proto/src/common/foo/mod.rs');
+  expect(scaffoldPaths(spec, workspace)).not.toContain('crates/celeborn-proto/src/type/mod.rs');
+  const configManifest = parse(await readFile(join(cwd, 'crates/celeborn-config/Cargo.toml'), 'utf8'));
+  expect(configManifest).toMatchObject({
+    package: { name: 'config', version: '0.1.0', edition: '2021' },
+    dependencies: { 'celeborn-proto': { path: '../celeborn-proto' } },
+  });
+  const lock = parse(await readFile(join(cwd, 'Cargo.lock'), 'utf8'));
+  expect(lock).toEqual({
+    version: 4,
+    package: [
+      { name: 'celeborn-proto', version: '0.1.0' },
+      { name: 'config', version: '0.1.0', dependencies: ['celeborn-proto'] },
+    ],
+  });
+  expect(await readFile(join(cwd, 'crates/celeborn-config/src/lib.rs'), 'utf8')).toContain('pub mod conf;');
 });
 
 it('requires npm lock edges at a resolvable location and checks the original manifest specifier', async () => {

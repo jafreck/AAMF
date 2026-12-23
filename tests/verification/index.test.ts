@@ -10,7 +10,7 @@ import { files, snapshot } from '../../src/verification/tree.ts';
 import { gates } from '../behavior-corpus.ts';
 
 const assurance = {
-  scaffold: 'build-only', task: 'tests-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
+  scaffold: 'build-only', spine: 'build-only', task: 'tests-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
 };
 
 it('distinguishes missing, conflicting and incomplete identities from attributable test failures', async () => {
@@ -148,7 +148,7 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
       await mkdir(cwd);
       await writeFile(join(sourceRoot, 'expected'), '42');
       await writeFile(join(cwd, 'value.js'), '42');
-      const scoped = scope === 'task' || scope === 'unit';
+      const scoped = scope === 'task' || scope === 'unit' || scope === 'spine';
       spec = schema.parse({
         projectName: 'value', source: { language: 'typescript', path: sourceRoot },
         target: { language: 'javascript', outputPath: cwd, commands: {

@@ -1,9 +1,12 @@
 import { unitFixture } from '../helpers/unit-ledger.ts';
 import { expect, it } from 'vitest';
+import { planProfile, schema, verificationProfile } from '../../src/spec.ts';
 import { installInvalidation, invalidate, prepareInvalidation, previewInvalidation, rejectInvalidation } from '../../src/state/accept.ts';
 import { accepted, required, tip } from '../../src/state/identity.ts';
 import { runIdentity } from '../../src/state/operator.ts';
 import { recoveryInputs } from '../../src/state/recovery.ts';
+import { claim } from '../../src/state/schema.ts';
+import { configDigest } from '../../src/state/session.ts';
 
 it('restores cut membership without reviving consumed tips or keeping unrelated concurrent work', () => {
   const { db, writer, publishUnit, retain } = unitFixture();
@@ -61,4 +64,26 @@ it('rolls a rejected intent back to the applied generation and allocates past it
     { unit: 'a', task: '', acceptance: a.id }, { unit: 'b', task: '', acceptance: b.id },
   ]);
   expect(required(db)).toEqual(skeleton);
+});
+
+it('allows planning digest changes only on rewind to plan or init and updates stored planning on install', () => {
+  const { db } = unitFixture();
+  const baseSpec = schema.parse({
+    projectName: 'plan-change', source: { path: 'src', language: 'ts' }, target: { outputPath: 'out', language: 'rust' },
+    pipeline: { stateDir: 'state', maxLinesPerTask: 1500 },
+  });
+  const changedSpec = schema.parse({
+    projectName: 'plan-change', source: { path: 'src', language: 'ts' }, target: { outputPath: 'out', language: 'rust' },
+    pipeline: { stateDir: 'state', maxLinesPerTask: 5000 },
+  });
+  db.prepare('UPDATE run SET config=?,planning=?,profile=?').run(
+    configDigest(baseSpec), planProfile(baseSpec), verificationProfile(baseSpec),
+  );
+  const original = planProfile(baseSpec);
+  expect(() => claim(db, changedSpec)).toThrow(/rewind to init or plan/);
+  const rewinding = claim(db, changedSpec, 'plan');
+  expect(db.prepare('SELECT planning FROM run').get()!.planning).toBe(original);
+  const installed = invalidate(rewinding, { rewind: 'plan' });
+  expect(installed.generation).toBe(2);
+  expect(db.prepare('SELECT planning FROM run').get()!.planning).toBe(planProfile(changedSpec));
 });

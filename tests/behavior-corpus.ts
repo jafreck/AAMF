@@ -5,6 +5,7 @@ export const packIds = [
 ];
 export const gates = {
   scaffold: ['manifest-policy', 'scaffold-build'],
+  spine: ['manifest-policy', 'source-checks', 'spine-build'],
   task: ['manifest-policy', 'source-checks', 'task-build', 'task-test', 'task-lint'],
   unit: ['manifest-policy', 'source-checks', 'unit-build', 'unit-boundary', 'unit-test', 'unit-lint'],
   workspace: ['manifest-policy', 'source-checks', 'workspace-build', 'workspace-test', 'workspace-lint', 'workspace-format',

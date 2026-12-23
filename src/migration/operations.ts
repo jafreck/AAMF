@@ -455,7 +455,7 @@ function gateFindings(job: Attempt, failed: Gate[], subject: string): RepairFind
   const findings: RepairFinding[] = scopedFindings(repairs.findings
     .map(finding => ({ ...finding, evidence: repairs.observation(finding.id) })), job.scope);
   if (findings.length || !job.scope.length) return findings;
-  if (job.policy !== 'task' && job.policy !== 'defer-audit' && job.policy !== 'unit') return findings;
+  if (job.policy !== 'task' && job.policy !== 'defer-audit' && job.policy !== 'spine' && job.policy !== 'unit') return findings;
   return [localFinding(job, job.scope, 'Local verification failed', subject, diagnostics(failed))];
 }
 

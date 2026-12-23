@@ -67,6 +67,27 @@ it('adds scaffolded module entry files to the unit spine', () => {
   expect(validatePlan(spec, source, input).units[0].spine).toEqual(['pkg/src/lib.rs']);
 });
 
+it('assigns crate roots and generated module entries to spines across a multi-crate Rust workspace', () => {
+  const spec = config();
+  spec.target.language = 'rust';
+  const input = plan();
+  input.finalization.tests = ['tests/e2e_test.rs'];
+  const unit = input.units[0];
+  const second = unit.tasks.pop()!;
+  unit.root = 'crates/core';
+  unit.id = 'core';
+  unit.tasks[0].paths = ['crates/core/src/nested/a.rs'];
+  second.paths = ['crates/app/src/nested/b.rs'];
+  input.units.push({
+    ...unit, id: 'app', root: 'crates/app', dependsOn: ['core'], tasks: [second],
+  });
+  const validated = validatePlan(spec, source, input);
+  expect(validated.units.map(entry => [entry.id, entry.spine])).toEqual([
+    ['core', ['crates/core/src/lib.rs', 'crates/core/src/nested/mod.rs']],
+    ['app', ['crates/app/src/lib.rs', 'crates/app/src/nested/mod.rs']],
+  ]);
+});
+
 it('rejects ambiguous IDs, cycles, and missing dependencies at both DAG levels', () => {
   const input = plan();
   const unit = input.units[0];
