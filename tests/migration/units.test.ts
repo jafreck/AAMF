@@ -8,7 +8,7 @@ import { materialize } from '../../src/agents/roles.ts';
 import { proposal, result, type Assignment, type Result, type Stop, type Verify } from '../../src/contracts.ts';
 import { database, migrate, type Action } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
-import { accepted, required, tip } from '../../src/state/identity.ts';
+import { accepted, frozen, required, tip } from '../../src/state/identity.ts';
 import { latestPlanRevision } from '../../src/state/plan-revisions.ts';
 import { open } from '../../src/state/schema.ts';
 
@@ -50,7 +50,13 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
       verify: intercept.verify ?? (async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }]),
       dispatch: spec.agents.runtime === 'replay' ? undefined : async (a, { cwd }) => {
         calls.push(a);
-        if (a.role === 'planner') return result.parse({ status: 'pass', summary: 'plan', plan });
+        if (a.role === 'planner') {
+          if (a.job === 'replan') {
+            const custom = await intercept.writer?.(a, cwd);
+            if (typeof custom === 'object') return custom;
+          }
+          return result.parse({ status: 'pass', summary: 'plan', plan });
+        }
         if (a.role === 'auditor') {
           return result.parse({ status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
             confirmed: a.findings.map(f => f.id), citations: [
@@ -508,4 +514,111 @@ it('coalesces parallel apiChangeRequests from sibling dependents into a single u
   expect(apiReasons[0]).toContain('Add export for b/module');
   using db = f.read();
   expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(1);
+});
+
+it('handles a Stage 3 replanRequest by invoking planner.replan on the live target, splitting a unit, and carrying forward done units', async () => {
+  const f = await fixture([
+    unit('lib'),
+    { ...unit('app', ['lib']), tasks: [
+      task('make-a', 'app/a'),
+      task('make-b', 'app/b'),
+    ] },
+  ], 1, 2);
+  let replanned = false;
+  let plannerSawLib = false;
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role === 'planner' && a.job === 'replan') {
+      plannerSawLib = existsSync(join(cwd, 'lib/module'));
+      const info = JSON.parse(a.instructions);
+      expect(info.replan.triggerUnit).toBe('app');
+      expect(info.replan.reason).toContain('Split app');
+      expect(info.replan.upstreamFiles).toContain('lib/module');
+      replanned = true;
+      return result.parse({
+        status: 'pass',
+        summary: 'split app into app-a and app-b',
+        planPatch: {
+          removeUnits: ['app'],
+          units: [
+            { id: 'app-a', root: 'app-a', mode: 'serial', dependsOn: ['lib'], contract: 'app-a API',
+              tasks: [{ id: 'make-a', description: 'Port a', paths: ['app-a/a'], sources: ['make-a.ts'], dependsOn: [], obligations: [] }] },
+            { id: 'app-b', root: 'app-b', mode: 'serial', dependsOn: ['lib', 'app-a'], contract: 'app-b API',
+              tasks: [{ id: 'make-b', description: 'Port b', paths: ['app-b/b'], sources: ['make-b.ts'], dependsOn: [], obligations: [] }] },
+          ],
+        },
+      });
+    }
+    if (a.role === 'implementer' && a.scope[0] === 'app/a' && !replanned) {
+      return result.parse({ status: 'failed', summary: 'too coupled', replanRequest: { reason: 'Split app into app-a and app-b' } });
+    }
+    return undefined;
+  };
+  const head = await f.execute('run', 'unit:app');
+  expect(plannerSawLib).toBe(true);
+  expect(f.show(head.commit, 'lib/module')).toBe('lib/module');
+  expect(f.show(head.commit, 'app-a/a')).toBe('app-a/a');
+  expect(f.show(head.commit, 'app-b/b')).toBe('app-b/b');
+  expect(f.calls.filter(c => c.role === 'implementer' && c.scope[0] === 'lib/module')).toHaveLength(1);
+  using db = f.read();
+  expect(latestPlanRevision(db)?.revision).toBe(2);
+  expect(frozen(db).plan.units.map(u => u.id)).toEqual(['lib', 'app-a', 'app-b']);
+  expect(accepted(db, 'publish:lib')).toBeDefined();
+  expect(accepted(db, 'publish:app-a')).toBeDefined();
+  expect(accepted(db, 'publish:app-b')).toBeDefined();
+  const oracleHead = await f.execute('resume', 'oracle');
+  expect(oracleHead.name).toBe('oracle');
+  expect(f.calls.filter(c => c.role === 'implementer' && c.scope[0] === 'lib/module')).toHaveLength(1);
+  expect(f.calls.filter(c => c.role === 'implementer' && c.scope[0] === 'app-a/a')).toHaveLength(1);
+  expect(f.calls.filter(c => c.role === 'implementer' && c.scope[0] === 'app-b/b')).toHaveLength(1);
+});
+
+it('extracts a new shared dependency mid-migration via replanRequest and enforces maxReplansPerUnit', async () => {
+  const f = await fixture([
+    unit('lib'),
+    { ...unit('consumer', ['lib']), tasks: [
+      task('make-shared', 'consumer/shared'),
+      task('make-consumer', 'consumer/module', ['make-shared']),
+    ] },
+  ], 1, 2);
+  f.spec.verification.maxReplansPerUnit = 1;
+  let extracted = false;
+  let consumerSawShared = false;
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role === 'planner' && a.job === 'replan') {
+      extracted = true;
+      return result.parse({
+        status: 'pass',
+        summary: 'extract shared unit',
+        planPatch: {
+          units: [
+            { id: 'shared', root: 'shared', mode: 'serial', dependsOn: ['lib'], contract: 'shared API',
+              tasks: [{ id: 'make-shared', description: 'Port shared', paths: ['shared/module'], sources: ['make-shared.ts'], dependsOn: [], obligations: [] }] },
+            { id: 'consumer', root: 'consumer', mode: 'serial', dependsOn: ['lib', 'shared'], contract: 'consumer API',
+              tasks: [{ id: 'make-consumer', description: 'Port consumer', paths: ['consumer/module'], sources: ['make-consumer.ts'], dependsOn: [], obligations: [] }] },
+          ],
+        },
+      });
+    }
+    if (a.role === 'implementer' && a.scope[0] === 'consumer/shared' && !extracted) {
+      return result.parse({ status: 'failed', summary: 'cycle', replanRequest: { reason: 'Extract shared dependency unit' } });
+    }
+    if (a.role === 'implementer' && a.scope[0] === 'consumer/module') {
+      consumerSawShared = existsSync(join(cwd, 'shared/module'));
+    }
+    return undefined;
+  };
+  const head = await f.execute('run', 'unit:consumer');
+  expect(consumerSawShared).toBe(true);
+  expect(f.show(head.commit, 'shared/module')).toBe('shared/module');
+  expect(f.show(head.commit, 'consumer/module')).toBe('consumer/module');
+  using db = f.read();
+  expect(latestPlanRevision(db)?.revision).toBe(2);
+  expect(accepted(db, 'publish:shared')).toBeDefined();
+  expect(accepted(db, 'publish:consumer')).toBeDefined();
+
+  const exhausted = await fixture([unit('lib'), unit('app', ['lib'])], 1, 1);
+  exhausted.spec.verification.maxReplansPerUnit = 0;
+  exhausted.intercept.writer = async a => a.role === 'implementer' && a.scope[0] === 'app/module'
+    ? result.parse({ status: 'failed', summary: 'replan', replanRequest: { reason: 'Needs split' } }) : undefined;
+  await expect(exhausted.execute('run', 'unit:app')).rejects.toThrow(/replan budget exhausted/i);
 });

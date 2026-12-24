@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { proposal } from '../../src/contracts.ts';
 import { validatePlan } from '../../src/knowledge/index.ts';
-import { expandUnit, remainderRanges, seamId, symbolId, validate, type Evidence, type IndexedSymbol } from '../../src/knowledge/plan.ts';
+import { mergePlanPatch, remainderRanges, seamId, symbolId, validate, type Evidence, type IndexedSymbol } from '../../src/knowledge/plan.ts';
 import { config, plan, source } from '../helpers/knowledge.ts';
 
 it('rejects a planner charter because requirements carry the binding intent', () => {
@@ -355,17 +355,17 @@ it('validates cross-unit hybrid symbol and remainder splits with symbol-level se
   expect(() => validate(spec, splitSource, sharedRoot, facts)).toThrow(/Overlapping unit roots/);
 });
 
-it('supports rolling-wave unit expansion and oversized function range slicing', () => {
+it('merges localized plan patches without disturbing unrelated units', () => {
   const spec = config();
-  spec.pipeline.maxLinesPerTask = 4;
-  const input = plan();
-  input.units[0].unexpanded = true;
-  const facts = evidence(10, 2);
-  const frozen = validate(spec, source, input, facts);
-  expect(frozen.units[0].unexpanded).toBe(true);
-  expect(frozen.units[0].tasks).toHaveLength(2);
-  const expanded = expandUnit(spec, frozen, frozen.units[0], facts);
-  expect(expanded.unexpanded).toBe(false);
-  expect(expanded.tasks.length).toBeGreaterThan(2);
-  expect(expanded.tasks.every(t => (t.estimatedLines ?? 0) <= 4)).toBe(true);
+  const base = validate(spec, source, plan(), evidence(4, 1));
+  const patched = mergePlanPatch(base, {
+    units: [{
+      ...base.units[0],
+      contract: 'updated contract',
+    }],
+    obligations: [{ id: 'extra', description: 'extra invariant' }],
+  });
+  expect(patched.units[0].contract).toBe('updated contract');
+  expect(patched.obligations.map(o => o.id)).toContain('extra');
+  expect(() => mergePlanPatch(base, { units: base.units, removeUnits: ['missing'] })).toThrow(/unknown unit/i);
 });

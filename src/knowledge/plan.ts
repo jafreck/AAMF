@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/flow';
-import { proposal, type Plan, type Source, type SourceRange, type Task, type Unit } from '../contracts.ts';
+import { proposal, type Plan, type PlanPatch, type Source, type SourceRange, type Task, type Unit } from '../contracts.ts';
 import { isBuildArtifact, isSharedPath, isTestPath, language } from '../languages/index.ts';
 import { scaffoldPaths } from '../languages/scaffold.ts';
 import type { Spec } from '../spec.ts';
@@ -480,13 +480,39 @@ function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, probl
   checkScopes(unit, problems);
 }
 
-export function expandUnit(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence): Unit {
-  const expanded = structuredClone(unit);
-  expanded.unexpanded = false;
-  const problems: string[] = [];
-  decompose(spec, plan, expanded, evidence, problems);
-  if (problems.length) throw new Error([...new Set(problems)].join('\n'));
-  return expanded;
+export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
+  const next = structuredClone(current);
+  const removed = new Set(patch.removeUnits ?? []);
+  for (const unitId of removed) {
+    if (!next.units.some(unit => unit.id === unitId)) throw new Error(`Cannot remove unknown unit: ${unitId}`);
+  }
+  next.units = next.units.filter(unit => !removed.has(unit.id));
+  for (const replacement of patch.units) {
+    const index = next.units.findIndex(unit => unit.id === replacement.id);
+    if (index >= 0) next.units[index] = structuredClone(replacement);
+    else next.units.push(structuredClone(replacement));
+  }
+  if (patch.obligations?.length) {
+    for (const item of patch.obligations) {
+      const index = next.obligations.findIndex(existing => existing.id === item.id);
+      if (index >= 0) next.obligations[index] = item;
+      else next.obligations.push(item);
+    }
+  }
+  if (patch.fileMappings) {
+    next.fileMappings = { ...next.fileMappings, ...patch.fileMappings };
+  }
+  const splitFiles = new Set(next.units.flatMap(unit => Object.keys(unit.symbolOwnership ?? {})));
+  if (next.fileMappings) {
+    for (const file of splitFiles) delete next.fileMappings[file];
+    if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
+  }
+  if (patch.seamBreaks?.length) {
+    const byKey = new Map((next.seamBreaks ?? []).map(item => [`${item.from}:${item.to}:${item.obligation}`, item]));
+    for (const item of patch.seamBreaks) byKey.set(`${item.from}:${item.to}:${item.obligation}`, item);
+    next.seamBreaks = [...byKey.values()];
+  }
+  return next;
 }
 
 export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evidence): Plan {
@@ -569,7 +595,6 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
   }
   if (evidence && problems.length === 0) {
     for (const unit of plan.units) {
-      if (unit.unexpanded) continue;
       try {
         decompose(spec, plan, unit, evidence, problems);
       } catch (error) {

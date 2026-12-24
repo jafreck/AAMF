@@ -79,4 +79,14 @@ it('keeps failed API and repair scope requests separate from edited or unrelated
   expect(() => repair.parse({ ...failed, apiChangeRequest })).toThrow('apiChangeRequest');
   expect(() => repair.parse({ ...failed, scopeRequests: [{ ...request, id: 'other' }] })).toThrow('outside assignment');
   expect(() => repair.parse({ ...failed, scopeRequests: [request], outputFiles: ['lib/a.rs'] })).toThrow('edits');
+  const replanRequest = { reason: 'unit should be split' };
+  expect(materialize(spec, work).parse({ ...failed, replanRequest })).toMatchObject({ replanRequest });
+  expect(() => materialize(spec, work).parse({ ...failed, replanRequest, outputFiles: ['lib/a.rs'] })).toThrow('edits');
+  expect(() => repair.parse({ ...failed, replanRequest })).toThrow('replanRequest');
+  const replanJob = materialize(spec, { ...work, role: 'planner', job: 'replan', scope: [] });
+  const planPatch = { units: plan.units };
+  expect(replanJob.parse({ status: 'pass', summary: 'patched', planPatch })).toMatchObject({ planPatch });
+  const proposalJob = materialize(spec, { ...work, role: 'planner', job: 'proposal', plan: null, scope: [] });
+  expect(() => proposalJob.parse({ status: 'pass', summary: 'patched', plan, planPatch })).toThrow('planPatch');
+  expect(() => materialize(spec, work).parse({ status: 'pass', summary: 'patched', outputFiles: ['lib/a.rs'], planPatch })).toThrow('planPatch');
 });

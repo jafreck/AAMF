@@ -6,10 +6,10 @@ import {
   buildCodebaseSummary, getFileByPath, IndexBuilder, listResolvedEdges, listSymbols, listTypeRefs,
   openReadOnly, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
-import { path, type Plan, type Source, type SourceRetrieval, type Unit } from '../contracts.ts';
+import { path, type Plan, type PlanPatch, type Source, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
-import { seamId, symbolId, validate, expandUnit, type Evidence } from './plan.ts';
+import { mergePlanPatch, seamId, symbolId, validate, type Evidence } from './plan.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
@@ -33,13 +33,8 @@ export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
   return validate(spec, source, plan, snapshots.get(source));
 }
 
-export function expandUnitPlan(spec: Spec, source: Source, plan: Plan, unitId: string): Unit {
-  if (released.has(source)) throw new Error('Source snapshot released');
-  const target = plan.units.find(unit => unit.id === unitId);
-  if (!target) throw new Error(`Unknown unit: ${unitId}`);
-  const evidence = snapshots.get(source);
-  if (!evidence) return { ...target, unexpanded: false };
-  return expandUnit(spec, plan, target, evidence);
+export function applyPlanPatch(spec: Spec, source: Source, current: Plan, patch: PlanPatch): Plan {
+  return validatePlan(spec, source, mergePlanPatch(current, patch));
 }
 
 export function sourceManifest(source: Source) {
