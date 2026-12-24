@@ -126,7 +126,7 @@ it('pins external scripts by bytes once per load and separates capture from veri
   writeFileSync(capture, 'process.exit(0)');
   const input = {
     target: { ...target, language: 'js' },
-    oracle: { captureCommand: `node "${capture}"`, verifyCommand: `true && node '${verifier}'` },
+    oracle: { captureCommand: `node "${capture}"`, verifyCommand: `node "${verifier}"` },
   };
   const original = config(input);
   const before = verificationProfile(original);
@@ -145,7 +145,7 @@ it('pins external scripts by bytes once per load and separates capture from veri
 it('invalidates verification after replacing an installed module without changing its interpreter', async () => {
   const env = join(directory, 'env');
   execFileSync('python3', ['-m', 'venv', '--without-pip', env]);
-  const python = join(env, 'bin', 'python3');
+  const python = process.platform === 'win32' ? join(env, 'Scripts', 'python.exe') : join(env, 'bin', 'python3');
   const packages = execFileSync(python, ['-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'],
     { encoding: 'utf8' }).trim();
   const checker = join(packages, 'example_verifier.py');
@@ -160,25 +160,26 @@ it('invalidates verification after replacing an installed module without changin
   await bindVerificationEnvironment(changed);
   expect(binding(changed)).toEqual(inputs);
   expect(verificationProfile(changed)).not.toBe(profile);
-}, 30000);
+});
 
 it('pins PATH executables but does not inspect relative target files or credential arguments', () => {
   mkdirSync(join(directory, 'target'), { recursive: true });
-  const tool = join(directory, 'sample-compiler');
+  const isWin = process.platform === 'win32';
+  const tool = join(directory, isWin ? 'sample-compiler.cmd' : 'sample-compiler');
   const local = join(directory, 'target', 'check.js');
   const credential = join(directory, 'private.js');
-  writeFileSync(tool, '#!/bin/sh\nexit 0', { mode: 0o755 });
+  writeFileSync(tool, isWin ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0', { mode: 0o755 });
   writeFileSync(local, 'original');
   writeFileSync(credential, 'first');
   vi.stubEnv('PATH', `${directory}${delimiter}${process.env.PATH}`);
   try {
     const spec = config({
-      target: { ...target, language: 'js', commands: { build: `sample-compiler --token '${credential}' && node ./check.js` } },
+      target: { ...target, language: 'js', commands: { build: `sample-compiler --token "${credential}" && node ./check.js` } },
     });
     writeFileSync(local, 'changed in operator checkout');
     writeFileSync(credential, 'second');
     expect(verificationProfile(load(file))).toBe(verificationProfile(spec));
-    writeFileSync(tool, '#!/bin/sh\nexit 1');
+    writeFileSync(tool, isWin ? '@echo off\r\nexit /b 1\r\n' : '#!/bin/sh\nexit 1');
     expect(verificationProfile(load(file))).not.toBe(verificationProfile(spec));
   } finally {
     vi.unstubAllEnvs();

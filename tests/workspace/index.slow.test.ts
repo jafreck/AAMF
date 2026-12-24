@@ -73,7 +73,7 @@ test('concurrent materializations preserve raw bytes, executable modes and links
     expect(spawnSync('git', ['-C', target, 'show-ref', '--verify', 'refs/heads/private']).status).not.toBe(0);
     expect(await readFile(join(cwd, 'binary file'))).toEqual(bytes);
     if (preservesPosixMode()) expect((await lstat(join(cwd, 'binary file'))).mode & 0o100).not.toBe(0);
-    expect(await readlink(join(cwd, 'link'))).toBe('binary file');
+    if (preservesPosixMode()) expect(await readlink(join(cwd, 'link'))).toBe('binary file');
     expect(await git.snapshot(cwd, rev, [], 'unchanged')).toEqual(rev);
     return cwd;
   })));
@@ -207,7 +207,10 @@ test('isolates patch and commit adoption and describes binary changes, literal p
     await writeFile(join(cwd, 'b'), 'text\n');
   });
   const entries = await git.entries(candidate);
-  expect(entries.get('[b]')).toEqual({ mode: '100755', blob: cli('rev-parse', `${candidate.commit}:[b]`) });
+  expect(entries.get('[b]')).toEqual({
+    mode: preservesPosixMode() ? '100755' : '100644',
+    blob: cli('rev-parse', `${candidate.commit}:[b]`),
+  });
   expect(await git.readBlob(entries.get('[b]')!.blob)).toEqual(Buffer.from([0, 1, 2]));
   await expect(git.readBlob(candidate.tree)).rejects.toThrow(/Not a Git blob/);
   expect(await git.delta(base, candidate)).toEqual([
@@ -255,6 +258,7 @@ test('rejects mismatched trees, hard links to operator files and replaced lease 
   await expect(git.checkout(empty, async cwd => {
     await link(operator, join(cwd, 'hard'));
     await expect(git.snapshot(cwd, empty, ['.'], 'link')).rejects.toThrow(/hard link/);
+    if (!preservesPosixMode()) await chmod(join(cwd, '.git'), 0o644);
     await writeFile(join(cwd, '.git'), 'gitdir: missing\n');
   })).rejects.toThrow(/lease metadata/);
 });

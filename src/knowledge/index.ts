@@ -3,7 +3,7 @@ import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/p
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildCodebaseSummary, getFileByPath, IndexBuilder, listResolvedEdges, listSymbols, listTypeRefs,
+  buildCodebaseSummary, createLore, getFileByPath, listResolvedEdges, listSymbols, listTypeRefs,
   openReadOnly, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
 import { path, type Plan, type Source, type SourceRetrieval } from '../contracts.ts';
@@ -262,18 +262,25 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     const inputs = await projectInputs(walker.rootDir, files, languages, signal,
       { root: rootDir, snapshot: root }, selected.projectExclude,
       { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing });
-    const builder = new IndexBuilder(dbPath, { ...walker, rootDir }, undefined, {
-      signal, lsp: false, embeddings: false, history: false,
-      scip: { enabled: true, indexDir: null, indexers: indexer.overrides },
+    const lore = createLore({
+      dbPath,
+      workspace: { ...walker, rootDir, scipScope: { languages } },
       execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
-      scipScope: { languages },
-      validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
+      indexing: {
+        lsp: false, embeddings: false, history: false,
+        scip: { enabled: true, indexDir: null, indexers: indexer.overrides },
+        validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
+      },
     });
     const config = await withIndexerEnvironment(indexer.environment, signal, async () => {
-      const resolved = await builder.resolveConfiguration();
-      if (resolved.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
-      await builder.build();
-      return resolved;
+      try {
+        const resolved = await lore.index.resolveConfiguration();
+        if (resolved.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
+        await lore.index.build({ signal });
+        return resolved;
+      } finally {
+        await lore.close();
+      }
     });
     signal.throwIfAborted();
     await verify();

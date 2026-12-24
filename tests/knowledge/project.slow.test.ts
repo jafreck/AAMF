@@ -36,7 +36,7 @@ it('binds native project metadata and response files, relocating only selected c
     expect(await readFile(original, 'utf8')).toBe(database);
     expect(JSON.parse(await readFile(join(mirror.root, 'compile_commands.json'), 'utf8'))).toEqual([
       { directory: join(mirror.root, 'build'), file: join(mirror.root, files[0]),
-        arguments: ['cc', '-DVERSION=1', `-I${mirror.root}/lib`, external, '-c', '../lib/a.c'] },
+        arguments: ['cc', '-DVERSION=1', `-I${join(mirror.root, 'lib')}`, external, '-c', '../lib/a.c'] },
       { directory: mirror.root, file: join(mirror.root, files[1]), arguments: ['cc', '-c', join(mirror.root, files[1])] },
     ]);
     await writeFile(flags, '-DVERSION=2');
