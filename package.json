@@ -60,7 +60,9 @@
     "test:paired": "npm run build && node tests/qualification/paired.ts",
     "test:providers": "node tests/qualification/providers.ts",
     "predev": "npm run sql && npm run client",
-    "dev": "node src/index.ts"
+    "dev": "node src/index.ts",
+    "previsualize:demo": "npm run sql && npm run client",
+    "visualize:demo": "node scripts/visualize-demo.ts"
   },
   "dependencies": {
     "@cadre-dev/framework": "0.19.7",

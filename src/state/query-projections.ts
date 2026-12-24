@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { proposal } from '../contracts.ts';
+import { proposal, type SourceRange, type SymbolOwnershipEntry } from '../contracts.ts';
 import { sessionLiveness } from '../policy/observations.ts';
 import { usage, type Usage, type UsageCall } from '../policy/usage.ts';
 import type { AttemptDetailRows, InvocationDetailRow, LedgerFacts, SettlementRecord } from './read-facts.ts';
@@ -12,10 +12,14 @@ export interface RunPage<T> { marker: RunMarker; items: T[] }
 
 export type PlanGraph = {
   id: string; source: string; attempt: number; acceptance: number;
+  fileMappings: Record<string, string>;
+  seamBreaks: { from: string; to: string; obligation: string; seams: string[] }[];
   units: {
     id: string; root: string; dependsOn: string[]; mode: 'serial' | 'wide'; spine: string[]; retained: number | null;
     integrated: number | null; published: number | null;
-    tasks: { id: string; acceptance: number | null; dependsOn: string[]; paths: string[]; sources: string[]; obligations: string[] }[];
+    symbolOwnership: Record<string, SymbolOwnershipEntry>;
+    tasks: { id: string; acceptance: number | null; dependsOn: string[]; paths: string[]; sources: string[];
+      obligations: string[]; ranges: SourceRange[] }[];
   }[];
 };
 
@@ -135,11 +139,14 @@ function graph(facts: LedgerFacts, active?: z.infer<typeof proposal>): PlanGraph
   const retained = new Map(facts.retained.filter(r => r.generation === facts.generation).map(r => [r.unit, r.acceptance]));
   return {
     id: row.id, source: row.source, attempt: row.attempt, acceptance: row.acceptance,
-    units: active.units.map(({ id, root, dependsOn, mode, spine, tasks }) => ({
+    fileMappings: active.fileMappings ?? {},
+    seamBreaks: active.seamBreaks ?? [],
+    units: active.units.map(({ id, root, dependsOn, mode, spine, symbolOwnership, tasks }) => ({
       id, root, dependsOn, mode, spine, retained: retained.get(id) ?? null,
       integrated: decisions.get(`integrate:${id}`) ?? null, published: streams.get(`unit:${id}`) ?? null,
-      tasks: tasks.map(({ id, dependsOn, paths, sources, obligations }) => ({
-        id, acceptance: decisions.get(`task:${id}`) ?? null, dependsOn, paths, sources, obligations,
+      symbolOwnership: symbolOwnership ?? {},
+      tasks: tasks.map(({ id, dependsOn, paths, sources, obligations, ranges }) => ({
+        id, acceptance: decisions.get(`task:${id}`) ?? null, dependsOn, paths, sources, obligations, ranges: ranges ?? [],
       })),
     })),
   };
@@ -172,7 +179,8 @@ export function projectFacts(facts: LedgerFacts): DashboardFacts {
   const assurance = facts.obligations.filter(o => o.plan === plan?.id)
     .map(o => ({ name: o.name, witnessed: witnessed.has(o.name), atHead: atHead.has(o.name) }));
   return {
-    ...facts, marker: Object.freeze({ runId: facts.id, revision: facts.revision }), plan, assurance, convergence: convergence(facts),
+    ...facts, marker: Object.freeze({ runId: facts.id, revision: facts.revision }), plan,
+    assurance, convergence: convergence(facts),
     usage: usage(facts.invocations), bySession: by(facts.invocations, 'session', key => z.string().parse(key)),
     byRole: by(facts.invocations, 'role', key => z.string().parse(key)), byModel: by(facts.invocations, 'model', key => model.parse(key)),
     byObservedModel: byObservedModel(facts.invocations), coverage: usageCoverage(facts.invocations),

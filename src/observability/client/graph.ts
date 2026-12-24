@@ -3,8 +3,10 @@ import { duration, money, plural, tone } from '../scene/format.ts';
 import { block, type Point } from '../scene/layout.ts';
 import { lineage, markGroup, markNode, markRoute, type Lineage, type Mark } from '../scene/lineage.ts';
 import { empty, size, type Frame, type Lot, type Placed, type Scene, type Wire } from '../scene/scene.ts';
+import { mergeBounds, type Bounds } from '../scene/viewport.ts';
 import { running, wall, type Ctx } from './context.ts';
 import { clip, esc } from './dom.ts';
+import { Viewport } from './viewport.ts';
 
 export interface Host {
   pick(id: string, kind: 'node' | 'group'): void;
@@ -18,22 +20,7 @@ export interface Look {
   toggles: boolean;
 }
 
-interface Box { left: number; top: number; right: number; bottom: number }
-
-function bounds(boxes: readonly Box[]): Box {
-  const out = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
-  for (const b of boxes) {
-    out.left = Math.min(out.left, b.left);
-    out.top = Math.min(out.top, b.top);
-    out.right = Math.max(out.right, b.right);
-    out.bottom = Math.max(out.bottom, b.bottom);
-  }
-  return out;
-}
-
 const maxDots = 8;
-const minZoom = 0.04;
-const maxZoom = 1.6;
 
 const corner = 6;
 
@@ -83,13 +70,13 @@ export class Graph {
   private labels: SVGGElement;
   private map: HTMLCanvasElement;
   private notice: HTMLElement;
-  private view = { x: 0, y: 0, k: 1 };
+  private viewport: Viewport;
   private scene: Scene = empty;
-  private boxes: Box[] = [];
+  private boxes: Bounds[] = [];
   private ctx!: Ctx;
   private look: Look = { selected: null, dim: () => false, toggles: false };
   private chain: Lineage | null = null;
-  private drawn: (Box & { grow: number }) | null = null;
+  private drawn: (Bounds & { grow: number }) | null = null;
   private raf = 0;
   private settle = 0;
   private colors = new Map<string, string>();
@@ -123,7 +110,28 @@ export class Graph {
     this.notice.className = 'notice';
     this.notice.setAttribute('role', 'status');
     this.root.append(this.notice);
-    this.listen();
+    let last = { id: '', at: 0 };
+    this.viewport = new Viewport(this.root, this.svg, this.world, {
+      onChange: force => {
+        this.paintMap();
+        this.schedule(force);
+      },
+      onClick: (target, e) => {
+        const id = target?.getAttribute('data-id');
+        const kind = target?.getAttribute('data-k');
+        if (!id || !kind) this.host.clear();
+        else if (kind === 'toggle') this.host.toggle(id);
+        else if (kind === 'group' && last.id === id && e.timeStamp - last.at < 400) {
+          last = { id: '', at: 0 };
+          this.host.toggle(id);
+        } else {
+          last = { id: kind === 'group' ? id : '', at: e.timeStamp };
+          this.host.pick(id, kind === 'group' ? 'group' : 'node');
+        }
+      },
+      onFit: () => { this.fit(); },
+    });
+    this.viewport.bindMinimap(this.map);
     new ResizeObserver(() => { this.schedule(); }).observe(this.root);
   }
 
@@ -132,7 +140,7 @@ export class Graph {
     this.ctx = ctx;
     this.look = look;
     this.chain = look.selected === null ? null : lineage(ctx.run.flow, look.selected);
-    this.boxes = scene.wires.map(w => bounds(w.points.map(p => ({ left: p.x, top: p.y, right: p.x, bottom: p.y }))));
+    this.boxes = scene.wires.map(w => mergeBounds(w.points.map(p => ({ left: p.x, top: p.y, right: p.x, bottom: p.y }))));
     this.colors.clear();
     const style = getComputedStyle(this.root);
     for (const name of ['done', 'running', 'failed', 'interrupted', 'ready', 'waiting', 'accent', 'line', 'fg']) {
@@ -162,7 +170,7 @@ export class Graph {
   fit(ids?: readonly string[]) {
     const parts = ids ? this.scene.frames.filter(f => ids.includes(f.group.id)) : this.scene.frames;
     if (!parts.length) return;
-    this.region(bounds(parts.map(f => ({ left: f.x, top: f.y, right: f.x + f.w, bottom: f.y + f.h }))));
+    this.viewport.fit(mergeBounds(parts.map(f => ({ left: f.x, top: f.y, right: f.x + f.w, bottom: f.y + f.h }))));
   }
 
   center(id: string) {
@@ -170,47 +178,15 @@ export class Graph {
     const placed = this.scene.nodes.find(n => n.node.id === id);
     const at = frame ?? placed;
     if (!at) return;
-    const { clientWidth: w, clientHeight: h } = this.root;
-    const k = Math.min(Math.max(this.view.k, 0.7), 1);
-    this.view = { k, x: w / 2 - (at.x + at.w / 2) * k, y: h / 2 - (at.y + at.h / 2) * k };
-    this.apply();
-    this.schedule(true);
+    this.viewport.center({ left: at.x, top: at.y, right: at.x + at.w, bottom: at.y + at.h });
   }
 
   zoom(factor: number) {
-    this.zoomAt(factor, this.root.clientWidth / 2, this.root.clientHeight / 2);
-  }
-
-  private region(box: Box) {
-    const { clientWidth: w, clientHeight: h } = this.root;
-    const pad = 48;
-    const k = Math.min(1, Math.max(minZoom, Math.min((w - 2 * pad) / Math.max(1, box.right - box.left), (h - 2 * pad) / Math.max(1, box.bottom - box.top))));
-    this.view = { k, x: (w - (box.right - box.left) * k) / 2 - box.left * k, y: (h - (box.bottom - box.top) * k) / 2 - box.top * k };
-    this.apply();
-    this.schedule(true);
-  }
-
-  private apply() {
-    const { x, y, k } = this.view;
-    this.world.setAttribute('transform', `translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${k.toFixed(4)})`);
-    this.paintMap();
-  }
-
-  private visible(): Box {
-    const { x, y, k } = this.view;
-    return { left: -x / k, top: -y / k, right: (this.root.clientWidth - x) / k, bottom: (this.root.clientHeight - y) / k };
-  }
-
-  private zoomAt(factor: number, cx: number, cy: number) {
-    const { x, y, k } = this.view;
-    const next = Math.min(maxZoom, Math.max(minZoom, k * factor));
-    this.view = { k: next, x: cx - (cx - x) / k * next, y: cy - (cy - y) / k * next };
-    this.apply();
-    this.schedule();
+    this.viewport.zoom(factor);
   }
 
   private schedule(force = false) {
-    const need = !this.drawn || this.drawn.grow !== growth(this.view.k) || this.leaving();
+    const need = !this.drawn || this.drawn.grow !== growth(this.viewport.view.k) || this.leaving();
     if (force) {
       cancelAnimationFrame(this.raf);
       clearTimeout(this.settle);
@@ -227,7 +203,7 @@ export class Graph {
 
   private leaving() {
     if (!this.drawn) return true;
-    const v = this.visible();
+    const v = this.viewport.visible();
     const mx = (v.right - v.left) * 0.2;
     const my = (v.bottom - v.top) * 0.2;
     return v.left < this.drawn.left + mx || v.right > this.drawn.right - mx || v.top < this.drawn.top + my || v.bottom > this.drawn.bottom - my;
@@ -235,11 +211,11 @@ export class Graph {
 
   private draw() {
     if (!this.ctx) return;
-    const v = this.visible();
+    const v = this.viewport.visible();
     const mx = (v.right - v.left) * 0.75;
     const my = (v.bottom - v.top) * 0.75;
     const area = { left: v.left - mx, top: v.top - my, right: v.right + mx, bottom: v.bottom + my };
-    const grow = growth(this.view.k);
+    const grow = growth(this.viewport.view.k);
     this.drawn = { ...area, grow };
     const hit = (x: number, y: number, w: number, h: number) =>
       x < area.right && x + w > area.left && y < area.bottom && y + h > area.top;
@@ -385,99 +361,12 @@ export class Graph {
       c.fillStyle = color(p.node.state);
       c.fillRect(ox + p.x * s, oy + p.y * s, Math.max(1, p.w * s), Math.max(1, p.h * s));
     }
-    const v = this.visible();
+    const v = this.viewport.visible();
     c.strokeStyle = color('accent');
     c.lineWidth = 1.5;
     c.strokeRect(ox + v.left * s, oy + v.top * s, (v.right - v.left) * s, (v.bottom - v.top) * s);
     this.map.dataset.scale = String(s);
     this.map.dataset.ox = String(ox);
     this.map.dataset.oy = String(oy);
-  }
-
-  private listen() {
-    let drag: { x: number; y: number; moved: boolean; target: Element | null } | null = null;
-    this.svg.addEventListener('pointerdown', e => {
-      if (e.button !== 0) return;
-      drag = { x: e.clientX, y: e.clientY, moved: false, target: (e.target as Element).closest('[data-id]') };
-      this.svg.setPointerCapture(e.pointerId);
-    });
-    this.svg.addEventListener('pointermove', e => {
-      if (!drag) return;
-      const dx = e.clientX - drag.x;
-      const dy = e.clientY - drag.y;
-      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-      drag.moved = true;
-      drag.x = e.clientX;
-      drag.y = e.clientY;
-      this.view.x += dx;
-      this.view.y += dy;
-      this.root.classList.add('panning');
-      this.apply();
-      this.schedule();
-    });
-    let last = { id: '', at: 0 };
-    const release = (e: PointerEvent, cancelled: boolean) => {
-      const was = drag;
-      drag = null;
-      this.root.classList.remove('panning');
-      if (this.svg.hasPointerCapture(e.pointerId)) this.svg.releasePointerCapture(e.pointerId);
-      if (!was || was.moved || cancelled) return;
-      const id = was.target?.getAttribute('data-id');
-      const kind = was.target?.getAttribute('data-k');
-      if (!id || !kind) this.host.clear();
-      else if (kind === 'toggle') this.host.toggle(id);
-      else if (kind === 'group' && last.id === id && e.timeStamp - last.at < 400) {
-        last = { id: '', at: 0 };
-        this.host.toggle(id);
-      } else {
-        last = { id: kind === 'group' ? id : '', at: e.timeStamp };
-        this.host.pick(id, kind === 'group' ? 'group' : 'node');
-      }
-    };
-    this.svg.addEventListener('pointerup', e => { release(e, false); });
-    this.svg.addEventListener('pointercancel', e => { release(e, true); });
-    this.svg.addEventListener('wheel', e => {
-      e.preventDefault();
-      const rect = this.root.getBoundingClientRect();
-      if (e.ctrlKey || e.metaKey) {
-        this.zoomAt(Math.exp(-e.deltaY * 0.012), e.clientX - rect.left, e.clientY - rect.top);
-      } else {
-        this.view.x -= e.deltaX;
-        this.view.y -= e.deltaY;
-        this.apply();
-        this.schedule();
-      }
-    }, { passive: false });
-    this.root.addEventListener('keydown', e => {
-      const step = 80;
-      const moves: Record<string, [number, number]> = { ArrowLeft: [step, 0], ArrowRight: [-step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] };
-      if (e.key in moves) {
-        this.view.x += moves[e.key][0];
-        this.view.y += moves[e.key][1];
-        this.apply();
-        this.schedule();
-      } else if (e.key === '+' || e.key === '=') this.zoom(1.25);
-      else if (e.key === '-') this.zoom(0.8);
-      else if (e.key === '0') this.fit();
-      else return;
-      e.preventDefault();
-    });
-    const jump = (e: PointerEvent) => {
-      const s = Number(this.map.dataset.scale);
-      if (!s) return;
-      const rect = this.map.getBoundingClientRect();
-      const wx = ((e.clientX - rect.left) * (this.map.width / rect.width) - Number(this.map.dataset.ox)) / s;
-      const wy = ((e.clientY - rect.top) * (this.map.height / rect.height) - Number(this.map.dataset.oy)) / s;
-      const { k } = this.view;
-      this.view = { k, x: this.root.clientWidth / 2 - wx * k, y: this.root.clientHeight / 2 - wy * k };
-      this.apply();
-      this.schedule();
-    };
-    this.map.addEventListener('pointerdown', e => {
-      e.stopPropagation();
-      this.map.setPointerCapture(e.pointerId);
-      jump(e);
-    });
-    this.map.addEventListener('pointermove', e => { if (this.map.hasPointerCapture(e.pointerId)) jump(e); });
   }
 }

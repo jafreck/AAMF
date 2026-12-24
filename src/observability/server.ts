@@ -110,6 +110,15 @@ export async function serve(file: string, port: number): Promise<Server> {
       for (const [key, value] of Object.entries(result.headers)) response.setHeader(key, value);
       return response.writeHead(result.status).end(result.body);
     }
+    if (path === '/api/lore') {
+      if (url.search) return response.writeHead(404).end();
+      try {
+        const lore = observations.lore();
+        return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ lore }));
+      } catch {
+        return response.writeHead(503).end('Lore database unavailable');
+      }
+    }
     if (url.search || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
     try {
       refresh();

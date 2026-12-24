@@ -1,3 +1,6 @@
+import { statSync } from 'node:fs';
+import type { SourceOverview } from '../contracts.ts';
+import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
 import { CursorError, openRunReader, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
 import { validAttemptSelection } from '../policy/observations.ts';
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
@@ -44,10 +47,16 @@ function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?
 export class RunObservations {
   private readonly reader: RunReader;
   private readonly evidenceReader: EvidenceReader;
+  private readonly loreReader: () => SourceOverview | null;
 
-  constructor(reader: RunReader, evidenceReader: EvidenceReader) {
+  constructor(reader: RunReader, evidenceReader: EvidenceReader, loreReader: () => SourceOverview | null = () => null) {
     this.reader = reader;
     this.evidenceReader = evidenceReader;
+    this.loreReader = loreReader;
+  }
+
+  lore(): SourceOverview | null {
+    return this.loreReader();
   }
 
   availability() {
@@ -138,10 +147,11 @@ export class RunObservations {
   }
 
   exportOffline() {
+    const lore = this.loreReader();
     return offline({
       start: () => this.reader.snapshot(queries => ({ marker: queries.marker, value: projectQueries(queries) })),
       marker: () => this.reader.marker(),
-    }, (snapshot, pages, shape) => offlinePage(snapshot.marker, pages, shape));
+    }, (snapshot, pages, shape) => offlinePage(snapshot.marker, pages, shape, lore));
   }
 
   exportHtml() {
@@ -161,6 +171,28 @@ export class RunObservations {
   }
 }
 
+function cachedLoreReader(file: string): () => SourceOverview | null {
+  const path = lorePathForRun(file);
+  let cached: { stamp: string; value: SourceOverview | null } | null = null;
+  return () => {
+    let stamp = 'absent';
+    try {
+      const info = statSync(path);
+      stamp = `${info.ino}:${info.size}:${info.mtimeMs}`;
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        cached = { stamp: 'absent', value: null };
+        return null;
+      }
+      throw error;
+    }
+    if (cached?.stamp === stamp) return cached.value;
+    const value = readLoreOverview(path);
+    cached = { stamp, value };
+    return value;
+  };
+}
+
 export function createObservations(file: string, evidence?: EvidenceReader) {
-  return new RunObservations(openRunReader(file), evidence ?? observationsEvidence(file));
+  return new RunObservations(openRunReader(file), evidence ?? observationsEvidence(file), cachedLoreReader(file));
 }

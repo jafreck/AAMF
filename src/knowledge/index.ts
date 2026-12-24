@@ -1,12 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildCodebaseSummary, createLore, getFileByPath, listResolvedEdges, listSymbols, listTypeRefs,
-  openReadOnly, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
+  buildCodebaseSummary, createLore, getFileByPath, getLoreMeta, listResolvedEdges, listSymbols, listTypeRefs,
+  openDb, openReadOnly, readRecordedIndexRoot, resolveScipExecutablePath, setLoreMeta, walkFiles,
+  type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
-import { path, type Plan, type PlanPatch, type Source, type SourceRetrieval } from '../contracts.ts';
+import { z } from 'zod';
+import { path, sourceOverview as sourceOverviewSchema, type Plan, type PlanPatch, type Source, type SourceOverview,
+  type SourceOverviewDeclaration, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
 import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../platform.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
@@ -28,6 +32,87 @@ const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).di
 const loreCli = join(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))), 'cli.js');
 const lorePackage = dirname(dirname(loreCli));
 const loreModules = dirname(dirname(lorePackage));
+
+const loreMetaKeys = {
+  entryPoints: 'aamf:entryPoints',
+  maxLinesPerModule: 'aamf:maxLinesPerModule',
+  lines: 'aamf:lines',
+} as const;
+
+export function lorePathForRun(runDbFile: string) {
+  return join(dirname(runDbFile), 'lore.db');
+}
+
+async function promoteLoreDatabase(
+  staging: string,
+  target: string,
+  meta: { entryPoints: readonly string[]; maxLinesPerModule: number; lines: Record<string, number> },
+) {
+  const writer = openDb(staging);
+  try {
+    setLoreMeta(writer, loreMetaKeys.entryPoints, JSON.stringify(meta.entryPoints));
+    setLoreMeta(writer, loreMetaKeys.maxLinesPerModule, String(meta.maxLinesPerModule));
+    setLoreMeta(writer, loreMetaKeys.lines, JSON.stringify(meta.lines));
+    writer.pragma('wal_checkpoint(TRUNCATE)');
+    writer.pragma('journal_mode = DELETE');
+  } finally {
+    writer.close();
+  }
+  await rename(staging, target);
+  await Promise.all([
+    rm(`${staging}-wal`, { force: true }),
+    rm(`${staging}-shm`, { force: true }),
+    rm(`${target}-wal`, { force: true }),
+    rm(`${target}-shm`, { force: true }),
+  ]);
+}
+
+const entryPointsSchema = z.array(z.string());
+const lineCountsSchema = z.record(z.string(), z.int().nonnegative());
+
+export function readLoreOverview(dbPath: string): SourceOverview | null {
+  if (!existsSync(dbPath)) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    const rootDir = readRecordedIndexRoot(db);
+    if (!rootDir) throw new Error(`Lore database missing recorded root_dir: ${dbPath}`);
+    const entryPointsRaw = getLoreMeta(db, loreMetaKeys.entryPoints);
+    const entryPoints = entryPointsRaw === undefined ? [] : entryPointsSchema.parse(JSON.parse(entryPointsRaw));
+    const linesRaw = getLoreMeta(db, loreMetaKeys.lines);
+    const storedLines = linesRaw === undefined ? null : lineCountsSchema.parse(JSON.parse(linesRaw));
+    const maxLinesRaw = getLoreMeta(db, loreMetaKeys.maxLinesPerModule);
+    const maxLines = maxLinesRaw !== undefined ? Number(maxLinesRaw) : undefined;
+    const summary = buildCodebaseSummary(db, maxLines && Number.isFinite(maxLines) && maxLines > 0
+      ? { maxLinesPerModule: maxLines } : undefined);
+    const files: Record<string, number> = {};
+    const declarations: Record<string, SourceOverviewDeclaration[]> = {};
+    const edges: Evidence['edges'] = [];
+    for (const fullPath of Object.keys(summary.fileMetrics).sort()) {
+      const row = getFileByPath(db, fullPath);
+      if (!row) continue;
+      const file = local(rootDir, fullPath);
+      const { symbols, calls, types } = references(db, rootDir, row);
+      files[file] = storedLines?.[file] ?? summary.fileMetrics[fullPath]?.lines ?? 0;
+      declarations[file] = symbols.filter(s => !s.parent_symbol_id).map(s => ({
+        id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine: s.start_line }),
+        name: s.name, kind: s.kind, signature: s.signature, startLine: s.start_line, endLine: s.end_line,
+      }));
+      for (const edge of [...calls, ...types]) {
+        if (edge.to !== file) edges.push({ from: file, ...edge });
+      }
+    }
+    return sourceOverviewSchema.parse({
+      files,
+      entryPoints,
+      declarations,
+      modules: summary.modules.map(module => ({ ...module, files: module.files.map(file => local(rootDir, file)) })),
+      cycles: summary.cyclicGroups,
+      ...dependencyOverview(edges),
+    });
+  } finally {
+    db.close();
+  }
+}
 
 export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
   if (released.has(source)) throw new Error('Source snapshot released');
@@ -249,10 +334,13 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
   const run = join(state, `source-${randomUUID()}`);
   const root = join(run, 'snapshot');
   const rootDir = join(run, 'project');
-  const dbPath = join(run, 'lore.db');
+  const staging = join(run, 'lore.db');
+  const dbPath = join(state, 'lore.db');
   const dirs = new Set([root]);
   let database: ReturnType<typeof openReadOnly> | undefined;
+  let active = true;
   async function release() {
+    active = false;
     database?.close();
     database = undefined;
     await makeWritableRecursive(run);
@@ -267,7 +355,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       { root: rootDir, snapshot: root }, selected.projectExclude,
       { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing });
     const lore = createLore({
-      dbPath,
+      dbPath: staging,
       workspace: { ...walker, rootDir, scipScope: { languages } },
       execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
       indexing: {
@@ -292,7 +380,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       selected.projectExclude, { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing }))) {
       throw new Error('SCIP project configuration changed during indexing');
     }
-    const db = openReadOnly(dbPath);
+    const db = openReadOnly(staging);
     database = db;
     const declarations: Evidence['declarations'] = new Map();
     const edges: Evidence['edges'] = [];
@@ -324,17 +412,26 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       profiles: profiles.map(profile => profile.name),
       index: config, project: inputs, structure: structure.digest('hex'),
     });
-    const overview = JSON.stringify({
-      files: Object.fromEntries(lines), assets, entryPoints, profiles, declarations: Object.fromEntries(declarations),
+    const lineCounts = Object.fromEntries(lines);
+    const graph = {
+      files: lineCounts,
+      entryPoints,
+      declarations: Object.fromEntries(declarations),
       modules: summary.modules.map(module => ({ ...module, files: module.files.map(file => local(rootDir, file)) })),
-      cycles: summary.cyclicGroups, ...dependencyOverview(edges),
-    });
+      cycles: summary.cyclicGroups,
+      ...dependencyOverview(edges),
+    };
+    sourceOverviewSchema.parse(graph);
+    const overview = JSON.stringify({ ...graph, assets, profiles });
+    database.close();
+    database = undefined;
+    await promoteLoreDatabase(staging, dbPath, { entryPoints, maxLinesPerModule: spec.pipeline.maxLinesPerTask, lines: lineCounts });
     for (const dir of dirs) await chmod(dir, 0o500);
     signal.throwIfAborted();
     const snapshot: Source = {
       root, files: Object.freeze(files), fingerprint: digest(manifest), overview,
       async context(requested, ranges) {
-        if (!database) throw new Error('Source snapshot released');
+        if (!active) throw new Error('Source snapshot released');
         return assignedSnippets(requested, ranges, lines, async file => {
           signal.throwIfAborted();
           return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
@@ -346,7 +443,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       retrieval: {
         command: process.execPath,
         args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', nullDevice()],
-        readable: [run, loreModules],
+        readable: [dbPath, loreModules],
       },
     });
     return Object.freeze(snapshot);
