@@ -80,7 +80,11 @@ function invocationReceipts({ agents, pipeline }: Spec, work: Assignment, accoun
   };
 }
 
-export function createDispatch(configuration: Spec): CheckedDispatch {
+export interface DispatchOptions {
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+export function createDispatch(configuration: Spec, options?: DispatchOptions): CheckedDispatch {
   const spec = immutable(structuredClone(configuration));
   const { agents } = spec;
   const { runtime, replayDir } = agents;
@@ -164,6 +168,7 @@ export function createDispatch(configuration: Spec): CheckedDispatch {
 
     const outcome = await executor.execute({
       signal: env.signal, rateLimitGate: gate, maxAttempts: 1 + agents.schemaRetries, maxInfraRetries: agents.transportRetries,
+      sleep: options?.sleep,
       fn: execute,
       isInfraFailure: cause => !!launch && cause instanceof TransportFailure,
       onInfraRetry() { retry = 'transport'; },

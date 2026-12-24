@@ -7,6 +7,12 @@ import { createDispatch } from '../../../src/agents/index.ts';
 import { materialize } from '../../../src/agents/roles.ts';
 import { ResponseCorrection, type Assignment } from '../../../src/contracts.ts';
 
+const immediate = async (_ms: number, signal?: AbortSignal) => {
+  signal?.throwIfAborted();
+};
+
+const createTestDispatch = (configuration = spec) => createDispatch(configuration, { sleep: immediate });
+
 function cli(runtime: 'copilot' | 'claude-code', body: string) {
   spec.agents.runtime = runtime;
   delete spec.agents.replayDir;
@@ -224,7 +230,7 @@ it('reserves a schema retry separately and never launches when the remaining bud
     console.log(JSON.stringify({result:'{}',usage:{input_tokens:12,output_tokens:1}}));
   `);
   accounting.start.mockReturnValueOnce('writer').mockImplementationOnce(() => { throw new Error('Token budget exhausted'); });
-  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('Token budget exhausted');
+  await expect(createTestDispatch()(work, env, accounting)).rejects.toThrow('Token budget exhausted');
   expect(accounting.start).toHaveBeenCalledTimes(2);
   expect(accounting.start.mock.calls[1][3]).toMatchObject({ retry: 'schema', parent: 'writer' });
   expect(accounting.finish.mock.calls).toEqual([['writer', expect.objectContaining({ input: 12, output: 1 }),
@@ -248,7 +254,7 @@ it('recovers malformed writer output read-only against the edited subject and fr
     }
   `);
   spec.agents.costOverrides = { reported: { input: 1, output: 2 } };
-  const dispatch = createDispatch(spec);
+  const dispatch = createTestDispatch();
   spec.agents.costOverrides.reported.input = 99;
   expect(await dispatch(work, env, accounting)).toMatchObject({ summary: 'recovered', outputFiles: ['lib/main.rs'] });
   expect(accounting.start).toHaveBeenCalledTimes(2);
@@ -277,7 +283,7 @@ it('corrects extra edit claims and missing audit citations without repeating edi
     console.log(JSON.stringify({type:'assistant.message',data:{content}}));
     console.log(JSON.stringify({type:'result',exitCode:0}));
   `);
-  const dispatch = createDispatch(spec);
+  const dispatch = createTestDispatch();
   await expect(dispatch(work, env, accounting)).resolves.toMatchObject({ outputFiles: ['lib'] });
   await expect(dispatch({ ...work, role: 'auditor', job: 'audit' }, env, accounting)).resolves.toMatchObject({
     citations: [{ id: 'roundtrip' }],
@@ -310,7 +316,7 @@ it.each([
       summary:'review',checkedFiles:data.scope,witnessed:data.obligations,
       citations:correction ? [{id:'roundtrip',path:'lib',reason:'checked'}] : []})}));
   `);
-  const review = createDispatch(spec)({ ...work, role: 'auditor', job: 'verdict' }, env, accounting);
+  const review = createTestDispatch()({ ...work, role: 'auditor', job: 'verdict' }, env, accounting);
   await expect(review).rejects.toBeInstanceOf(ResponseCorrection);
   await expect(review).rejects.toThrow('cannot reverse a reported failure');
   expect(accounting.start).toHaveBeenCalledTimes(2);
@@ -329,7 +335,7 @@ it('retries a transport interruption only on an unchanged checkout, not as a sem
   `);
   spec.agents.byRole = { implementer: { model: 'initial' } };
   spec.agents.retryEscalation = { onAttempt: 2, model: 'other' };
-  await createDispatch(spec)(work, env, accounting);
+  await createTestDispatch()(work, env, accounting);
   expect(accounting.start.mock.calls.map(call => call[1])).toEqual(['initial', 'initial']);
   expect(accounting.start.mock.calls[0][2]).toBe(accounting.start.mock.calls[1][2]);
   expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({ retry: 'transport' }));

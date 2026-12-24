@@ -9,6 +9,12 @@ import { materialize } from '../../../src/agents/roles.ts';
 import { TransportFailure } from '../../../src/agents/provider.ts';
 import { ResponseCorrection } from '../../../src/contracts.ts';
 
+const immediate = async (_ms: number, signal?: AbortSignal) => {
+  signal?.throwIfAborted();
+};
+
+const createTestDispatch = (configuration = spec) => createDispatch(configuration, { sleep: immediate });
+
 beforeEach(() => {
   spec.agents.runtime = 'copilot';
   delete spec.agents.replayDir;
@@ -82,7 +88,7 @@ it('preserves rejected task evidence and adds the current schema failure on corr
     const response = prompts.length === 1 ? { status: 'pass' } : { status: 'pass', summary: 'fixed', outputFiles: [] };
     return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
   });
-  await createDispatch(spec)({ ...work, previous }, env, accounting);
+  await createTestDispatch()({ ...work, previous }, env, accounting);
   const [initial, correction] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
   expect(initial.recoverySubject).toBeUndefined();
   expect(correction).toMatchObject({
@@ -99,7 +105,7 @@ it('returns the rejected response in the correction prompt', async () => {
   });
   let rejected: unknown;
   let calls = 0;
-  await createDispatch(spec)(work, {
+  await createTestDispatch()(work, {
     ...env,
     validateResponse: async value => {
       if (calls++ === 0) {
@@ -122,7 +128,7 @@ it('records qualified jobs, segment manifests and backend framing separately fro
     return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'fixed', outputFiles: [] }),
       usage: { input_tokens: 4, output_tokens: 1 } }) };
   });
-  await createDispatch(spec)({ ...work, job: 'serial', stage: 3 }, env, accounting);
+  await createTestDispatch()({ ...work, job: 'serial', stage: 3 }, env, accounting);
   const [initial, correction] = accounting.start.mock.calls.map(call => call[3]);
   expect(initial).toMatchObject({
     job: 'serial', jobId: 'implementer.serial', retry: 'initial', transportHash: expect.any(String),
@@ -171,7 +177,7 @@ it('gives agents read-only access to Lore snippet retrieval', async () => {
   const commands = scriptCommands(async () => ({
     stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
   }));
-  await createDispatch(spec)(work, { ...env, retrieval }, accounting);
+  await createTestDispatch()(work, { ...env, retrieval }, accounting);
   const [{ args = [], readableRoots = [] }] = commands.mock.calls.at(-1)!;
   expect(readableRoots).toContain(directory);
   expect(JSON.parse(args[args.indexOf('--mcp-config') + 1]!)).toEqual({
@@ -190,7 +196,7 @@ it('allows the Lore retrieval server in Copilot invocations', async () => {
       JSON.stringify({ type: 'result', exitCode: 0 }),
     ].join('\n'),
   }));
-  await createDispatch(spec)(work, { ...env, retrieval }, accounting);
+  await createTestDispatch()(work, { ...env, retrieval }, accounting);
   const [{ args = [] }] = commands.mock.calls[0];
   expect(args).toContain('--allow-tool=lore');
   expect(JSON.parse(args[args.indexOf('--additional-mcp-config') + 1]!)).toEqual({
@@ -206,7 +212,7 @@ it('reuses one prompt assembler across assignments and schema retries in a runti
     calls++;
     return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done', outputFiles: [] }) }) };
   });
-  const dispatch = createDispatch(spec);
+  const dispatch = createTestDispatch();
   try {
     await dispatch(work, env, accounting);
     await dispatch(work, env, accounting);
@@ -216,6 +222,24 @@ it('reuses one prompt assembler across assignments and schema retries in a runti
   } finally {
     assemble.mockRestore();
   }
+});
+
+it('uses the injected retry sleep and stops when aborted during backoff', async () => {
+  spec.agents.runtime = 'claude-code';
+  const delays: number[] = [];
+  const controller = new AbortController();
+  const commands = scriptCommands(async () => ({ stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass' }) }) }));
+  const dispatch = createDispatch(spec, {
+    sleep: async (ms, signal) => {
+      delays.push(ms);
+      controller.abort(new Error('cancelled during backoff'));
+      signal?.throwIfAborted();
+    },
+  });
+  await expect(dispatch(work, { ...env, signal: controller.signal }, accounting)).rejects.toThrow('cancelled during backoff');
+  expect(commands).toHaveBeenCalledTimes(1);
+  expect(delays).toHaveLength(1);
+  expect(delays[0]).toBeGreaterThan(0);
 });
 
 it('selects the DSH provider, profile, home and extra arguments from agent config', async () => {
