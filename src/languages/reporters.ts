@@ -33,7 +33,7 @@ const nodeTest = z.object({
   skip: z.union([z.boolean(), z.string()]).optional(), todo: z.union([z.boolean(), z.string()]).optional(),
   details: z.object({
     type: z.enum(['suite', 'test']),
-    error: z.object({ failureType: z.string(), cause: z.unknown().optional() }).optional(),
+    error: z.object({ failureType: z.string().optional(), cause: z.unknown().optional() }).optional(),
   }),
 });
 const nodeSummary = z.object({

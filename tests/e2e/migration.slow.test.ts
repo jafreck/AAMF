@@ -13,7 +13,8 @@ it.each([
   { title: 'repairs an independently reproduced fractional defect before export', inject: true },
 ])('$title', async ({ inject }) => {
   const dir = await mkdtemp(resolve('.port-'));
-  const cli = join(dir, 'fixture.mjs');
+  const script = join(dir, 'fixture.mjs');
+  const cli = process.platform === 'win32' ? join(dir, 'fixture.cmd') : script;
   const source = join(dir, 'source');
   const target = join(dir, 'target');
   const spec = schema.parse({
@@ -30,7 +31,7 @@ it.each([
   try {
     await mkdir(source);
     await writeFile(join(source, 'original.ts'), 'export function double(n: number) { return n * 2; }\n');
-    await writeFile(cli, `#!/usr/bin/env node
+    await writeFile(script, `#!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const prompt = process.argv[process.argv.indexOf('-p') + 1];
 const assignment = JSON.parse(prompt.split('Assignment JSON:\\n').at(-1));
@@ -109,6 +110,9 @@ switch (assignment.role) {
 }
 console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens:11,output_tokens:4,cache_read_input_tokens:7,cache_creation_input_tokens:1} }));
 `, { mode: 0o755 });
+    if (process.platform === 'win32') {
+      await writeFile(cli, `@echo off\r\n"${process.execPath}" "%~dp0fixture.mjs" %*\r\n`);
+    }
     const signal = AbortSignal.timeout(55000);
     await migrate(spec, 'run', 'plan', signal);
     await migrate(spec, 'resume', 'skeleton', signal);
