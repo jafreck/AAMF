@@ -35,11 +35,11 @@ export interface ParsedManifest {
 export interface ManifestAdapter {
   readonly id: string;
   readonly requiresLockfileForExternal?: boolean;
-  matches(file: string): boolean;
-  parse(text: string, file: string): ParsedManifest;
-  parseWithTool?(job: ToolJob, file: string): Promise<ParsedManifest>;
-  normalizeName?(name: string): string;
-  resolveLocked?(job: ToolJob, check: (dependency: string) => void, all: Map<string, ParsedManifest>): Promise<void>;
+  readonly matches: (file: string) => boolean;
+  readonly parse: (text: string, file: string) => ParsedManifest;
+  readonly parseWithTool?: (job: ToolJob, file: string) => Promise<ParsedManifest>;
+  readonly normalizeName?: (name: string) => string;
+  readonly resolveLocked?: (job: ToolJob, check: (dependency: string) => void, all: Map<string, ParsedManifest>) => Promise<void>;
 }
 
 export interface TestReportCounts {
@@ -68,9 +68,9 @@ export interface EnvironmentAdapter {
   readonly offlineEnv: Readonly<Record<string, string>>;
   readonly localBinDirs: readonly string[];
   readonly scopeGuardFiles: Readonly<Record<string, string>>;
-  unitEnv?(spec: Spec): Record<string, string>;
-  lockCommand?(command: string, paths: readonly string[]): string;
-  toolReadableRoots?(): readonly string[];
+  readonly unitEnv?: (spec: Spec) => Record<string, string>;
+  readonly lockCommand?: (command: string, paths: readonly string[]) => string;
+  readonly toolReadableRoots?: () => readonly string[];
 }
 
 export interface ModuleRequest {
@@ -82,8 +82,8 @@ export interface ToolchainAdapter {
   readonly helperTools?: Readonly<Record<string, readonly string[]>>;
   readonly interpreters?: readonly string[];
   readonly scriptExtensions?: readonly string[];
-  extractModules?(argv: readonly string[], tool: string, findTool: (name: string) => string | null): ModuleRequest[];
-  fingerprintModules?(requests: readonly ModuleRequest[], signal?: AbortSignal): Promise<string[]>;
+  readonly extractModules?: (argv: readonly string[], tool: string, findTool: (name: string) => string | null) => ModuleRequest[];
+  readonly fingerprintModules?: (requests: readonly ModuleRequest[], signal?: AbortSignal) => Promise<string[]>;
 }
 
 export interface IndexingAdapter {
