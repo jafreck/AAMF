@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 import { planDag } from '@cadre-dev/framework/flow';
 import { z } from 'zod';
 import { path } from '../contracts.ts';
@@ -66,7 +66,7 @@ export function graphProvider(job: Job, pack: Pack, commands: Pack['commands'], 
         local.add(file);
         for (const dep of manifest.dependencies) {
           if (!edges.some(edge => edge.name === dep.name && (dep.local
-            ? edge.manifestPath && dirname(edge.manifestPath) === join(dirname(file), dep.local)
+            ? edge.manifestPath && posix.dirname(edge.manifestPath) === posix.join(posix.dirname(file), dep.local)
             : !dependencies.has(dep.name) || edge.source))) {
             throw new Error(`Missing direct edge: ${file} -> ${dep.name}`);
           }

@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, join, normalize } from 'node:path';
+import { join, posix } from 'node:path';
 import type { Spec } from '../configuration.ts';
 import { path as relativePath } from '../contracts.ts';
 import { MissingLockfileError, type LanguagePack, type ManifestDeclaration, type ParsedManifest, type ToolJob } from './contract.ts';
@@ -30,8 +30,8 @@ export async function manifests(pack: LanguagePack, cwd: string, paths: readonly
 
 export function localDependency(decl: ManifestDeclaration, manifest: string, all: Map<string, ParsedManifest>) {
   if (!decl.local) return false;
-  const target = normalize(join(dirname(manifest), decl.local));
-  return !decl.local.startsWith('/') && [...all.keys()].some(file => dirname(file) === target);
+  const target = posix.normalize(posix.join(posix.dirname(manifest), decl.local));
+  return !decl.local.startsWith('/') && [...all.keys()].some(file => posix.dirname(file) === target);
 }
 
 export async function policy(
@@ -84,8 +84,7 @@ export async function policy(
       diagnostics += `; resolved dependencies waived by ${waiver.id}: ${waiver.reason} (${waiver.approvedBy})`;
     }
   }
-  const packages = [...all].filter(([file, manifest]) => dirname(file) === root && manifest.name);
+  const packages = [...all].filter(([file, manifest]) => posix.dirname(file) === root && manifest.name);
   if (packages.length > 1) throw new Error(`Ambiguous package selector in ${root}`);
   return { diagnostics, packageName: packages[0]?.[1].name, waiver: applied };
 }
-

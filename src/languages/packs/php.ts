@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { ManifestAdapter } from '../contract.ts';
-import { attributes, definePack, junitReporter, nonEmpty } from './shared.ts';
+import { attributes, definePack, envReference, junitReporter, nonEmpty } from './shared.ts';
 
 export const composerManifest: ManifestAdapter = {
   id: 'composer',
@@ -26,7 +26,7 @@ export const phpPack = definePack({
   environment: { cacheEnv: { COMPOSER_CACHE_DIR: 'composer' } },
   commands: {
     build: 'php -l src/Library.php',
-    test: 'phpunit --log-junit "$AAMF_TEST_REPORT_DIR/tests.xml"',
+    test: `phpunit --log-junit "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
   },
   scaffoldFiles: {

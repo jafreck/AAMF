@@ -102,8 +102,8 @@ function findings(path: string, source: string): Finding[] {
 }
 
 export function lintChanges(path: string, before: string, after: string): Finding[] {
-  const previous = findings(path, before);
-  return findings(path, after).filter(current => {
+  const previous = findings(path, before.replaceAll('\r\n', '\n'));
+  return findings(path, after.replaceAll('\r\n', '\n')).filter(current => {
     const index = previous.findIndex(old => old.message === current.message && old.text === current.text);
     if (index < 0) return true;
     previous.splice(index, 1);

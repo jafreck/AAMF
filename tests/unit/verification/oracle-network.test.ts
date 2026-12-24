@@ -3,6 +3,7 @@ import type { SandboxExecRequest } from '@cadre-dev/framework/runtime';
 import { expect, it } from 'vitest';
 import { scriptCommands } from '../../shared/sandbox.ts';
 import { fixture } from '../../shared/verification.ts';
+import { toPosixPath } from '../../../src/platform.ts';
 import { disposable } from '../../../src/verification/sandbox.ts';
 
 it('offers configured network channels only to oracle commands', async () => {
@@ -28,7 +29,7 @@ it('offers configured network channels only to oracle commands', async () => {
   }
   expect(seen).toHaveLength(2);
   expect(seen[0]?.unixSocketDir).toBe(seen[0]?.env?.AAMF_ORACLE_SOCKET_DIR);
-  expect(seen[0]?.unixSocketDir?.endsWith('/oracle-network/sockets')).toBe(true);
+  expect(toPosixPath(seen[0]?.unixSocketDir ?? '').endsWith('/oracle-network/sockets')).toBe(true);
   expect(seen[0]?.loopbackListeners).toEqual([{ name: 'worker-rpc', host: '127.0.0.1' }]);
   const socketDir = seen[0]?.unixSocketDir;
   expect(socketDir).toBeDefined();

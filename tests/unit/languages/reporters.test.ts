@@ -6,6 +6,7 @@ import { schema } from '../../../src/configuration.ts';
 import { resolveReporter, runTestsWithReporter, type ToolJob } from '../../../src/languages/index.ts';
 import type { Spec } from '../../../src/configuration.ts';
 import { GateFailure } from '../../../src/verification/findings.ts';
+import { preservesPosixMode } from '../../../src/platform.ts';
 
 function tests(
   job: ToolJob,
@@ -225,7 +226,7 @@ it.each([
     async run(command, _, options) {
       expect(command.split(flag)).toHaveLength(2);
       expect(command).toContain(output);
-      expect(command).toContain('$AAMF_TEST_REPORT_DIR');
+      expect(command).toContain(preservesPosixMode() ? '$AAMF_TEST_REPORT_DIR' : '%AAMF_TEST_REPORT_DIR%');
       reports.add(options!.reports!);
       await writeFile(join(options!.reports!, file), data);
       return { stdout: '', exitCode: 0 };

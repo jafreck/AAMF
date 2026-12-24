@@ -1,9 +1,10 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { dirname, join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 import { packIds } from '../behavior-corpus.ts';
+import { toPosixPath } from '../../src/platform.ts';
 
 const source = join(import.meta.dirname, '../../src');
 const { dependencies, devDependencies } = JSON.parse(readFileSync(join(source, '../package.json'), 'utf8')) as {
@@ -15,7 +16,7 @@ const packages = new Set([
   ...['flow', 'runtime', 'core', 'workspace', 'util/fs'].map(entry => `@cadre-dev/framework/${entry}`),
 ]);
 const bundled = (JSON.parse(readFileSync(join(source, '../tsconfig.json'), 'utf8')) as { exclude: string[] }).exclude
-  .map(dir => `${relative(source, join(source, '..', dir))}/`);
+  .map(dir => `${toPosixPath(relative(source, join(source, '..', dir)))}/`);
 const browser = new Set(['elkjs/lib/elk-api.js', 'elkjs/lib/elk-worker.min.js']);
 const languages = new Set(packIds);
 const ecosystemLeak = /(?:^|\b)(?:CARGO_NET_OFFLINE|CARGO_TARGET_DIR|npm_config_offline|npm_config_cache|GOPROXY|GOMODCACHE|PIP_NO_INDEX|PIP_CACHE_DIR|RUSTFLAGS|Cargo\.(?:toml|lock)|package-lock\.json|node_modules|pom\.xml|compile_commands\.json)(?:\b|$)/;
@@ -35,7 +36,7 @@ function violations(files: Record<string, string>): string[] {
       if (!node || !ts.isStringLiteralLike(node)) return report('unresolvable module expression');
       const name = node.text;
       const local = name.startsWith('.');
-      const target = local ? join(dirname(file), name) : name;
+      const target = local ? posix.join(posix.dirname(file), name) : name;
       if (local) {
         if (!Object.hasOwn(files, target)) return report(`outside production graph: ${name}`);
         if (!client && bundled.some(dir => target.startsWith(dir))) report(`server imports bundled client: ${name}`);
@@ -105,7 +106,9 @@ function violations(files: Record<string, string>): string[] {
 }
 
 it('keeps production self-contained, acyclic and within ownership boundaries, including type edges', () => {
-  const files = readdirSync(source, { recursive: true, encoding: 'utf8' }).filter(file => file.endsWith('.ts'));
+  const files = readdirSync(source, { recursive: true, encoding: 'utf8' })
+    .filter(file => file.endsWith('.ts'))
+    .map(toPosixPath);
   expect(files).toEqual(expect.arrayContaining(['index.ts', 'migration/operations.ts', 'migration/policy.ts']));
   expect(violations(Object.fromEntries(files.map(file => [file, readFileSync(join(source, file), 'utf8')])))).toEqual([]);
 });

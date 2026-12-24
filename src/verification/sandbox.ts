@@ -1,10 +1,11 @@
 import { constants } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Attribution, Environment, Verification } from '../contracts.ts';
 import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
+import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import { commandOutput, GateFailure } from './findings.ts';
 import { files, snapshot } from './tree.ts';
@@ -42,20 +43,13 @@ async function clone(src: string, dest: string, exclude: readonly string[], sign
   }
 }
 
-async function makeWritable(directory: string) {
-  await chmod(directory, 0o700).catch(() => undefined);
-  for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
-    if (entry.isDirectory()) await makeWritable(join(directory, entry.name));
-  }
-}
-
 async function removeTree(root: string) {
   try {
     await rm(root, { recursive: true, force: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'EACCES' && code !== 'EPERM') throw error;
-    await makeWritable(root);
+    await makeWritableRecursive(root);
     await rm(root, { recursive: true, force: true });
   }
 }
@@ -139,8 +133,11 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
             AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...cacheEnvironment(pack, scratch),
-            PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), process.env.PATH].join(':'),
-            ...(!sandbox.confined && { TMPDIR: scratch }),
+            PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
+            ...(!sandbox.confined && {
+              TMPDIR: scratch,
+              ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }),
+            }),
             ...(offline && pack.environment.offlineEnv),
             ...vars,
           },

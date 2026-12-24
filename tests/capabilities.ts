@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { role, type Role } from '../src/contracts.ts';
 import { builtins, capabilities, reporterIds } from '../src/languages/index.ts';
@@ -142,7 +142,7 @@ const results = z.object({
 export function qualify(report: unknown) {
   const run = results.parse(report);
   const receipts = run.testResults.flatMap(suite => suite.assertionResults.map(test => ({
-    name: `${relative(resolve('tests'), suite.name).replace(/\.test\.ts$/, '')}:${test.fullName}`, status: test.status,
+    name: `${relative(resolve('tests'), suite.name).split(sep).join('/').replace(/\.test\.ts$/, '')}:${test.fullName}`, status: test.status,
   })));
   function proof(selector: string) {
     const hits = receipts.filter(test => test.name === selector || test.name.startsWith(`${selector} `)

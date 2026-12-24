@@ -11,9 +11,16 @@ function cli(runtime: 'copilot' | 'claude-code', body: string) {
   spec.agents.runtime = runtime;
   delete spec.agents.replayDir;
   mkdirSync(join(root, 'bin'), { recursive: true });
-  spec.agents.cliCommand = join(root, 'bin', 'provider.mjs');
+  const script = join(root, 'bin', 'provider.mjs');
+  writeFileSync(script, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+  if (process.platform === 'win32') {
+    const wrapper = join(root, 'bin', 'provider.cmd');
+    writeFileSync(wrapper, `@echo off\r\n"${process.execPath}" "%~dp0provider.mjs" %*\r\n`);
+    spec.agents.cliCommand = wrapper;
+  } else {
+    spec.agents.cliCommand = script;
+  }
   spec.pipeline.confinement.enabled = false;
-  writeFileSync(spec.agents.cliCommand, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
   vi.stubEnv('TMPDIR', root);
 }
 
@@ -27,7 +34,7 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
   cli(runtime, `
     import { createHash } from 'node:crypto';
     import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-    import { join } from 'node:path';
+    import { join, sep } from 'node:path';
     const args = process.argv.slice(2);
     const claude = args.includes('-p');
     const text = (claude ? args[args.indexOf('-p') + 1] : readFileSync(0, 'utf8')).split('Assignment JSON:\\n').at(-1);
@@ -38,11 +45,12 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
     const bytes = readFileSync(file);
     const directories = args.flatMap((arg, i) => arg === '--add-dir' ? [args[i + 1]] : []);
     if (directories.length !== 2 || directories[0] !== process.env.AAMF_SOURCE_PATH || directories[1] !== dir
-      || dir.startsWith(process.cwd() + '/') || readdirSync(dir).length !== 2 || (statSync(file).mode & 0o222)
-      || (statSync(dir).mode & 0o222) || locator.bytes !== bytes.length || locator.sha256 !== digest(bytes)) process.exit(2);
+      || dir.startsWith(process.cwd() + sep) || readdirSync(dir).length !== 2
+      || (process.platform !== 'win32' && ((statSync(file).mode & 0o222) || (statSync(dir).mode & 0o222)))
+      || locator.bytes !== bytes.length || locator.sha256 !== digest(bytes)) process.exit(2);
     const lines = readFileSync(join(dir, locator.lineView.name), 'utf8');
     if (digest(lines) !== locator.lineView.sha256 || lines.split('\\n').map(line => JSON.parse(line)).join('') !== bytes.toString()) process.exit(6);
-    if (process.platform === 'darwin') {
+    if (process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32') {
       try { readFileSync(join(dir, '..', 'private')); process.exit(3); } catch {}
       try { writeFileSync(file, 'tamper'); process.exit(4); } catch {}
     }
@@ -56,7 +64,7 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
       console.log(JSON.stringify({type:'result',exitCode:0}));
     }
   `);
-  spec.pipeline.confinement.enabled = process.platform === 'darwin';
+  spec.pipeline.confinement.enabled = process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32';
   const dispatch = createDispatch(spec);
   const first = await dispatch(assignment, env, accounting);
   const second = await dispatch(assignment, env, accounting);
@@ -377,7 +385,7 @@ it('cancels a running provider, drains its child process and settles exactly onc
     expect.objectContaining({ coverage: 'unknown' }), 'Agent invocation cancelled']]);
 });
 
-it.runIf(process.platform === 'darwin')('confines live CLI writes to the checkout, or nowhere for audits', async () => {
+it.runIf(process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32')('confines live CLI writes to the checkout, or nowhere for audits', async () => {
   writeFileSync(join(env.sourceRoot, 'value'), 'original');
   cli('claude-code', `
     import { readFileSync, writeFileSync } from 'node:fs';

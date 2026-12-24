@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'smol-toml';
 import { z } from 'zod';
+import { samePath } from '../../../platform.ts';
 import { MissingLockfileError, type ManifestAdapter, type ManifestDeclaration, type ParsedManifest, type ToolJob } from '../../contract.ts';
 import { attributes, nonEmpty } from '../shared.ts';
 
@@ -15,13 +16,13 @@ async function resolveCargoLocked(job: ToolJob, check: (dep: string) => void, al
     name: nonEmpty, version: nonEmpty, source: nonEmpty.nullable(), manifest_path: nonEmpty,
   })).nonempty().parse(JSON.parse(stdout).packages);
   for (const [file, manifest] of all) {
-    if (manifest.name && !metadata.some(pkg => !pkg.source && pkg.name === manifest.name && pkg.manifest_path === join(job.cwd, file))) {
+    if (manifest.name && !metadata.some(pkg => !pkg.source && pkg.name === manifest.name && samePath(pkg.manifest_path, join(job.cwd, file)))) {
       throw new Error(`Unresolved Cargo package manifest: ${file}`);
     }
   }
   for (const pkg of metadata) {
     if (pkg.source) check(pkg.name);
-    else if (!job.paths.some(file => join(job.cwd, file) === pkg.manifest_path)) {
+    else if (!job.paths.some(file => samePath(join(job.cwd, file), pkg.manifest_path))) {
       throw new Error(`Untracked package manifest: ${pkg.manifest_path}`);
     }
     if (!locked.some(item => item.name === pkg.name && item.version === pkg.version && item.source === (pkg.source ?? undefined))) {

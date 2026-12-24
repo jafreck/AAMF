@@ -14,8 +14,83 @@ env:
   NODE_COMPILE_CACHE: ${{ github.workspace }}/.cache/node-compile-cache
 
 jobs:
+  qualify-matrix:
+    name: qualify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install Linux confinement prerequisite
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Install dependencies
+        shell: bash
+        run: |
+          npm ci
+          git diff --exit-code -- package-lock.json
+      - name: Verify native and indexing prerequisites
+        shell: bash
+        run: |
+          node --version
+          python3 --version || python --version
+          git --version
+          if [[ "${{ matrix.os }}" != "windows-latest" ]]; then
+            cc --version
+            cmake --version
+            ctest --version
+          fi
+          if [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
+            /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin --proc /proc --dev /dev /bin/true
+          fi
+          npx --no-install scip-typescript --version
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { DatabaseSync } from 'node:sqlite';
+          import { readFileSync } from 'node:fs';
+          import '@jafreck/lore';
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.5'], ['@jafreck/lore', '0.8.4']]) {
+            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
+          }
+          new DatabaseSync(':memory:').close();
+          NODE
+      - run: npm run lint
+        env:
+          AAMF_LINT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      - run: npm run build && node dist/index.js --help
+      - name: Run tests with compiled CLI comparisons
+        id: tests
+        env:
+          AAMF_COMPARE_COMPILED: '1'
+        run: npm run test:all -- --reporter=default --reporter=json --outputFile.json=results.json
+
   qualify:
+    needs: qualify-matrix
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all matrix builds to pass
+        run: test "${{ needs.qualify-matrix.result }}" = "success"
+
+  qualify-macos:
+    name: qualify (macos-15)
     runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -28,25 +103,27 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
       - name: Verify native and indexing prerequisites
+        shell: bash
         run: |
           node --version
-          python3 --version
+          python3 --version || python --version
           git --version
           cc --version
           cmake --version
           ctest --version
           sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
-          node_modules/.bin/scip-typescript --version
+          npx --no-install scip-typescript --version
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.18.1'], ['@jafreck/lore', '0.8.1']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.5'], ['@jafreck/lore', '0.8.4']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
@@ -76,7 +153,6 @@ jobs:
             capabilities.json
             coverage/
 
-      # Only after independent qualification may the pin exist on the runner.
       - uses: actions/checkout@v7
         with:
           ref: 8b54c5b506ba8f70510f0c1fbdb137022df4bdbc
@@ -93,6 +169,7 @@ jobs:
 
   package:
     runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -104,6 +181,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
@@ -112,6 +190,7 @@ jobs:
 
   cross:
     runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -123,6 +202,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json

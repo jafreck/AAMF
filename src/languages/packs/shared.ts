@@ -4,6 +4,7 @@ import { SaxesParser } from 'saxes';
 import { z } from 'zod';
 import type { Spec } from '../../configuration.ts';
 import type { Attribution, TestIdentity } from '../../contracts.ts';
+import { preservesPosixMode, toPosixPath } from '../../platform.ts';
 import { files } from '../../verification/tree.ts';
 import type {
   EnvironmentAdapter,
@@ -21,6 +22,13 @@ import { assertReport, duplicateTest, InvalidReport, NonAssertionFailure, passin
 export const count = z.int().nonnegative();
 export const nonEmpty = z.string().min(1);
 export const attributes = z.record(z.string(), z.unknown());
+
+export const envReference = (name: string) => (preservesPosixMode() ? `$${name}` : `%${name}%`);
+export const quoteShellArg = (value: string) => (
+  preservesPosixMode()
+    ? `'${value.replaceAll("'", "'\\''")}'`
+    : `"${value.replaceAll('"', '""')}"`
+);
 
 export const zeroCounts = () => ({ total: 0, passed: 0, skipped: 0, failed: 0 });
 
@@ -103,7 +111,7 @@ export function attributeFromReport(
 }
 
 export function locatePath(job: ToolJob, file: string): string | undefined {
-  const direct = relative(job.cwd, resolve(job.cwd, file));
+  const direct = toPosixPath(relative(job.cwd, resolve(job.cwd, file)));
   if (job.paths.includes(direct)) return direct;
   const matches = job.paths.filter(candidate => direct.endsWith(`/${candidate}`) || candidate.endsWith(`/${direct}`));
   const longest = Math.max(0, ...matches.map(candidate => candidate.length));
@@ -277,7 +285,7 @@ export const junitReporter: TestReporter = {
   prepareCommand(command) {
     if (/[;&|`$<>\n]/.test(command)) return command;
     const prefix = command.trim().replace(/^npx\s+/, '');
-    if (/^ctest\b/.test(prefix)) return `${command} --output-junit "$AAMF_TEST_REPORT_DIR/tests.xml"`;
+    if (/^ctest\b/.test(prefix)) return `${command} --output-junit "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`;
     return command;
   },
   async priorPaths(job, command) {

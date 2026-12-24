@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import type { SourceCheckFinding, SourceCheckRequest, SourceChecks, SourceRule } from '../../contract.ts';
-import { locatePath } from '../shared.ts';
+import { locatePath, quoteShellArg } from '../shared.ts';
 
 const forbiddenModules = [
   'child_process',
@@ -100,8 +100,8 @@ export const javascriptSourceChecks: SourceChecks = {
     try {
       const configPath = join(configDir, 'config.json');
       await writeFile(configPath, JSON.stringify(buildConfig(request)));
-      const quoted = request.paths.map(file => `'${file.replaceAll("'", "'\\''")}'`).join(' ');
-      const command = `oxlint --no-ignore=vcs -c '${configPath.replaceAll("'", "'\\''")}' --format json ${quoted}`;
+      const quoted = request.paths.map(quoteShellArg).join(' ');
+      const command = `oxlint --no-ignore=vcs -c ${quoteShellArg(configPath)} --format json ${quoted}`;
       const { stdout, stderr, exitCode } = await job.run(command, undefined, {
         alternateExit: 1,
         readOnly: true,

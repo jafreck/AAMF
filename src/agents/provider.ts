@@ -1,6 +1,6 @@
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { AgentLauncher, createCopilotProgressTracker, SandboxService, type AgentInvocationOptions,
   type AgentResult, type RateLimitGate } from '@cadre-dev/framework/runtime';
 import type { DispatchEnvironment } from '../contracts.ts';
@@ -49,6 +49,22 @@ async function writableRoots(cwd: string, work: Request['work']) {
     .filter((root, index, sorted) => !sorted.slice(0, index).some(parent => root.startsWith(`${parent}${sep}`)));
 }
 
+const verifiedConfinement = new Map<string, Promise<void>>();
+
+function ensureConfinement(sandbox: SandboxService, enabled: boolean, stateDir: string) {
+  if (!enabled) return Promise.resolve();
+  const key = resolve(stateDir);
+  let check = verifiedConfinement.get(key);
+  if (!check) {
+    check = sandbox.verifyConfinement().then(() => undefined, error => {
+      verifiedConfinement.delete(key);
+      throw error;
+    });
+    verifiedConfinement.set(key, check);
+  }
+  return check;
+}
+
 export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
   const { agents, pipeline } = spec;
   const { runtime, cliCommand, timeoutMs, inactivityTimeoutMs, progressTimeoutMs, deepseek } = agents;
@@ -72,7 +88,6 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
     },
     environment: { extraPath: [] },
   }, logger, { rateLimitGate, agentLogDir: join(pipeline.stateDir, '.aamf-agent-logs') });
-  let health: ReturnType<SandboxService['verifyConfinement']> | undefined;
   let patch: Promise<void> | undefined;
 
   return async (input: Request, env: DispatchEnvironment, onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>, inputRoot?: string) => {
@@ -92,7 +107,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
         deniedWriteRoots: [spec.target.outputPath],
       },
     });
-    await (health ??= sandbox.verifyConfinement());
+    await ensureConfinement(sandbox, pipeline.confinement.enabled, pipeline.stateDir);
     if (dshPatch) await (patch ??= (async () => {
       await mkdir(dirname(dshPatch), { recursive: true });
       await writeFile(dshPatch, JSON.stringify(deepseekPatch(deepseek.auth)), { encoding: 'utf8', mode: 0o600 });

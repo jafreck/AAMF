@@ -35,7 +35,7 @@ export default defineConfig({
           pool: 'forks',
           isolate: true,
           include: ['tests/system/**/*.test.ts'],
-          testTimeout: 15_000,
+          testTimeout: process.platform === 'win32' ? 60_000 : 15_000,
         },
       },
       {

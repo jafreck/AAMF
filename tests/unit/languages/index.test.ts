@@ -1,6 +1,6 @@
 import '../../shared/memory-workspace-fs.ts';
 import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { proposal } from '../../../src/contracts.ts';
 import { schema } from '../../../src/configuration.ts';
@@ -61,7 +61,7 @@ it.each(ids)('scaffolds and validates %s', async id => {
   await writeFile(join(cwd, product), first[0] + '\n');
   await scaffold(spec, plan, cwd, signal);
   expect((await bytes())[0]).toBe(first[0] + '\n');
-  for (const value of Object.values(cacheEnvironment(pack, cwd))) expect(value.startsWith(`${cwd}/`)).toBe(true);
+  for (const value of Object.values(cacheEnvironment(pack, cwd))) expect(value.startsWith(`${cwd}${sep}`)).toBe(true);
   expect(isTestPath(spec, `test/example${pack.extensions[0]}`)).toBe(true);
   expect(isTestPath(spec, `product/contest${pack.extensions[0]}`)).toBe(false);
 });

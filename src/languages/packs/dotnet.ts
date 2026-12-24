@@ -1,5 +1,5 @@
 import type { ManifestAdapter, TestReporter } from '../contract.ts';
-import { definePack, parseProjectXml, xmlSuiteTotals } from './shared.ts';
+import { definePack, envReference, parseProjectXml, xmlSuiteTotals } from './shared.ts';
 
 export const dotnetManifest: ManifestAdapter = {
   id: 'dotnet',
@@ -14,7 +14,7 @@ export const dotnetReporter: TestReporter = {
     const prefix = command.trim();
     if (!/^dotnet test\b/.test(prefix)) return command;
     const logger = /(?:--logger|-l)\b/.test(command) ? '' : ' --logger trx';
-    const directory = command.includes('--results-directory') ? '' : ' --results-directory "$AAMF_TEST_REPORT_DIR"';
+    const directory = command.includes('--results-directory') ? '' : ` --results-directory "${envReference('AAMF_TEST_REPORT_DIR')}"`;
     return command + logger + directory;
   },
   async parse(job, _stdout, _stderr, reportsDir) {

@@ -1,5 +1,5 @@
 import { SandboxService } from '@cadre-dev/framework/runtime';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -57,7 +57,13 @@ export async function installedPythonModules(requests: readonly ModuleRequest[],
     for (const { command, module } of requests) {
       signal?.throwIfAborted();
       const prefix = dirname(dirname(command));
-      const readable = existsSync(join(prefix, 'pyvenv.cfg')) ? prefix : dirname(command);
+      const pyvenvCfg = join(prefix, 'pyvenv.cfg');
+      const isVenv = existsSync(pyvenvCfg);
+      const readableRoots = [isVenv ? prefix : dirname(command)];
+      if (isVenv) {
+        const home = /^home\s*=\s*(.+)$/m.exec(readFileSync(pyvenvCfg, 'utf8'))?.[1]?.trim();
+        if (home) readableRoots.push(home);
+      }
       const result = await sandbox.exec({
         command,
         args: ['-B', '-c', probe, module],
@@ -65,7 +71,7 @@ export async function installedPythonModules(requests: readonly ModuleRequest[],
         signal,
         profile: 'offline-verify',
         timeoutMs: 30_000,
-        readableRoots: [readable],
+        readableRoots,
         writableRoots: [],
       });
       signal?.throwIfAborted();

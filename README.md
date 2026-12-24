@@ -71,7 +71,7 @@ For development, see [test commands and coverage](docs/configuration.md#tests-an
 
 - **Node.js 26+** and npm.
 - **Git 2.36+** and a local filesystem that supports SQLite WAL, file locking, and Git worktrees.
-- Working OS confinement: `/usr/bin/sandbox-exec` on macOS or `/usr/bin/bwrap` (bubblewrap with usable namespaces) on Linux. AAMF requires confinement; do not disable it to bypass a failed probe.
+- Working OS confinement: `/usr/bin/sandbox-exec` on macOS, `/usr/bin/bwrap` (bubblewrap with usable namespaces) on Linux, or Windows AppContainer + Job Object via `.NET Framework csc.exe` on Windows (native `cmd.exe` shell). AAMF requires confinement; do not disable it to bypass a failed probe.
 - A **SCIP indexer** for the source language and the target's compiler, build tools, and test runner. Lore bundles the TypeScript/JavaScript and Python indexers.
 - One provider CLI: **Copilot CLI** (`copilot`, the default) or **Claude Code CLI** (`claude`, configured with `agents.runtime: "claude-code"`). For deterministic offline runs, use `agents.runtime: "replay"` with fixtures instead.
 - Keep the source, target, and state in separate directories on one host. Use a new state directory for each run. When reusing a target, use a non-shallow Git repository with its starting content committed; AAMF starts from `HEAD`, not local edits.

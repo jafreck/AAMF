@@ -1,4 +1,4 @@
-import { definePack } from '../shared.ts';
+import { definePack, envReference } from '../shared.ts';
 import { goManifest } from './manifest.ts';
 import { goReporter } from './reporter.ts';
 
@@ -23,8 +23,8 @@ export const goPack = definePack({
     test: 'go test -json ./...',
     testRunner: 'go',
     lint: 'go vet ./...',
-    unitBuild: 'go build "./$AAMF_UNIT_PATH/..."',
-    unitTest: 'go test -json "./$AAMF_UNIT_PATH/..."',
+    unitBuild: `go build "./${envReference('AAMF_UNIT_PATH')}/..."`,
+    unitTest: `go test -json "./${envReference('AAMF_UNIT_PATH')}/..."`,
   },
   scaffoldFiles: {
     'go.mod': 'module example.org/{project}\n\ngo 1.27\n',

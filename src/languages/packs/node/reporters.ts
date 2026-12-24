@@ -1,10 +1,12 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { preservesPosixMode, toPosixPath } from '../../../platform.ts';
 import { files } from '../../../verification/tree.ts';
 import type { TestReportCounts, TestReporter, ToolJob } from '../../contract.ts';
 import { assertReport, NonAssertionFailure } from '../../reporters.ts';
-import { attributeFromReport, count, nonEmpty } from '../shared.ts';
+import { attributeFromReport, count, envReference, nonEmpty } from '../shared.ts';
 
 const nodeReporterSource = `export default async function* report(events) {
   for await (const { type, data } of events) {
@@ -22,7 +24,7 @@ const nodeTest = z.object({
   todo: z.union([z.boolean(), z.string()]).optional(),
   details: z.object({
     type: z.enum(['suite', 'test']),
-    error: z.object({ failureType: z.string(), cause: z.unknown().optional() }).optional(),
+    error: z.object({ failureType: z.string().optional(), cause: z.unknown().optional() }).optional(),
   }),
 });
 const nodeSummary = z.object({
@@ -37,7 +39,8 @@ const nodeEvent = z.discriminatedUnion('type', [
 const assertionError = z.object({ failureType: z.literal('testCodeFailure'), cause: z.object({ code: z.literal('ERR_ASSERTION') }) });
 
 function nodePass({ line, column, name, file, skip, todo }: z.infer<typeof nodeTest>) {
-  if (line === 1 && column === 1 && (file === name || file.endsWith(`/${name}`))) return 'loaded';
+  const normalized = toPosixPath(file);
+  if (line === 1 && column === 1 && (normalized === name || normalized.endsWith(`/${name}`))) return 'loaded';
   if (skip) return 'skipped';
   return todo ? 'todo' : 'passed';
 }
@@ -60,7 +63,7 @@ function parseNodeReport(output: string, job: ToolJob): TestReportCounts {
   assertReport(!groups.has('summary'));
   const identities = (outcome: 'passed' | 'failed' | 'skipped' | 'todo') => (groups.get(outcome) ?? []).map(({ data }) => {
     assertReport('name' in data);
-    return { path: relative(job.cwd, data.file), name: data.name };
+    return { path: toPosixPath(relative(job.cwd, data.file)), name: data.name };
   });
   const failedTests = identities('failed');
   const passedTests = identities('passed');
@@ -112,13 +115,14 @@ export const nodeReporter: TestReporter = {
   async setup(reportsDir) {
     const reporterPath = `${reportsDir}.mjs`;
     await writeFile(reporterPath, nodeReporterSource);
-    return { AAMF_NODE_REPORTER: reporterPath };
+    return { AAMF_NODE_REPORTER: preservesPosixMode() ? reporterPath : pathToFileURL(reporterPath).href };
   },
   prepareCommand(command) {
     if (/[;&|`$<>\n]/.test(command)) return command;
     const prefix = command.trim().replace(/^npx\s+/, '');
     if (/^node\s+.*--test\b/.test(prefix) && !command.includes('--test-reporter')) {
-      return command.replace(/--test(?=\s|$)/, '--test --test-reporter="$AAMF_NODE_REPORTER"');
+      const isolation = preservesPosixMode() || command.includes('--test-isolation') ? '' : ' --test-isolation=none';
+      return command.replace(/--test(?=\s|$)/, `--test${isolation} --test-reporter="${envReference('AAMF_NODE_REPORTER')}"`);
     }
     return command;
   },
@@ -143,7 +147,7 @@ function createJestLikeReporter(id: 'vitest' | 'jest'): TestReporter {
       if (/[;&|`$<>\n]/.test(command)) return command;
       const prefix = command.trim().replace(/^npx\s+/, '');
       if (!pattern.test(prefix)) return command;
-      const output = command.includes('--outputFile') ? '' : ' --outputFile="$AAMF_TEST_REPORT_DIR/tests.json"';
+      const output = command.includes('--outputFile') ? '' : ` --outputFile="${envReference('AAMF_TEST_REPORT_DIR')}/tests.json"`;
       return command + (command.includes(flag) ? '' : ` ${flag}`) + output;
     },
     async parse(_job, stdout, _stderr, reportsDir) {

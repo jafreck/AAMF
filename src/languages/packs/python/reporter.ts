@@ -1,5 +1,5 @@
 import type { TestReporter } from '../../contract.ts';
-import { xmlSuiteTotals } from '../shared.ts';
+import { envReference, xmlSuiteTotals } from '../shared.ts';
 
 export const pytestReporter: TestReporter = {
   id: 'pytest',
@@ -7,8 +7,8 @@ export const pytestReporter: TestReporter = {
   prepareCommand(command) {
     if (/[;&|`$<>\n]/.test(command)) return command;
     const prefix = command.trim();
-    if (/^(?:python3? -m )?pytest\b/.test(prefix) && !/--junit-?xml\b/.test(command)) {
-      return `${command} --junitxml="$AAMF_TEST_REPORT_DIR/tests.xml"`;
+    if (/^(?:(?:python3?|py -3) -m )?pytest\b/.test(prefix) && !/--junit-?xml\b/.test(command)) {
+      return `${command} --junitxml="${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`;
     }
     return command;
   },

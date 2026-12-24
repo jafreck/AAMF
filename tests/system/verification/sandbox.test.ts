@@ -3,6 +3,9 @@ import { chmod, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SandboxService } from '@cadre-dev/framework/runtime';
 import { expect, it, vi } from 'vitest';
+import { preservesPosixMode } from '../../../src/platform.ts';
+
+const node = (code: string) => `node -e "${code}"`;
 
 it('clones candidates without Git metadata or nested run state and preserves modes', async () => {
   const { spec, env, put, verify } = await fixture();
@@ -12,19 +15,28 @@ it('clones candidates without Git metadata or nested run state and preserves mod
   await chmod(join(env.cwd, 'nested/bin/run'), 0o755);
   spec.pipeline.stateDir = join(env.cwd, 'nested/state');
   await put('nested/state/leak', 'private');
-  spec.target.commands.build = 'test ! -e .git && test ! -e nested/state && test -f nested/keep.js && test -x nested/bin/run';
+  const checkMode = preservesPosixMode() ? 'if((fs.statSync(\'nested/bin/run\').mode&0o111)===0)process.exit(1);' : '';
+  spec.target.commands.build = node(
+    `const fs=require('fs');if(fs.existsSync('.git')||fs.existsSync('nested/state')||!fs.statSync('nested/keep.js').isFile())process.exit(1);${checkMode}`,
+  );
   expect((await verify('scaffold')).at(-1)).toMatchObject({ name: 'scaffold-build', passed: true });
   expect(await readdir(join(env.cwd, 'nested/state/verification'))).toEqual([]);
 });
 
 it('rejects edits, timeouts, and cancellation and leaves the candidate intact', async () => {
   const { spec, env, verify, controller } = await fixture();
-  for (const command of ['echo overwritten > src/index.js', 'touch src/injected.js', 'chmod +x src/index.js', 'rm src/index.js']) {
+  const commands = [
+    node("require('fs').writeFileSync('src/index.js','overwritten');"),
+    node("require('fs').writeFileSync('src/injected.js','');"),
+    ...(preservesPosixMode() ? [node("require('fs').chmodSync('src/index.js',0o755);")] : []),
+    node("require('fs').unlinkSync('src/index.js');"),
+  ];
+  for (const command of commands) {
     spec.target.commands.build = command;
     expect((await verify('scaffold')).at(-1)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('modified') });
   }
   expect(await readFile(join(env.cwd, 'src/index.js'), 'utf8')).toContain('42');
-  spec.target.commands.build = 'sleep 10';
+  spec.target.commands.build = node('setTimeout(()=>{},10000);');
   spec.verification.commandTimeoutMs = 50;
   expect((await verify('scaffold')).at(-1)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('Timed out') });
   spec.verification.commandTimeoutMs = 3000;

@@ -166,7 +166,7 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
           build: 'build', unitBoundaryCheck: 'boundary', test: 'tests', testRunner: 'json',
           lint: scoped ? 'lint {unit}' : 'lint', format: 'format',
         } },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: true } },
         oracle: {
           captureCommand: 'capture', verifyCommand: 'compare',
           differentialCommand: 'differential', mutationCommand: 'mutate',

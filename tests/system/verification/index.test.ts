@@ -8,11 +8,14 @@ import { verificationProfile } from '../../../src/spec.ts';
 import { assess, captureBaseline, settle, unitAssessment } from '../../../src/verification/index.ts';
 import { files, snapshot } from '../../../src/verification/tree.ts';
 
+const node = (code: string) => `node -e "${code}"`;
+
 it('runs real Node evidence, profiles and cold verification on disposable candidates', async () => {
   const { spec, env, verify } = await fixture();
   spec.source.buildProfiles = [{ name: 'debug', defines: ['A', 'B'] }];
-  spec.target.commands.build = `test "$AAMF_BUILD_PROFILE" = debug && test "$AAMF_BUILD_PROFILE_DEFINES" = 'A
-B' && test ! -e dist && mkdir dist && touch dist/cache`;
+  spec.target.commands.build = node(
+    "const fs=require('fs');if(process.env.AAMF_BUILD_PROFILE!=='debug'||process.env.AAMF_BUILD_PROFILE_DEFINES!=='A\\nB'||fs.existsSync('dist'))process.exit(1);fs.mkdirSync('dist');fs.writeFileSync('dist/cache','');",
+  );
   for (const scope of ['workspace', 'cold'] as const) {
     const gates = await verify(scope);
     expect(gates).toMatchObject([
@@ -40,7 +43,10 @@ it('binds test identities only to complete failing reports, not malformed report
   spec.target.commands.testRunner = 'json';
   const run = async (failed: number) => {
     const report = { total: 1, passed: 0, skipped: 0, failed, failedTests };
-    spec.target.commands.test = `echo '${JSON.stringify(report)}'; exit 101`;
+    const encoded = Buffer.from(JSON.stringify(report)).toString('base64');
+    spec.target.commands.test = node(
+      `process.stdout.write(Buffer.from('${encoded}','base64'));process.exit(101);`,
+    );
     return (await verify()).at(-1);
   };
   expect(await run(1)).toMatchObject({ passed: false, exitCode: 101, attribution });
@@ -61,18 +67,24 @@ it('requires the protected assertion itself to pass, not just an unrelated test'
   expect(await check(false)).toMatchObject({ passed: true });
   spec.target.commands.testRunner = 'json';
   const counts = { total: 1, passed: 1, skipped: 0, failed: 0 };
-  spec.target.commands.test = `echo '${JSON.stringify(counts)}'`;
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64');
+  spec.target.commands.test = node(`process.stdout.write(Buffer.from('${encode(counts)}','base64'));`);
   expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(false);
-  spec.target.commands.test = `echo '${JSON.stringify({ ...counts, passedTests: requiredTests })}'`;
+  spec.target.commands.test = node(
+    `process.stdout.write(Buffer.from('${encode({ ...counts, passedTests: requiredTests })}','base64'));`,
+  );
   expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(true);
 });
 
 it('uses custom packs, manifest package selectors and explicit unit boundaries', async () => {
   const { spec, put, verify } = await fixture();
+  const passReport = Buffer.from('{"total":1,"passed":1,"failed":0,"skipped":0}').toString('base64');
   spec.languages.javascript = {
     aliases: ['es'], sourceExtension: 'js', sourceExtensions: ['.mjs'], defaultCommands: {
-      unitBuild: 'test {unit} = @org/mod', unitBoundaryCheck: 'test "$AAMF_UNIT_PATH" = lib',
-      unitTestRunner: 'json', unitTest: `echo '{"total":1,"passed":1,"failed":0,"skipped":0}'`,
+      unitBuild: node("if('{unit}'!=='@org/mod')process.exit(1);"),
+      unitBoundaryCheck: node("if(process.env.AAMF_UNIT_PATH!=='lib')process.exit(1);"),
+      unitTestRunner: 'json',
+      unitTest: node(`process.stdout.write(Buffer.from('${passReport}','base64'));`),
     },
   };
   spec.target.language = 'ES';
@@ -81,7 +93,10 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   await put('lib/x.js', 'export const answer = 42');
   const member = unit.parse({ id: 'u', root: 'lib', packageName: 'declared', contract: 'api', mode: 'serial',
     publicBoundary: true, tasks: [{ id: 't', paths: ['lib/x.js'], sources: ['input'], description: 'port' }] });
-  spec.oracle = { captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'exit 3' };
+  spec.oracle = {
+    captureCommand: node("const fs=require('fs'),p=require('path');fs.copyFileSync('input',p.join(process.env.AAMF_ORACLE_DIR,'data'));"),
+    verifyCommand: node('process.exit(3);'),
+  };
   const gates = await verify('unit', { unit: member });
   expect(gates.filter(g => g.passed).map(g => g.name)).toEqual([
     'manifest-policy', 'source-checks', 'unit-build', 'unit-boundary', 'unit-test',
@@ -90,7 +105,7 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   delete spec.languages.javascript.defaultCommands.unitBoundaryCheck;
   expect((await verify('unit', { unit: member })).at(-1)).toMatchObject({ name: 'unit-boundary', passed: false });
   await put('lib/package.json', '{}');
-  spec.target.commands.unitBuild = 'test {unit} = declared';
+  spec.target.commands.unitBuild = node("if('{unit}'!=='declared')process.exit(1);");
   expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
 });
 
@@ -109,10 +124,12 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
   await put('src/package.json', '{"type":"module","name":"@org/core"}');
   await put('facade/index.js', 'export const value = 42;');
   await put('private/index.js', 'export const version = 1;');
-  spec.target.commands.unitBoundaryCheck = `test "$AAMF_UNIT_ID" != internal && test "{unit}" = "$AAMF_UNIT_PACKAGE" &&
-    grep -q 42 "$AAMF_UNIT_PATH/index.js"`;
-  spec.target.commands.lint = `test "{unit}" = "$AAMF_UNIT_PACKAGE" &&
-    case "$AAMF_UNIT_ID:$AAMF_UNIT_PATH:{unit}" in core:src:@org/core|api:facade:external|internal:private:internal) exit 0;; *) exit 1;; esac`;
+  spec.target.commands.unitBoundaryCheck = node(
+    "const fs=require('fs'),p=require('path');if(process.env.AAMF_UNIT_ID==='internal'||'{unit}'!==process.env.AAMF_UNIT_PACKAGE||!fs.readFileSync(p.join(process.env.AAMF_UNIT_PATH,'index.js'),'utf8').includes('42'))process.exit(1);",
+  );
+  spec.target.commands.lint = node(
+    "const key=process.env.AAMF_UNIT_ID+':'+process.env.AAMF_UNIT_PATH+':{unit}';if('{unit}'!==process.env.AAMF_UNIT_PACKAGE||!['core:src:@org/core','api:facade:external','internal:private:internal'].includes(key))process.exit(1);",
+  );
   const head = async () => (await snapshot(env.cwd, await files(env.cwd), 'sha1')).tree;
   const tree = await head();
   const profile = verificationProfile(spec);
@@ -138,8 +155,11 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
 
 it('binds exact proof to the tree, profile, baseline, stage, unit and complete suite', async () => {
   const { spec, verify, env } = await fixture();
-  spec.oracle = { captureCommand: 'cp input "$AAMF_ORACLE_DIR/data"', verifyCommand: 'grep -q 42 src/index.js',
-    mutationCommand: 'echo broken > src/index.js' };
+  spec.oracle = {
+    captureCommand: node("const fs=require('fs'),p=require('path');fs.copyFileSync('input',p.join(process.env.AAMF_ORACLE_DIR,'data'));"),
+    verifyCommand: node("if(!require('fs').readFileSync('src/index.js','utf8').includes('42'))process.exit(1);"),
+    mutationCommand: node("require('fs').writeFileSync('src/index.js','broken');"),
+  };
   const tree = (await snapshot(env.cwd, await files(env.cwd), 'sha1')).tree;
   const baseline = await captureBaseline(spec, env);
   const subject = { ...env, scope: 'cold' as const, tree, baseline, stage: 5, profile: verificationProfile(spec) };

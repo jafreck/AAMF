@@ -5,6 +5,7 @@ import { matchesGlob } from 'node:path/posix';
 import { discoverCompilationDatabase, resolveEffectiveScipSettings } from '@jafreck/lore';
 import { path } from '../contracts.ts';
 import { builtins, isMetadataFile, type LanguagePack } from '../languages/index.ts';
+import { normalizeComparablePath, preservesPosixMode, toPosixPath } from '../platform.ts';
 
 const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
@@ -29,8 +30,8 @@ export function nativeDatabase(
   const selectedFiles = files.map(file => join(root, file));
   const { database } = discoverCompilationDatabase(root, undefined, { selectedFiles });
   if (!database?.validation.viableEntries) throw new Error(`SCIP requires a usable ${compDbPack.indexing.compilationDbFile}`);
-  const selected = new Set(selectedFiles);
-  const entries = database.entries.filter(entry => selected.has(entry.filePath));
+  const selected = new Set(selectedFiles.map(file => normalizeComparablePath(file)));
+  const entries = database.entries.filter(entry => selected.has(normalizeComparablePath(entry.filePath)));
   if (!entries.length || database.validation.viableEntries !== database.validation.totalEntries
     || entries.some(entry => entry.responseFiles.status !== 'complete')) {
     throw new Error('Incomplete SCIP compilation database for selected files');
@@ -39,11 +40,15 @@ export function nativeDatabase(
 }
 
 function relocate(arg: string, root: string, target: string) {
-  const start = arg.indexOf(sep);
+  const start = arg.search(/(?:[A-Za-z]:)?[/\\]/);
   if (start === -1) return arg;
-  const file = arg.slice(start);
-  if (file !== root && !file.startsWith(root + sep)) return arg;
-  return arg.slice(0, start) + target + file.slice(root.length);
+  const file = toPosixPath(arg.slice(start));
+  const posixRoot = toPosixPath(root);
+  const comparableFile = preservesPosixMode() ? file : file.toLowerCase();
+  const comparableRoot = preservesPosixMode() ? posixRoot : posixRoot.toLowerCase();
+  if (comparableFile !== comparableRoot && !comparableFile.startsWith(`${comparableRoot}/`)) return arg;
+  const suffix = file.slice(posixRoot.length);
+  return arg.slice(0, start) + target + (sep === '/' ? suffix : suffix.replaceAll('/', sep));
 }
 
 async function projectFiles(root: string, exclude: readonly string[], signal: AbortSignal) {
@@ -130,7 +135,7 @@ export async function projectInputs(
     if (!mirror) continue;
     const dest = join(mirror.root, file);
     await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-    const executable = Boolean(fileInfo.mode & 0o100);
+    const executable = preservesPosixMode() && Boolean(fileInfo.mode & 0o100);
     await writeFile(dest, bytes, { flag: 'wx', signal, mode: executable ? 0o500 : 0o400 });
   }
   if (mirror && !options.explicitIndexing) {

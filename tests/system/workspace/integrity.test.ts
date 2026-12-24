@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { schema } from '../../../src/spec.ts';
+import { preservesPosixMode } from '../../../src/platform.ts';
 import { openGit } from '../../../src/workspace/index.ts';
 
 function directory() {
@@ -32,5 +33,7 @@ it('recreates binary and executable content after Git GC and loss of disposable 
   await recovered.check(revision);
   await recovered.exportRef(revision, 'refs/heads/qualified');
   expect(execFileSync('git', ['-C', target, 'show', 'qualified:asset'])).toEqual(bytes);
-  expect(execFileSync('git', ['-C', target, 'ls-tree', 'qualified', 'asset'], { encoding: 'utf8' })).toMatch(/^100755 /);
-}, 20_000);
+  if (preservesPosixMode()) {
+    expect(execFileSync('git', ['-C', target, 'ls-tree', 'qualified', 'asset'], { encoding: 'utf8' })).toMatch(/^100755 /);
+  }
+});

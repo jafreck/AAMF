@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { ManifestAdapter, ParsedManifest } from '../../contract.ts';
-import { nonEmpty } from '../shared.ts';
+import { nonEmpty, quoteShellArg } from '../shared.ts';
 
 const goModJson = z.object({
   Module: z.object({ Path: nonEmpty }),
@@ -24,7 +24,7 @@ export const goManifest: ManifestAdapter = {
     return { name: nonEmpty.parse(match[2]), dependencies: [] };
   },
   async parseWithTool(job, file) {
-    const quoted = `'${file.replaceAll("'", "'\\''")}'`;
+    const quoted = quoteShellArg(file);
     const { stdout } = await job.run(`go mod edit -json ${quoted}`, undefined, { readOnly: true });
     return parseGoModJson(stdout);
   },

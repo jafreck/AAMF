@@ -1,4 +1,4 @@
-import { definePack, junitReporter } from './shared.ts';
+import { definePack, envReference, junitReporter } from './shared.ts';
 
 export const zigPack = definePack({
   id: 'zig',
@@ -62,7 +62,7 @@ export const swiftPack = definePack({
   testReporters: [junitReporter],
   commands: {
     build: 'swift build',
-    test: 'swift test --xunit-output "$AAMF_TEST_REPORT_DIR/tests.xml"',
+    test: `swift test --xunit-output "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
   },
   scaffoldFiles: {
@@ -82,7 +82,7 @@ export const rubyPack = definePack({
   indexing: { scip: 'scip-ruby', metadataFiles: ['Gemfile', 'Gemfile.lock'] },
   commands: {
     build: 'ruby -c lib/library.rb',
-    test: 'rspec --format RspecJunitFormatter --out "$AAMF_TEST_REPORT_DIR/tests.xml"',
+    test: `rspec --format RspecJunitFormatter --out "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
   },
   scaffoldFiles: {
@@ -100,7 +100,7 @@ export const luaPack = definePack({
   toolchain: { interpreters: ['lua'], scriptExtensions: ['.lua'] },
   commands: {
     build: 'luac -p init.lua',
-    test: 'busted -o junit > "$AAMF_TEST_REPORT_DIR/tests.xml"',
+    test: `busted -o junit > "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
   },
   scaffoldFiles: { 'init.lua': 'return {}\n' },

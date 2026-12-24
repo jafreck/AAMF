@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { posix } from 'node:path';
 import { stringify } from 'smol-toml';
 import { path } from '../../../contracts.ts';
 import { packageIdentifier, templateScaffold, type Scaffolder } from '../../contract.ts';
@@ -23,12 +23,12 @@ export const rustScaffolder: Scaffolder = {
     for (const [i, unit] of units.entries()) {
       const pkg = { ...packages[i], edition: '2024' };
       const root = unit.root;
-      files.set(join(root, 'Cargo.toml'), stringify(
+      files.set(posix.join(root, 'Cargo.toml'), stringify(
         root === '.'
           ? { workspace, package: pkg, lints: { workspace: true } }
           : { package: pkg, lints: { workspace: true } },
       ));
-      files.set(join(root, 'src/lib.rs'), '#![forbid(unsafe_code)]\n//! Public library API.\n');
+      files.set(posix.join(root, 'src/lib.rs'), '#![forbid(unsafe_code)]\n//! Public library API.\n');
     }
     files.set('Cargo.lock', stringify({ version: 4, package: packages }));
     coupled.set('Cargo.lock', 'Cargo.toml');

@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join, posix } from 'node:path';
 import { z } from 'zod';
 import { path as relativePath } from '../../../contracts.ts';
 import { MissingLockfileError, type ManifestAdapter, type ParsedManifest, type ToolJob } from '../../contract.ts';
@@ -36,7 +36,7 @@ async function resolveNpmLocked(job: ToolJob, check: (dep: string) => void, all:
     }
   }
   for (const [file, manifest] of all) {
-    const key = file === 'package.json' ? '' : dirname(file);
+    const key = file === 'package.json' ? '' : posix.dirname(file);
     const pkg = packages[key];
     if (!pkg || (pkg.name && pkg.name !== manifest.name)) throw new Error(`Missing locked manifest: ${file}`);
     const json = JSON.parse(await readFile(join(job.cwd, file), 'utf8'));
@@ -53,11 +53,11 @@ async function resolveNpmLocked(job: ToolJob, check: (dep: string) => void, all:
     for (const section of sections) {
       for (const [name, version] of Object.entries(pkg[section] ?? {})) {
         let base = file;
-        let target = packages[join(base, 'node_modules', name)];
+        let target = packages[posix.join(base, 'node_modules', name)];
         while (!target && base) {
-          const parent = dirname(base);
+          const parent = posix.dirname(base);
           base = parent === '.' ? '' : parent;
-          target = packages[join(base, 'node_modules', name)];
+          target = packages[posix.join(base, 'node_modules', name)];
         }
         if (!target) {
           if (section === 'peerDependencies' && pkg.peerDependenciesMeta?.[name]?.optional) continue;
@@ -65,7 +65,7 @@ async function resolveNpmLocked(job: ToolJob, check: (dep: string) => void, all:
         }
         const alias = /^npm:((?:@[^/]+\/)?[^@]+)/.exec(version)?.[1];
         if ((alias && target.name !== alias) || (version.startsWith('file:') &&
-          (!target.link || target.resolved !== join(file, version.slice(5))))) {
+          (!target.link || target.resolved !== posix.join(file, version.slice(5))))) {
           throw new Error(`Locked dependency does not match ${name}`);
         }
       }
