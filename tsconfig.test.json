@@ -1,6 +1,6 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": ".", "noEmit": true },
-  "include": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "vitest.config.ts", "vitest.live.config.ts"],
+  "include": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", "examples/celeborn-worker/oracle/test/**/*.ts", "vitest.config.ts", "vitest.live.config.ts", "vitest.celeborn.config.ts"],
   "exclude": ["tests/fake-integration/scenarios/testbed/sample/**"]
 }
