@@ -5,12 +5,11 @@ CREATE TABLE run(id TEXT PRIMARY KEY, config TEXT NOT NULL, owner TEXT REFERENCE
 CREATE UNIQUE INDEX only_run ON run((1));
 CREATE TABLE sources(fingerprint TEXT PRIMARY KEY, baseline TEXT, digest TEXT NOT NULL, manifest TEXT) STRICT;
 CREATE TABLE proposals(id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES sources, definition TEXT NOT NULL CHECK(json_valid(definition)),
-  attempt INTEGER NOT NULL UNIQUE REFERENCES attempts, assignment INTEGER NOT NULL REFERENCES assignments) STRICT;
-CREATE TABLE plans(id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES sources, definition TEXT NOT NULL,
-  attempt INTEGER NOT NULL UNIQUE REFERENCES attempts) STRICT;
-CREATE TABLE plan_inputs(acceptance INTEGER PRIMARY KEY REFERENCES acceptances,
+  attempt INTEGER NOT NULL UNIQUE REFERENCES attempts, assignment INTEGER NOT NULL REFERENCES assignments,
   requirements TEXT NOT NULL CHECK(json_valid(requirements)),
   guidance TEXT NOT NULL CHECK(json_valid(guidance))) STRICT;
+CREATE TABLE plans(id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES sources, definition TEXT NOT NULL,
+  attempt INTEGER NOT NULL UNIQUE REFERENCES attempts) STRICT;
 CREATE TABLE objects(oid TEXT PRIMARY KEY, tree TEXT NOT NULL) STRICT;
 CREATE TABLE work(id TEXT PRIMARY KEY, generation INTEGER NOT NULL, stage INTEGER NOT NULL,
   name TEXT NOT NULL, stream TEXT NOT NULL, base INTEGER REFERENCES acceptances, expected INTEGER REFERENCES acceptances,
@@ -33,18 +32,17 @@ CREATE TABLE candidates(attempt INTEGER PRIMARY KEY REFERENCES attempts, oid TEX
   wired TEXT NOT NULL REFERENCES objects, prior INTEGER REFERENCES candidates) STRICT;
 CREATE TABLE verifications(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES candidates, kind TEXT NOT NULL,
   subject TEXT NOT NULL, actual TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, audit INTEGER REFERENCES assignments,
-  profile TEXT NOT NULL, unit TEXT) STRICT;
-CREATE TABLE audit_proofs(verification INTEGER PRIMARY KEY REFERENCES verifications, identity TEXT NOT NULL,
-  reused INTEGER REFERENCES audit_proofs) STRICT;
-CREATE INDEX audit_identity ON audit_proofs(identity);
-CREATE TABLE audit_rounds(verification INTEGER PRIMARY KEY REFERENCES verifications,
-  round INTEGER NOT NULL REFERENCES convergence_rounds) STRICT;
+  profile TEXT NOT NULL, unit TEXT,
+  assessment TEXT CHECK(assessment IS NULL OR assessment IN ('certified','provisional','blocked')),
+  audit_identity TEXT, audit_reused INTEGER REFERENCES verifications,
+  audit_round INTEGER REFERENCES convergence_rounds) STRICT;
+CREATE INDEX audit_identity ON verifications(audit_identity) WHERE audit_identity IS NOT NULL;
 CREATE VIEW audit_sources AS
   SELECT v.id verification,a.id assignment FROM verifications v JOIN assignments a ON a.id=v.audit AND a.attempt=v.attempt
-  UNION ALL SELECT p.verification,v.audit FROM audit_proofs p
-    JOIN audit_proofs origin ON origin.verification=p.reused AND origin.identity=p.identity
-    JOIN verifications v ON v.id=origin.verification JOIN current d ON d.attempt=v.attempt AND d.tree=v.subject
-  UNION ALL SELECT r.verification,u.assignment FROM audit_rounds r JOIN shard_uses u USING(round);
+  UNION ALL SELECT p.id,v.audit FROM verifications p
+    JOIN verifications v ON v.id=p.audit_reused AND v.audit_identity=p.audit_identity
+    JOIN current d ON d.attempt=v.attempt AND d.tree=v.subject
+  UNION ALL SELECT v.id,u.assignment FROM verifications v JOIN shard_uses u ON u.round=v.audit_round;
 CREATE TRIGGER immutable_execution BEFORE UPDATE ON verifications WHEN OLD.ended IS NOT NULL
   BEGIN SELECT RAISE(ABORT,'Immutable verification'); END;
 CREATE TRIGGER immutable_response BEFORE UPDATE ON assignments WHEN OLD.result IS NOT NULL
@@ -52,8 +50,6 @@ CREATE TRIGGER immutable_response BEFORE UPDATE ON assignments WHEN OLD.result I
 CREATE TABLE gates(verification INTEGER REFERENCES verifications, name TEXT, passed INTEGER NOT NULL CHECK(passed IN (0,1)),
   diagnostics TEXT NOT NULL, duration REAL NOT NULL CHECK(duration>=0), findings TEXT, waiver TEXT, exitCode INTEGER, binding TEXT,
   PRIMARY KEY(verification,name)) STRICT;
-CREATE TABLE assessments(verification INTEGER PRIMARY KEY REFERENCES verifications,
-  status TEXT NOT NULL CHECK(status IN ('certified','provisional','blocked'))) STRICT;
 CREATE TABLE findings(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES attempts, code TEXT NOT NULL,
   message TEXT NOT NULL, paths TEXT NOT NULL, obligations TEXT NOT NULL, severity TEXT, category TEXT,
   evidence TEXT, test TEXT CHECK(test IS NULL OR json_valid(test)),
@@ -68,12 +64,12 @@ CREATE TABLE protected_paths(work TEXT REFERENCES work, path TEXT, oid TEXT NOT 
   PRIMARY KEY(work,path)) STRICT;
 CREATE TABLE acceptances(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL UNIQUE REFERENCES attempts,
   disposition TEXT NOT NULL CHECK(disposition IN ('administrative','retain','publish','certify')),
-  oid TEXT NOT NULL REFERENCES objects, decided INTEGER NOT NULL) STRICT;
+  oid TEXT NOT NULL REFERENCES objects, decided INTEGER NOT NULL,
+  command TEXT NOT NULL, request TEXT NOT NULL UNIQUE) STRICT;
 CREATE TABLE effects(acceptance INTEGER REFERENCES acceptances, stream TEXT, PRIMARY KEY(acceptance,stream)) STRICT;
 CREATE TABLE applicable(acceptance INTEGER PRIMARY KEY REFERENCES acceptances) STRICT;
 CREATE TABLE slots(name TEXT PRIMARY KEY, acceptance INTEGER UNIQUE NOT NULL REFERENCES applicable ON DELETE CASCADE) STRICT;
 CREATE TABLE tips(stream TEXT PRIMARY KEY, id INTEGER NOT NULL REFERENCES applicable ON DELETE CASCADE) STRICT;
-CREATE TABLE receipts(acceptance INTEGER PRIMARY KEY REFERENCES acceptances, command TEXT NOT NULL, request TEXT NOT NULL UNIQUE) STRICT;
 CREATE TABLE contributions(publication INTEGER REFERENCES acceptances, acceptance INTEGER REFERENCES acceptances,
   PRIMARY KEY(publication,acceptance)) STRICT;
 CREATE TABLE retirements(publication INTEGER REFERENCES acceptances, stream TEXT, tip INTEGER NOT NULL REFERENCES acceptances,

@@ -84,7 +84,7 @@ export async function planned() {
   const job = begin(s.writer, { ...change, stage: 1, name: 'plan', policy: 'plan', scope: [] });
   const dispatch: Dispatch = async () => result.parse({ status: 'pass', summary: '', plan });
   await launchStageAgent({ ...s, dispatch: checked(dispatch) }, {
-    job, brief: { ...change, job: 'proposal' }, role: 'architect', target: change.base, cwd: s.source.root, signal, scope: [],
+    job, brief: { ...change, job: 'proposal' }, role: 'planner', target: change.base, cwd: s.source.root, signal, scope: [],
   });
   recordCandidate(s.writer, job, change.base, change.base);
   const base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan,

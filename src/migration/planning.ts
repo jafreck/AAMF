@@ -3,9 +3,9 @@ import { ResponseCorrection, SemanticCorrection, type Plan, type Result } from '
 import { copyAssets, deliverables } from '../knowledge/assets.ts';
 import { sourceManifest, validatePlan } from '../knowledge/index.ts';
 import { language } from '../languages/index.ts';
-import { scaffold as generate, scaffoldPaths } from '../languages/scaffold.ts';
 import { accept } from '../state/accept.ts';
 import { accepted, proposed, required } from '../state/identity.ts';
+import { recordPlanRevision } from '../state/plan-revisions.ts';
 import { begin, fail, failures, lastFailure, recordCandidate } from '../state/work.ts';
 import { runGraph } from './graph.ts';
 import { launchStageAgent } from './invocation.ts';
@@ -25,9 +25,8 @@ export async function initialize(s: Services) {
 
 function prepare(s: Services, input: Plan) {
   const plan = validatePlan(s.spec, s.source, input);
-  const generated = scaffoldPaths(s.spec, plan);
-  const assets = deliverables(s.spec, generated);
-  return { plan, assets, scope: [...generated, ...assets.map(asset => asset.target)].sort() };
+  const assets = deliverables(s.spec);
+  return { plan, assets };
 }
 
 function validateProposal(s: Services, output: Result) {
@@ -46,7 +45,7 @@ export async function plan(s: Services, signal: AbortSignal) {
   const needed = () => !accepted(db, 'plan') && failures(db, 'plan', generation) < limit;
   if (needed()) await runGraph('planning', [loop<Services>({
     id: 'proposal', while: needed, maxIterations: limit, do: [step({
-      id: 'architect', run: async ctx => {
+      id: 'planner', run: async ctx => {
         const base = required(db);
         const job = begin(writer, { stage: 1, name: 'plan', policy: 'plan', stream: 'head', base, scope: [], dependencies: [] });
         const result = await s.git.checkout(base, async cwd => {
@@ -57,16 +56,16 @@ export async function plan(s: Services, signal: AbortSignal) {
           };
           try {
             const response = await launchStageAgent(s, {
-              job, brief, role: 'architect', target: base, cwd, signal: ctx.signal, scope: [],
+              job, brief, role: 'planner', target: base, cwd, signal: ctx.signal, scope: [],
               validate: output => validateProposal(s, output),
             });
             const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
-            if (after.tree !== base.tree) throw new Error('Architect modified the target');
+            if (after.tree !== base.tree) throw new Error('Planner modified the target');
             return response;
           } catch (error) {
             if (!(error instanceof ResponseCorrection)) throw error;
             const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
-            if (after.tree !== base.tree) throw new Error('Architect modified the target');
+            if (after.tree !== base.tree) throw new Error('Planner modified the target');
             return { error: error.message };
           }
         });
@@ -98,14 +97,28 @@ export async function scaffold(s: Services, signal: AbortSignal) {
   const { db } = s.writer;
   if (accepted(db, 'skeleton')) return;
   const approved = proposed(db);
-  const { plan, assets, scope } = prepare(s, approved.plan);
+  const { plan, assets } = prepare(s, approved.plan);
+  const deliverablePaths = assets.map(asset => asset.target);
+  const pack = language(s.spec, s.spec.target.language);
+  const author = assets.length
+    ? async (cwd: string, abort: AbortSignal) => copyAssets(s.source, assets, cwd, abort)
+    : undefined;
   await decide(s, {
     stage: 2, name: 'skeleton', stream: 'head', plan: approved.id, policy: 'scaffold', base: required(db),
-    dependencies: [], scope, design: plan,
-    async author(cwd, abort) {
-      await generate(s.spec, plan, cwd, abort);
-      await copyAssets(s.source, assets, cwd, abort);
+    dependencies: [], scope: ['.'], design: plan, author,
+    role: 'implementer', job: 'scaffold', contextScope: { kind: 'workspace' },
+    protectedPaths: deliverablePaths,
+    selection: {
+      details: {
+        scaffold: {
+          mode: 'initial',
+          deliverables: deliverablePaths,
+          gitignore: pack.gitignore,
+          lockfiles: pack.lockfiles,
+        },
+      },
     },
     effects: { disposition: 'publish', boundary: 'skeleton', plan },
-  }, 1, signal);
+  }, 1 + s.spec.verification.maxUnitRetries, signal);
+  recordPlanRevision(s.writer, { plan, reason: 'initial' });
 }

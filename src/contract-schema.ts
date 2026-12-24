@@ -22,22 +22,29 @@ export const task = z.strictObject({
   dependsOn: z.array(id).default([]), obligations: z.array(id).default([]),
   ranges: z.array(sourceRange).min(1).optional(), estimatedLines: line.optional(),
 });
+export const symbolOwnershipEntry = z.strictObject({
+  symbols: z.array(z.string().min(1)).default([]),
+  includeRemainder: z.boolean().optional(),
+  ranges: z.array(sourceRange).min(1).optional(),
+}).refine(
+  entry => entry.symbols.length > 0 || entry.includeRemainder === true || (entry.ranges?.length ?? 0) > 0,
+  'Symbol ownership entry must claim at least one symbol, remainder, or range',
+);
+export type SymbolOwnershipEntry = z.infer<typeof symbolOwnershipEntry>;
 export const unit = z.strictObject({
   id, root: scope, contract: z.string().min(1), dependsOn: z.array(id).default([]),
   mode: z.enum(['serial', 'wide']), tasks: z.array(task).min(1),
   spine: z.array(path).default([]), wiring: z.record(path, z.string()).default({}),
   evolves: z.array(id).optional(),
+  symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),
   packageName: z.string().min(1).optional(),
   publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
 });
-const splitTarget = z.strictObject({ targetPath: path, start: line, end: line })
-  .refine(split => split.end >= split.start, 'Invalid split range');
 export const proposal = z.strictObject({
   architecture: z.string().min(1), units: z.array(unit).min(1),
   obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).min(1),
   finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
   fileMappings: z.record(path, path).optional(),
-  submoduleSplits: z.record(path, z.array(splitTarget).min(1)).optional(),
   seamBreaks: z.array(z.strictObject({
     from: id, to: id, obligation: id, seams: z.array(z.string().min(1)).min(1),
   })).optional(),
@@ -47,18 +54,31 @@ export type Unit = z.infer<typeof unit>;
 export type Task = z.infer<typeof task>;
 export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
 export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
+export const replanRequest = z.strictObject({ reason: z.string().trim().min(1) });
+export const planPatch = z.strictObject({
+  units: z.array(unit).min(1),
+  removeUnits: z.array(id).optional(),
+  obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).optional(),
+  fileMappings: z.record(path, path).optional(),
+  seamBreaks: z.array(z.strictObject({
+    from: id, to: id, obligation: id, seams: z.array(z.string().min(1)).min(1),
+  })).optional(),
+});
+export type PlanPatch = z.infer<typeof planPatch>;
 export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
 export const result = z.strictObject({
   status: z.enum(['pass', 'failed']), summary: z.string(),
-  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
+  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]),
+  plan: proposal.optional(), planPatch: planPatch.optional(),
   confirmed: z.array(id).optional(),
   citations: z.array(citation).optional(), checkedFiles: z.array(path).optional(),
-  apiChangeRequest: apiChangeRequest.optional(), scopeRequests: z.array(scopeRequest).optional(),
+  apiChangeRequest: apiChangeRequest.optional(), replanRequest: replanRequest.optional(),
+  scopeRequests: z.array(scopeRequest).optional(),
   outputFiles: z.array(path).optional(),
 });
 export type Result = z.infer<typeof result>;
 
-export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
+export const role = z.enum(['planner', 'implementer', 'resolver', 'auditor', 'finalizer']);
 export type Role = z.infer<typeof role>;
 export const agentCapability = z.enum(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute', 'delegate']);
 export type AgentCapability = z.infer<typeof agentCapability>;

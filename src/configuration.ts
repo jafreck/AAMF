@@ -13,14 +13,14 @@ const extension = z.string().regex(/^\.?[a-zA-Z0-9_+.-]*[a-zA-Z0-9_+]$/);
 const commands = z.strictObject({
   build: text.optional(), test: text.optional(), lint: text.optional(), format: text.optional(),
   unitBuild: text.optional(), unitTest: text.optional(), unitBoundaryCheck: text.optional(),
-  testRunner: names.optional(), unitTestRunner: names.optional(), dependencyGraph: text.optional(),
+  testRunner: names.optional(), unitTestRunner: names.optional(),
 });
 const pack = z.strictObject({
   aliases: z.array(names).default([]), sourceExtension: extension.optional(),
   sourceExtensions: z.array(extension).default([]), defaultCommands: commands.prefault({}),
   unitRootBarrels: z.array(path).optional(), moduleEntryNames: z.array(path).optional(),
   gitignore: z.array(text).optional(), cacheSeed: z.array(path).optional(), testPatterns: z.array(text).optional(),
-  scaffoldFiles: z.record(path, z.string()).optional(), lockfiles: z.array(path).optional(),
+  lockfiles: z.array(path).optional(),
   manifest: names.optional(),
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
 });
@@ -84,7 +84,6 @@ const source = z.strictObject({
 
 const dependencies = strings.transform(values => [...new Set(values)].sort());
 const policy = z.strictObject({
-  ffi: z.enum(['forbid', 'allow-internal', 'allow']).default('forbid'),
   apiCompatibility: z.enum(['idiomatic', 'strict', 'contract-defined']).default('idiomatic'),
   prohibitedDependencies: dependencies, allowedDependencies: dependencies, allowExternalDependencies: z.boolean().default(true),
   strictDeadCodeLint: z.boolean().default(true),
@@ -161,12 +160,13 @@ export const schema = z.strictObject({
     auditMode: z.enum(['risk-gated', 'every-task']).default('risk-gated'), sampleRate: z.number().min(0).max(1).default(0.15),
     maxTaskRetries: retries.default(3), maxUnitRetries: retries.default(2), maxAuditRounds: positive.default(2),
     maxFinalRetries: retries.default(3), maxConvergenceRounds: positive.max(50).default(15),
-    stage4ParallelWidth: positive.max(8).default(3), maxApiEvolutionsPerUnit: retries.default(1),
+    stage4ParallelWidth: positive.max(8).default(3), maxApiEvolutionsPerUnit: retries.default(2),
+    maxReplansPerUnit: retries.default(2), maxGlobalReplans: retries.default(10),
+    canaryFanOutThreshold: positive.default(4), canaryCount: positive.default(1),
     offlineVerify: z.boolean().default(false), commandTimeoutMs: timeout.default(300_000),
   }).prefault({}),
   oracle: z.strictObject({
     captureCommand: text, verifyCommand: text, differentialCommand: text.optional(),
-    mutationCommand: text.optional(),
     timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
     assetsPath: path.optional(),
     loopbackListeners: z.array(z.strictObject({

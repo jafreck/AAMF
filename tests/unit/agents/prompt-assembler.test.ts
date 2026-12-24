@@ -67,7 +67,6 @@ it('reuses role, workspace, unit and task boundaries while volatile retry values
   expect(retry.segments.attempt).not.toEqual(first.segments.attempt);
   expect(retry.prefix).toBe(first.prefix);
   expect(retry.suffix).toContain('wrong trailer');
-  expect(retry.suffix).toContain('Correct only the response trailer');
   expect(retry.prefix).not.toContain('wrong trailer');
   expect(retry.locators).toContain('tree:tree-two:lib/a.ts');
 });
@@ -143,9 +142,7 @@ it('replaces oversized source context with ranges and keeps remaining attachment
   for (const [field, content] of Object.entries({ evidence })) {
     const file = output.files.find(file => file.name === suffix.inputFiles[field].name);
     expect(file?.content).toBe(content);
-    expect(file?.lineView?.content.split('\n').map(line => JSON.parse(line)).join('')).toBe(content);
     expect(Object.isFrozen(file)).toBe(true);
-    expect(Object.isFrozen(file?.lineView)).toBe(true);
     expect(output.locators).toContain(file?.name);
   }
   expect(output.segments.attempt.sha256).toBe(hash(output.prefix + output.suffix));
@@ -218,26 +215,18 @@ it('preserves nested parity instructions in the attempt segment without moving s
   expect(JSON.parse(unit('first').suffix).taskContext).toEqual({ requirements: [{ id: 'same' }] });
 });
 
-it('places a recovery-specific schema in the attempt without changing the stable role prefix', () => {
-  const recoverySchema = canonical({ type: 'object', properties: { status: { type: 'string' } } });
+it('keeps recovery context in the attempt without changing the stable role prefix', () => {
   const initial = assemblePrompt(request());
-  const corrected = assemblePrompt(request({}, { recovery: { digest: 'edited', edits: [] }, recoverySchema }));
+  const corrected = assemblePrompt(request({}, { recovery: { digest: 'edited', edits: [] } }));
   expect(corrected.segments.role).toEqual(initial.segments.role);
   expect(corrected.segments.task).toEqual(initial.segments.task);
-  expect(JSON.parse(corrected.suffix)).toMatchObject({
-    recoverySchema: JSON.parse(recoverySchema),
-    recoveryDirective: 'Use recoverySchema instead of the stable Output schema for this correction.',
-  });
+  expect(JSON.parse(corrected.suffix)).toMatchObject({ recoverySubject: { digest: 'edited', edits: [] } });
   const fallback = assemblePrompt(request({
     scope: Array.from({ length: 10_000 }, (_, index) => `file-${index}.txt`),
-  }, { recovery: { digest: 'edited', edits: [] }, recoverySchema }));
+  }, { recovery: { digest: 'edited', edits: [] } }));
   const suffix = JSON.parse(fallback.suffix);
-  expect(suffix.recoveryDirective).toBe('Use recoverySchema instead of the stable Output schema for this correction.');
   const attachment = fallback.files.find(file => file.name === suffix.inputFiles.assignment.name);
-  expect(JSON.parse(attachment!.content)).toMatchObject({
-    recoverySchema: JSON.parse(recoverySchema),
-    recoveryDirective: 'Use recoverySchema instead of the stable Output schema for this correction.',
-  });
+  expect(JSON.parse(attachment!.content)).toMatchObject({ recoverySubject: { digest: 'edited', edits: [] } });
 });
 
 it('offloads non-source context before small required instructions and diagnostics', () => {

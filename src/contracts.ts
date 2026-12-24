@@ -5,9 +5,9 @@ import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInpu
 
 export { agentJob, ownsAgentJob };
 export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
-export { agentCapability, apiChangeRequest, citation, id, issue, path, proposal, reportedIssue, result, role, scope, scopeRequest,
+export { agentCapability, apiChangeRequest, citation, id, issue, path, planPatch, proposal, replanRequest, reportedIssue, result, role, scope, scopeRequest,
   sourceRange, task, testIdentity, unit } from './contract-schema.ts';
-export type { AgentCapability, ContextScope, Issue, Plan, Result, Role, RoleInputs, SourceRange, Task,
+export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, Role, RoleInputs, SourceRange, Task,
   TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
 export type Attribution =
@@ -69,6 +69,20 @@ export interface SelectionDetails {
   readonly deliverables?: readonly { path: string; targetPath?: string; kind: string; notes?: string; role?: string }[];
   readonly tests?: readonly string[];
   readonly workspaceChecks?: readonly { name: string; waiver: string | null }[];
+  readonly replan?: {
+    triggerUnit: string; reason: string; revision: number;
+    unitStates: readonly { id: string; root: string; contract: string; dependsOn: readonly string[]; state: string }[];
+    upstreamFiles: readonly string[];
+  };
+  readonly scaffold?: {
+    mode: 'initial' | 'replan';
+    deliverables?: readonly string[];
+    gitignore?: readonly string[];
+    lockfiles?: readonly string[];
+    addedUnits?: readonly string[];
+    removedUnits?: readonly string[];
+    preservedUnits?: readonly string[];
+  };
 }
 export interface Selection {
   readonly tasks?: readonly Task[];

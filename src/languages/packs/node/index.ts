@@ -1,15 +1,12 @@
 import { definePack, quoteShellArg } from '../shared.ts';
-import { javascriptSourceChecks, oxlintBinPath, oxlintReadableRoots } from './checks.ts';
+import { oxlintBinPath, oxlintReadableRoots } from './checks.ts';
 import { npmManifest } from './manifest.ts';
 import { jestReporter, nodeReporter, vitestReporter } from './reporters.ts';
-import { npmScaffolder } from './scaffold.ts';
 
 const sharedNode = {
   gitignore: ['node_modules/', 'coverage/', 'dist/'],
   lockfiles: ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock'],
   manifest: npmManifest,
-  scaffolder: npmScaffolder,
-  sourceChecks: javascriptSourceChecks,
   testReporters: [nodeReporter, vitestReporter, jestReporter],
   indexing: {
     scip: 'scip-typescript',
@@ -45,11 +42,6 @@ export const typescriptPack = definePack({
     test: 'vitest run',
     testRunner: 'vitest',
   },
-  scaffoldFiles: {
-    'package.json': '{"name":"{project}","private":true,"type":"module","scripts":{"build":"tsc --noEmit"}}\n',
-    'tsconfig.json': '{"compilerOptions":{"strict":true,"noUnusedLocals":true,"noUnusedParameters":true,"target":"ES2024","module":"NodeNext"},"include":["src"]}\n',
-    'src/index.ts': 'export {};\n',
-  },
 });
 
 export const javascriptPack = definePack({
@@ -63,9 +55,5 @@ export const javascriptPack = definePack({
     lint: `node ${quoteShellArg(oxlintBinPath())} --no-ignore=vcs`,
     test: 'node --test',
     testRunner: 'node',
-  },
-  scaffoldFiles: {
-    'package.json': '{"name":"{project}","private":true,"type":"module"}\n',
-    'src/index.js': 'export {};\n',
   },
 });

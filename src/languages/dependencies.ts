@@ -39,7 +39,6 @@ export async function policy(
   pack: LanguagePack,
   job: ToolJob,
   root?: string,
-  graph?: (dependencies: ReadonlySet<string>, check: (dependency: string) => void) => Promise<void>,
 ) {
   const rules = spec.policy;
   const all = await manifests(pack, job.cwd, job.paths, job);
@@ -63,10 +62,7 @@ export async function policy(
   const waiver = rules.waivers.find(item => item.scope === 'resolved-dependencies');
   let diagnostics = `Checked ${all.size} manifests`;
   let applied: string | undefined;
-  if (graph) {
-    await graph(dependencies, check);
-    diagnostics += '; checked external dependency graph';
-  } else if (forbidden.size || !rules.allowExternalDependencies) {
+  if (forbidden.size || !rules.allowExternalDependencies) {
     const resolver = pack.manifest?.resolveLocked;
     if (resolver && all.size) {
       const handled = await resolver(job, check, all).then(() => true).catch((error: unknown) => {

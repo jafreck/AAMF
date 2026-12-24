@@ -1,6 +1,6 @@
 import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
-import { exactMembers, issue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
+import { issue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
   type CheckedDispatch, type DispatchEnvironment, type DispatchMetadata } from '../contracts.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
@@ -41,7 +41,6 @@ async function replay(spec: Spec, env: DispatchEnvironment, request: Request, fi
   const files = Object.keys(fixture.files);
   if (request.readOnly && files.length) throw new UnauthorizedEdit('Read-only role cannot write replay files');
   const response = request.parse(fixture.result);
-  if (!exactMembers(files, response.outputFiles ?? [])) throw new Error('Replay files differ from outputFiles');
   await env.validateResponse?.(response);
   await applyReplay(env, spec, request.work.scope, fixture.files);
   return response;
@@ -122,9 +121,6 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
         value = decode(text);
         const parsed = request.parse(value);
         if (failed && parsed.status !== 'failed') throw new ResponseCorrection('A correction cannot reverse a reported failure');
-        if (!exactMembers(edits, parsed.outputFiles ?? [])) {
-          throw new ResponseCorrection('Declared outputFiles differ from the actual edit; report exactly recoverySubject.edits');
-        }
         await env.validateResponse?.(parsed);
         return parsed;
       } catch (error) {

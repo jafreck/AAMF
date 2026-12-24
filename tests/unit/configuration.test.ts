@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { changeMatrix, planProfile, schema } from '../../src/spec.ts';
 
 const commands = {
-  build: 'build', test: 'test', lint: 'lint', format: 'format', dependencyGraph: 'dependencies',
+  build: 'build', test: 'test', lint: 'lint', format: 'format',
   unitBuild: 'compile', unitTest: 'check', unitBoundaryCheck: 'abi', testRunner: 'node', unitTestRunner: 'jest',
 };
 const model = { model: 'example', effort: 'high', context: 'long_context' };
@@ -33,7 +33,7 @@ const config = {
     git: { authorName: 'Tester', authorEmail: 'test@example.org', autoInit: false },
   },
   policy: {
-    ffi: 'allow-internal', apiCompatibility: 'strict',
+    apiCompatibility: 'strict',
     prohibitedDependencies: ['left-pad'], allowedDependencies: ['zod'], allowExternalDependencies: false,
     strictDeadCodeLint: false,
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
@@ -41,11 +41,12 @@ const config = {
   verification: {
     auditMode: 'every-task', sampleRate: 0.3, maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
     maxFinalRetries: 6, maxConvergenceRounds: 10, stage4ParallelWidth: 2, maxApiEvolutionsPerUnit: 0,
+    maxReplansPerUnit: 2, maxGlobalReplans: 8, canaryFanOutThreshold: 4, canaryCount: 2,
     offlineVerify: true, commandTimeoutMs: 1000,
   },
   oracle: {
     captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff',
-    mutationCommand: 'mutate', timeoutMs: 2000,
+    timeoutMs: 2000,
     network: 'unix-socket', assetsPath: 'oracle-assets',
     loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
   },
@@ -63,7 +64,7 @@ const config = {
     custom: {
       aliases: ['customlang'], sourceExtension: 'xyz', sourceExtensions: ['xy'], defaultCommands: { ...commands },
       unitRootBarrels: ['lib'], moduleEntryNames: ['index.js'], gitignore: ['build/'],
-      scaffoldFiles: { 'lib/index.js': 'export {};' }, testPatterns: ['**/*.test.js'], manifest: 'npm',
+      testPatterns: ['**/*.test.js'], manifest: 'npm',
       lockfiles: ['package-lock.json'], cacheEnv: { TOOL_CACHE: 'cache' }, cacheSeed: ['cache/seed'],
     },
   },
@@ -110,7 +111,7 @@ it('accepts the DeepSeek runtime and its supported model routes', () => {
     agents: {
       runtime: 'deepseek',
       tiers: { balanced: { model: 'deepseek-flash', effort: 'high' } },
-      byRole: { architect: { model: 'deepseek-v4-pro' } },
+      byRole: { planner: { model: 'deepseek-v4-pro' } },
     },
   });
   expect(parsed.agents.runtime).toBe('deepseek');

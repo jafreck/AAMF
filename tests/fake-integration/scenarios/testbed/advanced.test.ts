@@ -12,8 +12,7 @@ it('covers leaf work, wide integration, and API evolution', async () => {
     const head = await start(world, 'unit:analysis')
     expect(head.name).toBe('publish:analysis')
     expect(promptJobs(world)).toEqual(expect.arrayContaining([
-      'implementer.leaf', 'implementer.serial', 'integrator.spine', 'integrator.integration',
-      'integrator.api', 'integrator.publish',
+      'implementer.leaf', 'implementer.serial', 'implementer.integrate',
     ]))
     using db = open(database(world.spec), true)
     const plan = z.object({

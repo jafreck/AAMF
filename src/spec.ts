@@ -47,7 +47,7 @@ type Tree = { [key: string]: Rule | Tree };
 const commands = {
   build: 'verification', test: 'verification', lint: 'verification', format: 'verification',
   unitBuild: 'verification', unitTest: 'verification', unitBoundaryCheck: 'verification',
-  testRunner: 'verification', unitTestRunner: 'verification', dependencyGraph: 'verification',
+  testRunner: 'verification', unitTestRunner: 'verification',
 } as const;
 const model = { model: 'assignment', context: 'assignment', effort: 'assignment' } as const;
 const route = { ...model, tier: 'assignment' } as const;
@@ -69,7 +69,7 @@ const rules = {
     git: { authorName: 'assignment', authorEmail: 'assignment', autoInit: 'immutable' },
   },
   policy: {
-    ffi: 'plan', apiCompatibility: 'plan',
+    apiCompatibility: 'plan',
     prohibitedDependencies: 'verification', allowedDependencies: 'verification', allowExternalDependencies: 'verification',
     strictDeadCodeLint: 'verification',
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
@@ -78,11 +78,13 @@ const rules = {
     auditMode: 'audit', sampleRate: 'audit', maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
     stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
+    maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
+    canaryFanOutThreshold: 'assignment', canaryCount: 'assignment',
     offlineVerify: 'verification', commandTimeoutMs: 'verification',
   },
   oracle: {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
-    mutationCommand: 'verification', timeoutMs: 'verification', network: 'verification',
+    timeoutMs: 'verification', network: 'verification',
     assetsPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },
@@ -102,7 +104,7 @@ const rules = {
   languages: { '*': {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,
     unitRootBarrels: 'plan', moduleEntryNames: 'plan', gitignore: 'plan',
-    scaffoldFiles: { '*': 'plan' }, testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
+    testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
     cacheEnv: { '*': 'verification' }, cacheSeed: 'verification',
   } },
 } as const satisfies Rules<Spec>;
@@ -236,7 +238,7 @@ function origin(input: unknown, spec: Spec, path: string[]): Origin {
 
 export function sessionSettings(spec: Spec) {
   return settings(spec).map(({ path, value, rule }) => {
-    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements|scaffoldFiles/i.test(part));
+    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements/i.test(part));
     return {
       path, rule, origin: origins.get(spec)?.get(JSON.stringify(path)) ?? 'derived',
       value: sensitive ? { digest: digest('setting', value) } : value,

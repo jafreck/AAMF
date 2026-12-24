@@ -1,6 +1,6 @@
 import type { Verification } from '../contracts.ts';
 
-export type Policy = 'init' | 'plan' | 'scaffold' | 'task' | 'defer-audit' | 'unit' | 'workspace' |
+export type Policy = 'init' | 'plan' | 'scaffold' | 'sync' | 'task' | 'defer-audit' | 'unit' | 'workspace' |
   'progress' | 'oracle' | 'parity' | 'verified' | 'final';
 
 export function requirements(policy: Policy, repairing: boolean): {
@@ -12,6 +12,7 @@ export function requirements(policy: Policy, repairing: boolean): {
     case 'init':
     case 'progress':
     case 'plan': return undefined;
+    case 'sync': return { scope: 'scaffold', audit: false, settle: false };
     case 'scaffold':
     case 'workspace': return { scope: policy, audit: false, settle: false };
     case 'defer-audit': return { scope: 'task', audit: repairing, settle: false };

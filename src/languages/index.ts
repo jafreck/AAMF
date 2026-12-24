@@ -9,12 +9,6 @@ import type {
   ModuleRequest,
   Pack,
   PackCapabilities,
-  SourceCheckFinding,
-  SourceCheckProfile,
-  SourceCheckReport,
-  SourceCheckResult,
-  SourceChecks,
-  SourceRule,
   TestReportCounts,
   TestReporter,
   ToolJob,
@@ -48,12 +42,6 @@ export type {
   ModuleRequest,
   Pack,
   PackCapabilities,
-  SourceCheckFinding,
-  SourceCheckProfile,
-  SourceCheckReport,
-  SourceCheckResult,
-  SourceChecks,
-  SourceRule,
   TestReportCounts,
   TestReporter,
   ToolchainPin,
@@ -90,8 +78,6 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
       extensions: [...new Set([...primary, ...custom.sourceExtensions.map(normalizeExtension)])],
       commands: { ...base?.commands, ...custom.defaultCommands },
       manifest,
-      scaffoldFiles: { ...base?.scaffoldFiles, ...custom.scaffoldFiles },
-      scaffolder: base?.scaffolder,
       gitignore: custom.gitignore ?? base?.gitignore ?? [],
       testPatterns: custom.testPatterns ?? base?.testPatterns ?? [],
       testFilename: custom.testPatterns ? undefined : base?.testFilename,
@@ -110,11 +96,9 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
       },
       toolchain: base?.toolchain,
       indexing: base?.indexing ?? {},
-      sourceChecks: base?.sourceChecks,
       testReporters: base?.testReporters,
     };
     for (const file of [
-      ...Object.keys(pack.scaffoldFiles),
       ...pack.lockfiles,
       ...pack.environment.cacheSeed,
       ...pack.unitRootBarrels,
@@ -174,7 +158,6 @@ export function capabilities(pack: LanguagePack): PackCapabilities {
   return {
     id: pack.id,
     scip: pack.indexing.scip ?? null,
-    scaffold: Object.keys(pack.scaffoldFiles).length > 0,
     commands: {
       build: Boolean(pack.commands.build?.trim()),
       lint: Boolean(pack.commands.lint?.trim()),
@@ -184,24 +167,8 @@ export function capabilities(pack: LanguagePack): PackCapabilities {
     manifest: pack.manifest?.id ?? null,
     lockfiles: pack.lockfiles,
     reporter: pack.commands.testRunner ?? null,
-    sourceChecks: pack.sourceChecks?.rules ?? [],
     cache: Object.keys(pack.environment.cacheEnv),
   };
-}
-
-export function requiredSourceRules(spec: Pick<Spec, 'policy'>): SourceRule[] {
-  const rules: SourceRule[] = [];
-  if (spec.policy.ffi !== 'allow') rules.push('ffi');
-  if (spec.policy.strictDeadCodeLint) rules.push('lint-suppression');
-  return rules;
-}
-
-export function activeSourceRules(spec: Pick<Spec, 'policy'>, pack: LanguagePack): SourceRule[] {
-  const required = requiredSourceRules(spec);
-  if (pack.sourceChecks?.rules.includes('stub') && !required.includes('stub')) {
-    return ['stub', ...required];
-  }
-  return required;
 }
 
 export function packDigestInputs(pack: LanguagePack, spec: Spec) {
@@ -209,7 +176,6 @@ export function packDigestInputs(pack: LanguagePack, spec: Spec) {
     id: pack.id,
     extensions: [...pack.extensions],
     manifest: pack.manifest?.id,
-    scaffoldFiles: pack.scaffoldFiles,
     testPatterns: pack.testPatterns,
     unitRootBarrels: pack.unitRootBarrels,
     moduleEntryNames: pack.moduleEntryNames,
@@ -223,7 +189,6 @@ export function packDigestInputs(pack: LanguagePack, spec: Spec) {
     environment: pack.environment.unitEnv?.(spec),
   };
 }
-
 export function checkCapabilities(spec: Spec): void {
   const sources = sourcePacks(spec);
   for (const pack of sources) {
@@ -234,8 +199,6 @@ export function checkCapabilities(spec: Spec): void {
   }
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
-  const support = capabilities(pack);
-  if (!support.scaffold) throw new Error(`Missing target scaffold for ${pack.id}: configure scaffoldFiles`);
   for (const command of ['build', 'test', 'testRunner'] as const) {
     if (!commands[command]?.trim()) throw new Error(`Missing ${pack.id} target.commands.${command}`);
   }
@@ -244,16 +207,6 @@ export function checkCapabilities(spec: Spec): void {
   }
   if (spec.policy.apiCompatibility === 'contract-defined' && !commands.unitBoundaryCheck?.trim()) {
     throw new Error('Contract-defined compatibility requires target.commands.unitBoundaryCheck');
-  }
-  const supported = new Set(pack.sourceChecks?.rules ?? []);
-  const missing = requiredSourceRules(spec).filter(rule => !supported.has(rule) &&
-    !spec.policy.waivers.some(waiver => waiver.scope === `source-checks-unavailable:${rule}`));
-  if (missing.length) throw new Error(`Missing ${pack.id} source-checks support for ${missing.join(', ')}`);
-  if (commands.dependencyGraph && !support.manifest) throw new Error(`Missing manifest parser for ${pack.id} dependency graph`);
-  if ((!spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length)
-    && !commands.dependencyGraph && !spec.policy.waivers.some(w => w.scope === 'resolved-dependencies')
-    && !pack.manifest?.resolveLocked) {
-    throw new Error(`Missing ${pack.id} target.commands.dependencyGraph for resolved dependencies`);
   }
 }
 

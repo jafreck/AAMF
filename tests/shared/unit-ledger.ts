@@ -10,7 +10,7 @@ import { forkUnit, requests, reserveApi } from '../../src/state/unit-work.ts';
 import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
 import { begin, fail, recordCandidate, type Attempt } from '../../src/state/work.ts';
 
-export function assignment(writer: Writer, job: Attempt, role: 'architect' | 'auditor' | 'resolver', subject: Revision, budget?: number) {
+export function assignment(writer: Writer, job: Attempt, role: 'planner' | 'auditor' | 'resolver', subject: Revision, budget?: number) {
   return assign(writer, job, {
     role, ...assignmentBinding(writer.db, job, subject.tree), source: 'source', target: subject.tree, attempt: job.number, scope: [],
     obligations: [], architecture: '', context: '', instructions: '', contract: 'aamf/1', findings: [],
@@ -32,7 +32,7 @@ export function unitFixture(architecture = 'modules', interrupted = false) {
     fail(writer, first, 'invalid first proposal');
   }
   const planJob = begin(writer, { stage: 1, name: 'plan', stream: 'head', policy: 'plan', base: init, scope: [], dependencies: [] });
-  assignment(writer, planJob, 'architect', init).complete({ status: 'pass', summary: '', plan });
+  assignment(writer, planJob, 'planner', init).complete({ status: 'pass', summary: '', plan });
   recordCandidate(writer, planJob, init, init);
   const proposalTip = accept(writer, planJob, { disposition: 'administrative', boundary: 'plan', proposal: plan,
     requirements: [], guidance: [] });

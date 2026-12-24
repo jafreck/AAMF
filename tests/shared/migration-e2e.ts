@@ -20,7 +20,6 @@ export async function verifyMigrationFixture(inject: boolean) {
     oracle: {
       captureCommand: `node --input-type=module -e "import { writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { double } from './original.ts'; writeFileSync(join(process.env.AAMF_ORACLE_DIR, 'answer'), String(double(4)) + '\\n')"`,
       verifyCommand: `node --input-type=module -e "import { double } from './src/index.js'; import { readFileSync } from 'node:fs'; import { join } from 'node:path'; if (String(double(4)) !== readFileSync(join(process.env.AAMF_ORACLE_DIR, 'answer'),'utf8').trim()) process.exit(1)"`,
-      mutationCommand: `node --input-type=module -e "import { writeFileSync } from 'node:fs'; writeFileSync('src/index.js', 'export function double(n) { return n * 3; }\\n')"`,
     },
     agents: { runtime: 'claude-code', cliCommand: cli },
     pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: true } },
@@ -29,16 +28,16 @@ export async function verifyMigrationFixture(inject: boolean) {
     await mkdir(source);
     await writeFile(join(source, 'original.ts'), 'export function double(n: number) { return n * 2; }\n');
     await writeFile(script, `#!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 const prompt = process.argv[process.argv.indexOf('-p') + 1];
 const assignment = JSON.parse(prompt.split('Assignment JSON:\\n').at(-1));
 const inject = ${inject};
 const correction = assignment.recoverySubject;
-if (assignment.role !== 'architect' && !Array.isArray(JSON.parse(assignment.context))) throw Error('unexpected overview');
+if (assignment.role !== 'planner' && !Array.isArray(JSON.parse(assignment.context))) throw Error('unexpected overview');
 if (correction && process.argv[process.argv.indexOf('--tools')+1] !== 'Read,Grep,Glob') throw Error('unsafe recovery');
 const answer = { status: 'pass', summary: 'arithmetic' };
 switch (assignment.role) {
-  case 'architect':
+  case 'planner':
     answer.plan = { architecture: 'ESM', obligations: [{id:'even', description:'doubles'}],
       finalization: { tests:['example.test.js'], documentation:['README.md'] },
       units: [{ id:'math', root:'.', mode:'serial', contract:'exact arithmetic',
@@ -46,13 +45,20 @@ switch (assignment.role) {
           sources:['original.ts'], obligations:['even']}] }] };
     break;
   case 'implementer':
+    if (assignment.job === 'scaffold') {
+      mkdirSync('src', { recursive: true });
+      writeFileSync('package.json', '{"name":"arithmetic","private":true,"type":"module"}\\n');
+      writeFileSync('src/index.js', 'export {};\\n');
+      answer.outputFiles = ['package.json', 'src/index.js'];
+      break;
+    }
     if (correction) {
       if (!correction.error.includes('outputFiles')) throw Error('missing error');
       answer.outputFiles = correction.edits;
       break;
     }
     if (JSON.parse(assignment.instructions).mappings['original.ts'] !== 'src/index.js') throw Error('missing mapping');
-    if (!existsSync('src/index.js')) throw Error('missing deterministic scaffold');
+    if (!existsSync('src/index.js')) throw Error('missing scaffold');
     writeFileSync('src/index.js',inject ? 'export function double(n) { return Math.trunc(n) * 2; }' : 'export function double(n) { return n * 2; }');
     writeFileSync('double.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('double',()=>{if(double(3)!==6)throw Error()});");
     answer.outputFiles = inject ? ['src/index.js'] : ['src/index.js','double.test.js'];
@@ -78,13 +84,18 @@ switch (assignment.role) {
     }
     break;
   }
-  case 'e2e-tester':
-    writeFileSync('example.test.js', "import {test} from 'node:test'; import {strictEqual} from 'node:assert'; import {double} from './src/index.js'; test('fractions',()=>strictEqual(double(0.25),0.5));");
-    answer.outputFiles = ['example.test.js'];
-    if (inject) {
-      answer.status = 'failed';
-      answer.findings = [{id:'writer-id',paths:['src/index.js'],message:'Truncating input',obligations:['even'],
-        test:{path:'example.test.js',name:'fractions'}}];
+  case 'finalizer':
+    if (assignment.job === 'test') {
+      writeFileSync('example.test.js', "import {test} from 'node:test'; import {strictEqual} from 'node:assert'; import {double} from './src/index.js'; test('fractions',()=>strictEqual(double(0.25),0.5));");
+      answer.outputFiles = ['example.test.js'];
+      if (inject) {
+        answer.status = 'failed';
+        answer.findings = [{id:'writer-id',paths:['src/index.js'],message:'Truncating input',obligations:['even'],
+          test:{path:'example.test.js',name:'fractions'}}];
+      }
+    } else {
+      writeFileSync('README.md','double(4) returns 8');
+      answer.outputFiles = ['README.md'];
     }
     break;
   case 'resolver': {
@@ -99,10 +110,6 @@ switch (assignment.role) {
     answer.outputFiles = ['src/index.js'];
     break;
   }
-  case 'doc-writer':
-    writeFileSync('README.md','double(4) returns 8');
-    answer.outputFiles = ['README.md'];
-    break;
   default: throw Error(JSON.stringify(assignment.findings));
 }
 console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens:11,output_tokens:4,cache_read_input_tokens:7,cache_creation_input_tokens:1} }));
@@ -113,7 +120,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     const signal = AbortSignal.timeout(process.platform === 'win32' ? 180_000 : 55_000);
     await migrate(spec, 'run', 'plan', signal);
     await migrate(spec, 'resume', 'skeleton', signal);
-    expect(inspect(database(spec)).invocations).toHaveLength(1);
+    expect(inspect(database(spec)).invocations).toHaveLength(2);
     const final = await migrate(spec, 'resume', 'final', signal);
     const snapshot = inspect(database(spec));
     expect(snapshot.head?.id).toBe(final.id);
@@ -126,7 +133,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     expect(calls.every(c => c.cacheRead === 7 && c.cacheWrite === 1 && c.backend === 'claude-code' &&
       c.prefix && c.shared && c.model && c.job && c.attempt === (c.role === 'resolver' || c.job === 'confirmation' ? 2 : 1))).toBe(true);
     expect(new Set(calls.map(call => call.shared)).size).toBe(1);
-    expect(calls.filter(c => c.retry === 'schema')).toHaveLength(1);
+    expect(calls.filter(c => c.retry === 'schema')).toHaveLength(inject ? 0 : 1);
     expect(calls.filter(c => c.role === 'resolver')).toHaveLength(inject ? 1 : 0);
     expect(calls.filter(c => c.job === 'confirmation')).toHaveLength(inject ? 1 : 0);
     await deliver(spec, 'head', 'refs/heads/delivery');

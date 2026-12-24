@@ -20,7 +20,7 @@ export interface Job {
   tree: string;
   run(command: string, vars?: Record<string, string>, options?: {
     oracle?: boolean; capture?: boolean; reports?: string; alternateExit?: number;
-    mutation?: boolean; stdin?: string; readOnly?: boolean; readableRoots?: readonly string[];
+    stdin?: string; readOnly?: boolean; readableRoots?: readonly string[];
     failedTests?: (stdout: string, stderr?: string) => Attribution;
   }): Promise<SandboxExecResult>;
 }
@@ -123,24 +123,18 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     await clone(resolve(env.cwd), cwd, [join(resolve(env.cwd), '.git'), state], env.signal);
     if ((await files(cwd)).join('\0') !== paths.join('\0')) throw new Error('Verification copy mismatch');
     const algorithm = env.tree?.length === 64 ? 'sha256' : 'sha1';
-    let expected = await snapshot(cwd, paths, algorithm);
+    const expected = await snapshot(cwd, paths, algorithm);
     if (env.tree !== undefined && env.tree !== expected.tree) throw new Error('Verification tree mismatch');
     const tracked = new Set(paths.flatMap(name => {
       const parts = name.split('/');
       return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
     }));
-    async function integrity(mutation = false) {
+    async function integrity() {
       const current = await files(cwd, undefined, name => !tracked.has(name) && isBuildArtifact(pack, name));
       const actual = await snapshot(cwd, current, algorithm);
       const changes = [...new Set([...expected.fingerprints.keys(), ...current])]
         .filter(name => actual.fingerprints.get(name) !== expected.fingerprints.get(name));
-      if (mutation) {
-        if (!changes.some(name => expected.fingerprints.has(name) && actual.fingerprints.has(name)
-          && expected.fingerprints.get(name)!.split(':')[1] !== actual.fingerprints.get(name)!.split(':')[1])) {
-          throw new Error('Mutation did not change an existing candidate file');
-        }
-        expected = actual;
-      } else if (changes.length) {
+      if (changes.length) {
         throw new Error(`Command modified candidate files: ${changes.join(', ')}`);
       }
     }
@@ -190,7 +184,7 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
           },
         });
         env.signal.throwIfAborted();
-        await integrity(options.mutation);
+        await integrity();
         if (result.timedOut) throw new GateFailure('Timed out');
         if (result.cancelled) throw new GateFailure('Cancelled');
         if (result.signal) throw new GateFailure(`Signal ${result.signal}`, [], undefined, { kind: 'unattributable', reason: 'non-assertion' });
@@ -198,7 +192,7 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         const output = commandOutput(result.stdout, !!options.oracle);
         if (failed || (output.messages.length && !result.exitCode)) {
           const diagnostics = [failed ? `Exit ${result.exitCode}` : 'Command reported findings', result.stderr, output.stdout, ...output.messages];
-          const scoped = !options.readOnly && !options.mutation && (!options.oracle || result.exitCode === 1);
+          const scoped = !options.oracle || result.exitCode === 1;
           throw new GateFailure(diagnostics.join('\n').trim(), scoped ? output.findings : [], result.exitCode,
             options.failedTests?.(output.stdout, result.stderr));
         }

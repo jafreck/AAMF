@@ -36,9 +36,9 @@ it('freezes input and tool grants when oversized source context becomes range-on
   expect(suffix.inputFiles).toBeUndefined();
 });
 
-it('pins complete architect constraints, overview, prior answer and unbounded assignment lists without truncation', () => {
+it('pins complete planner constraints, overview, prior answer and unbounded assignment lists without truncation', () => {
   const large = '例'.repeat(50000);
-  const assignment = { ...work, role: 'architect' as const, architecture: `design ${large}`,
+  const assignment = { ...work, role: 'planner' as const, architecture: `design ${large}`,
     context: `overview ${large}`, instructions: `previous answer ${large}` };
   const request = materialize({ ...spec, guidance: [large] }, assignment);
   const suffix = JSON.parse(request.suffix);
@@ -72,9 +72,9 @@ it('shares a stable system prefix across roles and a longer role prefix across a
   const schemaStart = discovery.prefix.indexOf('Output schema:');
   expect(schemaStart).toBeGreaterThan(0);
   expect(verdict.prefix.startsWith(discovery.prefix.slice(0, schemaStart))).toBe(true);
-  const architect = make({ role: 'architect', job: 'proposal', architecture: '' });
+  const planner = make({ role: 'planner', job: 'proposal', architecture: '' });
   const differentProject = materialize({ ...spec, projectName: 'different' }, work);
-  for (const request of [architect, discovery, verdict, differentProject]) {
+  for (const request of [planner, discovery, verdict, differentProject]) {
     expect(request.system).toBe(initial.system);
     expect(request.prefix.startsWith(initial.system)).toBe(true);
   }
@@ -90,7 +90,7 @@ it('canonicalizes unordered constraints without changing guidance or commands', 
   spec.source.buildProfiles = [{ name: 'release', defines: ['ZZ', 'AA'] }];
   spec.policy.allowedDependencies = ['z', 'a'];
   spec.policy.prohibitedDependencies = ['y', 'b'];
-  const design = { ...work, role: 'architect' as const };
+  const design = { ...work, role: 'planner' as const };
   const first = materialize(spec, design);
   spec.source.languages.reverse();
   spec.source.buildProfiles[0].defines.reverse();
@@ -102,15 +102,15 @@ it('canonicalizes unordered constraints without changing guidance or commands', 
   expect(materialize(spec, design).prefix).not.toBe(first.prefix);
 });
 
-it('provides planning guidance only to the architect and requirements to every role', () => {
+it('provides planning guidance only to the planner and requirements to every role', () => {
   const constrained = { ...spec, guidance: ['Use one crate per worker role.'],
     requirements: [{ id: 'latency', description: 'Keep p99 latency bounded.' }] };
-  const architect = materialize(constrained, { ...work, role: 'architect' });
+  const planner = materialize(constrained, { ...work, role: 'planner' });
   const implementer = materialize(constrained, work);
-  expect(architect.prompt).toContain('Use one crate per worker role.');
-  expect(architect.prompt).toContain('"maxApiEvolutionsPerUnit":1');
+  expect(planner.prompt).toContain('Use one crate per worker role.');
+  expect(planner.prompt).toContain('"maxApiEvolutionsPerUnit":2');
   expect(implementer.prompt).not.toContain('Use one crate per worker role.');
-  expect(implementer.prompt).not.toContain('"maxApiEvolutionsPerUnit":1');
+  expect(implementer.prompt).not.toContain('"maxApiEvolutionsPerUnit":2');
   expect(implementer.prompt).toContain('Keep p99 latency bounded.');
 });
 

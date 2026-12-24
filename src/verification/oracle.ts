@@ -56,34 +56,18 @@ export type RecordGate = (name: string, run: (waive: (id: string) => void) => Pr
 export function oracleCommands(spec: Spec, subject: Pick<Verification, 'scope'>) {
   const config = spec.oracle;
   if (!config || (subject.scope !== 'workspace' && subject.scope !== 'cold')) return [];
-  const commands = [['verify', config.verifyCommand], ['differential', config.differentialCommand],
-    ['mutation', config.mutationCommand]];
+  const commands = [
+    ['verify', config.verifyCommand],
+    ['differential', config.differentialCommand],
+  ];
   return commands.filter((pair): pair is [string, string] => pair[1] !== undefined);
 }
 
-export async function oracleGates(spec: Spec, subject: Verification, job: Job, vars: Record<string, string>, gate: RecordGate,
-  builds: readonly ((job: Job) => Promise<string>)[]) {
+export async function oracleGates(spec: Spec, subject: Verification, job: Job, vars: Record<string, string>, gate: RecordGate) {
   const commands = oracleCommands(spec, subject);
   let loaded = false;
   for (const [name, command] of commands) {
     if (!await gate(`oracle-${name}`, async () => {
-      if (name === 'mutation') {
-        const comparisons = commands.filter(([kind]) => kind === 'verify' || kind === 'differential');
-        await disposable(spec, { ...subject, scope: 'cold', tree: job.tree }, async copy => {
-          await restore(copy, subject);
-          await copy.run(command, vars, { oracle: true, mutation: true });
-          if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation changed its baseline');
-          for (const build of builds) await build(copy);
-          let mismatch = false;
-          for (const [, compare] of comparisons) {
-            const result = await copy.run(compare, vars, { oracle: true, alternateExit: 1 });
-            if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation check changed its baseline');
-            mismatch ||= result.exitCode === 1;
-          }
-          if (!mismatch) throw new Error('Behavioral checks accepted the mutation');
-        });
-        return 'A behavioral check rejected the mutation';
-      }
       if (!loaded) await restore(job, subject);
       loaded = true;
       const result = await job.run(command.replaceAll('{unit}', vars.AAMF_UNIT_PACKAGE ?? ''), vars, { oracle: true });

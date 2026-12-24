@@ -26,8 +26,4 @@ export const goPack = definePack({
     unitBuild: `go build "./${envReference('AAMF_UNIT_PATH')}/..."`,
     unitTest: `go test -json "./${envReference('AAMF_UNIT_PATH')}/..."`,
   },
-  scaffoldFiles: {
-    'go.mod': 'module example.org/{project}\n\ngo 1.27\n',
-    'doc.go': 'package {project}\n',
-  },
 });

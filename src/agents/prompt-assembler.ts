@@ -12,7 +12,6 @@ export interface PromptAttachment {
   sha256: string;
   bytes: number;
   content: string;
-  lineView?: { name: string; sha256: string; bytes: number; content: string };
 }
 
 type SegmentName = 'role' | 'workspace' | 'unit' | 'task' | 'attempt';
@@ -28,7 +27,6 @@ export interface PromptRequest {
   job?: AgentJob;
   assignment: Assignment;
   recovery?: Recovery;
-  recoverySchema?: string;
   context: {
     source: RoleInputs['source'];
     tools: 'read' | 'edit' | 'shell';
@@ -98,21 +96,10 @@ function contextSummary(text: string) {
 }
 
 function attachment(files: PromptAttachment[], field: string, content: string) {
-  function pin(text: string, extension: string) {
-    const digest = sha256(text);
-    const file = { name: `${field}-${digest}.${extension}`, sha256: digest, bytes: Buffer.byteLength(text), content: text };
-    return Object.freeze(file);
-  }
-  const raw = pin(content, 'txt');
-  if (!content.split('\n').some(line => line.length > 1500)) {
-    files.push(raw);
-    return { name: raw.name, sha256: raw.sha256, bytes: raw.bytes, lineView: undefined };
-  }
-  const lines = Array.from(content.matchAll(/.{1,256}/gsu), ([chunk]) => JSON.stringify(chunk)).join('\n');
-  const lineView = pin(lines, 'jsonl');
-  files.push(Object.freeze({ ...raw, lineView }), lineView);
-  return { name: raw.name, sha256: raw.sha256, bytes: raw.bytes,
-    lineView: { name: lineView.name, sha256: lineView.sha256, bytes: lineView.bytes } };
+  const digest = sha256(content);
+  const file = Object.freeze({ name: `${field}-${digest}.txt`, sha256: digest, bytes: Buffer.byteLength(content), content });
+  files.push(file);
+  return { name: file.name, sha256: file.sha256, bytes: file.bytes };
 }
 
 function objectFields(value: Record<string, unknown>) {
@@ -128,7 +115,7 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   const facts = instructions.success ? instructions.data : undefined;
   const unit = Array.isArray(facts?.contracts) && facts.contracts.length > 0 || Array.isArray(facts?.units) && facts.units.length > 0;
   const scopedUnit = assignment.contextScope ? assignment.contextScope.kind === 'unit'
-    : assignment.job && ['serial', 'leaf', 'spine', 'integration', 'api', 'publish'].includes(assignment.job);
+    : assignment.job && ['serial', 'leaf', 'integrate'].includes(assignment.job);
   const hasParity = facts?.sourceParity !== undefined;
   const unitFacts: Record<string, unknown> | undefined = unit && scopedUnit ? {
     contracts: facts?.contracts, units: facts?.units,
@@ -173,9 +160,6 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
       task[key] = value;
     }
   }
-  if (recovery && assignment.role === 'implementer') {
-    volatile.recoveryInstruction = ROLE_REGISTRY.implementer.jobs['recover-trailer'].context.instruction;
-  }
   return { task, volatile, unit: unitFacts, parity, dynamic: { ...dynamic, recoverySubject: recovery }, architecture };
 }
 
@@ -211,10 +195,6 @@ function selectInputFiles(field: string, locator: ReturnType<typeof attachment>,
   selected.add(`inputFiles.${field}`);
   locators.add(`inputFiles.${field}`);
   locators.add(locator.name);
-  if (locator.lineView) {
-    locators.add(`inputFiles.${field}.lineView`);
-    locators.add(locator.lineView.name);
-  }
 }
 
 function boundedAssignment(files: PromptAttachment[], assignment: Assignment, prefix: string,
@@ -280,19 +260,12 @@ function boundedAssignment(files: PromptAttachment[], assignment: Assignment, pr
     omitted.add('attempt:inline');
     return withAttempt;
   }
-  const complete = canonical({
-    ...dynamic, architecture: parts.architecture,
-    ...(volatile.recoverySchema !== undefined ? { recoverySchema: volatile.recoverySchema } : {}),
-    ...(volatile.recoveryDirective !== undefined ? { recoveryDirective: volatile.recoveryDirective } : {}),
-  });
+  const complete = canonical({ ...dynamic, architecture: parts.architecture });
   if (Buffer.byteLength(complete) > logical) omitted.add('assignment:budget');
   const locator = attachment(files, 'assignment', complete);
   selectInputFiles('assignment', locator, selected, locators);
   omitted.add('assignment:inline');
-  return renderAssignment({ role: assignment.role }, {
-    inputFiles: { assignment: locator },
-    ...(volatile.recoveryDirective !== undefined ? { recoveryDirective: volatile.recoveryDirective } : {}),
-  }, parts.unit);
+  return renderAssignment({ role: assignment.role }, { inputFiles: { assignment: locator } }, parts.unit);
 }
 
 function optional<T>(value: T | undefined, selected: Set<string>, omitted: Set<string>, name: string) {
@@ -303,8 +276,8 @@ function optional<T>(value: T | undefined, selected: Set<string>, omitted: Set<s
 
 function stableScope(assignment: Assignment): ContextScope | undefined {
   if (assignment.contextScope) return assignment.contextScope;
-  if (assignment.job === 'proposal' || assignment.role === 'architect') return { kind: 'run' };
-  if (assignment.job === 'workspace' || assignment.job === 'test' || assignment.job === 'examples') return { kind: 'workspace' };
+  if (assignment.job === 'proposal' || assignment.role === 'planner') return { kind: 'run' };
+  if (assignment.job === 'scaffold' || assignment.job === 'workspace' || assignment.job === 'test' || assignment.job === 'docs') return { kind: 'workspace' };
   return undefined;
 }
 
@@ -324,10 +297,6 @@ function stableFiles(files: PromptAttachment[], field: string, content: string, 
   const locator = attachment(files, field, content);
   locators.add(`inputFile.${field}`);
   locators.add(locator.name);
-  if (locator.lineView) {
-    locators.add(`inputFile.${field}.lineView`);
-    locators.add(locator.lineView.name);
-  }
   selected.add(`inputFile.${field}`);
   return canonical({ inputFile: locator });
 }
@@ -378,11 +347,6 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   const workspaceValue = project.workspace && Buffer.byteLength(project.workspace) > hostSegment / 3
     ? stableFiles(files, 'workspace', project.workspace, selected, omitted, locators) : project.workspace;
   const parts = assignmentParts(assignment, recovery);
-  if (request.recoverySchema) {
-    parts.volatile.recoverySchema = JSON.parse(request.recoverySchema);
-    parts.volatile.recoveryDirective = 'Use recoverySchema instead of the stable Output schema for this correction.';
-    selected.add('recovery:schema');
-  }
   const architectureValue = stableFiles(files, 'architecture', request.architecture, selected, omitted, locators);
   if (parts.unit && Buffer.byteLength(canonical(parts.unit)) > hostSegment / 3) {
     const content = canonical(parts.unit);
@@ -390,10 +354,6 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
     parts.unit = { inputFile: locator };
     locators.add('inputFile.unit');
     locators.add(locator.name);
-    if (locator.lineView) {
-      locators.add('inputFile.unit.lineView');
-      locators.add(locator.lineView.name);
-    }
     selected.add('inputFile.unit');
   }
   const projectLine = section('Project constraints', projectValue);

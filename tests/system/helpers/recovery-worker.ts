@@ -67,7 +67,7 @@ const leaves = new Set<string>();
 const dispatch: Dispatch = async (a, env, ledger) => {
   const key = ledger.start('prefix', 'test', a.workId);
   try {
-    if (a.role === 'architect') return result.parse({ status: 'pass', summary: '', plan });
+    if (a.role === 'planner') return result.parse({ status: 'pass', summary: '', plan });
     if (a.role === 'auditor') {
       if (a.findings.length && existsSync(join(env.cwd, 'fix-left'))) crash('awaiting-confirmation');
       const checkedFiles = a.scope.filter(file => existsSync(join(env.cwd, file)));
@@ -89,7 +89,7 @@ const dispatch: Dispatch = async (a, env, ledger) => {
       return result.parse({ status: 'pass', summary: 'witness', checkedFiles, citations,
         witnessed: a.obligations, confirmed: a.findings.map(f => f.id) });
     }
-    if (fault === 'overlap' && a.role === 'implementer' && a.scope[0].startsWith('lib/')) {
+    if (fault === 'overlap' && a.role === 'implementer' && a.job === 'leaf' && a.scope[0].startsWith('lib/')) {
       leaves.add(a.scope[0]);
       if (leaves.size === 2) overlap.resolve();
       const timeout = AbortSignal.timeout(5000);
@@ -97,15 +97,19 @@ const dispatch: Dispatch = async (a, env, ledger) => {
       timeout.addEventListener('abort', onTimeout, { once: true });
       try { await overlap.promise; } finally { timeout.removeEventListener('abort', onTimeout); }
     }
-    if (a.role === 'integrator' && a.job === 'publish') {
+    if (a.role === 'implementer' && a.job === 'scaffold') {
+      await writeFile(join(env.cwd, 'package.json'), '{"name":"test","private":true}\n');
+      return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json'] });
+    }
+    if (a.role === 'implementer' && a.job === 'integrate' && a.workId.includes('publish')) {
       return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
     }
     const file = a.role === 'resolver' ? (a.scope[0] === '.' ? 'fixed' : a.scope[0]) :
-      a.role === 'e2e-tester' ? 'tests/example.test.ts' : a.role === 'doc-writer' ? 'README.md' :
-      a.role === 'integrator' ? (a.scope[0] === 'lib' ? 'lib/api' : 'lib/index') : a.scope[0];
+      a.role === 'finalizer' && a.job === 'test' ? 'tests/example.test.ts' : a.role === 'finalizer' && a.job === 'docs' ? 'README.md' :
+      a.role === 'implementer' && a.job === 'integrate' ? (a.scope[0] === 'lib' ? 'lib/api' : 'lib/index') : a.scope[0];
     const dest = join(env.cwd, file);
     await mkdir(dirname(dest), { recursive: true });
-    await writeFile(dest, a.job === 'integration' ? 'integrated' : file);
+    await writeFile(dest, a.job === 'integrate' && a.scope[0] === 'lib/index' ? 'integrated' : file);
     if (a.role === 'resolver') crash('edit');
     return result.parse({ status: 'pass', summary: 'edited', outputFiles: [file] });
   } finally {

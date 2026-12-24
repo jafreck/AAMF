@@ -29,8 +29,4 @@ export const phpPack = definePack({
     test: `phpunit --log-junit "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
   },
-  scaffoldFiles: {
-    'composer.json': '{"name":"migration/{project}","autoload":{"psr-4":{"Library\\\\":"src/"}}}\n',
-    'src/Library.php': '<?php\ndeclare(strict_types=1);\n',
-  },
 });

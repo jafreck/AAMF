@@ -53,18 +53,17 @@ for (const command of ['backup', 'restore']) {
 const packs = builtins.map(capabilities);
 for (const { id, ...support } of packs) {
   add(`pack:${id}`, 'M4', `Resolve only declared capabilities; reject unsupported defaults: ${JSON.stringify(support)}`,
-    `unit/languages/index:scaffolds and validates ${id}`, `unit/languages/index:rejects invalid ${id} overrides`);
+    `unit/languages/index:resolves and validates ${id} pack metadata`, `unit/languages/index:rejects invalid ${id} overrides`);
 }
-add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source selection without overwriting existing files',
-  'unit/languages/index:selects mixed', 'unit/languages/index:guards scaffold');
+add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source selection while guarding temporary wiring paths',
+  'unit/languages/index:selects mixed', 'unit/languages/index:guards temporary wiring');
 for (const reporter of reporterIds) {
   const proof = `unit/languages/reporters:validates ${reporter} test evidence`;
   add(`reporter:${reporter}`, 'M4', 'Require fresh, consistent, nonempty structured cases or a scoped empty waiver', proof, proof);
 }
 const duties: Record<Role, string> = {
-  architect: 'Propose a plan read-only', implementer: 'Write assigned unit paths', resolver: 'Repair authorized paths',
-  integrator: 'Compose assigned leaves', auditor: 'Cite only checked paths and assigned obligations',
-  'e2e-tester': 'Write assigned E2E tests', 'doc-writer': 'Write assigned documentation',
+  planner: 'Propose a plan read-only', implementer: 'Write assigned unit paths', resolver: 'Repair authorized paths',
+  auditor: 'Cite only checked paths and assigned obligations', finalizer: 'Write assigned E2E tests and documentation',
 };
 for (const name of role.options) {
   add(`role:${name}`, 'M5', duties[name], `unit/agents/roles:accepts authorized ${name}`, `unit/agents/roles:rejects unauthorized ${name}`);
@@ -90,7 +89,7 @@ add('oracle:capture', 'M6', 'Preserve binary evidence; detect behaviorally wrong
 add('knowledge', 'M7', 'Require indexed symbols, profiles, assets and exact selected source bytes',
   'system/knowledge/index:indexes real SCIP', 'system/knowledge/index:does not accept a files-only baseline');
 add('plan', 'M7', 'Freeze covered, attributed ranges on a validated DAG',
-  'unit/knowledge/plan:maps exact split', 'unit/knowledge/plan:rejects ambiguous IDs');
+  'unit/knowledge/plan:validates explicit task range partitions', 'unit/knowledge/plan:rejects ambiguous IDs');
 add('recovery:freeze', 'M7', 'Reopen init and proposal; promote only the verified scaffold',
   'system/migration/planning:reopens init', 'unit/state/accept:rejects temporary wiring');
 add('recovery:repair', 'M8', 'Retain the edit, then independently confirm only causal findings',

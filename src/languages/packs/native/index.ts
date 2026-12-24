@@ -1,7 +1,6 @@
 import { definePack, junitReporter } from '../shared.ts';
 
 function nativePack(id: string, extensions: string, aliases: string, compiler: string) {
-  const source = `src/library.${extensions.split(' ')[0]}`;
   return definePack({
     id,
     extensions,
@@ -20,10 +19,6 @@ function nativePack(id: string, extensions: string, aliases: string, compiler: s
       build: 'cmake -S . -B build && cmake --build build',
       test: 'ctest --test-dir build --output-on-failure',
       testRunner: 'junit',
-    },
-    scaffoldFiles: {
-      'CMakeLists.txt': `cmake_minimum_required(VERSION 3.31)\nproject({project} LANGUAGES ${compiler})\nenable_testing()\nadd_library({project} STATIC ${source})\n`,
-      [source]: '/* Library translation unit. */\n',
     },
   });
 }

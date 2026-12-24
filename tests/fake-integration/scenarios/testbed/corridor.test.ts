@@ -47,24 +47,16 @@ it('migrates the ledger sample through every stage with real checks', async () =
     expect(files['README.md']).toContain('Migrated ledger library')
 
     const details = readAttemptDetails(db, facts.attempts.map(item => item.id))
-    const assignments = new Map(facts.assignments.map(item => [item.id, item]))
     const prompts = new Set(details.invocations.flatMap(item => {
       const jobId = invocationMetadata(item.metadata)?.jobId
       return jobId === undefined ? [] : [jobId]
     }))
     expect([...prompts].sort()).toEqual([
-      'architect.proposal', 'auditor.audit', 'auditor.discovery', 'auditor.verdict', 'doc-writer.examples',
-      'e2e-tester.test', 'implementer.recover-trailer', 'implementer.serial',
+      'auditor.audit', 'auditor.discovery', 'auditor.verdict',
+      'finalizer.docs', 'finalizer.test', 'implementer.scaffold', 'implementer.serial', 'planner.proposal',
     ])
-    const corrected = [...Map.groupBy(details.invocations, item => item.assignment).values()]
-      .filter(group => group.length === 2 && group.some(item => invocationMetadata(item.metadata)?.retry === 'schema'))
-    expect(corrected).toHaveLength(1)
-    const attempts = corrected[0].toSorted((left, right) => left.started - right.started)
-    expect(invocationMetadata(attempts[0].metadata)?.retry).toBe('initial')
-    expect(attempts[0].error).toContain('Declared outputFiles differ from the actual edit')
-    expect(invocationMetadata(attempts[1].metadata)?.retry).toBe('schema')
-    expect(attempts[1].error).toBeNull()
-    expect(assignments.get(attempts[0].assignment)?.role).toBe('implementer')
+    const schemaRetries = details.invocations.filter(item => invocationMetadata(item.metadata)?.retry === 'schema')
+    expect(schemaRetries).toHaveLength(0)
   } finally {
     removeWorld(world)
   }

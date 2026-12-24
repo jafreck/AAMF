@@ -140,7 +140,7 @@ it('regroups only authorized scope requests, stops after two stalled rounds and 
   const f = await fixture(8, 1);
   f.options.workspace = true;
   f.hooks.resolver = async a => {
-    if (a.scope.length > 1) return result.parse({ status: 'pass', summary: 'incorrect output', outputFiles: ['a'] });
+    if (a.scope.length > 1) return result.parse({ status: 'failed', summary: 'incorrect output' });
     return result.parse({
       status: 'failed', summary: 'needs another file',
       scopeRequests: [{ id: a.findings[0].id, paths: [a.scope[0] === 'a' ? 'b' : 'outside'], reason: 'shared invariant' }],
@@ -156,7 +156,7 @@ it('regroups only authorized scope requests, stops after two stalled rounds and 
   }
   f.hooks.resolver = async (a, env) => {
     expect(a.scope).toEqual(['a', 'b']);
-    expect(a.previous?.error).toContain('actual delta');
+    expect(a.previous?.error).toContain('incorrect output');
     for (const file of a.scope) await writeFile(join(env.cwd, file), 'repaired');
     return result.parse({ status: 'pass', summary: 'paired repair', outputFiles: a.scope });
   };
@@ -296,13 +296,13 @@ it('separates configured test inputs from documentation evidence on the accepted
   f.spec.target.commands.test = 'node --test app.test.js';
   f.plan.finalization.tests.push('unused.test.js');
   await f.run('verified');
-  const roles: string[] = [];
+  const jobs: string[] = [];
   f.hooks.writer = async (a, env) => {
-    roles.push(a.role);
+    jobs.push(`${a.role}:${a.job}`);
     const instructions = JSON.parse(a.instructions);
     expect(instructions.entryPoints).toEqual(['old.js']);
     expect(instructions.workspace).toEqual({ build: 'node --check src/index.js', test: 'node --test app.test.js', testRunner: 'node' });
-    if (a.role === 'e2e-tester') {
+    if (a.role === 'finalizer' && a.job === 'test') {
       expect(a.scope).toEqual(['app.test.js', 'unused.test.js']);
       expect(instructions.assets).toEqual(f.spec.source.assets);
       expect(instructions.owners).toEqual([{ paths: ['src/index.js'], obligations: ['behavior'] }]);
@@ -319,13 +319,13 @@ it('separates configured test inputs from documentation evidence on the accepted
     return result.parse({ status: 'pass', summary: 'done', outputFiles: a.scope });
   };
   await f.run('final', 'resume');
-  expect(roles).toEqual(['e2e-tester', 'doc-writer']);
+  expect(jobs).toEqual(['finalizer:test', 'finalizer:docs']);
 });
 
 it('uses locked workspace commands and keeps oracle scenarios out of documentation claims', async () => {
   const { spec, plan } = await fixture();
   spec.target.language = 'rust';
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff', mutationCommand: 'mutate' };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff' };
   const finalization = {
     files: new Map([['Cargo.lock', true]]), scenarios: ['cases/negative'],
     checks: [{ name: 'workspace-test', waiver: 'no-runner' }],
@@ -337,7 +337,7 @@ it('uses locked workspace commands and keeps oracle scenarios out of documentati
     oracle: { verify: 'compare', differential: 'diff', scenarios: ['cases/negative'] },
   });
   expect(tester.instructions).not.toContain('mutate');
-  const docs = jobContext('examples', 'verified-examples', brief, { scope: plan.finalization.documentation, findings: [] }, spec);
+  const docs = jobContext('docs', 'verified-examples', brief, { scope: plan.finalization.documentation, findings: [] }, spec);
   expect(JSON.parse(docs.instructions)).toMatchObject({ tests: [], workspaceChecks: finalization.checks });
   expect(docs.instructions).not.toContain('cases/negative');
 });
@@ -462,4 +462,19 @@ it('stops with unchanged failures when edited and stalled rounds alternate', asy
   };
   await expect(f.run('oracle')).rejects.toThrow(/four unchanged failures after edits/);
   expect(calls).toBeLessThan(8);
+});
+
+it('accepts stage 4 resolver edits within scope when outputFiles is omitted and runs discovery once per pass', async () => {
+  const f = await fixture();
+  f.options.workspace = true;
+  f.hooks.resolver = async (a, env) => {
+    for (const file of a.scope) await writeFile(join(env.cwd, file), 'fixed');
+    return result.parse({ status: 'pass', summary: 'fixed without outputFiles' });
+  };
+  await f.run('verified');
+  const discoveries = f.logs.filter(entry => entry.startsWith('discovery:'));
+  const verdicts = f.logs.filter(entry => entry.startsWith('verdict:'));
+  expect(discoveries.length).toBeGreaterThan(0);
+  expect(verdicts.length).toBeGreaterThan(0);
+  expect(new Set(discoveries).size).toBe(discoveries.length);
 });

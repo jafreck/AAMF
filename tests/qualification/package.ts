@@ -43,15 +43,22 @@ function inspect(record: boolean) {
   const snapshot = JSON.parse(cli('inspect'));
   const commit = deliver(cwd, cli);
   using db = new DatabaseSync(file, { readOnly: true });
-  const rows = db.prepare(`SELECT i.prompt,a.result FROM invocations i
-    JOIN assignments a ON a.id=i.assignment ORDER BY a.id`).all();
+  const rows = db.prepare(`SELECT i.prompt,a.result,c.oid FROM invocations i
+    JOIN assignments a ON a.id=i.assignment
+    LEFT JOIN candidates c ON c.attempt=a.attempt
+    WHERE a.result IS NOT NULL ORDER BY a.id`).all();
   assert(rows.length > 0);
   if (record) {
     assert(db.prepare("SELECT 1 FROM sessions WHERE outcome='interrupted'").get());
+    const repo = join(cwd, 'target');
     for (const row of rows) {
       const result = JSON.parse(String(row.result));
-      const files = Object.fromEntries((result.outputFiles ?? []).map((path: string) =>
-        [path, readFileSync(join(cwd, 'checkout', path), 'utf8')]));
+      const files = Object.fromEntries((result.outputFiles ?? []).map((path: string) => [
+        path,
+        row.oid
+          ? execFileSync('git', ['-C', repo, 'show', `${String(row.oid)}:${path}`], { encoding: 'utf8' })
+          : readFileSync(join(cwd, 'checkout', path), 'utf8'),
+      ]));
       writeFileSync(join(replay, `${String(row.prompt)}.json`), JSON.stringify({ result, files }));
     }
   }
@@ -66,7 +73,7 @@ function inspect(record: boolean) {
   assert(debt.every(row => row.status === 'satisfied'));
   const proof = db.prepare(`SELECT kind,subject,actual,profile,g.name,g.passed,g.waiver FROM verifications v
     JOIN gates g ON g.verification=v.id ORDER BY v.id,g.name`).all();
-  for (const name of ['cold-test', 'oracle-verify', 'oracle-mutation']) {
+  for (const name of ['cold-test', 'oracle-verify']) {
     assert(proof.some(row => row.name === name && row.passed === 1), `Missing ${name}`);
   }
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);

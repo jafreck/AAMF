@@ -19,7 +19,7 @@ it('runs real Node evidence, profiles and cold verification on disposable candid
   for (const scope of ['workspace', 'cold'] as const) {
     const gates = await verify(scope);
     expect(gates).toMatchObject([
-      { name: 'manifest-policy', passed: true }, { name: 'source-checks', passed: true },
+      { name: 'manifest-policy', passed: true },
       { name: `${scope}-build:debug`, passed: true },
       { name: `${scope}-test`, passed: true, diagnostics: 'node: 1 passed, 0 skipped' },
       { name: `${scope}-lint`, passed: true },
@@ -99,7 +99,7 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   };
   const gates = await verify('unit', { unit: member });
   expect(gates.filter(g => g.passed).map(g => g.name)).toEqual([
-    'manifest-policy', 'source-checks', 'unit-build', 'unit-boundary', 'unit-test',
+    'manifest-policy', 'unit-build', 'unit-boundary', 'unit-test',
   ]);
   expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
   delete spec.languages.javascript.defaultCommands.unitBoundaryCheck;
@@ -138,12 +138,12 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
     const gates = await verify(scope, subject);
     expect(assess(spec, subject, gates)).toBe('tests-only');
     expect(gates.map(gate => gate.name)).toEqual([
-      'manifest-policy', 'source-checks', `${scope}-build`, `${scope}-boundary:core`, `${scope}-boundary:api`,
+      'manifest-policy', `${scope}-build`, `${scope}-boundary:core`, `${scope}-boundary:api`,
       `${scope}-test`, `${scope}-lint:core`, `${scope}-lint:api`, `${scope}-lint:internal`,
     ]);
     expect(assess(spec, subject, gates.filter(g => g.name !== `${scope}-boundary:api`))).toBe('blocked');
     expect(assess(spec, subject, gates.map(g => g.name === `${scope}-boundary:api`
-      ? { ...gates[3], name: g.name } : g))).toBe('blocked');
+      ? { ...gates[2], name: g.name } : g))).toBe('blocked');
     expect(assess(spec, { ...subject, units: units.map(u => ({ ...u, contract: 'new' })) }, gates)).toBe('blocked');
   }
   await put('facade/index.js', 'export const value = -1;');
@@ -158,7 +158,6 @@ it('binds exact proof to the tree, profile, baseline, stage, unit and complete s
   spec.oracle = {
     captureCommand: node("const fs=require('fs'),p=require('path');fs.copyFileSync('input',p.join(process.env.AAMF_ORACLE_DIR,'data'));"),
     verifyCommand: node("if(!require('fs').readFileSync('src/index.js','utf8').includes('42'))process.exit(1);"),
-    mutationCommand: node("require('fs').writeFileSync('src/index.js','broken');"),
   };
   const tree = (await snapshot(env.cwd, await files(env.cwd), 'sha1')).tree;
   const baseline = await captureBaseline(spec, env);

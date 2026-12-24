@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { unit, type Gate, type Verification } from '../../../src/contracts.ts';
 import { schema, verificationProfile, type Spec } from '../../../src/spec.ts';
-import { assess, captureBaseline, createVerify } from '../../../src/verification/index.ts';
+import { assess, captureBaseline, createVerify, requiredGates } from '../../../src/verification/index.ts';
 import { files, snapshot } from '../../../src/verification/tree.ts';
 import { gates } from '../../behavior-corpus.ts';
 
@@ -174,7 +174,7 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
         pipeline: { stateDir: join(root, 'state'), confinement: { enabled: true } },
         oracle: {
           captureCommand: 'capture', verifyCommand: 'compare',
-          differentialCommand: 'differential', mutationCommand: 'mutate',
+          differentialCommand: 'differential',
         },
       });
       const env = { cwd, sourceRoot, signal: new AbortController().signal };
@@ -203,4 +203,19 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
     const rejected = evidence.map(gate => gate.name === name ? { ...gate, passed: false } : gate);
     expect(assess(spec, subject, rejected)).toBe('blocked');
   });
+});
+
+it('requires per-unit build gates at scaffold scope when unitBuild and units are configured', () => {
+  const spec = schema.parse({
+    projectName: 'rust-ws',
+    source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'rust' },
+  });
+  expect(requiredGates(spec, {
+    scope: 'scaffold',
+    units: [
+      { id: 'core', root: 'crates/core', contract: 'core', mode: 'serial', dependsOn: [], spine: [], wiring: {}, tasks: [{ id: 't1', description: 'd', sources: ['a.ts'], paths: ['crates/core/src/lib.rs'], dependsOn: [], obligations: [] }] },
+      { id: 'app', root: 'crates/app', contract: 'app', mode: 'serial', dependsOn: ['core'], spine: [], wiring: {}, tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
+    ],
+  })).toEqual(['manifest-policy', 'scaffold-build', 'scaffold-unit-build:core', 'scaffold-unit-build:app']);
 });

@@ -103,7 +103,7 @@ function respond(work, cwd) {
     if (work.role === 'auditor') return evidence(work)
     return pass({ summary: 'Corrected only the response trailer', outputFiles: [...work.recoverySubject.edits] })
   }
-  if (work.role === 'architect') return pass({ summary: 'Proposed the ledger modules', plan: model.plan })
+  if (work.role === 'planner') return pass({ summary: 'Proposed the ledger modules', plan: model.plan })
   if (work.role === 'auditor') {
     if (model.failures.parityFinding && work.job === 'discovery'
       && work.scope.includes('src/analysis/reports.js')
@@ -126,13 +126,44 @@ function respond(work, cwd) {
     }
     return evidence(work)
   }
-  if (work.role === 'e2e-tester') {
+  if (work.role === 'finalizer' && work.job === 'test') {
     write(cwd, { 'tests/acceptance.test.js': model.acceptance })
     return pass({ outputFiles: ['tests/acceptance.test.js'] })
   }
-  if (work.role === 'doc-writer') {
+  if (work.role === 'finalizer' && work.job === 'docs') {
     write(cwd, { 'README.md': model.documentation })
     return pass({ outputFiles: ['README.md'] })
+  }
+  if (work.role === 'implementer' && work.job === 'scaffold') {
+    const pkg = { name: 'ledger_testbed', version: '0.1.0', private: true, type: 'module' }
+    const lock = {
+      name: pkg.name,
+      version: pkg.version,
+      lockfileVersion: 3,
+      requires: true,
+      packages: { '': { name: pkg.name, version: pkg.version } },
+    }
+    write(cwd, {
+      'package.json': `${JSON.stringify(pkg, null, 2)}\n`,
+      'package-lock.json': `${JSON.stringify(lock, null, 2)}\n`,
+      'src/index.js': 'export {};\n',
+    })
+    return pass({ outputFiles: ['package.json', 'package-lock.json', 'src/index.js'] })
+  }
+  if (work.role === 'implementer' && work.job === 'integrate') {
+    const files = Object.fromEntries(Object.entries(model.spines)
+      .filter(([path]) => work.scope.includes(path)))
+    if (Object.keys(files).length) {
+      write(cwd, files)
+      return pass({ outputFiles: Object.keys(files) })
+    }
+    if (work.instructions.includes('Expose accountByName')) {
+      const path = 'src/documents/accounts.js'
+      const contents = `${model.ports[path]}\nexport function accountByName(accounts, name) {\n    return accounts.find(item => item.name === name)\n}\n`
+      write(cwd, { [path]: contents })
+      return pass({ outputFiles: [path] })
+    }
+    return pass({ summary: 'Accepted the composed unit without edits', outputFiles: [] })
   }
   if (work.role === 'implementer') {
     const accountsPath = join(cwd, 'src/documents/accounts.js')
@@ -182,19 +213,6 @@ function respond(work, cwd) {
     }
     return result
   }
-  if (work.role === 'integrator' && work.job === 'spine') {
-    const files = Object.fromEntries(Object.entries(model.spines)
-      .filter(([path]) => work.scope.includes(path)))
-    write(cwd, files)
-    return pass({ outputFiles: Object.keys(files) })
-  }
-  if (work.role === 'integrator' && work.job === 'api') {
-    const path = 'src/documents/accounts.js'
-    const contents = `${model.ports[path]}\nexport function accountByName(accounts, name) {\n    return accounts.find(item => item.name === name)\n}\n`
-    write(cwd, { [path]: contents })
-    return pass({ outputFiles: [path] })
-  }
-  if (work.role === 'integrator') return pass({ summary: 'Accepted the composed unit without edits', outputFiles: [] })
   if (work.role === 'resolver') {
     return contribution(work, cwd)
   }

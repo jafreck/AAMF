@@ -1,43 +1,5 @@
 import type { Spec } from '../configuration.ts';
-import type { Attribution, Plan, TestIdentity } from '../contracts.ts';
-
-export type SourceRule = 'stub' | 'ffi' | 'lint-suppression';
-
-export interface SourceCheckProfile {
-  readonly id: string;
-  readonly defines: readonly string[];
-  readonly platform?: string;
-}
-
-export interface SourceCheckRequest {
-  readonly paths: readonly string[];
-  readonly rules: readonly SourceRule[];
-  readonly profiles: readonly SourceCheckProfile[];
-  readonly ffi: 'forbid' | 'allow-internal' | 'allow';
-  readonly prohibitedDependencies: readonly string[];
-}
-
-export interface SourceCheckFinding {
-  readonly path: string;
-  readonly line?: number;
-  readonly message: string;
-}
-
-export interface SourceCheckResult {
-  readonly rule: SourceRule;
-  readonly findings: readonly SourceCheckFinding[];
-  readonly unavailable?: string;
-}
-
-export interface SourceCheckReport {
-  readonly analyzer: string;
-  readonly results: readonly SourceCheckResult[];
-}
-
-export interface SourceChecks {
-  readonly rules: readonly SourceRule[];
-  analyze(job: ToolJob, request: SourceCheckRequest): Promise<SourceCheckReport>;
-}
+import type { Attribution, TestIdentity } from '../contracts.ts';
 
 export interface ToolRunOptions {
   readonly reports?: string;
@@ -59,23 +21,6 @@ export interface ToolJob {
   }>;
 }
 
-export interface ScaffoldContext {
-  readonly projectName: string;
-  readonly identifier: string;
-  readonly units: Plan['units'];
-  readonly customFiles: boolean;
-  readonly baseFiles: ReadonlyMap<string, string>;
-}
-
-export interface ScaffoldOutput {
-  readonly files: Map<string, string>;
-  readonly coupled: Map<string, string>;
-}
-
-export interface Scaffolder {
-  generate(context: ScaffoldContext): ScaffoldOutput;
-}
-
 export interface ManifestDeclaration {
   readonly name: string;
   readonly alias?: string;
@@ -90,11 +35,11 @@ export interface ParsedManifest {
 export interface ManifestAdapter {
   readonly id: string;
   readonly requiresLockfileForExternal?: boolean;
-  matches(file: string): boolean;
-  parse(text: string, file: string): ParsedManifest;
-  parseWithTool?(job: ToolJob, file: string): Promise<ParsedManifest>;
-  normalizeName?(name: string): string;
-  resolveLocked?(job: ToolJob, check: (dependency: string) => void, all: Map<string, ParsedManifest>): Promise<void>;
+  readonly matches: (file: string) => boolean;
+  readonly parse: (text: string, file: string) => ParsedManifest;
+  readonly parseWithTool?: (job: ToolJob, file: string) => Promise<ParsedManifest>;
+  readonly normalizeName?: (name: string) => string;
+  readonly resolveLocked?: (job: ToolJob, check: (dependency: string) => void, all: Map<string, ParsedManifest>) => Promise<void>;
 }
 
 export interface TestReportCounts {
@@ -123,9 +68,9 @@ export interface EnvironmentAdapter {
   readonly offlineEnv: Readonly<Record<string, string>>;
   readonly localBinDirs: readonly string[];
   readonly scopeGuardFiles: Readonly<Record<string, string>>;
-  unitEnv?(spec: Spec): Record<string, string>;
-  lockCommand?(command: string, paths: readonly string[]): string;
-  toolReadableRoots?(): readonly string[];
+  readonly unitEnv?: (spec: Spec) => Record<string, string>;
+  readonly lockCommand?: (command: string, paths: readonly string[]) => string;
+  readonly toolReadableRoots?: () => readonly string[];
 }
 
 export interface ModuleRequest {
@@ -137,8 +82,8 @@ export interface ToolchainAdapter {
   readonly helperTools?: Readonly<Record<string, readonly string[]>>;
   readonly interpreters?: readonly string[];
   readonly scriptExtensions?: readonly string[];
-  extractModules?(argv: readonly string[], tool: string, findTool: (name: string) => string | null): ModuleRequest[];
-  fingerprintModules?(requests: readonly ModuleRequest[], signal?: AbortSignal): Promise<string[]>;
+  readonly extractModules?: (argv: readonly string[], tool: string, findTool: (name: string) => string | null) => ModuleRequest[];
+  readonly fingerprintModules?: (requests: readonly ModuleRequest[], signal?: AbortSignal) => Promise<string[]>;
 }
 
 export interface IndexingAdapter {
@@ -153,19 +98,9 @@ export interface IndexingAdapter {
 
 export class MissingLockfileError extends Error {}
 
-export function packageIdentifier(value: string): string {
-  const word = value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  return /^[a-z]/.test(word) ? word : `pkg_${word || 'migration'}`;
-}
-
-export function templateScaffold(context: ScaffoldContext): ScaffoldOutput {
-  return { files: new Map(context.baseFiles), coupled: new Map() };
-}
-
 export interface PackCapabilities {
   readonly id: string;
   readonly scip: string | null;
-  readonly scaffold: boolean;
   readonly commands: {
     readonly build: boolean;
     readonly lint: boolean;
@@ -175,7 +110,6 @@ export interface PackCapabilities {
   readonly manifest: string | null;
   readonly lockfiles: readonly string[];
   readonly reporter: string | null;
-  readonly sourceChecks: readonly SourceRule[];
   readonly cache: readonly string[];
 }
 
@@ -184,8 +118,6 @@ export interface LanguagePack {
   readonly aliases: readonly string[];
   readonly extensions: readonly string[];
   readonly commands: Spec['target']['commands'];
-  readonly scaffoldFiles: Readonly<Record<string, string>>;
-  readonly scaffolder?: Scaffolder;
   readonly lockfiles: readonly string[];
   readonly gitignore: readonly string[];
   readonly testPatterns: readonly string[];
@@ -196,7 +128,6 @@ export interface LanguagePack {
   readonly environment: EnvironmentAdapter;
   readonly toolchain?: ToolchainAdapter;
   readonly indexing: IndexingAdapter;
-  readonly sourceChecks?: SourceChecks;
   readonly testReporters?: readonly TestReporter[];
 }
 

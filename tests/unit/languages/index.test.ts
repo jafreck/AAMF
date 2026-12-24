@@ -2,22 +2,13 @@ import '../../shared/memory-workspace-fs.ts';
 import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
-import { proposal } from '../../../src/contracts.ts';
 import { schema } from '../../../src/configuration.ts';
 import {
   builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isSharedPath, isTestPath,
   language, manifests, policy, seedCache, sourcePacks,
 } from '../../../src/languages/index.ts';
-import { applyWiring, scaffold, scaffoldPaths } from '../../../src/languages/scaffold.ts';
+import { applyWiring } from '../../../src/languages/wiring.ts';
 
-const plan = proposal.parse({
-  architecture: 'library', obligations: [{ id: 'o', description: 'same behavior' }],
-  finalization: { tests: ['test'], documentation: ['README'] },
-  units: [{ id: 'math', root: '.', contract: 'arithmetic', mode: 'serial', tasks: [
-    { id: 'one', description: 'port', paths: ['src/index.js'], sources: ['index.ts'], obligations: ['o'] },
-  ] }],
-});
-const signal = new AbortController().signal;
 function config(target = 'js', languages = {}) {
   return schema.parse({
     projectName: 'Example-Library', source: { language: 'ts', path: 'src' },
@@ -44,23 +35,10 @@ it('excludes build artifacts through hidden ancestors without matching similarly
   expect(isBuildArtifact({ ...pack, gitignore: ['/target/'] }, 'src/target/debug')).toBe(false);
 });
 
-it.each(ids)('scaffolds and validates %s', async id => {
+it.each(ids)('resolves and validates %s pack metadata', async id => {
   const spec = config(id);
   const pack = language(spec, id.toUpperCase());
   const cwd = await lease();
-  const paths = scaffoldPaths(spec, plan);
-  await scaffold(spec, plan, cwd, signal);
-  const bytes = async () => Promise.all(paths.map(file => readFile(join(cwd, file), 'utf8')));
-  const first = await bytes();
-  expect(first.join('')).not.toContain('{project}');
-  expect(first.join('').trim()).not.toEqual('');
-  if (pack.manifest) expect((await manifests(pack, cwd, paths)).size).toBeGreaterThan(0);
-  await scaffold(spec, plan, cwd, signal);
-  expect(await bytes()).toEqual(first);
-  const product = paths[0];
-  await writeFile(join(cwd, product), first[0] + '\n');
-  await scaffold(spec, plan, cwd, signal);
-  expect((await bytes())[0]).toBe(first[0] + '\n');
   for (const value of Object.values(cacheEnvironment(pack, cwd))) expect(value.startsWith(`${cwd}${sep}`)).toBe(true);
   expect(isTestPath(spec, `test/example${pack.extensions[0]}`)).toBe(true);
   expect(isTestPath(spec, `product/contest${pack.extensions[0]}`)).toBe(false);
@@ -75,30 +53,23 @@ it.each(ids)('rejects invalid %s overrides', id => {
   spec.source.languages = [];
   if (!language(spec, id).indexing.scip) expect(() => checkCapabilities(spec)).toThrow(/SCIP/);
   else if (!language(spec, id).commands.testRunner) expect(() => checkCapabilities(spec)).toThrow(/testRunner/);
-  else if (!capabilities(language(spec, id)).sourceChecks.length) expect(() => checkCapabilities(spec)).toThrow(/source-checks support/);
   else expect(() => checkCapabilities(spec)).not.toThrow();
 });
 
 it('selects mixed source languages in order and admits a synthetic target without stage changes', async () => {
   const spec = config('x', { example: {
     aliases: ['x'], sourceExtension: 'demo', sourceExtensions: ['.dm'], testPatterns: ['**/*.check.dm'],
-    scaffoldFiles: { 'app.demo': 'entry {project}' }, gitignore: ['.cache/'],
+    gitignore: ['.cache/'],
     defaultCommands: { build: 'demo compile', test: 'demo report', testRunner: 'json' },
     moduleEntryNames: ['app.demo'], unitRootBarrels: ['api.demo'],
     cacheEnv: { DEMO_CACHE: '.cache' }, cacheSeed: ['.cache/vendor'],
   } });
   spec.source.languages = ['ts', 'python', 'typescript', 'js'];
-  spec.policy.waivers.push(
-    { id: 'stub', scope: 'source-checks-unavailable:stub', approvedBy: 'lead', reason: 'custom language' },
-    { id: 'ffi', scope: 'source-checks-unavailable:ffi', approvedBy: 'lead', reason: 'custom language' },
-    { id: 'lint', scope: 'source-checks-unavailable:lint-suppression', approvedBy: 'lead', reason: 'custom language' },
-  );
   expect(sourcePacks(spec).map(pack => pack.id)).toEqual(['typescript', 'python', 'javascript']);
   checkCapabilities(spec);
   const cwd = await lease();
   const pack = language(spec, 'x');
-  await scaffold(spec, plan, cwd, signal);
-  expect(await readFile(join(cwd, 'app.demo'), 'utf8')).toBe('entry example_library');
+  await writeFile(join(cwd, 'app.demo'), 'entry example_library');
   expect(isSharedPath(pack, '.', 'one/app.demo')).toBe(true);
   expect(isSharedPath(pack, 'one', 'two/app.demo')).toBe(false);
   expect(isSharedPath(pack, 'one', 'one/api.demo')).toBe(true);
@@ -132,39 +103,33 @@ it('rejects indexer overrides for unselected source languages', () => {
   expect(() => checkCapabilities(spec)).toThrow(/Unknown SCIP indexer language: python/);
 });
 
-it('guards scaffold and temporary wiring paths and leaves existing manifests unmodified', async () => {
+it('guards temporary wiring paths against symlinks and traversal', async () => {
   const cwd = await lease();
   const external = await lease();
-  const spec = config();
-  await writeFile(join(cwd, 'package.json'), '{"name":"already"}');
   await symlink(external, join(cwd, 'src'));
-  await expect(scaffold(spec, plan, cwd, signal)).rejects.toThrow(/symlink/);
   await expect(applyWiring(cwd, { 'src/x': 'temporary' })).rejects.toThrow(/symlink/);
   await expect(applyWiring(cwd, { '../bad': 'temporary' })).rejects.toThrow();
   await unlink(join(cwd, 'src'));
-  await scaffold(spec, plan, cwd, signal);
-  expect(await readFile(join(cwd, 'package.json'), 'utf8')).toBe('{"name":"already"}');
-  await expect(readFile(join(cwd, 'package-lock.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   await applyWiring(cwd, { 'src/index.js': 'export * from "./unit.js";' });
   expect(await readFile(join(cwd, 'src/index.js'), 'utf8')).toContain('./unit.js');
-  await expect(scaffold(spec, plan, cwd, AbortSignal.abort())).rejects.toThrow();
 });
 
-it('generates a locked Cargo workspace and resolves selectors from package manifests', async () => {
+it('validates Cargo workspace manifests and resolves selectors from package manifests', async () => {
   const spec = config('rust');
   const pack = language(spec, 'rust');
   const cwd = await lease();
-  const workspace = structuredClone(plan);
-  workspace.units.push({ ...workspace.units[0], root: 'crates/util', id: 'util' });
-  await scaffold(spec, workspace, cwd, signal);
-  const paths = scaffoldPaths(spec, workspace);
+  await mkdir(join(cwd, 'crates/util/src'), { recursive: true });
+  await mkdir(join(cwd, 'src'), { recursive: true });
+  await writeFile(join(cwd, 'Cargo.toml'), '[workspace]\nmembers = ["crates/util"]\n[package]\nname = "math"\nversion = "0.1.0"\nedition = "2024"\n');
+  await writeFile(join(cwd, 'crates/util/Cargo.toml'), '[package]\nname = "util"\nversion = "0.1.0"\nedition = "2024"\n');
+  await writeFile(join(cwd, 'Cargo.lock'), 'version = 4\n[[package]]\nname = "math"\nversion = "0.1.0"\n[[package]]\nname = "util"\nversion = "0.1.0"\n');
+  const paths = ['Cargo.toml', 'Cargo.lock', 'crates/util/Cargo.toml'];
   expect(pack.environment.lockCommand!('cargo +nightly test', paths)).toBe('cargo +nightly test --locked');
   expect(pack.environment.lockCommand!('cargo test --locked', paths)).toBe('cargo test --locked');
   expect(isSharedPath(pack, '.', 'Cargo.lock')).toBe(true);
   const parsed = await manifests(pack, cwd, paths);
   expect(parsed.get('crates/util/Cargo.toml')?.name).toBe('util');
   expect(parsed.get('Cargo.toml')?.name).toBe('math');
-  expect(await readFile(join(cwd, 'Cargo.lock'), 'utf8')).toContain('util');
   spec.policy.allowExternalDependencies = false;
   const metadata = [...parsed].map(([file, manifest]) => ({
     name: manifest.name, version: '0.1.0', source: null, manifest_path: join(cwd, file),
@@ -176,23 +141,6 @@ it('generates a locked Cargo workspace and resolves selectors from package manif
   expect((await policy(spec, pack, job, 'crates/util')).packageName).toBe('util');
   metadata.pop();
   await expect(policy(spec, pack, job)).rejects.toThrow(/Unresolved Cargo package/);
-});
-
-it('scaffolds Rust crate roots with the required unsafe-code forbid', async () => {
-  const spec = config('rust');
-  const cwd = await lease();
-  const workspace = structuredClone(plan);
-  workspace.units.push({ ...workspace.units[0], root: 'crates/util', id: 'util' });
-  await scaffold(spec, workspace, cwd, signal);
-  const roots = scaffoldPaths(spec, workspace).filter(file => file.endsWith('src/lib.rs'));
-  expect(roots).toEqual(['crates/util/src/lib.rs', 'src/lib.rs']);
-  for (const root of roots) {
-    expect(await readFile(join(cwd, root), 'utf8')).toContain('#![forbid(unsafe_code)]');
-  }
-  const workspaceToml = await readFile(join(cwd, 'Cargo.toml'), 'utf8');
-  expect(workspaceToml).toContain('unsafe_code = "forbid"');
-  expect(workspaceToml).toContain('edition = "2024"');
-  expect(workspaceToml).toContain('resolver = "3"');
 });
 
 it('requires npm lock edges at a resolvable location and checks the original manifest specifier', async () => {
@@ -225,10 +173,6 @@ it('applies a resolved-dependency waiver only in the absence of evidence, never 
   spec.policy.waivers.push({ id: 'reviewed', scope: 'resolved-dependencies', reason: 'manual review', approvedBy: 'ops' });
   await writeFile(join(cwd, 'requirements.txt'), 'ok==1\n');
   expect((await policy(spec, pack, job)).waiver).toBe('reviewed');
-  await expect(policy(spec, pack, job, '.', async (names, check) => {
-    expect([...names]).toEqual(['ok']);
-    check('Danger_Lib');
-  })).rejects.toThrow(/Disallowed dependency/);
   await writeFile(join(cwd, 'requirements.txt'), 'Danger_Lib==1\n');
   await expect(policy(spec, pack, job)).rejects.toThrow(/Disallowed dependency/);
 });

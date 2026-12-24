@@ -6,11 +6,11 @@ import {
   buildCodebaseSummary, createLore, getFileByPath, listResolvedEdges, listSymbols, listTypeRefs,
   openReadOnly, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
-import { path, type Plan, type Source, type SourceRetrieval } from '../contracts.ts';
+import { path, type Plan, type PlanPatch, type Source, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
 import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../platform.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
-import { seamId, validate, type Evidence } from './plan.ts';
+import { mergePlanPatch, seamId, symbolId, validate, type Evidence } from './plan.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
@@ -32,6 +32,10 @@ const loreModules = dirname(dirname(lorePackage));
 export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
   if (released.has(source)) throw new Error('Source snapshot released');
   return validate(spec, source, plan, snapshots.get(source));
+}
+
+export function applyPlanPatch(spec: Spec, source: Source, current: Plan, patch: PlanPatch): Plan {
+  return validatePlan(spec, source, mergePlanPatch(current, patch));
 }
 
 export function sourceManifest(source: Source) {
@@ -298,7 +302,10 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       if (!row || row.last_hash !== digests.get(file)) throw new Error(`Lore snapshot mismatch: ${file}`);
       const { symbols, calls, types } = references(db, rootDir, row);
       if (!symbols.length) throw new Error(`Missing SCIP declarations: ${file}`);
-      declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => s.start_line));
+      declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => ({
+        id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine: s.start_line }),
+        name: s.name, kind: s.kind, signature: s.signature, startLine: s.start_line, endLine: s.end_line,
+      })));
       structure.update(JSON.stringify([file, symbols.map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]), calls, types]));
       for (const edge of [...calls, ...types]) {
         if (edge.to !== file) edges.push({ from: file, ...edge });

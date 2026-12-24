@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { citation, id, path, proposal, reportedIssue, result, testIdentity, type AgentAssignment, type AgentCapability,
+import { citation, id, path, planPatch, proposal, reportedIssue, result, testIdentity, type AgentAssignment, type AgentCapability,
   type AssignmentFields, type ContextScope, type Role, type RoleInputs, type WorkspacePermission } from '../contract-schema.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
@@ -22,16 +22,14 @@ export interface JobContextRequest<J extends string = AgentJobId> extends RoleCo
 type JobContext = Pick<RoleContext, 'instruction' | 'evidence'> & Partial<Pick<RoleContext, 'criteria'>>;
 type PlanFor<J extends string> = string extends J ? { plan: string | null } : [J] extends ['proposal'] ? { plan: null }
   : [Extract<J, 'proposal'>] extends [never] ? { plan: string } : { plan: string | null };
-type JobFacts<R extends Role, J extends string> = AssignmentFields & { role: R; job: J } &
-  PlanFor<J> & (J extends 'recover-trailer' ? { recovery?: Recovery } : unknown);
+type JobFacts<R extends Role, J extends string> = AssignmentFields & { role: R; job: J } & PlanFor<J>;
 
-type WorkspaceFor<R extends Role> = R extends 'architect' ? { kind: 'read-only'; scope: 'source' }
+type WorkspaceFor<R extends Role> = R extends 'planner' ? { kind: 'read-only'; scope: 'source' | 'target' }
   : R extends 'auditor' ? { kind: 'read-only'; scope: 'target' }
-  : R extends 'implementer' ? { kind: 'owned-paths' | 'read-only'; scope: 'target' }
+  : R extends 'implementer' ? { kind: 'owned-paths' | 'workspace' | 'read-only'; scope: 'target' }
   : R extends 'resolver' ? { kind: 'owned-paths' | 'workspace'; scope: 'target' }
   : { kind: 'owned-paths'; scope: 'target' };
-type ToolsFor<R extends Role> = R extends 'architect' | 'auditor' ? 'read'
-  : R extends 'integrator' | 'doc-writer' ? 'read' | 'edit' : Tools;
+type ToolsFor<R extends Role> = R extends 'planner' | 'auditor' ? 'read' : Tools;
 
 export interface JobDefinition<R extends Role, J extends string, O extends z.ZodType = z.ZodType,
   W extends WorkspacePermission = WorkspacePermission, T extends Tools = Tools, P extends ProfileId | undefined = ProfileId | undefined> {
@@ -58,17 +56,24 @@ const design = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('pass'), plan: proposal }),
   base.extend({ status: z.literal('failed') }),
 ]);
-const audit = result.omit({ plan: true, outputFiles: true, scopeRequests: true, apiChangeRequest: true })
+const replan = z.discriminatedUnion('status', [
+  base.extend({ status: z.literal('pass'), planPatch }),
+  base.extend({ status: z.literal('failed') }),
+]);
+const audit = result.omit({ plan: true, planPatch: true, outputFiles: true, scopeRequests: true, apiChangeRequest: true, replanRequest: true })
   .extend({ findings: base.shape.findings, checkedFiles: z.array(path), citations: z.array(citation) });
 const review = audit.extend({ confirmed: z.array(z.never()).optional() });
 const confirmation = audit.extend({ confirmed: z.array(id) });
-const pass = base.extend({ status: z.literal('pass'), outputFiles: z.array(path) });
+const pass = base.extend({ status: z.literal('pass'), outputFiles: z.array(path).optional() });
 const failed = base.extend({ status: z.literal('failed'), outputFiles: z.array(path).optional() });
-const edit = z.discriminatedUnion('status', [pass, failed]);
+const edit = z.discriminatedUnion('status', [pass, failed.extend({ replanRequest: result.shape.replanRequest })]);
 const e2e = z.discriminatedUnion('status', [pass, failed.extend({
   findings: z.array(reportedIssue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
 })]);
-const implement = z.discriminatedUnion('status', [pass, failed.extend({ apiChangeRequest: result.shape.apiChangeRequest })]);
+const implement = z.discriminatedUnion('status', [pass, failed.extend({
+  apiChangeRequest: result.shape.apiChangeRequest,
+  replanRequest: result.shape.replanRequest,
+})]);
 const repair = z.discriminatedUnion('status', [pass, failed.extend({ scopeRequests: result.shape.scopeRequests })]);
 
 const read = ['read'] as const satisfies readonly AgentCapability[];
@@ -113,29 +118,34 @@ const owned = { kind: 'owned-paths', scope: 'target' } as const;
 const workspace = { kind: 'workspace', scope: 'target' } as const;
 
 export const ROLE_REGISTRY = {
-  architect: defineRole('architect', `Design a target architecture and return the complete proposed plan. Include fileMappings
-and submoduleSplits for split sources. Partition all indexed source lines among tasks exactly once using
-inclusive ranges for splits. Respect maxLinesPerTask. Use unique IDs (unit and task IDs share one global
-namespace), disjoint unit roots, acyclic unit dependencies and intra-unit task dependencies. Keep every task
-path inside its unit root; use a unit rooted at "." for workspace-level files. Each unit's evolves may name
-only direct dependencies, and across the plan each dependency may be evolved by at most maxApiEvolutionsPerUnit
-units. Specify seamBreaks with obligations and explicit source seam ids for seams replaced by the target architecture;
-unbroken seams derive unit dependencies.
+  planner: defineRole('planner', `Design a target architecture and return the complete proposed plan. Include fileMappings
+for whole-file ports and unit.symbolOwnership (disjoint top-level SCIP symbols + a single includeRemainder owner)
+when splitting a source file across multiple units. Use ranges only when slicing inside a single oversized symbol
+that exceeds maxLinesPerTask. Use unique IDs (unit and task IDs share one global namespace), disjoint unit roots,
+acyclic unit dependencies and intra-unit task dependencies. Keep every task path inside its unit root; use a unit
+rooted at "." for workspace-level files. Each unit's evolves may name only direct dependencies, and across the plan
+each dependency may be evolved by at most maxApiEvolutionsPerUnit units. Specify seamBreaks with obligations and
+explicit source seam ids for seams replaced by the target architecture; unbroken seams derive unit dependencies.
 Choose unit boundaries around the target architecture, not source structure.
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
-Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary wiring
-only for spine paths. Reserve disjoint finalization test and documentation paths. Define observable obligations
+Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary verification
+wiring under .aamf-wiring/ scratch paths when needed. Reserve disjoint finalization test and documentation paths. Define observable obligations
 and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured
 requirement obligations are added by the validator to every unit; do not declare or paraphrase them. Address every
 configured requirement in the design.`, {
     source: 'overview', tools: 'read',
     criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
   }, source, design, {
-    proposal: defineJob('architect', 'proposal', 'read', [1], source, design),
+    proposal: defineJob('planner', 'proposal', 'read', [1], source, design),
+    replan: defineJob('planner', 'replan', 'read', [3], target, replan, {
+      instruction: 'Inspect the live target checkout and return a minimal planPatch updating only affected units, dependencies, obligations, or seamBreaks without altering unrelated done units.',
+    }),
   }),
   implementer: defineRole('implementer', `Port the assigned source behavior and tests into the specified paths, including failures and edge cases.
 Honor the unit contract. Never change unrelated APIs or weaken verification. If a permitted upstream API change
-is essential, stop without edits and return failed with apiChangeRequest identifying the unit and reason.`, {
+is essential, stop without edits and return failed with apiChangeRequest identifying the unit and reason. If the
+unit plan itself needs splitting, new dependencies, or restructuring, stop without edits and return failed with
+replanRequest explaining the reason.`, {
     source: 'assigned', tools: 'shell',
     criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements.',
   }, owned, implement, {
@@ -145,26 +155,14 @@ is essential, stop without edits and return failed with apiChangeRequest identif
     leaf: defineJob('implementer', 'leaf', 'shell', [3], owned, implement, {
       instruction: 'Work in isolation; preserve shared manifests, lockfiles and barrel files.',
     }),
-    'recover-trailer': defineJob('implementer', 'recover-trailer', 'read', [3], target, edit, {
-      criteria: 'Correct only the response trailer. Preserve the frozen subject and the original edits; do not make new edits.',
-      instruction: 'Correct only the response trailer on the frozen subject. Preserve the original edits; do not make new edits or request scope or API evolution.',
-    }),
-  }),
-  integrator: defineRole('integrator', `Compose the completed work into a coherent unit. Connect the public API and shared spine.
-Preserve contributing task behavior and check dependency seams. Never commit temporary verification wiring.`, {
-    source: 'assigned', tools: 'edit',
-    criteria: 'Preserve task behavior, pass unit checks and never deliver temporary verification wiring.',
-  }, owned, edit, {
-    spine: defineJob('integrator', 'spine', 'edit', [3], owned, edit, {
-      instruction: 'Create only shared contracts and spine needed by downstream leaves.',
-    }),
-    integration: defineJob('integrator', 'integration', 'edit', [3], owned, edit, {
-      instruction: 'Reconcile completed leaves and shared wiring without overwriting independent changes.',
+    scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
+      criteria: 'Create or synchronize workspace manifests, lockfiles, and minimal compiling unit roots matching the plan, instructions, policy, and target commands.',
+      instruction: 'Create or update the target project skeleton and workspace manifests for every planned unit root without modifying completed units or deliverable assets.',
     }, undefined, true),
-    api: defineJob('integrator', 'api', 'edit', [3], owned, edit, {
-      instruction: 'Make only the authorized API evolution; check affected callers.',
+    integrate: defineJob('implementer', 'integrate', 'edit', [3], owned, edit, {
+      criteria: 'Preserve task behavior, pass unit checks and never deliver temporary verification wiring.',
+      instruction: 'Compose completed unit work, shared spine, authorized API updates and publication without overwriting independent changes.',
     }, undefined, true),
-    publish: defineJob('integrator', 'publish', 'edit', [3], owned, edit, {}, undefined, true),
   }),
   resolver: defineRole('resolver', `Repair assigned findings at their cause. Add regression coverage where appropriate.
 If a repair needs a path outside the grant, stop without edits and return failed with scopeRequests naming the
@@ -207,27 +205,27 @@ Confirm each assigned finding by exact id and cite at least one of that finding'
       evidence: 'parity', instruction: 'Review all assigned files and witness every assigned obligation for certification, citing exact parity paths.',
     }),
   }),
-  'e2e-tester': defineRole('e2e-tester', `Write executable end-to-end tests for observable behavior, realistic inputs and failures.
-Derive expectations from the source, not the target implementation. Do not modify production code.`, {
+  finalizer: defineRole('finalizer', `Finalize the migrated project with executable end-to-end tests and accurate documentation.
+Do not modify production code.`, {
     source: 'test-owners', tools: 'shell',
-    criteria: `Edit only the exact tests in scope. Use workspace commands and the configured entry points and assets.
+    criteria: 'Edit only the exact assigned files in scope. Use workspace commands and configured entry points.',
+  }, owned, e2e, {
+    test: defineJob('finalizer', 'test', 'shell', [5], owned, e2e, {
+      criteria: `Edit only the exact tests in scope. Use workspace commands and the configured entry points and assets.
 Oracle scenarios describe independent verification, not files or commands available in the checkout.
 Use unique test names per file. Each defect needs a failing assertion.
 Assert production crashes: unasserted crashes, hook and load failures cannot be attributed.
-For defects return failed, outputFiles and one finding per failing assertion with test:{path,name},
+For defects return failed and one finding per failing assertion with test:{path,name},
 affected obligation ids and task-owned production paths. Match runner results. Tests are pinned during repair.
 For incomplete runs return failed without findings.`,
-  }, owned, e2e, {
-    test: defineJob('e2e-tester', 'test', 'shell', [5], owned, e2e),
-  }),
-  'doc-writer': defineRole('doc-writer', `Document how to build, test, operate and use the migrated project. Verify examples and
-compatibility claims against the implementation. Do not modify production code.`, {
-    source: 'verified-examples', tools: 'edit',
-    criteria: `Edit only the exact documentation files in scope. Use workspace commands and public contracts.
+      instruction: 'Write executable end-to-end tests for observable behavior, realistic inputs and failures derived from the source.',
+    }),
+    docs: defineJob('finalizer', 'docs', 'edit', [5], owned, edit, {
+      criteria: `Edit only the exact documentation files in scope. Use workspace commands and public contracts.
 Read the listed tests for examples. Workspace checks are suite evidence, not proof of individual examples.
 Do not claim waived checks, missing tests or unconfigured usage as verified.`,
-  }, owned, edit, {
-    examples: defineJob('doc-writer', 'examples', 'edit', [5], owned, edit),
+      instruction: 'Document how to build, test, operate and use the migrated project and verify examples against the implementation.',
+    }),
   }),
 };
 
@@ -267,25 +265,22 @@ export function registeredJob(job: AgentJobId): JobDefinition<Role, AgentJobId> 
 export function agentContext<R extends Role>(role: R, job?: AgentJobFor<R>, recovery = false): RoleContext {
   const selected = job && registeredJob(job);
   if (selected && selected.role !== role) throw new Error(`Agent job ${job} belongs to ${selected.role}, not ${role}`);
-  if (recovery && role === 'implementer') return contextFor(role, 'read', registeredJob('recover-trailer').context);
-  if (selected) {
-    const context = contextFor(role, selected.tools, selected.context);
-    return recovery ? { ...context, tools: 'read' } : context;
-  }
-  const context = ROLE_REGISTRY[role].context;
-  return recovery ? { ...context, tools: 'read' } : context;
+  const context = selected ? contextFor(role, selected.tools, selected.context) : ROLE_REGISTRY[role].context;
+  const resolved = role === 'finalizer' && job === 'docs' ? { ...context, source: 'verified-examples' as const } : context;
+  return recovery ? { ...resolved, tools: 'read' } : resolved;
 }
 
 export function jobContext(work: AgentAssignment<AgentJobId>): JobContextRequest | undefined {
   if (!work.job) return;
   const entry: JobDefinition<Role, AgentJobId> = registeredJob(work.job);
   if (entry.role !== work.role) throw new Error(`Agent job ${work.job} belongs to ${entry.role}, not ${work.role}`);
-  return entry.input({ ...work, job: work.job });
+  const request = entry.input({ ...work, job: work.job });
+  if (work.role === 'finalizer' && work.job === 'docs') return { ...request, source: 'verified-examples' };
+  return request;
 }
 
-export function responseSchema(work: AgentAssignment<AgentJobId>, recovery = false) {
+export function responseSchema(work: AgentAssignment<AgentJobId>) {
   const selected = work.job && registeredJob(work.job);
   if (selected && selected.role !== work.role) throw new Error(`Agent job ${work.job} belongs to ${selected.role}, not ${work.role}`);
-  if (recovery && work.role === 'implementer') return registeredJob('recover-trailer').output;
   return selected?.output ?? ROLE_REGISTRY[work.role].output;
 }

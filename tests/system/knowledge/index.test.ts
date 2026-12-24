@@ -149,8 +149,17 @@ it('indexes JavaScript, binds profiles and binary assets, and supplies only incl
     await expect(first.context(first.files, [{ ...range, end: 4 }])).rejects.toThrow(/outside/);
     const [remaining] = JSON.parse(await first.context(first.files, [{ ...range, end: 3 }]));
     expect(remaining.text).toBe('export const b = 2;\r\nexport const c = 3;');
-    const assets = deliverables(spec, ['go.mod']);
-    expect(() => deliverables(spec, ['assets'])).toThrow(/conflicts/);
+    const assets = deliverables(spec);
+    expect(() => deliverables({
+      ...spec,
+      source: {
+        ...spec.source,
+        assets: [
+          ...spec.source.assets,
+          { path: 'other.bin', targetPath: 'assets', kind: 'asset', role: 'deliverable' },
+        ],
+      },
+    })).toThrow(/conflicts/);
     expect(assets).toEqual([{ source: 'bytes.bin', target: 'assets/export.bin' }]);
     await writeFile(join(dir, 'bytes.bin'), 'modified');
     await copyAssets(first, assets, target, signal);

@@ -195,7 +195,7 @@ export function collectToolchain(packs: readonly LanguagePack[], spec: Spec, com
     capture: oracle && identify([oracle.captureCommand]),
     verification: identify([
       ...Object.entries(commands).filter(([key]) => !key.endsWith('Runner')).map(([, value]) => value),
-      oracle?.verifyCommand, oracle?.differentialCommand, oracle?.mutationCommand,
+      oracle?.verifyCommand, oracle?.differentialCommand,
     ]),
   };
 }

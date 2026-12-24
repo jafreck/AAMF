@@ -6,7 +6,7 @@ import { captureBaseline, validateBaseline } from '../../../src/verification/ind
 
 const node = (code: string) => `${process.execPath} -e "${code}"`;
 
-it('round-trips binary baselines, checks both mutation controls, and rejects accidental oracle success', async () => {
+it('round-trips binary baselines and verifies oracle behavior without modifying candidates', async () => {
   const { spec, verify, env } = await fixture();
   spec.oracle = {
     captureCommand: node(
@@ -18,15 +18,10 @@ it('round-trips binary baselines, checks both mutation controls, and rejects acc
     differentialCommand: node(
       "if(process.env.AAMF_TARGET_PATH.toLowerCase()!==process.cwd().toLowerCase())process.exit(1);",
     ),
-    mutationCommand: node("require('fs').writeFileSync('src/index.js','broken');"),
   };
   const baseline = await captureBaseline(spec, env);
-  expect((await verify('workspace', { baseline })).at(-1)).toMatchObject({ name: 'oracle-mutation', passed: true });
+  expect((await verify('workspace', { baseline })).at(-1)).toMatchObject({ name: 'oracle-differential', passed: true });
   expect(await readFile(join(env.cwd, 'src/index.js'), 'utf8')).toContain('42');
-  spec.oracle.mutationCommand = node("require('fs').writeFileSync('src/index.js','42');");
-  expect((await verify('cold', { baseline })).at(-1)).toMatchObject({ name: 'oracle-mutation', passed: false });
-  spec.oracle.mutationCommand = node("require('fs').writeFileSync('src/index.js','const =');");
-  expect((await verify('cold', { baseline })).at(-1)).toMatchObject({ name: 'oracle-mutation', passed: false });
   expect((await verify()).at(-1)).toMatchObject({ name: 'oracle-verify', passed: false });
   spec.oracle.captureCommand = node('process.exit(0);');
   await expect(captureBaseline(spec, env)).rejects.toThrow();
@@ -38,17 +33,16 @@ it('distinguishes behavioral mismatch from oracle setup failure and verifier edi
     captureCommand: node(
       "const fs=require('fs'),p=require('path');fs.copyFileSync('input',p.join(process.env.AAMF_ORACLE_DIR,'data'));",
     ),
-    verifyCommand: node("if(!require('fs').readFileSync('src/index.js','utf8').includes('42'))process.exit(2);"),
-    mutationCommand: node("require('fs').writeFileSync('src/index.js','broken');"),
+    verifyCommand: node("if(!require('fs').readFileSync('src/index.js','utf8').includes('99'))process.exit(2);"),
   };
   const baseline = await captureBaseline(spec, env);
   expect(() => validateBaseline('[["sample","YQ=="],["sample","YQ=="]]')).toThrow('Duplicate');
-  expect((await verify('workspace', { baseline })).at(-1)).toMatchObject({ name: 'oracle-mutation', passed: false, exitCode: 2 });
+  expect((await verify('workspace', { baseline })).at(-1)).toMatchObject({ name: 'oracle-verify', passed: false, exitCode: 2 });
   spec.oracle.verifyCommand = node(
-    "const fs=require('fs');if(!fs.readFileSync('src/index.js','utf8').includes('42')){fs.writeFileSync('src/index.js','edited');process.exit(1);}",
+    "const fs=require('fs');if(!fs.readFileSync('src/index.js','utf8').includes('99')){fs.writeFileSync('src/index.js','edited');process.exit(1);}",
   );
   expect((await verify('workspace', { baseline })).at(-1)).toMatchObject({
-    name: 'oracle-mutation', passed: false, diagnostics: expect.stringContaining('modified'),
+    name: 'oracle-verify', passed: false, diagnostics: expect.stringContaining('modified'),
   });
 
   spec.oracle.verifyCommand = node(

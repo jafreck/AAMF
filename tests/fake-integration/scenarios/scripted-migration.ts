@@ -38,7 +38,7 @@ export async function fixture(rounds = 3, width = 3) {
     const answer = { status: 'pass', summary: 'done' };
     const has = (path: string) => existsSync(join(env.cwd, path));
     logs.push(`${a.job}:${a.scope.join(',')}`);
-    if (a.role === 'architect') return result.parse({ ...answer, plan });
+    if (a.role === 'planner') return result.parse({ ...answer, plan });
     if (a.role === 'resolver' && hooks.resolver) return hooks.resolver(a, env, ledger);
     if (a.role === 'auditor') {
       const shard = a.job === 'discovery' || a.job === 'verdict';
@@ -56,14 +56,20 @@ export async function fixture(rounds = 3, width = 3) {
           ...a.findings.map(f => ({ id: f.id, path: f.paths[0], reason: 'Checked the causal edit' }))],
       });
     }
-    if (hooks.writer) return hooks.writer(a, env, ledger);
-    if (options.noEdit && (a.role === 'e2e-tester' || a.role === 'doc-writer')) {
+    if (hooks.writer && a.job !== 'scaffold') return hooks.writer(a, env, ledger);
+    if (a.job === 'scaffold') {
+      await mkdir(join(env.cwd, 'src'), { recursive: true });
+      await writeFile(join(env.cwd, 'package.json'), '{"name":"convergence","private":true,"type":"module"}\n');
+      await writeFile(join(env.cwd, 'src/index.js'), 'export {};\n');
+      return result.parse({ ...answer, outputFiles: ['package.json', 'src/index.js'] });
+    }
+    if (options.noEdit && a.role === 'finalizer') {
       return result.parse({ ...answer, outputFiles: [] });
     }
     const file = a.scope[0];
     await mkdir(dirname(join(env.cwd, file)), { recursive: true });
     await writeFile(join(env.cwd, file), options.binary && a.role === 'resolver' ? Buffer.from([0, 255]) : `${a.role}:${file}`);
-    if (options.reproduce && a.role === 'e2e-tester') {
+    if (options.reproduce && a.role === 'finalizer' && a.job === 'test') {
       return result.parse({ ...answer, status: 'failed', outputFiles: [file],
         findings: [{ ...finding('fractions'), test: { path: file, name: 'fractional' },
           paths: ['src/index.js'], obligations: ['behavior'] }] });

@@ -37,7 +37,4 @@ export const pythonPack = definePack({
     unitBuild: `${pythonBin} -m compileall -q "${envReference('AAMF_UNIT_PATH')}"`,
     unitTest: `${pythonBin} -m pytest "${envReference('AAMF_UNIT_PATH')}" --junitxml="${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
   },
-  scaffoldFiles: {
-    'pyproject.toml': '[project]\nname = "{project}"\nversion = "0.1.0"\n',
-  },
 });

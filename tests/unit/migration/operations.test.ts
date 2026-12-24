@@ -46,7 +46,7 @@ it('grants resolvers concrete repair paths without inheriting the original write
     return dispatch(assignment, env, accounting);
   };
   await decide({ ...s, dispatch: checked(edit) }, {
-    ...change, role: 'doc-writer', job: 'examples', authoredPaths: ['README.md'], protectedPaths: ['api.test.js'],
+    ...change, role: 'finalizer', job: 'docs', authoredPaths: ['README.md'], protectedPaths: ['api.test.js'],
   }, 1, signal);
   expect(assignments).toHaveLength(1);
   expect(assignments[0]).toMatchObject({ role: 'resolver', job: 'repair', scope: ['a'], ownedPaths: ['a'] });
@@ -63,7 +63,7 @@ it('rejects a stage ownership mismatch before recording an assignment or calling
   expect(db.prepare('SELECT id FROM assignments WHERE attempt=?').get(job.attempt)).toBeUndefined();
 });
 
-it.each([true, false])('rejects an explicit recovery API request before it can reach the ledger (dispatch validation: %s)', async validates => {
+it.each([true, false])('rejects an integrate API request before it can reach the ledger (dispatch validation: %s)', async validates => {
   const { s, change, db, plan, signal } = await planned();
   const job = begin(s.writer, {
     ...change, stage: 3, name: 'task:api', stream: 'private:unit:api', policy: 'task', scope: ['api.js'],
@@ -75,11 +75,11 @@ it.each([true, false])('rejects an explicit recovery API request before it can r
   const dispatch: CheckedDispatch = validates ? checkedDispatch
     : (a, { cwd, sourceRoot, signal }, accounting) => checkedDispatch(a, { cwd, sourceRoot, signal }, accounting);
   await expect(s.git.checkout(change.base, cwd => launchStageAgent({ ...s, dispatch }, {
-    job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'recover-trailer' },
+    job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'integrate' },
     target: change.base, cwd, signal, scope: ['api.js'],
   }))).rejects.toThrow(/API evolution requires a failed unit implementation/);
   const assignment = db.prepare("SELECT input,result FROM assignments WHERE role='implementer'").get();
-  expect(JSON.parse(String(assignment?.input))).toMatchObject({ job: 'recover-trailer', scope: ['api.js'] });
+  expect(JSON.parse(String(assignment?.input))).toMatchObject({ job: 'integrate', scope: ['api.js'] });
   expect(assignment?.result).toBeNull();
   expect(db.prepare('SELECT * FROM api_requests').all()).toEqual([]);
 });
@@ -114,7 +114,7 @@ it.each([
       findings: [{ ...gap('bug', 'api.js'), test: missing ? undefined : assertion }] });
   };
   await expect(decide({ ...s, dispatch: checked(tester), verify: async () => gates }, {
-    ...change, role: 'e2e-tester', job: 'test', authoredPaths: [assertion.path], findings: undefined,
+    ...change, role: 'finalizer', job: 'test', authoredPaths: [assertion.path], findings: undefined,
   }, 2, signal)).rejects.toThrow(reason);
   expect(attempts.map(a => a.previous?.error)).toEqual([undefined, expect.stringContaining(reason)]);
   if (gates[0].attribution?.kind === 'attributed' && reason === 'Reported tests differ from failures') {
@@ -441,7 +441,7 @@ it('clamps an out-of-scope gate finding to the frozen task scope and repairs loc
 
 it('counts a finding that targets a pinned end-to-end reproducer as a refusal instead of throwing', async () => {
   const { s, change, signal, db } = await fixture();
-  const guarded = { ...change, stage: 5, name: 'final:e2e-tester', policy: 'parity' as const, role: 'e2e-tester' as const,
+  const guarded = { ...change, stage: 5, name: 'final:e2e-tester', policy: 'parity' as const, role: 'finalizer' as const,
     job: 'test' as const, stream: 'private:final', scope: ['.'], authoredPaths: ['app.test.js'],
     protectedPaths: ['app.test.js'], convergence: false, findings: [gap('pinned', 'app.test.js')],
     selection: { obligations: [] }, effects: { disposition: 'retain' as const } };
@@ -449,4 +449,41 @@ it('counts a finding that targets a pinned end-to-end reproducer as a refusal in
   expect(db.prepare("SELECT outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='final:e2e-tester' ORDER BY a.id").all())
     .toEqual([{ outcome: 'failed' }]);
   expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get('final:e2e-tester')).toBeUndefined();
+});
+
+it('derives changed files from git when outputFiles is omitted or mismatched within scope', async () => {
+  const { s, change, signal } = await fixture();
+  const edit: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    await writeFile(join(env.cwd, 'a'), 'fixed');
+    return result.parse({ status: 'pass', summary: 'done' });
+  };
+  await expect(decide({ ...s, dispatch: checked(edit) }, change, 1, signal)).resolves.toBeDefined();
+});
+
+it('routes raw compiler diagnostics without a findings envelope inside unit scope', async () => {
+  const { s, change, signal } = await fixture();
+  let failedOnce = false;
+  const verify: Verify = async ({ scope }) => {
+    if (!failedOnce) {
+      failedOnce = true;
+      return [{ name: `${scope}-build`, passed: false, exitCode: 1, diagnostics: 'error[E0308]: mismatched types', durationMs: 1 }];
+    }
+    return [{ name: `${scope}-build`, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  const seen: string[] = [];
+  const edit: Dispatch = async (a, env) => {
+    if (a.role === 'resolver') seen.push(a.evidence ?? '');
+    if (a.role === 'auditor') return verdict(a);
+    await writeFile(join(env.cwd, 'a'), a.role === 'resolver' ? 'repaired' : 'initial');
+    return result.parse({ status: 'pass', summary: 'done' });
+  };
+  const task = {
+    ...change, stage: 3, name: 'task:raw-diag', policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+    stream: 'private:raw-diag', scope: ['a'], findings: undefined, convergence: false, selection: { obligations: [] },
+    effects: { disposition: 'retain' as const },
+  };
+  await decide({ ...s, verify, dispatch: checked(edit) }, task, 2, signal);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]).toContain('error[E0308]: mismatched types');
 });

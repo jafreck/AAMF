@@ -16,7 +16,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json', unitBoundaryCheck: 'boundary {unit}', lint: 'lint {unit}' };
   const sources = ['expected.c', 'api.c'];
   for (const file of sources) await writeFile(join(env.sourceRoot, file), '42');
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', mutationCommand: 'mutate' };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare' };
   spec.requirements = [{ id: 'durability', description: 'Keep committed data durable.' }];
   scriptCommands(async ({ command, args, cwd, env }) => {
     const full = args?.length ? [command, ...args].join(' ') : command;
@@ -38,7 +38,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   let omit = true;
   const dispatch: Dispatch = async (a, { cwd }) => {
     const success = { status: 'pass', summary: 'reviewed' };
-    if (a.role === 'architect') return result.parse({
+    if (a.role === 'planner') return result.parse({
       ...success, plan: {
         architecture: 'library', finalization: { tests: ['e2e.test.js'], documentation: ['README.md'] },
         obligations: [{ id: 'value', description: 'same value' }, { id: 'surface', description: 'package' }],
@@ -51,6 +51,12 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
       },
     });
     if (a.role === 'implementer') {
+      if (a.job === 'scaffold') {
+        await mkdir(join(cwd, 'src'), { recursive: true });
+        await writeFile(join(cwd, 'package.json'), '{"name":"settlement","private":true,"type":"module"}\n');
+        await writeFile(join(cwd, 'src/index.js'), 'export {};\n');
+        return result.parse({ ...success, outputFiles: ['package.json', 'src/index.js'] });
+      }
       if (a.scope.includes('api/export.js')) {
         await mkdir(join(cwd, 'api'), { recursive: true });
         await writeFile(join(cwd, 'api/export.js'), 'export { answer } from "../../src/index.js";');
@@ -74,8 +80,8 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   {
     using db = open(database(spec), true);
     expect(db.prepare("SELECT count(*) n FROM current WHERE name='verified'").get()?.n).toBe(0);
-    expect(db.prepare(`SELECT unit,status FROM certificates c JOIN assessments a ON a.verification=c.verification
-      ORDER BY unit`).all()).toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
+    expect(db.prepare(`SELECT c.unit,v.assessment status FROM certificates c JOIN verifications v ON v.id=c.verification
+      ORDER BY c.unit`).all()).toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
   }
   omit = false;
   const accepted = await migrate(spec, 'resume', 'verified', signal, adapters);

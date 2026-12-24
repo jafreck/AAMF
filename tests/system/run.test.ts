@@ -31,13 +31,17 @@ function setup() {
   });
   const dispatch: Dispatch = async (a, env) => {
     const success = { status: 'pass', summary: 'ok' };
-    if (a.role === 'architect') return result.parse({ ...success, plan: {
+    if (a.role === 'planner') return result.parse({ ...success, plan: {
       architecture: 'library', obligations: [{ id: 'same', description: 'same output' }],
       units: [{ id: 'app', mode: 'serial', root: '.', contract: 'export value',
         tasks: [{ id: 'port', paths: ['value.js'], sources: ['main.ts'], obligations: ['same'], description: 'port' }] }],
       finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
     } });
-    if (a.role === 'implementer') {
+    if (a.role === 'implementer' && a.job === 'scaffold') {
+      writeFileSync(join(env.cwd, 'package.json'), '{"name":"test","private":true,"type":"module"}\n');
+      return result.parse({ ...success, outputFiles: ['package.json'] });
+    }
+    if (a.role === 'implementer' && a.job !== 'integrate') {
       writeFileSync(join(env.cwd, 'value.js'), 'export const value = 1;\n');
       return result.parse({ ...success, outputFiles: ['value.js'] });
     }
