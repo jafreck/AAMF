@@ -58,8 +58,8 @@
     "dev": "node src/index.ts"
   },
   "dependencies": {
-    "@cadre-dev/framework": "0.19.2",
-    "@jafreck/lore": "0.8.3",
+    "@cadre-dev/framework": "0.19.3",
+    "@jafreck/lore": "0.8.4",
     "commander": "^15.1.0",
     "saxes": "^6.0.0",
     "smol-toml": "^1.9.1",
