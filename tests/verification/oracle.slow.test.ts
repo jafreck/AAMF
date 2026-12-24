@@ -51,7 +51,9 @@ it('distinguishes behavioral mismatch from oracle setup failure and verifier edi
     name: 'oracle-mutation', passed: false, diagnostics: expect.stringContaining('modified'),
   });
 
-  spec.oracle.verifyCommand = `echo 'AAMF_ORACLE_FINDINGS_V1 {"findings":[{"id":"wrong","severity":"major","category":"mismatch","message":"wrong","repairPaths":["src/index.js"]}]}'; exit 1`;
+  spec.oracle.verifyCommand = node(
+    "console.log('AAMF_ORACLE_FINDINGS_V1 '+JSON.stringify({findings:[{id:'wrong',severity:'major',category:'mismatch',message:'wrong',repairPaths:['src/index.js']}]}));process.exit(1);",
+  );
   expect((await verify('workspace', { baseline })).at(-1)).toMatchObject({
     name: 'oracle-verify', passed: false, exitCode: 1, findings: [{ id: 'wrong', paths: ['src/index.js'] }],
   });

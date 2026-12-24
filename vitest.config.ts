@@ -22,7 +22,11 @@ export default defineConfig({
       },
       {
         // OS signals, native indexers and process-level state need separate processes.
-        test: { name: 'slow', pool: 'forks', isolate: true, include: slow, testTimeout: process.platform === 'win32' ? 90_000 : 15_000 },
+        test: {
+          name: 'slow', pool: 'forks', isolate: true, include: slow,
+          fileParallelism: process.platform !== 'win32',
+          testTimeout: process.platform === 'win32' ? 60_000 : 15_000,
+        },
       },
     ],
     coverage: {
