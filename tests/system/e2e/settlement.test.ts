@@ -18,11 +18,12 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   for (const file of sources) await writeFile(join(env.sourceRoot, file), '42');
   spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', mutationCommand: 'mutate' };
   spec.requirements = [{ id: 'durability', description: 'Keep committed data durable.' }];
-  scriptCommands(async ({ command, cwd, env }) => {
-    if (command.includes('oxlint') && command.includes('--format json')) return { stdout: '{"diagnostics":[]}' };
+  scriptCommands(async ({ command, args, cwd, env }) => {
+    const full = args?.length ? [command, ...args].join(' ') : command;
+    if (full.includes('oxlint') && full.includes('--format json')) return { stdout: '{"diagnostics":[]}' };
     if (!env?.AAMF_ORACLE_DIR) throw new Error('Missing oracle directory');
     const baseline = join(env.AAMF_ORACLE_DIR, 'value');
-    switch (command) {
+    switch (full) {
       case 'capture': await writeFile(baseline, await readFile(join(cwd, 'expected.c'))); break;
       case 'compare': return { exitCode: (await readFile(join(cwd, 'src/index.js'), 'utf8')).includes(await readFile(baseline, 'utf8')) ? 0 : 1 };
       case 'mutate': await writeFile(join(cwd, 'src/index.js'), 'export const answer = 0;'); break;
@@ -30,7 +31,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
       case 'tests': return { stdout: JSON.stringify({ total: 1, passed: 1, skipped: 0, failed: 0 }) };
       case 'boundary math':
       case 'build': break;
-      default: expect(command).toBe(`lint ${env.AAMF_UNIT_ID}`);
+      default: expect(full).toBe(`lint ${env.AAMF_UNIT_ID}`);
     }
     return {};
   });

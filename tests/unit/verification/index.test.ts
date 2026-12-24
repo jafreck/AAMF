@@ -13,7 +13,10 @@ const assurance = {
   scaffold: 'build-only', task: 'tests-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
 };
 
-const isOxlintCheck = (command: string) => command.includes('oxlint') && command.includes('--format json');
+const isOxlintCheck = (command: string, args?: readonly string[]) => {
+  const full = args?.length ? [command, ...args].join(' ') : command;
+  return full.includes('oxlint') && full.includes('--format json');
+};
 
 it('distinguishes missing, conflicting and incomplete identities from attributable test failures', async () => {
   const { spec, verify, env, put } = await fixture();
@@ -22,8 +25,8 @@ it('distinguishes missing, conflicting and incomplete identities from attributab
   const report = { total: 2, passed: 1, failed: 1, skipped: 0 };
   let stdout = JSON.stringify(report);
   let stderr = '';
-  const commands = scriptCommands(async ({ command }) => {
-    if (isOxlintCheck(command)) return { stdout: '{"diagnostics":[]}' };
+  const commands = scriptCommands(async ({ command, args }) => {
+    if (isOxlintCheck(command, args)) return { stdout: '{"diagnostics":[]}' };
     return command === 'tests' ? { stdout, stderr, exitCode: 101 } : {};
   });
   try {
@@ -60,8 +63,8 @@ it('requires complete passing identities on protected runs and validates them wh
   const report = { total: 1, passed: 1, failed: 0, skipped: 0 };
   const requiredTests = [{ path: 'index.test.js', name: 'the answer' }];
   let stdout = JSON.stringify(report);
-  const commands = scriptCommands(async ({ command }) => ({
-    stdout: isOxlintCheck(command) ? '{"diagnostics":[]}' : command === 'tests' ? stdout : '',
+  const commands = scriptCommands(async ({ command, args }) => ({
+    stdout: isOxlintCheck(command, args) ? '{"diagnostics":[]}' : command === 'tests' ? stdout : '',
   }));
   try {
     expect((await verify()).at(-1)?.passed).toBe(true);
@@ -92,8 +95,8 @@ it('binds protected reproducers to passing cargo identities through the sandbox'
     JSON.stringify({ type: 'suite', event: 'ok', passed: 1, failed: 0, ignored: 0 }),
   ].join('\n');
   const stderr = '     Running unittests src/lib.rs (target/debug/deps/a-1)';
-  const commands = scriptCommands(async ({ command }) => {
-    if (isOxlintCheck(command)) return { stdout: '{"diagnostics":[]}' };
+  const commands = scriptCommands(async ({ command, args }) => {
+    if (isOxlintCheck(command, args)) return { stdout: '{"diagnostics":[]}' };
     return command === 'tests' ? { stdout, stderr } : {};
   });
   try {
@@ -110,8 +113,8 @@ it('waives an empty suite only at its declared stage, never skipped or malformed
   const { spec, verify } = await fixture();
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
   let stdout = '{"total":0,"passed":0,"failed":0,"skipped":0}';
-  const commands = scriptCommands(async ({ command }) => ({
-    stdout: isOxlintCheck(command) ? '{"diagnostics":[]}' : command === 'tests' ? stdout : '',
+  const commands = scriptCommands(async ({ command, args }) => ({
+    stdout: isOxlintCheck(command, args) ? '{"diagnostics":[]}' : command === 'tests' ? stdout : '',
   }));
   try {
     expect((await verify()).find(gate => gate.name === 'workspace-test')).toMatchObject({ passed: false, diagnostics: expect.stringContaining('No tests passed') });
@@ -134,8 +137,8 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
 
   beforeAll(async () => {
     const root = await mkdtemp(resolve('.gate-corpus-'));
-    const commands = scriptCommands(async ({ command, cwd, env }) => {
-      if (isOxlintCheck(command)) return { stdout: '{"diagnostics":[]}' };
+    const commands = scriptCommands(async ({ command, args, cwd, env }) => {
+      if (isOxlintCheck(command, args)) return { stdout: '{"diagnostics":[]}' };
       const expected = join(env!.AAMF_ORACLE_DIR!, 'expected');
       switch (command) {
         case 'capture': await writeFile(expected, await readFile(join(cwd, 'expected'))); break;
