@@ -89,7 +89,7 @@ add('oracle:capture', 'M6', 'Preserve binary evidence; detect behaviorally wrong
 add('knowledge', 'M7', 'Require indexed symbols, profiles, assets and exact selected source bytes',
   'system/knowledge/index:indexes real SCIP', 'system/knowledge/index:does not accept a files-only baseline');
 add('plan', 'M7', 'Freeze covered, attributed ranges on a validated DAG',
-  'unit/knowledge/plan:maps exact split', 'unit/knowledge/plan:rejects ambiguous IDs');
+  'unit/knowledge/plan:validates explicit task range partitions', 'unit/knowledge/plan:rejects ambiguous IDs');
 add('recovery:freeze', 'M7', 'Reopen init and proposal; promote only the verified scaffold',
   'system/migration/planning:reopens init', 'unit/state/accept:rejects temporary wiring');
 add('recovery:repair', 'M8', 'Retain the edit, then independently confirm only causal findings',
