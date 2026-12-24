@@ -57,6 +57,6 @@ Capture immutable, nonempty files beneath `$AAMF_ORACLE_DIR` using `oracle.captu
 
 `verifyCommand` and optional `differentialCommand` are behavioral comparisons. The `differential` assurance label is awarded only when `mutationCommand` is configured and its check passes: the mutation alters an existing deliverable on an isolated copy, both the clean control and the mutated copy build, every comparison passes on the fresh clean control, and at least one comparison exits 1 on the mutated copy. Timeout, setup failure, verifier edits or baseline drift invalidate the result. Without `mutationCommand`, configured comparisons are tests-only or provisional for assurance, even when the oracle boundary passes its configured gates.
 
-`oracle.loopbackListeners` requires macOS; configuration loading fails on other platforms with a clear error rather than failing later at oracle verification.
+`oracle.loopbackListeners` is supported on macOS, Linux (in-namespace `bwrap` binding with `LISTEN_FDS`/`LISTEN_FDNAMES`/`CADRE_LOOPBACK_PORTS`), and Windows (AppContainer launcher binding on `127.0.0.1` with `CADRE_LOOPBACK_PORTS` and `CADRE_LOOPBACK_HANDLES`).
 
 The shipped Celeborn oracle (`examples/celeborn-worker/oracle/oracle.mjs`) emits `AAMF_ORACLE_FINDINGS_V1` on a behavioral mismatch (exit 1) with concrete target repair paths; setup or execution errors exit 2 and emit no findings. It honors `CARGO_TARGET_DIR` (and `CARGO_BUILD_TARGET_DIR`) when locating the built Worker.

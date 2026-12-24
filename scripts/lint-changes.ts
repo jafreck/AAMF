@@ -21,9 +21,16 @@ function literal(node: ts.Node): string | undefined {
 const sqlStart = /^(?:select\s+.+?\s+from|insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update\s+\S+\s+set|delete\s+from|with\s+(?:recursive\s+)?\w+\s+as(?=\s*\()|(?:create|alter|drop)\s+(?:unique\s+)?(?:table|index|view|trigger))\b/is;
 const identity = /(?:^|\.)(?:project|repo(?:sitory)?|fixture|language|(?:language)?pack\.id|model|provider)(?:Name|Id)?$/i;
 
+const ecosystemLeak = /(?:^|\b)(?:CARGO_NET_OFFLINE|CARGO_TARGET_DIR|npm_config_offline|npm_config_cache|GOPROXY|GOMODCACHE|PIP_NO_INDEX|PIP_CACHE_DIR|RUSTFLAGS|Cargo\.(?:toml|lock)|package-lock\.json|node_modules|pom\.xml|compile_commands\.json)(?:\b|$)/;
+const unitForbiddenImport = /^(?:(?:\.\.\/)+(?:fake-integration|live-agent|system|scale)\/|(?:(?:\.\.\/)+src\/)?run\.ts$)/;
+const fakeIntegrationForbiddenImport = /^(?:(?:\.\.\/)+live-agent\/|(?:(?:\.\.\/)+src\/)?agents\/provider\.ts$|(?:node:)?(?:https?|net)$)/;
+
 function findings(path: string, source: string): Finding[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const test = path.startsWith('tests/');
+  const unitTest = path.startsWith('tests/unit/');
+  const fakeIntegrationTest = path.startsWith('tests/fake-integration/');
+  const liveAgentTest = path.startsWith('tests/live-agent/');
   const consumer = path.startsWith('src/') && !path.startsWith('src/languages/');
   const result: Finding[] = [];
   const report = (start: number, end: number, message: string) => {
@@ -59,9 +66,20 @@ function findings(path: string, source: string): Finding[] {
     if (consumer && ts.isSwitchStatement(node) && identity.test(node.expression.getText(file))) {
       reject('Dispatch by capability instead of switching on identity');
     }
+    if (consumer && ts.isStringLiteralLike(node) && ecosystemLeak.test(node.text)) {
+      reject(`Move language-specific identifier into src/languages/: ${node.text}`);
+    }
     if (test && ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) {
-      if (/^(?:node:)?timers(?:\/promises)?$/.test(node.moduleSpecifier.text)) reject('Use fake timers or explicit synchronization');
-      if (/^(?:(?:node:)?(?:child_process|https?|net)|playwright(?:-core)?)$/.test(node.moduleSpecifier.text)) {
+      const specifier = node.moduleSpecifier.text;
+      if (unitTest && unitForbiddenImport.test(specifier)) {
+        reject(`Keep unit tests isolated from ${specifier}`);
+      }
+      if (fakeIntegrationTest && fakeIntegrationForbiddenImport.test(specifier)) {
+        reject(`Keep fake-integration tests isolated from ${specifier}`);
+      }
+      if (/^(?:node:)?timers(?:\/promises)?$/.test(specifier)) reject('Use fake timers or explicit synchronization');
+      if ((unitTest || fakeIntegrationTest || (!path.startsWith('tests/system/') && !liveAgentTest))
+        && /^(?:(?:node:)?(?:child_process|https?|net)|playwright(?:-core)?)$/.test(specifier)) {
         reject('Use an in-memory test double instead of native processes, network or browsers');
       }
     }
@@ -71,7 +89,8 @@ function findings(path: string, source: string): Finding[] {
         reject('Use fake timers or explicit synchronization');
       }
       if (/^(?:it|test|describe)\.(?:only|skip|todo)$/.test(name)) reject('Do not focus or disable tests');
-      if (/^(?:it|test|describe)$/.test(name) && node.arguments.slice(1).some(arg =>
+      if (!path.startsWith('tests/system/') && !path.startsWith('tests/scale/') && !liveAgentTest
+        && /^(?:it|test|describe)$/.test(name) && node.arguments.slice(1).some(arg =>
         ts.isNumericLiteral(arg) || (ts.isObjectLiteralExpression(arg) && arg.properties.some(p => p.name?.getText(file) === 'timeout')))) {
         reject('Keep tests fast instead of overriding the timeout');
       }
@@ -83,8 +102,8 @@ function findings(path: string, source: string): Finding[] {
 }
 
 export function lintChanges(path: string, before: string, after: string): Finding[] {
-  const previous = findings(path, before);
-  return findings(path, after).filter(current => {
+  const previous = findings(path, before.replaceAll('\r\n', '\n'));
+  return findings(path, after.replaceAll('\r\n', '\n')).filter(current => {
     const index = previous.findIndex(old => old.message === current.message && old.text === current.text);
     if (index < 0) return true;
     previous.splice(index, 1);

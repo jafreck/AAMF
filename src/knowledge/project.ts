@@ -3,37 +3,52 @@ import { copyFile, mkdir, readFile, readdir, realpath, stat, writeFile } from 'n
 import { dirname, join, relative, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
 import { discoverCompilationDatabase, resolveEffectiveScipSettings } from '@jafreck/lore';
-import { SaxesParser } from 'saxes';
 import { path } from '../contracts.ts';
+import { builtins, isMetadataFile, type LanguagePack } from '../languages/index.ts';
+import { normalizeComparablePath, preservesPosixMode, toPosixPath } from '../platform.ts';
 
-const metadata = /^(?:\.lore\.config|(?:tsconfig|jsconfig)(?:\..+)?\.json|(?:package|package-lock|composer|global|pyrightconfig)\.json|go\.(?:mod|work|sum)|Cargo\.(?:toml|lock)|pyproject\.toml|setup\.(?:cfg|py)|pom\.xml|(?:build|settings)\.gradle(?:\.kts)?|.+\.(?:sln|csproj|props|targets)|Gemfile(?:\.lock)?|pubspec\.yaml|yarn\.lock|pnpm-(?:lock|workspace)\.yaml)$/;
 const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
+function selectPacks(languages: readonly string[]): LanguagePack[] {
+  const wanted = new Set(languages.map(item => item.toLowerCase()));
+  return builtins.filter(pack => wanted.has(pack.id) || pack.aliases.some(alias => wanted.has(alias.toLowerCase())));
+}
+
 export function nativeDatabase(
-  root: string, languages: string[], files: string[],
+  root: string,
+  languages: string[],
+  files: string[],
   indexerArgs: Record<string, readonly string[]> = {},
 ) {
   const { indexers } = resolveEffectiveScipSettings();
-  if (!languages.some(id => (indexerArgs[id] ?? indexers[id]?.args ?? []).some(arg => arg.includes('{compdb}')))) return;
+  const packs = selectPacks(languages);
+  const compDbPack = packs.find(pack =>
+    pack.indexing.compilationDbFile
+    && pack.indexing.requiresCompilationDb?.(indexerArgs[pack.id] ?? indexers[pack.id]?.args ?? []) === true,
+  );
+  if (!compDbPack?.indexing.compilationDbFile) return;
   const selectedFiles = files.map(file => join(root, file));
   const { database } = discoverCompilationDatabase(root, undefined, { selectedFiles });
-  if (!database?.validation.viableEntries) throw new Error('SCIP requires a usable compile_commands.json');
-  const selected = new Set(selectedFiles);
-  const entries = database.entries.filter(entry => selected.has(entry.filePath));
+  if (!database?.validation.viableEntries) throw new Error(`SCIP requires a usable ${compDbPack.indexing.compilationDbFile}`);
+  const selected = new Set(selectedFiles.map(file => normalizeComparablePath(file)));
+  const entries = database.entries.filter(entry => selected.has(normalizeComparablePath(entry.filePath)));
   if (!entries.length || database.validation.viableEntries !== database.validation.totalEntries
     || entries.some(entry => entry.responseFiles.status !== 'complete')) {
     throw new Error('Incomplete SCIP compilation database for selected files');
   }
-  return { entries, sha256: database.sha256 };
+  return { file: compDbPack.indexing.compilationDbFile, entries, sha256: database.sha256 };
 }
 
 function relocate(arg: string, root: string, target: string) {
-  // A path may be attached to a flag (-I/path), but a sibling with the same prefix must stay external.
-  const start = arg.indexOf(sep);
+  const start = arg.search(/(?:[A-Za-z]:)?[/\\]/);
   if (start === -1) return arg;
-  const file = arg.slice(start);
-  if (file !== root && !file.startsWith(root + sep)) return arg;
-  return arg.slice(0, start) + target + file.slice(root.length);
+  const file = toPosixPath(arg.slice(start));
+  const posixRoot = toPosixPath(root);
+  const comparableFile = preservesPosixMode() ? file : file.toLowerCase();
+  const comparableRoot = preservesPosixMode() ? posixRoot : posixRoot.toLowerCase();
+  if (comparableFile !== comparableRoot && !comparableFile.startsWith(`${comparableRoot}/`)) return arg;
+  const suffix = file.slice(posixRoot.length);
+  return arg.slice(0, start) + target + (sep === '/' ? suffix : suffix.replaceAll('/', sep));
 }
 
 async function projectFiles(root: string, exclude: readonly string[], signal: AbortSignal) {
@@ -52,86 +67,16 @@ async function projectFiles(root: string, exclude: readonly string[], signal: Ab
   return files.sort();
 }
 
-function mavenProfiles(text: string) {
-  const parser = new SaxesParser({ xmlns: false });
-  const stack: string[] = [];
-  const profiles = new Map<string, string[]>();
-  let current: { id: string; modules: string[] } | undefined;
-  let module = '';
-  parser.on('opentag', tag => {
-    stack.push(tag.name);
-    if (tag.name === 'profile') current = { id: '', modules: [] };
-    else if (current && tag.name === 'id' && stack.at(-2) === 'profile') current.id = '';
-    else if (current && tag.name === 'module' && stack.at(-2) === 'modules') module = '';
-  });
-  parser.on('text', value => {
-    if (!current) return;
-    if (stack.at(-1) === 'id' && stack.at(-2) === 'profile') current.id += value;
-    else if (stack.at(-1) === 'module' && stack.at(-2) === 'modules') module += value;
-  });
-  parser.on('closetag', tag => {
-    if (current && tag.name === 'module' && stack.at(-2) === 'modules') current.modules.push(module.trim());
-    else if (current && tag.name === 'id' && stack.at(-2) === 'profile') current.id = current.id.trim();
-    stack.pop();
-    if (tag.name === 'profile' && current) {
-      if (current.id) profiles.set(current.id, current.modules);
-      current = undefined;
-    }
-  });
-  parser.write(text).close();
-  return profiles;
-}
-
-async function selectedMavenProfiles(root: string, files: readonly string[]) {
-  let text: string;
-  try {
-    text = await readFile(join(root, 'pom.xml'), 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
-  const selected = new Set(files);
-  return [...mavenProfiles(text)].filter(([, modules]) => modules.some(module => {
-    if (!module || module.includes('${') || module.startsWith('/') || module.split('/').includes('..')) return false;
-    const target = module.replace(/\/+$/u, '');
-    return [...selected].some(file => file === target || file.startsWith(`${target}/`));
-  })).map(([id]) => id);
-}
-
-async function hasRootPom(root: string) {
-  try {
-    await readFile(join(root, 'pom.xml'));
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
-  }
-}
-
-async function applyMavenProfiles(mirror: string, profiles: readonly string[], signal: AbortSignal) {
-  if (!profiles.length) return;
-  const directory = join(mirror, '.mvn');
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const file = join(directory, 'maven.config');
-  let prior = '';
-  try {
-    prior = await readFile(file, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  const line = `-P${profiles.join(',')}`;
-  if (prior.split(/\r?\n/u).some(entry => entry.trim() === line)) return;
-  const content = prior.trimEnd();
-  await writeFile(file, `${content ? `${content}\n` : ''}${line}\n`, { signal });
-}
-
-// Indexers may generate configuration (notably --infer-tsconfig). Give them a private
-// project, never the operator checkout or the read-only source granted to agents.
 export async function projectInputs(
-  root: string, files: string[], languages: string[], signal: AbortSignal, mirror?: { root: string; snapshot: string },
+  root: string,
+  files: string[],
+  languages: string[],
+  signal: AbortSignal,
+  mirror?: { root: string; snapshot: string },
   exclude: readonly string[] = [],
   options: { indexerArgs?: Record<string, readonly string[]>; explicitIndexing?: boolean } = {},
 ) {
+  const packs = selectPacks(languages);
   const dirs = new Set(['.']);
   for (const file of files) {
     signal.throwIfAborted();
@@ -147,7 +92,7 @@ export async function projectInputs(
   for (const dir of dirs) {
     const entries = await readdir(join(root, dir), { withFileTypes: true });
     for (const entry of entries) {
-      if (!metadata.test(entry.name)) continue;
+      if (!isMetadataFile(builtins, entry.name)) continue;
       const file = path.parse(join(dir, entry.name).split(sep).join('/'));
       if (code.has(file)) continue;
       const original = join(root, file);
@@ -158,8 +103,9 @@ export async function projectInputs(
     }
   }
   const native = nativeDatabase(root, languages, files, options.indexerArgs);
+  const compDbFiles = new Set(builtins.flatMap(pack => pack.indexing.compilationDbFile ? [pack.indexing.compilationDbFile] : []));
   if (native) {
-    inputs.set('compile_commands.json', hash(JSON.stringify(native)));
+    inputs.set(native.file, hash(JSON.stringify({ entries: native.entries, sha256: native.sha256 })));
     if (mirror) {
       const commands = [];
       for (const entry of native.entries) {
@@ -167,20 +113,21 @@ export async function projectInputs(
         const directory = cwd ? join(mirror.root, path.parse(cwd)) : mirror.root;
         await mkdir(directory, { recursive: true, mode: 0o700 });
         commands.push({
-          file: join(mirror.root, relative(root, entry.filePath)), directory,
+          file: join(mirror.root, relative(root, entry.filePath)),
+          directory,
           arguments: entry.arguments.map(arg => relocate(arg, root, mirror.root)),
         });
       }
-      await writeFile(join(mirror.root, 'compile_commands.json'), JSON.stringify(commands), { flag: 'wx', signal });
+      await writeFile(join(mirror.root, native.file), JSON.stringify(commands), { flag: 'wx', signal });
     }
   }
-  const contextExclude = !options.explicitIndexing && await hasRootPom(root)
-    ? [...exclude, '*.sbt', 'project/**', '*.gradle', '*.gradle.kts', 'gradlew', 'gradlew.bat', 'gradle/**',
-        'build.sc', '.bsp/**', 'mill/**']
-    : exclude;
+  const extraExclude = options.explicitIndexing
+    ? []
+    : (await Promise.all(packs.map(pack => Promise.resolve(pack.indexing.conflictExclusions?.(root) ?? [])))).flat();
+  const contextExclude = [...exclude, ...extraExclude];
   for (const file of await projectFiles(root, contextExclude, signal)) {
     if (code.has(file) || inputs.has(file)) continue;
-    if (file === 'compile_commands.json' || file.endsWith('/compile_commands.json')) continue;
+    if ([...compDbFiles].some(name => file === name || file.endsWith(`/${name}`))) continue;
     const original = join(root, file);
     const fileInfo = await stat(original);
     const bytes = await readFile(original, { signal });
@@ -188,11 +135,13 @@ export async function projectInputs(
     if (!mirror) continue;
     const dest = join(mirror.root, file);
     await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-    const executable = Boolean(fileInfo.mode & 0o100);
+    const executable = preservesPosixMode() && Boolean(fileInfo.mode & 0o100);
     await writeFile(dest, bytes, { flag: 'wx', signal, mode: executable ? 0o500 : 0o400 });
   }
   if (mirror && !options.explicitIndexing) {
-    await applyMavenProfiles(mirror.root, await selectedMavenProfiles(root, files), signal);
+    for (const pack of packs) {
+      await pack.indexing.prepareMirror?.(root, mirror.root, files, signal);
+    }
   }
   return Object.fromEntries(inputs);
 }

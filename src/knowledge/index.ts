@@ -3,11 +3,12 @@ import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/p
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildCodebaseSummary, getFileByPath, IndexBuilder, listResolvedEdges, listSymbols, listTypeRefs,
+  buildCodebaseSummary, createLore, getFileByPath, listResolvedEdges, listSymbols, listTypeRefs,
   openReadOnly, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
 import { path, type Plan, type PlanPatch, type Source, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
+import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../platform.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
 import { mergePlanPatch, seamId, symbolId, validate, type Evidence } from './plan.ts';
 import { indexerConfiguration } from './indexers.ts';
@@ -63,7 +64,7 @@ async function regular(root: string, file: string) {
   if (!metadata.isFile() || await realpath(input) !== input) {
     throw new Error(`Expected a regular, non-symlink source file: ${file}`);
   }
-  return { input, executable: Boolean(metadata.mode & 0o111) };
+  return { input, executable: preservesPosixMode() && Boolean(metadata.mode & 0o111) };
 }
 
 async function selection(spec: Spec, skipIndex: boolean) {
@@ -80,7 +81,7 @@ async function selection(spec: Spec, skipIndex: boolean) {
   }
   for (const asset of source.assets) excludeGlobs.push(asset.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
   const packs = sourcePacks(spec);
-  for (const pack of packs) if (!pack.scip) throw new Error(`No SCIP indexer for ${pack.id}`);
+  for (const pack of packs) if (!pack.indexing.scip) throw new Error(`No SCIP indexer for ${pack.id}`);
   for (const language of Object.keys(spec.source.indexers)) {
     if (!packs.some(pack => pack.id === language)) throw new Error(`Unknown SCIP indexer language: ${language}`);
   }
@@ -173,7 +174,7 @@ function declarationsFor(db: ReturnType<typeof openReadOnly>, row: FileRow) {
 
 function references(db: ReturnType<typeof openReadOnly>, rootDir: string, row: FileRow) {
   const symbols = declarationsFor(db, row)
-    .map(s => ({ ...s, signature: s.signature?.replaceAll(`${rootDir}/`, '') ?? null }))
+    .map(s => ({ ...s, signature: s.signature?.replaceAll(`${rootDir}${sep}`, '').replaceAll(`${rootDir}/`, '') ?? null }))
     .sort((a, b) => a.start_line - b.start_line || b.end_line - a.end_line);
   const options = { fileId: row.id, limit: -1 };
   const calls = listResolvedEdges(db, options).map(e => ({
@@ -254,7 +255,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
   async function release() {
     database?.close();
     database = undefined;
-    for (const dir of dirs) await chmod(dir, 0o700);
+    await makeWritableRecursive(run);
     await rm(run, { recursive: true, force: true });
   }
 
@@ -265,18 +266,25 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     const inputs = await projectInputs(walker.rootDir, files, languages, signal,
       { root: rootDir, snapshot: root }, selected.projectExclude,
       { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing });
-    const builder = new IndexBuilder(dbPath, { ...walker, rootDir }, undefined, {
-      signal, lsp: false, embeddings: false, history: false,
-      scip: { enabled: true, indexDir: null, indexers: indexer.overrides },
+    const lore = createLore({
+      dbPath,
+      workspace: { ...walker, rootDir, scipScope: { languages } },
       execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
-      scipScope: { languages },
-      validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
+      indexing: {
+        lsp: false, embeddings: false, history: false,
+        scip: { enabled: true, indexDir: null, indexers: indexer.overrides },
+        validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
+      },
     });
     const config = await withIndexerEnvironment(indexer.environment, signal, async () => {
-      const resolved = await builder.resolveConfiguration();
-      if (resolved.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
-      await builder.build();
-      return resolved;
+      try {
+        const resolved = await lore.index.resolveConfiguration();
+        if (resolved.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
+        await lore.index.build({ signal });
+        return resolved;
+      } finally {
+        await lore.close();
+      }
     });
     signal.throwIfAborted();
     await verify();
@@ -337,7 +345,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       lines, declarations, edges, release, digests, manifest, executable: new Set(executable),
       retrieval: {
         command: process.execPath,
-        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', '/dev/null'],
+        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', nullDevice()],
         readable: [run, loreModules],
       },
     });

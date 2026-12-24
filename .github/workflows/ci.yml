@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -14,9 +18,10 @@ env:
   NODE_COMPILE_CACHE: ${{ github.workspace }}/.cache/node-compile-cache
 
 jobs:
-  qualify:
-    runs-on: macos-15
-    timeout-minutes: 35
+  qualify-linux:
+    name: qualify (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -27,11 +32,18 @@ jobs:
           node-version: '26.13.0'
           cache: npm
           cache-dependency-path: package-lock.json
+      - name: Install Linux confinement prerequisite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
       - name: Verify native and indexing prerequisites
+        shell: bash
         run: |
           node --version
           python3 --version
@@ -39,14 +51,14 @@ jobs:
           cc --version
           cmake --version
           ctest --version
-          sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
-          node_modules/.bin/scip-typescript --version
+          /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin --proc /proc --dev /dev /bin/true
+          npx --no-install scip-typescript --version
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.18.1'], ['@jafreck/lore', '0.8.1']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.7'], ['@jafreck/lore', '0.8.4']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
@@ -57,15 +69,18 @@ jobs:
       - run: npm run build && node dist/index.js --help
       - name: Run tests with compiled CLI comparisons
         id: tests
+        shell: bash
         env:
           AAMF_COMPARE_COMPILED: '1'
-        run: npm run test:all -- --reporter=default --reporter=json --outputFile.json=results.json
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            npm run test:coverage -- --reporter=default --reporter=json --outputFile.json=results.json
+          else
+            npm run test:all -- --reporter=default --reporter=json --outputFile.json=results.json
+          fi
       - name: Check positive and negative capability evidence
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: node tests/capabilities.ts results.json > capabilities.json
-      - name: Enforce release coverage thresholds
-        if: github.event_name == 'workflow_dispatch'
-        run: npm run test:coverage
       - name: Retain evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -75,8 +90,6 @@ jobs:
             results.json
             capabilities.json
             coverage/
-
-      # Only after independent qualification may the pin exist on the runner.
       - uses: actions/checkout@v7
         with:
           ref: 8b54c5b506ba8f70510f0c1fbdb137022df4bdbc
@@ -89,11 +102,12 @@ jobs:
         env:
           AAMF_COMPARE_COMPILED: '1'
           AAMF_COMPARISON_BASE: reference
-        run: npm run test:slow -- tests/e2e/comparison.slow.test.ts
+        run: npm run test:system -- tests/system/comparison.test.ts
 
-  package:
-    runs-on: macos-15
-    timeout-minutes: 20
+  qualify-windows:
+    name: qualify (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,6 +118,50 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
+        shell: bash
+        run: |
+          npm ci
+          git diff --exit-code -- package-lock.json
+      - name: Verify native and indexing prerequisites
+        shell: bash
+        run: |
+          node --version
+          python3 --version || python --version
+          git --version
+          npx --no-install scip-typescript --version
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { DatabaseSync } from 'node:sqlite';
+          import { readFileSync } from 'node:fs';
+          import '@jafreck/lore';
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.7'], ['@jafreck/lore', '0.8.4']]) {
+            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
+          }
+          new DatabaseSync(':memory:').close();
+          NODE
+      - run: npm run build && node dist/index.js --help
+      - name: Run platform tests
+        run: npm run test:platform
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install Linux confinement prerequisite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
@@ -111,7 +169,7 @@ jobs:
         run: npm run test:package
 
   cross:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -122,9 +180,72 @@ jobs:
           node-version: '26.13.0'
           cache: npm
           cache-dependency-path: package-lock.json
+      - name: Install Linux confinement prerequisite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
       - name: Verify the packaged TypeScript-to-C migration and reject a bad export
         run: npm run test:cross
+
+  qualify:
+    needs: [qualify-linux, qualify-windows, package, cross]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all blocking checks to pass
+        run: |
+          test "${{ needs.qualify-linux.result }}" = "success"
+          test "${{ needs.qualify-windows.result }}" = "success"
+          test "${{ needs.package.result }}" = "success"
+          test "${{ needs.cross.result }}" = "success"
+
+  qualify-macos:
+    name: qualify (macos-15)
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies
+        shell: bash
+        run: |
+          npm ci
+          git diff --exit-code -- package-lock.json
+      - name: Verify native and indexing prerequisites
+        shell: bash
+        run: |
+          node --version
+          python3 --version
+          git --version
+          cc --version
+          cmake --version
+          ctest --version
+          sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+          npx --no-install scip-typescript --version
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { DatabaseSync } from 'node:sqlite';
+          import { readFileSync } from 'node:fs';
+          import '@jafreck/lore';
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.7'], ['@jafreck/lore', '0.8.4']]) {
+            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
+          }
+          new DatabaseSync(':memory:').close();
+          NODE
+      - run: npm run build && node dist/index.js --help
+      - name: Run platform tests
+        run: npm run test:platform

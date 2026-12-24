@@ -1,10 +1,11 @@
 import { constants } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Attribution, Environment, Verification } from '../contracts.ts';
-import { cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
+import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
+import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import { commandOutput, GateFailure } from './findings.ts';
 import { files, snapshot } from './tree.ts';
@@ -19,7 +20,7 @@ export interface Job {
   tree: string;
   run(command: string, vars?: Record<string, string>, options?: {
     oracle?: boolean; capture?: boolean; reports?: string; alternateExit?: number;
-    stdin?: string;
+    stdin?: string; readOnly?: boolean; readableRoots?: readonly string[];
     failedTests?: (stdout: string, stderr?: string) => Attribution;
   }): Promise<SandboxExecResult>;
 }
@@ -42,22 +43,59 @@ async function clone(src: string, dest: string, exclude: readonly string[], sign
   }
 }
 
-async function makeWritable(directory: string) {
-  await chmod(directory, 0o700).catch(() => undefined);
-  for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
-    if (entry.isDirectory()) await makeWritable(join(directory, entry.name));
-  }
-}
-
 async function removeTree(root: string) {
   try {
     await rm(root, { recursive: true, force: true });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'EACCES' && code !== 'EPERM') throw error;
-    await makeWritable(root);
+    await makeWritableRecursive(root);
     await rm(root, { recursive: true, force: true });
   }
+}
+
+const SHELL_BUILTINS = new Set([
+  'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
+  'echo', 'endlocal', 'erase', 'exit', 'for', 'ftype', 'goto', 'if', 'md', 'mkdir', 'mklink',
+  'move', 'path', 'pause', 'popd', 'prompt', 'pushd', 'rd', 'rem', 'ren', 'rename', 'rmdir',
+  'set', 'setlocal', 'shift', 'start', 'time', 'title', 'type', 'ver', 'verify', 'vol',
+  'export', 'source', 'test', 'true', 'false', 'pwd', 'eval', 'exec',
+]);
+
+export function directCommand(command: string): { command: string; args: string[] } | undefined {
+  if (!command.trim() || /[&|<>^%$`\r\n]/.test(command) || /![A-Za-z_]\w*!/.test(command)) return undefined;
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < command.length) {
+    while (i < command.length && (command[i] === ' ' || command[i] === '\t')) i++;
+    if (i >= command.length) break;
+    if (command[i] === '"') {
+      i++;
+      let token = '';
+      let closed = false;
+      while (i < command.length) {
+        if (command[i] === '"') {
+          if (token.endsWith('\\')) return undefined;
+          i++;
+          closed = true;
+          break;
+        }
+        token += command[i++];
+      }
+      if (!closed || (i < command.length && command[i] !== ' ' && command[i] !== '\t')) return undefined;
+      tokens.push(token);
+    } else {
+      let token = '';
+      while (i < command.length && command[i] !== ' ' && command[i] !== '\t') {
+        if (command[i] === '"' || command[i] === "'" || command[i] === ';') return undefined;
+        token += command[i++];
+      }
+      tokens.push(token);
+    }
+  }
+  const executable = tokens[0];
+  if (!executable || SHELL_BUILTINS.has(executable.toLowerCase()) || /\.(?:cmd|bat)$/i.test(executable)) return undefined;
+  return { command: executable, args: tokens.slice(1) };
 }
 
 export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
@@ -75,12 +113,15 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     const oracleNetworkDir = spec.oracle?.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
     const oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
     if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
-    // Stop Node package-scope lookup before it reaches unrelated host manifests.
-    await writeFile(join(root, 'package.json'), '{}');
+    const pack = language(spec, spec.target.language);
+    for (const item of builtins) {
+      for (const [file, content] of Object.entries(item.environment.scopeGuardFiles)) {
+        await writeFile(join(root, file), content);
+      }
+    }
     const paths = await files(env.cwd, state);
     await clone(resolve(env.cwd), cwd, [join(resolve(env.cwd), '.git'), state], env.signal);
     if ((await files(cwd)).join('\0') !== paths.join('\0')) throw new Error('Verification copy mismatch');
-    const pack = language(spec, spec.target.language);
     const algorithm = env.tree?.length === 64 ? 'sha256' : 'sha1';
     const expected = await snapshot(cwd, paths, algorithm);
     if (env.tree !== undefined && env.tree !== expected.tree) throw new Error('Verification tree mismatch');
@@ -109,11 +150,21 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         env.signal.throwIfAborted();
         if (!command.trim()) throw new Error('Missing verification command');
         await integrity();
+        const direct = directCommand(command);
         const result = await sandbox.exec({
-          command, cwd, shell: true, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
-          writableRoots: [scratch, cwd, ...(options.capture ? [oracle] : []),
+          command: direct ? direct.command : command,
+          args: direct?.args,
+          cwd, shell: !direct, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
+          writableRoots: [scratch, ...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
             ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
-          readableRoots: [env.sourceRoot, oracle, root, ...(oracleAssets ? [oracleAssets] : [])],
+          readableRoots: [
+            env.sourceRoot,
+            oracle,
+            root,
+            ...(oracleAssets ? [oracleAssets] : []),
+            ...(pack.environment.toolReadableRoots?.() ?? []),
+            ...(options.readableRoots ?? []),
+          ],
           timeoutMs: (options.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           loopbackListeners: options.oracle ? spec.oracle?.loopbackListeners : undefined,
@@ -123,9 +174,12 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
             AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...cacheEnvironment(pack, scratch),
-            PATH: `${join(cwd, 'node_modules', '.bin')}:${process.env.PATH}`,
-            ...(!sandbox.confined && { TMPDIR: scratch }),
-            ...(offline && { CARGO_NET_OFFLINE: 'true', npm_config_offline: 'true', GOPROXY: 'off', PIP_NO_INDEX: '1' }),
+            PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
+            ...(!sandbox.confined && {
+              TMPDIR: scratch,
+              ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }),
+            }),
+            ...(offline && pack.environment.offlineEnv),
             ...vars,
           },
         });

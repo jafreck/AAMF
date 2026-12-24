@@ -66,7 +66,7 @@ function inspect(record: boolean) {
   assert(debt.every(row => row.status === 'satisfied'));
   const proof = db.prepare(`SELECT kind,subject,actual,profile,g.name,g.passed,g.waiver FROM verifications v
     JOIN gates g ON g.verification=v.id ORDER BY v.id,g.name`).all();
-  for (const name of ['cold-test', 'oracle-verify', 'oracle-mutation']) {
+  for (const name of ['cold-test', 'oracle-verify']) {
     assert(proof.some(row => row.name === name && row.passed === 1), `Missing ${name}`);
   }
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);

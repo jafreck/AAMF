@@ -1,9 +1,6 @@
 import { dirname } from 'node:path/posix';
 import type { Gate, Unit, Verification, Verify } from '../contracts.ts';
-import { language } from '../languages/index.ts';
-import { policy } from '../languages/dependencies.ts';
-import { manifests } from '../languages/manifests.ts';
-import { tests } from '../languages/reporters.ts';
+import { language, manifests, policy, resolveReporter, runTestsWithReporter } from '../languages/index.ts';
 import { applicableProfiles, digest, verificationProfile, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
@@ -47,7 +44,7 @@ function suite(spec: Spec, subject: Subject) {
     if (unit) {
       const selected = selector(unit, result.packageName);
       selectors.set(unit.id, selected);
-      Object.assign(vars, pack.unitEnv?.(spec), selected);
+      Object.assign(vars, pack.environment.unitEnv?.(spec), selected);
     } else if (selectedUnits.length) {
       const roots = new Set(selectedUnits.map(member => member.root));
       const names = new Map<string, string>();
@@ -65,7 +62,7 @@ function suite(spec: Spec, subject: Subject) {
   });
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
-    if (pack.lockedCommand) value = pack.lockedCommand(value, job.paths);
+    if (pack.environment.lockCommand) value = pack.environment.lockCommand(value, job.paths);
     return value.replaceAll('{unit}', selected?.AAMF_UNIT_PACKAGE ?? '');
   }
   function command(name: string, value?: string, options: { member?: Unit; extra?: Record<string, string> } = {}) {
@@ -75,7 +72,7 @@ function suite(spec: Spec, subject: Subject) {
       const selected = member && selectors.get(member.id);
       if (member && !selected) throw new Error(`Missing package selector for ${member.id}`);
       const result = await job.run(expand(job, value, selected), {
-        ...vars, ...(options.member && pack.unitEnv?.(spec)), ...selected, ...options.extra,
+        ...vars, ...(options.member && pack.environment.unitEnv?.(spec)), ...selected, ...options.extra,
       });
       return [result.stdout, result.stderr].join('\n').trim() || 'Exit 0';
     };
@@ -100,8 +97,17 @@ function suite(spec: Spec, subject: Subject) {
     const stage = subject.stage ?? (scope === 'cold' ? 5 : 4);
     step(`${scope}-test`, async (job, waive) => {
       if (!test) throw new Error(`Missing ${scope}-test command`);
-      return tests({ ...job, requiredTests: subject.requiredTests }, spec, expand(job, test, unit && selectors.get(unit.id)), runner, vars,
-        workspace ? `stage${stage}` : `${scope}-test`, waive);
+      const adapter = resolveReporter(runner);
+      if (!adapter) throw new Error('A structured testRunner is required');
+      return runTestsWithReporter(
+        { ...job, requiredTests: subject.requiredTests },
+        spec,
+        expand(job, test, unit && selectors.get(unit.id)),
+        adapter,
+        vars,
+        workspace ? `stage${stage}` : `${scope}-test`,
+        waive,
+      );
     });
     if (workspace && scopedLint) {
       for (const member of units) command(`${scope}-lint:${member.id}`, commands.lint, { member });

@@ -25,8 +25,8 @@ export function initialize(root: string, agents: object) {
     pipeline: { stateDir: './state' }, agents,
     verification: { offlineVerify: true, auditMode: 'every-task' },
     oracle: {
-      captureCommand: `node --input-type=module -e "import {twice} from './twice.ts'; console.log(twice(-11))" > "$AAMF_ORACLE_DIR/answer"`,
-      verifyCommand: `node --input-type=module -e "import {twice} from './src/index.js'; import {readFileSync} from 'node:fs'; if(String(twice(-11))!==readFileSync(process.env.AAMF_ORACLE_DIR+'/answer','utf8').trim()) process.exit(1)"`,
+      captureCommand: `node --input-type=module -e "import {writeFileSync} from 'node:fs'; import {join} from 'node:path'; import {twice} from './twice.ts'; writeFileSync(join(process.env.AAMF_ORACLE_DIR,'answer'), String(twice(-11))+'\\n')"`,
+      verifyCommand: `node --input-type=module -e "import {twice} from './src/index.js'; import {readFileSync} from 'node:fs'; import {join} from 'node:path'; if(String(twice(-11))!==readFileSync(join(process.env.AAMF_ORACLE_DIR,'answer'),'utf8').trim()) process.exit(1)"`,
     },
   };
   writeFileSync(join(root, 'migration.config.json'), JSON.stringify(config));
