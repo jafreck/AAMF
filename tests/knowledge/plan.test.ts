@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { proposal } from '../../src/contracts.ts';
 import { validatePlan } from '../../src/knowledge/index.ts';
-import { seamId, validate, type Evidence } from '../../src/knowledge/plan.ts';
+import { expandUnit, remainderRanges, seamId, symbolId, validate, type Evidence, type IndexedSymbol } from '../../src/knowledge/plan.ts';
 import { config, plan, source } from '../helpers/knowledge.ts';
 
 it('rejects a planner charter because requirements carry the binding intent', () => {
@@ -124,10 +124,17 @@ it('requires scoped writes and dependency-ordered conflicts in serial and wide D
   expect(validatePlan(config(), source, input)).toEqual(input);
 });
 
+function sym(file: string, name: string, startLine: number, endLine: number): IndexedSymbol {
+  return { id: symbolId(file, { kind: 'function', name, signature: null, startLine }), name, kind: 'function', signature: null, startLine, endLine };
+}
+
 function evidence(a: number, b: number): Evidence {
   return {
     lines: new Map([['lib/a.ts', a], ['b.ts', b]]),
-    declarations: new Map([['lib/a.ts', [1, 3, 5]], ['b.ts', [1]]]),
+    declarations: new Map([
+      ['lib/a.ts', [sym('lib/a.ts', 'f1', 1, 2), sym('lib/a.ts', 'f2', 3, 4), sym('lib/a.ts', 'f3', 5, Math.max(5, a))]],
+      ['b.ts', [sym('b.ts', 'bar', 1, Math.max(1, b))]],
+    ]),
     edges: [{ kind: 'call', from: 'lib/a.ts', to: 'b.ts', name: 'bar', line: 2 }],
   };
 }
@@ -224,7 +231,7 @@ it('breaks individual seams and derives dependencies for every remaining seam', 
   input.units.push({ ...unit, id: 'api', root: 'api', tasks: [task] });
   const facts: Evidence = {
     lines: new Map([['lib/a.ts', 1], ['b.ts', 1]]),
-    declarations: new Map([['lib/a.ts', [1]], ['b.ts', [1]]]),
+    declarations: new Map([['lib/a.ts', [sym('lib/a.ts', 'a', 1, 1)]], ['b.ts', [sym('b.ts', 'bar', 1, 1)]]]),
     edges: [
       { kind: 'call', from: 'lib/a.ts', to: 'b.ts', name: 'bar', line: 1 },
       { kind: 'type', from: 'lib/a.ts', to: 'b.ts', name: 'Model', line: 1 },
@@ -275,4 +282,93 @@ it('reports independent validation failures in one message', () => {
   expect(message).toContain('Expected a go test file outside build outputs: server.go');
   expect(message).toContain('Unknown obligation in b: missing');
   expect(message).toContain('Unassigned obligation: compute');
+});
+
+it('validates cross-unit hybrid symbol and remainder splits with symbol-level seam attribution', () => {
+  const spec = config();
+  const big = 'big.c';
+  const helper = 'helper.c';
+  const symA = sym(big, 'fn_a', 5, 20);
+  const symB = sym(big, 'fn_b', 25, 40);
+  const symH = sym(helper, 'util', 1, 10);
+  expect(remainderRanges(50, [symA, symB])).toEqual([
+    { start: 1, end: 4 }, { start: 21, end: 24 }, { start: 41, end: 50 },
+  ]);
+  const facts: Evidence = {
+    lines: new Map([[big, 50], [helper, 10]]),
+    declarations: new Map([[big, [symA, symB]], [helper, [symH]]]),
+    edges: [
+      { kind: 'call', from: big, to: helper, name: 'util', line: 10 },
+      { kind: 'call', from: big, to: big, name: 'fn_a', line: 30 },
+    ],
+  };
+  const splitSource = { ...source, files: [big, helper] };
+  const makePlan = () => proposal.parse({
+    architecture: 'modular split',
+    obligations: [{ id: 'o1', description: 'preserve behavior' }],
+    finalization: { tests: ['e2e_test.go'], documentation: ['README.md'] },
+    units: [
+      {
+        id: 'helper', root: 'helper', contract: 'helper api', mode: 'serial',
+        tasks: [{ id: 't-helper', description: 'helper', sources: [helper], paths: ['helper/util.go'] }],
+      },
+      {
+        id: 'foo-a', root: 'foo-a', contract: 'part a', mode: 'serial',
+        symbolOwnership: { [big]: { symbols: [symA.id] } },
+        tasks: [{ id: 't-a', description: 'port a', sources: [big], paths: ['foo-a/a.go'], obligations: ['o1'] }],
+      },
+      {
+        id: 'foo-b', root: 'foo-b', contract: 'part b', mode: 'serial',
+        symbolOwnership: { [big]: { symbols: [symB.id] } },
+        tasks: [{ id: 't-b', description: 'port b', sources: [big], paths: ['foo-b/b.go'] }],
+      },
+      {
+        id: 'foo', root: 'foo', contract: 'glue', mode: 'serial', dependsOn: ['foo-a', 'foo-b'],
+        symbolOwnership: { [big]: { symbols: [], includeRemainder: true } },
+        tasks: [{ id: 't-glue', description: 'port glue', sources: [big], paths: ['foo/glue.go'] }],
+      },
+    ],
+  });
+  const validated = validate(spec, splitSource, makePlan(), facts);
+  expect(validated.units.find(u => u.id === 'foo-a')?.dependsOn).toEqual(['helper']);
+  expect(validated.units.find(u => u.id === 'foo-b')?.dependsOn).toEqual(['foo-a']);
+  expect(validated.units.find(u => u.id === 'foo')?.dependsOn).toEqual(['foo-a', 'foo-b']);
+
+  const missingSym = makePlan();
+  missingSym.units[1].symbolOwnership = { [big]: { symbols: [], includeRemainder: true } };
+  missingSym.units[3].symbolOwnership = undefined;
+  missingSym.units[3].tasks[0].sources = [helper];
+  expect(() => validate(spec, splitSource, missingSym, facts)).toThrow(/Uncovered symbol/);
+
+  const dupSym = makePlan();
+  dupSym.units[2].symbolOwnership![big].symbols.push(symA.id);
+  expect(() => validate(spec, splitSource, dupSym, facts)).toThrow(/Duplicate symbol owner/);
+
+  const missingRem = makePlan();
+  missingRem.units.pop();
+  expect(() => validate(spec, splitSource, missingRem, facts)).toThrow(/Missing remainder owner/);
+
+  const dupRem = makePlan();
+  dupRem.units[1].symbolOwnership![big].includeRemainder = true;
+  expect(() => validate(spec, splitSource, dupRem, facts)).toThrow(/Duplicate remainder owner/);
+
+  const sharedRoot = makePlan();
+  sharedRoot.units[2].root = 'foo-a';
+  sharedRoot.units[2].tasks[0].paths = ['foo-a/b.go'];
+  expect(() => validate(spec, splitSource, sharedRoot, facts)).toThrow(/Overlapping unit roots/);
+});
+
+it('supports rolling-wave unit expansion and oversized function range slicing', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 4;
+  const input = plan();
+  input.units[0].unexpanded = true;
+  const facts = evidence(10, 2);
+  const frozen = validate(spec, source, input, facts);
+  expect(frozen.units[0].unexpanded).toBe(true);
+  expect(frozen.units[0].tasks).toHaveLength(2);
+  const expanded = expandUnit(spec, frozen, frozen.units[0], facts);
+  expect(expanded.unexpanded).toBe(false);
+  expect(expanded.tasks.length).toBeGreaterThan(2);
+  expect(expanded.tasks.every(t => (t.estimatedLines ?? 0) <= 4)).toBe(true);
 });

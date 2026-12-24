@@ -1,5 +1,6 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
 import type { Plan, Stop, Task, Unit } from '../contracts.ts';
+import { expandUnitPlan } from '../knowledge/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
@@ -122,11 +123,12 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
 }
 
 async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal) {
-  const { unit } = recipe;
+  const unit = recipe.unit.unexpanded ? expandUnitPlan(s.spec, s.source, recipe.plan, recipe.unit.id) : recipe.unit;
+  const active = unit === recipe.unit ? recipe : { ...recipe, unit };
   const { db } = s.writer;
   const name = `integrate:${unit.id}`;
   if (accepted(db, name)) return;
-  const unitWork = { ...brief(recipe), selection: reviewSelection([unit]) };
+  const unitWork = { ...brief(active), selection: reviewSelection([unit]) };
   const saved = retained(s.writer, unit.id);
   const limit = 1 + s.spec.verification.maxUnitRetries;
   const current = () => tip(db, unitWork.stream) ?? fork;
@@ -136,7 +138,7 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
       scope: unit.spine, role: 'implementer', selection: { ...unitWork.selection, obligations: [] }, effects: retain,
     }, limit, signal);
   }
-  const deltas = saved ? [saved] : await tasks(s, recipe, current(), signal);
+  const deltas = saved ? [saved] : await tasks(s, active, current(), signal);
   const author = !saved && unit.spine.length > 0;
   await decide(s, {
     ...unitWork, name, job: 'integrate', policy: 'unit', base: current(), scope: [unit.root], deltas,

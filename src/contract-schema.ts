@@ -22,11 +22,22 @@ export const task = z.strictObject({
   dependsOn: z.array(id).default([]), obligations: z.array(id).default([]),
   ranges: z.array(sourceRange).min(1).optional(), estimatedLines: line.optional(),
 });
+export const symbolOwnershipEntry = z.strictObject({
+  symbols: z.array(z.string().min(1)).default([]),
+  includeRemainder: z.boolean().optional(),
+  ranges: z.array(sourceRange).min(1).optional(),
+}).refine(
+  entry => entry.symbols.length > 0 || entry.includeRemainder === true || (entry.ranges?.length ?? 0) > 0,
+  'Symbol ownership entry must claim at least one symbol, remainder, or range',
+);
+export type SymbolOwnershipEntry = z.infer<typeof symbolOwnershipEntry>;
 export const unit = z.strictObject({
   id, root: scope, contract: z.string().min(1), dependsOn: z.array(id).default([]),
   mode: z.enum(['serial', 'wide']), tasks: z.array(task).min(1),
   spine: z.array(path).default([]), wiring: z.record(path, z.string()).default({}),
   evolves: z.array(id).optional(),
+  symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),
+  unexpanded: z.boolean().optional(),
   packageName: z.string().min(1).optional(),
   publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
 });

@@ -6,7 +6,7 @@ import { proposal, result, type Plan } from '../../src/contracts.ts';
 import { scriptCommands } from '../helpers/sandbox.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
 import { source } from '../helpers/knowledge.ts';
-import { validate } from '../../src/knowledge/plan.ts';
+import { symbolId, validate } from '../../src/knowledge/plan.ts';
 import { database, migrate } from '../../src/run.ts';
 import { accepted } from '../../src/state/identity.ts';
 import { open } from '../../src/state/schema.ts';
@@ -75,7 +75,10 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   const snapshot = { ...source, root: spec.source.path, files };
   const evidence = {
     lines: new Map(files.map(file => [file, 2])),
-    declarations: new Map(files.map(file => [file, [1]])),
+    declarations: new Map(files.map(file => [file, [{
+      id: symbolId(file, { kind: 'function', name: 'entry', signature: null, startLine: 1 }),
+      name: 'entry', kind: 'function', signature: null, startLine: 1, endLine: 2,
+    }]])),
     edges: Array.from({ length: files.length - 1 }, (_, index) => [
       { kind: 'call', from: files[index], to: files[index + 1], name: `read${index}`, line: 1 },
       { kind: 'call', from: files[index], to: files[index + 1], name: `write${index}`, line: 2 },
