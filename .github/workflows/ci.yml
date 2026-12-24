@@ -98,11 +98,11 @@ jobs:
           }
           try {
             const db = openReadOnly(dbPath);
-            console.log('INDEXER_RUNS:', JSON.stringify(db.prepare('SELECT provider,indexer,status,files,symbols,message,details FROM indexer_runs').all(), null, 2));
+            console.log('INDEXER_RUNS:', JSON.stringify(db.prepare('SELECT * FROM indexer_runs').all(), null, 2));
             console.log('FILES:', JSON.stringify(db.prepare('SELECT path,language,layer FROM files').all(), null, 2));
             db.close();
           } catch (e) { console.log('DB READ ERR:', e.message); }
-          rmSync(root, { recursive: true, force: true });
+          try { rmSync(root, { recursive: true, force: true }); } catch {}
           NODE
       - run: npm run lint
         env:
@@ -194,11 +194,11 @@ jobs:
           }
           try {
             const db = openReadOnly(dbPath);
-            console.log('INDEXER_RUNS:', JSON.stringify(db.prepare('SELECT provider,indexer,status,files,symbols,message,details FROM indexer_runs').all(), null, 2));
+            console.log('INDEXER_RUNS:', JSON.stringify(db.prepare('SELECT * FROM indexer_runs').all(), null, 2));
             console.log('FILES:', JSON.stringify(db.prepare('SELECT path,language,layer FROM files').all(), null, 2));
             db.close();
           } catch (e) { console.log('DB READ ERR:', e.message); }
-          rmSync(root, { recursive: true, force: true });
+          try { rmSync(root, { recursive: true, force: true }); } catch {}
           NODE
       - run: npm run lint
         env:
