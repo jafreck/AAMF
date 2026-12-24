@@ -100,8 +100,12 @@ export function createWorld(options: WorldOptions = {}): World {
   return { root, source, target, state, config, agent, checkpoints, spec: schema.parse(settings), failures }
 }
 
+const immediate = async (_ms: number, signal?: AbortSignal) => {
+  signal?.throwIfAborted()
+}
+
 export function scriptedDispatch(world: World): CheckedDispatch {
-  const dispatch = createDispatch(world.spec)
+  const dispatch = createDispatch(world.spec, { sleep: immediate })
   return (work, env, accounting) => dispatch(work, env, {
     start: (prefix, model, prompt, metadata) => accounting.start(prefix, model, prompt, metadata),
     finish: (id, usage, error) => accounting.finish(id, simulated(usage), error),

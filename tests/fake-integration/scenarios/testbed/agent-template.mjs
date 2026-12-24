@@ -154,7 +154,7 @@ function respond(work, cwd) {
       const original = model.ports['src/foundations/dates.js']
       const broken = original.replace(
         'return fromEpoch(epoch(value) + count * DAY_MS);',
-        'return fromEpoch(epoch(value) + (count - 1) * DAY_MS);',
+        'return fromEpoch(epoch(value) + (count + 1) * DAY_MS);',
       )
       if (broken === original) throw new Error('The date fault did not apply')
       write(cwd, { 'src/foundations/dates.js': broken })
