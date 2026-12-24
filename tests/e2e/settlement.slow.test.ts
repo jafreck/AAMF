@@ -71,9 +71,11 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   await expect(migrate(spec, 'run', 'verified', signal, adapters)).rejects.toThrow(/Missing obligation verdict/);
   {
     using db = open(database(spec), true);
-    expect(db.prepare("SELECT count(*) n FROM current WHERE name='verified'").get()?.n).toBe(0);
-    expect(db.prepare(`SELECT unit,status FROM certificates c JOIN assessments a ON a.verification=c.verification
-      ORDER BY unit`).all()).toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
+    expect(db.prepare("SELECT count(*) n FROM decisions d JOIN work_items w ON w.id=d.work WHERE d.active=1 AND w.name='verified'").get()?.n).toBe(0);
+    expect(db.prepare(`SELECT json_extract(c.value,'$.unit') unit,v.assessment status
+      FROM decisions d, json_each(d.lineage_json,'$.certificates') c
+      JOIN verifications v ON v.id=json_extract(c.value,'$.verification') ORDER BY unit`).all())
+      .toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
   }
   omit = false;
   const accepted = await migrate(spec, 'resume', 'verified', signal, adapters);

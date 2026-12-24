@@ -1,36 +1,32 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
-import * as sql from '../state/sql.generated.ts';
+import { issue, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
+import { attemptRepairJson, auditMetaJson, limitPayload, packageJson, parseJson, protectedPathJson, recordedGateJson } from '../state/json-types.ts';
+import { confirmedFindings } from '../state/repair.ts';
 import type { Statements } from '../state/transaction.ts';
+import { recordFindings } from '../state/work.ts';
 
 type Job = { attempt: number; work: string };
-const rev = z.object({ commit: z.string(), tree: z.string() });
-const strings = z.array(z.string());
 const parsed = (value: unknown) => JSON.parse(z.string().parse(value)) as unknown;
+
+function readRepair(db: Statements, attempt: number) {
+  const row = db.prepare('SELECT repair_json FROM attempts WHERE id=?').get(attempt);
+  return parseJson(row?.repair_json ?? '{}', attemptRepairJson);
+}
+
+function writeRepair(db: Statements, attempt: number, value: z.infer<typeof attemptRepairJson>) {
+  db.prepare('UPDATE attempts SET repair_json=? WHERE id=?').run(JSON.stringify(value), attempt);
+}
 
 export function seed(db: Statements, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
   const definition = JSON.stringify(issues.map(({ evidence, ...finding }) => ({ ...issue.parse(finding), evidence })));
-  const prior = db.prepare('SELECT definition FROM repair_seeds WHERE work=?').get(job.work);
-  if (prior) {
-    if (prior.definition !== definition) throw new Error('Changed repair manifest');
+  const prior = db.prepare('SELECT seed_json FROM work_items WHERE id=?').get(job.work);
+  if (prior?.seed_json) {
+    if (prior.seed_json !== definition) throw new Error('Changed repair manifest');
     return;
   }
-  db.prepare('INSERT INTO repair_seeds VALUES(?,?,?)').run(job.work, job.attempt, definition);
+  db.prepare('UPDATE work_items SET seed_json=?,seed_attempt=? WHERE id=?').run(definition, job.attempt, job.work);
   recordFindings(db, job, issues, aliases);
-}
-
-export function recordFindings(db: Statements, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
-  for (const [index, finding] of issues.entries()) {
-    const { rawId, sourceRef, filePath, line, evidence } = finding;
-    const origin = rawId || sourceRef || filePath || line ? { rawId, sourceRef, filePath, line } : undefined;
-    const inserted = db.prepare(`INSERT INTO findings(attempt,code,message,paths,obligations,severity,category,evidence,test)
-      VALUES(?,?,?,?,?,?,?,?,?)`).run(job.attempt, finding.id, finding.message, JSON.stringify(finding.paths),
-      JSON.stringify(finding.obligations), finding.severity ?? null, finding.category ?? null,
-      origin || evidence ? JSON.stringify({ origin, ...evidence }) : null, JSON.stringify(finding.test) ?? null);
-    db.prepare(`INSERT INTO repairs SELECT ?,?,coalesce(?,'finding-'||(count(*)+1)) FROM repairs WHERE work=?`)
-      .run(job.work, inserted.lastInsertRowid, aliases?.[index] ?? null, job.work);
-  }
 }
 
 export function active(db: DatabaseSync, job: Job) {
@@ -38,187 +34,311 @@ export function active(db: DatabaseSync, job: Job) {
 }
 
 export function protectedPaths(db: DatabaseSync, work: string) {
-  return db.prepare('SELECT path FROM protected_paths WHERE work=?').all(work).map(row => z.string().parse(row.path));
+  const row = db.prepare('SELECT protected_json FROM work_items WHERE id=?').get(work);
+  if (!row) return [];
+  return parseJson(row.protected_json, z.array(protectedPathJson)).map(item => item.path);
 }
 
 export function protectedTests(db: DatabaseSync, job: Job) {
-  const tests = db.prepare(`SELECT DISTINCT f.test FROM repairs r JOIN findings f ON f.id=r.finding
-    JOIN protected_paths p ON p.work=r.work AND p.path=f.test->>'path'
-    WHERE r.work=? OR r.work IN (SELECT work FROM current)
-    ORDER BY f.test`).all(job.work);
-  return tests.map(row => testIdentity.parse(parsed(row.test)));
+  const activeWorks = new Set<string>([job.work]);
+  for (const row of db.prepare('SELECT work FROM decisions WHERE active=1').all()) activeWorks.add(String(row.work));
+  const tests = new Map<string, z.infer<typeof testIdentity>>();
+  for (const work of activeWorks) {
+    const paths = new Set(protectedPaths(db, work));
+    if (!paths.size) continue;
+    for (const row of db.prepare('SELECT test FROM findings WHERE work=? AND test IS NOT NULL').all(work)) {
+      const item = testIdentity.parse(parsed(row.test));
+      if (paths.has(item.path)) tests.set(JSON.stringify(item), item);
+    }
+  }
+  return [...tests.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, item]) => item);
 }
 
 export function priorCandidate(db: DatabaseSync, work: string) {
-  const row = db.prepare(`SELECT a.id,o.oid AS "commit",o.tree,a.outcome,b.subject rebuilt FROM attempts a
-    JOIN candidates c ON c.attempt=a.id LEFT JOIN repair_rebuilds b ON b.attempt=a.id
-    JOIN objects o ON o.oid=coalesce(b.subject,c.oid)
-    WHERE a.work=? AND a.outcome IN ('interrupted','error','failed') ORDER BY a.id DESC LIMIT 1`).get(work);
+  const row = db.prepare(`SELECT id,candidate_oid,candidate_tree,outcome,repair_json FROM attempts
+    WHERE work=? AND candidate_oid IS NOT NULL AND outcome IN ('interrupted','error','failed')
+    ORDER BY id DESC LIMIT 1`).get(work);
   if (!row) return;
-  return { attempt: z.number().parse(row.id), revision: rev.parse(row), resume: row.outcome !== 'failed' && !row.rebuilt };
+  const repair = parseJson(row.repair_json, attemptRepairJson);
+  const revision = repair.rebuild?.subject ?? { commit: String(row.candidate_oid), tree: String(row.candidate_tree) };
+  return { attempt: Number(row.id), revision, resume: row.outcome !== 'failed' && !repair.rebuild };
 }
 
 export function grant(db: DatabaseSync, assignment: number, id: string, paths: string[], reason: string, approved: boolean) {
-  const link = db.prepare(`SELECT r.finding id FROM package_findings p JOIN repairs r USING(finding)
-    WHERE p.assignment=? AND r.alias=?`).get(assignment, id);
-  if (!link) throw new Error(`Unassigned scope request: ${id}`);
-  db.prepare('INSERT INTO repair_scopes VALUES(?,?,?,?,?)')
-    .run(assignment, z.number().parse(link.id), JSON.stringify(paths), reason, Number(approved));
+  const row = db.prepare('SELECT package_json FROM assignments WHERE id=?').get(assignment);
+  const pkg = row?.package_json ? parseJson(row.package_json, packageJson) : undefined;
+  if (!pkg) throw new Error(`Unassigned scope request: ${id}`);
+  let findingId: number | undefined;
+  for (const fid of pkg.findings) {
+    const f = db.prepare('SELECT id FROM findings WHERE id=? AND alias=?').get(fid, id);
+    if (f) {
+      findingId = Number(f.id);
+      break;
+    }
+  }
+  if (findingId === undefined) throw new Error(`Unassigned scope request: ${id}`);
+  pkg.scopes.push({ finding: findingId, paths, reason, approved });
+  db.prepare('UPDATE assignments SET package_json=? WHERE id=?').run(JSON.stringify(pkg), assignment);
 }
 
 export function expanded(db: DatabaseSync, key: number, finding: Issue): Issue {
-  const paths = db.prepare('SELECT paths FROM repair_scopes WHERE finding=? AND approved=1').all(key)
-    .flatMap(row => strings.parse(parsed(row.paths)));
-  return { ...finding, paths: [...new Set([...finding.paths, ...paths])] };
+  const extra: string[] = [];
+  for (const row of db.prepare('SELECT package_json FROM assignments WHERE package_json IS NOT NULL').all()) {
+    const pkg = parseJson(row.package_json, packageJson);
+    for (const s of pkg.scopes) {
+      if (s.finding === key && s.approved) extra.push(...s.paths);
+    }
+  }
+  return { ...finding, paths: [...new Set([...finding.paths, ...extra])] };
 }
 
 export interface Package { paths: string[]; findings: Issue[] }
 export interface Contribution { assignment: number; revision: Revision }
+
 export function manifest(db: DatabaseSync, job: Job, base: Revision, groups: Package[]) {
-  groups.forEach((group, ordinal) => db.prepare('INSERT INTO repair_manifest(attempt,ordinal,base,definition) VALUES(?,?,?,?)')
-    .run(job.attempt, ordinal, base.commit, JSON.stringify(group)));
+  const repair = readRepair(db, job.attempt);
+  groups.forEach((group, ordinal) => {
+    repair.manifest.push({ ordinal, base, definition: JSON.stringify(group), assignment: null });
+  });
+  writeRepair(db, job.attempt, repair);
 }
 
 export function recovered(db: DatabaseSync, job: Job, ordinal: number): Contribution | undefined {
-  const row = db.prepare(`SELECT p.assignment,o.oid AS "commit",o.tree FROM repair_manifest m
-    JOIN repair_manifest old ON old.base=m.base AND old.definition=m.definition AND old.attempt<m.attempt
-    JOIN attempts a ON a.id=old.attempt AND a.work=?
-    JOIN assignments s ON s.attempt=a.id AND s.role='resolver' AND json_extract(s.input,'$.scope')=json_extract(m.definition,'$.paths')
-      AND json_extract(s.input,'$.findings')=json_extract(m.definition,'$.findings')
-    JOIN repair_packages p ON p.assignment=s.id AND p.base=m.base AND p.outcome='edited'
-    JOIN objects o ON o.oid=p.authored
-    WHERE m.attempt=? AND m.ordinal=? AND a.outcome IN ('interrupted','error','failed','no-edit')
-      AND NOT EXISTS(SELECT 1 FROM repair_exclusions e WHERE e.assignment=p.assignment)
-    ORDER BY old.attempt DESC LIMIT 1`).get(job.work, job.attempt, ordinal);
-  if (row) return { assignment: z.number().parse(row.assignment), revision: rev.parse(row) };
+  const current = readRepair(db, job.attempt).manifest.find(m => m.ordinal === ordinal);
+  if (!current) return;
+  const excluded = new Set<number>();
+  for (const row of db.prepare('SELECT repair_json FROM attempts WHERE work=?').all(job.work)) {
+    for (const id of parseJson(row.repair_json, attemptRepairJson).rebuild?.exclusions ?? []) excluded.add(id);
+  }
+  const targetDef = JSON.parse(current.definition) as Package;
+  const rows = db.prepare(`SELECT id,repair_json FROM attempts WHERE work=? AND id<?
+    AND outcome IN ('interrupted','error','failed','no-edit') ORDER BY id DESC`).all(job.work, job.attempt);
+  for (const row of rows) {
+    const oldManifest = parseJson(row.repair_json, attemptRepairJson).manifest;
+    const match = oldManifest.find(m => m.base.commit === current.base.commit && m.definition === current.definition);
+    if (!match) continue;
+    const assigns = db.prepare("SELECT id,input,package_json FROM assignments WHERE attempt=? AND role='resolver' AND package_json IS NOT NULL")
+      .all(Number(row.id));
+    for (const a of assigns) {
+      const assignId = Number(a.id);
+      if (excluded.has(assignId)) continue;
+      const pkg = parseJson(a.package_json, packageJson);
+      if (pkg.base.commit !== current.base.commit || pkg.outcome !== 'edited' || !pkg.authored) continue;
+      const input = JSON.parse(String(a.input)) as { scope?: string[]; findings?: Issue[] };
+      if (JSON.stringify(input.scope) === JSON.stringify(targetDef.paths)
+        && JSON.stringify(input.findings) === JSON.stringify(targetDef.findings)) {
+        return { assignment: assignId, revision: pkg.authored };
+      }
+    }
+  }
 }
 
 export function attach(db: DatabaseSync, job: Job, prior?: number, edits: Contribution[] = []) {
-  if (prior) db.prepare(`INSERT INTO repair_inputs SELECT ?,i.assignment FROM repair_inputs i JOIN attempts a ON a.id=i.attempt
-    WHERE i.attempt=? AND a.work=? AND NOT EXISTS(SELECT 1 FROM repair_exclusions e
-      WHERE e.attempt=i.attempt AND e.assignment=i.assignment)`).run(job.attempt, prior, job.work);
+  const repair = readRepair(db, job.attempt);
+  if (prior !== undefined) {
+    const priorRow = db.prepare('SELECT repair_json FROM attempts WHERE id=? AND work=?').get(prior, job.work);
+    if (priorRow) {
+      const priorRepair = parseJson(priorRow.repair_json, attemptRepairJson);
+      const excluded = new Set(priorRepair.rebuild?.exclusions ?? []);
+      for (const id of priorRepair.inputs) {
+        if (!excluded.has(id) && !repair.inputs.includes(id)) repair.inputs.push(id);
+      }
+    }
+  }
   edits.forEach(({ assignment }, ordinal) => {
-    db.prepare('UPDATE repair_manifest SET assignment=? WHERE attempt=? AND ordinal=?').run(assignment, job.attempt, ordinal);
-    db.prepare('INSERT INTO repair_inputs VALUES(?,?)').run(job.attempt, assignment);
+    const entry = repair.manifest.find(m => m.ordinal === ordinal);
+    if (entry) entry.assignment = assignment;
+    if (!repair.inputs.includes(assignment)) repair.inputs.push(assignment);
   });
+  writeRepair(db, job.attempt, repair);
 }
 
 export function resumeBatch(db: DatabaseSync, prior: number) {
-  const rows = db.prepare(`WITH RECURSIVE history(id) AS (
-    SELECT ? UNION ALL SELECT c.prior FROM history h JOIN candidates c ON c.attempt=h.id WHERE c.prior IS NOT NULL
-  ) SELECT m.assignment,b.oid AS "commit",b.tree,o.oid authored,o.tree edited FROM history h
-    JOIN repair_manifest m ON m.attempt=h.id JOIN repair_packages p ON p.assignment=m.assignment
-    JOIN objects b ON b.oid=m.base JOIN objects o ON o.oid=p.authored ORDER BY m.ordinal`).all(prior);
-  if (!rows.length) return;
+  const chain: number[] = [];
+  let cursor: number | null = prior;
+  while (cursor !== null) {
+    const id: number = cursor;
+    chain.push(id);
+    const row = db.prepare('SELECT prior_attempt FROM attempts WHERE id=?').get(id);
+    cursor = row?.prior_attempt !== null && row?.prior_attempt !== undefined ? Number(row.prior_attempt) : null;
+  }
+  const items: { ordinal: number; base: Revision; assignment: number; authored: Revision }[] = [];
+  for (const attemptId of chain) {
+    const repair = readRepair(db, attemptId);
+    for (const entry of repair.manifest) {
+      if (entry.assignment === null || entry.assignment === undefined) continue;
+      const assignRow = db.prepare('SELECT package_json FROM assignments WHERE id=?').get(entry.assignment);
+      const pkg = assignRow?.package_json ? parseJson(assignRow.package_json, packageJson) : undefined;
+      if (pkg?.authored) items.push({ ordinal: entry.ordinal, base: entry.base, assignment: entry.assignment, authored: pkg.authored });
+    }
+  }
+  if (!items.length) return;
+  items.sort((a, b) => a.ordinal - b.ordinal);
   return {
-    before: rev.parse(rows[0]),
-    edits: rows.map(row => ({
-      assignment: z.number().parse(row.assignment), revision: rev.parse({ commit: row.authored, tree: row.edited }),
-    })),
+    before: items[0].base,
+    edits: items.map(item => ({ assignment: item.assignment, revision: item.authored })),
   };
 }
 
 export function contributions(db: DatabaseSync, attempt: number) {
-  return db.prepare(sql.REPAIR_CONTRIBUTIONS).all(attempt).map(row => ({
-    assignment: z.number().parse(row.assignment), base: rev.parse(row), key: z.number().parse(row.finding),
-    edited: rev.parse({ commit: row.authored, tree: row.edited }),
-  }));
+  const repair = readRepair(db, attempt);
+  const rows: { assignment: number; base: Revision; key: number; edited: Revision }[] = [];
+  for (const assignId of repair.inputs) {
+    const assignRow = db.prepare('SELECT package_json FROM assignments WHERE id=?').get(assignId);
+    const pkg = assignRow?.package_json ? parseJson(assignRow.package_json, packageJson) : undefined;
+    if (!pkg || pkg.outcome !== 'edited' || !pkg.authored) continue;
+    for (const fid of pkg.findings) {
+      if (pkg.recurrences.includes(fid)) continue;
+      rows.push({ assignment: assignId, base: pkg.base, key: fid, edited: pkg.authored });
+    }
+  }
+  return rows.sort((a, b) => a.assignment - b.assignment || a.key - b.key);
 }
 
 export function reopenAssertions(db: DatabaseSync, attempt: number, failures: Gate[]) {
-  const tests = failures.flatMap(({ attribution }) => attribution?.kind === 'attributed' ? attribution.tests : []);
-  return db.prepare(sql.REOPEN_ASSERTIONS).run(JSON.stringify(tests), attempt).changes > 0;
+  const key = (t: { path: string; name: string }) => `${t.path}\0${t.name}`;
+  const failedTests = new Set(failures.flatMap(({ attribution }) =>
+    attribution?.kind === 'attributed' ? attribution.tests.map(key) : []));
+  if (!failedTests.size) return false;
+  const repair = readRepair(db, attempt);
+  let reopened = false;
+  for (const assignId of repair.inputs) {
+    const assignRow = db.prepare('SELECT package_json FROM assignments WHERE id=?').get(assignId);
+    const pkg = assignRow?.package_json ? parseJson(assignRow.package_json, packageJson) : undefined;
+    if (!pkg) continue;
+    let changed = false;
+    for (const fid of pkg.findings) {
+      if (pkg.recurrences.includes(fid)) continue;
+      const fRow = db.prepare('SELECT test FROM findings WHERE id=? AND test IS NOT NULL').get(fid);
+      if (!fRow?.test) continue;
+      const normalized = key(testIdentity.parse(parsed(fRow.test)));
+      if (failedTests.has(normalized)) {
+        pkg.recurrences.push(fid);
+        changed = true;
+        reopened = true;
+      }
+    }
+    if (changed) db.prepare('UPDATE assignments SET package_json=? WHERE id=?').run(JSON.stringify(pkg), assignId);
+  }
+  return reopened;
 }
 
 export function startProbe(db: DatabaseSync, attempt: number, kind: string, subject: Revision, profile: string) {
-  return Number(db.prepare(`INSERT INTO repair_probes(attempt,kind,subject,profile,started) VALUES(?,?,?,?,?)`)
-    .run(attempt, kind, subject.commit, profile, Date.now()).lastInsertRowid);
+  const repair = readRepair(db, attempt);
+  const id = repair.probes.reduce((max, p) => Math.max(max, p.id), 0) + 1;
+  repair.probes.push({ id, kind, subject, profile, started: Date.now() });
+  writeRepair(db, attempt, repair);
+  return attempt * 100_000 + id;
 }
 
 export function endProbe(db: DatabaseSync, id: number, gates: Gate[]) {
-  db.prepare('UPDATE repair_probes SET ended=?,gates=? WHERE id=?').run(Date.now(), JSON.stringify(gates), id);
+  const attempt = Math.floor(id / 100_000);
+  const localId = id % 100_000;
+  const repair = readRepair(db, attempt);
+  const probe = repair.probes.find(p => p.id === localId);
+  if (!probe) return;
+  probe.ended = Date.now();
+  probe.gates = gates.map(g => ({
+    name: g.name, passed: g.passed, diagnostics: g.diagnostics, durationMs: g.durationMs,
+    ...(g.findings ? { findings: g.findings } : {}),
+    ...(g.waiver !== undefined ? { waiver: g.waiver } : {}),
+    ...(g.exitCode !== undefined ? { exitCode: g.exitCode } : {}),
+  }));
+  writeRepair(db, attempt, repair);
 }
 
 export function rebuild(db: DatabaseSync, attempt: number, subject: Revision, excluded: number[]) {
-  db.prepare('INSERT INTO repair_rebuilds VALUES(?,?)').run(attempt, subject.commit);
-  for (const id of excluded) db.prepare('INSERT INTO repair_exclusions VALUES(?,?)').run(attempt, id);
+  const repair = readRepair(db, attempt);
+  repair.rebuild = { subject, exclusions: [...excluded] };
+  writeRepair(db, attempt, repair);
 }
 
 export interface Cause { assignment: number; key: number; path: string; before: string | null; after: string | null }
 export function retain(db: DatabaseSync, job: Job, causes: Cause[], checks: Gate[]) {
   if (!active(db, job)) throw new Error('Cannot retain a closed repair');
-  db.prepare('INSERT INTO repair_retentions VALUES(?,?,?)').run(job.attempt, Date.now(), JSON.stringify(checks));
-  for (const c of causes) db.prepare('INSERT INTO repair_causes VALUES(?,?,?,?,?,?)')
-    .run(job.attempt, c.key, c.assignment, c.path, c.before, c.after);
+  const repair = readRepair(db, job.attempt);
+  repair.retention = {
+    retained: Date.now(),
+    checks: checks.map(g => ({
+      name: g.name, passed: g.passed, diagnostics: g.diagnostics, durationMs: g.durationMs,
+      ...(g.findings ? { findings: g.findings } : {}),
+      ...(g.waiver !== undefined ? { waiver: g.waiver } : {}),
+      ...(g.exitCode !== undefined ? { exitCode: g.exitCode } : {}),
+      ...('binding' in g && g.binding !== undefined ? { binding: z.string().parse(g.binding) } : {}),
+    })),
+    causes: [...causes],
+  };
+  writeRepair(db, job.attempt, repair);
 }
 
-const checks = z.array(z.looseObject({
-  name: z.string(), diagnostics: z.string(), durationMs: z.number(), passed: z.literal(true),
-})).min(1);
-
 export function reuse(db: DatabaseSync, job: Job, kinds: readonly string[]) {
-  const prior = db.prepare(`SELECT r.checks,c.prior FROM candidates c JOIN repair_retentions r ON r.attempt=c.prior
-    JOIN attempts a ON a.id=c.prior WHERE c.attempt=? AND a.work=? AND a.outcome IN ('interrupted','error')`)
-    .get(job.attempt, job.work);
-  if (!prior) return;
-  db.prepare(`INSERT INTO repair_proof_inputs SELECT ?,v.id FROM applicable_verifications v
-    WHERE v.consumer=? AND v.kind NOT IN ('cold','audit') AND v.ended IS NOT NULL AND v.audit IS NULL
-      AND EXISTS(SELECT 1 FROM gates WHERE verification=v.id)
-      AND NOT EXISTS(SELECT 1 FROM gates WHERE verification=v.id AND passed<>1)`).run(job.attempt, prior.prior);
-  const proofs = db.prepare('SELECT kind FROM applicable_verifications WHERE consumer=?').all(job.attempt);
-  if (!kinds.every(kind => proofs.some(p => p.kind === kind))) {
-    db.prepare('DELETE FROM repair_proof_inputs WHERE attempt=?').run(job.attempt);
-    return;
+  const current = db.prepare('SELECT prior_attempt,candidate_oid,candidate_tree,wired_oid,wired_tree,repair_json FROM attempts WHERE id=?')
+    .get(job.attempt);
+  if (!current?.prior_attempt) return;
+  const priorId = Number(current.prior_attempt);
+  const priorRow = db.prepare(`SELECT work,candidate_oid,wired_oid,outcome,repair_json FROM attempts
+    WHERE id=? AND work=? AND outcome IN ('interrupted','error')`).get(priorId, job.work);
+  if (!priorRow) return;
+  const priorRepair = parseJson(priorRow.repair_json, attemptRepairJson);
+  if (!priorRepair.retention || priorRow.candidate_oid !== current.candidate_oid || priorRow.wired_oid !== current.wired_oid) return;
+  const workProfile = String(db.prepare('SELECT profile FROM work_items WHERE id=?').get(job.work)?.profile ?? '');
+  const candidateVerIds = new Set<number>(priorRepair.proofInputs);
+  for (const v of db.prepare('SELECT id FROM verifications WHERE attempt=?').all(priorId)) candidateVerIds.add(Number(v.id));
+  const reusable: { id: number; kind: string }[] = [];
+  for (const vid of candidateVerIds) {
+    const v = db.prepare('SELECT id,kind,subject,actual,profile,ended,audit,gates_json FROM verifications WHERE id=?').get(vid);
+    if (!v || v.kind === 'cold' || v.kind === 'audit' || v.audit !== null || v.ended === null) continue;
+    if (v.profile !== workProfile || v.subject !== current.candidate_tree || v.actual !== current.wired_tree) continue;
+    const gates = parseJson(v.gates_json, z.array(recordedGateJson));
+    if (!gates.length || gates.some(g => !g.passed)) continue;
+    reusable.push({ id: Number(v.id), kind: String(v.kind) });
   }
-  return checks.parse(parsed(prior.checks));
+  if (!kinds.every(kind => reusable.some(p => p.kind === kind))) return;
+  const repair = parseJson(current.repair_json, attemptRepairJson);
+  repair.proofInputs = [...new Set([...repair.proofInputs, ...reusable.map(p => p.id)])];
+  writeRepair(db, job.attempt, repair);
+  return priorRepair.retention.checks;
 }
 
 export function recordCoverage(db: DatabaseSync, verification: number, files: Map<string, string | null>) {
-  for (const [path, entry] of files) db.prepare('INSERT INTO audit_files VALUES(?,?,?)').run(verification, path, entry);
-}
-
-export function assertRepairs(db: DatabaseSync, attempt: number, verification: number) {
-  const row = db.prepare(`SELECT s.result,s.input FROM verifications v JOIN assignments s ON s.id=v.audit
-    JOIN candidates c ON c.attempt=v.attempt JOIN objects o ON o.oid=c.oid
-    WHERE v.id=? AND v.attempt=? AND v.subject=o.tree AND s.target=o.tree AND s.attempt=v.attempt AND s.role='auditor'
-      AND json_extract(s.input,'$.job')='confirmation'`).get(verification, attempt);
-  if (!row) throw new Error('Missing independent confirmation');
-  const verdict = result.parse(parsed(row.result));
-  const assignment = z.object({ scope: strings, findings: z.array(issue) }).parse(parsed(row.input));
-  const checked = new Set(verdict.checkedFiles);
-  const measured = db.prepare('SELECT path FROM audit_files WHERE verification=?').all(verification);
-  if (verdict.status !== 'pass' || verdict.findings.length || checked.size !== verdict.checkedFiles?.length ||
-    checked.size !== assignment.scope.length || checked.size !== measured.length ||
-    assignment.scope.some(path => !checked.has(path)) || measured.some(row => !checked.has(String(row.path)))) {
-    throw new Error('Incomplete confirmation coverage');
-  }
-  const causes = db.prepare(sql.REPAIR_CAUSES).all(verification, attempt);
-  const aliases = new Set(causes.map(c => String(c.alias)));
-  if (aliases.size !== verdict.confirmed?.length || aliases.size !== assignment.findings.length) throw new Error('Incorrect confirmation set');
-  for (const id of aliases) {
-    if (!assignment.findings.some(f => f.id === id) || !verdict.confirmed.includes(id) || !verdict.citations?.some(c => c.id === id &&
-      verdict.checkedFiles?.includes(c.path) && causes.some(p => p.alias === id && p.path === c.path))) {
-      throw new Error(`Missing causal confirmation for ${id}`);
-    }
-  }
+  const row = db.prepare('SELECT audit_json FROM verifications WHERE id=?').get(verification);
+  const meta = row?.audit_json ? parseJson(row.audit_json, auditMetaJson) : {};
+  meta.files = [...files.entries()];
+  db.prepare('UPDATE verifications SET audit_json=? WHERE id=?').run(JSON.stringify(meta), verification);
 }
 
 export function limitReason(db: DatabaseSync, name: string, generation: number, session: string | undefined,
   limit: number, maxAudits: number | undefined, initial?: readonly Issue[]) {
-  const rows = db.prepare(`SELECT t.id,EXISTS(SELECT 1 FROM verifications v WHERE v.attempt=t.id AND v.kind='audit') audited,
-    count(f.id) FILTER(WHERE coalesce(f.severity,'major') IN ('critical','major')) blockers,
-    count(f.id) FILTER(WHERE f.severity='critical') critical
-    FROM attempts t JOIN work w ON w.id=t.work LEFT JOIN findings f ON f.attempt=t.id AND NOT EXISTS(
-      SELECT 1 FROM repair_seeds s,json_each(s.definition) j WHERE s.attempt=t.id AND json_extract(j.value,'$.id')=f.code)
+  const attempts = db.prepare(`SELECT t.id,w.seed_json,w.seed_attempt FROM attempts t JOIN work_items w ON w.id=t.work
     WHERE w.name=? AND w.generation=? AND t.outcome IN ('failed','no-edit') AND (? IS NULL OR t.session=?)
-    GROUP BY t.id ORDER BY t.id`).all(name, generation, session ?? null, session ?? null);
-  if (rows.length >= limit) return 'round limit';
+    ORDER BY t.id`).all(name, generation, session ?? null, session ?? null);
+  if (attempts.length >= limit) return 'round limit';
+  const rows = attempts.map(row => {
+    const attemptId = Number(row.id);
+    const audited = !!db.prepare("SELECT 1 FROM verifications WHERE attempt=? AND kind='audit' LIMIT 1").get(attemptId);
+    const seededCodes = new Set<string>();
+    if (row.seed_attempt === attemptId && row.seed_json) {
+      for (const item of z.array(z.object({ id: z.string() })).parse(JSON.parse(String(row.seed_json)))) seededCodes.add(item.id);
+    }
+    const fRows = db.prepare('SELECT code,severity FROM findings WHERE attempt=?').all(attemptId);
+    let blockers = 0;
+    let critical = 0;
+    for (const f of fRows) {
+      if (seededCodes.has(String(f.code))) continue;
+      const sev = f.severity ? String(f.severity) : 'major';
+      if (sev === 'critical' || sev === 'major') blockers++;
+      if (sev === 'critical') critical++;
+    }
+    return { audited, blockers, critical };
+  });
   if (maxAudits && rows.filter(r => r.audited).length >= maxAudits) return 'audit limit';
   if (!initial) return;
   let best = initial.filter(f => f.severity !== 'minor' && f.severity !== 'info').length || Infinity;
-  let critical = initial.filter(f => f.severity === 'critical').length, stalled = 0;
+  let critical = initial.filter(f => f.severity === 'critical').length;
+  let stalled = 0;
   for (const row of rows) {
-    const n = Number(row.blockers), severe = Number(row.critical);
+    const n = row.blockers;
+    const severe = row.critical;
     if (!n && best === Infinity) continue;
     if (n && (n < best || (n === best && severe < critical))) {
       best = n;
@@ -229,9 +349,12 @@ export function limitReason(db: DatabaseSync, name: string, generation: number, 
 }
 
 export function exhausted(db: DatabaseSync, session: string, name: string, generation: number, reason: string) {
-  const remaining = db.prepare(`SELECT f.id,f.code FROM findings f JOIN repairs r ON f.id=r.finding
-    JOIN work w ON r.work=w.id WHERE w.name=? AND w.generation=? AND NOT EXISTS(
-      SELECT 1 FROM confirmations c WHERE c.finding=f.id)`).all(name, generation);
-  db.prepare('INSERT INTO repair_limits(session,name,reason,remaining) VALUES(?,?,?,?)')
-    .run(session, name, reason, JSON.stringify(remaining));
+  const confirmed = confirmedFindings(db);
+  const remaining = db.prepare(`SELECT f.id,f.code FROM findings f JOIN work_items w ON w.id=f.work
+    WHERE w.name=? AND w.generation=? ORDER BY f.id`).all(name, generation)
+    .filter(r => !confirmed.has(Number(r.id)))
+    .map(r => ({ id: Number(r.id), code: String(r.code) }));
+  const payload = limitPayload.parse({ name, reason, remaining });
+  db.prepare(`INSERT INTO operator_log(kind,session,generation,key,status,payload_json,created_at)
+    VALUES('limit',?,?,?,'exhausted',?,?)`).run(session, generation, name, JSON.stringify(payload), Date.now());
 }

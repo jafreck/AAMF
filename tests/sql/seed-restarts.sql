@@ -1,11 +1,15 @@
-INSERT INTO objects VALUES('o','tree');
-INSERT INTO work VALUES('w',1,2,'skeleton','head',NULL,NULL,NULL,'scaffold','[]','profile');
-INSERT INTO attempts SELECT 1,'w',owner,1,2,'accepted',NULL,'o' FROM run;
-INSERT INTO attempts SELECT 2,'w',owner,3,4,'accepted',NULL,'o' FROM run;
-INSERT INTO acceptances VALUES(1,1,'publish','o',2),(2,2,'publish','o',4);
-INSERT INTO boundaries VALUES(1,'skeleton',NULL),(2,'cut:u',1);
-INSERT INTO recovery_intents SELECT 2,1,NULL,owner,1,'profile','installed',NULL FROM run;
-INSERT INTO recovery_intents SELECT 3,1,'task:a',owner,1,'profile','installed',NULL FROM run;
-INSERT INTO invalidations SELECT 2,1,NULL,owner FROM run;
-INSERT INTO invalidations SELECT 3,1,'task:a',owner FROM run;
-INSERT INTO invalidations SELECT 4,2,'adopt:u',owner FROM run;
+INSERT INTO work_items(id,generation,stage,name,stream,policy,scope,profile)
+  VALUES('w',1,2,'skeleton','head','scaffold','[]','profile');
+INSERT INTO attempts(id,work,session,started,ended,outcome,authored_oid,authored_tree)
+  SELECT 1,'w',owner,1,2,'accepted','o','tree' FROM run;
+INSERT INTO attempts(id,work,session,started,ended,outcome,authored_oid,authored_tree)
+  SELECT 2,'w',owner,3,4,'accepted','o','tree' FROM run;
+INSERT INTO decisions(id,attempt,work,disposition,oid,tree,decided,active,request,command,boundary,parent_boundary,streams_json,active_streams_json) VALUES
+  (1,1,'w','publish','o','tree',2,1,'r1','c1','skeleton',NULL,'["head"]','["head"]'),
+  (2,2,'w','publish','o','tree',4,1,'r2','c2','cut:u',1,'["head"]','["head"]');
+INSERT INTO operator_log(kind,session,generation,key,status,payload_json,created_at)
+  SELECT 'invalidation',owner,2,NULL,'installed','{"boundary":1,"boundaryName":"skeleton","selected":null,"kind":"rewind"}',1 FROM run;
+INSERT INTO operator_log(kind,session,generation,key,status,payload_json,created_at)
+  SELECT 'invalidation',owner,3,'task:a','installed','{"boundary":1,"boundaryName":"skeleton","selected":"task:a","kind":"retry"}',2 FROM run;
+INSERT INTO operator_log(kind,session,generation,key,status,payload_json,created_at)
+  SELECT 'invalidation',owner,4,'adopt:u','installed','{"boundary":2,"boundaryName":"cut:u","selected":"adopt:u","kind":"adopt"}',3 FROM run;

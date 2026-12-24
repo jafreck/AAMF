@@ -62,33 +62,54 @@ export function ledger(db: DatabaseSync, engine: Engine, commit: string, tree: s
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   const old = engine === 'baseline';
   const names = (sql: string) => db.prepare(sql).all().map(row => row.name);
-  const delivery = old
-    ? `SELECT 1 FROM safe_points s JOIN exports e USING(commit_oid) JOIN run_meta r ON r.active_commit=s.commit_oid
+  const finalRow = old ? undefined : db.prepare(`SELECT d.id,d.attempt,d.oid,d.tree,d.active_streams_json FROM decisions d
+    JOIN work_items w ON w.id=d.work WHERE d.active=1 AND w.name='final'`).get();
+  if (old) {
+    const delivery = `SELECT 1 FROM safe_points s JOIN exports e USING(commit_oid) JOIN run_meta r ON r.active_commit=s.commit_oid
        WHERE r.status='completed' AND s.name='final' AND s.current_record=1 AND s.active_line=1
-       AND e.confirmed_at IS NOT NULL AND e.ref=? AND e.commit_oid=? AND s.tree_oid=?`
-    : `SELECT 1 FROM current d JOIN exports e ON e.acceptance=d.id AND e.oid=d.oid JOIN tips t ON t.id=d.id
-       WHERE d.name='final' AND t.stream='head' AND e.error IS NULL AND e.ended IS NOT NULL
-       AND EXISTS(SELECT 1 FROM sessions WHERE outcome='completed') AND e.ref=? AND e.oid=? AND d.tree=?`;
-  assert(db.prepare(delivery).get(ref, commit, tree), 'Delivery does not match the completed ledger head');
-  const cold = old
-    ? `SELECT 1 FROM verification_runs WHERE status='passed' AND cold=1 AND tree_oid=? AND verification_tree_oid=tree_oid`
-    : `SELECT 1 FROM verifications v JOIN current d USING(attempt) JOIN gates g ON g.verification=v.id
-       WHERE d.name='final' AND v.subject=? AND v.actual=v.subject AND v.kind='cold' AND v.ended IS NOT NULL
-       AND g.name='cold-test' AND g.passed=1 AND NOT EXISTS(SELECT 1 FROM gates WHERE verification=v.id AND passed<>1)`;
-  assert(db.prepare(cold).get(tree), 'Missing final cold verification');
-  const debt = db.prepare(old
-    ? `SELECT count(*) n,sum(status<>'discharged') unresolved FROM obligations`
-    : `SELECT count(*) n,sum(s.status<>'satisfied') unresolved FROM shard_settlements s JOIN current d USING(attempt)
-       WHERE d.name='final'`).get();
-  assert(debt?.n && debt.unresolved === 0, 'Missing, waived or unresolved obligations');
+       AND e.confirmed_at IS NOT NULL AND e.ref=? AND e.commit_oid=? AND s.tree_oid=?`;
+    assert(db.prepare(delivery).get(ref, commit, tree), 'Delivery does not match the completed ledger head');
+  } else {
+    const delivered = finalRow && finalRow.oid === commit && finalRow.tree === tree &&
+      (JSON.parse(String(finalRow.active_streams_json)) as string[]).includes('head') &&
+      Boolean(db.prepare("SELECT 1 FROM sessions WHERE outcome='completed'").get()) &&
+      db.prepare("SELECT payload_json FROM operator_log WHERE kind='export' AND ended_at IS NOT NULL").all()
+        .some(row => {
+          const p = JSON.parse(String(row.payload_json)) as { acceptance?: number; oid?: string; ref?: string; error?: string | null };
+          return p.acceptance === finalRow.id && p.oid === commit && p.ref === ref && !p.error;
+        });
+    assert(delivered, 'Delivery does not match the completed ledger head');
+  }
+  const coldGates = old ? [] : db.prepare(`SELECT gates_json FROM verifications
+    WHERE attempt=? AND subject=? AND actual=subject AND kind='cold' AND ended IS NOT NULL`)
+    .all(finalRow?.attempt ?? -1, tree)
+    .flatMap(r => JSON.parse(String(r.gates_json)) as { name: string; passed: boolean }[]);
+  if (old) {
+    assert(db.prepare(`SELECT 1 FROM verification_runs WHERE status='passed' AND cold=1 AND tree_oid=? AND verification_tree_oid=tree_oid`)
+      .get(tree), 'Missing final cold verification');
+  } else {
+    assert(coldGates.some(g => g.name === 'cold-test' && g.passed) && coldGates.every(g => g.passed), 'Missing final cold verification');
+  }
+  if (old) {
+    const debt = db.prepare(`SELECT count(*) n,sum(status<>'discharged') unresolved FROM obligations`).get();
+    assert(debt?.n && debt.unresolved === 0, 'Missing, waived or unresolved obligations');
+  } else {
+    const settlements = db.prepare('SELECT state_json FROM convergence_rounds').all()
+      .flatMap(r => (JSON.parse(String(r.state_json)) as { settlements?: { attempt: number; status: string }[] }).settlements ?? [])
+      .filter(s => s.attempt === finalRow?.attempt);
+    assert(settlements.length > 0 && settlements.every(s => s.status === 'satisfied'), 'Missing, waived or unresolved obligations');
+  }
   const assurance = old ? /Assurance level:\s*([\w-]+)/.exec(output)?.[1] :
-    db.prepare(`SELECT 1 FROM gates g JOIN verifications v ON g.verification=v.id JOIN current d USING(attempt)
-      WHERE d.name='final' AND v.kind='cold' AND v.subject=? AND g.name='oracle-verify' AND g.passed=1`).get(tree)
-      ? 'differentially-verified' : 'built-and-audited';
+    coldGates.some(g => g.name === 'oracle-verify' && g.passed) ? 'differentially-verified' : 'built-and-audited';
   const tasks = names(old ? `SELECT task_id name FROM tasks WHERE status='integrated'`
-    : `SELECT substr(name,6) name FROM current WHERE name LIKE 'task:%'`);
-  const units = names(old ? `SELECT unit_id name FROM units WHERE status='certified' AND certificate_id IS NOT NULL`
-    : `SELECT c.unit name FROM certificates c JOIN tips t ON t.id=c.acceptance AND t.stream='unit:'||c.unit`);
+    : `SELECT substr(w.name,6) name FROM decisions d JOIN work_items w ON w.id=d.work WHERE d.active=1 AND w.name LIKE 'task:%'`);
+  const units = old
+    ? names(`SELECT unit_id name FROM units WHERE status='certified' AND certificate_id IS NOT NULL`)
+    : db.prepare('SELECT active_streams_json,lineage_json FROM decisions WHERE active=1').all().flatMap(row => {
+      const streams = JSON.parse(String(row.active_streams_json)) as string[];
+      const certs = (JSON.parse(String(row.lineage_json)) as { certificates?: { unit: string }[] }).certificates ?? [];
+      return certs.filter(c => streams.includes(`unit:${c.unit}`)).map(c => c.unit);
+    });
   const calls = db.prepare(old
     ? `SELECT role,count(*) n,sum(status IS NOT 'ok' OR duration_ms IS NULL OR
        dispatch_json->>'backend' IS NOT 'replay') failed FROM invocations GROUP BY role`

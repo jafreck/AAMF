@@ -234,9 +234,9 @@ it('overlaps independent units, joins a zero-spine diamond with ordered overlapp
   using db = f.read();
   expect(accepted(db, 'publish:later')).toBeUndefined();
   expect(tip(db, 'leaf:seed')).toBeUndefined();
-  expect(db.prepare("SELECT name FROM boundaries WHERE name LIKE 'cut:%' ORDER BY acceptance").all())
+  expect(db.prepare("SELECT boundary name FROM decisions WHERE active=1 AND boundary LIKE 'cut:%' ORDER BY id").all())
     .toEqual([{ name: 'cut:a' }, { name: 'cut:b' }, { name: 'cut:finish' }]);
-  expect(db.prepare('SELECT count(*) n FROM composition_inputs WHERE work=?')
+  expect(db.prepare('SELECT json_array_length(deltas_json) n FROM work_items WHERE id=?')
     .get(accepted(db, 'integrate:a')!.work)?.n).toBe(4);
 });
 
@@ -252,9 +252,9 @@ it('prioritizes the weighted leaf at width one and allows deliverable content wi
   using db = f.read();
   expect(required(db).name).toBe('publish:lib');
   expect(db.prepare("SELECT count(*) n FROM verifications WHERE subject<>actual AND kind='task'").get()?.n).toBe(2);
-  expect(db.prepare('SELECT policy FROM work WHERE name=?').get('task:heavy')?.policy).toBe('defer-audit');
-  expect(db.prepare(`SELECT path FROM audit_files f JOIN verifications v ON v.id=f.verification
-    WHERE v.attempt=? AND path='lib/heavy'`).get(accepted(db, 'integrate:lib')!.attempt)).toEqual({ path: 'lib/heavy' });
+  expect(db.prepare('SELECT policy FROM work_items WHERE name=?').get('task:heavy')?.policy).toBe('defer-audit');
+  expect(db.prepare(`SELECT json_extract(value,'$[0]') path FROM verifications v, json_each(v.audit_json,'$.files')
+    WHERE v.attempt=? AND json_extract(value,'$[0]')='lib/heavy'`).get(accepted(db, 'integrate:lib')!.attempt)).toEqual({ path: 'lib/heavy' });
 });
 
 const request = (unit: string) => result.parse({
@@ -275,7 +275,8 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
   {
     using db = f.read();
     expect(required(db).name).toBe('publish:client');
-    expect(db.prepare('SELECT upstream FROM api_requests JOIN api_reservations ON request=id').all())
+    expect(db.prepare(`SELECT json_extract(value,'$.upstream') upstream FROM unit_state, json_each(api_requests_json)
+      WHERE json_extract(value,'$.reservation') IS NOT NULL`).all())
       .toEqual([{ upstream: 'lib' }]);
   }
   const final = await f.execute('resume', 'unit:consumer');
@@ -289,11 +290,15 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
   using db = f.read();
   expect(required(db, 'unit:lib').id).toBe(final.id);
   expect(required(db, 'unit:client').id).toBe(final.id);
-  expect(db.prepare("SELECT version FROM certificates WHERE unit='client' AND acceptance=?").get(final.id)?.version)
+  expect(db.prepare(`SELECT json_extract(c.value,'$.version') version FROM decisions dec, json_each(dec.lineage_json,'$.certificates') c
+    WHERE dec.id=? AND json_extract(c.value,'$.unit')='client'`).get(final.id)?.version)
     .toBe(accepted(db, 'publish:client')!.id);
-  expect(db.prepare("SELECT certificate FROM certificate_dependencies WHERE acceptance=? AND unit='client'").get(final.id))
+  expect(db.prepare(`SELECT json_extract(d.value,'$.certificate') certificate
+    FROM decisions dec, json_each(dec.lineage_json,'$.certificates') c, json_each(c.value,'$.deps') d
+    WHERE dec.id=? AND json_extract(c.value,'$.unit')='client'`).get(final.id))
     .toEqual({ certificate: final.id });
-  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(1);
+  expect(db.prepare(`SELECT count(*) n FROM unit_state, json_each(api_requests_json)
+    WHERE json_extract(value,'$.reservation') IS NOT NULL`).get()?.n).toBe(1);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });
 
@@ -315,9 +320,9 @@ it('repairs a breaking API in an already published sibling and replays the coord
   expect(f.show(head.commit, 'client/module')).toBe('compatible');
   {
     using db = f.read();
-    expect(db.prepare('SELECT unit FROM unit_versions WHERE acceptance=? ORDER BY unit').all(head.id))
+    expect(db.prepare("SELECT u.value unit FROM decisions d, json_each(d.lineage_json,'$.units') u WHERE d.id=? ORDER BY u.value").all(head.id))
       .toEqual([{ unit: 'client' }, { unit: 'consumer' }, { unit: 'lib' }]);
-    expect(db.prepare('SELECT count(*) n FROM confirmations WHERE acceptance=?').get(head.id)?.n).toBe(1);
+    expect(db.prepare("SELECT json_array_length(lineage_json,'$.confirmations') n FROM decisions WHERE id=?").get(head.id)?.n).toBe(1);
   }
   const authored = [...f.edits];
   const replay = await f.execute({ retry: 'later' }, 'unit:consumer');
@@ -335,7 +340,8 @@ it.each(['unrelated', 'exhausted'])('does not convert a blocked %s API request t
   expect(f.edits).toEqual(['lib/module']);
   using db = f.read();
   expect(accepted(db, 'publish:client')).toBeUndefined();
-  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(0);
+  expect(db.prepare(`SELECT count(*) n FROM unit_state, json_each(api_requests_json)
+    WHERE json_extract(value,'$.reservation') IS NOT NULL`).get()?.n).toBe(0);
 });
 
 it('does not overwrite a newer upstream when resuming a conflicting retained proposal', async () => {
@@ -416,9 +422,10 @@ it.each(['compatible', 'rewritten'])('retries a client task after a coordinated 
   const retried = await f.execute({ retry: 'task:make-client' }, 'unit:consumer');
   expect(f.show(retried.commit, 'client/module')).toBe(content);
   using db = f.read();
-  expect(db.prepare('SELECT unit FROM unit_versions WHERE acceptance=? ORDER BY unit').all(retried.id))
+  expect(db.prepare("SELECT u.value unit FROM decisions d, json_each(d.lineage_json,'$.units') u WHERE d.id=? ORDER BY u.value").all(retried.id))
     .toEqual([{ unit: 'client' }, { unit: 'consumer' }, { unit: 'lib' }]);
-  expect(db.prepare("SELECT version FROM certificates WHERE acceptance=? AND unit='client'").get(retried.id)?.version)
+  expect(db.prepare(`SELECT json_extract(c.value,'$.version') version FROM decisions dec, json_each(dec.lineage_json,'$.certificates') c
+    WHERE dec.id=? AND json_extract(c.value,'$.unit')='client'`).get(retried.id)?.version)
     .toBe(retried.id);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });
@@ -430,7 +437,8 @@ it('rejects a dynamic API request to a transitive ancestor', async () => {
     .rejects.toThrow(/Unauthorized API request from consumer to lib.*direct dependency/);
   using db = f.read();
   expect(accepted(db, 'publish:consumer')).toBeUndefined();
-  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(0);
+  expect(db.prepare(`SELECT count(*) n FROM unit_state, json_each(api_requests_json)
+    WHERE json_extract(value,'$.reservation') IS NOT NULL`).get()?.n).toBe(0);
 });
 
 it('rejects a stop boundary behind the current head while keeping the exact boundary idempotent', async () => {

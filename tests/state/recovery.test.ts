@@ -30,10 +30,10 @@ it('freezes the ordered retained replay at intent creation and activates it only
     { unit: 'a', task: '', acceptance: a.id }, { unit: 'b', task: '', acceptance: b.id },
   ]);
   expect(required(db)).toEqual(b);
-  expect(db.prepare('SELECT * FROM retained').all()).toEqual([]);
+  expect(db.prepare('SELECT unit,retained_id FROM unit_state WHERE retained_id IS NOT NULL').all()).toEqual([]);
   installInvalidation(next);
   expect(required(db)).toEqual(skeleton);
-  expect(db.prepare('SELECT unit,acceptance FROM retained ORDER BY unit').all()).toEqual([
+  expect(db.prepare('SELECT unit,retained_id acceptance FROM unit_state WHERE retained_id IS NOT NULL ORDER BY unit').all()).toEqual([
     { unit: 'a', acceptance: a.id }, { unit: 'b', acceptance: b.id },
   ]);
 });
@@ -48,14 +48,14 @@ it('rolls a rejected intent back to the applied generation and allocates past it
   const rejected = rejectInvalidation(intent, 'Cannot replay retained work');
   expect(rejected.generation).toBe(1);
   expect(runIdentity(db)?.generation).toBe(1);
-  expect(db.prepare('SELECT generation FROM invalidations').all()).toEqual([]);
-  expect(db.prepare('SELECT generation,outcome FROM recovery_intents ORDER BY generation').all())
+  expect(db.prepare("SELECT generation FROM operator_log WHERE kind='invalidation'").all()).toEqual([]);
+  expect(db.prepare("SELECT generation,status outcome FROM operator_log WHERE kind='recovery_intent' ORDER BY generation").all())
     .toEqual([{ generation: 2, outcome: 'rejected' }]);
   expect(previewInvalidation(db, { retry: 'task:c' }).generation).toBe(3);
   const next = installInvalidation(prepareInvalidation(rejected, { retry: 'task:c' }));
   expect(next.generation).toBe(3);
   expect(runIdentity(db)?.generation).toBe(3);
-  expect(db.prepare('SELECT generation FROM invalidations ORDER BY generation').all())
+  expect(db.prepare("SELECT generation FROM operator_log WHERE kind='invalidation' ORDER BY generation").all())
     .toEqual([{ generation: 3 }]);
   expect(recoveryInputs(db, next.generation)).toEqual([
     { unit: 'a', task: '', acceptance: a.id }, { unit: 'b', task: '', acceptance: b.id },

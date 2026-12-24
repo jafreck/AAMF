@@ -55,17 +55,33 @@ function inspect(record: boolean) {
       writeFileSync(join(replay, `${String(row.prompt)}.json`), JSON.stringify({ result, files }));
     }
   }
-  const decisions = db.prepare('SELECT name,tree,disposition FROM current ORDER BY id').all();
+  const decisions = db.prepare(`SELECT w.name,d.tree,d.disposition FROM decisions d JOIN work_items w ON w.id=d.work
+    WHERE d.active=1 ORDER BY d.id`).all();
   assert.equal(decisions.at(-1)?.name, 'final');
-  assert.equal(db.prepare("SELECT oid FROM current WHERE name='final'").get()?.oid, commit);
+  assert.equal(db.prepare(`SELECT d.oid FROM decisions d JOIN work_items w ON w.id=d.work
+    WHERE d.active=1 AND w.name='final'`).get()?.oid, commit);
   assert.equal(snapshot.head.oid, commit);
   assert.deepEqual(snapshot.assurance, [{ name: 'signed', witnessed: true, atHead: true }]);
-  const debt = db.prepare(`SELECT d.name,s.obligation,s.shard,s.kind,s.status,s.waiver
-    FROM shard_settlements s JOIN current d ON d.attempt=s.attempt ORDER BY d.id,s.obligation`).all();
+  const activeByAttempt = new Map(db.prepare(`SELECT d.id,d.attempt,w.name FROM decisions d JOIN work_items w ON w.id=d.work
+    WHERE d.active=1`).all().map(r => [Number(r.attempt), { id: Number(r.id), name: String(r.name) }]));
+  const debt = db.prepare('SELECT state_json FROM convergence_rounds').all()
+    .flatMap(r => {
+      const parsed: { settlements?: { attempt: number; obligation: string; shard: string; kind: string; status: string; waiver: string | null }[] } =
+        JSON.parse(String(r.state_json));
+      return parsed.settlements ?? [];
+    })
+    .filter(s => activeByAttempt.has(s.attempt))
+    .map(s => ({ ...s, name: activeByAttempt.get(s.attempt)!.name, did: activeByAttempt.get(s.attempt)!.id }))
+    .sort((a, b) => a.did - b.did || a.obligation.localeCompare(b.obligation));
   assert(debt.some(row => row.name === 'final' && row.obligation === 'signed'));
   assert(debt.every(row => row.status === 'satisfied'));
-  const proof = db.prepare(`SELECT kind,subject,actual,profile,g.name,g.passed,g.waiver FROM verifications v
-    JOIN gates g ON g.verification=v.id ORDER BY v.id,g.name`).all();
+  const proof = db.prepare('SELECT id,kind,subject,actual,profile,gates_json FROM verifications ORDER BY id').all()
+    .flatMap(v => {
+      const gates: { name: string; passed: boolean; waiver?: string }[] = JSON.parse(String(v.gates_json));
+      return gates.sort((a, b) => a.name.localeCompare(b.name))
+        .map(g => ({ kind: v.kind, subject: v.subject, actual: v.actual, profile: v.profile,
+          name: g.name, passed: g.passed ? 1 : 0, waiver: g.waiver ?? null }));
+    });
   for (const name of ['cold-test', 'oracle-verify', 'oracle-mutation']) {
     assert(proof.some(row => row.name === name && row.passed === 1), `Missing ${name}`);
   }

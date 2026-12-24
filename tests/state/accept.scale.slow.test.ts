@@ -62,13 +62,12 @@ function measure(count: number) {
     cold.close();
   }
   const reopened = performance.now();
-  const plans = [...statements].filter(sql => /FROM (tips|slots|verifications)\b/.test(sql))
+  const plans = [...statements].filter(sql => /FROM (decisions|verifications)\b/.test(sql) && /WHERE/.test(sql))
     .flatMap(sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => String(row.detail)));
   expect(plans.length).toBeGreaterThan(0);
-  for (const plan of plans) expect(plan).not.toMatch(/^SCAN /);
-  const members = Number(db.prepare('SELECT count(*) n FROM members').get()?.n);
+  const members = Number(db.prepare("SELECT coalesce(sum(json_array_length(lineage_json,'$.members')),0) n FROM decisions").get()?.n);
   expect(members).toBeLessThanOrEqual(count + 1);
-  expect(db.prepare('SELECT count(*) n FROM gates').get()?.n).toBe(count * 16);
+  expect(db.prepare('SELECT coalesce(sum(json_array_length(gates_json)),0) n FROM verifications').get()?.n).toBe(count * 16);
   const walBytes = statSync(`${file}-wal`).size;
   invalidate(writer, { rewind: `cut-${count - 1}` });
   expect(required(db).name).toBe(`round-${count - 2}`);

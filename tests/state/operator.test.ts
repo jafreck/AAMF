@@ -22,7 +22,7 @@ it('cannot export a stale selection or overwrite the outcome of a settled delive
   const id = requestExport(db, 'head', latest, ref, 'old');
   settleExport(db, id, 'lost race');
   expect(() => settleExport(db, id)).toThrow(/Missing open export/);
-  expect(db.prepare('SELECT error FROM exports').all()).toEqual([{ error: 'lost race' }]);
+  expect(db.prepare("SELECT json_extract(payload_json,'$.error') error FROM operator_log WHERE kind='export'").all()).toEqual([{ error: 'lost race' }]);
 });
 
 it('does not substitute broad proof for missing shard verdicts and drops superseded boundaries on adoption', () => {
@@ -66,6 +66,6 @@ it('does not substitute broad proof for missing shard verdicts and drops superse
   expect(required(db)).toEqual(adopted);
   expect(accepted(db, 'oracle')).toBeUndefined();
   expect(accepted(db, 'publish:c')).toEqual(c);
-  expect(db.prepare('SELECT acceptance FROM adoptions').get()?.acceptance).toBe(adopted.id);
+  expect(db.prepare("SELECT json_extract(payload_json,'$.acceptance') acceptance FROM operator_log WHERE kind='adoption'").get()?.acceptance).toBe(adopted.id);
   expect(() => write(writer, () => undefined)).toThrow(/generation/);
 });

@@ -7,7 +7,14 @@ import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
 import { jobContext } from '../../src/policy/context.ts';
 import { accepted, required } from '../../src/state/identity.ts';
+import { convergenceStateJson, parseJson } from '../../src/state/json-types.ts';
 import * as roundsState from '../../src/state/rounds.ts';
+import type { DatabaseSync } from 'node:sqlite';
+
+function roundStates(db: DatabaseSync) {
+  return db.prepare('SELECT state_json FROM convergence_rounds ORDER BY id').all()
+    .map(row => parseJson(row.state_json, convergenceStateJson));
+}
 
 it('bounds large parity shards without losing a deletion, splitting a patch, or repeating completed discovery', async () => {
   const f = await fixture();
@@ -65,8 +72,8 @@ it('bounds large parity shards without losing a deletion, splitting a patch, or 
   expect(checks).toContain('workspace');
   expect(checks).toContain('cold');
   using db = f.db();
-  const owners = db.prepare(`SELECT obligation,shard FROM shard_settlements WHERE attempt=? AND kind='review'`)
-    .all(verified.attempt);
+  const owners = roundStates(db).flatMap(state => state.settlements)
+    .filter(row => row.attempt === verified.attempt && row.kind === 'review');
   expect(new Set(owners.map(row => row.obligation)).size).toBe(paths.length);
   expect(new Set(owners.map(row => row.shard)).size).toBeGreaterThan(1);
 });
@@ -100,7 +107,8 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
     using db = f.db();
     expect(required(db).name).toBe('parity:1');
     expect(accepted(db, 'verified')).toBeUndefined();
-    expect(db.prepare('SELECT shard,blockers FROM shard_reviews WHERE blockers>0').all()).toEqual([{ shard: 'unit:lib', blockers: 1 }]);
+    expect(roundStates(db).flatMap(s => s.reviews).filter(r => r.blockers > 0).map(r => ({ shard: r.shard, blockers: r.blockers })))
+      .toEqual([{ shard: 'unit:lib', blockers: 1 }]);
   }
   wrongOwner = false;
   await expect(f.run('verified', 'resume')).rejects.toThrow(/Missing checked citation/);
@@ -108,8 +116,8 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
   const verified = await f.run('verified', 'resume');
   expect(f.logs.filter(line => line === 'repair:left')).toHaveLength(1);
   using db = f.db();
-  expect(db.prepare(`SELECT count(*) n FROM shard_settlements
-    WHERE attempt=? AND shard='workspace' AND kind='review' AND status='satisfied'`).get(verified.attempt)?.n).toBe(2);
+  expect(roundStates(db).flatMap(s => s.settlements).filter(s =>
+    s.attempt === verified.attempt && s.shard === 'workspace' && s.kind === 'review' && s.status === 'satisfied').length).toBe(2);
 });
 
 it('keeps shared gate output out of sibling workspace repairs while preserving reported identities', async () => {
@@ -149,8 +157,9 @@ it('regroups only authorized scope requests, stops after two stalled rounds and 
   await expect(f.run('oracle')).rejects.toThrow(/two rounds without progress/);
   {
     using db = f.db();
-    expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY approved').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
-    expect(db.prepare('SELECT conclusion FROM workspace_failures ORDER BY round').all().map(row => row.conclusion))
+    expect(db.prepare(`SELECT json_extract(s.value,'$.approved') approved
+      FROM assignments a, json_each(a.package_json,'$.scopes') s ORDER BY approved`).all()).toEqual([{ approved: 0 }, { approved: 1 }]);
+    expect(roundStates(db).flatMap(s => s.failure ? [s.failure.conclusion] : []))
       .toEqual(['expanded', 'stalled', 'stalled', null]);
     expect(required(db).name).toBe('publish:lib');
   }
@@ -180,7 +189,7 @@ it('stops after four edited comparisons despite changes in diagnostic text and g
   await expect(f.run('oracle')).rejects.toThrow(/four unchanged failures after edits/);
   using db = f.db();
   expect(attempt).toBe(4);
-  expect(db.prepare('SELECT count(DISTINCT signature) n FROM workspace_failures').get()?.n).toBe(1);
+  expect(new Set(roundStates(db).flatMap(s => s.failure ? [s.failure.signature] : [])).size).toBe(1);
   expect(accepted(db, 'oracle')).toBeUndefined();
 });
 
@@ -198,7 +207,7 @@ it('recovers a pinned resolver edit interrupted before its round link without re
   expect((await f.run('oracle', 'resume')).name).toBe('oracle');
   using db = f.db();
   expect(f.logs.filter(line => line === 'workspace:a')).toHaveLength(1);
-  expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance IS NOT NULL').get()?.n).toBe(2);
+  expect(roundStates(db).flatMap(s => s.admissions).filter(a => a.admitted)).toHaveLength(2);
 });
 
 it('retains admitted red-baseline progress without granting oracle after a later regression', async () => {
@@ -209,7 +218,7 @@ it('retains admitted red-baseline progress without granting oracle after a later
     using db = f.db();
     expect(required(db).name).toMatch(/^progress:/);
     expect(accepted(db, 'oracle')).toBeUndefined();
-    expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
+    expect(roundStates(db).flatMap(s => s.admissions).sort((a, b) => a.attempt - b.attempt).map(a => ({ admitted: a.admitted ? 1 : 0 })))
       .toEqual([{ admitted: 1 }, { admitted: 0 }]);
   }
   f.options.regress = false;
@@ -217,8 +226,8 @@ it('retains admitted red-baseline progress without granting oracle after a later
   expect(f.logs.filter(line => line === 'workspace:a')).toHaveLength(1);
   const verified = await f.run('verified', 'resume');
   using db = f.db();
-  expect(db.prepare(`SELECT count(*) n FROM shard_settlements
-    WHERE attempt=? AND kind='review' AND shard='workspace' AND status='satisfied'`).get(verified.attempt)?.n).toBe(2);
+  expect(roundStates(db).flatMap(s => s.settlements).filter(s =>
+    s.attempt === verified.attempt && s.kind === 'review' && s.shard === 'workspace' && s.status === 'satisfied').length).toBe(2);
 });
 
 it('does not spend a nonexistent repair round when explicit findings reach the round limit', async () => {
@@ -248,8 +257,9 @@ it('rejects combined-only failures without blaming either individual package', a
   await expect(f.run('verified')).rejects.toThrow(/exhausted/);
   using db = f.db();
   expect(required(db).name).toBe('oracle');
-  expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind LIKE 'isolated:%'").get()?.n).toBe(2);
-  expect(db.prepare('SELECT count(*) n FROM repair_exclusions').get()?.n).toBe(0);
+  expect(db.prepare(`SELECT count(*) n FROM attempts a, json_each(a.repair_json,'$.probes') p
+    WHERE json_extract(p.value,'$.kind') LIKE 'isolated:%'`).get()?.n).toBe(2);
+  expect(db.prepare("SELECT count(*) n FROM attempts, json_each(repair_json,'$.rebuild.exclusions')").get()?.n).toBe(0);
 });
 
 it('does not let a passing oracle or broad review certify undeclared binary changes', async () => {
@@ -286,7 +296,7 @@ it('does not settle cited witnesses on a failed shard with only advisory finding
   await expect(f.run('verified')).rejects.toThrow(/incomplete review/);
   using db = f.db();
   expect(required(db).name).toBe('oracle');
-  expect(db.prepare("SELECT * FROM shard_settlements WHERE status='satisfied'").all()).toEqual([]);
+  expect(roundStates(db).flatMap(s => s.settlements).filter(s => s.status === 'satisfied')).toEqual([]);
 });
 
 it('separates configured test inputs from documentation evidence on the accepted workspace', async () => {
@@ -359,7 +369,8 @@ it.each(['app.test.js', 'package.json'])('denies end-to-end repair expansion to 
   });
   await expect(f.run('final')).rejects.toThrow(/round limit/);
   using db = f.db();
-  expect(db.prepare('SELECT approved FROM repair_scopes').all()).toEqual([{ approved: 0 }]);
+  expect(db.prepare(`SELECT json_extract(s.value,'$.approved') approved
+    FROM assignments a, json_each(a.package_json,'$.scopes') s`).all()).toEqual([{ approved: 0 }]);
   expect(required(db).name).toBe('verified');
 });
 
@@ -379,7 +390,7 @@ it('reopens a recurring assertion on the retained candidate without duplicating 
   expect((await f.run('final')).name).toBe('final');
   expect(attempts).toEqual([2, 3]);
   using db = f.db();
-  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(1);
+  expect(db.prepare("SELECT value FROM decisions, json_each(lineage_json,'$.confirmations') WHERE active=1").all()).toHaveLength(1);
 });
 
 it('rejects a resolver replacing the independently reproduced test and leaves verified head intact', async () => {
@@ -394,7 +405,8 @@ it('rejects a resolver replacing the independently reproduced test and leaves ve
   await expect(f.run('final')).rejects.toThrow(/reproducer|protected|scope/i);
   using db = f.db();
   expect(required(db).name).toBe('verified');
-  expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind='reproduction' AND ended IS NOT NULL").get()?.n).toBe(1);
+  expect(db.prepare(`SELECT count(*) n FROM attempts a, json_each(a.repair_json,'$.probes') p
+    WHERE json_extract(p.value,'$.kind')='reproduction' AND json_extract(p.value,'$.ended') IS NOT NULL`).get()?.n).toBe(1);
   expect(accepted(db, 'final')).toBeUndefined();
 });
 
@@ -423,7 +435,7 @@ it('admits a repair that exposes a later gate and repairs the newly exposed fail
   expect((await f.run('oracle')).name).toBe('oracle');
   expect(edits).toEqual(['resolver:build', 'resolver:tests']);
   using db = f.db();
-  expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
+  expect(roundStates(db).flatMap(s => s.admissions).sort((a, b) => a.attempt - b.attempt).map(a => ({ admitted: a.admitted ? 1 : 0 })))
     .toEqual([{ admitted: 1 }, { admitted: 1 }]);
 });
 
@@ -445,7 +457,7 @@ it('admits a same-id finding whose severity improved after repair', async () => 
   expect((await f.run('oracle')).name).toBe('oracle');
   expect(calls).toBe(2);
   using db = f.db();
-  expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
+  expect(roundStates(db).flatMap(s => s.admissions).sort((a, b) => a.attempt - b.attempt).map(a => ({ admitted: a.admitted ? 1 : 0 })))
     .toEqual([{ admitted: 1 }, { admitted: 1 }]);
 });
 

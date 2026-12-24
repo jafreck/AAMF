@@ -1,44 +1,72 @@
 import { z } from 'zod';
 import { result, type Unit } from '../contracts.ts';
 import { accepted, required, revision, type Decision } from './identity.ts';
+import { apiRequestJson, lineageJson, packageJson, parseJson } from './json-types.ts';
 import type { Attempt } from './work.ts';
 import { write, type Statements, type Writer } from './transaction.ts';
-import { API_PROPOSALS } from './sql.generated.ts';
+
+function nextApiId(db: Statements): number {
+  let maxId = 0;
+  for (const row of db.prepare('SELECT api_requests_json FROM unit_state').all()) {
+    for (const item of parseJson(row.api_requests_json, z.array(apiRequestJson))) {
+      if (item.id > maxId) maxId = item.id;
+    }
+  }
+  return maxId + 1;
+}
 
 export function forkUnit(writer: Writer, unit: Unit, plan: string, companions: readonly string[] = []) {
   const { generation } = writer;
   return write(writer, db => {
-    const existing = db.prepare('SELECT plan,base FROM unit_forks WHERE generation=? AND unit=?').get(generation, unit.id);
-    if (existing) {
+    const existing = db.prepare('SELECT plan,fork_base,retained_id,api_requests_json FROM unit_state WHERE generation=? AND unit=?')
+      .get(generation, unit.id);
+    if (existing && existing.fork_base !== null) {
       if (existing.plan !== plan) throw new Error(`Unit plan changed: ${unit.id}`);
-      return revision(db, z.number().parse(existing.base));
+      return revision(db, z.number().parse(existing.fork_base));
     }
-    // An unrelated sibling can publish before or after admission. Only the
-    // scaffold and prerequisite publications determine this unit's input.
     const skeleton = accepted(db, 'skeleton');
     if (!skeleton) throw new Error('A unit fork requires a frozen scaffold');
     const dependencies = new Map([...unit.dependsOn, ...companions].map(key => [key, required(db, `unit:${key}`)]));
     const head = [...dependencies.values()].reduce((latest, next) => next.id > latest.id ? next : latest, skeleton);
-    db.prepare('INSERT INTO unit_forks VALUES(?,?,?,?)').run(generation, unit.id, plan, head.id);
-    for (const [dependency, version] of dependencies) {
-      db.prepare('INSERT INTO fork_dependencies VALUES(?,?,?,?)')
-        .run(generation, unit.id, dependency, version.id);
-    }
-    if (!db.prepare('SELECT 1 FROM retained WHERE generation=? AND unit=?').get(generation, unit.id)) {
+    const depsJson = JSON.stringify([...dependencies.entries()].map(([dependency, version]) => ({ dependency, certificate: version.id })));
+    const apiRequests = existing ? parseJson(existing.api_requests_json, z.array(apiRequestJson)) : [];
+    const hasRetained = existing?.retained_id !== null && existing?.retained_id !== undefined;
+    if (!hasRetained) {
+      let nextId = nextApiId(db);
       for (const upstream of unit.evolves ?? []) {
-        db.prepare(`INSERT INTO api_requests(generation,requester,upstream,reason) VALUES(?,?,?,?)`)
-          .run(generation, unit.id, upstream, `Frozen plan requires ${upstream} API evolution for ${unit.id}`);
+        if (!apiRequests.some(r => r.origin === null && r.upstream === upstream)) {
+          apiRequests.push({
+            id: nextId++,
+            upstream,
+            reason: `Frozen plan requires ${upstream} API evolution for ${unit.id}`,
+            origin: null,
+          });
+        }
       }
+    }
+    if (existing) {
+      db.prepare('UPDATE unit_state SET plan=?,fork_base=?,deps_json=?,api_requests_json=? WHERE generation=? AND unit=?')
+        .run(plan, head.id, depsJson, JSON.stringify(apiRequests), generation, unit.id);
+    } else {
+      db.prepare(`INSERT INTO unit_state(generation,unit,plan,state,fork_base,deps_json,api_requests_json)
+        VALUES(?,?,?,'pending',?,?,?)`)
+        .run(generation, unit.id, plan, head.id, depsJson, JSON.stringify(apiRequests));
     }
     return head;
   });
 }
 
 export function inputAnchor(writer: Writer, unit: Unit, input: Decision) {
-  const row = writer.db.prepare(`SELECT coalesce(d.version,f.base) anchor FROM unit_forks f
-    LEFT JOIN dependencies d ON d.work=? AND d.stream='private:unit:'||f.unit
-    WHERE f.generation=? AND f.unit=?`).get(input.work, writer.generation, unit.id);
-  return revision(writer.db, z.number().parse(row?.anchor));
+  const workRow = writer.db.prepare('SELECT deps_json FROM work_items WHERE id=?').get(input.work);
+  if (workRow) {
+    const deps = parseJson(workRow.deps_json, z.array(z.tuple([z.string(), z.number()])));
+    const stream = `private:unit:${unit.id}`;
+    const dep = deps.find(([key]) => key === stream);
+    if (dep) return revision(writer.db, dep[1]);
+  }
+  const row = writer.db.prepare('SELECT fork_base FROM unit_state WHERE generation=? AND unit=?')
+    .get(writer.generation, unit.id);
+  return revision(writer.db, z.number().parse(row?.fork_base));
 }
 
 export function contribution(writer: Writer, to: Decision) {
@@ -48,24 +76,33 @@ export function contribution(writer: Writer, to: Decision) {
 
 export function retained(writer: Writer, unit: string, task?: string) {
   const { db, generation } = writer;
-  const row = task === undefined
-    ? db.prepare('SELECT acceptance FROM retained WHERE generation=? AND unit=?').get(generation, unit)
-    : db.prepare('SELECT acceptance FROM retained_tasks WHERE generation=? AND unit=? AND task=?').get(generation, unit, task);
-  return row && contribution(writer, revision(db, z.number().parse(row.acceptance)));
+  const row = db.prepare('SELECT retained_id,retained_tasks_json FROM unit_state WHERE generation=? AND unit=?')
+    .get(generation, unit);
+  if (!row) return;
+  if (task === undefined) {
+    if (row.retained_id === null) return;
+    return contribution(writer, revision(db, z.number().parse(row.retained_id)));
+  }
+  const tasks = parseJson(row.retained_tasks_json, z.record(z.string(), z.number()));
+  const acceptance = tasks[task];
+  return acceptance !== undefined ? contribution(writer, revision(db, acceptance)) : undefined;
 }
 
 export function retainedUnit(db: Statements, generation: number, unit: string) {
-  const row = db.prepare('SELECT acceptance FROM retained WHERE generation=? AND unit=?').get(generation, unit);
-  return row && revision(db, z.number().parse(row.acceptance));
+  const row = db.prepare('SELECT retained_id FROM unit_state WHERE generation=? AND unit=?').get(generation, unit);
+  return row && row.retained_id !== null ? revision(db, z.number().parse(row.retained_id)) : undefined;
 }
 
 export function retainedVersions(writer: Writer) {
-  const rows = writer.db.prepare(`SELECT r.unit,v.unit companion FROM retained r JOIN unit_versions v USING(acceptance)
-    WHERE r.generation=? AND v.unit<>r.unit ORDER BY r.unit,v.unit`).all(writer.generation);
   const byUnit = new Map<string, string[]>();
+  const rows = writer.db.prepare('SELECT unit,retained_id FROM unit_state WHERE generation=? AND retained_id IS NOT NULL ORDER BY unit')
+    .all(writer.generation);
   for (const row of rows) {
     const unit = z.string().parse(row.unit);
-    byUnit.set(unit, [...byUnit.get(unit) ?? [], z.string().parse(row.companion)]);
+    const dec = writer.db.prepare('SELECT lineage_json FROM decisions WHERE id=?').get(Number(row.retained_id));
+    if (!dec) continue;
+    const companions = parseJson(dec.lineage_json, lineageJson).changedUnits.filter(u => u !== unit).sort();
+    if (companions.length) byUnit.set(unit, companions);
   }
   return byUnit;
 }
@@ -74,52 +111,90 @@ export class ApiChangeRequested extends Error {}
 
 export function recordRequest(writer: Writer, job: Attempt, request: { unit: string; reason: string }): never {
   write(writer, db => {
-    if (!db.prepare(`UPDATE attempts SET outcome='api-requested',ended=?,feedback=?
-      WHERE id=? AND session=? AND outcome IS NULL AND EXISTS(
-        SELECT 1 FROM api_requests WHERE origin=attempts.id AND upstream=? AND reason=? AND generation=?)`)
-      .run(Date.now(), request.reason, job.attempt, writer.session, request.unit, request.reason, writer.generation).changes) {
-      throw new Error('API request outside an active attempt');
+    let found = false;
+    for (const row of db.prepare('SELECT api_requests_json FROM unit_state WHERE generation=?').all(writer.generation)) {
+      const list = parseJson(row.api_requests_json, z.array(apiRequestJson));
+      if (list.some(r => r.origin === job.attempt && r.upstream === request.unit && r.reason === request.reason)) {
+        found = true;
+        break;
+      }
     }
-    db.prepare(`UPDATE repair_packages SET outcome='api-requested' WHERE outcome IS NULL
-      AND assignment IN (SELECT id FROM assignments WHERE attempt=?)`).run(job.attempt);
+    const updated = found ? db.prepare(`UPDATE attempts SET outcome='api-requested',ended=?,feedback=?
+      WHERE id=? AND session=? AND outcome IS NULL`).run(Date.now(), request.reason, job.attempt, writer.session).changes : 0;
+    if (!updated) throw new Error('API request outside an active attempt');
+    for (const assignRow of db.prepare('SELECT id,package_json FROM assignments WHERE attempt=? AND package_json IS NOT NULL').all(job.attempt)) {
+      const pkg = parseJson(assignRow.package_json, packageJson);
+      if (!pkg.outcome) {
+        pkg.outcome = 'api-requested';
+        db.prepare('UPDATE assignments SET package_json=? WHERE id=?').run(JSON.stringify(pkg), assignRow.id);
+      }
+    }
   });
   throw new ApiChangeRequested(`${job.name} requires ${request.unit}: ${request.reason}`);
 }
 
-const request = z.object({
-  id: z.number(), upstream: z.string(), reason: z.string(), origin: z.string().nullable(),
-  base: z.number().nullable(),
-});
-
 export function requests(writer: Writer, requester: string) {
   const { db, generation } = writer;
-  const rows = db.prepare(API_PROPOSALS).all(generation, requester);
-  return rows.map(row => {
-    const item = request.parse(row);
-    const response = row.result ? result.parse(JSON.parse(z.string().parse(row.result))) : undefined;
-    const proposal = response && { task: item.origin, summary: response.summary, findings: response.findings };
+  const row = db.prepare('SELECT api_requests_json FROM unit_state WHERE generation=? AND unit=?').get(generation, requester);
+  if (!row) return [];
+  const list = parseJson(row.api_requests_json, z.array(apiRequestJson)).sort((a, b) => a.id - b.id);
+  return list.map(item => {
+    let originName: string | null = null;
+    let proposal: { task: string | null; summary: string; findings: ReturnType<typeof result.parse>['findings'] } | undefined;
+    if (item.origin !== null) {
+      const attemptRow = db.prepare('SELECT w.name FROM attempts a JOIN work_items w ON w.id=a.work WHERE a.id=?').get(item.origin);
+      originName = attemptRow ? String(attemptRow.name) : null;
+      const assignRow = db.prepare("SELECT result FROM assignments WHERE attempt=? AND role='implementer' AND result IS NOT NULL ORDER BY id DESC LIMIT 1")
+        .get(item.origin);
+      if (assignRow?.result) {
+        const response = result.parse(JSON.parse(String(assignRow.result)));
+        proposal = { task: originName, summary: response.summary, findings: response.findings };
+      }
+    }
     const name = `api:${requester}:${item.id}`;
-    return { ...item, name, proposal, done: accepted(db, name) };
+    return {
+      id: item.id,
+      upstream: item.upstream,
+      reason: item.reason,
+      origin: originName,
+      base: item.reservation?.base ?? null,
+      name,
+      proposal,
+      done: accepted(db, name),
+    };
   });
 }
 
 export function reserveApi(writer: Writer, item: ReturnType<typeof requests>[number], limit: number) {
   const { generation } = writer;
   return write(writer, db => {
-    if (!db.prepare('SELECT 1 FROM api_requests WHERE id=? AND generation=? AND upstream=?')
-      .get(item.id, generation, item.upstream)) throw new Error(`Stale API request: ${item.name}`);
+    let ownerUnit: string | undefined;
+    let ownerList: z.infer<typeof apiRequestJson>[] | undefined;
+    let targetReq: z.infer<typeof apiRequestJson> | undefined;
+    let usedCount = 0;
+    for (const row of db.prepare('SELECT unit,api_requests_json FROM unit_state WHERE generation=?').all(generation)) {
+      const list = parseJson(row.api_requests_json, z.array(apiRequestJson));
+      for (const req of list) {
+        if (req.upstream === item.upstream && req.reservation) usedCount++;
+        if (req.id === item.id && req.upstream === item.upstream) {
+          ownerUnit = String(row.unit);
+          ownerList = list;
+          targetReq = req;
+        }
+      }
+    }
+    if (!ownerUnit || !ownerList || !targetReq) throw new Error(`Stale API request: ${item.name}`);
     const base = required(db);
     const certificate = required(db, `unit:${item.upstream}`);
-    const reservation = db.prepare('SELECT * FROM api_reservations WHERE request=?').get(item.id);
-    if (reservation) {
-      if (reservation.base !== base.id || reservation.certificate !== certificate.id) {
+    if (targetReq.reservation) {
+      if (targetReq.reservation.base !== base.id || targetReq.reservation.certificate !== certificate.id) {
         throw new Error(`API reservation for ${item.upstream} became stale; rewind before this unit`);
       }
     } else {
-      const used = db.prepare(`SELECT count(*) n FROM api_requests r JOIN api_reservations s ON s.request=r.id
-        WHERE r.generation=? AND r.upstream=?`).get(generation, item.upstream);
-      if (Number(used?.n) >= limit) throw new Error(`API evolution budget exhausted: ${item.upstream} (${limit})`);
-      db.prepare('INSERT INTO api_reservations VALUES(?,?,?)').run(item.id, base.id, certificate.id);
+      if (usedCount >= limit) throw new Error(`API evolution budget exhausted: ${item.upstream} (${limit})`);
+      targetReq.reservation = { base: base.id, certificate: certificate.id };
+      db.prepare('UPDATE unit_state SET api_requests_json=? WHERE generation=? AND unit=?')
+        .run(JSON.stringify(ownerList), generation, ownerUnit);
     }
     return base;
   });

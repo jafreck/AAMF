@@ -31,13 +31,14 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
       finalization: { tests: ['tests'], documentation: ['docs'] },
       units: [{ id: 'unit', mode: 'wide', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
         tasks: [{ id: 'a', sources: ['source'], paths: ['out'], description: 'PRIVATE', obligations: ['rule'] }] }] };
-    db.prepare(`INSERT INTO plans VALUES('current','src',?,1),('obsolete','src',?,3)`)
+    db.prepare(`INSERT INTO plan_revisions(revision,plan_id,kind,source_fingerprint,attempt,acceptance,plan_json,reason,created_at)
+      VALUES(1,'current','plan','src',1,1,?,'init',1),(2,'obsolete','plan','src',3,3,?,'old',2)`)
       .run(JSON.stringify(plan), JSON.stringify(plan));
-    db.exec(`UPDATE work SET plan='current' WHERE id='t';
-      INSERT INTO obligations VALUES('current','rule','PRIVATE'),('obsolete','rule','PRIVATE');
-      INSERT INTO witnesses VALUES(2,'current','rule',1)`);
+    db.exec(`UPDATE work_items SET plan='current' WHERE id='t';
+      UPDATE decisions SET active=0 WHERE id=2;
+      UPDATE decisions SET active=1,lineage_json='{"witnesses":[{"plan":"current","obligation":"rule","verification":1}]}' WHERE id=2`);
   });
-  db.exec('BEGIN IMMEDIATE; UPDATE run SET revision=500; DELETE FROM applicable');
+  db.exec('BEGIN IMMEDIATE; UPDATE run SET revision=500; UPDATE decisions SET active=0');
   const run = inspect(file);
   db.exec('ROLLBACK');
   expect(run.revision).toBe(4);
@@ -49,7 +50,7 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
   expect(run.exports).toMatchObject([{ oid: 'main', ended: null }]);
   expect(run.assurance).toEqual([{ name: 'rule', witnessed: true, atHead: false }]);
   expect(JSON.stringify(run)).not.toContain('PRIVATE');
-  write(writer, db => db.exec('DELETE FROM applicable WHERE acceptance=2'));
+  write(writer, db => db.exec('UPDATE decisions SET active=0 WHERE id=2'));
   const after = inspect(file);
   expect(after.assurance[0].witnessed).toBe(false);
   expect(after.plan?.units[0].tasks[0].acceptance).toBeNull();
@@ -147,11 +148,12 @@ test('attempt detail is bounded private text served only on demand by the live s
   const { file, writer } = fixture(onTestFinished);
   write(writer, db => {
     db.exec(SEED_PRIVATE_DETAIL);
-    db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
-      .run('x'.repeat(40_000));
-    db.exec(`INSERT INTO attempts SELECT 2,'w',owner,3,4,'failed',NULL,NULL FROM run`);
+    db.prepare('UPDATE verifications SET ended=2,gates_json=? WHERE id=1')
+      .run(JSON.stringify([{ name: 'test', passed: false, diagnostics: 'x'.repeat(40_000), durationMs: 5, exitCode: 1 }]));
+    db.exec(`INSERT INTO attempts(id,work,session,started,ended,outcome) SELECT 2,'w',owner,3,4,'failed' FROM run`);
     for (let id = 10; id < 16; id++) {
-      db.prepare(`INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(?,2,?,?,'[]','[]')`).run(id, `noisy-${id}`, 'y'.repeat(40_000));
+      db.prepare(`INSERT INTO findings(id,attempt,work,alias,code,message,paths,obligations) VALUES(?,2,'w',?,?,?,'[]','[]')`)
+        .run(id, `finding-${id}`, `noisy-${id}`, 'y'.repeat(40_000));
     }
   });
   const [detail] = details(file, [1]);
@@ -204,7 +206,9 @@ test('inspection cannot initialize a missing state file', () => {
 test('a live poll relies on the validation done at startup and still rejects a replaced ledger', ({ onTestFinished }) => {
   const { file, db } = fixture(onTestFinished);
   const run = inspect(file);
-  db.exec("PRAGMA foreign_keys=OFF; INSERT INTO effects VALUES(999,'head'); PRAGMA foreign_keys=ON");
+  db.exec(`PRAGMA foreign_keys=OFF;
+    INSERT INTO findings(attempt,work,alias,code,message,paths,obligations) VALUES(999,'x','a','c','m','[]','[]');
+    PRAGMA foreign_keys=ON`);
   expect(changed(file, run)).toBeNull();
   expect(() => inspect(file)).toThrow(/Corrupt/);
   db.exec('PRAGMA user_version=0');

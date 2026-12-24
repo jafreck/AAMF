@@ -82,7 +82,13 @@ it('journals observed refs, CAS failures and immutable sources without retrying 
   await deliver(spec, 'head', ref);
   {
     using db = open(file);
-    expect(db.prepare('SELECT expected,source,acceptance,error IS NOT NULL failed FROM exports ORDER BY id').all()).toEqual([
+    const exports = db.prepare("SELECT payload_json FROM operator_log WHERE kind='export' ORDER BY id").all()
+      .map(r => {
+        const p: { expected: string | null; source: string | null; acceptance: number | null; error?: string | null } =
+          JSON.parse(String(r.payload_json));
+        return { expected: p.expected, source: p.source, acceptance: p.acceptance, failed: p.error ? 1 : 0 };
+      });
+    expect(exports).toEqual([
       { expected: absent, source: 'safe:init', acceptance: init.id, failed: 0 },
       { expected: absent, source: 'head', acceptance: init.id, failed: 1 },
       { expected: init.commit, source: 'head', acceptance: init.id, failed: 0 },
@@ -91,9 +97,9 @@ it('journals observed refs, CAS failures and immutable sources without retrying 
   }
   await migrate(spec, 'resume', 'init', signal, adapters);
   using db = open(file, true);
-  expect(db.prepare('SELECT count(*) n FROM exports WHERE ended IS NULL').get()?.n).toBe(1);
+  expect(db.prepare("SELECT count(*) n FROM operator_log WHERE kind='export' AND ended_at IS NULL").get()?.n).toBe(1);
   expect(execFileSync('git', ['tag'], { cwd: spec.target.outputPath, encoding: 'utf8' })).toBe('');
-}, 30000);
+});
 
 const patch = `--- a/value.js
 +++ b/value.js
@@ -167,7 +173,14 @@ it('rechecks adoption on resume from the pinned intent, leaves the unit version 
     // after Stage 3, not on the skeleton that a retry would install.
     using db = open(file);
     const writer = prepareInvalidation(claim(db, spec), retry);
-    db.prepare('INSERT INTO recovery_inputs VALUES(?,?,?,?)').run(writer.generation, 'app', 'port', adopted.id);
+    const row = db.prepare("SELECT * FROM operator_log WHERE kind='recovery_intent' AND status IS NULL").get()!;
+    const payload = JSON.parse(String(row.payload_json)) as { inputs: { unit: string; task: string; acceptance: number }[] };
+    payload.inputs.push({ unit: 'app', task: 'port', acceptance: adopted.id });
+    db.prepare('DELETE FROM operator_log WHERE id=?').run(row.id);
+    db.prepare(`INSERT INTO operator_log(id,kind,session,generation,key,status,payload_json,created_at,ended_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(row.id, row.kind, row.session, row.generation, row.key, row.status,
+      JSON.stringify(payload), row.created_at, row.ended_at);
+    expect(writer.generation).toBeGreaterThan(2);
   }
   await expect(migrate(spec, 'resume', 'unit:app', signal, adapters)).rejects.toThrow(/from-safe-point skeleton/);
   {
@@ -176,8 +189,9 @@ it('rechecks adoption on resume from the pinned intent, leaves the unit version 
   }
   await migrate(spec, retry, 'unit:app', signal, adapters);
   using db = open(file, true);
-  expect(db.prepare('SELECT target,model,guidance FROM retry_options').get())
+  expect(db.prepare(`SELECT json_extract(retry_json,'$.target') target,json_extract(retry_json,'$.model') model,
+    json_extract(retry_json,'$.guidance') guidance FROM sessions WHERE retry_json IS NOT NULL`).get())
     .toEqual({ target: 'port', model: 'operator-model', guidance: '["use a constant"]' });
   expect(exportSource(db, 'unit:app@v2').id).not.toBe(published.id);
   expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown active boundary/);
-}, 60000);
+});

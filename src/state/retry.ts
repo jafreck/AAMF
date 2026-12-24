@@ -1,13 +1,14 @@
 import { planDag } from '@cadre-dev/framework/flow';
 import { id } from '../contracts.ts';
-import { accepted, frozen } from './identity.ts';
+import { accepted, frozen, revision } from './identity.ts';
+import { lineageJson, parseJson } from './json-types.ts';
 import type { Statements } from './transaction.ts';
 
 function predecessor(db: Statements, acceptance: number): string | undefined {
-  const row = db.prepare(`SELECT b.name name FROM decisions a JOIN decisions b ON b.id=a.base
-    WHERE a.id=?`).get(acceptance);
-  const name = row && String(row.name);
-  return name?.startsWith('publish:') ? name.slice('publish:'.length) : undefined;
+  const baseId = revision(db, acceptance).base;
+  if (baseId === null) return;
+  const name = revision(db, baseId).name;
+  return name.startsWith('publish:') ? name.slice('publish:'.length) : undefined;
 }
 
 export function retrySelection(db: Statements, target: string) {
@@ -29,8 +30,9 @@ export function retrySelection(db: Statements, target: string) {
     changed = false;
     for (const { unit: candidate, acceptance } of published) {
       if (affected.has(candidate)) continue;
-      const versions = db.prepare('SELECT unit FROM unit_versions WHERE acceptance=?').all(acceptance);
-      const companion = versions.some(row => affected.has(String(row.unit)));
+      const decRow = db.prepare('SELECT lineage_json FROM decisions WHERE id=?').get(acceptance);
+      const changedUnits = decRow ? parseJson(decRow.lineage_json, lineageJson).changedUnits : [];
+      const companion = changedUnits.some(u => affected.has(u));
       const base = predecessor(db, acceptance);
       if (!companion && !(base !== undefined && affected.has(base))) continue;
       for (const added of [candidate, ...dag.nodes.get(candidate)!.downstreamIds]) {

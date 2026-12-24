@@ -27,7 +27,8 @@ it('ports a module from proposal through audited finalization without external t
   const decisions = boundaries.map(name => accepted(ledger, name)!);
   expect(decisions.map(item => item.name)).toEqual(boundaries);
   expect(decisions.map(item => item.id)).toEqual(decisions.map(item => item.id).sort((a, b) => a - b));
-  expect(ledger.prepare('SELECT obligation FROM witnesses WHERE acceptance=?').all(final.id))
+  expect(ledger.prepare(`SELECT json_extract(value,'$.obligation') obligation FROM decisions d, json_each(d.lineage_json,'$.witnesses')
+    WHERE d.id=?`).all(final.id))
     .toEqual([{ obligation: 'behavior' }]);
   for (const [path, contents] of output) expect(repository(spec).show(final.commit, path)).toBe(contents);
 });

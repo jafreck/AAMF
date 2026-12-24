@@ -23,7 +23,7 @@ it('enforces repair assignment ownership and refuses to consume an unrecorded fi
   expect(() => packageStart(writer, work.input, resolver.id, init, [gap])).toThrow(/without a recorded finding/);
   expect(() => packageEnd(writer, resolver.id, init)).toThrow(/Invalid repair assignment/);
   expect(() => accept(writer, work.input, publish)).toThrow(/Incomplete repair package/);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toEqual([]);
+  expect(db.prepare('SELECT package_json FROM assignments WHERE package_json IS NOT NULL').all()).toEqual([]);
   fail(writer, work.input, 'not authorized');
   expect(() => resolver.complete({ status: 'pass', summary: 'late result' })).toThrow(/closed/);
 });
@@ -115,5 +115,5 @@ it('scopes prompt finding aliases to their work while retaining distinct databas
   const retry = begin(writer, first);
   const resolver = assignment(writer, retry, 'resolver', init);
   packageStart(writer, retry, resolver.id, init, [left.finding]);
-  expect(db.prepare('SELECT finding FROM package_findings WHERE assignment=?').get(resolver.id)?.finding).toBe(left.key);
+  expect(db.prepare("SELECT json_extract(package_json,'$.findings[0]') finding FROM assignments WHERE id=?").get(resolver.id)?.finding).toBe(left.key);
 });

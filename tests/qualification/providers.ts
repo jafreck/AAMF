@@ -5,6 +5,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import { PROVIDER_RECEIPTS } from '../sql.generated.ts';
 import { binary, initialize, source } from './fixture.ts';
 import { deliver, install } from './install.ts';
 
@@ -48,12 +49,7 @@ function receipts() {
   const file = join(cwd, 'state/run.db');
   if (!existsSync(file)) return [];
   using db = new DatabaseSync(file, { readOnly: true });
-  return db.prepare(`SELECT a.id assignment, a.role, w.stage, w.name, i.id dispatch, i.model, i.prefix, i.prompt,
-    i.input, i.output, i.cacheRead, i.cacheWrite, i.cost, i.ended-i.started elapsedMs,
-    CASE WHEN i.id IS NULL THEN 'not launched' WHEN i.error IS NOT NULL THEN 'failed'
-      WHEN i.ended IS NULL THEN 'unknown' ELSE 'returned' END outcome
-    FROM assignments a JOIN attempts t ON t.id=a.attempt JOIN work w ON w.id=t.work
-    LEFT JOIN invocations i ON i.assignment=a.id ORDER BY a.id,i.started`).all();
+  return db.prepare(PROVIDER_RECEIPTS).all();
 }
 
 // Probe both installations before charging either one. Recheck versions for each trial.

@@ -1,2 +1,1 @@
-SELECT id,attempt,role,target,json_extract(result,'$.status') status
-FROM assignments ORDER BY id;
+SELECT id,attempt,role,target,result,package_json FROM assignments ORDER BY id;

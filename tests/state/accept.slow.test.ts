@@ -68,16 +68,16 @@ it('recovers a fenced but not installed rewind without exposing a partial select
   const rolled = rejectInvalidation(owner, 'missing preparation');
   expect(rolled.generation).toBe(1);
   expect(runIdentity(reopened)?.generation).toBe(1);
-  expect(db.prepare('SELECT generation FROM invalidations').all()).toEqual([]);
+  expect(db.prepare("SELECT generation FROM operator_log WHERE kind='invalidation'").all()).toEqual([]);
   expect(() => rejectInvalidation(rolled, 'overwrite')).toThrow(/Invalid recovery intent/);
   expect(required(reopened)).toEqual(before);
   const resumed = installInvalidation(prepareInvalidation(rolled, { rewind: 'init' }));
   expect(resumed.generation).toBe(next.generation + 1);
   expect(runIdentity(reopened)?.generation).toBe(resumed.generation);
-  expect(db.prepare('SELECT generation FROM invalidations ORDER BY generation').all())
+  expect(db.prepare("SELECT generation FROM operator_log WHERE kind='invalidation' ORDER BY generation").all())
     .toEqual([{ generation: resumed.generation }]);
   expect(required(db)).toEqual(init);
   expect(() => installInvalidation(resumed)).toThrow(/intent/);
-  expect(db.prepare('SELECT outcome FROM recovery_intents ORDER BY generation').all())
+  expect(db.prepare("SELECT status outcome FROM operator_log WHERE kind='recovery_intent' ORDER BY generation").all())
     .toEqual([{ outcome: 'rejected' }, { outcome: 'installed' }]);
 });

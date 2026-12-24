@@ -9,10 +9,30 @@ import { materialize } from '../../src/agents/roles.ts';
 import { result, type Assignment, type Attribution, type CheckedDispatch, type Dispatch, type Gate, type Verify } from '../../src/contracts.ts';
 import { launchStageAgent } from '../../src/migration/invocation.ts';
 import { decide, packages } from '../../src/migration/operations.ts';
-import { assertRepairs } from '../../src/migration/repair-state.ts';
+import { assertRepairs } from '../../src/state/audits.ts';
 import { required } from '../../src/state/identity.ts';
+import { attemptRepairJson, parseJson } from '../../src/state/json-types.ts';
+import { confirmedFindings } from '../../src/state/repair.ts';
 import { claim } from '../../src/state/schema.ts';
 import { begin, fail } from '../../src/state/work.ts';
+import type { DatabaseSync } from 'node:sqlite';
+
+function pendingConfirmations(db: DatabaseSync) {
+  const confirmed = confirmedFindings(db);
+  const rows = db.prepare("SELECT candidate_oid oid, repair_json FROM attempts WHERE json_extract(repair_json,'$.retention') IS NOT NULL").all();
+  const seen = new Set<string>();
+  const out: { oid: string; finding: number }[] = [];
+  for (const row of rows) {
+    const repair = parseJson(row.repair_json, attemptRepairJson);
+    for (const cause of repair.retention?.causes ?? []) {
+      const tag = `${String(row.oid)}:${cause.key}`;
+      if (confirmed.has(cause.key) || seen.has(tag)) continue;
+      seen.add(tag);
+      out.push({ oid: String(row.oid), finding: cause.key });
+    }
+  }
+  return out;
+}
 
 it('keeps resolver and confirmation assignments stable despite unrelated ledger activity', async () => {
   const run = async (unrelated: boolean) => {
@@ -81,7 +101,7 @@ it.each([true, false])('rejects an integrate API request before it can reach the
   const assignment = db.prepare("SELECT input,result FROM assignments WHERE role='implementer'").get();
   expect(JSON.parse(String(assignment?.input))).toMatchObject({ job: 'integrate', scope: ['api.js'] });
   expect(assignment?.result).toBeNull();
-  expect(db.prepare('SELECT * FROM api_requests').all()).toEqual([]);
+  expect(db.prepare('SELECT value FROM unit_state, json_each(api_requests_json)').all()).toEqual([]);
 });
 
 const assertion = { path: 'api.test.js', name: 'fractions' };
@@ -123,7 +143,7 @@ it.each([
   expect(attempts[1].instructions).not.toContain(reason);
   expect(attempts[1].previous?.error?.split(reason)).toHaveLength(2);
   expect(JSON.stringify(attempts)).not.toContain('private gate output');
-  expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
+  expect(db.prepare('SELECT * FROM findings').all()).toEqual([]);
 });
 
 it('resumes a rejected implementation with its failure and only the actual changed files', async () => {
@@ -232,20 +252,21 @@ it('resumes a retained edit at independent confirmation, never repeating the wri
     return dispatch(a, env, accounting);
   };
   await expect(decide({ ...s, dispatch: checked(interrupted) }, change, 1, signal)).rejects.toThrow(/lost session/);
-  const pending = db.prepare('SELECT * FROM pending_confirmations').all();
+  const pending = pendingConfirmations(db);
   expect(pending).toHaveLength(1);
   expect(required(db)).toEqual(change.base);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toEqual([]);
+  expect(db.prepare("SELECT value FROM decisions, json_each(lineage_json,'$.confirmations') WHERE active=1").all()).toEqual([]);
   const writer = claim(db, s.spec);
   const accepted = await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, change, 1, signal);
   expect(accepted.commit).toBe(pending[0].oid);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
-  expect(db.prepare('SELECT count(*) n FROM repair_proof_inputs WHERE attempt=?').get(accepted.attempt)?.n).toBe(1);
-  const receipt = db.prepare('SELECT * FROM confirmations').get()!;
+  expect(db.prepare("SELECT json_array_length(repair_json,'$.proofInputs') n FROM attempts WHERE id=?").get(accepted.attempt)?.n).toBe(1);
+  const receipt = db.prepare(`SELECT json_extract(value,'$.finding') finding,json_extract(value,'$.verification') verification
+    FROM decisions, json_each(lineage_json,'$.confirmations') WHERE active=1`).get()!;
   expect(receipt.finding).toBe(pending[0].finding);
   expect(() => assertRepairs(db, accepted.attempt, Number(receipt.verification))).not.toThrow();
   expect(() => assertRepairs(db, accepted.attempt, 0)).toThrow(/confirmation/);
-  expect(db.prepare('SELECT * FROM pending_confirmations').all()).toEqual([]);
+  expect(pendingConfirmations(db)).toEqual([]);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });
 
@@ -288,7 +309,7 @@ it('rejects a noncausal path and accepts a valid causal citation on retry', asyn
     return answer;
   };
   await expect(decide({ ...s, dispatch: checked(bad) }, change, 1, signal)).rejects.toThrow(/causal citation/);
-  expect(db.prepare('SELECT * FROM pending_confirmations').all()).toHaveLength(2);
+  expect(pendingConfirmations(db)).toHaveLength(2);
   await expect(decide(s, change, 1, signal)).rejects.toThrow(/round limit/);
   const retry: Dispatch = async (a, env, accounting) => {
     expect(a.previous?.error).toBe('Missing causal citation');
@@ -331,7 +352,8 @@ it('records requested scope separately, authorizes only the next assignment with
   };
   await decide({ ...s, dispatch: checked(expand) }, change, 3, signal);
   expect(scopes).toEqual([['a'], ['a'], ['a', 'b']]);
-  expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY assignment').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
+  expect(db.prepare(`SELECT json_extract(s.value,'$.approved') approved
+    FROM assignments a, json_each(a.package_json,'$.scopes') s ORDER BY a.id`).all()).toEqual([{ approved: 0 }, { approved: 1 }]);
 });
 
 it('keeps semantic no-edit costs across sessions and never dispatches beyond the limit', async () => {
@@ -342,7 +364,8 @@ it('keeps semantic no-edit costs across sessions and never dispatches beyond the
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'no change', outputFiles: [] });
   await expect(decide({ ...s, dispatch: checked(noEdit) }, change, 1, signal)).rejects.toThrow(/No edit/);
   await expect(decide({ ...s, writer: claim(db, s.spec) }, change, 1, signal)).rejects.toThrow(/round limit/);
-  expect(db.prepare('SELECT disposition FROM repair_dispositions').all()).toEqual([{ disposition: 'no-edit' }]);
+  expect(db.prepare("SELECT json_extract(package_json,'$.outcome') disposition FROM assignments WHERE package_json IS NOT NULL").all())
+    .toEqual([{ disposition: 'no-edit' }]);
   expect(required(db)).toEqual(change.base);
 });
 
@@ -359,7 +382,7 @@ it('reuses an edited sibling when another package returns no delta', async () =>
   };
   const final = await decide({ ...s, dispatch: checked(delayed) }, change, 2, signal);
   expect(edits.sort()).toEqual(['a', 'b', 'b']);
-  expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(final.id)?.n).toBe(2);
+  expect(db.prepare("SELECT json_array_length(repair_json,'$.inputs') n FROM attempts WHERE id=?").get(final.attempt)?.n).toBe(2);
 });
 
 it('reopens only the recurring assertion when one resolver handled two findings', async () => {
@@ -379,14 +402,14 @@ it('reopens only the recurring assertion when one resolver handled two findings'
       attribution: passed ? undefined : { kind: 'attributed', tests: [tests[1]] } }];
   };
   await decide({ ...s, dispatch: checked(repair), verify }, change, 2, signal);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
+  expect(db.prepare("SELECT value FROM decisions, json_each(lineage_json,'$.confirmations') WHERE active=1").all()).toHaveLength(2);
 });
 
 it('stops after three non-improving parity rounds even without a new finding envelope', async () => {
   const { s, change, db, signal } = await fixture();
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'unchanged', outputFiles: [] });
   await expect(decide({ ...s, dispatch: checked(noEdit) }, change, 9, signal)).rejects.toThrow(/no improvement/);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(3);
+  expect(db.prepare('SELECT package_json FROM assignments WHERE package_json IS NOT NULL').all()).toHaveLength(3);
 });
 
 it('isolates failing packages on their original base and rechecks the retained subset', async () => {
@@ -408,9 +431,10 @@ it('isolates failing packages on their original base and rechecks the retained s
     change, 2, signal)).rejects.toThrow(/interrupted checks/);
   const final = await decide({ ...s, writer: claim(db, s.spec), dispatch: checked(flaky), verify }, change, 2, signal);
   expect(await s.git.changed(change.base, final)).toEqual(['a', 'b']);
-  expect(db.prepare('SELECT kind FROM repair_probes ORDER BY id').all().map(r => r.kind))
+  expect(db.prepare(`SELECT json_extract(p.value,'$.kind') kind
+    FROM attempts a, json_each(a.repair_json,'$.probes') p ORDER BY json_extract(p.value,'$.id')`).all().map(r => r.kind))
     .toEqual([expect.stringMatching(/^isolated:/), expect.stringMatching(/^isolated:/), 'rebuilt']);
-  expect(db.prepare('SELECT * FROM repair_exclusions').all()).toHaveLength(1);
+  expect(db.prepare("SELECT value FROM attempts, json_each(repair_json,'$.rebuild.exclusions')").all()).toHaveLength(1);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(3);
 });
 
@@ -436,7 +460,7 @@ it('clamps an out-of-scope gate finding to the frozen task scope and repairs loc
     effects: { disposition: 'retain' as const } };
   await decide({ ...s, verify, dispatch: checked(custom) }, task, 3, signal);
   expect(scopes).toEqual([['a']]);
-  expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get(change.name)).toBeDefined();
+  expect(db.prepare('SELECT 1 FROM decisions d JOIN work_items w ON w.id=d.work WHERE d.active=1 AND w.name=?').get(change.name)).toBeDefined();
 });
 
 it('counts a finding that targets a pinned end-to-end reproducer as a refusal instead of throwing', async () => {
@@ -446,9 +470,9 @@ it('counts a finding that targets a pinned end-to-end reproducer as a refusal in
     protectedPaths: ['app.test.js'], convergence: false, findings: [gap('pinned', 'app.test.js')],
     selection: { obligations: [] }, effects: { disposition: 'retain' as const } };
   await expect(decide(s, guarded, 1, signal)).rejects.toThrow(/exhausted \(round limit\): Repair targets a protected end-to-end reproducer/);
-  expect(db.prepare("SELECT outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='final:e2e-tester' ORDER BY a.id").all())
+  expect(db.prepare("SELECT outcome FROM attempts a JOIN work_items w ON w.id=a.work WHERE w.name='final:e2e-tester' ORDER BY a.id").all())
     .toEqual([{ outcome: 'failed' }]);
-  expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get('final:e2e-tester')).toBeUndefined();
+  expect(db.prepare('SELECT 1 FROM decisions d JOIN work_items w ON w.id=d.work WHERE d.active=1 AND w.name=?').get('final:e2e-tester')).toBeUndefined();
 });
 
 it('derives changed files from git when outputFiles is omitted or mismatched within scope', async () => {

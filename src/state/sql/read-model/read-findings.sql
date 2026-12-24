@@ -1,1 +1,1 @@
-SELECT id,attempt,code,paths,obligations FROM findings ORDER BY id;
+SELECT id,attempt,work,alias,code,paths,obligations,severity,category,message FROM findings ORDER BY id;

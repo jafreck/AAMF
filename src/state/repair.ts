@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { issue, result, type Assignment, type RepairFinding, type Revision } from '../contracts.ts';
-import { object } from './identity.ts';
+import { attemptRepairJson, convergenceStateJson, lineageJson, packageJson, parseJson } from './json-types.ts';
 import { write, type Statements, type Writer } from './transaction.ts';
 import { assertOpen, insertCandidate, rejectAttempt, type Attempt } from './work.ts';
 import * as sql from './sql.generated.ts';
@@ -9,11 +9,18 @@ const storedEvidence = z.looseObject({
   origin: issue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
 });
 
+export function confirmedFindings(db: Statements): Set<number> {
+  const confirmed = new Set<number>();
+  for (const row of db.prepare('SELECT lineage_json FROM decisions WHERE active=1').all()) {
+    for (const item of parseJson(row.lineage_json, lineageJson).confirmations) confirmed.add(item.finding);
+  }
+  return confirmed;
+}
+
 export function unresolved(db: Statements, work: string) {
-  const rows = db.prepare(`SELECT f.*,r.alias FROM findings f JOIN repairs r ON r.finding=f.id
-    WHERE r.work=? AND NOT EXISTS(SELECT 1 FROM confirmations c JOIN applicable USING(acceptance)
-      WHERE c.finding=f.id) ORDER BY f.id`).all(work);
-  return rows.map(row => {
+  const confirmed = confirmedFindings(db);
+  const rows = db.prepare('SELECT * FROM findings WHERE work=? ORDER BY id').all(work);
+  return rows.filter(row => !confirmed.has(Number(row.id))).map(row => {
     const { origin, ...observation } = storedEvidence.parse(row.evidence ? JSON.parse(z.string().parse(row.evidence)) : {});
     return {
       key: z.number().parse(row.id),
@@ -29,23 +36,68 @@ export function unresolved(db: Statements, work: string) {
 }
 
 export function retryFeedback(writer: Writer, job: Attempt, role: Assignment['role'], ids: string[], target: Revision) {
-  const row = writer.db.prepare(sql.RETRY_FEEDBACK).get(job.attempt, role, job.work, writer.generation, JSON.stringify(ids));
-  const previousSummary = writer.db.prepare(sql.PREVIOUS_ATTEMPT_SUMMARY).get(job.work, job.attempt, role) as { result?: string } | undefined;
-  const fallbackSummary = previousSummary?.result ? result.parse(JSON.parse(z.string().parse(previousSummary.result))).summary : undefined;
-  if (!row?.feedback) {
+  const { db } = writer;
+  const idSet = new Set(ids);
+  const roundAssignments = new Set<number>();
+  for (const r of db.prepare('SELECT state_json FROM convergence_rounds WHERE generation=?').all(writer.generation)) {
+    for (const p of parseJson(r.state_json, convergenceStateJson).packages) roundAssignments.add(p.assignment);
+  }
+  const rows = db.prepare(sql.RETRY_FEEDBACK).all(job.attempt, role);
+  const findingAliases = new Map<number, string>();
+  for (const f of db.prepare('SELECT id,alias FROM findings').all()) findingAliases.set(Number(f.id), String(f.alias));
+  let matched: {
+    feedback: string;
+    result: string | null;
+    forwarded: boolean;
+    target: string;
+    base?: Revision;
+    edited?: Revision;
+  } | undefined;
+  for (const row of rows) {
+    const assignId = Number(row.id);
+    const matchesScope = row.work === job.work || roundAssignments.has(assignId);
+    if (!matchesScope) continue;
+    const repair = parseJson(row.repair_json, attemptRepairJson);
+    const rejection = repair.rejections.find(r => r.assignment === assignId);
+    const isFailedOutcome = row.outcome !== 'error' && row.outcome !== 'interrupted';
+    if (!rejection && !isFailedOutcome) continue;
+    const pkg = row.package_json ? parseJson(row.package_json, packageJson) : undefined;
+    if (pkg && pkg.findings.length && !pkg.findings.some(fid => {
+      const alias = findingAliases.get(fid);
+      return alias !== undefined && idSet.has(alias);
+    })) continue;
+    const feedback = rejection ? row.feedback : null;
+    if (!feedback) continue;
+    const base = pkg?.base;
+    const authored = !row.candidate_oid
+      ? (pkg?.authored ?? (row.authored_oid && row.authored_tree ? { commit: String(row.authored_oid), tree: String(row.authored_tree) } : undefined))
+      : undefined;
+    matched = {
+      feedback: String(feedback),
+      result: row.result ? String(row.result) : null,
+      forwarded: rejection?.forwarded ?? false,
+      target: String(row.target),
+      base,
+      edited: authored,
+    };
+    break;
+  }
+  const previousSummaryRow = db.prepare(`SELECT a.result FROM assignments a JOIN attempts t ON t.id=a.attempt
+    WHERE t.work=? AND t.id<? AND a.role=? AND a.result IS NOT NULL ORDER BY a.id DESC LIMIT 1`).get(job.work, job.attempt, role);
+  const fallbackSummary = previousSummaryRow?.result ? result.parse(JSON.parse(z.string().parse(previousSummaryRow.result))).summary : undefined;
+  if (!matched) {
     if (!fallbackSummary) return;
     return { base: target, edited: undefined, previous: { summary: fallbackSummary } };
   }
-  const response = row.result ? result.parse(JSON.parse(z.string().parse(row.result))) : undefined;
-  const base = row.base ? { commit: z.string().parse(row.base), tree: z.string().parse(row.target) } : target;
-  const edited = row.edited && base.tree === row.target && base.tree !== row.tree
-    ? { commit: z.string().parse(row.edited), tree: z.string().parse(row.tree) } : undefined;
+  const response = matched.result ? result.parse(JSON.parse(matched.result)) : undefined;
+  const base = matched.base ?? target;
+  const edited = matched.edited && base.tree === matched.target && base.tree !== matched.edited.tree ? matched.edited : undefined;
   const summary = response?.summary ?? fallbackSummary;
-  const error = z.string().parse(row.feedback);
+  const error = matched.feedback;
   return { base, edited, previous: {
     error,
     ...(summary && !error.includes(summary) ? { summary } : {}),
-    findings: !row.forwarded && response?.findings.length ? response.findings : undefined,
+    findings: !matched.forwarded && response?.findings.length ? response.findings : undefined,
     proposal: response?.plan,
   } };
 }
@@ -55,22 +107,28 @@ export function packageStart(writer: Writer, job: Attempt, assignment: number, b
     assertOpen(writer, job);
     if (!db.prepare("SELECT 1 FROM assignments WHERE id=? AND attempt=? AND role='resolver' AND target=?")
       .get(assignment, job.attempt, base.tree)) throw new Error('Invalid repair assignment');
-    object(db, base);
-    db.prepare('INSERT INTO repair_packages(assignment,base) VALUES(?,?)').run(assignment, base.commit);
-    for (const issue of issues) {
-      const linked = db.prepare('INSERT INTO package_findings SELECT ?,finding FROM repairs WHERE work=? AND alias=?')
-        .run(assignment, job.work, issue.id);
-      if (!linked.changes) throw new Error('Repair without a recorded finding');
+    const findingIds: number[] = [];
+    for (const item of issues) {
+      const row = db.prepare('SELECT id FROM findings WHERE work=? AND alias=?').get(job.work, item.id);
+      if (!row) throw new Error('Repair without a recorded finding');
+      findingIds.push(Number(row.id));
     }
+    const pkg = packageJson.parse({ base, findings: findingIds, scopes: [], recurrences: [] });
+    db.prepare('UPDATE assignments SET package_json=? WHERE id=?').run(JSON.stringify(pkg), assignment);
   });
 }
 
 export function packageEnd(writer: Writer, assignment: number, authored: Revision) {
   write(writer, db => {
-    object(db, authored);
-    const change = db.prepare(sql.END_REPAIR_PACKAGE)
-      .run(authored.commit, authored.tree, assignment, writer.session, writer.generation);
-    if (!change.changes) throw new Error('Invalid repair assignment');
+    const row = db.prepare(`SELECT a.package_json FROM assignments a JOIN attempts t ON t.id=a.attempt
+      JOIN work_items w ON w.id=t.work WHERE a.id=? AND t.session=? AND w.generation=? AND a.package_json IS NOT NULL`)
+      .get(assignment, writer.session, writer.generation);
+    if (!row) throw new Error('Invalid repair assignment');
+    const pkg = parseJson(row.package_json, packageJson);
+    if (pkg.outcome) throw new Error('Invalid repair assignment');
+    pkg.authored = authored;
+    pkg.outcome = authored.tree === pkg.base.tree ? 'no-edit' : 'edited';
+    db.prepare('UPDATE assignments SET package_json=? WHERE id=?').run(JSON.stringify(pkg), assignment);
   });
 }
 

@@ -7,9 +7,9 @@ import { assignment, unitFixture } from '../helpers/unit-ledger.ts';
 import { frozen } from '../../src/state/identity.ts';
 import { openRunReader, queryRun, readReportFacts, readRunQueries, runAvailability, runCursor,
   validateCursor } from '../../src/state/read-model.ts';
-import { claim, finish, open, write } from '../../src/state/schema.ts';
+import { claim, finish, open } from '../../src/state/schema.ts';
 import { begin, fail } from '../../src/state/work.ts';
-import { recordSettlements, round } from '../../src/state/rounds.ts';
+import { recordReview, recordSettlements, round } from '../../src/state/rounds.ts';
 
 it('shares committed operational, dashboard and report facts and recorded assurance', () => {
   const { db, writer, publishUnit } = unitFixture();
@@ -106,7 +106,9 @@ it('validates same-version schema drift before unchanged markers without changin
   expect(() => reader.snapshot(queries => queries.marker)).toThrow(/Incompatible/);
   db.exec('DROP INDEX drift');
   expect(reader.changed(marker)).toBeNull();
-  db.exec("PRAGMA foreign_keys=OFF; INSERT INTO effects VALUES(999,'head'); PRAGMA foreign_keys=ON");
+  db.exec(`PRAGMA foreign_keys=OFF;
+    INSERT INTO findings(attempt,work,alias,code,message,paths,obligations) VALUES(999,'x','a','c','m','[]','[]');
+    PRAGMA foreign_keys=ON`);
   expect(reader.availability()).toBe('unreadable');
   expect(reader.changed(marker)).toBeNull();
   expect(() => reader.snapshot(queries => queries.marker)).toThrow(/Corrupt/);
@@ -199,10 +201,8 @@ it('exposes applicable recorded settlements with their plan and source binding',
     base: published, plan, scope: ['.'], dependencies: [] });
   const answer = assignment(writer, job, 'auditor', published);
   const roundId = round(writer, 'verified', published, published, 1, { kind: 'verdict', plan });
-  write(writer, tx => {
-    tx.prepare('INSERT INTO shard_reviews VALUES(?,?,?,?)').run(roundId, 's', answer.id, 0);
-    tx.prepare('INSERT INTO shard_uses VALUES(?,?,?)').run(roundId, 's', answer.id);
-  });
+  answer.complete({ status: 'pass', summary: '' });
+  recordReview(writer, roundId, 's', answer.id, job.attempt, 0);
   recordSettlements(writer, published.attempt, roundId, [{ id: 'same', shard: 's', kind: 'review', status: 'satisfied' }]);
   const queries = queryRun(db);
   const settlement = { attempt: published.attempt, round: roundId, obligation: 'same', shard: 's', kind: 'review',

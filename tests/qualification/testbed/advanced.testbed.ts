@@ -23,9 +23,9 @@ it('covers leaf work, wide integration, and API evolution', async () => {
       ['foundations', 'wide'], ['documents', 'wide'], ['analysis', 'serial'],
     ])
     expect(plan.units.find(unit => unit.id === 'documents')?.spine).toEqual(['src/documents/api.js'])
-    const counts = z.object({ requests: z.number(), reservations: z.number() }).parse(db.prepare(`SELECT
-      (SELECT count(*) FROM api_requests) requests, (SELECT count(*) FROM api_reservations) reservations`).get())
-    expect(counts).toEqual({ requests: 1, reservations: 1 })
+    const requests = db.prepare('SELECT value FROM unit_state, json_each(api_requests_json)').all()
+      .map(r => JSON.parse(String(r.value)) as { reservation?: unknown });
+    expect({ requests: requests.length, reservations: requests.filter(r => r.reservation).length }).toEqual({ requests: 1, reservations: 1 })
     const files = await readFilesAt(world, head, [
       'src/documents/api.js', 'src/documents/accounts.js', 'src/foundations/money.js',
     ])

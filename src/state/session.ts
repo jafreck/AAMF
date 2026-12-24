@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { binding, canonical, digest, pinVerificationTools, planProfile, sessionSettings, verificationProfile, type Spec } from '../spec.ts';
+import { parseJson, recoveryIntentPayload } from './json-types.ts';
 import { atomic, write, type Writer } from './transaction.ts';
 
 function isSpec(config: unknown): config is Spec {
@@ -26,24 +28,31 @@ export function claim(db: DatabaseSync, config: unknown, rewindName?: string): W
     }
     const identity = db.prepare('SELECT * FROM run WHERE config=?').get(key);
     if (!identity) throw new Error('Migration configuration changed');
-    if (identity.planning !== planning && db.prepare('SELECT 1 FROM proposals').get()) {
+    if (identity.planning !== planning && db.prepare("SELECT 1 FROM plan_revisions WHERE kind='proposal'").get()) {
       throw new Error('Migration plan configuration changed');
     }
-    const snapshot = db.prepare(`SELECT i.requirements,i.guidance FROM plan_inputs i
-      JOIN slots s ON s.acceptance=i.acceptance WHERE s.name='plan'`).get();
-    const replanning = rewindName === 'init' || !!db.prepare(`SELECT 1 FROM recovery_intents r
-      JOIN boundaries b ON b.acceptance=r.boundary WHERE r.outcome IS NULL AND b.name='init'`).get();
-    if (snapshot && !replanning) {
-      if (canonical(JSON.parse(String(snapshot.requirements))) !== requirements) {
+    const planDecision = db.prepare(`SELECT d.id FROM decisions d JOIN work_items w ON w.id=d.work
+      WHERE d.active=1 AND w.name='plan' ORDER BY d.id DESC LIMIT 1`).get();
+    const snapshot = planDecision
+      ? db.prepare("SELECT inputs_json FROM plan_revisions WHERE acceptance=? AND kind='proposal'").get(planDecision.id)
+      : undefined;
+    const pendingRow = db.prepare("SELECT payload_json FROM operator_log WHERE kind='recovery_intent' AND status IS NULL").get();
+    const pendingIntent = pendingRow ? parseJson(pendingRow.payload_json, recoveryIntentPayload) : undefined;
+    const pendingBoundaryName = pendingIntent
+      ? db.prepare('SELECT boundary FROM decisions WHERE id=?').get(pendingIntent.boundary)?.boundary
+      : undefined;
+    const replanning = rewindName === 'init' || pendingBoundaryName === 'init';
+    if (snapshot?.inputs_json && !replanning) {
+      const parsed = z.object({ requirements: z.unknown(), guidance: z.unknown() }).parse(JSON.parse(String(snapshot.inputs_json)));
+      if (canonical(parsed.requirements) !== requirements) {
         throw new Error('Migration requirements changed; rewind to init before continuing');
       }
-      if (canonical(JSON.parse(String(snapshot.guidance))) !== guidance) {
+      if (canonical(parsed.guidance) !== guidance) {
         throw new Error('Migration planning guidance changed; rewind to init before continuing');
       }
     }
-    const pending = db.prepare('SELECT profile FROM recovery_intents WHERE outcome IS NULL').get();
     const affected = identity.profile !== profile && db.prepare('SELECT 1 FROM verifications').get();
-    if (pending ? pending.profile !== profile : affected && rewindName !== 'init' && rewindName !== 'plan') {
+    if (pendingIntent ? pendingIntent.profile !== profile : affected && rewindName !== 'init' && rewindName !== 'plan') {
       throw new Error('Verification profile changed; rewind to init or plan before continuing');
     }
     const now = Date.now();
@@ -59,7 +68,7 @@ export function claim(db: DatabaseSync, config: unknown, rewindName?: string): W
 
 export function finish(writer: Writer, outcome: string, error?: string) {
   write(writer, db => {
-    db.prepare(`UPDATE attempts SET outcome=?,ended=?,feedback=? WHERE session=? AND outcome IS NULL`)
+    db.prepare('UPDATE attempts SET outcome=?,ended=?,feedback=? WHERE session=? AND outcome IS NULL')
       .run(outcome === 'cancelled' ? 'interrupted' : 'error', Date.now(), error ?? null, writer.session);
     db.prepare('UPDATE sessions SET ended=?,outcome=?,error=? WHERE id=?')
       .run(Date.now(), outcome, error ?? null, writer.session);

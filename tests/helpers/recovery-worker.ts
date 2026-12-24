@@ -42,25 +42,27 @@ const exec = DatabaseSync.prototype.exec;
 let previous: number | undefined;
 DatabaseSync.prototype.exec = function(sql) {
   if (fault === 'every-decision' && sql === 'BEGIN IMMEDIATE' &&
-      this.prepare("SELECT 1 FROM sqlite_schema WHERE name='acceptances'").get()) {
-    previous = Number(this.prepare('SELECT count(*) n FROM acceptances').get()?.n);
+      this.prepare("SELECT 1 FROM sqlite_schema WHERE name='decisions'").get()) {
+    previous = Number(this.prepare('SELECT count(*) n FROM decisions').get()?.n);
   }
   if (fault === 'orphan-pin' && sql === 'BEGIN IMMEDIATE' &&
-      this.prepare("SELECT 1 FROM sqlite_schema WHERE name='repair_packages'").get() &&
-      this.prepare(`SELECT 1 FROM repair_packages p JOIN assignments a ON a.id=p.assignment
-        WHERE a.result IS NOT NULL AND p.authored IS NULL`).get()) crash('orphan-pin');
-  const writing = sql === 'COMMIT' && this.prepare("SELECT 1 FROM sqlite_schema WHERE name='current'").get();
-  const reached = writing && this.prepare(`SELECT 1 FROM current WHERE name='oracle'`).get();
+      this.prepare("SELECT 1 FROM sqlite_schema WHERE name='assignments'").get() &&
+      this.prepare(`SELECT 1 FROM assignments WHERE package_json IS NOT NULL
+        AND result IS NOT NULL AND json_extract(package_json,'$.authored') IS NULL`).get()) crash('orphan-pin');
+  const writing = sql === 'COMMIT' && this.prepare("SELECT 1 FROM sqlite_schema WHERE name='decisions'").get();
+  const hasActive = (name: string) => this.prepare(`SELECT 1 FROM decisions d JOIN work_items w ON w.id=d.work
+    WHERE d.active=1 AND w.name=?`).get(name);
+  const reached = writing && hasActive('oracle');
   if (reached) crash('before-commit');
   exec.call(this, sql);
   if (fault === 'every-decision' && writing && previous !== undefined &&
-      previous !== this.prepare('SELECT count(*) n FROM acceptances').get()?.n) crash('every-decision');
+      previous !== this.prepare('SELECT count(*) n FROM decisions').get()?.n) crash('every-decision');
   if (reached) crash('after-commit');
-  if (writing && this.prepare(`SELECT 1 FROM current WHERE name='final:doc-writer'`).get()) crash('private');
-  if (writing && this.prepare(`SELECT 1 FROM current WHERE name='task:left'`).get()) crash('leaf');
-  if (writing && this.prepare(`SELECT 1 FROM current WHERE name='task:first'`).get()) crash('serial');
-  if (writing && this.prepare(`SELECT 1 FROM candidates c JOIN attempts a ON a.id=c.attempt JOIN work w ON w.id=a.work
-    WHERE w.stage=4 AND w.policy='progress' AND a.outcome IS NULL`).get()) crash('pinned');
+  if (writing && hasActive('final:doc-writer')) crash('private');
+  if (writing && hasActive('task:left')) crash('leaf');
+  if (writing && hasActive('task:first')) crash('serial');
+  if (writing && this.prepare(`SELECT 1 FROM attempts a JOIN work_items w ON w.id=a.work
+    WHERE a.candidate_oid IS NOT NULL AND w.stage=4 AND w.policy='progress' AND a.outcome IS NULL`).get()) crash('pinned');
 };
 
 const overlap = Promise.withResolvers<void>();

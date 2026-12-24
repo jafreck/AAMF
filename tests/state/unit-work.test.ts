@@ -30,7 +30,8 @@ it('rejects public authority without a live plan, private contribution and compl
   }
   expect(required(db)).toEqual(base);
   expect(tip(db, 'unit:b')).toBeUndefined();
-  expect(db.prepare("SELECT * FROM certificates WHERE unit='b'").all()).toEqual([]);
+  expect(db.prepare(`SELECT value FROM decisions, json_each(lineage_json,'$.certificates')
+    WHERE json_extract(value,'$.unit')='b'`).all()).toEqual([]);
 });
 
 it('issues independent immutable code versions and assessments, rejecting a stale certificate vector', () => {
@@ -43,8 +44,11 @@ it('issues independent immutable code versions and assessments, rejecting a stal
   const c = publishUnit('c', ['unit:a', 'unit:b'], ['a', 'b'], ['a', 'c']);
   expect(() => accept(writer, inFlight, { disposition: 'retain' })).toThrow(Conflict);
   expect(required(db, 'unit:b')).toEqual(c);
-  expect(db.prepare(`SELECT version FROM certificates WHERE unit='b' AND acceptance=?`).get(c.id)?.version).toBe(b.id);
-  expect(db.prepare(`SELECT certificate FROM certificate_dependencies WHERE unit='b' AND acceptance=?`).get(c.id)?.certificate).toBe(c.id);
-  expect(() => db.exec('DELETE FROM certificates')).toThrow(/Immutable/);
+  expect(db.prepare(`SELECT json_extract(c.value,'$.version') version FROM decisions dec, json_each(dec.lineage_json,'$.certificates') c
+    WHERE dec.id=? AND json_extract(c.value,'$.unit')='b'`).get(c.id)?.version).toBe(b.id);
+  expect(db.prepare(`SELECT json_extract(d.value,'$.certificate') certificate
+    FROM decisions dec, json_each(dec.lineage_json,'$.certificates') c, json_each(c.value,'$.deps') d
+    WHERE dec.id=? AND json_extract(c.value,'$.unit')='b'`).get(c.id)?.certificate).toBe(c.id);
+  expect(() => db.exec('DELETE FROM decisions')).toThrow(/Immutable/);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 });

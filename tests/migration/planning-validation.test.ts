@@ -54,10 +54,10 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
   expect(prompts[1]).toContain('wrong.js');
   using db = open(database(spec), true);
   expect(accepted(db, 'plan')).toBeDefined();
-  const attempts = db.prepare(`SELECT count(*) AS n FROM attempts a JOIN work w ON w.id=a.work
+  const attempts = db.prepare(`SELECT count(*) AS n FROM attempts a JOIN work_items w ON w.id=a.work
     WHERE w.name='plan'`).get() as { n: number };
   expect(attempts.n).toBe(2);
-  const feedback = db.prepare(`SELECT feedback FROM attempts a JOIN work w ON w.id=a.work
+  const feedback = db.prepare(`SELECT feedback FROM attempts a JOIN work_items w ON w.id=a.work
     WHERE w.name='plan' ORDER BY a.id`).all() as { feedback: string }[];
   expect(feedback[0].feedback).toContain('wrong.js');
 });
@@ -119,7 +119,7 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   expect(prompts[1]).toContain('aaaaaaaaaaaa');
   using db = open(database(spec), true);
   expect(accepted(db, 'plan')).toBeDefined();
-  const rows = db.prepare(`SELECT feedback FROM attempts a JOIN work w ON w.id=a.work
+  const rows = db.prepare(`SELECT feedback FROM attempts a JOIN work_items w ON w.id=a.work
     WHERE w.name='plan' ORDER BY a.id`).all() as { feedback: string }[];
   expect(rows).toHaveLength(2);
   expect(rows[0].feedback).toContain('aaaaaaaaaaaa');

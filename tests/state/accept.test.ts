@@ -15,11 +15,12 @@ it('records retained tests and their repair obligations atomically', () => {
   const finding = { id: 'fraction', paths: ['src/index.js'], message: 'wrong rounding', obligations: [] };
   const edit = { revision: { commit: 'reproducer', tree: 'test' }, protectedPaths: ['example.test.js'] };
   expect(() => retainReproducer(writer, job, edit, [finding, finding])).toThrow(/UNIQUE/);
-  expect(db.prepare('SELECT * FROM candidates WHERE attempt=?').get(job.attempt)).toBeUndefined();
-  expect(db.prepare('SELECT * FROM protected_paths').get()).toBeUndefined();
+  expect(db.prepare('SELECT candidate_oid FROM attempts WHERE id=? AND candidate_oid IS NOT NULL').get(job.attempt)).toBeUndefined();
+  expect(db.prepare('SELECT 1 FROM work_items, json_each(protected_json)').get()).toBeUndefined();
   retainReproducer(writer, job, edit, [finding]);
   expect(unresolved(db, job.work)).toHaveLength(1);
-  expect(db.prepare('SELECT path,oid FROM protected_paths').get()).toEqual({ path: 'example.test.js', oid: 'reproducer' });
+  expect(db.prepare(`SELECT json_extract(value,'$.path') path,json_extract(value,'$.oid') oid
+    FROM work_items, json_each(protected_json)`).get()).toEqual({ path: 'example.test.js', oid: 'reproducer' });
 });
 
 it('compares the expected head, emits one revision, and never replays partial or conflicting effects', () => {
@@ -53,7 +54,7 @@ it('rolls back the entire acceptance on a late write failure and fences writers 
   const { writer, db, rev, init, candidate } = fixture();
   const a = candidate('candidate');
   a.check();
-  db.exec("CREATE TEMP TRIGGER interrupt BEFORE INSERT ON members BEGIN SELECT RAISE(ABORT,'late failure'); END");
+  db.exec("CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF active ON decisions WHEN NEW.active=1 BEGIN SELECT RAISE(ABORT,'late failure'); END");
   const before = rev();
   expect(() => accept(writer, a.input, publish)).toThrow(/late failure/);
   expect(rev()).toBe(before);
@@ -65,7 +66,7 @@ it('rolls back the entire acceptance on a late write failure and fences writers 
   expect(required(db)).toEqual(init);
   expect(db.prepare('SELECT count(*) n FROM decisions').get()?.n).toBe(2);
   claim(db, {});
-  expect(() => write(fresh, () => db.exec('DELETE FROM applicable'))).toThrow(/session/);
+  expect(() => write(fresh, () => db.exec('UPDATE decisions SET active=0'))).toThrow(/session/);
 });
 
 it('binds evidence to the profile and rebinds only at a rewind before affected proof', () => {
@@ -126,7 +127,7 @@ it('does not let an unbound or mismatched source create a public baseline', () =
     fingerprint: 'different', baseline: null, manifest: '[]',
   } })).toThrow(/source manifest/);
   expect(tip(db)).toBeUndefined();
-  expect(db.prepare('SELECT * FROM sources').all()).toEqual([]);
+  expect(db.prepare('SELECT source_json FROM run WHERE source_json IS NOT NULL').all()).toEqual([]);
 });
 
 it('prevents verified workspace edits from claiming other effect kinds or reserved slots', () => {
@@ -163,7 +164,7 @@ it('rejects obsolete forks, forged Git identities and retired deltas even when t
   expect(() => recordCandidate(writer, pending, head, head, [], a.input.attempt)).toThrow(/retained candidate/);
   const next = invalidate(writer, { rewind: 'init' });
   expect(() => begin(next, { ...input, base: init, deltas: [{ from: init, to: head }] })).toThrow(/Inapplicable/);
-  expect(db.prepare('SELECT * FROM composition_inputs').all()).toEqual([]);
+  expect(db.prepare("SELECT deltas_json FROM work_items WHERE deltas_json<>'[]'").all()).toEqual([]);
 });
 
 function* orders(actions: string[]): Generator<string[]> {
@@ -212,7 +213,7 @@ it('matches a first-writer model across every ordering of duplicate, competing, 
         else { publish(); winner = action; }
       }
       expect(required(db).name, sequence.join(',')).toBe(retired ? 'init' : winner ?? 'init');
-      expect(db.prepare('SELECT count(*) n FROM receipts').get()?.n).toBe(winner ? 2 : 1);
+      expect(db.prepare('SELECT count(*) n FROM decisions').get()?.n).toBe(winner ? 2 : 1);
     }
   }
-}, 15_000);
+});
