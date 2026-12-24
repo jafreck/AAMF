@@ -59,39 +59,15 @@ export function oracleCommands(spec: Spec, subject: Pick<Verification, 'scope'>)
   const commands = [
     ['verify', config.verifyCommand],
     ['differential', config.differentialCommand],
-    ...(spec.verification.assurance === 'certified' ? [['mutation', config.mutationCommand]] : []),
   ];
   return commands.filter((pair): pair is [string, string] => pair[1] !== undefined);
 }
 
-export async function oracleGates(spec: Spec, subject: Verification, job: Job, vars: Record<string, string>, gate: RecordGate,
-  builds: readonly ((job: Job) => Promise<string>)[]) {
+export async function oracleGates(spec: Spec, subject: Verification, job: Job, vars: Record<string, string>, gate: RecordGate) {
   const commands = oracleCommands(spec, subject);
   let loaded = false;
   for (const [name, command] of commands) {
     if (!await gate(`oracle-${name}`, async () => {
-      if (name === 'mutation') {
-        const comparisons = commands.filter(([kind]) => kind === 'verify' || kind === 'differential');
-        for (const mutate of [false, true]) {
-          await disposable(spec, { ...subject, scope: 'cold', tree: job.tree }, async copy => {
-            await restore(copy, subject);
-            if (mutate) {
-              await copy.run(command, vars, { oracle: true, mutation: true });
-              if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation changed its baseline');
-            }
-            // A compile failure is not evidence that the comparator detected a behavioral defect.
-            for (const build of builds) await build(copy);
-            let mismatch = false;
-            for (const [, compare] of comparisons) {
-              const result = await copy.run(compare, vars, { oracle: true, alternateExit: mutate ? 1 : undefined });
-              if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation check changed its baseline');
-              mismatch ||= result.exitCode === 1;
-            }
-            if (mutate && !mismatch) throw new Error('Behavioral checks accepted the mutation');
-          });
-        }
-        return 'Clean control passed and a behavioral check rejected the mutation';
-      }
       if (!loaded) await restore(job, subject);
       loaded = true;
       const result = await job.run(command.replaceAll('{unit}', vars.AAMF_UNIT_PACKAGE ?? ''), vars, { oracle: true });

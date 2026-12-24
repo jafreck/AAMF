@@ -325,7 +325,7 @@ it('separates configured test inputs from documentation evidence on the accepted
 it('uses locked workspace commands and keeps oracle scenarios out of documentation claims', async () => {
   const { spec, plan } = await fixture();
   spec.target.language = 'rust';
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff', mutationCommand: 'mutate' };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff' };
   const finalization = {
     files: new Map([['Cargo.lock', true]]), scenarios: ['cases/negative'],
     checks: [{ name: 'workspace-test', waiver: 'no-runner' }],

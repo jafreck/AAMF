@@ -4,13 +4,13 @@ import { expandUnitPlan } from '../knowledge/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
-import { latestPlanRevision } from '../state/plan-revisions.ts';
+import { latestPlanRevision, recordPlanRevision } from '../state/plan-revisions.ts';
 import { hash } from '../state/schema.ts';
 import { ApiChangeRequested, contribution, forkUnit, inputAnchor, requests, reserveApi, retained,
   retainedUnit, retainedVersions } from '../state/unit-work.ts';
 import { runGraph } from './graph.ts';
 import { decide, type Services } from './operations.ts';
-import { PlanCoordinator, type ApiChangeItem, type UnitLease } from './plan-coordinator.ts';
+import { installPlanRevision, readyUnits, type ApiChangeItem } from './plan-coordinator.ts';
 import { contributions } from './repair-state.ts';
 
 interface Recipe {
@@ -22,7 +22,6 @@ interface Recipe {
 }
 
 interface EvolutionContext {
-  readonly coordinator: PlanCoordinator;
   readonly coalesced?: ReadonlyMap<string, readonly ApiChangeItem[]>;
   readonly satisfiedUpstreams: ReadonlySet<string>;
 }
@@ -127,19 +126,19 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
   return dag.topologicalOrder.map(key => completedTask(s, key));
 }
 
-async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal, coordinator?: PlanCoordinator) {
+async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal) {
   let unit = recipe.unit;
   if (unit.unexpanded) {
     unit = expandUnitPlan(s.spec, s.source, recipe.plan, unit.id);
-    if (coordinator) {
-      const nextPlan: Plan = {
-        ...coordinator.plan,
-        units: coordinator.plan.units.map(item => item.id === unit.id ? unit : item),
-      };
-      coordinator.installRevision(nextPlan, {
-        reason: 'rolling-wave-expand', triggerUnit: unit.id, validate: candidate => candidate,
-      });
-    }
+    const { maxReplansPerUnit, maxGlobalReplans } = s.spec.verification;
+    const nextPlan: Plan = {
+      ...recipe.plan,
+      units: recipe.plan.units.map(item => item.id === unit.id ? unit : item),
+    };
+    installPlanRevision(s.writer, recipe.plan, nextPlan, {
+      reason: 'rolling-wave-expand', triggerUnit: unit.id, maxReplansPerUnit, maxGlobalReplans,
+      validate: candidate => candidate,
+    });
   }
   const active = unit === recipe.unit ? recipe : { ...recipe, unit };
   const { db } = s.writer;
@@ -197,7 +196,6 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
       : request.reason;
     const selection = reviewSelection([upstream], {
       requester: unit.id, reason, contract: unit.contract, proposal: request.proposal,
-      ...(batch && batch.length > 1 ? { coalescedRequests: batch } : {}),
     });
     await decide(s, {
       ...unitWork, selection, name: request.name, job: 'integrate', unit: upstream, contextScope: { kind: 'unit', unitId: upstream.id }, policy: 'unit',
@@ -213,7 +211,7 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
 
 const contains = (u: Unit, path: string) => u.root === '.' || path === u.root || path.startsWith(`${u.root}/`);
 
-async function publish(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal, evolution: EvolutionContext) {
+async function publish(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal) {
   const { unit, plan, dag } = recipe;
   const { db } = s.writer;
   const unitWork = brief(recipe);
@@ -233,15 +231,13 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const certify = plan.units.filter(u => affected.has(u.id));
   const expected = unique(certify.flatMap(u => [u.id, ...u.dependsOn])).filter(key => key !== unit.id);
   const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
-  let changedFiles: string[] = [];
-  const decision = await decide(s, {
+  return decide(s, {
     ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'integrate', base, stream: 'head', policy: 'unit',
     role: unit.spine.length ? 'implementer' : undefined,
     dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
     deltas: [{ from: fork, to }], certify, effects,
     effectsFor: async candidate => {
       const changed = await s.git.changed(base, candidate);
-      changedFiles = changed;
       const outside = changed.find(path => !certify.some(u => contains(u, path)));
       if (outside) throw new Error(`Publication outside certified units: ${outside}`);
       const wiring = certify.flatMap(u => Object.keys(u.wiring).filter(file => file.startsWith('.aamf-wiring/')));
@@ -255,16 +251,6 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
       return { ...effects, changedUnits };
     },
   }, 1 + s.spec.verification.maxUnitRetries, signal);
-  for (const key of evolvedUpstreams) {
-    const broken = changedFiles.filter(file => !contains(unit, file));
-    evolution.coordinator.applyApiEvolution(key, decision.commit, broken);
-    for (const child of dag.nodes.get(key)!.downstreamIds) {
-      if (evolution.coordinator.state(child) === 'stale') {
-        evolution.coordinator.resolveStale(child, true);
-      }
-    }
-  }
-  return decision;
 }
 
 function interruptedBy(error: unknown, kind: typeof ApiChangeRequested | typeof Conflict): boolean {
@@ -281,8 +267,8 @@ async function publishInOrder(s: Services, recipe: Recipe, signal: AbortSignal, 
       id: 'apply', run: async ctx => {
         const base = await evolve(s, recipe, fork, ctx.signal, evolution);
         try {
-          await prepare(s, recipe, base, ctx.signal, evolution.coordinator);
-          await publish(s, recipe, base, ctx.signal, evolution);
+          await prepare(s, recipe, base, ctx.signal);
+          await publish(s, recipe, base, ctx.signal);
         } catch (error) {
           if (!interruptedBy(error, ApiChangeRequested)) throw error;
         }
@@ -322,15 +308,8 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
   const effectivePlan: Plan = versions.size
     ? { ...plan, units: plan.units.map(u => ({ ...u, dependsOn: unique([...u.dependsOn, ...(versions.get(u.id) ?? [])]) })) }
     : plan;
-  const { maxReplansPerUnit, maxGlobalReplans, maxApiEvolutionsPerUnit, canaryFanOutThreshold, canaryCount } = s.spec.verification;
-  const coordinator = new PlanCoordinator(effectivePlan, {
-    maxReplansPerUnit, maxGlobalReplans, maxApiEvolutionsPerUnit, canaryFanOutThreshold, canaryCount,
-    writer: latestPlanRevision(db) ? undefined : s.writer,
-  });
-  for (const unit of plan.units) {
-    const pub = accepted(db, publication(unit.id));
-    if (pub) coordinator.hydrateDone(unit.id, pub.commit);
-  }
+  if (!latestPlanRevision(db)) recordPlanRevision(s.writer, { plan: effectivePlan, reason: 'initial' });
+  const { maxReplansPerUnit, maxApiEvolutionsPerUnit, canaryFanOutThreshold, canaryCount } = s.spec.verification;
   const pendingSet = new Set(pending);
   const order = new Map(pending.map((key, index) => [key, index]));
   const satisfiedUpstreams = new Set<string>();
@@ -343,24 +322,23 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
     do: [step({
       id: 'wave',
       run: async ctx => {
-        const ready = coordinator.readyUnits()
-          .filter(unit => pendingSet.has(unit.id) && !accepted(db, publication(unit.id)))
+        const done = new Set(plan.units.filter(u => accepted(db, publication(u.id))).map(u => u.id));
+        const ready = readyUnits(effectivePlan, done, { canaryFanOutThreshold, canaryCount })
+          .filter(unit => pendingSet.has(unit.id))
           .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
         if (!ready.length) {
-          const remaining = pending.filter(key => !accepted(db, publication(key)));
+          const remaining = pending.filter(key => !done.has(key));
           throw new Error(`No ready units to schedule: ${remaining.join(', ')}`);
         }
-        const leases = new Map<string, UnitLease>();
+        const waveRevision = latestPlanRevision(db)?.revision ?? 1;
         const prepareNodes: FlowNode<Services>[] = [];
-        const waveRequests: { requester: string; upstream: string; reason: string }[] = [];
+        const waveRequests: ApiChangeItem[] = [];
         for (const candidate of ready) {
           const key = candidate.id;
           const unit = units.get(key)!;
           const companions = versions.get(key) ?? [];
           const recipe = { id, plan, dag, unit, companions };
           const priority = -replay.nodes.get(key)!.criticalPathTail;
-          const lease = coordinator.lease(key, required(db).commit);
-          leases.set(key, lease);
           const needsWork = !accepted(db, `integrate:${key}`) && !unit.evolves?.length && !requests(s.writer, key).length;
           if (needsWork) {
             prepareNodes.push(step<Services>({
@@ -368,7 +346,7 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
               run: async pctx => {
                 const fork = forkUnit(s.writer, unit, id, companions);
                 try {
-                  await prepare(s, recipe, fork, pctx.signal, coordinator);
+                  await prepare(s, recipe, fork, pctx.signal);
                 } catch (error) {
                   if (interruptedBy(error, ApiChangeRequested)) {
                     for (const req of requests(s.writer, key)) {
@@ -379,7 +357,6 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
                     return;
                   }
                   if (interruptedBy(error, Conflict)) return;
-                  coordinator.fail(key);
                   throw error;
                 }
               },
@@ -387,11 +364,11 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
           }
         }
         if (prepareNodes.length) {
-          await runGraph(`prepare-wave:${hash([id, coordinator.revision, ready.map(u => u.id)])}`, prepareNodes, s, ctx.signal, true);
+          await runGraph(`prepare-wave:${hash([id, waveRevision, ready.map(u => u.id)])}`, prepareNodes, s, ctx.signal, true);
         }
         const coalesced = new Map<string, readonly ApiChangeItem[]>();
         const coalescedPrimary = new Map<string, string>();
-        const grouped = new Map<string, { requester: string; upstream: string; reason: string }[]>();
+        const grouped = new Map<string, ApiChangeItem[]>();
         for (const item of waveRequests) {
           const list = grouped.get(item.upstream) ?? [];
           list.push(item);
@@ -401,14 +378,8 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
           const upstreamUnit = units.get(upstreamId);
           const authorized = items.filter(item => upstreamUnit && units.get(item.requester)?.dependsOn.includes(upstreamId));
           if (authorized.length < 2) continue;
-          for (const item of authorized) {
-            coordinator.requestApiChange(item.requester, item.upstream, item.reason);
-          }
-          if (coordinator.readyForApiEvolution(upstreamId)) {
-            const batch = coordinator.drainApiBatch(upstreamId);
-            coalesced.set(upstreamId, batch);
-            coalescedPrimary.set(upstreamId, batch[0].requester);
-          }
+          coalesced.set(upstreamId, authorized);
+          coalescedPrimary.set(upstreamId, authorized[0].requester);
         }
         const publishNodes: FlowNode<Services>[] = [];
         let previous: string | undefined;
@@ -418,7 +389,6 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
           const companions = versions.get(key) ?? [];
           const recipe = { id, plan, dag, unit, companions };
           const priority = -replay.nodes.get(key)!.criticalPathTail;
-          const lease = leases.get(key)!;
           const unitCoalesced = new Map<string, readonly ApiChangeItem[]>();
           for (const [upstreamId, primary] of coalescedPrimary) {
             if (primary === key) unitCoalesced.set(upstreamId, coalesced.get(upstreamId)!);
@@ -426,23 +396,15 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
           publishNodes.push(step<Services>({
             id: publication(key), dependsOn: previous ? [previous] : [], priority,
             run: async pctx => {
-              const landable = coordinator.canLand(lease);
-              if (!landable.allowed && !coalescedPrimary.has(key) && coordinator.state(key) !== 'pending') {
-                coordinator.releaseLease(lease);
-                return;
-              }
-              const published = await publishInOrder(s, recipe, pctx.signal, {
-                coordinator, coalesced: unitCoalesced.size ? unitCoalesced : undefined, satisfiedUpstreams,
+              await publishInOrder(s, recipe, pctx.signal, {
+                coalesced: unitCoalesced.size ? unitCoalesced : undefined, satisfiedUpstreams,
               });
               for (const upstreamId of unitCoalesced.keys()) satisfiedUpstreams.add(upstreamId);
-              if (!coordinator.complete(lease, published.commit)) {
-                coordinator.hydrateDone(key, published.commit);
-              }
             },
           }));
           previous = publication(key);
         }
-        await runGraph(`publish-wave:${hash([id, coordinator.revision, ready.map(u => u.id)])}`, publishNodes, s, ctx.signal, false);
+        await runGraph(`publish-wave:${hash([id, waveRevision, ready.map(u => u.id)])}`, publishNodes, s, ctx.signal, false);
       },
     })],
   })], s, signal);

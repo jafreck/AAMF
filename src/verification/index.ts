@@ -6,10 +6,8 @@ import { manifests } from '../languages/manifests.ts';
 import { tests } from '../languages/reporters.ts';
 import { applicableProfiles, digest, verificationProfile, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
-import { graphProvider } from './graph.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
 import { disposable, type Job } from './sandbox.ts';
-import { sourceChecks } from './source-checks.ts';
 
 export { captureBaseline, validateBaseline } from './oracle.ts';
 
@@ -22,7 +20,7 @@ function selector(unit: Unit, manifestName?: string): Selector {
   return { AAMF_UNIT_ID: unit.id, AAMF_UNIT_PATH: unit.root, AAMF_UNIT_PACKAGE: name };
 }
 
-function suite(spec: Spec, subject: Subject, profile: string) {
+function suite(spec: Spec, subject: Subject) {
   const { scope, unit } = subject;
   const scoped = scope === 'unit' || scope === 'task';
   const workspace = scope === 'workspace' || scope === 'cold';
@@ -44,8 +42,7 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     if (scoped !== !!unit) throw new Error(`Invalid ${scope} unit scope`);
     if (workspace && scopedLint && !units.length) throw new Error('Scoped lint requires the workspace units');
     if (new Set(units.map(member => member.id)).size !== units.length) throw new Error('Duplicate workspace unit');
-    const certified = spec.verification.assurance === 'certified';
-    const result = await policy(spec, pack, job, unit?.root, certified ? graphProvider(job, pack, commands, profile) : undefined);
+    const result = await policy(spec, pack, job, unit?.root);
     if (result.waiver) waive(result.waiver);
     if (unit) {
       const selected = selector(unit, result.packageName);
@@ -66,9 +63,6 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     }
     return result.diagnostics;
   });
-  if (scope !== 'scaffold' && spec.verification.assurance === 'certified') {
-    step('source-checks', (job, waive) => sourceChecks(spec, subject, job, pack, waive));
-  }
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
     if (pack.lockedCommand) value = pack.lockedCommand(value, job.paths);
@@ -114,12 +108,12 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     } else if (commands.lint && (workspace || scopedLint)) command(`${scope}-lint`, commands.lint);
     if (workspace && commands.format) command(`${scope}-format`, commands.format);
   }
-  return { steps, vars, builds };
+  return { steps, vars };
 }
 
 export function requiredGates(spec: Spec, subject: Subject): string[] {
   return [
-    ...suite(spec, subject, verificationProfile(spec)).steps.map(step => step.name),
+    ...suite(spec, subject).steps.map(step => step.name),
     ...oracleCommands(spec, subject).map(([name]) => `oracle-${name}`),
   ];
 }
@@ -138,7 +132,7 @@ export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   const key = binding(subject);
   if (gates.length !== expected.length || gates.some((gate, i) => !gate.passed || gate.name !== expected[i]
     || gate.findings?.length || !('binding' in gate) || gate.binding !== key(gate.name))) return 'blocked';
-  if (expected.includes('oracle-verify') && (spec.verification.assurance !== 'certified' || expected.includes('oracle-mutation'))) {
+  if (expected.includes('oracle-verify')) {
     return 'differential';
   }
   return subject.scope === 'scaffold' ? 'build-only' : 'tests-only';
@@ -230,9 +224,9 @@ export function createVerify(spec: Spec): Verify {
           gates.push(gate);
           return gate.passed;
         };
-        const { steps, vars, builds } = suite(spec, subject, profile);
+        const { steps, vars } = suite(spec, subject);
         for (const step of steps) if (!await record(step.name, waive => step.run(job, waive))) return;
-        await oracleGates(spec, subject, job, vars, record, builds);
+        await oracleGates(spec, subject, job, vars, record);
         if (gates.every(gate => gate.passed) && assess(spec, subject, gates) === 'blocked') {
           throw new Error('Verification coverage or identity mismatch');
         }

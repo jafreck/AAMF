@@ -48,7 +48,7 @@ type Tree = { [key: string]: Rule | Tree };
 const commands = {
   build: 'verification', test: 'verification', lint: 'verification', format: 'verification',
   unitBuild: 'verification', unitTest: 'verification', unitBoundaryCheck: 'verification',
-  testRunner: 'verification', unitTestRunner: 'verification', dependencyGraph: 'verification',
+  testRunner: 'verification', unitTestRunner: 'verification',
 } as const;
 const model = { model: 'assignment', context: 'assignment', effort: 'assignment' } as const;
 const route = { ...model, tier: 'assignment' } as const;
@@ -76,7 +76,6 @@ const rules = {
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
   },
   verification: {
-    assurance: 'verification',
     auditMode: 'audit', sampleRate: 'audit', maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
     stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
@@ -86,7 +85,7 @@ const rules = {
   },
   oracle: {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
-    mutationCommand: 'verification', timeoutMs: 'verification', network: 'verification',
+    timeoutMs: 'verification', network: 'verification',
     assetsPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },

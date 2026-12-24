@@ -95,8 +95,7 @@ async function npmResolved(job: Job, check: (dep: string) => void, all: Map<stri
   }
 }
 
-export async function policy(spec: Spec, pack: Pack, job: Job, root?: string,
-  graph?: (dependencies: ReadonlySet<string>, check: (dependency: string) => void) => Promise<void>) {
+export async function policy(spec: Spec, pack: Pack, job: Job, root?: string) {
   const rules = spec.policy;
   const all = await manifests(pack, job.cwd, job.paths);
   const normalize = (name: string) => pack.manifest === 'python' ? name.toLowerCase().replace(/[-_.]+/g, '-') : name.toLowerCase();
@@ -119,10 +118,7 @@ export async function policy(spec: Spec, pack: Pack, job: Job, root?: string,
   const waiver = rules.waivers.find(item => item.scope === 'resolved-dependencies');
   let diagnostics = `Checked ${all.size} manifests`;
   let applied: string | undefined;
-  if (graph) {
-    await graph(dependencies, check);
-    diagnostics += '; checked external dependency graph';
-  } else if (forbidden.size || !rules.allowExternalDependencies) {
+  if (forbidden.size || !rules.allowExternalDependencies) {
     if (pack.manifest === 'cargo' && all.size && job.paths.includes('Cargo.lock')) await cargoResolved(job, check, all);
     else if (pack.manifest === 'npm' && all.size && job.paths.includes('package-lock.json')) await npmResolved(job, check, all);
     else if (!all.size || dependencies.size || pack.manifest !== 'npm') {

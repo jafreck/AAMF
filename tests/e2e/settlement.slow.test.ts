@@ -16,7 +16,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json', unitBoundaryCheck: 'boundary {unit}', lint: 'lint {unit}' };
   const sources = ['expected.c', 'api.c'];
   for (const file of sources) await writeFile(join(env.sourceRoot, file), '42');
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', mutationCommand: 'mutate' };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare' };
   spec.requirements = [{ id: 'durability', description: 'Keep committed data durable.' }];
   scriptCommands(async ({ command, cwd, env }) => {
     if (!env?.AAMF_ORACLE_DIR) throw new Error('Missing oracle directory');

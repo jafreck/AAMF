@@ -77,7 +77,6 @@ it.each(ids)('rejects invalid %s overrides', id => {
   spec.source.languages = [];
   if (!language(spec, id).scip) expect(() => checkCapabilities(spec)).toThrow(/SCIP/);
   else if (!language(spec, id).commands.testRunner) expect(() => checkCapabilities(spec)).toThrow(/testRunner/);
-  else if (!capabilities(language(spec, id)).sourceChecks.length) expect(() => checkCapabilities(spec)).toThrow(/source-checks support/);
   else expect(() => checkCapabilities(spec)).not.toThrow();
 });
 
@@ -90,11 +89,6 @@ it('selects mixed source languages in order and admits a synthetic target withou
     cacheEnv: { DEMO_CACHE: '.cache' }, cacheSeed: ['.cache/vendor'],
   } });
   spec.source.languages = ['ts', 'python', 'typescript', 'js'];
-  spec.policy.waivers.push(
-    { id: 'stub', scope: 'source-checks-unavailable:stub', approvedBy: 'lead', reason: 'custom language' },
-    { id: 'ffi', scope: 'source-checks-unavailable:ffi', approvedBy: 'lead', reason: 'custom language' },
-    { id: 'lint', scope: 'source-checks-unavailable:lint-suppression', approvedBy: 'lead', reason: 'custom language' },
-  );
   expect(sourcePacks(spec).map(pack => pack.id)).toEqual(['typescript', 'python', 'javascript']);
   checkCapabilities(spec);
   const cwd = await lease();
@@ -223,10 +217,6 @@ it('applies a resolved-dependency waiver only in the absence of evidence, never 
   spec.policy.waivers.push({ id: 'reviewed', scope: 'resolved-dependencies', reason: 'manual review', approvedBy: 'ops' });
   await writeFile(join(cwd, 'requirements.txt'), 'ok==1\n');
   expect((await policy(spec, pack, job)).waiver).toBe('reviewed');
-  await expect(policy(spec, pack, job, '.', async (names, check) => {
-    expect([...names]).toEqual(['ok']);
-    check('Danger_Lib');
-  })).rejects.toThrow(/Disallowed dependency/);
   await writeFile(join(cwd, 'requirements.txt'), 'Danger_Lib==1\n');
   await expect(policy(spec, pack, job)).rejects.toThrow(/Disallowed dependency/);
 });

@@ -21,45 +21,6 @@ export interface Pack {
   testFilename?: RegExp;
   unitRootBarrels: readonly string[];
   moduleEntryNames: readonly string[];
-  sourceChecks?: SourceChecks;
-}
-
-export type SourceRule = 'stub' | 'ffi' | 'lint-suppression';
-
-export interface SourceCheckProfile {
-  id: string;
-  defines: readonly string[];
-  platform?: string;
-}
-
-export interface SourceCheckRequest {
-  paths: readonly string[];
-  rules: readonly SourceRule[];
-  profiles: readonly SourceCheckProfile[];
-  ffi: 'forbid' | 'allow-internal' | 'allow';
-  prohibitedDependencies: readonly string[];
-}
-
-export interface SourceCheckFinding {
-  path: string;
-  line?: number;
-  message: string;
-}
-
-export interface SourceCheckResult {
-  rule: SourceRule;
-  findings: readonly SourceCheckFinding[];
-  unavailable?: string;
-}
-
-export interface SourceCheckReport {
-  analyzer: string;
-  results: readonly SourceCheckResult[];
-}
-
-export interface SourceChecks {
-  rules: readonly SourceRule[];
-  analyze(job: ToolJob, request: SourceCheckRequest): Promise<SourceCheckReport>;
 }
 
 // Tool adapters receive only the verifier's confined execution capability.

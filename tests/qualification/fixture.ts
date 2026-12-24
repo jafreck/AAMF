@@ -27,7 +27,6 @@ export function initialize(root: string, agents: object) {
     oracle: {
       captureCommand: `node --input-type=module -e "import {twice} from './twice.ts'; console.log(twice(-11))" > "$AAMF_ORACLE_DIR/answer"`,
       verifyCommand: `node --input-type=module -e "import {twice} from './src/index.js'; import {readFileSync} from 'node:fs'; if(String(twice(-11))!==readFileSync(process.env.AAMF_ORACLE_DIR+'/answer','utf8').trim()) process.exit(1)"`,
-      mutationCommand: `node -e "require('fs').writeFileSync('src/index.js', '${mutation.trim()}')"`,
     },
   };
   writeFileSync(join(root, 'migration.config.json'), JSON.stringify(config));

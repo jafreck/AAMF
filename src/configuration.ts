@@ -14,7 +14,7 @@ const runner = z.enum(['node', 'cargo', 'go', 'vitest', 'jest', 'pytest', 'dotne
 const commands = z.strictObject({
   build: text.optional(), test: text.optional(), lint: text.optional(), format: text.optional(),
   unitBuild: text.optional(), unitTest: text.optional(), unitBoundaryCheck: text.optional(),
-  testRunner: runner.optional(), unitTestRunner: runner.optional(), dependencyGraph: text.optional(),
+  testRunner: runner.optional(), unitTestRunner: runner.optional(),
 });
 const pack = z.strictObject({
   aliases: z.array(names).default([]), sourceExtension: extension.optional(),
@@ -159,7 +159,6 @@ export const schema = z.strictObject({
   }),
   policy: policy.prefault({}),
   verification: z.strictObject({
-    assurance: z.enum(['standard', 'certified']).default('standard'),
     auditMode: z.enum(['risk-gated', 'every-task']).default('risk-gated'), sampleRate: z.number().min(0).max(1).default(0.15),
     maxTaskRetries: retries.default(3), maxUnitRetries: retries.default(2), maxAuditRounds: positive.default(2),
     maxFinalRetries: retries.default(3), maxConvergenceRounds: positive.max(50).default(15),
@@ -170,7 +169,6 @@ export const schema = z.strictObject({
   }).prefault({}),
   oracle: z.strictObject({
     captureCommand: text, verifyCommand: text, differentialCommand: text.optional(),
-    mutationCommand: text.optional(),
     timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
     assetsPath: path.optional(),
     loopbackListeners: z.array(z.strictObject({

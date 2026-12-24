@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { changeMatrix, planProfile, schema } from '../src/spec.ts';
 
 const commands = {
-  build: 'build', test: 'test', lint: 'lint', format: 'format', dependencyGraph: 'dependencies',
+  build: 'build', test: 'test', lint: 'lint', format: 'format',
   unitBuild: 'compile', unitTest: 'check', unitBoundaryCheck: 'abi', testRunner: 'node', unitTestRunner: 'jest',
 };
 const model = { model: 'example', effort: 'high', context: 'long_context' };
@@ -39,7 +39,6 @@ const config = {
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
   },
   verification: {
-    assurance: 'certified',
     auditMode: 'every-task', sampleRate: 0.3, maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
     maxFinalRetries: 6, maxConvergenceRounds: 10, stage4ParallelWidth: 2, maxApiEvolutionsPerUnit: 0,
     maxReplansPerUnit: 2, maxGlobalReplans: 8, canaryFanOutThreshold: 4, canaryCount: 2,
@@ -47,7 +46,7 @@ const config = {
   },
   oracle: {
     captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff',
-    mutationCommand: 'mutate', timeoutMs: 2000,
+    timeoutMs: 2000,
     network: 'unix-socket', assetsPath: 'oracle-assets',
     loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
   },
