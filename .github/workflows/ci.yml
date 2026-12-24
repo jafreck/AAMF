@@ -63,7 +63,7 @@ jobs:
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.1'], ['@jafreck/lore', '0.8.2']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.2'], ['@jafreck/lore', '0.8.3']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
@@ -123,7 +123,7 @@ jobs:
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.1'], ['@jafreck/lore', '0.8.2']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.2'], ['@jafreck/lore', '0.8.3']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
