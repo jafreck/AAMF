@@ -38,10 +38,8 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
     const bytes = readFileSync(file);
     const directories = args.flatMap((arg, i) => arg === '--add-dir' ? [args[i + 1]] : []);
     if (directories.length !== 2 || directories[0] !== process.env.AAMF_SOURCE_PATH || directories[1] !== dir
-      || dir.startsWith(process.cwd() + '/') || readdirSync(dir).length !== 2 || (statSync(file).mode & 0o222)
+      || dir.startsWith(process.cwd() + '/') || readdirSync(dir).length !== 1 || (statSync(file).mode & 0o222)
       || (statSync(dir).mode & 0o222) || locator.bytes !== bytes.length || locator.sha256 !== digest(bytes)) process.exit(2);
-    const lines = readFileSync(join(dir, locator.lineView.name), 'utf8');
-    if (digest(lines) !== locator.lineView.sha256 || lines.split('\\n').map(line => JSON.parse(line)).join('') !== bytes.toString()) process.exit(6);
     if (process.platform === 'darwin') {
       try { readFileSync(join(dir, '..', 'private')); process.exit(3); } catch {}
       try { writeFileSync(file, 'tamper'); process.exit(4); } catch {}
@@ -176,7 +174,7 @@ it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentati
   `);
   const dispatch = createDispatch(spec);
   const audit = JSON.parse((await dispatch({ ...work, role: 'auditor', scope: [], obligations: [] }, env, accounting)).summary);
-  const docs = JSON.parse((await dispatch({ ...work, role: 'doc-writer' }, env, accounting)).summary);
+  const docs = JSON.parse((await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5 }, env, accounting)).summary);
   if (runtime === 'copilot') {
     expect(audit).toEqual(expect.arrayContaining(['--deny-tool=shell', '--deny-tool=write', '--allow-tool=read']));
     expect(docs).toEqual(expect.arrayContaining(['--deny-tool=shell', '--allow-tool=write']));

@@ -64,9 +64,8 @@ for (const reporter of reporters) {
   add(`reporter:${reporter}`, 'M4', 'Require fresh, consistent, nonempty structured cases or a scoped empty waiver', proof, proof);
 }
 const duties: Record<Role, string> = {
-  architect: 'Propose a plan read-only', implementer: 'Write assigned unit paths', resolver: 'Repair authorized paths',
-  integrator: 'Compose assigned leaves', auditor: 'Cite only checked paths and assigned obligations',
-  'e2e-tester': 'Write assigned E2E tests', 'doc-writer': 'Write assigned documentation',
+  planner: 'Propose a plan read-only', implementer: 'Write assigned unit paths', resolver: 'Repair authorized paths',
+  auditor: 'Cite only checked paths and assigned obligations', finalizer: 'Write assigned E2E tests and documentation',
 };
 for (const name of role.options) {
   add(`role:${name}`, 'M5', duties[name], `agents/roles:accepts authorized ${name}`, `agents/roles:rejects unauthorized ${name}`);

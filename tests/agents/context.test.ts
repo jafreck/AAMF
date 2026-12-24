@@ -64,7 +64,7 @@ it('requires a resolvable explicit unit and selects run/workspace jobs without a
   })).rejects.toThrow('Missing context unit: missing');
   bind(undefined);
   const result = await service.build('proposal', { kind: 'run' }, {
-    role: 'architect', brief: { proposal: { testPatterns: ['*.test.js'] } }, target, scope: [],
+    role: 'planner', brief: { proposal: { testPatterns: ['*.test.js'] } }, target, scope: [],
   });
   expect(result.instructions).toContain('*.test.js');
   expect(result.context).toBe('overview');
@@ -116,7 +116,7 @@ it('rejects stale or missing tree evidence and keeps workspace finalization fact
     ...input, brief: { ...input.brief, evidence: { kind: 'parity', tree: 'old', content: 'old excerpt' } },
   })).rejects.toThrow('Stale parity evidence');
   const finalization = await service.build('test', { kind: 'workspace' }, {
-    role: 'e2e-tester', brief: { design: plan, finalization: { files: new Map([['package-lock.json', true]]), scenarios: ['negative'] } },
+    role: 'finalizer', brief: { design: plan, finalization: { files: new Map([['package-lock.json', true]]), scenarios: ['negative'] } },
     target, scope: ['test.js'],
   });
   expect(JSON.parse(finalization.instructions)).toMatchObject({

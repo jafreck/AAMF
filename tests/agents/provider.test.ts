@@ -130,7 +130,7 @@ it('records qualified jobs, segment manifests and backend framing separately fro
     selected: expect.arrayContaining(['role', 'task', 'attempt']), omitted: expect.any(Array), locators: expect.arrayContaining(['tree:tree-id', 'source:source-id']),
   });
   expect(initial?.transportHash).not.toBe(accounting.start.mock.calls[0][2]);
-  expect(correction).toMatchObject({ job: 'serial', jobId: 'implementer.recover-trailer', retry: 'schema', parent: expect.any(String) });
+  expect(correction).toMatchObject({ job: 'serial', jobId: 'implementer.serial', retry: 'schema', parent: expect.any(String) });
   expect(correction?.segments?.role).toEqual(initial?.segments?.role);
   expect(correction?.segments?.attempt).not.toEqual(initial?.segments?.attempt);
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({ input: 4, output: 1, coverage: 'complete' });
@@ -138,13 +138,17 @@ it('records qualified jobs, segment manifests and backend framing separately fro
 
 it('grants only concrete stage paths and no writable roots for read-only jobs', async () => {
   spec.agents.runtime = 'claude-code';
-  const commands = scriptCommands(async () => ({
-    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
-  }));
+  const commands = scriptCommands(async ({ args = [] }) => {
+    const prompt = args[args.indexOf('-p') + 1] ?? '';
+    const audit = prompt.includes('"role":"auditor"');
+    const body = audit ? { status: 'pass', summary: 'done', checkedFiles: ['lib'], citations: [] }
+      : { status: 'pass', summary: 'done', outputFiles: [] };
+    return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
+  });
   const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'serial', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   await dispatch({ ...work, role: 'resolver', job: 'workspace', scope: ['.'] }, env, accounting);
-  await dispatch({ ...work, job: 'recover-trailer', scope: ['lib'] }, env, accounting);
+  await dispatch({ ...work, role: 'auditor', job: 'audit', scope: ['lib'], obligations: [] }, env, accounting);
   expect(commands.mock.calls.map(([request]) => request.writableRoots)).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
 });
 
@@ -269,7 +273,7 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
     balanced: { model: 'deepseek-flash', effort: 'high' },
     frontier: { model: 'deepseek-flash', effort: 'high' },
   };
-  spec.agents.byRole = { architect: { model: 'deepseek-v4-pro' } };
+  spec.agents.byRole = { planner: { model: 'deepseek-v4-pro' } };
   const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
   let patch: unknown;
   const commands = scriptCommands(async ({ args = [] }) => {

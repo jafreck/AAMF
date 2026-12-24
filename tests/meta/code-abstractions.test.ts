@@ -7,13 +7,13 @@ import { assertExportRevision, exportPageBytes, exportPageRecords, exportPages, 
 it('binds jobs to roles, stages and effective capabilities', () => {
   expect(registeredJob('confirmation').role).toBe('auditor');
   expect(registeredJob('discovery').stages).toEqual([5]);
-  expect(registeredJob('recover-trailer').tools).toBe('read');
-  expect(() => validateJobDispatch('recover-trailer', 'auditor', 3, ['lib'], ['lib'], ['read']))
+  expect(registeredJob('integrate').tools).toBe('edit');
+  expect(() => validateJobDispatch('integrate', 'auditor', 3, ['lib'], ['lib'], ['read']))
     .toThrow(/implementer/);
-  expect(() => validateJobDispatch('recover-trailer', 'implementer', 3, ['lib'], ['lib'], ['write']))
+  expect(() => validateJobDispatch('integrate', 'implementer', 3, ['lib'], ['lib'], ['shell']))
     .toThrow(/Unauthorized/);
   expect(() => validateJobDispatch('serial', 'implementer', 4, ['lib'], ['lib'], ['shell'])).toThrow(/stage 4/);
-  expect(() => validateJobDispatch('integration', 'integrator', 3, ['lib'], ['lib'], ['shell']))
+  expect(() => validateJobDispatch('docs', 'finalizer', 5, ['README.md'], ['README.md'], ['shell']))
     .toThrow(/Unauthorized/);
 });
 

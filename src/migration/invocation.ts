@@ -80,7 +80,7 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
 
   function validateApiRequest(output: Result) {
     if (output.apiChangeRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed'
-      || assignment.job === 'recover-trailer')) {
+      || assignment.job === 'integrate')) {
       throw new ResponseCorrection('API evolution requires a failed unit implementation');
     }
   }

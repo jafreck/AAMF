@@ -14,10 +14,10 @@ function record(value: unknown, role = work.role) {
   writeFileSync(join(dir, `${key}.json`), JSON.stringify(value));
 }
 
-it('rejects extra replay claims before applying even the matching subset', async () => {
-  record({ result: { ...pass, outputFiles: ['lib/main.rs', 'lib/extra.rs'] }, files: { 'lib/main.rs': 'edit' } });
-  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('differ from outputFiles');
-  expect(existsSync(join(env.cwd, 'lib/main.rs'))).toBe(false);
+it('accepts replay edits within scope even when outputFiles is omitted or differs', async () => {
+  record({ result: { status: 'pass', summary: 'done' }, files: { 'lib/main.rs': 'edit' } });
+  await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject({ status: 'pass', summary: 'done' });
+  expect(readFileSync(join(env.cwd, 'lib/main.rs'), 'utf8')).toBe('edit');
 });
 
 it('does not spend correction retries on a rejected replay fixture', async () => {
@@ -53,8 +53,8 @@ it('rejects write-through links, read-only writes and invalid role outputs befor
   expect(existsSync(join(env.sourceRoot, 'main.rs'))).toBe(false);
   record({ result: pass, files: { 'forbidden': 'bad' } }, 'auditor');
   await expect(dispatch({ ...work, role: 'auditor' }, env, accounting)).rejects.toThrow('Read-only');
-  record({ result: { status: 'pass', summary: 'design' } }, 'architect');
-  await expect(dispatch({ ...work, role: 'architect' }, env, accounting)).rejects.toThrow(/plan/);
+  record({ result: { status: 'pass', summary: 'design' } }, 'planner');
+  await expect(dispatch({ ...work, role: 'planner' }, env, accounting)).rejects.toThrow(/plan/);
   record({ result: { ...pass, witnessed: ['roundtrip'] }, files: { 'forbidden': 'bad' } });
   await expect(dispatch(work, env, accounting)).rejects.toThrow(/witnessed/);
   expect(existsSync(join(env.cwd, 'forbidden'))).toBe(false);

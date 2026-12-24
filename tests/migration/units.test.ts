@@ -49,7 +49,7 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
       verify: intercept.verify ?? (async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }]),
       dispatch: spec.agents.runtime === 'replay' ? undefined : async (a, { cwd }) => {
         calls.push(a);
-        if (a.role === 'architect') return result.parse({ status: 'pass', summary: 'plan', plan });
+        if (a.role === 'planner') return result.parse({ status: 'pass', summary: 'plan', plan });
         if (a.role === 'auditor') {
           return result.parse({ status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
             confirmed: a.findings.map(f => f.id), citations: [
@@ -59,12 +59,15 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
         }
         peak = Math.max(peak, ++active);
         try {
-          if (a.role === 'integrator' && a.job === 'publish') {
+          const instructions = a.instructions ? JSON.parse(a.instructions) as { requester?: string } : {};
+          const isApi = a.job === 'integrate' && Boolean(instructions.requester);
+          const isPublish = a.job === 'integrate' && a.scope.length === 1 && !a.scope[0].includes('/') && !isApi && edits.includes(`${a.scope[0]}/barrel`);
+          if (isPublish) {
             return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
           }
           const custom = await intercept.writer?.(a, cwd);
           if (typeof custom === 'object') return custom;
-          const file = a.job === 'api' ? `${a.scope[0]}/api` : a.scope[0];
+          const file = isApi ? `${a.scope[0]}/api` : a.scope[0];
           await mkdir(dirname(join(cwd, file)), { recursive: true });
           await writeFile(join(cwd, file), custom ?? file);
           edits.push(file);
@@ -93,7 +96,7 @@ it('shares the same architecture and role bytes across sibling units and resumed
     if (resume) await f.execute('run', 'unit:first');
     await f.execute(resume ? 'resume' : 'run', 'unit:second');
     const prompts = f.calls.map(a => materialize(f.spec, a));
-    for (const request of prompts.filter(p => p.work.role !== 'architect')) {
+    for (const request of prompts.filter(p => p.work.role !== 'planner')) {
       expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
     }
     const [first, second] = prompts.filter(p => p.work.role === 'implementer');
@@ -110,7 +113,7 @@ it('scopes retry guidance to the retry session as an explicit assignment instruc
   f.spec.guidance = ['Design one crate for the library.'];
   await f.execute('run', 'unit:lib');
   const initial = f.calls.map(a => materialize(f.spec, a));
-  expect(initial.find(p => p.work.role === 'architect')?.prompt).toContain('Design one crate for the library.');
+  expect(initial.find(p => p.work.role === 'planner')?.prompt).toContain('Design one crate for the library.');
   expect(initial.find(p => p.work.role === 'implementer')?.prompt).not.toContain('Design one crate for the library.');
 
   const before = f.calls.length;
@@ -227,7 +230,7 @@ it('overlaps independent units, joins a zero-spine diamond with ordered overlapp
   const head = await f.execute('run', 'unit:finish');
   expect(f.peak()).toBe(2);
   expect(f.show(head.commit, 'a/value')).toBe('a/value');
-  expect(f.calls.some(a => a.role === 'integrator')).toBe(false);
+  expect(f.calls.some(a => a.job === 'integrate')).toBe(false);
   using db = f.read();
   expect(accepted(db, 'publish:later')).toBeUndefined();
   expect(tip(db, 'leaf:seed')).toBeUndefined();
@@ -242,7 +245,7 @@ it('prioritizes the weighted leaf at width one and rejects temporary bytes copie
     ...unit('lib'), mode: 'wide', spine: ['lib/barrel'], wiring: { 'lib/barrel': 'temporary' },
     tasks: [task('light', 'lib/light'), { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }],
   }], 1, 1);
-  f.intercept.writer = async a => a.job === 'integration' ? 'temporary' : undefined;
+  f.intercept.writer = async a => a.job === 'integrate' && f.edits.includes('lib/barrel') ? 'temporary' : undefined;
   await expect(f.execute('run', 'unit:lib')).rejects.toThrow(/Temporary verification wiring/);
   expect(f.edits).toEqual(['lib/barrel', 'lib/heavy', 'lib/light', 'lib/barrel']);
   using db = f.read();
@@ -264,7 +267,7 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
     if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) {
       return { ...request('lib'), findings: [{ id: 'missing', message: 'needs a typed export', paths: ['consumer/module'], obligations: [] }] };
     }
-    if (a.job === 'api' && !abort.signal.aborted) abort.abort();
+    if (a.job === 'integrate' && JSON.parse(a.instructions).requester && !abort.signal.aborted) abort.abort();
     return undefined;
   };
   await expect(f.execute('run', 'unit:consumer', abort.signal)).rejects.toThrow();
@@ -275,7 +278,7 @@ it('recovers an interrupted API reservation, rechecks dependents and advances ce
       .toEqual([{ upstream: 'lib' }]);
   }
   const final = await f.execute('resume', 'unit:consumer');
-  const resumed = f.calls.filter(a => a.job === 'api').at(-1);
+  const resumed = f.calls.filter(a => a.job === 'integrate' && JSON.parse(a.instructions).requester).at(-1);
   expect(JSON.parse(resumed!.instructions)).toMatchObject({
     reason: 'Add a typed entry point',
     proposal: { summary: 'missing upstream function', findings: [{ id: 'missing', message: 'needs a typed export' }] },
@@ -340,7 +343,7 @@ it('does not overwrite a newer upstream when resuming a conflicting retained pro
   const abort = new AbortController();
   f.intercept.writer = async a => {
     if (a.scope[0] === 'a/module' && !abort.signal.aborted) abort.abort();
-    return a.job === 'api' ? (abort.signal.aborted ? 'new' : 'old') : undefined;
+    return a.job === 'integrate' && JSON.parse(a.instructions).requester ? (abort.signal.aborted ? 'new' : 'old') : undefined;
   };
   await expect(f.execute('run', 'unit:a', abort.signal)).rejects.toThrow();
   const head = await f.execute('resume', 'unit:b');
@@ -354,7 +357,7 @@ it('does not overwrite a newer upstream when resuming a conflicting retained pro
 it('orders retained replay by the publication chain after out-of-order unit checkpoints', async () => {
   const f = await fixture([unit('later', ['a', 'b']), unit('lib'), { ...unit('a', ['lib']), evolves: ['lib'] },
     { ...unit('b', ['lib']), evolves: ['lib'] }], 2);
-  f.intercept.writer = async a => a.job === 'api' ? `api:${JSON.parse(a.instructions).requester}` : undefined;
+  f.intercept.writer = async a => a.job === 'integrate' && JSON.parse(a.instructions).requester ? `api:${JSON.parse(a.instructions).requester}` : undefined;
   await f.execute('run', 'unit:b');
   await f.execute('resume', 'unit:a');
   const before = f.calls.length;

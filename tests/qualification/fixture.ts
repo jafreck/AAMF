@@ -44,7 +44,7 @@ interface Port {
 
 function answer(work: Assignment, port: Port) {
   const pass = { status: 'pass', summary: 'Signed arithmetic' };
-  if (work.role === 'architect') return {
+  if (work.role === 'planner') return {
     ...pass, plan: {
       architecture: port.architecture, fileMappings: { 'twice.ts': port.entry },
       obligations: [{ id: 'signed', description: 'Double signed numbers' }],
@@ -75,8 +75,7 @@ function answer(work: Assignment, port: Port) {
   let files: Record<string, string>;
   switch (work.role) {
     case 'implementer': files = port.task; break;
-    case 'e2e-tester': files = port.tests; break;
-    case 'doc-writer': files = { 'README.md': port.docs }; break;
+    case 'finalizer': files = work.job === 'docs' ? { 'README.md': port.docs } : port.tests; break;
     default: throw new Error(`Unexpected assignment: ${JSON.stringify(work.findings)}`);
   }
   for (const [path, content] of Object.entries(files)) {

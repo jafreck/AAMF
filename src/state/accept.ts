@@ -97,7 +97,7 @@ function define(db: Statements, job: Attempt, effects: Effects, tree: string) {
   if (job.policy !== 'plan' && job.policy !== 'scaffold') return;
   const source = z.string().parse(db.prepare('SELECT fingerprint FROM sources').get()?.fingerprint);
   if (job.policy === 'plan') {
-    const assignment = db.prepare(`SELECT id,result FROM assignments WHERE attempt=? AND role='architect' AND target=?
+    const assignment = db.prepare(`SELECT id,result FROM assignments WHERE attempt=? AND role='planner' AND target=?
       ORDER BY id DESC LIMIT 1`).get(job.attempt, tree);
     const output = result.parse(JSON.parse(z.string().parse(assignment?.result)));
     if (!assignment || !effects.proposal || output.status !== 'pass' || !output.plan || tree !== job.base?.tree ||

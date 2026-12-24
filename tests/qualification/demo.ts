@@ -219,10 +219,9 @@ const verify: Verify = async subject => {
 };
 
 const profile: Record<Role, { turns: [number, number]; output: [number, number] }> = {
-  architect: { turns: [4, 7], output: [5000, 9000] }, implementer: { turns: [6, 14], output: [1200, 5200] },
-  integrator: { turns: [3, 6], output: [300, 1500] }, resolver: { turns: [4, 10], output: [400, 2600] },
-  auditor: { turns: [2, 6], output: [250, 1400] }, 'e2e-tester': { turns: [5, 9], output: [1500, 5000] },
-  'doc-writer': { turns: [2, 4], output: [700, 2500] },
+  planner: { turns: [4, 7], output: [5000, 9000] }, implementer: { turns: [6, 14], output: [1200, 5200] },
+  resolver: { turns: [4, 10], output: [400, 2600] },
+  auditor: { turns: [2, 6], output: [250, 1400] }, finalizer: { turns: [5, 9], output: [1500, 5000] },
 };
 const prices: Record<string, [number, number, number, number]> = {
   'claude-opus-4.5': [15, 75, 1.5, 18.75], 'claude-sonnet-4.5': [3, 15, 0.3, 3.75],
@@ -329,9 +328,9 @@ export async function demo(root: string, options: { scale?: number } = {}) {
       tiers: { fast: { model: 'claude-haiku-4.5' }, balanced: { model: 'claude-sonnet-4.5' },
         frontier: { model: 'claude-opus-4.5', effort: 'high' } },
       byRole: {
-        architect: { tier: 'frontier' }, implementer: { tier: 'balanced' }, integrator: { tier: 'balanced' },
+        planner: { tier: 'frontier' }, implementer: { tier: 'balanced' },
         resolver: { model: 'gpt-5.1-codex', effort: 'high' }, auditor: { tier: 'fast' },
-        'e2e-tester': { model: 'gpt-5.1-codex', effort: 'medium' }, 'doc-writer': { tier: 'fast' },
+        finalizer: { model: 'gpt-5.1-codex', effort: 'medium' },
       },
       retryEscalation: { tier: 'frontier', onAttempt: 3 },
     },
@@ -403,19 +402,20 @@ export async function demo(root: string, options: { scale?: number } = {}) {
   async function integrate(a: Assignment, cwd: string): Promise<Result> {
     const [file] = a.scope;
     const surface = dirname(file);
-    const modules = a.job === 'spine' ? [] : (await readdir(join(cwd, surface))).filter(name =>
+    const spine = !a.obligations.length;
+    const modules = spine ? [] : (await readdir(join(cwd, surface))).filter(name =>
       name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== basename(file)).sort();
-    await put(cwd, file, a.job === 'spine'
+    await put(cwd, file, spine
       ? `// ${surface} public surface, populated once every task is accepted\nexport {};\n`
       : [`// ${surface} public surface`, ...modules.map(name => `export * from './${name}';`), ''].join('\n'));
     return result.parse({ status: 'pass', outputFiles: [file],
-      summary: a.job === 'spine' ? `Reserved the ${surface} barrel.` : `Re-exported ${modules.length} modules from the ${surface} barrel.` });
+      summary: spine ? `Reserved the ${surface} barrel.` : `Re-exported ${modules.length} modules from the ${surface} barrel.` });
   }
 
   async function finalize(a: Assignment, cwd: string): Promise<Result> {
-    for (const file of a.scope) await put(cwd, file, (a.role === 'e2e-tester' ? e2eSuites : docs)[file]);
+    for (const file of a.scope) await put(cwd, file, (a.job === 'test' ? e2eSuites : docs)[file]);
     return result.parse({ status: 'pass', outputFiles: [...a.scope],
-      summary: a.role === 'e2e-tester' ? `Authored ${a.scope.length} end-to-end suites that cross package boundaries.`
+      summary: a.job === 'test' ? `Authored ${a.scope.length} end-to-end suites that cross package boundaries.`
         : `Documented the ${a.scope.length} entry points and the exit code table.` });
   }
 
@@ -448,17 +448,15 @@ export async function demo(root: string, options: { scale?: number } = {}) {
 
   async function respond(a: Assignment, cwd: string): Promise<Result> {
     switch (a.role) {
-      case 'architect': {
+      case 'planner': {
         const flawed = proposals++ === 0;
         const incomplete = { ...plan, units: plan.units.map(u => u.id === 'tests-support' ? { ...u, tasks: u.tasks.slice(0, 1) } : u) };
         return result.parse({ status: 'pass', plan: flawed ? incomplete : plan,
           summary: `Split ${sources.length} source files into ${plan.units.length} units with ${plan.obligations.length} behavioral obligations.` });
       }
-      case 'implementer': return implement(a, cwd);
+      case 'implementer': return a.job === 'integrate' ? integrate(a, cwd) : implement(a, cwd);
       case 'resolver': return repair(a, cwd);
-      case 'integrator': return integrate(a, cwd);
-      case 'e2e-tester':
-      case 'doc-writer': return finalize(a, cwd);
+      case 'finalizer': return finalize(a, cwd);
       case 'auditor': return review(a, cwd);
     }
   }

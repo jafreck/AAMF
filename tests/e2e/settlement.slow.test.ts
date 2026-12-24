@@ -36,7 +36,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   let omit = true;
   const dispatch: Dispatch = async (a, { cwd }) => {
     const success = { status: 'pass', summary: 'reviewed' };
-    if (a.role === 'architect') return result.parse({
+    if (a.role === 'planner') return result.parse({
       ...success, plan: {
         architecture: 'library', finalization: { tests: ['e2e.test.js'], documentation: ['README.md'] },
         obligations: [{ id: 'value', description: 'same value' }, { id: 'surface', description: 'package' }],

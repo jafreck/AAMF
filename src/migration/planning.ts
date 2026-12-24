@@ -46,7 +46,7 @@ export async function plan(s: Services, signal: AbortSignal) {
   const needed = () => !accepted(db, 'plan') && failures(db, 'plan', generation) < limit;
   if (needed()) await runGraph('planning', [loop<Services>({
     id: 'proposal', while: needed, maxIterations: limit, do: [step({
-      id: 'architect', run: async ctx => {
+      id: 'planner', run: async ctx => {
         const base = required(db);
         const job = begin(writer, { stage: 1, name: 'plan', policy: 'plan', stream: 'head', base, scope: [], dependencies: [] });
         const result = await s.git.checkout(base, async cwd => {
@@ -57,16 +57,16 @@ export async function plan(s: Services, signal: AbortSignal) {
           };
           try {
             const response = await launchStageAgent(s, {
-              job, brief, role: 'architect', target: base, cwd, signal: ctx.signal, scope: [],
+              job, brief, role: 'planner', target: base, cwd, signal: ctx.signal, scope: [],
               validate: output => validateProposal(s, output),
             });
             const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
-            if (after.tree !== base.tree) throw new Error('Architect modified the target');
+            if (after.tree !== base.tree) throw new Error('Planner modified the target');
             return response;
           } catch (error) {
             if (!(error instanceof ResponseCorrection)) throw error;
             const after = await s.git.snapshot(cwd, base, [], 'check read-only proposal');
-            if (after.tree !== base.tree) throw new Error('Architect modified the target');
+            if (after.tree !== base.tree) throw new Error('Planner modified the target');
             return { error: error.message };
           }
         });

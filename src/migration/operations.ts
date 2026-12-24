@@ -1,5 +1,5 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { exactMembers, inScope, issue, ResponseCorrection, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
+import { inScope, issue, ResponseCorrection, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
@@ -231,9 +231,9 @@ function reproducedFindings(s: Services, edit: { revision: Revision; protectedPa
 
 type Authored = { kind: 'edit'; contribution: repairs.Contribution } | { kind: 'reproducer' };
 
-function validateEdits(s: Services, { change, agent: { role }, paths, findings }: EditRequest, output: Result, changed: string[]) {
-  if (!output.outputFiles || !exactMembers(changed, output.outputFiles)) throw new RejectedEdit('Declared outputFiles differ from the actual edit');
-  if (['e2e-tester', 'doc-writer'].includes(role) && changed.some(file => !paths.includes(file))) {
+function validateEdits(s: Services, { change, agent: { role }, paths, findings }: EditRequest, _output: Result, changed: string[]) {
+  if (changed.some(file => !inScope(paths, file))) throw new RejectedEdit('Edit outside assigned scope');
+  if (role === 'finalizer' && changed.some(file => !paths.includes(file))) {
     throw new RejectedEdit('Finalization edit outside the assigned files');
   }
   if (changed.some(file => Object.hasOwn(change.wiring ?? {}, file))) throw new RejectedEdit('Edit to temporary wiring');
@@ -253,7 +253,7 @@ async function author(s: Services, request: EditRequest): Promise<Authored> {
       job, ...stageBrief(agent, change), target: base, cwd, signal, scope: paths,
       ownedPaths: role === 'resolver' ? paths : change.authoredPaths ?? paths, findings,
     });
-    const reproducer = role === 'e2e-tester' && output.status === 'failed' && output.findings.length > 0;
+    const reproducer = role === 'finalizer' && agent.job === 'test' && output.status === 'failed' && output.findings.length > 0;
     const edited = await s.git.snapshot(cwd, base, paths, change.name);
     const changed = await s.git.changed(base, edited);
     try {
@@ -398,7 +398,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
       });
       if (authored.kind === 'reproducer') return;
       pure = authored.contribution.revision;
-      if (pure.tree === before.tree && change.role === 'implementer') {
+      if (pure.tree === before.tree && change.role === 'implementer' && change.job !== 'integrate') {
         fail(s.writer, job, 'No edit', [], 'no-edit');
         return;
       }
@@ -450,12 +450,16 @@ function diagnostics(failed: Gate[]) {
   return failed.map(g => `${g.name}: ${g.diagnostics}`).join('\n');
 }
 
-function gateFindings(job: Attempt, failed: Gate[], subject: string): RepairFinding[] {
+function gateFindings(job: Attempt, failed: Gate[], subject: string, recurring: boolean): RepairFinding[] {
+  if (recurring) return [];
   const repairs = gateRepairs(failed, subject);
   const findings: RepairFinding[] = scopedFindings(repairs.findings
     .map(finding => ({ ...finding, evidence: repairs.observation(finding.id) })), job.scope);
   if (findings.length || !job.scope.length) return findings;
-  if (job.policy !== 'task' && job.policy !== 'defer-audit' && job.policy !== 'unit') return findings;
+  const local = job.policy === 'task' || job.policy === 'defer-audit' || job.policy === 'unit';
+  const routable = !job.scope.includes('.') && failed.some(gate => gate.name !== 'verification'
+    && (!gate.name.startsWith('oracle-') || gate.exitCode === 1));
+  if (!local && !routable) return findings;
   return [localFinding(job, job.scope, 'Local verification failed', subject, diagnostics(failed))];
 }
 
@@ -486,7 +490,7 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     const isolateBatch = !recurring && job.policy === 'parity' && candidate.edits.length > 1 && failed.every(deterministic);
     const rebuilt = isolateBatch && await isolate(s, change, candidate, signal);
     if (rebuilt) fail(s.writer, job, `Combined: ${diagnostics(failed)}\nRebuilt: ${diagnostics(rebuilt)}`);
-    else fail(s.writer, job, diagnostics(failed), gateFindings(job, failed, wired.tree));
+    else fail(s.writer, job, diagnostics(failed), gateFindings(job, failed, wired.tree, recurring));
     return false;
   }
   // Each verification clones its own sandbox, so one pristine checkout serves every scope.

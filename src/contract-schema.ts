@@ -58,7 +58,7 @@ export const result = z.strictObject({
 });
 export type Result = z.infer<typeof result>;
 
-export const role = z.enum(['architect', 'implementer', 'integrator', 'resolver', 'auditor', 'e2e-tester', 'doc-writer']);
+export const role = z.enum(['planner', 'implementer', 'resolver', 'auditor', 'finalizer']);
 export type Role = z.infer<typeof role>;
 export const agentCapability = z.enum(['read', 'search', 'source-kb', 'target-kb', 'write', 'edit', 'shell', 'execute', 'delegate']);
 export type AgentCapability = z.infer<typeof agentCapability>;

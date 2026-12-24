@@ -110,7 +110,7 @@ it('accepts the DeepSeek runtime and its supported model routes', () => {
     agents: {
       runtime: 'deepseek',
       tiers: { balanced: { model: 'deepseek-flash', effort: 'high' } },
-      byRole: { architect: { model: 'deepseek-v4-pro' } },
+      byRole: { planner: { model: 'deepseek-v4-pro' } },
     },
   });
   expect(parsed.agents.runtime).toBe('deepseek');

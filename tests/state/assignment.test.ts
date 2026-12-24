@@ -83,7 +83,7 @@ it('preserves replay prompt identity across different plan rows and leaf arrival
     const job = begin(writer, { ...common, name: 'integrate:a', stream: 'private:unit:a', policy: 'unit', dependencies, deltas });
     const binding = assignmentBinding(db, job, skeleton.tree);
     const request = materialize(spec, {
-      ...binding, role: 'integrator', attempt: job.number, target: skeleton.tree, scope: job.scope, source: 'source',
+      ...binding, role: 'implementer', job: 'integrate', attempt: job.number, target: skeleton.tree, scope: job.scope, source: 'source',
       obligations: [], architecture: '', context: '', instructions: '', contract: 'aamf/1', findings: [],
     });
     expect(() => assign(writer, job, { ...request.work, workId: job.work, plan })).toThrow(/binding mismatch/);

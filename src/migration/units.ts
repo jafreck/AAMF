@@ -132,16 +132,16 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const current = () => tip(db, unitWork.stream) ?? fork;
   if (!saved && unit.spine.length && !accepted(db, `spine:${unit.id}`)) {
     await decide(s, {
-      ...unitWork, name: `spine:${unit.id}`, base: current(), job: 'spine', policy: 'task',
-      scope: unit.spine, role: 'integrator', selection: { ...unitWork.selection, obligations: [] }, effects: retain,
+      ...unitWork, name: `spine:${unit.id}`, base: current(), job: 'integrate', policy: 'task',
+      scope: unit.spine, role: 'implementer', selection: { ...unitWork.selection, obligations: [] }, effects: retain,
     }, limit, signal);
   }
   const deltas = saved ? [saved] : await tasks(s, recipe, current(), signal);
   const author = !saved && unit.spine.length > 0;
   await decide(s, {
-    ...unitWork, name, job: 'integration', policy: 'unit', base: current(), scope: [unit.root], deltas,
+    ...unitWork, name, job: 'integrate', policy: 'unit', base: current(), scope: [unit.root], deltas,
     dependencies: [...unitWork.dependencies, ...(!saved && unit.mode === 'wide' ? unit.tasks.map(t => leaf(t.id)) : [])],
-    role: author ? 'integrator' : undefined, authoredPaths: author ? unit.spine : undefined,
+    role: author ? 'implementer' : undefined, authoredPaths: author ? unit.spine : undefined,
     effects: retain,
   }, limit, signal);
 }
@@ -174,9 +174,9 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
       requester: unit.id, reason: request.reason, contract: unit.contract, proposal: request.proposal,
     });
     await decide(s, {
-      ...unitWork, selection, name: request.name, job: 'api', unit: upstream, contextScope: { kind: 'unit', unitId: upstream.id }, policy: 'unit',
+      ...unitWork, selection, name: request.name, job: 'integrate', unit: upstream, contextScope: { kind: 'unit', unitId: upstream.id }, policy: 'unit',
       dependencies: unique([...unitWork.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),
-      base: privateTip ?? head, role: 'integrator', scope: [upstream.root],
+      base: privateTip ?? head, role: 'implementer', scope: [upstream.root],
       deltas: privateTip && base.id !== head.id ? [{ from: base, to: head }] : [],
       effects: retain,
     }, 1 + maxUnitRetries, signal);
@@ -205,8 +205,8 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const expected = unique(certify.flatMap(u => [u.id, ...u.dependsOn])).filter(key => key !== unit.id);
   const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
   await decide(s, {
-    ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'publish', base, stream: 'head', policy: 'unit',
-    role: unit.spine.length ? 'integrator' : undefined,
+    ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'integrate', base, stream: 'head', policy: 'unit',
+    role: unit.spine.length ? 'implementer' : undefined,
     dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
     deltas: [{ from: fork, to }], certify, effects,
     effectsFor: async candidate => {
