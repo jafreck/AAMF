@@ -36,6 +36,7 @@ export function initialize(root: string, agents: object) {
 interface Port {
   architecture: string;
   entry: string;
+  scaffold: Record<string, string>;
   tests: Record<string, string>;
   task: Record<string, string>;
   docs: string;
@@ -73,7 +74,7 @@ function answer(work: Assignment, port: Port) {
   }
   let files: Record<string, string>;
   switch (work.role) {
-    case 'implementer': files = port.task; break;
+    case 'implementer': files = work.job === 'scaffold' ? port.scaffold : port.task; break;
     case 'finalizer': files = work.job === 'docs' ? { 'README.md': port.docs } : port.tests; break;
     default: throw new Error(`Unexpected assignment: ${JSON.stringify(work.findings)}`);
   }
@@ -96,6 +97,11 @@ export function respond(port: Port) {
 
 if (import.meta.main) respond({
   architecture: 'ES modules', entry: 'src/index.js',
+  scaffold: {
+    'package.json': '{"name":"qualification","version":"0.1.0","private":true,"type":"module"}\n',
+    'package-lock.json': '{"name":"qualification","version":"0.1.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"qualification","version":"0.1.0"}}}\n',
+    'src/index.js': 'export {};\n',
+  },
   task: { 'src/index.js': implementation, 'twice.test.js': unitTest },
   tests: { 'public.test.js': unitTest.replace('positive', 'zero').replace('twice(9), 18', 'twice(0), 0') },
   docs: 'Run `node --test`. The ES module exports twice; twice(-3) returns -6.\n',
