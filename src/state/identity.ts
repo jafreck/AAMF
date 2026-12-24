@@ -19,8 +19,8 @@ export function revision(db: Statements, id: number) {
 }
 
 export function receipt(db: Statements, commandId: string) {
-  const row = db.prepare('SELECT acceptance FROM receipts WHERE request=?').get(commandId);
-  return row && revision(db, Number(row.acceptance));
+  const row = db.prepare('SELECT id FROM acceptances WHERE request=?').get(commandId);
+  return row && revision(db, Number(row.id));
 }
 
 export function tip(db: Statements, stream = 'head') {

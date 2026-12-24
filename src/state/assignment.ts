@@ -37,10 +37,10 @@ export function assignmentBinding(db: Statements, job: { work: string }, target:
       UNION ALL SELECT 'from','',ordinal,preimage FROM composition_inputs WHERE work=?
       UNION ALL SELECT 'to','',ordinal,delta FROM composition_inputs WHERE work=?
     )
-    SELECT i.kind,i.stream,i.ordinal,d.name,d.tree,code.name publication,code.tree version,a.status
+    SELECT i.kind,i.stream,i.ordinal,d.name,d.tree,code.name publication,code.tree version,v.assessment status
     FROM inputs i JOIN decisions d ON d.id=i.version
     LEFT JOIN certificates c ON c.acceptance=i.version AND i.stream='unit:'||c.unit
-    LEFT JOIN decisions code ON code.id=c.version LEFT JOIN assessments a ON a.verification=c.verification
+    LEFT JOIN decisions code ON code.id=c.version LEFT JOIN verifications v ON v.id=c.verification
     ORDER BY i.kind,i.stream,i.ordinal`).all(job.work, job.work, job.work, job.work)
     .map(input => ({ ...input, name: slot(db, String(input.name)) }));
   const { stage, policy, profile, source, continued } = row;

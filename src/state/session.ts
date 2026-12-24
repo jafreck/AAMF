@@ -29,8 +29,8 @@ export function claim(db: DatabaseSync, config: unknown, rewindName?: string): W
     if (identity.planning !== planning && db.prepare('SELECT 1 FROM proposals').get()) {
       throw new Error('Migration plan configuration changed');
     }
-    const snapshot = db.prepare(`SELECT i.requirements,i.guidance FROM plan_inputs i
-      JOIN slots s ON s.acceptance=i.acceptance WHERE s.name='plan'`).get();
+    const snapshot = db.prepare(`SELECT p.requirements,p.guidance FROM proposals p
+      JOIN current c ON c.attempt=p.attempt WHERE c.name='plan'`).get();
     const replanning = rewindName === 'init' || !!db.prepare(`SELECT 1 FROM recovery_intents r
       JOIN boundaries b ON b.acceptance=r.boundary WHERE r.outcome IS NULL AND b.name='init'`).get();
     if (snapshot && !replanning) {

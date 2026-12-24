@@ -7,7 +7,8 @@ INSERT INTO work VALUES
 INSERT INTO attempts SELECT 1,'p',owner,1,2,'accepted',NULL,'main' FROM run;
 INSERT INTO attempts SELECT 2,'t',owner,3,4,'accepted',NULL,'feature' FROM run;
 INSERT INTO attempts SELECT 3,'x',owner,5,6,'accepted',NULL,'wired' FROM run;
-INSERT INTO acceptances VALUES(1,1,'administrative','main',2),(2,2,'retain','feature',4),(3,3,'administrative','wired',6);
+INSERT INTO acceptances(id,attempt,disposition,oid,decided,command,request) VALUES
+  (1,1,'administrative','main',2,'c1','r1'),(2,2,'retain','feature',4,'c2','r2'),(3,3,'administrative','wired',6,'c3','r3');
 INSERT INTO effects VALUES(1,'head'),(2,'private:unit'),(3,'head');
 INSERT INTO applicable VALUES(1),(2);
 INSERT INTO candidates(attempt,oid,wired) VALUES(2,'feature','wired');

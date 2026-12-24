@@ -72,8 +72,8 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   {
     using db = open(database(spec), true);
     expect(db.prepare("SELECT count(*) n FROM current WHERE name='verified'").get()?.n).toBe(0);
-    expect(db.prepare(`SELECT unit,status FROM certificates c JOIN assessments a ON a.verification=c.verification
-      ORDER BY unit`).all()).toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
+    expect(db.prepare(`SELECT c.unit,v.assessment status FROM certificates c JOIN verifications v ON v.id=c.verification
+      ORDER BY c.unit`).all()).toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
   }
   omit = false;
   const accepted = await migrate(spec, 'resume', 'verified', signal, adapters);

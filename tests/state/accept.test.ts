@@ -212,7 +212,15 @@ it('matches a first-writer model across every ordering of duplicate, competing, 
         else { publish(); winner = action; }
       }
       expect(required(db).name, sequence.join(',')).toBe(retired ? 'init' : winner ?? 'init');
-      expect(db.prepare('SELECT count(*) n FROM receipts').get()?.n).toBe(winner ? 2 : 1);
+      expect(db.prepare('SELECT count(*) n FROM acceptances').get()?.n).toBe(winner ? 2 : 1);
     }
   }
-}, 15_000);
+});
+
+it('omits the 5 flattened parent-immutable tables from sqlite_schema', () => {
+  using db = open(':memory:');
+  const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r => String(r.name));
+  for (const dropped of ['receipts', 'plan_inputs', 'assessments', 'audit_proofs', 'audit_rounds']) {
+    expect(tables).not.toContain(dropped);
+  }
+});

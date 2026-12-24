@@ -103,7 +103,8 @@ function define(db: Statements, job: Attempt, effects: Effects, tree: string) {
     if (!assignment || !effects.proposal || output.status !== 'pass' || !output.plan || tree !== job.base?.tree ||
       hash(output.plan) !== hash(effects.proposal)) throw new Error('Invalid proposal');
     const id = hash(['proposal', source, null, job.attempt, output.plan]);
-    db.prepare('INSERT INTO proposals VALUES(?,?,?,?,?)').run(id, source, JSON.stringify(output.plan), job.attempt, assignment.id);
+    db.prepare('INSERT INTO proposals VALUES(?,?,?,?,?,?,?)').run(id, source, JSON.stringify(output.plan), job.attempt,
+      assignment.id, JSON.stringify(effects.requirements), JSON.stringify(effects.guidance));
   } else {
     const plan = proposal.parse(effects.plan);
     const id = hash(['plan', source, job.plan, job.attempt, plan]);
@@ -192,7 +193,7 @@ export function accept(writer: Writer, job: Attempt, effects: Effects) {
     const command = hash({ work: job.work, attempt: job.attempt, oid: row.oid, effects: {
       ...effects, units: effects.units?.toSorted(), changedUnits: effects.changedUnits?.toSorted(),
     } });
-    const prior = db.prepare('SELECT * FROM receipts WHERE request=?').get(request);
+    const prior = db.prepare('SELECT id acceptance,command FROM acceptances WHERE request=?').get(request);
     if (prior) {
       if (prior.command !== command) throw new Conflict('Conflicting acceptance');
       return revision(db, Number(prior.acceptance));
@@ -206,13 +207,10 @@ export function accept(writer: Writer, job: Attempt, effects: Effects) {
     const { certificates, witness } = verifyAcceptance(writer, job, { tree: String(row.tree), actual: String(row.actual) }, effects);
     define(db, job, effects, String(row.tree));
     if (effects.boundary === 'adopted') adopt(writer, job, String(row.oid), effects);
-    const id = Number(db.prepare('INSERT INTO acceptances(attempt,disposition,oid,decided) VALUES(?,?,?,?)')
-      .run(job.attempt, effects.disposition, row.oid, Date.now()).lastInsertRowid);
-    if (job.policy === 'plan') db.prepare('INSERT INTO plan_inputs VALUES(?,?,?)').run(
-      id, JSON.stringify(effects.requirements), JSON.stringify(effects.guidance));
+    const id = Number(db.prepare('INSERT INTO acceptances(attempt,disposition,oid,decided,command,request) VALUES(?,?,?,?,?,?)')
+      .run(job.attempt, effects.disposition, row.oid, Date.now(), command, request).lastInsertRowid);
     if (effects.units?.length) certify(db, job, effects, id, certificates);
     if (effects.units?.length || job.policy === 'final') consume(db, job, id);
-    db.prepare('INSERT INTO receipts VALUES(?,?,?)').run(id, command, request);
     for (const stream of [job.stream, ...(effects.units ?? []).map(unit => `unit:${unit}`)]) {
       db.prepare('INSERT INTO effects VALUES(?,?)').run(id, stream);
     }
