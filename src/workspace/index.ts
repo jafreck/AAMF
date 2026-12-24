@@ -120,9 +120,10 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   async function diff(base: Revision, head: Revision, paths?: readonly string[]) {
     await Promise.all([verify(base), verify(head)]);
     if (paths?.length === 0) return '';
+    const scoped = paths?.includes('.') ? [] : (paths ?? []).map(name => path.parse(name));
     return (await run(['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
-      '--no-color', '--src-prefix=a/', '--dst-prefix=b/', base.tree, head.tree, '--',
-      ...(paths ?? []).map(name => path.parse(name))])).toString();
+      '--no-color', '--src-prefix=a/', '--dst-prefix=b/', base.tree, head.tree,
+      ...(scoped.length ? ['--', ...scoped] : [])])).toString();
   }
   const revision = async (hash: string) => ({ commit: oid(hash), tree: oid(await text('rev-parse', `${hash}^{tree}`)) });
   return {

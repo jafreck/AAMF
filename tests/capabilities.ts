@@ -2,8 +2,7 @@ import { readFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { role, type Role } from '../src/contracts.ts';
-import { builtins, capabilities } from '../src/languages/index.ts';
-import { reporters } from '../src/languages/model.ts';
+import { builtins, capabilities, reporterIds } from '../src/languages/index.ts';
 import { changeMatrix } from '../src/spec.ts';
 import { gates, options } from './behavior-corpus.ts';
 
@@ -58,7 +57,7 @@ for (const { id, ...support } of packs) {
 }
 add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source selection without overwriting existing files',
   'languages/index:selects mixed', 'languages/index:guards scaffold');
-for (const reporter of reporters) {
+for (const reporter of reporterIds) {
   // Each fixture exercises valid, empty, inconsistent, malformed and waived evidence.
   const proof = `languages/reporters:validates ${reporter} test evidence`;
   add(`reporter:${reporter}`, 'M4', 'Require fresh, consistent, nonempty structured cases or a scoped empty waiver', proof, proof);
