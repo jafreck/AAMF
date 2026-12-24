@@ -19,7 +19,7 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', mutationCommand: 'mutate' };
   spec.requirements = [{ id: 'durability', description: 'Keep committed data durable.' }];
   scriptCommands(async ({ command, cwd, env }) => {
-    if (command.startsWith('oxlint ')) return { stdout: '{"diagnostics":[]}' };
+    if (command.includes('oxlint') && command.includes('--format json')) return { stdout: '{"diagnostics":[]}' };
     if (!env?.AAMF_ORACLE_DIR) throw new Error('Missing oracle directory');
     const baseline = join(env.AAMF_ORACLE_DIR, 'value');
     switch (command) {

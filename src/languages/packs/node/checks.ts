@@ -46,6 +46,17 @@ export function oxlintReadableRoots(): string[] {
   return [oxlintDir, ...(existsSync(scopeDir) ? [scopeDir] : [])];
 }
 
+const oxlintPackage = z.object({
+  bin: z.object({ oxlint: z.string().min(1) }),
+});
+
+function oxlintBinPath(): string {
+  const require = createRequire(import.meta.url);
+  const pkgPath = require.resolve('oxlint/package.json');
+  const pkg = oxlintPackage.parse(require('oxlint/package.json'));
+  return join(dirname(pkgPath), pkg.bin.oxlint);
+}
+
 function buildConfig(request: SourceCheckRequest) {
   const rules: Record<string, unknown> = {};
   if (request.rules.includes('lint-suppression')) {
@@ -101,7 +112,7 @@ export const javascriptSourceChecks: SourceChecks = {
       const configPath = join(configDir, 'config.json');
       await writeFile(configPath, JSON.stringify(buildConfig(request)));
       const quoted = request.paths.map(quoteShellArg).join(' ');
-      const command = `oxlint --no-ignore=vcs -c ${quoteShellArg(configPath)} --format json ${quoted}`;
+      const command = `node ${quoteShellArg(oxlintBinPath())} --no-ignore=vcs -c ${quoteShellArg(configPath)} --format json ${quoted}`;
       const { stdout, stderr, exitCode } = await job.run(command, undefined, {
         alternateExit: 1,
         readOnly: true,

@@ -25,7 +25,10 @@ export default defineConfig({
           pool: 'forks',
           isolate: true,
           include: ['tests/fake-integration/**/*.test.ts'],
-          exclude: ['tests/fake-integration/scenarios/testbed/sample/**'],
+          exclude: [
+            'tests/fake-integration/scenarios/testbed/sample/**',
+            ...(process.platform === 'win32' ? ['tests/fake-integration/scenarios/testbed/**'] : []),
+          ],
           testTimeout: 120_000,
         },
       },

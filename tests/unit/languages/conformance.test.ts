@@ -1,5 +1,5 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { proposal } from '../../../src/contracts.ts';
 import { schema } from '../../../src/configuration.ts';
@@ -76,7 +76,7 @@ it.each(builtins.map(pack => pack.id))('satisfies uniform LanguagePack contract 
   expect((await readAll())[0]).toBe(`${first[0]}\n`);
 
   for (const value of Object.values(cacheEnvironment(pack, cwd))) {
-    expect(value.startsWith(`${cwd}/`)).toBe(true);
+    expect(value.startsWith(`${cwd}${sep}`)).toBe(true);
   }
   expect(isTestPath(spec, `test/example${pack.extensions[0]}`)).toBe(true);
   expect(isTestPath(spec, `product/contest${pack.extensions[0]}`)).toBe(false);
