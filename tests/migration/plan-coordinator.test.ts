@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { proposal, type Plan } from '../../src/contracts.ts';
 import { seamId, symbolId, validate, type Evidence } from '../../src/knowledge/plan.ts';
-import { ApiEvolutionBudgetExhausted, diffPlans, PlanScheduler, ReplanBudgetExhausted } from '../../src/migration/scheduler.ts';
+import { ApiEvolutionBudgetExhausted, diffPlans, PlanCoordinator, ReplanBudgetExhausted } from '../../src/migration/plan-coordinator.ts';
 import { latestPlanRevision, listPlanRevisions } from '../../src/state/plan-revisions.ts';
 import { claim, open } from '../../src/state/schema.ts';
 import { config, source } from '../helpers/knowledge.ts';
@@ -35,7 +35,7 @@ it('blocks replanning unit and transitive dependents while dispatching unrelated
     unitSpec('cli', 'cli.ts', ['parser']),
     unitSpec('net', 'net.ts'),
   ]);
-  const scheduler = new PlanScheduler(initial);
+  const scheduler = new PlanCoordinator(initial);
   const coreLease = scheduler.lease('core', 'c0');
   expect(scheduler.complete(coreLease, 'c1')).toBe(true);
 
@@ -57,7 +57,7 @@ it('carries forward done commits for unaffected units and persists immutable pla
       unitSpec('parser', 'parser.ts', ['core']),
       unitSpec('net', 'net.ts'),
     ]);
-    const scheduler = new PlanScheduler(initial, { writer });
+    const scheduler = new PlanCoordinator(initial, { writer });
     const coreLease = scheduler.lease('core', 'c0');
     scheduler.complete(coreLease, 'sha-core');
     const netLease = scheduler.lease('net', 'c0');
@@ -100,7 +100,7 @@ it('fences in-flight leases when contract changes while allowing unaffected leas
     unitSpec('parser', 'parser.ts'),
     unitSpec('net', 'net.ts'),
   ]);
-  const scheduler = new PlanScheduler(initial);
+  const scheduler = new PlanCoordinator(initial);
   const parserLease = scheduler.lease('parser', 'c0');
   const netLease = scheduler.lease('net', 'c0');
 
@@ -129,7 +129,7 @@ it('transitions edge-edited done units to stale for re-verification before rebui
     unitSpec('core', 'core.ts'),
     unitSpec('app', 'app.ts', ['core']),
   ]);
-  const scheduler = new PlanScheduler(initial);
+  const scheduler = new PlanCoordinator(initial);
   scheduler.complete(scheduler.lease('core', 'c0'), 'sha-core');
   scheduler.complete(scheduler.lease('app', 'sha-core'), 'sha-app');
 
@@ -160,7 +160,7 @@ it('rejects removing or inverting a SCIP-backed edge without a seam-break obliga
     edges: [{ kind: 'call', from: 'a.ts', to: 'b.ts', name: 'fb', line: 2 }],
   };
   const initial = validate(spec, src, makePlan([unitSpec('a', 'a.ts', ['b']), unitSpec('b', 'b.ts')]), facts);
-  const scheduler = new PlanScheduler(initial);
+  const scheduler = new PlanCoordinator(initial);
   const inverted = makePlan([unitSpec('a', 'a.ts'), unitSpec('b', 'b.ts', ['a'])]);
   expect(() => scheduler.installRevision(inverted, {
     reason: 'invert edge without seamBreak',
@@ -187,7 +187,7 @@ it('supports cycle-breaking extraction of shared unit S while preserving unrelat
     unitSpec('b', 'b.ts'),
     unitSpec('c', 'c.ts'),
   ]);
-  const scheduler = new PlanScheduler(initial);
+  const scheduler = new PlanCoordinator(initial);
   scheduler.complete(scheduler.lease('c', 'c0'), 'sha-c');
   scheduler.markReplanning('a');
   scheduler.markReplanning('b');
@@ -212,7 +212,7 @@ it('supports cycle-breaking extraction of shared unit S while preserving unrelat
 
 it('pauses deterministically when maxReplansPerUnit is exhausted', () => {
   const initial = makePlan([unitSpec('parser', 'parser.ts')]);
-  const scheduler = new PlanScheduler(initial, { maxReplansPerUnit: 2, maxGlobalReplans: 5 });
+  const scheduler = new PlanCoordinator(initial, { maxReplansPerUnit: 2, maxGlobalReplans: 5 });
   for (const rev of [2, 3]) {
     scheduler.installRevision(makePlan([unitSpec('parser', 'parser.ts', [], `v${rev}`)]), {
       reason: `replan ${rev}`,
@@ -229,7 +229,7 @@ it('pauses deterministically when maxReplansPerUnit is exhausted', () => {
 
 it('canaries high-fan-out cores before releasing remaining dependents', () => {
   const dependents = ['d1', 'd2', 'd3', 'd4', 'd5', 'd6'].map(id => unitSpec(id, `${id}.ts`, ['core']));
-  const scheduler = new PlanScheduler(makePlan([unitSpec('core', 'core.ts'), ...dependents]), {
+  const scheduler = new PlanCoordinator(makePlan([unitSpec('core', 'core.ts'), ...dependents]), {
     canaryFanOutThreshold: 4,
     canaryCount: 1,
   });
@@ -250,7 +250,7 @@ it('coalesces concurrent apiChangeRequests into one evolution wave and invalidat
     unitSpec('cli', 'cli.ts', ['core']),
     unitSpec('docs', 'docs.ts', ['core']),
   ]);
-  const scheduler = new PlanScheduler(initial, { canaryFanOutThreshold: 10, maxApiEvolutionsPerUnit: 2 });
+  const scheduler = new PlanCoordinator(initial, { canaryFanOutThreshold: 10, maxApiEvolutionsPerUnit: 2 });
   scheduler.complete(scheduler.lease('core', 'c0'), 'sha-core-v1');
   scheduler.complete(scheduler.lease('parser', 'sha-core-v1'), 'sha-parser');
   scheduler.complete(scheduler.lease('net', 'sha-core-v1'), 'sha-net');

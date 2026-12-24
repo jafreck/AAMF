@@ -88,7 +88,7 @@ export function diffPlans(prev: Plan, next: Plan): Map<string, PlanDiffDispositi
   return memo;
 }
 
-export interface SchedulerOptions {
+export interface CoordinatorOptions {
   readonly maxReplansPerUnit?: number;
   readonly maxGlobalReplans?: number;
   readonly maxApiEvolutionsPerUnit?: number;
@@ -132,7 +132,7 @@ export interface InstallRevisionOptions {
   readonly validate: (candidate: Plan) => Plan;
 }
 
-export class PlanScheduler {
+export class PlanCoordinator {
   private currentRevision = 1;
   private currentPlan: Plan;
   private readonly history = new Map<number, Plan>();
@@ -146,7 +146,7 @@ export class PlanScheduler {
   private readonly canaryCount: number;
   private readonly writer?: Writer;
 
-  constructor(initialPlan: Plan, options: SchedulerOptions = {}) {
+  constructor(initialPlan: Plan, options: CoordinatorOptions = {}) {
     this.currentPlan = structuredClone(initialPlan);
     this.maxReplansPerUnit = options.maxReplansPerUnit ?? 2;
     this.maxGlobalReplans = options.maxGlobalReplans ?? 10;
