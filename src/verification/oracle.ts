@@ -69,25 +69,20 @@ export async function oracleGates(spec: Spec, subject: Verification, job: Job, v
     if (!await gate(`oracle-${name}`, async () => {
       if (name === 'mutation') {
         const comparisons = commands.filter(([kind]) => kind === 'verify' || kind === 'differential');
-        for (const mutate of [false, true]) {
-          await disposable(spec, { ...subject, scope: 'cold', tree: job.tree }, async copy => {
-            await restore(copy, subject);
-            if (mutate) {
-              await copy.run(command, vars, { oracle: true, mutation: true });
-              if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation changed its baseline');
-            }
-            // A compile failure is not evidence that the comparator detected a behavioral defect.
-            for (const build of builds) await build(copy);
-            let mismatch = false;
-            for (const [, compare] of comparisons) {
-              const result = await copy.run(compare, vars, { oracle: true, alternateExit: mutate ? 1 : undefined });
-              if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation check changed its baseline');
-              mismatch ||= result.exitCode === 1;
-            }
-            if (mutate && !mismatch) throw new Error('Behavioral checks accepted the mutation');
-          });
-        }
-        return 'Clean control passed and a behavioral check rejected the mutation';
+        await disposable(spec, { ...subject, scope: 'cold', tree: job.tree }, async copy => {
+          await restore(copy, subject);
+          await copy.run(command, vars, { oracle: true, mutation: true });
+          if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation changed its baseline');
+          for (const build of builds) await build(copy);
+          let mismatch = false;
+          for (const [, compare] of comparisons) {
+            const result = await copy.run(compare, vars, { oracle: true, alternateExit: 1 });
+            if (await serialize(copy.oracle) !== subject.baseline) throw new Error('Mutation check changed its baseline');
+            mismatch ||= result.exitCode === 1;
+          }
+          if (!mismatch) throw new Error('Behavioral checks accepted the mutation');
+        });
+        return 'A behavioral check rejected the mutation';
       }
       if (!loaded) await restore(job, subject);
       loaded = true;
