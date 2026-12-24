@@ -8,6 +8,7 @@ import {
 } from '@jafreck/lore';
 import { path, type Plan, type Source, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
+import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../platform.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
 import { seamId, validate, type Evidence } from './plan.ts';
 import { indexerConfiguration } from './indexers.ts';
@@ -59,7 +60,7 @@ async function regular(root: string, file: string) {
   if (!metadata.isFile() || await realpath(input) !== input) {
     throw new Error(`Expected a regular, non-symlink source file: ${file}`);
   }
-  return { input, executable: Boolean(metadata.mode & 0o111) };
+  return { input, executable: preservesPosixMode() && Boolean(metadata.mode & 0o111) };
 }
 
 async function selection(spec: Spec, skipIndex: boolean) {
@@ -169,7 +170,7 @@ function declarationsFor(db: ReturnType<typeof openReadOnly>, row: FileRow) {
 
 function references(db: ReturnType<typeof openReadOnly>, rootDir: string, row: FileRow) {
   const symbols = declarationsFor(db, row)
-    .map(s => ({ ...s, signature: s.signature?.replaceAll(`${rootDir}/`, '') ?? null }))
+    .map(s => ({ ...s, signature: s.signature?.replaceAll(`${rootDir}${sep}`, '').replaceAll(`${rootDir}/`, '') ?? null }))
     .sort((a, b) => a.start_line - b.start_line || b.end_line - a.end_line);
   const options = { fileId: row.id, limit: -1 };
   const calls = listResolvedEdges(db, options).map(e => ({
@@ -250,7 +251,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
   async function release() {
     database?.close();
     database = undefined;
-    for (const dir of dirs) await chmod(dir, 0o700);
+    await makeWritableRecursive(run);
     await rm(run, { recursive: true, force: true });
   }
 
@@ -330,7 +331,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       lines, declarations, edges, release, digests, manifest, executable: new Set(executable),
       retrieval: {
         command: process.execPath,
-        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', '/dev/null'],
+        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', nullDevice()],
         readable: [run, loreModules],
       },
     });

@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join, posix } from 'node:path';
 import { parse } from 'smol-toml';
 import { z } from 'zod';
 import { path as relativePath } from '../contracts.ts';
+import { samePath } from '../platform.ts';
 import type { Pack, ToolJob as Job } from './model.ts';
 import { localDependency, manifests, type Manifest } from './manifests.ts';
 import type { Spec } from '../configuration.ts';
@@ -18,13 +19,13 @@ async function cargoResolved(job: Job, check: (dep: string) => void, all: Map<st
     name: nonempty, version: nonempty, source: nonempty.nullable(), manifest_path: nonempty,
   })).nonempty().parse(JSON.parse(stdout).packages);
   for (const [file, manifest] of all) {
-    if (manifest.name && !metadata.some(pkg => !pkg.source && pkg.name === manifest.name && pkg.manifest_path === join(job.cwd, file))) {
+    if (manifest.name && !metadata.some(pkg => !pkg.source && pkg.name === manifest.name && samePath(pkg.manifest_path, join(job.cwd, file)))) {
       throw new Error(`Unresolved Cargo package manifest: ${file}`);
     }
   }
   for (const pkg of metadata) {
     if (pkg.source) check(pkg.name);
-    else if (!job.paths.some(path => join(job.cwd, path) === pkg.manifest_path)) {
+    else if (!job.paths.some(path => samePath(join(job.cwd, path), pkg.manifest_path))) {
       throw new Error(`Untracked package manifest: ${pkg.manifest_path}`);
     }
     if (!locked.some(item => item.name === pkg.name && item.version === pkg.version && item.source === (pkg.source ?? undefined))) {
@@ -57,7 +58,7 @@ async function npmResolved(job: Job, check: (dep: string) => void, all: Map<stri
     }
   }
   for (const [file, manifest] of all) {
-    const key = file === 'package.json' ? '' : dirname(file);
+    const key = file === 'package.json' ? '' : posix.dirname(file);
     const pkg = packages[key];
     if (!pkg || (pkg.name && pkg.name !== manifest.name)) throw new Error(`Missing locked manifest: ${file}`);
     const json = JSON.parse(await readFile(join(job.cwd, file), 'utf8'));
@@ -75,11 +76,11 @@ async function npmResolved(job: Job, check: (dep: string) => void, all: Map<stri
     for (const section of sections) {
       for (const [name, version] of Object.entries(pkg[section] ?? {})) {
         let base = path;
-        let target = packages[join(base, 'node_modules', name)];
+        let target = packages[posix.join(base, 'node_modules', name)];
         while (!target && base) {
-          const parent = dirname(base);
+          const parent = posix.dirname(base);
           base = parent === '.' ? '' : parent;
-          target = packages[join(base, 'node_modules', name)];
+          target = packages[posix.join(base, 'node_modules', name)];
         }
         if (!target) {
           if (section === 'peerDependencies' && pkg.peerDependenciesMeta?.[name]?.optional) continue;
@@ -87,7 +88,7 @@ async function npmResolved(job: Job, check: (dep: string) => void, all: Map<stri
         }
         const alias = /^npm:((?:@[^/]+\/)?[^@]+)/.exec(version)?.[1];
         if ((alias && target.name !== alias) || (version.startsWith('file:') &&
-          (!target.link || target.resolved !== join(path, version.slice(5))))) {
+          (!target.link || target.resolved !== posix.join(path, version.slice(5))))) {
           throw new Error(`Locked dependency does not match ${name}`);
         }
       }
@@ -131,7 +132,7 @@ export async function policy(spec: Spec, pack: Pack, job: Job, root?: string,
       diagnostics += `; resolved dependencies waived by ${waiver.id}: ${waiver.reason} (${waiver.approvedBy})`;
     }
   }
-  const packages = [...all].filter(([path, manifest]) => dirname(path) === root && manifest.name);
+  const packages = [...all].filter(([path, manifest]) => posix.dirname(path) === root && manifest.name);
   if (packages.length > 1) throw new Error(`Ambiguous package selector in ${root}`);
   return { diagnostics, packageName: packages[0]?.[1].name, waiver: applied };
 }

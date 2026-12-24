@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, join, normalize } from 'node:path';
+import { join, posix } from 'node:path';
 import { SaxesParser } from 'saxes';
 import { parse } from 'smol-toml';
 import { z } from 'zod';
@@ -158,6 +158,6 @@ export async function manifests(pack: Pack, cwd: string, paths: readonly string[
 
 export function localDependency(decl: Declaration, manifest: string, all: Map<string, Manifest>) {
   if (!decl.local) return false;
-  const target = normalize(join(dirname(manifest), decl.local));
-  return !decl.local.startsWith('/') && [...all.keys()].some(path => dirname(path) === target);
+  const target = posix.normalize(posix.join(posix.dirname(manifest), decl.local));
+  return !decl.local.startsWith('/') && [...all.keys()].some(path => posix.dirname(path) === target);
 }

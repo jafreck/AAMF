@@ -3,6 +3,7 @@ import { lstat, readdir, readlink } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { path, scope } from '../contracts.ts';
 import { isBuildArtifact, type Pack } from '../languages/index.ts';
+import { preservesPosixMode, toPosixPath } from '../platform.ts';
 
 export type Run = (args: string[], input?: string | Buffer, index?: string) => Promise<Buffer>;
 export type Tree = Map<string, string>; // path -> "<mode> <blob>"
@@ -57,7 +58,8 @@ export function compose(base: Tree, delta: Tree, onto: Tree, pack: Pack): Tree {
 }
 
 function link(name: string, data: Buffer) {
-  const target = utf8.decode(data);
+  const raw = utf8.decode(data);
+  const target = preservesPosixMode() ? raw : toPosixPath(raw);
   const resolved = posix.join(posix.dirname(name), target);
   // A ".." after a named component might traverse another link before backing up.
   const ambiguous = target.replace(/^(\.\.?\/)*/, '').split('/').slice(1).includes('..');
@@ -85,7 +87,11 @@ export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope
       else if (stat.isFile()) {
         if (stat.nlink > 1) throw new Error(`Unsupported workspace hard link: ${name}`);
         regular.push(name);
-        files.set(name, stat.mode & 0o100 ? '100755' : '100644');
+        const priorMode = base.get(name)?.slice(0, 6);
+        const mode = preservesPosixMode()
+          ? (stat.mode & 0o100 ? '100755' : '100644')
+          : (priorMode === '100755' ? '100755' : '100644');
+        files.set(name, mode);
       } else if (stat.isSymbolicLink()) {
         const data = await readlink(file, { encoding: 'buffer' });
         link(name, data);
@@ -99,7 +105,7 @@ export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope
     if (!names.length) return;
     const paths = names.map(name => join(cwd, name) + '\n').join('');
     const hashes = await run(['hash-object', ...(write ? ['-w'] : []), '--no-filters', '--stdin-paths'], paths);
-    const ids = hashes.toString().trim().split('\n');
+    const ids = hashes.toString().trim().split(/\r?\n/);
     if (ids.length !== names.length) throw new Error('Unexpected Git hash count');
     names.forEach((name, i) => {
       if (!write) files.set(name, `${files.get(name)} ${ids[i]}`);

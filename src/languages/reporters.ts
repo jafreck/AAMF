@@ -4,6 +4,7 @@ import { SaxesParser } from 'saxes';
 import { z } from 'zod';
 import type { Spec } from '../configuration.ts';
 import { testIdentity, type Attribution, type TestIdentity } from '../contracts.ts';
+import { preservesPosixMode, toPosixPath } from '../platform.ts';
 import { files } from '../verification/tree.ts';
 import type { ToolJob as Job } from './model.ts';
 
@@ -44,7 +45,8 @@ const nodeEvent = z.discriminatedUnion('type', [
 ]);
 
 function nodePass({ line, column, name, file, skip, todo }: z.infer<typeof nodeTest>) {
-  if (line === 1 && column === 1 && (file === name || file.endsWith(`/${name}`))) return 'loaded';
+  const normalized = toPosixPath(file);
+  if (line === 1 && column === 1 && (normalized === name || normalized.endsWith(`/${name}`))) return 'loaded';
   if (skip) return 'skipped';
   return todo ? 'todo' : 'passed';
 }
@@ -69,7 +71,7 @@ function nodeReport(output: string, { cwd }: Job) {
   check(!groups.has('summary'));
   const identities = (outcome: 'passed' | 'failed' | 'skipped' | 'todo') => (groups.get(outcome) ?? []).map(({ data }) => {
     check('name' in data);
-    return { path: relative(cwd, data.file), name: data.name };
+    return { path: toPosixPath(relative(cwd, data.file)), name: data.name };
   });
   const failedTests = identities('failed'), passedTests = identities('passed');
   const size = (outcome: ReturnType<typeof nodeOutcome>) => groups.get(outcome)?.length ?? 0;
@@ -129,7 +131,7 @@ function cargoTargets(stderr: string): CargoTarget[] {
 }
 
 function locatePath(job: Job, path: string): string | undefined {
-  const direct = relative(job.cwd, resolve(job.cwd, path));
+  const direct = toPosixPath(relative(job.cwd, resolve(job.cwd, path)));
   if (job.paths.includes(direct)) return direct;
   const matches = job.paths.filter(candidate => direct.endsWith(`/${candidate}`) || candidate.endsWith(`/${direct}`));
   const longest = Math.max(0, ...matches.map(candidate => candidate.length));
@@ -425,11 +427,17 @@ function xml(text: string, trx: boolean) {
   return result;
 }
 
+function envReference(name: string) {
+  return preservesPosixMode() ? `$${name}` : `%${name}%`;
+}
+
 function adapt(command: string, runner: string) {
   if (/[;&|`$<>\n]/.test(command)) return command;
   const prefix = command.trim().replace(/^npx\s+/, '');
+  const reporterVar = envReference('AAMF_NODE_REPORTER');
+  const reportDirVar = envReference('AAMF_TEST_REPORT_DIR');
   if (runner === 'node' && /^node\s+.*--test\b/.test(prefix) && !command.includes('--test-reporter')) {
-    return command.replace(/--test(?=\s|$)/, '--test --test-reporter="$AAMF_NODE_REPORTER"');
+    return command.replace(/--test(?=\s|$)/, `--test --test-reporter="${reporterVar}"`);
   }
   if (runner === 'go' && /^go test\b/.test(prefix) && !command.includes('-json')) return command.replace('go test', 'go test -json');
   if (runner === 'cargo' && /^cargo(?:\s+\+\S+)?\s+test\b/.test(prefix)) {
@@ -440,18 +448,18 @@ function adapt(command: string, runner: string) {
   }
   if ((runner === 'vitest' && /^vitest\b/.test(prefix)) || (runner === 'jest' && /^jest\b/.test(prefix))) {
     const report = runner === 'vitest' ? '--reporter=json' : '--json';
-    const output = command.includes('--outputFile') ? '' : ' --outputFile="$AAMF_TEST_REPORT_DIR/tests.json"';
+    const output = command.includes('--outputFile') ? '' : ` --outputFile="${reportDirVar}/tests.json"`;
     return command + (command.includes(report) ? '' : ` ${report}`) + output;
   }
-  if (runner === 'pytest' && /^(?:python3? -m )?pytest\b/.test(prefix) && !/--junit-?xml\b/.test(command)) {
-    return `${command} --junitxml="$AAMF_TEST_REPORT_DIR/tests.xml"`;
+  if (runner === 'pytest' && /^(?:(?:python3?|py -3) -m )?pytest\b/.test(prefix) && !/--junit-?xml\b/.test(command)) {
+    return `${command} --junitxml="${reportDirVar}/tests.xml"`;
   }
   if (runner === 'dotnet' && /^dotnet test\b/.test(prefix)) {
     const logger = /(?:--logger|-l)\b/.test(command) ? '' : ' --logger trx';
-    const directory = command.includes('--results-directory') ? '' : ' --results-directory "$AAMF_TEST_REPORT_DIR"';
+    const directory = command.includes('--results-directory') ? '' : ` --results-directory "${reportDirVar}"`;
     return command + logger + directory;
   }
-  if (runner === 'junit' && /^ctest\b/.test(prefix)) return `${command} --output-junit "$AAMF_TEST_REPORT_DIR/tests.xml"`;
+  if (runner === 'junit' && /^ctest\b/.test(prefix)) return `${command} --output-junit "${reportDirVar}/tests.xml"`;
   return command;
 }
 

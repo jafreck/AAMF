@@ -25,7 +25,7 @@ it.each([
       mutationCommand: `node --input-type=module -e "import { writeFileSync } from 'node:fs'; writeFileSync('src/index.js', 'export function double(n) { return n * 3; }\\n')"`,
     },
     agents: { runtime: 'claude-code', cliCommand: cli },
-    pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+    pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: true } },
   });
   try {
     await mkdir(source);

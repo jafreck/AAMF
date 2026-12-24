@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
-import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { basename, delimiter, isAbsolute, join } from 'node:path';
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { basename, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Spec } from '../configuration.ts';
+import { defaultShell, preservesPosixMode, resolveExecutable, stripExecutableExtension } from '../platform.ts';
 import type { ModuleRequest } from './modules.ts';
 
-// Only identify literal command positions and script operands. Never evaluate
-// shell text, expand host variables, or treat arbitrary arguments as files.
 function programs(command: string): string[][] {
+  const isWin = !preservesPosixMode();
   const result: string[][] = [];
   let argv: string[] = [];
   let word = '', quote = '';
@@ -17,6 +17,19 @@ function programs(command: string): string[][] {
   }
   for (let i = 0; i <= command.length; i++) {
     const c = command[i] ?? '\n';
+    if (isWin) {
+      if (c === '"') quote = quote ? '' : '"';
+      else if (!quote && c === '^') {
+        if (++i >= command.length) throw new Error('Incomplete verification command escape');
+        if (command[i] !== '\n') word += command[i];
+      } else if (!quote && /[\n;|&]/.test(c)) {
+        flush();
+        if (argv.length) result.push(argv);
+        argv = [];
+      } else if (!quote && /\s/.test(c)) flush();
+      else word += c;
+      continue;
+    }
     if (c === quote) quote = '';
     else if (!quote && (c === '"' || c === "'")) quote = c;
     else if (quote !== "'" && c === '\\') {
@@ -37,23 +50,11 @@ function programs(command: string): string[][] {
 
 function findTool(name: string) {
   if (isAbsolute(name)) return name;
-  for (const directory of (process.env.PATH ?? '').split(delimiter)) {
-    if (!isAbsolute(directory)) continue;
-    const file = join(directory, name);
-    try {
-      accessSync(file, constants.X_OK);
-      if (statSync(file).isFile()) return file;
-    } catch (error) {
-      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-    }
-  }
-  // A command supplied by the candidate's local bin directory is bound by
-  // the tree, not by the operator checkout. Otherwise the gate cannot pass.
-  return null;
+  return resolveExecutable(name);
 }
 
 function fingerprint(file: string) {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const start = fstatSync(fd, { bigint: true });
     if (!start.isFile()) throw new Error('Expected a regular verification tool');
@@ -77,9 +78,9 @@ function fingerprint(file: string) {
   }
 }
 
-const script = /\.(?:[cm]?[jt]sx?|py|pl|rb|php|lua|r|sh|bash|zsh|ps1|jar|dll|wasm)$/i;
-const interpreter = /^(?:node|deno|bun|python[\d.]*|perl|ruby|php|lua|Rscript|(?:ba|z|da)?sh|pwsh|dotnet)$/;
-const local = /^\$\{?AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_DIR|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)\}?(?:\/|$)/;
+const script = /\.(?:[cm]?[jt]sx?|py|pl|rb|php|lua|r|sh|bash|zsh|ps1|cmd|bat|jar|dll|wasm)$/i;
+const interpreter = /^(?:node|deno|bun|python[\d.]*|py|perl|ruby|php|lua|Rscript|(?:ba|z|da)?sh|pwsh|cmd|dotnet)$/;
+const local = /^(?:\$\{?AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_DIR|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)\}?|%AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_DIR|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)%)(?:[\\/]|$)/;
 const helpers: Record<string, string[]> = {
   cargo: ['rustc'], cmake: ['cc', 'c++'], mvn: ['java', 'javac'], npm: ['node'], npx: ['node'],
 };
@@ -92,18 +93,19 @@ export function toolchain(spec: Spec, commands: Spec['target']['commands']) {
     function pin(name: string, executable: boolean) {
       if (name.startsWith('file:')) name = fileURLToPath(name);
       if (tools.has(name)) return;
-      if (name.split('/').includes('..') || (!local.test(name) && /[$`~]/.test(name)) ||
-          (executable && !name.includes('/') && /[*?{}]/.test(name))) {
+      const hasSlash = /[\\/]/.test(name);
+      if (name.split(/[\\/]/).includes('..') || (!local.test(name) && /[$`~]/.test(name)) ||
+          (executable && !hasSlash && /[*?{}]/.test(name))) {
         throw new Error('Cannot pin a dynamic verification tool; use a literal path or a tracked script');
       }
-      if (!isAbsolute(name) && (!executable || name.includes('/'))) return;
+      if (!isAbsolute(name) && (!executable || hasSlash)) return;
       const file = findTool(name);
       if (!file) {
         tools.set(name, null);
         return;
       }
       const path = realpathSync(file);
-      if (executable) accessSync(path, constants.X_OK);
+      if (executable) accessSync(path, preservesPosixMode() ? constants.X_OK : constants.R_OK);
       const identity = files.get(path) ?? fingerprint(path);
       files.set(path, identity);
       tools.set(name, { path, hash: identity.hash });
@@ -117,7 +119,7 @@ export function toolchain(spec: Spec, commands: Spec['target']['commands']) {
       const name = argv.shift();
       if (!name) return;
       pin(name, true);
-      const tool = basename(name);
+      const tool = stripExecutableExtension(basename(name));
       if (Object.hasOwn(helpers, tool)) for (const helper of helpers[tool]) pin(helper, true);
       if (tool === 'env' || tool === 'exec' || tool === 'command') {
         if (argv[0] === '-S') argv.shift();
@@ -126,10 +128,11 @@ export function toolchain(spec: Spec, commands: Spec['target']['commands']) {
       }
       if (tool === 'eval') throw new Error('Cannot pin eval; use a fixed verification script');
       const shell = /^(?:ba|z|da)?sh$/.test(tool);
+      const cmdShell = !preservesPosixMode() && tool.toLowerCase() === 'cmd';
       let expectsScript = interpreter.test(tool) || tool === '.';
       for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
-        if (shell && /^-[a-z]*c$/.test(arg)) {
+        if ((shell && /^-[a-z]*c$/.test(arg)) || (cmdShell && /^\/c$/i.test(arg))) {
           for (const nested of programs(argv[i + 1] ?? '')) inspect(nested);
           return;
         }
@@ -155,7 +158,7 @@ export function toolchain(spec: Spec, commands: Spec['target']['commands']) {
         expectsScript = false;
       }
     }
-    pin('/bin/sh', true);
+    pin(defaultShell(), true);
     for (const command of values) if (command) for (const argv of programs(command)) inspect(argv);
     return { executables: Object.fromEntries(tools), modules: [...modules.values()] };
   }

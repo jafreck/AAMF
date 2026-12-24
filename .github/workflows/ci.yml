@@ -15,7 +15,11 @@ env:
 
 jobs:
   qualify:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -27,26 +31,39 @@ jobs:
           node-version: '26.13.0'
           cache: npm
           cache-dependency-path: package-lock.json
+      - name: Install Linux confinement prerequisite
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Install dependencies
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
       - name: Verify native and indexing prerequisites
+        shell: bash
         run: |
           node --version
-          python3 --version
+          python3 --version || python --version
           git --version
-          cc --version
-          cmake --version
-          ctest --version
-          sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+          if [[ "${{ matrix.os }}" != "windows-latest" ]]; then
+            cc --version
+            cmake --version
+            ctest --version
+          fi
+          if [[ "${{ matrix.os }}" == "macos-15" ]]; then
+            sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+          elif [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
+            /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /bin /bin --proc /proc --dev /dev /bin/true
+          fi
           node_modules/.bin/scip-typescript --version
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.18.1'], ['@jafreck/lore', '0.8.1']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.0'], ['@jafreck/lore', '0.8.1']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
@@ -61,13 +78,13 @@ jobs:
           AAMF_COMPARE_COMPILED: '1'
         run: npm run test:all -- --reporter=default --reporter=json --outputFile.json=results.json
       - name: Check positive and negative capability evidence
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && matrix.os == 'macos-15' }}
         run: node tests/capabilities.ts results.json > capabilities.json
       - name: Enforce release coverage thresholds
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && matrix.os == 'macos-15'
         run: npm run test:coverage
       - name: Retain evidence
-        if: always()
+        if: always() && matrix.os == 'macos-15'
         uses: actions/upload-artifact@v7
         with:
           name: test-evidence
@@ -78,14 +95,17 @@ jobs:
 
       # Only after independent qualification may the pin exist on the runner.
       - uses: actions/checkout@v7
+        if: matrix.os == 'macos-15'
         with:
           ref: 8b54c5b506ba8f70510f0c1fbdb137022df4bdbc
           path: reference
           persist-credentials: false
       - name: Build external comparison executable
+        if: matrix.os == 'macos-15'
         working-directory: reference
         run: npm ci && npm run build
       - name: Compare compiled CLIs against independent expectations
+        if: matrix.os == 'macos-15'
         env:
           AAMF_COMPARE_COMPILED: '1'
           AAMF_COMPARISON_BASE: reference

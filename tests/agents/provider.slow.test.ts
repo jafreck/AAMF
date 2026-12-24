@@ -42,7 +42,7 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
       || (statSync(dir).mode & 0o222) || locator.bytes !== bytes.length || locator.sha256 !== digest(bytes)) process.exit(2);
     const lines = readFileSync(join(dir, locator.lineView.name), 'utf8');
     if (digest(lines) !== locator.lineView.sha256 || lines.split('\\n').map(line => JSON.parse(line)).join('') !== bytes.toString()) process.exit(6);
-    if (process.platform === 'darwin') {
+    if (process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32') {
       try { readFileSync(join(dir, '..', 'private')); process.exit(3); } catch {}
       try { writeFileSync(file, 'tamper'); process.exit(4); } catch {}
     }
@@ -56,7 +56,7 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
       console.log(JSON.stringify({type:'result',exitCode:0}));
     }
   `);
-  spec.pipeline.confinement.enabled = process.platform === 'darwin';
+  spec.pipeline.confinement.enabled = process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32';
   const dispatch = createDispatch(spec);
   const first = await dispatch(assignment, env, accounting);
   const second = await dispatch(assignment, env, accounting);
@@ -377,7 +377,7 @@ it('cancels a running provider, drains its child process and settles exactly onc
     expect.objectContaining({ coverage: 'unknown' }), 'Agent invocation cancelled']]);
 });
 
-it.runIf(process.platform === 'darwin')('confines live CLI writes to the checkout, or nowhere for audits', async () => {
+it.runIf(process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32')('confines live CLI writes to the checkout, or nowhere for audits', async () => {
   writeFileSync(join(env.sourceRoot, 'value'), 'original');
   cli('claude-code', `
     import { readFileSync, writeFileSync } from 'node:fs';

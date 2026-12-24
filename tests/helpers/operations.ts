@@ -41,7 +41,7 @@ export async function fixture() {
       build: 'node --check api.js',
       unitBoundaryCheck: `node --input-type=module -e 'import { answer } from "./api.js"'`,
     } },
-    pipeline: { stateDir: join(root, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+    pipeline: { stateDir: join(root, 'state'), confinement: { enabled: true } },
   });
   const db = open(':memory:');
   onTestFinished(async () => { db.close(); await rm(root, { recursive: true, force: true }); });

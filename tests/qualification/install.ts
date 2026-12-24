@@ -38,8 +38,10 @@ export function install() {
     writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages }));
     execFileSync('npm', ['ci', '--offline', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: root });
     const modules = join(root, 'node_modules');
-    const executable = join(modules, '.bin/aamf');
-    assert.equal(realpathSync(executable), join(modules, name, bin.aamf));
+    const executable = join(modules, '.bin', process.platform === 'win32' ? 'aamf.cmd' : 'aamf');
+    if (process.platform !== 'win32') {
+      assert.equal(realpathSync(executable), join(modules, name, bin.aamf));
+    }
     for (const dev of ['vitest', 'oxlint', '@vitest/coverage-v8']) assert(!existsSync(join(modules, dev)));
 
     // Reject module resolution outside the install even when CI runs inside another node_modules hierarchy.
@@ -58,7 +60,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === ${JSON.stringify(realpa
       PATH: [dirname(process.execPath), join(modules, '.bin'),
         ...(process.env.PATH ?? '').split(delimiter).filter(path => path && !path.includes('node_modules'))].join(delimiter),
       HOME: root, NODE_OPTIONS: `--import=${pathToFileURL(guard).href}`, npm_config_offline: 'true',
-      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', CI: '1',
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', CI: '1',
     };
     return { root, executable, env, integrity: artifact.integrity as string, [Symbol.dispose]: dispose };
   } catch (error) {

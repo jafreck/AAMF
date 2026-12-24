@@ -1,5 +1,5 @@
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { stringify } from 'smol-toml';
 import type { Spec } from '../configuration.ts';
 import { path, type Plan } from '../contracts.ts';
@@ -41,8 +41,8 @@ function render(spec: Spec, plan: Plan) {
     for (const [i, unit] of units.entries()) {
       const pkg = { ...packages[i], edition: '2021' };
       const root = unit.root;
-      files.set(join(root, 'Cargo.toml'), stringify(root === '.' ? { workspace, package: pkg } : { package: pkg }));
-      files.set(join(root, 'src/lib.rs'), '#![forbid(unsafe_code)]\n//! Public library API.\n');
+      files.set(posix.join(root, 'Cargo.toml'), stringify(root === '.' ? { workspace, package: pkg } : { package: pkg }));
+      files.set(posix.join(root, 'src/lib.rs'), '#![forbid(unsafe_code)]\n//! Public library API.\n');
     }
     if (pack.lockfiles.includes('Cargo.lock')) {
       files.set('Cargo.lock', stringify({ version: 4, package: packages }));
