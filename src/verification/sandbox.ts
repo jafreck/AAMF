@@ -54,6 +54,50 @@ async function removeTree(root: string) {
   }
 }
 
+const SHELL_BUILTINS = new Set([
+  'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
+  'echo', 'endlocal', 'erase', 'exit', 'for', 'ftype', 'goto', 'if', 'md', 'mkdir', 'mklink',
+  'move', 'path', 'pause', 'popd', 'prompt', 'pushd', 'rd', 'rem', 'ren', 'rename', 'rmdir',
+  'set', 'setlocal', 'shift', 'start', 'time', 'title', 'type', 'ver', 'verify', 'vol',
+  'export', 'source', 'test', 'true', 'false', 'pwd', 'eval', 'exec',
+]);
+
+export function directCommand(command: string): { command: string; args: string[] } | undefined {
+  if (!command.trim() || /[&|<>^%$`\r\n]/.test(command) || /![A-Za-z_]\w*!/.test(command)) return undefined;
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < command.length) {
+    while (i < command.length && (command[i] === ' ' || command[i] === '\t')) i++;
+    if (i >= command.length) break;
+    if (command[i] === '"') {
+      i++;
+      let token = '';
+      let closed = false;
+      while (i < command.length) {
+        if (command[i] === '"') {
+          if (token.endsWith('\\')) return undefined;
+          i++;
+          closed = true;
+          break;
+        }
+        token += command[i++];
+      }
+      if (!closed || (i < command.length && command[i] !== ' ' && command[i] !== '\t')) return undefined;
+      tokens.push(token);
+    } else {
+      let token = '';
+      while (i < command.length && command[i] !== ' ' && command[i] !== '\t') {
+        if (command[i] === '"' || command[i] === "'" || command[i] === ';') return undefined;
+        token += command[i++];
+      }
+      tokens.push(token);
+    }
+  }
+  const executable = tokens[0];
+  if (!executable || SHELL_BUILTINS.has(executable.toLowerCase()) || /\.(?:cmd|bat)$/i.test(executable)) return undefined;
+  return { command: executable, args: tokens.slice(1) };
+}
+
 export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
   env.signal.throwIfAborted();
   const state = resolve(spec.pipeline.stateDir);
@@ -109,8 +153,11 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         env.signal.throwIfAborted();
         if (!command.trim()) throw new Error('Missing verification command');
         await integrity();
+        const direct = directCommand(command);
         const result = await sandbox.exec({
-          command, cwd, shell: true, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
+          command: direct ? direct.command : command,
+          args: direct?.args,
+          cwd, shell: !direct, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
           writableRoots: [scratch, ...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
             ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
           readableRoots: [env.sourceRoot, oracle, root, ...(oracleAssets ? [oracleAssets] : [])],
