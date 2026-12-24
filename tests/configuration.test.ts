@@ -41,6 +41,7 @@ const config = {
   verification: {
     auditMode: 'every-task', sampleRate: 0.3, maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
     maxFinalRetries: 6, maxConvergenceRounds: 10, stage4ParallelWidth: 2, maxApiEvolutionsPerUnit: 0,
+    maxReplansPerUnit: 2, maxGlobalReplans: 8,
     offlineVerify: true, commandTimeoutMs: 1000,
   },
   oracle: {

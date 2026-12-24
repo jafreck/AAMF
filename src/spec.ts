@@ -79,6 +79,7 @@ const rules = {
     auditMode: 'audit', sampleRate: 'audit', maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
     stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
+    maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
     offlineVerify: 'verification', commandTimeoutMs: 'verification',
   },
   oracle: {

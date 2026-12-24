@@ -1,0 +1,228 @@
+import { expect, it } from 'vitest';
+import { proposal, type Plan } from '../../src/contracts.ts';
+import { seamId, symbolId, validate, type Evidence } from '../../src/knowledge/plan.ts';
+import { diffPlans, PlanScheduler, ReplanBudgetExhausted } from '../../src/migration/scheduler.ts';
+import { latestPlanRevision, listPlanRevisions } from '../../src/state/plan-revisions.ts';
+import { claim, open } from '../../src/state/schema.ts';
+import { config, source } from '../helpers/knowledge.ts';
+
+function unitSpec(id: string, sourceFile: string, dependsOn: string[] = [], contract = `${id} contract`) {
+  return {
+    id,
+    root: id,
+    contract,
+    mode: 'serial' as const,
+    dependsOn,
+    tasks: [{ id: `t-${id}`, description: `port ${id}`, sources: [sourceFile], paths: [`${id}/mod.go`], obligations: [] as string[] }],
+  };
+}
+
+function makePlan(units: ReturnType<typeof unitSpec>[], seamBreaks?: Plan['seamBreaks']): Plan {
+  units[0].tasks[0].obligations = ['compute'];
+  return proposal.parse({
+    architecture: 'modular',
+    obligations: [{ id: 'compute', description: 'preserve behavior' }],
+    finalization: { tests: ['e2e_test.go'], documentation: ['README.md'] },
+    units,
+    ...(seamBreaks ? { seamBreaks } : {}),
+  });
+}
+
+it('blocks replanning unit and transitive dependents while dispatching unrelated units concurrently', () => {
+  const initial = makePlan([
+    unitSpec('core', 'core.ts'),
+    unitSpec('parser', 'parser.ts', ['core']),
+    unitSpec('cli', 'cli.ts', ['parser']),
+    unitSpec('net', 'net.ts'),
+  ]);
+  const scheduler = new PlanScheduler(initial);
+  const coreLease = scheduler.lease('core', 'c0');
+  expect(scheduler.complete(coreLease, 'c1')).toBe(true);
+
+  scheduler.markReplanning('parser');
+  expect(scheduler.readyUnits().map(u => u.id)).toEqual(['net']);
+  const netLease = scheduler.lease('net', 'c1');
+  expect(scheduler.complete(netLease, 'c2')).toBe(true);
+  expect(scheduler.state('cli')).toBe('pending');
+  expect(scheduler.readyUnits()).toEqual([]);
+});
+
+it('carries forward done commits for unaffected units and persists immutable plan revisions', () => {
+  const spec = config();
+  const db = open(':memory:');
+  try {
+    const writer = claim(db, spec);
+    const initial = makePlan([
+      unitSpec('core', 'core.ts'),
+      unitSpec('parser', 'parser.ts', ['core']),
+      unitSpec('net', 'net.ts'),
+    ]);
+    const scheduler = new PlanScheduler(initial, { writer });
+    const coreLease = scheduler.lease('core', 'c0');
+    scheduler.complete(coreLease, 'sha-core');
+    const netLease = scheduler.lease('net', 'c0');
+    scheduler.complete(netLease, 'sha-net');
+    const parserLease = scheduler.lease('parser', 'sha-core');
+    scheduler.complete(parserLease, 'sha-parser');
+
+    const revised = makePlan([
+      unitSpec('core', 'core.ts'),
+      unitSpec('parser', 'parser.ts', ['core'], 'parser v2 contract'),
+      unitSpec('net', 'net.ts'),
+    ]);
+    const dispositions = scheduler.installRevision(revised, {
+      reason: 'refine parser contract',
+      triggerUnit: 'parser',
+      validate: candidate => candidate,
+    });
+    expect(dispositions.get('core')).toBe('unchanged');
+    expect(dispositions.get('net')).toBe('unchanged');
+    expect(dispositions.get('parser')).toBe('rebuild');
+    expect(scheduler.revision).toBe(2);
+    expect(scheduler.state('core')).toBe('done');
+    expect(scheduler.record('core').commit).toBe('sha-core');
+    expect(scheduler.state('net')).toBe('done');
+    expect(scheduler.record('net').commit).toBe('sha-net');
+    expect(scheduler.state('parser')).toBe('pending');
+    expect(scheduler.record('parser').commit).toBeNull();
+    expect(latestPlanRevision(db)?.revision).toBe(2);
+    expect(listPlanRevisions(db).map(r => [r.revision, r.parentRevision, r.triggerUnit])).toEqual([
+      [1, null, null],
+      [2, 1, 'parser'],
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+it('fences in-flight leases when contract changes while allowing unaffected leases to land', () => {
+  const initial = makePlan([
+    unitSpec('parser', 'parser.ts'),
+    unitSpec('net', 'net.ts'),
+  ]);
+  const scheduler = new PlanScheduler(initial);
+  const parserLease = scheduler.lease('parser', 'c0');
+  const netLease = scheduler.lease('net', 'c0');
+
+  const revised = makePlan([
+    unitSpec('parser', 'parser.ts', [], 'parser v2'),
+    unitSpec('net', 'net.ts'),
+  ]);
+  scheduler.installRevision(revised, {
+    reason: 'update parser',
+    triggerUnit: 'parser',
+    validate: candidate => candidate,
+  });
+
+  expect(scheduler.canLand(parserLease).allowed).toBe(false);
+  expect(scheduler.complete(parserLease, 'stale-sha')).toBe(false);
+  expect(scheduler.state('parser')).toBe('stale');
+
+  expect(scheduler.canLand(netLease).allowed).toBe(true);
+  expect(scheduler.complete(netLease, 'net-sha')).toBe(true);
+  expect(scheduler.state('net')).toBe('done');
+  expect(scheduler.record('net').commit).toBe('net-sha');
+});
+
+it('transitions edge-edited done units to stale for re-verification before rebuilding', () => {
+  const initial = makePlan([
+    unitSpec('core', 'core.ts'),
+    unitSpec('app', 'app.ts', ['core']),
+  ]);
+  const scheduler = new PlanScheduler(initial);
+  scheduler.complete(scheduler.lease('core', 'c0'), 'sha-core');
+  scheduler.complete(scheduler.lease('app', 'sha-core'), 'sha-app');
+
+  const detached = makePlan([
+    unitSpec('core', 'core.ts'),
+    unitSpec('app', 'app.ts', []),
+  ]);
+  expect(diffPlans(initial, detached).get('app')).toBe('reverify');
+  scheduler.installRevision(detached, { reason: 'remove edge', triggerUnit: 'app', validate: candidate => candidate });
+  expect(scheduler.state('app')).toBe('stale');
+  expect(scheduler.record('app').commit).toBe('sha-app');
+  expect(scheduler.resolveStale('app', true)).toBe('done');
+
+  scheduler.markStale('app');
+  expect(scheduler.resolveStale('app', false)).toBe('pending');
+});
+
+it('rejects removing or inverting a SCIP-backed edge without a seam-break obligation', () => {
+  const spec = config();
+  const files = ['a.ts', 'b.ts'];
+  const src = { ...source, files };
+  const facts: Evidence = {
+    lines: new Map([['a.ts', 5], ['b.ts', 5]]),
+    declarations: new Map([
+      ['a.ts', [{ id: symbolId('a.ts', { kind: 'function', name: 'fa', signature: null, startLine: 1 }), name: 'fa', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+      ['b.ts', [{ id: symbolId('b.ts', { kind: 'function', name: 'fb', signature: null, startLine: 1 }), name: 'fb', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+    ]),
+    edges: [{ kind: 'call', from: 'a.ts', to: 'b.ts', name: 'fb', line: 2 }],
+  };
+  const initial = validate(spec, src, makePlan([unitSpec('a', 'a.ts', ['b']), unitSpec('b', 'b.ts')]), facts);
+  const scheduler = new PlanScheduler(initial);
+  const inverted = makePlan([unitSpec('a', 'a.ts'), unitSpec('b', 'b.ts', ['a'])]);
+  expect(() => scheduler.installRevision(inverted, {
+    reason: 'invert edge without seamBreak',
+    triggerUnit: 'a',
+    validate: candidate => validate(spec, src, candidate, facts),
+  })).toThrow(/seamBreak/);
+  expect(scheduler.revision).toBe(1);
+
+  const edgeSeam = seamId(facts.edges[0]);
+  const withBreak = makePlan([unitSpec('a', 'a.ts'), unitSpec('b', 'b.ts', ['a'])], [
+    { from: 'a', to: 'b', obligation: 'compute', seams: [edgeSeam] },
+  ]);
+  scheduler.installRevision(withBreak, {
+    reason: 'invert edge with seamBreak',
+    triggerUnit: 'a',
+    validate: candidate => validate(spec, src, candidate, facts),
+  });
+  expect(scheduler.revision).toBe(2);
+});
+
+it('supports cycle-breaking extraction of shared unit S while preserving unrelated unit C', () => {
+  const initial = makePlan([
+    unitSpec('a', 'a.ts'),
+    unitSpec('b', 'b.ts'),
+    unitSpec('c', 'c.ts'),
+  ]);
+  const scheduler = new PlanScheduler(initial);
+  scheduler.complete(scheduler.lease('c', 'c0'), 'sha-c');
+  scheduler.markReplanning('a');
+  scheduler.markReplanning('b');
+
+  const extracted = makePlan([
+    unitSpec('s', 's.ts'),
+    unitSpec('a', 'a.ts', ['s'], 'a using s'),
+    unitSpec('b', 'b.ts', ['s'], 'b using s'),
+    unitSpec('c', 'c.ts'),
+  ]);
+  scheduler.installRevision(extracted, {
+    reason: 'extract shared unit s',
+    triggerUnit: 'a',
+    validate: candidate => candidate,
+  });
+  expect(scheduler.state('c')).toBe('done');
+  expect(scheduler.record('c').commit).toBe('sha-c');
+  expect(scheduler.readyUnits().map(u => u.id)).toEqual(['s']);
+  scheduler.complete(scheduler.lease('s', 'sha-c'), 'sha-s');
+  expect(scheduler.readyUnits().map(u => u.id).sort()).toEqual(['a', 'b']);
+});
+
+it('pauses deterministically when maxReplansPerUnit is exhausted', () => {
+  const initial = makePlan([unitSpec('parser', 'parser.ts')]);
+  const scheduler = new PlanScheduler(initial, { maxReplansPerUnit: 2, maxGlobalReplans: 5 });
+  for (const rev of [2, 3]) {
+    scheduler.installRevision(makePlan([unitSpec('parser', 'parser.ts', [], `v${rev}`)]), {
+      reason: `replan ${rev}`,
+      triggerUnit: 'parser',
+      validate: candidate => candidate,
+    });
+  }
+  expect(() => scheduler.installRevision(makePlan([unitSpec('parser', 'parser.ts', [], 'v4')]), {
+    reason: 'replan 4',
+    triggerUnit: 'parser',
+    validate: candidate => candidate,
+  })).toThrow(ReplanBudgetExhausted);
+});

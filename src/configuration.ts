@@ -163,6 +163,7 @@ export const schema = z.strictObject({
     maxTaskRetries: retries.default(3), maxUnitRetries: retries.default(2), maxAuditRounds: positive.default(2),
     maxFinalRetries: retries.default(3), maxConvergenceRounds: positive.max(50).default(15),
     stage4ParallelWidth: positive.max(8).default(3), maxApiEvolutionsPerUnit: retries.default(1),
+    maxReplansPerUnit: retries.default(2), maxGlobalReplans: retries.default(10),
     offlineVerify: z.boolean().default(false), commandTimeoutMs: timeout.default(300_000),
   }).prefault({}),
   oracle: z.strictObject({
