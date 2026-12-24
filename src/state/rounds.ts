@@ -165,8 +165,8 @@ export function published(writer: Writer, unit: string) {
 
 export function provisionalUnits(writer: Writer) {
   const rows = writer.db.prepare(`SELECT c.unit FROM certificates c JOIN tips t ON t.id=c.acceptance
-    JOIN assessments a ON a.verification=c.verification
-    WHERE t.stream='unit:'||c.unit AND a.status='provisional'`).all();
+    JOIN verifications v ON v.id=c.verification
+    WHERE t.stream='unit:'||c.unit AND v.assessment='provisional'`).all();
   return new Set(rows.map(row => z.string().parse(row.unit)));
 }
 

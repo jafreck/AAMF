@@ -20,7 +20,8 @@ export function bindAuditProof(writer: Writer, job: Attempt, execution: number, 
       WHERE d.work=? AND i.work IS NULL ORDER BY d.stream`).all(job.work);
     const identity = hash([writer.generation, writer.profile, job.stage, job.policy, job.plan, independentDependencies, fingerprint]);
     const prior = db.prepare(sql.MATCHING_AUDIT_PROOF).get(identity);
-    db.prepare('INSERT INTO audit_proofs VALUES(?,?,?)').run(execution, identity, prior?.verification ?? null);
+    db.prepare('UPDATE verifications SET audit_identity=?,audit_reused=? WHERE id=? AND ended IS NULL AND audit_identity IS NULL')
+      .run(identity, prior?.verification ?? null, execution);
     return prior && z.number().parse(prior.audit);
   });
 }
@@ -38,7 +39,8 @@ export function bindShardAudit(writer: Writer, job: Attempt, verification: numbe
   const files = new Set(covered.map(row => row.value));
   const measured = db.prepare('SELECT path FROM audit_files WHERE verification=?').all(verification);
   if (measured.some(row => !files.has(row.path))) return;
-  write(writer, tx => tx.prepare('INSERT INTO audit_rounds VALUES(?,?)').run(verification, round.id));
+  write(writer, tx => tx.prepare('UPDATE verifications SET audit_round=? WHERE id=? AND ended IS NULL AND audit_round IS NULL')
+    .run(round.id, verification));
   return true;
 }
 
