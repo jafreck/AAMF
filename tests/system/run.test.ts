@@ -37,6 +37,10 @@ function setup() {
         tasks: [{ id: 'port', paths: ['value.js'], sources: ['main.ts'], obligations: ['same'], description: 'port' }] }],
       finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
     } });
+    if (a.role === 'implementer' && a.job === 'scaffold') {
+      writeFileSync(join(env.cwd, 'package.json'), '{"name":"test","private":true,"type":"module"}\n');
+      return result.parse({ ...success, outputFiles: ['package.json'] });
+    }
     if (a.role === 'implementer' && a.job !== 'integrate') {
       writeFileSync(join(env.cwd, 'value.js'), 'export const value = 1;\n');
       return result.parse({ ...success, outputFiles: ['value.js'] });

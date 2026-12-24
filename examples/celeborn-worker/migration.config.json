@@ -127,7 +127,6 @@
     }
   ],
   "policy": {
-    "ffi": "forbid",
     "apiCompatibility": "contract-defined",
     "prohibitedDependencies": [
       "jni",

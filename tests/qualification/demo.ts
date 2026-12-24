@@ -454,7 +454,15 @@ export async function demo(root: string, options: { scale?: number } = {}) {
         return result.parse({ status: 'pass', plan: flawed ? incomplete : plan,
           summary: `Split ${sources.length} source files into ${plan.units.length} units with ${plan.obligations.length} behavioral obligations.` });
       }
-      case 'implementer': return a.job === 'integrate' ? integrate(a, cwd) : implement(a, cwd);
+      case 'implementer': {
+        if (a.job === 'scaffold') {
+          await put(cwd, 'package.json', '{"name":"textkit","private":true,"type":"module"}\n');
+          await put(cwd, 'tsconfig.json', '{"compilerOptions":{"strict":true}}\n');
+          return result.parse({ status: 'pass', outputFiles: ['package.json', 'tsconfig.json'],
+            summary: 'Scaffolded package.json and tsconfig.json for textkit.' });
+        }
+        return a.job === 'integrate' ? integrate(a, cwd) : implement(a, cwd);
+      }
       case 'resolver': return repair(a, cwd);
       case 'finalizer': return finalize(a, cwd);
       case 'auditor': return review(a, cwd);

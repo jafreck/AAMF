@@ -7,7 +7,6 @@ export const zigPack = definePack({
   gitignore: ['zig-out/', '.zig-cache/'],
   environment: { cacheEnv: { ZIG_GLOBAL_CACHE_DIR: 'zig' } },
   commands: { build: 'zig build-lib src/root.zig -fno-emit-bin', test: 'zig test src/root.zig' },
-  scaffoldFiles: { 'src/root.zig': '//! Library root.\n' },
 });
 
 export const elixirPack = definePack({
@@ -19,10 +18,6 @@ export const elixirPack = definePack({
   testPatterns: ['**/*_test.exs'],
   environment: { cacheEnv: { MIX_HOME: 'mix', HEX_HOME: 'hex' } },
   commands: { build: 'mix compile', test: 'mix test' },
-  scaffoldFiles: {
-    'mix.exs': `defmodule Migration.MixProject do\n  use Mix.Project\n  def project, do: [app: :{project}, version: "0.1.0"]\nend\n`,
-    'test/test_helper.exs': 'ExUnit.start()\n',
-  },
 });
 
 export const haskellPack = definePack({
@@ -33,10 +28,6 @@ export const haskellPack = definePack({
   gitignore: ['dist-newstyle/'],
   testPatterns: ['**/*Spec.hs'],
   commands: { build: 'cabal build all', test: 'cabal test all' },
-  scaffoldFiles: {
-    'library.cabal': 'cabal-version: 3.0\nname: library\nversion: 0.1.0\nlibrary\n  exposed-modules: Library\n  hs-source-dirs: src\n  build-depends: base\n  default-language: Haskell2010\n',
-    'src/Library.hs': 'module Library where\n',
-  },
 });
 
 export const dartPack = definePack({
@@ -48,9 +39,6 @@ export const dartPack = definePack({
   indexing: { scip: 'scip-dart', metadataFiles: ['pubspec.yaml'] },
   environment: { cacheEnv: { PUB_CACHE: 'pub' } },
   commands: { build: 'dart analyze', test: 'dart test' },
-  scaffoldFiles: {
-    'pubspec.yaml': 'name: {project}\nversion: 0.1.0\nenvironment:\n  sdk: ">=3.0.0 <4.0.0"\n',
-  },
 });
 
 export const swiftPack = definePack({
@@ -64,10 +52,6 @@ export const swiftPack = definePack({
     build: 'swift build',
     test: `swift test --xunit-output "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
-  },
-  scaffoldFiles: {
-    'Package.swift': '// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: "{project}", targets: [.target(name: "Library")])\n',
-    'Sources/Library/Library.swift': '// Public library surface.\n',
   },
 });
 
@@ -85,10 +69,6 @@ export const rubyPack = definePack({
     test: `rspec --format RspecJunitFormatter --out "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
   },
-  scaffoldFiles: {
-    Gemfile: 'source "https://rubygems.org"\n',
-    'lib/library.rb': '# frozen_string_literal: true\n',
-  },
 });
 
 export const luaPack = definePack({
@@ -103,7 +83,6 @@ export const luaPack = definePack({
     test: `busted -o junit > "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     testRunner: 'junit',
   },
-  scaffoldFiles: { 'init.lua': 'return {}\n' },
 });
 
 export const rPack = definePack({
@@ -119,9 +98,5 @@ export const rPack = definePack({
     build: 'Rscript -e \'invisible(lapply(list.files("R", full.names=TRUE), parse))\'',
     test: 'Rscript -e \'testthat::test_dir("tests/testthat", reporter=testthat::JunitReporter$new(file=file.path(Sys.getenv("AAMF_TEST_REPORT_DIR"),"tests.xml")))\'',
     testRunner: 'junit',
-  },
-  scaffoldFiles: {
-    'R/library.R': '# Package functions.\n',
-    NAMESPACE: '# Public exports.\n',
   },
 });

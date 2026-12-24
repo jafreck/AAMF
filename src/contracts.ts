@@ -74,6 +74,15 @@ export interface SelectionDetails {
     unitStates: readonly { id: string; root: string; contract: string; dependsOn: readonly string[]; state: string }[];
     upstreamFiles: readonly string[];
   };
+  readonly scaffold?: {
+    mode: 'initial' | 'replan';
+    deliverables?: readonly string[];
+    gitignore?: readonly string[];
+    lockfiles?: readonly string[];
+    addedUnits?: readonly string[];
+    removedUnits?: readonly string[];
+    preservedUnits?: readonly string[];
+  };
 }
 export interface Selection {
   readonly tasks?: readonly Task[];

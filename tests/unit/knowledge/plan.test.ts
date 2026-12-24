@@ -57,9 +57,15 @@ it('makes configured requirements runtime obligations instead of planner-authore
   });
 });
 
-it('adds scaffolded module entry files to the unit spine', () => {
+it('adds explicitly seeded scaffold module entry files to the unit spine', () => {
   const spec = config();
   spec.target.language = 'rust';
+  spec.languages = {
+    rust: {
+      aliases: [], sourceExtensions: [], defaultCommands: {},
+      scaffoldFiles: { 'pkg/src/lib.rs': '//! lib\n' },
+    },
+  };
   const input = plan();
   input.finalization.tests = ['tests/e2e_test.rs'];
   input.units[0].tasks[0].paths = ['pkg/a.rs'];
@@ -368,4 +374,83 @@ it('merges localized plan patches without disturbing unrelated units', () => {
   expect(patched.units[0].contract).toBe('updated contract');
   expect(patched.obligations.map(o => o.id)).toContain('extra');
   expect(() => mergePlanPatch(base, { units: base.units, removeUnits: ['missing'] })).toThrow(/unknown unit/i);
+});
+
+it('validates symbolOwnership ranges, rejects mixed modes, dropped files, and unpartitioned multi-task splits', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 20;
+  spec.pipeline.coalesceSmallTasks = false;
+  const big = 'big.c';
+  const helper = 'helper.c';
+  const symA = sym(big, 'fn_a', 1, 10);
+  const symB = sym(big, 'fn_b', 11, 20);
+  const symH = sym(helper, 'util', 1, 5);
+  const facts: Evidence = {
+    lines: new Map([[big, 20], [helper, 5]]),
+    declarations: new Map([[big, [symA, symB]], [helper, [symH]]]),
+    edges: [
+      { kind: 'call', from: big, to: helper, name: 'util', line: 5 },
+      { kind: 'call', from: big, to: big, name: 'fn_a', line: 15 },
+    ],
+  };
+  const splitSource = { ...source, files: [big, helper] };
+
+  const rangedPlan = proposal.parse({
+    architecture: 'range split',
+    obligations: [{ id: 'o1', description: 'preserve behavior' }],
+    finalization: { tests: ['e2e_test.go'], documentation: ['README.md'] },
+    units: [
+      {
+        id: 'helper', root: 'helper', contract: 'helper api', mode: 'serial',
+        tasks: [{ id: 't-helper', description: 'helper', sources: [helper], paths: ['helper/util.go'] }],
+      },
+      {
+        id: 'part-a', root: 'part-a', contract: 'part a', mode: 'serial',
+        symbolOwnership: { [big]: { ranges: [{ path: big, start: 1, end: 10 }] } },
+        tasks: [{ id: 't-a', description: 'a', sources: [big], paths: ['part-a/a.go'], obligations: ['o1'] }],
+      },
+      {
+        id: 'part-b', root: 'part-b', contract: 'part b', mode: 'serial',
+        symbolOwnership: { [big]: { ranges: [{ path: big, start: 11, end: 20 }] } },
+        tasks: [{ id: 't-b', description: 'b', sources: [big], paths: ['part-b/b.go'] }],
+      },
+    ],
+  });
+  const validatedRanges = validate(spec, splitSource, rangedPlan, facts);
+  expect(validatedRanges.units.find(u => u.id === 'part-a')?.dependsOn).toEqual(['helper']);
+  expect(validatedRanges.units.find(u => u.id === 'part-b')?.dependsOn).toEqual(['part-a']);
+
+  const droppedFile = structuredClone(rangedPlan);
+  droppedFile.units[1].tasks[0].sources = [helper];
+  droppedFile.units[2].tasks[0].sources = [helper];
+  expect(() => validate(spec, splitSource, droppedFile, facts)).toThrow(/Uncovered symbol ownership/);
+
+  const mixedAcrossUnits = structuredClone(rangedPlan);
+  mixedAcrossUnits.units[1].symbolOwnership = { [big]: { symbols: [symA.id] } };
+  expect(() => validate(spec, splitSource, mixedAcrossUnits, facts)).toThrow(/Mixed symbol and range ownership across units/);
+
+  const mixedInUnit = structuredClone(rangedPlan);
+  mixedInUnit.units[1].symbolOwnership = { [big]: { symbols: [symA.id], ranges: [{ path: big, start: 1, end: 10 }] } };
+  expect(() => validate(spec, splitSource, mixedInUnit, facts)).toThrow(/Mixed symbol and range ownership in part-a/);
+
+  const ambiguousMapping = structuredClone(rangedPlan);
+  ambiguousMapping.fileMappings = { [big]: 'part-a/a.go' };
+  expect(() => validate(spec, splitSource, ambiguousMapping, facts)).toThrow(/Ambiguous file and symbol ownership/);
+
+  const multiTaskMissingRanges = structuredClone(rangedPlan);
+  multiTaskMissingRanges.units[1].tasks = [
+    { id: 't-a1', description: 'a1', sources: [big], paths: ['part-a/a1.go'], obligations: ['o1'], dependsOn: [] },
+    { id: 't-a2', description: 'a2', sources: [big], paths: ['part-a/a2.go'], obligations: [], dependsOn: [] },
+  ];
+  expect(() => validate(spec, splitSource, multiTaskMissingRanges, facts)).toThrow(/Missing source range in t-a1/);
+
+  const multiTaskOverlap = structuredClone(multiTaskMissingRanges);
+  multiTaskOverlap.units[1].tasks[0].ranges = [{ path: big, start: 1, end: 6 }];
+  multiTaskOverlap.units[1].tasks[1].ranges = [{ path: big, start: 6, end: 10 }];
+  expect(() => validate(spec, splitSource, multiTaskOverlap, facts)).toThrow(/Overlapping source ranges in part-a/);
+
+  const multiTaskPartitioned = structuredClone(multiTaskMissingRanges);
+  multiTaskPartitioned.units[1].tasks[0].ranges = [{ path: big, start: 1, end: 5 }];
+  multiTaskPartitioned.units[1].tasks[1].ranges = [{ path: big, start: 6, end: 10 }];
+  expect(validate(spec, splitSource, multiTaskPartitioned, facts).units[1].tasks).toHaveLength(2);
 });

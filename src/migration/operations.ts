@@ -115,8 +115,9 @@ async function gates(s: Services, change: Change, { job, tree, cwd, scope, signa
   const binding = change.plan && (scope === 'workspace' || scope === 'cold') ? frozen(s.writer.db) : undefined;
   if (binding && binding.id !== change.plan) throw new Error('Verification plan changed');
   const requiredTests = job.stage === 5 ? repairs.protectedTests(s.writer.db, job) : undefined;
+  const units = binding?.plan.units ?? (scope === 'scaffold' ? change.design.units : undefined);
   const checks = await s.pool.run(change.priority ?? 0, () =>
-    s.verify({ scope, unit, units: binding?.plan.units, cwd, signal, stage: change.stage, sourceRoot: s.source.root, baseline: s.baseline,
+    s.verify({ scope, unit, units, cwd, signal, stage: change.stage, sourceRoot: s.source.root, baseline: s.baseline,
       tree, requiredTests, profile: verificationProfile(s.spec) }), signal);
   signal.throwIfAborted();
   if (!checks.length) throw new Error(`No ${scope} evidence`);
@@ -387,23 +388,31 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         return;
       }
       pure = await compose(s, change, pure, edits);
-    } else if (!prior && change.author) {
-      pure = await s.git.checkout(pure, async cwd => {
-        await change.author!(cwd, signal);
-        return s.git.snapshot(cwd, before, change.authoredPaths ?? change.scope, change.name);
-      });
-    } else if (!prior && change.role) {
-      const authored = await author(s, {
-        job, change, agent: change, base: pure, paths: change.authoredPaths ?? change.scope, findings: [], signal,
-      });
-      if (authored.kind === 'reproducer') return;
-      pure = authored.contribution.revision;
-      if (pure.tree === before.tree && change.role === 'implementer' && change.job !== 'integrate') {
-        fail(s.writer, job, 'No edit', [], 'no-edit');
-        return;
+    } else if (!prior || (!prior.resume && change.role && change.job === 'scaffold')) {
+      if (!prior && change.author) {
+        pure = await s.git.checkout(pure, async cwd => {
+          await change.author!(cwd, signal);
+          return s.git.snapshot(cwd, before, change.authoredPaths ?? change.scope, change.name);
+        });
+      }
+      if (change.role) {
+        const seedBase = pure;
+        const authored = await author(s, {
+          job, change, agent: change, base: seedBase, paths: change.authoredPaths ?? change.scope, findings: [], signal,
+        });
+        if (authored.kind === 'reproducer') return;
+        pure = authored.contribution.revision;
+        if (protectedFiles.size && (await s.git.changed(seedBase, pure)).some(file => protectedFiles.has(file))) {
+          fail(s.writer, job, 'Cannot modify protected files');
+          return;
+        }
+        if (pure.tree === seedBase.tree && change.role === 'implementer' && change.job !== 'integrate' && change.job !== 'scaffold') {
+          fail(s.writer, job, 'No edit', [], 'no-edit');
+          return;
+        }
       }
     }
-    if (protectedFiles.size && (await s.git.changed(before, pure)).some(file => protectedFiles.has(file))) {
+    if (protectedFiles.size && !change.author && (await s.git.changed(before, pure)).some(file => protectedFiles.has(file))) {
       fail(s.writer, job, 'Cannot replace a pinned end-to-end reproducer');
       return;
     }

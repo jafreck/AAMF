@@ -79,7 +79,6 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
       commands: { ...base?.commands, ...custom.defaultCommands },
       manifest,
       scaffoldFiles: { ...base?.scaffoldFiles, ...custom.scaffoldFiles },
-      scaffolder: base?.scaffolder,
       gitignore: custom.gitignore ?? base?.gitignore ?? [],
       testPatterns: custom.testPatterns ?? base?.testPatterns ?? [],
       testFilename: custom.testPatterns ? undefined : base?.testFilename,
@@ -204,8 +203,6 @@ export function checkCapabilities(spec: Spec): void {
   }
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
-  const support = capabilities(pack);
-  if (!support.scaffold) throw new Error(`Missing target scaffold for ${pack.id}: configure scaffoldFiles`);
   for (const command of ['build', 'test', 'testRunner'] as const) {
     if (!commands[command]?.trim()) throw new Error(`Missing ${pack.id} target.commands.${command}`);
   }

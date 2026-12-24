@@ -48,7 +48,7 @@ function definition(db: Statements, kind: 'plan' | 'proposal') {
 export const proposed = (db: Statements) => definition(db, 'proposal');
 export function frozen(db: Statements) {
   const base = definition(db, 'plan');
-  const latest = latestPlanRevision(db);
+  const latest = latestPlanRevision(db, undefined, base.id);
   return latest ? { id: base.id, plan: latest.plan } : base;
 }
 

@@ -26,9 +26,9 @@ export async function initialize(s: Services) {
 
 function prepare(s: Services, input: Plan) {
   const plan = validatePlan(s.spec, s.source, input);
-  const generated = scaffoldPaths(s.spec, plan);
+  const generated = scaffoldPaths(s.spec);
   const assets = deliverables(s.spec, generated);
-  return { plan, assets, scope: [...generated, ...assets.map(asset => asset.target)].sort() };
+  return { plan, assets, generated, scope: [...generated, ...assets.map(asset => asset.target)].sort() };
 }
 
 function validateProposal(s: Services, output: Result) {
@@ -99,15 +99,39 @@ export async function scaffold(s: Services, signal: AbortSignal) {
   const { db } = s.writer;
   if (accepted(db, 'skeleton')) return;
   const approved = proposed(db);
-  const { plan, assets, scope } = prepare(s, approved.plan);
-  await decide(s, {
-    stage: 2, name: 'skeleton', stream: 'head', plan: approved.id, policy: 'scaffold', base: required(db),
-    dependencies: [], scope, design: plan,
-    async author(cwd, abort) {
-      await generate(s.spec, plan, cwd, abort);
-      await copyAssets(s.source, assets, cwd, abort);
-    },
-    effects: { disposition: 'publish', boundary: 'skeleton', plan },
-  }, 1, signal);
+  const { plan, assets, generated, scope } = prepare(s, approved.plan);
+  const deliverablePaths = assets.map(asset => asset.target);
+  const deterministic = generated.length > 0;
+  const pack = language(s.spec, s.spec.target.language);
+  const author = deterministic || assets.length
+    ? async (cwd: string, abort: AbortSignal) => {
+      if (deterministic) await generate(s.spec, cwd, abort);
+      if (assets.length) await copyAssets(s.source, assets, cwd, abort);
+    }
+    : undefined;
+  const common = {
+    stage: 2, name: 'skeleton', stream: 'head', plan: approved.id, policy: 'scaffold' as const, base: required(db),
+    dependencies: [], design: plan, author, effects: { disposition: 'publish' as const, boundary: 'skeleton', plan },
+  };
+  await decide(s, deterministic
+    ? { ...common, scope }
+    : {
+      ...common,
+      scope: ['.'],
+      role: 'implementer',
+      job: 'scaffold',
+      contextScope: { kind: 'workspace' },
+      protectedPaths: deliverablePaths,
+      selection: {
+        details: {
+          scaffold: {
+            mode: 'initial',
+            deliverables: deliverablePaths,
+            gitignore: pack.gitignore,
+            lockfiles: pack.lockfiles,
+          },
+        },
+      },
+    }, deterministic ? 1 : 1 + s.spec.verification.maxUnitRetries, signal);
   recordPlanRevision(s.writer, { plan, reason: 'initial' });
 }

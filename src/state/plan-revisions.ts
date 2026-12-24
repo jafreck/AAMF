@@ -4,6 +4,8 @@ import { write, type Statements, type Writer } from './transaction.ts';
 
 export interface PlanRevisionRecord {
   readonly revision: number;
+  readonly generation: number;
+  readonly planId: string;
   readonly parentRevision: number | null;
   readonly plan: Plan;
   readonly reason: string;
@@ -13,6 +15,8 @@ export interface PlanRevisionRecord {
 
 const rowSchema = z.object({
   revision: z.number(),
+  generation: z.number(),
+  plan_id: z.string(),
   parent_revision: z.number().nullable(),
   plan_json: z.string(),
   reason: z.string(),
@@ -24,6 +28,8 @@ function parseRow(row: unknown): PlanRevisionRecord {
   const parsed = rowSchema.parse(row);
   return {
     revision: parsed.revision,
+    generation: parsed.generation,
+    planId: parsed.plan_id,
     parentRevision: parsed.parent_revision,
     plan: proposal.parse(JSON.parse(parsed.plan_json)),
     reason: parsed.reason,
@@ -32,35 +38,51 @@ function parseRow(row: unknown): PlanRevisionRecord {
   };
 }
 
+function activeScope(db: Statements, generation?: number, planId?: string) {
+  const gen = generation ?? z.number().parse(db.prepare('SELECT generation FROM run').get()?.generation ?? 1);
+  if (planId !== undefined) return { generation: gen, planId };
+  const activePlan = db.prepare(`SELECT p.id FROM plans p JOIN current c ON c.attempt=p.attempt
+    WHERE c.name='skeleton' LIMIT 1`).get();
+  return { generation: gen, planId: activePlan ? String(activePlan.id) : '' };
+}
+
 export function recordPlanRevision(
   writer: Writer,
-  input: { plan: Plan; reason: string; triggerUnit?: string; now?: number },
+  input: { plan: Plan; reason: string; triggerUnit?: string; now?: number; planId?: string },
 ): PlanRevisionRecord {
   return write(writer, db => {
-    const latest = db.prepare('SELECT revision FROM plan_revisions ORDER BY revision DESC LIMIT 1').get();
+    const scope = activeScope(db, writer.generation, input.planId);
+    const latest = db.prepare(
+      'SELECT revision FROM plan_revisions WHERE generation=? AND plan_id=? ORDER BY revision DESC LIMIT 1',
+    ).get(scope.generation, scope.planId);
     const parentRevision = latest ? z.number().parse(latest.revision) : null;
-    const revision = (parentRevision ?? 0) + 1;
     const createdAt = input.now ?? Date.now();
     const triggerUnit = input.triggerUnit ?? null;
-    db.prepare('INSERT INTO plan_revisions VALUES(?,?,?,?,?,?)')
-      .run(revision, parentRevision, JSON.stringify(input.plan), input.reason, triggerUnit, createdAt);
-    const activePlan = db.prepare(`SELECT p.id FROM plans p JOIN current c ON c.attempt=p.attempt
-      WHERE c.name='skeleton' LIMIT 1`).get();
-    if (activePlan) {
+    const revision = Number(db.prepare(
+      `INSERT INTO plan_revisions(generation,plan_id,parent_revision,plan_json,reason,trigger_unit,created_at)
+       VALUES(?,?,?,?,?,?,?)`,
+    ).run(scope.generation, scope.planId, parentRevision, JSON.stringify(input.plan), input.reason, triggerUnit, createdAt).lastInsertRowid);
+    if (scope.planId) {
       for (const obligation of input.plan.obligations) {
         db.prepare('INSERT OR IGNORE INTO obligations(plan,name,description) VALUES(?,?,?)')
-          .run(String(activePlan.id), obligation.id, obligation.description);
+          .run(scope.planId, obligation.id, obligation.description);
       }
     }
-    return { revision, parentRevision, plan: input.plan, reason: input.reason, triggerUnit, createdAt };
+    return { revision, generation: scope.generation, planId: scope.planId, parentRevision, plan: input.plan, reason: input.reason, triggerUnit, createdAt };
   });
 }
 
-export function latestPlanRevision(db: Statements): PlanRevisionRecord | undefined {
-  const row = db.prepare('SELECT * FROM plan_revisions ORDER BY revision DESC LIMIT 1').get();
+export function latestPlanRevision(db: Statements, generation?: number, planId?: string): PlanRevisionRecord | undefined {
+  const scope = activeScope(db, generation, planId);
+  const row = db.prepare(
+    'SELECT * FROM plan_revisions WHERE generation=? AND plan_id=? ORDER BY revision DESC LIMIT 1',
+  ).get(scope.generation, scope.planId);
   return row ? parseRow(row) : undefined;
 }
 
-export function listPlanRevisions(db: Statements): PlanRevisionRecord[] {
-  return db.prepare('SELECT * FROM plan_revisions ORDER BY revision ASC').all().map(parseRow);
+export function listPlanRevisions(db: Statements, generation?: number, planId?: string): PlanRevisionRecord[] {
+  const scope = activeScope(db, generation, planId);
+  return db.prepare(
+    'SELECT * FROM plan_revisions WHERE generation=? AND plan_id=? ORDER BY revision ASC',
+  ).all(scope.generation, scope.planId).map(parseRow);
 }

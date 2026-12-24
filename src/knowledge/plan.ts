@@ -123,6 +123,40 @@ interface OwnershipMap {
   fileOwners: Map<string, Unit>;
   symbolOwners: Map<string, Map<string, Unit>>;
   remainderOwners: Map<string, Unit>;
+  rangeOwners: Map<string, { start: number; end: number; unit: Unit }[]>;
+}
+
+function mergeIntervals(intervals: readonly { start: number; end: number }[]) {
+  const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const interval of sorted) {
+    const prior = merged.at(-1);
+    if (prior && interval.start <= prior.end + 1) prior.end = Math.max(prior.end, interval.end);
+    else merged.push({ ...interval });
+  }
+  return merged;
+}
+
+function coverExact(
+  file: string,
+  unitId: string,
+  owned: readonly { start: number; end: number }[],
+  assigned: readonly { start: number; end: number }[],
+  problems: string[],
+) {
+  const sorted = [...assigned].sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].start <= sorted[i - 1].end) {
+      problems.push(`Overlapping source ranges in ${unitId} for ${file} at line ${sorted[i].start}`);
+      return;
+    }
+  }
+  const expected = mergeIntervals(owned);
+  const actual = mergeIntervals(sorted);
+  if (expected.length !== actual.length
+    || expected.some((interval, index) => interval.start !== actual[index].start || interval.end !== actual[index].end)) {
+    problems.push(`Invalid source coverage in ${unitId} for ${file}`);
+  }
 }
 
 function unitOwnedRanges(file: string, unit: Unit, evidence: Evidence | undefined): SourceRange[] {
@@ -150,7 +184,9 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
   const fileOwners = new Map<string, Unit>();
   const symbolOwners = new Map<string, Map<string, Unit>>();
   const remainderOwners = new Map<string, Unit>();
+  const rangeOwners = new Map<string, { start: number; end: number; unit: Unit }[]>();
   const symbolSplitFiles = new Set<string>();
+  const splitMode = new Map<string, Set<'symbols' | 'ranges'>>();
   const ranges = new Map<string, SourceRange[]>();
   const mappings = new Map(Object.entries(plan.fileMappings ?? {}));
   for (const file of mappings.keys()) {
@@ -162,6 +198,9 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
         problems.push(`Unknown symbol-owned source in ${unit.id}: ${file}`);
         continue;
       }
+      if (mappings.has(file)) {
+        problems.push(`Ambiguous file and symbol ownership: ${file}`);
+      }
       symbolSplitFiles.add(file);
       const size = evidence?.lines.get(file);
       const indexed = evidence?.declarations.get(file);
@@ -169,11 +208,25 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
         problems.push(`Symbol ownership requires SCIP index for ${file}`);
         continue;
       }
-      if (entry.ranges?.length) {
-        if (entry.ranges.some(range => range.path !== file)) {
+      const hasRanges = Boolean(entry.ranges?.length);
+      const hasSymbols = entry.symbols.length > 0 || entry.includeRemainder === true;
+      const modes = splitMode.get(file) ?? new Set<'symbols' | 'ranges'>();
+      splitMode.set(file, modes);
+      if (hasRanges) modes.add('ranges');
+      if (hasSymbols) modes.add('symbols');
+      if (hasRanges && hasSymbols) {
+        problems.push(`Mixed symbol and range ownership in ${unit.id} for ${file}`);
+        continue;
+      }
+      if (hasRanges) {
+        if (entry.ranges!.some(range => range.path !== file)) {
           problems.push(`Mismatched range path in symbolOwnership for ${unit.id}: ${file}`);
         }
-        ranges.set(file, [...(ranges.get(file) ?? []), ...entry.ranges.filter(range => range.path === file)]);
+        const matching = entry.ranges!.filter(range => range.path === file);
+        ranges.set(file, [...(ranges.get(file) ?? []), ...matching]);
+        const owned = rangeOwners.get(file) ?? [];
+        for (const range of matching) owned.push({ start: range.start, end: range.end, unit });
+        rangeOwners.set(file, owned);
       } else {
         const validIds = new Set(indexed.map(symbol => symbol.id));
         const claimed = symbolOwners.get(file) ?? new Map<string, Unit>();
@@ -200,8 +253,12 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
     const size = evidence?.lines.get(file);
     const indexed = evidence?.declarations.get(file);
     if (!size || !indexed) continue;
-    const usesRanges = plan.units.some(unit => Boolean(unit.symbolOwnership?.[file]?.ranges?.length));
-    if (usesRanges) continue;
+    const modes = splitMode.get(file);
+    if (modes && modes.size > 1) {
+      problems.push(`Mixed symbol and range ownership across units for ${file}`);
+      continue;
+    }
+    if (modes?.has('ranges')) continue;
     const claimed = symbolOwners.get(file) ?? new Map<string, Unit>();
     for (const symbol of indexed) {
       if (!claimed.has(symbol.id)) problems.push(`Uncovered symbol ${symbol.id} (${symbol.name}) in ${file}`);
@@ -211,7 +268,8 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
       problems.push(`Missing remainder owner for ${file}`);
     }
   }
-  const coveredSources = new Set<string>(symbolSplitFiles);
+  const coveredSources = new Set<string>();
+  const coveredSplitTasks = new Map<string, Map<string, Task[]>>();
   for (const unit of plan.units) {
     for (const task of unit.tasks) {
       const inputs = unique(task.sources, 'source', problems);
@@ -226,10 +284,9 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
             problems.push(`Unit ${unit.id} references split source without symbolOwnership: ${file}`);
             continue;
           }
-          if (!task.ranges?.some(range => range.path === file)) {
-            const owned = unitOwnedRanges(file, unit, evidence);
-            if (owned.length) task.ranges = [...(task.ranges ?? []), ...owned];
-          }
+          const byUnit = coveredSplitTasks.get(file) ?? new Map<string, Task[]>();
+          coveredSplitTasks.set(file, byUnit);
+          byUnit.set(unit.id, [...(byUnit.get(unit.id) ?? []), task]);
           coveredSources.add(file);
           continue;
         }
@@ -264,18 +321,58 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
       }
     }
   }
+  for (const unit of plan.units) {
+    for (const file of Object.keys(unit.symbolOwnership ?? {})) {
+      if (!files.has(file)) continue;
+      const tasksForFile = coveredSplitTasks.get(file)?.get(unit.id) ?? [];
+      if (!tasksForFile.length) {
+        problems.push(`Uncovered symbol ownership in ${unit.id} for ${file}`);
+        continue;
+      }
+      const owned = unitOwnedRanges(file, unit, evidence);
+      if (!owned.length) continue;
+      if (tasksForFile.length === 1 && !tasksForFile[0].ranges?.some(range => range.path === file)) {
+        tasksForFile[0].ranges = [...(tasksForFile[0].ranges ?? []), ...owned];
+        continue;
+      }
+      const assigned: SourceRange[] = [];
+      let complete = true;
+      for (const task of tasksForFile) {
+        const taskRanges = task.ranges?.filter(range => range.path === file) ?? [];
+        if (!taskRanges.length) {
+          problems.push(`Missing source range in ${task.id} for ${file}`);
+          complete = false;
+        } else assigned.push(...taskRanges);
+      }
+      if (complete) coverExact(file, unit.id, owned, assigned, problems);
+    }
+  }
   const missing = source.files.filter(file => !coveredSources.has(file));
   if (missing.length) problems.push(`Uncovered source files: ${missing.join(', ')}`);
   for (const [file, assigned] of ranges) cover(file, assigned, evidence!.lines.get(file)!, problems);
   if (mappings.size) plan.fileMappings = Object.fromEntries(mappings);
-  return { fileOwners, symbolOwners, remainderOwners };
+  return { fileOwners, symbolOwners, remainderOwners, rangeOwners };
 }
 
 function resolveOwner(ownershipMap: OwnershipMap, evidence: Evidence, file: string, line?: number, name?: string): Unit | undefined {
   const direct = ownershipMap.fileOwners.get(file);
   if (direct) return direct;
-  const bySymbol = ownershipMap.symbolOwners.get(file);
   const indexed = evidence.declarations.get(file) ?? [];
+  const byRange = ownershipMap.rangeOwners.get(file);
+  if (byRange) {
+    if (line !== undefined) {
+      return byRange.find(entry => entry.start <= line && line <= entry.end)?.unit;
+    }
+    if (name !== undefined) {
+      const matches = indexed.filter(symbol => symbol.name === name);
+      if (matches.length === 1) {
+        const start = matches[0].startLine;
+        return byRange.find(entry => entry.start <= start && start <= entry.end)?.unit;
+      }
+    }
+    return undefined;
+  }
+  const bySymbol = ownershipMap.symbolOwners.get(file);
   if (bySymbol && line !== undefined) {
     const containing = indexed.find(symbol => symbol.startLine <= line && line <= symbol.endLine);
     if (containing) return bySymbol.get(containing.id);
@@ -527,7 +624,7 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
   const pack = language(spec, spec.target.language);
   let scaffolded: string[] = [];
   try {
-    scaffolded = scaffoldPaths(spec, plan);
+    scaffolded = scaffoldPaths(spec);
   } catch (error) {
     problems.push(error instanceof Error ? error.message : String(error));
   }

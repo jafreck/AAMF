@@ -69,7 +69,7 @@ const rules = {
     git: { authorName: 'assignment', authorEmail: 'assignment', autoInit: 'immutable' },
   },
   policy: {
-    ffi: 'plan', apiCompatibility: 'plan',
+    apiCompatibility: 'plan',
     prohibitedDependencies: 'verification', allowedDependencies: 'verification', allowExternalDependencies: 'verification',
     strictDeadCodeLint: 'verification',
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },

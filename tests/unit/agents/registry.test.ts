@@ -59,7 +59,7 @@ it('rejects mismatched roles and jobs in generic stage inputs at compile time', 
   expectTypeOf<{ role: 'auditor'; job: 'serial' }>().not.toMatchTypeOf<StageInput>();
   expectTypeOf<Mismatched>().not.toMatchTypeOf<Invocation>();
   expectTypeOf<{ role: 'auditor'; job: 'serial' }>().not.toMatchTypeOf<Pick<Change<'auditor'>, 'role' | 'job'>>();
-  expectTypeOf<Invocation<'implementer'>['brief']['job']>().toEqualTypeOf<'serial' | 'leaf' | 'integrate'>();
+  expectTypeOf<Invocation<'implementer'>['brief']['job']>().toEqualTypeOf<'serial' | 'leaf' | 'scaffold' | 'integrate'>();
   expectTypeOf<Parameters<typeof agentContext<'auditor'>>[1]>().toEqualTypeOf<AgentJobFor<'auditor'> | undefined>();
   expectTypeOf<'auditor.serial'>().not.toMatchTypeOf<QualifiedAgentJob>();
   expectTypeOf<'implementer.serial'>().toMatchTypeOf<QualifiedAgentJob>();
@@ -83,6 +83,10 @@ it('enforces job role, stage, ownership and capabilities without widening role g
     .toMatchObject({ workspace: { kind: 'workspace', scope: 'target' } });
   expect(materialize(spec, { ...work, role: 'implementer', job: 'integrate', scope: ['.'], ownedPaths: ['.'] }))
     .toMatchObject({ jobId: 'implementer.integrate' });
+  expect(materialize(spec, { ...work, role: 'implementer', job: 'scaffold', stage: 2, scope: ['.'], ownedPaths: ['.'] }))
+    .toMatchObject({ jobId: 'implementer.scaffold', workspace: { kind: 'workspace', scope: 'target' } });
+  expect(materialize(spec, { ...work, role: 'planner', job: 'replan', stage: 3, scope: [], ownedPaths: [] }))
+    .toMatchObject({ jobId: 'planner.replan', readOnly: true, workspace: { kind: 'read-only', scope: 'target' } });
 });
 
 it('uses resolver job routing only when no explicit role or retry route overrides it', () => {

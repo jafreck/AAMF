@@ -134,6 +134,22 @@ function respond(work, cwd) {
     write(cwd, { 'README.md': model.documentation })
     return pass({ outputFiles: ['README.md'] })
   }
+  if (work.role === 'implementer' && work.job === 'scaffold') {
+    const pkg = { name: 'ledger_testbed', version: '0.1.0', private: true, type: 'module' }
+    const lock = {
+      name: pkg.name,
+      version: pkg.version,
+      lockfileVersion: 3,
+      requires: true,
+      packages: { '': { name: pkg.name, version: pkg.version } },
+    }
+    write(cwd, {
+      'package.json': `${JSON.stringify(pkg, null, 2)}\n`,
+      'package-lock.json': `${JSON.stringify(lock, null, 2)}\n`,
+      'src/index.js': 'export {};\n',
+    })
+    return pass({ outputFiles: ['package.json', 'package-lock.json', 'src/index.js'] })
+  }
   if (work.role === 'implementer' && work.job === 'integrate') {
     const files = Object.fromEntries(Object.entries(model.spines)
       .filter(([path]) => work.scope.includes(path)))

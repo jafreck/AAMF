@@ -1,6 +1,6 @@
 import '../../shared/migration.ts';
 import { source } from '../../shared/knowledge.ts';
-import { stat } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { result, type Dispatch, type Verify } from '../../../src/contracts.ts';
@@ -24,9 +24,18 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
   }));
   const signal = new AbortController().signal;
   let count = 0;
-  const dispatch: Dispatch = async (assignment, _env, ledger) => {
-    expect(assignment.role).toBe('planner');
+  let scaffoldCount = 0;
+  const dispatch: Dispatch = async (assignment, env, ledger) => {
     const receipt = ledger.start('test', 'test', assignment.workId);
+    if (assignment.role === 'implementer' && assignment.job === 'scaffold') {
+      scaffoldCount++;
+      await mkdir(join(env.cwd, 'src'), { recursive: true });
+      await writeFile(join(env.cwd, 'package.json'), '{"name":"freeze","private":true,"type":"module"}\n');
+      await writeFile(join(env.cwd, 'src/index.js'), 'export {};\n');
+      ledger.finish(receipt, { input: 1 });
+      return result.parse({ status: 'pass', summary: 'scaffold', outputFiles: ['package.json', 'src/index.js'] });
+    }
+    expect(assignment.role).toBe('planner');
     count++;
     if (count > 1) {
       expect(assignment.previous?.error).toContain('wrong.js');
@@ -69,4 +78,5 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
     ...adapters, index: async () => ({ ...snapshot, fingerprint: 'changed' }),
   })).rejects.toThrow(/source identity/i);
   expect(count).toBe(2);
+  expect(scaffoldCount).toBe(1);
 });

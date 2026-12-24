@@ -84,7 +84,6 @@ const source = z.strictObject({
 
 const dependencies = strings.transform(values => [...new Set(values)].sort());
 const policy = z.strictObject({
-  ffi: z.enum(['forbid', 'allow-internal', 'allow']).default('forbid'),
   apiCompatibility: z.enum(['idiomatic', 'strict', 'contract-defined']).default('idiomatic'),
   prohibitedDependencies: dependencies, allowedDependencies: dependencies, allowExternalDependencies: z.boolean().default(true),
   strictDeadCodeLint: z.boolean().default(true),

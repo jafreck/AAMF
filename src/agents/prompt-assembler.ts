@@ -277,7 +277,7 @@ function optional<T>(value: T | undefined, selected: Set<string>, omitted: Set<s
 function stableScope(assignment: Assignment): ContextScope | undefined {
   if (assignment.contextScope) return assignment.contextScope;
   if (assignment.job === 'proposal' || assignment.role === 'planner') return { kind: 'run' };
-  if (assignment.job === 'workspace' || assignment.job === 'test' || assignment.job === 'docs') return { kind: 'workspace' };
+  if (assignment.job === 'scaffold' || assignment.job === 'workspace' || assignment.job === 'test' || assignment.job === 'docs') return { kind: 'workspace' };
   return undefined;
 }
 

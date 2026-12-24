@@ -23,10 +23,11 @@ function suite(spec: Spec, subject: Subject) {
   const workspace = scope === 'workspace' || scope === 'cold';
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
-  const units = workspace ? subject.units ?? [] : [];
-  const boundaries = units.filter(member => member.publicBoundary || member.externalContract);
+  const units = workspace || scope === 'scaffold' ? subject.units ?? [] : [];
+  const boundaries = workspace ? units.filter(member => member.publicBoundary || member.externalContract) : [];
   const scopedLint = commands.lint?.includes('{unit}');
-  const selectedUnits = scopedLint ? units : boundaries;
+  const scaffoldUnitBuilds = scope === 'scaffold' && Boolean(commands.unitBuild) && units.length > 0;
+  const selectedUnits = scopedLint || scaffoldUnitBuilds ? units : boundaries;
   const selectors = new Map<string, Selector>();
   const vars: Record<string, string> = { AAMF_SCOPE: scope };
   type Run = (job: Job, waive: (id: string) => void) => Promise<string>;
@@ -85,7 +86,11 @@ function suite(spec: Spec, subject: Subject) {
     extra: { AAMF_BUILD_PROFILE: item.name, AAMF_BUILD_PROFILE_DEFINES: item.defines.join('\n') },
   }));
   if (!builds.length) builds.push(command(`${scope}-build`, build));
-  if (scope !== 'scaffold') {
+  if (scope === 'scaffold') {
+    if (scaffoldUnitBuilds) {
+      for (const member of units) command(`scaffold-unit-build:${member.id}`, commands.unitBuild, { member });
+    }
+  } else {
     if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary || unit?.externalContract)) {
       command('unit-boundary', commands.unitBoundaryCheck);
     }
@@ -126,7 +131,7 @@ export function requiredGates(spec: Spec, subject: Subject): string[] {
 
 function binding(subject: Subject) {
   const { scope, stage, unit, baseline, tree, profile, requiredTests } = subject;
-  const units = scope === 'workspace' || scope === 'cold' ? subject.units : undefined;
+  const units = scope === 'workspace' || scope === 'cold' || scope === 'scaffold' ? subject.units : undefined;
   const key = digest('verification-subject', { scope, stage, unit, units, baseline, tree, profile, requiredTests });
   return (name: string) => digest('verification-gate', { key, name });
 }

@@ -1,5 +1,5 @@
 import type { Spec } from '../configuration.ts';
-import type { Attribution, Plan, TestIdentity } from '../contracts.ts';
+import type { Attribution, TestIdentity } from '../contracts.ts';
 
 export interface ToolRunOptions {
   readonly reports?: string;
@@ -19,23 +19,6 @@ export interface ToolJob {
     stderr?: string;
     exitCode: number | null;
   }>;
-}
-
-export interface ScaffoldContext {
-  readonly projectName: string;
-  readonly identifier: string;
-  readonly units: Plan['units'];
-  readonly customFiles: boolean;
-  readonly baseFiles: ReadonlyMap<string, string>;
-}
-
-export interface ScaffoldOutput {
-  readonly files: Map<string, string>;
-  readonly coupled: Map<string, string>;
-}
-
-export interface Scaffolder {
-  generate(context: ScaffoldContext): ScaffoldOutput;
 }
 
 export interface ManifestDeclaration {
@@ -120,10 +103,6 @@ export function packageIdentifier(value: string): string {
   return /^[a-z]/.test(word) ? word : `pkg_${word || 'migration'}`;
 }
 
-export function templateScaffold(context: ScaffoldContext): ScaffoldOutput {
-  return { files: new Map(context.baseFiles), coupled: new Map() };
-}
-
 export interface PackCapabilities {
   readonly id: string;
   readonly scip: string | null;
@@ -146,7 +125,6 @@ export interface LanguagePack {
   readonly extensions: readonly string[];
   readonly commands: Spec['target']['commands'];
   readonly scaffoldFiles: Readonly<Record<string, string>>;
-  readonly scaffolder?: Scaffolder;
   readonly lockfiles: readonly string[];
   readonly gitignore: readonly string[];
   readonly testPatterns: readonly string[];

@@ -33,7 +33,7 @@ const config = {
     git: { authorName: 'Tester', authorEmail: 'test@example.org', autoInit: false },
   },
   policy: {
-    ffi: 'allow-internal', apiCompatibility: 'strict',
+    apiCompatibility: 'strict',
     prohibitedDependencies: ['left-pad'], allowedDependencies: ['zod'], allowExternalDependencies: false,
     strictDeadCodeLint: false,
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],

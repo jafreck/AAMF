@@ -1,4 +1,5 @@
-SELECT t.feedback,a.result,r.forwarded,a.target,b.oid base,o.oid edited,o.tree
+SELECT coalesce(t.feedback,CASE WHEN origin.outcome='failed' THEN origin.feedback END) feedback,
+  a.result,r.forwarded,a.target,b.oid base,o.oid edited,o.tree
 FROM assignments a
 JOIN attempts origin ON origin.id=a.attempt
 LEFT JOIN response_rejections r ON r.assignment=a.id
