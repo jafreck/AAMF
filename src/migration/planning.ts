@@ -6,6 +6,7 @@ import { language } from '../languages/index.ts';
 import { scaffold as generate, scaffoldPaths } from '../languages/scaffold.ts';
 import { accept } from '../state/accept.ts';
 import { accepted, proposed, required } from '../state/identity.ts';
+import { latestPlanRevision, recordPlanRevision } from '../state/plan-revisions.ts';
 import { begin, fail, failures, lastFailure, recordCandidate } from '../state/work.ts';
 import { runGraph } from './graph.ts';
 import { launchStageAgent } from './invocation.ts';
@@ -108,4 +109,7 @@ export async function scaffold(s: Services, signal: AbortSignal) {
     },
     effects: { disposition: 'publish', boundary: 'skeleton', plan },
   }, 1, signal);
+  if (!latestPlanRevision(db)) {
+    recordPlanRevision(s.writer, { plan, reason: 'initial' });
+  }
 }

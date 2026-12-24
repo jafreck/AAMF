@@ -152,24 +152,9 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
   const remainderOwners = new Map<string, Unit>();
   const symbolSplitFiles = new Set<string>();
   const ranges = new Map<string, SourceRange[]>();
-  const splits = plan.submoduleSplits ?? {};
   const mappings = new Map(Object.entries(plan.fileMappings ?? {}));
-  for (const file of [...mappings.keys(), ...Object.keys(splits)]) {
+  for (const file of mappings.keys()) {
     if (!files.has(file)) problems.push(`Unknown mapped source: ${file}`);
-  }
-  for (const [file, parts] of Object.entries(splits)) {
-    if (mappings.has(file)) {
-      problems.push(`Ambiguous file and submodule mappings: ${file}`);
-      continue;
-    }
-    const size = evidence?.lines.get(file);
-    if (!size) {
-      problems.push(`Cannot split without an indexed range: ${file}`);
-      continue;
-    }
-    cover(file, parts, size, problems);
-    disjoint(parts.map(p => p.targetPath), 'split targets', problems);
-    parts.sort((a, b) => a.start - b.start);
   }
   for (const unit of plan.units) {
     for (const [file, entry] of Object.entries(unit.symbolOwnership ?? {})) {
@@ -268,15 +253,13 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
         if (size) {
           const slices = assigned ?? [{ path: file, start: 1, end: size }];
           ranges.set(file, [...(ranges.get(file) ?? []), ...slices]);
-          if (!splits[file] && !mappings.has(file)) {
+          if (!assigned && !mappings.has(file)) {
             mappings.set(file, task.paths.length === task.sources.length ? task.paths[i] : task.paths[0]);
           }
         }
-        const targets = splits[file]?.filter(part => !assigned || assigned.some(range =>
-          range.start <= part.end && range.end >= part.start)).map(part => part.targetPath)
-          ?? (mappings.has(file) ? [mappings.get(file)!] : []);
-        for (const target of targets) {
-          if (!task.paths.some(scope => contains(scope, target))) problems.push(`Mapping outside task ${task.id}: ${target}`);
+        const target = mappings.get(file);
+        if (target && !task.paths.some(scope => contains(scope, target))) {
+          problems.push(`Mapping outside task ${task.id}: ${target}`);
         }
       }
     }
@@ -284,11 +267,6 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
   const missing = source.files.filter(file => !coveredSources.has(file));
   if (missing.length) problems.push(`Uncovered source files: ${missing.join(', ')}`);
   for (const [file, assigned] of ranges) cover(file, assigned, evidence!.lines.get(file)!, problems);
-  const targets = Object.values(splits).flatMap(parts => parts.map(p => p.targetPath));
-  disjoint(targets, 'split targets', problems);
-  for (const target of mappings.values()) {
-    if (targets.some(split => overlap(split, target))) problems.push(`Split and file mappings overlap: ${target}`);
-  }
   if (mappings.size) plan.fileMappings = Object.fromEntries(mappings);
   return { fileOwners, symbolOwners, remainderOwners };
 }
@@ -431,31 +409,28 @@ function length(range: SourceRange) {
 
 function split(plan: Plan, task: Task, evidence: Evidence, limit: number): Task[] {
   const ranges = task.ranges ?? task.sources.map(path => ({ path, start: 1, end: evidence.lines.get(path)! }));
-  const groups: { ranges: SourceRange[]; paths: string[]; size: number; split: boolean }[] = [];
+  const groups: { ranges: SourceRange[]; paths: string[]; size: number }[] = [];
   for (const range of ranges) {
     const file = range.path;
-    const parts = plan.submoduleSplits?.[file];
-    const targets = parts ?? [{ ...range, targetPath: plan.fileMappings?.[file] ?? task.paths[0] }];
-    for (const target of targets) {
-      let start = Math.max(range.start, target.start);
-      const stop = Math.min(range.end, target.end);
-      while (start <= stop) {
-        let end = Math.min(stop, start + limit - 1);
-        if (end < stop) {
-          const next = evidence.declarations.get(file)?.map(symbol => symbol.startLine).findLast(line => line > start && line <= end + 1);
-          if (next) end = next - 1;
-        }
-        const slice = { path: file, start, end };
-        let current = groups.at(-1);
-        if (!current || parts || current.split || current.size + length(slice) > limit) {
-          current = { ranges: [], paths: [], size: 0, split: Boolean(parts) };
-          groups.push(current);
-        }
-        current.ranges.push(slice);
-        current.size += length(slice);
-        if (!current.paths.includes(target.targetPath)) current.paths.push(target.targetPath);
-        start = end + 1;
+    const targetPath = plan.fileMappings?.[file] ?? task.paths[0];
+    let start = range.start;
+    const stop = range.end;
+    while (start <= stop) {
+      let end = Math.min(stop, start + limit - 1);
+      if (end < stop) {
+        const next = evidence.declarations.get(file)?.map(symbol => symbol.startLine).findLast(line => line > start && line <= end + 1);
+        if (next) end = next - 1;
       }
+      const slice = { path: file, start, end };
+      let current = groups.at(-1);
+      if (!current || current.size + length(slice) > limit) {
+        current = { ranges: [], paths: [], size: 0 };
+        groups.push(current);
+      }
+      current.ranges.push(slice);
+      current.size += length(slice);
+      if (!current.paths.includes(targetPath)) current.paths.push(targetPath);
+      start = end + 1;
     }
   }
   const targets = groups.flatMap(group => group.paths);
@@ -493,8 +468,7 @@ function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, probl
     if (prior && coalesceSmallTasks && unit.mode === 'serial'
       && !dependencies.has(prior.id) && !dependencies.has(task.id)
       && !prior.dependsOn.length && !task.dependsOn.length
-      && prior.estimatedLines! + task.estimatedLines! <= limit
-      && ![...prior.sources, ...task.sources].some(file => plan.submoduleSplits?.[file])) {
+      && prior.estimatedLines! + task.estimatedLines! <= limit) {
       prior.sources.push(...task.sources);
       prior.description += `\n${task.description}`;
       prior.paths.push(...task.paths);

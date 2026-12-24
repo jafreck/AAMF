@@ -139,39 +139,36 @@ function evidence(a: number, b: number): Evidence {
   };
 }
 
-it('maps exact split ranges, gives distinct leaves disjoint targets and waits for all parts downstream', () => {
+it('validates explicit task range partitions, enforces gap/overlap coverage, and derives wide mode on independent leaves', () => {
   const spec = config();
   spec.pipeline.wideUnit = { minEstimatedLines: 1, minParallelWidth: 2 };
   const input = plan();
   const [a, b] = input.units[0].tasks;
-  b.dependsOn = [a.id];
-  a.paths = ['pkg/a'];
-  input.submoduleSplits = { 'lib/a.ts': [
-    { start: 3, end: 4, targetPath: 'pkg/a/right.go' },
-    { start: 1, end: 2, targetPath: 'pkg/a/left.go' },
-  ] };
+  b.dependsOn = ['a-left', 'a-right'];
+  input.units[0].tasks = [
+    { ...a, id: 'a-left', paths: ['pkg/a/left.go'], ranges: [{ path: 'lib/a.ts', start: 1, end: 2 }] },
+    { ...a, id: 'a-right', paths: ['pkg/a/right.go'], ranges: [{ path: 'lib/a.ts', start: 3, end: 4 }] },
+    b,
+  ];
   const facts = evidence(4, 1);
   const frozen = validate(spec, source, input, facts);
   const [unit] = frozen.units;
   expect(unit.mode).toBe('serial');
   expect(unit.tasks.map(task => [task.id, task.paths, task.ranges, task.dependsOn])).toEqual([
-    ['a.part-1', ['pkg/a/left.go'], [{ path: 'lib/a.ts', start: 1, end: 2 }], []],
-    ['a', ['pkg/a/right.go'], [{ path: 'lib/a.ts', start: 3, end: 4 }], []],
-    ['b', ['pkg/b.go'], [{ path: 'b.ts', start: 1, end: 1 }], ['a.part-1', 'a']],
+    ['a-left', ['pkg/a/left.go'], [{ path: 'lib/a.ts', start: 1, end: 2 }], []],
+    ['a-right', ['pkg/a/right.go'], [{ path: 'lib/a.ts', start: 3, end: 4 }], []],
+    ['b', ['pkg/b.go'], [{ path: 'b.ts', start: 1, end: 1 }], ['a-left', 'a-right']],
   ]);
   expect(validate(spec, source, frozen, facts)).toEqual(frozen);
   b.dependsOn = [];
   expect(validate(spec, source, input, facts).units[0].mode).toBe('wide');
-  const [right, left] = input.submoduleSplits['lib/a.ts'];
-  right.start = 2;
+  input.units[0].tasks[1].ranges = [{ path: 'lib/a.ts', start: 2, end: 4 }];
   expect(() => validate(spec, source, input, facts)).toThrow(/overlap/);
-  right.start = 4;
+  input.units[0].tasks[1].ranges = [{ path: 'lib/a.ts', start: 4, end: 4 }];
   expect(() => validate(spec, source, input, facts)).toThrow(/gap/i);
-  right.start = 3;
-  right.targetPath = left.targetPath;
-  expect(() => validate(spec, source, input, facts)).toThrow(/split targets/);
-  right.targetPath = 'pkg/not-owned';
-  expect(() => validate(spec, source, input, facts)).toThrow(/outside task/);
+  input.units[0].tasks[1].ranges = [{ path: 'lib/a.ts', start: 3, end: 4 }];
+  input.units[0].tasks[1].paths = ['pkg/a/left.go'];
+  expect(() => validate(spec, source, input, facts)).toThrow(/Conflicting task paths/);
 });
 
 it('splits at indexed declaration boundaries and coalesces only independent small serial leaves', () => {

@@ -9,6 +9,7 @@ import { proposal, result, type Assignment, type Result, type Stop, type Verify 
 import { database, migrate, type Action } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
 import { accepted, required, tip } from '../../src/state/identity.ts';
+import { latestPlanRevision } from '../../src/state/plan-revisions.ts';
 import { open } from '../../src/state/schema.ts';
 
 const task = (id: string, path: string, dependsOn: string[] = []) =>
@@ -439,4 +440,72 @@ it('rejects a stop boundary behind the current head while keeping the exact boun
   await expect(f.execute('resume', 'plan'))
     .rejects.toThrow(/Requested boundary plan is behind the current head publish:lib/);
   expect((await f.execute('resume', 'unit:lib')).name).toBe('publish:lib');
+});
+
+it('canaries high-fan-out dependents before releasing the remaining wave and persists plan revisions', async () => {
+  const f = await fixture([
+    unit('core'),
+    unit('d1', ['core']), unit('d2', ['core']), unit('d3', ['core']), unit('d4', ['core']),
+    unit('top', ['d1', 'd2', 'd3', 'd4']),
+  ], 1, 4);
+  f.spec.verification.canaryFanOutThreshold = 4;
+  f.spec.verification.canaryCount = 1;
+  const startedOrder: string[] = [];
+  let canaryPublished = false;
+  const accept = decisions.accept;
+  const spy = vi.spyOn(decisions, 'accept').mockImplementation((...args) => {
+    const dec = accept(...args);
+    if (dec.name === 'publish:d1') canaryPublished = true;
+    return dec;
+  });
+  f.intercept.writer = async a => {
+    const name = a.scope[0].split('/')[0];
+    if (name.startsWith('d')) {
+      startedOrder.push(`${name}:${canaryPublished ? 'after' : 'before'}`);
+    }
+    return undefined;
+  };
+  try {
+    await f.execute('run', 'unit:top');
+  } finally {
+    spy.mockRestore();
+  }
+  expect(startedOrder[0]).toBe('d1:before');
+  expect(startedOrder.slice(1).every(entry => entry.endsWith(':after'))).toBe(true);
+  using db = f.read();
+  expect(latestPlanRevision(db)?.revision).toBeGreaterThanOrEqual(1);
+});
+
+it('coalesces parallel apiChangeRequests from sibling dependents into a single upstream evolution', async () => {
+  const f = await fixture([
+    unit('lib'),
+    unit('a', ['lib']),
+    unit('b', ['lib']),
+    unit('top', ['a', 'b']),
+  ], 1, 2);
+  const bothStarted = Promise.withResolvers<void>();
+  let waiting = 0;
+  const apiReasons: string[] = [];
+  f.intercept.writer = async (a, cwd) => {
+    const [file] = a.scope;
+    if ((file === 'a/module' || file === 'b/module') && !existsSync(join(cwd, 'lib/api'))) {
+      if (++waiting === 2) bothStarted.resolve();
+      await bothStarted.promise;
+      return result.parse({
+        status: 'failed', summary: `need api for ${file}`,
+        apiChangeRequest: { unit: 'lib', reason: `Add export for ${file}` },
+      });
+    }
+    if (a.job === 'integrate' && JSON.parse(a.instructions).requester) {
+      apiReasons.push(JSON.parse(a.instructions).reason);
+    }
+    return undefined;
+  };
+  const head = await f.execute('run', 'unit:top');
+  expect(f.show(head.commit, 'lib/api')).toBe('lib/api');
+  expect(apiReasons).toHaveLength(1);
+  expect(apiReasons[0]).toContain('Add export for a/module');
+  expect(apiReasons[0]).toContain('Add export for b/module');
+  using db = f.read();
+  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(1);
 });

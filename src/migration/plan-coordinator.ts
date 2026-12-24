@@ -192,6 +192,21 @@ export class PlanCoordinator {
     return this.record(unitId).state;
   }
 
+  hydrateDone(unitId: string, commit: string): void {
+    const entry = this.record(unitId);
+    entry.state = 'done';
+    entry.commit = commit;
+    entry.lease = null;
+  }
+
+  releaseLease(lease: UnitLease): void {
+    const entry = this.units.get(lease.unit);
+    if (entry && entry.lease === lease) {
+      entry.lease = null;
+      if (entry.state === 'running') entry.state = 'pending';
+    }
+  }
+
   readyUnits(): Unit[] {
     const blockedRoots = this.currentPlan.units
       .filter(unit => {

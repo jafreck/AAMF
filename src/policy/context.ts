@@ -99,11 +99,7 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
   if (!selection.obligations && !selection.tasks && !selection.paths) {
     for (const obligation of plan.obligations) obligations.add(obligation.id);
   }
-  const mappings = Object.fromEntries(sources.map(file => {
-    const targets = plan.submoduleSplits?.[file]?.filter(part => ranges.some(range =>
-      range.path === file && range.start <= part.end && range.end >= part.start));
-    return [file, targets ?? plan.fileMappings?.[file]];
-  }));
+  const mappings = Object.fromEntries(sources.map(file => [file, plan.fileMappings?.[file]]));
   return {
     sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),
     instructions: canonical({
@@ -120,8 +116,8 @@ function proposalBrief({ proposal }: Brief) {
       'For seamBreaks use consuming unit id (from), provider id (to), an obligation assigned to the consumer that describes the target-native replacement, and the replaced seam ids in seams.',
       'Every seam not named by a seamBreak becomes a consumer-to-provider unit dependency; the validator adds missing dependsOn edges, so declare only dependencies not implied by seams. Seam breaks may coexist with a dependency for other seams between the same units.',
       'Configured requirements are runtime-managed: the validator adds their canonical obligations to every unit; do not declare or paraphrase them.',
-      'unresolved lists [file,count]. Use fileMappings or contiguous inclusive submoduleSplits, not both per source.',
-      'Every split target must be writable by its task. Leave decomposition, estimates and mode selection to the runtime.',
+      'unresolved lists [file,count]. Use fileMappings for whole-file mappings or unit.symbolOwnership (disjoint SCIP symbol ids + single includeRemainder owner) when splitting one source across units.',
+      'Target write paths must be strictly disjoint across units. Leave decomposition, estimates and mode selection to the runtime.',
       `Reserve test files matching the target patterns: ${proposal.testPatterns.join(', ')}.`,
       'Reserve Markdown docs under docs/ or use README.md, ARCHITECTURE.md, API.md, MIGRATION.md or migration-notes.md.',
     ].join('\n') : '';
@@ -133,9 +129,6 @@ function repairBrief(plan: Plan, target: { scope: readonly string[]; findings: r
   const sources = new Set<string>();
   for (const [source, mapped] of Object.entries(plan.fileMappings ?? {})) {
     if (target.scope.some(path => overlap(mapped, path))) sources.add(source);
-  }
-  for (const [source, parts] of Object.entries(plan.submoduleSplits ?? {})) {
-    if (parts.some(part => target.scope.some(path => overlap(part.targetPath, path)))) sources.add(source);
   }
   if (!sources.size) return mappedBrief(plan, { paths: target.scope, affected });
   const tasks = selectTasks(plan, { paths: target.scope, affected }).flatMap(task => {

@@ -41,14 +41,11 @@ export const unit = z.strictObject({
   packageName: z.string().min(1).optional(),
   publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
 });
-const splitTarget = z.strictObject({ targetPath: path, start: line, end: line })
-  .refine(split => split.end >= split.start, 'Invalid split range');
 export const proposal = z.strictObject({
   architecture: z.string().min(1), units: z.array(unit).min(1),
   obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).min(1),
   finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
   fileMappings: z.record(path, path).optional(),
-  submoduleSplits: z.record(path, z.array(splitTarget).min(1)).optional(),
   seamBreaks: z.array(z.strictObject({
     from: id, to: id, obligation: id, seams: z.array(z.string().min(1)).min(1),
   })).optional(),
