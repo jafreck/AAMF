@@ -338,7 +338,9 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
   const dbPath = join(state, 'lore.db');
   const dirs = new Set([root]);
   let database: ReturnType<typeof openReadOnly> | undefined;
+  let active = true;
   async function release() {
+    active = false;
     database?.close();
     database = undefined;
     await makeWritableRecursive(run);
@@ -424,13 +426,12 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     database.close();
     database = undefined;
     await promoteLoreDatabase(staging, dbPath, { entryPoints, maxLinesPerModule: spec.pipeline.maxLinesPerTask, lines: lineCounts });
-    database = openReadOnly(dbPath);
     for (const dir of dirs) await chmod(dir, 0o500);
     signal.throwIfAborted();
     const snapshot: Source = {
       root, files: Object.freeze(files), fingerprint: digest(manifest), overview,
       async context(requested, ranges) {
-        if (!database) throw new Error('Source snapshot released');
+        if (!active) throw new Error('Source snapshot released');
         return assignedSnippets(requested, ranges, lines, async file => {
           signal.throwIfAborted();
           return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
