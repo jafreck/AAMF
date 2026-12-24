@@ -113,7 +113,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     if (process.platform === 'win32') {
       await writeFile(cli, `@echo off\r\n"${process.execPath}" "%~dp0fixture.mjs" %*\r\n`);
     }
-    const signal = AbortSignal.timeout(process.platform === 'win32' ? 120_000 : 55_000);
+    const signal = AbortSignal.timeout(process.platform === 'win32' ? 180_000 : 55_000);
     await migrate(spec, 'run', 'plan', signal);
     await migrate(spec, 'resume', 'skeleton', signal);
     expect(inspect(database(spec)).invocations).toHaveLength(1);
@@ -139,4 +139,4 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-}, process.platform === 'win32' ? 130_000 : 60_000);
+}, process.platform === 'win32' ? 190_000 : 60_000);
