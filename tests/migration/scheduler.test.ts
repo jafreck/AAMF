@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { proposal, type Plan } from '../../src/contracts.ts';
 import { seamId, symbolId, validate, type Evidence } from '../../src/knowledge/plan.ts';
-import { diffPlans, PlanScheduler, ReplanBudgetExhausted } from '../../src/migration/scheduler.ts';
+import { ApiEvolutionBudgetExhausted, diffPlans, PlanScheduler, ReplanBudgetExhausted } from '../../src/migration/scheduler.ts';
 import { latestPlanRevision, listPlanRevisions } from '../../src/state/plan-revisions.ts';
 import { claim, open } from '../../src/state/schema.ts';
 import { config, source } from '../helpers/knowledge.ts';
@@ -225,4 +225,64 @@ it('pauses deterministically when maxReplansPerUnit is exhausted', () => {
     triggerUnit: 'parser',
     validate: candidate => candidate,
   })).toThrow(ReplanBudgetExhausted);
+});
+
+it('canaries high-fan-out cores before releasing remaining dependents', () => {
+  const dependents = ['d1', 'd2', 'd3', 'd4', 'd5', 'd6'].map(id => unitSpec(id, `${id}.ts`, ['core']));
+  const scheduler = new PlanScheduler(makePlan([unitSpec('core', 'core.ts'), ...dependents]), {
+    canaryFanOutThreshold: 4,
+    canaryCount: 1,
+  });
+  scheduler.complete(scheduler.lease('core', 'c0'), 'sha-core');
+  const firstWave = scheduler.readyUnits();
+  expect(firstWave.map(u => u.id)).toEqual(['d1']);
+  const canaryLease = scheduler.lease('d1', 'sha-core');
+  expect(scheduler.readyUnits()).toEqual([]);
+  scheduler.complete(canaryLease, 'sha-d1');
+  expect(scheduler.readyUnits().map(u => u.id)).toEqual(['d2', 'd3', 'd4', 'd5', 'd6']);
+});
+
+it('coalesces concurrent apiChangeRequests into one evolution wave and invalidates only compiler-broken done dependents', () => {
+  const initial = makePlan([
+    unitSpec('core', 'core.ts'),
+    unitSpec('parser', 'parser.ts', ['core']),
+    unitSpec('net', 'net.ts', ['core']),
+    unitSpec('cli', 'cli.ts', ['core']),
+    unitSpec('docs', 'docs.ts', ['core']),
+  ]);
+  const scheduler = new PlanScheduler(initial, { canaryFanOutThreshold: 10, maxApiEvolutionsPerUnit: 2 });
+  scheduler.complete(scheduler.lease('core', 'c0'), 'sha-core-v1');
+  scheduler.complete(scheduler.lease('parser', 'sha-core-v1'), 'sha-parser');
+  scheduler.complete(scheduler.lease('net', 'sha-core-v1'), 'sha-net');
+
+  const cliLease = scheduler.lease('cli', 'sha-core-v1');
+  const docsLease = scheduler.lease('docs', 'sha-core-v1');
+  expect(cliLease.unit).toBe('cli');
+  expect(docsLease.unit).toBe('docs');
+
+  scheduler.requestApiChange('cli', 'core', 'add streaming decoder');
+  expect(scheduler.readyForApiEvolution('core')).toBe(false);
+  scheduler.requestApiChange('docs', 'core', 'export version constant');
+  expect(scheduler.readyForApiEvolution('core')).toBe(true);
+
+  const batch = scheduler.drainApiBatch('core');
+  expect(batch.map(item => [item.requester, item.reason])).toEqual([
+    ['cli', 'add streaming decoder'],
+    ['docs', 'export version constant'],
+  ]);
+  expect(scheduler.state('core')).toBe('replanning');
+
+  const additiveInvalidated = scheduler.applyApiEvolution('core', 'sha-core-v2', []);
+  expect(additiveInvalidated).toEqual([]);
+  expect(scheduler.state('parser')).toBe('done');
+  expect(scheduler.state('net')).toBe('done');
+
+  scheduler.requestApiChange('cli', 'core', 'change parse signature');
+  scheduler.drainApiBatch('core');
+  const breakingInvalidated = scheduler.applyApiEvolution('core', 'sha-core-v3', ['parser/mod.go']);
+  expect(breakingInvalidated).toEqual(['parser']);
+  expect(scheduler.state('parser')).toBe('stale');
+  expect(scheduler.state('net')).toBe('done');
+
+  expect(() => scheduler.requestApiChange('cli', 'core', 'third round')).toThrow(ApiEvolutionBudgetExhausted);
 });

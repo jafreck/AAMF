@@ -23,7 +23,14 @@ export interface UnitRuntimeRecord {
   lease: UnitLease | null;
 }
 
+export interface ApiChangeItem {
+  readonly requester: string;
+  readonly upstream: string;
+  readonly reason: string;
+}
+
 export class ReplanBudgetExhausted extends Error {}
+export class ApiEvolutionBudgetExhausted extends Error {}
 
 function unitCodeSignature(unit: Unit): string {
   const tasks = [...unit.tasks]
@@ -84,7 +91,39 @@ export function diffPlans(prev: Plan, next: Plan): Map<string, PlanDiffDispositi
 export interface SchedulerOptions {
   readonly maxReplansPerUnit?: number;
   readonly maxGlobalReplans?: number;
+  readonly maxApiEvolutionsPerUnit?: number;
+  readonly canaryFanOutThreshold?: number;
+  readonly canaryCount?: number;
   readonly writer?: Writer;
+}
+
+function transitiveDependents(plan: Plan, rootId: string): Set<string> {
+  const result = new Set<string>();
+  const queue = [rootId];
+  while (queue.length) {
+    const current = queue.shift()!;
+    for (const unit of plan.units) {
+      if (unit.dependsOn.includes(current) && !result.has(unit.id)) {
+        result.add(unit.id);
+        queue.push(unit.id);
+      }
+    }
+  }
+  return result;
+}
+
+export function detectBlastRadius(plan: Plan, upstreamId: string, brokenPaths: readonly string[]): string[] {
+  if (!brokenPaths.length) return [];
+  const downstream = transitiveDependents(plan, upstreamId);
+  const candidates = plan.units
+    .filter(unit => downstream.has(unit.id))
+    .sort((a, b) => b.root.split('/').length - a.root.split('/').length || b.root.length - a.root.length);
+  const affected = new Set<string>();
+  for (const file of brokenPaths) {
+    const owner = candidates.find(unit => unit.root === '.' || file === unit.root || file.startsWith(`${unit.root}/`));
+    if (owner) affected.add(owner.id);
+  }
+  return [...affected].sort();
 }
 
 export interface InstallRevisionOptions {
@@ -98,15 +137,22 @@ export class PlanScheduler {
   private currentPlan: Plan;
   private readonly history = new Map<number, Plan>();
   private readonly units = new Map<string, UnitRuntimeRecord>();
+  private readonly apiQueue = new Map<string, ApiChangeItem[]>();
   private globalReplans = 0;
   private readonly maxReplansPerUnit: number;
   private readonly maxGlobalReplans: number;
+  private readonly maxApiEvolutionsPerUnit: number;
+  private readonly canaryFanOutThreshold: number;
+  private readonly canaryCount: number;
   private readonly writer?: Writer;
 
   constructor(initialPlan: Plan, options: SchedulerOptions = {}) {
     this.currentPlan = structuredClone(initialPlan);
     this.maxReplansPerUnit = options.maxReplansPerUnit ?? 2;
     this.maxGlobalReplans = options.maxGlobalReplans ?? 10;
+    this.maxApiEvolutionsPerUnit = options.maxApiEvolutionsPerUnit ?? 2;
+    this.canaryFanOutThreshold = options.canaryFanOutThreshold ?? 4;
+    this.canaryCount = options.canaryCount ?? 1;
     this.writer = options.writer;
     this.history.set(1, this.currentPlan);
     for (const unit of this.currentPlan.units) {
@@ -153,15 +199,109 @@ export class PlanScheduler {
         return state === 'running' || state === 'replanning';
       })
       .map(unit => unit.root);
+    const paused = new Set<string>();
+    for (const [upstreamId, queued] of this.apiQueue) {
+      if (!queued.length) continue;
+      for (const dep of transitiveDependents(this.currentPlan, upstreamId)) paused.add(dep);
+    }
+    const directDependents = new Map<string, Unit[]>();
+    for (const unit of this.currentPlan.units) {
+      for (const dep of unit.dependsOn) {
+        const list = directDependents.get(dep) ?? [];
+        list.push(unit);
+        directDependents.set(dep, list);
+      }
+    }
+    const canaryRemaining = new Map<string, number>();
+    for (const [upstreamId, dependents] of directDependents) {
+      if (dependents.length < this.canaryFanOutThreshold) continue;
+      const doneCount = dependents.filter(unit => this.units.get(unit.id)?.state === 'done').length;
+      if (doneCount >= this.canaryCount) continue;
+      const runningCount = dependents.filter(unit => this.units.get(unit.id)?.state === 'running').length;
+      canaryRemaining.set(upstreamId, Math.max(0, this.canaryCount - doneCount - runningCount));
+    }
     const ready: Unit[] = [];
     for (const unit of this.currentPlan.units) {
       const entry = this.units.get(unit.id);
       if (!entry || entry.state !== 'pending') continue;
+      if (paused.has(unit.id)) continue;
       if (!unit.dependsOn.every(dep => this.units.get(dep)?.state === 'done')) continue;
       if (blockedRoots.some(root => overlap(root, unit.root))) continue;
+      if (unit.dependsOn.some(dep => {
+        const remaining = canaryRemaining.get(dep);
+        return remaining !== undefined && remaining <= 0;
+      })) continue;
+      for (const dep of unit.dependsOn) {
+        const remaining = canaryRemaining.get(dep);
+        if (remaining !== undefined) canaryRemaining.set(dep, remaining - 1);
+      }
       ready.push(unit);
     }
     return ready;
+  }
+
+  requestApiChange(requesterId: string, upstreamId: string, reason: string): void {
+    const requester = this.currentPlan.units.find(unit => unit.id === requesterId);
+    const upstream = this.units.get(upstreamId);
+    if (!requester || !upstream || !requester.dependsOn.includes(upstreamId)) {
+      throw new Error(`Unauthorized API request from ${requesterId} to ${upstreamId}: direct dependency required`);
+    }
+    if (upstream.apiRoundCount >= this.maxApiEvolutionsPerUnit) {
+      throw new ApiEvolutionBudgetExhausted(`API evolution budget exhausted for ${upstreamId} (${this.maxApiEvolutionsPerUnit})`);
+    }
+    const list = this.apiQueue.get(upstreamId) ?? [];
+    list.push({ requester: requesterId, upstream: upstreamId, reason });
+    this.apiQueue.set(upstreamId, list);
+    const reqRecord = this.record(requesterId);
+    if (reqRecord.state === 'running') {
+      reqRecord.state = 'pending';
+      reqRecord.lease = null;
+    }
+  }
+
+  pendingApiRequests(upstreamId: string): readonly ApiChangeItem[] {
+    return this.apiQueue.get(upstreamId) ?? [];
+  }
+
+  readyForApiEvolution(upstreamId: string): boolean {
+    const queued = this.apiQueue.get(upstreamId);
+    if (!queued?.length) return false;
+    const downstream = transitiveDependents(this.currentPlan, upstreamId);
+    for (const unitId of downstream) {
+      if (this.units.get(unitId)?.state === 'running') return false;
+    }
+    return true;
+  }
+
+  drainApiBatch(upstreamId: string): ApiChangeItem[] {
+    if (!this.readyForApiEvolution(upstreamId)) {
+      throw new Error(`Cannot drain API batch for ${upstreamId} while downstream units are still running`);
+    }
+    const upstream = this.record(upstreamId);
+    if (upstream.apiRoundCount >= this.maxApiEvolutionsPerUnit) {
+      throw new ApiEvolutionBudgetExhausted(`API evolution budget exhausted for ${upstreamId} (${this.maxApiEvolutionsPerUnit})`);
+    }
+    const batch = this.apiQueue.get(upstreamId) ?? [];
+    this.apiQueue.delete(upstreamId);
+    upstream.apiRoundCount++;
+    upstream.state = 'replanning';
+    return batch;
+  }
+
+  applyApiEvolution(upstreamId: string, nextCommit: string, brokenPaths: readonly string[]): string[] {
+    const upstream = this.record(upstreamId);
+    upstream.commit = nextCommit;
+    upstream.state = 'done';
+    const affected = detectBlastRadius(this.currentPlan, upstreamId, brokenPaths);
+    const invalidated: string[] = [];
+    for (const unitId of affected) {
+      const entry = this.units.get(unitId);
+      if (entry && entry.state === 'done') {
+        entry.state = 'stale';
+        invalidated.push(unitId);
+      }
+    }
+    return invalidated;
   }
 
   lease(unitId: string, baseCommit: string): UnitLease {

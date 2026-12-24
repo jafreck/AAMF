@@ -80,6 +80,7 @@ const rules = {
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
     stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
     maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
+    canaryFanOutThreshold: 'assignment', canaryCount: 'assignment',
     offlineVerify: 'verification', commandTimeoutMs: 'verification',
   },
   oracle: {

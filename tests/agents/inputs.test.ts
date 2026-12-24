@@ -108,9 +108,9 @@ it('provides planning guidance only to the planner and requirements to every rol
   const planner = materialize(constrained, { ...work, role: 'planner' });
   const implementer = materialize(constrained, work);
   expect(planner.prompt).toContain('Use one crate per worker role.');
-  expect(planner.prompt).toContain('"maxApiEvolutionsPerUnit":1');
+  expect(planner.prompt).toContain('"maxApiEvolutionsPerUnit":2');
   expect(implementer.prompt).not.toContain('Use one crate per worker role.');
-  expect(implementer.prompt).not.toContain('"maxApiEvolutionsPerUnit":1');
+  expect(implementer.prompt).not.toContain('"maxApiEvolutionsPerUnit":2');
   expect(implementer.prompt).toContain('Keep p99 latency bounded.');
 });
 
