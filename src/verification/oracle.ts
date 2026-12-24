@@ -56,8 +56,11 @@ export type RecordGate = (name: string, run: (waive: (id: string) => void) => Pr
 export function oracleCommands(spec: Spec, subject: Pick<Verification, 'scope'>) {
   const config = spec.oracle;
   if (!config || (subject.scope !== 'workspace' && subject.scope !== 'cold')) return [];
-  const commands = [['verify', config.verifyCommand], ['differential', config.differentialCommand],
-    ['mutation', config.mutationCommand]];
+  const commands = [
+    ['verify', config.verifyCommand],
+    ['differential', config.differentialCommand],
+    ...(spec.verification.assurance === 'certified' ? [['mutation', config.mutationCommand]] : []),
+  ];
   return commands.filter((pair): pair is [string, string] => pair[1] !== undefined);
 }
 

@@ -76,6 +76,7 @@ const rules = {
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
   },
   verification: {
+    assurance: 'verification',
     auditMode: 'audit', sampleRate: 'audit', maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
     stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',

@@ -44,7 +44,8 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     if (scoped !== !!unit) throw new Error(`Invalid ${scope} unit scope`);
     if (workspace && scopedLint && !units.length) throw new Error('Scoped lint requires the workspace units');
     if (new Set(units.map(member => member.id)).size !== units.length) throw new Error('Duplicate workspace unit');
-    const result = await policy(spec, pack, job, unit?.root, graphProvider(job, pack, commands, profile));
+    const certified = spec.verification.assurance === 'certified';
+    const result = await policy(spec, pack, job, unit?.root, certified ? graphProvider(job, pack, commands, profile) : undefined);
     if (result.waiver) waive(result.waiver);
     if (unit) {
       const selected = selector(unit, result.packageName);
@@ -65,7 +66,9 @@ function suite(spec: Spec, subject: Subject, profile: string) {
     }
     return result.diagnostics;
   });
-  if (scope !== 'scaffold') step('source-checks', (job, waive) => sourceChecks(spec, subject, job, pack, waive));
+  if (scope !== 'scaffold' && spec.verification.assurance === 'certified') {
+    step('source-checks', (job, waive) => sourceChecks(spec, subject, job, pack, waive));
+  }
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
     if (pack.lockedCommand) value = pack.lockedCommand(value, job.paths);
@@ -135,7 +138,9 @@ export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   const key = binding(subject);
   if (gates.length !== expected.length || gates.some((gate, i) => !gate.passed || gate.name !== expected[i]
     || gate.findings?.length || !('binding' in gate) || gate.binding !== key(gate.name))) return 'blocked';
-  if (expected.includes('oracle-verify') && expected.includes('oracle-mutation')) return 'differential';
+  if (expected.includes('oracle-verify') && (spec.verification.assurance !== 'certified' || expected.includes('oracle-mutation'))) {
+    return 'differential';
+  }
   return subject.scope === 'scaffold' ? 'build-only' : 'tests-only';
 }
 

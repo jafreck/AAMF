@@ -156,6 +156,7 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
           lint: scoped ? 'lint {unit}' : 'lint', format: 'format',
         } },
         pipeline: { stateDir: join(root, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+        verification: { assurance: 'certified' },
         oracle: {
           captureCommand: 'capture', verifyCommand: 'compare',
           differentialCommand: 'differential', mutationCommand: 'mutate',
@@ -187,4 +188,37 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
     const rejected = evidence.map(gate => gate.name === name ? { ...gate, passed: false } : gate);
     expect(assess(spec, subject, rejected)).toBe('blocked');
   });
+});
+
+it('gates mutationCommand, source-checks, and dependencyGraph proofs behind verification.assurance certified', async () => {
+  const { spec, verify, env, put } = await fixture();
+  await put('value.js', '42');
+  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
+  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', mutationCommand: 'mutate' };
+  const ran: string[] = [];
+  const commands = scriptCommands(async ({ command, env }) => {
+    ran.push(command);
+    const expected = join(env!.AAMF_ORACLE_DIR!, 'expected');
+    if (command === 'capture') await writeFile(expected, '42');
+    if (command === 'tests') return { stdout: JSON.stringify({ total: 1, passed: 1, skipped: 0, failed: 0 }) };
+    if (command === 'mutate') return { exitCode: 1, stderr: 'mutation failed' };
+    return {};
+  });
+  try {
+    const baseline = await captureBaseline(spec, env);
+    expect(spec.verification.assurance).toBe('standard');
+    const standardGates = await verify('cold', { baseline });
+    expect(standardGates.every(g => g.passed)).toBe(true);
+    expect(standardGates.map(g => g.name)).not.toContain('source-checks');
+    expect(standardGates.map(g => g.name)).not.toContain('oracle-mutation');
+    expect(ran).not.toContain('mutate');
+
+    spec.verification.assurance = 'certified';
+    const certifiedGates = await verify('cold', { baseline });
+    expect(certifiedGates.map(g => g.name)).toContain('source-checks');
+    expect(certifiedGates.map(g => g.name)).toContain('oracle-mutation');
+    expect(certifiedGates.find(g => g.name === 'oracle-mutation')?.passed).toBe(false);
+  } finally {
+    commands.mockRestore();
+  }
 });

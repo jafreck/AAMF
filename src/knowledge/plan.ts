@@ -87,7 +87,7 @@ function checkScopes(unit: Unit, problems: string[]) {
   }
   disjoint(unit.spine, 'spine paths', problems);
   for (const file of Object.keys(unit.wiring)) {
-    if (!unit.spine.includes(file)) problems.push(`Wiring outside spine: ${file}`);
+    if (!contains(unit.root, file) && !file.startsWith('.aamf-wiring/')) problems.push(`Wiring outside unit ${unit.id}: ${file}`);
   }
   for (const file of [...unit.spine, ...unit.tasks.flatMap(task => task.paths)]) {
     if (!contains(unit.root, file)) problems.push(`Path outside unit ${unit.id}: ${file}`);

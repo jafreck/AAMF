@@ -240,16 +240,17 @@ it('overlaps independent units, joins a zero-spine diamond with ordered overlapp
     .get(accepted(db, 'integrate:a')!.work)?.n).toBe(4);
 });
 
-it('prioritizes the weighted leaf at width one and rejects temporary bytes copied into permanent wiring', async () => {
+it('prioritizes the weighted leaf at width one and allows deliverable content without byte-inequality rejection', async () => {
   const f = await fixture([{
     ...unit('lib'), mode: 'wide', spine: ['lib/barrel'], wiring: { 'lib/barrel': 'temporary' },
     tasks: [task('light', 'lib/light'), { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }],
   }], 1, 1);
   f.intercept.writer = async a => a.job === 'integrate' && f.edits.includes('lib/barrel') ? 'temporary' : undefined;
-  await expect(f.execute('run', 'unit:lib')).rejects.toThrow(/Temporary verification wiring/);
+  const head = await f.execute('run', 'unit:lib');
+  expect(f.show(head.commit, 'lib/barrel')).toBe('temporary');
   expect(f.edits).toEqual(['lib/barrel', 'lib/heavy', 'lib/light', 'lib/barrel']);
   using db = f.read();
-  expect(required(db).name).toBe('skeleton');
+  expect(required(db).name).toBe('publish:lib');
   expect(db.prepare("SELECT count(*) n FROM verifications WHERE subject<>actual AND kind='task'").get()?.n).toBe(2);
   expect(db.prepare('SELECT policy FROM work WHERE name=?').get('task:heavy')?.policy).toBe('defer-audit');
   expect(db.prepare(`SELECT path FROM audit_files f JOIN verifications v ON v.id=f.verification

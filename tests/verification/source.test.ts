@@ -10,6 +10,7 @@ afterEach(() => vi.restoreAllMocks());
 
 it('analyzes actual JS syntax and fails closed on unresolved native delegation', async () => {
   const { spec, put, verify } = await fixture();
+  spec.verification.assurance = 'certified';
   scriptCommands(async () => ({ exitCode: 1 }));
   const text = 'export const answer = 42;';
   await put('src/index.js', `${text}\nconst documentation = "// @ts-ignore";`);

@@ -7,7 +7,6 @@ import { accepted, frozen, required, revision, tip, type Decision } from '../sta
 import { hash } from '../state/schema.ts';
 import { ApiChangeRequested, contribution, forkUnit, inputAnchor, requests, reserveApi, retained,
   retainedUnit, retainedVersions } from '../state/unit-work.ts';
-import { blobId } from '../workspace/index.ts';
 import { runGraph } from './graph.ts';
 import { decide, type Services } from './operations.ts';
 import { contributions } from './repair-state.ts';
@@ -215,13 +214,11 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
       const changed = await s.git.changed(base, candidate);
       const outside = changed.find(path => !certify.some(u => contains(u, path)));
       if (outside) throw new Error(`Publication outside certified units: ${outside}`);
-      const wiring = certify.flatMap(u => Object.entries(u.wiring));
+      const wiring = certify.flatMap(u => Object.keys(u.wiring).filter(file => file.startsWith('.aamf-wiring/')));
       if (wiring.length) {
         const files = await s.git.entries(candidate);
-        for (const [path, content] of wiring) {
-          if (files.get(path)?.blob === blobId(s.git.format, content)) {
-            throw new Error(`Temporary verification wiring in publication: ${path}`);
-          }
+        for (const path of wiring) {
+          if (files.has(path)) throw new Error(`Temporary verification wiring in publication: ${path}`);
         }
       }
       const changedUnits = certify.filter(u => u === unit || changed.some(path => contains(u, path))).map(u => u.id);

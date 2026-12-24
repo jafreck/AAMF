@@ -159,6 +159,7 @@ export const schema = z.strictObject({
   }),
   policy: policy.prefault({}),
   verification: z.strictObject({
+    assurance: z.enum(['standard', 'certified']).default('standard'),
     auditMode: z.enum(['risk-gated', 'every-task']).default('risk-gated'), sampleRate: z.number().min(0).max(1).default(0.15),
     maxTaskRetries: retries.default(3), maxUnitRetries: retries.default(2), maxAuditRounds: positive.default(2),
     maxFinalRetries: retries.default(3), maxConvergenceRounds: positive.max(50).default(15),

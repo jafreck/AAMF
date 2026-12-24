@@ -39,6 +39,7 @@ const config = {
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
   },
   verification: {
+    assurance: 'certified',
     auditMode: 'every-task', sampleRate: 0.3, maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
     maxFinalRetries: 6, maxConvergenceRounds: 10, stage4ParallelWidth: 2, maxApiEvolutionsPerUnit: 0,
     maxReplansPerUnit: 2, maxGlobalReplans: 8, canaryFanOutThreshold: 4, canaryCount: 2,

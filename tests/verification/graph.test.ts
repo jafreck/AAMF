@@ -6,6 +6,7 @@ afterEach(() => vi.restoreAllMocks());
 
 it('blocks prohibited direct, aliased, and locked transitive dependencies before any build', async () => {
   const { spec, put, verify } = await fixture();
+  spec.verification.assurance = 'certified';
   spec.policy.prohibitedDependencies = ['bad'];
   const commands = scriptCommands(async () => ({ exitCode: 34 }));
   for (const deps of [{ bad: '1' }, { other: 'npm:bad@1' }, { good: '1' }]) {
@@ -25,6 +26,7 @@ it('rejects an unrelated, stale, disconnected or prohibited dependency graph bef
   const { spec, verify, put } = await fixture();
   await put('package.json', '{"name":"app","dependencies":{"good":"1"}}');
   await put('package-lock.json', '{"lockfileVersion":3}');
+  spec.verification.assurance = 'certified';
   spec.policy.prohibitedDependencies = ['bad'];
   spec.target.commands = { dependencyGraph: 'graph', build: 'build' };
   const graph = (env: Readonly<Record<string, string | undefined>>) => ({

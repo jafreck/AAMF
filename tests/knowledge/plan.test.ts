@@ -118,9 +118,9 @@ it('requires scoped writes and dependency-ordered conflicts in serial and wide D
   b.paths = ['pkg/main.go'];
   expect(() => validatePlan(config(), source, input)).toThrow(/spine/);
   b.paths = ['pkg/b.go'];
-  unit.wiring = { 'pkg/b.go': 'package pkg' };
+  unit.wiring = { 'outside/b.go': 'package pkg' };
   expect(() => validatePlan(config(), source, input)).toThrow(/wiring/i);
-  unit.wiring = { 'pkg/main.go': 'package pkg' };
+  unit.wiring = { '.aamf-wiring/stub.go': 'package pkg' };
   expect(validatePlan(config(), source, input)).toEqual(input);
 });
 
