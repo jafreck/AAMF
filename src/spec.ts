@@ -104,7 +104,7 @@ const rules = {
   languages: { '*': {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,
     unitRootBarrels: 'plan', moduleEntryNames: 'plan', gitignore: 'plan',
-    scaffoldFiles: { '*': 'plan' }, testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
+    testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
     cacheEnv: { '*': 'verification' }, cacheSeed: 'verification',
   } },
 } as const satisfies Rules<Spec>;
@@ -238,7 +238,7 @@ function origin(input: unknown, spec: Spec, path: string[]): Origin {
 
 export function sessionSettings(spec: Spec) {
   return settings(spec).map(({ path, value, rule }) => {
-    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements|scaffoldFiles/i.test(part));
+    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements/i.test(part));
     return {
       path, rule, origin: origins.get(spec)?.get(JSON.stringify(path)) ?? 'derived',
       value: sensitive ? { digest: digest('setting', value) } : value,

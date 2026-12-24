@@ -98,15 +98,9 @@ export interface IndexingAdapter {
 
 export class MissingLockfileError extends Error {}
 
-export function packageIdentifier(value: string): string {
-  const word = value.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  return /^[a-z]/.test(word) ? word : `pkg_${word || 'migration'}`;
-}
-
 export interface PackCapabilities {
   readonly id: string;
   readonly scip: string | null;
-  readonly scaffold: boolean;
   readonly commands: {
     readonly build: boolean;
     readonly lint: boolean;
@@ -124,7 +118,6 @@ export interface LanguagePack {
   readonly aliases: readonly string[];
   readonly extensions: readonly string[];
   readonly commands: Spec['target']['commands'];
-  readonly scaffoldFiles: Readonly<Record<string, string>>;
   readonly lockfiles: readonly string[];
   readonly gitignore: readonly string[];
   readonly testPatterns: readonly string[];

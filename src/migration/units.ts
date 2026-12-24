@@ -2,7 +2,6 @@ import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/fra
 import { ResponseCorrection, SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
 import { applyPlanPatch } from '../knowledge/index.ts';
 import { language } from '../languages/index.ts';
-import { scaffold as generate, scaffoldPaths } from '../languages/scaffold.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
@@ -176,34 +175,26 @@ async function syncWorkspace(
   const protectedPaths = preservedUnits
     .map(id => nextPlan.units.find(u => u.id === id)?.root)
     .filter((root): root is string => Boolean(root && root !== '.'));
-  const generated = scaffoldPaths(s.spec);
-  const deterministic = generated.length > 0;
   const pack = language(s.spec, s.spec.target.language);
   await decide(s, {
     stage: 3, name: `sync:r${newRevision}`, stream: 'head', plan: planId, policy: 'sync',
-    base: required(s.writer.db), dependencies: [], scope: deterministic ? generated : ['.'], design: nextPlan,
-    ...(deterministic ? {
-      author: (cwd: string, abort: AbortSignal) => generate(s.spec, cwd, abort),
-    } : {
-      role: 'implementer' as const,
-      job: 'scaffold' as const,
-      contextScope: { kind: 'workspace' as const },
-      protectedPaths,
-      selection: {
-        details: {
-          scaffold: {
-            mode: 'replan',
-            addedUnits,
-            removedUnits,
-            preservedUnits,
-            gitignore: pack.gitignore,
-            lockfiles: pack.lockfiles,
-          },
+    base: required(s.writer.db), dependencies: [], scope: ['.'], design: nextPlan,
+    role: 'implementer', job: 'scaffold', contextScope: { kind: 'workspace' },
+    protectedPaths,
+    selection: {
+      details: {
+        scaffold: {
+          mode: 'replan',
+          addedUnits,
+          removedUnits,
+          preservedUnits,
+          gitignore: pack.gitignore,
+          lockfiles: pack.lockfiles,
         },
       },
-    }),
+    },
     effects: { disposition: 'publish' },
-  }, deterministic ? 1 : 1 + s.spec.verification.maxUnitRetries, signal);
+  }, 1 + s.spec.verification.maxUnitRetries, signal);
 }
 
 async function replanUnit(

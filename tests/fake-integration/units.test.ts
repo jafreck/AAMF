@@ -632,7 +632,7 @@ it('extracts a new shared dependency mid-migration via replanRequest and enforce
   await expect(exhausted.execute('run', 'unit:app')).rejects.toThrow(/replan budget exhausted/i);
 });
 
-it('runs agent scaffolding with guidance retries and supports optional deterministic scaffoldFiles seed', async () => {
+it('runs agent scaffolding with guidance and retries on verification failure', async () => {
   const f = await fixture([unit('lib')]);
   f.spec.guidance = ['Use strict ESM workspace layout'];
   let scaffoldAttempts = 0;
@@ -659,17 +659,6 @@ it('runs agent scaffolding with guidance retries and supports optional determini
   const head = await f.execute('run', 'skeleton');
   expect(scaffoldAttempts).toBe(2);
   expect(f.show(head.commit, 'tsconfig.json')).toContain('"strict":true');
-
-  const seeded = await fixture([unit('lib')]);
-  seeded.spec.languages = {
-    typescript: {
-      aliases: [], sourceExtensions: [], defaultCommands: {},
-      scaffoldFiles: { 'package.json': '{"name":"{project}","private":true}\n' },
-    },
-  };
-  const seededHead = await seeded.execute('run', 'skeleton');
-  expect(seeded.calls.some(a => a.job === 'scaffold')).toBe(false);
-  expect(seeded.show(seededHead.commit, 'package.json')).toContain('"name":"units"');
 });
 
 it('syncs workspace manifests on replan, allows replanned units to request API changes, and reverts plan on rewind', async () => {

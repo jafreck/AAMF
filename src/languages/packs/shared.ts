@@ -46,7 +46,6 @@ export interface DeclarativePackOptions {
   readonly extensions: string;
   readonly aliases?: string;
   readonly commands: Spec['target']['commands'];
-  readonly scaffoldFiles?: Readonly<Record<string, string>>;
   readonly lockfiles?: readonly string[];
   readonly gitignore?: readonly string[];
   readonly testPatterns?: readonly string[];
@@ -68,7 +67,6 @@ export function definePack(options: DeclarativePackOptions): LanguagePack {
     aliases: (options.aliases ?? '').split(' ').filter(Boolean),
     extensions,
     commands: options.commands,
-    scaffoldFiles: options.scaffoldFiles ?? {},
     lockfiles: options.lockfiles ?? [],
     gitignore: options.gitignore ?? [],
     testPatterns: [...defaultTests, ...(options.testPatterns ?? [])],

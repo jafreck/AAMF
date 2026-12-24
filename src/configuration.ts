@@ -20,7 +20,7 @@ const pack = z.strictObject({
   sourceExtensions: z.array(extension).default([]), defaultCommands: commands.prefault({}),
   unitRootBarrels: z.array(path).optional(), moduleEntryNames: z.array(path).optional(),
   gitignore: z.array(text).optional(), cacheSeed: z.array(path).optional(), testPatterns: z.array(text).optional(),
-  scaffoldFiles: z.record(path, z.string()).optional(), lockfiles: z.array(path).optional(),
+  lockfiles: z.array(path).optional(),
   manifest: names.optional(),
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
 });

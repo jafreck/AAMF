@@ -7,9 +7,8 @@ import {
   builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isSharedPath, isTestPath,
   language, manifests, policy, seedCache, sourcePacks,
 } from '../../../src/languages/index.ts';
-import { applyWiring, scaffold, scaffoldPaths } from '../../../src/languages/scaffold.ts';
+import { applyWiring } from '../../../src/languages/wiring.ts';
 
-const signal = new AbortController().signal;
 function config(target = 'js', languages = {}) {
   return schema.parse({
     projectName: 'Example-Library', source: { language: 'ts', path: 'src' },
@@ -36,12 +35,10 @@ it('excludes build artifacts through hidden ancestors without matching similarly
   expect(isBuildArtifact({ ...pack, gitignore: ['/target/'] }, 'src/target/debug')).toBe(false);
 });
 
-it.each(ids)('resolves %s pack metadata and optional deterministic seeds', async id => {
+it.each(ids)('resolves and validates %s pack metadata', async id => {
   const spec = config(id);
   const pack = language(spec, id.toUpperCase());
-  expect(scaffoldPaths(spec)).toEqual([]);
   const cwd = await lease();
-  await scaffold(spec, cwd, signal);
   for (const value of Object.values(cacheEnvironment(pack, cwd))) expect(value.startsWith(`${cwd}${sep}`)).toBe(true);
   expect(isTestPath(spec, `test/example${pack.extensions[0]}`)).toBe(true);
   expect(isTestPath(spec, `product/contest${pack.extensions[0]}`)).toBe(false);
@@ -59,19 +56,10 @@ it.each(ids)('rejects invalid %s overrides', id => {
   else expect(() => checkCapabilities(spec)).not.toThrow();
 });
 
-it('selects mixed source languages in order and admits a synthetic target without mandatory scaffoldFiles', async () => {
-  const unseeded = config('x', { example: {
-    aliases: ['x'], sourceExtension: 'demo', sourceExtensions: ['.dm'], testPatterns: ['**/*.check.dm'],
-    gitignore: ['.cache/'],
-    defaultCommands: { build: 'demo compile', test: 'demo report', testRunner: 'json' },
-    moduleEntryNames: ['app.demo'], unitRootBarrels: ['api.demo'],
-    cacheEnv: { DEMO_CACHE: '.cache' }, cacheSeed: ['.cache/vendor'],
-  } });
-  checkCapabilities(unseeded);
-
+it('selects mixed source languages in order and admits a synthetic target without stage changes', async () => {
   const spec = config('x', { example: {
     aliases: ['x'], sourceExtension: 'demo', sourceExtensions: ['.dm'], testPatterns: ['**/*.check.dm'],
-    scaffoldFiles: { 'app.demo': 'entry {project}' }, gitignore: ['.cache/'],
+    gitignore: ['.cache/'],
     defaultCommands: { build: 'demo compile', test: 'demo report', testRunner: 'json' },
     moduleEntryNames: ['app.demo'], unitRootBarrels: ['api.demo'],
     cacheEnv: { DEMO_CACHE: '.cache' }, cacheSeed: ['.cache/vendor'],
@@ -81,8 +69,7 @@ it('selects mixed source languages in order and admits a synthetic target withou
   checkCapabilities(spec);
   const cwd = await lease();
   const pack = language(spec, 'x');
-  await scaffold(spec, cwd, signal);
-  expect(await readFile(join(cwd, 'app.demo'), 'utf8')).toBe('entry example_library');
+  await writeFile(join(cwd, 'app.demo'), 'entry example_library');
   expect(isSharedPath(pack, '.', 'one/app.demo')).toBe(true);
   expect(isSharedPath(pack, 'one', 'two/app.demo')).toBe(false);
   expect(isSharedPath(pack, 'one', 'one/api.demo')).toBe(true);
@@ -116,28 +103,15 @@ it('rejects indexer overrides for unselected source languages', () => {
   expect(() => checkCapabilities(spec)).toThrow(/Unknown SCIP indexer language: python/);
 });
 
-it('guards scaffold and temporary wiring paths and leaves existing manifests unmodified', async () => {
+it('guards temporary wiring paths against symlinks and traversal', async () => {
   const cwd = await lease();
   const external = await lease();
-  const spec = config('javascript', {
-    javascript: {
-      scaffoldFiles: {
-        'package.json': '{"name":"{project}","private":true,"type":"module"}\n',
-        'src/index.js': 'export {};\n',
-      },
-    },
-  });
-  await writeFile(join(cwd, 'package.json'), '{"name":"already"}');
   await symlink(external, join(cwd, 'src'));
-  await expect(scaffold(spec, cwd, signal)).rejects.toThrow(/symlink/);
   await expect(applyWiring(cwd, { 'src/x': 'temporary' })).rejects.toThrow(/symlink/);
   await expect(applyWiring(cwd, { '../bad': 'temporary' })).rejects.toThrow();
   await unlink(join(cwd, 'src'));
-  await scaffold(spec, cwd, signal);
-  expect(await readFile(join(cwd, 'package.json'), 'utf8')).toBe('{"name":"already"}');
   await applyWiring(cwd, { 'src/index.js': 'export * from "./unit.js";' });
   expect(await readFile(join(cwd, 'src/index.js'), 'utf8')).toContain('./unit.js');
-  await expect(scaffold(spec, cwd, AbortSignal.abort())).rejects.toThrow();
 });
 
 it('validates Cargo workspace manifests and resolves selectors from package manifests', async () => {

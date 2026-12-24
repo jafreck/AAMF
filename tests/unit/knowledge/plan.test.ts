@@ -57,22 +57,6 @@ it('makes configured requirements runtime obligations instead of planner-authore
   });
 });
 
-it('adds explicitly seeded scaffold module entry files to the unit spine', () => {
-  const spec = config();
-  spec.target.language = 'rust';
-  spec.languages = {
-    rust: {
-      aliases: [], sourceExtensions: [], defaultCommands: {},
-      scaffoldFiles: { 'pkg/src/lib.rs': '//! lib\n' },
-    },
-  };
-  const input = plan();
-  input.finalization.tests = ['tests/e2e_test.rs'];
-  input.units[0].tasks[0].paths = ['pkg/a.rs'];
-  input.units[0].tasks[1].paths = ['pkg/b.rs'];
-  expect(validatePlan(spec, source, input).units[0].spine).toEqual(['pkg/src/lib.rs']);
-});
-
 it('rejects ambiguous IDs, cycles, and missing dependencies at both DAG levels', () => {
   const input = plan();
   const unit = input.units[0];

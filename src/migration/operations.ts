@@ -4,7 +4,7 @@ import { inScope, issue, ResponseCorrection, type Attribution, type Gate, type I
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
 import { isTestPath } from '../languages/index.ts';
-import { applyWiring } from '../languages/scaffold.ts';
+import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { causalEvidence, repairEvidence } from '../policy/context.ts';
 import { verificationProfile } from '../spec.ts';
