@@ -4,7 +4,7 @@ import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Attribution, Environment, Verification } from '../contracts.ts';
-import { cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
+import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
 import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import { commandOutput, GateFailure } from './findings.ts';
@@ -20,7 +20,7 @@ export interface Job {
   tree: string;
   run(command: string, vars?: Record<string, string>, options?: {
     oracle?: boolean; capture?: boolean; reports?: string; alternateExit?: number;
-    mutation?: boolean; stdin?: string; readOnly?: boolean;
+    mutation?: boolean; stdin?: string; readOnly?: boolean; readableRoots?: readonly string[];
     failedTests?: (stdout: string, stderr?: string) => Attribution;
   }): Promise<SandboxExecResult>;
 }
@@ -113,12 +113,15 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     const oracleNetworkDir = spec.oracle?.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
     const oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
     if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
-    // Stop Node package-scope lookup before it reaches unrelated host manifests.
-    await writeFile(join(root, 'package.json'), '{}');
+    const pack = language(spec, spec.target.language);
+    for (const item of builtins) {
+      for (const [file, content] of Object.entries(item.environment.scopeGuardFiles)) {
+        await writeFile(join(root, file), content);
+      }
+    }
     const paths = await files(env.cwd, state);
     await clone(resolve(env.cwd), cwd, [join(resolve(env.cwd), '.git'), state], env.signal);
     if ((await files(cwd)).join('\0') !== paths.join('\0')) throw new Error('Verification copy mismatch');
-    const pack = language(spec, spec.target.language);
     const algorithm = env.tree?.length === 64 ? 'sha256' : 'sha1';
     let expected = await snapshot(cwd, paths, algorithm);
     if (env.tree !== undefined && env.tree !== expected.tree) throw new Error('Verification tree mismatch');
@@ -160,7 +163,14 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
           cwd, shell: !direct, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
           writableRoots: [scratch, ...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
             ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
-          readableRoots: [env.sourceRoot, oracle, root, ...(oracleAssets ? [oracleAssets] : [])],
+          readableRoots: [
+            env.sourceRoot,
+            oracle,
+            root,
+            ...(oracleAssets ? [oracleAssets] : []),
+            ...(pack.environment.toolReadableRoots?.() ?? []),
+            ...(options.readableRoots ?? []),
+          ],
           timeoutMs: (options.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           loopbackListeners: options.oracle ? spec.oracle?.loopbackListeners : undefined,
@@ -170,12 +180,12 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
             AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...cacheEnvironment(pack, scratch),
-            PATH: `${join(cwd, 'node_modules', '.bin')}${delimiter}${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
+            PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
             ...(!sandbox.confined && {
               TMPDIR: scratch,
               ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }),
             }),
-            ...(offline && { CARGO_NET_OFFLINE: 'true', npm_config_offline: 'true', GOPROXY: 'off', PIP_NO_INDEX: '1' }),
+            ...(offline && pack.environment.offlineEnv),
             ...vars,
           },
         });

@@ -1,6 +1,6 @@
 import type { Issue, Verification } from '../contracts.ts';
-import { requiredSourceRules } from '../languages/index.ts';
-import type { Pack, SourceCheckFinding, SourceCheckReport, SourceCheckResult, SourceRule } from '../languages/model.ts';
+import { activeSourceRules, requiredSourceRules, type Pack, type SourceCheckFinding, type SourceCheckReport,
+  type SourceCheckResult, type SourceRule } from '../languages/index.ts';
 import { applicableProfiles, digest, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
 import type { Job } from './sandbox.ts';
@@ -27,7 +27,8 @@ export async function sourceChecks(spec: Spec, subject: Pick<Verification, 'scop
   const paths = job.paths.filter(file => pack.extensions.some(ext => file.endsWith(ext))
     && (!root || root === '.' || file.startsWith(`${root}/`))
     && !(subject.scope === 'task' && subject.unit && Object.hasOwn(subject.unit.wiring, file)));
-  const rules = requiredSourceRules(spec);
+  const required = new Set(requiredSourceRules(spec));
+  const rules = activeSourceRules(spec, pack);
   const active = applicableProfiles(spec);
   const profiles = active.length ? active.map(({ name, defines, platform }) => ({ id: name, defines, platform }))
     : [{ id: 'default', defines: [] }];
@@ -69,7 +70,7 @@ export async function sourceChecks(spec: Spec, subject: Pick<Verification, 'scop
     for (const rule of rules) {
       checks += 1;
       if (!supported.has(rule)) {
-        unavailable(profile.id, rule, `No ${pack.id} source-checks support for ${rule}`);
+        if (required.has(rule)) unavailable(profile.id, rule, `No ${pack.id} source-checks support for ${rule}`);
         continue;
       }
       const result = results.get(rule)!;

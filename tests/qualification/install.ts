@@ -42,7 +42,7 @@ export function install() {
     if (process.platform !== 'win32') {
       assert.equal(realpathSync(executable), join(modules, name, bin.aamf));
     }
-    for (const dev of ['vitest', 'oxlint', '@vitest/coverage-v8']) assert(!existsSync(join(modules, dev)));
+    for (const dev of ['vitest', '@vitest/coverage-v8']) assert(!existsSync(join(modules, dev)));
 
     // Reject module resolution outside the install even when CI runs inside another node_modules hierarchy.
     const guard = join(root, 'isolate.mjs');

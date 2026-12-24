@@ -10,11 +10,10 @@ const price = z.number().nonnegative();
 const key = text.refine(value => value !== '__proto__');
 const names = z.string().trim().regex(/^[a-zA-Z0-9.+#_-]+$/).toLowerCase();
 const extension = z.string().regex(/^\.?[a-zA-Z0-9_+.-]*[a-zA-Z0-9_+]$/);
-const runner = z.enum(['node', 'cargo', 'go', 'vitest', 'jest', 'pytest', 'dotnet', 'json', 'junit']);
 const commands = z.strictObject({
   build: text.optional(), test: text.optional(), lint: text.optional(), format: text.optional(),
   unitBuild: text.optional(), unitTest: text.optional(), unitBoundaryCheck: text.optional(),
-  testRunner: runner.optional(), unitTestRunner: runner.optional(), dependencyGraph: text.optional(),
+  testRunner: names.optional(), unitTestRunner: names.optional(), dependencyGraph: text.optional(),
 });
 const pack = z.strictObject({
   aliases: z.array(names).default([]), sourceExtension: extension.optional(),
@@ -22,7 +21,7 @@ const pack = z.strictObject({
   unitRootBarrels: z.array(path).optional(), moduleEntryNames: z.array(path).optional(),
   gitignore: z.array(text).optional(), cacheSeed: z.array(path).optional(), testPatterns: z.array(text).optional(),
   scaffoldFiles: z.record(path, z.string()).optional(), lockfiles: z.array(path).optional(),
-  manifest: z.enum(['npm', 'cargo', 'go', 'python', 'dotnet', 'maven', 'composer']).optional(),
+  manifest: names.optional(),
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
 });
 
@@ -49,7 +48,7 @@ const indexer = z.strictObject({
 
 const glob = text.refine(value => !value.startsWith('/') && !value.split('/').includes('..') &&
   !value.includes('\\') && !value.includes('\n'), 'Expected a relative POSIX glob');
-const exclude = z.array(glob).default(['.git', 'node_modules']).transform(patterns => {
+const exclude = z.array(glob).default(['.git']).transform(patterns => {
   const entries = new Set<string>();
   for (const pattern of patterns) {
     const value = pattern.replace(/^\.\//, '').replace(/\/+$/, '');

@@ -77,7 +77,7 @@ async function selection(spec: Spec, skipIndex: boolean) {
   }
   for (const asset of source.assets) excludeGlobs.push(asset.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
   const packs = sourcePacks(spec);
-  for (const pack of packs) if (!pack.scip) throw new Error(`No SCIP indexer for ${pack.id}`);
+  for (const pack of packs) if (!pack.indexing.scip) throw new Error(`No SCIP indexer for ${pack.id}`);
   for (const language of Object.keys(spec.source.indexers)) {
     if (!packs.some(pack => pack.id === language)) throw new Error(`Unknown SCIP indexer language: ${language}`);
   }

@@ -4,8 +4,7 @@ import { basename, join, posix } from 'node:path';
 import { planDag } from '@cadre-dev/framework/flow';
 import { z } from 'zod';
 import { path } from '../contracts.ts';
-import type { Pack } from '../languages/index.ts';
-import { manifests } from '../languages/manifests.ts';
+import { manifests, type Pack } from '../languages/index.ts';
 import { digest } from '../spec.ts';
 import type { Job } from './sandbox.ts';
 

@@ -11,8 +11,8 @@ export interface FinalizationEvidence {
 function workspaceCommands(spec: Spec, files: FinalizationEvidence['files'] | undefined) {
   const pack = language(spec, spec.target.language);
   const { build, test, testRunner } = { ...pack.commands, ...spec.target.commands };
-  const paths = pack.lockedCommand && files ? [...files.keys()] : [];
-  const resolve = (command?: string) => command ? pack.lockedCommand?.(command, paths) ?? command : null;
+  const paths = pack.environment.lockCommand && files ? [...files.keys()] : [];
+  const resolve = (command?: string) => command ? pack.environment.lockCommand?.(command, paths) ?? command : null;
   return { build: resolve(build), test: resolve(test), testRunner: testRunner ?? null };
 }
 

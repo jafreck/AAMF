@@ -165,7 +165,7 @@ jobs:
         env:
           AAMF_COMPARE_COMPILED: '1'
           AAMF_COMPARISON_BASE: reference
-        run: npm run test:slow -- tests/e2e/comparison.slow.test.ts
+        run: npm run test:system -- tests/system/comparison.test.ts
 
   package:
     runs-on: macos-15
