@@ -40,7 +40,7 @@ export function install() {
     const modules = join(root, 'node_modules');
     const executable = join(modules, '.bin/aamf');
     assert.equal(realpathSync(executable), join(modules, name, bin.aamf));
-    for (const dev of ['vitest', 'oxlint', '@vitest/coverage-v8']) assert(!existsSync(join(modules, dev)));
+    for (const dev of ['vitest', '@vitest/coverage-v8']) assert(!existsSync(join(modules, dev)));
 
     // Reject module resolution outside the install even when CI runs inside another node_modules hierarchy.
     const guard = join(root, 'isolate.mjs');

@@ -4,7 +4,7 @@ import { join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Attribution, Environment, Verification } from '../contracts.ts';
-import { cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
+import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
 import type { Spec } from '../spec.ts';
 import { commandOutput, GateFailure } from './findings.ts';
 import { files, snapshot } from './tree.ts';
@@ -76,8 +76,10 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     const oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
     if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
     const pack = language(spec, spec.target.language);
-    for (const [file, content] of Object.entries(pack.environment.scopeGuardFiles)) {
-      await writeFile(join(root, file), content);
+    for (const item of builtins) {
+      for (const [file, content] of Object.entries(item.environment.scopeGuardFiles)) {
+        await writeFile(join(root, file), content);
+      }
     }
     const paths = await files(env.cwd, state);
     await clone(resolve(env.cwd), cwd, [join(resolve(env.cwd), '.git'), state], env.signal);

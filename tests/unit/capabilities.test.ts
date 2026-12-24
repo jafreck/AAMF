@@ -17,7 +17,7 @@ it('does not count skipped, ambiguous or missing tests as passing capability evi
   function check(...assertionResults: typeof positive[]) {
     return qualify({
       success: true,
-      testResults: [{ name: 'tests/e2e/comparison.slow.test.ts', assertionResults }],
+      testResults: [{ name: 'tests/system/comparison.test.ts', assertionResults }],
     }).missing.includes('cli:preflight');
   }
   expect(check(positive, negative)).toBe(false);
