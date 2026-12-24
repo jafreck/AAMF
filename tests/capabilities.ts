@@ -53,10 +53,10 @@ for (const command of ['backup', 'restore']) {
 const packs = builtins.map(capabilities);
 for (const { id, ...support } of packs) {
   add(`pack:${id}`, 'M4', `Resolve only declared capabilities; reject unsupported defaults: ${JSON.stringify(support)}`,
-    `unit/languages/index:scaffolds and validates ${id}`, `unit/languages/index:rejects invalid ${id} overrides`);
+    `unit/languages/index:resolves and validates ${id} pack metadata`, `unit/languages/index:rejects invalid ${id} overrides`);
 }
-add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source selection without overwriting existing files',
-  'unit/languages/index:selects mixed', 'unit/languages/index:guards scaffold');
+add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source selection while guarding temporary wiring paths',
+  'unit/languages/index:selects mixed', 'unit/languages/index:guards temporary wiring');
 for (const reporter of reporterIds) {
   const proof = `unit/languages/reporters:validates ${reporter} test evidence`;
   add(`reporter:${reporter}`, 'M4', 'Require fresh, consistent, nonempty structured cases or a scoped empty waiver', proof, proof);

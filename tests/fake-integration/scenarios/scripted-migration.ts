@@ -56,7 +56,13 @@ export async function fixture(rounds = 3, width = 3) {
           ...a.findings.map(f => ({ id: f.id, path: f.paths[0], reason: 'Checked the causal edit' }))],
       });
     }
-    if (hooks.writer) return hooks.writer(a, env, ledger);
+    if (hooks.writer && a.job !== 'scaffold') return hooks.writer(a, env, ledger);
+    if (a.job === 'scaffold') {
+      await mkdir(join(env.cwd, 'src'), { recursive: true });
+      await writeFile(join(env.cwd, 'package.json'), '{"name":"convergence","private":true,"type":"module"}\n');
+      await writeFile(join(env.cwd, 'src/index.js'), 'export {};\n');
+      return result.parse({ ...answer, outputFiles: ['package.json', 'src/index.js'] });
+    }
     if (options.noEdit && a.role === 'finalizer') {
       return result.parse({ ...answer, outputFiles: [] });
     }

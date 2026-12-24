@@ -5,7 +5,7 @@ import { delimiter, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   binding, bindVerificationEnvironment, canonical, compilerProfile, ConfigurationError, digest, explain, load, planProfile,
-  pinVerificationTools, schema, sessionSettings, verificationProfile, type Spec,
+  pinVerificationTools, sessionSettings, verificationProfile, type Spec,
 } from '../../src/spec.ts';
 
 const directory = join(import.meta.dirname, `.config-${randomUUID()}`);
@@ -60,14 +60,9 @@ it('normalizes ordered input, canonicalizes roots and resolves frozen pack/host 
   const provenance = Object.fromEntries(report.settings.map(item => [item.path.join('.'), item.origin]));
   expect(provenance).toMatchObject({
     'target.commands.build': 'explicit', 'target.commands.test': 'pack override', 'target.commands.testRunner': 'pack',
-    'pipeline.stateDir': 'default', 'policy.ffi': 'default',
+    'pipeline.stateDir': 'default', 'policy.apiCompatibility': 'default',
   });
   expect(JSON.stringify(sessionSettings(spec))).not.toMatch(/custom build|custom test|Preserve wire format/);
-});
-
-it('defaults foreign-function policy to forbid and allows an explicit policy', () => {
-  expect(schema.parse(minimal).policy.ffi).toBe('forbid');
-  expect(schema.parse({ ...minimal, policy: { ffi: 'allow-internal' } }).policy.ffi).toBe('allow-internal');
 });
 
 it('fails closed on invalid cross-field settings, ambiguous identities and production confinement bypasses', () => {

@@ -78,8 +78,6 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
       extensions: [...new Set([...primary, ...custom.sourceExtensions.map(normalizeExtension)])],
       commands: { ...base?.commands, ...custom.defaultCommands },
       manifest,
-      scaffoldFiles: { ...base?.scaffoldFiles, ...custom.scaffoldFiles },
-      scaffolder: base?.scaffolder,
       gitignore: custom.gitignore ?? base?.gitignore ?? [],
       testPatterns: custom.testPatterns ?? base?.testPatterns ?? [],
       testFilename: custom.testPatterns ? undefined : base?.testFilename,
@@ -101,7 +99,6 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
       testReporters: base?.testReporters,
     };
     for (const file of [
-      ...Object.keys(pack.scaffoldFiles),
       ...pack.lockfiles,
       ...pack.environment.cacheSeed,
       ...pack.unitRootBarrels,
@@ -161,7 +158,6 @@ export function capabilities(pack: LanguagePack): PackCapabilities {
   return {
     id: pack.id,
     scip: pack.indexing.scip ?? null,
-    scaffold: Object.keys(pack.scaffoldFiles).length > 0,
     commands: {
       build: Boolean(pack.commands.build?.trim()),
       lint: Boolean(pack.commands.lint?.trim()),
@@ -180,7 +176,6 @@ export function packDigestInputs(pack: LanguagePack, spec: Spec) {
     id: pack.id,
     extensions: [...pack.extensions],
     manifest: pack.manifest?.id,
-    scaffoldFiles: pack.scaffoldFiles,
     testPatterns: pack.testPatterns,
     unitRootBarrels: pack.unitRootBarrels,
     moduleEntryNames: pack.moduleEntryNames,
@@ -204,8 +199,6 @@ export function checkCapabilities(spec: Spec): void {
   }
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
-  const support = capabilities(pack);
-  if (!support.scaffold) throw new Error(`Missing target scaffold for ${pack.id}: configure scaffoldFiles`);
   for (const command of ['build', 'test', 'testRunner'] as const) {
     if (!commands[command]?.trim()) throw new Error(`Missing ${pack.id} target.commands.${command}`);
   }

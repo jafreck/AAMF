@@ -48,7 +48,7 @@ export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | un
   }
   if (brief.unit) return { kind: 'unit', unitId: brief.unit.id };
   if (job === 'proposal' || role === 'planner') return { kind: 'run' };
-  if (job === 'workspace' || job === 'test' || job === 'docs') return { kind: 'workspace' };
+  if (job === 'scaffold' || job === 'workspace' || job === 'test' || job === 'docs') return { kind: 'workspace' };
   if (brief.selection?.tasks?.length && brief.design) {
     const ids = new Set(brief.selection.tasks.map(task => task.id));
     const owners = brief.design.units.filter(unit => unit.tasks.some(task => ids.has(task.id)));
@@ -70,7 +70,7 @@ export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | un
 
 export function contextBudget(assignment: Pick<Assignment, 'job' | 'stage' | 'role'>): number {
   if (assignment.stage !== undefined) return assignment.stage === 3 ? 192 * 1024 : 96 * 1024;
-  const jobs: readonly AgentJob[] = ['serial', 'leaf', 'integrate'];
+  const jobs: readonly AgentJob[] = ['serial', 'leaf', 'scaffold', 'integrate'];
   return assignment.role === 'implementer' || assignment.job && jobs.includes(assignment.job)
     ? 192 * 1024 : 96 * 1024;
 }
@@ -148,12 +148,31 @@ function finalizationBrief(source: Extract<RoleInputs['source'], 'test-owners' |
   return mappedBrief(plan, { tasks, details: finalizationFacts(source, spec, plan, tasks, brief.finalization) });
 }
 
+function scaffoldBrief(plan: Plan, brief: Brief, spec: Spec) {
+  return {
+    sources: [],
+    ranges: undefined,
+    obligations: [],
+    instructions: canonical({
+      ...brief.selection?.details,
+      commands: spec.target.commands,
+      units: plan.units.map(({ id, root, contract, dependsOn, packageName, spine, tasks }) => ({
+        id, root, contract, dependsOn: dependsOn.toSorted(), packageName, spine,
+        paths: tasks.flatMap(task => task.paths),
+      })),
+      finalization: plan.finalization,
+    }),
+  };
+}
+
 export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: Brief,
   target: { scope: readonly string[]; findings: readonly Issue[] }, spec: Spec) {
   if (job === 'proposal') return proposalBrief(brief);
   const plan = brief.design;
   if (!plan) throw new Error('Missing context plan');
   switch (job) {
+    case 'scaffold':
+      return scaffoldBrief(plan, brief, spec);
     case 'replan':
     case 'serial':
     case 'leaf':

@@ -7,6 +7,7 @@ import type { Writer } from '../state/schema.ts';
 export type PlanDiffDisposition = 'unchanged' | 'reverify' | 'rebuild';
 
 export interface ApiChangeItem {
+  readonly requestId: number;
   readonly requester: string;
   readonly upstream: string;
   readonly reason: string;
@@ -14,7 +15,10 @@ export interface ApiChangeItem {
 
 export class ReplanBudgetExhausted extends Error {}
 
-function unitCodeSignature(unit: Unit): string {
+function unitCodeSignature(unit: Unit, plan: Plan): string {
+  const obligations = new Map(plan.obligations.map(item => [item.id, item.description]));
+  const referenced = [...new Set(unit.tasks.flatMap(task => task.obligations))].sort()
+    .map(id => [id, obligations.get(id) ?? null]);
   const tasks = [...unit.tasks]
     .map(task => ({
       sources: [...task.sources].sort(),
@@ -25,10 +29,16 @@ function unitCodeSignature(unit: Unit): string {
     .sort((a, b) => canonical(a).localeCompare(canonical(b)));
   return canonical({
     root: unit.root,
+    mode: unit.mode,
+    packageName: unit.packageName ?? null,
     contract: unit.contract,
     externalContract: unit.externalContract ?? null,
     publicBoundary: unit.publicBoundary ?? false,
+    spine: [...unit.spine].sort(),
+    wiring: unit.wiring,
+    evolves: unit.evolves ? [...unit.evolves].sort() : null,
     symbolOwnership: unit.symbolOwnership ?? null,
+    obligations: referenced,
     tasks,
   });
 }
@@ -51,7 +61,7 @@ export function diffPlans(prev: Plan, next: Plan): Map<string, PlanDiffDispositi
     const nextUnit = nextById.get(id)!;
     const prevUnit = prevById.get(id);
     let disposition: PlanDiffDisposition;
-    if (!prevUnit || unitCodeSignature(prevUnit) !== unitCodeSignature(nextUnit)) {
+    if (!prevUnit || unitCodeSignature(prevUnit, prev) !== unitCodeSignature(nextUnit, next)) {
       disposition = 'rebuild';
     } else if (canonical(sortedDeps(prevUnit)) !== canonical(sortedDeps(nextUnit))) {
       disposition = 'reverify';
@@ -71,17 +81,18 @@ export function canLandUnit(leasedPlan: Plan, currentPlan: Plan, unitId: string)
   const leased = leasedPlan.units.find(unit => unit.id === unitId);
   const current = currentPlan.units.find(unit => unit.id === unitId);
   if (!leased || !current) return false;
-  return unitCodeSignature(leased) === unitCodeSignature(current)
+  return unitCodeSignature(leased, leasedPlan) === unitCodeSignature(current, currentPlan)
     && canonical(sortedDeps(leased)) === canonical(sortedDeps(current));
 }
 
 export function readyUnits(
   plan: Plan,
   done: ReadonlySet<string>,
-  options: { canaryFanOutThreshold?: number; canaryCount?: number } = {},
+  options: { canaryFanOutThreshold?: number; canaryCount?: number; allowed?: ReadonlySet<string> } = {},
 ): Unit[] {
   const threshold = options.canaryFanOutThreshold ?? 4;
   const canaryCount = options.canaryCount ?? 1;
+  const allowed = options.allowed;
   const directDependents = new Map<string, Unit[]>();
   for (const unit of plan.units) {
     for (const dep of unit.dependsOn) {
@@ -99,6 +110,7 @@ export function readyUnits(
   const ready: Unit[] = [];
   for (const unit of plan.units) {
     if (done.has(unit.id)) continue;
+    if (allowed && !allowed.has(unit.id)) continue;
     if (!unit.dependsOn.every(dep => done.has(dep))) continue;
     if (ready.some(selected => overlap(selected.root, unit.root))) continue;
     if (unit.dependsOn.some(dep => {

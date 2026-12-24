@@ -8,7 +8,7 @@ export const mavenManifest: ManifestAdapter = {
   parse: text => parseProjectXml(text, false),
 };
 
-function jvm(id: string, extensions: string, aliases = '', plugin = '', runtime = '') {
+function jvm(id: string, extensions: string, aliases = '') {
   return definePack({
     id,
     extensions,
@@ -27,34 +27,9 @@ function jvm(id: string, extensions: string, aliases = '', plugin = '', runtime 
       prepareMirror: prepareJvmMirror,
     },
     commands: { build: 'mvn -B -DskipTests compile', test: 'mvn -B test', testRunner: 'junit' },
-    scaffoldFiles: {
-      'pom.xml': `<project xmlns="http://maven.apache.org/POM/4.0.0">
-  <modelVersion>4.0.0</modelVersion>
-  <groupId>migration</groupId><artifactId>{project}</artifactId><version>0.1.0</version>
-  <properties><maven.compiler.release>21</maven.compiler.release></properties>
-  <dependencies>${runtime}</dependencies>
-  <build><plugins>
-    <plugin><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version></plugin>
-    ${plugin}
-  </plugins></build>
-</project>
-`,
-    },
   });
 }
 
 export const javaPack = jvm('java', 'java', 'jvm');
-export const kotlinPack = jvm(
-  'kotlin',
-  'kt kts',
-  'kt',
-  '<plugin><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-maven-plugin</artifactId><version>2.2.0</version><extensions>true</extensions></plugin>',
-  '<dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>2.2.0</version></dependency>',
-);
-export const scalaPack = jvm(
-  'scala',
-  'scala sc',
-  '',
-  '<plugin><groupId>net.alchim31.maven</groupId><artifactId>scala-maven-plugin</artifactId><version>4.9.2</version><executions><execution><goals><goal>compile</goal><goal>testCompile</goal></goals></execution></executions></plugin>',
-  '<dependency><groupId>org.scala-lang</groupId><artifactId>scala-library</artifactId><version>2.13.16</version></dependency>',
-);
+export const kotlinPack = jvm('kotlin', 'kt kts', 'kt');
+export const scalaPack = jvm('scala', 'scala sc');

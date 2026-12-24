@@ -10,6 +10,7 @@ import { database, migrate, type Action } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
 import { accepted, frozen, required, tip } from '../../src/state/identity.ts';
 import { latestPlanRevision } from '../../src/state/plan-revisions.ts';
+import { readFacts } from '../../src/state/read-facts.ts';
 import { open } from '../../src/state/schema.ts';
 
 const task = (id: string, path: string, dependsOn: string[] = []) =>
@@ -66,6 +67,12 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
         }
         peak = Math.max(peak, ++active);
         try {
+          if (a.job === 'scaffold') {
+            const custom = await intercept.writer?.(a, cwd);
+            if (typeof custom === 'object') return custom;
+            await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
+            return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json'] });
+          }
           const instructions = a.instructions ? JSON.parse(a.instructions) as { requester?: string } : {};
           const isApi = a.job === 'integrate' && Boolean(instructions.requester);
           const isPublish = a.job === 'integrate' && a.scope.length === 1 && !a.scope[0].includes('/') && !isApi && edits.includes(`${a.scope[0]}/barrel`);
@@ -106,7 +113,7 @@ it('shares the same architecture and role bytes across sibling units and resumed
     for (const request of prompts.filter(p => p.work.role !== 'planner')) {
       expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
     }
-    const [first, second] = prompts.filter(p => p.work.role === 'implementer');
+    const [first, second] = prompts.filter(p => p.work.role === 'implementer' && p.work.job === 'serial');
     expect(first.work.target).not.toBe(second.work.target);
     expect(first.prefix).toBe(second.prefix);
     expect(first.prefix).not.toContain('first API');
@@ -121,7 +128,8 @@ it('scopes retry guidance to the retry session as an explicit assignment instruc
   await f.execute('run', 'unit:lib');
   const initial = f.calls.map(a => materialize(f.spec, a));
   expect(initial.find(p => p.work.role === 'planner')?.prompt).toContain('Design one crate for the library.');
-  expect(initial.find(p => p.work.role === 'implementer')?.prompt).not.toContain('Design one crate for the library.');
+  expect(initial.find(p => p.work.role === 'implementer' && p.work.job === 'scaffold')?.prompt).toContain('Design one crate for the library.');
+  expect(initial.find(p => p.work.role === 'implementer' && p.work.job === 'serial')?.prompt).not.toContain('Design one crate for the library.');
 
   const before = f.calls.length;
   await f.execute({ retry: 'unit:lib', guidance: ['Prefer atomic file replacement.'] }, 'unit:lib');
@@ -137,6 +145,7 @@ it('scopes retry guidance to the retry session as an explicit assignment instruc
 it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
   const f = await fixture([unit('lib'), unit('unrelated')]);
   f.intercept.writer = async a => {
+    if (a.job === 'scaffold') return undefined;
     if (a.attempt === 1) return result.parse({ status: 'failed', summary: 'Clarify',
       findings: [{ id: 'rounding', message: 'Round fractions?', paths: ['lib/module'], obligations: ['behavior'] }] });
     expect(a.role).toBe('implementer');
@@ -145,7 +154,7 @@ it('carries a rejected implementation question exactly once without treating it 
     expect(a.instructions).not.toContain('unrelated');
   };
   await f.execute('run', 'unit:lib');
-  expect(f.calls.filter(a => a.role === 'implementer')).toHaveLength(2);
+  expect(f.calls.filter(a => a.role === 'implementer' && a.job === 'serial')).toHaveLength(2);
 });
 
 it('shows a task re-auditor the repaired file, not the full local repair grant', async () => {
@@ -621,4 +630,199 @@ it('extracts a new shared dependency mid-migration via replanRequest and enforce
   exhausted.intercept.writer = async a => a.role === 'implementer' && a.scope[0] === 'app/module'
     ? result.parse({ status: 'failed', summary: 'replan', replanRequest: { reason: 'Needs split' } }) : undefined;
   await expect(exhausted.execute('run', 'unit:app')).rejects.toThrow(/replan budget exhausted/i);
+});
+
+it('runs agent scaffolding with guidance and retries on verification failure', async () => {
+  const f = await fixture([unit('lib')]);
+  f.spec.guidance = ['Use strict ESM workspace layout'];
+  let scaffoldAttempts = 0;
+  f.intercept.verify = async ({ scope, cwd }) => {
+    if (scope === 'scaffold') {
+      const ok = existsSync(join(cwd, 'tsconfig.json'));
+      return [{ name: 'scaffold-build', passed: ok, diagnostics: ok ? '' : 'Missing tsconfig.json', durationMs: 1 }];
+    }
+    return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job !== 'scaffold') return undefined;
+    scaffoldAttempts++;
+    const prompt = materialize(f.spec, a).prompt;
+    expect(prompt).toContain('Use strict ESM workspace layout');
+    await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
+    if (scaffoldAttempts === 1) {
+      return result.parse({ status: 'pass', summary: 'partial scaffold', outputFiles: ['package.json'] });
+    }
+    expect(a.previous?.error).toContain('Missing tsconfig.json');
+    await writeFile(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n');
+    return result.parse({ status: 'pass', summary: 'fixed scaffold', outputFiles: ['tsconfig.json'] });
+  };
+  const head = await f.execute('run', 'skeleton');
+  expect(scaffoldAttempts).toBe(2);
+  expect(f.show(head.commit, 'tsconfig.json')).toContain('"strict":true');
+});
+
+it('syncs workspace manifests on replan, allows replanned units to request API changes, and reverts plan on rewind', async () => {
+  const f = await fixture([
+    unit('lib'),
+    { ...unit('app', ['lib']), tasks: [task('make-a', 'app/a'), task('make-b', 'app/b')] },
+  ], 2, 2);
+  let replanned = false;
+  let sawSync = false;
+  let splitSawSyncedManifest = false;
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'scaffold') {
+      const details = JSON.parse(a.instructions).scaffold;
+      if (details.mode === 'replan') {
+        sawSync = true;
+        expect(details.addedUnits).toEqual(['app-a', 'app-b']);
+        expect(details.removedUnits).toEqual(['app']);
+        expect(details.preservedUnits).toEqual(['lib']);
+        await writeFile(join(cwd, 'workspace-manifest.json'), JSON.stringify({ members: ['lib', 'app-a', 'app-b'] }));
+        return result.parse({ status: 'pass', summary: 'synced workspace', outputFiles: ['workspace-manifest.json'] });
+      }
+      await writeFile(join(cwd, 'workspace-manifest.json'), JSON.stringify({ members: ['lib', 'app'] }));
+      return result.parse({ status: 'pass', summary: 'initial scaffold', outputFiles: ['workspace-manifest.json'] });
+    }
+    if (a.role === 'planner' && a.job === 'replan') {
+      replanned = true;
+      return result.parse({
+        status: 'pass', summary: 'split app',
+        planPatch: {
+          removeUnits: ['app'],
+          units: [
+            { id: 'app-a', root: 'app-a', mode: 'serial', dependsOn: ['lib'], contract: 'app-a API',
+              tasks: [{ id: 'make-a', description: 'Port a', paths: ['app-a/a'], sources: ['make-a.ts'], dependsOn: [], obligations: [] }] },
+            { id: 'app-b', root: 'app-b', mode: 'serial', dependsOn: ['lib', 'app-a'], contract: 'app-b API',
+              tasks: [{ id: 'make-b', description: 'Port b', paths: ['app-b/b'], sources: ['make-b.ts'], dependsOn: [], obligations: [] }] },
+          ],
+        },
+      });
+    }
+    if (a.scope[0] === 'app/a' && !replanned) {
+      return result.parse({ status: 'failed', summary: 'split', replanRequest: { reason: 'Split app' } });
+    }
+    if (a.scope[0] === 'app-a/a') {
+      splitSawSyncedManifest = existsSync(join(cwd, 'workspace-manifest.json'))
+        && readFileSync(join(cwd, 'workspace-manifest.json'), 'utf8').includes('app-a');
+      if (!existsSync(join(cwd, 'lib/api'))) {
+        return result.parse({ status: 'failed', summary: 'need helper', apiChangeRequest: { unit: 'lib', reason: 'Add helper for app-a' } });
+      }
+    }
+    return undefined;
+  };
+  const head = await f.execute('run', 'unit:app');
+  expect(sawSync).toBe(true);
+  expect(splitSawSyncedManifest).toBe(true);
+  expect(f.show(head.commit, 'lib/api')).toBe('lib/api');
+  {
+    using db = f.read();
+    expect(accepted(db, 'sync:r2')).toBeDefined();
+    const facts = readFacts(db);
+    const active = JSON.parse(facts.plan!.definition) as { units: { id: string }[] };
+    expect(active.units.map(u => u.id)).toEqual(['lib', 'app-a', 'app-b']);
+  }
+
+  await f.execute({ rewind: 'skeleton' }, 'skeleton');
+  using dbAfterRewind = f.read();
+  expect(frozen(dbAfterRewind).plan.units.map(u => u.id)).toEqual(['lib', 'app']);
+});
+
+it('invalidates completed tasks in a rebuilt unit on replan', async () => {
+  const f = await fixture([
+    unit('lib'),
+    { ...unit('app', ['lib']), tasks: [
+      task('make-a', 'app/a'),
+      task('make-b', 'app/b', ['make-a']),
+    ] },
+  ], 1, 1);
+  let replanned = false;
+  let aRuns = 0;
+  f.intercept.writer = async a => {
+    if (a.job === 'scaffold') return undefined;
+    if (a.role === 'planner' && a.job === 'replan') {
+      replanned = true;
+      return result.parse({
+        status: 'pass', summary: 'revise app contract',
+        planPatch: {
+          units: [{
+            id: 'app', root: 'app', mode: 'serial', dependsOn: ['lib'], contract: 'app v2 API',
+            tasks: [
+              { id: 'make-a', description: 'Port a v2', paths: ['app/a'], sources: ['make-a.ts'], dependsOn: [], obligations: [] },
+              { id: 'make-b', description: 'Port b v2', paths: ['app/b'], sources: ['make-b.ts'], dependsOn: ['make-a'], obligations: [] },
+            ],
+          }],
+        },
+      });
+    }
+    if (a.scope[0] === 'app/a') {
+      aRuns++;
+      return replanned ? 'a-v2' : 'a-v1';
+    }
+    if (a.scope[0] === 'app/b' && !replanned) {
+      return result.parse({ status: 'failed', summary: 'need v2', replanRequest: { reason: 'Revise app contract' } });
+    }
+    return undefined;
+  };
+  const head = await f.execute('run', 'unit:app');
+  expect(aRuns).toBe(2);
+  expect(f.show(head.commit, 'app/a')).toBe('a-v2');
+});
+
+it('does not skip later-wave apiChangeRequests on an upstream previously coalesced in an earlier wave', async () => {
+  const f = await fixture([
+    unit('lib'),
+    unit('a', ['lib']),
+    unit('b', ['lib']),
+    unit('c', ['lib', 'a', 'b']),
+  ], 2, 2);
+  const bothStarted = Promise.withResolvers<void>();
+  let waiting = 0;
+  const apiReasons: string[] = [];
+  let apiCount = 0;
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'scaffold') return undefined;
+    const [file] = a.scope;
+    if ((file === 'a/module' || file === 'b/module') && !existsSync(join(cwd, 'lib/api'))) {
+      if (++waiting === 2) bothStarted.resolve();
+      await bothStarted.promise;
+      return result.parse({
+        status: 'failed', summary: `need wave1 api for ${file}`,
+        apiChangeRequest: { unit: 'lib', reason: `Wave 1 export for ${file}` },
+      });
+    }
+    if (file === 'c/module' && apiCount < 2) {
+      return result.parse({
+        status: 'failed', summary: 'need wave2 api for c',
+        apiChangeRequest: { unit: 'lib', reason: 'Wave 2 export for c' },
+      });
+    }
+    if (a.job === 'integrate' && JSON.parse(a.instructions).requester) {
+      apiCount++;
+      apiReasons.push(JSON.parse(a.instructions).reason);
+      await mkdir(dirname(join(cwd, 'lib/api')), { recursive: true });
+      await writeFile(join(cwd, 'lib/api'), `v${apiCount}`);
+      return result.parse({ status: 'pass', summary: `api v${apiCount}`, outputFiles: ['lib/api'] });
+    }
+    return undefined;
+  };
+  const head = await f.execute('run', 'unit:c');
+  expect(apiReasons).toHaveLength(2);
+  expect(apiReasons[0]).toContain('Wave 1 export for a/module');
+  expect(apiReasons[0]).toContain('Wave 1 export for b/module');
+  expect(apiReasons[1]).toContain('Wave 2 export for c');
+  expect(f.show(head.commit, 'lib/api')).toBe('v2');
+});
+
+it('schedules a targeted non-first dependent under high-fan-out canarying without deadlocking', async () => {
+  const f = await fixture([
+    unit('core'),
+    unit('d1', ['core']), unit('d2', ['core']), unit('d3', ['core']), unit('d4', ['core']),
+  ], 1, 2);
+  f.spec.verification.canaryFanOutThreshold = 4;
+  f.spec.verification.canaryCount = 1;
+  const head = await f.execute('run', 'unit:d2');
+  expect(head.name).toBe('publish:d2');
+  using db = f.read();
+  expect(accepted(db, 'publish:d2')).toBeDefined();
+  expect(accepted(db, 'publish:d1')).toBeUndefined();
 });

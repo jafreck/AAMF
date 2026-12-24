@@ -51,6 +51,12 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
       },
     });
     if (a.role === 'implementer') {
+      if (a.job === 'scaffold') {
+        await mkdir(join(cwd, 'src'), { recursive: true });
+        await writeFile(join(cwd, 'package.json'), '{"name":"settlement","private":true,"type":"module"}\n');
+        await writeFile(join(cwd, 'src/index.js'), 'export {};\n');
+        return result.parse({ ...success, outputFiles: ['package.json', 'src/index.js'] });
+      }
       if (a.scope.includes('api/export.js')) {
         await mkdir(join(cwd, 'api'), { recursive: true });
         await writeFile(join(cwd, 'api/export.js'), 'export { answer } from "../../src/index.js";');

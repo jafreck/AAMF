@@ -53,7 +53,7 @@ it('migrates the ledger sample through every stage with real checks', async () =
     }))
     expect([...prompts].sort()).toEqual([
       'auditor.audit', 'auditor.discovery', 'auditor.verdict',
-      'finalizer.docs', 'finalizer.test', 'implementer.serial', 'planner.proposal',
+      'finalizer.docs', 'finalizer.test', 'implementer.scaffold', 'implementer.serial', 'planner.proposal',
     ])
     const schemaRetries = details.invocations.filter(item => invocationMetadata(item.metadata)?.retry === 'schema')
     expect(schemaRetries).toHaveLength(0)

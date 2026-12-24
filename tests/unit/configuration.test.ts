@@ -33,7 +33,7 @@ const config = {
     git: { authorName: 'Tester', authorEmail: 'test@example.org', autoInit: false },
   },
   policy: {
-    ffi: 'allow-internal', apiCompatibility: 'strict',
+    apiCompatibility: 'strict',
     prohibitedDependencies: ['left-pad'], allowedDependencies: ['zod'], allowExternalDependencies: false,
     strictDeadCodeLint: false,
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
@@ -64,7 +64,7 @@ const config = {
     custom: {
       aliases: ['customlang'], sourceExtension: 'xyz', sourceExtensions: ['xy'], defaultCommands: { ...commands },
       unitRootBarrels: ['lib'], moduleEntryNames: ['index.js'], gitignore: ['build/'],
-      scaffoldFiles: { 'lib/index.js': 'export {};' }, testPatterns: ['**/*.test.js'], manifest: 'npm',
+      testPatterns: ['**/*.test.js'], manifest: 'npm',
       lockfiles: ['package-lock.json'], cacheEnv: { TOOL_CACHE: 'cache' }, cacheSeed: ['cache/seed'],
     },
   },

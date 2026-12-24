@@ -6,8 +6,8 @@ import type { Spec } from '../spec.ts';
 import { readBoundFile } from './index.ts';
 import { overlap } from './plan.ts';
 
-export function deliverables(spec: Spec, scaffold: readonly string[]) {
-  const targets = [...scaffold];
+export function deliverables(spec: Spec) {
+  const targets: string[] = [];
   const result = [];
   for (const asset of spec.source.assets) {
     if (asset.role !== 'deliverable') continue;

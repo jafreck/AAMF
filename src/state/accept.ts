@@ -143,6 +143,11 @@ function validateEffects(db: Statements, job: Attempt, effects: Effects, tree: s
     if (name !== 'skeleton' || boundary !== name || plan !== proposed(db).id || job.base?.name !== 'plan') {
       throw new Error('Invalid scaffold binding');
     }
+  } else if (policy === 'sync') {
+    if (job.stage !== 3 || !name.startsWith('sync:') || stream !== 'head' || boundary
+      || !['publish', 'certify'].includes(disposition) || frozen(db).id !== plan) {
+      throw new Error('Invalid workspace sync binding');
+    }
   } else if ((plan || accepted(db, 'skeleton')) && frozen(db).id !== plan) throw new Conflict('Plan changed');
   if (['oracle', 'verified', 'final'].includes(name) || ['oracle', 'verified', 'final'].includes(policy)) {
     if (!plan || name !== policy || name !== boundary || !['publish', 'certify'].includes(disposition)) {

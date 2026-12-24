@@ -39,14 +39,4 @@ export const csharpPack = definePack({
   },
   environment: { cacheEnv: { NUGET_PACKAGES: 'nuget', DOTNET_CLI_HOME: 'dotnet' } },
   commands: { build: 'dotnet build', test: 'dotnet test', testRunner: 'dotnet' },
-  scaffoldFiles: {
-    'Library.csproj': `<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <Nullable>enable</Nullable>
-    <AssemblyName>{project}</AssemblyName>
-  </PropertyGroup>
-</Project>
-`,
-  },
 });

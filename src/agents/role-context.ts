@@ -26,7 +26,7 @@ type JobFacts<R extends Role, J extends string> = AssignmentFields & { role: R; 
 
 type WorkspaceFor<R extends Role> = R extends 'planner' ? { kind: 'read-only'; scope: 'source' | 'target' }
   : R extends 'auditor' ? { kind: 'read-only'; scope: 'target' }
-  : R extends 'implementer' ? { kind: 'owned-paths' | 'read-only'; scope: 'target' }
+  : R extends 'implementer' ? { kind: 'owned-paths' | 'workspace' | 'read-only'; scope: 'target' }
   : R extends 'resolver' ? { kind: 'owned-paths' | 'workspace'; scope: 'target' }
   : { kind: 'owned-paths'; scope: 'target' };
 type ToolsFor<R extends Role> = R extends 'planner' | 'auditor' ? 'read' : Tools;
@@ -155,6 +155,10 @@ replanRequest explaining the reason.`, {
     leaf: defineJob('implementer', 'leaf', 'shell', [3], owned, implement, {
       instruction: 'Work in isolation; preserve shared manifests, lockfiles and barrel files.',
     }),
+    scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
+      criteria: 'Create or synchronize workspace manifests, lockfiles, and minimal compiling unit roots matching the plan, instructions, policy, and target commands.',
+      instruction: 'Create or update the target project skeleton and workspace manifests for every planned unit root without modifying completed units or deliverable assets.',
+    }, undefined, true),
     integrate: defineJob('implementer', 'integrate', 'edit', [3], owned, edit, {
       criteria: 'Preserve task behavior, pass unit checks and never deliver temporary verification wiring.',
       instruction: 'Compose completed unit work, shared spine, authorized API updates and publication without overwriting independent changes.',

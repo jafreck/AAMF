@@ -28,7 +28,7 @@ export async function verifyMigrationFixture(inject: boolean) {
     await mkdir(source);
     await writeFile(join(source, 'original.ts'), 'export function double(n: number) { return n * 2; }\n');
     await writeFile(script, `#!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 const prompt = process.argv[process.argv.indexOf('-p') + 1];
 const assignment = JSON.parse(prompt.split('Assignment JSON:\\n').at(-1));
 const inject = ${inject};
@@ -45,13 +45,20 @@ switch (assignment.role) {
           sources:['original.ts'], obligations:['even']}] }] };
     break;
   case 'implementer':
+    if (assignment.job === 'scaffold') {
+      mkdirSync('src', { recursive: true });
+      writeFileSync('package.json', '{"name":"arithmetic","private":true,"type":"module"}\\n');
+      writeFileSync('src/index.js', 'export {};\\n');
+      answer.outputFiles = ['package.json', 'src/index.js'];
+      break;
+    }
     if (correction) {
       if (!correction.error.includes('outputFiles')) throw Error('missing error');
       answer.outputFiles = correction.edits;
       break;
     }
     if (JSON.parse(assignment.instructions).mappings['original.ts'] !== 'src/index.js') throw Error('missing mapping');
-    if (!existsSync('src/index.js')) throw Error('missing deterministic scaffold');
+    if (!existsSync('src/index.js')) throw Error('missing scaffold');
     writeFileSync('src/index.js',inject ? 'export function double(n) { return Math.trunc(n) * 2; }' : 'export function double(n) { return n * 2; }');
     writeFileSync('double.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('double',()=>{if(double(3)!==6)throw Error()});");
     answer.outputFiles = inject ? ['src/index.js'] : ['src/index.js','double.test.js'];
@@ -113,7 +120,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     const signal = AbortSignal.timeout(process.platform === 'win32' ? 180_000 : 55_000);
     await migrate(spec, 'run', 'plan', signal);
     await migrate(spec, 'resume', 'skeleton', signal);
-    expect(inspect(database(spec)).invocations).toHaveLength(1);
+    expect(inspect(database(spec)).invocations).toHaveLength(2);
     const final = await migrate(spec, 'resume', 'final', signal);
     const snapshot = inspect(database(spec));
     expect(snapshot.head?.id).toBe(final.id);

@@ -97,6 +97,10 @@ const dispatch: Dispatch = async (a, env, ledger) => {
       timeout.addEventListener('abort', onTimeout, { once: true });
       try { await overlap.promise; } finally { timeout.removeEventListener('abort', onTimeout); }
     }
+    if (a.role === 'implementer' && a.job === 'scaffold') {
+      await writeFile(join(env.cwd, 'package.json'), '{"name":"test","private":true}\n');
+      return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json'] });
+    }
     if (a.role === 'implementer' && a.job === 'integrate' && a.workId.includes('publish')) {
       return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
     }

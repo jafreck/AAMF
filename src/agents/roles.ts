@@ -98,11 +98,14 @@ export function materialize(spec: Spec, assignment: Assignment, recovery?: Recov
   const tools: 'read' | 'edit' | 'shell' = baseGrants.shell ? 'shell' : baseGrants.write ? 'edit' : 'read';
   const context = { ...baseContext, tools };
   const readOnly = !grants.write;
-  const workspace = readOnly ? { kind: 'read-only', scope: work.role === 'planner' ? 'source' : 'target' } as const
+  const workspace = readOnly
+    ? (selected?.workspace.kind === 'read-only'
+      ? selected.workspace
+      : { kind: 'read-only', scope: work.role === 'planner' && work.job !== 'replan' ? 'source' : 'target' } as const)
     : selected?.workspace ?? ROLE_REGISTRY[work.role].workspace;
   const request = {
     role: work.role, job, assignment: work, recovery, context, system, readInputs,
-    project: canonical(projectConstraints(spec, work.role === 'planner')), architecture: work.architecture,
+    project: canonical(projectConstraints(spec, work.role === 'planner' || work.job === 'scaffold')), architecture: work.architecture,
     schema: renderSchema(schema),
   };
   const assembled = assembler ? assembler.assemble(request) : assemblePrompt(request);

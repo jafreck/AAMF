@@ -31,7 +31,7 @@ export function assignmentBinding(db: Statements, job: { work: string }, target:
     (SELECT fingerprint FROM sources) source FROM work w
     LEFT JOIN plans p ON p.id=w.plan LEFT JOIN proposals q ON q.id=w.plan WHERE w.id=?`).get(job.work);
   if (!row) throw new Error('Missing assignment work');
-  const latest = Number(row.stage) >= 3 ? latestPlanRevision(db)?.plan : undefined;
+  const latest = Number(row.stage) >= 3 && row.planned ? latestPlanRevision(db, undefined, String(row.planned))?.plan : undefined;
   const plan = row.planned
     ? hash(['assignment-plan', row.source, latest ?? JSON.parse(z.string().parse(row.definition))])
     : null;
