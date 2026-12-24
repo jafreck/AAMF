@@ -154,6 +154,7 @@ export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: B
   const plan = brief.design;
   if (!plan) throw new Error('Missing context plan');
   switch (job) {
+    case 'replan':
     case 'serial':
     case 'leaf':
     case 'integrate':

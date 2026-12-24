@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { citation, id, path, proposal, reportedIssue, result, testIdentity, type AgentAssignment, type AgentCapability,
+import { citation, id, path, planPatch, proposal, reportedIssue, result, testIdentity, type AgentAssignment, type AgentCapability,
   type AssignmentFields, type ContextScope, type Role, type RoleInputs, type WorkspacePermission } from '../contract-schema.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
@@ -24,7 +24,7 @@ type PlanFor<J extends string> = string extends J ? { plan: string | null } : [J
   : [Extract<J, 'proposal'>] extends [never] ? { plan: string } : { plan: string | null };
 type JobFacts<R extends Role, J extends string> = AssignmentFields & { role: R; job: J } & PlanFor<J>;
 
-type WorkspaceFor<R extends Role> = R extends 'planner' ? { kind: 'read-only'; scope: 'source' }
+type WorkspaceFor<R extends Role> = R extends 'planner' ? { kind: 'read-only'; scope: 'source' | 'target' }
   : R extends 'auditor' ? { kind: 'read-only'; scope: 'target' }
   : R extends 'implementer' ? { kind: 'owned-paths' | 'read-only'; scope: 'target' }
   : R extends 'resolver' ? { kind: 'owned-paths' | 'workspace'; scope: 'target' }
@@ -56,17 +56,24 @@ const design = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('pass'), plan: proposal }),
   base.extend({ status: z.literal('failed') }),
 ]);
-const audit = result.omit({ plan: true, outputFiles: true, scopeRequests: true, apiChangeRequest: true })
+const replan = z.discriminatedUnion('status', [
+  base.extend({ status: z.literal('pass'), planPatch }),
+  base.extend({ status: z.literal('failed') }),
+]);
+const audit = result.omit({ plan: true, planPatch: true, outputFiles: true, scopeRequests: true, apiChangeRequest: true, replanRequest: true })
   .extend({ findings: base.shape.findings, checkedFiles: z.array(path), citations: z.array(citation) });
 const review = audit.extend({ confirmed: z.array(z.never()).optional() });
 const confirmation = audit.extend({ confirmed: z.array(id) });
 const pass = base.extend({ status: z.literal('pass'), outputFiles: z.array(path).optional() });
 const failed = base.extend({ status: z.literal('failed'), outputFiles: z.array(path).optional() });
-const edit = z.discriminatedUnion('status', [pass, failed]);
+const edit = z.discriminatedUnion('status', [pass, failed.extend({ replanRequest: result.shape.replanRequest })]);
 const e2e = z.discriminatedUnion('status', [pass, failed.extend({
   findings: z.array(reportedIssue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
 })]);
-const implement = z.discriminatedUnion('status', [pass, failed.extend({ apiChangeRequest: result.shape.apiChangeRequest })]);
+const implement = z.discriminatedUnion('status', [pass, failed.extend({
+  apiChangeRequest: result.shape.apiChangeRequest,
+  replanRequest: result.shape.replanRequest,
+})]);
 const repair = z.discriminatedUnion('status', [pass, failed.extend({ scopeRequests: result.shape.scopeRequests })]);
 
 const read = ['read'] as const satisfies readonly AgentCapability[];
@@ -130,10 +137,15 @@ configured requirement in the design.`, {
     criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
   }, source, design, {
     proposal: defineJob('planner', 'proposal', 'read', [1], source, design),
+    replan: defineJob('planner', 'replan', 'read', [3], target, replan, {
+      instruction: 'Inspect the live target checkout and return a minimal planPatch updating only affected units, dependencies, obligations, or seamBreaks without altering unrelated done units.',
+    }),
   }),
   implementer: defineRole('implementer', `Port the assigned source behavior and tests into the specified paths, including failures and edge cases.
 Honor the unit contract. Never change unrelated APIs or weaken verification. If a permitted upstream API change
-is essential, stop without edits and return failed with apiChangeRequest identifying the unit and reason.`, {
+is essential, stop without edits and return failed with apiChangeRequest identifying the unit and reason. If the
+unit plan itself needs splitting, new dependencies, or restructuring, stop without edits and return failed with
+replanRequest explaining the reason.`, {
     source: 'assigned', tools: 'shell',
     criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements.',
   }, owned, implement, {

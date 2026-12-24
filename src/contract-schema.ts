@@ -37,7 +37,6 @@ export const unit = z.strictObject({
   spine: z.array(path).default([]), wiring: z.record(path, z.string()).default({}),
   evolves: z.array(id).optional(),
   symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),
-  unexpanded: z.boolean().optional(),
   packageName: z.string().min(1).optional(),
   publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
 });
@@ -55,13 +54,26 @@ export type Unit = z.infer<typeof unit>;
 export type Task = z.infer<typeof task>;
 export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
 export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
+export const replanRequest = z.strictObject({ reason: z.string().trim().min(1) });
+export const planPatch = z.strictObject({
+  units: z.array(unit).min(1),
+  removeUnits: z.array(id).optional(),
+  obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).optional(),
+  fileMappings: z.record(path, path).optional(),
+  seamBreaks: z.array(z.strictObject({
+    from: id, to: id, obligation: id, seams: z.array(z.string().min(1)).min(1),
+  })).optional(),
+});
+export type PlanPatch = z.infer<typeof planPatch>;
 export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
 export const result = z.strictObject({
   status: z.enum(['pass', 'failed']), summary: z.string(),
-  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]), plan: proposal.optional(),
+  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]),
+  plan: proposal.optional(), planPatch: planPatch.optional(),
   confirmed: z.array(id).optional(),
   citations: z.array(citation).optional(), checkedFiles: z.array(path).optional(),
-  apiChangeRequest: apiChangeRequest.optional(), scopeRequests: z.array(scopeRequest).optional(),
+  apiChangeRequest: apiChangeRequest.optional(), replanRequest: replanRequest.optional(),
+  scopeRequests: z.array(scopeRequest).optional(),
   outputFiles: z.array(path).optional(),
 });
 export type Result = z.infer<typeof result>;

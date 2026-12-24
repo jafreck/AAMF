@@ -44,6 +44,14 @@ export function recordPlanRevision(
     const triggerUnit = input.triggerUnit ?? null;
     db.prepare('INSERT INTO plan_revisions VALUES(?,?,?,?,?,?)')
       .run(revision, parentRevision, JSON.stringify(input.plan), input.reason, triggerUnit, createdAt);
+    const activePlan = db.prepare(`SELECT p.id FROM plans p JOIN current c ON c.attempt=p.attempt
+      WHERE c.name='skeleton' LIMIT 1`).get();
+    if (activePlan) {
+      for (const obligation of input.plan.obligations) {
+        db.prepare('INSERT OR IGNORE INTO obligations(plan,name,description) VALUES(?,?,?)')
+          .run(String(activePlan.id), obligation.id, obligation.description);
+      }
+    }
     return { revision, parentRevision, plan: input.plan, reason: input.reason, triggerUnit, createdAt };
   });
 }

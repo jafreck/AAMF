@@ -110,7 +110,8 @@ async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeo
     if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs.findings, output.scopeRequests);
     const edited = await s.git.snapshot(cwd, base, paths, name);
     const files = await s.git.changed(base, edited);
-    const rejected = output.status !== 'pass' || output.findings.length || output.apiChangeRequest || output.scopeRequests?.length;
+    const rejected = output.status !== 'pass' || output.findings.length || output.apiChangeRequest
+      || output.replanRequest || output.scopeRequests?.length;
     const outside = files.some(file => !inScope(paths, file));
     await s.git.pin(edited);
     if (rejected || outside) {

@@ -10,7 +10,7 @@ import { assign } from '../state/dispatch.ts';
 import { packageStart, retryFeedback } from '../state/repair.ts';
 import type { Writer } from '../state/schema.ts';
 import { retryGuidance } from '../state/operator.ts';
-import { recordRequest } from '../state/unit-work.ts';
+import { recordReplanRequest, recordRequest } from '../state/unit-work.ts';
 import type { Attempt } from '../state/work.ts';
 
 export interface InvocationServices {
@@ -78,16 +78,19 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
   const receipt = assign(s.writer, job, assignment, s.spec.agents.tokenBudget);
   if (role === 'resolver') packageStart(s.writer, job, receipt.id, target, assignment.findings);
 
-  function validateApiRequest(output: Result) {
+  function validateRequests(output: Result) {
     if (output.apiChangeRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed'
       || assignment.job === 'integrate')) {
       throw new ResponseCorrection('API evolution requires a failed unit implementation');
+    }
+    if (output.replanRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed')) {
+      throw new ResponseCorrection('Replan requests require a failed Stage 3 unit implementation');
     }
   }
 
   async function validateResponse(output: Result) {
     await request.validate?.(output);
-    validateApiRequest(output);
+    validateRequests(output);
   }
 
   const environment = { cwd, sourceRoot: s.source.root, signal, validateResponse, retrieval: sourceRetrieval(s.source) };
@@ -99,8 +102,9 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
     throw error;
   }
   signal.throwIfAborted();
-  validateApiRequest(response);
+  validateRequests(response);
   const output = receipt.complete(response);
   if (output.apiChangeRequest) recordRequest(s.writer, job, output.apiChangeRequest);
+  if (output.replanRequest) recordReplanRequest(s.writer, job, output.replanRequest);
   return { id: receipt.id, output };
 }

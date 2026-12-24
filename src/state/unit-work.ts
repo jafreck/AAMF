@@ -71,6 +71,35 @@ export function retainedVersions(writer: Writer) {
 }
 
 export class ApiChangeRequested extends Error {}
+export class ReplanRequested extends Error {
+  readonly unit: string;
+  readonly reason: string;
+  constructor(unit: string, reason: string) {
+    super(`${unit} requested replan: ${reason}`);
+    this.unit = unit;
+    this.reason = reason;
+  }
+}
+
+export function recordReplanRequest(writer: Writer, job: Attempt, request: { reason: string }): never {
+  write(writer, db => {
+    if (!db.prepare(`UPDATE attempts SET outcome='replan-requested',ended=?,feedback=?
+      WHERE id=? AND session=? AND outcome IS NULL`)
+      .run(Date.now(), request.reason, job.attempt, writer.session).changes) {
+      throw new Error('Replan request outside an active attempt');
+    }
+    db.prepare(`UPDATE repair_packages SET outcome='replan-requested' WHERE outcome IS NULL
+      AND assignment IN (SELECT id FROM assignments WHERE attempt=?)`).run(job.attempt);
+  });
+  throw new ReplanRequested(job.name, request.reason);
+}
+
+export function completeReplanAttempt(writer: Writer, job: Attempt, reason: string) {
+  write(writer, db => {
+    db.prepare(`UPDATE attempts SET outcome='replanned',ended=?,feedback=? WHERE id=? AND session=? AND outcome IS NULL`)
+      .run(Date.now(), reason, job.attempt, writer.session);
+  });
+}
 
 export function recordRequest(writer: Writer, job: Attempt, request: { unit: string; reason: string }): never {
   write(writer, db => {

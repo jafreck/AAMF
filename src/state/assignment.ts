@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { latestPlanRevision } from './plan-revisions.ts';
 import { hash } from './schema.ts';
 import type { Statements } from './transaction.ts';
 
@@ -30,7 +31,10 @@ export function assignmentBinding(db: Statements, job: { work: string }, target:
     (SELECT fingerprint FROM sources) source FROM work w
     LEFT JOIN plans p ON p.id=w.plan LEFT JOIN proposals q ON q.id=w.plan WHERE w.id=?`).get(job.work);
   if (!row) throw new Error('Missing assignment work');
-  const plan = row.planned ? hash(['assignment-plan', row.source, JSON.parse(z.string().parse(row.definition))]) : null;
+  const latest = Number(row.stage) >= 3 ? latestPlanRevision(db)?.plan : undefined;
+  const plan = row.planned
+    ? hash(['assignment-plan', row.source, latest ?? JSON.parse(z.string().parse(row.definition))])
+    : null;
   const inputs = db.prepare(`WITH inputs(kind,stream,ordinal,version) AS (
       SELECT 'base','',0,base FROM work WHERE id=?
       UNION ALL SELECT 'dependency',stream,0,version FROM dependencies WHERE work=?
