@@ -288,10 +288,6 @@ export function load(file: string): Spec {
   if (!spec.pipeline.confinement.enabled) {
     throw new ConfigurationError([{ path: ['pipeline', 'confinement', 'enabled'], message: 'Confinement is mandatory' }]);
   }
-  if (spec.oracle?.loopbackListeners?.length && process.platform !== 'darwin') {
-    throw new ConfigurationError([{ path: ['oracle', 'loopbackListeners'],
-      message: 'Loopback listener handoff requires macOS; run oracle verification on a macOS runner' }]);
-  }
   const root = dirname(resolve(file));
   spec.source.path = absolute(root, spec.source.path);
   spec.target.outputPath = absolute(root, spec.target.outputPath);

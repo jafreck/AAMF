@@ -13,24 +13,25 @@ it.each([
   { title: 'repairs an independently reproduced fractional defect before export', inject: true },
 ])('$title', async ({ inject }) => {
   const dir = await mkdtemp(resolve('.port-'));
-  const cli = join(dir, 'fixture.mjs');
+  const script = join(dir, 'fixture.mjs');
+  const cli = process.platform === 'win32' ? join(dir, 'fixture.cmd') : script;
   const source = join(dir, 'source');
   const target = join(dir, 'target');
   const spec = schema.parse({
     projectName: 'arithmetic', source: { path: source, language: 'ts' },
     target: { outputPath: target, language: 'js' },
     oracle: {
-      captureCommand: `node --input-type=module -e "import { double } from './original.ts'; console.log(double(4))" > "$AAMF_ORACLE_DIR/answer"`,
-      verifyCommand: `node --input-type=module -e "import { double } from './src/index.js'; import { readFileSync } from 'node:fs'; if (String(double(4)) !== readFileSync(process.env.AAMF_ORACLE_DIR + '/answer','utf8').trim()) process.exit(1)"`,
+      captureCommand: `node --input-type=module -e "import { writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { double } from './original.ts'; writeFileSync(join(process.env.AAMF_ORACLE_DIR, 'answer'), String(double(4)) + '\\n')"`,
+      verifyCommand: `node --input-type=module -e "import { double } from './src/index.js'; import { readFileSync } from 'node:fs'; import { join } from 'node:path'; if (String(double(4)) !== readFileSync(join(process.env.AAMF_ORACLE_DIR, 'answer'),'utf8').trim()) process.exit(1)"`,
       mutationCommand: `node --input-type=module -e "import { writeFileSync } from 'node:fs'; writeFileSync('src/index.js', 'export function double(n) { return n * 3; }\\n')"`,
     },
     agents: { runtime: 'claude-code', cliCommand: cli },
-    pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+    pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: true } },
   });
   try {
     await mkdir(source);
     await writeFile(join(source, 'original.ts'), 'export function double(n: number) { return n * 2; }\n');
-    await writeFile(cli, `#!/usr/bin/env node
+    await writeFile(script, `#!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const prompt = process.argv[process.argv.indexOf('-p') + 1];
 const assignment = JSON.parse(prompt.split('Assignment JSON:\\n').at(-1));
@@ -109,7 +110,10 @@ switch (assignment.role) {
 }
 console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens:11,output_tokens:4,cache_read_input_tokens:7,cache_creation_input_tokens:1} }));
 `, { mode: 0o755 });
-    const signal = AbortSignal.timeout(55000);
+    if (process.platform === 'win32') {
+      await writeFile(cli, `@echo off\r\n"${process.execPath}" "%~dp0fixture.mjs" %*\r\n`);
+    }
+    const signal = AbortSignal.timeout(process.platform === 'win32' ? 180_000 : 55_000);
     await migrate(spec, 'run', 'plan', signal);
     await migrate(spec, 'resume', 'skeleton', signal);
     expect(inspect(database(spec)).invocations).toHaveLength(1);
@@ -135,4 +139,4 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-}, 60000);
+}, process.platform === 'win32' ? 190_000 : 60_000);

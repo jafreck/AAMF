@@ -7,7 +7,9 @@ import { initialize } from '../qualification/fixture.ts';
 
 function environment() {
   const root = mkdtempSync(resolve('.lifecycle-'));
-  const provider = join(root, 'fixture.ts');
+  const script = join(root, 'fixture.ts');
+  const isWin = process.platform === 'win32';
+  const provider = isWin ? join(root, 'fixture.cmd') : script;
   const config = join(root, 'migration.config.json');
   const target = join(root, 'target');
   const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -19,8 +21,9 @@ function environment() {
   });
   const settings = initialize(root, { runtime: 'claude-code', cliCommand: provider });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
-  copyFileSync(join(import.meta.dirname, '../qualification/fixture.ts'), provider);
-  chmodSync(provider, 0o755);
+  copyFileSync(join(import.meta.dirname, '../qualification/fixture.ts'), script);
+  chmodSync(script, 0o755);
+  if (isWin) writeFileSync(provider, `@echo off\r\n"${process.execPath}" "%~dp0fixture.ts" %*\r\n`);
   async function cli(...args: string[]) {
     stdout.mockClear();
     stderr.mockClear();
@@ -41,7 +44,7 @@ it('checks the provider and Git without changing an existing checkout or invokin
     git: { initializationRequired: false }, provider: { runtime: 'claude-code', version: '1.0.0 (fixture)' },
     indexerProbeSkipped: false, ok: true,
   });
-  writeFileSync(provider, '#!/bin/sh\necho --output-format\n');
+  writeFileSync(provider, process.platform === 'win32' ? '@echo --output-format\r\n' : '#!/bin/sh\necho --output-format\n');
   const unsupported = await cli('preflight', '--skip-index');
   expect(unsupported.code).toBe(1);
   expect(JSON.parse(unsupported.output).ok).toBe(false);
@@ -49,7 +52,7 @@ it('checks the provider and Git without changing an existing checkout or invokin
   expect(readdirSync(target)).toEqual(before);
   expect(existsSync(join(root, 'state'))).toBe(false);
   expect(readdirSync(root).some(name => name.startsWith('.aamf-probe-'))).toBe(false);
-}, 30000);
+});
 
 it('distinguishes invalid settings from a missing executable and rejects unsafe output roots', async () => {
   const { cli, config, settings, root } = environment();

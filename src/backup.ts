@@ -4,6 +4,7 @@ import { copyFile, lstat, mkdir, mkdtemp, open as file, readFile, readdir, renam
 import { dirname, join, resolve } from 'node:path';
 import { backup as sqliteBackup, type DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { preservesPosixMode } from './platform.ts';
 import { bindVerificationEnvironment, type Spec } from './spec.ts';
 import { objects } from './state/identity.ts';
 import { backupSource, matchingRun, sourceBinding } from './state/operator.ts';
@@ -22,8 +23,9 @@ const manifest = z.strictObject({
   }),
 });
 
-async function sync(path: string) {
-  await using handle = await file(path, 'r');
+async function sync(path: string, directory = false) {
+  if (directory && !preservesPosixMode()) return;
+  await using handle = await file(path, preservesPosixMode() ? 'r' : 'r+');
   await handle.sync();
 }
 
@@ -68,8 +70,8 @@ export async function backup(spec: Spec, destination: string) {
         version: 1, format: git.format, database: await digest(database), bundle: await digest(bundle), retained: binding,
       });
       await writeFile(join(root, 'manifest.json'), JSON.stringify(data), { flag: 'wx', flush: true });
-      await sync(root);
-      await sync(dirname(root));
+      await sync(root, true);
+      await sync(dirname(root), true);
     } catch (error) {
       await rm(root, { recursive: true, force: true });
       throw error;
@@ -111,10 +113,9 @@ export async function restore(spec: Spec, directory: string) {
         await using git = await openGit(isolated, data.retained.id, data.format);
         await git.unbundle(join(stage, 'git.bundle'), data.retained.pins);
         await rename(join(repo, '.git'), join(target, '.git'));
-        await sync(target);
-        // Install the authority last. No branch, working tree or SQL fact is inferred from Git.
+        await sync(target, true);
         await rename(database, join(state, 'run.db'));
-        await sync(state);
+        await sync(state, true);
       } finally {
         await rm(repo, { recursive: true, force: true });
       }

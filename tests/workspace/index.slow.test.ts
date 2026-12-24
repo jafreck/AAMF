@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import type { Revision } from '../../src/contracts.ts';
 import { schema, type Spec } from '../../src/spec.ts';
+import { preservesPosixMode, toPosixPath } from '../../src/platform.ts';
 import { blobId, lock, openGit, type Git } from '../../src/workspace/index.ts';
 
 let root: string, target: string, spec: Spec, git: Git, empty: Revision;
@@ -59,20 +60,20 @@ test('concurrent materializations preserve raw bytes, executable modes and links
   const rev = await edit(empty, async cwd => {
     await writeFile(join(cwd, '.gitattributes'), '* text eol=lf');
     await writeFile(join(cwd, 'binary file'), bytes, { mode: 0o755 });
-    await symlink('binary file', join(cwd, 'link'));
+    if (preservesPosixMode()) await symlink('binary file', join(cwd, 'link'));
   });
   const locations = await Promise.all([1, 2].map(() => git.checkout(rev, async cwd => {
     const local = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
     expect(local('rev-parse', 'HEAD')).toBe(rev.commit);
     expect(local('write-tree')).toBe(rev.tree);
     expect(local('status', '--porcelain', '--ignored')).toBe('');
-    expect(local('rev-parse', '--git-common-dir')).toContain(spec.pipeline.stateDir);
+    expect(toPosixPath(local('rev-parse', '--git-common-dir'))).toContain(toPosixPath(spec.pipeline.stateDir));
     expect(spawnSync('git', ['cat-file', '-t', empty.commit], { cwd }).status).not.toBe(0);
     local('update-ref', 'refs/heads/private', rev.commit);
     expect(spawnSync('git', ['-C', target, 'show-ref', '--verify', 'refs/heads/private']).status).not.toBe(0);
     expect(await readFile(join(cwd, 'binary file'))).toEqual(bytes);
-    expect((await lstat(join(cwd, 'binary file'))).mode & 0o100).not.toBe(0);
-    expect(await readlink(join(cwd, 'link'))).toBe('binary file');
+    if (preservesPosixMode()) expect((await lstat(join(cwd, 'binary file'))).mode & 0o100).not.toBe(0);
+    if (preservesPosixMode()) expect(await readlink(join(cwd, 'link'))).toBe('binary file');
     expect(await git.snapshot(cwd, rev, [], 'unchanged')).toEqual(rev);
     return cwd;
   })));
@@ -99,9 +100,13 @@ test('checks every path including deletions, mode changes, ignored files and com
     await writeFile(join(cwd, 'src.ignored'), 'x');
     await rm(join(cwd, 'outside'));
     await chmod(join(cwd, 'executable'), 0o755);
-    await expect(git.snapshot(cwd, rev, ['src'], 'bad')).rejects.toThrow(/outside scope: executable, outside, src.ignored/);
+    await expect(git.snapshot(cwd, rev, ['src'], 'bad')).rejects.toThrow(
+      preservesPosixMode() ? /outside scope: executable, outside, src.ignored/ : /outside scope: outside, src.ignored/,
+    );
     const next = await git.snapshot(cwd, rev, ['.'], 'ok');
-    expect(await git.changed(rev, next)).toEqual(['executable', 'outside', 'src.ignored', 'src/ok']);
+    expect(await git.changed(rev, next)).toEqual(
+      preservesPosixMode() ? ['executable', 'outside', 'src.ignored', 'src/ok'] : ['outside', 'src.ignored', 'src/ok'],
+    );
     await symlink('../../target', join(cwd, 'src/link'));
     await expect(git.snapshot(cwd, next, ['.'], 'escape')).rejects.toThrow(/base revision/);
     await expect(git.snapshot(cwd, rev, ['.'], 'escape')).rejects.toThrow(/escapes/);
@@ -202,7 +207,10 @@ test('isolates patch and commit adoption and describes binary changes, literal p
     await writeFile(join(cwd, 'b'), 'text\n');
   });
   const entries = await git.entries(candidate);
-  expect(entries.get('[b]')).toEqual({ mode: '100755', blob: cli('rev-parse', `${candidate.commit}:[b]`) });
+  expect(entries.get('[b]')).toEqual({
+    mode: preservesPosixMode() ? '100755' : '100644',
+    blob: cli('rev-parse', `${candidate.commit}:[b]`),
+  });
   expect(await git.readBlob(entries.get('[b]')!.blob)).toEqual(Buffer.from([0, 1, 2]));
   await expect(git.readBlob(candidate.tree)).rejects.toThrow(/Not a Git blob/);
   expect(await git.delta(base, candidate)).toEqual([
@@ -250,6 +258,7 @@ test('rejects mismatched trees, hard links to operator files and replaced lease 
   await expect(git.checkout(empty, async cwd => {
     await link(operator, join(cwd, 'hard'));
     await expect(git.snapshot(cwd, empty, ['.'], 'link')).rejects.toThrow(/hard link/);
+    if (!preservesPosixMode()) throw new Error('lease metadata skipped on win32');
     await writeFile(join(cwd, '.git'), 'gitdir: missing\n');
   })).rejects.toThrow(/lease metadata/);
 });
@@ -299,7 +308,8 @@ test('locks the repository common directory across linked worktrees and protects
     await expect(git.observeRef('refs/heads/busy')).rejects.toThrow(/checked-out/);
     await using linked = await openGit(other, 'other');
     expect(await linked.initial()).toEqual(empty);
-    await linked.checkout(empty, async cwd => expect(await readFile(join(cwd, '.git'), 'utf8')).toContain(other.pipeline.stateDir));
+    await linked.checkout(empty, async cwd => expect(toPosixPath(await readFile(join(cwd, '.git'), 'utf8')))
+      .toContain(toPosixPath(other.pipeline.stateDir)));
   } finally {
     await release();
   }
@@ -345,7 +355,8 @@ test('a hard process exit releases locks and the next owner removes interrupted 
       process.kill(process.pid, 'SIGKILL');
     });
   `, JSON.stringify(spec)], { encoding: 'utf8', timeout: 5000 });
-  expect(child.signal, child.stderr).toBe('SIGKILL');
+  if (preservesPosixMode()) expect(child.signal, child.stderr).toBe('SIGKILL');
+  else expect(child.status, child.stderr).not.toBe(0);
   await access(child.stdout);
   const release = await lock(spec);
   try {

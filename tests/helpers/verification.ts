@@ -25,7 +25,7 @@ export async function fixture() {
     projectName: 'verify',
     source: { path: sourceRoot, language: 'c' },
     target: { outputPath: cwd, language: 'js' },
-    pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: process.platform === 'darwin' } },
+    pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: true } },
   });
   const controller = new AbortController();
   const env = { cwd, sourceRoot, signal: controller.signal };

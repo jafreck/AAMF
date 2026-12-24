@@ -1,6 +1,11 @@
+import { preservesPosixMode } from '../platform.ts';
 import type { Pack } from './model.ts';
 import { javascriptSourceChecks } from './javascript.ts';
 import { rustSourceChecks } from './rust.ts';
+
+const win32 = !preservesPosixMode();
+const envVar = (name: string) => win32 ? `%${name}%` : `$${name}`;
+const pythonBin = win32 ? 'python' : 'python3';
 
 function pack(id: string, extensions: string, aliases: string,
   options: Partial<Pack> & Pick<Pack, 'commands' | 'scaffoldFiles'>): Pack {
@@ -130,7 +135,7 @@ end
     scip: 'scip-go', manifest: 'go', lockfiles: ['go.sum', 'go.work.sum'],
     commands: {
       build: 'go build ./...', test: 'go test -json ./...', testRunner: 'go', lint: 'go vet ./...',
-      unitBuild: 'go build "./$AAMF_UNIT_PATH/..."', unitTest: 'go test -json "./$AAMF_UNIT_PATH/..."',
+      unitBuild: `go build "./${envVar('AAMF_UNIT_PATH')}/..."`, unitTest: `go test -json "./${envVar('AAMF_UNIT_PATH')}/..."`,
     },
     scaffoldFiles: { 'go.mod': 'module example.org/{project}\n\ngo 1.22\n', 'doc.go': 'package {project}\n' },
     cacheEnv: { GOCACHE: 'go-build', GOMODCACHE: 'go-mod' }, testPatterns: ['**/*_test.go'],
@@ -152,15 +157,15 @@ end
   pack('python', 'py pyi pyw', 'py python3', {
     scip: 'scip-python', manifest: 'python', moduleEntryNames: ['__init__.py'], lockfiles: ['poetry.lock', 'uv.lock', 'Pipfile.lock'],
     commands: {
-      build: 'python3 -m compileall -q .', test: 'python3 -m pytest', testRunner: 'pytest',
-      unitBuild: 'python3 -m compileall -q "$AAMF_UNIT_PATH"',
-      unitTest: 'python3 -m pytest "$AAMF_UNIT_PATH" --junitxml="$AAMF_TEST_REPORT_DIR/tests.xml"',
+      build: `${pythonBin} -m compileall -q .`, test: `${pythonBin} -m pytest`, testRunner: 'pytest',
+      unitBuild: `${pythonBin} -m compileall -q "${envVar('AAMF_UNIT_PATH')}"`,
+      unitTest: `${pythonBin} -m pytest "${envVar('AAMF_UNIT_PATH')}" --junitxml="${envVar('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
     },
     scaffoldFiles: { 'pyproject.toml': '[project]\nname = "{project}"\nversion = "0.1.0"\n' },
     testPatterns: ['**/test_*.py', '**/*_test.py'], cacheEnv: { PIP_CACHE_DIR: 'pip' }, gitignore: ['__pycache__/', '.pytest_cache/'],
   }),
   pack('swift', 'swift', '', {
-    commands: { build: 'swift build', test: 'swift test --xunit-output "$AAMF_TEST_REPORT_DIR/tests.xml"', testRunner: 'junit' },
+    commands: { build: 'swift build', test: `swift test --xunit-output "${envVar('AAMF_TEST_REPORT_DIR')}/tests.xml"`, testRunner: 'junit' },
     scaffoldFiles: {
       'Package.swift': '// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: "{project}", targets: [.target(name: "Library")])\n',
       'Sources/Library/Library.swift': '// Public library surface.\n',
@@ -169,20 +174,20 @@ end
   }),
   pack('ruby', 'rb rake', 'rb', {
     scip: 'scip-ruby', commands: {
-      build: 'ruby -c lib/library.rb', test: 'rspec --format RspecJunitFormatter --out "$AAMF_TEST_REPORT_DIR/tests.xml"', testRunner: 'junit',
+      build: 'ruby -c lib/library.rb', test: `rspec --format RspecJunitFormatter --out "${envVar('AAMF_TEST_REPORT_DIR')}/tests.xml"`, testRunner: 'junit',
     },
     scaffoldFiles: { Gemfile: 'source "https://rubygems.org"\n', 'lib/library.rb': '# frozen_string_literal: true\n' },
     lockfiles: ['Gemfile.lock'], testPatterns: ['**/*_spec.rb', '**/*_test.rb'],
   }),
   pack('php', 'php phtml', '', {
     scip: 'scip-php', manifest: 'composer', lockfiles: ['composer.lock'],
-    commands: { build: 'php -l src/Library.php', test: 'phpunit --log-junit "$AAMF_TEST_REPORT_DIR/tests.xml"', testRunner: 'junit' },
+    commands: { build: 'php -l src/Library.php', test: `phpunit --log-junit "${envVar('AAMF_TEST_REPORT_DIR')}/tests.xml"`, testRunner: 'junit' },
     scaffoldFiles: { 'composer.json': '{"name":"migration/{project}","autoload":{"psr-4":{"Library\\\\":"src/"}}}\n',
       'src/Library.php': '<?php\ndeclare(strict_types=1);\n' },
     cacheEnv: { COMPOSER_CACHE_DIR: 'composer' }, gitignore: ['vendor/'], testFilename: /Test\.php$/,
   }),
   pack('lua', 'lua', '', {
-    commands: { build: 'luac -p init.lua', test: 'busted -o junit > "$AAMF_TEST_REPORT_DIR/tests.xml"', testRunner: 'junit' },
+    commands: { build: 'luac -p init.lua', test: `busted -o junit > "${envVar('AAMF_TEST_REPORT_DIR')}/tests.xml"`, testRunner: 'junit' },
     scaffoldFiles: { 'init.lua': 'return {}\n' }, moduleEntryNames: ['init.lua'], testPatterns: ['**/*_spec.lua'],
   }),
   pack('r', 'R r', 'rscript', {

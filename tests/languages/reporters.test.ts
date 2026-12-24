@@ -6,6 +6,7 @@ import { schema } from '../../src/configuration.ts';
 import { tests } from '../../src/languages/reporters.ts';
 import type { ToolJob } from '../../src/languages/model.ts';
 import { GateFailure } from '../../src/verification/findings.ts';
+import { preservesPosixMode } from '../../src/platform.ts';
 
 const lines = (...events: unknown[]) => events.map(event => JSON.stringify(event)).join('\n');
 const node = (n: number) => lines(...(n ? [{ type: 'test:pass',
@@ -211,7 +212,7 @@ it.each([
     async run(command, _, options) {
       expect(command.split(flag)).toHaveLength(2);
       expect(command).toContain(output);
-      expect(command).toContain('$AAMF_TEST_REPORT_DIR');
+      expect(command).toContain(preservesPosixMode() ? '$AAMF_TEST_REPORT_DIR' : '%AAMF_TEST_REPORT_DIR%');
       reports.add(options!.reports!);
       await writeFile(join(options!.reports!, file), data);
       return { stdout: '', exitCode: 0 };
