@@ -438,7 +438,8 @@ function adapt(command: string, runner: string) {
   const reporterVar = envReference('AAMF_NODE_REPORTER');
   const reportDirVar = envReference('AAMF_TEST_REPORT_DIR');
   if (runner === 'node' && /^node\s+.*--test\b/.test(prefix) && !command.includes('--test-reporter')) {
-    return command.replace(/--test(?=\s|$)/, `--test --test-reporter="${reporterVar}"`);
+    const isolation = preservesPosixMode() || command.includes('--test-isolation') ? '' : ' --test-isolation=none';
+    return command.replace(/--test(?=\s|$)/, `--test${isolation} --test-reporter="${reporterVar}"`);
   }
   if (runner === 'go' && /^go test\b/.test(prefix) && !command.includes('-json')) return command.replace('go test', 'go test -json');
   if (runner === 'cargo' && /^cargo(?:\s+\+\S+)?\s+test\b/.test(prefix)) {
