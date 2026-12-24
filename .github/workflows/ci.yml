@@ -68,6 +68,42 @@ jobs:
           }
           new DatabaseSync(':memory:').close();
           NODE
+      - name: Diagnose Lore SCIP on Windows
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          import { createLore, openReadOnly } from '@jafreck/lore';
+          const root = mkdtempSync(join(tmpdir(), 'lore-diag-'));
+          const proj = join(root, 'proj');
+          mkdirSync(join(proj, 'src'), { recursive: true });
+          writeFileSync(join(proj, 'src', 'index.ts'), 'export function add(a: number, b: number) { return a + b; }\n');
+          const dbPath = join(root, 'lore.db');
+          const lore = createLore({
+            dbPath,
+            workspace: { rootDir: proj, branch: 'main', includeGlobs: ['**/*'], excludeGlobs: [], extensions: ['.ts'], scipScope: { languages: ['typescript'] } },
+            execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: false },
+            indexing: { lsp: false, embeddings: false, history: false, scip: { enabled: true, indexDir: null }, validation: { profile: 'migration-grade', thresholds: { minFiles: 1, minSymbols: 1 } } },
+          });
+          try {
+            await lore.index.build();
+            console.log('LORE BUILD OK');
+          } catch (err) {
+            console.log('LORE BUILD ERR:', err.message);
+          } finally {
+            await lore.close();
+          }
+          try {
+            const db = openReadOnly(dbPath);
+            console.log('INDEXER_RUNS:', JSON.stringify(db.prepare('SELECT provider,indexer,status,files,symbols,message,details FROM indexer_runs').all(), null, 2));
+            console.log('FILES:', JSON.stringify(db.prepare('SELECT path,language,layer FROM files').all(), null, 2));
+            db.close();
+          } catch (e) { console.log('DB READ ERR:', e.message); }
+          rmSync(root, { recursive: true, force: true });
+          NODE
       - run: npm run lint
         env:
           AAMF_LINT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -127,6 +163,42 @@ jobs:
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
+          NODE
+      - name: Diagnose Lore SCIP on Windows
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          import { createLore, openReadOnly } from '@jafreck/lore';
+          const root = mkdtempSync(join(tmpdir(), 'lore-diag-'));
+          const proj = join(root, 'proj');
+          mkdirSync(join(proj, 'src'), { recursive: true });
+          writeFileSync(join(proj, 'src', 'index.ts'), 'export function add(a: number, b: number) { return a + b; }\n');
+          const dbPath = join(root, 'lore.db');
+          const lore = createLore({
+            dbPath,
+            workspace: { rootDir: proj, branch: 'main', includeGlobs: ['**/*'], excludeGlobs: [], extensions: ['.ts'], scipScope: { languages: ['typescript'] } },
+            execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: false },
+            indexing: { lsp: false, embeddings: false, history: false, scip: { enabled: true, indexDir: null }, validation: { profile: 'migration-grade', thresholds: { minFiles: 1, minSymbols: 1 } } },
+          });
+          try {
+            await lore.index.build();
+            console.log('LORE BUILD OK');
+          } catch (err) {
+            console.log('LORE BUILD ERR:', err.message);
+          } finally {
+            await lore.close();
+          }
+          try {
+            const db = openReadOnly(dbPath);
+            console.log('INDEXER_RUNS:', JSON.stringify(db.prepare('SELECT provider,indexer,status,files,symbols,message,details FROM indexer_runs').all(), null, 2));
+            console.log('FILES:', JSON.stringify(db.prepare('SELECT path,language,layer FROM files').all(), null, 2));
+            db.close();
+          } catch (e) { console.log('DB READ ERR:', e.message); }
+          rmSync(root, { recursive: true, force: true });
           NODE
       - run: npm run lint
         env:
