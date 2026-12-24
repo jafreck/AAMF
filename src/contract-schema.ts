@@ -8,6 +8,44 @@ const line = z.int().positive();
 export const sourceRange = z.strictObject({ path, start: line, end: line })
   .refine(range => range.end >= range.start, 'Source range ends before its first line');
 export type SourceRange = z.infer<typeof sourceRange>;
+export const sourceOverviewModule = z.strictObject({
+  id: z.int().nonnegative(),
+  files: z.array(z.string()),
+  symbolCount: z.int().nonnegative(),
+  symbols: z.array(z.string()),
+  totalLines: z.int().nonnegative(),
+  dependsOn: z.array(z.int().nonnegative()),
+  dependedOnBy: z.array(z.int().nonnegative()),
+});
+export const sourceOverviewSeam = z.strictObject({
+  id: z.string(),
+  from: z.string(),
+  to: z.string(),
+  kind: z.string(),
+  name: z.string(),
+  lines: z.array(line),
+});
+export const sourceOverviewDeclaration = z.strictObject({
+  id: z.string(),
+  name: z.string(),
+  kind: z.string(),
+  signature: z.string().nullable(),
+  startLine: line,
+  endLine: line,
+});
+export const sourceOverview = z.strictObject({
+  files: z.record(z.string(), z.int().nonnegative()),
+  entryPoints: z.array(z.string()),
+  declarations: z.record(z.string(), z.array(sourceOverviewDeclaration)),
+  modules: z.array(sourceOverviewModule),
+  cycles: z.array(z.array(z.int().nonnegative())),
+  seams: z.array(sourceOverviewSeam),
+  unresolved: z.array(z.tuple([z.string(), z.int().nonnegative()])),
+});
+export type SourceOverviewDeclaration = z.infer<typeof sourceOverviewDeclaration>;
+export type SourceOverviewModule = z.infer<typeof sourceOverviewModule>;
+export type SourceOverviewSeam = z.infer<typeof sourceOverviewSeam>;
+export type SourceOverview = z.infer<typeof sourceOverview>;
 export const testIdentity = z.strictObject({ path, name: z.string().min(1) });
 export type TestIdentity = z.infer<typeof testIdentity>;
 export const reportedIssue = z.strictObject({
