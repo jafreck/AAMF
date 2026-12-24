@@ -71,7 +71,8 @@ function fingerprint(file: string) {
       offset += n;
     }
     const end = fstatSync(fd, { bigint: true });
-    if (start.ctimeNs !== end.ctimeNs || start.size !== end.size) throw new Error('Verification tool changed while reading');
+    const changed = preservesPosixMode() ? start.ctimeNs !== end.ctimeNs : start.mtimeNs !== end.mtimeNs;
+    if (changed || start.size !== end.size) throw new Error('Verification tool changed while reading');
     return { hash: hash.digest('hex'), interpreter };
   } finally {
     closeSync(fd);

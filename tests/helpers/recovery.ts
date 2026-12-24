@@ -14,7 +14,10 @@ export function recovery(root: string) {
     if (fault === 'cold' || fault === 'drift') {
       expect(child.status).toBe(1);
       expect(child.stderr).toContain(fault === 'cold' ? 'Cold verification interrupted' : 'Source identity changed');
-    } else if (fault && fault !== 'overlap') expect(child.signal, child.stderr).toBe('SIGKILL');
+    } else if (fault && fault !== 'overlap') {
+      if (process.platform === 'win32') expect(child.status, child.stderr).not.toBe(0);
+      else expect(child.signal, child.stderr).toBe('SIGKILL');
+    }
     else expect(child.status, child.stderr).toBe(0);
   }
 

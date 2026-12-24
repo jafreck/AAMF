@@ -29,7 +29,7 @@ export function nativeDatabase(
 }
 
 function relocate(arg: string, root: string, target: string) {
-  const start = arg.search(/[/\\]/);
+  const start = arg.search(/(?:[A-Za-z]:)?[/\\]/);
   if (start === -1) return arg;
   const file = toPosixPath(arg.slice(start));
   const posixRoot = toPosixPath(root);

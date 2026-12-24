@@ -42,10 +42,10 @@ it('shares committed operational, dashboard and report facts and recorded assura
 
 it('binds reader markers to committed snapshots and rejects stale or mismatched cursors', ({ onTestFinished }) => {
   const file = `.state-query-${randomUUID()}.db`;
-  const { db, writer } = fixture(file);
   onTestFinished(() => {
     for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
   });
+  const { db, writer } = fixture(file);
   const reader = openRunReader(file);
   const initial = reader.snapshot(queries => ({ marker: queries.marker, facts: queries.dashboard.bootstrap() }));
   expect(reader.marker()).toEqual(initial.marker);
@@ -96,8 +96,10 @@ it('reports absence and uninitialized state without creating a ledger', ({ onTes
 
 it('validates same-version schema drift before unchanged markers without changing baseline corruption behavior', ({ onTestFinished }) => {
   const file = `.state-query-${randomUUID()}.db`;
+  onTestFinished(() => {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
+  });
   const { db } = fixture(file);
-  onTestFinished(() => { for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true }); });
   const reader = openRunReader(file);
   const marker = reader.marker();
   db.exec('CREATE INDEX drift ON invocations(model)');

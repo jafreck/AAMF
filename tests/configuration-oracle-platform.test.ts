@@ -3,7 +3,9 @@ import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { load } from '../src/spec.ts';
 
-it.each(['darwin', 'linux', 'win32'] as const)('accepts oracle loopback listeners on %s', async target => {
+it.each(process.platform === 'win32' ? (['win32'] as const) : (['darwin', 'linux', 'win32'] as const))(
+  'accepts oracle loopback listeners on %s',
+  async target => {
   const root = await mkdtemp(resolve('.loopback-config-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const file = join(root, 'migration.config.json');

@@ -1,5 +1,6 @@
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { SaxesParser } from 'saxes';
 import { z } from 'zod';
 import type { Spec } from '../configuration.ts';
@@ -531,7 +532,8 @@ export async function tests(job: Job, spec: Spec, command: string, runner: strin
   const report = assertionReporters.get(runner);
   const attributeReport = report ?? (runner === 'cargo' ? cargoReport : undefined);
   const alternateExit = runner === 'pytest' ? 5 : undefined;
-  const { stdout, stderr = '', exitCode } = await job.run(adapt(command, runner), { ...vars, AAMF_NODE_REPORTER: reporterPath },
+  const reporterArg = preservesPosixMode() ? reporterPath : pathToFileURL(reporterPath).href;
+  const { stdout, stderr = '', exitCode } = await job.run(adapt(command, runner), { ...vars, AAMF_NODE_REPORTER: reporterArg },
     { reports, alternateExit, failedTests: (out, err) => attributeFailure(job, attributeReport, out, err) });
   const result = report ? report(stdout, job) : await suiteTotals(job, runner, stdout, { reports, prior, stderr });
   verifyReport(job, result, { exitCode, alternateExit });

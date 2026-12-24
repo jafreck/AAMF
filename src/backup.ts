@@ -25,7 +25,7 @@ const manifest = z.strictObject({
 
 async function sync(path: string, directory = false) {
   if (directory && !preservesPosixMode()) return;
-  await using handle = await file(path, 'r');
+  await using handle = await file(path, preservesPosixMode() ? 'r' : 'r+');
   await handle.sync();
 }
 

@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import type { Revision } from '../../src/contracts.ts';
 import { schema, type Spec } from '../../src/spec.ts';
+import { preservesPosixMode, toPosixPath } from '../../src/platform.ts';
 import { blobId, lock, openGit, type Git } from '../../src/workspace/index.ts';
 
 let root: string, target: string, spec: Spec, git: Git, empty: Revision;
@@ -66,12 +67,12 @@ test('concurrent materializations preserve raw bytes, executable modes and links
     expect(local('rev-parse', 'HEAD')).toBe(rev.commit);
     expect(local('write-tree')).toBe(rev.tree);
     expect(local('status', '--porcelain', '--ignored')).toBe('');
-    expect(local('rev-parse', '--git-common-dir')).toContain(spec.pipeline.stateDir);
+    expect(toPosixPath(local('rev-parse', '--git-common-dir'))).toContain(toPosixPath(spec.pipeline.stateDir));
     expect(spawnSync('git', ['cat-file', '-t', empty.commit], { cwd }).status).not.toBe(0);
     local('update-ref', 'refs/heads/private', rev.commit);
     expect(spawnSync('git', ['-C', target, 'show-ref', '--verify', 'refs/heads/private']).status).not.toBe(0);
     expect(await readFile(join(cwd, 'binary file'))).toEqual(bytes);
-    expect((await lstat(join(cwd, 'binary file'))).mode & 0o100).not.toBe(0);
+    if (preservesPosixMode()) expect((await lstat(join(cwd, 'binary file'))).mode & 0o100).not.toBe(0);
     expect(await readlink(join(cwd, 'link'))).toBe('binary file');
     expect(await git.snapshot(cwd, rev, [], 'unchanged')).toEqual(rev);
     return cwd;
@@ -99,9 +100,13 @@ test('checks every path including deletions, mode changes, ignored files and com
     await writeFile(join(cwd, 'src.ignored'), 'x');
     await rm(join(cwd, 'outside'));
     await chmod(join(cwd, 'executable'), 0o755);
-    await expect(git.snapshot(cwd, rev, ['src'], 'bad')).rejects.toThrow(/outside scope: executable, outside, src.ignored/);
+    await expect(git.snapshot(cwd, rev, ['src'], 'bad')).rejects.toThrow(
+      preservesPosixMode() ? /outside scope: executable, outside, src.ignored/ : /outside scope: outside, src.ignored/,
+    );
     const next = await git.snapshot(cwd, rev, ['.'], 'ok');
-    expect(await git.changed(rev, next)).toEqual(['executable', 'outside', 'src.ignored', 'src/ok']);
+    expect(await git.changed(rev, next)).toEqual(
+      preservesPosixMode() ? ['executable', 'outside', 'src.ignored', 'src/ok'] : ['outside', 'src.ignored', 'src/ok'],
+    );
     await symlink('../../target', join(cwd, 'src/link'));
     await expect(git.snapshot(cwd, next, ['.'], 'escape')).rejects.toThrow(/base revision/);
     await expect(git.snapshot(cwd, rev, ['.'], 'escape')).rejects.toThrow(/escapes/);

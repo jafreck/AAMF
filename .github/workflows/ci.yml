@@ -56,7 +56,7 @@ jobs:
           if [[ "${{ matrix.os }}" == "macos-15" ]]; then
             sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
           elif [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
-            /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /bin /bin --proc /proc --dev /dev /bin/true
+            /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin --proc /proc --dev /dev /bin/true
           fi
           npx --no-install scip-typescript --version
           node --input-type=module <<'NODE'
