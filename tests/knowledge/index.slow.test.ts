@@ -5,6 +5,7 @@ import { expect, it } from 'vitest';
 import type { Source } from '../../src/contracts.ts';
 import { copyAssets, deliverables } from '../../src/knowledge/assets.ts';
 import { indexSource, probeSource, releaseSource, sourceManifest, validatePlan } from '../../src/knowledge/index.ts';
+import { preservesPosixMode } from '../../src/platform.ts';
 import { binding, schema } from '../../src/spec.ts';
 import { config, plan } from '../helpers/knowledge.ts';
 
@@ -137,7 +138,10 @@ it('indexes JavaScript, binds profiles and binary assets, and supplies only incl
     const first = await indexSource(spec, signal);
     active.push(first);
     expect(await readdir(dir)).not.toContain('tsconfig.json');
-    expect(JSON.parse(sourceManifest(first)!)).toMatchObject({ profiles: ['base', 'feature'], executable: ['bytes.bin'] });
+    expect(JSON.parse(sourceManifest(first)!)).toMatchObject({
+      profiles: ['base', 'feature'],
+      executable: preservesPosixMode() ? ['bytes.bin'] : [],
+    });
     const range = { path: 'api.js', start: 2, end: 2 };
     const [context] = JSON.parse(await first.context(first.files, [range]));
     expect(context.text).toBe('export const b = 2;\r\n');
@@ -152,7 +156,7 @@ it('indexes JavaScript, binds profiles and binary assets, and supplies only incl
     await copyAssets(first, assets, target, signal);
     const dest = join(target, assets[0].target);
     expect(await readFile(dest)).toEqual(bytes);
-    expect((await stat(dest)).mode & 0o100).toBeTruthy();
+    if (preservesPosixMode()) expect((await stat(dest)).mode & 0o100).toBeTruthy();
     await copyAssets(first, assets, target, signal);
     await writeFile(dest, 'existing');
     await expect(copyAssets(first, assets, target, signal)).rejects.toThrow(/overwrite/);

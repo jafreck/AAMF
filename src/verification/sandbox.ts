@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { delimiter, join, resolve, sep } from 'node:path';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Attribution, Environment, Verification } from '../contracts.ts';
@@ -123,7 +123,7 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
             AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...cacheEnvironment(pack, scratch),
-            PATH: `${join(cwd, 'node_modules', '.bin')}${delimiter}${process.env.PATH ?? ''}`,
+            PATH: `${join(cwd, 'node_modules', '.bin')}${delimiter}${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ''}`,
             ...(!sandbox.confined && {
               TMPDIR: scratch,
               ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }),

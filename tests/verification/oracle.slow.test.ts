@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { captureBaseline, validateBaseline } from '../../src/verification/index.ts';
 
-const node = (code: string) => `node -e "${code}"`;
+const node = (code: string) => `${process.execPath} -e "${code}"`;
 
 it('round-trips binary baselines, checks both mutation controls, and rejects accidental oracle success', async () => {
   const { spec, verify, env } = await fixture();
