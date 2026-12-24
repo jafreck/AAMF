@@ -123,12 +123,12 @@ function render(path: string, state: string, edit: number) {
 }
 
 const span: Record<string, [number, number]> = {
-  'task-build': [180, 1400], 'task-test': [250, 2600], 'task-lint': [30, 320], 'unit-build': [900, 3200],
+  'spine-build': [180, 1400], 'task-build': [180, 1400], 'task-test': [250, 2600], 'task-lint': [30, 320], 'unit-build': [900, 3200],
   'unit-test': [1400, 6800], 'workspace-build': [2400, 9000], 'workspace-test': [4200, 21000],
   'workspace-lint': [350, 1900], 'cold-build': [9000, 26000], 'cold-test': [12000, 41000],
 };
 const exits = { build: 2, test: 1, lint: 1 };
-const kinds = { task: ['build', 'test', 'lint'], unit: ['build', 'test'], workspace: ['build', 'test', 'lint'],
+const kinds = { spine: ['build'], task: ['build', 'test', 'lint'], unit: ['build', 'test'], workspace: ['build', 'test', 'lint'],
   cold: ['build', 'test'] } as const;
 const compilerErrors: Record<string, string[]> = {
   ast: ["error TS2339: Property 'children' does not exist on type 'Node'.",
