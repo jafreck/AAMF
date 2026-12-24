@@ -38,6 +38,7 @@ jobs:
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
@@ -57,7 +58,7 @@ jobs:
           elif [[ "${{ matrix.os }}" == "ubuntu-latest" ]]; then
             /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /bin /bin --proc /proc --dev /dev /bin/true
           fi
-          node_modules/.bin/scip-typescript --version
+          npx --no-install scip-typescript --version
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { DatabaseSync } from 'node:sqlite';
@@ -124,6 +125,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
@@ -143,6 +145,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
+        shell: bash
         run: |
           npm ci
           git diff --exit-code -- package-lock.json
