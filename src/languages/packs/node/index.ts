@@ -1,5 +1,5 @@
-import { definePack } from '../shared.ts';
-import { javascriptSourceChecks, oxlintReadableRoots } from './checks.ts';
+import { definePack, quoteShellArg } from '../shared.ts';
+import { javascriptSourceChecks, oxlintBinPath, oxlintReadableRoots } from './checks.ts';
 import { npmManifest } from './manifest.ts';
 import { jestReporter, nodeReporter, vitestReporter } from './reporters.ts';
 import { npmScaffolder } from './scaffold.ts';
@@ -41,7 +41,7 @@ export const typescriptPack = definePack({
   moduleEntryNames: ['index.ts', 'index.tsx'],
   commands: {
     build: 'npm run build',
-    lint: 'oxlint --no-ignore=vcs',
+    lint: `node ${quoteShellArg(oxlintBinPath())} --no-ignore=vcs`,
     test: 'vitest run',
     testRunner: 'vitest',
   },
@@ -60,7 +60,7 @@ export const javascriptPack = definePack({
   moduleEntryNames: ['index.js', 'index.mjs', 'index.cjs'],
   commands: {
     build: 'node --check src/index.js',
-    lint: 'oxlint --no-ignore=vcs',
+    lint: `node ${quoteShellArg(oxlintBinPath())} --no-ignore=vcs`,
     test: 'node --test',
     testRunner: 'node',
   },

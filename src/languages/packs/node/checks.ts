@@ -50,7 +50,7 @@ const oxlintPackage = z.object({
   bin: z.object({ oxlint: z.string().min(1) }),
 });
 
-function oxlintBinPath(): string {
+export function oxlintBinPath(): string {
   const require = createRequire(import.meta.url);
   const pkgPath = require.resolve('oxlint/package.json');
   const pkg = oxlintPackage.parse(require('oxlint/package.json'));

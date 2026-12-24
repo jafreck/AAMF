@@ -14,7 +14,7 @@ it('runs live oxlint JSON source checks for JS/TS and reports findings by catego
 
   let diagnostics: unknown[] = [];
   scriptCommands(async request => {
-    if (request.command.startsWith('oxlint ')) {
+    if (request.command.includes('oxlint') && request.command.includes('--format json')) {
       return { exitCode: diagnostics.length ? 1 : 0, stdout: JSON.stringify({ diagnostics }) };
     }
     return { exitCode: 1 };
