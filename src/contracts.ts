@@ -52,7 +52,7 @@ export interface FinalizationEvidence {
 export interface SelectionDetails {
   readonly task?: { id: string; description: string; dependsOn: readonly string[] };
   readonly units?: readonly {
-    id: string; spine: readonly string[];
+    id: string;
     tasks: readonly { id: string; description: string; paths: readonly string[]; dependsOn: readonly string[]; obligations: readonly string[] }[];
   }[];
   readonly requester?: string;

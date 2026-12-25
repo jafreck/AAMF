@@ -16,19 +16,18 @@ it('covers leaf work, wide integration, and API evolution', async () => {
     ]))
     using db = open(database(world.spec), true)
     const plan = z.object({
-      units: z.array(z.object({ id: z.string(), mode: z.string(), spine: z.array(z.string()) })),
+      units: z.array(z.object({ id: z.string(), mode: z.string() })),
     }).parse(JSON.parse(readFacts(db).plan!.definition))
     expect(plan.units.map(unit => [unit.id, unit.mode])).toEqual([
       ['foundations', 'wide'], ['documents', 'wide'], ['analysis', 'serial'],
     ])
-    expect(plan.units.find(unit => unit.id === 'documents')?.spine).toEqual(['src/documents/api.js'])
     const counts = z.object({ requests: z.number(), reservations: z.number() }).parse(db.prepare(`SELECT
       (SELECT count(*) FROM api_requests) requests, (SELECT count(*) FROM api_reservations) reservations`).get())
     expect(counts).toEqual({ requests: 1, reservations: 1 })
     const files = await readFilesAt(world, head, [
-      'src/documents/api.js', 'src/documents/accounts.js', 'src/foundations/money.js',
+      'src/documents/index.js', 'src/documents/accounts.js', 'src/foundations/money.js',
     ])
-    expect(files['src/documents/api.js']).toContain("export * from './csv.js'")
+    expect(files['src/documents/index.js']).toContain("export * from './csv.js'")
     expect(files['src/documents/accounts.js']).toContain('export function accountByName(')
     expect(files['src/foundations/money.js']).toBe(compiledSample()['src/foundations/money.js'])
   } finally {

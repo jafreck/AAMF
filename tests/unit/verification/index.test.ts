@@ -214,8 +214,8 @@ it('requires per-unit build gates at scaffold scope when unitBuild and units are
   expect(requiredGates(spec, {
     scope: 'scaffold',
     units: [
-      { id: 'core', root: 'crates/core', contract: 'core', mode: 'serial', dependsOn: [], spine: [], wiring: {}, tasks: [{ id: 't1', description: 'd', sources: ['a.ts'], paths: ['crates/core/src/lib.rs'], dependsOn: [], obligations: [] }] },
-      { id: 'app', root: 'crates/app', contract: 'app', mode: 'serial', dependsOn: ['core'], spine: [], wiring: {}, tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
+      { id: 'core', root: 'crates/core', contract: 'core', mode: 'serial', dependsOn: [], wiring: {}, tasks: [{ id: 't1', description: 'd', sources: ['a.ts'], paths: ['crates/core/src/lib.rs'], dependsOn: [], obligations: [] }] },
+      { id: 'app', root: 'crates/app', contract: 'app', mode: 'serial', dependsOn: ['core'], wiring: {}, tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
     ],
   })).toEqual(['manifest-policy', 'scaffold-build', 'scaffold-unit-build:core', 'scaffold-unit-build:app']);
 });

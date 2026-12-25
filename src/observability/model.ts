@@ -10,7 +10,7 @@ export const detailHeaders = { runId: 'X-Run-Id', revision: 'X-Run-Revision' } a
 
 export type Stage = 0 | 1 | 2 | 3 | 4 | 5;
 
-export type Kind = 'source' | 'proposal' | 'scaffold' | 'task' | 'spine' | 'integrate' | 'publish' | 'check' | 'resolve' | 'accept'
+export type Kind = 'source' | 'proposal' | 'scaffold' | 'task' | 'integrate' | 'publish' | 'check' | 'resolve' | 'accept'
   | 'round' | 'shard' | 'repair' | 'verified' | 'e2e' | 'docs' | 'final';
 
 export interface FlowNode {

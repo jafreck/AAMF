@@ -216,7 +216,7 @@ it('replays real recorded leaf assignments at width one after reversed parallel 
   expect(replay.prepare('SELECT count(*) n FROM invocations WHERE error IS NULL').get()?.n).toBe(records.length);
 });
 
-it('overlaps independent units, joins a zero-spine diamond with ordered overlapping paths, and stops at its closure', async () => {
+it('overlaps independent units, joins a wide diamond with ordered overlapping paths, and stops at its closure', async () => {
   const f = await fixture([
     { ...unit('a'), mode: 'wide', tasks: [
       task('seed', 'a/value'), task('left', 'a/value', ['seed']), task('right', 'a/right', ['seed']),
@@ -258,13 +258,25 @@ it('overlaps independent units, joins a zero-spine diamond with ordered overlapp
 
 it('prioritizes the weighted leaf at width one and allows deliverable content without byte-inequality rejection', async () => {
   const f = await fixture([{
-    ...unit('lib'), mode: 'wide', spine: ['lib/barrel'], wiring: { 'lib/barrel': 'temporary' },
+    ...unit('lib'), mode: 'wide', wiring: { 'lib/index.ts': 'temporary' },
     tasks: [task('light', 'lib/light'), { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }],
   }], 1, 1);
-  f.intercept.writer = async a => a.job === 'integrate' && f.edits.includes('lib/barrel') ? 'temporary' : undefined;
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'scaffold') {
+      await mkdir(join(cwd, 'lib'), { recursive: true });
+      await writeFile(join(cwd, 'lib/index.ts'), 'export {};\n');
+      await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
+      return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json', 'lib/index.ts'] });
+    }
+    if (a.job === 'integrate' && a.scope.length === 1 && a.scope[0] === 'lib/index.ts') return 'temporary';
+    if (a.job === 'integrate' && a.scope[0] === 'lib') {
+      return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
+    }
+    return undefined;
+  };
   const head = await f.execute('run', 'unit:lib');
-  expect(f.show(head.commit, 'lib/barrel')).toBe('temporary');
-  expect(f.edits).toEqual(['lib/barrel', 'lib/heavy', 'lib/light', 'lib/barrel']);
+  expect(f.show(head.commit, 'lib/index.ts')).toBe('temporary');
+  expect(f.edits).toEqual(['lib/heavy', 'lib/light', 'lib/index.ts']);
   using db = f.read();
   expect(required(db).name).toBe('publish:lib');
   expect(db.prepare("SELECT count(*) n FROM verifications WHERE subject<>actual AND kind='task'").get()?.n).toBe(2);

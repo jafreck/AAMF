@@ -237,7 +237,6 @@ function seedRunDb(runDbPath: string) {
         contract: 'Tokenizes and parses source text into AST nodes.',
         mode: 'serial',
         dependsOn: [],
-        spine: ['out/parser/ast.js'],
         tasks: [
           { id: 't-parser-ast', description: 'Port AST definitions', sources: ['src/parser/ast.ts'], paths: ['out/parser/ast.js'], dependsOn: [], obligations: [] },
           { id: 't-parser-lexer', description: 'Port lexer', sources: ['src/parser/lexer.ts'], paths: ['out/parser/lexer.js'], dependsOn: ['t-parser-ast'], obligations: [] },
@@ -250,7 +249,6 @@ function seedRunDb(runDbPath: string) {
         contract: 'Persists and decodes AST snapshots.',
         mode: 'serial',
         dependsOn: ['parser'],
-        spine: [],
         symbolOwnership: {
           'src/core/codec.ts': { symbols: [symId('src/core/codec.ts', 'decode')] },
         },
@@ -280,7 +278,6 @@ function seedRunDb(runDbPath: string) {
         contract: 'Orchestrates runtime pipeline and AST encoding.',
         mode: 'wide',
         dependsOn: ['parser', 'storage'],
-        spine: ['out/core/runtime.js'],
         symbolOwnership: {
           'src/core/codec.ts': { symbols: [symId('src/core/codec.ts', 'encode')], includeRemainder: true },
         },
@@ -310,7 +307,6 @@ function seedRunDb(runDbPath: string) {
         contract: 'Parses argv and drives runtime.',
         mode: 'serial',
         dependsOn: ['core'],
-        spine: [],
         tasks: [
           { id: 't-cli-main', description: 'Port CLI entrypoint', sources: ['src/cli/main.ts'], paths: ['out/cli/main.js'], dependsOn: [], obligations: ['cli-exit'] },
         ],

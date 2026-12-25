@@ -21,11 +21,11 @@ function facts(over: Partial<FlowFacts> = {}): FlowFacts {
 const plan: PlanView = {
   id: 'p',
   units: [
-    { id: 'u', dependsOn: [], mode: 'wide', root: 'src/u', spine: [], retained: null, tasks: [
+    { id: 'u', dependsOn: [], mode: 'wide', root: 'src/u', retained: null, tasks: [
       { id: 'a', dependsOn: [], paths: ['src/u/a.ts', 'src/u/a.test.ts'] },
       { id: 'b', dependsOn: ['a'], paths: ['src/u/b.ts'] },
     ] },
-    { id: 'v', dependsOn: ['u'], mode: 'serial', root: 'src/v', spine: ['src/v/index.ts'], retained: null,
+    { id: 'v', dependsOn: ['u'], mode: 'serial', root: 'src/v', retained: null,
       tasks: [{ id: 'c', dependsOn: [], paths: ['src/v/c.ts'] }] },
   ],
 };
@@ -55,14 +55,12 @@ test('stage 3 shows tasks in dependency order with retries, repair fan-out and p
   expect(nodes.get('task:a')!.usage).toMatchObject({ calls: 2, input: { total: 100, samples: 1 }, cost: { total: 0.5, samples: 1 }, cacheRead: { total: null, samples: 0 } });
   expect(nodes.get('task:b')!.state).toBe('running');
   expect(nodes.get('integrate:u')!.state).toBe('waiting');
-  expect(nodes.get('spine:v')).toMatchObject({ kind: 'spine', state: 'waiting' });
   expect(nodes.get('task:c')!.state).toBe('waiting');
 
   expect(edge(f, 'task:a', 'task:b')).toBe(true);
   expect(edge(f, 'task:b', 'integrate:u')).toBe(true);
   expect(edge(f, 'task:a', 'integrate:u')).toBe(false);
   expect(edge(f, 'integrate:u', 'publish:u')).toBe(true);
-  expect(edge(f, 'spine:v', 'task:c')).toBe(true);
   expect(f.deps).toContainEqual({ from: 'unit:u', to: 'unit:v' });
   expect(group(f, 'unit:u')).toMatchObject({ state: 'running', done: 1, total: 4, retries: 1, attempts: [1, 2, 3] });
   expect(f.stages[3]).toMatchObject({ state: 'running', attempts: [1, 2, 3], retries: 1 });
@@ -82,14 +80,14 @@ test('a retry reruns the same work, while an attempt of new work ran because its
 
 test('serial units run their tasks as one chain in topological order', () => {
   const serial: PlanView = { id: 'p', units: [{
-    id: 's', dependsOn: [], mode: 'serial', root: 'src/s', spine: ['src/s/index.ts'], retained: null, tasks: [
+    id: 's', dependsOn: [], mode: 'serial', root: 'src/s', retained: null, tasks: [
       { id: 'z', dependsOn: ['x'], paths: ['z.ts'] }, { id: 'y', dependsOn: [], paths: ['y.ts'] }, { id: 'x', dependsOn: [], paths: ['x.ts'] },
     ],
   }] };
   const f = flow(facts({ plan: serial }));
   const stage3 = new Set(f.nodes.filter(n => n.stage === 3).map(n => n.id));
   expect(f.links.filter(l => stage3.has(l.from)).map(l => `${l.from}>${l.to}`)).toEqual([
-    'spine:s>task:x', 'task:x>task:y', 'task:y>task:z', 'task:z>integrate:s', 'integrate:s>publish:s',
+    'task:x>task:y', 'task:y>task:z', 'task:z>integrate:s', 'integrate:s>publish:s',
   ]);
   expect(byId(f).get('task:y')!.state).toBe('waiting');
 });
@@ -99,7 +97,7 @@ test('an open attempt of a dead session is interrupted, and a published unit rel
   expect(byId(dead).get('task:a')!.state).toBe('interrupted');
   expect(group(dead, 'unit:u').state).toBe('interrupted');
 
-  const released = flow(facts({ plan, decisions: [accepted(2, 'publish:u'), accepted(3, 'spine:v')] }));
+  const released = flow(facts({ plan, decisions: [accepted(2, 'publish:u')] }));
   const nodes = byId(released);
   expect(group(released, 'unit:u').state).toBe('done');
   expect(nodes.get('task:c')!.state).toBe('ready');
@@ -134,11 +132,10 @@ test('the graph shows the current generation and keeps the earlier attempts behi
   expect(f.stages[4].attempts).toEqual([]);
 });
 
-test('a retained unit replays its earlier acceptance instead of running its spine and tasks', () => {
+test('a retained unit replays its earlier acceptance instead of running its tasks', () => {
   const retained: PlanView = { ...plan, units: plan.units.map(u => u.id === 'v' ? { ...u, retained: 7 } : u) };
   const f = flow(facts({ plan: retained, generation: 2, decisions: [accepted(2, 'publish:u'), accepted(7, 'integrate:v', 1)] }));
   const nodes = byId(f);
-  expect(nodes.get('spine:v')).toMatchObject({ state: 'done', outcome: 'retained', acceptance: 7 });
   expect(nodes.get('task:c')).toMatchObject({ state: 'done', outcome: 'retained', acceptance: 7 });
   expect(nodes.get('integrate:v')!.state).toBe('done');
   expect(nodes.get('publish:v')!.state).toBe('ready');

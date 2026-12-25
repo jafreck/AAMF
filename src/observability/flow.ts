@@ -14,7 +14,7 @@ export type {
 export interface PlanView {
   id: string;
   units: {
-    id: string; dependsOn: string[]; mode: string; root: string; spine: string[];
+    id: string; dependsOn: string[]; mode: string; root: string;
     retained: number | null;
     tasks: { id: string; dependsOn: string[]; paths: string[] }[];
   }[];
@@ -138,7 +138,7 @@ export function flow(f: FlowFacts): Flow {
   const owned = Map.groupBy(byStage.get(3) ?? [], a => {
     const task = /^task:(.+)$/.exec(a.name)?.[1] ?? /^inputs:(.+):\d+$/.exec(a.name)?.[1];
     if (task !== undefined) return `task:${task}`;
-    if (/^(spine|integrate|publish):/.test(a.name)) return a.name;
+    if (/^(integrate|publish):/.test(a.name)) return a.name;
     const unit = /^private:unit:(.+)$/.exec(a.stream)?.[1];
     return unit === undefined ? '' : `publish:${unit}`;
   });
@@ -159,9 +159,7 @@ export function flow(f: FlowFacts): Flow {
       ? step(kind, key, label, caption)
       : node({ id: key, kind, stage: 3, group: id, label, caption, attempts: owned.get(key), acceptance: unit.retained,
         state: 'done', outcome: 'retained' });
-    const spine = unit.spine.length ? `spine:${unit.id}` : null;
     const integrate = `integrate:${unit.id}`;
-    if (spine) work('spine', spine, 'spine', unit.spine.join(', '));
     for (const task of unit.tasks) {
       const where = task.paths[0] ?? '';
       work('task', `task:${task.id}`, task.id, task.paths.length > 1 ? `${where} +${task.paths.length - 1}` : where);
@@ -174,11 +172,10 @@ export function flow(f: FlowFacts): Flow {
       for (const task of unit.tasks) {
         const upstream = task.dependsOn.filter(d => local.has(d));
         for (const dep of upstream) link(`task:${dep}`, `task:${task.id}`);
-        if (!upstream.length && spine) link(spine, `task:${task.id}`);
         if (!downstream.has(task.id)) link(`task:${task.id}`, integrate);
       }
     } else {
-      let previous = spine;
+      let previous: string | null = null;
       for (const key of planDag({ nodes: unit.tasks }).topologicalOrder) {
         if (previous) link(previous, `task:${key}`);
         previous = `task:${key}`;

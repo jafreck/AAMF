@@ -1,7 +1,7 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
 import { ResponseCorrection, SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
 import { applyPlanPatch } from '../knowledge/index.ts';
-import { language } from '../languages/index.ts';
+import { isSharedPath, language } from '../languages/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
@@ -40,6 +40,19 @@ const publication = (id: string) => `publish:${id}`;
 const retain = { disposition: 'retain' } as const;
 
 const contains = (u: Unit, path: string) => u.root === '.' || path === u.root || path.startsWith(`${u.root}/`);
+const overlap = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+
+async function sharedEntries(s: Services, unit: Unit, base: Decision): Promise<string[]> {
+  if (unit.mode !== 'wide') return [];
+  const pack = language(s.spec, s.spec.target.language);
+  const owned = unit.tasks.flatMap(task => task.paths);
+  const files = await s.git.entries(base);
+  return [...files.keys()].filter(file =>
+    contains(unit, file)
+    && pack.extensions.some(ext => file.endsWith(ext))
+    && isSharedPath(pack, unit.root, file)
+    && !owned.some(scope => overlap(scope, file))).sort();
+}
 
 function brief({ plan, id, unit, dag, companions }: Recipe) {
   return {
@@ -141,18 +154,12 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const saved = retained(s.writer, unit.id);
   const limit = 1 + s.spec.verification.maxUnitRetries;
   const current = () => tip(db, unitWork.stream) ?? fork;
-  if (!saved && unit.spine.length && !accepted(db, `spine:${unit.id}`)) {
-    await decide(s, {
-      ...unitWork, name: `spine:${unit.id}`, base: current(), job: 'integrate', policy: 'task',
-      scope: unit.spine, role: 'implementer', selection: { ...unitWork.selection, obligations: [] }, effects: retain,
-    }, limit, signal);
-  }
   const deltas = saved ? [saved] : await tasks(s, recipe, current(), signal);
-  const author = !saved && unit.spine.length > 0;
+  const shared = saved ? [] : await sharedEntries(s, unit, current());
   await decide(s, {
     ...unitWork, name, job: 'integrate', policy: 'unit', base: current(), scope: [unit.root], deltas,
     dependencies: [...unitWork.dependencies, ...(!saved && unit.mode === 'wide' ? unit.tasks.map(t => leaf(t.id)) : [])],
-    role: author ? 'implementer' : undefined, authoredPaths: author ? unit.spine : undefined,
+    role: shared.length ? 'implementer' : undefined, authoredPaths: shared.length ? shared : undefined,
     effects: retain,
   }, limit, signal);
 }
@@ -387,7 +394,6 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
   return decide(s, {
     ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'integrate', base, stream: 'head', policy: 'unit',
-    role: unit.spine.length ? 'implementer' : undefined,
     dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
     deltas: [{ from: fork, to }], certify, effects,
     effectsFor: async candidate => {

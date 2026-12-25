@@ -143,15 +143,19 @@ function respond(work, cwd) {
       requires: true,
       packages: { '': { name: pkg.name, version: pkg.version } },
     }
-    write(cwd, {
+    const files = {
       'package.json': `${JSON.stringify(pkg, null, 2)}\n`,
       'package-lock.json': `${JSON.stringify(lock, null, 2)}\n`,
       'src/index.js': 'export {};\n',
-    })
-    return pass({ outputFiles: ['package.json', 'package-lock.json', 'src/index.js'] })
+    }
+    if (model.wideDocuments) {
+      files['src/documents/index.js'] = 'export {};\n'
+    }
+    write(cwd, files)
+    return pass({ outputFiles: Object.keys(files) })
   }
   if (work.role === 'implementer' && work.job === 'integrate') {
-    const files = Object.fromEntries(Object.entries(model.spines)
+    const files = Object.fromEntries(Object.entries(model.entries)
       .filter(([path]) => work.scope.includes(path)))
     if (Object.keys(files).length) {
       write(cwd, files)

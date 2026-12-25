@@ -132,7 +132,7 @@ it('emits only invalidations and refetches a newer snapshot without regressing',
 it('keeps explicit CLI plan preview separate from lifecycle execution', async () => {
   const preview = vi.spyOn(AamfRuntime.prototype, 'previewPlan').mockResolvedValue({
     version: 1, mode: 'Plan', executed: false, path: 'plan.json',
-    plan: { architecture: 'preview', units: [{ id: 'unit', root: '.', contract: 'contract', mode: 'serial', dependsOn: [], spine: [], wiring: {},
+    plan: { architecture: 'preview', units: [{ id: 'unit', root: '.', contract: 'contract', mode: 'serial', dependsOn: [], wiring: {},
       tasks: [{ id: 'task', description: 'task', sources: ['source'], paths: ['target'], dependsOn: [], obligations: [] }] }],
       obligations: [{ id: 'rule', description: 'rule' }], finalization: { tests: ['test'], documentation: ['doc'] } },
   });

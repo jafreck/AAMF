@@ -43,7 +43,7 @@ export function forkUnit(writer: Writer, unit: Unit, plan: string, companions: r
 
 export function invalidateUnitWork(writer: Writer, unit: Unit) {
   const streams = [`private:unit:${unit.id}`, ...unit.tasks.map(task => `leaf:${task.id}`)];
-  const slots = [`spine:${unit.id}`, `integrate:${unit.id}`, ...unit.tasks.flatMap(task => [`task:${task.id}`, `inputs:${task.id}`])];
+  const slots = [`integrate:${unit.id}`, ...unit.tasks.flatMap(task => [`task:${task.id}`, `inputs:${task.id}`])];
   write(writer, db => {
     for (const stream of streams) {
       db.prepare(`DELETE FROM applicable WHERE acceptance IN (

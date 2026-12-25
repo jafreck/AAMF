@@ -128,7 +128,7 @@ each dependency may be evolved by at most maxApiEvolutionsPerUnit units. Specify
 explicit source seam ids for seams replaced by the target architecture; unbroken seams derive unit dependencies.
 Choose unit boundaries around the target architecture, not source structure.
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
-Order overlapping serial tasks by dependency. Keep wide leaves off the shared spine. Include temporary verification
+Order overlapping serial tasks by dependency. Include temporary verification
 wiring under .aamf-wiring/ scratch paths when needed. Reserve disjoint finalization test and documentation paths. Define observable obligations
 and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured
 requirement obligations are added by the validator to every unit; do not declare or paraphrase them. Address every
@@ -161,7 +161,7 @@ replanRequest explaining the reason.`, {
     }, undefined, true),
     integrate: defineJob('implementer', 'integrate', 'edit', [3], owned, edit, {
       criteria: 'Preserve task behavior, pass unit checks and never deliver temporary verification wiring.',
-      instruction: 'Compose completed unit work, shared spine, authorized API updates and publication without overwriting independent changes.',
+      instruction: 'Compose completed unit work, authorized API updates and publication without overwriting independent changes.',
     }, undefined, true),
   }),
   resolver: defineRole('resolver', `Repair assigned findings at their cause. Add regression coverage where appropriate.
