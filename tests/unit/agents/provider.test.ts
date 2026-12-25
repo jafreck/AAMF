@@ -293,8 +293,18 @@ it('selects the DSH provider, profile, home and extra arguments from agent confi
   expect(request.args).toEqual(expect.arrayContaining([
     '--profile', 'custom', '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '--from-config',
   ]));
+  const disabledDelegatePlugins = [
+    { id: 'tool-subagent', disabled: true },
+    { id: 'tool-subagent-fork', disabled: true },
+    { id: 'tool-subagent-control', disabled: true },
+    { id: 'tool-agent-team', disabled: true },
+    { id: 'tool-workflow', disabled: true },
+  ];
   expect(patches).toEqual(expect.arrayContaining([
-    [{ id: 'agent-default-model', config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } }],
+    [
+      { id: 'agent-default-model', config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } },
+      ...disabledDelegatePlugins,
+    ],
     [{ id: 'credentials', disabled: false }, { id: 'authorization', disabled: false },
       { id: 'deepseek-account', disabled: false }],
   ]));
@@ -339,10 +349,17 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
   ]));
   expect(args?.at(-1)).toBe('-');
   expect(stdin).toBe(request.prefix + request.suffix);
-  expect(patch).toEqual([{
-    id: 'agent-default-model',
-    config: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
-  }]);
+  expect(patch).toEqual([
+    {
+      id: 'agent-default-model',
+      config: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+    },
+    { id: 'tool-subagent', disabled: true },
+    { id: 'tool-subagent-fork', disabled: true },
+    { id: 'tool-subagent-control', disabled: true },
+    { id: 'tool-agent-team', disabled: true },
+    { id: 'tool-workflow', disabled: true },
+  ]);
   expect(accounting.start.mock.calls[0][3]).toMatchObject({ backend: 'deepseek', effort: 'high' });
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({
     coverage: 'complete', input: 6, output: 1, cacheRead: 2,
