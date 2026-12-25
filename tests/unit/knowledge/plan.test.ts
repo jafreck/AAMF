@@ -504,11 +504,26 @@ it('accounts for explicitly retired source files with rationale and rejects conf
   };
   const validatedWithEdges = validate(spec, withRetiredSource, input, facts);
   expect(validatedWithEdges.retiredSources).toEqual(input.retiredSources);
-  expect(validatedWithEdges.units[0].tasks.some(task => task.obligations.includes('seams-pkg'))).toBe(true);
+  expect(validatedWithEdges.units[0].tasks.some(task => task.obligations.includes('retired-deps-pkg'))).toBe(true);
+  expect(validatedWithEdges.obligations.find(item => item.id === 'retired-deps-pkg')?.description).toContain(retired);
+  expect(validatedWithEdges.units[0].tasks.some(task => task.obligations.includes('seams-pkg'))).toBe(false);
+
+  const entryPointSpec = config();
+  entryPointSpec.source.entryPoints = [retired];
+  expect(() => validate(entryPointSpec, withRetiredSource, input, facts))
+    .toThrow(/Cannot retire configured entry point: common\/unsafe\/Platform\.java/);
 
   const symConflict = structuredClone(input);
   symConflict.units[0].symbolOwnership = { [retired]: { symbols: [sym(retired, 'allocate', 1, 10).id] } };
-  expect(() => validate(spec, withRetiredSource, symConflict, facts)).toThrow(/Retired source cannot have symbol ownership/);
+  let symError = '';
+  try {
+    validate(spec, withRetiredSource, symConflict, facts);
+  } catch (error) {
+    symError = error instanceof Error ? error.message : String(error);
+  }
+  expect(symError).toContain('Retired source cannot have symbol ownership');
+  expect(symError).not.toContain('Uncovered symbol');
+  expect(symError).not.toContain('Missing remainder owner');
 
   const seamToRetired = seamId(facts.edges[1]);
   const badSeamBreak = structuredClone(input);
@@ -583,4 +598,12 @@ it('merges retiredSources in plan patches while supporting in-place retirement, 
     retiredSources: [{ path: retired, reason: 'still retired' }],
   });
   expect(() => validate(spec, withRetiredSource, conflicting)).toThrow(/Retired source cannot be assigned to platform/);
+
+  expect(() => mergePlanPatch(base, {
+    units: base.units,
+    retiredSources: [
+      { path: retired, reason: 'first reason' },
+      { path: retired, reason: 'second reason' },
+    ],
+  })).toThrow(/Duplicate retired source: common\/unsafe\/Platform\.java/);
 });

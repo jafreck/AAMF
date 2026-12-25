@@ -74,6 +74,7 @@ const sourceContext = z.array(z.looseObject({ file: path, ranges: z.array(source
 const instructionShape = z.looseObject({
   contracts: z.unknown().optional(), units: z.unknown().optional(), task: z.unknown().optional(),
   sourceParity: z.record(z.string(), z.string()).optional(), shard: z.string().optional(),
+  retiredSources: z.array(z.strictObject({ key: z.string(), path, reason: z.string() })).optional(),
   mappings: z.record(z.string(), z.unknown()).optional(), workspace: z.unknown().optional(),
 });
 
@@ -122,7 +123,8 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   } : undefined;
   const parity = hasParity ? facts?.sourceParity : undefined;
   const parityIds = new Set(Object.keys(parity ?? {}));
-  const targetObligations = dynamic.obligations.some(id => parityIds.has(id));
+  const retiredIds = new Set((facts?.retiredSources ?? []).map(item => item.key));
+  const targetObligations = dynamic.obligations.some(id => parityIds.has(id) || retiredIds.has(id));
   const task: AssignmentFields = {};
   const volatile: AssignmentFields = {};
   for (const [key, value] of Object.entries({ ...dynamic, recoverySubject: recovery })) {
@@ -138,9 +140,12 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
       }
       if (assignment.contextScope?.kind === 'unit' && facts.workspace !== undefined) delete remaining.workspace;
       if (hasParity) {
+        delete remaining.retiredSources;
         if (Object.keys(remaining).length) task.taskContext = remaining;
         volatile.instructions = canonical({
-          sourceParity: facts.sourceParity, ...(shard !== undefined ? { shard } : {}),
+          sourceParity: facts.sourceParity,
+          ...(facts.retiredSources !== undefined ? { retiredSources: facts.retiredSources } : {}),
+          ...(shard !== undefined ? { shard } : {}),
         });
         continue;
       }
@@ -408,6 +413,7 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   const facts = instructionShape.safeParse(json(assignment.instructions));
   if (facts.success) {
     for (const file of Object.keys(facts.data.mappings ?? {})) locators.add(`source:${assignment.source}:${file}`);
+    for (const item of facts.data.retiredSources ?? []) locators.add(`source:${assignment.source}:${item.path}`);
     if (facts.data.workspace !== undefined && assignment.contextScope?.kind !== 'unit') selected.add('workspace:inventory');
     else if (assignment.contextScope?.kind === 'unit') omitted.add('workspace:inventory');
   }

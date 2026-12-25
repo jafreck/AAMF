@@ -91,7 +91,7 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
         }
       },
     });
-  return { execute, calls, edits, spec, intercept, peak: () => peak, read: () => open(database(spec), true),
+  return { execute, calls, edits, spec, plan, files, intercept, peak: () => peak, read: () => open(database(spec), true),
     show: repository(spec).show };
 }
 
@@ -545,6 +545,9 @@ it('handles a Stage 3 replanRequest by invoking planner.replan on the live targe
       task('make-b', 'app/b'),
     ] },
   ], 1, 2);
+  const retired = { path: 'jvm/Platform.java', reason: 'JVM-only helper' };
+  f.files.push(retired.path);
+  f.plan.retiredSources = [retired];
   let replanned = false;
   let plannerSawLib = false;
   f.intercept.writer = async (a, cwd) => {
@@ -554,6 +557,7 @@ it('handles a Stage 3 replanRequest by invoking planner.replan on the live targe
       expect(info.replan.triggerUnit).toBe('app');
       expect(info.replan.reason).toContain('Split app');
       expect(info.replan.upstreamFiles).toContain('lib/module');
+      expect(info.replan.retiredSources).toEqual([retired]);
       replanned = true;
       return result.parse({
         status: 'pass',

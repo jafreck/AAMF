@@ -512,3 +512,39 @@ it('audits retiredSources on the workspace parity shard and requires citations b
   expect(db.prepare('SELECT kind, status FROM shard_settlements WHERE attempt=? AND obligation=?')
     .get(verified.attempt, retiredKey)).toEqual({ kind: 'review', status: 'satisfied' });
 });
+
+it('preserves retired-source evidence and strips synthetic retired key when an auditor rejects a retirement', async () => {
+  const f = await fixture();
+  const retired = { path: 'jvm/Platform.java', reason: 'Incorrectly retired helper' };
+  f.sourceFiles.push(retired.path);
+  f.plan.retiredSources = [retired];
+  let rejectedOnce = false;
+  f.hooks.shard = async a => {
+    const parsed = JSON.parse(a.instructions) as {
+      shard: string;
+      sourceParity: Record<string, string>;
+      retiredSources?: { key: string; path: string; reason: string }[];
+    };
+    const retiredEntry = parsed.retiredSources?.[0];
+    if (!rejectedOnce && a.job === 'discovery' && retiredEntry) {
+      rejectedOnce = true;
+      return result.parse({
+        status: 'failed', summary: 'retirement dropped required behavior', checkedFiles: a.scope,
+        findings: [{
+          id: 'bad-retirement', message: 'Platform helper behavior was dropped', paths: ['src/index.js'],
+          severity: 'major', obligations: [retiredEntry.key],
+        }],
+      });
+    }
+    return result.parse({
+      status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
+      citations: a.obligations.map(id => ({ id, path: parsed.sourceParity[id] ?? a.scope[0], reason: 'Verified' })),
+    });
+  };
+  await f.run('verified');
+  using db = f.db();
+  const row = db.prepare("SELECT evidence FROM findings WHERE code LIKE 'parity-%'").get();
+  expect(JSON.parse(String(row?.evidence)).retiredSources).toEqual([
+    expect.objectContaining({ path: retired.path, reason: retired.reason }),
+  ]);
+});

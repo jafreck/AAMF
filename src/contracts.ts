@@ -9,6 +9,10 @@ export { agentCapability, apiChangeRequest, citation, id, issue, path, planPatch
   sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, task, testIdentity, unit } from './contract-schema.ts';
 export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, RetiredSource, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
   SourceOverviewModule, SourceOverviewSeam, SourceRange, SymbolOwnershipEntry, Task, TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
+import type { RetiredSource } from './contract-schema.ts';
+export interface RetiredSourceReview extends RetiredSource {
+  readonly key: string;
+}
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
 export type Attribution =
   | { kind: 'attributed'; tests: TestIdentity[] }
@@ -22,7 +26,8 @@ export type ParityChange = { key: string; opaque?: FileEntry & { path: string; d
 export type RepairFinding = Issue & { evidence?:
   | { diagnostics: string; subject: string }
   | { gate: string; exitCode?: number; subject: string; log: string; tests?: TestIdentity[] }
-  | { shard: string; subject: string; citations: Result['citations']; parity: ParityChange[] }
+  | { shard: string; subject: string; citations: Result['citations']; parity: ParityChange[];
+      retiredSources?: RetiredSourceReview[] }
 };
 export interface Source {
   fingerprint: string;
@@ -61,7 +66,7 @@ export interface SelectionDetails {
   readonly proposal?: { task: string | null; summary: string; findings: readonly Issue[] };
   readonly shard?: string;
   readonly sourceParity?: Readonly<Record<string, string>>;
-  readonly retiredSources?: readonly { key: string; path: string; reason: string }[];
+  readonly retiredSources?: readonly RetiredSourceReview[];
   readonly entryPoints?: readonly string[];
   readonly workspace?: { build: string | null; test: string | null; testRunner: string | null };
   readonly owners?: readonly { obligations: readonly string[]; paths: readonly string[] }[];
@@ -74,6 +79,7 @@ export interface SelectionDetails {
     triggerUnit: string; reason: string; revision: number;
     unitStates: readonly { id: string; root: string; contract: string; dependsOn: readonly string[]; state: string }[];
     upstreamFiles: readonly string[];
+    retiredSources?: readonly RetiredSource[];
   };
   readonly scaffold?: {
     mode: 'initial' | 'replan';

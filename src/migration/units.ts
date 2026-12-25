@@ -260,7 +260,10 @@ async function replanUnit(
         job: 'replan' as const,
         contextScope: { kind: 'unit' as const, unitId: triggerUnit.id },
         selection: reviewSelection([triggerUnit], {
-          replan: { triggerUnit: triggerUnit.id, reason, revision: currentRevision, unitStates, upstreamFiles },
+          replan: {
+            triggerUnit: triggerUnit.id, reason, revision: currentRevision, unitStates, upstreamFiles,
+            ...(currentPlan.retiredSources?.length ? { retiredSources: currentPlan.retiredSources } : {}),
+          },
         }),
       };
       try {

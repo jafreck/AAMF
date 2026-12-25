@@ -203,6 +203,7 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
       }
       if (retiredFiles.has(file)) {
         problems.push(`Retired source cannot have symbol ownership: ${file}`);
+        continue;
       }
       if (mappings.has(file)) {
         problems.push(`Ambiguous file and symbol ownership: ${file}`);
@@ -333,7 +334,7 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
   }
   for (const unit of plan.units) {
     for (const file of Object.keys(unit.symbolOwnership ?? {})) {
-      if (!files.has(file)) continue;
+      if (!files.has(file) || retiredFiles.has(file)) continue;
       const tasksForFile = coveredSplitTasks.get(file)?.get(unit.id) ?? [];
       if (!tasksForFile.length) {
         problems.push(`Uncovered symbol ownership in ${unit.id} for ${file}`);
@@ -462,6 +463,7 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   }
   if (plan.seamBreaks?.length && !evidence) problems.push('Seam breaks require SCIP evidence');
   const unresolved = new Set<Unit>();
+  const retiredDeps = new Map<Unit, Set<string>>();
   const providers = new Set<Unit>();
   if (evidence) {
     const observed = new Map<string, { consumer: Unit; provider: Unit; edge: Evidence['edges'][number] }>();
@@ -474,6 +476,12 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
       }
       if (!edge.to) {
         unresolved.add(consumer);
+        continue;
+      }
+      if (owners.retiredFiles.has(edge.to)) {
+        const deps = retiredDeps.get(consumer) ?? new Set<string>();
+        deps.add(edge.to);
+        retiredDeps.set(consumer, deps);
         continue;
       }
       const provider = resolveOwner(owners, evidence, edge.to, undefined, edge.name);
@@ -508,6 +516,11 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   }
   for (const unit of unresolved) {
     requireReview(unit, `seams-${unit.id}`, `Review unresolved SCIP calls and type references in ${unit.id} against the source`);
+  }
+  for (const [unit, files] of retiredDeps) {
+    const list = [...files].sort().join(', ');
+    requireReview(unit, `retired-deps-${unit.id}`,
+      `Verify target-native replacement for references from ${unit.id} to retired source(s): ${list}`);
   }
 }
 
@@ -627,7 +640,11 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
     for (const file of splitFiles) delete next.fileMappings[file];
     if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
   }
-  const explicitRetired = new Set((patch.retiredSources ?? []).map(item => item.path));
+  const explicitRetired = new Set<string>();
+  for (const item of patch.retiredSources ?? []) {
+    if (explicitRetired.has(item.path)) throw new Error(`Duplicate retired source: ${item.path}`);
+    explicitRetired.add(item.path);
+  }
   const explicitFileMappings = new Set(Object.keys(patch.fileMappings ?? {}));
   if (patch.retiredSources?.length) {
     const byPath = new Map((next.retiredSources ?? []).map(item => [item.path, item]));
@@ -701,6 +718,10 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
     }
   }
   const owners = ownership(plan, source, evidence, problems);
+  const entryPoints = new Set(spec.source.entryPoints);
+  for (const entry of plan.retiredSources ?? []) {
+    if (entryPoints.has(entry.path)) problems.push(`Cannot retire configured entry point: ${entry.path}`);
+  }
   contracts(spec, plan, owners, evidence, problems);
   try {
     planDag({ nodes: plan.units, label: 'Units' });

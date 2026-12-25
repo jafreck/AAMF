@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { loop, step, type FlowNode } from '@cadre-dev/framework/flow';
 import { validateCitationLines } from '../verification/citations.ts';
 import { blockingFinding, inScope, ResponseCorrection, type Gate, type Issue, type ParityChange, type Plan,
-  type RepairFinding, type Result, type Revision, type Unit } from '../contracts.ts';
+  type RepairFinding, type Result, type RetiredSourceReview, type Revision, type Unit } from '../contracts.ts';
 import { readBoundFile } from '../knowledge/index.ts';
 import { isTestPath } from '../languages/index.ts';
 import { gateRepairs } from '../policy/repair.ts';
@@ -192,12 +192,6 @@ async function workspace(s: Services, signal: AbortSignal) {
   if (!accepted(db, 'oracle')) exhausted(s.writer, 'oracle', `limit of ${limit} rounds`);
 }
 
-interface RetiredSourceReview {
-  key: string;
-  path: string;
-  reason: string;
-}
-
 interface Shard {
   key: string;
   files: string[];
@@ -217,7 +211,9 @@ interface ReviewGroup {
 
 function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map<string, ParityChange>,
   retired: readonly RetiredSourceReview[] = []) {
+  const maxShardBytes = 60 * 1024;
   const shards: Shard[] = [];
+  const sizes: number[] = [];
   let bytes = 0;
   for (const file of [...group.files].sort()) {
     const change = parity?.get(file);
@@ -227,13 +223,15 @@ function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map
     const size = Buffer.byteLength(JSON.stringify([file, entry, JSON.stringify(file), change?.key,
       change && JSON.stringify({ [change.key]: file }), change && JSON.stringify(change)]));
     let shard = shards.at(-1);
-    if (!shard || shard.files.length >= 128 || bytes + size > 60 * 1024) {
+    if (!shard || shard.files.length >= 128 || bytes + size > maxShardBytes) {
       shard = { key: shards.length ? `${group.key}:${shards.length + 1}` : group.key,
         files: [], obligations: [], parity: {}, retired: [], entries: '', changes: [] };
       shards.push(shard);
+      sizes.push(0);
       bytes = 0;
     }
     bytes += size;
+    sizes[sizes.length - 1] = bytes;
     shard.files.push(file);
     if (change) {
       shard.obligations.push(change.key);
@@ -254,7 +252,15 @@ function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map
     }
   }
   shards[0].obligations.push(...group.obligations.filter(id => !assigned.has(id)));
-  if (retired.length) shards[0].retired.push(...retired);
+  const sortedRetired = retired.toSorted((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  for (const item of sortedRetired) {
+    const itemBytes = Buffer.byteLength(JSON.stringify(item));
+    const index = shards.findIndex((_, i) => sizes[i] + itemBytes <= maxShardBytes);
+    const target = index >= 0 ? index : 0;
+    shards[target].retired.push(item);
+    shards[target].obligations.push(item.key);
+    sizes[target] += itemBytes;
+  }
   return shards;
 }
 
@@ -343,7 +349,6 @@ async function shards(s: Services, plan: Plan, subject: Revision, signal: AbortS
   for (const item of retired) {
     if (ids.has(item.key)) throw new Error('Ambiguous retired source routing');
     ids.add(item.key);
-    workspace.obligations.push(item.key);
   }
   if (!workspace.files.size) workspace.files = new Set(files);
   return [...assignments.values()].flatMap(group => partition(group, entries)).concat(partition(workspace, entries, parity, retired));
@@ -375,13 +380,18 @@ function shardOutcome(review: Review, output: Result): ShardOutcome {
 
 function parityFinding(shard: Shard, subject: Revision, finding: Issue, citations: Result['citations']): RepairFinding {
   const retiredKeys = new Set(shard.retired.map(item => item.key));
+  const retiredSources = shard.retired.filter(item => finding.obligations.includes(item.key));
   const relevant = (id: string, path: string) => finding.obligations.includes(id) || finding.paths.includes(path);
   const parity = shard.changes.filter(({ key }) => relevant(key, shard.parity[key]));
   return {
     ...finding,
     id: `parity-${hash([finding.id, [...finding.paths].sort(), finding.category ?? null])}`, rawId: finding.id,
     obligations: finding.obligations.filter(id => !Object.hasOwn(shard.parity, id) && !retiredKeys.has(id)),
-    evidence: { shard: shard.key, subject: subject.tree, parity, citations: citations?.filter(cite => relevant(cite.id, cite.path)) },
+    evidence: {
+      shard: shard.key, subject: subject.tree, parity,
+      ...(retiredSources.length ? { retiredSources } : {}),
+      citations: citations?.filter(cite => relevant(cite.id, cite.path)),
+    },
   };
 }
 

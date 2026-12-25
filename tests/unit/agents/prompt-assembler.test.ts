@@ -213,6 +213,24 @@ it('preserves nested parity instructions in the attempt segment without moving s
   expect(unit('first').segments.unit).not.toEqual(unit('second').segments.unit);
   expect(JSON.parse(unit('first').suffix).unit.contracts).toEqual([{ id: 'math', contract: 'first' }]);
   expect(JSON.parse(unit('first').suffix).taskContext).toEqual({ requirements: [{ id: 'same' }] });
+
+  const retiredItem = { key: 'retired-source-abc', path: 'jvm/Platform.java', reason: 'JVM-only' };
+  const withRetired = assemblePrompt(request({
+    role: 'auditor', job: 'verdict', stage: 5, contextScope: { kind: 'workspace' },
+    instructions: canonical({ shard: 'workspace', sourceParity: {}, retiredSources: [retiredItem], contracts: [{ id: 'math' }] }),
+    obligations: [retiredItem.key], scope: ['src/index.js'],
+  }));
+  const sibling = assemblePrompt(request({
+    role: 'auditor', job: 'verdict', stage: 5, contextScope: { kind: 'workspace' },
+    instructions: canonical({ shard: 'workspace:2', sourceParity: { 'source-parity-1': 'src/other.js' }, contracts: [{ id: 'math' }] }),
+    obligations: ['source-parity-1'], scope: ['src/other.js'],
+  }));
+  expect(JSON.parse(JSON.parse(withRetired.suffix).instructions)).toEqual({
+    shard: 'workspace', sourceParity: {}, retiredSources: [retiredItem],
+  });
+  expect(JSON.parse(withRetired.suffix).taskContext).toEqual({ contracts: [{ id: 'math' }] });
+  expect(withRetired.segments.task).toEqual(sibling.segments.task);
+  expect(withRetired.locators).toContain('source:source:jvm/Platform.java');
 });
 
 it('keeps recovery context in the attempt without changing the stable role prefix', () => {
