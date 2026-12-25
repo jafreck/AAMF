@@ -61,6 +61,7 @@ function suite(spec: Spec, subject: Subject) {
     }
     return result.diagnostics;
   });
+  if (scope === 'task') return { steps, vars };
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
     if (pack.environment.lockCommand) value = pack.environment.lockCommand(value, job.paths);
@@ -82,15 +83,15 @@ function suite(spec: Spec, subject: Subject) {
   }
   const build = scoped ? commands.unitBuild ?? commands.build : commands.build;
   const profiles = applicableProfiles(spec);
-  const builds = scope === 'task' ? [] : profiles.map(item => command(`${scope}-build:${item.name}`, build, {
+  const builds = profiles.map(item => command(`${scope}-build:${item.name}`, build, {
     extra: { AAMF_BUILD_PROFILE: item.name, AAMF_BUILD_PROFILE_DEFINES: item.defines.join('\n') },
   }));
-  if (scope !== 'task' && !builds.length) builds.push(command(`${scope}-build`, build));
+  if (!builds.length) builds.push(command(`${scope}-build`, build));
   if (scope === 'scaffold') {
     if (scaffoldUnitBuilds) {
       for (const member of units) command(`scaffold-unit-build:${member.id}`, commands.unitBuild, { member });
     }
-  } else if (scope !== 'task') {
+  } else {
     if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary || unit?.externalContract)) {
       command('unit-boundary', commands.unitBoundaryCheck);
     }
