@@ -915,3 +915,58 @@ it('resets an exhausted Stage 3 task retry budget on resume without retry or rew
   expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
   expect(new Set(rows.map(row => row.session)).size).toBe(3);
 });
+
+it('repairs path-disjoint Stage 3 single-task findings in one resolver while unit integration fans out', async () => {
+  const f = await fixture([{ ...unit('core'), tasks: [
+    { ...task('make-core', 'core/a'), paths: ['core/a', 'core/b'] },
+  ] }]);
+  let taskFailed = false;
+  let unitFailed = false;
+  f.intercept.verify = async ({ scope, cwd }) => {
+    if (scope === 'task' && !taskFailed && readFileSync(join(cwd, 'core/a'), 'utf8') === 'initial') {
+      taskFailed = true;
+      return [{
+        name: 'task-check', passed: false, durationMs: 1, diagnostics: 'two task defects',
+        findings: [
+          { id: 'task-a', message: 'fix a', paths: ['core/a'], obligations: [] },
+          { id: 'task-b', message: 'fix b', paths: ['core/b'], obligations: [] },
+        ],
+      }];
+    }
+    if (scope === 'unit' && !unitFailed) {
+      unitFailed = true;
+      return [{
+        name: 'unit-check', passed: false, durationMs: 1, diagnostics: 'two unit defects',
+        findings: [
+          { id: 'unit-a', message: 'fix unit a', paths: ['core/a'], obligations: [] },
+          { id: 'unit-b', message: 'fix unit b', paths: ['core/b'], obligations: [] },
+        ],
+      }];
+    }
+    return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  const taskResolvers: Assignment[] = [];
+  const unitResolvers: Assignment[] = [];
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role === 'implementer' && a.job === 'task') {
+      for (const file of a.scope) {
+        await mkdir(dirname(join(cwd, file)), { recursive: true });
+        await writeFile(join(cwd, file), 'initial');
+      }
+      return result.parse({ status: 'pass', summary: 'initial', outputFiles: a.scope });
+    }
+    if (a.role === 'resolver') {
+      const isTask = a.findings.some(finding => finding.rawId?.startsWith('task-'));
+      (isTask ? taskResolvers : unitResolvers).push(a);
+      for (const file of a.scope) await writeFile(join(cwd, file), `${isTask ? 'task' : 'unit'}-fixed-${file}`);
+      return result.parse({ status: 'pass', summary: 'fixed', outputFiles: a.scope });
+    }
+    return undefined;
+  };
+  await f.execute('run', 'unit:core');
+  expect(taskResolvers).toHaveLength(1);
+  expect(taskResolvers[0].scope).toEqual(['core/a', 'core/b']);
+  expect(taskResolvers[0].findings.map(finding => finding.rawId)).toEqual(['task-a', 'task-b']);
+  expect(unitResolvers.map(resolver => resolver.scope).sort((a, b) => a[0].localeCompare(b[0])))
+    .toEqual([['core/a'], ['core/b']]);
+});

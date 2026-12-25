@@ -136,7 +136,7 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
           dependencies: [...unitWork.dependencies, ...task.dependsOn.map(leaf),
             ...(anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
           selection: taskSelection(task), wiring: unit.wiring,
-          effects: retain,
+          effects: retain, parallelRepairs: false,
         }, taskBudget(s), ctx.signal);
       },
     });

@@ -50,6 +50,7 @@ export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & Optional
   auditScope?: readonly string[];
   onAudit?: (candidate: Revision, signal: AbortSignal, gates: Gate[], job: Attempt) => Promise<void | readonly RepairFinding[]>;
   stop?: () => boolean;
+  parallelRepairs?: boolean;
 };
 
 interface Candidate {
@@ -75,13 +76,19 @@ export function seedFindings(writer: Writer, job: Attempt, findings: readonly Re
   write(writer, db => repairs.seed(db, job, findings, aliases));
 }
 
-export function packages(findings: readonly Issue[], scope: readonly string[]) {
-  const groups: repairs.Package[] = [];
-  for (const input of findings) {
+function parseScopedFindings(findings: readonly Issue[], scope: readonly string[]): Issue[] {
+  return findings.map(input => {
     const finding = issue.parse(input);
     if (finding.paths.some(path => !inScope(scope, path))) {
       throw new Error(`Unauthorized repair scope: ${finding.id}`);
     }
+    return finding;
+  });
+}
+
+export function packages(findings: readonly Issue[], scope: readonly string[]) {
+  const groups: repairs.Package[] = [];
+  for (const finding of parseScopedFindings(findings, scope)) {
     const group = { paths: [...new Set(finding.paths)], findings: [finding] };
     // Existing groups are pairwise disjoint. A multi-path finding may bridge several of them.
     let position = groups.length;
@@ -97,6 +104,13 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
     groups.splice(position, 0, group);
   }
   return groups;
+}
+
+function repairPackages(findings: readonly Issue[], scope: readonly string[], parallel: boolean): repairs.Package[] {
+  if (parallel) return packages(findings, scope);
+  const validated = parseScopedFindings(findings, scope);
+  if (!validated.length) return [];
+  return [{ paths: [...new Set(validated.flatMap(finding => finding.paths))], findings: validated }];
 }
 
 function scopedFindings(findings: readonly RepairFinding[], scope: readonly string[]): RepairFinding[] {
@@ -297,7 +311,7 @@ async function compose(s: Services, change: Change, base: Revision, edits: repai
 }
 
 async function repair(s: Services, job: Attempt, change: Change, base: Revision, findings: readonly Issue[], signal: AbortSignal) {
-  const groups = packages(findings, change.scope);
+  const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true);
   await s.git.pin(base);
   write(s.writer, db => {
     object(db, base);

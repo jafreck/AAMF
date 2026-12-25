@@ -200,6 +200,39 @@ it('routes structured local findings and prior patches without duplicating gate 
   expect(packages.sort()).toEqual(['a', 'b']);
 });
 
+it('handles path-disjoint findings in one resolver invocation when parallelRepairs is false', async () => {
+  const { s, change, db, signal } = await fixture();
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
+    scope: ['a', 'b'], findings: undefined, convergence: false, parallelRepairs: false };
+  const findings = [gap('first', 'a'), gap('second', 'b'), gap('third', 'a')];
+  let checks = 0;
+  const verify: Verify = async () => checks++ ? [{ ...failedGate(), passed: true }] : [{
+    ...failedGate(), findings, diagnostics: 'shared gate failure',
+  }];
+  const resolvers: Assignment[] = [];
+  const edit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'implementer') {
+      for (const file of a.scope) await writeFile(join(env.cwd, file), `candidate-${file}`);
+      return result.parse({ status: 'pass', summary: 'first pass', outputFiles: a.scope });
+    }
+    if (a.role === 'resolver') {
+      resolvers.push(a);
+      for (const file of a.scope) await writeFile(join(env.cwd, file), `fixed-${file}`);
+      return result.parse({ status: 'pass', summary: 'fixed all', outputFiles: a.scope });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit), verify }, task, 2, signal);
+  expect(resolvers).toHaveLength(1);
+  expect(resolvers[0].scope).toEqual(['a', 'b']);
+  expect(resolvers[0].ownedPaths).toEqual(['a', 'b']);
+  expect(resolvers[0].findings.map(f => f.rawId)).toEqual(['first', 'second', 'third']);
+  expect(resolvers[0].evidence).toContain('candidate-a');
+  expect(resolvers[0].evidence).toContain('candidate-b');
+  expect(JSON.parse(resolvers[0].evidence!).observations).toHaveLength(1);
+  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
+});
+
 it('carries the previous repair summary into the next resolver retry', async () => {
   const { s, change, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
