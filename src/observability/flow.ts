@@ -1,4 +1,3 @@
-import { planDag } from '@cadre-dev/framework/flow';
 import { usage } from '../policy/usage.ts';
 import type {
   AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
@@ -14,7 +13,7 @@ export type {
 export interface PlanView {
   id: string;
   units: {
-    id: string; dependsOn: string[]; mode: string; root: string;
+    id: string; dependsOn: string[]; root: string;
     retained: number | null;
     tasks: { id: string; dependsOn: string[]; paths: string[] }[];
   }[];
@@ -166,21 +165,12 @@ export function flow(f: FlowFacts): Flow {
     }
     step('integrate', integrate, 'integrate', unit.root);
     step('publish', `publish:${unit.id}`, 'publish');
-    if (unit.mode === 'wide') {
-      const local = new Set(unit.tasks.map(t => t.id));
-      const downstream = new Set(unit.tasks.flatMap(t => t.dependsOn.filter(d => local.has(d))));
-      for (const task of unit.tasks) {
-        const upstream = task.dependsOn.filter(d => local.has(d));
-        for (const dep of upstream) link(`task:${dep}`, `task:${task.id}`);
-        if (!downstream.has(task.id)) link(`task:${task.id}`, integrate);
-      }
-    } else {
-      let previous: string | null = null;
-      for (const key of planDag({ nodes: unit.tasks }).topologicalOrder) {
-        if (previous) link(previous, `task:${key}`);
-        previous = `task:${key}`;
-      }
-      if (previous) link(previous, integrate);
+    const local = new Set(unit.tasks.map(t => t.id));
+    const downstream = new Set(unit.tasks.flatMap(t => t.dependsOn.filter(d => local.has(d))));
+    for (const task of unit.tasks) {
+      const upstream = task.dependsOn.filter(d => local.has(d));
+      for (const dep of upstream) link(`task:${dep}`, `task:${task.id}`);
+      if (!downstream.has(task.id)) link(`task:${task.id}`, integrate);
     }
     link(integrate, `publish:${unit.id}`);
     for (const dep of unit.dependsOn) deps.push({ from: `unit:${dep}`, to: id });
@@ -341,7 +331,7 @@ export function flow(f: FlowFacts): Flow {
   if (plan) {
     for (const unit of units) {
       const own = members.get(`unit:${unit.id}`) ?? [];
-      groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id, `${unit.mode} · ${plural(unit.tasks.length, 'task')}`,
+      groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id, plural(unit.tasks.length, 'task'),
         settle(published(unit.id), false, own.map(n => n.state)),
         own.flatMap(n => rowsOf.get(n.id)!).sort((a, b) => a.id - b.id)));
     }

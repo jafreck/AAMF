@@ -42,10 +42,10 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
       ...success, plan: {
         architecture: 'library', finalization: { tests: ['e2e.test.js'], documentation: ['README.md'] },
         obligations: [{ id: 'value', description: 'same value' }, { id: 'surface', description: 'package' }],
-        units: [{ id: 'math', root: 'src', contract: 'answer', mode: 'serial', tasks: [
+        units: [{ id: 'math', root: 'src', contract: 'answer', tasks: [
           { id: 'port', paths: ['src/index.js', 'src/index.test.js'], sources: ['expected.c'],
             description: 'implement', obligations: ['value'] },
-        ] }, { id: 'api', root: 'api', publicBoundary: true, contract: 're-export', mode: 'serial', dependsOn: ['math'], tasks: [
+        ] }, { id: 'api', root: 'api', publicBoundary: true, contract: 're-export', dependsOn: ['math'], tasks: [
           { id: 'expose', paths: ['api/export.js'], sources: ['api.c'], description: 'expose', obligations: ['surface'] },
         ] }],
       },

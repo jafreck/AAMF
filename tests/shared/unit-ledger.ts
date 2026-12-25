@@ -23,7 +23,7 @@ export function unitFixture(architecture = 'modules', interrupted = false) {
     architecture, obligations: [{ id: 'same', description: 'same behavior' }],
     finalization: { tests: ['tests'], documentation: ['docs'] },
     units: ['a', 'b', 'c'].map(id => ({
-      id, root: id, mode: 'serial', contract: id, dependsOn: id === 'a' ? [] : ['a'], evolves: id === 'c' ? ['a'] : [],
+      id, root: id, contract: id, dependsOn: id === 'a' ? [] : ['a'], evolves: id === 'c' ? ['a'] : [],
       tasks: [{ id, description: id, sources: [id], paths: [id] }],
     })),
   });

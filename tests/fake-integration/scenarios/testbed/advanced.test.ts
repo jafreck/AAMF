@@ -6,20 +6,20 @@ import { open } from '../../../../src/state/schema.ts'
 import { compiledSample } from './fixture.ts'
 import { createWorld, promptJobs, readFilesAt, removeWorld, start } from './world.ts'
 
-it('covers leaf work, wide integration, and API evolution', async () => {
+it('covers task DAG execution, integration, and API evolution', async () => {
   const world = createWorld({ wideDocuments: true, apiEvolution: true, responseCorrection: false })
   try {
     const head = await start(world, 'unit:analysis')
     expect(head.name).toBe('publish:analysis')
     expect(promptJobs(world)).toEqual(expect.arrayContaining([
-      'implementer.leaf', 'implementer.serial', 'implementer.integrate',
+      'implementer.task', 'implementer.integrate',
     ]))
     using db = open(database(world.spec), true)
     const plan = z.object({
-      units: z.array(z.object({ id: z.string(), mode: z.string() })),
+      units: z.array(z.object({ id: z.string() })),
     }).parse(JSON.parse(readFacts(db).plan!.definition))
-    expect(plan.units.map(unit => [unit.id, unit.mode])).toEqual([
-      ['foundations', 'wide'], ['documents', 'wide'], ['analysis', 'serial'],
+    expect(plan.units.map(unit => unit.id)).toEqual([
+      'foundations', 'documents', 'analysis',
     ])
     const counts = z.object({ requests: z.number(), reservations: z.number() }).parse(db.prepare(`SELECT
       (SELECT count(*) FROM api_requests) requests, (SELECT count(*) FROM api_reservations) reservations`).get())

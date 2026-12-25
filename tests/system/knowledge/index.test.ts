@@ -73,7 +73,6 @@ it('indexes real SCIP symbols and calls, pins exact bytes, splits serial work an
     ]);
     expect(validatePlan(spec, first, split)).toEqual(split);
     expect(input.units[0].tasks).toHaveLength(1);
-    input.units[0].mode = 'wide';
     expect(validatePlan(spec, first, input)).toEqual(split);
 
     await writeFile(join(dir, 'ignored.ts'), 'export const ignored = 1;\n');

@@ -74,9 +74,8 @@ The architect proposes how the target is organized. Runtime validation checks th
 ```text
 Validated proposal
        |
-       +--> Split large tasks; optionally coalesce small serial tasks
+       +--> Split large tasks; optionally coalesce connected small tasks
        +--> Derive task ranges, scopes and dependency graph
-       +--> Select serial or wide mode for each unit
        |
        +--> Language pack generates scaffold and copies deliverable assets
        |
@@ -86,7 +85,7 @@ Validated proposal
 
 The language pack generates the target scaffold. The runtime decomposes work using indexed source ranges, then freezes the plan so later execution follows validated ownership and dependencies. Scaffold verification requires the configured build checks; full implementation tests come later.
 
-By default, a unit is eligible for wide mode when its task graph has effective parallel width of at least 3 and at least 10,000 estimated lines, and no task writes a shared path. Otherwise it is serial. These thresholds are configurable.
+Every unit executes through a single task dependency DAG: independent tasks run in parallel, and dependent or overlapping tasks execute in topological order.
 
 ## Stage 3 — Units
 

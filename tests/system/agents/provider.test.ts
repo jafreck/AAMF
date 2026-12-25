@@ -117,7 +117,7 @@ it('passes the exact immutable prefix and assignment through Cadre Claude, with 
   const dispatch = createDispatch(spec);
   const digest = (s: string) => createHash('sha256').update(s).digest('hex');
   for (const [index, model] of ['small', 'large'].entries()) {
-    const assignment = { ...work, job: 'serial' as const, attempt: index + 1 };
+    const assignment = { ...work, job: 'task' as const, attempt: index + 1 };
     const args: string[] = JSON.parse((await dispatch(assignment, env, accounting)).summary);
     expect(args).toContain(model);
     expect(args).toContain('low');
@@ -131,7 +131,7 @@ it('passes the exact immutable prefix and assignment through Cadre Claude, with 
     expect(prefix).toBe(request.system);
     expect(prefix + suffix).toBe(request.prefix + request.suffix);
     expect(accounting.start.mock.calls[index]).toEqual([digest(request.prefix), model, digest(prefix + suffix),
-      expect.objectContaining({ backend: 'claude-code', effort: 'low', job: 'serial', retry: 'initial', sharedPrefix: digest(prefix) }),
+      expect.objectContaining({ backend: 'claude-code', effort: 'low', job: 'task', retry: 'initial', sharedPrefix: digest(prefix) }),
       expect.any(String)]);
   }
   expect(accounting.start.mock.calls[0][0]).toBe(accounting.start.mock.calls[1][0]);

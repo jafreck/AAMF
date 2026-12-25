@@ -132,7 +132,7 @@ each dependency may be evolved by at most maxApiEvolutionsPerUnit units. Specify
 explicit source seam ids for seams replaced by the target architecture; unbroken seams derive unit dependencies.
 Choose unit boundaries around the target architecture, not source structure.
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
-Order overlapping serial tasks by dependency. Include temporary verification
+Order overlapping tasks by dependency. Include temporary verification
 wiring under .aamf-wiring/ scratch paths when needed. Reserve disjoint finalization test and documentation paths. Define observable obligations
 and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured
 requirement obligations are added by the validator to every unit; do not declare or paraphrase them. Address every
@@ -153,11 +153,8 @@ replanRequest explaining the reason.`, {
     source: 'assigned', tools: 'shell',
     criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements.',
   }, owned, implement, {
-    serial: defineJob('implementer', 'serial', 'shell', [3], owned, implement, {
+    task: defineJob('implementer', 'task', 'shell', [3], owned, implement, {
       instruction: 'Preserve already accepted predecessor work and leave unowned shared manifests, lockfiles and entry files for integration.',
-    }),
-    leaf: defineJob('implementer', 'leaf', 'shell', [3], owned, implement, {
-      instruction: 'Work in isolation; preserve shared manifests, lockfiles and entry files for integration.',
     }),
     scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
       criteria: 'Create or synchronize workspace manifests, lockfiles (when scaffold.lockfiles is nonempty), and minimal compiling unit roots matching the plan, instructions, policy, and target commands. On scaffold.mode "initial" when scaffold.workspaceDependencies is true, declare (and lock when scaffold.lockfiles is nonempty) the external dependencies required by the plan using the latest compatible versions that satisfy configured requirements, policy, and local cache constraints (verification runs offline). On scaffold.mode "replan", keep existing locked dependency versions for scaffold.preservedUnits and only add or remove entries required for scaffold.addedUnits and scaffold.removedUnits. Run the configured build command via shell before returning pass (and commands.lint when present); if required build commands cannot run or required dependencies cannot be resolved or verified offline, return failed with the blocker.',

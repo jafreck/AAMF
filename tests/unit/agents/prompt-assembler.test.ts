@@ -7,7 +7,7 @@ import { contextBudget } from '../../../src/policy/context.ts';
 import { canonical } from '../../../src/spec.ts';
 
 const assignment: Assignment = {
-  role: 'implementer', job: 'serial', stage: 3, contextScope: { kind: 'unit', unitId: 'math' },
+  role: 'implementer', job: 'task', stage: 3, contextScope: { kind: 'unit', unitId: 'math' },
   workId: 'task-one', attempt: 1, source: 'source', plan: 'plan', target: 'tree-one', scope: ['lib/a.ts'],
   obligations: ['signed'], contract: 'contract', architecture: 'architecture',
   instructions: canonical({ contracts: [{ id: 'math', root: 'lib', contract: 'math contract' }],
@@ -151,8 +151,8 @@ it('replaces oversized source context with ranges and keeps remaining attachment
 });
 
 it('uses range-only source context before attaching oversized evidence', () => {
-  expect(contextBudget({ role: 'implementer', job: 'serial', stage: 3 })).toBe(192 * 1024);
-  expect(contextBudget({ role: 'implementer', job: 'serial' })).toBe(192 * 1024);
+  expect(contextBudget({ role: 'implementer', job: 'task', stage: 3 })).toBe(192 * 1024);
+  expect(contextBudget({ role: 'implementer', job: 'task' })).toBe(192 * 1024);
   expect(contextBudget({ role: 'resolver', job: 'repair', stage: 5 })).toBe(96 * 1024);
   const output = assemblePrompt(request({ context: '例'.repeat(40_000) }));
   expect(JSON.parse(output.suffix).inputFiles.context.sha256).toBe(hash('例'.repeat(40_000)));

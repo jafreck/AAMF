@@ -11,7 +11,6 @@ function unitSpec(id: string, sourceFile: string, dependsOn: string[] = [], cont
     id,
     root: id,
     contract,
-    mode: 'serial' as const,
     dependsOn,
     tasks: [{ id: `t-${id}`, description: `port ${id}`, sources: [sourceFile], paths: [`${id}/mod.go`], obligations: [] as string[] }],
   };

@@ -51,7 +51,7 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
     db.exec(SEED_ACCEPTED_STREAMS);
     const plan = { architecture: 'PRIVATE', obligations: [{ id: 'rule', description: 'PRIVATE' }],
       finalization: { tests: ['tests'], documentation: ['docs'] },
-      units: [{ id: 'unit', mode: 'wide', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
+      units: [{ id: 'unit', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
         tasks: [{ id: 'a', sources: ['source'], paths: ['out'], description: 'PRIVATE', obligations: ['rule'] }] }] };
     db.prepare(`INSERT INTO plans VALUES('current','src',?,1),('obsolete','src',?,3)`)
       .run(JSON.stringify(plan), JSON.stringify(plan));

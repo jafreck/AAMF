@@ -71,7 +71,7 @@ export const symbolOwnershipEntry = z.strictObject({
 export type SymbolOwnershipEntry = z.infer<typeof symbolOwnershipEntry>;
 export const unit = z.strictObject({
   id, root: scope, contract: z.string().min(1), dependsOn: z.array(id).default([]),
-  mode: z.enum(['serial', 'wide']), tasks: z.array(task).min(1),
+  tasks: z.array(task).min(1),
   wiring: z.record(path, z.string()).default({}),
   evolves: z.array(id).optional(),
   symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),

@@ -34,7 +34,7 @@ export function markdown(run: ReportFacts) {
   }
   table('Stream tips', run.tips);
   table('Plan graph', plan?.units.flatMap(u => u.tasks.map(t => ({
-    unit: u.id, requiresUnits: u.dependsOn, published: u.published, mode: u.mode,
+    unit: u.id, requiresUnits: u.dependsOn, published: u.published,
     task: t.id, requiresTasks: t.dependsOn, acceptance: t.acceptance, obligations: t.obligations,
   }))) ?? []);
   table('Sessions', run.sessions.map(s => ({ ...s, liveness: sessionLiveness(s) ?? 'unknown' })));

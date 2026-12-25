@@ -70,7 +70,7 @@ const config = {
   },
   pipeline: {
     stateDir: 'state', confinement: { enabled: true }, maxLinesPerTask: 200,
-    coalesceSmallTasks: false, wideUnit: { minParallelWidth: 4, minEstimatedLines: 800 },
+    coalesceSmallTasks: false,
   },
   languages: {
     custom: {

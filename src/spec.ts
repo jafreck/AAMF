@@ -102,7 +102,6 @@ const rules = {
   },
   pipeline: {
     stateDir: 'immutable', confinement: { enabled: 'immutable' }, maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
-    wideUnit: { minParallelWidth: 'plan', minEstimatedLines: 'plan' },
   },
   languages: { '*': {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,

@@ -85,7 +85,7 @@ export function createWorld(options: WorldOptions = {}): World {
       stateDir: state,
       maxLinesPerTask: 500,
       confinement: { enabled: false },
-      ...(options.wideDocuments ? { coalesceSmallTasks: false, wideUnit: { minParallelWidth: 1, minEstimatedLines: 1 } } : {}),
+      ...(options.wideDocuments ? { coalesceSmallTasks: false } : {}),
     },
     agents: {
       runtime: 'claude-code',

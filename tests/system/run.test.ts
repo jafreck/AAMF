@@ -33,7 +33,7 @@ function setup() {
     const success = { status: 'pass', summary: 'ok' };
     if (a.role === 'planner') return result.parse({ ...success, plan: {
       architecture: 'library', obligations: [{ id: 'same', description: 'same output' }],
-      units: [{ id: 'app', mode: 'serial', root: '.', contract: 'export value',
+      units: [{ id: 'app', root: '.', contract: 'export value',
         tasks: [{ id: 'port', paths: ['value.js'], sources: ['main.ts'], obligations: ['same'], description: 'port' }] }],
       finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
     } });

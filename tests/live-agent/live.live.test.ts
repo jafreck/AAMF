@@ -16,7 +16,7 @@ it('routes one selected invocation through the guarded live dispatcher', async (
       model: 'test-model',
       cliCommand: world.agent,
       maxCalls: 1,
-      selector: { role: 'implementer', job: 'serial', scope: 'src/foundations/dates.js' },
+      selector: { role: 'implementer', job: 'task', scope: 'src/foundations/dates.js' },
     })
     const head = await migrateWithLive(world, 'resume', 'unit:foundations', session)
     expect(head.name).toBe('publish:foundations')
@@ -26,7 +26,7 @@ it('routes one selected invocation through the guarded live dispatcher', async (
     expect(liveSummary(session)).toMatchObject({
       assignments: 1, attempts: 1, physicalCalls: 1, input: 100, output: 50,
     })
-    expect(promptJobs(world)).toContain('implementer.serial')
+    expect(promptJobs(world)).toContain('implementer.task')
     using db = open(database(world.spec), true)
     const usages = z.object({ usage: z.string() }).array().parse(
       db.prepare('SELECT usage FROM invocations').all(),

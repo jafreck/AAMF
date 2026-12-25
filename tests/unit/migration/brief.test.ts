@@ -11,7 +11,7 @@ const spec = schema.parse({
 });
 const plan = proposal.parse({
   architecture: 'architecture', units: [
-    { id: 'math', root: 'lib', contract: 'math', mode: 'serial', tasks: [
+    { id: 'math', root: 'lib', contract: 'math', tasks: [
       { id: 'one', description: 'one', sources: ['old.ts'], paths: ['lib/a.ts'], obligations: ['signed'] },
       { id: 'two', description: 'two', sources: ['old.ts'], paths: ['lib/b.ts'] },
     ] },
@@ -24,18 +24,18 @@ it('renders proposal facts in the job builder and preserves assigned source cove
   const proposalBrief = jobContext('proposal', 'overview', { proposal: { testPatterns: ['*.test.js'] } }, { scope: [], findings: [] }, spec);
   expect(proposalBrief.instructions).toContain('*.test.js');
   expect(proposalBrief.sources).toEqual([]);
-  const selected = jobContext('serial', 'assigned', { design: plan, selection: taskSelection(plan.units[0].tasks[0]) }, { scope: ['lib/a.ts'], findings: [] }, spec);
+  const selected = jobContext('task', 'assigned', { design: plan, selection: taskSelection(plan.units[0].tasks[0]) }, { scope: ['lib/a.ts'], findings: [] }, spec);
   expect(selected.sources).toEqual(['old.ts']);
   expect(selected.obligations).toEqual(['signed']);
   expect(JSON.parse(selected.instructions)).toMatchObject({ task: { id: 'one' }, contracts: [{ id: 'math' }] });
 });
 
 it('derives explicit unit scope from unit facts or selected tasks, not a sole-unit heuristic', () => {
-  expect(resolveContextScope({ design: plan, unit: plan.units[0] }, 'implementer', 'serial', 3)).toEqual({ kind: 'unit', unitId: 'math' });
-  expect(resolveContextScope({ design: plan, selection: taskSelection(plan.units[0].tasks[1]) }, 'implementer', 'serial', 3))
+  expect(resolveContextScope({ design: plan, unit: plan.units[0] }, 'implementer', 'task', 3)).toEqual({ kind: 'unit', unitId: 'math' });
+  expect(resolveContextScope({ design: plan, selection: taskSelection(plan.units[0].tasks[1]) }, 'implementer', 'task', 3))
     .toEqual({ kind: 'unit', unitId: 'math' });
-  expect(resolveContextScope({ design: plan }, 'implementer', 'serial', 3, ['lib/a.ts'])).toEqual({ kind: 'unit', unitId: 'math' });
-  expect(() => resolveContextScope({ design: plan }, 'implementer', 'serial', 3, [])).toThrow('Missing context unit');
+  expect(resolveContextScope({ design: plan }, 'implementer', 'task', 3, ['lib/a.ts'])).toEqual({ kind: 'unit', unitId: 'math' });
+  expect(() => resolveContextScope({ design: plan }, 'implementer', 'task', 3, [])).toThrow('Missing context unit');
   expect(resolveContextScope({ design: plan }, 'resolver', 'repair', 5, ['.'])).toEqual({ kind: 'workspace' });
 });
 

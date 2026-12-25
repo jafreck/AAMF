@@ -207,9 +207,6 @@ export const schema = z.strictObject({
   pipeline: z.strictObject({
     stateDir: text.default('.aamf'), confinement: z.strictObject({ enabled: z.boolean().default(true) }).prefault({}),
     maxLinesPerTask: positive.default(1500), coalesceSmallTasks: z.boolean().default(true),
-    wideUnit: z.strictObject({
-      minParallelWidth: positive.default(3), minEstimatedLines: positive.default(10_000),
-    }).prefault({}),
   }).prefault({}),
   languages: z.record(z.string().regex(/^[a-z0-9][a-z0-9.+#_-]*$/), pack).default({}),
 });

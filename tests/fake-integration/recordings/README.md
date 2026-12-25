@@ -7,7 +7,7 @@ Each subdirectory under `tests/fake-integration/recordings/` is a self-contained
   suite.json
   steps/
     001-architect-proposal.json
-    002-implementer-serial.json
+    002-implementer-task.json
 ```
 
 `suite.json` defaults to `"matching": "promptHash"` so any change to rendered prompt text fails until the suite is updated or re-recorded. Set `"matching": "semantic"` only when a suite intentionally opts in to matching by `role`, `job`, `stage`, `scope`, and sequence order.

@@ -22,7 +22,7 @@
     }
   },
   "guidance": [
-    "Use one serial unit rooted at . and one task owning src/index.js and weekday.test.js. Export weekday as a named ESM function. Use node:test and no external packages.",
+    "Use one unit rooted at . and one task owning src/index.js and weekday.test.js. Export weekday as a named ESM function. Use node:test and no external packages.",
     "Reserve weekday.e2e.test.js and README.md for finalization. The oracle is a source-only fixture."
   ],
   "policy": {

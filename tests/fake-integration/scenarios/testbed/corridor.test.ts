@@ -25,10 +25,12 @@ it('migrates the ledger sample through every stage with real checks', async () =
     const facts = readFacts(db)
     const names = facts.decisions.filter(item => item.applicable === 1).map(item => item.name).sort()
     expect(names).toEqual([
-      'final', 'final:doc-writer', 'final:e2e-tester', 'init', 'integrate:analysis', 'integrate:documents',
-      'integrate:foundations', 'oracle', 'plan', 'publish:analysis', 'publish:documents', 'publish:foundations',
-      'skeleton', 'task:accounts', 'task:csv', 'task:dates', 'task:decimal', 'task:errors', 'task:imports',
-      'task:index', 'task:money', 'task:reconciliation', 'task:reports', 'task:rollup', 'task:rules',
+      'final', 'final:doc-writer', 'final:e2e-tester', 'init',
+      'inputs:imports:8', 'inputs:index:14', 'inputs:money:3', 'inputs:reports:14',
+      'integrate:analysis', 'integrate:documents', 'integrate:foundations',
+      'oracle', 'plan', 'publish:analysis', 'publish:documents', 'publish:foundations',
+      'skeleton', 'task:accounts', 'task:csv', 'task:errors', 'task:imports',
+      'task:index', 'task:money', 'task:reports', 'task:rules',
       'verified',
     ].sort())
 
@@ -53,7 +55,7 @@ it('migrates the ledger sample through every stage with real checks', async () =
     }))
     expect([...prompts].sort()).toEqual([
       'auditor.audit', 'auditor.discovery', 'auditor.verdict',
-      'finalizer.docs', 'finalizer.test', 'implementer.scaffold', 'implementer.serial', 'planner.proposal',
+      'finalizer.docs', 'finalizer.test', 'implementer.scaffold', 'implementer.task', 'planner.proposal',
     ])
     const schemaRetries = details.invocations.filter(item => invocationMetadata(item.metadata)?.retry === 'schema')
     expect(schemaRetries).toHaveLength(0)

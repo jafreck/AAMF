@@ -66,7 +66,7 @@ export async function fixture() {
   const plan = proposal.parse({
     architecture: 'public API', obligations: [{ id: 'behavior', description: 'same' }],
     finalization: { tests: ['api.test.js'], documentation: ['README.md'] },
-    units: [{ id: 'api', root: '.', mode: 'serial', publicBoundary: true, contract: 'stable',
+    units: [{ id: 'api', root: '.', publicBoundary: true, contract: 'stable',
       tasks: [{ id: 'api', description: 'port', sources: ['old.ts'], paths: ['api.js'] }] }],
   });
   const change: Change = {

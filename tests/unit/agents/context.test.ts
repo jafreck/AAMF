@@ -12,11 +12,11 @@ const spec = schema.parse({
 const plan = proposal.parse({
   architecture: 'architecture',
   units: [
-    { id: 'math', root: 'lib', contract: 'math contract', mode: 'serial', tasks: [
+    { id: 'math', root: 'lib', contract: 'math contract', tasks: [
       { id: 'one', description: 'first', sources: ['old.ts'], paths: ['lib/a.ts'], ranges: [{ path: 'old.ts', start: 1, end: 2 }], obligations: ['signed'] },
       { id: 'two', description: 'second', sources: ['other.ts'], paths: ['lib/b.ts'], obligations: ['signed'] },
     ] },
-    { id: 'other', root: 'other', contract: 'other contract', mode: 'serial', tasks: [
+    { id: 'other', root: 'other', contract: 'other contract', tasks: [
       { id: 'third', description: 'third', sources: ['third.ts'], paths: ['other/a.ts'] },
     ] },
   ],
@@ -39,13 +39,13 @@ function brief(selection: Brief['selection'] = { tasks: [plan.units[0].tasks[0]]
 
 it('binds plan context once and memoizes identical source requests by content', async () => {
   const { service, source, bind } = fixture();
-  expectTypeOf<Parameters<typeof service.build<'serial'>>[2]['role']>().toEqualTypeOf<'implementer'>();
+  expectTypeOf<Parameters<typeof service.build<'task'>>[2]['role']>().toEqualTypeOf<'implementer'>();
   bind();
   const input = { role: 'implementer' as const, brief: brief(), target, scope: ['lib/a.ts'] };
-  const first = await service.build('serial', { kind: 'unit', unitId: 'math' }, input);
+  const first = await service.build('task', { kind: 'unit', unitId: 'math' }, input);
   const rehydrated = structuredClone(plan);
   bind(rehydrated);
-  const second = await service.build('serial', { kind: 'unit', unitId: 'math' }, {
+  const second = await service.build('task', { kind: 'unit', unitId: 'math' }, {
     ...input, brief: { design: rehydrated, selection: { tasks: [rehydrated.units[0].tasks[0]] } },
   });
   expect(second).toEqual(first);
@@ -53,14 +53,14 @@ it('binds plan context once and memoizes identical source requests by content', 
   expect(first).toMatchObject({ sources: ['old.ts'], ranges: [{ path: 'old.ts', start: 1, end: 2 }], obligations: ['signed'] });
   expect(JSON.parse(first.instructions)).toMatchObject({ contracts: [{ id: 'math', contract: 'math contract' }] });
   bind(plan, { ...spec, requirements: [{ id: 'memory', description: 'Bound memory' }] });
-  await service.build('serial', { kind: 'unit', unitId: 'math' }, input);
+  await service.build('task', { kind: 'unit', unitId: 'math' }, input);
   expect(source.context).toHaveBeenCalledTimes(2);
 });
 
 it('requires a resolvable explicit unit and selects run/workspace jobs without a unit', async () => {
   const { service, source, bind } = fixture();
   bind();
-  await expect(service.build('serial', { kind: 'unit', unitId: 'missing' }, {
+  await expect(service.build('task', { kind: 'unit', unitId: 'missing' }, {
     role: 'implementer', brief: brief(), target, scope: ['lib/a.ts'],
   })).rejects.toThrow('Missing context unit: missing');
   bind(undefined);
@@ -79,7 +79,7 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   const withRetired = { ...plan, retiredSources: retired };
   bind(withRetired);
 
-  const taskBrief = await service.build('serial', { kind: 'unit', unitId: 'math' }, {
+  const taskBrief = await service.build('task', { kind: 'unit', unitId: 'math' }, {
     role: 'implementer', brief: { design: withRetired, selection: { tasks: [withRetired.units[0].tasks[0]] } },
     target, scope: ['lib/a.ts'],
   });

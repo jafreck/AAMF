@@ -46,7 +46,7 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
       status: 'pass', summary: 'port', plan: {
         architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
         obligations: [{ id: 'value', description: 'same result' }],
-        units: [{ id: 'math', mode: 'serial', root: '.', contract: 'math', tasks: [{
+        units: [{ id: 'math', root: '.', contract: 'math', tasks: [{
           id: 'compute', paths: ['src/index.js'], sources: [count === 1 ? 'wrong.js' : 'api.js'],
           description: 'compute', obligations: ['value'],
         }] }],

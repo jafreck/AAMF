@@ -64,7 +64,7 @@ export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | un
     const owners = brief.design.units.filter(unit => paths.some(path => overlap(unit.root, path)));
     if (owners.length === 1) return { kind: 'unit', unitId: owners[0].id };
   }
-  if (job === 'serial' || job === 'leaf' || job === 'integrate') {
+  if (job === 'task' || job === 'integrate') {
     throw new Error(`Missing context unit for ${job}`);
   }
   return { kind: 'run' };
@@ -72,7 +72,7 @@ export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | un
 
 export function contextBudget(assignment: Pick<Assignment, 'job' | 'stage' | 'role'>): number {
   if (assignment.stage !== undefined) return assignment.stage === 3 ? 192 * 1024 : 96 * 1024;
-  const jobs: readonly AgentJob[] = ['serial', 'leaf', 'scaffold', 'integrate'];
+  const jobs: readonly AgentJob[] = ['task', 'scaffold', 'integrate'];
   return assignment.role === 'implementer' || assignment.job && jobs.includes(assignment.job)
     ? 192 * 1024 : 96 * 1024;
 }
@@ -128,7 +128,7 @@ function proposalBrief({ proposal }: Brief) {
       'Every seam not named by a seamBreak becomes a consumer-to-provider unit dependency; the validator adds missing dependsOn edges, so declare only dependencies not implied by seams. Seam breaks may coexist with a dependency for other seams between the same units.',
       'Configured requirements are runtime-managed: the validator adds their canonical obligations to every unit; do not declare or paraphrase them.',
       'unresolved lists [file,count]. Use fileMappings for whole-file mappings or unit.symbolOwnership (disjoint SCIP symbol ids + single includeRemainder owner) when splitting one source across units.',
-      'Target write paths must be strictly disjoint across units. Leave decomposition, estimates and mode selection to the runtime.',
+      'Target write paths must be strictly disjoint across units. Leave decomposition and estimates to the runtime.',
       `Reserve test files matching the target patterns: ${proposal.testPatterns.join(', ')}.`,
       'Reserve Markdown docs under docs/ or use README.md, ARCHITECTURE.md, API.md, MIGRATION.md or migration-notes.md.',
     ].join('\n') : '';
@@ -196,8 +196,7 @@ export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: B
     case 'scaffold':
       return scaffoldBrief(plan, brief, spec);
     case 'replan':
-    case 'serial':
-    case 'leaf':
+    case 'task':
     case 'integrate':
     case 'audit':
     case 'confirmation':

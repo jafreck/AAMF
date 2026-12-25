@@ -21,11 +21,11 @@ function facts(over: Partial<FlowFacts> = {}): FlowFacts {
 const plan: PlanView = {
   id: 'p',
   units: [
-    { id: 'u', dependsOn: [], mode: 'wide', root: 'src/u', retained: null, tasks: [
+    { id: 'u', dependsOn: [], root: 'src/u', retained: null, tasks: [
       { id: 'a', dependsOn: [], paths: ['src/u/a.ts', 'src/u/a.test.ts'] },
       { id: 'b', dependsOn: ['a'], paths: ['src/u/b.ts'] },
     ] },
-    { id: 'v', dependsOn: ['u'], mode: 'serial', root: 'src/v', retained: null,
+    { id: 'v', dependsOn: ['u'], root: 'src/v', retained: null,
       tasks: [{ id: 'c', dependsOn: [], paths: ['src/v/c.ts'] }] },
   ],
 };
@@ -78,18 +78,19 @@ test('a retry reruns the same work, while an attempt of new work ran because its
   expect(byId(f).get('task:a')).toMatchObject({ attempts: [1, 2, 3], retries: 1 });
 });
 
-test('serial units run their tasks as one chain in topological order', () => {
-  const serial: PlanView = { id: 'p', units: [{
-    id: 's', dependsOn: [], mode: 'serial', root: 'src/s', retained: null, tasks: [
+test('units derive task edges from dependsOn and connect every sink to integrate', () => {
+  const dag: PlanView = { id: 'p', units: [{
+    id: 's', dependsOn: [], root: 'src/s', retained: null, tasks: [
       { id: 'z', dependsOn: ['x'], paths: ['z.ts'] }, { id: 'y', dependsOn: [], paths: ['y.ts'] }, { id: 'x', dependsOn: [], paths: ['x.ts'] },
     ],
   }] };
-  const f = flow(facts({ plan: serial }));
+  const f = flow(facts({ plan: dag }));
   const stage3 = new Set(f.nodes.filter(n => n.stage === 3).map(n => n.id));
   expect(f.links.filter(l => stage3.has(l.from)).map(l => `${l.from}>${l.to}`)).toEqual([
-    'task:x>task:y', 'task:y>task:z', 'task:z>integrate:s', 'integrate:s>publish:s',
+    'task:x>task:z', 'task:z>integrate:s', 'task:y>integrate:s', 'integrate:s>publish:s',
   ]);
-  expect(byId(f).get('task:y')!.state).toBe('waiting');
+  expect(byId(f).get('task:y')!.state).toBe('ready');
+  expect(byId(f).get('task:z')!.state).toBe('waiting');
 });
 
 test('an open attempt of a dead session is interrupted, and a published unit releases its dependents', () => {

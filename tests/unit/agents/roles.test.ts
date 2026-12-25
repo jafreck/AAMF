@@ -12,7 +12,7 @@ const spec = schema.parse({
 const path = 'lib/add.js';
 const plan = {
   architecture: 'Pure functions', units: [{
-    id: 'math', root: 'lib', contract: 'Add numbers', mode: 'serial',
+    id: 'math', root: 'lib', contract: 'Add numbers',
     tasks: [{ id: 'sum', description: 'Implement sum', sources: ['add.ts'], paths: [path], obligations: ['signed'] }],
   }],
   obligations: [{ id: 'signed', description: 'Accept negative values' }],

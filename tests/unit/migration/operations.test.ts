@@ -57,7 +57,7 @@ it('rejects a stage ownership mismatch before recording an assignment or calling
   const { s, change, db, plan, signal } = await planned();
   const job = begin(s.writer, { ...change, stage: 3, name: 'task:api', policy: 'task', scope: ['api.js'] });
   await expect(launchStageAgent(s, {
-    job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'serial' },
+    job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'task' },
     target: change.base, cwd: s.source.root, signal, scope: ['outside.js'], ownedPaths: job.scope,
   })).rejects.toThrow(/outside its declared ownership/);
   expect(db.prepare('SELECT id FROM assignments WHERE attempt=?').get(job.attempt)).toBeUndefined();
@@ -128,7 +128,7 @@ it.each([
 
 it('resumes a rejected implementation with its failure and only the actual changed files', async () => {
   const { s, change, db, signal } = await fixture();
-  const task = { ...change, stage: 3, policy: 'defer-audit' as const, job: 'serial' as const, role: 'implementer' as const,
+  const task = { ...change, stage: 3, policy: 'defer-audit' as const, job: 'task' as const, role: 'implementer' as const,
     scope: ['a', 'b'], findings: undefined, convergence: false };
   const implement: Dispatch = async (a, env, accounting) => {
     if (a.attempt === 1) {
@@ -169,7 +169,7 @@ it('carries one package rejection and its scoped patch for multiple original fin
 
 it('routes structured local findings and prior patches without duplicating gate output', async () => {
   const { s, change, signal } = await fixture();
-  const task = { ...change, stage: 3, policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
     scope: ['a', 'b'], findings: undefined, convergence: false };
   const findings = ['a', 'b'].map(file => ({ ...gap(`original-${file}`, file), sourceRef: `old.ts::${file}` }));
   let checks = 0;
@@ -201,7 +201,7 @@ it('routes structured local findings and prior patches without duplicating gate 
 
 it('carries the previous repair summary into the next resolver retry', async () => {
   const { s, change, signal } = await fixture();
-  const task = { ...change, stage: 3, policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
     scope: ['a'], findings: [gap('initial', 'a')], convergence: false };
   const previous: (string | undefined)[] = [];
   let checks = 0;
@@ -440,7 +440,7 @@ it('clamps an out-of-scope gate finding to the frozen task scope and repairs loc
     if (assignment.role === 'resolver') scopes.push(assignment.scope);
     return result.parse({ status: 'pass', summary: 'done', outputFiles: ['a'] });
   };
-  const task = { ...change, stage: 3, policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
     stream: 'private:test-scope', scope: ['a'], findings: undefined, convergence: false, selection: { obligations: [] },
     effects: { disposition: 'retain' as const } };
   await decide({ ...s, verify, dispatch: checked(custom) }, task, 3, signal);
@@ -488,7 +488,7 @@ it('routes raw compiler diagnostics without a findings envelope inside unit scop
     return result.parse({ status: 'pass', summary: 'done' });
   };
   const task = {
-    ...change, stage: 3, name: 'task:raw-diag', policy: 'task' as const, job: 'serial' as const, role: 'implementer' as const,
+    ...change, stage: 3, name: 'task:raw-diag', policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
     stream: 'private:raw-diag', scope: ['a'], findings: undefined, convergence: false, selection: { obligations: [] },
     effects: { disposition: 'retain' as const },
   };

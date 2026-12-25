@@ -57,7 +57,7 @@ it('pins complete planner constraints, overview, prior answer and unbounded assi
 });
 
 it('shares a stable system prefix across roles and a longer role prefix across attempts and attachments', () => {
-  const make = (changes: Partial<Assignment>) => materialize(spec, { ...work, job: 'serial', ...changes });
+  const make = (changes: Partial<Assignment>) => materialize(spec, { ...work, job: 'task', ...changes });
   const initial = make({});
   const attached = make({ attempt: 2, context: '例'.repeat(50000), target: 'other-tree' });
   const recovery = materialize(spec, initial.work, { digest: 'edited', edits: [], error: 'wrong files' });

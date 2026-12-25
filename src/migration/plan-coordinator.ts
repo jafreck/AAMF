@@ -29,7 +29,6 @@ function unitCodeSignature(unit: Unit, plan: Plan): string {
     .sort((a, b) => canonical(a).localeCompare(canonical(b)));
   return canonical({
     root: unit.root,
-    mode: unit.mode,
     packageName: unit.packageName ?? null,
     contract: unit.contract,
     externalContract: unit.externalContract ?? null,
