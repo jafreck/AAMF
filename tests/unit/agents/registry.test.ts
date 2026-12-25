@@ -34,6 +34,7 @@ it('derives typed jobs, inputs and outputs from the role registry', () => {
   expectTypeOf<JobOutput<'confirmation'>>().toMatchTypeOf<{ confirmed: string[]; checkedFiles: string[] }>();
   expectTypeOf<JobOutput<'task'>>().toMatchTypeOf<{ status: 'pass' | 'failed'; summary: string }>();
   expectTypeOf<JobWorkspace<'audit'>>().toEqualTypeOf<{ readonly kind: 'read-only'; readonly scope: 'target' }>();
+  expectTypeOf<JobTools<'task'>>().toEqualTypeOf<'edit'>();
   expectTypeOf<JobTools<'integrate'>>().toEqualTypeOf<'edit'>();
   expectTypeOf<JobProfile<'repair'>>().toEqualTypeOf<'scoped'>();
   expect(ROLE_REGISTRY.implementer.jobs.task.id).toBe('task');
@@ -68,7 +69,7 @@ it('rejects mismatched roles and jobs in generic stage inputs at compile time', 
 it('enforces job role, stage, ownership and capabilities without widening role grants', () => {
   expect(materialize(spec, work)).toMatchObject({
     job: 'task', jobId: 'implementer.task', workspace: { kind: 'owned-paths', scope: 'target' },
-    capabilities: ['read', 'write', 'shell'], grants: { read: true, write: true, shell: true, delegate: false },
+    capabilities: ['read', 'write'], grants: { read: true, write: true, shell: false, delegate: false },
   });
   expect(() => materialize(spec, { ...work, role: 'auditor' })).toThrow(/belongs to implementer/);
   expect(() => materialize(spec, { ...work, stage: 4 })).toThrow(/stage 4/);

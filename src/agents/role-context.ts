@@ -155,8 +155,9 @@ replanRequest explaining the reason.`, {
     source: 'assigned', tools: 'shell',
     criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements.',
   }, owned, implement, {
-    task: defineJob('implementer', 'task', 'shell', [3], owned, implement, {
-      instruction: 'Preserve already accepted predecessor work and leave unowned shared manifests, lockfiles and entry files for integration.',
+    task: defineJob('implementer', 'task', 'edit', [3], owned, implement, {
+      criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements inside ownedPaths; do not run builds, lints, tests, or scratch harnesses.',
+      instruction: 'Preserve already accepted predecessor work and leave unowned shared manifests, lockfiles and entry files for integration. Verification is deferred to unit integration.',
     }),
     scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
       criteria: 'Create or synchronize workspace manifests, lockfiles (when scaffold.lockfiles is nonempty), and minimal compiling unit roots matching the plan, instructions, policy, and target commands. On scaffold.mode "initial" when scaffold.workspaceDependencies is true, declare (and lock when scaffold.lockfiles is nonempty) the external dependencies required by the plan using the latest compatible versions that satisfy configured requirements, policy, and local cache constraints (verification runs offline). On scaffold.mode "replan", keep existing locked dependency versions for scaffold.preservedUnits and only add or remove entries required for scaffold.addedUnits and scaffold.removedUnits. Run the configured build command via shell before returning pass (and commands.lint when present); if required build commands cannot run or required dependencies cannot be resolved or verified offline, return failed with the blocker.',
