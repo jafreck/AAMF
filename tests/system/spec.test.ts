@@ -54,7 +54,7 @@ it('normalizes ordered input, canonicalizes roots and resolves frozen pack/host 
   expect(spec.agents.replayDir).toBe(join(directory, 'replay'));
   expect(spec.target.commands).toMatchObject({ build: 'custom build', test: 'custom test', testRunner: 'cargo' });
   expect(() => spec.source.assets.push({ path: 'new', kind: 'reference' })).toThrow();
-  expect(() => { spec.pipeline.wideUnit.minEstimatedLines = 1; }).toThrow();
+  expect(() => { spec.pipeline.maxLinesPerTask = 1; }).toThrow();
   const report = explain(spec);
   expect(report.profiles).toEqual(['portable', 'host']);
   const provenance = Object.fromEntries(report.settings.map(item => [item.path.join('.'), item.origin]));
@@ -97,7 +97,7 @@ it('separates immutable setup, proposal settings, verification, auditing and fut
   }
   expect(changes(s => { s.source.branch = 'release'; })).toEqual(['source']);
   expect(changes(s => { s.oracle!.captureCommand = 'recapture'; })).toEqual(['source', 'compiler', 'proof']);
-  expect(changes(s => { s.pipeline.wideUnit.minParallelWidth++; })).toEqual(['proposal']);
+  expect(changes(s => { s.pipeline.maxLinesPerTask++; })).toEqual(['proposal']);
   expect(changes(s => { s.policy.apiCompatibility = 'strict'; })).toEqual(['proposal', 'compiler', 'proof']);
   expect(changes(s => { s.policy.waivers.push({ id: 'W', scope: 'test', approvedBy: 'owner', reason: 'empty' }); }))
     .toEqual(['compiler', 'proof']);

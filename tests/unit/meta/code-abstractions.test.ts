@@ -12,17 +12,17 @@ it('binds jobs to roles, stages and effective capabilities', () => {
     .toThrow(/implementer/);
   expect(() => validateJobDispatch('integrate', 'implementer', 3, ['lib'], ['lib'], ['shell']))
     .toThrow(/Unauthorized/);
-  expect(() => validateJobDispatch('serial', 'implementer', 4, ['lib'], ['lib'], ['shell'])).toThrow(/stage 4/);
+  expect(() => validateJobDispatch('task', 'implementer', 4, ['lib'], ['lib'], ['shell'])).toThrow(/stage 4/);
   expect(() => validateJobDispatch('docs', 'finalizer', 5, ['README.md'], ['README.md'], ['shell']))
     .toThrow(/Unauthorized/);
 });
 
 it('rejects paths outside the declared grant without rejecting contained paths', () => {
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib/a.ts', 'lib/nested/b.ts'], ['lib'], ['read', 'write', 'shell']))
+  expect(() => validateJobDispatch('task', 'implementer', 3, ['lib/a.ts', 'lib/nested/b.ts'], ['lib'], ['read', 'write', 'shell']))
     .not.toThrow();
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['library/a.ts'], ['lib'], ['write'])).toThrow(/ownership/);
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib/../private.ts'], ['lib'], ['write'])).toThrow(/noncanonical/);
-  expect(() => validateJobDispatch('serial', 'implementer', 3, ['lib'], ['.'], ['write'])).toThrow(/scoped ownership/);
+  expect(() => validateJobDispatch('task', 'implementer', 3, ['library/a.ts'], ['lib'], ['write'])).toThrow(/ownership/);
+  expect(() => validateJobDispatch('task', 'implementer', 3, ['lib/../private.ts'], ['lib'], ['write'])).toThrow(/noncanonical/);
+  expect(() => validateJobDispatch('task', 'implementer', 3, ['lib'], ['.'], ['write'])).toThrow(/scoped ownership/);
   expect(() => validateJobDispatch('workspace', 'resolver', 4, ['any/path'], ['.'], ['shell'])).not.toThrow();
 });
 

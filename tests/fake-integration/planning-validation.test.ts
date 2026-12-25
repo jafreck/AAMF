@@ -31,7 +31,7 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
     status: 'pass', summary: 'port', plan: {
       architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
       obligations: [{ id: 'value', description: 'same result' }],
-      units: [{ id: 'math', mode: 'serial', root: '.', contract: 'math', tasks: [{
+      units: [{ id: 'math', root: '.', contract: 'math', tasks: [{
         id: 'compute', paths: ['src/index.js'], sources: [sourcePath],
         description: 'compute', obligations: ['value'],
       }] }],
@@ -93,7 +93,7 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
     architecture: 'linear', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
     obligations: [{ id: 'value', description: 'same result' }],
     units: files.map((file, index) => ({
-      id: `u${index}`, mode: 'serial', root: `pkg/u${index}`, contract: `unit ${index}`,
+      id: `u${index}`, root: `pkg/u${index}`, contract: `unit ${index}`,
       tasks: [{ id: `t${index}`, description: 'port', paths: [`pkg/u${index}/index.js`], sources: [file], obligations: ['value'] }],
     })),
   });
@@ -150,7 +150,7 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
     status: 'pass', summary: 'port', plan: {
       architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
       obligations: [{ id: 'value', description: 'same result' }],
-      units: [{ id: 'math', mode: 'serial', root: '.', contract: 'math', tasks: [{
+      units: [{ id: 'math', root: '.', contract: 'math', tasks: [{
         id: 'compute', paths: ['src/index.js'], sources: [sourcePath],
         description: 'compute', obligations: ['value'],
       }] }],

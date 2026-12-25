@@ -81,7 +81,6 @@ export interface LoreUnitSummary {
   id: string;
   nodeId: string;
   root: string;
-  mode: 'serial' | 'wide';
   dependsOn: string[];
   published: boolean;
   retained: boolean;
@@ -334,7 +333,6 @@ export function buildLoreModel(lore: SourceOverview, plan: PlanGraph | null): Lo
       id: unit.id,
       nodeId: `unit:${unit.id}`,
       root: unit.root,
-      mode: unit.mode,
       dependsOn: unit.dependsOn,
       published: unit.published !== null,
       retained: unit.retained !== null,

@@ -13,8 +13,7 @@ const spec = schema.parse({
   projectName: 'test', source: { language: 'typescript', path: join(root, 'source') },
   target: { language: 'typescript', outputPath: join(root, 'target') },
   verification: { auditMode: 'every-task' },
-  pipeline: { stateDir: join(root, 'run'), coalesceSmallTasks: false,
-    wideUnit: { minParallelWidth: 2, minEstimatedLines: 1 } },
+  pipeline: { stateDir: join(root, 'run'), coalesceSmallTasks: false },
   agents: { concurrency: 3 },
 });
 const plan = proposal.parse({
@@ -22,12 +21,12 @@ const plan = proposal.parse({
   finalization: { tests: ['tests/example.test.ts'], documentation: ['README.md'] },
   obligations: [{ id: 'behavior', description: 'same public behavior' }],
   units: [
-    { id: 'lib', root: 'lib', contract: 'library', mode: 'wide', wiring: { 'lib/index': 'TEMP' },
+    { id: 'lib', root: 'lib', contract: 'library', wiring: { 'lib/index': 'TEMP' },
       tasks: [
         { id: 'left', description: 'left', sources: ['left'], paths: ['lib/left'], obligations: ['behavior'] },
         { id: 'right', description: 'right', sources: ['right'], paths: ['lib/right'] },
       ] },
-    { id: 'app', root: 'app', contract: 'application', dependsOn: ['lib'], evolves: ['lib'], mode: 'serial', tasks: [
+    { id: 'app', root: 'app', contract: 'application', dependsOn: ['lib'], evolves: ['lib'], tasks: [
       { id: 'first', description: 'first', sources: ['first'], paths: ['app/a'] },
       { id: 'second', description: 'second', sources: ['second'], paths: ['app/b'], dependsOn: ['first'] },
     ] },
@@ -89,7 +88,7 @@ const dispatch: Dispatch = async (a, env, ledger) => {
       return result.parse({ status: 'pass', summary: 'witness', checkedFiles, citations,
         witnessed: a.obligations, confirmed: a.findings.map(f => f.id) });
     }
-    if (fault === 'overlap' && a.role === 'implementer' && a.job === 'leaf' && a.scope[0].startsWith('lib/')) {
+    if (fault === 'overlap' && a.role === 'implementer' && a.job === 'task' && a.scope[0].startsWith('lib/')) {
       leaves.add(a.scope[0]);
       if (leaves.size === 2) overlap.resolve();
       const timeout = AbortSignal.timeout(5000);

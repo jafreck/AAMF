@@ -88,7 +88,7 @@ async function leafBase(s: Services, recipe: Recipe, task: Task, dag: DagPlan, a
   const inputsBrief = brief(recipe);
   const ancestors = inputs.map(key => recipe.unit.tasks.find(candidate => candidate.id === key)!);
   return decide(s, {
-    ...inputsBrief, name, stream, base: prior ?? anchor, job: 'leaf', policy: 'defer-audit',
+    ...inputsBrief, name, stream, base: prior ?? anchor, job: 'task', policy: 'defer-audit',
     dependencies: [...inputsBrief.dependencies, ...inputs.map(leaf), ...(anchor.stream === inputsBrief.stream ? [inputsBrief.stream] : [])],
     wiring: recipe.unit.wiring,
     deltas: prior ? [{ from: inputAnchor(s.writer, recipe.unit, prior), to: anchor }]
@@ -102,7 +102,6 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
   const { unit } = recipe;
   const { db } = s.writer;
   const unitWork = brief(recipe);
-  const wide = unit.mode === 'wide';
   const dag = planDag({ nodes: unit.tasks.map(t => ({ ...t, weight: weight(t) })) });
   const byId = new Map(unit.tasks.map(t => [t.id, t]));
   const seen = new Set<string>();
@@ -113,21 +112,21 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
   }
   const remaining = dag.topologicalOrder.filter(key => !accepted(db, taskName(key)));
   const pending = new Set(remaining);
-  const nodes = remaining.map((key, index) => {
+  const nodes = remaining.map(key => {
     const task = byId.get(key)!;
     const priority = unitWork.priority + recipe.dag.nodes.get(unit.id)!.weight - dag.nodes.get(key)!.criticalPathTail;
-    const dependsOn = wide ? task.dependsOn.filter(dep => pending.has(dep)) : index ? [remaining[index - 1]] : [];
+    const dependsOn = task.dependsOn.filter(dep => pending.has(dep));
     return step<Services>({
       id: taskName(key), dependsOn: dependsOn.map(taskName), priority,
       run: async ctx => {
-        const base = wide ? await leafBase(s, recipe, task, dag, anchor, ctx.signal) : tip(db, unitWork.stream) ?? anchor;
+        const base = await leafBase(s, recipe, task, dag, anchor, ctx.signal);
         const replay = retained(s.writer, unit.id, key);
         return decide(s, {
           ...unitWork, name: taskName(key), priority, base, role: replay ? undefined : 'implementer',
-          job: wide ? 'leaf' : 'serial', policy: !replay && deferReview(s, unit, task, split) ? 'defer-audit' : 'task',
-          stream: wide ? leaf(key) : unitWork.stream, scope: task.paths, deltas: replay ? [replay] : [],
-          dependencies: [...unitWork.dependencies, ...(wide ? task.dependsOn.map(leaf) : []),
-            ...(wide && anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
+          job: 'task', policy: !replay && deferReview(s, unit, task, split) ? 'defer-audit' : 'task',
+          stream: leaf(key), scope: task.paths, deltas: replay ? [replay] : [],
+          dependencies: [...unitWork.dependencies, ...task.dependsOn.map(leaf),
+            ...(anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
           selection: taskSelection(task), wiring: unit.wiring,
           effects: retain,
         }, 1 + s.spec.verification.maxTaskRetries, ctx.signal);
@@ -135,7 +134,6 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
     });
   });
   await runGraph(`tasks:${unit.id}:${hash([recipe.id, anchor.id, remaining])}`, nodes, s, signal, true);
-  if (!wide) return [];
   const sinks = dag.topologicalOrder.filter(key => dag.nodes.get(key)!.downstreamIds.length === 0);
   const preimage = sinks.length === 1 ? accepted(db, `inputs:${sinks[0]}:${anchor.id}`) : undefined;
   if (preimage && preimage.base === anchor.id && contributions(db, preimage.attempt).length) {
@@ -157,7 +155,7 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const shared = saved ? [] : await sharedEntries(s, unit, current());
   await decide(s, {
     ...unitWork, name, job: 'integrate', policy: 'unit', base: current(), scope: [unit.root], deltas,
-    dependencies: [...unitWork.dependencies, ...(!saved && unit.mode === 'wide' ? unit.tasks.map(t => leaf(t.id)) : [])],
+    dependencies: [...unitWork.dependencies, ...(!saved ? unit.tasks.map(t => leaf(t.id)) : [])],
     role: shared.length ? 'implementer' : undefined, authoredPaths: shared.length ? shared : undefined,
     effects: retain,
   }, limit, signal);

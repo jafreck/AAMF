@@ -44,7 +44,7 @@ it('restores, resumes, rewinds and retries from constructed checkpoints', async 
     expect((await resume(world, 'unit:foundations')).name).toBe('publish:foundations')
 
     const beforeRetry = generation(world)
-    const retried = await retry(world, 'task:dates', 'unit:foundations')
+    const retried = await retry(world, 'task:money', 'unit:foundations')
     expect(retried.name).toBe('publish:foundations')
     {
       using db = open(database(world.spec), true)

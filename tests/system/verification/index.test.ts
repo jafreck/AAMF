@@ -91,7 +91,7 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   expect(language(spec, 'es')).toMatchObject({ extensions: ['.js', '.mjs'] });
   await put('lib/package.json', '{"name":"@org/mod"}');
   await put('lib/x.js', 'export const answer = 42');
-  const member = unit.parse({ id: 'u', root: 'lib', packageName: 'declared', contract: 'api', mode: 'serial',
+  const member = unit.parse({ id: 'u', root: 'lib', packageName: 'declared', contract: 'api',
     publicBoundary: true, tasks: [{ id: 't', paths: ['lib/x.js'], sources: ['input'], description: 'port' }] });
   spec.oracle = {
     captureCommand: node("const fs=require('fs'),p=require('path');fs.copyFileSync('input',p.join(process.env.AAMF_ORACLE_DIR,'data'));"),
@@ -112,7 +112,7 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
 it('rechecks public and external boundaries and scoped lint on workspace and cold heads', async () => {
   const { spec, env, put, verify } = await fixture();
   const member = (id: string, root: string) => unit.parse({
-    id, root, mode: 'serial', contract: 'same answer', tasks: [
+    id, root, contract: 'same answer', tasks: [
       { id: `port-${id}`, description: 'port', sources: ['input'], paths: [`${root}/index.js`] },
     ],
   });
@@ -172,7 +172,7 @@ it('binds exact proof to the tree, profile, baseline, stage, unit and complete s
     expect(assess(spec, { ...subject, ...mismatch }, gates)).toBe('blocked');
     expect(await verify('cold', mismatch)).toMatchObject([{ name: 'verification', passed: false }]);
   }
-  const member = unit.parse({ id: 'u', root: '.', contract: 'api', mode: 'serial',
+  const member = unit.parse({ id: 'u', root: '.', contract: 'api',
     tasks: [{ id: 't', paths: ['src/index.js'], sources: ['input'], description: 'port' }] });
   const scoped = { ...subject, scope: 'unit' as const, unit: member, stage: 3 };
   const checks = await verify('unit', scoped);

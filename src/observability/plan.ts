@@ -10,7 +10,7 @@ export function planPage(preview: PlanPreview) {
   const plan = preview.plan;
   const items = (values: readonly string[]) => values.map(value => `<li>${escape(value)}</li>`).join('');
   const units = plan.units.map(unit => `<section><h2>${escape(unit.id)}</h2><p>${escape(unit.contract)}</p>
-    <p>Root: ${escape(unit.root)} · Mode: ${escape(unit.mode)}</p>
+    <p>Root: ${escape(unit.root)}</p>
     <h3>Tasks</h3><ul>${unit.tasks.map(task => `<li><strong>${escape(task.id)}</strong> ${escape(task.description)}
       <p>Paths: ${escape(task.paths.join(', '))}</p></li>`).join('')}</ul></section>`).join('');
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

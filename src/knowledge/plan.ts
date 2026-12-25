@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { planDag } from '@cadre-dev/framework/flow';
 import { proposal, type Plan, type PlanPatch, type Source, type SourceRange, type Task, type Unit } from '../contracts.ts';
-import { isBuildArtifact, isSharedPath, isTestPath, language } from '../languages/index.ts';
+import { isBuildArtifact, isTestPath, language } from '../languages/index.ts';
 import type { Spec } from '../spec.ts';
 
 export interface IndexedSymbol {
@@ -652,7 +652,7 @@ function splitSinks(parts: Task[]): string[] {
   return parts.filter(part => !internal.has(part.id)).map(part => part.id);
 }
 
-function coalesceTasks(tasks: Task[], order: readonly string[], limit: number): Task[] {
+function coalesceTasks(tasks: Task[], limit: number): Task[] {
   const byId = new Map(tasks.map(task => [task.id, task]));
   const dependents = new Map(tasks.map(task => [task.id, new Set<string>()]));
   for (const task of tasks) {
@@ -660,50 +660,42 @@ function coalesceTasks(tasks: Task[], order: readonly string[], limit: number): 
   }
   const canMerge = (a: Task, b: Task) => a.estimatedLines! + b.estimatedLines! <= limit;
   const removed = new Set<string>();
-  for (const id of order) {
-    const task = byId.get(id)!;
-    if (task.dependsOn.length !== 1) continue;
-    const prior = byId.get(task.dependsOn[0]);
-    if (!prior || removed.has(prior.id)) continue;
-    const priorOuts = dependents.get(prior.id)!;
-    if (priorOuts.size !== 1 || !priorOuts.has(id) || !canMerge(prior, task)) continue;
-    mergeTask(prior, task);
-    priorOuts.delete(id);
-    for (const depId of dependents.get(id)!) {
-      const downstream = byId.get(depId)!;
-      downstream.dependsOn = downstream.dependsOn.map(dep => dep === id ? prior.id : dep);
-      priorOuts.add(depId);
+  while (true) {
+    let best: { task: Task; parent: Task } | undefined;
+    for (const task of tasks) {
+      if (removed.has(task.id) || task.dependsOn.length !== 1) continue;
+      const parent = byId.get(task.dependsOn[0]);
+      if (!parent || removed.has(parent.id) || !canMerge(parent, task)) continue;
+      if (!best
+        || task.estimatedLines! < best.task.estimatedLines!
+        || (task.estimatedLines! === best.task.estimatedLines! && task.id < best.task.id)) {
+        best = { task, parent };
+      }
     }
-    removed.add(id);
+    if (!best) break;
+    const { task, parent } = best;
+    mergeTask(parent, task);
+    const parentOuts = dependents.get(parent.id)!;
+    parentOuts.delete(task.id);
+    for (const depId of dependents.get(task.id)!) {
+      const downstream = byId.get(depId)!;
+      downstream.dependsOn = [...new Set(downstream.dependsOn.map(dep => dep === task.id ? parent.id : dep))];
+      parentOuts.add(depId);
+    }
+    dependents.get(task.id)!.clear();
+    removed.add(task.id);
   }
-  const surviving = tasks.filter(task => !removed.has(task.id));
-  const result: Task[] = [];
-  for (const task of surviving) {
-    const isolated = task.dependsOn.length === 0 && dependents.get(task.id)!.size === 0;
-    const prior = isolated
-      ? result.findLast(other => other.dependsOn.length === 0 && dependents.get(other.id)!.size === 0 && canMerge(other, task))
-      : undefined;
-    if (prior) mergeTask(prior, task);
-    else result.push(task);
-  }
-  return result;
+  return tasks.filter(task => !removed.has(task.id));
 }
 
 function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, problems: string[]) {
-  const { maxLinesPerTask: limit, coalesceSmallTasks, wideUnit } = spec.pipeline;
+  const { maxLinesPerTask: limit, coalesceSmallTasks } = spec.pipeline;
   const parts = new Map(unit.tasks.map(task => [task.id, split(plan, task, evidence, limit)]));
   const sinks = new Map(unit.tasks.map(task => [task.id, splitSinks(parts.get(task.id)!)]));
   const expanded = unit.tasks.flatMap(task => parts.get(task.id)!.map(part => ({
     ...part, dependsOn: part.dependsOn.flatMap(id => sinks.get(id) ?? [id]),
   })));
-  const dag = planDag({ nodes: expanded.map(task => ({ ...task, weight: task.estimatedLines })) });
-  const lines = expanded.reduce((sum, task) => sum + task.estimatedLines!, 0);
-  const pack = language(spec, spec.target.language);
-  const eligible = dag.effectiveParallelWidth >= wideUnit.minParallelWidth && lines >= wideUnit.minEstimatedLines;
-  unit.mode = eligible && !expanded.some(t => t.paths.some(p => isSharedPath(pack, unit.root, p))) ? 'wide' : 'serial';
-  unit.tasks = coalesceSmallTasks && unit.mode === 'serial'
-    ? coalesceTasks(expanded, dag.topologicalOrder, limit)
-    : expanded;
+  unit.tasks = coalesceSmallTasks ? coalesceTasks(expanded, limit) : expanded;
   checkScopes(unit, problems);
 }
 

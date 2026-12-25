@@ -79,7 +79,7 @@ const samplePlan: PlanGraph = {
   ],
   units: [
     {
-      id: 'app', root: 'out', dependsOn: ['core'], mode: 'serial', retained: null,
+      id: 'app', root: 'out', dependsOn: ['core'], retained: null,
       integrated: null, published: null,
       symbolOwnership: {
         'src/b.ts': { symbols: ['sym-b-gamma'] },
@@ -90,7 +90,7 @@ const samplePlan: PlanGraph = {
       ],
     },
     {
-      id: 'core', root: 'out', dependsOn: [], mode: 'wide', retained: null,
+      id: 'core', root: 'out', dependsOn: [], retained: null,
       integrated: null, published: null,
       symbolOwnership: {
         'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true },
@@ -271,10 +271,10 @@ test('run.db is v110 without lore payload while exposing plan mapping metadata a
       fileMappings: samplePlan.fileMappings,
       seamBreaks: samplePlan.seamBreaks,
       units: [
-        { id: 'app', root: 'out', contract: 'PRIVATE', dependsOn: ['core'], mode: 'serial', wiring: {},
+        { id: 'app', root: 'out', contract: 'PRIVATE', dependsOn: ['core'], wiring: {},
           symbolOwnership: { 'src/b.ts': { symbols: ['sym-b-gamma'] } },
           tasks: [{ id: 't-entry', description: 'PRIVATE', sources: ['src/entry.ts'], paths: ['out/main.ts'], dependsOn: [], obligations: ['ob1'] }] },
-        { id: 'core', root: 'out', contract: 'PRIVATE', dependsOn: [], mode: 'wide', wiring: {},
+        { id: 'core', root: 'out', contract: 'PRIVATE', dependsOn: [], wiring: {},
           symbolOwnership: { 'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true } },
           tasks: [{ id: 't-b1', description: 'PRIVATE', sources: ['src/b.ts'], paths: ['out/b1.ts'], dependsOn: [], obligations: [],
             ranges: [{ path: 'src/b.ts', start: 1, end: 30 }] }] },

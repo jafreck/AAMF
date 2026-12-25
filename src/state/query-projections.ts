@@ -15,7 +15,7 @@ export type PlanGraph = {
   fileMappings: Record<string, string>;
   seamBreaks: { from: string; to: string; obligation: string; seams: string[] }[];
   units: {
-    id: string; root: string; dependsOn: string[]; mode: 'serial' | 'wide'; retained: number | null;
+    id: string; root: string; dependsOn: string[]; retained: number | null;
     integrated: number | null; published: number | null;
     symbolOwnership: Record<string, SymbolOwnershipEntry>;
     tasks: { id: string; acceptance: number | null; dependsOn: string[]; paths: string[]; sources: string[];
@@ -161,8 +161,8 @@ function graph(facts: LedgerFacts, active?: z.infer<typeof proposal>): PlanGraph
     id: row.id, source: row.source, attempt: row.attempt, acceptance: row.acceptance,
     fileMappings: active.fileMappings ?? {},
     seamBreaks: active.seamBreaks ?? [],
-    units: active.units.map(({ id, root, dependsOn, mode, symbolOwnership, tasks }) => ({
-      id, root, dependsOn, mode, retained: retained.get(id) ?? null,
+    units: active.units.map(({ id, root, dependsOn, symbolOwnership, tasks }) => ({
+      id, root, dependsOn, retained: retained.get(id) ?? null,
       integrated: decisions.get(`integrate:${id}`) ?? null, published: streams.get(`unit:${id}`) ?? null,
       symbolOwnership: symbolOwnership ?? {},
       tasks: tasks.map(({ id, dependsOn, paths, sources, obligations, ranges }) => ({

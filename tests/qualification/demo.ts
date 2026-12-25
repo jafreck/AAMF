@@ -23,17 +23,17 @@ const task = (id: string, source: string, path: string, description: string,
   id, description, sources: [source], paths: suite ? [`${path}.ts`, `${path}.test.ts`] : [`${path}.ts`],
   dependsOn: after, obligations: obligation ? [obligation] : [],
 });
-const unit = (id: string, root: string, mode: 'serial' | 'wide', dependsOn: string[], contract: string,
-  tasks: ReturnType<typeof task>[]) => ({ id, root, mode, dependsOn, contract, tasks });
+const unit = (id: string, root: string, dependsOn: string[], contract: string,
+  tasks: ReturnType<typeof task>[]) => ({ id, root, dependsOn, contract, tasks });
 
 function blueprint(scale: number) {
   const units = [
-    unit('core', 'src/core', 'serial', [], 'Result and error primitives shared by every package', [
+    unit('core', 'src/core', [], 'Result and error primitives shared by every package', [
       task('result', 'lib/core/result.js', 'src/core/result', 'Port the Result and Option helpers', { obligation: 'error-model' }),
       task('errors', 'lib/core/errors.js', 'src/core/errors', 'Port the typed error hierarchy', { after: ['result'] }),
       task('util', 'lib/core/util.js', 'src/core/util', 'Port clamp, chunk and hexdump helpers', { after: ['errors'] }),
     ]),
-    unit('parser', 'src/parser', 'wide', ['core'], 'Tokenize and parse documents into a typed syntax tree', [
+    unit('parser', 'src/parser', ['core'], 'Tokenize and parse documents into a typed syntax tree', [
       task('lexer', 'lib/parser/lexer.js', 'src/parser/lexer', 'Port the streaming lexer'),
       task('tokens', 'lib/parser/tokens.js', 'src/parser/tokens', 'Port the token table and kinds'),
       task('ast', 'lib/parser/ast.js', 'src/parser/ast', 'Port the syntax tree node classes'),
@@ -41,29 +41,29 @@ function blueprint(scale: number) {
       task('parse', 'lib/parser/parse.js', 'src/parser/parse', 'Port the parse entry point that joins lexer, grammar and tree',
         { after: ['lexer', 'ast', 'grammar'], obligation: 'parse-roundtrip' }),
     ]),
-    unit('codec', 'src/codec', 'serial', ['core'], 'Binary framing and text encodings', [
+    unit('codec', 'src/codec', ['core'], 'Binary framing and text encodings', [
       task('varint', 'lib/codec/varint.js', 'src/codec/varint', 'Port LEB128 varint encode and decode'),
       task('framing', 'lib/codec/framing.js', 'src/codec/framing', 'Port length-prefixed frame reader and writer',
         { after: ['varint'], obligation: 'wire-format' }),
       task('base64', 'lib/codec/base64.js', 'src/codec/base64', 'Port the base64 codec', { after: ['framing'] }),
     ]),
-    unit('io', 'src/io', 'serial', ['parser', 'codec'], 'Streaming readers and writers over frames and documents', [
+    unit('io', 'src/io', ['parser', 'codec'], 'Streaming readers and writers over frames and documents', [
       task('reader', 'lib/io/reader.js', 'src/io/reader', 'Port the chunked stream reader', { obligation: 'stream-semantics' }),
       task('writer', 'lib/io/writer.js', 'src/io/writer', 'Port the buffered stream writer', { after: ['reader'] }),
     ]),
-    unit('cli', 'src/cli', 'serial', ['io', 'parser'], 'Command line surface with stable exit codes', [
+    unit('cli', 'src/cli', ['io', 'parser'], 'Command line surface with stable exit codes', [
       task('args', 'lib/cli/args.js', 'src/cli/args', 'Port the argument parser'),
       task('commands', 'lib/cli/commands.js', 'src/cli/commands', 'Port the subcommand table', { obligation: 'cli-exit-codes' }),
       task('main', 'lib/cli/main.js', 'src/cli/main', 'Port the process entry point', { after: ['args', 'commands'] }),
     ]),
-    unit('tests-support', 'tests/support', 'serial', ['core'], 'Fixtures and matchers shared by test suites', [
+    unit('tests-support', 'tests/support', ['core'], 'Fixtures and matchers shared by test suites', [
       task('fixtures', 'lib/test/fixtures.js', 'tests/support/fixtures', 'Port the sample document fixtures', { suite: false }),
       task('matchers', 'lib/test/matchers.js', 'tests/support/matchers', 'Port the custom assertion matchers',
         { after: ['fixtures'], obligation: 'matcher-api', suite: false }),
     ]),
   ];
   for (let i = 2; i <= scale; i++) {
-    units.push(unit(`ext${i}`, `src/ext${i}`, 'wide', ['core'], `Extension adapter family ${i}`,
+    units.push(unit(`ext${i}`, `src/ext${i}`, ['core'], `Extension adapter family ${i}`,
       ['alpha', 'beta', 'gamma'].map(name => task(`${name}${i}`, `lib/ext${i}/${name}.js`, `src/ext${i}/${name}`,
         `Port the ${name} adapter of extension ${i}`))));
   }

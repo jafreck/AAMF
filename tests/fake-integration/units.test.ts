@@ -16,7 +16,7 @@ import { open } from '../../src/state/schema.ts';
 const task = (id: string, path: string, dependsOn: string[] = []) =>
   ({ id, description: `Port ${id}`, paths: [path], sources: [`${id}.ts`], dependsOn });
 const unit = (id: string, dependsOn: string[] = []) => ({
-  id, root: id, mode: 'serial', tasks: [task(`make-${id}`, `${id}/module`)], dependsOn, contract: `${id} API`,
+  id, root: id, tasks: [task(`make-${id}`, `${id}/module`)], dependsOn, contract: `${id} API`,
 });
 
 async function fixture(units: unknown[], budget = 1, concurrency = 2, targetLanguage = 'typescript') {
@@ -116,7 +116,7 @@ it('shares the same architecture and role bytes across sibling units and resumed
     for (const request of prompts.filter(p => p.work.role !== 'planner')) {
       expect(request.prompt.split('Keep public entry points')).toHaveLength(2);
     }
-    const [first, second] = prompts.filter(p => p.work.role === 'implementer' && p.work.job === 'serial');
+    const [first, second] = prompts.filter(p => p.work.role === 'implementer' && p.work.job === 'task');
     expect(first.work.target).not.toBe(second.work.target);
     expect(first.prefix).toBe(second.prefix);
     expect(first.prefix).not.toContain('first API');
@@ -132,7 +132,7 @@ it('scopes retry guidance to the retry session as an explicit assignment instruc
   const initial = f.calls.map(a => materialize(f.spec, a));
   expect(initial.find(p => p.work.role === 'planner')?.prompt).toContain('Design one crate for the library.');
   expect(initial.find(p => p.work.role === 'implementer' && p.work.job === 'scaffold')?.prompt).toContain('Design one crate for the library.');
-  expect(initial.find(p => p.work.role === 'implementer' && p.work.job === 'serial')?.prompt).not.toContain('Design one crate for the library.');
+  expect(initial.find(p => p.work.role === 'implementer' && p.work.job === 'task')?.prompt).not.toContain('Design one crate for the library.');
 
   const before = f.calls.length;
   await f.execute({ retry: 'unit:lib', guidance: ['Prefer atomic file replacement.'] }, 'unit:lib');
@@ -157,7 +157,7 @@ it('carries a rejected implementation question exactly once without treating it 
     expect(a.instructions).not.toContain('unrelated');
   };
   await f.execute('run', 'unit:lib');
-  expect(f.calls.filter(a => a.role === 'implementer' && a.job === 'serial')).toHaveLength(2);
+  expect(f.calls.filter(a => a.role === 'implementer' && a.job === 'task')).toHaveLength(2);
 });
 
 it('shows a task re-auditor the repaired file, not the full local repair grant', async () => {
@@ -177,7 +177,7 @@ it('shows a task re-auditor the repaired file, not the full local repair grant',
 });
 
 it('replays real recorded leaf assignments at width one after reversed parallel acceptance', async () => {
-  const units = [{ ...unit('lib'), mode: 'wide', tasks: [
+  const units = [{ ...unit('lib'), tasks: [
     { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }, task('light', 'lib/light'),
   ] }, unit('sibling'), unit('finish', ['lib', 'sibling'])];
   const parallel = await fixture(units);
@@ -221,7 +221,7 @@ it('replays real recorded leaf assignments at width one after reversed parallel 
 
 it('overlaps independent units, joins a wide diamond with ordered overlapping paths, and stops at its closure', async () => {
   const f = await fixture([
-    { ...unit('a'), mode: 'wide', tasks: [
+    { ...unit('a'), tasks: [
       task('seed', 'a/value'), task('left', 'a/value', ['seed']), task('right', 'a/right', ['seed']),
       task('join', 'a/join', ['right', 'left']),
     ] },
@@ -261,7 +261,7 @@ it('overlaps independent units, joins a wide diamond with ordered overlapping pa
 
 it('prioritizes the weighted leaf at width one and allows deliverable content without byte-inequality rejection', async () => {
   const f = await fixture([{
-    ...unit('lib'), mode: 'wide', wiring: { 'lib/index.ts': 'temporary' },
+    ...unit('lib'), wiring: { 'lib/index.ts': 'temporary' },
     tasks: [task('light', 'lib/light'), { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }],
   }], 1, 1);
   f.intercept.writer = async (a, cwd) => {
@@ -399,7 +399,7 @@ it('orders retained replay by the publication chain after out-of-order unit chec
 });
 
 it('repairs a failing wide join preimage with the composed dependency scope', async () => {
-  const f = await fixture([{ ...unit('a'), mode: 'wide', tasks: [
+  const f = await fixture([{ ...unit('a'), tasks: [
     task('seed', 'a/seed'), task('left', 'a/left', ['seed']), task('right', 'a/right', ['seed']), task('join', 'a/join', ['right', 'left']),
   ] }]);
   f.intercept.verify = async ({ scope, cwd }) => {
@@ -568,9 +568,9 @@ it('handles a Stage 3 replanRequest by invoking planner.replan on the live targe
         planPatch: {
           removeUnits: ['app'],
           units: [
-            { id: 'app-a', root: 'app-a', mode: 'serial', dependsOn: ['lib'], contract: 'app-a API',
+            { id: 'app-a', root: 'app-a', dependsOn: ['lib'], contract: 'app-a API',
               tasks: [{ id: 'make-a', description: 'Port a', paths: ['app-a/a'], sources: ['make-a.ts'], dependsOn: [], obligations: [] }] },
-            { id: 'app-b', root: 'app-b', mode: 'serial', dependsOn: ['lib', 'app-a'], contract: 'app-b API',
+            { id: 'app-b', root: 'app-b', dependsOn: ['lib', 'app-a'], contract: 'app-b API',
               tasks: [{ id: 'make-b', description: 'Port b', paths: ['app-b/b'], sources: ['make-b.ts'], dependsOn: [], obligations: [] }] },
           ],
         },
@@ -619,9 +619,9 @@ it('extracts a new shared dependency mid-migration via replanRequest and enforce
         summary: 'extract shared unit',
         planPatch: {
           units: [
-            { id: 'shared', root: 'shared', mode: 'serial', dependsOn: ['lib'], contract: 'shared API',
+            { id: 'shared', root: 'shared', dependsOn: ['lib'], contract: 'shared API',
               tasks: [{ id: 'make-shared', description: 'Port shared', paths: ['shared/module'], sources: ['make-shared.ts'], dependsOn: [], obligations: [] }] },
-            { id: 'consumer', root: 'consumer', mode: 'serial', dependsOn: ['lib', 'shared'], contract: 'consumer API',
+            { id: 'consumer', root: 'consumer', dependsOn: ['lib', 'shared'], contract: 'consumer API',
               tasks: [{ id: 'make-consumer', description: 'Port consumer', paths: ['consumer/module'], sources: ['make-consumer.ts'], dependsOn: [], obligations: [] }] },
           ],
         },
@@ -709,9 +709,9 @@ it('syncs workspace manifests on replan, allows replanned units to request API c
         planPatch: {
           removeUnits: ['app'],
           units: [
-            { id: 'app-a', root: 'app-a', mode: 'serial', dependsOn: ['lib'], contract: 'app-a API',
+            { id: 'app-a', root: 'app-a', dependsOn: ['lib'], contract: 'app-a API',
               tasks: [{ id: 'make-a', description: 'Port a', paths: ['app-a/a'], sources: ['make-a.ts'], dependsOn: [], obligations: [] }] },
-            { id: 'app-b', root: 'app-b', mode: 'serial', dependsOn: ['lib', 'app-a'], contract: 'app-b API',
+            { id: 'app-b', root: 'app-b', dependsOn: ['lib', 'app-a'], contract: 'app-b API',
               tasks: [{ id: 'make-b', description: 'Port b', paths: ['app-b/b'], sources: ['make-b.ts'], dependsOn: [], obligations: [] }] },
           ],
         },
@@ -764,7 +764,7 @@ it('invalidates completed tasks in a rebuilt unit on replan', async () => {
         status: 'pass', summary: 'revise app contract',
         planPatch: {
           units: [{
-            id: 'app', root: 'app', mode: 'serial', dependsOn: ['lib'], contract: 'app v2 API',
+            id: 'app', root: 'app', dependsOn: ['lib'], contract: 'app v2 API',
             tasks: [
               { id: 'make-a', description: 'Port a v2', paths: ['app/a'], sources: ['make-a.ts'], dependsOn: [], obligations: [] },
               { id: 'make-b', description: 'Port b v2', paths: ['app/b'], sources: ['make-b.ts'], dependsOn: ['make-a'], obligations: [] },
@@ -846,13 +846,13 @@ it('schedules a targeted non-first dependent under high-fan-out canarying withou
   expect(accepted(db, 'publish:d1')).toBeUndefined();
 });
 
-it.each(['serial', 'wide'] as const)('grants unowned shared module entries to integrate for %s Rust units', async mode => {
+it.each(['sequential', 'parallel'] as const)('grants unowned shared module entries to integrate for %s Rust units', async shape => {
   const f = await fixture([{
-    id: 'cfg', root: 'crates/cfg', mode, dependsOn: [],
+    id: 'cfg', root: 'crates/cfg', dependsOn: [],
     contract: 'cfg API',
     tasks: [
       task('enums', 'crates/cfg/src/enums.rs'),
-      task('service', 'crates/cfg/src/service.rs', mode === 'serial' ? ['enums'] : []),
+      task('service', 'crates/cfg/src/service.rs', shape === 'sequential' ? ['enums'] : []),
     ],
   }], 1, 2, 'rust');
   let integrateScope: readonly string[] = [];

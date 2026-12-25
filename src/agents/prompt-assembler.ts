@@ -116,7 +116,7 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   const facts = instructions.success ? instructions.data : undefined;
   const unit = Array.isArray(facts?.contracts) && facts.contracts.length > 0 || Array.isArray(facts?.units) && facts.units.length > 0;
   const scopedUnit = assignment.contextScope ? assignment.contextScope.kind === 'unit'
-    : assignment.job && ['serial', 'leaf', 'integrate'].includes(assignment.job);
+    : assignment.job && ['task', 'integrate'].includes(assignment.job);
   const hasParity = facts?.sourceParity !== undefined;
   const unitFacts: Record<string, unknown> | undefined = unit && scopedUnit ? {
     contracts: facts?.contracts, units: facts?.units,

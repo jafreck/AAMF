@@ -15,7 +15,7 @@ const spec = schema.parse({
   target: { outputPath: 'target', language: 'javascript' },
 });
 const work: Assignment = {
-  role: 'implementer', job: 'serial', stage: 3, workId: 'unit/task', attempt: 1, source: 'source', plan: 'plan',
+  role: 'implementer', job: 'task', stage: 3, workId: 'unit/task', attempt: 1, source: 'source', plan: 'plan',
   target: 'tree', scope: ['lib'], ownedPaths: ['lib'], obligations: [], contract: 'contract',
   architecture: 'architecture', instructions: 'translate', context: '', findings: [],
 };
@@ -25,19 +25,19 @@ it('derives typed jobs, inputs and outputs from the role registry', () => {
   expectTypeOf<ReturnType<typeof agentJob.parse>>().toEqualTypeOf<AgentJobId>();
   expectTypeOf<RegistryCoverage>().toBeNever();
   expectTypeOf<AgentJobFor<'auditor'>>().toEqualTypeOf<'audit' | 'confirmation' | 'discovery' | 'verdict'>();
-  expectTypeOf<AgentJobRole<'serial' | 'audit'>>().toEqualTypeOf<'implementer' | 'auditor'>();
-  expectTypeOf<JobRole<'serial'>>().toEqualTypeOf<'implementer'>();
-  expectTypeOf<JobInput<'serial'>['role']>().toEqualTypeOf<'implementer'>();
-  expectTypeOf<Omit<JobInput<'serial'>, 'role'> & { role: 'auditor' }>().not.toMatchTypeOf<JobInput<'serial'>>();
+  expectTypeOf<AgentJobRole<'task' | 'audit'>>().toEqualTypeOf<'implementer' | 'auditor'>();
+  expectTypeOf<JobRole<'task'>>().toEqualTypeOf<'implementer'>();
+  expectTypeOf<JobInput<'task'>['role']>().toEqualTypeOf<'implementer'>();
+  expectTypeOf<Omit<JobInput<'task'>, 'role'> & { role: 'auditor' }>().not.toMatchTypeOf<JobInput<'task'>>();
   expectTypeOf<JobInput<'proposal'>['plan']>().toEqualTypeOf<null>();
-  expectTypeOf<JobInput<'serial'>['plan']>().toEqualTypeOf<string>();
+  expectTypeOf<JobInput<'task'>['plan']>().toEqualTypeOf<string>();
   expectTypeOf<JobOutput<'confirmation'>>().toMatchTypeOf<{ confirmed: string[]; checkedFiles: string[] }>();
-  expectTypeOf<JobOutput<'serial'>>().toMatchTypeOf<{ status: 'pass' | 'failed'; summary: string }>();
+  expectTypeOf<JobOutput<'task'>>().toMatchTypeOf<{ status: 'pass' | 'failed'; summary: string }>();
   expectTypeOf<JobWorkspace<'audit'>>().toEqualTypeOf<{ readonly kind: 'read-only'; readonly scope: 'target' }>();
   expectTypeOf<JobTools<'integrate'>>().toEqualTypeOf<'edit'>();
   expectTypeOf<JobProfile<'repair'>>().toEqualTypeOf<'scoped'>();
-  expect(ROLE_REGISTRY.implementer.jobs.serial.id).toBe('serial');
-  expect(ROLE_REGISTRY.implementer.jobs.serial.qualifiedId).toBe('implementer.serial');
+  expect(ROLE_REGISTRY.implementer.jobs.task.id).toBe('task');
+  expect(ROLE_REGISTRY.implementer.jobs.task.qualifiedId).toBe('implementer.task');
   expect(registeredJob('confirmation').role).toBe('auditor');
   expect(ROLE_REGISTRY.resolver.jobs.workspace.profile).toBe('wave');
   expect(ROLE_REGISTRY.resolver.jobs.repair.profile).toBe('scoped');
@@ -48,26 +48,26 @@ it('derives typed jobs, inputs and outputs from the role registry', () => {
   expect(ROLE_REGISTRY.implementer.jobs.integrate.output).not.toBe(ROLE_REGISTRY.implementer.output);
   expect(agentJob.safeParse('missing').success).toBe(false);
   expect(ownsAgentJob('auditor', 'audit')).toBe(true);
-  expect(ownsAgentJob('auditor', 'serial')).toBe(false);
+  expect(ownsAgentJob('auditor', 'task')).toBe(false);
   expect(jobContext({ ...work, contextScope: { kind: 'unit', unitId: 'unit' } })).toMatchObject({
-    role: 'implementer', job: 'serial', scope: { kind: 'unit', unitId: 'unit' }, source: 'assigned',
+    role: 'implementer', job: 'task', scope: { kind: 'unit', unitId: 'unit' }, source: 'assigned',
   });
 });
 
 it('rejects mismatched roles and jobs in generic stage inputs at compile time', () => {
-  type Mismatched = Omit<Invocation<'auditor'>, 'brief'> & { brief: { job: 'serial' } };
-  expectTypeOf<{ role: 'auditor'; job: 'serial' }>().not.toMatchTypeOf<StageInput>();
+  type Mismatched = Omit<Invocation<'auditor'>, 'brief'> & { brief: { job: 'task' } };
+  expectTypeOf<{ role: 'auditor'; job: 'task' }>().not.toMatchTypeOf<StageInput>();
   expectTypeOf<Mismatched>().not.toMatchTypeOf<Invocation>();
-  expectTypeOf<{ role: 'auditor'; job: 'serial' }>().not.toMatchTypeOf<Pick<Change<'auditor'>, 'role' | 'job'>>();
-  expectTypeOf<Invocation<'implementer'>['brief']['job']>().toEqualTypeOf<'serial' | 'leaf' | 'scaffold' | 'integrate'>();
+  expectTypeOf<{ role: 'auditor'; job: 'task' }>().not.toMatchTypeOf<Pick<Change<'auditor'>, 'role' | 'job'>>();
+  expectTypeOf<Invocation<'implementer'>['brief']['job']>().toEqualTypeOf<'task' | 'scaffold' | 'integrate'>();
   expectTypeOf<Parameters<typeof agentContext<'auditor'>>[1]>().toEqualTypeOf<AgentJobFor<'auditor'> | undefined>();
-  expectTypeOf<'auditor.serial'>().not.toMatchTypeOf<QualifiedAgentJob>();
-  expectTypeOf<'implementer.serial'>().toMatchTypeOf<QualifiedAgentJob>();
+  expectTypeOf<'auditor.task'>().not.toMatchTypeOf<QualifiedAgentJob>();
+  expectTypeOf<'implementer.task'>().toMatchTypeOf<QualifiedAgentJob>();
 });
 
 it('enforces job role, stage, ownership and capabilities without widening role grants', () => {
   expect(materialize(spec, work)).toMatchObject({
-    job: 'serial', jobId: 'implementer.serial', workspace: { kind: 'owned-paths', scope: 'target' },
+    job: 'task', jobId: 'implementer.task', workspace: { kind: 'owned-paths', scope: 'target' },
     capabilities: ['read', 'write', 'shell'], grants: { read: true, write: true, shell: true, delegate: false },
   });
   expect(() => materialize(spec, { ...work, role: 'auditor' })).toThrow(/belongs to implementer/);
@@ -127,11 +127,11 @@ it('keeps implementer schema retry read-only without changing its durable assign
   const initial = materialize(spec, work);
   const corrected = materialize(spec, work, recovery);
   expect(corrected).toMatchObject({
-    job: 'serial', effectiveJob: 'serial', jobId: 'implementer.serial', readOnly: true,
+    job: 'task', effectiveJob: 'task', jobId: 'implementer.task', readOnly: true,
     workspace: { kind: 'read-only', scope: 'target' }, capabilities: ['read'],
     grants: { read: true, write: false, shell: false, delegate: false },
   });
-  expect(corrected.work.job).toBe('serial');
+  expect(corrected.work.job).toBe('task');
   const narrowed: Assignment = { ...work, capabilities: ['write'] };
   const retry = materialize(spec, narrowed, recovery);
   expect(retry.capabilities).toEqual(['read']);

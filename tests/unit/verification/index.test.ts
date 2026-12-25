@@ -182,7 +182,7 @@ for (const scope of Object.keys(gates) as Verification['scope'][]) describe(scop
         ...env, scope, tree: (await snapshot(cwd, await files(cwd), 'sha1')).tree, profile: verificationProfile(spec),
         baseline: await captureBaseline(spec, env),
         unit: scoped ? unit.parse({
-          id: 'lib', root: '.', contract: 'value', mode: 'serial', publicBoundary: true,
+          id: 'lib', root: '.', contract: 'value', publicBoundary: true,
           tasks: [{ id: 'answer', paths: ['value.js'], sources: ['expected'], description: 'Export answer' }],
         }) : undefined,
       };
@@ -214,8 +214,8 @@ it('requires per-unit build gates at scaffold scope when unitBuild and units are
   expect(requiredGates(spec, {
     scope: 'scaffold',
     units: [
-      { id: 'core', root: 'crates/core', contract: 'core', mode: 'serial', dependsOn: [], wiring: {}, tasks: [{ id: 't1', description: 'd', sources: ['a.ts'], paths: ['crates/core/src/lib.rs'], dependsOn: [], obligations: [] }] },
-      { id: 'app', root: 'crates/app', contract: 'app', mode: 'serial', dependsOn: ['core'], wiring: {}, tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
+      { id: 'core', root: 'crates/core', contract: 'core', dependsOn: [], wiring: {}, tasks: [{ id: 't1', description: 'd', sources: ['a.ts'], paths: ['crates/core/src/lib.rs'], dependsOn: [], obligations: [] }] },
+      { id: 'app', root: 'crates/app', contract: 'app', dependsOn: ['core'], wiring: {}, tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
     ],
   })).toEqual(['manifest-policy', 'scaffold-build', 'scaffold-unit-build:core', 'scaffold-unit-build:app']);
 });

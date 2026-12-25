@@ -40,7 +40,7 @@ switch (assignment.role) {
   case 'planner':
     answer.plan = { architecture: 'ESM', obligations: [{id:'even', description:'doubles'}],
       finalization: { tests:['example.test.js'], documentation:['README.md'] },
-      units: [{ id:'math', root:'.', mode:'serial', contract:'exact arithmetic',
+      units: [{ id:'math', root:'.', contract:'exact arithmetic',
         tasks: [{id:'double', description:'port double', paths:['src/index.js','double.test.js'],
           sources:['original.ts'], obligations:['even']}] }] };
     break;

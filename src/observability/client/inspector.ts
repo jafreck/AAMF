@@ -296,7 +296,7 @@ export class Inspector {
     if (unit) {
       const unitSources = [...new Set(unit.tasks.flatMap(task => task.sources))].sort();
       const breaks = c.run.plan?.seamBreaks.filter(item => item.from === unit.id || item.to === unit.id) ?? [];
-      parts.push(h('section', {}, h('h3', {}, 'Unit'), h('p', { class: 'muted' }, `${unit.mode} · ${unit.root}`),
+      parts.push(h('section', {}, h('h3', {}, 'Unit'), h('p', { class: 'muted' }, unit.root),
         unit.dependsOn.length ? h('div', { class: 'links' }, 'Needs ', ...unit.dependsOn.map(d => this.link(`unit:${d}`, 'group', d, c.groups.get(`unit:${d}`)?.state))) : h('p', { class: 'muted' }, 'No prerequisite units')));
       if (unitSources.length && this.loreModel) {
         parts.push(h('section', {}, h('h3', {}, 'Source files'),

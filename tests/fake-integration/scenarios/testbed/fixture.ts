@@ -90,7 +90,6 @@ export function plan(): Plan {
     root: `src/${unit.directory}`,
     contract: unit.contract,
     dependsOn: [...unit.dependencies],
-    mode: 'serial',
     wiring: {},
     tasks: unit.tasks.map(spec => {
       const target = paths(unit.directory, spec.id)

@@ -50,7 +50,7 @@ function answer(work: Assignment, port: Port) {
       obligations: [{ id: 'signed', description: 'Double signed numbers' }],
       finalization: { tests: Object.keys(port.tests), documentation: ['README.md'] },
       units: [{
-        id: 'math', root: '.', contract: 'Export twice', mode: 'serial',
+        id: 'math', root: '.', contract: 'Export twice',
         tasks: [{ id: 'multiply', description: 'Port twice', sources: ['twice.ts'],
           paths: Object.keys(port.task), obligations: ['signed'] }],
       }],

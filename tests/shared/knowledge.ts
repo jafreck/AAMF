@@ -21,7 +21,7 @@ export function plan() {
     finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
     obligations: [{ id: 'compute', description: 'computes a result' }],
     units: [{
-      id: 'pkg', root: 'pkg', contract: 'library API', mode: 'serial',
+      id: 'pkg', root: 'pkg', contract: 'library API',
       tasks: [
         { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/a'], description: 'library' },
         { id: 'b', sources: ['b.ts'], paths: ['pkg/b.go'], description: 'API', obligations: ['compute'] },
