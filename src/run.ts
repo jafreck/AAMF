@@ -9,7 +9,7 @@ import { createDispatch } from './agents/index.ts';
 import { checked } from './agents/protocol.ts';
 import { agentContext } from './agents/role-context.ts';
 import type { CheckedDispatch, Dispatch, Revision, Verify } from './contracts.ts';
-import { cleanupOrphans, indexSource, probeSource, releaseSource, sourceManifest } from './knowledge/index.ts';
+import { cleanupOrphans, indexSource, probeSource, releaseSource, reuseSource, sourceManifest } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
 import { execute, type Stop } from './migration/stages.ts';
 import { checkPaths } from './preflight.ts';
@@ -17,7 +17,7 @@ import { bindVerificationEnvironment, immutable, type Spec } from './spec.ts';
 import { installInvalidation, pendingInvalidation, prepareInvalidation, previewInvalidation,
   rejectInvalidation } from './state/accept.ts';
 import { objects, revision, tip } from './state/identity.ts';
-import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
+import { boundSource, exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
   runIdentity, settleExport, sourceBinding } from './state/operator.ts';
 import { queryRun, runAvailability } from './state/read-model.ts';
 import { ReportGenerator } from './reporting/index.ts';
@@ -170,7 +170,11 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
       await git.checkAll(pins);
       await git.sweep(pins.map(p => p.commit));
       signal.throwIfAborted();
-      const source = await (adapters.index ?? indexSource)(spec, signal);
+      const existing = adapters.index ? undefined : boundSource(db);
+      const reused = existing?.manifest
+        ? await reuseSource(spec, { fingerprint: existing.fingerprint, manifest: existing.manifest }, signal)
+        : null;
+      const source = reused ?? await (adapters.index ?? indexSource)(spec, signal);
       try {
         const row = sourceBinding(db, source.fingerprint);
         if (row && row.manifest !== (sourceManifest(source) ?? null)) throw new Error('Invalid source manifest binding');

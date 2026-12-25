@@ -339,6 +339,291 @@ export async function cleanupOrphans(stateDir: string) {
   }
 }
 
+const manifestSchema = z.object({
+  selected: z.object({
+    walker: z.object({
+      rootDir: z.string(),
+      branch: z.string().optional(),
+      includeGlobs: z.array(z.string()),
+      excludeGlobs: z.array(z.string()),
+      extensions: z.array(z.string()),
+    }),
+    files: z.array(z.string()),
+    languages: z.array(z.string()),
+    indexers: z.array(z.string()),
+    packs: z.array(z.string()),
+    projectExclude: z.array(z.string()),
+    indexerArgs: z.record(z.string(), z.array(z.string())),
+    explicitIndexing: z.boolean(),
+  }),
+  inputs: z.record(z.string(), z.string()),
+  lines: z.record(z.string(), z.int().nonnegative()),
+  executable: z.array(z.string()),
+  entryPoints: z.array(z.string()),
+  assets: z.array(z.object({
+    path: z.string(),
+    kind: z.string().optional(),
+    role: z.string().optional(),
+    targetPath: z.string().optional(),
+  })),
+  buildProfiles: z.array(z.object({
+    name: z.string(),
+    platform: z.string().optional(),
+    defines: z.array(z.string()).optional(),
+  })),
+  profiles: z.array(z.string()),
+  index: z.unknown(),
+  project: z.record(z.string(), z.string()),
+  structure: z.string(),
+});
+
+function specManifestFields(spec: Spec) {
+  const profiles = applicableProfiles(spec);
+  const { entryPoints, assets, buildProfiles } = spec.source;
+  return {
+    entryPoints,
+    assets: assets.map(({ path, kind, role, targetPath }) => ({ path, kind, role, targetPath })),
+    buildProfiles: buildProfiles.map(({ name, platform, defines }) => ({ name, platform, defines })),
+    profiles: profiles.map(profile => profile.name),
+  };
+}
+
+function createLoreSession(
+  dbPath: string,
+  walker: WalkerConfig,
+  rootDir: string,
+  languages: string[],
+  files: string[],
+  indexer: ReturnType<typeof indexerConfiguration>,
+) {
+  return createLore({
+    dbPath,
+    workspace: { ...walker, rootDir, scipScope: { languages } },
+    execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
+    indexing: {
+      lsp: false, embeddings: false, history: false,
+      scip: {
+        enabled: true, indexDir: null, indexers: indexer.overrides,
+        ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
+      },
+      validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
+    },
+  });
+}
+
+function readIndexEvidence(
+  db: ReturnType<typeof openReadOnly>,
+  rootDir: string,
+  files: string[],
+  digests: Map<string, string>,
+  maxLinesPerModule: number,
+) {
+  const declarations: Evidence['declarations'] = new Map();
+  const edges: Evidence['edges'] = [];
+  const structure = createHash('sha256');
+  for (const file of files) {
+    const row = getFileByPath(db, join(rootDir, file));
+    if (!row || row.last_hash !== digests.get(file)) throw new Error(`Lore snapshot mismatch: ${file}`);
+    const { symbols, calls, types } = references(db, rootDir, row);
+    if (!symbols.length) throw new Error(`Missing SCIP declarations: ${file}`);
+    declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => ({
+      id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine: s.start_line }),
+      name: s.name, kind: s.kind, signature: s.signature, startLine: s.start_line, endLine: s.end_line,
+    })));
+    structure.update(JSON.stringify([file, symbols.map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]), calls, types]));
+    for (const edge of [...calls, ...types]) {
+      if (edge.to !== file) edges.push({ from: file, ...edge });
+    }
+  }
+  const summary = buildCodebaseSummary(db, { maxLinesPerModule });
+  if (summary.totalFiles !== files.length) throw new Error('Lore source selection changed during indexing');
+  return {
+    declarations,
+    edges,
+    structure: structure.digest('hex'),
+    modules: summary.modules.map(module => ({ ...module, files: module.files.map(file => local(rootDir, file)) })),
+    cycles: summary.cyclicGroups,
+  };
+}
+
+function buildOverview(
+  spec: Spec,
+  lines: Map<string, number>,
+  evidence: Pick<ReturnType<typeof readIndexEvidence>, 'declarations' | 'edges' | 'modules' | 'cycles'>,
+) {
+  const lineCounts = Object.fromEntries(lines);
+  const { entryPoints, assets } = spec.source;
+  const profiles = applicableProfiles(spec);
+  const graph = {
+    files: lineCounts,
+    entryPoints,
+    declarations: Object.fromEntries(evidence.declarations),
+    modules: evidence.modules,
+    cycles: evidence.cycles,
+    ...dependencyOverview(evidence.edges),
+  };
+  sourceOverviewSchema.parse(graph);
+  return { lineCounts, overview: JSON.stringify({ ...graph, assets, profiles }) };
+}
+
+function createSourceSnapshot(params: {
+  root: string;
+  files: string[];
+  manifest: string;
+  fingerprint: string;
+  overview: string;
+  lines: Map<string, number>;
+  declarations: Evidence['declarations'];
+  edges: Evidence['edges'];
+  digests: Map<string, string>;
+  executable: string[];
+  dbPath: string;
+  release: () => Promise<void>;
+  isActive: () => boolean;
+  signal: AbortSignal;
+}): Source {
+  const { root, files, manifest, fingerprint, overview, lines, declarations, edges, digests, executable, dbPath,
+    release, isActive, signal } = params;
+  const snapshot: Source = {
+    root, files: Object.freeze(files), fingerprint, overview,
+    async context(requested, ranges) {
+      if (!isActive()) throw new Error('Source snapshot released');
+      return assignedSnippets(requested, ranges, lines, async file => {
+        signal.throwIfAborted();
+        return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
+      });
+    },
+  };
+  snapshots.set(snapshot, {
+    lines, declarations, edges, release, digests, manifest, executable: new Set(executable),
+    retrieval: {
+      command: process.execPath,
+      args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', nullDevice()],
+      readable: [dbPath, loreModules],
+    },
+  });
+  return Object.freeze(snapshot);
+}
+
+function isRecoverableLoreError(error: unknown) {
+  return error instanceof Error
+    && !(error instanceof TypeError)
+    && !(error instanceof RangeError)
+    && !(error instanceof ReferenceError);
+}
+
+function tryLoadBoundEvidence(
+  dbPath: string,
+  files: string[],
+  digests: Map<string, string>,
+  maxLinesPerModule: number,
+  expectedStructure: string,
+) {
+  try {
+    const db = openReadOnly(dbPath);
+    try {
+      if (db.pragma('quick_check(1)', { simple: true }) !== 'ok') return null;
+      const recordedRoot = readRecordedIndexRoot(db);
+      if (!recordedRoot) return null;
+      const evidence = readIndexEvidence(db, recordedRoot, files, digests, maxLinesPerModule);
+      if (evidence.structure !== expectedStructure) return null;
+      return evidence;
+    } finally {
+      db.close();
+    }
+  } catch (error) {
+    if (!isRecoverableLoreError(error)) throw error;
+    return null;
+  }
+}
+
+export async function reuseSource(
+  spec: Spec,
+  binding: { fingerprint: string; manifest: string },
+  signal: AbortSignal,
+): Promise<Source | null> {
+  signal.throwIfAborted();
+  const state = resolve(spec.pipeline.stateDir);
+  const dbPath = join(state, 'lore.db');
+  if (!existsSync(dbPath)) return null;
+  if (digest(binding.manifest) !== binding.fingerprint) throw new Error('Invalid source manifest');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(binding.manifest);
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+  const parsed = manifestSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const saved = parsed.data;
+  if (canonical(specManifestFields(spec)) !== canonical({
+    entryPoints: saved.entryPoints,
+    assets: saved.assets,
+    buildProfiles: saved.buildProfiles,
+    profiles: saved.profiles,
+  })) {
+    throw new Error('Source identity changed');
+  }
+  const selected = await selection(spec, true);
+  const { walker, files, languages } = selected;
+  if (canonical({ ...selected, walker: { ...walker, rootDir: '.' } }) !== canonical(saved.selected)) {
+    throw new Error('Source identity changed');
+  }
+  const inputs = await projectInputs(walker.rootDir, files, languages, signal, undefined,
+    selected.projectExclude, { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing });
+  if (canonical(inputs) !== canonical(saved.project)) {
+    throw new Error('Source identity changed');
+  }
+  const indexer = indexerConfiguration(spec);
+  const lore = createLoreSession(dbPath, walker, walker.rootDir, languages, files, indexer);
+  const config = await withIndexerEnvironment(indexer.environment, signal, async () => {
+    try {
+      return await lore.index.resolveConfiguration();
+    } finally {
+      await lore.close();
+    }
+  });
+  if (config.scip?.indexDir) return null;
+  if (canonical(config) !== canonical(saved.index)) {
+    throw new Error('Source identity changed');
+  }
+  signal.throwIfAborted();
+  const evidence = tryLoadBoundEvidence(
+    dbPath, files, new Map(Object.entries(saved.inputs)), spec.pipeline.maxLinesPerTask, saved.structure,
+  );
+  if (!evidence) return null;
+  const run = join(state, `source-${randomUUID()}`);
+  const root = join(run, 'snapshot');
+  const dirs = new Set([root]);
+  let active = true;
+  async function release() {
+    active = false;
+    await makeWritableRecursive(run);
+    await rm(run, { recursive: true, force: true });
+  }
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  try {
+    const { lines, digests, executable } = await capture(spec, selected, root, dirs, signal);
+    if (canonical(Object.fromEntries(digests)) !== canonical(saved.inputs)
+      || canonical(Object.fromEntries(lines)) !== canonical(saved.lines)
+      || canonical(executable) !== canonical(saved.executable)) {
+      throw new Error('Source identity changed');
+    }
+    const { overview } = buildOverview(spec, lines, evidence);
+    for (const dir of dirs) await chmod(dir, 0o500);
+    signal.throwIfAborted();
+    return createSourceSnapshot({
+      root, files, manifest: binding.manifest, fingerprint: binding.fingerprint, overview,
+      lines, declarations: evidence.declarations, edges: evidence.edges, digests, executable, dbPath,
+      release, isActive: () => active, signal,
+    });
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
 export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Source> {
   signal.throwIfAborted();
   const state = resolve(spec.pipeline.stateDir);
@@ -368,19 +653,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     const inputs = await projectInputs(walker.rootDir, files, languages, signal,
       { root: rootDir, snapshot: root }, selected.projectExclude,
       { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing });
-    const lore = createLore({
-      dbPath: staging,
-      workspace: { ...walker, rootDir, scipScope: { languages } },
-      execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
-      indexing: {
-        lsp: false, embeddings: false, history: false,
-        scip: {
-          enabled: true, indexDir: null, indexers: indexer.overrides,
-          ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
-        },
-        validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
-      },
-    });
+    const lore = createLoreSession(staging, walker, rootDir, languages, files, indexer);
     const config = await withIndexerEnvironment(indexer.environment, signal, async () => {
       try {
         const resolved = await lore.index.resolveConfiguration();
@@ -399,71 +672,26 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     }
     const db = openReadOnly(staging);
     database = db;
-    const declarations: Evidence['declarations'] = new Map();
-    const edges: Evidence['edges'] = [];
-    const structure = createHash('sha256');
-    for (const file of files) {
-      const row = getFileByPath(db, join(rootDir, file));
-      if (!row || row.last_hash !== digests.get(file)) throw new Error(`Lore snapshot mismatch: ${file}`);
-      const { symbols, calls, types } = references(db, rootDir, row);
-      if (!symbols.length) throw new Error(`Missing SCIP declarations: ${file}`);
-      declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => ({
-        id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine: s.start_line }),
-        name: s.name, kind: s.kind, signature: s.signature, startLine: s.start_line, endLine: s.end_line,
-      })));
-      structure.update(JSON.stringify([file, symbols.map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]), calls, types]));
-      for (const edge of [...calls, ...types]) {
-        if (edge.to !== file) edges.push({ from: file, ...edge });
-      }
-    }
-    const summary = buildCodebaseSummary(db, { maxLinesPerModule: spec.pipeline.maxLinesPerTask });
-    if (summary.totalFiles !== files.length) throw new Error('Lore source selection changed during indexing');
-    const profiles = applicableProfiles(spec);
-    const { entryPoints, assets, buildProfiles } = spec.source;
+    const evidence = readIndexEvidence(db, rootDir, files, digests, spec.pipeline.maxLinesPerTask);
     const manifest = canonical({
-      // The run binding pins the absolute checkout; replay identifies the same project in a fresh root.
       selected: { ...selected, walker: { ...walker, rootDir: '.' } },
-      inputs: Object.fromEntries(digests), lines: Object.fromEntries(lines), executable, entryPoints,
-      assets: assets.map(({ path, kind, role, targetPath }) => ({ path, kind, role, targetPath })),
-      buildProfiles: buildProfiles.map(({ name, platform, defines }) => ({ name, platform, defines })),
-      profiles: profiles.map(profile => profile.name),
-      index: config, project: inputs, structure: structure.digest('hex'),
+      inputs: Object.fromEntries(digests), lines: Object.fromEntries(lines), executable,
+      ...specManifestFields(spec),
+      index: config, project: inputs, structure: evidence.structure,
     });
-    const lineCounts = Object.fromEntries(lines);
-    const graph = {
-      files: lineCounts,
-      entryPoints,
-      declarations: Object.fromEntries(declarations),
-      modules: summary.modules.map(module => ({ ...module, files: module.files.map(file => local(rootDir, file)) })),
-      cycles: summary.cyclicGroups,
-      ...dependencyOverview(edges),
-    };
-    sourceOverviewSchema.parse(graph);
-    const overview = JSON.stringify({ ...graph, assets, profiles });
+    const { lineCounts, overview } = buildOverview(spec, lines, evidence);
     database.close();
     database = undefined;
-    await promoteLoreDatabase(staging, dbPath, { entryPoints, maxLinesPerModule: spec.pipeline.maxLinesPerTask, lines: lineCounts });
+    await promoteLoreDatabase(staging, dbPath, {
+      entryPoints: spec.source.entryPoints, maxLinesPerModule: spec.pipeline.maxLinesPerTask, lines: lineCounts,
+    });
     for (const dir of dirs) await chmod(dir, 0o500);
     signal.throwIfAborted();
-    const snapshot: Source = {
-      root, files: Object.freeze(files), fingerprint: digest(manifest), overview,
-      async context(requested, ranges) {
-        if (!active) throw new Error('Source snapshot released');
-        return assignedSnippets(requested, ranges, lines, async file => {
-          signal.throwIfAborted();
-          return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
-        });
-      },
-    };
-    snapshots.set(snapshot, {
-      lines, declarations, edges, release, digests, manifest, executable: new Set(executable),
-      retrieval: {
-        command: process.execPath,
-        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', nullDevice()],
-        readable: [dbPath, loreModules],
-      },
+    return createSourceSnapshot({
+      root, files, manifest, fingerprint: digest(manifest), overview,
+      lines, declarations: evidence.declarations, edges: evidence.edges, digests, executable, dbPath,
+      release, isActive: () => active, signal,
     });
-    return Object.freeze(snapshot);
   } catch (error) {
     await release();
     throw error;

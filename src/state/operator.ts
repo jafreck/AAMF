@@ -30,12 +30,17 @@ export function backupSource(db: Statements) {
   return row;
 }
 
-export function sourceBinding(db: Statements, fingerprint: string) {
+export function boundSource(db: Statements) {
   if (!accepted(db, 'init')) {
     if (db.prepare('SELECT 1 FROM sources').get()) throw new Error('Missing source initialization');
     return;
   }
-  const row = backupSource(db);
+  return backupSource(db);
+}
+
+export function sourceBinding(db: Statements, fingerprint: string) {
+  const row = boundSource(db);
+  if (!row) return;
   if (row.fingerprint !== fingerprint) throw new Error('Source identity changed');
   if (accepted(db, 'plan')) proposed(db);
   if (accepted(db, 'skeleton')) frozen(db);
