@@ -970,3 +970,20 @@ it('repairs path-disjoint Stage 3 single-task findings in one resolver while uni
   expect(unitResolvers.map(resolver => resolver.scope).sort((a, b) => a[0].localeCompare(b[0])))
     .toEqual([['core/a'], ['core/b']]);
 });
+
+it('skips task audit under every-task when verification is manifest-only and audits at integrate', async () => {
+  const f = await fixture([unit('lib')]);
+  f.spec.verification.auditMode = 'every-task';
+  const auditedScopes: string[] = [];
+  f.intercept.verify = async ({ scope }) => [
+    { name: scope === 'task' ? 'manifest-policy' : scope, passed: true, diagnostics: '', durationMs: 1 },
+  ];
+  await f.execute('run', 'unit:lib');
+  for (const call of f.calls) {
+    if (call.role === 'auditor') auditedScopes.push(`${call.job}:${call.scope.join(',')}`);
+  }
+  using db = f.read();
+  expect(db.prepare("SELECT policy FROM work WHERE name='task:make-lib'").get()?.policy).toBe('task');
+  expect(db.prepare("SELECT count(*) n FROM verifications WHERE kind='audit' AND attempt IN (SELECT a.id FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='task:make-lib')").get()?.n).toBe(0);
+  expect(auditedScopes).toEqual(['audit:lib/module']);
+});
