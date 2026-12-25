@@ -83,7 +83,9 @@ export type InvocationDetailRow = z.infer<typeof detailInvocation>;
 const detailAttempt = z.object({ id: number, feedback: nullable(text) });
 const detailAssignment = z.object({ id: number, attempt: number, role: text, input: text, result: nullable(text) });
 const detailInvocation = z.object({ id: text, assignment: number, attempt: number, model: text, started: number,
-  ended: nullable(number), error: nullable(text), metadata: nullable(text), usage: nullable(text) });
+  ended: nullable(number), error: nullable(text), metadata: nullable(text), usage: nullable(text),
+  rawResponseBytes: nullable(number), exitCode: nullable(number), failureKind: nullable(text),
+  retryAfterMs: nullable(number), reasoningTokens: nullable(number), premiumRequests: nullable(number) });
 const detailGate = z.object({ attempt: number, verification: number, name: text, passed: flag, exitCode: nullable(number),
   diagnostics: text, waiver: nullable(text), findings: nullable(text), binding: nullable(text) });
 const detailFinding = z.object({ id: number, attempt: number, code: text, severity: nullable(text), category: nullable(text),

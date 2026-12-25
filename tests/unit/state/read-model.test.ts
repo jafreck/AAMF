@@ -306,3 +306,24 @@ it('exposes session errors, limit reasons, retry options and repair diagnostics 
   expect(detail.gates[0]).toMatchObject({ name: 'test', waiver: null, binding: null });
   expect(detail.findings[0]).toMatchObject({ code: 'gap', evidence: null, test: null });
 });
+
+it('projects invocation diagnostics on invocation and attempt detail queries', () => {
+  const { db, writer, candidate } = fixture();
+  const job = candidate('inv-diag');
+  const answer = assignment(writer, job.input, 'auditor', { commit: 'c', tree: 't' });
+  const plain = answer.accounting.start('p1', 'model-a', 'q1');
+  answer.accounting.finish(plain, { input: 10, output: 5, coverage: 'complete' });
+  const failing = answer.accounting.start('p2', 'model-b', 'q2');
+  answer.accounting.finish(failing, { coverage: 'unknown' }, 'Agent transport failure', {
+    rawResponseBytes: 42, exitCode: 2, failureKind: 'transport', retryAfterMs: 1000, reasoningTokens: 7, premiumRequests: 1,
+  });
+  const queries = queryRun(db);
+  const expected = {
+    rawResponseBytes: 42, exitCode: 2, failureKind: 'transport', retryAfterMs: 1000, reasoningTokens: 7, premiumRequests: 1,
+  };
+  expect(queries.dashboard.invocation(plain)?.diagnostics).toBeNull();
+  expect(queries.dashboard.invocation(failing)?.diagnostics).toEqual(expected);
+  const calls = queries.dashboard.inspector([job.input.attempt])[0].assignments[0].invocations;
+  expect(calls.find(c => c.id === plain)?.diagnostics).toBeNull();
+  expect(calls.find(c => c.id === failing)?.diagnostics).toEqual(expected);
+});

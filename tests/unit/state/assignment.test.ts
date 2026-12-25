@@ -143,10 +143,10 @@ it('persists immutable invocation diagnostics, gate attribution and source overv
   const answer = assignment(writer, job.input, 'auditor', init);
   const id = answer.accounting.start('prefix', 'model', 'prompt');
   answer.accounting.finish(id, { input: 5, output: 3 }, 'Invalid agent response JSON', {
-    rawResponseBytes: 7, exitCode: 0, reasoningTokens: 4, premiumRequests: 1, logRef: `.aamf-agent-logs/${id}.log`,
+    rawResponseBytes: 7, exitCode: 0, reasoningTokens: 4, premiumRequests: 1,
   });
-  expect(db.prepare('SELECT rawResponseBytes,exitCode,reasoningTokens,premiumRequests,logRef FROM invocation_diagnostics WHERE invocation=?').get(id))
-    .toEqual({ rawResponseBytes: 7, exitCode: 0, reasoningTokens: 4, premiumRequests: 1, logRef: `.aamf-agent-logs/${id}.log` });
+  expect(db.prepare('SELECT rawResponseBytes,exitCode,reasoningTokens,premiumRequests FROM invocation_diagnostics WHERE invocation=?').get(id))
+    .toEqual({ rawResponseBytes: 7, exitCode: 0, reasoningTokens: 4, premiumRequests: 1 });
   expect(() => db.prepare('UPDATE invocation_diagnostics SET rawResponseBytes=99 WHERE invocation=?').run(id))
     .toThrow(/Immutable invocation_diagnostics/);
 

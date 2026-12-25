@@ -30,8 +30,7 @@ CREATE TABLE invocations(id TEXT PRIMARY KEY, assignment INTEGER NOT NULL REFERE
   ended INTEGER, model TEXT NOT NULL, prefix TEXT NOT NULL, prompt TEXT NOT NULL, input INTEGER, output INTEGER,
   cacheRead INTEGER, cacheWrite INTEGER, cost REAL, error TEXT, metadata TEXT, usage TEXT) STRICT;
 CREATE TABLE invocation_diagnostics(invocation TEXT PRIMARY KEY REFERENCES invocations, rawResponseBytes INTEGER,
-  exitCode INTEGER, failureKind TEXT, retryAfterMs INTEGER, reasoningTokens INTEGER, premiumRequests INTEGER,
-  logRef TEXT) STRICT;
+  exitCode INTEGER, failureKind TEXT, retryAfterMs INTEGER, reasoningTokens INTEGER, premiumRequests INTEGER) STRICT;
 CREATE TABLE candidates(attempt INTEGER PRIMARY KEY REFERENCES attempts, oid TEXT NOT NULL REFERENCES objects,
   wired TEXT NOT NULL REFERENCES objects, prior INTEGER REFERENCES candidates) STRICT;
 CREATE TABLE verifications(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES candidates, kind TEXT NOT NULL,
