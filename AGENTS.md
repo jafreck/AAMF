@@ -17,7 +17,7 @@
   - Assert state through `readFacts`, `readAttemptDetails`, `readDiagnostics`, or `tests/shared/ledger-probes.ts`; reserve raw `db.prepare()` for `tests/unit/state/`, `tests/system/state/`, and `tests/shared/`.
   - Assert prompts structurally (parsed assignment JSON, segment hashes, size budgets, ID exclusion), never English prose, delimiter slicing, or `JSON.stringify(...).match(...)`. Test real-agent prompt effectiveness in `tests/live-agent/`.
   - Assert typed error classes/codes where available instead of full prose error messages.
-  - Copy canonical patterns instead of inventing new harnesses: `tests/fake-integration/recorded-migration.test.ts`, `tests/fake-integration/harness/index.ts`, `tests/fake-integration/units-fixture.ts`, `tests/shared/lore.ts`, `tests/shared/observability-seed.ts`, and `tests/shared/live-policy.ts`.
+  - Copy canonical patterns instead of inventing new harnesses: `tests/fake-integration/recorded-migration.test.ts`, `tests/fake-integration/harness/index.ts`, `tests/fake-integration/units-fixture.ts`, `tests/shared/lore.ts`, and `tests/shared/live-policy.ts`.
   - Write lint and architecture rules using TypeScript AST, compiler, or linter checks rather than regexes hunting for anti-patterns in source text.
 - Do not add sleeps, network calls, browser launches, or focused or disabled tests.
 - Run `npm run lint` and targeted tests. `npm run lint:changes` defaults to comparing against HEAD; set `AAMF_LINT_BASE` to the branch base to check committed changes.
