@@ -203,15 +203,9 @@ export function assertRepairs(db: DatabaseSync, attempt: number, verification: n
   }
 }
 
-export function limitReason(db: DatabaseSync, name: string, generation: number, session: string | undefined,
+export function limitReason(db: DatabaseSync, name: string, generation: number, session: string,
   limit: number, maxAudits: number | undefined, initial?: readonly Issue[]) {
-  const rows = db.prepare(`SELECT t.id,EXISTS(SELECT 1 FROM verifications v WHERE v.attempt=t.id AND v.kind='audit') audited,
-    count(f.id) FILTER(WHERE coalesce(f.severity,'major') IN ('critical','major')) blockers,
-    count(f.id) FILTER(WHERE f.severity='critical') critical
-    FROM attempts t JOIN work w ON w.id=t.work LEFT JOIN findings f ON f.attempt=t.id AND NOT EXISTS(
-      SELECT 1 FROM repair_seeds s,json_each(s.definition) j WHERE s.attempt=t.id AND json_extract(j.value,'$.id')=f.code)
-    WHERE w.name=? AND w.generation=? AND t.outcome IN ('failed','no-edit') AND (? IS NULL OR t.session=?)
-    GROUP BY t.id ORDER BY t.id`).all(name, generation, session ?? null, session ?? null);
+  const rows = db.prepare(sql.LIMIT_REASON).all(name, generation, session);
   if (rows.length >= limit) return 'round limit';
   if (maxAudits && rows.filter(r => r.audited).length >= maxAudits) return 'audit limit';
   if (!initial) return;

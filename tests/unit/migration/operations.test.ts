@@ -10,9 +10,10 @@ import { result, type Assignment, type Attribution, type CheckedDispatch, type D
 import { launchStageAgent } from '../../../src/migration/invocation.ts';
 import { decide, packages } from '../../../src/migration/operations.ts';
 import { assertRepairs } from '../../../src/migration/repair-state.ts';
-import { required } from '../../../src/state/identity.ts';
+import { accept } from '../../../src/state/accept.ts';
+import { proposed, required } from '../../../src/state/identity.ts';
 import { claim } from '../../../src/state/schema.ts';
-import { begin, fail } from '../../../src/state/work.ts';
+import { begin, fail, recordCandidate } from '../../../src/state/work.ts';
 
 it('keeps resolver and confirmation assignments stable despite unrelated ledger activity', async () => {
   const run = async (unrelated: boolean) => {
@@ -334,15 +335,24 @@ it('records requested scope separately, authorizes only the next assignment with
   expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY assignment').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
 });
 
-it('keeps semantic no-edit costs across sessions and never dispatches beyond the limit', async () => {
+it('resets semantic no-edit retry budgets per session while keeping prior costs', async () => {
   const { s, change, db, signal } = await fixture();
   change.stage = 3;
   change.policy = 'task';
   change.convergence = false;
-  const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'no change', outputFiles: [] });
+  let calls = 0;
+  const noEdit: Dispatch = async () => {
+    calls++;
+    return result.parse({ status: 'pass', summary: 'no change', outputFiles: [] });
+  };
   await expect(decide({ ...s, dispatch: checked(noEdit) }, change, 1, signal)).rejects.toThrow(/No edit/);
-  await expect(decide({ ...s, writer: claim(db, s.spec) }, change, 1, signal)).rejects.toThrow(/round limit/);
-  expect(db.prepare('SELECT disposition FROM repair_dispositions').all()).toEqual([{ disposition: 'no-edit' }]);
+  expect(calls).toBe(1);
+  await expect(decide({ ...s, writer: claim(db, s.spec), dispatch: checked(noEdit) }, change, 1, signal)).rejects.toThrow(/No edit/);
+  expect(calls).toBe(2);
+  expect(db.prepare('SELECT disposition FROM repair_dispositions').all()).toEqual([
+    { disposition: 'no-edit' },
+    { disposition: 'no-edit' },
+  ]);
   expect(required(db)).toEqual(change.base);
 });
 
@@ -486,4 +496,88 @@ it('routes raw compiler diagnostics without a findings envelope inside unit scop
   await decide({ ...s, verify, dispatch: checked(edit) }, task, 2, signal);
   expect(seen).toHaveLength(1);
   expect(seen[0]).toContain('error[E0308]: mismatched types');
+});
+
+it.each([
+  { name: 'skeleton', stage: 2, stream: 'head', policy: 'scaffold' as const, scope: ['.'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'scaffold' as const } },
+  { name: 'task:a', stage: 3, stream: 'private:unit:a', policy: 'task' as const, scope: ['a'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'serial' as const } },
+  { name: 'integrate:a', stage: 3, stream: 'private:unit:a', policy: 'unit' as const, scope: ['a'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'integrate' as const } },
+  { name: 'publish:api', stage: 3, stream: 'head', policy: 'unit' as const, scope: ['a'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'integrate' as const } },
+  { name: 'final:e2e-tester', stage: 5, stream: 'private:final', policy: 'parity' as const, scope: ['.'], authoredPaths: ['app.test.js'], agent: { role: 'finalizer' as const, job: 'test' as const } },
+  { name: 'final:doc-writer', stage: 5, stream: 'private:final', policy: 'parity' as const, scope: ['.'], authoredPaths: ['README.md'], agent: { role: 'finalizer' as const, job: 'docs' as const } },
+])('resets decision retry budget per session while staying bounded for $name', async target => {
+  const { s, change, db, signal, plan } = target.name === 'skeleton' ? await fixture() : await planned();
+  const verify: Verify = async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
+  let dependencies = change.dependencies;
+  let deltas: typeof change.deltas;
+  if (target.name === 'skeleton') {
+    const planJob = begin(s.writer, { ...change, stage: 1, name: 'plan', policy: 'plan', scope: [] });
+    await launchStageAgent({ ...s, dispatch: checked(async () => result.parse({ status: 'pass', summary: '', plan })) }, {
+      job: planJob, brief: { ...change, job: 'proposal' }, role: 'planner', target: change.base, cwd: s.source.root, signal, scope: [],
+    });
+    recordCandidate(s.writer, planJob, change.base, change.base);
+    change.base = accept(s.writer, planJob, {
+      disposition: 'administrative', boundary: 'plan', proposal: plan, requirements: [], guidance: [],
+    });
+    change.plan = proposed(db).id;
+  } else if (target.name === 'publish:api') {
+    const tip = await decide({ ...s, verify }, {
+      ...change, stage: 3, name: 'integrate:api', stream: 'private:unit:api', policy: 'unit',
+      role: 'implementer', job: 'integrate', scope: ['a'], unit: plan.units[0],
+      findings: undefined, convergence: false, selection: { obligations: [] }, effects: { disposition: 'retain' },
+    }, 1, signal);
+    dependencies = ['private:unit:api'];
+    deltas = [{ from: change.base, to: tip }];
+  }
+  const limit = 2;
+  let calls = 0;
+  let succeedAt = Infinity;
+  const attempts: number[] = [];
+  const custom: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    attempts.push(a.attempt);
+    if (calls++ < succeedAt) return result.parse({ status: 'failed', summary: `fail-${calls}` });
+    const file = target.authoredPaths[0];
+    await writeFile(join(env.cwd, file), 'ok');
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: [file] });
+  };
+  const decision = {
+    ...change,
+    ...target.agent,
+    stage: target.stage,
+    name: target.name,
+    stream: target.stream,
+    policy: target.policy,
+    scope: target.scope,
+    dependencies,
+    deltas,
+    authoredPaths: target.authoredPaths,
+    unit: target.policy === 'unit' ? plan.units[0] : undefined,
+    findings: undefined,
+    convergence: false,
+    selection: { obligations: [] },
+    effects: target.name === 'skeleton'
+      ? { disposition: 'publish' as const, boundary: 'skeleton', plan }
+      : target.name === 'publish:api'
+        ? { disposition: 'publish' as const, boundary: 'cut:api', units: ['api'] }
+        : { disposition: 'retain' as const },
+  };
+  await expect(decide({ ...s, verify, dispatch: checked(custom) }, decision, limit, signal))
+    .rejects.toThrow(/exhausted \(round limit\)/);
+  expect(calls).toBe(2);
+  expect(attempts).toEqual([1, 2]);
+
+  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, decision, limit, signal))
+    .rejects.toThrow(/exhausted \(round limit\)/);
+  expect(calls).toBe(4);
+  expect(attempts).toEqual([1, 2, 3, 4]);
+
+  succeedAt = 4;
+  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, decision, limit, signal))
+    .resolves.toBeDefined();
+  expect(calls).toBe(5);
+  expect(attempts).toEqual([1, 2, 3, 4, 5]);
+  const rows = db.prepare(`SELECT a.outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name=? ORDER BY a.id`)
+    .all(target.name) as { outcome: string }[];
+  expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
 });

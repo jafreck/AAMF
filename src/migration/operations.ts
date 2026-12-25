@@ -617,7 +617,7 @@ export async function decide(s: Services, change: Change, limit: number, signal:
   const { db, generation, session } = s.writer;
   const done = () => accepted(db, change.name);
   const exhausted = () => change.stop?.() ? 'policy stop' : repairs.limitReason(db, change.name, generation,
-    change.convergence ? session : undefined, limit, change.stage === 3 ? s.spec.verification.maxAuditRounds : undefined,
+    session, limit, change.stage === 3 ? s.spec.verification.maxAuditRounds : undefined,
     change.convergence && (change.policy === 'parity' || change.policy === 'verified') ? change.findings ?? [] : undefined);
   const needed = () => !done() && !exhausted();
   if (needed()) {
