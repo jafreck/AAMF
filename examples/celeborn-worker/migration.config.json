@@ -270,6 +270,6 @@
   },
   "pipeline": {
     "stateDir": "./state",
-    "maxLinesPerTask": 3000
+    "maxLinesPerTask": 5000
   }
 }
