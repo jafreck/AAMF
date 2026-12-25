@@ -120,9 +120,11 @@ const workspace = { kind: 'workspace', scope: 'target' } as const;
 export const ROLE_REGISTRY = {
   planner: defineRole('planner', `Design a target architecture and return the complete proposed plan. Include fileMappings
 for whole-file ports and unit.symbolOwnership (disjoint top-level SCIP symbols + a single includeRemainder owner)
-when splitting a source file across multiple units. Use retiredSources ({ path, reason }) only for language- or
-runtime-specific source files intentionally not migrated instead of creating dead compatibility shims; never retire
-entry points. Use ranges only when slicing inside a single oversized symbol
+when splitting a source file across multiple units. Use retiredSources ({ path, reason } for whole files, or
+{ path, symbolId, reason } for specific top-level SCIP symbols) only for language- or runtime-specific code
+intentionally not migrated instead of creating dead compatibility shims; never retire whole entry point files,
+combine symbolId retirements with symbolOwnership.ranges or a whole-file retirement of the same path, or retire
+every symbol in a file instead of retiring the whole file. Use ranges only when slicing inside a single oversized symbol
 that exceeds maxLinesPerTask. Use unique IDs (unit and task IDs share one global namespace), strictly disjoint unit roots
 (do not create a "."-rooted unit alongside subdirectory units), acyclic unit dependencies and intra-unit task
 dependencies. Keep every task path inside its unit root; every task must map at least one source file. Root
@@ -142,7 +144,7 @@ configured requirement in the design.`, {
   }, source, design, {
     proposal: defineJob('planner', 'proposal', 'read', [1], source, design),
     replan: defineJob('planner', 'replan', 'read', [3], target, replan, {
-      instruction: 'Inspect the live target checkout and return a minimal planPatch updating only affected units, dependencies, obligations, retiredSources, or seamBreaks without altering unrelated done units.',
+      instruction: 'Inspect the live target checkout and return a minimal planPatch updating only affected units, dependencies, obligations, retiredSources, removeRetiredSources, or seamBreaks without altering unrelated done units.',
     }),
   }),
   implementer: defineRole('implementer', `Port the assigned source behavior and tests into the specified paths, including failures and edge cases.

@@ -80,6 +80,7 @@ export const unit = z.strictObject({
 });
 export const retiredSource = z.strictObject({
   path,
+  symbolId: z.string().trim().min(1).optional(),
   reason: z.string().trim().min(1),
 });
 export type RetiredSource = z.infer<typeof retiredSource>;
@@ -102,6 +103,10 @@ export const replanRequest = z.strictObject({ reason: z.string().trim().min(1) }
 export const planPatch = z.strictObject({
   units: z.array(unit).min(1),
   removeUnits: z.array(id).optional(),
+  removeRetiredSources: z.array(z.strictObject({
+    path,
+    symbolId: z.string().trim().min(1).optional(),
+  })).optional(),
   obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).optional(),
   fileMappings: z.record(path, path).optional(),
   retiredSources: z.array(retiredSource).optional(),

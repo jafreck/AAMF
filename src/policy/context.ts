@@ -1,6 +1,6 @@
 import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief, type ContextScope, type Gate, type Issue, type ParityChange, type Plan, type Revision,
   type Role, type RoleInputs, type Selection, type SelectionDetails, type Task, type TreeEvidence, type Unit } from '../contracts.ts';
-import { retiredSourceObligationId } from '../knowledge/plan.ts';
+import { compareText, retiredSourceObligationId } from '../knowledge/plan.ts';
 import { language } from '../languages/index.ts';
 import { canonical, type Spec } from '../spec.ts';
 import { finalizationFacts } from './finalization.ts';
@@ -102,14 +102,19 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
     for (const obligation of plan.obligations) obligations.add(obligation.id);
   }
   const mappings = Object.fromEntries(sources.map(file => [file, plan.fileMappings?.[file]]));
+  const sourceSet = new Set(sources);
   const sortRetired = (items: NonNullable<Plan['retiredSources']>) =>
-    [...items].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    [...items].sort((a, b) => compareText(a.path, b.path) || compareText(a.symbolId ?? '', b.symbolId ?? ''));
   const retiredSources = !plan.retiredSources?.length ? []
     : selection.details?.replan
       ? sortRetired(plan.retiredSources)
-      : selection.details?.shard === 'workspace'
-        ? sortRetired(plan.retiredSources.filter(item => obligations.has(retiredSourceObligationId(item.path))))
-        : [];
+      : sortRetired(plan.retiredSources.filter(item => {
+        const id = retiredSourceObligationId(item.path, item.symbolId);
+        if (obligations.has(id)) return true;
+        return item.symbolId !== undefined
+          && (!selection.details?.shard || selection.details.shard.startsWith('unit:'))
+          && sourceSet.has(item.path);
+      }));
   return {
     sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),
     instructions: canonical({
@@ -122,7 +127,7 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
 
 function proposalBrief({ proposal }: Brief) {
   const instructions = proposal ? [
-      'Assign every source file to exactly one unit, or explicitly list language- or runtime-specific files in retiredSources as {path, reason} (never entry points or dead compatibility shims); retired files receive review obligations audited during parity certification. Choose unit boundaries around the target architecture, not source structure.',
+      'Assign every source file to exactly one unit, or explicitly list language- or runtime-specific files ({path, reason}) or top-level SCIP symbols ({path, symbolId, reason}) in retiredSources (never retire whole entry point files, emit dead compatibility shims, combine symbolId retirements with symbolOwnership.ranges or a whole-file retirement of the same path, or retire all symbols in a file instead of retiring the whole file); retired entries receive review obligations audited during parity certification. Choose unit boundaries around the target architecture, not source structure.',
       'A unit may own multiple source files. seams lists each indexed cross-file call or type seam as {id, from, to, kind, name, lines}; from and to are source files.',
       'For seamBreaks use consuming unit id (from), provider id (to), an obligation assigned to the consumer that describes the target-native replacement, and the replaced seam ids in seams.',
       'Every seam not named by a seamBreak becomes a consumer-to-provider unit dependency; the validator adds missing dependsOn edges, so declare only dependencies not implied by seams. Seam breaks may coexist with a dependency for other seams between the same units.',

@@ -231,6 +231,14 @@ it('preserves nested parity instructions in the attempt segment without moving s
   expect(JSON.parse(withRetired.suffix).taskContext).toEqual({ contracts: [{ id: 'math' }] });
   expect(withRetired.segments.task).toEqual(sibling.segments.task);
   expect(withRetired.locators).toContain('source:source:jvm/Platform.java');
+
+  const retiredSym = { path: 'jvm/Mixed.java', symbolId: 'abc123def456', reason: 'JVM-only method' };
+  const withRetiredSym = assemblePrompt(request({
+    role: 'auditor', job: 'verdict', stage: 5, contextScope: { kind: 'unit', unitId: 'math' },
+    instructions: canonical({ shard: 'unit:math', sourceParity: {}, retiredSources: [retiredSym], contracts: [{ id: 'math' }] }),
+    obligations: [], scope: ['src/index.js'],
+  }));
+  expect(withRetiredSym.locators).toContain('source:source:jvm/Mixed.java#abc123def456');
 });
 
 it('keeps recovery context in the attempt without changing the stable role prefix', () => {
