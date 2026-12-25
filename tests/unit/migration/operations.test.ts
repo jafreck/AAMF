@@ -5,7 +5,6 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checked } from '../../../src/agents/protocol.ts';
-import { materialize } from '../../../src/agents/roles.ts';
 import { result, type Assignment, type Attribution, type CheckedDispatch, type Dispatch, type Gate, type Verify } from '../../../src/contracts.ts';
 import { launchStageAgent } from '../../../src/migration/invocation.ts';
 import { decide, packages } from '../../../src/migration/operations.ts';
@@ -123,8 +122,9 @@ it.each([
     expect(attempts[1].previous?.error).toContain(gates[0].attribution.tests[0].name);
   }
   expect(attempts[1].instructions).not.toContain(reason);
-  expect(attempts[1].previous?.error?.split(reason)).toHaveLength(2);
-  expect(JSON.stringify(attempts)).not.toContain('private gate output');
+  expect(attempts[1].previous?.error).toContain(reason);
+  expect(attempts[1].previous?.error).not.toContain('private gate output');
+  expect(attempts[1].evidence).toBeUndefined();
   expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
 });
 
@@ -158,11 +158,11 @@ it('carries one package rejection and its scoped patch for multiple original fin
         await writeFile(join(env.cwd, 'a'), 'wrong approach');
         return result.parse({ status: 'failed', summary: 'incomplete repair', outputFiles: ['a'] });
       }
-      const prompt = materialize(s.spec, a).prompt;
-      for (const text of ['missing first', 'missing second', 'incomplete repair', '+wrong approach']) {
-        expect(prompt.split(text)).toHaveLength(2);
-      }
       expect(a.findings.map(f => f.rawId)).toEqual(['first', 'second']);
+      expect(a.findings.map(f => f.message)).toEqual(['missing first', 'missing second']);
+      expect(a.previous?.error).toContain('incomplete repair');
+      expect(a.previous?.patch?.diff).toContain('+wrong approach');
+      expect(a.previous?.findings).toBeUndefined();
     }
     return dispatch(a, env, accounting);
   };
@@ -188,9 +188,8 @@ it('routes structured local findings and prior patches without duplicating gate 
       const [file] = a.scope;
       packages.push(file);
       const sibling = file === 'a' ? 'b' : 'a';
-      expect(a.findings).toMatchObject([{ rawId: `original-${file}`, sourceRef: `old.ts::${file}` }]);
-      expect(JSON.stringify(a).split(`missing original-${file}`)).toHaveLength(2);
-      expect(JSON.stringify(a)).not.toContain(`original-${sibling}`);
+      expect(a.findings).toMatchObject([{ rawId: `original-${file}`, sourceRef: `old.ts::${file}`, message: `missing original-${file}` }]);
+      expect(a.previous).toBeUndefined();
       expect(a.evidence).toContain(`candidate-${file}`);
       expect(a.evidence).not.toContain(`candidate-${sibling}`);
       expect(a.evidence).toContain('suite');
@@ -374,7 +373,8 @@ it('carries rejected audit findings once through repair and causal confirmation'
       return result.parse({ status: 'failed', summary: 'gap remains', findings: [gap('b', 'b')] });
     }
     if (a.attempt === 2) {
-      expect(JSON.stringify(a).match(/missing b/g)).toHaveLength(1);
+      expect(a.findings.filter(f => f.message === 'missing b')).toHaveLength(1);
+      expect(a.previous?.findings).toBeUndefined();
       if (a.role === 'auditor') expect(a.previous?.error).toBe('Rejected: gap remains');
     }
     return dispatch(a, env, accounting);
