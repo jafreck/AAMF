@@ -130,3 +130,69 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   expect(rows[0].feedback).toContain('Unknown seam break units: missing-unit:u1');
   expect(rows[0].feedback).toContain('Duplicate seam obligation: value');
 });
+
+it('grants a fresh plan attempt budget and applies updated planner routing on resume without rewind', async () => {
+  const dir = resolve(`plan-resume-${randomUUID()}`);
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const spec = schema.parse({
+    projectName: 'plan-resume', source: { path: `${dir}/source`, language: 'js' },
+    target: { language: 'js', outputPath: `${dir}/target` },
+    pipeline: { stateDir: `${dir}/state` },
+    verification: { maxUnitRetries: 1 },
+    agents: { runtime: 'claude-code', schemaRetries: 0, byRole: { planner: { model: 'model-a' } } },
+  });
+  spec.pipeline.confinement.enabled = false;
+  const snapshot = { ...source, root: spec.source.path, files: ['api.js'] };
+  vi.spyOn(knowledge, 'validatePlan').mockImplementation((config, input, inputPlan) => validate(config, input, inputPlan, {
+    lines: new Map([['api.js', 1]]), declarations: new Map(), edges: [],
+  }));
+  const reply = (sourcePath: string) => result.parse({
+    status: 'pass', summary: 'port', plan: {
+      architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+      obligations: [{ id: 'value', description: 'same result' }],
+      units: [{ id: 'math', mode: 'serial', root: '.', contract: 'math', tasks: [{
+        id: 'compute', paths: ['src/index.js'], sources: [sourcePath],
+        description: 'compute', obligations: ['value'],
+      }] }],
+    },
+  });
+  let calls = 0;
+  let succeedAt = Infinity;
+  const models: string[] = [];
+  const commands = scriptCommands(async request => {
+    const args = request.args ?? [];
+    models.push(args[args.indexOf('--model') + 1] ?? '');
+    const output = reply(calls++ >= succeedAt ? 'api.js' : 'wrong.js');
+    return { stdout: JSON.stringify({ result: JSON.stringify(output), usage: { input_tokens: 1, output_tokens: 1 } }) };
+  });
+  const signal = new AbortController().signal;
+  try {
+    await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
+    await expect(migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot }))
+      .rejects.toThrow(/No valid plan:.*wrong\.js/);
+    expect(calls).toBe(2);
+    expect(models).toEqual(['model-a', 'model-a']);
+
+    const updated = structuredClone(spec);
+    updated.agents.byRole.planner = { model: 'model-b' };
+    await expect(migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot }))
+      .rejects.toThrow(/No valid plan:.*wrong\.js/);
+    expect(calls).toBe(4);
+    expect(models).toEqual(['model-a', 'model-a', 'model-b', 'model-b']);
+
+    succeedAt = 4;
+    const head = await migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot });
+    expect(head.name).toBe('plan');
+    expect(calls).toBe(5);
+    expect(models).toEqual(['model-a', 'model-a', 'model-b', 'model-b', 'model-b']);
+  } finally {
+    commands.mockRestore();
+  }
+  using db = open(database(spec), true);
+  expect(accepted(db, 'plan')).toBeDefined();
+  const recorded = db.prepare(`SELECT model FROM invocations ORDER BY started,rowid`).all() as { model: string }[];
+  expect(recorded.map(row => row.model)).toEqual(['model-a', 'model-a', 'model-b', 'model-b', 'model-b']);
+  const count = db.prepare(`SELECT count(*) AS n FROM attempts a JOIN work w ON w.id=a.work
+    WHERE w.name='plan'`).get() as { n: number };
+  expect(count.n).toBe(5);
+});
