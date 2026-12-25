@@ -7,18 +7,21 @@ import { assertExportRevision, exportPageBytes, exportPageRecords, exportPages, 
 it('binds jobs to roles, stages and effective capabilities', () => {
   expect(registeredJob('confirmation').role).toBe('auditor');
   expect(registeredJob('discovery').stages).toEqual([5]);
+  expect(registeredJob('task').tools).toBe('edit');
   expect(registeredJob('integrate').tools).toBe('edit');
   expect(() => validateJobDispatch('integrate', 'auditor', 3, ['lib'], ['lib'], ['read']))
     .toThrow(/implementer/);
+  expect(() => validateJobDispatch('task', 'implementer', 3, ['lib'], ['lib'], ['shell']))
+    .toThrow(/Unauthorized/);
   expect(() => validateJobDispatch('integrate', 'implementer', 3, ['lib'], ['lib'], ['shell']))
     .toThrow(/Unauthorized/);
-  expect(() => validateJobDispatch('task', 'implementer', 4, ['lib'], ['lib'], ['shell'])).toThrow(/stage 4/);
+  expect(() => validateJobDispatch('task', 'implementer', 4, ['lib'], ['lib'], ['write'])).toThrow(/stage 4/);
   expect(() => validateJobDispatch('docs', 'finalizer', 5, ['README.md'], ['README.md'], ['shell']))
     .toThrow(/Unauthorized/);
 });
 
 it('rejects paths outside the declared grant without rejecting contained paths', () => {
-  expect(() => validateJobDispatch('task', 'implementer', 3, ['lib/a.ts', 'lib/nested/b.ts'], ['lib'], ['read', 'write', 'shell']))
+  expect(() => validateJobDispatch('task', 'implementer', 3, ['lib/a.ts', 'lib/nested/b.ts'], ['lib'], ['read', 'write']))
     .not.toThrow();
   expect(() => validateJobDispatch('task', 'implementer', 3, ['library/a.ts'], ['lib'], ['write'])).toThrow(/ownership/);
   expect(() => validateJobDispatch('task', 'implementer', 3, ['lib/../private.ts'], ['lib'], ['write'])).toThrow(/noncanonical/);

@@ -121,7 +121,7 @@ it('passes the exact immutable prefix and assignment through Cadre Claude, with 
     const args: string[] = JSON.parse((await dispatch(assignment, env, accounting)).summary);
     expect(args).toContain(model);
     expect(args).toContain('low');
-    expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,Write,Edit,Bash');
+    expect(args[args.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,Write,Edit');
     const prefix = args[args.indexOf('--append-system-prompt') + 1];
     const suffix = args[args.indexOf('-p') + 1];
     const { architecture, ...variable } = assignment;
