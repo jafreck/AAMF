@@ -1,4 +1,5 @@
-import { dirname } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import type { SandboxExecRequest } from '@cadre-dev/framework/runtime';
 import { expect, it } from 'vitest';
 import { scriptCommands } from '../../shared/sandbox.ts';
@@ -42,8 +43,6 @@ it('offers configured network channels only to oracle commands', async () => {
 });
 
 it('exposes configured oracle assets to verification commands', async () => {
-  const { mkdir } = await import('node:fs/promises');
-  const { join } = await import('node:path');
   const { spec, env } = await fixture();
   const assets = join(env.cwd, '..', 'oracle-assets');
   await mkdir(assets, { recursive: true });
