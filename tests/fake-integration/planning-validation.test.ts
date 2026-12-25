@@ -3,19 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it, onTestFinished, vi } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
-import { proposal, result, type Plan } from '../../src/contracts.ts';
+import { proposal, result, type Plan, type Source } from '../../src/contracts.ts';
 import { createFakeDispatch } from './harness/index.ts';
 import { scriptCommands } from '../shared/sandbox.ts';
-import * as knowledge from '../../src/knowledge/index.ts';
 import { source } from '../shared/knowledge.ts';
 import { symbolId, validate } from '../../src/knowledge/plan.ts';
 import { database, migrate } from '../../src/run.ts';
 import { accepted } from '../../src/state/identity.ts';
 import { readAttemptDetails, readFacts } from '../../src/state/read-facts.ts';
 import { open } from '../../src/state/schema.ts';
-import { schema } from '../../src/spec.ts';
+import { schema, type Spec } from '../../src/spec.ts';
 
 it('starts a new plan attempt with the rejected proposal after semantic validation failure', async () => {
   const dir = join(tmpdir(), `aamf-plan-validation-${randomUUID()}`);
@@ -28,9 +27,9 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
   spec.agents.runtime = 'claude-code';
   spec.pipeline.confinement.enabled = false;
   const snapshot = { ...source, root: spec.source.path, files: ['api.js'] };
-  vi.spyOn(knowledge, 'validatePlan').mockImplementation((spec, input, plan) => validate(spec, input, plan, {
+  const validatePlan = (spec: Spec, input: Source, plan: Plan) => validate(spec, input, plan, {
     lines: new Map([['api.js', 1]]), declarations: new Map(), edges: [],
-  }));
+  });
   const plan = (sourcePath: string) => result.parse({
     status: 'pass', summary: 'port', plan: {
       architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
@@ -51,8 +50,8 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
     },
   });
   const signal = new AbortController().signal;
-  await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
-  await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch });
+  await migrate(spec, 'run', 'init', signal, { index: async () => snapshot, validatePlan });
+  await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch, validatePlan });
 
   expect(calls).toBe(2);
   expect(prompts[1]).toContain('wrong.js');
@@ -90,7 +89,7 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
       { kind: 'type', from: files[index], to: files[index + 1], name: `Value${index}`, line: 2 },
     ]).flat(),
   };
-  vi.spyOn(knowledge, 'validatePlan').mockImplementation((spec, _source, plan) => validate(spec, _source, plan, evidence));
+  const validatePlan = (spec: Spec, _source: Source, plan: Plan) => validate(spec, _source, plan, evidence);
   const base: Plan = proposal.parse({
     architecture: 'linear', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
     obligations: [{ id: 'value', description: 'same result' }],
@@ -116,8 +115,8 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
     },
   });
   const signal = new AbortController().signal;
-  await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
-  await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch });
+  await migrate(spec, 'run', 'init', signal, { index: async () => snapshot, validatePlan });
+  await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch, validatePlan });
   expect(calls).toBe(2);
   expect(prompts[1]).toContain('aaaaaaaaaaaa');
   using db = open(database(spec), true);
@@ -145,9 +144,9 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
   });
   spec.pipeline.confinement.enabled = false;
   const snapshot = { ...source, root: spec.source.path, files: ['api.js'] };
-  vi.spyOn(knowledge, 'validatePlan').mockImplementation((config, input, inputPlan) => validate(config, input, inputPlan, {
+  const validatePlan = (config: Spec, input: Source, inputPlan: Plan) => validate(config, input, inputPlan, {
     lines: new Map([['api.js', 1]]), declarations: new Map(), edges: [],
-  }));
+  });
   const reply = (sourcePath: string) => result.parse({
     status: 'pass', summary: 'port', plan: {
       architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
@@ -169,21 +168,21 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
   });
   const signal = new AbortController().signal;
   try {
-    await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
-    await expect(migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot }))
+    await migrate(spec, 'run', 'init', signal, { index: async () => snapshot, validatePlan });
+    await expect(migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, validatePlan }))
       .rejects.toThrow(/No valid plan:.*wrong\.js/);
     expect(calls).toBe(2);
     expect(models).toEqual(['model-a', 'model-a']);
 
     const updated = structuredClone(spec);
     updated.agents.byRole.planner = { model: 'model-b' };
-    await expect(migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot }))
+    await expect(migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot, validatePlan }))
       .rejects.toThrow(/No valid plan:.*wrong\.js/);
     expect(calls).toBe(4);
     expect(models).toEqual(['model-a', 'model-a', 'model-b', 'model-b']);
 
     succeedAt = 4;
-    const head = await migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot });
+    const head = await migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot, validatePlan });
     expect(head.name).toBe('plan');
     expect(calls).toBe(5);
     expect(models).toEqual(['model-a', 'model-a', 'model-b', 'model-b', 'model-b']);
