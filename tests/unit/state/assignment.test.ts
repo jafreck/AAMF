@@ -136,3 +136,25 @@ it('binds Stage 3 assignments to the latest revised plan revision', () => {
   expect(after.plan).not.toBe(before.plan);
   expect(after.workId).not.toBe(before.workId);
 });
+
+it('persists immutable invocation diagnostics, gate attribution and source overview', () => {
+  const { db, writer, candidate, init } = fixture();
+  const job = candidate('diag-schema');
+  const answer = assignment(writer, job.input, 'auditor', init);
+  const id = answer.accounting.start('prefix', 'model', 'prompt');
+  answer.accounting.finish(id, { input: 5, output: 3 }, 'Invalid agent response JSON', {
+    rawResponseBytes: 7, exitCode: 0, reasoningTokens: 4, premiumRequests: 1, logRef: `.aamf-agent-logs/${id}.log`,
+  });
+  expect(db.prepare('SELECT rawResponseBytes,exitCode,reasoningTokens,premiumRequests,logRef FROM invocation_diagnostics WHERE invocation=?').get(id))
+    .toEqual({ rawResponseBytes: 7, exitCode: 0, reasoningTokens: 4, premiumRequests: 1, logRef: `.aamf-agent-logs/${id}.log` });
+  expect(() => db.prepare('UPDATE invocation_diagnostics SET rawResponseBytes=99 WHERE invocation=?').run(id))
+    .toThrow(/Immutable invocation_diagnostics/);
+
+  const execution = verifyStart(writer, job.input, 'task', init, init);
+  const attribution = { kind: 'attributed' as const, tests: [{ path: 'a.test.ts', name: 'works' }] };
+  verifyEnd(writer, execution, [{
+    name: 'task-test', passed: false, diagnostics: 'fail', durationMs: 12, attribution,
+  }]);
+  expect(JSON.parse(String(db.prepare('SELECT attribution FROM gates WHERE verification=? AND name=?').get(execution, 'task-test')?.attribution)))
+    .toEqual(attribution);
+});

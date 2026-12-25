@@ -1,7 +1,7 @@
 import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
 import { issue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
-  type CheckedDispatch, type DispatchEnvironment, type DispatchMetadata } from '../contracts.ts';
+  type CheckedDispatch, type DispatchEnvironment, type DispatchMetadata, type InvocationDiagnostics } from '../contracts.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
 import { PromptAssembler } from './prompt-assembler.ts';
@@ -70,11 +70,15 @@ function invocationReceipts({ agents, pipeline }: Spec, work: Assignment, accoun
         segments, selected, omitted, locators,
       });
     },
-    finish(usage: Receipt, error?: string) {
+    finish(usage: Receipt, error?: string, diagnostics?: InvocationDiagnostics) {
       if (!active) return;
       parent = active;
       active = undefined;
-      accounting.finish(parent, usage, error);
+      if (diagnostics && Object.values(diagnostics).some(value => value !== undefined)) {
+        accounting.finish(parent, usage, error, diagnostics);
+      } else {
+        accounting.finish(parent, usage, error);
+      }
     },
   };
 }
@@ -137,6 +141,7 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
     async function execute() {
       let usage: Receipt = { coverage: 'unknown' };
       let failure: string | undefined;
+      let diagnostics: InvocationDiagnostics | undefined;
       try {
         if (!launch || !subject) {
           receipts.start(request, 'initial');
@@ -147,18 +152,35 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
         const response = await withInputs(spec, env, request.files, async root => {
           const result = await launch(request, env, onInvocation, root);
           usage = measured(result, agents.costOverrides);
+          const reasoningTokens = result.tokenUsage && typeof result.tokenUsage === 'object'
+            ? result.tokenUsage.reasoning : undefined;
+          diagnostics = {
+            ...(result.exitCode !== null && result.exitCode !== 0 && !result.cancelled ? { exitCode: result.exitCode } : {}),
+            ...(result.failureKind !== undefined ? { failureKind: result.failureKind } : {}),
+            ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
+            ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+            ...(result.premiumRequests !== undefined ? { premiumRequests: result.premiumRequests } : {}),
+          };
           return result;
         });
         env.signal.throwIfAborted();
         const after = await capture(env);
         const changed = checkChanges(request, subject, after);
         subject = after;
-        return await interpret(terminal(response, changed.length > 0), after.digest, recovery?.edits ?? changed);
+        const content = terminal(response, changed.length > 0);
+        try {
+          return await interpret(content, after.digest, recovery?.edits ?? changed);
+        } catch (error) {
+          if (error instanceof ResponseCorrection) {
+            diagnostics = { ...diagnostics, rawResponseBytes: Buffer.byteLength(content, 'utf8') };
+          }
+          throw error;
+        }
       } catch (error) {
         failure = receiptError(error, env.signal);
         throw error;
       } finally {
-        receipts.finish(usage, failure);
+        receipts.finish(usage, failure, diagnostics);
       }
     }
 

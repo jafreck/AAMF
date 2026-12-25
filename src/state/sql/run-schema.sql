@@ -3,7 +3,8 @@ CREATE TABLE sessions(id TEXT PRIMARY KEY, started INTEGER NOT NULL, ended INTEG
 CREATE TABLE run(id TEXT PRIMARY KEY, config TEXT NOT NULL, owner TEXT REFERENCES sessions,
   generation INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 0, profile TEXT NOT NULL, planning TEXT NOT NULL) STRICT;
 CREATE UNIQUE INDEX only_run ON run((1));
-CREATE TABLE sources(fingerprint TEXT PRIMARY KEY, baseline TEXT, digest TEXT NOT NULL, manifest TEXT) STRICT;
+CREATE TABLE sources(fingerprint TEXT PRIMARY KEY, baseline TEXT, digest TEXT NOT NULL, manifest TEXT,
+  overview TEXT) STRICT;
 CREATE TABLE proposals(id TEXT PRIMARY KEY, source TEXT NOT NULL REFERENCES sources, definition TEXT NOT NULL CHECK(json_valid(definition)),
   attempt INTEGER NOT NULL UNIQUE REFERENCES attempts, assignment INTEGER NOT NULL REFERENCES assignments,
   requirements TEXT NOT NULL CHECK(json_valid(requirements)),
@@ -28,6 +29,9 @@ CREATE TABLE response_rejections(assignment INTEGER REFERENCES assignments, atte
 CREATE TABLE invocations(id TEXT PRIMARY KEY, assignment INTEGER NOT NULL REFERENCES assignments, started INTEGER NOT NULL,
   ended INTEGER, model TEXT NOT NULL, prefix TEXT NOT NULL, prompt TEXT NOT NULL, input INTEGER, output INTEGER,
   cacheRead INTEGER, cacheWrite INTEGER, cost REAL, error TEXT, metadata TEXT, usage TEXT) STRICT;
+CREATE TABLE invocation_diagnostics(invocation TEXT PRIMARY KEY REFERENCES invocations, rawResponseBytes INTEGER,
+  exitCode INTEGER, failureKind TEXT, retryAfterMs INTEGER, reasoningTokens INTEGER, premiumRequests INTEGER,
+  logRef TEXT) STRICT;
 CREATE TABLE candidates(attempt INTEGER PRIMARY KEY REFERENCES attempts, oid TEXT NOT NULL REFERENCES objects,
   wired TEXT NOT NULL REFERENCES objects, prior INTEGER REFERENCES candidates) STRICT;
 CREATE TABLE verifications(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES candidates, kind TEXT NOT NULL,
@@ -49,6 +53,7 @@ CREATE TRIGGER immutable_response BEFORE UPDATE ON assignments WHEN OLD.result I
   BEGIN SELECT RAISE(ABORT,'Immutable response'); END;
 CREATE TABLE gates(verification INTEGER REFERENCES verifications, name TEXT, passed INTEGER NOT NULL CHECK(passed IN (0,1)),
   diagnostics TEXT NOT NULL, duration REAL NOT NULL CHECK(duration>=0), findings TEXT, waiver TEXT, exitCode INTEGER, binding TEXT,
+  attribution TEXT CHECK(attribution IS NULL OR json_valid(attribution)),
   PRIMARY KEY(verification,name)) STRICT;
 CREATE TABLE findings(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES attempts, code TEXT NOT NULL,
   message TEXT NOT NULL, paths TEXT NOT NULL, obligations TEXT NOT NULL, severity TEXT, category TEXT,

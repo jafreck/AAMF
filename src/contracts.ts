@@ -141,9 +141,18 @@ export interface DispatchMetadata {
   omitted?: readonly string[];
   locators?: readonly string[];
 }
+export interface InvocationDiagnostics {
+  rawResponseBytes?: number;
+  exitCode?: number | null;
+  failureKind?: 'rate-limit' | 'transport';
+  retryAfterMs?: number;
+  reasoningTokens?: number;
+  premiumRequests?: number;
+  logRef?: string;
+}
 export interface Accounting {
   start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata): string;
-  finish(id: string, usage: Usage, error?: string): void;
+  finish(id: string, usage: Usage, error?: string, diagnostics?: InvocationDiagnostics): void;
 }
 export interface Environment {
   cwd: string;

@@ -18,8 +18,9 @@ export function verifyEnd(writer: Writer, id: number, gates: Gate[], audit?: num
       AND attempt IN (SELECT a.id FROM attempts a JOIN work w ON w.id=a.work
         WHERE a.session=? AND a.outcome IS NULL AND w.generation=?)`)
       .run(Date.now(), audit ?? null, status ?? null, id, writer.session, writer.generation).changes) throw new Error('Verification not owned or already finished');
-    for (const g of gates) db.prepare('INSERT INTO gates VALUES(?,?,?,?,?,?,?,?,?)')
+    for (const g of gates) db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,findings,waiver,exitCode,binding,attribution)
+      VALUES(?,?,?,?,?,?,?,?,?,?)`)
       .run(id, g.name, Number(g.passed), g.diagnostics, g.durationMs, JSON.stringify(g.findings) ?? null, g.waiver ?? null,
-        g.exitCode ?? null, 'binding' in g ? z.string().parse(g.binding) : null);
+        g.exitCode ?? null, 'binding' in g ? z.string().parse(g.binding) : null, g.attribution ? JSON.stringify(g.attribution) : null);
   });
 }
