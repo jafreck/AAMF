@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
 import { issue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
@@ -6,7 +8,7 @@ import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
 import { PromptAssembler } from './prompt-assembler.ts';
 import { reportsFailure } from './protocol.ts';
-import { logger, provider, ProviderFailure, terminal, transportHash, TransportFailure } from './provider.ts';
+import { createEventLogger, provider, ProviderFailure, terminal, transportHash, TransportFailure } from './provider.ts';
 import { applyReplay, loadReplay } from './replay.ts';
 import { materialize, sha256, type Recovery, type Request } from './roles.ts';
 import { capture, checkChanges } from './subject.ts';
@@ -63,12 +65,12 @@ function invocationReceipts({ agents, pipeline }: Spec, work: Assignment, accoun
   let active: string | undefined;
   return {
     start({ prefixHash, promptHash, route, grants, job, jobId, system, prompt, segments, selected, omitted, locators }: Request,
-      retry: DispatchMetadata['retry']) {
+      retry: DispatchMetadata['retry'], invocationId?: string) {
       active = accounting.start(prefixHash, route.model ?? `${runtime}:default`, promptHash, {
         backend: runtime, job, jobId, effort: route.effort, context: route.context, toolsHash: sha256(JSON.stringify(grants)),
         environmentHash, retry, parent, sharedPrefix: sha256(system), transportHash: transportHash(runtime, system, prompt),
         segments, selected, omitted, locators,
-      });
+      }, invocationId);
     },
     finish(usage: Receipt, error?: string, diagnostics?: InvocationDiagnostics) {
       if (!active) return;
@@ -93,9 +95,10 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
   const { runtime, replayDir } = agents;
   if (runtime === 'replay' && !replayDir) throw new Error('agents.replayDir is required for replay');
   const gate = new RateLimitGate();
-  const executor = new RetryExecutor(logger);
+  const eventLogger = createEventLogger(join(spec.pipeline.stateDir, '.aamf-agent-logs'));
+  const executor = new RetryExecutor(eventLogger);
   const assembler = new PromptAssembler();
-  const launch = runtime === 'replay' ? undefined : provider(spec, gate);
+  const launch = runtime === 'replay' ? undefined : provider(spec, gate, eventLogger);
   return async (work, environment, accounting) => {
     const env = Object.freeze({ ...environment });
     env.signal.throwIfAborted();
@@ -105,6 +108,7 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
     let recovery: Recovery | undefined;
     let failed = false;
     let retry: DispatchMetadata['retry'] = 'initial';
+    let pendingLogId: string | undefined;
 
     async function onInvocation(event: PhysicalInvocationEvent) {
       if (event.phase === 'before') {
@@ -112,7 +116,9 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
           throw new UnauthorizedEdit('Agent retry refused: subject changed');
         }
         env.signal.throwIfAborted();
-        receipts.start(request, retry);
+        const invocationId = pendingLogId;
+        pendingLogId = undefined;
+        receipts.start(request, retry, invocationId);
       } else if (event.phase === 'after' && event.fallback) {
         receipts.finish({ coverage: 'unknown' }, event.fallback.message);
         retry = 'transport';
@@ -150,7 +156,8 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
           return await replay(spec, env, request, fixture);
         }
         const response = await withInputs(spec, env, request.files, async root => {
-          const result = await launch(request, env, onInvocation, root);
+          pendingLogId = randomUUID();
+          const result = await launch(request, env, onInvocation, root, pendingLogId);
           usage = measured(result, agents.costOverrides);
           const reasoningTokens = result.tokenUsage && typeof result.tokenUsage === 'object'
             ? result.tokenUsage.reasoning : undefined;

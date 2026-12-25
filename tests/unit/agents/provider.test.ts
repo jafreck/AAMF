@@ -6,7 +6,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
 import { PromptAssembler } from '../../../src/agents/prompt-assembler.ts';
 import { materialize } from '../../../src/agents/roles.ts';
-import { terminal, TransportFailure } from '../../../src/agents/provider.ts';
+import { createEventLogger, terminal, TransportFailure } from '../../../src/agents/provider.ts';
 import { ResponseCorrection } from '../../../src/contracts.ts';
 
 const immediate = async (_ms: number, signal?: AbortSignal) => {
@@ -371,8 +371,13 @@ it('writes raw DeepSeek output and metadata to the run agent log directory', asy
   expect(log).toBeDefined();
   expect(meta).toBeDefined();
   expect(actual.readFileSync(join(directory, log!), 'utf8')).toContain('"type":"final"');
+  const expectedId = accounting.start.mock.calls[0][4];
+  expect(expectedId).toEqual(expect.any(String));
+  expect(log).toBe(`${expectedId}.log`);
+  expect(meta).toBe(`${expectedId}.meta.json`);
   expect(JSON.parse(actual.readFileSync(join(directory, meta!), 'utf8'))).toMatchObject({
-    role: 'implementer', model: 'deepseek-flash', status: 'ok',
+    id: expectedId, stage: 'stage-0', role: 'implementer', model: 'deepseek-flash', attempt: 1,
+    taskId: work.workId, status: 'ok',
   });
 });
 
@@ -426,4 +431,16 @@ it('includes exit code and retryAfterMs in transport failure messages without le
     timedOut: false, cancelled: false, duration: 10, failureKind: 'rate-limit', retryAfterMs: 5000,
     outputPath: '', outputExists: false, tokenUsage: null,
   }, false)).toThrow('Agent rate-limit failure (exit 429, retry after 5000ms)');
+});
+
+it('writes structured events to events.jsonl instead of discarding them', async () => {
+  const dir = join(spec.pipeline.stateDir, '.aamf-agent-logs');
+  const logger = createEventLogger(dir);
+  logger.warn('retrying transport failure', { attempt: 2, retryAfterMs: 100 });
+  logger.error('provider exhausted', { exitCode: 1 });
+  const lines = readFileSync(join(dir, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  expect(lines).toEqual([
+    { ts: expect.any(String), level: 'warn', message: 'retrying transport failure', context: { attempt: 2, retryAfterMs: 100 } },
+    { ts: expect.any(String), level: 'error', message: 'provider exhausted', context: { exitCode: 1 } },
+  ]);
 });

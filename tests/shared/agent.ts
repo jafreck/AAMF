@@ -15,7 +15,7 @@ export let env: Environment;
 export let spec: Spec;
 export let root: string;
 export const accounting = {
-  start: vi.fn<Accounting['start']>(() => randomUUID()),
+  start: vi.fn<Accounting['start']>((_prefix, _model, _prompt, _metadata, id) => id ?? randomUUID()),
   finish: vi.fn<Accounting['finish']>(),
 };
 
