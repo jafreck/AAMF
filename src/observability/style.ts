@@ -24,6 +24,10 @@ button,input{font:inherit;color:inherit}
 .strip{display:flex;flex-wrap:wrap;gap:6px}
 .stg{display:flex;align-items:center;gap:6px;white-space:nowrap;text-align:left;border:1px solid var(--line);border-left:4px solid var(--c);background:var(--panel);border-radius:8px;padding:3px 10px;cursor:pointer}
 .stg:hover,.stg.sel{background:color-mix(in srgb,var(--c) 10%,var(--panel))}.stg.sel{border-color:var(--accent);border-left-color:var(--c)}
+.stg.s-running{border-color:var(--running);background:color-mix(in srgb,var(--running) 8%,var(--panel))}
+.stg.s-running .sd{animation:pulse 1.4s infinite}
+.stg.phase{border-color:var(--running);background:color-mix(in srgb,var(--running) 10%,var(--panel));cursor:default}
+.stg .st-run{color:var(--running);font-weight:600}
 .stg .sn{font-weight:600}.stg small{color:var(--muted);font-size:11.5px;white-space:nowrap}
 .sd{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--c);margin-right:6px;flex:none}
 .stg .sd{margin-right:0}

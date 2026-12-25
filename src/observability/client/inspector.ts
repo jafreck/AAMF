@@ -325,9 +325,11 @@ export class Inspector {
 
   private sessionDetail(id: string, c: Ctx) {
     const s = c.sessions.get(id)!;
+    const state = sessionState(c, s);
     const parts: HTMLElement[] = [h('section', {}, h('h3', {}, 'Session'),
       h('p', { class: 'muted' }, [`started ${clock(s.started)}`, s.ended !== null ? `ended ${clock(s.ended)}`
-        : sessionState(c, s) === 'unknown' ? 'liveness unknown' : 'end not recorded'].join(' · ')),
+        : state === 'running' ? 'running'
+        : state === 'unknown' ? 'liveness unknown' : 'end not recorded'].join(' · ')),
       h('p', { class: 'muted' }, h('code', {}, s.id)))];
     if (s.interruptedAt !== null) parts.push(this.note(`Found open when a later session started at ${clock(s.interruptedAt)}.`));
     if (s.hasError) parts.push(this.note('This session ended with an error. Its text is private and is not part of the snapshot.'));
