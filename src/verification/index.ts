@@ -61,6 +61,7 @@ function suite(spec: Spec, subject: Subject) {
     }
     return result.diagnostics;
   });
+  if (scope === 'task') return { steps, vars };
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
     if (pack.environment.lockCommand) value = pack.environment.lockCommand(value, job.paths);
@@ -146,7 +147,8 @@ export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   if (expected.includes('oracle-verify')) {
     return 'differential';
   }
-  return subject.scope === 'scaffold' ? 'build-only' : 'tests-only';
+  if (subject.scope === 'scaffold') return 'build-only';
+  return subject.scope === 'task' ? 'manifest-only' : 'tests-only';
 }
 
 export function unitAssessment(spec: Spec, subject: Subject, gates: readonly Gate[]) {

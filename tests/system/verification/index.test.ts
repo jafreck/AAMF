@@ -101,12 +101,12 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   expect(gates.filter(g => g.passed).map(g => g.name)).toEqual([
     'manifest-policy', 'unit-build', 'unit-boundary', 'unit-test',
   ]);
-  expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
+  expect((await verify('task', { unit: member })).map(g => g.name)).toEqual(['manifest-policy']);
   delete spec.languages.javascript.defaultCommands.unitBoundaryCheck;
   expect((await verify('unit', { unit: member })).at(-1)).toMatchObject({ name: 'unit-boundary', passed: false });
   await put('lib/package.json', '{}');
   spec.target.commands.unitBuild = node("if('{unit}'!=='declared')process.exit(1);");
-  expect((await verify('task', { unit: member })).at(-1)).toMatchObject({ name: 'task-test', passed: true });
+  expect((await verify('task', { unit: member })).map(g => g.name)).toEqual(['manifest-policy']);
 });
 
 it('rechecks public and external boundaries and scoped lint on workspace and cold heads', async () => {

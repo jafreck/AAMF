@@ -19,12 +19,12 @@ const unit = (id: string, dependsOn: string[] = []) => ({
   id, root: id, mode: 'serial', tasks: [task(`make-${id}`, `${id}/module`)], dependsOn, contract: `${id} API`,
 });
 
-async function fixture(units: unknown[], budget = 1, concurrency = 2) {
+async function fixture(units: unknown[], budget = 1, concurrency = 2, targetLanguage = 'typescript') {
   const root = await mkdtemp(resolve('.unit-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const spec = schema.parse({
     projectName: 'units', source: { language: 'typescript', path: join(root, 'source') },
-    target: { language: 'typescript', outputPath: join(root, 'target') },
+    target: { language: targetLanguage, outputPath: join(root, 'target') },
     verification: { sampleRate: 0, maxApiEvolutionsPerUnit: budget },
     pipeline: { stateDir: join(root, 'state') }, agents: { concurrency },
   });
@@ -32,7 +32,10 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2) {
   const plan = proposal.parse({
     units, architecture: 'Keep public entry points',
     obligations: [{ id: 'behavior', description: 'preserve behavior' }],
-    finalization: { tests: ['tests/end.test.ts'], documentation: ['README.md'] },
+    finalization: {
+      tests: [targetLanguage === 'rust' ? 'tests/end_test.rs' : 'tests/end.test.ts'],
+      documentation: ['README.md'],
+    },
   });
   plan.units[0].tasks[0].obligations.push('behavior');
   const files = plan.units.flatMap(u => u.tasks.flatMap(t => t.sources));
@@ -841,4 +844,40 @@ it('schedules a targeted non-first dependent under high-fan-out canarying withou
   using db = f.read();
   expect(accepted(db, 'publish:d2')).toBeDefined();
   expect(accepted(db, 'publish:d1')).toBeUndefined();
+});
+
+it.each(['serial', 'wide'] as const)('grants unowned shared module entries to integrate for %s Rust units', async mode => {
+  const f = await fixture([{
+    id: 'cfg', root: 'crates/cfg', mode, dependsOn: [],
+    contract: 'cfg API',
+    tasks: [
+      task('enums', 'crates/cfg/src/enums.rs'),
+      task('service', 'crates/cfg/src/service.rs', mode === 'serial' ? ['enums'] : []),
+    ],
+  }], 1, 2, 'rust');
+  let integrateScope: readonly string[] = [];
+  f.intercept.verify = async ({ scope, cwd }) => {
+    if (scope === 'unit') {
+      const lib = readFileSync(join(cwd, 'crates/cfg/src/lib.rs'), 'utf8');
+      const passed = lib.includes('pub mod enums;') && lib.includes('pub mod service;');
+      return [{ name: scope, passed, diagnostics: passed ? '' : 'missing mod declarations', durationMs: 1 }];
+    }
+    return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'scaffold') {
+      await mkdir(join(cwd, 'crates/cfg/src'), { recursive: true });
+      await writeFile(join(cwd, 'crates/cfg/src/lib.rs'), '#![forbid(unsafe_code)]\n');
+      return result.parse({ status: 'pass', summary: 'scaffold', outputFiles: ['crates/cfg/src/lib.rs'] });
+    }
+    if (a.job === 'integrate') {
+      integrateScope = a.scope;
+      await writeFile(join(cwd, 'crates/cfg/src/lib.rs'), '#![forbid(unsafe_code)]\npub mod enums;\npub mod service;\n');
+      return result.parse({ status: 'pass', summary: 'integrate', outputFiles: ['crates/cfg/src/lib.rs'] });
+    }
+    return `pub fn ${a.scope[0].split('/').at(-1)!.replace('.rs', '')}() {}\n`;
+  };
+  const head = await f.execute('run', 'unit:cfg');
+  expect(integrateScope).toEqual(['crates/cfg/src/lib.rs']);
+  expect(f.show(head.commit, 'crates/cfg/src/lib.rs')).toBe('#![forbid(unsafe_code)]\npub mod enums;\npub mod service;\n');
 });

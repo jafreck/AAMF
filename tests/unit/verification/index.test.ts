@@ -10,7 +10,7 @@ import { files, snapshot } from '../../../src/verification/tree.ts';
 import { gates } from '../../behavior-corpus.ts';
 
 const assurance = {
-  scaffold: 'build-only', task: 'tests-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
+  scaffold: 'build-only', task: 'manifest-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
 };
 
 const isOxlintCheck = (command: string, args?: readonly string[]) => {

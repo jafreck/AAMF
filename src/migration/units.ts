@@ -43,7 +43,6 @@ const contains = (u: Unit, path: string) => u.root === '.' || path === u.root ||
 const overlap = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 
 async function sharedEntries(s: Services, unit: Unit, base: Decision): Promise<string[]> {
-  if (unit.mode !== 'wide') return [];
   const pack = language(s.spec, s.spec.target.language);
   const owned = unit.tasks.flatMap(task => task.paths);
   const files = await s.git.entries(base);

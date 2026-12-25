@@ -218,7 +218,11 @@ function respond(work, cwd) {
     return result
   }
   if (work.role === 'resolver') {
-    return contribution(work, cwd)
+    const files = Object.fromEntries(Object.entries(model.ports).filter(([path, contents]) =>
+      work.scope.some(root => root === '.' || path === root || path.startsWith(`${root}/`))
+      && (!existsSync(join(cwd, path)) || readFileSync(join(cwd, path), 'utf8') !== contents)))
+    write(cwd, files)
+    return pass({ outputFiles: Object.keys(files) })
   }
   throw new Error(`No scripted response for ${work.role}`)
 }

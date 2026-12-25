@@ -77,7 +77,7 @@ export function createWorld(options: WorldOptions = {}): World {
       auditMode: 'every-task',
       offlineVerify: true,
       maxTaskRetries: 1,
-      maxUnitRetries: 0,
+      maxUnitRetries: 1,
       maxAuditRounds: 1,
       maxConvergenceRounds: options.maxConvergenceRounds ?? 3,
     },

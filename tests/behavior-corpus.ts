@@ -5,7 +5,7 @@ export const packIds = [
 ];
 export const gates = {
   scaffold: ['manifest-policy', 'scaffold-build'],
-  task: ['manifest-policy', 'task-build', 'task-test', 'task-lint'],
+  task: ['manifest-policy'],
   unit: ['manifest-policy', 'unit-build', 'unit-boundary', 'unit-test', 'unit-lint'],
   workspace: ['manifest-policy', 'workspace-build', 'workspace-test', 'workspace-lint', 'workspace-format',
     'oracle-verify', 'oracle-differential'],
