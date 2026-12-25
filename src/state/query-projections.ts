@@ -28,8 +28,16 @@ export type ConvergenceSummary = { name: string; generation: number; attempt: nu
   findings: string[]; resolvers: number[]; candidate: string | null; session: string };
 export type Attribution<T> = Usage & { key: T };
 export type CostCoverage = Record<'complete' | 'partial' | 'estimated' | 'unknown' | 'unreported', number>;
+export type UnknownCostInvocation = {
+  id: string; assignment: number; attempt: number; session: string; role: string; model: string;
+  coverage: string | null; input: number | null; output: number | null; cost: number | null;
+  ended: number | null; hasError: 0 | 1;
+};
 interface CostFacts {
   usage: Usage;
+  liveUsage: Usage;
+  simulatedCalls: number;
+  unknownCostInvocations: UnknownCostInvocation[];
   bySession: Attribution<string>[];
   byRole: Attribution<string>[];
   byModel: Attribution<string | null>[];
@@ -172,6 +180,14 @@ function convergence(facts: LedgerFacts): ConvergenceSummary[] {
   }));
 }
 
+function unknownCostInvocations(calls: LedgerFacts['invocations']): UnknownCostInvocation[] {
+  return calls.filter(call =>
+    (call.ended !== null || call.hasError === 1) && call.simulated !== 1 &&
+    (call.cost === null || call.input === null || call.output === null || call.coverage === 'partial' || call.coverage === 'unknown')
+  ).map(({ id, assignment, attempt, session, role, model, coverage, input, output, cost, ended, hasError }) =>
+    ({ id, assignment, attempt, session, role, model, coverage, input, output, cost, ended, hasError }));
+}
+
 export function projectFacts(facts: LedgerFacts): DashboardFacts {
   const plan = graph(facts, activePlan(facts));
   const evidence = facts.witnesses.filter(w => w.plan === plan?.id && w.applicable);
@@ -179,10 +195,13 @@ export function projectFacts(facts: LedgerFacts): DashboardFacts {
   const atHead = new Set(evidence.filter(w => w.acceptance === facts.head?.id).map(w => w.obligation));
   const assurance = facts.obligations.filter(o => o.plan === plan?.id)
     .map(o => ({ name: o.name, witnessed: witnessed.has(o.name), atHead: atHead.has(o.name) }));
+  const liveCalls = facts.invocations.filter(call => call.simulated !== 1);
   return {
     ...facts, marker: Object.freeze({ runId: facts.id, revision: facts.revision }), plan,
     assurance, convergence: convergence(facts),
-    usage: usage(facts.invocations), bySession: by(facts.invocations, 'session', key => z.string().parse(key)),
+    usage: usage(facts.invocations), liveUsage: usage(liveCalls), simulatedCalls: facts.invocations.length - liveCalls.length,
+    unknownCostInvocations: unknownCostInvocations(facts.invocations),
+    bySession: by(facts.invocations, 'session', key => z.string().parse(key)),
     byRole: by(facts.invocations, 'role', key => z.string().parse(key)), byModel: by(facts.invocations, 'model', key => model.parse(key)),
     byObservedModel: byObservedModel(facts.invocations), coverage: usageCoverage(facts.invocations),
   };
@@ -304,8 +323,9 @@ function usageCoverage(calls: LedgerFacts['invocations']): CostCoverage {
   return coverage;
 }
 
-export function costSummary({ marker, usage, coverage, bySession, byRole, byModel, byObservedModel }: DashboardFacts): CostSummary {
-  return { marker, usage, ...usage, coverage, bySession, byRole, byModel, byObservedModel };
+export function costSummary({ marker, usage, liveUsage, simulatedCalls, unknownCostInvocations, coverage,
+  bySession, byRole, byModel, byObservedModel }: DashboardFacts): CostSummary {
+  return { marker, usage, liveUsage, simulatedCalls, unknownCostInvocations, ...usage, coverage, bySession, byRole, byModel, byObservedModel };
 }
 
 const maxText = 32 * 1024;

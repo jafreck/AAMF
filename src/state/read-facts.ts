@@ -28,7 +28,8 @@ const metered = z.object({ attempt: number, input: nullable(number), output: nul
   cacheWrite: nullable(number), cost: nullable(number) });
 const invocation = metered.extend({ id: text, session: text, role: text, model: text, started: number, ended: nullable(number),
   hasError: flag, assignment: number, coverage: nullable(text), costSource: nullable(text), observedModel: nullable(text),
-  byModel: nullable(z.string().transform(value => JSON.parse(value)).pipe(z.record(text, modelUsage))) });
+  byModel: nullable(z.string().transform(value => JSON.parse(value)).pipe(z.record(text, modelUsage))),
+  simulated: nullable(flag) });
 const verification = z.object({ id: number, attempt: number, kind: text, subject: text, actual: text, started: number,
   ended: nullable(number), audit: nullable(number) });
 const gate = z.object({ attempt: number, verification: number, name: text, passed: flag, durationMs: number });

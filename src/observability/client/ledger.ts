@@ -38,7 +38,8 @@ function tables(run: Snapshot): Record<string, Table[]> {
     ],
     Usage: [
       { title: 'All sessions', rows: [run.usage] },
-      { title: 'Usage coverage', rows: [run.coverage] },
+      { title: 'Usage coverage', rows: [{ ...run.coverage, simulatedCalls: run.simulatedCalls, unknownCostCount: run.unknownCostInvocations.length }] },
+      { title: 'Invocations with unknown cost', rows: run.unknownCostInvocations },
       { title: 'By routed model', rows: run.byModel },
       { title: 'By observed model', rows: run.byObservedModel },
       { title: 'By role', rows: run.byRole },

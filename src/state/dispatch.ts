@@ -7,7 +7,6 @@ import { integer } from './schema.ts';
 import { write, type Writer } from './transaction.ts';
 import { storeApiRequest } from './unit-schema.ts';
 import { assertOpen, type Attempt } from './work.ts';
-import { INCOMPLETE_INVOCATIONS } from './sql.generated.ts';
 
 const count = z.int().nonnegative().optional();
 const rate = z.number().nonnegative().optional();
@@ -31,13 +30,8 @@ export function assign(writer: Writer, attempt: Attempt, input: Assignment, budg
     start(prefix, model, prompt, metadata) {
       return write(writer, db => {
         assertOpen(writer, attempt);
-        if (budget !== undefined) {
-          if (db.prepare(INCOMPLETE_INVOCATIONS).get()) {
-            throw new Error('Token budget cannot be enforced with incomplete usage');
-          }
-          if (integer(db, 'SELECT coalesce(sum(input+output),0) n FROM invocations') >= budget) {
-            throw new Error('Token budget exhausted');
-          }
+        if (budget !== undefined && integer(db, 'SELECT coalesce(sum(coalesce(input,0)+coalesce(output,0)),0) n FROM invocations') >= budget) {
+          throw new Error('Token budget exhausted');
         }
         const key = randomUUID();
         db.prepare('INSERT INTO invocations(id,assignment,started,model,prefix,prompt,metadata) VALUES(?,?,?,?,?,?,?)')
