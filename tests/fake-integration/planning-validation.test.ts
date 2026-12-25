@@ -4,7 +4,9 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { materialize } from '../../src/agents/roles.ts';
 import { proposal, result, type Plan } from '../../src/contracts.ts';
+import { createFakeDispatch } from './harness/index.ts';
 import { scriptCommands } from '../shared/sandbox.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
 import { source } from '../shared/knowledge.ts';
@@ -41,18 +43,16 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
   });
   let calls = 0;
   const prompts: string[] = [];
-  const commands = scriptCommands(async request => {
-    const output = plan(calls++ === 0 ? 'wrong.js' : 'api.js');
-    prompts.push(request.args?.[request.args.indexOf('-p') + 1] ?? '');
-    return { stdout: JSON.stringify({ result: JSON.stringify(output), usage: { input_tokens: 1, output_tokens: 1 } }) };
+  const checkedDispatch = createFakeDispatch({
+    spec,
+    handler: work => {
+      prompts.push(materialize(spec, work).prompt);
+      return plan(calls++ === 0 ? 'wrong.js' : 'api.js');
+    },
   });
   const signal = new AbortController().signal;
-  try {
-    await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
-    await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot });
-  } finally {
-    commands.mockRestore();
-  }
+  await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
+  await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch });
 
   expect(calls).toBe(2);
   expect(prompts[1]).toContain('wrong.js');
@@ -108,18 +108,16 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   const replies = [invalid, base].map(plan => result.parse({ status: 'pass', summary: 'port', plan }));
   let calls = 0;
   const prompts: string[] = [];
-  const commands = scriptCommands(async request => {
-    const reply = replies[calls++];
-    prompts.push(request.args?.[request.args.indexOf('-p') + 1] ?? '');
-    return { stdout: JSON.stringify({ result: JSON.stringify(reply), usage: { input_tokens: 1, output_tokens: 1 } }) };
+  const checkedDispatch = createFakeDispatch({
+    spec,
+    handler: work => {
+      prompts.push(materialize(spec, work).prompt);
+      return replies[calls++];
+    },
   });
   const signal = new AbortController().signal;
-  try {
-    await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
-    await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot });
-  } finally {
-    commands.mockRestore();
-  }
+  await migrate(spec, 'run', 'init', signal, { index: async () => snapshot });
+  await migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch });
   expect(calls).toBe(2);
   expect(prompts[1]).toContain('aaaaaaaaaaaa');
   using db = open(database(spec), true);
