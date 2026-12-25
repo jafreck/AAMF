@@ -152,7 +152,9 @@ it('preserves gate diagnostic tails and prevents verbose gates from starving inv
     attempts: [{ id: 1, feedback: 'failed' }],
     assignments: [{ id: 10, attempt: 1, role: 'implementer', input: '{}', result: '{"summary":"ok"}' }],
     invocations: [{ id: 'inv-1', assignment: 10, attempt: 1, model: 'm', started: 1, ended: 2,
-      error: 'Agent transport failure', metadata: '{"retry":"initial"}', usage: '{"coverage":"unknown"}' }],
+      error: 'Agent transport failure', metadata: '{"retry":"initial"}', usage: '{"coverage":"unknown"}',
+      rawResponseBytes: null, exitCode: 1, failureKind: 'transport', retryAfterMs: 500, reasoningTokens: null,
+      premiumRequests: null }],
     gates: [1, 2, 3, 4, 5].map(verification => ({
       attempt: 1, verification, name: `gate-${verification}`, passed: 0, exitCode: 1, diagnostics: noisy,
       waiver: null, findings: null, binding: null,
@@ -164,6 +166,10 @@ it('preserves gate diagnostic tails and prevents verbose gates from starving inv
   expect(projected.gates[0].diagnostics).toContain('FINAL_COMPILER_ERROR');
   expect(projected.gates[0].diagnostics).toContain('earlier characters');
   expect(projected.assignments[0].invocations[0].error).toBe('Agent transport failure');
+  expect(projected.assignments[0].invocations[0].diagnostics).toEqual({
+    rawResponseBytes: null, exitCode: 1, failureKind: 'transport', retryAfterMs: 500, reasoningTokens: null,
+    premiumRequests: null,
+  });
   expect(projected.assignments[0].result).toEqual({ summary: 'ok' });
   expect(projected.findings[0]).toMatchObject({ code: 'err-1', message: 'boom', paths: ['a.ts'] });
 });

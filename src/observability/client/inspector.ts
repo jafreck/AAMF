@@ -459,6 +459,7 @@ export class Inspector {
             [call.model ?? 'model unknown', `${count(call.input)} in / ${count(call.output)} out${cached}`, money(call.cost), call.ended !== null && call.started !== null ? duration(call.ended - call.started) : null].filter(Boolean).join(' · ')),
             call.hasError ? chip('error', 'bad') : null));
           if (d?.error) card.append(pre(d.error, 'Error'));
+          if (d?.diagnostics) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Diagnostics'), pre(json(d.diagnostics))));
           if (d?.metadata) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Metadata'), pre(json(d.metadata))));
           if (d?.usage) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Usage'), pre(json(d.usage))));
         }

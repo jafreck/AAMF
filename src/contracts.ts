@@ -148,7 +148,6 @@ export interface InvocationDiagnostics {
   retryAfterMs?: number;
   reasoningTokens?: number;
   premiumRequests?: number;
-  logRef?: string;
 }
 export interface Accounting {
   start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata, id?: string): string;

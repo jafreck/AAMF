@@ -47,10 +47,9 @@ export function assign(writer: Writer, attempt: Attempt, input: Assignment, budg
         if (!change.changes) throw new Error('Invalid invocation receipt');
         if (diagnostics && Object.values(diagnostics).some(value => value !== undefined)) {
           db.prepare(`INSERT INTO invocation_diagnostics(invocation,rawResponseBytes,exitCode,failureKind,retryAfterMs,
-            reasoningTokens,premiumRequests,logRef) VALUES(?,?,?,?,?,?,?,?)`)
+            reasoningTokens,premiumRequests) VALUES(?,?,?,?,?,?,?)`)
             .run(key, diagnostics.rawResponseBytes ?? null, diagnostics.exitCode ?? null, diagnostics.failureKind ?? null,
-              diagnostics.retryAfterMs ?? null, diagnostics.reasoningTokens ?? null, diagnostics.premiumRequests ?? null,
-              diagnostics.logRef ?? null);
+              diagnostics.retryAfterMs ?? null, diagnostics.reasoningTokens ?? null, diagnostics.premiumRequests ?? null);
         }
       });
     },

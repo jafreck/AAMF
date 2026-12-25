@@ -88,6 +88,15 @@ export type OperationalFailure =
   | (InvocationFailureContext & { category: 'invocation'; outcome: 'failed'; status: 'failed'; ended: number; hasError: 1 })
   | (InvocationFailureContext & { category: 'unsettled'; outcome: 'unsettled'; status: 'unsettled'; ended: null; hasError: 0 | 1 });
 
+export interface InvocationDiagnosticsView {
+  rawResponseBytes: number | null;
+  exitCode: number | null;
+  failureKind: string | null;
+  retryAfterMs: number | null;
+  reasoningTokens: number | null;
+  premiumRequests: number | null;
+}
+
 export interface AttemptDetail {
   id: number;
   feedback: string | null;
@@ -95,7 +104,7 @@ export interface AttemptDetail {
   assignments: {
     id: number; role: string; input: unknown; result: unknown; invocations: {
       id: string; model: string | null; started: number | null; ended: number | null;
-      error: string | null; metadata: unknown; usage: unknown;
+      error: string | null; metadata: unknown; usage: unknown; diagnostics?: InvocationDiagnosticsView | null;
     }[];
   }[];
   gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null;
@@ -105,7 +114,7 @@ export interface AttemptDetail {
 }
 
 export type InvocationDetail = LedgerFacts['invocations'][number] & {
-  marker: RunMarker; error: string | null; metadata: unknown; usage: unknown;
+  marker: RunMarker; error: string | null; metadata: unknown; usage: unknown; diagnostics: InvocationDiagnosticsView | null;
 };
 
 const failureOutcomes = new Set(['failed', 'no-edit', 'error', 'blocked']);
@@ -366,6 +375,15 @@ function budget(limit = maxDetail, onTruncate?: () => void) {
   return { parse, text };
 }
 
+function diagnosticsView(row: InvocationDetailRow): InvocationDiagnosticsView | null {
+  if (row.rawResponseBytes === null && row.exitCode === null && row.failureKind === null &&
+    row.retryAfterMs === null && row.reasoningTokens === null && row.premiumRequests === null) return null;
+  return {
+    rawResponseBytes: row.rawResponseBytes, exitCode: row.exitCode, failureKind: row.failureKind,
+    retryAfterMs: row.retryAfterMs, reasoningTokens: row.reasoningTokens, premiumRequests: row.premiumRequests,
+  };
+}
+
 export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] {
   const assignments = Map.groupBy(rows.assignments, s => s.attempt);
   const invocations = Map.groupBy(rows.invocations, i => i.assignment);
@@ -399,6 +417,7 @@ export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] 
       return list.map(i => ({
         id: i.id, model: i.model, started: i.started, ended: i.ended,
         error: invocationBudget.text(i.error), metadata: invocationBudget.parse(i.metadata), usage: invocationBudget.parse(i.usage),
+        diagnostics: diagnosticsView(i),
       }));
     });
     const assignmentBudget = budget(maxDetail, mark);
@@ -415,7 +434,8 @@ export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] 
 
 export function projectInvocation(marker: RunMarker, call: LedgerFacts['invocations'][number], row: InvocationDetailRow): InvocationDetail {
   const { parse, text } = budget();
-  return { ...call, marker, error: text(row.error), metadata: parse(row.metadata), usage: parse(row.usage) };
+  return { ...call, marker, error: text(row.error), metadata: parse(row.metadata), usage: parse(row.usage),
+    diagnostics: diagnosticsView(row) };
 }
 
 const cursorSchema = z.object({ runId: z.string(), revision: z.int().nonnegative(), view: z.string().min(1),
