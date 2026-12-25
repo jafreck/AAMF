@@ -150,7 +150,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
   await bindVerificationEnvironment(spec, signal);
   const file = database(spec);
   if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
-  const release = await lock(spec);
+  const release = await lock(spec, { session: true });
   try {
     await cleanupOrphans(spec.pipeline.stateDir);
     signal.throwIfAborted();

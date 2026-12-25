@@ -7,7 +7,7 @@ import { repository } from './repository.ts';
 
 export const workspaceDirectory = (spec: Spec) => resolve(spec.pipeline.stateDir, 'workspaces');
 
-export async function lock(spec: Spec): Promise<() => Promise<void>> {
+export async function lock(spec: Spec, options: { session?: boolean } = {}): Promise<() => Promise<void>> {
   const releases: (() => void)[] = [];
   const release = async () => {
     while (releases.length) releases.pop()!();
@@ -15,6 +15,9 @@ export async function lock(spec: Spec): Promise<() => Promise<void>> {
   try {
     await mkdir(spec.pipeline.stateDir, { recursive: true });
     releases.push(acquireAdvisoryLock(join(spec.pipeline.stateDir, 'run.lock'), 'Workspace'));
+    if (options.session) {
+      releases.push(acquireAdvisoryLock(join(spec.pipeline.stateDir, 'session.lock'), 'Migration session'));
+    }
     await mkdir(spec.target.outputPath, { recursive: true });
     const { common } = await repository(spec);
     const key = createHash('sha256').update(common).digest('hex');

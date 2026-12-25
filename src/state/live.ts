@@ -63,7 +63,6 @@ export function openLiveSession(
   runDbFile: string,
   identity: { runId: string; session: string; started?: number; pid?: number },
 ): LiveSession {
-  const release = acquireSessionLock(runDbFile);
   const started = identity.started ?? Date.now();
   const pid = identity.pid ?? process.pid;
   return {
@@ -86,8 +85,6 @@ export function openLiveSession(
         clearLiveStatus(runDbFile, pid);
       } catch (error) {
         warnLive('Failed to clear live status', error);
-      } finally {
-        release();
       }
     },
   };

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
-import { openLiveSession, probeSessionLock, readLiveObservation, writeLiveStatus, liveStatusPath, clearLiveStatus } from '../../../src/state/live.ts';
+import { acquireSessionLock, clearLiveStatus, liveStatusPath, openLiveSession, probeSessionLock, readLiveObservation, writeLiveStatus } from '../../../src/state/live.ts';
 import type { LiveActivity, LiveStatus } from '../../../src/policy/observations.ts';
 
 function withTempDir(cleanup: (fn: () => void) => void) {
@@ -38,6 +38,7 @@ it('probes session.lock non-blockingly and ignores run.lock and stale live.json 
     runLockDb.close();
   }
 
+  const release = acquireSessionLock(runDb);
   const session = openLiveSession(runDb, { runId: 'run-1', session: 'session-1', started: 100, pid: 1234 });
   try {
     expect(probeSessionLock(runDb)).toBe(true);
@@ -54,9 +55,10 @@ it('probes session.lock non-blockingly and ignores run.lock and stale live.json 
       active: true,
       status: null,
     });
-    expect(() => openLiveSession(runDb, { runId: 'run-1', session: 'session-2' })).toThrow(/Migration session locked/);
+    expect(() => acquireSessionLock(runDb)).toThrow(/Migration session locked/);
   } finally {
     session.close();
+    release();
   }
 
   expect(probeSessionLock(runDb)).toBe(false);
@@ -68,7 +70,7 @@ it('probes session.lock non-blockingly and ignores run.lock and stale live.json 
 
 it('warns and returns null status for malformed live.json payloads while keeping lock liveness intact', ({ onTestFinished }) => {
   const runDb = withTempDir(onTestFinished);
-  const session = openLiveSession(runDb, { runId: 'run-1', session: 'session-1' });
+  const release = acquireSessionLock(runDb);
   const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
   try {
     writeFileSync(liveStatusPath(runDb), '{not json');
@@ -78,6 +80,6 @@ it('warns and returns null status for malformed live.json payloads while keeping
     expect(readLiveObservation(runDb, { runId: 'run-1', owner: 'session-1' })).toEqual({ active: true, status: null });
   } finally {
     warn.mockRestore();
-    session.close();
+    release();
   }
 });
