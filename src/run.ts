@@ -19,8 +19,8 @@ import { installInvalidation, pendingInvalidation, prepareInvalidation, previewI
 import { objects, revision, tip } from './state/identity.ts';
 import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
   runIdentity, settleExport, sourceBinding } from './state/operator.ts';
-import type { MigrationPhase } from './policy/observations.ts';
-import { acquireSessionLock, clearLiveStatus, writeLiveStatus } from './state/live.ts';
+import { stageIndexByExecution } from './policy/observations.ts';
+import { openLiveSession } from './state/live.ts';
 import { queryRun, runAvailability } from './state/read-model.ts';
 import { ReportGenerator } from './reporting/index.ts';
 import { recoveryInputs } from './state/recovery.ts';
@@ -166,31 +166,15 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
     const selection = retry ?? rewind;
     if (selection) previewInvalidation(db, selection);
     let writer = claim(db, spec, rewind?.rewind);
-    const releaseSessionLock = acquireSessionLock(file);
-    const sessionStarted = Date.now();
-    const reportPhase = (phase: MigrationPhase, stage: number | null) => {
-      try {
-        writeLiveStatus(file, {
-          runId: writer.runId,
-          session: writer.session,
-          phase,
-          stage,
-          started: sessionStarted,
-          updated: Date.now(),
-          pid: process.pid,
-        });
-      } catch (error) {
-        process.emitWarning(`Failed to update live status (${phase}): ${error instanceof Error ? error.message : String(error)}`, { code: 'AAMF_LIVE_STATUS' });
-      }
-    };
+    const liveSession = openLiveSession(file, { runId: writer.runId, session: writer.session });
     try {
-      reportPhase('starting', null);
+      liveSession.report({ phase: 'starting', stage: null });
       await using git = adapters.git ?? await openGit(spec, writer.runId);
       const pins = objects(db);
       await git.checkAll(pins);
       await git.sweep(pins.map(p => p.commit));
       signal.throwIfAborted();
-      reportPhase('indexing', null);
+      liveSession.report({ phase: 'indexing', stage: null });
       const source = await (adapters.index ?? indexSource)(spec, signal);
       try {
         const row = sourceBinding(db, source.fingerprint);
@@ -200,27 +184,29 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
           if (!baseline) throw new Error('Missing oracle baseline');
           validateBaseline(baseline);
         } else if (spec.oracle) {
-          reportPhase('baseline', null);
+          liveSession.report({ phase: 'baseline', stage: null });
           baseline = await captureBaseline(spec, { cwd: source.root, sourceRoot: source.root, signal });
         }
         signal.throwIfAborted();
         if (retry) recordRetry(writer, retry.retry, retry.model, retry.guidance);
         if (selection) writer = prepareInvalidation(writer, selection);
-        reportPhase('recovery', null);
+        liveSession.report({ phase: 'recovery', stage: null });
         writer = await recover(writer, git, signal);
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
           contextService: new AgentContextService({ source, git, role: agentContext }),
           dispatch: adapters.checkedDispatch ?? (adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec)),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
-          onPhase: reportPhase,
+          onStage: (stage: keyof typeof stageIndexByExecution) => {
+            liveSession.report({ phase: 'executing', stage: stageIndexByExecution[stage] });
+          },
         };
         const adopting = !!(adoption || interruptedAdoption);
-        if (adopting) reportPhase('adopting', null);
+        if (adopting) liveSession.report({ phase: 'adopting', stage: null });
         const head = adopting ? await adopt(services, adoption, signal) : await execute(services, until, signal);
         if (adopting) writer = { ...writer, generation: writer.generation + 1 };
         signal.throwIfAborted();
-        reportPhase('finishing', null);
+        liveSession.report({ phase: 'finishing', stage: null });
         finish(writer, head.name === 'final' ? 'completed' : 'paused');
         await writeSessionReport(spec, db, writer.session);
         return head;
@@ -236,13 +222,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
       }
       throw error;
     } finally {
-      try {
-        clearLiveStatus(file, process.pid);
-      } catch (error) {
-        process.emitWarning(`Failed to clear live status: ${error instanceof Error ? error.message : String(error)}`, { code: 'AAMF_LIVE_STATUS' });
-      } finally {
-        releaseSessionLock();
-      }
+      liveSession.close();
     }
   } finally {
     await release();

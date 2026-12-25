@@ -1,68 +1,24 @@
-import { lstatSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { parseLiveStatus, type LiveObservation, type LiveStatus } from '../policy/observations.ts';
+import { acquireAdvisoryLock, probeAdvisoryLock } from '../advisory-lock.ts';
+import { matchingLiveStatus, parseLiveStatus, type LiveActivity, type LiveObservation, type LiveStatus } from '../policy/observations.ts';
 
 export const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
 export const liveStatusPath = (runDbFile: string) => join(dirname(runDbFile), 'live.json');
+
+export interface LiveSession {
+  report(activity: LiveActivity): void;
+  close(): void;
+}
 
 function errorCode(error: unknown): string | undefined {
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code : undefined;
 }
 
-function sqliteErrorCode(error: unknown): number | undefined {
-  return error && typeof error === 'object' && 'errcode' in error && typeof error.errcode === 'number'
-    ? error.errcode : undefined;
-}
-
 function warnLive(message: string, error: unknown): void {
   const detail = error instanceof Error ? error.message : String(error);
   process.emitWarning(`${message}: ${detail}`, { code: 'AAMF_LIVE_STATUS' });
-}
-
-export function acquireSessionLock(runDbFile: string): () => void {
-  const file = sessionLockPath(runDbFile);
-  let info;
-  try {
-    info = lstatSync(file);
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
-  }
-  if (info && (!info.isFile() || info.nlink !== 1 || info.size !== 0)) {
-    throw new Error(`Invalid session lock: ${file}`);
-  }
-  const db = new DatabaseSync(file);
-  try {
-    db.exec('PRAGMA busy_timeout=250; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
-    return () => {
-      db.close();
-    };
-  } catch (error) {
-    db.close();
-    throw new Error(`Migration session locked: ${file}`, { cause: error });
-  }
-}
-
-export function probeSessionLock(runDbFile: string): boolean | undefined {
-  const file = sessionLockPath(runDbFile);
-  try {
-    statSync(file);
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return undefined;
-    throw error;
-  }
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    db.exec('PRAGMA busy_timeout=0');
-    db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').all();
-    return false;
-  } catch (error) {
-    if (sqliteErrorCode(error) === 5) return true;
-    throw error;
-  } finally {
-    db.close();
-  }
 }
 
 function unlinkIfExists(path: string): void {
@@ -71,6 +27,14 @@ function unlinkIfExists(path: string): void {
   } catch (error) {
     if (errorCode(error) !== 'ENOENT') throw error;
   }
+}
+
+export function acquireSessionLock(runDbFile: string): () => void {
+  return acquireAdvisoryLock(sessionLockPath(runDbFile), 'Migration session');
+}
+
+export function probeSessionLock(runDbFile: string): boolean | undefined {
+  return probeAdvisoryLock(sessionLockPath(runDbFile));
 }
 
 export function writeLiveStatus(runDbFile: string, status: LiveStatus): void {
@@ -95,6 +59,40 @@ export function clearLiveStatus(runDbFile: string, pid?: number): void {
   if (pid !== undefined) unlinkIfExists(`${target}.${pid}.tmp`);
 }
 
+export function openLiveSession(
+  runDbFile: string,
+  identity: { runId: string; session: string; started?: number; pid?: number },
+): LiveSession {
+  const release = acquireSessionLock(runDbFile);
+  const started = identity.started ?? Date.now();
+  const pid = identity.pid ?? process.pid;
+  return {
+    report(activity) {
+      try {
+        writeLiveStatus(runDbFile, {
+          ...activity,
+          runId: identity.runId,
+          session: identity.session,
+          started,
+          updated: Date.now(),
+          pid,
+        });
+      } catch (error) {
+        warnLive(`Failed to update live status (${activity.phase})`, error);
+      }
+    },
+    close() {
+      try {
+        clearLiveStatus(runDbFile, pid);
+      } catch (error) {
+        warnLive('Failed to clear live status', error);
+      } finally {
+        release();
+      }
+    },
+  };
+}
+
 export function readLiveStatus(
   runDbFile: string,
   expected: { runId: string; owner: string | null },
@@ -116,9 +114,7 @@ export function readLiveStatus(
     warnLive(`Ignoring malformed live status file ${path}`, error);
     return null;
   }
-  const status = parseLiveStatus(parsed);
-  if (!status || status.runId !== expected.runId || status.session !== expected.owner) return null;
-  return status;
+  return matchingLiveStatus(expected, parseLiveStatus(parsed));
 }
 
 export function readLiveObservation(

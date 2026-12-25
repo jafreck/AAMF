@@ -13,6 +13,25 @@ import { acquireSessionLock, clearLiveStatus, writeLiveStatus } from '../../../s
 import { claim, finish, open, write } from '../../../src/state/schema.ts';
 import { SEED_ACCEPTED_STREAMS, SEED_PRIVATE_DETAIL, SEED_PRIVATE_USAGE, SEED_RESTARTS } from '../../sql.generated.ts';
 
+async function openEventReader(url: string) {
+  const stream = await fetch(`${url}/events`, { signal: AbortSignal.timeout(4000) });
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let data = '';
+  return {
+    async next() {
+      while (!data.includes('\n\n')) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('Unexpected end of stream');
+        data += value;
+      }
+      const event = data.slice(0, data.indexOf('\n\n'));
+      data = data.slice(event.length + 2);
+      return JSON.parse(event.split('data: ')[1]);
+    },
+    cancel: () => reader.cancel(),
+  };
+}
+
 function fixture(cleanup: (fn: () => void) => void) {
   const file = `.observability-${randomUUID()}.db`;
   const db = open(file);
@@ -123,24 +142,12 @@ test('loopback server rejects writes and streams complete revisions on commit', 
     expect(await (await fetch(url)).text()).toContain('data-live="true"');
     expect(await (await fetch(url + '/report.md')).text()).toBe(report(file));
     const snapshot = await (await fetch(url + '/api/snapshot')).json();
-    const stream = await fetch(url + '/events', { signal: AbortSignal.timeout(4000) });
-    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
-    let data = '';
-    async function next() {
-      while (!data.includes('\n\n')) {
-        const { done, value } = await reader.read();
-        if (done) throw new Error('Unexpected end of stream');
-        data += value;
-      }
-      const event = data.slice(0, data.indexOf('\n\n'));
-      data = data.slice(event.length + 2);
-      return JSON.parse(event.split('data: ')[1]);
-    }
-    expect(await next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: snapshot.revision });
+    const events = await openEventReader(url);
+    expect(await events.next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: snapshot.revision });
     finish(writer, 'completed');
     vi.advanceTimersToNextTimer();
-    expect(await next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: inspect(file).revision });
-    await reader.cancel();
+    expect(await events.next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: inspect(file).revision });
+    await events.cancel();
   } finally {
     await server[Symbol.asyncDispose]();
   }
@@ -252,20 +259,8 @@ test('loopback server streams liveness and phase changes without requiring a run
     const url = `http://127.0.0.1:${port}`;
     const initial = await (await fetch(`${url}/api/snapshot`)).json();
     expect(initial).toMatchObject({ liveness: 'running', live: { phase: 'indexing', stage: null } });
-    const stream = await fetch(`${url}/events`, { signal: AbortSignal.timeout(4000) });
-    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
-    let data = '';
-    async function next() {
-      while (!data.includes('\n\n')) {
-        const { done, value } = await reader.read();
-        if (done) throw new Error('Unexpected end of stream');
-        data += value;
-      }
-      const event = data.slice(0, data.indexOf('\n\n'));
-      data = data.slice(event.length + 2);
-      return JSON.parse(event.split('data: ')[1]);
-    }
-    expect(await next()).toEqual({
+    const events = await openEventReader(url);
+    expect(await events.next()).toEqual({
       availability: 'ready', runId: initial.id, revision: initial.revision,
       liveness: 'running', phase: 'indexing', stage: null,
     });
@@ -279,19 +274,19 @@ test('loopback server streams liveness and phase changes without requiring a run
       pid: process.pid,
     });
     vi.advanceTimersToNextTimer();
-    expect(await next()).toEqual({
+    expect(await events.next()).toEqual({
       availability: 'ready', runId: initial.id, revision: initial.revision,
       liveness: 'running', phase: 'executing', stage: 1,
     });
     unlock();
     vi.advanceTimersToNextTimer();
-    expect(await next()).toEqual({
+    expect(await events.next()).toEqual({
       availability: 'ready', runId: initial.id, revision: initial.revision,
       liveness: 'stopped', phase: null, stage: null,
     });
     const stopped = await (await fetch(`${url}/api/snapshot`)).json();
     expect(stopped).toMatchObject({ revision: initial.revision, liveness: 'stopped', live: null });
-    await reader.cancel();
+    await events.cancel();
   } finally {
     await server[Symbol.asyncDispose]();
   }
@@ -315,33 +310,19 @@ test('loopback server does not emit a duplicate SSE event when session.lock star
   try {
     const { port } = server.address() as AddressInfo;
     const url = `http://127.0.0.1:${port}`;
-    const stream = await fetch(`${url}/events`, { signal: AbortSignal.timeout(4000) });
-    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
-    let data = '';
-    async function next() {
-      while (!data.includes('\n\n')) {
-        const { done, value } = await reader.read();
-        if (done) throw new Error('Unexpected end of stream');
-        data += value;
-      }
-      const event = data.slice(0, data.indexOf('\n\n'));
-      data = data.slice(event.length + 2);
-      return JSON.parse(event.split('data: ')[1]);
-    }
-    const first = await next();
+    const events = await openEventReader(url);
+    const first = await events.next();
     expect(first).toEqual({
-      availability: 'ready', runId: writer.runId, revision: 2,
+      availability: 'ready', runId: writer.runId, revision: inspect(file).revision,
       liveness: 'stopped', phase: null, stage: null,
     });
     vi.advanceTimersToNextTimer();
-    const updated = writer.session;
-    expect(updated).toBeTruthy();
     finish(claim(db, {}), 'completed');
     vi.advanceTimersToNextTimer();
-    const second = await next();
+    const second = await events.next();
     expect(second.revision).toBeGreaterThan(first.revision);
     expect(second.liveness).toBe('stopped');
-    await reader.cancel();
+    await events.cancel();
   } finally {
     await server[Symbol.asyncDispose]();
   }

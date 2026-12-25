@@ -130,13 +130,14 @@ it('emits only invalidations and refetches a newer snapshot without regressing',
   const running = { availability: 'ready', runId: 'run', revision: 1, liveness: 'running' as const, phase: 'indexing' as const, stage: null };
   expect(updates.next(running)).toBe(`id: 1\ndata: ${JSON.stringify(running)}\n\n`);
   expect(updates.next(running)).toBeNull();
-  const stageOne = { ...running, phase: 'executing' as const, stage: 1 };
+  const stageOne = { ...running, phase: 'executing' as const, stage: 1 as const };
   expect(updates.next(stageOne)).toBe(`id: 1\ndata: ${JSON.stringify(stageOne)}\n\n`);
   expect(parseInvalidation(stageOne)).toEqual(stageOne);
   expect(() => parseInvalidation({ ...stageOne, liveness: 'alive' })).toThrow(/Invalid/);
   expect(() => parseInvalidation({ ...stageOne, phase: 'unknown' })).toThrow(/Invalid/);
-  const liveRead = vi.fn(async () => ({ id: 'run', revision: 1, liveness: 'running' as const,
-    live: { phase: 'executing' as 'executing' | 'indexing', stage: 1 as number | null } }));
+  const liveRead = vi.fn(async (): Promise<RevisionSnapshot> => ({
+    id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 },
+  }));
   expect(await refetch(liveRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'indexing', stage: null } }, stageOne))
     .toEqual({ id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } });
   expect(await refetch(liveRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } }, stageOne)).toBeNull();

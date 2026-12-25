@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { Server, type ServerResponse } from 'node:http';
-import { sessionLiveness, validAttemptSelection } from '../policy/observations.ts';
+import { liveKey, validAttemptSelection } from '../policy/observations.ts';
 import { markdown } from '../reporting/index.ts';
 import { CursorError } from '../state/read-model.ts';
 import { detailHeaders } from './model.ts';
@@ -52,15 +52,15 @@ export async function serve(file: string, port: number): Promise<Server> {
   let snapshot: Snapshot | null = null;
   let json = '';
   let availability = observations.availability();
-  let lastLive = '';
   let observedLive = false;
   function publish(value: RunInvalidation) {
     const next = revisions.next(value);
     if (next) for (const client of clients) send(client, next);
   }
-  function liveKey(value: Snapshot | null) {
-    if (!value) return '';
-    return JSON.stringify([value.liveness ?? null, value.live?.phase ?? null, value.live?.stage ?? null]);
+  function setSnapshot(next: Snapshot, hasLive: boolean) {
+    snapshot = next;
+    json = JSON.stringify(next);
+    observedLive = hasLive;
   }
   function refresh() {
     const state = observations.availability();
@@ -68,34 +68,22 @@ export async function serve(file: string, port: number): Promise<Server> {
       availability = state;
       snapshot = null;
       json = '';
-      lastLive = '';
       observedLive = false;
       publish(invalidation(state));
       return;
     }
-    const next = snapshot ? observations.observe(snapshot.marker) : observations.observe();
+    const next = snapshot ? observations.observeChanged(snapshot.marker) : observations.observeInitial();
     if (next) {
-      snapshot = next.snapshot;
-      json = JSON.stringify(next.snapshot);
-      lastLive = liveKey(next.snapshot);
-      observedLive = next.observedLive;
+      setSnapshot(next.snapshot, next.observedLive);
     } else if (snapshot) {
-      const live = observations.live({ runId: snapshot.id, owner: snapshot.owner });
-      const liveness = sessionLiveness(snapshot.sessions.at(-1), live.active);
-      const status = liveness === 'running' && live.status && live.status.runId === snapshot.id && live.status.session === snapshot.owner
-        ? live.status : null;
-      observedLive = live.active !== undefined || status !== null;
-      const nextKey = JSON.stringify([liveness ?? null, status?.phase ?? null, status?.stage ?? null]);
-      if (nextKey !== lastLive) {
-        snapshot = { ...snapshot, liveness, live: status };
-        json = JSON.stringify(snapshot);
-        lastLive = nextKey;
-      }
+      const live = observations.refreshLive(snapshot);
+      if (live.changed) setSnapshot(live.snapshot, live.observedLive);
+      else observedLive = live.observedLive;
     }
     availability = state;
     const current = snapshot;
     const livePayload = current && (observedLive || current.liveness === 'running' || current.live !== null)
-      ? { liveness: current.liveness, phase: current.live?.phase ?? null, stage: current.live?.stage ?? null }
+      ? liveKey(current)
       : undefined;
     publish(invalidation(state, current?.marker, livePayload));
   }

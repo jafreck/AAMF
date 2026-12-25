@@ -2,13 +2,13 @@ import { statSync } from 'node:fs';
 import type { SourceOverview } from '../contracts.ts';
 import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
 import { CursorError, openRunReader, readLiveObservation, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
-import { assertExportRevision, validAttemptSelection, type LiveObservation } from '../policy/observations.ts';
+import { liveKey, resolveLiveState, sameLiveState, validAttemptSelection } from '../policy/observations.ts';
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { observationsEvidence, type EvidenceLocator, type EvidenceOptions, type EvidenceReader, type EvidenceResult } from './evidence.ts';
 import { offline } from './export.ts';
 import type { AttemptDetail } from './model.ts';
 import { offlinePage } from './page.ts';
-import { project, projectQueries } from './projection.ts';
+import { observeQueries, projectQueries, type LiveReader, type Snapshot } from './projection.ts';
 import { invalidation } from './sse.ts';
 
 type Operational = RunQueries['operational'];
@@ -50,13 +50,13 @@ export class RunObservations {
   private readonly reader: RunReader;
   private readonly evidenceReader: EvidenceReader;
   private readonly loreReader: () => SourceOverview | null;
-  private readonly liveReader: (expected: { runId: string; owner: string | null }) => LiveObservation;
+  private readonly liveReader: LiveReader;
 
   constructor(
     reader: RunReader,
     evidenceReader: EvidenceReader,
     loreReader: () => SourceOverview | null = () => null,
-    liveReader: (expected: { runId: string; owner: string | null }) => LiveObservation = () => ({}),
+    liveReader: LiveReader = () => ({}),
   ) {
     this.reader = reader;
     this.evidenceReader = evidenceReader;
@@ -64,8 +64,14 @@ export class RunObservations {
     this.liveReader = liveReader;
   }
 
-  live(expected: { runId: string; owner: string | null }): LiveObservation {
-    return this.liveReader(expected);
+  refreshLive(current: Snapshot) {
+    const observation = this.liveReader({ runId: current.id, owner: current.owner });
+    const next = resolveLiveState({ runId: current.id, owner: current.owner }, current.sessions.at(-1), observation);
+    return {
+      observedLive: observation.active !== undefined || observation.status !== null,
+      changed: !sameLiveState(liveKey(current), liveKey(next)),
+      snapshot: { ...current, ...next },
+    };
   }
 
   lore(): SourceOverview | null {
@@ -90,29 +96,21 @@ export class RunObservations {
     return this.reader.snapshot(queries => inspection(queries, view, cursor));
   }
 
-  observe(previous?: { id: string; revision: number } | RunMarker) {
-    const projectWithLive = (queries: RunQueries) => {
-      const facts = queries.dashboard.bootstrap();
-      assertExportRevision(queries.marker, facts.marker);
-      const live = this.liveReader({ runId: facts.id, owner: facts.owner });
-      return {
-        snapshot: project(facts, live),
-        observedLive: live.active !== undefined || live.status !== null,
-      };
-    };
-    if (previous) {
-      const queries = this.reader.changed(previous);
-      return queries ? projectWithLive(queries) : null;
-    }
-    return this.reader.snapshot(projectWithLive);
+  observeInitial() {
+    return this.reader.snapshot(queries => observeQueries(queries, this.liveReader));
+  }
+
+  observeChanged(previous: { id: string; revision: number } | RunMarker) {
+    const queries = this.reader.changed(previous);
+    return queries ? observeQueries(queries, this.liveReader) : null;
   }
 
   snapshot() {
-    return this.observe()!.snapshot;
+    return this.observeInitial().snapshot;
   }
 
   changed(previous: { id: string; revision: number } | RunMarker) {
-    return this.observe(previous)?.snapshot ?? null;
+    return this.observeChanged(previous)?.snapshot ?? null;
   }
 
   timeline(cursor?: RunCursor) {
