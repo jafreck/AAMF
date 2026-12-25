@@ -100,7 +100,12 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
     for (const obligation of plan.obligations) obligations.add(obligation.id);
   }
   const mappings = Object.fromEntries(sources.map(file => [file, plan.fileMappings?.[file]]));
-  const includeRetired = Boolean(plan.retiredSources?.length && (selection.details?.replan || selection.details?.shard));
+  const includeRetired = Boolean(
+    plan.retiredSources?.length
+    && (selection.details?.replan
+      || selection.details?.shard === 'workspace'
+      || selection.details?.shard?.startsWith('workspace:')),
+  );
   return {
     sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),
     instructions: canonical({

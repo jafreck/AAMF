@@ -490,10 +490,42 @@ it('validates retiredSources, tracks obligations for referenced and unreferenced
   expect(validated.retiredSources).toHaveLength(2);
   expect(validated.obligations.find(o => o.id === unsafeId)?.description).toContain(unsafe);
   expect(validated.obligations.find(o => o.id === reflectId)?.description).toContain(reflect);
-  expect(validated.units[0].tasks.at(-1)?.obligations).toContain(unsafeId);
+  expect(validated.units[0].tasks.find(task => task.id === 'a')?.obligations).toContain(unsafeId);
+  expect(validated.units[0].tasks.find(task => task.id === 'b')?.obligations).not.toContain(unsafeId);
   expect(validated.units[0].tasks.some(task => task.obligations.includes(reflectId))).toBe(false);
   expect(validated.units[0].tasks.some(task => task.obligations.includes('seams-pkg'))).toBe(false);
   expect(validate(spec, extendedSource, validated, facts)).toEqual(validated);
+
+  const withoutEvidence = validate(spec, extendedSource, makeRetiredPlan());
+  expect(withoutEvidence.obligations.find(o => o.id === unsafeId)?.description).toContain(unsafe);
+  expect(withoutEvidence.obligations.find(o => o.id === reflectId)?.description).toContain(reflect);
+  expect(withoutEvidence.units[0].tasks.some(task => task.obligations.includes(unsafeId))).toBe(false);
+
+  const retiredSeamId = seamId(facts.edges[0]);
+  const withRetiredSeamBreak = makeRetiredPlan();
+  withRetiredSeamBreak.units.push({
+    id: 'other', root: 'other', contract: 'other api', mode: 'serial', dependsOn: [], wiring: {},
+    tasks: [{ id: 'other-t', description: 'other', sources: ['b.ts'], paths: ['other/b.go'], dependsOn: [], obligations: [] }],
+  });
+  withRetiredSeamBreak.units[0].tasks.pop();
+  withRetiredSeamBreak.units[0].tasks[0].obligations = ['compute'];
+  withRetiredSeamBreak.seamBreaks = [{ from: 'pkg', to: 'other', obligation: 'compute', seams: [retiredSeamId] }];
+  expect(() => validate(spec, extendedSource, withRetiredSeamBreak, facts)).toThrow(`references retired seam ${retiredSeamId}`);
+
+  const multiUnitPlan = makeRetiredPlan();
+  const taskB = multiUnitPlan.units[0].tasks.pop()!;
+  taskB.paths = ['api/b.go'];
+  multiUnitPlan.units.push({
+    id: 'api', root: 'api', contract: 'api contract', mode: 'serial', dependsOn: [], wiring: {},
+    tasks: [taskB],
+  });
+  const multiFacts: Evidence = {
+    ...facts,
+    edges: [...facts.edges, { kind: 'call', from: 'b.ts', to: unsafe, name: 'allocate', line: 1 }],
+  };
+  const multiValidated = validate(spec, extendedSource, multiUnitPlan, multiFacts);
+  expect(multiValidated.units.find(u => u.id === 'pkg')?.tasks[0].obligations).toContain(unsafeId);
+  expect(multiValidated.units.find(u => u.id === 'api')?.tasks[0].obligations).toContain(unsafeId);
 
   const stillUncovered = makeRetiredPlan();
   stillUncovered.retiredSources.pop();
@@ -533,6 +565,37 @@ it('validates retiredSources, tracks obligations for referenced and unreferenced
   });
   const revalidated = validate(spec, extendedSource, updatedReason, facts);
   expect(revalidated.obligations.find(o => o.id === unsafeId)?.description).toContain('Updated rationale for retiring Unsafe.');
+
+  expect(() => mergePlanPatch(validated, {
+    units: validated.units,
+    retiredSources: [
+      { path: unsafe, reason: 'one' },
+      { path: unsafe, reason: 'two' },
+    ],
+  })).toThrow(`Duplicate retired source: ${unsafe}`);
+
+  const unitWithoutB = structuredClone(revalidated.units[0]);
+  unitWithoutB.tasks = unitWithoutB.tasks.filter(task => task.id !== 'b');
+  unitWithoutB.tasks[0].obligations = [...new Set([...unitWithoutB.tasks[0].obligations, 'compute'])];
+  const retireMappedInPlace = mergePlanPatch(revalidated, {
+    units: [unitWithoutB],
+    retiredSources: [{ path: 'b.ts', reason: 'Replaced by target runtime.' }],
+  });
+  expect(retireMappedInPlace.fileMappings?.['b.ts']).toBeUndefined();
+  expect(() => validate(spec, extendedSource, retireMappedInPlace, facts)).not.toThrow();
+
+  const retireMappedConflict = mergePlanPatch(revalidated, {
+    units: [unitWithoutB],
+    retiredSources: [{ path: 'b.ts', reason: 'Replaced by target runtime.' }],
+    fileMappings: { 'b.ts': 'pkg/b.go' },
+  });
+  expect(() => validate(spec, extendedSource, retireMappedConflict, facts)).toThrow('Retired source cannot have a file mapping: b.ts');
+
+  const removeUnitPreservesRetired = mergePlanPatch(multiValidated, {
+    removeUnits: ['api'],
+    units: [multiValidated.units[0]],
+  });
+  expect(removeUnitPreservesRetired.obligations.some(o => o.id === reflectId)).toBe(true);
 
   const unretiredUnit = structuredClone(revalidated.units[0]);
   unretiredUnit.tasks[0].sources.push(reflect);

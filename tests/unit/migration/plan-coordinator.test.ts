@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { proposal, type Plan } from '../../../src/contracts.ts';
-import { seamId, symbolId, validate, type Evidence } from '../../../src/knowledge/plan.ts';
+import { mergePlanPatch, seamId, symbolId, validate, type Evidence } from '../../../src/knowledge/plan.ts';
 import { canLandUnit, diffPlans, installPlanRevision, readyUnits, ReplanBudgetExhausted } from '../../../src/migration/plan-coordinator.ts';
 import { latestPlanRevision, listPlanRevisions, recordPlanRevision } from '../../../src/state/plan-revisions.ts';
 import { claim, open } from '../../../src/state/schema.ts';
@@ -170,4 +170,29 @@ it('scopes plan_revisions and replan budgets per generation', () => {
   } finally {
     db.close();
   }
+});
+
+it('marks consumer units for rebuild when a retired source reason changes while leaving unrelated units unchanged', () => {
+  const spec = config();
+  const src = { ...source, files: ['a.ts', 'b.ts', 'unsafe.java'] };
+  const facts: Evidence = {
+    lines: new Map([['a.ts', 5], ['b.ts', 5], ['unsafe.java', 5]]),
+    declarations: new Map([
+      ['a.ts', [{ id: symbolId('a.ts', { kind: 'function', name: 'fa', signature: null, startLine: 1 }), name: 'fa', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+      ['b.ts', [{ id: symbolId('b.ts', { kind: 'function', name: 'fb', signature: null, startLine: 1 }), name: 'fb', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+      ['unsafe.java', [{ id: symbolId('unsafe.java', { kind: 'function', name: 'alloc', signature: null, startLine: 1 }), name: 'alloc', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+    ]),
+    edges: [{ kind: 'call', from: 'a.ts', to: 'unsafe.java', name: 'alloc', line: 2 }],
+  };
+  const initial = validate(spec, src, {
+    ...makePlan([unitSpec('a', 'a.ts'), unitSpec('b', 'b.ts')]),
+    retiredSources: [{ path: 'unsafe.java', reason: 'JVM Unsafe helper.' }],
+  }, facts);
+  const updated = validate(spec, src, mergePlanPatch(initial, {
+    units: initial.units,
+    retiredSources: [{ path: 'unsafe.java', reason: 'Updated rationale.' }],
+  }), facts);
+  const dispositions = diffPlans(initial, updated);
+  expect(dispositions.get('a')).toBe('rebuild');
+  expect(dispositions.get('b')).toBe('unchanged');
 });

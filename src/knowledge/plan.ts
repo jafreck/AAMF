@@ -409,6 +409,18 @@ function resolveOwner(ownershipMap: OwnershipMap, evidence: Evidence, file: stri
   return ownershipMap.remainderOwners.get(file);
 }
 
+function resolveTasks(unit: Unit, file: string, line: number): Task[] {
+  const exact = unit.tasks.filter(task => task.sources.includes(file)
+    && (!task.ranges?.length || task.ranges.some(range => range.path === file && range.start <= line && line <= range.end)));
+  if (exact.length) return exact;
+  const bySource = unit.tasks.filter(task => task.sources.includes(file));
+  return bySource.length ? bySource : [unit.tasks.at(-1)!];
+}
+
+function compareText(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evidence | undefined, problems: string[]) {
   const obligations = new Map(plan.obligations.map(o => [o.id, o.description]));
   function requireReview(unit: Unit, id: string, description: string) {
@@ -477,11 +489,15 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   if (plan.seamBreaks?.length && !evidence) problems.push('Seam breaks require SCIP evidence');
   const unresolved = new Set<Unit>();
   const providers = new Set<Unit>();
-  const retiredRefs = new Map<string, Set<Unit>>();
+  const retiredRefs = new Map<string, Map<Unit, Set<Task>>>();
+  const retiredSeams = new Set<string>();
   if (evidence) {
     const observed = new Map<string, { consumer: Unit; provider: Unit; edge: Evidence['edges'][number] }>();
     for (const edge of evidence.edges) {
-      if (owners.retiredFiles.has(edge.from)) continue;
+      if (owners.retiredFiles.has(edge.from)) {
+        retiredSeams.add(seamId(edge));
+        continue;
+      }
       const consumer = resolveOwner(owners, evidence, edge.from, edge.line);
       if (!consumer) {
         problems.push(`Unindexed edge source: ${edge.from}`);
@@ -492,9 +508,12 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
         continue;
       }
       if (owners.retiredFiles.has(edge.to)) {
-        const consumers = retiredRefs.get(edge.to) ?? new Set<Unit>();
-        consumers.add(consumer);
-        retiredRefs.set(edge.to, consumers);
+        retiredSeams.add(seamId(edge));
+        const byUnit = retiredRefs.get(edge.to) ?? new Map<Unit, Set<Task>>();
+        retiredRefs.set(edge.to, byUnit);
+        const tasks = byUnit.get(consumer) ?? new Set<Task>();
+        byUnit.set(consumer, tasks);
+        for (const task of resolveTasks(consumer, edge.from, edge.line)) tasks.add(task);
         continue;
       }
       const provider = resolveOwner(owners, evidence, edge.to, undefined, edge.name);
@@ -508,8 +527,11 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
     }
     for (const [id, key] of broken) {
       const seam = observed.get(id);
-      if (!seam) problems.push(`Seam break ${key} references unknown seam ${id}`);
-      else if (`${seam.consumer.id}:${seam.provider.id}` !== key) {
+      if (!seam) {
+        problems.push(retiredSeams.has(id)
+          ? `Seam break ${key} references retired seam ${id}`
+          : `Seam break ${key} references unknown seam ${id}`);
+      } else if (`${seam.consumer.id}:${seam.provider.id}` !== key) {
         problems.push(`Seam ${id} belongs to ${seam.consumer.id}:${seam.provider.id}, not ${key}`);
       }
     }
@@ -530,17 +552,22 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   for (const unit of unresolved) {
     requireReview(unit, `seams-${unit.id}`, `Review unresolved SCIP calls and type references in ${unit.id} against the source`);
   }
-  for (const [file, reason] of [...owners.retiredFiles].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [file, reason] of [...owners.retiredFiles].sort(([a], [b]) => compareText(a, b))) {
     const id = retiredSourceObligationId(file);
     const description = retiredSourceDescription(file, reason);
-    const consumers = [...(retiredRefs.get(file) ?? [])].sort((a, b) => a.id.localeCompare(b.id));
-    if (consumers.length) {
-      for (const unit of consumers) requireReview(unit, id, description);
-    } else if (obligations.has(id) && obligations.get(id) !== description) {
+    const consumers = [...(retiredRefs.get(file) ?? [])].sort(([a], [b]) => compareText(a.id, b.id));
+    if (obligations.has(id) && obligations.get(id) !== description) {
       problems.push(`Conflicting review obligation: ${id}`);
-    } else if (!obligations.has(id)) {
+      continue;
+    }
+    if (!obligations.has(id)) {
       plan.obligations.push({ id, description });
       obligations.set(id, description);
+    }
+    for (const [unit, tasks] of consumers) {
+      if (unit.tasks.some(task => task.obligations.includes(id))) continue;
+      const target = [...tasks].sort((a, b) => compareText(a.id, b.id))[0];
+      target.obligations.push(id);
     }
   }
 }
@@ -644,35 +671,12 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
       else next.obligations.push(item);
     }
   }
-  if (removed.size) {
-    const referenced = new Set(next.units.flatMap(unit => unit.tasks.flatMap(task => task.obligations)));
-    next.obligations = next.obligations.filter(item => referenced.has(item.id) || patchedObligations.has(item.id));
-  }
-  if (next.fileMappings && removedRoots.length) {
-    for (const [file, target] of Object.entries(next.fileMappings)) {
-      if (removedRoots.some(root => contains(root, target))) delete next.fileMappings[file];
-    }
-  }
-  if (patch.fileMappings) {
-    next.fileMappings = { ...next.fileMappings, ...patch.fileMappings };
-  }
-  const splitFiles = new Set(next.units.flatMap(unit => Object.keys(unit.symbolOwnership ?? {})));
-  if (next.fileMappings) {
-    for (const file of splitFiles) delete next.fileMappings[file];
-    if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
-  }
-  if (next.seamBreaks?.length && removed.size) {
-    next.seamBreaks = next.seamBreaks.filter(item => !removed.has(item.from) && !removed.has(item.to));
-  }
-  if (patch.seamBreaks?.length) {
-    const byKey = new Map((next.seamBreaks ?? []).map(item => [`${item.from}:${item.to}:${item.obligation}`, item]));
-    for (const item of patch.seamBreaks) byKey.set(`${item.from}:${item.to}:${item.obligation}`, item);
-    next.seamBreaks = [...byKey.values()];
-  }
   const dropRetiredObligations = new Set<string>();
   const retiredByPath = new Map((next.retiredSources ?? []).map(item => [item.path, item]));
-  const patchedRetiredPaths = new Set((patch.retiredSources ?? []).map(item => item.path));
+  const patchedRetiredPaths = new Set<string>();
   for (const item of patch.retiredSources ?? []) {
+    if (patchedRetiredPaths.has(item.path)) throw new Error(`Duplicate retired source: ${item.path}`);
+    patchedRetiredPaths.add(item.path);
     const prior = retiredByPath.get(item.path);
     if (prior && prior.reason !== item.reason) dropRetiredObligations.add(retiredSourceObligationId(item.path));
     retiredByPath.set(item.path, item);
@@ -691,6 +695,15 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
   }
   if (retiredByPath.size) next.retiredSources = [...retiredByPath.values()];
   else delete next.retiredSources;
+  const keptRetiredObligations = new Set(
+    [...retiredByPath.keys()].map(retiredSourceObligationId).filter(id => !dropRetiredObligations.has(id)),
+  );
+  if (removed.size) {
+    const referenced = new Set(next.units.flatMap(unit => unit.tasks.flatMap(task => task.obligations)));
+    next.obligations = next.obligations.filter(
+      item => referenced.has(item.id) || patchedObligations.has(item.id) || keptRetiredObligations.has(item.id),
+    );
+  }
   if (dropRetiredObligations.size) {
     next.obligations = next.obligations.filter(item => !dropRetiredObligations.has(item.id) || patchedObligations.has(item.id));
     for (const unit of next.units) {
@@ -698,6 +711,31 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
         task.obligations = task.obligations.filter(id => !dropRetiredObligations.has(id));
       }
     }
+  }
+  const patchedMappings = new Set(Object.keys(patch.fileMappings ?? {}));
+  if (next.fileMappings && removedRoots.length) {
+    for (const [file, target] of Object.entries(next.fileMappings)) {
+      if (removedRoots.some(root => contains(root, target))) delete next.fileMappings[file];
+    }
+  }
+  if (patch.fileMappings) {
+    next.fileMappings = { ...next.fileMappings, ...patch.fileMappings };
+  }
+  const splitFiles = new Set(next.units.flatMap(unit => Object.keys(unit.symbolOwnership ?? {})));
+  if (next.fileMappings) {
+    for (const file of splitFiles) delete next.fileMappings[file];
+    for (const file of retiredByPath.keys()) {
+      if (!patchedMappings.has(file)) delete next.fileMappings[file];
+    }
+    if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
+  }
+  if (next.seamBreaks?.length && removed.size) {
+    next.seamBreaks = next.seamBreaks.filter(item => !removed.has(item.from) && !removed.has(item.to));
+  }
+  if (patch.seamBreaks?.length) {
+    const byKey = new Map((next.seamBreaks ?? []).map(item => [`${item.from}:${item.to}:${item.obligation}`, item]));
+    for (const item of patch.seamBreaks) byKey.set(`${item.from}:${item.to}:${item.obligation}`, item);
+    next.seamBreaks = [...byKey.values()];
   }
   if (next.seamBreaks && !next.seamBreaks.length) delete next.seamBreaks;
   return next;

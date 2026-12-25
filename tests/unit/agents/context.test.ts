@@ -108,6 +108,17 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
     target, scope: ['lib/a.ts'],
   });
   expect(JSON.parse(shardBrief.instructions)).toMatchObject({ retiredSources: retired });
+
+  const unitShardBrief = await service.build('verdict', { kind: 'unit', unitId: 'math' }, {
+    role: 'auditor',
+    brief: {
+      design: withRetired,
+      evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
+      selection: { paths: ['lib/a.ts'], details: { shard: 'unit:math', sourceParity: {} } },
+    },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(unitShardBrief.instructions)).not.toHaveProperty('retiredSources');
 });
 
 it('narrows repair source context to sources mapped from the failed target paths', async () => {
