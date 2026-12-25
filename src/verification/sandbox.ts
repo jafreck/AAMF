@@ -1,10 +1,11 @@
+import { existsSync } from 'node:fs';
 import { constants } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import type { Attribution, Environment, Verification } from '../contracts.ts';
-import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache } from '../languages/index.ts';
+import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache, sharedCacheEnvironment } from '../languages/index.ts';
 import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import { commandOutput, GateFailure } from './findings.ts';
@@ -144,6 +145,13 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
       protectedRoots: { defaultDenyParentRoots: [state] },
     });
     const offline = spec.verification.offlineVerify;
+    const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
+    const sharedCacheRoot = !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
+      ? join(scratch, 'shared-cache') : undefined;
+    if (sharedCacheRoot && !await cloneDirCow(sharedCacheSource, sharedCacheRoot, { fallbackToCopy: true })) {
+      throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
+    }
+    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
     return await fn({
       root, cwd, paths, oracle, tree: expected.tree,
       async run(command, vars, options = {}) {
@@ -174,6 +182,7 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
             AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...cacheEnvironment(pack, scratch),
+            ...sharedCache,
             PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
             ...(!sandbox.confined && {
               TMPDIR: scratch,

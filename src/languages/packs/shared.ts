@@ -34,6 +34,7 @@ export const zeroCounts = () => ({ total: 0, passed: 0, skipped: 0, failed: 0 })
 
 export const defaultEnvironment = (overrides: Partial<EnvironmentAdapter> = {}): EnvironmentAdapter => ({
   cacheEnv: { XDG_CACHE_HOME: 'cache' },
+  sharedCacheEnv: {},
   cacheSeed: [],
   offlineEnv: {},
   localBinDirs: [],

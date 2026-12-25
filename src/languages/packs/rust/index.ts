@@ -20,6 +20,7 @@ export const rustPack = definePack({
   },
   environment: {
     cacheEnv: { CARGO_TARGET_DIR: 'target' },
+    sharedCacheEnv: { CARGO_HOME: 'cargo' },
     offlineEnv: { CARGO_NET_OFFLINE: 'true' },
     unitEnv: (spec): Record<string, string> => spec.policy.strictDeadCodeLint ? {} : { RUSTFLAGS: '-A dead_code' },
     lockCommand: (value, paths) => paths.includes('Cargo.lock') && !/\s--(?:locked|frozen)\b/.test(value)

@@ -1,7 +1,7 @@
 import { basename, matchesGlob, relative } from 'node:path/posix';
 import type { Spec } from '../configuration.ts';
 import { path } from '../contracts.ts';
-import { cacheEnvironment, seedCache } from './cache.ts';
+import { cacheEnvironment, seedCache, sharedCacheEnvironment } from './cache.ts';
 import type {
   IndexingAdapter,
   LanguagePack,
@@ -33,6 +33,7 @@ export {
   reporterRegistry,
   runTestsWithReporter,
   seedCache,
+  sharedCacheEnvironment,
 };
 export type {
   IndexingAdapter,
@@ -86,6 +87,7 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
       lockfiles: custom.lockfiles ?? base?.lockfiles ?? [],
       environment: {
         cacheEnv,
+        sharedCacheEnv: base?.environment.sharedCacheEnv ?? {},
         cacheSeed,
         offlineEnv: base?.environment.offlineEnv ?? {},
         localBinDirs: base?.environment.localBinDirs ?? [],
@@ -183,6 +185,7 @@ export function packDigestInputs(pack: LanguagePack, spec: Spec) {
     gitignore: pack.gitignore,
     lockfiles: pack.lockfiles,
     cacheEnv: pack.environment.cacheEnv,
+    sharedCacheEnv: pack.environment.sharedCacheEnv,
     cacheSeed: pack.environment.cacheSeed,
     offlineEnv: pack.environment.offlineEnv,
     localBinDirs: pack.environment.localBinDirs,
