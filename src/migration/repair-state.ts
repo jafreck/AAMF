@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
+import { recordLimit } from '../state/operator.ts';
 import * as sql from '../state/sql.generated.ts';
 import type { Statements } from '../state/transaction.ts';
 
@@ -227,12 +228,6 @@ export function limitReason(db: DatabaseSync, name: string, generation: number, 
       stalled = 0;
     } else if (++stalled >= budget.stallAfter) return 'no improvement in blockers';
   }
-}
-
-export function recordLimit(db: Statements, session: string, kind: 'repair' | 'convergence', name: string,
-  reason: string, remaining: string) {
-  db.prepare('INSERT INTO limits(session,kind,name,reason,remaining) VALUES(?,?,?,?,?)')
-    .run(session, kind, name, reason, remaining);
 }
 
 export function exhausted(db: DatabaseSync, session: string, name: string, generation: number, reason: string) {

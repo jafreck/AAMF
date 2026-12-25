@@ -6,11 +6,13 @@ import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
 import { latestPlanRevision, listPlanRevisions, recordPlanRevision } from '../state/plan-revisions.ts';
-import { hash } from '../state/schema.ts';
+import { recordLimit } from '../state/operator.ts';
+import { hash, write } from '../state/schema.ts';
 import { ApiChangeRequested, ReplanRequested, completeReplanAttempt, contribution, forkUnit, inputAnchor,
   invalidateUnitWork, recordCoalescedApi, requests, reserveApi, retained,
   retainedUnit, retainedVersions } from '../state/unit-work.ts';
 import { existingUnitForkRevision } from '../state/unit-schema.ts';
+import { fail } from '../state/work.ts';
 import { runGraph } from './graph.ts';
 import { decide, propose, type RetryBudget, type Services } from './operations.ts';
 import { ReplanBudgetExhausted, canLandUnit, diffPlans, installPlanRevision, readyUnits, type ApiChangeItem } from './plan-coordinator.ts';
@@ -214,16 +216,23 @@ async function replanUnit(
   const { db } = s.writer;
   const { maxReplansPerUnit, maxGlobalReplans, maxUnitRetries } = s.spec.verification;
   const revisions = listPlanRevisions(db);
+  const currentRevision = revisions.at(-1)?.revision ?? 1;
+  const replanName = `replan:${triggerUnit.id}:r${currentRevision}`;
+  const exhaustReplan = (message: string) => write(s.writer, tx =>
+    recordLimit(tx, s.writer.session, 'repair', replanName, message, '[]'));
   const globalReplans = revisions.filter(rev => rev.parentRevision !== null).length;
   if (globalReplans >= maxGlobalReplans) {
-    throw new ReplanBudgetExhausted(`Global replan budget exhausted (${maxGlobalReplans})`);
+    const message = `Global replan budget exhausted (${maxGlobalReplans})`;
+    exhaustReplan(message);
+    throw new ReplanBudgetExhausted(message);
   }
   const unitReplans = revisions.filter(rev => rev.parentRevision !== null && rev.triggerUnit === triggerUnit.id).length;
   if (unitReplans >= maxReplansPerUnit) {
-    throw new ReplanBudgetExhausted(`Unit ${triggerUnit.id} replan budget exhausted (${maxReplansPerUnit})`);
+    const message = `Unit ${triggerUnit.id} replan budget exhausted (${maxReplansPerUnit})`;
+    exhaustReplan(message);
+    throw new ReplanBudgetExhausted(message);
   }
   const currentPlan = frozen(db).plan;
-  const currentRevision = revisions.at(-1)?.revision ?? 1;
   const done = new Set(currentPlan.units.filter(u => accepted(db, publication(u.id))).map(u => u.id));
   const base = required(db);
   const entries = await s.git.entries(base);
@@ -248,7 +257,7 @@ async function replanUnit(
   return propose(s, {
     label: 'replan',
     work: {
-      stage: 3, name: `replan:${triggerUnit.id}:r${currentRevision}`, stream: `private:replan:${triggerUnit.id}`,
+      stage: 3, name: replanName, stream: `private:replan:${triggerUnit.id}`,
       base, plan: planId, policy: 'defer-audit', scope: [], dependencies: [],
     },
     base,
@@ -270,7 +279,6 @@ async function replanUnit(
         throw new SemanticCorrection(error instanceof Error ? error.message : String(error), output);
       }
     },
-    done: () => undefined,
     settle: async (job, output, abort) => {
       if (output.status !== 'pass' || !output.planPatch) {
         return { ok: false, error: output.summary || 'Replan did not return a planPatch' };
@@ -281,10 +289,18 @@ async function replanUnit(
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
-      const installed = installPlanRevision(s.writer, currentPlan, merged, {
-        reason, triggerUnit: triggerUnit.id, maxReplansPerUnit, maxGlobalReplans,
-        validate: candidate => candidate,
-      });
+      let installed: ReturnType<typeof installPlanRevision>;
+      try {
+        installed = installPlanRevision(s.writer, currentPlan, merged, {
+          reason, triggerUnit: triggerUnit.id, maxReplansPerUnit, maxGlobalReplans,
+          validate: candidate => candidate,
+        });
+      } catch (error) {
+        if (!(error instanceof ReplanBudgetExhausted)) throw error;
+        fail(s.writer, job, error.message);
+        exhaustReplan(error.message);
+        throw error;
+      }
       completeReplanAttempt(s.writer, job, reason);
       for (const existing of currentPlan.units) {
         if (done.has(existing.id)) continue;

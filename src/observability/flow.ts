@@ -305,14 +305,24 @@ export function flow(f: FlowFacts): Flow {
 
   const session = f.sessions.at(-1)?.id;
   const spent = new Set(f.limits.filter(l => l.session === session).map(l => l.name));
+  const exhaustedInputs = new Set<string>();
+  const exhaustedUnits = new Set<string>();
+  for (const name of spent) {
+    const input = /^inputs:([^:]+):/.exec(name)?.[1];
+    if (input !== undefined) exhaustedInputs.add(input);
+    const unit = /^(?:replan|api):([^:]+):/.exec(name)?.[1];
+    if (unit !== undefined) exhaustedUnits.add(unit);
+  }
+  const spent4 = spent.has('oracle');
+  const spent5 = [...budgets].some(name => spent.has(name));
   const nodeExhausted = (n: FlowNode) => spent.has(n.id)
-    || (n.kind === 'task' && [...spent].some(name => name.startsWith(`inputs:${n.label}:`)))
-    || (n.stage === 4 && spent.has('oracle'))
-    || (n.stage === 5 && [...budgets].some(name => spent.has(name)));
+    || (n.kind === 'task' && exhaustedInputs.has(n.label))
+    || (n.stage === 4 && spent4)
+    || (n.stage === 5 && spent5);
   const groupExhausted = (id: string) => {
-    if (id === 'stage:4') return spent.has('oracle');
-    if (id === 'stage:5') return [...budgets].some(name => spent.has(name));
-    if (id.startsWith('unit:') && [...spent].some(name => name.startsWith(`replan:${id.slice(5)}:`))) return true;
+    if (id === 'stage:4') return spent4;
+    if (id === 'stage:5') return spent5;
+    if (id.startsWith('unit:') && exhaustedUnits.has(id.slice(5))) return true;
     return (members.get(id) ?? []).some(nodeExhausted);
   };
 
@@ -349,11 +359,9 @@ export function flow(f: FlowFacts): Flow {
         settle(unitDone, spentUnit, own.map(n => n.state)),
         own.flatMap(n => rowsOf.get(n.id)!).sort((a, b) => a.id - b.id)));
     }
-    const spent4 = groupExhausted('stage:4');
     const states4: State[] = latest.length ? latest.map(n => n.state) : [units.every(u => published(u.id)) ? 'ready' : 'waiting'];
     groups.push(group('stage:4', 'stage', 4, 'oracle', spent4 ? 'exhausted' : '',
       settle(applicable.has('oracle'), spent4, states4), stage4));
-    const spent5 = groupExhausted('stage:5');
     groups.push(group('stage:5', 'stage', 5, 'parity', spent5 ? 'exhausted' : '',
       settle(applicable.has('final'), spent5, (members.get('stage:5') ?? []).map(n => n.state)), byStage.get(5) ?? []));
     const upstream = new Set(units.flatMap(u => u.dependsOn));

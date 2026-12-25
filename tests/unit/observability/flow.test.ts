@@ -385,6 +385,22 @@ test('an exhausted limit in setup or unit stages marks that node and group exhau
   expect(group(replanExhausted, 'unit:u')).toMatchObject({ state: 'failed', caption: '2 tasks · exhausted' });
   expect(group(replanExhausted, 'unit:v')).toMatchObject({ state: 'waiting', caption: '1 task' });
 
+  const planFailed = flow(facts({
+    attempts: [attempt(1, 'init', 0, 'accepted'), attempt(2, 'plan', 1, 'failed')],
+    decisions: [accepted(1, 'init', 1, null)],
+    limits: [{ session: owner, name: 'plan' }],
+  }));
+  expect(byId(planFailed).get('plan')).toMatchObject({ state: 'failed' });
+  expect(group(planFailed, 'setup')).toMatchObject({ state: 'failed', caption: 'exhausted' });
+
+  const apiExhausted = flow(facts({
+    plan,
+    decisions: [accepted(1, 'init', 1, null), accepted(2, 'plan', 2, null), accepted(3, 'skeleton', 3)],
+    limits: [{ session: owner, name: 'api:u:7' }],
+  }));
+  expect(group(apiExhausted, 'unit:u')).toMatchObject({ state: 'failed', caption: '2 tasks · exhausted' });
+  expect(group(apiExhausted, 'unit:v')).toMatchObject({ state: 'waiting', caption: '1 task' });
+
   const resumed = flow(facts({
     plan,
     sessions: [{ id: 'old' }, { id: owner }],

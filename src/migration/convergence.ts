@@ -556,5 +556,5 @@ export async function finalize(s: Services, signal: AbortSignal) {
       }
       return auditShards(s, { base, subject: candidate, kind: 'verdict', pass: 0, signal, certification: { boundary: 'final', gates, job } });
     },
-  }, { maxAttempts: s.spec.verification.maxConvergenceRounds, stallAfter: 3 }, signal);
+  }, { maxAttempts: s.spec.verification.maxConvergenceRounds }, signal);
 }

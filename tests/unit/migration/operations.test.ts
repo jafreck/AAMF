@@ -10,7 +10,7 @@ import { result, type Assignment, type Attribution, type CheckedDispatch, type D
 import { launchStageAgent } from '../../../src/migration/invocation.ts';
 import { decide, packages } from '../../../src/migration/operations.ts';
 import { plan as planStage } from '../../../src/migration/planning.ts';
-import { assertRepairs } from '../../../src/migration/repair-state.ts';
+import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
 import { required } from '../../../src/state/identity.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { begin, fail } from '../../../src/state/work.ts';
@@ -622,4 +622,24 @@ it('records a limit row when plan exhausts its session budget and resets on resu
   await expect(planStage({ ...services, writer: claim(db, s.spec), dispatch: checked(custom) }, signal))
     .resolves.toBeUndefined();
   expect(calls).toBe(3);
+});
+
+it('detects stalls via stallAfter even when initial findings are omitted, skipping 0-blocker attempts', async () => {
+  const { s, change, db } = await fixture();
+  const task = { ...change, name: 'verified', policy: 'verified' as const, findings: undefined };
+  const recordFail = (findings: ReturnType<typeof gap>[] = []) => {
+    const job = begin(s.writer, task);
+    fail(s.writer, job, 'failed', findings);
+  };
+  recordFail();
+  recordFail();
+  recordFail();
+  expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 })).toBeUndefined();
+  recordFail([gap('b1', 'a')]);
+  expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 })).toBeUndefined();
+  recordFail([gap('b2', 'a')]);
+  recordFail([gap('b3', 'a')]);
+  recordFail([gap('b4', 'a')]);
+  expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 }))
+    .toBe('no improvement in blockers');
 });

@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { issue, result, type Gate, type Issue, type Result, type Revision } from '../contracts.ts';
-import { grant, recordLimit } from '../migration/repair-state.ts';
+import { grant } from '../migration/repair-state.ts';
 import { required, revision, type Decision } from './identity.ts';
+import { recordLimit } from './operator.ts';
 import { hash, integer } from './schema.ts';
 import { write, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';

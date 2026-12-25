@@ -72,7 +72,7 @@ export async function plan(s: Services, signal: AbortSignal) {
         }),
       };
     },
-    errorMessage: lastError => `No valid plan: ${lastError}`,
+    errorMessage: lastError => `No valid plan: ${lastError ?? 'no attempts'}`,
   }, signal);
 }
 

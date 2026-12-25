@@ -622,7 +622,7 @@ export interface ProposalRequest<T> {
   brief: Brief<AgentJobFor<'planner'>> & { job: AgentJobFor<'planner'> };
   validate: (output: Result) => void;
   settle: (job: Attempt, output: Result, signal: AbortSignal) => Promise<{ ok: true; value: T } | { ok: false; error: string }>;
-  done: () => T | undefined;
+  done?: () => T | undefined;
   errorMessage: (lastError: string | undefined) => string;
 }
 
@@ -630,7 +630,7 @@ export async function propose<T>(s: Services, request: ProposalRequest<T>, signa
   const { writer } = s;
   const { db, generation, session } = writer;
   const { work, budget, base, label } = request;
-  let value = request.done();
+  let value = request.done?.();
   const exhausted = () => repairs.limitReason(db, work.name, generation, session, budget);
   const needed = () => value === undefined && !exhausted();
   if (needed()) await runGraph(label, [loop<Services>({

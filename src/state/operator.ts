@@ -57,6 +57,12 @@ export function retryGuidance(db: Statements, session: string): readonly string[
   return row ? z.array(z.string()).parse(JSON.parse(String(row.guidance))) : [];
 }
 
+export function recordLimit(db: Statements, session: string, kind: 'repair' | 'convergence', name: string,
+  reason: string, remaining: string) {
+  db.prepare('INSERT OR IGNORE INTO limits(session,kind,name,reason,remaining) VALUES(?,?,?,?,?)')
+    .run(session, kind, name, reason, remaining);
+}
+
 export function reachedLimit(writer: Writer) {
   return !!writer.db.prepare('SELECT 1 FROM limits WHERE session=? LIMIT 1').get(writer.session);
 }
