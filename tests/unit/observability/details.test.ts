@@ -155,8 +155,10 @@ it('preserves gate diagnostic tails and prevents verbose gates from starving inv
       error: 'Agent transport failure', metadata: '{"retry":"initial"}', usage: '{"coverage":"unknown"}' }],
     gates: [1, 2, 3, 4, 5].map(verification => ({
       attempt: 1, verification, name: `gate-${verification}`, passed: 0, exitCode: 1, diagnostics: noisy,
+      waiver: null, findings: null, binding: null,
     })),
-    findings: [{ id: 20, attempt: 1, code: 'err-1', severity: 'major', category: 'build', message: 'boom', paths: '["a.ts"]' }],
+    findings: [{ id: 20, attempt: 1, code: 'err-1', severity: 'major', category: 'build', message: 'boom', paths: '["a.ts"]',
+      evidence: null, test: null }],
   });
   expect(projected.truncated).toBe(true);
   expect(projected.gates[0].diagnostics).toContain('FINAL_COMPILER_ERROR');

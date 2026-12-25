@@ -284,3 +284,25 @@ it('flags settled and errored invocations with unknown cost separately from simu
   expect(markdown(queries.reports.facts())).toContain('Invocations with unknown cost');
   expect(markdown(queries.reports.facts())).toContain(unknown);
 });
+
+it('exposes session errors, limit reasons, retry options and repair diagnostics outside bootstrap', () => {
+  const { db, writer, candidate } = fixture();
+  const job = candidate('diag');
+  job.check(undefined, false);
+  fail(writer, job.input, 'failed', [{ id: 'gap', message: 'missing', paths: ['file'], obligations: [] }]);
+  write(writer, tx => {
+    tx.prepare('INSERT INTO repair_limits(session,name,reason,remaining) VALUES(?,?,?,?)')
+      .run(writer.session, 'diag', 'round limit', '["gap"]');
+    tx.prepare('INSERT INTO retry_options(session,target,model,guidance) VALUES(?,?,?,?)')
+      .run(writer.session, 'unit:a', 'model-x', '["focus on errors"]');
+    tx.prepare('UPDATE sessions SET error=?, outcome=? WHERE id=?').run('boom', 'failed', writer.session);
+  });
+  const queries = queryRun(db);
+  const diag = queries.operational.diagnostics();
+  expect(diag.sessionErrors).toMatchObject([{ id: writer.session, outcome: 'failed', error: 'boom' }]);
+  expect(diag.limits).toEqual([{ session: writer.session, kind: 'repair', name: 'diag', reason: 'round limit', remaining: '["gap"]' }]);
+  expect(diag.retryOptions).toEqual([{ session: writer.session, target: 'unit:a', model: 'model-x', guidance: '["focus on errors"]' }]);
+  const detail = queries.dashboard.inspector([job.input.attempt])[0];
+  expect(detail.gates[0]).toMatchObject({ name: 'test', waiver: null, binding: null });
+  expect(detail.findings[0]).toMatchObject({ code: 'gap', evidence: null, test: null });
+});
