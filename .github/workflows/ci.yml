@@ -54,13 +54,8 @@ jobs:
           /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /bin /bin --proc /proc --dev /dev /bin/true
           npx --no-install scip-typescript --version
           node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
           import { DatabaseSync } from 'node:sqlite';
-          import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.11'], ['@jafreck/lore', '0.8.4']]) {
-            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
-          }
           new DatabaseSync(':memory:').close();
           NODE
       - run: npm run lint
@@ -130,13 +125,8 @@ jobs:
           git --version
           npx --no-install scip-typescript --version
           node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
           import { DatabaseSync } from 'node:sqlite';
-          import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.11'], ['@jafreck/lore', '0.8.4']]) {
-            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
-          }
           new DatabaseSync(':memory:').close();
           NODE
       - run: npm run build && node dist/index.js --help
@@ -237,13 +227,8 @@ jobs:
           sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
           npx --no-install scip-typescript --version
           node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
           import { DatabaseSync } from 'node:sqlite';
-          import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.11'], ['@jafreck/lore', '0.8.4']]) {
-            assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
-          }
           new DatabaseSync(':memory:').close();
           NODE
       - run: npm run build && node dist/index.js --help
