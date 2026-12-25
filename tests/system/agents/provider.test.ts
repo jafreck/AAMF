@@ -131,7 +131,8 @@ it('passes the exact immutable prefix and assignment through Cadre Claude, with 
     expect(prefix).toBe(request.system);
     expect(prefix + suffix).toBe(request.prefix + request.suffix);
     expect(accounting.start.mock.calls[index]).toEqual([digest(request.prefix), model, digest(prefix + suffix),
-      expect.objectContaining({ backend: 'claude-code', effort: 'low', job: 'serial', retry: 'initial', sharedPrefix: digest(prefix) })]);
+      expect.objectContaining({ backend: 'claude-code', effort: 'low', job: 'serial', retry: 'initial', sharedPrefix: digest(prefix) }),
+      expect.any(String)]);
   }
   expect(accounting.start.mock.calls[0][0]).toBe(accounting.start.mock.calls[1][0]);
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({

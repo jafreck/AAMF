@@ -27,13 +27,13 @@ export function assign(writer: Writer, attempt: Attempt, input: Assignment, budg
       .run(attempt.attempt, input.role, input.target, JSON.stringify(input)).lastInsertRowid);
   });
   const accounting: Accounting = {
-    start(prefix, model, prompt, metadata) {
+    start(prefix, model, prompt, metadata, invocationId) {
       return write(writer, db => {
         assertOpen(writer, attempt);
         if (budget !== undefined && integer(db, 'SELECT coalesce(sum(coalesce(input,0)+coalesce(output,0)),0) n FROM invocations') >= budget) {
           throw new Error('Token budget exhausted');
         }
-        const key = randomUUID();
+        const key = invocationId ?? randomUUID();
         db.prepare('INSERT INTO invocations(id,assignment,started,model,prefix,prompt,metadata) VALUES(?,?,?,?,?,?,?)')
           .run(key, id, Date.now(), model, prefix, prompt, encodeInvocationMetadata(metadata));
         return key;

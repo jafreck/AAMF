@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { lstat, mkdir, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { AgentLauncher, createCopilotProgressTracker, SandboxService, type AgentInvocationOptions,
-  type AgentResult, type RateLimitGate } from '@cadre-dev/framework/runtime';
+  type AgentResult, type LoggerLike, type RateLimitGate } from '@cadre-dev/framework/runtime';
 import type { DispatchEnvironment } from '../contracts.ts';
 import { cacheEnvironment, language } from '../languages/index.ts';
 import { makeWritableRecursive } from '../platform.ts';
@@ -11,7 +12,23 @@ import type { Spec } from '../spec.ts';
 import { sha256 } from './prompt-assembler.ts';
 import type { Request } from './roles.ts';
 
-export const logger = { debug() {}, info() {}, warn() {}, error() {} };
+export function createEventLogger(logDir: string): LoggerLike {
+  let ready = false;
+  function write(level: 'debug' | 'info' | 'warn' | 'error', message: string, context?: Record<string, unknown>) {
+    if (!ready) {
+      mkdirSync(logDir, { recursive: true, mode: 0o700 });
+      ready = true;
+    }
+    const line = JSON.stringify({ ts: new Date().toISOString(), level, message, ...(context ? { context } : {}) });
+    appendFileSync(join(logDir, 'events.jsonl'), `${line}\n`, { mode: 0o600 });
+  }
+  return {
+    debug: (message, context) => write('debug', message, context),
+    info: (message, context) => write('info', message, context),
+    warn: (message, context) => write('warn', message, context),
+    error: (message, context) => write('error', message, context),
+  };
+}
 export class ProviderFailure extends Error {}
 export class TransportFailure extends ProviderFailure {}
 
@@ -68,7 +85,7 @@ function ensureConfinement(sandbox: SandboxService, enabled: boolean, stateDir: 
   return check;
 }
 
-export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
+export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: LoggerLike) {
   const { agents, pipeline } = spec;
   const { runtime, cliCommand, timeoutMs, inactivityTimeoutMs, progressTimeoutMs, deepseek, antigravity } = agents;
   const backend = runtime === 'copilot' ? 'copilot' : runtime === 'claude-code' ? 'claude'
@@ -107,7 +124,8 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
   }, logger, { rateLimitGate, agentLogDir: join(pipeline.stateDir, '.aamf-agent-logs') });
   let patch: Promise<void> | undefined;
 
-  return async (input: Request, env: DispatchEnvironment, onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>, inputRoot?: string) => {
+  return async (input: Request, env: DispatchEnvironment, onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>,
+    inputRoot?: string, logInvocationId?: string) => {
     const { cwd, sourceRoot, signal, retrieval } = env;
     const { route, readOnly, work, grants } = input;
     const readableRoots = [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(retrieval?.readable ?? [])];
@@ -153,7 +171,11 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate) {
         excludedTools: ['task'],
         denyTools: [...(grants.shell ? [] : ['shell']), ...(grants.write ? [] : ['write'])],
       }, cwd, {
-        signal, inactivityTimeoutMs, progressTimeoutMs, onInvocation,
+        signal, inactivityTimeoutMs, progressTimeoutMs, onInvocation, logInvocationId,
+        logMeta: {
+          stage: `stage-${work.stage ?? 0}`, role: work.role, model: route.model ?? `${runtime}:default`,
+          attempt: work.attempt, taskId: work.workId,
+        },
         isProgressChunk: progressTimeoutMs && runtime === 'copilot' ? createCopilotProgressTracker() : undefined,
         sandbox, writableRoots: roots, readableRoots: sandboxReadableRoots,
         env: {
