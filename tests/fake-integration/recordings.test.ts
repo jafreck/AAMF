@@ -12,7 +12,33 @@ async function tempSuite() {
   return dir;
 }
 
-it('defaults to strict promptHash matching and rejects changed prompts', async () => {
+it('defaults to semantic matching and tolerates changed prompt text', async () => {
+  const dir = await tempSuite();
+  const spec = schema.parse({
+    projectName: 'demo',
+    source: { language: 'typescript', path: 'source' },
+    target: { language: 'javascript', outputPath: 'target' },
+  });
+  const promptHash = materialize(spec, work).promptHash;
+  await writeRecordingSuite(dir, {
+    schemaVersion: 1,
+    name: 'semantic-demo',
+    sourceLanguage: 'typescript',
+    targetLanguage: 'javascript',
+  }, [{
+    schemaVersion: 1,
+    id: 'step-1',
+    match: { role: work.role, job: work.job, stage: work.stage, scope: [...work.scope], promptHash },
+    result: pass,
+    files: {},
+    usage: {},
+  }]);
+  const suite = await loadRecordingSuite(dir);
+  await expect(suite.dispatch(spec)({ ...work, context: 'edited prompt' }, env, accounting))
+    .resolves.toMatchObject(pass);
+});
+
+it('supports opt-in strict promptHash matching per suite', async () => {
   const dir = await tempSuite();
   const spec = schema.parse({
     projectName: 'demo',
@@ -38,31 +64,4 @@ it('defaults to strict promptHash matching and rejects changed prompts', async (
   await expect(suite.dispatch(spec)(work, env, accounting)).resolves.toMatchObject(pass);
   await expect(suite.dispatch(spec)({ ...work, context: 'edited prompt' }, env, accounting))
     .rejects.toThrow(/Missing recorded step for promptHash/);
-});
-
-it('supports opt-in semantic matching per suite', async () => {
-  const dir = await tempSuite();
-  const spec = schema.parse({
-    projectName: 'demo',
-    source: { language: 'typescript', path: 'source' },
-    target: { language: 'javascript', outputPath: 'target' },
-  });
-  const promptHash = materialize(spec, work).promptHash;
-  await writeRecordingSuite(dir, {
-    schemaVersion: 1,
-    name: 'semantic-demo',
-    sourceLanguage: 'typescript',
-    targetLanguage: 'javascript',
-    matching: 'semantic',
-  }, [{
-    schemaVersion: 1,
-    id: 'step-1',
-    match: { role: work.role, job: work.job, stage: work.stage, scope: [...work.scope], promptHash },
-    result: pass,
-    files: {},
-    usage: {},
-  }]);
-  const suite = await loadRecordingSuite(dir);
-  await expect(suite.dispatch(spec)({ ...work, context: 'edited prompt' }, env, accounting))
-    .resolves.toMatchObject(pass);
 });

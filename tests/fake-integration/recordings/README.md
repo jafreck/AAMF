@@ -10,6 +10,6 @@ Each subdirectory under `tests/fake-integration/recordings/` is a self-contained
     002-implementer-task.json
 ```
 
-`suite.json` defaults to `"matching": "promptHash"` so any change to rendered prompt text fails until the suite is updated or re-recorded. Set `"matching": "semantic"` only when a suite intentionally opts in to matching by `role`, `job`, `stage`, `scope`, and sequence order.
+`suite.json` defaults to `"matching": "semantic"`, matching by `role`, `job`, `stage`, `scope`, and sequence order so prompt wording edits do not invalidate behavioral migration suites. Set `"matching": "promptHash"` when a suite intentionally verifies exact rendered prompt hashes.
 
 Load a suite in a FakeIntegration test with `loadRecordingSuite(dir)`, or write one with `writeRecordingSuite(dir, manifest, steps)`.

@@ -33,7 +33,7 @@ async function openEventReader(url: string) {
 }
 
 function fixture(cleanup: (fn: () => void) => void) {
-  const file = `.observability-${randomUUID()}.db`;
+  const file = join(tmpdir(), `aamf-observability-${randomUUID()}.db`);
   const db = open(file);
   cleanup(() => {
     db.close();
@@ -105,7 +105,7 @@ test('usage preserves partial measurements and session provenance without leakin
 });
 
 test('a snapshot names how each generation started and when a session was found interrupted', ({ onTestFinished }) => {
-  const file = `.observability-${randomUUID()}.db`;
+  const file = join(tmpdir(), `aamf-observability-${randomUUID()}.db`);
   const db = open(file);
   onTestFinished(() => {
     db.close();
