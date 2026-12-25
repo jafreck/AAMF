@@ -51,6 +51,14 @@ export function seamId(edge: Pick<Evidence['edges'][number], 'from' | 'to' | 'ki
   return createHash('sha256').update(JSON.stringify([edge.from, edge.to, edge.kind, edge.name])).digest('hex').slice(0, 12);
 }
 
+export function retiredSourceObligationId(file: string) {
+  return `retired-${createHash('sha256').update(file).digest('hex').slice(0, 12)}`;
+}
+
+function retiredSourceDescription(file: string, reason: string) {
+  return `Verify retired source ${file} is intentionally omitted without dead shims: ${reason}`;
+}
+
 function unique(values: string[], label: string, problems: string[]): Set<string> {
   const seen = new Set<string>();
   for (const value of values) {
@@ -119,6 +127,7 @@ interface OwnershipMap {
   symbolOwners: Map<string, Map<string, Unit>>;
   remainderOwners: Map<string, Unit>;
   rangeOwners: Map<string, { start: number; end: number; unit: Unit }[]>;
+  retiredFiles: Map<string, string>;
 }
 
 function mergeIntervals(intervals: readonly { start: number; end: number }[]) {
@@ -187,10 +196,26 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
   for (const file of mappings.keys()) {
     if (!files.has(file)) problems.push(`Unknown mapped source: ${file}`);
   }
+  const retiredFiles = new Map<string, string>();
+  unique((plan.retiredSources ?? []).map(item => item.path), 'retired source', problems);
+  for (const item of plan.retiredSources ?? []) {
+    if (!files.has(item.path)) {
+      problems.push(`Unknown retired source: ${item.path}`);
+      continue;
+    }
+    if (mappings.has(item.path)) {
+      problems.push(`Retired source cannot have a file mapping: ${item.path}`);
+    }
+    if (!retiredFiles.has(item.path)) retiredFiles.set(item.path, item.reason);
+  }
   for (const unit of plan.units) {
     for (const [file, entry] of Object.entries(unit.symbolOwnership ?? {})) {
       if (!files.has(file)) {
         problems.push(`Unknown symbol-owned source in ${unit.id}: ${file}`);
+        continue;
+      }
+      if (retiredFiles.has(file)) {
+        problems.push(`Retired source cannot have symbol ownership: ${file}`);
         continue;
       }
       if (mappings.has(file)) {
@@ -274,6 +299,10 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
           problems.push(`Unknown or duplicate source in ${task.id}: ${file}`);
           continue;
         }
+        if (retiredFiles.has(file)) {
+          problems.push(`Retired source cannot be assigned to ${task.id}: ${file}`);
+          continue;
+        }
         if (symbolSplitFiles.has(file)) {
           if (!unit.symbolOwnership?.[file]) {
             problems.push(`Unit ${unit.id} references split source without symbolOwnership: ${file}`);
@@ -318,7 +347,7 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
   }
   for (const unit of plan.units) {
     for (const file of Object.keys(unit.symbolOwnership ?? {})) {
-      if (!files.has(file)) continue;
+      if (!files.has(file) || retiredFiles.has(file)) continue;
       const tasksForFile = coveredSplitTasks.get(file)?.get(unit.id) ?? [];
       if (!tasksForFile.length) {
         problems.push(`Uncovered symbol ownership in ${unit.id} for ${file}`);
@@ -342,11 +371,11 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
       if (complete) coverExact(file, unit.id, owned, assigned, problems);
     }
   }
-  const missing = source.files.filter(file => !coveredSources.has(file));
+  const missing = source.files.filter(file => !coveredSources.has(file) && !retiredFiles.has(file));
   if (missing.length) problems.push(`Uncovered source files: ${missing.join(', ')}`);
   for (const [file, assigned] of ranges) cover(file, assigned, evidence!.lines.get(file)!, problems);
   if (mappings.size) plan.fileMappings = Object.fromEntries(mappings);
-  return { fileOwners, symbolOwners, remainderOwners, rangeOwners };
+  return { fileOwners, symbolOwners, remainderOwners, rangeOwners, retiredFiles };
 }
 
 function resolveOwner(ownershipMap: OwnershipMap, evidence: Evidence, file: string, line?: number, name?: string): Unit | undefined {
@@ -378,6 +407,18 @@ function resolveOwner(ownershipMap: OwnershipMap, evidence: Evidence, file: stri
     if (matches.length === 1) return bySymbol.get(matches[0].id);
   }
   return ownershipMap.remainderOwners.get(file);
+}
+
+function resolveTasks(unit: Unit, file: string, line: number): Task[] {
+  const exact = unit.tasks.filter(task => task.sources.includes(file)
+    && (!task.ranges?.length || task.ranges.some(range => range.path === file && range.start <= line && line <= range.end)));
+  if (exact.length) return exact;
+  const bySource = unit.tasks.filter(task => task.sources.includes(file));
+  return bySource.length ? bySource : [unit.tasks.at(-1)!];
+}
+
+function compareText(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evidence | undefined, problems: string[]) {
@@ -448,9 +489,15 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   if (plan.seamBreaks?.length && !evidence) problems.push('Seam breaks require SCIP evidence');
   const unresolved = new Set<Unit>();
   const providers = new Set<Unit>();
+  const retiredRefs = new Map<string, Map<Unit, Set<Task>>>();
+  const retiredSeams = new Set<string>();
   if (evidence) {
     const observed = new Map<string, { consumer: Unit; provider: Unit; edge: Evidence['edges'][number] }>();
     for (const edge of evidence.edges) {
+      if (owners.retiredFiles.has(edge.from)) {
+        retiredSeams.add(seamId(edge));
+        continue;
+      }
       const consumer = resolveOwner(owners, evidence, edge.from, edge.line);
       if (!consumer) {
         problems.push(`Unindexed edge source: ${edge.from}`);
@@ -458,6 +505,15 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
       }
       if (!edge.to) {
         unresolved.add(consumer);
+        continue;
+      }
+      if (owners.retiredFiles.has(edge.to)) {
+        retiredSeams.add(seamId(edge));
+        const byUnit = retiredRefs.get(edge.to) ?? new Map<Unit, Set<Task>>();
+        retiredRefs.set(edge.to, byUnit);
+        const tasks = byUnit.get(consumer) ?? new Set<Task>();
+        byUnit.set(consumer, tasks);
+        for (const task of resolveTasks(consumer, edge.from, edge.line)) tasks.add(task);
         continue;
       }
       const provider = resolveOwner(owners, evidence, edge.to, undefined, edge.name);
@@ -471,8 +527,11 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
     }
     for (const [id, key] of broken) {
       const seam = observed.get(id);
-      if (!seam) problems.push(`Seam break ${key} references unknown seam ${id}`);
-      else if (`${seam.consumer.id}:${seam.provider.id}` !== key) {
+      if (!seam) {
+        problems.push(retiredSeams.has(id)
+          ? `Seam break ${key} references retired seam ${id}`
+          : `Seam break ${key} references unknown seam ${id}`);
+      } else if (`${seam.consumer.id}:${seam.provider.id}` !== key) {
         problems.push(`Seam ${id} belongs to ${seam.consumer.id}:${seam.provider.id}, not ${key}`);
       }
     }
@@ -492,6 +551,24 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   }
   for (const unit of unresolved) {
     requireReview(unit, `seams-${unit.id}`, `Review unresolved SCIP calls and type references in ${unit.id} against the source`);
+  }
+  for (const [file, reason] of [...owners.retiredFiles].sort(([a], [b]) => compareText(a, b))) {
+    const id = retiredSourceObligationId(file);
+    const description = retiredSourceDescription(file, reason);
+    const consumers = [...(retiredRefs.get(file) ?? [])].sort(([a], [b]) => compareText(a.id, b.id));
+    if (obligations.has(id) && obligations.get(id) !== description) {
+      problems.push(`Conflicting review obligation: ${id}`);
+      continue;
+    }
+    if (!obligations.has(id)) {
+      plan.obligations.push({ id, description });
+      obligations.set(id, description);
+    }
+    for (const [unit, tasks] of consumers) {
+      if (unit.tasks.some(task => task.obligations.includes(id))) continue;
+      const target = [...tasks].sort((a, b) => compareText(a.id, b.id))[0];
+      target.obligations.push(id);
+    }
   }
 }
 
@@ -594,10 +671,48 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
       else next.obligations.push(item);
     }
   }
+  const dropRetiredObligations = new Set<string>();
+  const retiredByPath = new Map((next.retiredSources ?? []).map(item => [item.path, item]));
+  const patchedRetiredPaths = new Set<string>();
+  for (const item of patch.retiredSources ?? []) {
+    if (patchedRetiredPaths.has(item.path)) throw new Error(`Duplicate retired source: ${item.path}`);
+    patchedRetiredPaths.add(item.path);
+    const prior = retiredByPath.get(item.path);
+    if (prior && prior.reason !== item.reason) dropRetiredObligations.add(retiredSourceObligationId(item.path));
+    retiredByPath.set(item.path, item);
+  }
+  for (const unit of patch.units) {
+    const claimed = new Set([
+      ...Object.keys(unit.symbolOwnership ?? {}),
+      ...unit.tasks.flatMap(task => task.sources),
+    ]);
+    for (const file of claimed) {
+      if (retiredByPath.has(file) && !patchedRetiredPaths.has(file)) {
+        retiredByPath.delete(file);
+        dropRetiredObligations.add(retiredSourceObligationId(file));
+      }
+    }
+  }
+  if (retiredByPath.size) next.retiredSources = [...retiredByPath.values()];
+  else delete next.retiredSources;
+  const keptRetiredObligations = new Set(
+    [...retiredByPath.keys()].map(retiredSourceObligationId).filter(id => !dropRetiredObligations.has(id)),
+  );
   if (removed.size) {
     const referenced = new Set(next.units.flatMap(unit => unit.tasks.flatMap(task => task.obligations)));
-    next.obligations = next.obligations.filter(item => referenced.has(item.id) || patchedObligations.has(item.id));
+    next.obligations = next.obligations.filter(
+      item => referenced.has(item.id) || patchedObligations.has(item.id) || keptRetiredObligations.has(item.id),
+    );
   }
+  if (dropRetiredObligations.size) {
+    next.obligations = next.obligations.filter(item => !dropRetiredObligations.has(item.id) || patchedObligations.has(item.id));
+    for (const unit of next.units) {
+      for (const task of unit.tasks) {
+        task.obligations = task.obligations.filter(id => !dropRetiredObligations.has(id));
+      }
+    }
+  }
+  const patchedMappings = new Set(Object.keys(patch.fileMappings ?? {}));
   if (next.fileMappings && removedRoots.length) {
     for (const [file, target] of Object.entries(next.fileMappings)) {
       if (removedRoots.some(root => contains(root, target))) delete next.fileMappings[file];
@@ -609,6 +724,9 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
   const splitFiles = new Set(next.units.flatMap(unit => Object.keys(unit.symbolOwnership ?? {})));
   if (next.fileMappings) {
     for (const file of splitFiles) delete next.fileMappings[file];
+    for (const file of retiredByPath.keys()) {
+      if (!patchedMappings.has(file)) delete next.fileMappings[file];
+    }
     if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
   }
   if (next.seamBreaks?.length && removed.size) {
@@ -663,6 +781,9 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
     }
   }
   const owners = ownership(plan, source, evidence, problems);
+  for (const entryPoint of spec.source.entryPoints) {
+    if (owners.retiredFiles.has(entryPoint)) problems.push(`Entry point cannot be retired: ${entryPoint}`);
+  }
   contracts(spec, plan, owners, evidence, problems);
   try {
     planDag({ nodes: plan.units, label: 'Units' });
@@ -683,8 +804,9 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
   for (const unit of plan.units) for (const task of unit.tasks) {
     for (const id of task.obligations) if (obligations.has(id)) assigned.add(id);
   }
+  const retiredObligations = new Set([...owners.retiredFiles.keys()].map(retiredSourceObligationId));
   for (const id of obligations) {
-    if (!assigned.has(id)) problems.push(`Unassigned obligation: ${id}`);
+    if (!assigned.has(id) && !retiredObligations.has(id)) problems.push(`Unassigned obligation: ${id}`);
   }
   if (evidence && problems.length === 0) {
     for (const unit of plan.units) {

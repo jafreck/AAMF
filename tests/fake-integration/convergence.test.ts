@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
+import { retiredSourceObligationId } from '../../src/knowledge/plan.ts';
 import { jobContext } from '../../src/policy/context.ts';
 import { accepted, required } from '../../src/state/identity.ts';
 import * as roundsState from '../../src/state/rounds.ts';
@@ -477,4 +478,71 @@ it('accepts stage 4 resolver edits within scope when outputFiles is omitted and 
   expect(discoveries.length).toBeGreaterThan(0);
   expect(verdicts.length).toBeGreaterThan(0);
   expect(new Set(discoveries).size).toBe(discoveries.length);
+});
+
+it('audits unreferenced retiredSources only on the owning workspace parity shard and settles citations', async () => {
+  const f = await fixture();
+  const retired = { path: 'jvm/Platform.java', reason: 'JVM-only sun.misc.Unsafe helper' };
+  const retiredId = retiredSourceObligationId(retired.path);
+  f.sourceFiles.push(retired.path);
+  f.plan.retiredSources = [retired];
+  const seen: { shard: string; obligations: readonly string[]; retiredSources?: { path: string; reason: string }[] }[] = [];
+  let dropCitation = true;
+  f.hooks.shard = async a => {
+    const parsed = JSON.parse(a.instructions) as {
+      shard: string;
+      sourceParity: Record<string, string>;
+      retiredSources?: { path: string; reason: string }[];
+    };
+    seen.push({ shard: parsed.shard, obligations: a.obligations, retiredSources: parsed.retiredSources });
+    const citations = a.obligations
+      .filter(id => !(dropCitation && a.job === 'verdict' && id === retiredId))
+      .map(id => ({ id, path: parsed.sourceParity[id] ?? a.scope[0], reason: 'Verified retirement' }));
+    return result.parse({
+      status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations, citations,
+    });
+  };
+  await expect(f.run('verified')).rejects.toThrow(/Invalid or missing citation/);
+  const workspaceSeen = seen.find(entry => entry.shard === 'workspace');
+  expect(workspaceSeen?.obligations).toContain(retiredId);
+  expect(workspaceSeen?.retiredSources).toEqual([retired]);
+  expect(seen.filter(entry => entry.shard !== 'workspace').every(entry => entry.retiredSources === undefined)).toBe(true);
+  dropCitation = false;
+  const verified = await f.run('verified', 'resume');
+  using db = f.db();
+  expect(db.prepare('SELECT status FROM shard_settlements WHERE attempt=? AND obligation=?')
+    .get(verified.attempt, retiredId)).toEqual({ status: 'satisfied' });
+});
+
+it('preserves retired-source obligation through repair when an auditor rejects a retirement', async () => {
+  const f = await fixture();
+  const retired = { path: 'jvm/Platform.java', reason: 'Incorrectly retired helper' };
+  const retiredId = retiredSourceObligationId(retired.path);
+  f.sourceFiles.push(retired.path);
+  f.plan.retiredSources = [retired];
+  let rejectedOnce = false;
+  f.hooks.shard = async a => {
+    const parsed = JSON.parse(a.instructions) as {
+      shard: string;
+      sourceParity: Record<string, string>;
+    };
+    if (!rejectedOnce && a.job === 'discovery' && a.obligations.includes(retiredId)) {
+      rejectedOnce = true;
+      return result.parse({
+        status: 'failed', summary: 'retirement dropped required behavior', checkedFiles: a.scope,
+        findings: [{
+          id: 'bad-retirement', message: 'Platform helper behavior was dropped', paths: ['src/index.js'],
+          severity: 'major', obligations: [retiredId],
+        }],
+      });
+    }
+    return result.parse({
+      status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
+      citations: a.obligations.map(id => ({ id, path: parsed.sourceParity[id] ?? a.scope[0], reason: 'Verified' })),
+    });
+  };
+  await f.run('verified');
+  using db = f.db();
+  const row = db.prepare("SELECT obligations FROM findings WHERE code LIKE 'parity-%'").get();
+  expect(JSON.parse(String(row?.obligations))).toEqual([retiredId]);
 });

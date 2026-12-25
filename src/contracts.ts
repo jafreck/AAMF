@@ -5,9 +5,9 @@ import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInpu
 
 export { agentJob, ownsAgentJob };
 export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
-export { agentCapability, apiChangeRequest, citation, id, issue, path, planPatch, proposal, replanRequest, reportedIssue, result, role, scope, scopeRequest,
+export { agentCapability, apiChangeRequest, citation, id, issue, path, planPatch, proposal, replanRequest, reportedIssue, result, retiredSource, role, scope, scopeRequest,
   sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, task, testIdentity, unit } from './contract-schema.ts';
-export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
+export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, RetiredSource, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
   SourceOverviewModule, SourceOverviewSeam, SourceRange, SymbolOwnershipEntry, Task, TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
 export type Attribution =
