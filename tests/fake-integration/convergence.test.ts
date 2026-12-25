@@ -1,4 +1,5 @@
 import { fixture, finding } from './scenarios/scripted-migration.ts';
+import { repairExclusionCount, repairProbes } from '../shared/ledger-probes.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -251,8 +252,8 @@ it('rejects combined-only failures without blaming either individual package', a
   await expect(f.run('verified')).rejects.toThrow(/exhausted/);
   using db = f.db();
   expect(required(db).name).toBe('oracle');
-  expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind LIKE 'isolated:%'").get()?.n).toBe(2);
-  expect(db.prepare('SELECT count(*) n FROM repair_exclusions').get()?.n).toBe(0);
+  expect(repairProbes(db).filter(row => row.kind.startsWith('isolated:'))).toHaveLength(2);
+  expect(repairExclusionCount(db)).toBe(0);
 });
 
 it('does not let a passing oracle or broad review certify undeclared binary changes', async () => {
@@ -397,7 +398,7 @@ it('rejects a resolver replacing the independently reproduced test and leaves ve
   await expect(f.run('final')).rejects.toThrow(/reproducer|protected|scope/i);
   using db = f.db();
   expect(required(db).name).toBe('verified');
-  expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind='reproduction' AND ended IS NOT NULL").get()?.n).toBe(1);
+  expect(repairProbes(db).filter(row => row.kind === 'reproduction' && row.ended !== null)).toHaveLength(1);
   expect(accepted(db, 'final')).toBeUndefined();
 });
 

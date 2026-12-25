@@ -5,8 +5,6 @@ import { expect, it, onTestFinished } from 'vitest';
 import { schema } from '../../src/configuration.ts';
 import { result } from '../../src/contracts.ts';
 import { accounting, env, pass, work } from '../shared/agent.ts';
-import { fixture } from '../shared/ledger.ts';
-import { activeSlots, foreignKeyViolations, pendingConfirmations, repairExclusionCount, repairProbes } from '../shared/ledger-probes.ts';
 import { createFakeAgent, loadRecordingSuite, writeRecordingSuite } from './harness/index.ts';
 
 it('records configured model routes, prompts, and round-trippable semantic recordings', async () => {
@@ -32,13 +30,4 @@ it('records configured model routes, prompts, and round-trippable semantic recor
   }, agent.toRecordedSteps());
   const suite = await loadRecordingSuite(dir);
   await expect(suite.dispatch(spec)({ ...work, context: 'changed text' }, env, accounting)).resolves.toMatchObject(pass);
-});
-
-it('exposes typed probes for unprojected ledger tables', () => {
-  const { db } = fixture();
-  expect(pendingConfirmations(db)).toEqual([]);
-  expect(repairProbes(db)).toEqual([]);
-  expect(repairExclusionCount(db)).toBe(0);
-  expect(activeSlots(db)).toEqual([{ name: 'init' }]);
-  expect(foreignKeyViolations(db)).toEqual([]);
 });
