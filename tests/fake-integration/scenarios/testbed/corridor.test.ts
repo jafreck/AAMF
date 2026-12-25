@@ -28,7 +28,7 @@ it('migrates the ledger sample through every stage with real checks', async () =
       'final', 'final:doc-writer', 'final:e2e-tester', 'init', 'integrate:analysis', 'integrate:documents',
       'integrate:foundations', 'oracle', 'plan', 'publish:analysis', 'publish:documents', 'publish:foundations',
       'skeleton', 'task:accounts', 'task:csv', 'task:dates', 'task:decimal', 'task:errors', 'task:imports',
-      'task:index', 'task:journal', 'task:money', 'task:reconciliation', 'task:reports', 'task:rollup', 'task:rules',
+      'task:index', 'task:money', 'task:reconciliation', 'task:reports', 'task:rollup', 'task:rules',
       'verified',
     ].sort())
 
