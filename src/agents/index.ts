@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
-import { blockingFinding, issue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
+import { reportedIssue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
   type CheckedDispatch, type DispatchEnvironment, type DispatchMetadata, type InvocationDiagnostics } from '../contracts.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
 import { PromptAssembler } from './prompt-assembler.ts';
+import { reportsFailure } from './protocol.ts';
 import { createEventLogger, provider, ProviderFailure, terminal, transportHash, TransportFailure } from './provider.ts';
 import { applyReplay, loadReplay } from './replay.ts';
 import { materialize, sha256, type Recovery, type Request } from './roles.ts';
@@ -28,13 +29,12 @@ function correction(error: unknown) {
 }
 
 const reported = z.object({ status: z.unknown().optional(), findings: z.unknown().optional() });
-const severity = z.object({ severity: issue.shape.severity });
-function preserveFailure(value: unknown) {
+function preserveFailure(request: Request, value: unknown) {
   const prior = reported.safeParse(value).data;
   if (prior?.status === 'failed') return true;
   return Array.isArray(prior?.findings) && prior.findings.some((finding: unknown) => {
-    const parsed = severity.safeParse(finding);
-    return !parsed.success || blockingFinding(parsed.data);
+    const parsed = reportedIssue.safeParse(finding);
+    return !parsed.success || reportsFailure(request.work, { status: 'pass', findings: [parsed.data] });
   });
 }
 
@@ -134,7 +134,7 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
         return parsed;
       } catch (error) {
         const cause = correction(error);
-        failed ||= preserveFailure(value);
+        failed ||= preserveFailure(request, value);
         recovery = {
           digest, edits, error: failed ? `${cause.message}. Preserve status "failed".` : cause.message,
           ...(cause.response === undefined ? {} : { response: cause.response }),

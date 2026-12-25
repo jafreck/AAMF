@@ -502,24 +502,40 @@ it('allows a correction retry to return pass after an info or minor finding on a
   }
 });
 
-it('keeps status failed locked on correction retries for blocking findings, missing severity, or failed status', async () => {
+it('keeps status failed locked on correction retries for blocking, malformed, or failed findings and strict audit jobs', async () => {
   spec.agents.runtime = 'claude-code';
   const cases = [
-    { status: 'pass', summary: 'major defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'], severity: 'major' }] },
-    { status: 'pass', summary: 'unclassified defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'] }] },
-    { status: 'failed', summary: 'failed upfront', findings: [] },
+    { assignment: work, first: { status: 'pass', summary: 'major defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'], severity: 'major' }] } },
+    { assignment: work, first: { status: 'pass', summary: 'critical defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'], severity: 'critical' }] } },
+    { assignment: work, first: { status: 'pass', summary: 'unclassified defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'] }] } },
+    { assignment: work, first: { status: 'pass', summary: 'mixed findings', findings: [
+      { id: 'note', message: 'ok', paths: ['lib'], obligations: [], severity: 'info' },
+      { id: 'bug', message: 'broken', paths: ['lib'], obligations: [], severity: 'major' },
+    ] } },
+    { assignment: work, first: { status: 'pass', summary: 'partial advisory', findings: [{ severity: 'minor' }] } },
+    { assignment: work, first: { status: 'pass', summary: 'non-object finding', findings: [null] } },
+    { assignment: work, first: { status: 'failed', summary: 'failed upfront', findings: [] } },
+    {
+      assignment: { ...work, role: 'auditor' as const, job: 'audit' as const, obligations: [] },
+      first: {
+        status: 'pass', summary: 'audit note', checkedFiles: ['lib'], witnessed: [], citations: [],
+        findings: [{ id: 'note', message: 'advisory', paths: ['lib'], obligations: [], severity: 'info' }],
+      },
+    },
   ];
-  for (const first of cases) {
+  for (const { assignment, first } of cases) {
     const prompts: string[] = [];
     let calls = 0;
     scriptCommands(async ({ args = [] }) => {
       prompts.push(args[args.indexOf('-p') + 1]);
       calls++;
-      const response = calls === 1 ? first : { status: 'pass', summary: 'tried to clear failure', outputFiles: [] };
-      return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
+      const retry = assignment.role === 'auditor'
+        ? { status: 'pass', summary: 'tried to drop finding', checkedFiles: ['lib'], witnessed: [], citations: [], findings: [] }
+        : { status: 'pass', summary: 'tried to clear failure', outputFiles: [] };
+      return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? first : retry) }) };
     });
 
-    await expect(createTestDispatch()(work, {
+    await expect(createTestDispatch()(assignment, {
       ...env,
       validateResponse: async () => {
         if (calls === 1) throw new ResponseCorrection('invalid claim');

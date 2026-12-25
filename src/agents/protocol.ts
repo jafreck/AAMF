@@ -9,8 +9,8 @@ function unique(items: readonly string[], label: string) {
 
 export function reportsFailure(work: Assignment, value: { status: Result['status']; findings: Pick<Issue, 'severity'>[] }) {
   if (value.status === 'failed') return true;
-  return work.job === 'discovery' || work.job === 'verdict'
-    ? value.findings.some(blockingFinding) : value.findings.length > 0;
+  return work.role === 'auditor' && work.job !== 'discovery' && work.job !== 'verdict'
+    ? value.findings.length > 0 : value.findings.some(blockingFinding);
 }
 
 function validateOwnership(work: Assignment, value: Result, findings: string[]) {
