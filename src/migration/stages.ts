@@ -42,12 +42,21 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
       }
       const previous = nodes.at(-1);
       nodes.push(step<Services>({
-        id, dependsOn: previous ? [previous.id] : [], run: ctx => run(ctx.signal),
+        id, dependsOn: previous ? [previous.id] : [], run: ctx => {
+          s.onStage?.(id);
+          return run(ctx.signal);
+        },
       }));
     }
     return nodes;
   });
   await runGraph('migration', remaining, s, signal);
+  const currentUnits = unit && accepted(db, 'skeleton') ? frozen(db).plan.units : undefined;
+  if (unit && currentUnits && !currentUnits.some(u => u.id === unit)) {
+    const head = required(db);
+    if (!head.name.startsWith('publish:')) throw new Error(`Requested boundary not reached: ${stop}`);
+    return head;
+  }
   const expected = unit ? `publish:${unit}` : stop;
   if (!accepted(db, expected)) throw new Error(`Requested boundary not reached: ${stop}`);
   const head = required(db);

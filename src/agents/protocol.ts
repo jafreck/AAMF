@@ -21,11 +21,11 @@ function validateOwnership(work: Assignment, value: Result, findings: string[]) 
   }
 }
 
-function validateFiles(work: Assignment, { apiChangeRequest, scopeRequests = [], outputFiles = [], checkedFiles = [] }: Result) {
+function validateFiles(work: Assignment, { apiChangeRequest, replanRequest, scopeRequests = [], outputFiles = [], checkedFiles = [] }: Result) {
   unique(checkedFiles, 'checked file');
   unique(outputFiles, 'output file');
   unique(scopeRequests.map(request => request.id), 'scope request');
-  if ((apiChangeRequest || scopeRequests.length) && outputFiles.length) {
+  if ((apiChangeRequest || replanRequest || scopeRequests.length) && outputFiles.length) {
     throw new ResponseCorrection('A request must not include edits');
   }
   if (outputFiles.concat(checkedFiles).some(file => !inScope(work.scope, file))) {

@@ -1,116 +1,59 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { parse } from 'smol-toml';
-import { z } from 'zod';
-import { path as relativePath } from '../contracts.ts';
-import type { Pack, ToolJob as Job } from './model.ts';
-import { localDependency, manifests, type Manifest } from './manifests.ts';
+import { join, posix } from 'node:path';
 import type { Spec } from '../configuration.ts';
+import { path as relativePath } from '../contracts.ts';
+import { MissingLockfileError, type LanguagePack, type ManifestDeclaration, type ParsedManifest, type ToolJob } from './contract.ts';
 
-const nonempty = z.string().min(1);
+export { MissingLockfileError };
+export type Manifest = ParsedManifest;
 
-async function cargoResolved(job: Job, check: (dep: string) => void, all: Map<string, Manifest>) {
-  const records = z.array(z.object({ name: nonempty, version: nonempty, source: nonempty.optional() })).nonempty();
-  const locked = records.parse(parse(await readFile(join(job.cwd, 'Cargo.lock'), 'utf8')).package);
-  for (const pkg of locked) if (pkg.source) check(pkg.name);
-  const { stdout } = await job.run('cargo metadata --locked --offline --format-version 1');
-  const metadata = z.array(z.object({
-    name: nonempty, version: nonempty, source: nonempty.nullable(), manifest_path: nonempty,
-  })).nonempty().parse(JSON.parse(stdout).packages);
-  for (const [file, manifest] of all) {
-    if (manifest.name && !metadata.some(pkg => !pkg.source && pkg.name === manifest.name && pkg.manifest_path === join(job.cwd, file))) {
-      throw new Error(`Unresolved Cargo package manifest: ${file}`);
-    }
-  }
-  for (const pkg of metadata) {
-    if (pkg.source) check(pkg.name);
-    else if (!job.paths.some(path => join(job.cwd, path) === pkg.manifest_path)) {
-      throw new Error(`Untracked package manifest: ${pkg.manifest_path}`);
-    }
-    if (!locked.some(item => item.name === pkg.name && item.version === pkg.version && item.source === (pkg.source ?? undefined))) {
-      throw new Error(`Cargo.lock does not cover ${pkg.name} ${pkg.version}`);
-    }
-  }
+export function manifestPath(pack: LanguagePack, file: string): boolean {
+  return Boolean(pack.manifest?.matches(file));
 }
 
-const packageName = z.string().regex(/^(?:@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/);
-const declarations = z.record(packageName, nonempty).optional();
-const sections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'] as const;
-
-async function npmResolved(job: Job, check: (dep: string) => void, all: Map<string, Manifest>) {
-  const lock = JSON.parse(await readFile(join(job.cwd, 'package-lock.json'), 'utf8'));
-  const packages = z.record(z.union([z.literal(''), relativePath]), z.object({
-    name: nonempty.optional(), version: nonempty.optional(), link: z.boolean().optional(), resolved: nonempty.optional(),
-    dependencies: declarations, devDependencies: declarations, peerDependencies: declarations, optionalDependencies: declarations,
-    peerDependenciesMeta: z.record(nonempty, z.object({ optional: z.boolean().optional() })).optional(),
-  })).parse(lock.packages);
-  if (!Object.hasOwn(packages, '')) throw new Error('Missing package-lock.json root');
-  for (const [path, pkg] of Object.entries(packages)) {
-    if (!path.includes('node_modules/')) continue;
-    const name = packageName.parse(path.split('node_modules/').at(-1));
-    if (pkg.link) {
-      if (!pkg.resolved || !all.has(`${pkg.resolved}/package.json`)) throw new Error(`Invalid local link: ${path}`);
-    } else {
-      nonempty.parse(pkg.version);
-      check(name);
-      if (pkg.name) check(pkg.name);
+export async function manifests(pack: LanguagePack, cwd: string, paths: readonly string[], job?: ToolJob) {
+  const result = new Map<string, ParsedManifest>();
+  const adapter = pack.manifest;
+  if (!adapter) return result;
+  for (const file of paths.filter(item => adapter.matches(item))) {
+    try {
+      const parsed = job && adapter.parseWithTool
+        ? await adapter.parseWithTool(job, relativePath.parse(file))
+        : adapter.parse(await readFile(join(cwd, relativePath.parse(file)), 'utf8'), file);
+      result.set(file, parsed);
+    } catch (error) {
+      throw new Error(`Invalid manifest ${file}: ${String(error)}`, { cause: error });
     }
   }
-  for (const [file, manifest] of all) {
-    const key = file === 'package.json' ? '' : dirname(file);
-    const pkg = packages[key];
-    if (!pkg || (pkg.name && pkg.name !== manifest.name)) throw new Error(`Missing locked manifest: ${file}`);
-    const json = JSON.parse(await readFile(join(job.cwd, file), 'utf8'));
-    for (const section of sections) {
-      const actual = pkg[section] ?? {};
-      const requested = declarations.parse(json[section]) ?? {};
-      if (Object.keys(actual).length !== Object.keys(requested).length
-        || Object.keys(requested).some(name => actual[name] !== requested[name])) {
-        throw new Error(`Stale package-lock.json: ${file} ${section}`);
-      }
-    }
-  }
-  // Resolve each edge from its declaring package, not from a global set of names.
-  for (const [path, pkg] of Object.entries(packages)) {
-    for (const section of sections) {
-      for (const [name, version] of Object.entries(pkg[section] ?? {})) {
-        let base = path;
-        let target = packages[join(base, 'node_modules', name)];
-        while (!target && base) {
-          const parent = dirname(base);
-          base = parent === '.' ? '' : parent;
-          target = packages[join(base, 'node_modules', name)];
-        }
-        if (!target) {
-          if (section === 'peerDependencies' && pkg.peerDependenciesMeta?.[name]?.optional) continue;
-          throw new Error(`Missing locked dependency: ${path || '.'} -> ${name}`);
-        }
-        const alias = /^npm:((?:@[^/]+\/)?[^@]+)/.exec(version)?.[1];
-        if ((alias && target.name !== alias) || (version.startsWith('file:') &&
-          (!target.link || target.resolved !== join(path, version.slice(5))))) {
-          throw new Error(`Locked dependency does not match ${name}`);
-        }
-      }
-    }
-  }
+  return result;
 }
 
-export async function policy(spec: Spec, pack: Pack, job: Job, root?: string,
-  graph?: (dependencies: ReadonlySet<string>, check: (dependency: string) => void) => Promise<void>) {
+export function localDependency(decl: ManifestDeclaration, manifest: string, all: Map<string, ParsedManifest>) {
+  if (!decl.local) return false;
+  const target = posix.normalize(posix.join(posix.dirname(manifest), decl.local));
+  return !decl.local.startsWith('/') && [...all.keys()].some(file => posix.dirname(file) === target);
+}
+
+export async function policy(
+  spec: Spec,
+  pack: LanguagePack,
+  job: ToolJob,
+  root?: string,
+) {
   const rules = spec.policy;
-  const all = await manifests(pack, job.cwd, job.paths);
-  const normalize = (name: string) => pack.manifest === 'python' ? name.toLowerCase().replace(/[-_.]+/g, '-') : name.toLowerCase();
-  const forbidden = new Set(rules.prohibitedDependencies.map(normalize));
-  const allowed = new Set(rules.allowedDependencies.map(normalize));
+  const all = await manifests(pack, job.cwd, job.paths, job);
+  const normalizeName = (name: string) => pack.manifest?.normalizeName ? pack.manifest.normalizeName(name) : name.toLowerCase();
+  const forbidden = new Set(rules.prohibitedDependencies.map(normalizeName));
+  const allowed = new Set(rules.allowedDependencies.map(normalizeName));
   const dependencies = new Set<string>();
   function check(name: string, local = false) {
-    if (forbidden.has(normalize(name)) || (!local && !rules.allowExternalDependencies && !allowed.has(normalize(name)))) {
+    if (forbidden.has(normalizeName(name)) || (!local && !rules.allowExternalDependencies && !allowed.has(normalizeName(name)))) {
       throw new Error(`Disallowed dependency: ${name}`);
     }
   }
-  for (const [path, manifest] of all) {
+  for (const [file, manifest] of all) {
     for (const dep of manifest.dependencies) {
-      const local = localDependency(dep, path, all);
+      const local = localDependency(dep, file, all);
       if (dep.alias) check(dep.alias, true);
       check(dep.name, local);
       if (!local) dependencies.add(dep.name);
@@ -119,19 +62,25 @@ export async function policy(spec: Spec, pack: Pack, job: Job, root?: string,
   const waiver = rules.waivers.find(item => item.scope === 'resolved-dependencies');
   let diagnostics = `Checked ${all.size} manifests`;
   let applied: string | undefined;
-  if (graph) {
-    await graph(dependencies, check);
-    diagnostics += '; checked external dependency graph';
-  } else if (forbidden.size || !rules.allowExternalDependencies) {
-    if (pack.manifest === 'cargo' && all.size && job.paths.includes('Cargo.lock')) await cargoResolved(job, check, all);
-    else if (pack.manifest === 'npm' && all.size && job.paths.includes('package-lock.json')) await npmResolved(job, check, all);
-    else if (!all.size || dependencies.size || pack.manifest !== 'npm') {
+  if (forbidden.size || !rules.allowExternalDependencies) {
+    const resolver = pack.manifest?.resolveLocked;
+    if (resolver && all.size) {
+      const handled = await resolver(job, check, all).then(() => true).catch((error: unknown) => {
+        if (error instanceof MissingLockfileError) return false;
+        throw error;
+      });
+      if (!handled && (dependencies.size || pack.manifest?.requiresLockfileForExternal !== false)) {
+        if (!waiver) throw new Error('Resolved dependency evidence unavailable; provide a supported manifest and lockfile');
+        applied = waiver.id;
+        diagnostics += `; resolved dependencies waived by ${waiver.id}: ${waiver.reason} (${waiver.approvedBy})`;
+      }
+    } else if (!all.size || dependencies.size || pack.manifest?.requiresLockfileForExternal !== false) {
       if (!waiver) throw new Error('Resolved dependency evidence unavailable; provide a supported manifest and lockfile');
       applied = waiver.id;
       diagnostics += `; resolved dependencies waived by ${waiver.id}: ${waiver.reason} (${waiver.approvedBy})`;
     }
   }
-  const packages = [...all].filter(([path, manifest]) => dirname(path) === root && manifest.name);
+  const packages = [...all].filter(([file, manifest]) => posix.dirname(file) === root && manifest.name);
   if (packages.length > 1) throw new Error(`Ambiguous package selector in ${root}`);
   return { diagnostics, packageName: packages[0]?.[1].name, waiver: applied };
 }

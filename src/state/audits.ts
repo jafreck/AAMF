@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { result, type Gate } from '../contracts.ts';
 import { assertRepairs } from '../migration/repair-state.ts';
 import type { Attempt } from './work.ts';
+import { latestPlanRevision } from './plan-revisions.ts';
 import { hash } from './schema.ts';
 import { write, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
@@ -20,7 +21,8 @@ export function bindAuditProof(writer: Writer, job: Attempt, execution: number, 
       WHERE d.work=? AND i.work IS NULL ORDER BY d.stream`).all(job.work);
     const identity = hash([writer.generation, writer.profile, job.stage, job.policy, job.plan, independentDependencies, fingerprint]);
     const prior = db.prepare(sql.MATCHING_AUDIT_PROOF).get(identity);
-    db.prepare('INSERT INTO audit_proofs VALUES(?,?,?)').run(execution, identity, prior?.verification ?? null);
+    db.prepare('UPDATE verifications SET audit_identity=?,audit_reused=? WHERE id=? AND ended IS NULL AND audit_identity IS NULL')
+      .run(identity, prior?.verification ?? null, execution);
     return prior && z.number().parse(prior.audit);
   });
 }
@@ -38,7 +40,8 @@ export function bindShardAudit(writer: Writer, job: Attempt, verification: numbe
   const files = new Set(covered.map(row => row.value));
   const measured = db.prepare('SELECT path FROM audit_files WHERE verification=?').all(verification);
   if (measured.some(row => !files.has(row.path))) return;
-  write(writer, tx => tx.prepare('INSERT INTO audit_rounds VALUES(?,?)').run(verification, round.id));
+  write(writer, tx => tx.prepare('UPDATE verifications SET audit_round=? WHERE id=? AND ended IS NULL AND audit_round IS NULL')
+    .run(round.id, verification));
   return true;
 }
 
@@ -56,7 +59,10 @@ export function auditWitnesses(writer: Writer, job: Attempt, verification: numbe
   });
   const witnessed = new Set(witnesses);
   const assigned = z.object({ obligations: z.array(z.string()) });
-  const obligations = proof.settle ? db.prepare('SELECT name FROM obligations WHERE plan=?').all(job.plan ?? null).map(row => String(row.name))
+  const activePlan = proof.settle && job.plan ? latestPlanRevision(db, writer.generation, job.plan)?.plan : undefined;
+  const obligations = proof.settle
+    ? (activePlan ? activePlan.obligations.map(item => item.id)
+      : db.prepare('SELECT name FROM obligations WHERE plan=?').all(job.plan ?? null).map(row => String(row.name)))
     : sources.flatMap(row => assigned.parse(JSON.parse(String(row.input))).obligations);
   if ((!proof.settle && witnessed.size !== witnesses.length) || obligations.some(name => !witnessed.has(name))) {
     throw new Error('Outstanding obligations');

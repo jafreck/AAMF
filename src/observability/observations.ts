@@ -1,11 +1,14 @@
-import { CursorError, openRunReader, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
-import { validAttemptSelection } from '../policy/observations.ts';
+import { statSync } from 'node:fs';
+import type { SourceOverview } from '../contracts.ts';
+import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
+import { CursorError, openRunReader, readLiveObservation, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
+import { liveKey, resolveLiveState, sameLiveState, validAttemptSelection } from '../policy/observations.ts';
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { observationsEvidence, type EvidenceLocator, type EvidenceOptions, type EvidenceReader, type EvidenceResult } from './evidence.ts';
 import { offline } from './export.ts';
 import type { AttemptDetail } from './model.ts';
 import { offlinePage } from './page.ts';
-import { projectQueries } from './projection.ts';
+import { observeQueries, projectQueries, type LiveReader, type Snapshot } from './projection.ts';
 import { invalidation } from './sse.ts';
 
 type Operational = RunQueries['operational'];
@@ -20,16 +23,17 @@ export interface InspectResultByView {
   safePoints: ReturnType<Operational['safePoints']>;
   cost: ReturnType<Operational['cost']>;
   failures: ReturnType<Operational['failures']>;
+  diagnostics: ReturnType<Operational['diagnostics']>;
 }
 
 export type InspectView = keyof InspectResultByView;
-export const inspectViews = ['overview', 'status', 'units', 'tasks', 'obligations', 'safe-points', 'safePoints', 'cost', 'failures'] as const;
+export const inspectViews = ['overview', 'status', 'units', 'tasks', 'obligations', 'safe-points', 'safePoints', 'cost', 'failures', 'diagnostics'] as const;
 
 const queryView = (view: string) => view === 'safe-points' ? 'safePoints' : view;
 
 function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?: RunCursor): InspectResultByView[V] {
   const operational = queries.operational;
-  if (cursor !== undefined && (view === 'overview' || view === 'status' || view === 'cost')) {
+  if (cursor !== undefined && (view === 'overview' || view === 'status' || view === 'cost' || view === 'diagnostics')) {
     validateCursor(cursor, queries.marker, view);
   }
   const result: { [V in InspectView]: () => InspectResultByView[V] } = {
@@ -37,6 +41,7 @@ function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?
     units: () => operational.units(cursor), tasks: () => operational.tasks(cursor), obligations: () => operational.obligations(cursor),
     'safe-points': () => operational.safePoints(cursor), safePoints: () => operational.safePoints(cursor),
     cost: () => operational.cost(), failures: () => operational.failures(cursor),
+    diagnostics: () => operational.diagnostics(),
   };
   return result[view]();
 }
@@ -44,10 +49,33 @@ function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?
 export class RunObservations {
   private readonly reader: RunReader;
   private readonly evidenceReader: EvidenceReader;
+  private readonly loreReader: () => SourceOverview | null;
+  private readonly liveReader: LiveReader;
 
-  constructor(reader: RunReader, evidenceReader: EvidenceReader) {
+  constructor(
+    reader: RunReader,
+    evidenceReader: EvidenceReader,
+    loreReader: () => SourceOverview | null = () => null,
+    liveReader: LiveReader = () => ({}),
+  ) {
     this.reader = reader;
     this.evidenceReader = evidenceReader;
+    this.loreReader = loreReader;
+    this.liveReader = liveReader;
+  }
+
+  refreshLive(current: Snapshot) {
+    const observation = this.liveReader({ runId: current.id, owner: current.owner });
+    const next = resolveLiveState({ runId: current.id, owner: current.owner }, current.sessions.at(-1), observation);
+    return {
+      observedLive: observation.active !== undefined || observation.status !== null,
+      changed: !sameLiveState(liveKey(current), liveKey(next)),
+      snapshot: { ...current, ...next },
+    };
+  }
+
+  lore(): SourceOverview | null {
+    return this.loreReader();
   }
 
   availability() {
@@ -68,13 +96,21 @@ export class RunObservations {
     return this.reader.snapshot(queries => inspection(queries, view, cursor));
   }
 
+  observeInitial() {
+    return this.reader.snapshot(queries => observeQueries(queries, this.liveReader));
+  }
+
+  observeChanged(previous: { id: string; revision: number } | RunMarker) {
+    const queries = this.reader.changed(previous);
+    return queries ? observeQueries(queries, this.liveReader) : null;
+  }
+
   snapshot() {
-    return this.reader.snapshot(projectQueries);
+    return this.observeInitial().snapshot;
   }
 
   changed(previous: { id: string; revision: number } | RunMarker) {
-    const queries = this.reader.changed(previous);
-    return queries ? projectQueries(queries) : null;
+    return this.observeChanged(previous)?.snapshot ?? null;
   }
 
   timeline(cursor?: RunCursor) {
@@ -138,10 +174,11 @@ export class RunObservations {
   }
 
   exportOffline() {
+    const lore = this.loreReader();
     return offline({
       start: () => this.reader.snapshot(queries => ({ marker: queries.marker, value: projectQueries(queries) })),
       marker: () => this.reader.marker(),
-    }, (snapshot, pages, shape) => offlinePage(snapshot.marker, pages, shape));
+    }, (snapshot, pages, shape) => offlinePage(snapshot.marker, pages, shape, lore));
   }
 
   exportHtml() {
@@ -161,6 +198,33 @@ export class RunObservations {
   }
 }
 
+function cachedLoreReader(file: string): () => SourceOverview | null {
+  const path = lorePathForRun(file);
+  let cached: { stamp: string; value: SourceOverview | null } | null = null;
+  return () => {
+    let stamp = 'absent';
+    try {
+      const info = statSync(path);
+      stamp = `${info.ino}:${info.size}:${info.mtimeMs}`;
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        cached = { stamp: 'absent', value: null };
+        return null;
+      }
+      throw error;
+    }
+    if (cached?.stamp === stamp) return cached.value;
+    const value = readLoreOverview(path);
+    cached = { stamp, value };
+    return value;
+  };
+}
+
 export function createObservations(file: string, evidence?: EvidenceReader) {
-  return new RunObservations(openRunReader(file), evidence ?? observationsEvidence(file));
+  return new RunObservations(
+    openRunReader(file),
+    evidence ?? observationsEvidence(file),
+    cachedLoreReader(file),
+    expected => readLiveObservation(file, expected),
+  );
 }

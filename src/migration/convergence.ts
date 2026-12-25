@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { loop, step, type FlowNode } from '@cadre-dev/framework/flow';
 import { validateCitationLines } from '../verification/citations.ts';
-import { blockingFinding, exactMembers, ResponseCorrection, type Gate, type Issue, type ParityChange, type Plan,
+import { blockingFinding, inScope, ResponseCorrection, type Gate, type Issue, type ParityChange, type Plan,
   type RepairFinding, type Result, type Revision, type Unit } from '../contracts.ts';
 import { readBoundFile } from '../knowledge/index.ts';
 import { isTestPath } from '../languages/index.ts';
@@ -110,11 +110,12 @@ async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeo
     if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs.findings, output.scopeRequests);
     const edited = await s.git.snapshot(cwd, base, paths, name);
     const files = await s.git.changed(base, edited);
-    const rejected = output.status !== 'pass' || output.findings.length || output.apiChangeRequest || output.scopeRequests?.length;
-    const invalid = !output.outputFiles || !exactMembers(output.outputFiles, files);
+    const rejected = output.status !== 'pass' || output.findings.length || output.apiChangeRequest
+      || output.replanRequest || output.scopeRequests?.length;
+    const outside = files.some(file => !inScope(paths, file));
     await s.git.pin(edited);
-    if (rejected || invalid) {
-      const reason = rejected ? `Rejected resolver: ${output.summary}` : 'Resolver output does not match the actual delta';
+    if (rejected || outside) {
+      const reason = rejected ? `Rejected resolver: ${output.summary}` : 'Resolver edit outside assigned scope';
       rejectEdit(s.writer, job, assignment, reason, files.length ? edited : undefined);
     } else packageEnd(s.writer, assignment, edited);
     recordResolution(s.writer, batch, index, assignment, job.attempt);
@@ -529,7 +530,7 @@ export async function finalize(s: Services, signal: AbortSignal) {
   if (tests.some(path => !isTestPath(s.spec, path))) throw new Error('E2E paths must be pack-declared test files');
   const scenarios = s.baseline ? baselineScenarios(s.baseline) : [];
   const e2e = await decide(s, {
-    ...finalWork, name: 'final:e2e-tester', stream, role: 'e2e-tester', job: 'test', policy: 'parity', dependencies: ['head'],
+    ...finalWork, name: 'final:e2e-tester', stream, role: 'finalizer', job: 'test', policy: 'parity', dependencies: ['head'],
     finalization: { files: await s.git.entries(base), scenarios },
     selection: { paths: tests, obligations: [] }, auditScope: tests,
     base, authoredPaths: tests, effects: { disposition: 'retain' },
@@ -537,7 +538,7 @@ export async function finalize(s: Services, signal: AbortSignal) {
   const testEntries = await s.git.entries(e2e);
   const protectedPaths = storedProtectedPaths(s.writer.db, e2e.work).filter(file => testEntries.has(file));
   const docs = await decide(s, {
-    ...finalWork, name: 'final:doc-writer', stream, role: 'doc-writer', job: 'examples', policy: 'parity', dependencies: ['head'],
+    ...finalWork, name: 'final:doc-writer', stream, role: 'finalizer', job: 'docs', policy: 'parity', dependencies: ['head'],
     finalization: { files: testEntries, checks: workspaceChecks(s.writer, e2e) },
     selection: { paths: documentation, obligations: [] }, auditScope: documentation,
     base: e2e, authoredPaths: documentation, protectedPaths, effects: { disposition: 'retain' },

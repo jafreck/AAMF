@@ -13,20 +13,15 @@ for (const name of ['fixture.ts', 'native.ts']) copyFileSync(join(import.meta.di
 const cliCommand = join(root, 'native.ts');
 chmodSync(cliCommand, 0o755);
 const config = initialize(cwd, { runtime: 'claude-code', cliCommand });
-const waivers = ['stub', 'ffi', 'lint-suppression'].map(rule => ({
-  id: `fixture-${rule}`, scope: `source-checks-unavailable:${rule}`, approvedBy: 'qualification',
-  reason: 'Synthetic C fixture only; no external source analyzer is configured.',
-}));
 const compare = `#include <stdio.h>
 double twice(double);
 int main(void) { printf("%.0f\\n", twice(-11)); }
 `;
 writeFileSync(join(cwd, 'migration.config.json'), JSON.stringify({
-  ...config, target: { ...config.target, language: 'c' }, policy: { waivers },
+  ...config, target: { ...config.target, language: 'c' },
   guidance: 'Provide the signed double twice(double) API in src/library.c.',
   oracle: {
     captureCommand: config.oracle.captureCommand,
-    mutationCommand: "printf '%s\\n' 'double twice(double n) { return n * 3; }' > src/library.c",
     verifyCommand: `mkdir -p build && printf '%s' '${compare}' | cc -x c - src/library.c -o build/check || exit 2
 build/check > build/result || exit 2
 cmp -s build/result "$AAMF_ORACLE_DIR/answer"`,
@@ -50,8 +45,7 @@ assert.equal(check(), 0);
 writeFileSync(join(checkout, 'src/library.c'), 'double twice(double n) { return n < -1 ? 0 : n + n; }\n');
 assert.equal(check(), 1);
 using db = new DatabaseSync(join(cwd, 'state/run.db'), { readOnly: true });
-const proof = db.prepare(`SELECT name,passed,waiver FROM gates WHERE name IN ('cold-test','source-checks','oracle-verify')`).all();
+const proof = db.prepare(`SELECT name,passed,waiver FROM gates WHERE name IN ('cold-test','oracle-verify')`).all();
 assert(proof.some(g => g.name === 'cold-test' && g.passed === 1));
 assert(proof.some(g => g.name === 'oracle-verify' && g.passed === 1));
-assert(proof.some(g => g.name === 'source-checks' && g.waiver));
-console.log(JSON.stringify({ port: 'TypeScript to C', integrity: product.integrity, waivers: waivers.map(w => w.id) }));
+console.log(JSON.stringify({ port: 'TypeScript to C', integrity: product.integrity }));

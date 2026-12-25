@@ -10,19 +10,18 @@ const price = z.number().nonnegative();
 const key = text.refine(value => value !== '__proto__');
 const names = z.string().trim().regex(/^[a-zA-Z0-9.+#_-]+$/).toLowerCase();
 const extension = z.string().regex(/^\.?[a-zA-Z0-9_+.-]*[a-zA-Z0-9_+]$/);
-const runner = z.enum(['node', 'cargo', 'go', 'vitest', 'jest', 'pytest', 'dotnet', 'json', 'junit']);
 const commands = z.strictObject({
   build: text.optional(), test: text.optional(), lint: text.optional(), format: text.optional(),
   unitBuild: text.optional(), unitTest: text.optional(), unitBoundaryCheck: text.optional(),
-  testRunner: runner.optional(), unitTestRunner: runner.optional(), dependencyGraph: text.optional(),
+  testRunner: names.optional(), unitTestRunner: names.optional(),
 });
 const pack = z.strictObject({
   aliases: z.array(names).default([]), sourceExtension: extension.optional(),
   sourceExtensions: z.array(extension).default([]), defaultCommands: commands.prefault({}),
   unitRootBarrels: z.array(path).optional(), moduleEntryNames: z.array(path).optional(),
   gitignore: z.array(text).optional(), cacheSeed: z.array(path).optional(), testPatterns: z.array(text).optional(),
-  scaffoldFiles: z.record(path, z.string()).optional(), lockfiles: z.array(path).optional(),
-  manifest: z.enum(['npm', 'cargo', 'go', 'python', 'dotnet', 'maven', 'composer']).optional(),
+  lockfiles: z.array(path).optional(),
+  manifest: names.optional(),
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
 });
 
@@ -44,12 +43,13 @@ const indexer = z.strictObject({
   args: z.array(text).optional().refine(value => value === undefined || value.some(arg => arg.includes('{output}')),
     'Indexer args require {output}'),
   cwd: scope.optional(),
+  timeoutMs: timeout.optional(),
   env: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), text).default({}),
 });
 
 const glob = text.refine(value => !value.startsWith('/') && !value.split('/').includes('..') &&
   !value.includes('\\') && !value.includes('\n'), 'Expected a relative POSIX glob');
-const exclude = z.array(glob).default(['.git', 'node_modules']).transform(patterns => {
+const exclude = z.array(glob).default(['.git']).transform(patterns => {
   const entries = new Set<string>();
   for (const pattern of patterns) {
     const value = pattern.replace(/^\.\//, '').replace(/\/+$/, '');
@@ -85,7 +85,6 @@ const source = z.strictObject({
 
 const dependencies = strings.transform(values => [...new Set(values)].sort());
 const policy = z.strictObject({
-  ffi: z.enum(['forbid', 'allow-internal', 'allow']).default('forbid'),
   apiCompatibility: z.enum(['idiomatic', 'strict', 'contract-defined']).default('idiomatic'),
   prohibitedDependencies: dependencies, allowedDependencies: dependencies, allowExternalDependencies: z.boolean().default(true),
   strictDeadCodeLint: z.boolean().default(true),
@@ -103,12 +102,23 @@ const context = z.literal('long_context').nullish();
 const model = z.strictObject({ model: text, effort, context });
 const override = z.strictObject({ tier: tier.optional(), model: text.optional(), effort, context });
 const deepseekEfforts = new Set(['low', 'high', 'max']);
+const antigravityEfforts = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const deepseek = z.strictObject({
   auth: z.enum(['api-key', 'account']).default('api-key'), provider: text.optional(), profile: text.optional(),
   permissionMode: text.optional(), home: text.optional(), extraArgs: z.array(text).default([]),
 }).prefault({});
+const antigravity = z.strictObject({
+  outputFormat: z.enum(['json', 'stream-json']).optional(),
+  mode: z.enum(['accept-edits', 'auto', 'plan']).optional(),
+  sandbox: z.boolean().optional(),
+  dangerouslySkipPermissions: z.boolean().optional(),
+  disableSlashCommands: z.boolean().optional(),
+  noServer: z.boolean().optional(),
+  printTimeout: text.optional(),
+  extraArgs: z.array(text).default([]),
+}).prefault({});
 const agents = z.strictObject({
-  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'replay']).default('copilot'), cliCommand: text.optional(),
+  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity', 'replay']).default('copilot'), cliCommand: text.optional(),
   replayDir: text.optional(), concurrency: positive.default(4), timeoutMs: timeout.default(600_000),
   inactivityTimeoutMs: timeout.optional(), progressTimeoutMs: timeout.optional(),
   transportRetries: retries.default(1), schemaRetries: retries.default(1),
@@ -117,17 +127,27 @@ const agents = z.strictObject({
   retryEscalation: override.extend({ onAttempt: positive }).optional(), tokenBudget: positive.optional(),
   costOverrides: z.record(key, z.strictObject({
     input: price, output: price, cacheRead: price.optional(), cacheWrite: price.optional(),
-  })).optional(), deepseek,
+  })).optional(), deepseek, antigravity,
 }).superRefine((value, ctx) => {
   function invalid(path: string[], message: string) { ctx.addIssue({ code: 'custom', path, message }); }
   if (value.runtime === 'replay' && !value.replayDir) invalid(['replayDir'], 'Replay requires replayDir');
   if (value.runtime === 'replay' && value.cliCommand) invalid(['cliCommand'], 'Replay does not launch a CLI');
   if (value.runtime !== 'replay' && value.replayDir) invalid(['replayDir'], 'replayDir is only supported for replay');
-  if (value.runtime !== 'copilot' && value.progressTimeoutMs) invalid(['progressTimeoutMs'], 'Requires Copilot');
+  if (value.progressTimeoutMs && value.runtime !== 'copilot'
+    && !(value.runtime === 'antigravity' && value.antigravity.outputFormat !== 'json')) {
+    invalid(['progressTimeoutMs'], 'Requires Copilot or Antigravity stream-json');
+  }
   if (value.runtime !== 'deepseek' && (value.deepseek.auth === 'account' || value.deepseek.provider
     || value.deepseek.profile || value.deepseek.permissionMode || value.deepseek.home
     || value.deepseek.extraArgs.length)) {
     invalid(['deepseek'], 'Requires DeepSeek runtime');
+  }
+  if (value.runtime !== 'antigravity' && (value.antigravity.outputFormat !== undefined
+    || value.antigravity.mode !== undefined || value.antigravity.sandbox !== undefined
+    || value.antigravity.dangerouslySkipPermissions !== undefined
+    || value.antigravity.disableSlashCommands !== undefined || value.antigravity.noServer !== undefined
+    || value.antigravity.printTimeout !== undefined || value.antigravity.extraArgs.length)) {
+    invalid(['antigravity'], 'Requires Antigravity runtime');
   }
   function validate(route: z.infer<typeof override>, path: string[]) {
     if (!route.model && !route.tier && !route.effort && route.context === undefined) invalid(path, 'Empty route');
@@ -137,6 +157,10 @@ const agents = z.strictObject({
     if (value.runtime === 'deepseek' && route.context) invalid(path, 'Unsupported DeepSeek context');
     if (value.runtime === 'deepseek' && route.effort !== undefined && !deepseekEfforts.has(route.effort)) {
       invalid(path, 'Unsupported DeepSeek effort');
+    }
+    if (value.runtime === 'antigravity' && route.context) invalid(path, 'Unsupported Antigravity context');
+    if (value.runtime === 'antigravity' && route.effort !== undefined && !antigravityEfforts.has(route.effort)) {
+      invalid(path, 'Unsupported Antigravity effort');
     }
   }
   for (const [name, route] of Object.entries(value.tiers)) validate(route, ['tiers', name]);
@@ -162,12 +186,13 @@ export const schema = z.strictObject({
     auditMode: z.enum(['risk-gated', 'every-task']).default('risk-gated'), sampleRate: z.number().min(0).max(1).default(0.15),
     maxTaskRetries: retries.default(3), maxUnitRetries: retries.default(2), maxAuditRounds: positive.default(2),
     maxFinalRetries: retries.default(3), maxConvergenceRounds: positive.max(50).default(15),
-    stage4ParallelWidth: positive.max(8).default(3), maxApiEvolutionsPerUnit: retries.default(1),
+    stage4ParallelWidth: positive.max(8).default(3), maxApiEvolutionsPerUnit: retries.default(2),
+    maxReplansPerUnit: retries.default(2), maxGlobalReplans: retries.default(10),
+    canaryFanOutThreshold: positive.default(4), canaryCount: positive.default(1),
     offlineVerify: z.boolean().default(false), commandTimeoutMs: timeout.default(300_000),
   }).prefault({}),
   oracle: z.strictObject({
     captureCommand: text, verifyCommand: text, differentialCommand: text.optional(),
-    mutationCommand: text.optional(),
     timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
     assetsPath: path.optional(),
     loopbackListeners: z.array(z.strictObject({

@@ -31,7 +31,8 @@
           "set -eu\nscip=\"${SCIP_JAVA:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-java >/dev/null 2>&1; then scip=\"$(command -v scip-java)\"; else scip=\"$HOME/.lore/bin/scip-java\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/aamf-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nSBT_MAVEN_PROFILES=aws \"$scip\" index --build-tool sbt --output \"$tmp/aws.scip\"\nSBT_MAVEN_PROFILES=aliyun \"$scip\" index --build-tool sbt --output \"$tmp/aliyun.scip\"\n\"$scip\" index-semanticdb --output \"$out\" \"$PWD\"",
           "sh",
           "{output}"
-        ]
+        ],
+        "timeoutMs": 1800000
       },
       "java": {
         "command": "/bin/sh",
@@ -40,7 +41,8 @@
           "set -eu\nscip=\"${SCIP_JAVA:-}\"\nif [ -z \"$scip\" ]; then\n  if command -v scip-java >/dev/null 2>&1; then scip=\"$(command -v scip-java)\"; else scip=\"$HOME/.lore/bin/scip-java\"; fi\nfi\nout=\"$1\"\ntmp=\"${TMPDIR:-/tmp}/aamf-scip-$$\"\nmkdir -p \"$tmp\"\ntrap 'rm -rf \"$tmp\"' EXIT\nSBT_MAVEN_PROFILES=aws \"$scip\" index --build-tool sbt --output \"$tmp/aws.scip\"\nSBT_MAVEN_PROFILES=aliyun \"$scip\" index --build-tool sbt --output \"$tmp/aliyun.scip\"\n\"$scip\" index-semanticdb --output \"$out\" \"$PWD\"",
           "sh",
           "{output}"
-        ]
+        ],
+        "timeoutMs": 1800000
       }
     },
     "assets": [
@@ -127,7 +129,6 @@
     }
   ],
   "policy": {
-    "ffi": "forbid",
     "apiCompatibility": "contract-defined",
     "prohibitedDependencies": [
       "jni",
@@ -163,7 +164,6 @@
   "oracle": {
     "captureCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" capture --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
     "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "mutationCommand": "node \"$AAMF_ORACLE_ASSETS/mutate.mjs\"",
     "timeoutMs": 3600000,
     "loopbackListeners": [
       {
@@ -250,35 +250,26 @@
     "assetsPath": "oracle"
   },
   "agents": {
-    "runtime": "deepseek",
-    "deepseek": {
-      "auth": "account",
-      "permissionMode": "workspace-write"
-    },
+    "runtime": "antigravity",
     "concurrency": 4,
     "timeoutMs": 3600000,
     "tiers": {
       "fast": {
-        "model": "deepseek-flash",
+        "model": "gemini-helium-high",
         "effort": "high"
       },
       "balanced": {
-        "model": "deepseek-flash",
+        "model": "gemini-helium-high",
         "effort": "high"
       },
       "frontier": {
-        "model": "deepseek-flash",
+        "model": "gemini-helium-high",
         "effort": "high"
-      }
-    },
-    "byRole": {
-      "architect": {
-        "model": "deepseek-v4-pro"
       }
     }
   },
   "pipeline": {
     "stateDir": "./state",
-    "maxLinesPerTask": 3000
+    "maxLinesPerTask": 5000
   }
 }

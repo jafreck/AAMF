@@ -1,15 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildCodebaseSummary, getFileByPath, IndexBuilder, listResolvedEdges, listSymbols, listTypeRefs,
-  openReadOnly, resolveScipExecutablePath, walkFiles, type FileRow, type WalkerConfig,
+  buildCodebaseSummary, createLore, getFileByPath, getLoreMeta, listResolvedEdges, listSymbols, listTypeRefs,
+  openDb, openReadOnly, readRecordedIndexRoot, resolveScipExecutablePath, setLoreMeta, walkFiles,
+  type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
-import { path, type Plan, type Source, type SourceRetrieval } from '../contracts.ts';
+import { z } from 'zod';
+import { path, sourceOverview as sourceOverviewSchema, type Plan, type PlanPatch, type Source, type SourceOverview,
+  type SourceOverviewDeclaration, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
+import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../platform.ts';
 import { applicableProfiles, canonical, type Spec } from '../spec.ts';
-import { seamId, validate, type Evidence } from './plan.ts';
+import { mergePlanPatch, seamId, symbolId, validate, type Evidence } from './plan.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
 import { assignedSnippets } from './snippets.ts';
@@ -28,9 +33,94 @@ const loreCli = join(dirname(fileURLToPath(import.meta.resolve('@jafreck/lore'))
 const lorePackage = dirname(dirname(loreCli));
 const loreModules = dirname(dirname(lorePackage));
 
+const loreMetaKeys = {
+  entryPoints: 'aamf:entryPoints',
+  maxLinesPerModule: 'aamf:maxLinesPerModule',
+  lines: 'aamf:lines',
+} as const;
+
+export function lorePathForRun(runDbFile: string) {
+  return join(dirname(runDbFile), 'lore.db');
+}
+
+async function promoteLoreDatabase(
+  staging: string,
+  target: string,
+  meta: { entryPoints: readonly string[]; maxLinesPerModule: number; lines: Record<string, number> },
+) {
+  const writer = openDb(staging);
+  try {
+    setLoreMeta(writer, loreMetaKeys.entryPoints, JSON.stringify(meta.entryPoints));
+    setLoreMeta(writer, loreMetaKeys.maxLinesPerModule, String(meta.maxLinesPerModule));
+    setLoreMeta(writer, loreMetaKeys.lines, JSON.stringify(meta.lines));
+    writer.pragma('wal_checkpoint(TRUNCATE)');
+    writer.pragma('journal_mode = DELETE');
+  } finally {
+    writer.close();
+  }
+  await rename(staging, target);
+  await Promise.all([
+    rm(`${staging}-wal`, { force: true }),
+    rm(`${staging}-shm`, { force: true }),
+    rm(`${target}-wal`, { force: true }),
+    rm(`${target}-shm`, { force: true }),
+  ]);
+}
+
+const entryPointsSchema = z.array(z.string());
+const lineCountsSchema = z.record(z.string(), z.int().nonnegative());
+
+export function readLoreOverview(dbPath: string): SourceOverview | null {
+  if (!existsSync(dbPath)) return null;
+  const db = openReadOnly(dbPath);
+  try {
+    const rootDir = readRecordedIndexRoot(db);
+    if (!rootDir) throw new Error(`Lore database missing recorded root_dir: ${dbPath}`);
+    const entryPointsRaw = getLoreMeta(db, loreMetaKeys.entryPoints);
+    const entryPoints = entryPointsRaw === undefined ? [] : entryPointsSchema.parse(JSON.parse(entryPointsRaw));
+    const linesRaw = getLoreMeta(db, loreMetaKeys.lines);
+    const storedLines = linesRaw === undefined ? null : lineCountsSchema.parse(JSON.parse(linesRaw));
+    const maxLinesRaw = getLoreMeta(db, loreMetaKeys.maxLinesPerModule);
+    const maxLines = maxLinesRaw !== undefined ? Number(maxLinesRaw) : undefined;
+    const summary = buildCodebaseSummary(db, maxLines && Number.isFinite(maxLines) && maxLines > 0
+      ? { maxLinesPerModule: maxLines } : undefined);
+    const files: Record<string, number> = {};
+    const declarations: Record<string, SourceOverviewDeclaration[]> = {};
+    const edges: Evidence['edges'] = [];
+    for (const fullPath of Object.keys(summary.fileMetrics).sort()) {
+      const row = getFileByPath(db, fullPath);
+      if (!row) continue;
+      const file = local(rootDir, fullPath);
+      const { symbols, calls, types } = references(db, rootDir, row);
+      files[file] = storedLines?.[file] ?? summary.fileMetrics[fullPath]?.lines ?? 0;
+      declarations[file] = symbols.filter(s => !s.parent_symbol_id).map(s => ({
+        id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine: s.start_line }),
+        name: s.name, kind: s.kind, signature: s.signature, startLine: s.start_line, endLine: s.end_line,
+      }));
+      for (const edge of [...calls, ...types]) {
+        if (edge.to !== file) edges.push({ from: file, ...edge });
+      }
+    }
+    return sourceOverviewSchema.parse({
+      files,
+      entryPoints,
+      declarations,
+      modules: summary.modules.map(module => ({ ...module, files: module.files.map(file => local(rootDir, file)) })),
+      cycles: summary.cyclicGroups,
+      ...dependencyOverview(edges),
+    });
+  } finally {
+    db.close();
+  }
+}
+
 export function validatePlan(spec: Spec, source: Source, plan: Plan): Plan {
   if (released.has(source)) throw new Error('Source snapshot released');
   return validate(spec, source, plan, snapshots.get(source));
+}
+
+export function applyPlanPatch(spec: Spec, source: Source, current: Plan, patch: PlanPatch): Plan {
+  return validatePlan(spec, source, mergePlanPatch(current, patch));
 }
 
 export function sourceManifest(source: Source) {
@@ -59,7 +149,7 @@ async function regular(root: string, file: string) {
   if (!metadata.isFile() || await realpath(input) !== input) {
     throw new Error(`Expected a regular, non-symlink source file: ${file}`);
   }
-  return { input, executable: Boolean(metadata.mode & 0o111) };
+  return { input, executable: preservesPosixMode() && Boolean(metadata.mode & 0o111) };
 }
 
 async function selection(spec: Spec, skipIndex: boolean) {
@@ -76,7 +166,7 @@ async function selection(spec: Spec, skipIndex: boolean) {
   }
   for (const asset of source.assets) excludeGlobs.push(asset.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&'));
   const packs = sourcePacks(spec);
-  for (const pack of packs) if (!pack.scip) throw new Error(`No SCIP indexer for ${pack.id}`);
+  for (const pack of packs) if (!pack.indexing.scip) throw new Error(`No SCIP indexer for ${pack.id}`);
   for (const language of Object.keys(spec.source.indexers)) {
     if (!packs.some(pack => pack.id === language)) throw new Error(`Unknown SCIP indexer language: ${language}`);
   }
@@ -169,7 +259,7 @@ function declarationsFor(db: ReturnType<typeof openReadOnly>, row: FileRow) {
 
 function references(db: ReturnType<typeof openReadOnly>, rootDir: string, row: FileRow) {
   const symbols = declarationsFor(db, row)
-    .map(s => ({ ...s, signature: s.signature?.replaceAll(`${rootDir}/`, '') ?? null }))
+    .map(s => ({ ...s, signature: s.signature?.replaceAll(`${rootDir}${sep}`, '').replaceAll(`${rootDir}/`, '') ?? null }))
     .sort((a, b) => a.start_line - b.start_line || b.end_line - a.end_line);
   const options = { fileId: row.id, limit: -1 };
   const calls = listResolvedEdges(db, options).map(e => ({
@@ -235,6 +325,20 @@ async function withIndexerEnvironment<T>(
   }
 }
 
+export async function cleanupOrphans(stateDir: string) {
+  const root = resolve(stateDir);
+  const entries = await readdir(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const name of entries) {
+    if (!name.startsWith('source-') && !name.startsWith('aamf-input-')) continue;
+    const target = join(root, name);
+    await makeWritableRecursive(target);
+    await rm(target, { recursive: true, force: true });
+  }
+}
+
 export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Source> {
   signal.throwIfAborted();
   const state = resolve(spec.pipeline.stateDir);
@@ -244,13 +348,16 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
   const run = join(state, `source-${randomUUID()}`);
   const root = join(run, 'snapshot');
   const rootDir = join(run, 'project');
-  const dbPath = join(run, 'lore.db');
+  const staging = join(run, 'lore.db');
+  const dbPath = join(state, 'lore.db');
   const dirs = new Set([root]);
   let database: ReturnType<typeof openReadOnly> | undefined;
+  let active = true;
   async function release() {
+    active = false;
     database?.close();
     database = undefined;
-    for (const dir of dirs) await chmod(dir, 0o700);
+    await makeWritableRecursive(run);
     await rm(run, { recursive: true, force: true });
   }
 
@@ -261,18 +368,28 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
     const inputs = await projectInputs(walker.rootDir, files, languages, signal,
       { root: rootDir, snapshot: root }, selected.projectExclude,
       { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing });
-    const builder = new IndexBuilder(dbPath, { ...walker, rootDir }, undefined, {
-      signal, lsp: false, embeddings: false, history: false,
-      scip: { enabled: true, indexDir: null, indexers: indexer.overrides },
+    const lore = createLore({
+      dbPath: staging,
+      workspace: { ...walker, rootDir, scipScope: { languages } },
       execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
-      scipScope: { languages },
-      validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
+      indexing: {
+        lsp: false, embeddings: false, history: false,
+        scip: {
+          enabled: true, indexDir: null, indexers: indexer.overrides,
+          ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
+        },
+        validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
+      },
     });
     const config = await withIndexerEnvironment(indexer.environment, signal, async () => {
-      const resolved = await builder.resolveConfiguration();
-      if (resolved.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
-      await builder.build();
-      return resolved;
+      try {
+        const resolved = await lore.index.resolveConfiguration();
+        if (resolved.scip?.indexDir) throw new Error('Precomputed SCIP is not an executed source index');
+        await lore.index.build({ signal });
+        return resolved;
+      } finally {
+        await lore.close();
+      }
     });
     signal.throwIfAborted();
     await verify();
@@ -280,7 +397,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       selected.projectExclude, { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing }))) {
       throw new Error('SCIP project configuration changed during indexing');
     }
-    const db = openReadOnly(dbPath);
+    const db = openReadOnly(staging);
     database = db;
     const declarations: Evidence['declarations'] = new Map();
     const edges: Evidence['edges'] = [];
@@ -290,7 +407,10 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       if (!row || row.last_hash !== digests.get(file)) throw new Error(`Lore snapshot mismatch: ${file}`);
       const { symbols, calls, types } = references(db, rootDir, row);
       if (!symbols.length) throw new Error(`Missing SCIP declarations: ${file}`);
-      declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => s.start_line));
+      declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => ({
+        id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine: s.start_line }),
+        name: s.name, kind: s.kind, signature: s.signature, startLine: s.start_line, endLine: s.end_line,
+      })));
       structure.update(JSON.stringify([file, symbols.map(s => [s.start_line, s.end_line, s.kind, s.name, s.signature]), calls, types]));
       for (const edge of [...calls, ...types]) {
         if (edge.to !== file) edges.push({ from: file, ...edge });
@@ -309,17 +429,26 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       profiles: profiles.map(profile => profile.name),
       index: config, project: inputs, structure: structure.digest('hex'),
     });
-    const overview = JSON.stringify({
-      files: Object.fromEntries(lines), assets, entryPoints, profiles, declarations: Object.fromEntries(declarations),
+    const lineCounts = Object.fromEntries(lines);
+    const graph = {
+      files: lineCounts,
+      entryPoints,
+      declarations: Object.fromEntries(declarations),
       modules: summary.modules.map(module => ({ ...module, files: module.files.map(file => local(rootDir, file)) })),
-      cycles: summary.cyclicGroups, ...dependencyOverview(edges),
-    });
+      cycles: summary.cyclicGroups,
+      ...dependencyOverview(edges),
+    };
+    sourceOverviewSchema.parse(graph);
+    const overview = JSON.stringify({ ...graph, assets, profiles });
+    database.close();
+    database = undefined;
+    await promoteLoreDatabase(staging, dbPath, { entryPoints, maxLinesPerModule: spec.pipeline.maxLinesPerTask, lines: lineCounts });
     for (const dir of dirs) await chmod(dir, 0o500);
     signal.throwIfAborted();
     const snapshot: Source = {
       root, files: Object.freeze(files), fingerprint: digest(manifest), overview,
       async context(requested, ranges) {
-        if (!database) throw new Error('Source snapshot released');
+        if (!active) throw new Error('Source snapshot released');
         return assignedSnippets(requested, ranges, lines, async file => {
           signal.throwIfAborted();
           return (await readBoundFile(snapshot, file, signal)).bytes.toString('utf8');
@@ -330,8 +459,8 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       lines, declarations, edges, release, digests, manifest, executable: new Set(executable),
       retrieval: {
         command: process.execPath,
-        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', '/dev/null'],
-        readable: [run, loreModules],
+        args: [loreCli, 'mcp', '--db', dbPath, '--log-level', 'silent', '--log-file', nullDevice()],
+        readable: [dbPath, loreModules],
       },
     });
     return Object.freeze(snapshot);

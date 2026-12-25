@@ -28,7 +28,8 @@ const metered = z.object({ attempt: number, input: nullable(number), output: nul
   cacheWrite: nullable(number), cost: nullable(number) });
 const invocation = metered.extend({ id: text, session: text, role: text, model: text, started: number, ended: nullable(number),
   hasError: flag, assignment: number, coverage: nullable(text), costSource: nullable(text), observedModel: nullable(text),
-  byModel: nullable(z.string().transform(value => JSON.parse(value)).pipe(z.record(text, modelUsage))) });
+  byModel: nullable(z.string().transform(value => JSON.parse(value)).pipe(z.record(text, modelUsage))),
+  simulated: nullable(flag) });
 const verification = z.object({ id: number, attempt: number, kind: text, subject: text, actual: text, started: number,
   ended: nullable(number), audit: nullable(number) });
 const gate = z.object({ attempt: number, verification: number, name: text, passed: flag, durationMs: number });
@@ -82,11 +83,22 @@ export type InvocationDetailRow = z.infer<typeof detailInvocation>;
 const detailAttempt = z.object({ id: number, feedback: nullable(text) });
 const detailAssignment = z.object({ id: number, attempt: number, role: text, input: text, result: nullable(text) });
 const detailInvocation = z.object({ id: text, assignment: number, attempt: number, model: text, started: number,
-  ended: nullable(number), error: nullable(text), metadata: nullable(text), usage: nullable(text) });
+  ended: nullable(number), error: nullable(text), metadata: nullable(text), usage: nullable(text),
+  rawResponseBytes: nullable(number), exitCode: nullable(number), failureKind: nullable(text),
+  retryAfterMs: nullable(number), reasoningTokens: nullable(number), premiumRequests: nullable(number) });
 const detailGate = z.object({ attempt: number, verification: number, name: text, passed: flag, exitCode: nullable(number),
-  diagnostics: text });
+  diagnostics: text, waiver: nullable(text), findings: nullable(text), binding: nullable(text) });
 const detailFinding = z.object({ id: number, attempt: number, code: text, severity: nullable(text), category: nullable(text),
-  message: text, paths: text });
+  message: text, paths: text, evidence: nullable(text), test: nullable(text) });
+const sessionError = z.object({ id: text, outcome: nullable(text), error: nullable(text), interruptedAt: nullable(number) });
+const limitDetail = z.object({ session: text, kind: z.enum(['convergence', 'repair']), name: text, reason: text, remaining: text });
+const repairScope = z.object({ assignment: number, finding: number, paths: text, reason: text, approved: flag });
+const repairDisposition = z.object({ attempt: number, assignment: number, base: text, authored: nullable(text), disposition: text });
+const apiRequest = z.object({ id: number, generation: number, requester: text, upstream: text, reason: text, origin: nullable(number) });
+const retryOption = z.object({ session: text, target: text, model: nullable(text), guidance: text });
+const adoptionRecord = z.object({ id: number, session: text, generation: number, name: text, base: number, oid: text,
+  message: text, acceptance: nullable(number), error: nullable(text) });
+const responseRejection = z.object({ assignment: number, attempt: number, forwarded: flag });
 
 export type AttemptDetailRows = {
   attempts: z.infer<typeof detailAttempt>[];
@@ -169,6 +181,21 @@ export function readInvocation(db: Statements, attempt: number, id: string): Inv
   const row = db.prepare(sql.READ_ATTEMPT_INVOCATIONS).get({ ids: JSON.stringify([attempt]), limit: maxAttemptDetailRows, invocation: id });
   return row && detailInvocation.parse(row);
 }
+
+export function readDiagnostics(db: Statements) {
+  return {
+    sessionErrors: rows(db, sql.READ_SESSION_ERRORS, sessionError),
+    limits: rows(db, sql.READ_LIMIT_DETAILS, limitDetail),
+    repairScopes: rows(db, sql.READ_REPAIR_SCOPES, repairScope),
+    repairDispositions: rows(db, sql.READ_REPAIR_DISPOSITIONS, repairDisposition),
+    apiRequests: rows(db, sql.READ_API_REQUESTS, apiRequest),
+    retryOptions: rows(db, sql.READ_RETRY_OPTIONS, retryOption),
+    adoptions: rows(db, sql.READ_ADOPTIONS, adoptionRecord),
+    responseRejections: rows(db, sql.READ_RESPONSE_REJECTIONS, responseRejection),
+  };
+}
+
+export type DiagnosticsFacts = ReturnType<typeof readDiagnostics>;
 
 export function readMarker(db: Statements) {
   const row = z.object({ runId: text, revision: number }).parse(db.prepare(sql.READ_MARKER).get());

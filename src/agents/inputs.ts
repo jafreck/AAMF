@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import type { Environment } from '../contracts.ts';
+import { makeWritableRecursive } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import { sha256, type Request } from './roles.ts';
 
@@ -46,7 +47,7 @@ export async function withInputs<T>(spec: Spec, env: Environment, files: Request
     }
     return result;
   } finally {
-    if ((await lstat(root)).isDirectory()) await chmod(root, 0o700);
+    await makeWritableRecursive(root);
     await rm(root, { recursive: true, force: true });
   }
 }

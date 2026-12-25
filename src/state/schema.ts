@@ -9,20 +9,21 @@ import type { Statements } from './transaction.ts';
 export { claim, configDigest, finish } from './session.ts';
 export { atomic, write, type Writer } from './transaction.ts';
 
-const version = 106;
-const immutable = ['sources', 'proposals', 'plans', 'objects', 'dependencies', 'composition_inputs',
-  'candidates', 'gates', 'acceptances', 'effects', 'receipts', 'witnesses', 'confirmations', 'boundaries',
+const version = 111;
+const immutable = ['sources', 'proposals', 'plans', 'plan_revisions', 'objects', 'dependencies', 'composition_inputs',
+  'candidates', 'gates', 'acceptances', 'effects', 'witnesses', 'confirmations', 'boundaries',
   'members', 'contributions', 'unit_versions', 'certificates', 'certificate_dependencies', 'retirements',
   'invalidations', 'recovery_inputs', 'retained', 'retained_tasks', 'unit_forks', 'api_requests', 'api_reservations',
-  'workspace_admissions', 'shard_reviews', 'shard_settlements', 'workspace_packages', 'convergence_rounds', 'fork_dependencies',
-  'repair_causes', 'repair_retentions', 'repair_inputs', 'repair_scopes', 'audit_files', 'repair_seeds', 'assessments',
-  'obligations', 'findings', 'protected_paths', 'package_findings', 'audit_proofs', 'shard_uses', 'audit_rounds',
-  'response_rejections', 'repair_recurrences', 'plan_inputs'];
+  'api_coalesced', 'workspace_admissions', 'shard_reviews', 'shard_settlements', 'workspace_packages', 'convergence_rounds', 'fork_dependencies',
+  'repair_causes', 'repair_retentions', 'repair_inputs', 'repair_scopes', 'audit_files', 'repair_seeds',
+  'obligations', 'findings', 'protected_paths', 'package_findings', 'shard_uses',
+  'response_rejections', 'repair_recurrences', 'invocation_diagnostics'];
 
 const layout = `
 ${sql.RUN_SCHEMA}
 ${sql.REPAIR_SCHEMA}
 ${sql.CONVERGENCE_SCHEMA}
+${sql.PLAN_REVISIONS_SCHEMA}
 ${unitSchema}
 ${operatorSchema}
 ${immutable.flatMap(table => ['UPDATE', 'DELETE'].map(operation =>

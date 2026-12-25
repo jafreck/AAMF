@@ -197,8 +197,6 @@ def main():
             listeners[master_id] = listener
         try:
             while not stopping.is_set():
-                if master_id in disabled:
-                    break
                 try:
                     conn, _ = listener.accept()
                 except socket.timeout:
@@ -206,7 +204,19 @@ def main():
                 except OSError:
                     break
                 with state_lock:
-                    active_connections.setdefault(master_id, []).append(conn)
+                    is_disabled = master_id in disabled
+                    if not is_disabled:
+                        active_connections.setdefault(master_id, []).append(conn)
+                if is_disabled:
+                    try:
+                        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                    except OSError:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
                 thread = threading.Thread(target=handle, args=(conn, master_id), daemon=True)
                 thread.start()
         finally:
@@ -227,12 +237,6 @@ def main():
                     if master_id in disabled:
                         continue
                     disabled.add(master_id)
-                    listener = listeners.get(master_id)
-                    if listener is not None:
-                        try:
-                            listener.close()
-                        except Exception:
-                            pass
                     for conn in list(active_connections.get(master_id, [])):
                         try:
                             conn.close()

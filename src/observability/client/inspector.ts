@@ -1,5 +1,6 @@
 import type { FlowNode, State, Usage } from '../model.ts';
 import { count, coverage, duration, clock, dash, measured, money, plural, tone } from '../scene/format.ts';
+import { loreFileId, loreModuleId, type LoreModel } from '../scene/lore.ts';
 import { active, end, ordinals, running, sessionState, wall, type Ctx } from './context.ts';
 import type { Details } from './details.ts';
 import { clip, h } from './dom.ts';
@@ -8,7 +9,7 @@ export type Tab = 'overview' | 'attempts' | 'agents' | 'checks';
 
 export interface Subject {
   id: string;
-  kind: 'node' | 'group' | 'session';
+  kind: 'node' | 'group' | 'session' | 'lore-file' | 'lore-module';
   title: string;
   subtitle: string;
   state: State;
@@ -22,7 +23,7 @@ export interface Subject {
 }
 
 export interface InspectorHost {
-  pick(id: string, kind: 'node' | 'group'): void;
+  pick(id: string, kind: 'node' | 'group' | 'lore-file' | 'lore-module'): void;
   close(): void;
 }
 
@@ -53,6 +54,7 @@ export class Inspector {
   private strip: HTMLElement;
   private tab: Tab = 'overview';
   private ctx!: Ctx;
+  private loreModel: LoreModel | null = null;
   private subject: Subject | null = null;
   private fingerprint = '';
   private scroll = new Map<Tab, number>();
@@ -69,8 +71,9 @@ export class Inspector {
     this.root = h('aside', { class: 'inspector', 'aria-label': 'Details', hidden: true }, this.head, this.strip, this.body);
   }
 
-  show(ctx: Ctx, subject: Subject | null) {
+  show(ctx: Ctx, subject: Subject | null, loreModel: LoreModel | null = null) {
     this.ctx = ctx;
+    this.loreModel = loreModel;
     const previous = this.subject?.id;
     this.subject = subject;
     this.root.hidden = !subject;
@@ -88,7 +91,7 @@ export class Inspector {
     this.scroll.set(this.tab, this.body.scrollTop);
     this.tab = tab;
     this.fingerprint = '';
-    if (this.subject) this.show(this.ctx, this.subject);
+    if (this.subject) this.show(this.ctx, this.subject, this.loreModel);
   }
 
   private async fetch() {
@@ -116,11 +119,17 @@ export class Inspector {
       h('div', { class: 'ih-row' }, h('h2', {}, s.title), h('button', { class: 'x', title: 'Close', 'aria-label': 'Close', onclick: () => { this.host.close(); } }, '×')),
       h('div', { class: 'ih-row sub' }, stateChip(s.state), s.outcome && chip(s.outcome, tone(s.outcome)), h('span', { class: 'muted' }, s.subtitle)),
     );
-    this.strip.replaceChildren(...tabs.map(([key, label]) => h('button', {
-      role: 'tab', 'aria-selected': String(key === this.tab), class: key === this.tab ? 'on' : '',
-      onclick: () => { this.setTab(key); },
-    }, label, key === 'attempts' && s.attempts.length ? h('span', { class: 'count' }, s.attempts.length) : null)));
-    const view = { overview: () => this.overview(s, c), attempts: () => this.attempts(s, c), agents: () => this.agents(s, c), checks: () => this.checks(s, c) }[this.tab]();
+    const loreOnly = s.kind === 'lore-file' || s.kind === 'lore-module';
+    this.strip.hidden = loreOnly;
+    if (!loreOnly) {
+      this.strip.replaceChildren(...tabs.map(([key, label]) => h('button', {
+        role: 'tab', 'aria-selected': String(key === this.tab), class: key === this.tab ? 'on' : '',
+        onclick: () => { this.setTab(key); },
+      }, label, key === 'attempts' && s.attempts.length ? h('span', { class: 'count' }, s.attempts.length) : null)));
+    }
+    const view = loreOnly
+      ? this.loreDetail(s, c)
+      : { overview: () => this.overview(s, c), attempts: () => this.attempts(s, c), agents: () => this.agents(s, c), checks: () => this.checks(s, c) }[this.tab]();
     this.body.replaceChildren(view);
     this.body.scrollTop = this.scroll.get(this.tab) ?? 0;
   }
@@ -159,8 +168,90 @@ export class Inspector {
     return out;
   }
 
-  private link(id: string, kind: 'node' | 'group', text: string, state?: string) {
+  private link(id: string, kind: 'node' | 'group' | 'lore-file' | 'lore-module', text: string, state?: string) {
     return h('button', { class: 'link', onclick: () => { this.host.pick(id, kind); } }, state && h('i', { class: `sd s-${state}` }), text);
+  }
+
+  private loreDetail(s: Subject, c: Ctx) {
+    const out = h('div', { class: 'pane' });
+    const model = this.loreModel;
+    if (!model) return this.note('No Lore index is loaded yet for this run.');
+    if (s.kind === 'lore-file') {
+      const file = model.files.find(item => item.id === s.id);
+      const mapping = model.mappings.find(item => item.fileId === s.id);
+      if (!file) return this.note('Source file not found in the Lore index.');
+      out.append(h('div', { class: 'stats' },
+        stat('Lines', String(file.lines)),
+        stat('Declarations', String(file.declarations)),
+        stat('Seams in / out', `${file.incoming} / ${file.outgoing}`),
+        stat('Unresolved refs', String(file.unresolved)),
+      ));
+      const badges: HTMLElement[] = [];
+      if (file.entryPoint) badges.push(chip('entry point', 'run'));
+      if (file.inCycle) badges.push(chip('in cycle', 'warn'));
+      if (file.moduleId !== null) badges.push(this.link(loreModuleId(file.moduleId), 'lore-module', `module ${file.moduleId}`));
+      if (badges.length) out.append(h('section', {}, h('div', { class: 'chips' }, ...badges)));
+      if (mapping && (mapping.unitIds.length || mapping.targetPaths.length || mapping.ownerships.length)) {
+        const items: HTMLElement[] = [];
+        if (mapping.unitIds.length) {
+          items.push(h('div', { class: 'links' },
+            mapping.unitIds.length > 1 ? 'Units: ' : 'Unit: ',
+            ...mapping.unitIds.map(id => this.link(`unit:${id}`, 'group', id, c.groups.get(`unit:${id}`)?.state))));
+        }
+        if (mapping.mappedPath) items.push(h('p', { class: 'muted' }, `Mapped path: ${mapping.mappedPath}`));
+        if (mapping.ownerships.length) {
+          items.push(h('ul', { class: 'steps' }, ...mapping.ownerships.map(own => {
+            const parts: string[] = [];
+            if (own.symbolNames.length) parts.push(own.symbolNames.join(', '));
+            if (own.ranges.length) parts.push(own.ranges.map(r => `${r.start}–${r.end}`).join(', '));
+            if (own.includeRemainder) parts.push('+remainder');
+            return h('li', {},
+              this.link(`unit:${own.unitId}`, 'group', own.unitId, c.groups.get(`unit:${own.unitId}`)?.state),
+              h('span', { class: 'muted' }, parts.join(' · ') || 'owned'));
+          })));
+        }
+        if (mapping.tasks.length) items.push(h('div', { class: 'links' }, 'Tasks: ', ...mapping.tasks.map(t =>
+          this.link(`task:${t.id}`, 'node', t.id, t.accepted ? 'done' : 'ready'))));
+        out.append(h('section', {}, h('h3', {}, 'Target mapping'), ...items));
+      }
+      const incoming = model.edges.filter(edge => edge.to === file.id);
+      const outgoing = model.edges.filter(edge => edge.from === file.id);
+      const seamList = (title: string, edges: typeof incoming, target: 'from' | 'to') => edges.length
+        ? h('section', {}, h('h3', {}, `${title} (${edges.length})`), h('ul', { class: 'steps' }, ...edges.slice(0, 40).map(edge => {
+          const other = target === 'from' ? edge.fromFile : edge.toFile;
+          const tags = [...edge.kinds, edge.cycle ? 'cycle' : null, edge.broken ? 'seam-break' : null, edge.crossUnit ? 'cross-unit' : null].filter(Boolean).join(', ');
+          return h('li', {}, this.link(loreFileId(other), 'lore-file', other), h('span', { class: 'muted' }, `${edge.seams.length} · ${tags}`));
+        })), edges.length > 40 ? h('p', { class: 'muted' }, `+${edges.length - 40} more`) : null)
+        : null;
+      const inBox = seamList('Incoming seams', incoming, 'from');
+      const outBox = seamList('Outgoing seams', outgoing, 'to');
+      if (inBox) out.append(inBox);
+      if (outBox) out.append(outBox);
+      return out;
+    }
+    const mod = model.modules.find(item => item.id === s.id);
+    if (!mod) return this.note('Module not found in the Lore index.');
+    out.append(h('div', { class: 'stats' },
+      stat('Files', String(mod.files.length)),
+      stat('Total lines', String(mod.totalLines)),
+      stat('Symbols', String(mod.symbolCount)),
+      stat('Status', mod.inCycle ? 'in cycle' : 'acyclic'),
+    ));
+    if (mod.symbols.length) {
+      out.append(h('section', {}, h('h3', {}, 'Representative symbols'),
+        h('div', { class: 'chips' }, ...mod.symbols.slice(0, 20).map(sym => chip(sym)))));
+    }
+    out.append(h('section', {}, h('h3', {}, 'Files'),
+      h('ul', { class: 'steps' }, ...mod.files.map(file => h('li', {}, this.link(loreFileId(file), 'lore-file', file))))));
+    if (mod.dependsOn.length) {
+      out.append(h('section', {}, h('h3', {}, 'Depends on'),
+        h('div', { class: 'links' }, ...mod.dependsOn.map(id => this.link(loreModuleId(id), 'lore-module', `module ${id}`)))));
+    }
+    if (mod.dependedOnBy.length) {
+      out.append(h('section', {}, h('h3', {}, 'Depended on by'),
+        h('div', { class: 'links' }, ...mod.dependedOnBy.map(id => this.link(loreModuleId(id), 'lore-module', `module ${id}`)))));
+    }
+    return out;
   }
 
   private nodeDetail(n: FlowNode, c: Ctx) {
@@ -203,8 +294,20 @@ export class Inspector {
     const parts: HTMLElement[] = [];
     const unit = c.run.plan?.units.find(u => `unit:${u.id}` === id);
     if (unit) {
+      const unitSources = [...new Set(unit.tasks.flatMap(task => task.sources))].sort();
+      const breaks = c.run.plan?.seamBreaks.filter(item => item.from === unit.id || item.to === unit.id) ?? [];
       parts.push(h('section', {}, h('h3', {}, 'Unit'), h('p', { class: 'muted' }, `${unit.mode} · ${unit.root}`),
         unit.dependsOn.length ? h('div', { class: 'links' }, 'Needs ', ...unit.dependsOn.map(d => this.link(`unit:${d}`, 'group', d, c.groups.get(`unit:${d}`)?.state))) : h('p', { class: 'muted' }, 'No prerequisite units')));
+      if (unitSources.length && this.loreModel) {
+        parts.push(h('section', {}, h('h3', {}, 'Source files'),
+          h('ul', { class: 'steps' }, ...unitSources.slice(0, 40).map(file => h('li', {}, this.link(loreFileId(file), 'lore-file', file)))),
+          unitSources.length > 40 ? h('p', { class: 'muted' }, `+${unitSources.length - 40} more`) : null));
+      }
+      if (breaks.length) {
+        parts.push(h('section', {}, h('h3', {}, 'Seam breaks'),
+          h('ul', { class: 'steps' }, ...breaks.map(item => h('li', {}, h('span', {}, `${item.from} → ${item.to}`),
+            h('span', { class: 'muted' }, `${item.seams.length} seam${item.seams.length === 1 ? '' : 's'} · ${item.obligation}`))))));
+      }
     }
     if (g.caption === 'exhausted') parts.push(h('p', { class: 'note bad' }, 'The retry budget for this boundary is exhausted.'));
     const counts = Map.groupBy(members, n => n.state);
@@ -222,9 +325,11 @@ export class Inspector {
 
   private sessionDetail(id: string, c: Ctx) {
     const s = c.sessions.get(id)!;
+    const state = sessionState(c, s);
     const parts: HTMLElement[] = [h('section', {}, h('h3', {}, 'Session'),
       h('p', { class: 'muted' }, [`started ${clock(s.started)}`, s.ended !== null ? `ended ${clock(s.ended)}`
-        : sessionState(c, s) === 'unknown' ? 'liveness unknown' : 'end not recorded'].join(' · ')),
+        : state === 'running' ? 'running'
+        : state === 'unknown' ? 'liveness unknown' : 'end not recorded'].join(' · ')),
       h('p', { class: 'muted' }, h('code', {}, s.id)))];
     if (s.interruptedAt !== null) parts.push(this.note(`Found open when a later session started at ${clock(s.interruptedAt)}.`));
     if (s.hasError) parts.push(this.note('This session ended with an error. Its text is private and is not part of the snapshot.'));
@@ -356,6 +461,9 @@ export class Inspector {
             [call.model ?? 'model unknown', `${count(call.input)} in / ${count(call.output)} out${cached}`, money(call.cost), call.ended !== null && call.started !== null ? duration(call.ended - call.started) : null].filter(Boolean).join(' · ')),
             call.hasError ? chip('error', 'bad') : null));
           if (d?.error) card.append(pre(d.error, 'Error'));
+          if (d?.diagnostics) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Diagnostics'), pre(json(d.diagnostics))));
+          if (d?.metadata) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Metadata'), pre(json(d.metadata))));
+          if (d?.usage) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Usage'), pre(json(d.usage))));
         }
         if (full) {
           const result = full.result as { summary?: string } | null;
@@ -387,7 +495,19 @@ export class Inspector {
         const full = detail?.gates.find(x => x.verification === g.verification && x.name === g.name);
         box.append(h('div', { class: 'gate' }, h('div', { class: 'ag-head' }, chip(g.passed ? 'pass' : 'fail', g.passed ? 'ok' : 'bad'), h('strong', {}, g.name),
           h('span', { class: 'muted' }, [g.durationMs === null ? null : duration(g.durationMs), full?.exitCode === null || full?.exitCode === undefined ? null : `exit ${full.exitCode}`].filter(Boolean).join(' · '))),
-          full?.diagnostics ? pre(full.diagnostics, 'Output (last 8 KB)') : null));
+          full?.diagnostics ? pre(full.diagnostics, 'Output (last 32 KB)') : null));
+      }
+      if (detail?.truncated) box.append(this.note('Attempt detail was truncated to stay within inspection limits.'));
+      if (detail?.findings.length) {
+        const list = h('div', { class: 'gate' }, h('div', { class: 'ag-head' }, h('strong', {}, `Findings (${detail.findings.length})`)));
+        for (const f of detail.findings) {
+          list.append(h('div', { class: 'call' },
+            f.severity ? chip(f.severity, f.severity === 'critical' || f.severity === 'major' ? 'bad' : 'neutral') : null,
+            h('strong', {}, f.code),
+            f.category ? h('span', { class: 'muted' }, f.category) : null,
+            h('p', { class: 'summary' }, f.message)));
+        }
+        box.append(list);
       }
       out.append(box);
     });

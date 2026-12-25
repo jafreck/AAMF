@@ -1,12 +1,13 @@
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { path, type Source } from '../contracts.ts';
+import { preservesPosixMode } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import { readBoundFile } from './index.ts';
 import { overlap } from './plan.ts';
 
-export function deliverables(spec: Spec, scaffold: readonly string[]) {
-  const targets = [...scaffold];
+export function deliverables(spec: Spec) {
+  const targets: string[] = [];
   const result = [];
   for (const asset of spec.source.assets) {
     if (asset.role !== 'deliverable') continue;
@@ -36,7 +37,8 @@ export async function copyAssets(
         throw new Error(`Invalid asset destination: ${asset.target}`);
       }
       if (file === dest) {
-        if (Boolean(metadata.mode & 0o111) !== executable || !(await readFile(dest, { signal })).equals(bytes)) {
+        const modeMismatch = preservesPosixMode() && Boolean(metadata.mode & 0o111) !== executable;
+        if (modeMismatch || !(await readFile(dest, { signal })).equals(bytes)) {
           throw new Error(`Refusing to overwrite existing asset: ${asset.target}`);
         }
         continue nextAsset;

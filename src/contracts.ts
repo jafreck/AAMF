@@ -5,10 +5,10 @@ import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInpu
 
 export { agentJob, ownsAgentJob };
 export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
-export { agentCapability, apiChangeRequest, citation, id, issue, path, proposal, reportedIssue, result, role, scope, scopeRequest,
-  sourceRange, task, testIdentity, unit } from './contract-schema.ts';
-export type { AgentCapability, ContextScope, Issue, Plan, Result, Role, RoleInputs, SourceRange, Task,
-  TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
+export { agentCapability, apiChangeRequest, citation, id, issue, path, planPatch, proposal, replanRequest, reportedIssue, result, retiredSource, role, scope, scopeRequest,
+  sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, task, testIdentity, unit } from './contract-schema.ts';
+export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, RetiredSource, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
+  SourceOverviewModule, SourceOverviewSeam, SourceRange, SymbolOwnershipEntry, Task, TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
 export type Attribution =
   | { kind: 'attributed'; tests: TestIdentity[] }
@@ -52,7 +52,7 @@ export interface FinalizationEvidence {
 export interface SelectionDetails {
   readonly task?: { id: string; description: string; dependsOn: readonly string[] };
   readonly units?: readonly {
-    id: string; spine: readonly string[];
+    id: string;
     tasks: readonly { id: string; description: string; paths: readonly string[]; dependsOn: readonly string[]; obligations: readonly string[] }[];
   }[];
   readonly requester?: string;
@@ -69,6 +69,20 @@ export interface SelectionDetails {
   readonly deliverables?: readonly { path: string; targetPath?: string; kind: string; notes?: string; role?: string }[];
   readonly tests?: readonly string[];
   readonly workspaceChecks?: readonly { name: string; waiver: string | null }[];
+  readonly replan?: {
+    triggerUnit: string; reason: string; revision: number;
+    unitStates: readonly { id: string; root: string; contract: string; dependsOn: readonly string[]; state: string }[];
+    upstreamFiles: readonly string[];
+  };
+  readonly scaffold?: {
+    mode: 'initial' | 'replan';
+    deliverables?: readonly string[];
+    gitignore?: readonly string[];
+    lockfiles?: readonly string[];
+    addedUnits?: readonly string[];
+    removedUnits?: readonly string[];
+    preservedUnits?: readonly string[];
+  };
 }
 export interface Selection {
   readonly tasks?: readonly Task[];
@@ -127,9 +141,17 @@ export interface DispatchMetadata {
   omitted?: readonly string[];
   locators?: readonly string[];
 }
+export interface InvocationDiagnostics {
+  rawResponseBytes?: number;
+  exitCode?: number | null;
+  failureKind?: 'rate-limit' | 'transport';
+  retryAfterMs?: number;
+  reasoningTokens?: number;
+  premiumRequests?: number;
+}
 export interface Accounting {
-  start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata): string;
-  finish(id: string, usage: Usage, error?: string): void;
+  start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata, id?: string): string;
+  finish(id: string, usage: Usage, error?: string, diagnostics?: InvocationDiagnostics): void;
 }
 export interface Environment {
   cwd: string;

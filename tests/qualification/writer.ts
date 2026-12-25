@@ -23,7 +23,7 @@ try {
       name: 'plan', stage: 1, policy: 'plan', stream: 'head', scope: [], dependencies: [],
     });
     const { accounting } = assign(writer, work, {
-      role: 'architect', attempt: 1, ...assignmentBinding(db, work, 'tree'), source: 'fixture', target: 'tree',
+      role: 'planner', attempt: 1, ...assignmentBinding(db, work, 'tree'), source: 'fixture', target: 'tree',
       scope: [], obligations: [], contract: 'aamf/1', architecture: '', instructions: '', context: '', findings: [],
     });
     const invocation = accounting.start('prefix', 'model', 'prompt');

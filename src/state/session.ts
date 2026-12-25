@@ -26,13 +26,16 @@ export function claim(db: DatabaseSync, config: unknown, rewindName?: string): W
     }
     const identity = db.prepare('SELECT * FROM run WHERE config=?').get(key);
     if (!identity) throw new Error('Migration configuration changed');
-    if (identity.planning !== planning && db.prepare('SELECT 1 FROM proposals').get()) {
-      throw new Error('Migration plan configuration changed');
-    }
-    const snapshot = db.prepare(`SELECT i.requirements,i.guidance FROM plan_inputs i
-      JOIN slots s ON s.acceptance=i.acceptance WHERE s.name='plan'`).get();
     const replanning = rewindName === 'init' || !!db.prepare(`SELECT 1 FROM recovery_intents r
       JOIN boundaries b ON b.acceptance=r.boundary WHERE r.outcome IS NULL AND b.name='init'`).get();
+    const reskeleton = rewindName === 'plan' || !!db.prepare(`SELECT 1 FROM recovery_intents r
+      JOIN boundaries b ON b.acceptance=r.boundary WHERE r.outcome IS NULL AND b.name='plan'`).get();
+    const proposalChanged = identity.planning !== planning && !!db.prepare('SELECT 1 FROM proposals').get();
+    if (proposalChanged && !replanning && !reskeleton) {
+      throw new Error('Migration plan configuration changed; rewind to init or plan before continuing');
+    }
+    const snapshot = db.prepare(`SELECT p.requirements,p.guidance FROM proposals p
+      JOIN current c ON c.attempt=p.attempt WHERE c.name='plan'`).get();
     if (snapshot && !replanning) {
       if (canonical(JSON.parse(String(snapshot.requirements))) !== requirements) {
         throw new Error('Migration requirements changed; rewind to init before continuing');
@@ -52,7 +55,9 @@ export function claim(db: DatabaseSync, config: unknown, rewindName?: string): W
     db.exec("UPDATE invocations SET error='interrupted' WHERE ended IS NULL AND error IS NULL");
     db.prepare('INSERT INTO sessions(id,started,settings,profile,planning) VALUES(?,?,?,?,?)')
       .run(session, now, settings, profile, planning);
-    db.prepare('UPDATE run SET owner=?,planning=?,profile=?').run(session, planning, affected ? identity.profile : profile);
+    db.prepare('UPDATE run SET owner=?,planning=?,profile=?').run(
+      session, proposalChanged ? identity.planning : planning, affected ? identity.profile : profile,
+    );
     return { db, session, runId: String(identity.id), generation: Number(identity.generation), profile };
   });
 }

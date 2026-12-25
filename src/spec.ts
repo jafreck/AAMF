@@ -3,9 +3,8 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { schema, type Spec } from './configuration.ts';
-import { language, sourcePacks, type Pack } from './languages/index.ts';
-import { toolchain } from './languages/toolchain.ts';
-import { installedModules } from './languages/modules.ts';
+import { builtins, collectToolchain, fingerprintModules, language, packDigestInputs, sourcePacks,
+  type Pack } from './languages/index.ts';
 
 export { schema, type Spec };
 
@@ -48,7 +47,7 @@ type Tree = { [key: string]: Rule | Tree };
 const commands = {
   build: 'verification', test: 'verification', lint: 'verification', format: 'verification',
   unitBuild: 'verification', unitTest: 'verification', unitBoundaryCheck: 'verification',
-  testRunner: 'verification', unitTestRunner: 'verification', dependencyGraph: 'verification',
+  testRunner: 'verification', unitTestRunner: 'verification',
 } as const;
 const model = { model: 'assignment', context: 'assignment', effort: 'assignment' } as const;
 const route = { ...model, tier: 'assignment' } as const;
@@ -62,7 +61,7 @@ const rules = {
     path: 'immutable', language: 'immutable', languages: 'immutable', branch: 'immutable', include: 'immutable',
     exclude: 'immutable', entryPoints: 'immutable',
     buildProfiles: { '*': { name: 'immutable', defines: 'immutable', platform: 'immutable', notes: 'presentation' } },
-    indexers: { '*': { command: 'immutable', args: 'immutable', cwd: 'immutable', env: { '*': 'immutable' } } },
+    indexers: { '*': { command: 'immutable', args: 'immutable', cwd: 'immutable', timeoutMs: 'immutable', env: { '*': 'immutable' } } },
     assets: { '*': { path: 'immutable', targetPath: 'immutable', kind: 'immutable', role: 'immutable', notes: 'presentation' } },
   },
   target: {
@@ -70,7 +69,7 @@ const rules = {
     git: { authorName: 'assignment', authorEmail: 'assignment', autoInit: 'immutable' },
   },
   policy: {
-    ffi: 'plan', apiCompatibility: 'plan',
+    apiCompatibility: 'plan',
     prohibitedDependencies: 'verification', allowedDependencies: 'verification', allowExternalDependencies: 'verification',
     strictDeadCodeLint: 'verification',
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
@@ -79,11 +78,13 @@ const rules = {
     auditMode: 'audit', sampleRate: 'audit', maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
     stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
+    maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
+    canaryFanOutThreshold: 'assignment', canaryCount: 'assignment',
     offlineVerify: 'verification', commandTimeoutMs: 'verification',
   },
   oracle: {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
-    mutationCommand: 'verification', timeoutMs: 'verification', network: 'verification',
+    timeoutMs: 'verification', network: 'verification',
     assetsPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },
@@ -95,6 +96,9 @@ const rules = {
     costOverrides: { '*': { input: 'assignment', output: 'assignment', cacheRead: 'assignment', cacheWrite: 'assignment' } },
     deepseek: { auth: 'assignment', provider: 'assignment', profile: 'assignment', permissionMode: 'assignment',
       home: 'assignment', extraArgs: 'assignment' },
+    antigravity: { outputFormat: 'assignment', mode: 'assignment', sandbox: 'assignment',
+      dangerouslySkipPermissions: 'assignment', disableSlashCommands: 'assignment', noServer: 'assignment',
+      printTimeout: 'assignment', extraArgs: 'assignment' },
   },
   pipeline: {
     stateDir: 'immutable', confinement: { enabled: 'immutable' }, maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
@@ -103,7 +107,7 @@ const rules = {
   languages: { '*': {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,
     unitRootBarrels: 'plan', moduleEntryNames: 'plan', gitignore: 'plan',
-    scaffoldFiles: { '*': 'plan' }, testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
+    testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
     cacheEnv: { '*': 'verification' }, cacheSeed: 'verification',
   } },
 } as const satisfies Rules<Spec>;
@@ -128,7 +132,7 @@ function settings(value: unknown, tree: Tree = rules, path: string[] = []): Sett
 
 const host = Object.freeze({ platform: process.platform, arch: process.arch, node: process.versions.node });
 const resolved = new WeakMap<Spec, ReturnType<typeof evaluate>>();
-const tools = new WeakMap<Spec, ReturnType<typeof toolchain>>();
+const tools = new WeakMap<Spec, ReturnType<typeof collectToolchain>>();
 const installed = new WeakMap<Spec, { capture?: string[]; verification: string[] }>();
 
 export async function bindVerificationEnvironment(spec: Spec, signal?: AbortSignal) {
@@ -137,7 +141,7 @@ export async function bindVerificationEnvironment(spec: Spec, signal?: AbortSign
   const capture = pins.capture?.modules ?? [];
   const verification = pins.verification.modules;
   if (!capture.length && !verification.length) return;
-  const identities = await installedModules([...capture, ...verification], signal);
+  const identities = await fingerprintModules([...capture, ...verification], signal);
   installed.set(spec, {
     capture: capture.length ? identities.slice(0, capture.length) : undefined,
     verification: identities.slice(capture.length),
@@ -145,8 +149,6 @@ export async function bindVerificationEnvironment(spec: Spec, signal?: AbortSign
   resolved.set(spec, immutable(evaluate(spec, sourcePacks(spec), language(spec, spec.target.language))));
 }
 
-// Only load/claim may touch the filesystem. All subsequent profile reads,
-// including those inside a database transaction, use this snapshot.
 export function pinVerificationTools(spec: Spec): void {
   if (resolved.has(spec)) return;
   const commands = { ...language(spec, spec.target.language).commands, ...spec.target.commands };
@@ -155,7 +157,7 @@ export function pinVerificationTools(spec: Spec): void {
 
 function pin(spec: Spec, commands: Spec['target']['commands']) {
   try {
-    tools.set(spec, toolchain(spec, commands));
+    tools.set(spec, collectToolchain(builtins, spec, commands));
   } catch (error) {
     const message = error instanceof Error && !('code' in error) ? error.message : 'Verification tool or script missing or unreadable';
     throw new ConfigurationError([{ path: ['verification'], message }]);
@@ -182,19 +184,15 @@ function evaluate(spec: Spec, sources: Pack[], target: Pack) {
   const source = {
     inputs: select('immutable'), profiles: profiles.map(item => item.name),
     captureTools: pinned?.capture, captureModules: installed.get(spec)?.capture,
-    indexing: sources.map(({ id, extensions, scip }) => ({ id, extensions: [...extensions], scip })),
+    indexing: sources.map(({ id, extensions, indexing }) => ({ id, extensions: [...extensions], scip: indexing.scip })),
   };
-  const { id, extensions, manifest, scaffoldFiles, testPatterns, unitRootBarrels, moduleEntryNames, gitignore, lockfiles } = target;
-  const plan = digest('proposal', {
-    inputs: select('plan'), id, extensions, manifest, scaffoldFiles, testPatterns, unitRootBarrels, moduleEntryNames,
-    gitignore, lockfiles,
-  });
+  const digestInputs = packDigestInputs(target, spec);
+  const plan = digest('proposal', { inputs: select('plan'), ...digestInputs });
   const compiler = digest('compiler', {
     host, analyzerVersion: 1, reporterVersion: 1, inputs: select('verification'),
     tools: pinned, modules: installed.get(spec)?.verification,
     commands: { ...target.commands, ...spec.target.commands }, capture: spec.oracle?.captureCommand,
-    pack: id, manifest, lockfiles, extensions, cacheEnv: target.cacheEnv, cacheSeed: target.cacheSeed,
-    environment: target.unitEnv?.(spec), policy: spec.policy,
+    pack: digestInputs, policy: spec.policy,
     confined: spec.pipeline.confinement.enabled,
     profiles: profiles.map(({ name, defines, platform }) => ({ name, defines, platform })),
   });
@@ -243,7 +241,7 @@ function origin(input: unknown, spec: Spec, path: string[]): Origin {
 
 export function sessionSettings(spec: Spec) {
   return settings(spec).map(({ path, value, rule }) => {
-    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements|scaffoldFiles/i.test(part));
+    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements/i.test(part));
     return {
       path, rule, origin: origins.get(spec)?.get(JSON.stringify(path)) ?? 'derived',
       value: sensitive ? { digest: digest('setting', value) } : value,
@@ -287,10 +285,6 @@ export function load(file: string): Spec {
   const spec = parsed.data;
   if (!spec.pipeline.confinement.enabled) {
     throw new ConfigurationError([{ path: ['pipeline', 'confinement', 'enabled'], message: 'Confinement is mandatory' }]);
-  }
-  if (spec.oracle?.loopbackListeners?.length && process.platform !== 'darwin') {
-    throw new ConfigurationError([{ path: ['oracle', 'loopbackListeners'],
-      message: 'Loopback listener handoff requires macOS; run oracle verification on a macOS runner' }]);
   }
   const root = dirname(resolve(file));
   spec.source.path = absolute(root, spec.source.path);

@@ -1,6 +1,7 @@
 import { planDag } from '@cadre-dev/framework/flow';
 import type { Plan } from '../contracts.ts';
 import { frozen, required, tip } from './identity.ts';
+import * as sql from './sql.generated.ts';
 import type { Statements } from './transaction.ts';
 import type { Attempt } from './work.ts';
 
@@ -9,7 +10,7 @@ export interface Effects {
   boundary?: string;
   units?: readonly string[];
   changedUnits?: readonly string[];
-  source?: { fingerprint: string; baseline: string | null; manifest?: string };
+  source?: { fingerprint: string; baseline: string | null; manifest?: string; overview?: string };
   proposal?: Plan;
   plan?: Plan;
   requirements?: readonly { readonly id: string; readonly description: string }[];
@@ -31,8 +32,7 @@ export function certify(db: Statements, job: Attempt, effects: Effects, acceptan
   const byId = new Map(plan.units.map(u => [u.id, u]));
   const dependencies = new Set(job.dependencies);
   const allowed = new Set([primary]);
-  const upstream = db.prepare(`SELECT q.upstream,r.base,r.certificate FROM api_requests q JOIN api_reservations r ON r.request=q.id
-    JOIN work w ON w.generation=q.generation WHERE w.id=? AND q.requester=?`).all(job.work, primary);
+  const upstream = db.prepare(sql.UNIT_API_RESERVATIONS).all(job.work, primary);
   for (const { upstream: key, base, certificate } of upstream) {
     const ancestor = dag.nodes.get(String(key));
     if (!ancestor?.downstreamIds.includes(primary) || job.base?.id !== base ||

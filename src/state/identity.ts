@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { proposal, type Revision } from '../contracts.ts';
+import { latestPlanRevision } from './plan-revisions.ts';
 import { hash } from './schema.ts';
 import type { Statements } from './transaction.ts';
 
@@ -19,8 +20,8 @@ export function revision(db: Statements, id: number) {
 }
 
 export function receipt(db: Statements, commandId: string) {
-  const row = db.prepare('SELECT acceptance FROM receipts WHERE request=?').get(commandId);
-  return row && revision(db, Number(row.acceptance));
+  const row = db.prepare('SELECT id FROM acceptances WHERE request=?').get(commandId);
+  return row && revision(db, Number(row.id));
 }
 
 export function tip(db: Statements, stream = 'head') {
@@ -45,7 +46,11 @@ function definition(db: Statements, kind: 'plan' | 'proposal') {
 }
 
 export const proposed = (db: Statements) => definition(db, 'proposal');
-export const frozen = (db: Statements) => definition(db, 'plan');
+export function frozen(db: Statements) {
+  const base = definition(db, 'plan');
+  const latest = latestPlanRevision(db, undefined, base.id);
+  return latest ? { id: base.id, plan: latest.plan } : base;
+}
 
 export function object(db: Statements, rev: Revision) {
   db.prepare('INSERT INTO objects VALUES(?,?) ON CONFLICT DO NOTHING').run(rev.commit, rev.tree);

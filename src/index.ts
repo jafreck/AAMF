@@ -122,17 +122,26 @@ export async function main(argv: string[]) {
       if (!ref?.startsWith('refs/')) throw new Error('Specify --ref refs/heads/<branch> or --ref refs/tags/<tag>');
       return backend.open(config()).export((opts.ref ? source : opts.from) ?? 'head', { ref, expected: opts.expect ?? opts.expected, signal });
     }));
-  for (const [name, operation] of [['backup', backup], ['restore', restore]] as const) {
-    cli.command(`${name} <directory>`).action(async directory => {
-      await operation(config(), directory);
+  cli.command('backup <directory>').option('--with-logs', 'include .aamf-agent-logs files in the backup')
+    .action(async (directory, opts) => {
+      await backup(config(), directory, { withLogs: !!opts.withLogs });
       print({ ok: true, directory });
     });
-  }
-  cli.command('inspect [view]').alias('status').option('--view <view>', 'overview, units, tasks, obligations, safe-points, cost or failures')
-    .action((view, opts) => {
+  cli.command('restore <directory>').action(async directory => {
+    await restore(config(), directory);
+    print({ ok: true, directory });
+  });
+  cli.command('inspect [view] [id]').alias('status').option('--view <view>', 'overview, units, tasks, obligations, safe-points, cost, failures, diagnostics or invocation')
+    .action((view, item, opts) => {
       const observations = backend.inspect(database(config()));
       const selected = opts.view ?? view;
       if (selected === undefined) return console.log(formatInspectResult(observations.snapshot()));
+      if (selected === 'invocation') {
+        if (!item) throw new Error('Specify an invocation id');
+        const record = observations.invocation(item);
+        if (!record) throw new Error(`Unknown invocation: ${item}`);
+        return console.log(formatInspectResult(record));
+      }
       const parsed = z.enum(inspectViews).safeParse(selected);
       if (!parsed.success) throw new Error(`Invalid inspection view: ${selected}`);
       return console.log(formatInspectResult(observations.inspect(parsed.data)));

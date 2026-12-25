@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
 import { validAttemptSelection } from '../policy/observations.ts';
-import { readAttemptDetails as attemptDetails, readFacts, readInvocation, readMarker, type AttemptDetailRows,
-  type InvocationDetailRow, type LedgerFacts } from './read-facts.ts';
+import { readAttemptDetails as attemptDetails, readDiagnostics, readFacts, readInvocation, readMarker, type AttemptDetailRows,
+  type DiagnosticsFacts, type InvocationDetailRow, type LedgerFacts } from './read-facts.ts';
 import { costSummary, operationalFailures, operationalObligations, operationalOverview, operationalTasks, operationalUnits,
   page, projectAttemptDetails, projectFacts, projectInvocation, safePoints, type AttemptDetail, type CostSummary, type DashboardFacts,
   type InvocationDetail, type OperationalFailure, type OperationalObligation, type OperationalOverview, type OperationalTask,
@@ -12,7 +12,8 @@ import * as sql from './sql.generated.ts';
 import type { Statements } from './transaction.ts';
 
 export { maxAttemptDetailRows } from './read-facts.ts';
-export type { AdmissionRecord, AttemptDetailRows, AttemptRecord, DecisionRecord, FailureRecord, LedgerFacts, LimitRecord,
+export { readLiveObservation } from './live.ts';
+export type { AdmissionRecord, AttemptDetailRows, AttemptRecord, DecisionRecord, DiagnosticsFacts, FailureRecord, LedgerFacts, LimitRecord,
   MeteredRecord, PackageRecord, ReviewRecord, RoundRecord, SettlementRecord, ShardRecord } from './read-facts.ts';
 export { CursorError, runCursor, usage, validateCursor } from './query-projections.ts';
 export type { Assurance, AttemptDetail, Attribution, ConvergenceSummary, CostCoverage, CostSummary, DashboardFacts,
@@ -30,6 +31,7 @@ export interface OperationalQueries {
   safePoints(cursor?: RunCursor): RunPage<SafePoint>;
   cost(): CostSummary;
   failures(cursor?: RunCursor): RunPage<OperationalFailure>;
+  diagnostics(): DiagnosticsFacts & { marker: RunMarker };
 }
 
 export interface DashboardQueries {
@@ -63,7 +65,8 @@ function markerReference(previous: RunReference): RunMarker {
 }
 
 function queries(facts: LedgerFacts, details: (ids: readonly number[]) => AttemptDetailRows,
-  invocation: (attempt: number, id: string) => InvocationDetailRow | undefined): RunQueries {
+  invocation: (attempt: number, id: string) => InvocationDetailRow | undefined,
+  diagnostics: () => DiagnosticsFacts): RunQueries {
   const projected = projectFacts(facts);
   const marker = projected.marker;
   function inspector(ids: readonly number[]) {
@@ -80,6 +83,7 @@ function queries(facts: LedgerFacts, details: (ids: readonly number[]) => Attemp
       safePoints: cursor => page(marker, 'safePoints', safePoints(facts), cursor),
       cost: () => costSummary(projected),
       failures: cursor => page(marker, 'failures', operationalFailures(facts), cursor),
+      diagnostics: () => ({ marker, ...diagnostics() }),
     },
     dashboard: {
       bootstrap: () => projected,
@@ -129,6 +133,17 @@ function fileQueries(file: string, db: DatabaseSync) {
     } finally {
       reader.close();
     }
+  }, () => {
+    if (connected) return readDiagnostics(db);
+    const reader = open(file, true);
+    try {
+      return snapshot(reader, () => {
+        sameMarker(reader, value.marker);
+        return readDiagnostics(reader);
+      });
+    } finally {
+      reader.close();
+    }
   });
   return { value, close: () => { connected = false; } };
 }
@@ -147,6 +162,9 @@ export function queryRun(db: DatabaseSync): RunQueries {
     }), (attempt, id) => inSnapshot(db, () => {
       sameMarker(db, { runId: facts.id, revision: facts.revision });
       return readInvocation(db, attempt, id);
+    }), () => inSnapshot(db, () => {
+      sameMarker(db, { runId: facts.id, revision: facts.revision });
+      return readDiagnostics(db);
     }));
   });
 }

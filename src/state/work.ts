@@ -25,9 +25,10 @@ export interface Attempt extends Work {
   number: number;
 }
 
-export function failures(db: Statements, name: string, generation: number) {
+export function failures(db: Statements, name: string, generation: number, session?: string) {
   return integer(db, `SELECT count(*) n FROM attempts a JOIN work w ON a.work=w.id
-    WHERE w.generation=? AND w.name=? AND a.outcome IN ('failed','no-edit')`, generation, name);
+    WHERE w.generation=? AND w.name=? AND a.outcome IN ('failed','no-edit') AND (? IS NULL OR a.session=?)`,
+  generation, name, session ?? null, session ?? null);
 }
 
 export function lastFailure(db: Statements, name: string, generation: number) {

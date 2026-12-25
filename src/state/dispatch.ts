@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { result, usageCoverage, type Accounting, type Assignment } from '../contracts.ts';
+import { result, usageCoverage, type Accounting, type Assignment, type InvocationDiagnostics } from '../contracts.ts';
 import { assignmentBinding } from './assignment.ts';
 import { encodeInvocationMetadata, modelUsage } from './invocation.ts';
 import { integer } from './schema.ts';
 import { write, type Writer } from './transaction.ts';
 import { storeApiRequest } from './unit-schema.ts';
 import { assertOpen, type Attempt } from './work.ts';
-import { INCOMPLETE_INVOCATIONS } from './sql.generated.ts';
 
 const count = z.int().nonnegative().optional();
 const rate = z.number().nonnegative().optional();
@@ -28,29 +27,30 @@ export function assign(writer: Writer, attempt: Attempt, input: Assignment, budg
       .run(attempt.attempt, input.role, input.target, JSON.stringify(input)).lastInsertRowid);
   });
   const accounting: Accounting = {
-    start(prefix, model, prompt, metadata) {
+    start(prefix, model, prompt, metadata, invocationId) {
       return write(writer, db => {
         assertOpen(writer, attempt);
-        if (budget !== undefined) {
-          if (db.prepare(INCOMPLETE_INVOCATIONS).get()) {
-            throw new Error('Token budget cannot be enforced with incomplete usage');
-          }
-          if (integer(db, 'SELECT coalesce(sum(input+output),0) n FROM invocations') >= budget) {
-            throw new Error('Token budget exhausted');
-          }
+        if (budget !== undefined && integer(db, 'SELECT coalesce(sum(coalesce(input,0)+coalesce(output,0)),0) n FROM invocations') >= budget) {
+          throw new Error('Token budget exhausted');
         }
-        const key = randomUUID();
+        const key = invocationId ?? randomUUID();
         db.prepare('INSERT INTO invocations(id,assignment,started,model,prefix,prompt,metadata) VALUES(?,?,?,?,?,?,?)')
           .run(key, id, Date.now(), model, prefix, prompt, encodeInvocationMetadata(metadata));
         return key;
       });
     },
-    finish(key, usage, error) {
+    finish(key, usage, error, diagnostics?: InvocationDiagnostics) {
       write(writer, db => {
         const change = db.prepare(`UPDATE invocations SET ended=?,input=?,output=?,cacheRead=?,cacheWrite=?,cost=?,error=?,usage=?
           WHERE id=? AND assignment=? AND ended IS NULL`).run(Date.now(), usage.input ?? null, usage.output ?? null,
             usage.cacheRead ?? null, usage.cacheWrite ?? null, usage.cost ?? null, error ?? null, JSON.stringify(meter.parse(usage)), key, id);
         if (!change.changes) throw new Error('Invalid invocation receipt');
+        if (diagnostics && Object.values(diagnostics).some(value => value !== undefined)) {
+          db.prepare(`INSERT INTO invocation_diagnostics(invocation,rawResponseBytes,exitCode,failureKind,retryAfterMs,
+            reasoningTokens,premiumRequests) VALUES(?,?,?,?,?,?,?)`)
+            .run(key, diagnostics.rawResponseBytes ?? null, diagnostics.exitCode ?? null, diagnostics.failureKind ?? null,
+              diagnostics.retryAfterMs ?? null, diagnostics.reasoningTokens ?? null, diagnostics.premiumRequests ?? null);
+        }
       });
     },
   };

@@ -3,6 +3,14 @@ import { respond } from './fixture.ts';
 
 respond({
   architecture: 'C library', entry: 'src/library.c',
+  scaffold: {
+    'CMakeLists.txt': `cmake_minimum_required(VERSION 3.21)
+project(qualification LANGUAGES C)
+enable_testing()
+add_library(qualification STATIC src/library.c)
+`,
+    'src/library.c': '/* Library translation unit. */\n',
+  },
   task: {
     'src/library.c': 'double twice(double n) { return n + n; }\n',
     'tests/positive.c': 'double twice(double); int main(void) { return twice(9) != 18; }\n',

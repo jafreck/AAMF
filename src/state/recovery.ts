@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { accepted, frozen, required, revision } from './identity.ts';
+import { carryForwardPlanRevision } from './plan-revisions.ts';
 import { integer } from './schema.ts';
 import { write, type Statements, type Writer } from './transaction.ts';
 import { retrySelection } from './retry.ts';
@@ -101,6 +102,9 @@ export function prepareInvalidation(writer: Writer, action: Action): Writer {
       db.prepare('INSERT INTO recovery_inputs VALUES(?,?,?,?)').run(generation, unit, task, acceptance);
     }
     db.exec("UPDATE attempts SET outcome='interrupted' WHERE outcome IS NULL");
+    if ('retry' in action || !['init', 'plan', 'skeleton'].includes(action.rewind)) {
+      carryForwardPlanRevision(db, writer.generation, generation);
+    }
     db.prepare('UPDATE run SET generation=?').run(generation);
     return { ...writer, generation };
   });
@@ -136,6 +140,11 @@ export function installInvalidation(writer: Writer): Writer {
       WHERE generation=? AND task<>''`).run(generation);
     restoreBoundary(db, boundary);
     db.prepare("UPDATE recovery_intents SET outcome='installed' WHERE generation=?").run(generation);
+    const target = db.prepare('SELECT name FROM boundaries WHERE acceptance=?').get(boundary);
+    if (target && (target.name === 'init' || target.name === 'plan')) {
+      const planned = db.prepare('SELECT planning FROM sessions WHERE id=?').get(writer.session);
+      if (planned) db.prepare('UPDATE run SET planning=?').run(planned.planning);
+    }
     db.prepare('UPDATE run SET profile=?').run(writer.profile);
     return writer;
   });

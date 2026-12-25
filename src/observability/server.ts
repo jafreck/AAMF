@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { Server, type ServerResponse } from 'node:http';
-import { validAttemptSelection } from '../policy/observations.ts';
+import { liveKey, validAttemptSelection } from '../policy/observations.ts';
 import { markdown } from '../reporting/index.ts';
 import { CursorError } from '../state/read-model.ts';
 import { detailHeaders } from './model.ts';
@@ -52,9 +52,15 @@ export async function serve(file: string, port: number): Promise<Server> {
   let snapshot: Snapshot | null = null;
   let json = '';
   let availability = observations.availability();
+  let observedLive = false;
   function publish(value: RunInvalidation) {
     const next = revisions.next(value);
     if (next) for (const client of clients) send(client, next);
+  }
+  function setSnapshot(next: Snapshot, hasLive: boolean) {
+    snapshot = next;
+    json = JSON.stringify(next);
+    observedLive = hasLive;
   }
   function refresh() {
     const state = observations.availability();
@@ -62,16 +68,24 @@ export async function serve(file: string, port: number): Promise<Server> {
       availability = state;
       snapshot = null;
       json = '';
+      observedLive = false;
       publish(invalidation(state));
       return;
     }
-    const next = snapshot ? observations.changed(snapshot.marker) : observations.snapshot();
+    const next = snapshot ? observations.observeChanged(snapshot.marker) : observations.observeInitial();
     if (next) {
-      snapshot = next;
-      json = JSON.stringify(next);
+      setSnapshot(next.snapshot, next.observedLive);
+    } else if (snapshot) {
+      const live = observations.refreshLive(snapshot);
+      if (live.changed) setSnapshot(live.snapshot, live.observedLive);
+      else observedLive = live.observedLive;
     }
     availability = state;
-    publish(invalidation(state, snapshot?.marker));
+    const current = snapshot;
+    const livePayload = current && (observedLive || current.liveness === 'running' || current.live !== null)
+      ? liveKey(current)
+      : undefined;
+    publish(invalidation(state, current?.marker, livePayload));
   }
   function send(client: ServerResponse, data: string) {
     if (client.writableEnded || client.destroyed) return;
@@ -109,6 +123,34 @@ export async function serve(file: string, port: number): Promise<Server> {
       const result = attemptResponse(observations, selection, url.searchParams.get('cursor'));
       for (const [key, value] of Object.entries(result.headers)) response.setHeader(key, value);
       return response.writeHead(result.status).end(result.body);
+    }
+    if (path === '/api/lore') {
+      if (url.search) return response.writeHead(404).end();
+      try {
+        const lore = observations.lore();
+        return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ lore }));
+      } catch {
+        return response.writeHead(503).end('Lore database unavailable');
+      }
+    }
+    if (path === '/api/diagnostics' && !url.search) {
+      try {
+        return response.writeHead(200, { 'Content-Type': 'application/json' })
+          .end(JSON.stringify(observations.inspect('diagnostics')));
+      } catch {
+        return response.writeHead(503).end('Diagnostics unavailable');
+      }
+    }
+    if (path.startsWith('/api/invocations/') && !url.search) {
+      const id = path.slice('/api/invocations/'.length);
+      if (!/^[a-zA-Z0-9._:-]+$/.test(id)) return response.writeHead(400).end();
+      try {
+        const record = observations.invocation(id);
+        if (!record) return response.writeHead(404).end();
+        return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(record));
+      } catch {
+        return response.writeHead(503).end('Invocation unavailable');
+      }
     }
     if (url.search || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
     try {

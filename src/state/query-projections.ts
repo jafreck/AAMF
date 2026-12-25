@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { proposal } from '../contracts.ts';
+import { proposal, type SourceRange, type SymbolOwnershipEntry } from '../contracts.ts';
 import { sessionLiveness } from '../policy/observations.ts';
 import { usage, type Usage, type UsageCall } from '../policy/usage.ts';
 import type { AttemptDetailRows, InvocationDetailRow, LedgerFacts, SettlementRecord } from './read-facts.ts';
@@ -12,10 +12,14 @@ export interface RunPage<T> { marker: RunMarker; items: T[] }
 
 export type PlanGraph = {
   id: string; source: string; attempt: number; acceptance: number;
+  fileMappings: Record<string, string>;
+  seamBreaks: { from: string; to: string; obligation: string; seams: string[] }[];
   units: {
-    id: string; root: string; dependsOn: string[]; mode: 'serial' | 'wide'; spine: string[]; retained: number | null;
+    id: string; root: string; dependsOn: string[]; mode: 'serial' | 'wide'; retained: number | null;
     integrated: number | null; published: number | null;
-    tasks: { id: string; acceptance: number | null; dependsOn: string[]; paths: string[]; sources: string[]; obligations: string[] }[];
+    symbolOwnership: Record<string, SymbolOwnershipEntry>;
+    tasks: { id: string; acceptance: number | null; dependsOn: string[]; paths: string[]; sources: string[];
+      obligations: string[]; ranges: SourceRange[] }[];
   }[];
 };
 
@@ -24,8 +28,16 @@ export type ConvergenceSummary = { name: string; generation: number; attempt: nu
   findings: string[]; resolvers: number[]; candidate: string | null; session: string };
 export type Attribution<T> = Usage & { key: T };
 export type CostCoverage = Record<'complete' | 'partial' | 'estimated' | 'unknown' | 'unreported', number>;
+export type UnknownCostInvocation = {
+  id: string; assignment: number; attempt: number; session: string; role: string; model: string;
+  coverage: string | null; input: number | null; output: number | null; cost: number | null;
+  ended: number | null; hasError: 0 | 1;
+};
 interface CostFacts {
   usage: Usage;
+  liveUsage: Usage;
+  simulatedCalls: number;
+  unknownCostInvocations: UnknownCostInvocation[];
   bySession: Attribution<string>[];
   byRole: Attribution<string>[];
   byModel: Attribution<string | null>[];
@@ -76,21 +88,33 @@ export type OperationalFailure =
   | (InvocationFailureContext & { category: 'invocation'; outcome: 'failed'; status: 'failed'; ended: number; hasError: 1 })
   | (InvocationFailureContext & { category: 'unsettled'; outcome: 'unsettled'; status: 'unsettled'; ended: null; hasError: 0 | 1 });
 
+export interface InvocationDiagnosticsView {
+  rawResponseBytes: number | null;
+  exitCode: number | null;
+  failureKind: string | null;
+  retryAfterMs: number | null;
+  reasoningTokens: number | null;
+  premiumRequests: number | null;
+}
+
 export interface AttemptDetail {
   id: number;
   feedback: string | null;
+  truncated?: boolean;
   assignments: {
     id: number; role: string; input: unknown; result: unknown; invocations: {
       id: string; model: string | null; started: number | null; ended: number | null;
-      error: string | null; metadata: unknown; usage: unknown;
+      error: string | null; metadata: unknown; usage: unknown; diagnostics?: InvocationDiagnosticsView | null;
     }[];
   }[];
-  gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null }[];
-  findings: { id: number; code: string; severity: string | null; category: string | null; message: string; paths: unknown }[];
+  gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null;
+    waiver?: string | null; findings?: unknown; binding?: string | null }[];
+  findings: { id: number; code: string; severity: string | null; category: string | null; message: string; paths: unknown;
+    evidence?: unknown; test?: unknown }[];
 }
 
 export type InvocationDetail = LedgerFacts['invocations'][number] & {
-  marker: RunMarker; error: string | null; metadata: unknown; usage: unknown;
+  marker: RunMarker; error: string | null; metadata: unknown; usage: unknown; diagnostics: InvocationDiagnosticsView | null;
 };
 
 const failureOutcomes = new Set(['failed', 'no-edit', 'error', 'blocked']);
@@ -135,11 +159,14 @@ function graph(facts: LedgerFacts, active?: z.infer<typeof proposal>): PlanGraph
   const retained = new Map(facts.retained.filter(r => r.generation === facts.generation).map(r => [r.unit, r.acceptance]));
   return {
     id: row.id, source: row.source, attempt: row.attempt, acceptance: row.acceptance,
-    units: active.units.map(({ id, root, dependsOn, mode, spine, tasks }) => ({
-      id, root, dependsOn, mode, spine, retained: retained.get(id) ?? null,
+    fileMappings: active.fileMappings ?? {},
+    seamBreaks: active.seamBreaks ?? [],
+    units: active.units.map(({ id, root, dependsOn, mode, symbolOwnership, tasks }) => ({
+      id, root, dependsOn, mode, retained: retained.get(id) ?? null,
       integrated: decisions.get(`integrate:${id}`) ?? null, published: streams.get(`unit:${id}`) ?? null,
-      tasks: tasks.map(({ id, dependsOn, paths, sources, obligations }) => ({
-        id, acceptance: decisions.get(`task:${id}`) ?? null, dependsOn, paths, sources, obligations,
+      symbolOwnership: symbolOwnership ?? {},
+      tasks: tasks.map(({ id, dependsOn, paths, sources, obligations, ranges }) => ({
+        id, acceptance: decisions.get(`task:${id}`) ?? null, dependsOn, paths, sources, obligations, ranges: ranges ?? [],
       })),
     })),
   };
@@ -164,6 +191,14 @@ function convergence(facts: LedgerFacts): ConvergenceSummary[] {
   }));
 }
 
+function unknownCostInvocations(calls: LedgerFacts['invocations']): UnknownCostInvocation[] {
+  return calls.filter(call =>
+    (call.ended !== null || call.hasError === 1) && call.simulated !== 1 &&
+    (call.cost === null || call.input === null || call.output === null || call.coverage === 'partial' || call.coverage === 'unknown')
+  ).map(({ id, assignment, attempt, session, role, model, coverage, input, output, cost, ended, hasError }) =>
+    ({ id, assignment, attempt, session, role, model, coverage, input, output, cost, ended, hasError }));
+}
+
 export function projectFacts(facts: LedgerFacts): DashboardFacts {
   const plan = graph(facts, activePlan(facts));
   const evidence = facts.witnesses.filter(w => w.plan === plan?.id && w.applicable);
@@ -171,9 +206,13 @@ export function projectFacts(facts: LedgerFacts): DashboardFacts {
   const atHead = new Set(evidence.filter(w => w.acceptance === facts.head?.id).map(w => w.obligation));
   const assurance = facts.obligations.filter(o => o.plan === plan?.id)
     .map(o => ({ name: o.name, witnessed: witnessed.has(o.name), atHead: atHead.has(o.name) }));
+  const liveCalls = facts.invocations.filter(call => call.simulated !== 1);
   return {
-    ...facts, marker: Object.freeze({ runId: facts.id, revision: facts.revision }), plan, assurance, convergence: convergence(facts),
-    usage: usage(facts.invocations), bySession: by(facts.invocations, 'session', key => z.string().parse(key)),
+    ...facts, marker: Object.freeze({ runId: facts.id, revision: facts.revision }), plan,
+    assurance, convergence: convergence(facts),
+    usage: usage(facts.invocations), liveUsage: usage(liveCalls), simulatedCalls: facts.invocations.length - liveCalls.length,
+    unknownCostInvocations: unknownCostInvocations(facts.invocations),
+    bySession: by(facts.invocations, 'session', key => z.string().parse(key)),
     byRole: by(facts.invocations, 'role', key => z.string().parse(key)), byModel: by(facts.invocations, 'model', key => model.parse(key)),
     byObservedModel: byObservedModel(facts.invocations), coverage: usageCoverage(facts.invocations),
   };
@@ -206,7 +245,7 @@ function observed(rows: LedgerFacts['attempts']) {
 export function operationalUnits(facts: LedgerFacts, projected: DashboardFacts): OperationalUnit[] {
   return projected.plan?.units.map(unit => {
     const tasks = new Set(unit.tasks.map(task => task.id));
-    const names = new Set([`spine:${unit.id}`, `integrate:${unit.id}`, `publish:${unit.id}`]);
+    const names = new Set([`integrate:${unit.id}`, `publish:${unit.id}`]);
     const rows = facts.attempts.filter(a => (names.has(a.name) || a.stream === `private:unit:${unit.id}` ||
       (a.name.startsWith('task:') && tasks.has(a.name.slice(5))) ||
       (a.name.startsWith('inputs:') && tasks.has(a.name.split(':')[1]))) &&
@@ -295,23 +334,33 @@ function usageCoverage(calls: LedgerFacts['invocations']): CostCoverage {
   return coverage;
 }
 
-export function costSummary({ marker, usage, coverage, bySession, byRole, byModel, byObservedModel }: DashboardFacts): CostSummary {
-  return { marker, usage, ...usage, coverage, bySession, byRole, byModel, byObservedModel };
+export function costSummary({ marker, usage, liveUsage, simulatedCalls, unknownCostInvocations, coverage,
+  bySession, byRole, byModel, byObservedModel }: DashboardFacts): CostSummary {
+  return { marker, usage, liveUsage, simulatedCalls, unknownCostInvocations, ...usage, coverage, bySession, byRole, byModel, byObservedModel };
 }
 
 const maxText = 32 * 1024;
 const maxDetail = 128 * 1024;
 
-function budget() {
-  let left = maxDetail;
-  const cap = (value: unknown): unknown => {
-    if (typeof value === 'string') {
-      const keep = Math.min(value.length, maxText, left);
-      left -= keep;
-      return keep === value.length ? value : `${value.slice(0, keep)}\n… ${value.length - keep} more characters`;
+function budget(limit = maxDetail, onTruncate?: () => void) {
+  let left = limit;
+  const clip = (value: string, tail: boolean) => {
+    const keep = Math.min(value.length, maxText, left);
+    left -= keep;
+    if (keep === value.length) return value;
+    onTruncate?.();
+    const omitted = value.length - keep;
+    return tail
+      ? `… ${omitted} earlier characters\n${value.slice(value.length - keep)}`
+      : `${value.slice(0, keep)}\n… ${omitted} more characters`;
+  };
+  const cap = (value: unknown, tail = false): unknown => {
+    if (typeof value === 'string') return clip(value, tail);
+    if (Array.isArray(value)) {
+      if (value.length > maxAttemptDetailRows) onTruncate?.();
+      return value.slice(0, maxAttemptDetailRows).map(item => cap(item, tail));
     }
-    if (Array.isArray(value)) return value.slice(0, maxAttemptDetailRows).map(cap);
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cap(item)]));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cap(item, tail)]));
     return value;
   };
   const parse = (value: string | null): unknown => {
@@ -322,8 +371,17 @@ function budget() {
       return cap(value);
     }
   };
-  const text = (value: string | null) => typeof value === 'string' ? z.string().parse(cap(value)) : null;
+  const text = (value: string | null, tail = false) => typeof value === 'string' ? z.string().parse(cap(value, tail)) : null;
   return { parse, text };
+}
+
+function diagnosticsView(row: InvocationDetailRow): InvocationDiagnosticsView | null {
+  if (row.rawResponseBytes === null && row.exitCode === null && row.failureKind === null &&
+    row.retryAfterMs === null && row.reasoningTokens === null && row.premiumRequests === null) return null;
+  return {
+    rawResponseBytes: row.rawResponseBytes, exitCode: row.exitCode, failureKind: row.failureKind,
+    retryAfterMs: row.retryAfterMs, reasoningTokens: row.reasoningTokens, premiumRequests: row.premiumRequests,
+  };
 }
 
 export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] {
@@ -332,22 +390,42 @@ export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] 
   const gates = Map.groupBy(rows.gates, g => g.attempt);
   const findings = Map.groupBy(rows.findings, f => f.attempt);
   return rows.attempts.map(a => {
-    const { parse, text } = budget();
-    const feedback = text(a.feedback);
-    const checks = (gates.get(a.id) ?? []).map(g => ({
-      verification: g.verification, name: g.name, passed: Boolean(g.passed), exitCode: g.exitCode, diagnostics: text(g.diagnostics),
+    let truncated = false;
+    const mark = () => { truncated = true; };
+    const attemptAssignments = assignments.get(a.id) ?? [];
+    const attemptGates = gates.get(a.id) ?? [];
+    const attemptFindings = findings.get(a.id) ?? [];
+    if (attemptAssignments.length >= maxAttemptDetailRows || attemptGates.length >= maxAttemptDetailRows ||
+      attemptFindings.length >= maxAttemptDetailRows) truncated = true;
+    const feedbackBudget = budget(maxText, mark);
+    const feedback = feedbackBudget.text(a.feedback);
+    const gateBudget = budget(maxDetail, mark);
+    const checks = attemptGates.map(g => ({
+      verification: g.verification, name: g.name, passed: Boolean(g.passed), exitCode: g.exitCode,
+      diagnostics: gateBudget.text(g.diagnostics, true), waiver: g.waiver, findings: gateBudget.parse(g.findings), binding: g.binding,
     }));
-    const found = (findings.get(a.id) ?? []).map(f => ({
-      id: f.id, code: f.code, severity: f.severity, category: f.category, message: text(f.message) ?? '', paths: parse(f.paths),
+    const findingBudget = budget(maxDetail, mark);
+    const found = attemptFindings.map(f => ({
+      id: f.id, code: f.code, severity: f.severity, category: f.category,
+      message: findingBudget.text(f.message) ?? '', paths: findingBudget.parse(f.paths),
+      evidence: findingBudget.parse(f.evidence), test: findingBudget.parse(f.test),
     }));
-    const calls = (assignments.get(a.id) ?? []).map(s => (invocations.get(s.id) ?? []).map(i => ({
-      id: i.id, model: i.model, started: i.started, ended: i.ended, error: text(i.error), metadata: parse(i.metadata), usage: parse(i.usage),
-    })));
-    const results = (assignments.get(a.id) ?? []).map(s => parse(s.result));
+    const invocationBudget = budget(maxDetail, mark);
+    const calls = attemptAssignments.map(s => {
+      const list = invocations.get(s.id) ?? [];
+      if (list.length >= maxAttemptDetailRows) truncated = true;
+      return list.map(i => ({
+        id: i.id, model: i.model, started: i.started, ended: i.ended,
+        error: invocationBudget.text(i.error), metadata: invocationBudget.parse(i.metadata), usage: invocationBudget.parse(i.usage),
+        diagnostics: diagnosticsView(i),
+      }));
+    });
+    const assignmentBudget = budget(maxDetail, mark);
+    const results = attemptAssignments.map(s => assignmentBudget.parse(s.result));
     return {
-      id: a.id, feedback,
-      assignments: (assignments.get(a.id) ?? []).map((s, k) => ({
-        id: s.id, role: s.role, input: parse(s.input), result: results[k], invocations: calls[k],
+      id: a.id, feedback, ...(truncated ? { truncated } : {}),
+      assignments: attemptAssignments.map((s, k) => ({
+        id: s.id, role: s.role, input: assignmentBudget.parse(s.input), result: results[k], invocations: calls[k],
       })),
       gates: checks, findings: found,
     };
@@ -356,7 +434,8 @@ export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] 
 
 export function projectInvocation(marker: RunMarker, call: LedgerFacts['invocations'][number], row: InvocationDetailRow): InvocationDetail {
   const { parse, text } = budget();
-  return { ...call, marker, error: text(row.error), metadata: parse(row.metadata), usage: parse(row.usage) };
+  return { ...call, marker, error: text(row.error), metadata: parse(row.metadata), usage: parse(row.usage),
+    diagnostics: diagnosticsView(row) };
 }
 
 const cursorSchema = z.object({ runId: z.string(), revision: z.int().nonnegative(), view: z.string().min(1),

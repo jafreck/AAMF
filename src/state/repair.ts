@@ -30,17 +30,21 @@ export function unresolved(db: Statements, work: string) {
 
 export function retryFeedback(writer: Writer, job: Attempt, role: Assignment['role'], ids: string[], target: Revision) {
   const row = writer.db.prepare(sql.RETRY_FEEDBACK).get(job.attempt, role, job.work, writer.generation, JSON.stringify(ids));
+  const previousSummary = writer.db.prepare(sql.PREVIOUS_ATTEMPT_SUMMARY).get(job.work, job.attempt, role) as { result?: string } | undefined;
+  const fallbackSummary = previousSummary?.result ? result.parse(JSON.parse(z.string().parse(previousSummary.result))).summary : undefined;
   if (!row?.feedback) {
-    const previous = writer.db.prepare(sql.PREVIOUS_ATTEMPT_SUMMARY).get(job.work, job.attempt, role) as { result?: string } | undefined;
-    if (!previous?.result) return;
-    return { base: target, edited: undefined, previous: { summary: result.parse(JSON.parse(z.string().parse(previous.result))).summary } };
+    if (!fallbackSummary) return;
+    return { base: target, edited: undefined, previous: { summary: fallbackSummary } };
   }
   const response = row.result ? result.parse(JSON.parse(z.string().parse(row.result))) : undefined;
   const base = row.base ? { commit: z.string().parse(row.base), tree: z.string().parse(row.target) } : target;
   const edited = row.edited && base.tree === row.target && base.tree !== row.tree
     ? { commit: z.string().parse(row.edited), tree: z.string().parse(row.tree) } : undefined;
+  const summary = response?.summary ?? fallbackSummary;
+  const error = z.string().parse(row.feedback);
   return { base, edited, previous: {
-    error: z.string().parse(row.feedback),
+    error,
+    ...(summary && !error.includes(summary) ? { summary } : {}),
     findings: !row.forwarded && response?.findings.length ? response.findings : undefined,
     proposal: response?.plan,
   } };

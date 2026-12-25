@@ -2,11 +2,12 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promises';
-import { basename, delimiter, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { SandboxService } from '@cadre-dev/framework/runtime';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language } from './languages/index.ts';
+import { containsPath, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
 import { bindVerificationEnvironment, explain, type Spec } from './spec.ts';
 
 const exec = promisify(execFile);
@@ -30,7 +31,7 @@ async function location(input: string) {
 }
 
 function contains(parent: string, child: string) {
-  return parent === child || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+  return containsPath(parent, child);
 }
 
 export async function checkPaths(spec: Spec) {
@@ -42,22 +43,24 @@ export async function checkPaths(spec: Spec) {
       contains(target.path, state.path) || contains(state.path, target.path)) {
     throw new Error('Source, target and run state must use distinct non-overlapping output roots');
   }
-  await access(source.path, constants.R_OK | constants.X_OK);
+  const readMode = preservesPosixMode() ? constants.R_OK | constants.X_OK : constants.R_OK;
+  const writeMode = preservesPosixMode() ? constants.W_OK | constants.X_OK : constants.W_OK;
+  await access(source.path, readMode);
   for (const dir of [target.existing, state.existing]) {
-    await access(dir, constants.W_OK | constants.X_OK);
+    await access(dir, writeMode);
     if (!(await statfs(dir)).bavail) throw new Error(`No disk space at ${dir}`);
   }
   if (spec.agents.runtime === 'replay') {
     const dir = spec.agents.replayDir;
     if (!dir || !(await stat(dir)).isDirectory()) throw new Error('Missing replay directory');
-    await access(dir, constants.R_OK | constants.X_OK);
+    await access(dir, readMode);
   }
   return { source, target, state };
 }
 
 async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal) {
   const options = { timeout: 10000, signal, env: { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null', GIT_OPTIONAL_LOCKS: '0' } };
+    GIT_CONFIG_GLOBAL: nullDevice(), GIT_OPTIONAL_LOCKS: '0' } };
   const version = (await exec('git', ['--version'], options)).stdout.trim();
   const match = /^git version (\d+)\.(\d+)/.exec(version);
   if (!match || Number(match[1]) < 2 || (match[1] === '2' && Number(match[2]) < 36)) {
@@ -82,12 +85,7 @@ async function tools(spec: Spec) {
     if (!command || key.endsWith('Runner')) continue;
     const name = /^([a-zA-Z0-9_+.-]+)(?:\s|$)/.exec(command.trim())?.[1];
     if (!name || executables.has(name)) continue;
-    const found = await Promise.any((process.env.PATH ?? '').split(delimiter).filter(Boolean).map(async dir => {
-      const file = join(dir, name);
-      await access(file, constants.X_OK);
-      if (!(await stat(file)).isFile()) throw new Error(`Not executable: ${file}`);
-      return file;
-    })).catch(() => undefined);
+    const found = resolveExecutable(name);
     if (!found) throw new Error(`Missing target ${key} tool: ${name}; install it or configure target.commands.${key}`);
     executables.add(name);
   }
@@ -97,10 +95,13 @@ async function tools(spec: Spec) {
 async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal: AbortSignal) {
   const { runtime, cliCommand, tiers, byRole } = spec.agents;
   if (runtime === 'replay') return { runtime };
-  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : runtime === 'deepseek' ? 'dsh' : 'claude');
+  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : runtime === 'deepseek' ? 'dsh'
+    : runtime === 'antigravity' ? 'agy' : 'claude');
+  const resolved = resolveExecutable(command);
+  const readableRoots = [dirname(resolve(resolved ?? command))];
   const request = async (args: string[]) => {
-    const result = await sandbox.exec({ command, args, cwd, profile: 'offline-verify',
-      writableRoots: [], readableRoots: [dirname(resolve(command))], timeoutMs: 10000, signal });
+    const result = await sandbox.exec({ command: resolved ?? command, args, cwd, profile: 'offline-verify',
+      writableRoots: [], readableRoots, timeoutMs: 10000, signal });
     signal.throwIfAborted();
     if (result.exitCode !== 0 || result.timedOut) {
       throw new Error(`Cannot probe ${runtime}; check ${command} ${args.join(' ')}`);
@@ -111,9 +112,11 @@ async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal:
   const help = await request(deepseek ? ['--profile', spec.agents.deepseek.profile ?? 'headless', '--help'] : ['--help']);
   const flags = deepseek
     ? ['--json', '--permission-mode', '--approval-policy', '--add-dir']
-    : ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
-      ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user']
-      : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
+    : runtime === 'antigravity'
+      ? ['--print', '--output-format', '--add-dir', '--model', '--dangerously-skip-permissions', '--no-server']
+      : ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
+        ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user']
+        : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
   if (!deepseek && [...Object.values(tiers), ...Object.values(byRole)].some(route => route?.effort)) {
     flags.push(runtime === 'copilot' ? '--reasoning-effort' : '--effort');
   }
