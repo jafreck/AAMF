@@ -37,8 +37,8 @@ add('recovery:interruption', 'M2', 'Preserve unknown dispatch usage and the last
   'system/state/schema:restarts after killing the WAL writer with a pending', 'system/state/schema:recovers the last complete');
 add('recovery:rewind', 'M2', 'Finish a fenced rewind without exposing a partially selected generation',
   'unit/state/recovery:restores cut membership', 'system/state/accept:recovers a fenced');
-add('recovery:metering', 'M2', 'Account for settled dispatches but block capped work after interrupted metering',
-  'system/state/schema:restarts after killing the WAL writer with a settled', 'unit/state/assignment:fails a capped admission');
+add('recovery:metering', 'M2', 'Account for settled dispatches and keep capped work open after interrupted metering without inventing zero spend',
+  'system/state/schema:restarts after killing the WAL writer with a settled', 'unit/state/assignment:keeps capped admissions open');
 add('recovery:writer', 'M3', 'Exclude competing run and repository owners, recover leases after exit',
   'system/workspace/index:a hard process exit', 'system/workspace/index:excludes both run');
 add('recovery:objects', 'M3', 'Restore pinned bytes and modes after GC, refusing corrupt objects',
