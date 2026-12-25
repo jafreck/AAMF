@@ -3,16 +3,16 @@ import { inScope, issue, ResponseCorrection, type AgentJobFor, type Attribution,
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
-import { isTestPath } from '../languages/index.ts';
+import { isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
 import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
-import { causalEvidence, repairEvidence } from '../policy/context.ts';
+import { auditGateEvidence, causalEvidence, repairEvidence } from '../policy/context.ts';
 import { verificationProfile } from '../spec.ts';
-import { gateObservation, gateRepairs } from '../policy/repair.ts';
+import { combinedGateObservation, gateDiagnostics, gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
 import { accepted, frozen, object, type Decision } from '../state/identity.ts';
-import { packageEnd, retainReproducer, unresolved } from '../state/repair.ts';
+import { resolveGateConfirmations, packageEnd, retainReproducer, unresolved, type GateCheckSet } from '../state/repair.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
 import { verifyEnd, verifyStart } from '../state/verification.ts';
 import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
@@ -60,7 +60,7 @@ interface Candidate {
   before: Revision;
   edits: repairs.Contribution[];
 }
-interface Verified extends Candidate { checks: Gate[] }
+interface Verified extends Candidate { checks: Gate[]; checkSets: GateCheckSet[] }
 class RejectedEdit extends Error {}
 class RejectedResponse extends Error {
   readonly assignment: number;
@@ -349,8 +349,8 @@ async function wire(s: Services, pure: Revision, wiring: Record<string, string>)
 }
 
 function pending(s: Services, job: Attempt) {
-  return unresolved(s.writer.db, job.work).map(({ key, finding, evidence }) =>
-    ({ key, evidence, finding: repairs.expanded(s.writer.db, key, finding) }));
+  return unresolved(s.writer.db, job.work).map(({ key, finding, evidence, gateNames }) =>
+    ({ key, evidence, gateNames, finding: repairs.expanded(s.writer.db, key, finding) }));
 }
 
 function entry(file?: { mode: string; blob: string } | null) {
@@ -472,33 +472,47 @@ function deterministic(gate: Gate) {
   return gate.exitCode === 1 || !!gate.findings?.length;
 }
 
-function diagnostics(failed: Gate[]) {
-  return failed.map(g => `${g.name}: ${g.diagnostics}`).join('\n');
-}
-
 function gateFindings(job: Attempt, failed: Gate[], subject: string, recurring: boolean): RepairFinding[] {
   if (recurring) return [];
   const repairs = gateRepairs(failed, subject);
   const findings: RepairFinding[] = scopedFindings(repairs.findings
     .map(finding => ({ ...finding, evidence: repairs.observation(finding.id) })), job.scope);
   if (findings.length || !job.scope.length) return findings;
-  const local = job.policy === 'task' || job.policy === 'defer-audit' || job.policy === 'unit';
+  const local = job.policy === 'task' || job.policy === 'unit';
   const routable = !job.scope.includes('.') && failed.some(gate => gate.name !== 'verification'
     && (!gate.name.startsWith('oracle-') || gate.exitCode === 1));
   if (!local && !routable) return findings;
-  return [localFinding(job, job.scope, 'Local verification failed', subject, diagnostics(failed))];
+  return [{
+    ...localFinding(job, job.scope, 'Local verification failed', subject, gateDiagnostics(failed)),
+    evidence: combinedGateObservation(failed, subject),
+  }];
 }
 
-async function verify(s: Services, change: Change, candidate: Candidate, signal: AbortSignal) {
+async function shouldVerifyTask(s: Services, change: Change, pure: Revision, unresolvedRows: ReturnType<typeof pending>) {
+  if (unresolvedRows.some(row => row.gateNames !== undefined)) return true;
+  const pack = language(s.spec, s.spec.target.language);
+  const changed = await s.git.changed(change.base, pure);
+  return changed.some(file => isManifestOrLockfile(pack, file));
+}
+
+async function verify(s: Services, change: Change, candidate: Candidate, signal: AbortSignal): Promise<Verified | undefined> {
   const { job, pure, wired } = candidate;
-  const kind = requirements(job.policy, pending(s, job).length > 0)?.scope;
+  const unresolvedRows = pending(s, job);
+  const kind = requirements(job.policy, unresolvedRows.length > 0)?.scope;
   if (!kind) throw new Error('Unexpected administrative verification');
+  if (kind === 'task' && !await shouldVerifyTask(s, change, pure, unresolvedRows)) {
+    const execution = verifyStart(s.writer, job, kind, pure, wired, s.writer.profile, change.unit?.id);
+    const checks: Gate[] = [{ name: 'manifest-policy', passed: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 0 }];
+    verifyEnd(s.writer, execution, checks);
+    return { ...candidate, checks, checkSets: [{ id: execution, gates: new Set(['manifest-policy']) }] };
+  }
   const certify = (change.certify ?? []).filter(unit => unit.id !== change.unit?.id);
   if (kind !== 'cold') {
     const reused = write(s.writer, db => repairs.reuse(db, job, [kind, ...certify.map(unit => `unit:${unit.id}`)]));
-    if (reused) return { ...candidate, checks: reused };
+    if (reused) return { ...candidate, checks: reused, checkSets: [{ id: 0, gates: new Set(reused.filter(gate => gate.passed).map(gate => gate.name)) }] };
   }
   const completedChecks: Gate[] = [];
+  const checkSets: GateCheckSet[] = [];
   async function check(cwd: string, name: string, scope: Verification['scope'], unit?: Unit) {
     const execution = verifyStart(s.writer, job, name, pure, wired, s.writer.profile, unit?.id);
     const checks = await gates(s, change, { job, tree: wired.tree, cwd, scope, signal, unit });
@@ -508,6 +522,7 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     verifyEnd(s.writer, execution, checks, undefined, assessment);
     const failed = checks.filter(g => !g.passed);
     completedChecks.push(...checks);
+    checkSets.push({ id: execution, gates: new Set(checks.filter(g => g.passed).map(g => g.name)) });
     if (!failed.length) {
       if (assessment === 'blocked') throw new Error('Invalid unit evidence');
       return true;
@@ -515,8 +530,8 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     const recurring = write(s.writer, db => repairs.reopenAssertions(db, job.attempt, failed));
     const isolateBatch = !recurring && job.policy === 'parity' && candidate.edits.length > 1 && failed.every(deterministic);
     const rebuilt = isolateBatch && await isolate(s, change, candidate, signal);
-    if (rebuilt) fail(s.writer, job, `Combined: ${diagnostics(failed)}\nRebuilt: ${diagnostics(rebuilt)}`);
-    else fail(s.writer, job, diagnostics(failed), gateFindings(job, failed, wired.tree, recurring));
+    if (rebuilt) fail(s.writer, job, `Combined: ${gateDiagnostics(failed)}\nRebuilt: ${gateDiagnostics(rebuilt)}`);
+    else fail(s.writer, job, gateDiagnostics(failed), gateFindings(job, failed, wired.tree, recurring));
     return false;
   }
   // Each verification clones its own sandbox, so one pristine checkout serves every scope.
@@ -525,7 +540,7 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     for (const unit of certify) {
       if (!await check(cwd, `unit:${unit.id}`, 'unit', unit)) return;
     }
-    return { ...candidate, checks: completedChecks };
+    return { ...candidate, checks: completedChecks, checkSets };
   });
 }
 
@@ -545,7 +560,7 @@ async function auditFiles(git: Git, change: Change, pure: Revision, causal: Caus
 }
 
 async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit[],
-  remaining: ReturnType<typeof pending>) {
+  remaining: ReturnType<typeof pending>, checks: readonly Gate[]) {
   const findingIds = new Map(remaining.map(({ key, finding }) => [key, finding.id]));
   const deltas = causal.map(({ key, base, path, before, after }) => ({
     finding: findingIds.get(key), base: base.tree, path, before, after,
@@ -556,7 +571,7 @@ async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit
     if (!patch) throw new Error(`Missing causal patch from ${commit}`);
     patches.push(patch);
   }
-  return causalEvidence(pure.tree, deltas, patches, observations(remaining));
+  return causalEvidence(pure.tree, deltas, patches, observations(remaining), checks);
 }
 
 function reuseIndependentAudit(s: Services, change: Change, candidate: Verified, execution: number, files: Map<string, string | null>) {
@@ -578,27 +593,29 @@ function reuseIndependentAudit(s: Services, change: Change, candidate: Verified,
 async function audit(s: Services, change: Change, candidate: Verified, signal: AbortSignal) {
   const { job, pure } = candidate;
   const remaining = pending(s, job);
-  if (!requirements(job.policy, remaining.length > 0)?.audit) return candidate;
+  const confirmByAudit = remaining.length > 0
+    && resolveGateConfirmations(job.policy, remaining, candidate.checkSets) === undefined;
+  if (!requirements(job.policy, confirmByAudit)?.audit) return candidate;
   const causal = (await causes(s, job, job.attempt, pure)).sort((a, b) => a.key - b.key);
-  const findings = confirmationFindings(remaining, causal);
-  if (findings.some(finding => !finding.paths.length)) {
+  const findings = confirmByAudit ? confirmationFindings(remaining, causal) : [];
+  if (confirmByAudit && findings.some(finding => !finding.paths.length)) {
     fail(s.writer, job, 'Missing causal diff for pending confirmation');
     return;
   }
   // This transaction is the durable hand-off. A restart reuses the exact pinned result, not the writer.
-  if (remaining.length) write(s.writer, db => repairs.retain(db, job, causal, candidate.checks));
+  if (confirmByAudit) write(s.writer, db => repairs.retain(db, job, causal, candidate.checks));
   const blockers = await change.onAudit?.(pure, signal, candidate.checks, job);
   if (blockers?.length) {
     fail(s.writer, job, 'Outstanding shard findings', blockers.map(f => ({ ...f, id: `verdict-${f.id}` })));
     return;
   }
-  const files = await auditFiles(s.git, change, pure, causal);
+  const files = await auditFiles(s.git, change, pure, confirmByAudit ? causal : []);
   const execution = verifyStart(s.writer, job, 'audit', pure, pure);
   write(s.writer, db => repairs.recordCoverage(db, execution, files));
-  if (!remaining.length && reuseIndependentAudit(s, change, candidate, execution, files)) return candidate;
-  const brief: Brief & { job: 'confirmation' | 'audit' } = remaining.length
-    ? { ...change, job: 'confirmation', evidence: await confirmationEvidence(s.git, pure, causal, remaining) }
-    : { ...change, job: 'audit' };
+  if (!confirmByAudit && reuseIndependentAudit(s, change, candidate, execution, files)) return candidate;
+  const brief: Brief & { job: 'confirmation' | 'audit' } = confirmByAudit
+    ? { ...change, job: 'confirmation', evidence: await confirmationEvidence(s.git, pure, causal, remaining, candidate.checks) }
+    : { ...change, job: 'audit', evidence: auditGateEvidence(pure.tree, candidate.checks) };
   const started = performance.now();
   try {
     const { id, output } = await s.git.checkout(pure, async cwd => {

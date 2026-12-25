@@ -37,7 +37,7 @@ it('issues independent immutable code versions and assessments, rejecting a stal
   const { db, writer, publishUnit } = unitFixture();
   publishUnit('a');
   const b = publishUnit('b', ['unit:a']);
-  const inFlight = begin(writer, { name: 'pending', policy: 'defer-audit', stage: 3, base: b,
+  const inFlight = begin(writer, { name: 'pending', policy: 'task', stage: 3, base: b,
     stream: 'private:in-flight', scope: [], dependencies: ['unit:b'] });
   recordCandidate(writer, inFlight, b, b);
   const c = publishUnit('c', ['unit:a', 'unit:b'], ['a', 'b'], ['a', 'c']);

@@ -74,7 +74,6 @@ export function createWorld(options: WorldOptions = {}): World {
       commands: { build, unitBoundaryCheck, test: 'node --test', testRunner: 'node' },
     },
     verification: {
-      auditMode: 'every-task',
       offlineVerify: true,
       maxTaskRetries: 1,
       maxUnitRetries: 1,

@@ -75,7 +75,7 @@ it('preserves replay prompt identity across different plan rows and leaf arrival
     const plan = frozen(db).id;
     const common = { stage: 3, plan, base: skeleton, dependencies: [], scope: ['a'] };
     for (const key of reverse ? ['right', 'left'] : ['left', 'right']) {
-      const leaf = begin(writer, { ...common, name: `task:${key}`, stream: `leaf:${key}`, policy: 'defer-audit' });
+      const leaf = begin(writer, { ...common, name: `task:${key}`, stream: `leaf:${key}`, policy: 'task' });
       const revision = { commit: `${key}-commit`, tree: key === 'left' ? leftTree : key };
       recordCandidate(writer, leaf, revision, revision);
       check(leaf, 'task', revision);

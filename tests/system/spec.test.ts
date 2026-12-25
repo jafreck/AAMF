@@ -101,7 +101,6 @@ it('separates immutable setup, proposal settings, verification, auditing and fut
   expect(changes(s => { s.policy.apiCompatibility = 'strict'; })).toEqual(['proposal', 'compiler', 'proof']);
   expect(changes(s => { s.policy.waivers.push({ id: 'W', scope: 'test', approvedBy: 'owner', reason: 'empty' }); }))
     .toEqual(['compiler', 'proof']);
-  expect(changes(s => { s.verification.sampleRate = 1; })).toEqual(['proof']);
   expect(changes(s => {
     s.source.assets[0].notes = 'display only';
     s.verification.maxTaskRetries++;

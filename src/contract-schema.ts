@@ -134,7 +134,7 @@ export type WorkspacePermission =
 export type ContextScope = { kind: 'run' } | { kind: 'unit'; unitId: string } | { kind: 'workspace' };
 export interface RoleInputs {
   source: 'overview' | 'assigned' | 'repair' | 'test-owners' | 'verified-examples';
-  evidence?: 'workspace' | 'repair' | 'causal' | 'parity';
+  evidence?: 'workspace' | 'repair' | 'causal' | 'parity' | 'gates';
 }
 
 export interface AssignmentFields {

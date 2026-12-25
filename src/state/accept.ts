@@ -5,7 +5,7 @@ import { requirements } from '../migration/policy.ts';
 import { auditWitnesses } from './audits.ts';
 import { accepted, frozen, proposed, revision, tip, type Decision } from './identity.ts';
 import { carryForwardPlanRevision } from './plan-revisions.ts';
-import { unresolved } from './repair.ts';
+import { resolveGateConfirmations, unresolved, type GateCheckSet } from './repair.ts';
 import { workId, type Attempt } from './work.ts';
 import { certify, consume, cut, type Effects } from './lineage.ts';
 import { restoreBoundary } from './recovery.ts';
@@ -37,7 +37,7 @@ function verifyAdministration(writer: Writer, { policy, attempt }: Attempt, { tr
       .get(attempt, tree, actual, profile, writer.generation))) {
     throw new Error('Missing workspace admission');
   }
-  return { certificates: new Map<string, number>(), witness: undefined };
+  return { certificates: new Map<string, number>(), witness: undefined, gateConfirmations: undefined };
 }
 
 function passingChecks({ db, profile }: Writer, attempt: number, { tree, actual }: Subject) {
@@ -65,25 +65,41 @@ function certificatesFor(job: Attempt, effects: Effects, checks: ReturnType<type
   return certificates;
 }
 
+function gateCheckSets(writer: Writer, checks: ReturnType<typeof passingChecks>, primaryId?: number): GateCheckSet[] {
+  const nonAudit = checks.filter(row => row.kind !== 'audit' && row.kind !== 'shard-audit');
+  const ordered = primaryId === undefined ? nonAudit
+    : [...nonAudit.filter(row => Number(row.id) === primaryId), ...nonAudit.filter(row => Number(row.id) !== primaryId)];
+  return ordered.map(check => {
+    const id = Number(check.id);
+    const names = writer.db.prepare('SELECT name FROM gates WHERE verification=? AND passed=1').all(id);
+    return { id, gates: new Set(names.map(gate => String(gate.name))) };
+  });
+}
+
 function verifyAcceptance(writer: Writer, job: Attempt, subject: Subject, effects: Effects) {
-  const confirmations = unresolved(writer.db, job.work);
-  const required = requirements(job.policy, confirmations.length > 0);
-  if (!required) return verifyAdministration(writer, job, subject, effects);
+  const initialScope = requirements(job.policy, false)?.scope;
+  if (!initialScope) return verifyAdministration(writer, job, subject, effects);
   if (effects.disposition === 'administrative') throw new Error('Cannot bypass verification');
+  const confirmations = unresolved(writer.db, job.work);
+  const checks = passingChecks(writer, job.attempt, subject);
+  const primary = checks.find(row => row.kind === initialScope);
+  const gateSets = confirmations.length && checks.length
+    ? gateCheckSets(writer, checks, primary ? Number(primary.id) : undefined) : [];
+  const gateConfirmations = resolveGateConfirmations(job.policy, confirmations, gateSets);
+  const needsAuditConfirm = confirmations.length > 0 && gateConfirmations === undefined;
+  const required = requirements(job.policy, needsAuditConfirm)!;
   const temporary = required.scope === 'task' && effects.disposition === 'retain';
   if (subject.tree !== subject.actual && !temporary) throw new Error('Temporary wiring cannot publish');
-  const checks = passingChecks(writer, job.attempt, subject);
   const certificates = certificatesFor(job, effects, checks);
-  const primary = checks.find(row => row.kind === required.scope);
   if (!primary) throw new Error(`Missing passing ${required.scope} evidence`);
-  if (!required.audit) return { certificates, witness: undefined };
+  if (!required.audit) return { certificates, witness: undefined, gateConfirmations };
   const audit = checks.find(row => row.kind === 'audit');
   if (!audit) throw new Error('Missing independent audit');
   const verification = Number(audit.id);
   const ids = auditWitnesses(writer, job, verification, {
-    settle: required.settle, cold: Number(primary.id), tree: subject.tree, repairing: confirmations.length > 0,
+    settle: required.settle, cold: Number(primary.id), tree: subject.tree, repairing: needsAuditConfirm,
   });
-  return { certificates, witness: { verification, ids, confirmations } };
+  return { certificates, witness: { verification, ids, confirmations: needsAuditConfirm ? confirmations : [] }, gateConfirmations };
 }
 
 function define(db: Statements, job: Attempt, effects: Effects, tree: string) {
@@ -212,7 +228,7 @@ export function accept(writer: Writer, job: Attempt, effects: Effects) {
         db.prepare(`SELECT 1 FROM dependencies d LEFT JOIN tips t USING(stream)
           WHERE d.work=? AND d.version IS NOT t.id`).get(job.work)) throw new Conflict('Base or dependency changed');
     validateEffects(db, job, effects, String(row.tree));
-    const { certificates, witness } = verifyAcceptance(writer, job, { tree: String(row.tree), actual: String(row.actual) }, effects);
+    const { certificates, witness, gateConfirmations } = verifyAcceptance(writer, job, { tree: String(row.tree), actual: String(row.actual) }, effects);
     define(db, job, effects, String(row.tree));
     if (effects.boundary === 'adopted') adopt(writer, job, String(row.oid), effects);
     const id = Number(db.prepare('INSERT INTO acceptances(attempt,disposition,oid,decided,command,request) VALUES(?,?,?,?,?,?)')
@@ -228,6 +244,10 @@ export function accept(writer: Writer, job: Attempt, effects: Effects) {
         .run(id, job.plan, name, witness.verification);
       for (const row of witness.confirmations) db.prepare('INSERT INTO confirmations VALUES(?,?,?)')
         .run(id, row.key, witness.verification);
+    }
+    if (gateConfirmations) {
+      for (const row of gateConfirmations) db.prepare('INSERT INTO confirmations VALUES(?,?,?)')
+        .run(id, row.key, row.verification);
     }
     if (effects.boundary) cut(db, id, effects.boundary);
     db.prepare("UPDATE attempts SET outcome='accepted',ended=? WHERE id=?").run(Date.now(), job.attempt);

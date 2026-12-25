@@ -1,4 +1,4 @@
-import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief, type ContextScope, type Issue, type ParityChange, type Plan, type Revision,
+import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief, type ContextScope, type Gate, type Issue, type ParityChange, type Plan, type Revision,
   type Role, type RoleInputs, type Selection, type SelectionDetails, type Task, type TreeEvidence, type Unit } from '../contracts.ts';
 import { retiredSourceObligationId } from '../knowledge/plan.ts';
 import { language } from '../languages/index.ts';
@@ -245,9 +245,23 @@ export function repairEvidence(tree: string, patch: string | undefined, observat
   return { kind: 'repair', tree, content: JSON.stringify({ patch, observations, protectedPaths }) };
 }
 
+function summarizeGates(checks: readonly Gate[]) {
+  return checks.map(gate => ({
+    gate: gate.name,
+    passed: gate.passed,
+    ...(gate.exitCode !== undefined ? { exitCode: gate.exitCode } : {}),
+    ...(gate.waiver ? { waiver: gate.waiver } : {}),
+    ...(gate.passed && gate.diagnostics.startsWith('Skipped:') ? { skipped: true } : {}),
+  }));
+}
+
+export function auditGateEvidence(tree: string, checks: readonly Gate[]): TreeEvidence {
+  return { kind: 'gates', tree, content: JSON.stringify({ gates: summarizeGates(checks) }) };
+}
+
 export function causalEvidence(tree: string, deltas: readonly { finding?: string; base: string; path: string; before: string | null; after: string | null }[],
-  patches: readonly string[], observations: readonly unknown[]): TreeEvidence {
-  return { kind: 'causal', tree, content: JSON.stringify({ deltas, patches, observations }) };
+  patches: readonly string[], observations: readonly unknown[], checks: readonly Gate[] = []): TreeEvidence {
+  return { kind: 'causal', tree, content: JSON.stringify({ deltas, patches, observations, gates: summarizeGates(checks) }) };
 }
 
 export function parityEvidence(tree: string, entries: string, changes: readonly ParityChange[]): TreeEvidence {

@@ -53,7 +53,7 @@ export function unitFixture(architecture = 'modules', interrupted = false) {
   const common = { stage: 3, scope: ['.'], plan: frozen(db).id };
   function retain(id: string, dependencies: string[]) {
     const base = required(db);
-    const job = begin(writer, { ...common, name: `integrate:${id}`, policy: 'defer-audit', base, dependencies,
+    const job = begin(writer, { ...common, name: `integrate:${id}`, policy: 'task', base, dependencies,
       stream: `private:unit:${id}` });
     recordCandidate(writer, job, base, base);
     check(job, 'task', base);

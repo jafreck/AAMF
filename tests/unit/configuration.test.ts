@@ -51,7 +51,7 @@ const config = {
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
   },
   verification: {
-    auditMode: 'every-task', sampleRate: 0.3, maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
+    maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
     maxFinalRetries: 6, maxConvergenceRounds: 10, stage4ParallelWidth: 2, maxApiEvolutionsPerUnit: 0,
     maxReplansPerUnit: 2, maxGlobalReplans: 8, canaryFanOutThreshold: 4, canaryCount: 2,
     offlineVerify: true, commandTimeoutMs: 1000,
@@ -213,6 +213,8 @@ it('rejects duplicate requirement ids and removed planning fields', () => {
     { ...config, policy: { ...config.policy, style: 'native-rewrite' } },
     { ...config, policy: { ...config.policy, charter: 'Keep the architecture' } },
     { ...config, policy: { ...config.policy, nonFunctionalRequirements: ['Bounded memory'] } },
+    { ...config, verification: { ...config.verification, auditMode: 'every-task' } },
+    { ...config, verification: { ...config.verification, sampleRate: 0.5 } },
     { ...config, languages: { custom: { ...config.languages.custom, promptHints: ['Use exports'] } } },
   ]) expect(schema.safeParse(invalid).success).toBe(false);
 });
