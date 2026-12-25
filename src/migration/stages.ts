@@ -14,20 +14,20 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
   signal.throwIfAborted();
   const unit = stop.startsWith('unit:') ? stop.slice(5) : undefined;
   const stages = [
-    ['init', () => initialize(s)],
-    ['plan', (abort: AbortSignal) => plan(s, abort)],
-    ['skeleton', (abort: AbortSignal) => scaffold(s, abort)],
-    ['units', (abort: AbortSignal) => migrate(s, abort, stop)],
-    ['oracle', (abort: AbortSignal) => converge(s, abort, false)],
-    ['verified', (abort: AbortSignal) => converge(s, abort, true)],
-    ['final', (abort: AbortSignal) => finalize(s, abort)],
+    ['init', 0, () => initialize(s)],
+    ['plan', 1, (abort: AbortSignal) => plan(s, abort)],
+    ['skeleton', 2, (abort: AbortSignal) => scaffold(s, abort)],
+    ['units', 3, (abort: AbortSignal) => migrate(s, abort, stop)],
+    ['oracle', 4, (abort: AbortSignal) => converge(s, abort, false)],
+    ['verified', 5, (abort: AbortSignal) => converge(s, abort, true)],
+    ['final', 5, (abort: AbortSignal) => finalize(s, abort)],
   ] as const;
   const last = stages.findIndex(([id]) => id === (unit ? 'units' : stop));
   if (last === -1) throw new Error(`Unknown stop boundary: ${stop}`);
   const { db } = s.writer;
   const remaining = snapshot(db, db => {
     const nodes: FlowNode<Services>[] = [];
-    for (const [id, run] of stages.slice(0, last + 1)) {
+    for (const [id, stage, run] of stages.slice(0, last + 1)) {
       let done: boolean;
       if (id === 'units') {
         const units = accepted(db, 'skeleton') && frozen(db).plan.units;
@@ -42,7 +42,10 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
       }
       const previous = nodes.at(-1);
       nodes.push(step<Services>({
-        id, dependsOn: previous ? [previous.id] : [], run: ctx => run(ctx.signal),
+        id, dependsOn: previous ? [previous.id] : [], run: ctx => {
+          s.onPhase?.('executing', stage);
+          return run(ctx.signal);
+        },
       }));
     }
     return nodes;

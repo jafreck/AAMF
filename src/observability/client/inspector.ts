@@ -327,6 +327,7 @@ export class Inspector {
     const s = c.sessions.get(id)!;
     const parts: HTMLElement[] = [h('section', {}, h('h3', {}, 'Session'),
       h('p', { class: 'muted' }, [`started ${clock(s.started)}`, s.ended !== null ? `ended ${clock(s.ended)}`
+        : s.id === c.run.owner && c.run.liveness === 'running' ? 'running'
         : sessionState(c, s) === 'unknown' ? 'liveness unknown' : 'end not recorded'].join(' · ')),
       h('p', { class: 'muted' }, h('code', {}, s.id)))];
     if (s.interruptedAt !== null) parts.push(this.note(`Found open when a later session started at ${clock(s.interruptedAt)}.`));

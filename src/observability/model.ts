@@ -1,10 +1,18 @@
+import type { MigrationPhase, SessionLiveness } from '../policy/observations.ts';
 import type { Usage } from '../reporting/usage.ts';
 
 export type { Sum, Usage } from '../reporting/usage.ts';
 
 export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting' | 'unknown';
 
-export interface RunInvalidation { availability: string; runId: string | null; revision: number | null }
+export interface RunInvalidation {
+  availability: string;
+  runId: string | null;
+  revision: number | null;
+  liveness?: SessionLiveness;
+  phase?: MigrationPhase | null;
+  stage?: number | null;
+}
 export interface DetailMarker { runId: string; revision: number }
 export const detailHeaders = { runId: 'X-Run-Id', revision: 'X-Run-Revision' } as const;
 

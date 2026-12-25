@@ -1,3 +1,4 @@
+import type { MigrationPhase } from '../../policy/observations.ts';
 import type { SourceOverview } from '../../contracts.ts';
 import type { FlowGroup, FlowNode, RunInvalidation, State, Sum, Usage } from '../model.ts';
 import { count, coverage, duration, measured, money, plural } from '../scene/format.ts';
@@ -36,6 +37,15 @@ const loreMappingFilters: [LoreFilter, string][] = [
 ];
 const unmeasured: Sum = { total: null, samples: 0 };
 const idle: Usage = { calls: 0, input: unmeasured, output: unmeasured, cacheRead: unmeasured, cacheWrite: unmeasured, cost: unmeasured };
+const phaseLabels: Record<MigrationPhase, string> = {
+  starting: 'starting session',
+  indexing: 'indexing source',
+  baseline: 'capturing baseline',
+  recovery: 'recovering state',
+  executing: 'executing',
+  adopting: 'adopting change',
+  finishing: 'finishing session',
+};
 
 function seg<T extends string>(items: [T, string][], title: string, on: (value: T) => void) {
   const buttons = new Map<T, HTMLButtonElement>();
@@ -386,6 +396,20 @@ function start() {
     };
   }
 
+  function activeStageInfo() {
+    const running = run.liveness === 'running';
+    const liveStatus = running ? run.live : null;
+    const fromLive = liveStatus?.phase === 'executing' ? liveStatus.stage : null;
+    const fromFlow = run.flow.stages.find(s => s.state === 'running')?.stage ?? null;
+    const stage = fromLive ?? fromFlow;
+    const stageInfo = stage !== null ? run.flow.stages.find(s => s.stage === stage) ?? null : null;
+    const preStage = liveStatus && liveStatus.phase !== 'executing' ? phaseLabels[liveStatus.phase] : null;
+    return { running, stage, stageInfo, preStage };
+  }
+
+  let elapsedValue: HTMLElement | null = null;
+  let runStart: number | null = null;
+
   function header() {
     const began = run.invalidations.find(i => i.generation === run.generation)?.session;
     identity.replaceChildren(`Run ${run.id.slice(0, 8)} · `,
@@ -394,35 +418,67 @@ function start() {
         select(`session:${began}`, true);
       } }, `generation ${run.generation}`) : `generation ${run.generation}`,
       ` · revision ${run.revision}`);
-    const running = run.flow.nodes.some(n => n.state === 'running');
-    connection.className = `live ${live ? 'idle' : 'off'}`;
-    const liveness = run.liveness === 'unknown' ? 'liveness unknown' : run.liveness === 'stopped' ? 'stopped' : 'no session';
+    const active = activeStageInfo();
+    const isLiveConnected = live && state.connection === 'Live';
+    connection.className = `live ${!live ? 'off' : isLiveConnected && active.running ? 'run' : isLiveConnected && run.liveness === 'stopped' ? 'idle' : ''}`;
+    const activity = active.preStage
+      ?? (active.stageInfo ? `stage ${active.stageInfo.stage} ${active.stageInfo.label}` : null);
+    const liveness = run.liveness === 'running'
+      ? activity ? `running · ${activity}` : 'running'
+      : run.liveness === 'unknown' ? 'liveness unknown' : run.liveness === 'stopped' ? 'stopped' : 'no session';
     connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? ` · ${liveness}` : ''}` : state.connection;
     const u = run.usage;
     let first = Infinity;
     for (const a of run.attempts) first = Math.min(first, a.started);
-    const elapsed = run.attempts.length ? (running ? ctx.now : ctx.latest) - first : null;
+    const sessionStart = active.running ? run.sessions.at(-1)?.started ?? null : null;
+    const startAt = Number.isFinite(first) ? first : sessionStart;
+    runStart = startAt;
+    const workRunning = active.running || run.flow.nodes.some(n => n.state === 'running');
+    const elapsed = startAt !== null ? (workRunning ? ctx.now : ctx.latest) - startAt : null;
     const retries = run.attempts.length - new Set(run.attempts.map(a => a.work)).size;
     const stat = (label: string, value: string, note = '') => h('div', { class: 'tot' }, h('small', {}, label), h('strong', {}, value), note && h('small', {}, note));
     const total = (label: string, value: string, note = '') =>
       stat(label, value, [note, run.generation > 1 ? 'all generations' : ''].filter(Boolean).join(' · '));
+    const elapsedNode = total('Elapsed', duration(elapsed));
+    elapsedValue = elapsedNode.querySelector('strong');
     totals.replaceChildren(
-      total('Elapsed', duration(elapsed)),
+      elapsedNode,
       total('Cost', measured(u.cost, money), coverage(u.calls, u.cost)),
       total('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`, coverage(u.calls, u.input, u.output)),
       total('Agent calls', String(u.calls)),
       total('Attempts', String(run.attempts.length), retries ? plural(retries, 'retry', 'retries') : ''),
       stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head'),
     );
-    strip.replaceChildren(...run.flow.stages.map(s => h('button', {
-      class: `stg s-${s.state}${s.target !== null && state.selected === s.target ? ' sel' : ''}`,
-      title: `${s.label}: ${s.state}`,
-      onclick: () => {
-        if (s.target !== null) select(s.target, true);
-        else { state.view = 'graph'; focus = { all: true }; sync(); update(); }
-      },
-    }, h('i', { class: `sd s-${s.state}` }), h('span', { class: 'sn' }, `${s.stage} ${s.label}`),
-    h('small', {}, [s.attempts.length ? plural(s.attempts.length, 'attempt') : null, s.retries ? `↻${s.retries}` : null, s.usage.cost.total === null ? null : money(s.usage.cost.total)].filter(Boolean).join(' · ')))));
+    const phaseChip = active.preStage
+      ? [h('span', { class: 'stg s-running phase', 'aria-current': 'step' },
+        h('i', { class: 'sd s-running' }),
+        h('span', { class: 'sn' }, active.preStage),
+        h('small', { class: 'st-run' }, 'running'))]
+      : [];
+    strip.replaceChildren(...phaseChip, ...run.flow.stages.map(s => {
+      const stageRunning = s.state === 'running' || (active.running && active.preStage === null && active.stage === s.stage);
+      const displayState: State = stageRunning ? 'running' : s.state;
+      const details = [
+        stageRunning ? h('span', { class: 'st-run' }, 'running') : null,
+        s.attempts.length ? plural(s.attempts.length, 'attempt') : null,
+        s.retries ? `↻${s.retries}` : null,
+        s.usage.cost.total === null ? null : money(s.usage.cost.total),
+      ].filter((part): part is string | HTMLElement => part !== null);
+      const meta = h('small', {});
+      details.forEach((part, index) => {
+        if (index > 0) meta.append(' · ');
+        meta.append(part);
+      });
+      return h('button', {
+        class: `stg s-${displayState}${s.target !== null && state.selected === s.target ? ' sel' : ''}`,
+        'aria-current': stageRunning ? 'step' : undefined,
+        title: `${s.label}: ${displayState}`,
+        onclick: () => {
+          if (s.target !== null) select(s.target, true);
+          else { state.view = 'graph'; focus = { all: true }; sync(); update(); }
+        },
+      }, h('i', { class: `sd s-${displayState}` }), h('span', { class: 'sn' }, `${s.stage} ${s.label}`), meta);
+    }));
   }
 
   let chipKey = '';
@@ -660,6 +716,11 @@ function start() {
   sync();
   update();
   if (live) {
+    setInterval(() => {
+      if (run.liveness === 'running' && runStart !== null && elapsedValue) {
+        elapsedValue.textContent = duration(Math.max(ctx.latest, Date.now()) - runStart);
+      }
+    }, 1000);
     const stream = new EventSource('/events');
     let request = 0;
     stream.onmessage = event => {

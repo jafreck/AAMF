@@ -19,6 +19,8 @@ import { installInvalidation, pendingInvalidation, prepareInvalidation, previewI
 import { objects, revision, tip } from './state/identity.ts';
 import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
   runIdentity, settleExport, sourceBinding } from './state/operator.ts';
+import type { MigrationPhase } from './policy/observations.ts';
+import { clearLiveStatus, writeLiveStatus } from './state/live.ts';
 import { queryRun, runAvailability } from './state/read-model.ts';
 import { ReportGenerator } from './reporting/index.ts';
 import { recoveryInputs } from './state/recovery.ts';
@@ -164,12 +166,26 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
     const selection = retry ?? rewind;
     if (selection) previewInvalidation(db, selection);
     let writer = claim(db, spec, rewind?.rewind);
+    const sessionStarted = Date.now();
+    const reportPhase = (phase: MigrationPhase, stage: number | null) => {
+      writeLiveStatus(file, {
+        runId: writer.runId,
+        session: writer.session,
+        phase,
+        stage,
+        started: sessionStarted,
+        updated: Date.now(),
+        pid: process.pid,
+      });
+    };
     try {
+      reportPhase('starting', null);
       await using git = adapters.git ?? await openGit(spec, writer.runId);
       const pins = objects(db);
       await git.checkAll(pins);
       await git.sweep(pins.map(p => p.commit));
       signal.throwIfAborted();
+      reportPhase('indexing', null);
       const source = await (adapters.index ?? indexSource)(spec, signal);
       try {
         const row = sourceBinding(db, source.fingerprint);
@@ -179,22 +195,27 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
           if (!baseline) throw new Error('Missing oracle baseline');
           validateBaseline(baseline);
         } else if (spec.oracle) {
+          reportPhase('baseline', null);
           baseline = await captureBaseline(spec, { cwd: source.root, sourceRoot: source.root, signal });
         }
         signal.throwIfAborted();
         if (retry) recordRetry(writer, retry.retry, retry.model, retry.guidance);
         if (selection) writer = prepareInvalidation(writer, selection);
+        reportPhase('recovery', null);
         writer = await recover(writer, git, signal);
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
           contextService: new AgentContextService({ source, git, role: agentContext }),
           dispatch: adapters.checkedDispatch ?? (adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec)),
           pool: new PriorityWorkerPool(spec.agents.concurrency),
+          onPhase: reportPhase,
         };
         const adopting = !!(adoption || interruptedAdoption);
+        if (adopting) reportPhase('adopting', null);
         const head = adopting ? await adopt(services, adoption, signal) : await execute(services, until, signal);
         if (adopting) writer = { ...writer, generation: writer.generation + 1 };
         signal.throwIfAborted();
+        reportPhase('finishing', null);
         finish(writer, head.name === 'final' ? 'completed' : 'paused');
         await writeSessionReport(spec, db, writer.session);
         return head;
@@ -209,6 +230,8 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         await writeSessionReport(spec, db, writer.session);
       }
       throw error;
+    } finally {
+      clearLiveStatus(file);
     }
   } finally {
     await release();

@@ -1,8 +1,14 @@
 import type { RunInvalidation } from '../model.ts';
 import type { Snapshot } from '../projection.ts';
-import { assertExportRevision, parseExportManifest, parseExportMarker, parseExportPage, restoreExportRecords } from '../../policy/observations.ts';
+import { assertExportRevision, isMigrationPhase, isSessionLiveness, parseExportManifest, parseExportMarker, parseExportPage,
+  restoreExportRecords, type MigrationPhase, type SessionLiveness } from '../../policy/observations.ts';
 
-export interface RevisionSnapshot { id: string; revision: number }
+export interface RevisionSnapshot {
+  id: string;
+  revision: number;
+  liveness?: SessionLiveness;
+  live?: { phase: MigrationPhase; stage: number | null } | null;
+}
 
 export function parseInvalidation(value: unknown): RunInvalidation {
   if (!value || typeof value !== 'object' || !('availability' in value) || typeof value.availability !== 'string' ||
@@ -10,7 +16,22 @@ export function parseInvalidation(value: unknown): RunInvalidation {
     !('revision' in value) || (value.revision !== null && (typeof value.revision !== 'number' || !Number.isInteger(value.revision) || value.revision < 0))) {
     throw new Error('Invalid run invalidation');
   }
-  return { availability: value.availability, runId: value.runId, revision: value.revision };
+  const result: RunInvalidation = { availability: value.availability, runId: value.runId, revision: value.revision };
+  if ('liveness' in value && value.liveness !== undefined) {
+    if (!isSessionLiveness(value.liveness)) throw new Error('Invalid run invalidation');
+    result.liveness = value.liveness;
+  }
+  if ('phase' in value && value.phase !== undefined) {
+    if (value.phase !== null && !isMigrationPhase(value.phase)) throw new Error('Invalid run invalidation');
+    result.phase = value.phase;
+  }
+  if ('stage' in value && value.stage !== undefined) {
+    if (value.stage !== null && (typeof value.stage !== 'number' || !Number.isInteger(value.stage) || value.stage < 0 || value.stage > 5)) {
+      throw new Error('Invalid run invalidation');
+    }
+    result.stage = value.stage;
+  }
+  return result;
 }
 
 export function revisionSnapshot(value: unknown): value is RevisionSnapshot {
@@ -39,11 +60,27 @@ export function offlineSnapshot(manifest: unknown, pages: readonly unknown[]): u
   return snapshot;
 }
 
+function sameLive(current: RevisionSnapshot, event: RunInvalidation) {
+  if (event.liveness === undefined && event.phase === undefined && event.stage === undefined) return true;
+  return (current.liveness ?? null) === (event.liveness ?? null)
+    && (current.live?.phase ?? null) === (event.phase ?? null)
+    && (current.live?.stage ?? null) === (event.stage ?? null);
+}
+
 export async function refetch<T extends RevisionSnapshot>(read: () => Promise<T>, current: T, event: RunInvalidation): Promise<T | null> {
   if (event.availability !== 'ready' || event.runId === null || event.revision === null) return null;
-  if (event.runId === current.id && event.revision <= current.revision) return null;
+  if (event.runId === current.id && event.revision < current.revision) return null;
+  if (event.runId === current.id && event.revision === current.revision && sameLive(current, event)) return null;
   const next = await read();
   if (next.id !== event.runId || next.revision < event.revision) throw new Error('Stale snapshot after invalidation');
-  if (next.id === current.id && next.revision <= current.revision) return null;
+  if (next.id === current.id && next.revision < current.revision) return null;
+  if (next.id === current.id && next.revision === current.revision && sameLive(current, {
+    availability: event.availability,
+    runId: next.id,
+    revision: next.revision,
+    liveness: next.liveness,
+    phase: next.live?.phase ?? null,
+    stage: next.live?.stage ?? null,
+  })) return null;
   return next;
 }

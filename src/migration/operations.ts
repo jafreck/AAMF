@@ -18,6 +18,7 @@ import { verifyEnd, verifyStart } from '../state/verification.ts';
 import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
 import { unitAssessment } from '../verification/index.ts';
 import type { Git } from '../workspace/index.ts';
+import type { MigrationPhase } from '../policy/observations.ts';
 import type { Brief } from '../contracts.ts';
 import { runGraph } from './graph.ts';
 import { launchStageAgent, stageBrief, type InvocationServices } from './invocation.ts';
@@ -29,6 +30,7 @@ export interface Services extends InvocationServices {
   readonly git: Git;
   readonly verify: Verify;
   readonly baseline?: string;
+  readonly onPhase?: (phase: MigrationPhase, stage: number | null) => void;
 }
 
 export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & OptionalStageInput<R> & {

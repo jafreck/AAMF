@@ -1,4 +1,18 @@
-export type SessionLiveness = 'unknown' | 'stopped';
+export type SessionLiveness = 'running' | 'unknown' | 'stopped';
+export type MigrationPhase = 'starting' | 'indexing' | 'baseline' | 'recovery' | 'executing' | 'adopting' | 'finishing';
+export interface LiveStatus {
+  runId: string;
+  session: string;
+  phase: MigrationPhase;
+  stage: number | null;
+  started: number;
+  updated: number;
+  pid: number;
+}
+export interface LiveObservation {
+  active?: boolean;
+  status?: LiveStatus | null;
+}
 export interface ObservationMarker { runId: string; revision: number }
 export interface ExportRecord { key: string; value: unknown }
 export interface ExportShape { arrays: string[]; flow: boolean }
@@ -11,9 +25,42 @@ export function validAttemptSelection(ids: readonly number[]) {
   return ids.length <= maxAttempts && ids.every(id => Number.isSafeInteger(id) && id > 0);
 }
 
-export function sessionLiveness(session: { outcome: string | null } | undefined): SessionLiveness | undefined {
+const migrationPhases = new Set<MigrationPhase>(['starting', 'indexing', 'baseline', 'recovery', 'executing', 'adopting', 'finishing']);
+
+export function sessionLiveness(session: { outcome: string | null } | undefined, active?: boolean): SessionLiveness | undefined {
   if (!session) return undefined;
-  return session.outcome === null ? 'unknown' : 'stopped';
+  if (session.outcome !== null) return 'stopped';
+  if (active === true) return 'running';
+  if (active === false) return 'stopped';
+  return 'unknown';
+}
+
+export function isSessionLiveness(value: unknown): value is SessionLiveness {
+  return value === 'running' || value === 'unknown' || value === 'stopped';
+}
+
+export function isMigrationPhase(value: unknown): value is MigrationPhase {
+  return typeof value === 'string' && migrationPhases.has(value as MigrationPhase);
+}
+
+export function parseLiveStatus(value: unknown): LiveStatus | null {
+  if (!object(value) || typeof value.runId !== 'string' || typeof value.session !== 'string'
+    || !isMigrationPhase(value.phase)
+    || (value.stage !== null && (typeof value.stage !== 'number' || !Number.isInteger(value.stage) || value.stage < 0 || value.stage > 5))
+    || typeof value.started !== 'number' || !Number.isFinite(value.started)
+    || typeof value.updated !== 'number' || !Number.isFinite(value.updated)
+    || typeof value.pid !== 'number' || !Number.isInteger(value.pid) || value.pid < 1) {
+    return null;
+  }
+  return {
+    runId: value.runId,
+    session: value.session,
+    phase: value.phase,
+    stage: value.stage,
+    started: value.started,
+    updated: value.updated,
+    pid: value.pid,
+  };
 }
 
 export function assertExportRevision(expected: ObservationMarker, observed: ObservationMarker): void {
