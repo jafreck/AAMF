@@ -1,5 +1,7 @@
 import { expect, it } from 'vitest';
+import { materialize } from '../../../src/agents/roles.ts';
 import { proposal } from '../../../src/contracts.ts';
+import { language } from '../../../src/languages/index.ts';
 import { jobContext, resolveContextScope, reviewSelection, taskSelection } from '../../../src/policy/context.ts';
 import { schema } from '../../../src/spec.ts';
 
@@ -42,4 +44,94 @@ it('keeps review and task facts typed without leaking sibling units', () => {
   expect(review.details?.units?.[0]).toMatchObject({ id: 'math', tasks: [{ id: 'one' }, { id: 'two' }] });
   const selected = jobContext('audit', 'assigned', { design: plan, selection: review }, { scope: ['lib'], findings: [] }, spec);
   expect(JSON.parse(selected.instructions).contracts).toEqual([{ contract: 'math', id: 'math', root: 'lib' }]);
+});
+
+it('derives scaffold workspace dependency capability, offline flag, pack defaults, and merged commands', () => {
+  const workspaceSpec = schema.parse({
+    projectName: 'workspace-app',
+    source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'rust', commands: { build: 'custom build' } },
+    verification: { offlineVerify: true },
+  });
+  const rustPack = language(workspaceSpec, 'rust');
+  const workspaceBrief = jobContext('scaffold', 'assigned', {
+    design: plan,
+    selection: { details: { scaffold: { mode: 'initial', deliverables: ['assets/schema.proto'] } } },
+  }, { scope: ['.'], findings: [] }, workspaceSpec);
+  expect(JSON.parse(workspaceBrief.instructions)).toMatchObject({
+    commands: { ...rustPack.commands, build: 'custom build' },
+    scaffold: {
+      mode: 'initial',
+      deliverables: ['assets/schema.proto'],
+      gitignore: rustPack.gitignore,
+      lockfiles: rustPack.lockfiles,
+      workspaceDependencies: true,
+      offlineVerify: true,
+    },
+  });
+
+  const replanSpec = schema.parse({
+    projectName: 'workspace-app',
+    source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'rust', commands: { lint: 'custom-lint -p {unit}' } },
+  });
+  const replanBrief = jobContext('scaffold', 'assigned', {
+    design: plan,
+    selection: { details: { scaffold: { mode: 'replan', addedUnits: ['new'], preservedUnits: ['math'] } } },
+  }, { scope: ['.'], findings: [] }, replanSpec);
+  const replanInstructions = JSON.parse(replanBrief.instructions);
+  expect(replanInstructions.commands.lint).toBeUndefined();
+  expect(replanInstructions.scaffold).toMatchObject({
+    mode: 'replan',
+    addedUnits: ['new'],
+    preservedUnits: ['math'],
+    gitignore: rustPack.gitignore,
+    lockfiles: rustPack.lockfiles,
+    workspaceDependencies: true,
+    offlineVerify: false,
+  });
+
+  const standaloneSpec = schema.parse({
+    projectName: 'standalone-app',
+    source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'zig' },
+  });
+  const zigPack = language(standaloneSpec, 'zig');
+  const standaloneBrief = jobContext('scaffold', 'assigned', {
+    design: plan,
+    selection: { details: { scaffold: { mode: 'replan', addedUnits: ['new'] } } },
+  }, { scope: ['.'], findings: [] }, standaloneSpec);
+  expect(JSON.parse(standaloneBrief.instructions)).toMatchObject({
+    commands: zigPack.commands,
+    scaffold: {
+      mode: 'replan',
+      addedUnits: ['new'],
+      gitignore: zigPack.gitignore,
+      lockfiles: zigPack.lockfiles,
+      workspaceDependencies: false,
+      offlineVerify: false,
+    },
+  });
+
+  const materialized = materialize(workspaceSpec, {
+    role: 'implementer',
+    job: 'scaffold',
+    stage: 2,
+    workId: 'skeleton',
+    attempt: 1,
+    source: 'source',
+    plan: 'plan',
+    target: 'tree',
+    scope: ['.'],
+    ownedPaths: ['.'],
+    obligations: [],
+    contract: 'contract',
+    architecture: plan.architecture,
+    instructions: workspaceBrief.instructions,
+    context: '',
+    findings: [],
+  });
+  expect(materialized.prompt).toContain('scaffold.mode "replan"');
+  expect(materialized.prompt).toContain('scaffold.lockfiles');
+  expect(materialized.prompt).toContain('verification runs offline');
 });

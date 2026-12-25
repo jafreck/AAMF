@@ -102,7 +102,6 @@ export async function scaffold(s: Services, signal: AbortSignal) {
   const approved = proposed(db);
   const { plan, assets } = prepare(s, approved.plan);
   const deliverablePaths = assets.map(asset => asset.target);
-  const pack = language(s.spec, s.spec.target.language);
   const author = assets.length
     ? async (cwd: string, abort: AbortSignal) => copyAssets(s.source, assets, cwd, abort)
     : undefined;
@@ -116,8 +115,6 @@ export async function scaffold(s: Services, signal: AbortSignal) {
         scaffold: {
           mode: 'initial',
           deliverables: deliverablePaths,
-          gitignore: pack.gitignore,
-          lockfiles: pack.lockfiles,
         },
       },
     },

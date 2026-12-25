@@ -22,6 +22,9 @@ async function lease() {
 it('registers all 21 built-in language packs with unique ids', () => {
   expect(builtins).toHaveLength(21);
   expect(new Set(builtins.map(pack => pack.id)).size).toBe(21);
+  expect(capabilities(language(config('rust'), 'rust')).workspaceDependencies).toBe(true);
+  expect(capabilities(language(config('typescript'), 'typescript')).workspaceDependencies).toBe(true);
+  expect(capabilities(language(config('zig'), 'zig')).workspaceDependencies).toBe(false);
 });
 
 it.each(builtins.map(pack => pack.id))('satisfies uniform LanguagePack contract for %s', async id => {
@@ -30,6 +33,7 @@ it.each(builtins.map(pack => pack.id))('satisfies uniform LanguagePack contract 
   const support = capabilities(pack);
   expect(support).toMatchObject({
     id,
+    workspaceDependencies: expect.any(Boolean),
     commands: {
       build: expect.any(Boolean),
       lint: expect.any(Boolean),

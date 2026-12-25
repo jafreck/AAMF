@@ -183,7 +183,6 @@ async function syncWorkspace(
   const protectedPaths = preservedUnits
     .map(id => nextPlan.units.find(u => u.id === id)?.root)
     .filter((root): root is string => Boolean(root && root !== '.'));
-  const pack = language(s.spec, s.spec.target.language);
   await decide(s, {
     stage: 3, name: `sync:r${newRevision}`, stream: 'head', plan: planId, policy: 'sync',
     base: required(s.writer.db), dependencies: [], scope: ['.'], design: nextPlan,
@@ -196,8 +195,6 @@ async function syncWorkspace(
           addedUnits,
           removedUnits,
           preservedUnits,
-          gitignore: pack.gitignore,
-          lockfiles: pack.lockfiles,
         },
       },
     },

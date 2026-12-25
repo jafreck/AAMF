@@ -17,6 +17,7 @@ function parsePyproject(text: string): ParsedManifest {
 
 export const pythonManifest: ManifestAdapter = {
   id: 'python',
+  supportsWorkspaceDependencies: true,
   matches: file => /(^|\/)(pyproject\.toml|requirements[^/]*\.txt)$/.test(file),
   normalizeName: name => name.toLowerCase().replace(/[-_.]+/g, '-'),
   parse(text, file) {

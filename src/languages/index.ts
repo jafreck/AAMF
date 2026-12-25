@@ -166,6 +166,7 @@ export function capabilities(pack: LanguagePack): PackCapabilities {
     },
     manifest: pack.manifest?.id ?? null,
     lockfiles: pack.lockfiles,
+    workspaceDependencies: Boolean(pack.manifest?.supportsWorkspaceDependencies),
     reporter: pack.commands.testRunner ?? null,
     cache: Object.keys(pack.environment.cacheEnv),
   };

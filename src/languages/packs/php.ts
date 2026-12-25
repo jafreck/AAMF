@@ -4,6 +4,7 @@ import { attributes, definePack, envReference, junitReporter, nonEmpty } from '.
 
 export const composerManifest: ManifestAdapter = {
   id: 'composer',
+  supportsWorkspaceDependencies: true,
   matches: file => /(^|\/)composer\.json$/.test(file),
   parse(text) {
     const json = attributes.parse(JSON.parse(text));

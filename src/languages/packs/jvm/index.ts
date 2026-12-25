@@ -4,6 +4,7 @@ import { jvmConflictExclusions, prepareJvmMirror } from './indexing.ts';
 
 export const mavenManifest: ManifestAdapter = {
   id: 'maven',
+  supportsWorkspaceDependencies: true,
   matches: file => /(^|\/)pom\.xml$/.test(file),
   parse: text => parseProjectXml(text, false),
 };

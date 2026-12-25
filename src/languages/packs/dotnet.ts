@@ -3,6 +3,7 @@ import { definePack, envReference, parseProjectXml, xmlSuiteTotals } from './sha
 
 export const dotnetManifest: ManifestAdapter = {
   id: 'dotnet',
+  supportsWorkspaceDependencies: true,
   matches: file => file.endsWith('.csproj'),
   parse: text => parseProjectXml(text, true),
 };
