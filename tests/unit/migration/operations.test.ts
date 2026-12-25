@@ -12,6 +12,7 @@ import { requirements } from '../../../src/migration/policy.ts';
 import { plan as planStage } from '../../../src/migration/planning.ts';
 import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
 import { required } from '../../../src/state/identity.ts';
+import { readAttemptDetails, readDiagnostics, readFacts } from '../../../src/state/read-facts.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { begin, fail } from '../../../src/state/work.ts';
 
@@ -61,7 +62,7 @@ it('rejects a stage ownership mismatch before recording an assignment or calling
     job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'task' },
     target: change.base, cwd: s.source.root, signal, scope: ['outside.js'], ownedPaths: job.scope,
   })).rejects.toThrow(/outside its declared ownership/);
-  expect(db.prepare('SELECT id FROM assignments WHERE attempt=?').get(job.attempt)).toBeUndefined();
+  expect(readFacts(db).assignments.filter(row => row.attempt === job.attempt)).toEqual([]);
 });
 
 it.each([true, false])('rejects an integrate API request before it can reach the ledger (dispatch validation: %s)', async validates => {
@@ -79,10 +80,12 @@ it.each([true, false])('rejects an integrate API request before it can reach the
     job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'integrate' },
     target: change.base, cwd, signal, scope: ['api.js'],
   }))).rejects.toThrow(/API evolution requires a failed unit implementation/);
-  const assignment = db.prepare("SELECT input,result FROM assignments WHERE role='implementer'").get();
+  const facts = readFacts(db);
+  const details = readAttemptDetails(db, facts.attempts.map(row => row.id));
+  const assignment = details.assignments.find(row => row.role === 'implementer');
   expect(JSON.parse(String(assignment?.input))).toMatchObject({ job: 'integrate', scope: ['api.js'] });
   expect(assignment?.result).toBeNull();
-  expect(db.prepare('SELECT * FROM api_requests').all()).toEqual([]);
+  expect(readDiagnostics(db).apiRequests).toEqual([]);
 });
 
 const assertion = { path: 'api.test.js', name: 'fractions' };
@@ -125,7 +128,7 @@ it.each([
   expect(attempts[1].previous?.error).toContain(reason);
   expect(attempts[1].previous?.error).not.toContain('private gate output');
   expect(attempts[1].evidence).toBeUndefined();
-  expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
+  expect(readFacts(db).repairs).toEqual([]);
 });
 
 it('resumes a rejected implementation with its failure and only the actual changed files', async () => {
@@ -230,11 +233,12 @@ it('handles path-disjoint findings in one resolver invocation when parallelRepai
   expect(resolvers[0].evidence).toContain('candidate-package.json');
   expect(resolvers[0].evidence).toContain('candidate-b');
   expect(JSON.parse(resolvers[0].evidence!).observations).toHaveLength(1);
+  const facts = readFacts(db);
   expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
   expect(db.prepare('SELECT * FROM repair_manifest').all()).toHaveLength(1);
   expect(db.prepare('SELECT * FROM package_findings').all()).toHaveLength(3);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='auditor'").get()?.n).toBe(0);
-  expect(db.prepare('SELECT count(*) n FROM confirmations').get()?.n).toBe(3);
+  expect(facts.assignments.filter(row => row.role === 'auditor')).toHaveLength(0);
+  expect(facts.confirmations).toHaveLength(3);
   expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(0);
 });
 
@@ -253,9 +257,10 @@ it('recovers a single combined resolver edit on resume when parallelRepairs is f
   await expect(decide({ ...s, dispatch: checked(interrupted) }, task, { maxAttempts: 1 }, signal)).rejects.toThrow(/lost session/);
   const writer = claim(db, s.spec);
   await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, task, { maxAttempts: 1 }, signal);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
+  const facts = readFacts(db);
+  expect(facts.assignments.filter(row => row.role === 'resolver')).toHaveLength(1);
   expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
+  expect(facts.confirmations).toHaveLength(2);
 });
 
 it('rejects out-of-scope findings when parallelRepairs is false', async () => {
@@ -623,12 +628,11 @@ it.each([
     .resolves.toBeDefined();
   expect(calls).toBe(5);
   expect(attempts).toEqual([1, 2, 3, 4, 5]);
-  const rows = db.prepare(`SELECT a.outcome, a.session FROM attempts a JOIN work w ON w.id=a.work WHERE w.name=? ORDER BY a.id`)
-    .all(target.name);
+  const rows = [...readFacts(db).attempts].filter(row => row.name === target.name).sort((a, b) => a.id - b.id);
   expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
   expect(new Set(rows.map(row => row.session)).size).toBe(3);
-  const limits = db.prepare(`SELECT kind, reason FROM limits WHERE name=? ORDER BY id`).all(target.name);
-  expect(limits).toEqual([{ kind: 'repair', reason: 'round limit' }, { kind: 'repair', reason: 'round limit' }]);
+  expect(readDiagnostics(db).limits.filter(row => row.name === target.name).map(({ kind, reason }) => ({ kind, reason })))
+    .toEqual([{ kind: 'repair', reason: 'round limit' }, { kind: 'repair', reason: 'round limit' }]);
 });
 
 it('resets Stage 3 maxAuditRounds per session while enforcing it within each session', async () => {
@@ -659,7 +663,9 @@ it('resets Stage 3 maxAuditRounds per session while enforcing it within each ses
   await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, unitWork, budget, signal))
     .resolves.toBeDefined();
   expect(audits).toBe(2);
-  expect(db.prepare(`SELECT kind, reason FROM limits WHERE name='integrate:api'`).all()).toEqual([{ kind: 'repair', reason: 'audit limit' }]);
+  expect(readDiagnostics(db).limits
+    .filter(row => row.name === 'integrate:api').map(({ kind, reason }) => ({ kind, reason })))
+    .toEqual([{ kind: 'repair', reason: 'audit limit' }]);
 });
 
 it('defers non-repairing task audits until unit verification runs runtime gates', () => {
@@ -687,7 +693,7 @@ it('records a limit row when plan exhausts its session budget and resets on resu
   await expect(planStage({ ...services, dispatch: checked(custom) }, signal))
     .rejects.toThrow(/No valid plan: plan-fail-2/);
   expect(calls).toBe(2);
-  expect(db.prepare(`SELECT session, kind, name, reason, remaining FROM limits WHERE name='plan'`).all()).toEqual([
+  expect(readDiagnostics(db).limits.filter(row => row.name === 'plan')).toEqual([
     { session: s.writer.session, kind: 'repair', name: 'plan', reason: 'round limit', remaining: '[]' },
   ]);
 

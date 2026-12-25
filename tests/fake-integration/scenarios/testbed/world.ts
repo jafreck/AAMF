@@ -9,7 +9,7 @@ import { backup, restore } from '../../../../src/backup.ts'
 import { database, migrate } from '../../../../src/run.ts'
 import { schema, type Spec } from '../../../../src/spec.ts'
 import { open } from '../../../../src/state/schema.ts'
-import { readFacts } from '../../../../src/state/read-facts.ts'
+import { readAttemptDetails, readFacts } from '../../../../src/state/read-facts.ts'
 import { accepted, required } from '../../../../src/state/identity.ts'
 import { openGit } from '../../../../src/workspace/index.ts'
 import { plan } from './fixture.ts'
@@ -178,7 +178,13 @@ export function stateEntries(world: World): readonly string[] {
 
 export function promptJobs(world: World): readonly string[] {
   using db = open(database(world.spec), true)
-  return z.object({ job: z.string() }).array().parse(db.prepare(
-    "SELECT DISTINCT json_extract(metadata,'$.jobId') job FROM invocations WHERE metadata IS NOT NULL ORDER BY job",
-  ).all()).map(row => row.job)
+  const facts = readFacts(db)
+  const details = readAttemptDetails(db, facts.attempts.map(item => item.id))
+  const jobs = new Set<string>()
+  for (const call of details.invocations) {
+    if (!call.metadata) continue
+    const parsed = z.looseObject({ jobId: z.string().optional() }).safeParse(JSON.parse(call.metadata))
+    if (parsed.success && parsed.data.jobId) jobs.add(parsed.data.jobId)
+  }
+  return [...jobs].sort()
 }

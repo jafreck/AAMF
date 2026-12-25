@@ -11,6 +11,7 @@ import { source } from '../shared/knowledge.ts';
 import { symbolId, validate } from '../../src/knowledge/plan.ts';
 import { database, migrate } from '../../src/run.ts';
 import { accepted } from '../../src/state/identity.ts';
+import { readAttemptDetails, readFacts } from '../../src/state/read-facts.ts';
 import { open } from '../../src/state/schema.ts';
 import { schema } from '../../src/spec.ts';
 
@@ -57,12 +58,12 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
   expect(prompts[1]).toContain('wrong.js');
   using db = open(database(spec), true);
   expect(accepted(db, 'plan')).toBeDefined();
-  const attempts = db.prepare(`SELECT count(*) AS n FROM attempts a JOIN work w ON w.id=a.work
-    WHERE w.name='plan'`).get() as { n: number };
-  expect(attempts.n).toBe(2);
-  const feedback = db.prepare(`SELECT feedback FROM attempts a JOIN work w ON w.id=a.work
-    WHERE w.name='plan' ORDER BY a.id`).all() as { feedback: string }[];
-  expect(feedback[0].feedback).toContain('wrong.js');
+  const facts = readFacts(db);
+  const planAttempts = facts.attempts.filter(item => item.name === 'plan').sort((a, b) => a.id - b.id);
+  expect(planAttempts).toHaveLength(2);
+  const details = readAttemptDetails(db, planAttempts.map(item => item.id));
+  const firstFeedback = details.attempts.find(item => item.id === planAttempts[0].id)?.feedback ?? '';
+  expect(firstFeedback).toContain('wrong.js');
 });
 
 it('converges a large synthetic seam graph with aggregated semantic repair', async () => {
@@ -123,13 +124,15 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   expect(prompts[1]).toContain('aaaaaaaaaaaa');
   using db = open(database(spec), true);
   expect(accepted(db, 'plan')).toBeDefined();
-  const rows = db.prepare(`SELECT feedback FROM attempts a JOIN work w ON w.id=a.work
-    WHERE w.name='plan' ORDER BY a.id`).all() as { feedback: string }[];
-  expect(rows).toHaveLength(2);
-  expect(rows[0].feedback).toContain('aaaaaaaaaaaa');
-  expect(rows[0].feedback).toContain('bbbbbbbbbbbb');
-  expect(rows[0].feedback).toContain('Unknown seam break units: missing-unit:u1');
-  expect(rows[0].feedback).toContain('Duplicate seam obligation: value');
+  const facts = readFacts(db);
+  const planAttempts = facts.attempts.filter(item => item.name === 'plan').sort((a, b) => a.id - b.id);
+  expect(planAttempts).toHaveLength(2);
+  const details = readAttemptDetails(db, planAttempts.map(item => item.id));
+  const firstFeedback = details.attempts.find(item => item.id === planAttempts[0].id)?.feedback ?? '';
+  expect(firstFeedback).toContain('aaaaaaaaaaaa');
+  expect(firstFeedback).toContain('bbbbbbbbbbbb');
+  expect(firstFeedback).toContain('Unknown seam break units: missing-unit:u1');
+  expect(firstFeedback).toContain('Duplicate seam obligation: value');
 });
 
 it('grants a fresh plan attempt budget and applies updated planner routing on resume without rewind', async () => {
@@ -191,9 +194,7 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
   }
   using db = open(database(spec), true);
   expect(accepted(db, 'plan')).toBeDefined();
-  const recorded = db.prepare(`SELECT model FROM invocations ORDER BY started,rowid`).all() as { model: string }[];
-  expect(recorded.map(row => row.model)).toEqual(['model-a', 'model-a', 'model-b', 'model-b', 'model-b']);
-  const count = db.prepare(`SELECT count(*) AS n FROM attempts a JOIN work w ON w.id=a.work
-    WHERE w.name='plan'`).get() as { n: number };
-  expect(count.n).toBe(5);
+  const facts = readFacts(db);
+  expect(facts.invocations.map(row => row.model)).toEqual(['model-a', 'model-a', 'model-b', 'model-b', 'model-b']);
+  expect(facts.attempts.filter(item => item.name === 'plan')).toHaveLength(5);
 });
