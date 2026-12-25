@@ -31,7 +31,10 @@ function findings(path: string, source: string): Finding[] {
   const unitTest = path.startsWith('tests/unit/');
   const fakeIntegrationTest = path.startsWith('tests/fake-integration/');
   const liveAgentTest = path.startsWith('tests/live-agent/');
+  const stateTest = path.startsWith('tests/unit/state/') || path.startsWith('tests/system/state/') || path.startsWith('tests/shared/');
   const consumer = path.startsWith('src/') && !path.startsWith('src/languages/');
+  const dbReceivers = new Set(['db', 'ledger', 'replay', 'tx', 'connection']);
+  const importedModules = new Map<string, string>();
   const result: Finding[] = [];
   const report = (start: number, end: number, message: string) => {
     result.push({ line: file.getLineAndCharacterOfPosition(start).line + 1, message, text: source.slice(start, end) });
@@ -71,11 +74,20 @@ function findings(path: string, source: string): Finding[] {
     }
     if (test && ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) {
       const specifier = node.moduleSpecifier.text;
+      if (node.importClause?.name) importedModules.set(node.importClause.name.text, specifier);
+      const bindings = node.importClause?.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) importedModules.set(bindings.name.text, specifier);
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) importedModules.set(element.name.text, specifier);
+      }
       if (unitTest && unitForbiddenImport.test(specifier)) {
         reject(`Keep unit tests isolated from ${specifier}`);
       }
       if (fakeIntegrationTest && fakeIntegrationForbiddenImport.test(specifier)) {
         reject(`Keep fake-integration tests isolated from ${specifier}`);
+      }
+      if (fakeIntegrationTest && specifier.endsWith('/shared/sandbox.ts')) {
+        reject('Use createFakeDispatch or loadRecordingSuite instead of scriptCommands in fake-integration tests');
       }
       if (/^(?:node:)?timers(?:\/promises)?$/.test(specifier)) reject('Use fake timers or explicit synchronization');
       if ((unitTest || fakeIntegrationTest || (!path.startsWith('tests/system/') && !liveAgentTest))
@@ -84,7 +96,25 @@ function findings(path: string, source: string): Finding[] {
       }
     }
     if (test && ts.isCallExpression(node)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword
+        && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])
+        && node.arguments[0].text.startsWith('node:')) {
+        reject('Use static top-level imports instead of dynamic node: imports in tests');
+      }
+      if (!stateTest && ts.isPropertyAccessExpression(node.expression)
+        && node.expression.name.text === 'prepare'
+        && ts.isIdentifier(node.expression.expression)
+        && dbReceivers.has(node.expression.expression.text)) {
+        reject('Use readFacts, readAttemptDetails, readDiagnostics, or tests/shared/ledger-probes.ts instead of raw db.prepare()');
+      }
       const name = node.expression.getText(file);
+      if ((fakeIntegrationTest || path.startsWith('tests/system/')) && name === 'vi.spyOn'
+        && node.arguments[0] && ts.isIdentifier(node.arguments[0])) {
+        const target = importedModules.get(node.arguments[0].text);
+        if (target && (target.includes('/src/state/') || target.includes('/src/migration/') || target.includes('/src/knowledge/'))) {
+          reject(`Avoid spying on internal module ${target}; inject a port or assert observable state`);
+        }
+      }
       if (/(?:^|\.)(?:sleep|delay|setTimeout|setInterval|waitForTimeout|Atomics\.wait)$/.test(name)) {
         reject('Use fake timers or explicit synchronization');
       }
