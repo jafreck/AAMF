@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
 import { fixture } from '../../shared/ledger.ts';
 import { assignment, unitFixture } from '../../shared/unit-ledger.ts';
+import { simulated } from '../../../src/agents/usage.ts';
+import { markdown } from '../../../src/reporting/index.ts';
 import { frozen } from '../../../src/state/identity.ts';
 import { openRunReader, queryRun, readReportFacts, readRunQueries, runAvailability, runCursor,
   validateCursor } from '../../../src/state/read-model.ts';
@@ -256,4 +258,29 @@ it('separates failed attempts, gates and invocations from unsettled receipts', (
   const interrupted = queryRun(db).operational.failures().items.filter(item => 'id' in item && item.id === pending);
   expect(interrupted).toMatchObject([{ category: 'unsettled', ended: null, hasError: 1 }]);
   expect(queryRun(db).operational.overview().counts.failures).toBe(3);
+});
+
+it('flags settled and errored invocations with unknown cost separately from simulated replay calls', () => {
+  const { db, writer, candidate } = fixture();
+  const job = candidate('cost-flags');
+  const answer = assignment(writer, job.input, 'auditor', { commit: 'c', tree: 't' });
+  const known = answer.accounting.start('p1', 'model-a', 'q1');
+  answer.accounting.finish(known, { input: 10, output: 5, cost: 0.25, coverage: 'complete' });
+  const unknown = answer.accounting.start('p2', 'model-b', 'q2');
+  answer.accounting.finish(unknown, { coverage: 'unknown' }, 'timeout');
+  const replay = answer.accounting.start('p3', 'replay-model', 'q3');
+  answer.accounting.finish(replay, simulated({ input: 20, output: 10 }));
+  const pending = answer.accounting.start('p4', 'model-c', 'q4');
+  const queries = queryRun(db);
+  const cost = queries.operational.cost();
+  expect(cost.simulatedCalls).toBe(1);
+  expect(cost.liveUsage.calls).toBe(3);
+  expect(cost.liveUsage.cost).toEqual({ total: 0.25, samples: 1 });
+  expect(cost.unknownCostInvocations).toEqual([expect.objectContaining({
+    id: unknown, assignment: answer.id, attempt: job.input.attempt, role: 'auditor', model: 'model-b',
+    coverage: 'unknown', cost: null, hasError: 1,
+  })]);
+  expect(cost.unknownCostInvocations.some(row => row.id === known || row.id === replay || row.id === pending)).toBe(false);
+  expect(markdown(queries.reports.facts())).toContain('Invocations with unknown cost');
+  expect(markdown(queries.reports.facts())).toContain(unknown);
 });

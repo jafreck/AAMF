@@ -51,7 +51,7 @@ it('rejects cross-work, duplicate and late answers without double charging the t
   expect(() => verifyEnd(writer, execution, [], answer.id)).toThrow(/not owned/);
 });
 
-it('fails a capped admission closed after interrupted metering without inventing a zero charge', () => {
+it('keeps capped admissions open after interrupted metering without inventing a zero charge', () => {
   const { db, writer, candidate, init } = fixture();
   const first = candidate('interrupted');
   const { accounting } = assignment(writer, first.input, 'auditor', init, 500);
@@ -59,7 +59,9 @@ it('fails a capped admission closed after interrupted metering without inventing
   const next = claim(db, {});
   const newJob = begin(next, { ...first.input, name: 'next' });
   const receipt = assignment(next, newJob, 'auditor', init, 500);
-  expect(() => receipt.accounting.start('p', 'm', 'q')).toThrow(/incomplete usage/);
+  const resumed = receipt.accounting.start('p', 'm', 'q');
+  receipt.accounting.finish(resumed, { input: 400, output: 100 });
+  expect(() => receipt.accounting.start('over', 'm', 'q')).toThrow(/budget exhausted/);
   expect(db.prepare('SELECT input,output,ended,error FROM invocations WHERE id=?').get(id))
     .toEqual({ input: null, output: null, ended: null, error: 'interrupted' });
 });
