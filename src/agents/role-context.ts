@@ -156,7 +156,7 @@ replanRequest explaining the reason.`, {
     criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements.',
   }, owned, implement, {
     task: defineJob('implementer', 'task', 'edit', [3], owned, implement, {
-      criteria: 'Deliver a nonempty implementation of the mapped source behavior and tests inside ownedPaths matching upstream APIs and requirements; do not run builds, lints, tests, or scratch harnesses.',
+      criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements inside ownedPaths; do not run builds, lints, tests, or scratch harnesses.',
       instruction: 'Preserve already accepted predecessor work and leave unowned shared manifests, lockfiles and entry files for integration. Verification is deferred to unit integration.',
     }),
     scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
