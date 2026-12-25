@@ -89,11 +89,12 @@ function verifyAcceptance(writer: Writer, job: Attempt, subject: Subject, effect
 function define(db: Statements, job: Attempt, effects: Effects, tree: string) {
   if (job.policy === 'init') {
     if (!effects.source || db.prepare('SELECT 1 FROM sources').get()) throw new Error('Invalid source initialization');
-    const { fingerprint, baseline, manifest } = effects.source;
+    const { fingerprint, baseline, manifest, overview } = effects.source;
     if (manifest !== undefined && createHash('sha256').update(manifest).digest('hex') !== fingerprint) {
       throw new Error('Invalid source manifest');
     }
-    db.prepare('INSERT INTO sources VALUES(?,?,?,?)').run(fingerprint, baseline, hash({ fingerprint, baseline }), manifest ?? null);
+    db.prepare('INSERT INTO sources(fingerprint,baseline,digest,manifest,overview) VALUES(?,?,?,?,?)')
+      .run(fingerprint, baseline, hash({ fingerprint, baseline }), manifest ?? null, overview ?? null);
   }
   if (job.policy !== 'plan' && job.policy !== 'scaffold') return;
   const source = z.string().parse(db.prepare('SELECT fingerprint FROM sources').get()?.fingerprint);

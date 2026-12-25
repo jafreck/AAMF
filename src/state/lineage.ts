@@ -10,7 +10,7 @@ export interface Effects {
   boundary?: string;
   units?: readonly string[];
   changedUnits?: readonly string[];
-  source?: { fingerprint: string; baseline: string | null; manifest?: string };
+  source?: { fingerprint: string; baseline: string | null; manifest?: string; overview?: string };
   proposal?: Plan;
   plan?: Plan;
   requirements?: readonly { readonly id: string; readonly description: string }[];

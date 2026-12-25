@@ -9,7 +9,7 @@ import type { Statements } from './transaction.ts';
 export { claim, configDigest, finish } from './session.ts';
 export { atomic, write, type Writer } from './transaction.ts';
 
-const version = 109;
+const version = 110;
 const immutable = ['sources', 'proposals', 'plans', 'plan_revisions', 'objects', 'dependencies', 'composition_inputs',
   'candidates', 'gates', 'acceptances', 'effects', 'witnesses', 'confirmations', 'boundaries',
   'members', 'contributions', 'unit_versions', 'certificates', 'certificate_dependencies', 'retirements',
@@ -17,7 +17,7 @@ const immutable = ['sources', 'proposals', 'plans', 'plan_revisions', 'objects',
   'api_coalesced', 'workspace_admissions', 'shard_reviews', 'shard_settlements', 'workspace_packages', 'convergence_rounds', 'fork_dependencies',
   'repair_causes', 'repair_retentions', 'repair_inputs', 'repair_scopes', 'audit_files', 'repair_seeds',
   'obligations', 'findings', 'protected_paths', 'package_findings', 'shard_uses',
-  'response_rejections', 'repair_recurrences'];
+  'response_rejections', 'repair_recurrences', 'invocation_diagnostics'];
 
 const layout = `
 ${sql.RUN_SCHEMA}

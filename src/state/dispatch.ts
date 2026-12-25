@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { result, usageCoverage, type Accounting, type Assignment } from '../contracts.ts';
+import { result, usageCoverage, type Accounting, type Assignment, type InvocationDiagnostics } from '../contracts.ts';
 import { assignmentBinding } from './assignment.ts';
 import { encodeInvocationMetadata, modelUsage } from './invocation.ts';
 import { integer } from './schema.ts';
@@ -45,12 +45,19 @@ export function assign(writer: Writer, attempt: Attempt, input: Assignment, budg
         return key;
       });
     },
-    finish(key, usage, error) {
+    finish(key, usage, error, diagnostics?: InvocationDiagnostics) {
       write(writer, db => {
         const change = db.prepare(`UPDATE invocations SET ended=?,input=?,output=?,cacheRead=?,cacheWrite=?,cost=?,error=?,usage=?
           WHERE id=? AND assignment=? AND ended IS NULL`).run(Date.now(), usage.input ?? null, usage.output ?? null,
             usage.cacheRead ?? null, usage.cacheWrite ?? null, usage.cost ?? null, error ?? null, JSON.stringify(meter.parse(usage)), key, id);
         if (!change.changes) throw new Error('Invalid invocation receipt');
+        if (diagnostics && Object.values(diagnostics).some(value => value !== undefined)) {
+          db.prepare(`INSERT INTO invocation_diagnostics(invocation,rawResponse,exitCode,failureKind,retryAfterMs,
+            reasoningTokens,premiumRequests,logRef) VALUES(?,?,?,?,?,?,?,?)`)
+            .run(key, diagnostics.rawResponse ?? null, diagnostics.exitCode ?? null, diagnostics.failureKind ?? null,
+              diagnostics.retryAfterMs ?? null, diagnostics.reasoningTokens ?? null, diagnostics.premiumRequests ?? null,
+              diagnostics.logRef ?? null);
+        }
       });
     },
   };

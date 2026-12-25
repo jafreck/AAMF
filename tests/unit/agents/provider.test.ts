@@ -38,7 +38,10 @@ it('preserves the transport error when its budget is exhausted without spending 
   const commands = scriptCommands(async () => ({ exitCode: 1, stderr: 'ECONNRESET PRIVATE' }));
   await expect(createDispatch(spec)(work, env, accounting)).rejects.toBeInstanceOf(TransportFailure);
   expect(commands).toHaveBeenCalledTimes(1);
-  expect(accounting.finish.mock.calls).toEqual([[expect.any(String), expect.any(Object), 'Agent transport failure (exit 1)']]);
+  expect(accounting.finish.mock.calls).toEqual([[
+    expect.any(String), expect.any(Object), 'Agent transport failure (exit 1)',
+    { exitCode: 1, failureKind: 'transport' },
+  ]]);
 });
 
 it('records provider cost and measured models when the envelope has no top-level model', async () => {

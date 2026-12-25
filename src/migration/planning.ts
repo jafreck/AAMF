@@ -19,7 +19,10 @@ export async function initialize(s: Services) {
   recordCandidate(s.writer, job, first, first);
   accept(s.writer, job, {
     disposition: 'administrative', boundary: 'init',
-    source: { fingerprint: s.source.fingerprint, baseline: s.baseline ?? null, manifest: sourceManifest(s.source) },
+    source: {
+      fingerprint: s.source.fingerprint, baseline: s.baseline ?? null, manifest: sourceManifest(s.source),
+      overview: s.source.overview,
+    },
   });
 }
 
