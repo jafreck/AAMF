@@ -203,7 +203,7 @@ it('routes structured local findings and prior patches without duplicating gate 
 it('handles path-disjoint findings in one resolver invocation when parallelRepairs is false', async () => {
   const { s, change, db, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a', 'b'], findings: undefined, convergence: false, parallelRepairs: false };
+    scope: ['a', 'b'], findings: undefined, parallelRepairs: false };
   const findings = [gap('first', 'a'), gap('second', 'b'), gap('third', 'a')];
   let checks = 0;
   const verify: Verify = async () => checks++ ? [{ ...failedGate(), passed: true }] : [{
@@ -222,7 +222,7 @@ it('handles path-disjoint findings in one resolver invocation when parallelRepai
     }
     return dispatch(a, env, accounting);
   };
-  await decide({ ...s, dispatch: checked(edit), verify }, task, 2, signal);
+  await decide({ ...s, dispatch: checked(edit), verify }, task, { maxAttempts: 2 }, signal);
   expect(resolvers).toHaveLength(1);
   expect(resolvers[0].scope).toEqual(['a', 'b']);
   expect(resolvers[0].ownedPaths).toEqual(['a', 'b']);
@@ -238,7 +238,7 @@ it('handles path-disjoint findings in one resolver invocation when parallelRepai
 it('recovers a single combined resolver edit on resume when parallelRepairs is false', async () => {
   const { s, change, db, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a', 'b'], findings: [gap('first', 'a'), gap('second', 'b')], convergence: false, parallelRepairs: false };
+    scope: ['a', 'b'], findings: [gap('first', 'a'), gap('second', 'b')], parallelRepairs: false };
   const interrupted: Dispatch = async (a, env, accounting) => {
     if (a.role === 'auditor') throw new Error('lost session');
     if (a.role === 'resolver') {
@@ -247,9 +247,9 @@ it('recovers a single combined resolver edit on resume when parallelRepairs is f
     }
     return dispatch(a, env, accounting);
   };
-  await expect(decide({ ...s, dispatch: checked(interrupted) }, task, 1, signal)).rejects.toThrow(/lost session/);
+  await expect(decide({ ...s, dispatch: checked(interrupted) }, task, { maxAttempts: 1 }, signal)).rejects.toThrow(/lost session/);
   const writer = claim(db, s.spec);
-  await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, task, 1, signal);
+  await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, task, { maxAttempts: 1 }, signal);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
   expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
   expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
@@ -258,8 +258,8 @@ it('recovers a single combined resolver edit on resume when parallelRepairs is f
 it('rejects out-of-scope findings when parallelRepairs is false', async () => {
   const { s, change, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a'], findings: [gap('invalid', 'outside')], convergence: false, parallelRepairs: false };
-  await expect(decide(s, task, 1, signal)).rejects.toThrow(/Unauthorized repair scope/);
+    scope: ['a'], findings: [gap('invalid', 'outside')], parallelRepairs: false };
+  await expect(decide(s, task, { maxAttempts: 1 }, signal)).rejects.toThrow(/Unauthorized repair scope/);
 });
 
 it('carries the previous repair summary into the next resolver retry', async () => {
