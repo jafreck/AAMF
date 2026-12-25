@@ -190,6 +190,7 @@ it('parses the Celeborn Worker migration config with Antigravity Gemini Helium H
   });
   expect(parsed.source.indexers.scala.timeoutMs).toBe(1_800_000);
   expect(parsed.source.indexers.java.timeoutMs).toBe(1_800_000);
+  expect(parsed.verification.offlineVerify).toBe(false);
 });
 
 it('does not bind mutable requirements or guidance into the plan identity', () => {

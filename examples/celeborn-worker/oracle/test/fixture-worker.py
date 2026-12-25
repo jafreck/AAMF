@@ -120,6 +120,10 @@ def main():
         worker_id = workers[0]['id']
     worker = next(item for item in workers if item['id'] == worker_id)
     listener_names = list(worker['listeners'].values())
+    if os.name == 'posix':
+        listen_pid = os.environ.get('LISTEN_PID')
+        if listen_pid != str(os.getpid()):
+            raise SystemExit(f'LISTEN_PID {listen_pid!r} did not match worker pid {os.getpid()}')
     names = os.environ['LISTEN_FDNAMES'].split(':')
     ports = json.loads(os.environ['CADRE_LOOPBACK_PORTS'])
     storage_root = None

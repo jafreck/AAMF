@@ -991,10 +991,15 @@ function spawnWorker(runtime, worker, phaseId, transcriptStart = 0) {
   const entry = {
     child: null, phaseId, output: '', exited: false, exit: null, error: null,
   };
-  const child = spawn(runtime.binary, ['--host', '127.0.0.1', '--properties-file',
-    join(runtime.work, `${worker.id}.conf`)], {
-    cwd: runtime.target, env, detached: true, stdio,
-  });
+  const workerArgs = ['--host', '127.0.0.1', '--properties-file',
+    join(runtime.work, `${worker.id}.conf`)];
+  const child = process.platform === 'win32'
+    ? spawn(runtime.binary, workerArgs, {
+      cwd: runtime.target, env, detached: true, stdio,
+    })
+    : spawn('/bin/sh', ['-c', 'LISTEN_PID="$$" exec "$@"', 'sh', runtime.binary, ...workerArgs], {
+      cwd: runtime.target, env, detached: true, stdio,
+    });
   entry.child = child;
   entry.exitPromise = new Promise(resolve => {
     child.once('exit', (code, signal) => {

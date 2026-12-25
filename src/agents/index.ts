@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
-import { issue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
+import { reportedIssue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
   type CheckedDispatch, type DispatchEnvironment, type DispatchMetadata, type InvocationDiagnostics } from '../contracts.ts';
 import { immutable, type Spec } from '../spec.ts';
 import { withInputs } from './inputs.ts';
@@ -29,12 +29,11 @@ function correction(error: unknown) {
 }
 
 const reported = z.object({ status: z.unknown().optional(), findings: z.unknown().optional() });
-const severity = z.object({ severity: issue.shape.severity });
 function preserveFailure(request: Request, value: unknown) {
   const prior = reported.safeParse(value).data;
   if (prior?.status === 'failed') return true;
   return Array.isArray(prior?.findings) && prior.findings.some((finding: unknown) => {
-    const parsed = severity.safeParse(finding);
+    const parsed = reportedIssue.safeParse(finding);
     return !parsed.success || reportsFailure(request.work, { status: 'pass', findings: [parsed.data] });
   });
 }

@@ -466,3 +466,82 @@ it('grants pack toolReadableRoots in the sandbox only for shell-enabled jobs wit
   expect(shellCall.args).not.toContain(expectedToolRoot);
   expect(readCall.readableRoots).not.toContain(expectedToolRoot);
 });
+
+it('allows a correction retry to return pass after an info or minor finding on a pass response', async () => {
+  spec.agents.runtime = 'claude-code';
+  for (const severity of ['info', 'minor'] as const) {
+    const prompts: string[] = [];
+    const proposalWork = { ...work, role: 'planner' as const, job: 'proposal' as const, plan: null, scope: [], obligations: [] };
+    const plan = {
+      architecture: 'Pure functions',
+      units: [{
+        id: 'math', root: 'lib', contract: 'Add numbers', mode: 'serial',
+        tasks: [{ id: 'sum', description: 'Implement sum', sources: ['add.ts'], paths: ['lib/add.ts'], obligations: [] }],
+      }],
+      obligations: [{ id: 'signed', description: 'Accept negative values' }],
+      finalization: { tests: ['test.ts'], documentation: ['README.md'] },
+    };
+    scriptCommands(async ({ args = [] }) => {
+      prompts.push(args[args.indexOf('-p') + 1]);
+      const response = prompts.length === 1
+        ? {
+          status: 'pass',
+          summary: 'complete plan with advisory note',
+          plan,
+          findings: [{ id: 'note', message: 'advisory', paths: ['.'], obligations: ['outside'], severity }],
+        }
+        : { status: 'pass', summary: 'removed invalid obligation claim', plan, findings: [] };
+      return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
+    });
+
+    const result = await createTestDispatch()(proposalWork, env, accounting);
+    expect(result).toMatchObject({ status: 'pass', plan, findings: [] });
+    const [, correction] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
+    expect(correction.recoverySubject.error).toContain('Claim outside assignment');
+    expect(correction.recoverySubject.error).not.toContain('Preserve status "failed"');
+  }
+});
+
+it('keeps status failed locked on correction retries for blocking, malformed, or failed findings and strict audit jobs', async () => {
+  spec.agents.runtime = 'claude-code';
+  const cases = [
+    { assignment: work, first: { status: 'pass', summary: 'major defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'], severity: 'major' }] } },
+    { assignment: work, first: { status: 'pass', summary: 'critical defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'], severity: 'critical' }] } },
+    { assignment: work, first: { status: 'pass', summary: 'unclassified defect', findings: [{ id: 'bug', message: 'broken', paths: ['lib'], obligations: ['outside'] }] } },
+    { assignment: work, first: { status: 'pass', summary: 'mixed findings', findings: [
+      { id: 'note', message: 'ok', paths: ['lib'], obligations: [], severity: 'info' },
+      { id: 'bug', message: 'broken', paths: ['lib'], obligations: [], severity: 'major' },
+    ] } },
+    { assignment: work, first: { status: 'pass', summary: 'partial advisory', findings: [{ severity: 'minor' }] } },
+    { assignment: work, first: { status: 'pass', summary: 'non-object finding', findings: [null] } },
+    { assignment: work, first: { status: 'failed', summary: 'failed upfront', findings: [] } },
+    {
+      assignment: { ...work, role: 'auditor' as const, job: 'audit' as const, obligations: [] },
+      first: {
+        status: 'pass', summary: 'audit note', checkedFiles: ['lib'], witnessed: [], citations: [],
+        findings: [{ id: 'note', message: 'advisory', paths: ['lib'], obligations: [], severity: 'info' }],
+      },
+    },
+  ];
+  for (const { assignment, first } of cases) {
+    const prompts: string[] = [];
+    let calls = 0;
+    scriptCommands(async ({ args = [] }) => {
+      prompts.push(args[args.indexOf('-p') + 1]);
+      calls++;
+      const retry = assignment.role === 'auditor'
+        ? { status: 'pass', summary: 'tried to drop finding', checkedFiles: ['lib'], witnessed: [], citations: [], findings: [] }
+        : { status: 'pass', summary: 'tried to clear failure', outputFiles: [] };
+      return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? first : retry) }) };
+    });
+
+    await expect(createTestDispatch()(assignment, {
+      ...env,
+      validateResponse: async () => {
+        if (calls === 1) throw new ResponseCorrection('invalid claim');
+      },
+    }, accounting)).rejects.toThrow('A correction cannot reverse a reported failure');
+    const [, second] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
+    expect(second.recoverySubject.error).toContain('Preserve status "failed"');
+  }
+});
