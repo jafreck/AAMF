@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { result } from '../../src/contracts.ts';
 import * as knowledge from '../../src/knowledge/index.ts';
-import { retiredSourceObligationId } from '../../src/knowledge/plan.ts';
+import { retiredSourceObligationId, symbolId, validate } from '../../src/knowledge/plan.ts';
 import { jobContext } from '../../src/policy/context.ts';
 import { accepted, required } from '../../src/state/identity.ts';
 import * as roundsState from '../../src/state/rounds.ts';
@@ -545,4 +545,44 @@ it('preserves retired-source obligation through repair when an auditor rejects a
   using db = f.db();
   const row = db.prepare("SELECT obligations FROM findings WHERE code LIKE 'parity-%'").get();
   expect(JSON.parse(String(row?.obligations))).toEqual([retiredId]);
+});
+
+it('audits symbol-level retiredSources on the owning unit parity shard and settles citations', async () => {
+  const f = await fixture();
+  const file = f.sourceFiles[0];
+  const keep = { id: symbolId(file, { kind: 'function', name: 'keep', signature: null, startLine: 1 }), name: 'keep', kind: 'function', signature: null, startLine: 1, endLine: 5 };
+  const drop = { id: symbolId(file, { kind: 'function', name: 'jvmHook', signature: null, startLine: 6 }), name: 'jvmHook', kind: 'function', signature: null, startLine: 6, endLine: 10 };
+  const retired = { path: file, symbolId: drop.id, reason: 'JVM-only hook inside migrated file' };
+  const retiredId = retiredSourceObligationId(retired.path, retired.symbolId);
+  f.plan.retiredSources = [retired];
+  const spy = vi.spyOn(knowledge, 'validatePlan').mockImplementation((spec, source, plan) => validate(spec, source, plan, {
+    lines: new Map([[file, 10]]),
+    declarations: new Map([[file, [keep, drop]]]),
+    edges: [],
+  }));
+  const seen: { shard: string; obligations: readonly string[]; retiredSources?: { path: string; symbolId?: string; reason: string }[] }[] = [];
+  f.hooks.shard = async a => {
+    const parsed = JSON.parse(a.instructions) as {
+      shard: string;
+      sourceParity: Record<string, string>;
+      retiredSources?: { path: string; symbolId?: string; reason: string }[];
+    };
+    seen.push({ shard: parsed.shard, obligations: a.obligations, retiredSources: parsed.retiredSources });
+    return result.parse({
+      status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
+      citations: a.obligations.map(id => ({ id, path: parsed.sourceParity[id] ?? a.scope[0], reason: 'Verified retirement' })),
+    });
+  };
+  try {
+    const verified = await f.run('verified');
+    const unitSeen = seen.find(entry => entry.shard === `unit:${f.plan.units[0].id}`);
+    expect(unitSeen?.obligations).toContain(retiredId);
+    expect(unitSeen?.retiredSources).toEqual([retired]);
+    expect(seen.filter(entry => entry.shard === 'workspace').every(entry => entry.retiredSources === undefined)).toBe(true);
+    using db = f.db();
+    expect(db.prepare('SELECT status FROM shard_settlements WHERE attempt=? AND obligation=?')
+      .get(verified.attempt, retiredId)).toEqual({ status: 'satisfied' });
+  } finally {
+    spy.mockRestore();
+  }
 });

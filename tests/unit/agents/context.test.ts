@@ -159,6 +159,35 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(symShardBrief.instructions)).toMatchObject({ retiredSources: [retiredSymbol] });
 
+  const siblingUnitShardBrief = await service.build('verdict', { kind: 'unit', unitId: 'math' }, {
+    role: 'auditor',
+    brief: {
+      design: withRetiredSym,
+      evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
+      selection: { paths: ['lib/a.ts'], obligations: [], details: { shard: 'unit:math:2', sourceParity: {} } },
+    },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(siblingUnitShardBrief.instructions)).toMatchObject({ retiredSources: [retiredSymbol] });
+
+  const symWorkspaceShardBrief = await service.build('verdict', { kind: 'workspace' }, {
+    role: 'auditor',
+    brief: {
+      design: withRetiredSym,
+      evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
+      selection: { paths: ['lib/a.ts'], obligations: [], details: { shard: 'workspace', sourceParity: {} } },
+    },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(symWorkspaceShardBrief.instructions)).not.toHaveProperty('retiredSources');
+
+  const consumerTaskBrief = await service.build('task', { kind: 'unit', unitId: 'math' }, {
+    role: 'implementer',
+    brief: { design: withRetiredSym, selection: { tasks: [withRetiredSym.units[0].tasks[1]], obligations: [retiredSymObligation] } },
+    target, scope: ['lib/b.ts'],
+  });
+  expect(JSON.parse(consumerTaskBrief.instructions)).toMatchObject({ retiredSources: [retiredSymbol] });
+
   const unrelatedTaskBrief = await service.build('task', { kind: 'unit', unitId: 'math' }, {
     role: 'implementer', brief: { design: withRetiredSym, selection: { tasks: [withRetiredSym.units[0].tasks[1]] } },
     target, scope: ['lib/b.ts'],

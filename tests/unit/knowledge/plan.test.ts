@@ -750,21 +750,89 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
   expect(sharedValidated.units[0].tasks.flatMap(t => t.ranges ?? [])).toEqual([{ path: mixed, start: 1, end: 5 }]);
 
   const allRetired = structuredClone(sharedPlan);
-  allRetired.retiredSources!.push({ path: mixed, symbolId: sharedLineA.id, reason: 'Also retired.' });
-  const tightFacts: Evidence = {
-    lines: new Map([[mixed, 5]]),
-    declarations: new Map([[mixed, [
-      { ...sharedLineA, startLine: 1, endLine: 3 },
-      { ...sharedLineB, startLine: 4, endLine: 5 },
-    ]]]),
-    edges: [],
-  };
   allRetired.retiredSources = [
     { path: mixed, symbolId: sharedLineA.id, reason: 'Retired.' },
     { path: mixed, symbolId: sharedLineB.id, reason: 'Retired.' },
   ];
-  expect(() => validate(spec, { ...source, files: [mixed] }, allRetired, tightFacts))
+  expect(() => validate(spec, { ...source, files: [mixed] }, allRetired, sharedFacts))
     .toThrow(`All symbols in ${mixed} are retired; retire the whole file instead`);
+
+  const allRetiredSplit = structuredClone(allRetired);
+  allRetiredSplit.units[0].symbolOwnership = { [mixed]: { symbols: [], includeRemainder: true } };
+  expect(() => validate(spec, { ...source, files: [mixed] }, allRetiredSplit, sharedFacts))
+    .toThrow(`All symbols in ${mixed} are retired; retire the whole file instead`);
+
+  const coLocatedTask = proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook.' }],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [], wiring: {},
+      tasks: [{ id: 't1', description: 'both', sources: [mixed, 'b.ts'], paths: ['pkg/mixed.go', 'pkg/b.go'], dependsOn: [], obligations: ['compute'] }],
+    }],
+  });
+  const coLocatedValidated = validate(specLarge, { ...source, files: [mixed, 'b.ts'] }, coLocatedTask, facts);
+  expect(coLocatedValidated.units[0].tasks[0].sources).toEqual([mixed, 'b.ts']);
+  expect(coLocatedValidated.units[0].tasks[0].ranges).toEqual([
+    { path: mixed, start: 1, end: 5 },
+    { path: mixed, start: 11, end: 20 },
+    { path: 'b.ts', start: 1, end: 5 },
+  ]);
+  expect(validate(specLarge, { ...source, files: [mixed, 'b.ts'] }, coLocatedValidated, facts)).toEqual(coLocatedValidated);
+
+  const missingMixedRange = structuredClone(coLocatedTask);
+  missingMixedRange.units[0].tasks[0].ranges = [{ path: 'b.ts', start: 1, end: 5 }];
+  expect(() => validate(specLarge, { ...source, files: [mixed, 'b.ts'] }, missingMixedRange, facts))
+    .toThrow(`Missing source range for ${mixed}`);
+
+  const overloadA = { id: symbolId(mixed, { kind: 'method', name: 'hook', signature: '()', startLine: 6 }), name: 'hook', kind: 'method', signature: '()', startLine: 6, endLine: 8 };
+  const overloadB = { id: symbolId(mixed, { kind: 'method', name: 'hook', signature: '(int)', startLine: 9 }), name: 'hook', kind: 'method', signature: '(int)', startLine: 9, endLine: 11 };
+  const overloadFacts: Evidence = {
+    lines: new Map([[mixed, 15], ['b.ts', 5]]),
+    declarations: new Map([
+      [mixed, [helperA, overloadA, overloadB]],
+      ['b.ts', [{ id: symbolId('b.ts', { kind: 'function', name: 'fb', signature: null, startLine: 1 }), name: 'fb', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+    ]),
+    edges: [
+      { kind: 'call', from: mixed, to: null, name: 'unresolvableFromRetired', line: 7 },
+      { kind: 'call', from: 'b.ts', to: mixed, name: 'hook', line: 2 },
+    ],
+  };
+  const overloadPlan = proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    retiredSources: [
+      { path: mixed, symbolId: overloadA.id, reason: 'Retired overload 1.' },
+      { path: mixed, symbolId: overloadB.id, reason: 'Retired overload 2.' },
+    ],
+    units: [
+      {
+        id: 'u1', root: 'u1', contract: 'u1 api', dependsOn: [], wiring: {},
+        symbolOwnership: { [mixed]: { symbols: [helperA.id], includeRemainder: true } },
+        tasks: [{ id: 't1', description: 'keepA', sources: [mixed], paths: ['u1/a.go'], dependsOn: [], obligations: ['compute'] }],
+      },
+      {
+        id: 'app', root: 'app', contract: 'app api', dependsOn: [], wiring: {},
+        tasks: [{ id: 't-b', description: 'b', sources: ['b.ts'], paths: ['app/b.go'], dependsOn: [], obligations: [] }],
+      },
+    ],
+  });
+  const overloadValidated = validate(specLarge, { ...source, files: [mixed, 'b.ts'] }, overloadPlan, overloadFacts);
+  expect(overloadValidated.units.find(u => u.id === 'u1')?.tasks[0].obligations.includes('seams-u1')).toBe(false);
+  expect(overloadValidated.units.find(u => u.id === 'app')?.dependsOn).toEqual([]);
+  expect(overloadValidated.units.find(u => u.id === 'app')?.tasks[0].obligations).toEqual(expect.arrayContaining([
+    retiredSourceObligationId(mixed, overloadA.id),
+    retiredSourceObligationId(mixed, overloadB.id),
+  ]));
+
+  const mixedOverloadPlan = structuredClone(overloadPlan);
+  mixedOverloadPlan.retiredSources = [{ path: mixed, symbolId: overloadA.id, reason: 'Only one overload retired.' }];
+  mixedOverloadPlan.units[0].symbolOwnership![mixed].symbols.push(overloadB.id);
+  const mixedOverloadValidated = validate(specLarge, { ...source, files: [mixed, 'b.ts'] }, mixedOverloadPlan, overloadFacts);
+  expect(mixedOverloadValidated.units.find(u => u.id === 'app')?.dependsOn).toEqual([]);
+  expect(mixedOverloadValidated.units.find(u => u.id === 'app')?.tasks[0].obligations).toContain('seams-app');
 
   const retiredCallSeam = seamId(facts.edges[1]);
   const withRetiredSeamBreak = splitPlan();
@@ -835,6 +903,49 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
   const keptOnSourceOnly = mergePlanPatch(singleValidated, { units: singleValidated.units });
   expect(keptOnSourceOnly.retiredSources).toEqual(singleValidated.retiredSources);
   expect(keptOnSourceOnly.fileMappings?.[mixed]).toBe('pkg/mixed.go');
+
+  const removedSymUnit = structuredClone(singleValidated.units[0]);
+  removedSymUnit.tasks[0].ranges = [{ path: mixed, start: 1, end: 20 }];
+  const unretiredExplicit = mergePlanPatch(singleValidated, {
+    units: [removedSymUnit],
+    removeRetiredSources: [{ path: mixed, symbolId: jvmOnly.id }],
+  });
+  expect(unretiredExplicit.retiredSources).toBeUndefined();
+  expect(unretiredExplicit.obligations.some(o => o.id === jmxId)).toBe(false);
+  expect(() => validate(specLarge, mixedSource, unretiredExplicit, facts)).not.toThrow();
+
+  expect(() => mergePlanPatch(singleValidated, {
+    units: singleValidated.units,
+    removeRetiredSources: [{ path: mixed, symbolId: 'missing' }],
+  })).toThrow(`Cannot remove unknown retired source: ${mixed}:missing`);
+
+  expect(() => mergePlanPatch(singleValidated, {
+    units: singleValidated.units,
+    retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'keep' }],
+    removeRetiredSources: [{ path: mixed, symbolId: jvmOnly.id }],
+  })).toThrow(`Conflicting retired source removal: ${mixed}:${jvmOnly.id}`);
+
+  const unitWithoutMixed = structuredClone(singleValidated.units[0]);
+  unitWithoutMixed.tasks = unitWithoutMixed.tasks.filter(t => t.id !== 't1');
+  unitWithoutMixed.tasks[0].obligations = [...new Set([...unitWithoutMixed.tasks[0].obligations, 'compute'])];
+  const escalatedToWholeFile = mergePlanPatch(singleValidated, {
+    units: [unitWithoutMixed],
+    retiredSources: [{ path: mixed, reason: 'Retire entire file now.' }],
+  });
+  expect(escalatedToWholeFile.retiredSources).toEqual([{ path: mixed, reason: 'Retire entire file now.' }]);
+  expect(escalatedToWholeFile.fileMappings?.[mixed]).toBeUndefined();
+  expect(escalatedToWholeFile.obligations.some(o => o.id === jmxId)).toBe(false);
+  expect(() => validate(specLarge, mixedSource, escalatedToWholeFile, facts)).not.toThrow();
+
+  const conflictingPatchWholeAndSym = mergePlanPatch(singleValidated, {
+    units: [unitWithoutMixed],
+    retiredSources: [
+      { path: mixed, reason: 'whole' },
+      { path: mixed, symbolId: jvmOnly.id, reason: 'sym' },
+    ],
+  });
+  expect(() => validate(specLarge, mixedSource, conflictingPatchWholeAndSym, facts))
+    .toThrow(`Retired source cannot also retire individual symbols: ${mixed}`);
 });
 
 function serialPlan(
