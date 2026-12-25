@@ -151,7 +151,6 @@ export interface InvocationDiagnostics {
   logRef?: string;
 }
 export interface Accounting {
-export interface Accounting {
   start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata, id?: string): string;
   finish(id: string, usage: Usage, error?: string, diagnostics?: InvocationDiagnostics): void;
 }
