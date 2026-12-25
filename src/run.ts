@@ -7,7 +7,7 @@ import { createDispatch } from './agents/index.ts';
 import { checked } from './agents/protocol.ts';
 import { agentContext } from './agents/role-context.ts';
 import type { CheckedDispatch, Dispatch, Revision, Verify } from './contracts.ts';
-import { indexSource, probeSource, releaseSource, sourceManifest } from './knowledge/index.ts';
+import { cleanupOrphans, indexSource, probeSource, releaseSource, sourceManifest } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
 import { execute, type Stop } from './migration/stages.ts';
 import { checkPaths } from './preflight.ts';
@@ -130,6 +130,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
   if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
   const release = await lock(spec);
   try {
+    await cleanupOrphans(spec.pipeline.stateDir);
     signal.throwIfAborted();
     using db = open(file);
     const run = runIdentity(db);

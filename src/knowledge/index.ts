@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -322,6 +322,20 @@ async function withIndexerEnvironment<T>(
     }
   } finally {
     release();
+  }
+}
+
+export async function cleanupOrphans(stateDir: string) {
+  const root = resolve(stateDir);
+  const entries = await readdir(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const name of entries) {
+    if (!name.startsWith('source-') && !name.startsWith('aamf-input-')) continue;
+    const target = join(root, name);
+    await makeWritableRecursive(target);
+    await rm(target, { recursive: true, force: true });
   }
 }
 
