@@ -347,15 +347,21 @@ function mergeTask(target: Task, source: Task) {
   target.obligations = [...new Set([...target.obligations, ...source.obligations])];
 }
 
+function splitSinks(parts: Task[]): string[] {
+  const internal = new Set(parts.flatMap(part => part.dependsOn));
+  return parts.filter(part => !internal.has(part.id)).map(part => part.id);
+}
+
 function coalesceTasks(tasks: Task[], order: readonly string[], plan: Plan, limit: number): Task[] {
   const byId = new Map(tasks.map(task => [task.id, task]));
   const dependents = new Map(tasks.map(task => [task.id, new Set<string>()]));
   for (const task of tasks) {
     for (const dep of task.dependsOn) dependents.get(dep)?.add(task.id);
   }
+  const hasSplit = (file: string) => plan.submoduleSplits !== undefined && Object.hasOwn(plan.submoduleSplits, file);
   const canMerge = (a: Task, b: Task) =>
     a.estimatedLines! + b.estimatedLines! <= limit
-    && ![...a.sources, ...b.sources].some(file => plan.submoduleSplits?.[file]);
+    && ![...a.sources, ...b.sources].some(hasSplit);
   const removed = new Set<string>();
   for (const id of order) {
     const task = byId.get(id)!;
@@ -368,7 +374,7 @@ function coalesceTasks(tasks: Task[], order: readonly string[], plan: Plan, limi
     priorOuts.delete(id);
     for (const depId of dependents.get(id)!) {
       const downstream = byId.get(depId)!;
-      downstream.dependsOn = [...new Set(downstream.dependsOn.map(dep => dep === id ? prior.id : dep))];
+      downstream.dependsOn = downstream.dependsOn.map(dep => dep === id ? prior.id : dep);
       priorOuts.add(depId);
     }
     removed.add(id);
@@ -389,8 +395,9 @@ function coalesceTasks(tasks: Task[], order: readonly string[], plan: Plan, limi
 function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, problems: string[]) {
   const { maxLinesPerTask: limit, coalesceSmallTasks, wideUnit } = spec.pipeline;
   const parts = new Map(unit.tasks.map(task => [task.id, split(plan, task, evidence, limit)]));
+  const sinks = new Map(unit.tasks.map(task => [task.id, splitSinks(parts.get(task.id)!)]));
   const expanded = unit.tasks.flatMap(task => parts.get(task.id)!.map(part => ({
-    ...part, dependsOn: part.dependsOn.flatMap(id => parts.get(id)?.map(previous => previous.id) ?? [id]),
+    ...part, dependsOn: part.dependsOn.flatMap(id => sinks.get(id) ?? [id]),
   })));
   const dag = planDag({ nodes: expanded.map(task => ({ ...task, weight: task.estimatedLines })) });
   const lines = expanded.reduce((sum, task) => sum + task.estimatedLines!, 0);
