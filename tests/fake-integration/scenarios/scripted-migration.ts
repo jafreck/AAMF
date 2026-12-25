@@ -97,10 +97,11 @@ export async function fixture(rounds = 3, width = 3) {
     }
     return [gate];
   };
+  const sourceFiles = ['old.js'];
   const adapters = {
     verify, dispatch, index: async () => ({
       fingerprint: 'source', root: spec.source.path, overview: 'library',
-      files: ['old.js'], context: async () => 'export const answer = 42;' }),
+      files: sourceFiles, context: async () => 'export const answer = 42;' }),
   };
   function run(stop: Stop, action: 'run' | 'resume' = 'run') {
     return migrate(spec, action, stop, new AbortController().signal, adapters);
@@ -108,5 +109,5 @@ export async function fixture(rounds = 3, width = 3) {
   function rewind(stop: Stop) {
     return migrate(spec, { rewind: 'init' }, stop, new AbortController().signal, adapters);
   }
-  return { run, rewind, logs, options, hooks, plan, spec, db: () => open(database(spec), true) };
+  return { run, rewind, logs, options, hooks, plan, spec, sourceFiles, db: () => open(database(spec), true) };
 }

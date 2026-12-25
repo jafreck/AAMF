@@ -42,7 +42,10 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
       }
       const previous = nodes.at(-1);
       nodes.push(step<Services>({
-        id, dependsOn: previous ? [previous.id] : [], run: ctx => run(ctx.signal),
+        id, dependsOn: previous ? [previous.id] : [], run: ctx => {
+          s.onStage?.(id);
+          return run(ctx.signal);
+        },
       }));
     }
     return nodes;

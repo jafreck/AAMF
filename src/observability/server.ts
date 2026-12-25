@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { Server, type ServerResponse } from 'node:http';
-import { validAttemptSelection } from '../policy/observations.ts';
+import { liveKey, validAttemptSelection } from '../policy/observations.ts';
 import { markdown } from '../reporting/index.ts';
 import { CursorError } from '../state/read-model.ts';
 import { detailHeaders } from './model.ts';
@@ -52,9 +52,15 @@ export async function serve(file: string, port: number): Promise<Server> {
   let snapshot: Snapshot | null = null;
   let json = '';
   let availability = observations.availability();
+  let observedLive = false;
   function publish(value: RunInvalidation) {
     const next = revisions.next(value);
     if (next) for (const client of clients) send(client, next);
+  }
+  function setSnapshot(next: Snapshot, hasLive: boolean) {
+    snapshot = next;
+    json = JSON.stringify(next);
+    observedLive = hasLive;
   }
   function refresh() {
     const state = observations.availability();
@@ -62,16 +68,24 @@ export async function serve(file: string, port: number): Promise<Server> {
       availability = state;
       snapshot = null;
       json = '';
+      observedLive = false;
       publish(invalidation(state));
       return;
     }
-    const next = snapshot ? observations.changed(snapshot.marker) : observations.snapshot();
+    const next = snapshot ? observations.observeChanged(snapshot.marker) : observations.observeInitial();
     if (next) {
-      snapshot = next;
-      json = JSON.stringify(next);
+      setSnapshot(next.snapshot, next.observedLive);
+    } else if (snapshot) {
+      const live = observations.refreshLive(snapshot);
+      if (live.changed) setSnapshot(live.snapshot, live.observedLive);
+      else observedLive = live.observedLive;
     }
     availability = state;
-    publish(invalidation(state, snapshot?.marker));
+    const current = snapshot;
+    const livePayload = current && (observedLive || current.liveness === 'running' || current.live !== null)
+      ? liveKey(current)
+      : undefined;
+    publish(invalidation(state, current?.marker, livePayload));
   }
   function send(client: ServerResponse, data: string) {
     if (client.writableEnded || client.destroyed) return;

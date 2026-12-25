@@ -2,6 +2,7 @@ import { expect, expectTypeOf, it, vi } from 'vitest';
 import { AgentContextService } from '../../../src/agents/context.ts';
 import { agentContext } from '../../../src/agents/role-context.ts';
 import { proposal, type Brief, type Plan } from '../../../src/contracts.ts';
+import { retiredSourceObligationId } from '../../../src/knowledge/plan.ts';
 import { schema } from '../../../src/spec.ts';
 
 const spec = schema.parse({
@@ -67,8 +68,74 @@ it('requires a resolvable explicit unit and selects run/workspace jobs without a
     role: 'planner', brief: { proposal: { testPatterns: ['*.test.js'] } }, target, scope: [],
   });
   expect(result.instructions).toContain('*.test.js');
+  expect(result.instructions).toContain('retiredSources');
   expect(result.context).toBe('overview');
   expect(source.context).not.toHaveBeenCalled();
+});
+
+it('surfaces retiredSources in replan and parity shard briefs without polluting task briefs', async () => {
+  const { service, bind } = fixture();
+  const retired = [{ path: 'unsafe.java', reason: 'JVM Unsafe not used in target.' }];
+  const withRetired = { ...plan, retiredSources: retired };
+  bind(withRetired);
+
+  const taskBrief = await service.build('serial', { kind: 'unit', unitId: 'math' }, {
+    role: 'implementer', brief: { design: withRetired, selection: { tasks: [withRetired.units[0].tasks[0]] } },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(taskBrief.instructions)).not.toHaveProperty('retiredSources');
+
+  const replanBrief = await service.build('replan', { kind: 'unit', unitId: 'math' }, {
+    role: 'planner',
+    brief: {
+      design: withRetired,
+      selection: {
+        details: {
+          replan: { triggerUnit: 'math', reason: 'update', revision: 1, unitStates: [], upstreamFiles: [] },
+        },
+      },
+    },
+    target, scope: [],
+  });
+  expect(JSON.parse(replanBrief.instructions)).toMatchObject({ retiredSources: retired });
+
+  const retiredObligation = retiredSourceObligationId('unsafe.java');
+  const shardBrief = await service.build('verdict', { kind: 'workspace' }, {
+    role: 'auditor',
+    brief: {
+      design: withRetired,
+      evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
+      selection: {
+        paths: ['lib/a.ts'],
+        obligations: [retiredObligation],
+        details: { shard: 'workspace', sourceParity: {} },
+      },
+    },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(shardBrief.instructions)).toMatchObject({ retiredSources: retired });
+
+  const siblingShardBrief = await service.build('verdict', { kind: 'workspace' }, {
+    role: 'auditor',
+    brief: {
+      design: withRetired,
+      evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
+      selection: { paths: ['lib/a.ts'], obligations: [], details: { shard: 'workspace:2', sourceParity: {} } },
+    },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(siblingShardBrief.instructions)).not.toHaveProperty('retiredSources');
+
+  const unitShardBrief = await service.build('verdict', { kind: 'unit', unitId: 'math' }, {
+    role: 'auditor',
+    brief: {
+      design: withRetired,
+      evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
+      selection: { paths: ['lib/a.ts'], details: { shard: 'unit:math', sourceParity: {} } },
+    },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(unitShardBrief.instructions)).not.toHaveProperty('retiredSources');
 });
 
 it('narrows repair source context to sources mapped from the failed target paths', async () => {
