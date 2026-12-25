@@ -305,7 +305,16 @@ export function flow(f: FlowFacts): Flow {
 
   const session = f.sessions.at(-1)?.id;
   const spent = new Set(f.limits.filter(l => l.session === session).map(l => l.name));
-  const stopped = new Map([[4, spent.has('oracle')], [5, [...budgets].some(name => spent.has(name))]]);
+  const nodeExhausted = (n: FlowNode) => spent.has(n.id)
+    || (n.kind === 'task' && [...spent].some(name => name.startsWith(`inputs:${n.label}:`)))
+    || (n.stage === 4 && spent.has('oracle'))
+    || (n.stage === 5 && [...budgets].some(name => spent.has(name)));
+  const groupExhausted = (id: string) => {
+    if (id === 'stage:4') return spent.has('oracle');
+    if (id === 'stage:5') return [...budgets].some(name => spent.has(name));
+    if (id.startsWith('unit:') && [...spent].some(name => name.startsWith(`replan:${id.slice(5)}:`))) return true;
+    return (members.get(id) ?? []).some(nodeExhausted);
+  };
 
   const entry = new Map(units.map(u => [`unit:${u.id}`, u.dependsOn.every(published)]));
   entry.set('setup', true);
@@ -315,31 +324,36 @@ export function flow(f: FlowFacts): Flow {
     const n = nodes.get(id)!;
     const before = incoming.get(id);
     const ready = before ? before.every(l => nodes.get(l.from)?.state === 'done') : entry.get(n.group);
-    const halted = ready && stopped.get(n.stage);
+    const halted = ready && nodeExhausted(n);
     n.state = ready && !halted ? 'ready' : 'waiting';
     if (halted) n.outcome = 'budget exhausted';
   }
 
-  const settle = (done: boolean, spent: boolean, states: State[]): State => {
+  const settle = (done: boolean, exhausted: boolean, states: State[]): State => {
     if (done) return 'done';
     const state = rollup(states);
-    return spent && state !== 'running' ? 'failed' : state === 'done' ? 'ready' : state;
+    return exhausted && state !== 'running' ? 'failed' : state === 'done' ? 'ready' : state;
   };
-  const groups: FlowGroup[] = [group('setup', 'setup', 0, 'setup', 'stages 0–2',
-    settle(accepted.has('skeleton'), false, members.get('setup')!.map(n => n.state)),
+  const setupDone = accepted.has('skeleton');
+  const spentSetup = !setupDone && groupExhausted('setup');
+  const groups: FlowGroup[] = [group('setup', 'setup', 0, 'setup', spentSetup ? 'exhausted' : 'stages 0–2',
+    settle(setupDone, spentSetup, members.get('setup')!.map(n => n.state)),
     setup.flatMap((_, stage) => byStage.get(stage) ?? []).sort((a, b) => a.id - b.id))];
   if (plan) {
     for (const unit of units) {
       const own = members.get(`unit:${unit.id}`) ?? [];
-      groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id, plural(unit.tasks.length, 'task'),
-        settle(published(unit.id), false, own.map(n => n.state)),
+      const unitDone = published(unit.id);
+      const spentUnit = !unitDone && groupExhausted(`unit:${unit.id}`);
+      groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id,
+        spentUnit ? `${plural(unit.tasks.length, 'task')} · exhausted` : plural(unit.tasks.length, 'task'),
+        settle(unitDone, spentUnit, own.map(n => n.state)),
         own.flatMap(n => rowsOf.get(n.id)!).sort((a, b) => a.id - b.id)));
     }
-    const spent4 = stopped.get(4)!;
+    const spent4 = groupExhausted('stage:4');
     const states4: State[] = latest.length ? latest.map(n => n.state) : [units.every(u => published(u.id)) ? 'ready' : 'waiting'];
     groups.push(group('stage:4', 'stage', 4, 'oracle', spent4 ? 'exhausted' : '',
       settle(applicable.has('oracle'), spent4, states4), stage4));
-    const spent5 = stopped.get(5)!;
+    const spent5 = groupExhausted('stage:5');
     groups.push(group('stage:5', 'stage', 5, 'parity', spent5 ? 'exhausted' : '',
       settle(applicable.has('final'), spent5, (members.get('stage:5') ?? []).map(n => n.state)), byStage.get(5) ?? []));
     const upstream = new Set(units.flatMap(u => u.dependsOn));

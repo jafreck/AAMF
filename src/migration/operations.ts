@@ -1,5 +1,5 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { inScope, issue, ResponseCorrection, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
+import { inScope, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
@@ -33,6 +33,8 @@ export interface Services extends InvocationServices {
   readonly onStage?: (stage: ExecutionStage) => void;
 }
 
+export type { RetryBudget } from './repair-state.ts';
+
 export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & OptionalStageInput<R> & {
   base: Decision;
   design: Plan;
@@ -47,7 +49,6 @@ export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & Optional
   findings?: readonly RepairFinding[];
   auditScope?: readonly string[];
   onAudit?: (candidate: Revision, signal: AbortSignal, gates: Gate[], job: Attempt) => Promise<void | readonly RepairFinding[]>;
-  convergence?: boolean;
   stop?: () => boolean;
 };
 
@@ -613,16 +614,78 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
   }
 }
 
-export async function decide(s: Services, change: Change, limit: number, signal: AbortSignal): Promise<Decision> {
+export interface ProposalRequest<T> {
+  work: Work;
+  budget: repairs.RetryBudget;
+  base: Revision;
+  label: string;
+  brief: Brief<AgentJobFor<'planner'>> & { job: AgentJobFor<'planner'> };
+  validate: (output: Result) => void;
+  settle: (job: Attempt, output: Result, signal: AbortSignal) => Promise<{ ok: true; value: T } | { ok: false; error: string }>;
+  done: () => T | undefined;
+  errorMessage: (lastError: string | undefined) => string;
+}
+
+export async function propose<T>(s: Services, request: ProposalRequest<T>, signal: AbortSignal): Promise<T> {
+  const { writer } = s;
+  const { db, generation, session } = writer;
+  const { work, budget, base, label } = request;
+  let value = request.done();
+  const exhausted = () => repairs.limitReason(db, work.name, generation, session, budget);
+  const needed = () => value === undefined && !exhausted();
+  if (needed()) await runGraph(label, [loop<Services>({
+    id: 'proposal', while: needed, maxIterations: budget.maxAttempts, do: [step({
+      id: 'planner', run: async ctx => {
+        const job = begin(writer, work);
+        const outcome = await s.git.checkout(base, async cwd => {
+          const checkReadOnly = async () => {
+            const after = await s.git.snapshot(cwd, base, [], `check read-only ${label}`);
+            if (after.tree !== base.tree) throw new Error('Planner modified the target');
+          };
+          try {
+            const response = await launchStageAgent(s, {
+              job, brief: request.brief, role: 'planner', target: base, cwd, signal: ctx.signal, scope: [],
+              validate: request.validate,
+            });
+            await checkReadOnly();
+            return response;
+          } catch (error) {
+            if (!(error instanceof ResponseCorrection)) throw error;
+            await checkReadOnly();
+            return { error: error.message };
+          }
+        });
+        ctx.signal.throwIfAborted();
+        if ('error' in outcome) {
+          fail(writer, job, outcome.error);
+          return;
+        }
+        const settled = await request.settle(job, outcome.output, ctx.signal);
+        if (!settled.ok) {
+          fail(writer, job, settled.error);
+          return;
+        }
+        value = settled.value;
+      },
+    })],
+  })], s, signal);
+  if (value === undefined) {
+    const reason = exhausted() ?? 'attempt limit';
+    write(writer, tx => repairs.exhausted(tx, session, work.name, generation, reason));
+    throw new Error(request.errorMessage(lastFailure(db, work.name, generation)));
+  }
+  return value;
+}
+
+export async function decide(s: Services, change: Change, budget: repairs.RetryBudget, signal: AbortSignal): Promise<Decision> {
   const { db, generation, session } = s.writer;
   const done = () => accepted(db, change.name);
   const exhausted = () => change.stop?.() ? 'policy stop' : repairs.limitReason(db, change.name, generation,
-    session, limit, change.stage === 3 ? s.spec.verification.maxAuditRounds : undefined,
-    change.convergence && (change.policy === 'parity' || change.policy === 'verified') ? change.findings ?? [] : undefined);
+    session, budget, change.findings);
   const needed = () => !done() && !exhausted();
   if (needed()) {
     await runGraph(change.name, [loop<Services>({
-      id: 'attempt', maxIterations: limit, while: needed,
+      id: 'attempt', maxIterations: budget.maxAttempts, while: needed,
       do: [
         step({ id: 'edit', run: ctx => edit(s, change, ctx.signal) }),
         step({ id: 'verify', run: ctx => {

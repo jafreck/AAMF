@@ -291,8 +291,10 @@ it('exposes session errors, limit reasons, retry options and repair diagnostics 
   job.check(undefined, false);
   fail(writer, job.input, 'failed', [{ id: 'gap', message: 'missing', paths: ['file'], obligations: [] }]);
   write(writer, tx => {
-    tx.prepare('INSERT INTO repair_limits(session,name,reason,remaining) VALUES(?,?,?,?)')
-      .run(writer.session, 'diag', 'round limit', '["gap"]');
+    tx.prepare('INSERT INTO limits(session,kind,name,reason,remaining) VALUES(?,?,?,?,?)')
+      .run(writer.session, 'repair', 'diag', 'round limit', '["gap"]');
+    tx.prepare('INSERT INTO limits(session,kind,name,reason,remaining) VALUES(?,?,?,?,?)')
+      .run(writer.session, 'convergence', 'oracle', 'limit of 15 rounds', '1');
     tx.prepare('INSERT INTO retry_options(session,target,model,guidance) VALUES(?,?,?,?)')
       .run(writer.session, 'unit:a', 'model-x', '["focus on errors"]');
     tx.prepare('UPDATE sessions SET error=?, outcome=? WHERE id=?').run('boom', 'failed', writer.session);
@@ -300,7 +302,10 @@ it('exposes session errors, limit reasons, retry options and repair diagnostics 
   const queries = queryRun(db);
   const diag = queries.operational.diagnostics();
   expect(diag.sessionErrors).toMatchObject([{ id: writer.session, outcome: 'failed', error: 'boom' }]);
-  expect(diag.limits).toEqual([{ session: writer.session, kind: 'repair', name: 'diag', reason: 'round limit', remaining: '["gap"]' }]);
+  expect(diag.limits).toEqual([
+    { session: writer.session, kind: 'convergence', name: 'oracle', reason: 'limit of 15 rounds', remaining: '1' },
+    { session: writer.session, kind: 'repair', name: 'diag', reason: 'round limit', remaining: '["gap"]' },
+  ]);
   expect(diag.retryOptions).toEqual([{ session: writer.session, target: 'unit:a', model: 'model-x', guidance: '["focus on errors"]' }]);
   const detail = queries.dashboard.inspector([job.input.attempt])[0];
   expect(detail.gates[0]).toMatchObject({ name: 'test', waiver: null, binding: null });

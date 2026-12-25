@@ -203,14 +203,21 @@ export function assertRepairs(db: DatabaseSync, attempt: number, verification: n
   }
 }
 
+export interface RetryBudget {
+  maxAttempts: number;
+  maxAudits?: number;
+  stallAfter?: number;
+}
+
 export function limitReason(db: DatabaseSync, name: string, generation: number, session: string,
-  limit: number, maxAudits: number | undefined, initial?: readonly Issue[]) {
+  budget: RetryBudget, initial?: readonly Issue[]) {
   const rows = db.prepare(sql.LIMIT_REASON).all(name, generation, session);
-  if (rows.length >= limit) return 'round limit';
-  if (maxAudits && rows.filter(r => r.audited).length >= maxAudits) return 'audit limit';
-  if (!initial) return;
-  let best = initial.filter(f => f.severity !== 'minor' && f.severity !== 'info').length || Infinity;
-  let critical = initial.filter(f => f.severity === 'critical').length, stalled = 0;
+  if (rows.length >= budget.maxAttempts) return 'round limit';
+  if (budget.maxAudits && rows.filter(r => r.audited).length >= budget.maxAudits) return 'audit limit';
+  if (!budget.stallAfter) return;
+  const baseline = initial ?? [];
+  let best = baseline.filter(f => f.severity !== 'minor' && f.severity !== 'info').length || Infinity;
+  let critical = baseline.filter(f => f.severity === 'critical').length, stalled = 0;
   for (const row of rows) {
     const n = Number(row.blockers), severe = Number(row.critical);
     if (!n && best === Infinity) continue;
@@ -218,14 +225,19 @@ export function limitReason(db: DatabaseSync, name: string, generation: number, 
       best = n;
       critical = severe;
       stalled = 0;
-    } else if (++stalled >= 3) return 'no improvement in blockers';
+    } else if (++stalled >= budget.stallAfter) return 'no improvement in blockers';
   }
+}
+
+export function recordLimit(db: Statements, session: string, kind: 'repair' | 'convergence', name: string,
+  reason: string, remaining: string) {
+  db.prepare('INSERT INTO limits(session,kind,name,reason,remaining) VALUES(?,?,?,?,?)')
+    .run(session, kind, name, reason, remaining);
 }
 
 export function exhausted(db: DatabaseSync, session: string, name: string, generation: number, reason: string) {
   const remaining = db.prepare(`SELECT f.id,f.code FROM findings f JOIN repairs r ON f.id=r.finding
     JOIN work w ON r.work=w.id WHERE w.name=? AND w.generation=? AND NOT EXISTS(
       SELECT 1 FROM confirmations c WHERE c.finding=f.id)`).all(name, generation);
-  db.prepare('INSERT INTO repair_limits(session,name,reason,remaining) VALUES(?,?,?,?)')
-    .run(session, name, reason, JSON.stringify(remaining));
+  recordLimit(db, session, 'repair', name, reason, JSON.stringify(remaining));
 }

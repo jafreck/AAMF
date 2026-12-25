@@ -1,5 +1,5 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
-import { ResponseCorrection, SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
+import { SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
 import { applyPlanPatch } from '../knowledge/index.ts';
 import { isSharedPath, language } from '../languages/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
@@ -11,10 +11,8 @@ import { ApiChangeRequested, ReplanRequested, completeReplanAttempt, contributio
   invalidateUnitWork, recordCoalescedApi, requests, reserveApi, retained,
   retainedUnit, retainedVersions } from '../state/unit-work.ts';
 import { existingUnitForkRevision } from '../state/unit-schema.ts';
-import { begin, fail } from '../state/work.ts';
 import { runGraph } from './graph.ts';
-import { launchStageAgent } from './invocation.ts';
-import { decide, type Services } from './operations.ts';
+import { decide, propose, type RetryBudget, type Services } from './operations.ts';
 import { ReplanBudgetExhausted, canLandUnit, diffPlans, installPlanRevision, readyUnits, type ApiChangeItem } from './plan-coordinator.ts';
 import { contributions } from './repair-state.ts';
 
@@ -30,6 +28,14 @@ interface EvolutionContext {
   readonly coalesced?: ReadonlyMap<string, readonly ApiChangeItem[]>;
 }
 
+const taskBudget = (s: Services): RetryBudget => ({
+  maxAttempts: 1 + s.spec.verification.maxTaskRetries,
+  maxAudits: s.spec.verification.maxAuditRounds,
+});
+const unitBudget = (s: Services): RetryBudget => ({
+  maxAttempts: 1 + s.spec.verification.maxUnitRetries,
+  maxAudits: s.spec.verification.maxAuditRounds,
+});
 const weight = (t: Task) => t.estimatedLines ?? 1;
 const unique = (values: string[]) => [...new Set(values)];
 const privateStream = (unit: Unit) => `private:unit:${unit.id}`;
@@ -95,7 +101,7 @@ async function leafBase(s: Services, recipe: Recipe, task: Task, dag: DagPlan, a
       : inputs.map(key => completedTask(s, key)),
     scope: unique(ancestors.flatMap(candidate => candidate.paths)),
     selection: reviewSelection([{ ...recipe.unit, tasks: ancestors }]), effects: retain,
-  }, 1 + s.spec.verification.maxTaskRetries, signal);
+  }, taskBudget(s), signal);
 }
 
 async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: AbortSignal) {
@@ -129,7 +135,7 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
             ...(anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
           selection: taskSelection(task), wiring: unit.wiring,
           effects: retain,
-        }, 1 + s.spec.verification.maxTaskRetries, ctx.signal);
+        }, taskBudget(s), ctx.signal);
       },
     });
   });
@@ -149,7 +155,6 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   if (accepted(db, name)) return;
   const unitWork = { ...brief(recipe), selection: reviewSelection([unit]) };
   const saved = retained(s.writer, unit.id);
-  const limit = 1 + s.spec.verification.maxUnitRetries;
   const current = () => tip(db, unitWork.stream) ?? fork;
   const deltas = saved ? [saved] : await tasks(s, recipe, current(), signal);
   const shared = saved ? [] : await sharedEntries(s, unit, current());
@@ -158,7 +163,7 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
     dependencies: [...unitWork.dependencies, ...(!saved ? unit.tasks.map(t => leaf(t.id)) : [])],
     role: shared.length ? 'implementer' : undefined, authoredPaths: shared.length ? shared : undefined,
     effects: retain,
-  }, limit, signal);
+  }, unitBudget(s), signal);
 }
 
 async function syncWorkspace(
@@ -196,7 +201,7 @@ async function syncWorkspace(
       },
     },
     effects: { disposition: 'publish' },
-  }, 1 + s.spec.verification.maxUnitRetries, signal);
+  }, unitBudget(s), signal);
 }
 
 async function replanUnit(
@@ -228,8 +233,6 @@ async function replanUnit(
     id: u.id, root: u.root, contract: u.contract, dependsOn: u.dependsOn,
     state: u.id === triggerUnit.id ? 'replanning' : done.has(u.id) ? 'done' : 'pending',
   }));
-  const limit = 1 + maxUnitRetries;
-  let lastError = 'Replan failed';
   const validatePatch = (patch: Parameters<typeof applyPlanPatch>[3]) => {
     const candidate = applyPlanPatch(s.spec, s.source, currentPlan, patch);
     const dispositions = diffPlans(currentPlan, candidate);
@@ -242,84 +245,64 @@ async function replanUnit(
     }
     return candidate;
   };
-  for (let attemptIndex = 0; attemptIndex < limit; attemptIndex++) {
-    const job = begin(s.writer, {
+  return propose(s, {
+    label: 'replan',
+    work: {
       stage: 3, name: `replan:${triggerUnit.id}:r${currentRevision}`, stream: `private:replan:${triggerUnit.id}`,
       base, plan: planId, policy: 'defer-audit', scope: [], dependencies: [],
-    });
-    const outcome = await s.git.checkout(base, async cwd => {
-      const brief = {
-        design: currentPlan,
-        unit: triggerUnit,
-        job: 'replan' as const,
-        contextScope: { kind: 'unit' as const, unitId: triggerUnit.id },
-        selection: reviewSelection([triggerUnit], {
-          replan: { triggerUnit: triggerUnit.id, reason, revision: currentRevision, unitStates, upstreamFiles },
-        }),
-      };
+    },
+    base,
+    budget: { maxAttempts: 1 + maxUnitRetries },
+    brief: {
+      design: currentPlan,
+      unit: triggerUnit,
+      job: 'replan',
+      contextScope: { kind: 'unit', unitId: triggerUnit.id },
+      selection: reviewSelection([triggerUnit], {
+        replan: { triggerUnit: triggerUnit.id, reason, revision: currentRevision, unitStates, upstreamFiles },
+      }),
+    },
+    validate: output => {
+      if (output.status !== 'pass' || !output.planPatch) return;
       try {
-        const response = await launchStageAgent(s, {
-          job, brief, role: 'planner', target: base, cwd, signal, scope: [],
-          validate: output => {
-            if (output.status !== 'pass' || !output.planPatch) return;
-            try {
-              validatePatch(output.planPatch);
-            } catch (error) {
-              throw new SemanticCorrection(error instanceof Error ? error.message : String(error), output);
-            }
-          },
-        });
-        const after = await s.git.snapshot(cwd, base, [], 'check read-only replan');
-        if (after.tree !== base.tree) throw new Error('Planner modified the target');
-        return response;
+        validatePatch(output.planPatch);
       } catch (error) {
-        if (!(error instanceof ResponseCorrection)) throw error;
-        const after = await s.git.snapshot(cwd, base, [], 'check read-only replan');
-        if (after.tree !== base.tree) throw new Error('Planner modified the target');
-        return { error: error.message };
+        throw new SemanticCorrection(error instanceof Error ? error.message : String(error), output);
       }
-    });
-    signal.throwIfAborted();
-    if ('error' in outcome) {
-      lastError = outcome.error;
-      fail(s.writer, job, outcome.error);
-      continue;
-    }
-    const { output } = outcome;
-    if (output.status !== 'pass' || !output.planPatch) {
-      lastError = output.summary || 'Replan did not return a planPatch';
-      fail(s.writer, job, lastError);
-      continue;
-    }
-    let merged: Plan;
-    try {
-      merged = validatePatch(output.planPatch);
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-      fail(s.writer, job, lastError);
-      continue;
-    }
-    const installed = installPlanRevision(s.writer, currentPlan, merged, {
-      reason, triggerUnit: triggerUnit.id, maxReplansPerUnit, maxGlobalReplans,
-      validate: candidate => candidate,
-    });
-    completeReplanAttempt(s.writer, job, reason);
-    for (const existing of currentPlan.units) {
-      if (done.has(existing.id)) continue;
-      const disposition = installed.dispositions.get(existing.id);
-      if (disposition !== 'unchanged') invalidateUnitWork(s.writer, existing);
-    }
-    await syncWorkspace(s, planId, currentPlan, merged, installed.revision, done, signal);
-    return output.planPatch;
-  }
-  throw new Error(`Replan failed for ${triggerUnit.id}: ${lastError}`);
+    },
+    done: () => undefined,
+    settle: async (job, output, abort) => {
+      if (output.status !== 'pass' || !output.planPatch) {
+        return { ok: false, error: output.summary || 'Replan did not return a planPatch' };
+      }
+      let merged: Plan;
+      try {
+        merged = validatePatch(output.planPatch);
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      const installed = installPlanRevision(s.writer, currentPlan, merged, {
+        reason, triggerUnit: triggerUnit.id, maxReplansPerUnit, maxGlobalReplans,
+        validate: candidate => candidate,
+      });
+      completeReplanAttempt(s.writer, job, reason);
+      for (const existing of currentPlan.units) {
+        if (done.has(existing.id)) continue;
+        const disposition = installed.dispositions.get(existing.id);
+        if (disposition !== 'unchanged') invalidateUnitWork(s.writer, existing);
+      }
+      await syncWorkspace(s, planId, currentPlan, merged, installed.revision, done, abort);
+      return { ok: true, value: output.planPatch };
+    },
+    errorMessage: lastError => `Replan failed for ${triggerUnit.id}: ${lastError ?? 'Replan failed'}`,
+  }, signal);
 }
 
 async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: AbortSignal, evolution: EvolutionContext) {
   const { unit, plan } = recipe;
   const { db } = s.writer;
   const unitWork = brief(recipe);
-  const { maxApiEvolutionsPerUnit, maxUnitRetries } = s.spec.verification;
+  const { maxApiEvolutionsPerUnit } = s.spec.verification;
   let base = fork;
   const proposals = requests(s.writer, unit.id);
   const nested = proposals.find(request => request.origin?.startsWith('api:'));
@@ -355,7 +338,7 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
       base: privateTip ?? head, role: 'implementer', scope: [upstream.root],
       deltas: privateTip && base.id !== head.id ? [{ from: base, to: head }] : [],
       effects: retain,
-    }, 1 + maxUnitRetries, signal);
+    }, unitBudget(s), signal);
     if (batch && batch.length > 1) {
       for (const item of batch) {
         if (item.requestId !== request.id) recordCoalescedApi(s.writer, item.requestId, request.id);
@@ -404,7 +387,7 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
       const changedUnits = certify.filter(u => u === unit || changed.some(path => contains(u, path))).map(u => u.id);
       return { ...effects, changedUnits };
     },
-  }, 1 + s.spec.verification.maxUnitRetries, signal);
+  }, unitBudget(s), signal);
 }
 
 function findError<T extends Error>(error: unknown, kind: abstract new (...args: never[]) => T): T | undefined {

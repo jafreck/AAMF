@@ -14,9 +14,9 @@ import { accepted, frozen, required, type Decision } from '../state/identity.ts'
 import { packageEnd } from '../state/repair.ts';
 import { hash } from '../state/schema.ts';
 import { verifyEnd, verifyStart } from '../state/verification.ts';
-import { begin, fail, recordCandidate, rejectEdit, type Attempt } from '../state/work.ts';
+import { begin, fail, failures as sessionFailures, recordCandidate, rejectEdit, type Attempt } from '../state/work.ts';
 import { blobId, type Entry } from '../workspace/index.ts';
-import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs, failuresInSession, outcomes, pending,
+import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs, outcomes, pending,
   provisionalUnits, published, recordGrants, recordResolution, recordReview, recordSettlements, recoverResolution, resolved,
   reuseMatchingShardReview, review, round, rounds,
   type Batch } from '../state/rounds.ts';
@@ -24,7 +24,7 @@ import { settle, type Debt, type Verdict } from '../verification/index.ts';
 import { baselineScenarios } from '../verification/oracle.ts';
 import { launchStageAgent } from './invocation.ts';
 import { runGraph } from './graph.ts';
-import { decide, packages, seedFindings, type Services } from './operations.ts';
+import { decide, packages, seedFindings, type RetryBudget, type Services } from './operations.ts';
 import { protectedPaths as storedProtectedPaths, protectedTests } from './repair-state.ts';
 
 function failures(gates: readonly Gate[]) {
@@ -176,10 +176,10 @@ async function repairWorkspace(s: Services, batch: Batch, signal: AbortSignal) {
 
 async function workspace(s: Services, signal: AbortSignal) {
   const { db } = s.writer;
-  const limit = s.spec.verification.maxConvergenceRounds;
-  const needed = () => !accepted(db, 'oracle') && rounds(s.writer, 'oracle') < limit;
+  const budget: RetryBudget = { maxAttempts: s.spec.verification.maxConvergenceRounds };
+  const needed = () => !accepted(db, 'oracle') && rounds(s.writer, 'oracle') < budget.maxAttempts;
   await runGraph('functional-convergence', [loop<Services>({
-    id: 'round', while: needed, maxIterations: limit, do: [step({
+    id: 'round', while: needed, maxIterations: budget.maxAttempts, do: [step({
       id: 'workspace', run: async ctx => {
         const batch = pending(s.writer);
         if (batch) await repairWorkspace(s, batch, ctx.signal);
@@ -189,7 +189,7 @@ async function workspace(s: Services, signal: AbortSignal) {
       },
     })],
   })], s, signal);
-  if (!accepted(db, 'oracle')) exhausted(s.writer, 'oracle', `limit of ${limit} rounds`);
+  if (!accepted(db, 'oracle')) exhausted(s.writer, 'oracle', `limit of ${budget.maxAttempts} rounds`);
 }
 
 interface Shard {
@@ -485,7 +485,7 @@ async function parity(s: Services, signal: AbortSignal) {
   const oracle = accepted(db, 'oracle');
   if (!oracle) throw new Error('Parity requires a passing oracle boundary');
   const parityWork = {
-    design: plan, stage: 5, stream: 'head', plan: id, scope: ['.'], convergence: true, contextScope: { kind: 'workspace' as const },
+    design: plan, stage: 5, stream: 'head', plan: id, scope: ['.'], contextScope: { kind: 'workspace' as const },
     dependencies: plan.units.map(u => `unit:${u.id}`),
   };
   const limit = s.spec.verification.maxConvergenceRounds;
@@ -500,15 +500,15 @@ async function parity(s: Services, signal: AbortSignal) {
     await decide(s, {
       ...parityWork, name, base, policy: 'parity', findings, effects: { disposition: 'publish' },
       onAudit: (subject, signal) => auditShards(s, { base, subject, kind: 'verdict', pass, signal }),
-    }, remaining, signal);
-    remaining -= failuresInSession(s.writer, name);
+    }, { maxAttempts: remaining, stallAfter: 3 }, signal);
+    remaining -= sessionFailures(db, name, s.writer.generation, s.writer.session);
   }
   const base = required(db);
   await decide(s, {
     ...parityWork, name: 'verified', base, policy: 'verified', effects: { disposition: 'publish', boundary: 'verified' },
     onAudit: (subject, signal, gates, job) => auditShards(s, { base, subject, kind: 'verdict', pass: 0, signal,
       certification: { boundary: 'verified', gates, job } }),
-  }, remaining, signal);
+  }, { maxAttempts: remaining, stallAfter: 3 }, signal);
 }
 
 export async function converge(s: Services, signal: AbortSignal, verifyParity: boolean) {
@@ -523,7 +523,7 @@ export async function finalize(s: Services, signal: AbortSignal) {
   const { plan, id } = frozen(db);
   const base = required(db);
   if (base.name !== 'verified') throw new Error('Finalization requires verified integration');
-  const limit = 1 + s.spec.verification.maxFinalRetries;
+  const budget: RetryBudget = { maxAttempts: 1 + s.spec.verification.maxFinalRetries };
   const stream = 'private:final';
   const finalWork = { design: plan, stage: 5, plan: id, scope: ['.'], contextScope: { kind: 'workspace' as const } };
   const { tests, documentation } = plan.finalization;
@@ -534,7 +534,7 @@ export async function finalize(s: Services, signal: AbortSignal) {
     finalization: { files: await s.git.entries(base), scenarios },
     selection: { paths: tests, obligations: [] }, auditScope: tests,
     base, authoredPaths: tests, effects: { disposition: 'retain' },
-  }, limit, signal);
+  }, budget, signal);
   const testEntries = await s.git.entries(e2e);
   const protectedPaths = storedProtectedPaths(s.writer.db, e2e.work).filter(file => testEntries.has(file));
   const docs = await decide(s, {
@@ -542,12 +542,12 @@ export async function finalize(s: Services, signal: AbortSignal) {
     finalization: { files: testEntries, checks: workspaceChecks(s.writer, e2e) },
     selection: { paths: documentation, obligations: [] }, auditScope: documentation,
     base: e2e, authoredPaths: documentation, protectedPaths, effects: { disposition: 'retain' },
-  }, limit, signal);
+  }, budget, signal);
   const finalEntries = await s.git.entries(docs);
   const missing = [...tests, ...documentation].filter(file => !finalEntries.has(file));
   if (missing.length) throw new Error(`Finalization is missing planned files: ${missing.sort().join(', ')}`);
   await decide(s, {
-    ...finalWork, name: 'final', stream: 'head', base, dependencies: [stream], policy: 'final', convergence: true,
+    ...finalWork, name: 'final', stream: 'head', base, dependencies: [stream], policy: 'final',
     protectedPaths, deltas: [{ from: base, to: docs }], effects: { disposition: 'publish', boundary: 'final' },
     onAudit: async (candidate, signal, gates, job) => {
       const entries = await s.git.entries(candidate);
@@ -556,5 +556,5 @@ export async function finalize(s: Services, signal: AbortSignal) {
       }
       return auditShards(s, { base, subject: candidate, kind: 'verdict', pass: 0, signal, certification: { boundary: 'final', gates, job } });
     },
-  }, s.spec.verification.maxConvergenceRounds, signal);
+  }, { maxAttempts: s.spec.verification.maxConvergenceRounds, stallAfter: 3 }, signal);
 }

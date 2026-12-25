@@ -33,7 +33,3 @@ CREATE TABLE shard_settlements(
   status TEXT NOT NULL CHECK(status IN ('open','waived','satisfied')), waiver TEXT,
   PRIMARY KEY(attempt,obligation,shard), FOREIGN KEY(round,shard) REFERENCES shard_uses
 ) STRICT;
-CREATE TABLE convergence_limits(
-  session TEXT REFERENCES sessions, boundary TEXT, reason TEXT NOT NULL, subject INTEGER NOT NULL REFERENCES acceptances,
-  PRIMARY KEY(session,boundary)
-) STRICT;

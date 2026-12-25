@@ -58,8 +58,7 @@ export function retryGuidance(db: Statements, session: string): readonly string[
 }
 
 export function reachedLimit(writer: Writer) {
-  return !!writer.db.prepare(`SELECT 1 FROM repair_limits WHERE session=?
-    UNION ALL SELECT 1 FROM convergence_limits WHERE session=? LIMIT 1`).get(writer.session, writer.session);
+  return !!writer.db.prepare('SELECT 1 FROM limits WHERE session=? LIMIT 1').get(writer.session);
 }
 
 export function pendingAdoption(db: Statements) {

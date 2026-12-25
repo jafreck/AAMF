@@ -16,7 +16,7 @@ it('blocks both workspace and cold publication on an actual public contract regr
         await writeFile(join(cwd, 'api.js'), 'export const renamed = 42;');
         await writeFile(join(cwd, 'api.test.js'), "import { test } from 'node:test'; test('ok', () => {});");
       },
-    }, 1, signal)).rejects.toThrow(`${scope}-boundary:api`);
+    }, { maxAttempts: 1 }, signal)).rejects.toThrow(`${scope}-boundary:api`);
     expect(db.prepare('SELECT passed,diagnostics FROM gates WHERE name=?').get(`${scope}-boundary:api`))
       .toEqual({ passed: 0, diagnostics: expect.stringContaining('answer') });
   }

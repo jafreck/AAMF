@@ -34,7 +34,8 @@ CREATE TABLE repair_causes(attempt INTEGER REFERENCES repair_retentions, finding
   FOREIGN KEY(attempt,assignment) REFERENCES repair_inputs, CHECK(preimage IS NOT postimage)) STRICT;
 CREATE TABLE audit_files(verification INTEGER REFERENCES verifications, path TEXT, entry TEXT,
   PRIMARY KEY(verification,path)) STRICT;
-CREATE TABLE repair_limits(id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions, name TEXT NOT NULL,
+CREATE TABLE limits(id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions,
+  kind TEXT NOT NULL CHECK(kind IN ('repair','convergence')), name TEXT NOT NULL,
   reason TEXT NOT NULL, remaining TEXT NOT NULL) STRICT;
 CREATE VIEW pending_confirmations AS SELECT DISTINCT a.work,c.attempt,c.finding,t.oid
   FROM repair_causes c JOIN attempts a ON a.id=c.attempt JOIN candidates t ON t.attempt=a.id
