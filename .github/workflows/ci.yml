@@ -58,7 +58,7 @@ jobs:
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.9'], ['@jafreck/lore', '0.8.4']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.10'], ['@jafreck/lore', '0.8.4']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
@@ -134,7 +134,7 @@ jobs:
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.9'], ['@jafreck/lore', '0.8.4']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.10'], ['@jafreck/lore', '0.8.4']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();
@@ -241,7 +241,7 @@ jobs:
           import { DatabaseSync } from 'node:sqlite';
           import { readFileSync } from 'node:fs';
           import '@jafreck/lore';
-          for (const [name, version] of [['@cadre-dev/framework', '0.19.9'], ['@jafreck/lore', '0.8.4']]) {
+          for (const [name, version] of [['@cadre-dev/framework', '0.19.10'], ['@jafreck/lore', '0.8.4']]) {
             assert.equal(JSON.parse(readFileSync(`node_modules/${name}/package.json`, 'utf8')).version, version);
           }
           new DatabaseSync(':memory:').close();

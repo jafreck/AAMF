@@ -65,7 +65,7 @@
     "visualize:demo": "node scripts/visualize-demo.ts"
   },
   "dependencies": {
-    "@cadre-dev/framework": "0.19.9",
+    "@cadre-dev/framework": "0.19.10",
     "@jafreck/lore": "0.8.4",
     "commander": "^15.1.0",
     "oxlint": "^1.98.0",
