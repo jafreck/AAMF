@@ -459,6 +459,8 @@ export class Inspector {
             [call.model ?? 'model unknown', `${count(call.input)} in / ${count(call.output)} out${cached}`, money(call.cost), call.ended !== null && call.started !== null ? duration(call.ended - call.started) : null].filter(Boolean).join(' · ')),
             call.hasError ? chip('error', 'bad') : null));
           if (d?.error) card.append(pre(d.error, 'Error'));
+          if (d?.metadata) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Metadata'), pre(json(d.metadata))));
+          if (d?.usage) card.append(h('details', { class: 'raw' }, h('summary', {}, 'Usage'), pre(json(d.usage))));
         }
         if (full) {
           const result = full.result as { summary?: string } | null;
@@ -490,7 +492,19 @@ export class Inspector {
         const full = detail?.gates.find(x => x.verification === g.verification && x.name === g.name);
         box.append(h('div', { class: 'gate' }, h('div', { class: 'ag-head' }, chip(g.passed ? 'pass' : 'fail', g.passed ? 'ok' : 'bad'), h('strong', {}, g.name),
           h('span', { class: 'muted' }, [g.durationMs === null ? null : duration(g.durationMs), full?.exitCode === null || full?.exitCode === undefined ? null : `exit ${full.exitCode}`].filter(Boolean).join(' · '))),
-          full?.diagnostics ? pre(full.diagnostics, 'Output (last 8 KB)') : null));
+          full?.diagnostics ? pre(full.diagnostics, 'Output (last 32 KB)') : null));
+      }
+      if (detail?.truncated) box.append(this.note('Attempt detail was truncated to stay within inspection limits.'));
+      if (detail?.findings.length) {
+        const list = h('div', { class: 'gate' }, h('div', { class: 'ag-head' }, h('strong', {}, `Findings (${detail.findings.length})`)));
+        for (const f of detail.findings) {
+          list.append(h('div', { class: 'call' },
+            f.severity ? chip(f.severity, f.severity === 'critical' || f.severity === 'major' ? 'bad' : 'neutral') : null,
+            h('strong', {}, f.code),
+            f.category ? h('span', { class: 'muted' }, f.category) : null,
+            h('p', { class: 'summary' }, f.message)));
+        }
+        box.append(list);
       }
       out.append(box);
     });
