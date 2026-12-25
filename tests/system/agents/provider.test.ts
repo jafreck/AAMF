@@ -214,7 +214,8 @@ it('retains provider usage on invalid output without billing cancelled or budget
   expect(accounting.finish).not.toHaveBeenCalled();
   await expect(dispatch(work, env, accounting)).rejects.toThrow();
   expect(accounting.finish.mock.calls).toEqual([
-    [accounting.start.mock.results[1].value, expect.objectContaining({ input: 11, output: 1 }), expect.any(String)],
+    [accounting.start.mock.results[1].value, expect.objectContaining({ input: 11, output: 1 }), expect.any(String),
+      { rawResponseBytes: expect.any(Number) }],
   ]);
   const receipt = accounting.finish.mock.calls[0][1];
   expect(receipt.cacheRead).toBeUndefined();
@@ -232,7 +233,7 @@ it('reserves a schema retry separately and never launches when the remaining bud
   expect(accounting.start).toHaveBeenCalledTimes(2);
   expect(accounting.start.mock.calls[1][3]).toMatchObject({ retry: 'schema', parent: 'writer' });
   expect(accounting.finish.mock.calls).toEqual([['writer', expect.objectContaining({ input: 12, output: 1 }),
-    expect.stringContaining('schema')]]);
+    expect.stringContaining('schema'), { rawResponseBytes: 2 }]]);
 });
 
 it('recovers malformed writer output read-only against the edited subject and freezes prices per launch', async () => {

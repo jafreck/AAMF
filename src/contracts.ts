@@ -142,7 +142,7 @@ export interface DispatchMetadata {
   locators?: readonly string[];
 }
 export interface InvocationDiagnostics {
-  rawResponse?: string;
+  rawResponseBytes?: number;
   exitCode?: number | null;
   failureKind?: 'rate-limit' | 'transport';
   retryAfterMs?: number;

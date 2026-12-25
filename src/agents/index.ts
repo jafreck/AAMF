@@ -155,7 +155,7 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
           const reasoningTokens = result.tokenUsage && typeof result.tokenUsage === 'object'
             ? result.tokenUsage.reasoning : undefined;
           diagnostics = {
-            ...(result.exitCode !== null && result.exitCode !== 0 ? { exitCode: result.exitCode } : {}),
+            ...(result.exitCode !== null && result.exitCode !== 0 && !result.cancelled ? { exitCode: result.exitCode } : {}),
             ...(result.failureKind !== undefined ? { failureKind: result.failureKind } : {}),
             ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
             ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
@@ -172,8 +172,7 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
           return await interpret(content, after.digest, recovery?.edits ?? changed);
         } catch (error) {
           if (error instanceof ResponseCorrection) {
-            const rawResponse = content.length > 64 * 1024 ? content.slice(0, 64 * 1024) : content;
-            diagnostics = { ...diagnostics, rawResponse };
+            diagnostics = { ...diagnostics, rawResponseBytes: Buffer.byteLength(content, 'utf8') };
           }
           throw error;
         }

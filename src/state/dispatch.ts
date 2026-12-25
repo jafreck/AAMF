@@ -52,9 +52,9 @@ export function assign(writer: Writer, attempt: Attempt, input: Assignment, budg
             usage.cacheRead ?? null, usage.cacheWrite ?? null, usage.cost ?? null, error ?? null, JSON.stringify(meter.parse(usage)), key, id);
         if (!change.changes) throw new Error('Invalid invocation receipt');
         if (diagnostics && Object.values(diagnostics).some(value => value !== undefined)) {
-          db.prepare(`INSERT INTO invocation_diagnostics(invocation,rawResponse,exitCode,failureKind,retryAfterMs,
+          db.prepare(`INSERT INTO invocation_diagnostics(invocation,rawResponseBytes,exitCode,failureKind,retryAfterMs,
             reasoningTokens,premiumRequests,logRef) VALUES(?,?,?,?,?,?,?,?)`)
-            .run(key, diagnostics.rawResponse ?? null, diagnostics.exitCode ?? null, diagnostics.failureKind ?? null,
+            .run(key, diagnostics.rawResponseBytes ?? null, diagnostics.exitCode ?? null, diagnostics.failureKind ?? null,
               diagnostics.retryAfterMs ?? null, diagnostics.reasoningTokens ?? null, diagnostics.premiumRequests ?? null,
               diagnostics.logRef ?? null);
         }
