@@ -158,7 +158,7 @@
     "auditMode": "every-task",
     "maxAuditRounds": 3,
     "maxFinalRetries": 5,
-    "offlineVerify": true,
+    "offlineVerify": false,
     "commandTimeoutMs": 1800000
   },
   "oracle": {
