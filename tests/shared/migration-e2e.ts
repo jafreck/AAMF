@@ -77,7 +77,7 @@ switch (assignment.role) {
       answer.confirmed = assignment.findings.map(f => f.id);
       answer.citations.push(...answer.confirmed.map(id => ({id,path:'src/index.js',line:1,reason:'Checked causal edit'})));
     }
-    if (!inject && assignment.job === 'audit' && assignment.scope.length === 2) {
+    if (!inject && assignment.job === 'audit' && assignment.scope.includes('src/index.js') && assignment.scope.includes('double.test.js')) {
       if (correction) {
         if (!correction.error.includes('checked files')) throw Error('missing feedback');
       } else answer.checkedFiles = ['src/index.js'];

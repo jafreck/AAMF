@@ -46,7 +46,9 @@ it('resumes retained serial and wide edits and private finalization without a cu
   worker({ retry: 'task:second' }, 'unit:app');
   read(db => {
     const replayed = accepted(db, 'task:first')!;
-    expect(db.prepare('SELECT role FROM assignments WHERE attempt=?').all(replayed.attempt)).toEqual([{ role: 'auditor' }]);
+    const integrated = accepted(db, 'integrate:app')!;
+    expect(db.prepare('SELECT role FROM assignments WHERE attempt=?').all(replayed.attempt)).toEqual([]);
+    expect(db.prepare('SELECT role FROM assignments WHERE attempt=?').all(integrated.attempt)).toEqual([{ role: 'auditor' }]);
     expect(db.prepare('SELECT count(*) n FROM composition_inputs WHERE work=?').get(replayed.work)?.n).toBe(1);
     expect(db.prepare("SELECT count(*) n FROM decisions WHERE name='task:second'").get()?.n).toBe(3);
   });

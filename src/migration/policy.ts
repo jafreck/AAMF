@@ -15,8 +15,8 @@ export function requirements(policy: Policy, repairing: boolean): {
     case 'sync': return { scope: 'scaffold', audit: false, settle: false };
     case 'scaffold':
     case 'workspace': return { scope: policy, audit: false, settle: false };
-    case 'defer-audit': return { scope: 'task', audit: repairing, settle: false };
-    case 'task':
+    case 'defer-audit':
+    case 'task': return { scope: 'task', audit: repairing, settle: false };
     case 'unit': return { scope: policy, audit: true, settle: false };
     case 'oracle': return { scope: 'cold', audit: false, settle: false };
     case 'parity': return { scope: 'workspace', audit: true, settle: false };

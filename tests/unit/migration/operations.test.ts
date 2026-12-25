@@ -9,6 +9,7 @@ import { materialize } from '../../../src/agents/roles.ts';
 import { result, type Assignment, type Attribution, type CheckedDispatch, type Dispatch, type Gate, type Verify } from '../../../src/contracts.ts';
 import { launchStageAgent } from '../../../src/migration/invocation.ts';
 import { decide, packages } from '../../../src/migration/operations.ts';
+import { requirements } from '../../../src/migration/policy.ts';
 import { plan as planStage } from '../../../src/migration/planning.ts';
 import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
 import { required } from '../../../src/state/identity.ts';
@@ -628,7 +629,7 @@ it.each([
 });
 
 it('resets Stage 3 maxAuditRounds per session while enforcing it within each session', async () => {
-  const { s, change, db, signal } = await planned();
+  const { s, change, db, plan, signal } = await planned();
   s.spec.verification.maxAuditRounds = 1;
   let audits = 0;
   const verify: Verify = async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
@@ -643,19 +644,27 @@ it('resets Stage 3 maxAuditRounds per session while enforcing it within each ses
     await writeFile(join(env.cwd, 'a'), `v${audits}`);
     return result.parse({ status: 'pass', summary: 'done', outputFiles: ['a'] });
   };
-  const task = {
-    ...change, stage: 3, name: 'task:audited', stream: 'private:unit:a', policy: 'task' as const,
-    role: 'implementer' as const, job: 'task' as const, scope: ['a'], authoredPaths: ['a'],
-    findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' as const },
+  const unitWork = {
+    ...change, stage: 3, name: 'integrate:api', stream: 'private:unit:api', policy: 'unit' as const,
+    role: 'implementer' as const, job: 'integrate' as const, scope: ['a'], authoredPaths: ['a'],
+    unit: plan.units[0], findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' as const },
   };
   const budget = { maxAttempts: 5, maxAudits: s.spec.verification.maxAuditRounds };
-  await expect(decide({ ...s, verify, dispatch: checked(custom) }, task, budget, signal))
+  await expect(decide({ ...s, verify, dispatch: checked(custom) }, unitWork, budget, signal))
     .rejects.toThrow(/exhausted \(audit limit\)/);
   expect(audits).toBe(1);
-  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, task, budget, signal))
+  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, unitWork, budget, signal))
     .resolves.toBeDefined();
   expect(audits).toBe(2);
-  expect(db.prepare(`SELECT kind, reason FROM limits WHERE name='task:audited'`).all()).toEqual([{ kind: 'repair', reason: 'audit limit' }]);
+  expect(db.prepare(`SELECT kind, reason FROM limits WHERE name='integrate:api'`).all()).toEqual([{ kind: 'repair', reason: 'audit limit' }]);
+});
+
+it('defers non-repairing task audits until unit verification runs runtime gates', () => {
+  expect(requirements('task', false)).toEqual({ scope: 'task', audit: false, settle: false });
+  expect(requirements('task', true)).toEqual({ scope: 'task', audit: true, settle: false });
+  expect(requirements('defer-audit', false)).toEqual({ scope: 'task', audit: false, settle: false });
+  expect(requirements('defer-audit', true)).toEqual({ scope: 'task', audit: true, settle: false });
+  expect(requirements('unit', false)).toEqual({ scope: 'unit', audit: true, settle: false });
 });
 
 it('records a limit row when plan exhausts its session budget and resets on resume', async () => {
