@@ -10,6 +10,12 @@ export function cacheEnvironment(pack: LanguagePack, scratch: string): Record<st
   );
 }
 
+export function sharedCacheEnvironment(pack: LanguagePack, root: string): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(pack.environment.sharedCacheEnv).map(([name, dir]) => [name, join(root, path.parse(dir))]),
+  );
+}
+
 export async function seedCache(pack: LanguagePack, cwd: string, scratch: string): Promise<void> {
   async function copy(file: string) {
     const source = join(cwd, file);

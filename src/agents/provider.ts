@@ -6,7 +6,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { AgentLauncher, createCopilotProgressTracker, SandboxService, type AgentInvocationOptions,
   type AgentResult, type LoggerLike, type RateLimitGate } from '@cadre-dev/framework/runtime';
 import type { DispatchEnvironment } from '../contracts.ts';
-import { cacheEnvironment, language } from '../languages/index.ts';
+import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
 import { makeWritableRecursive } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import { sha256 } from './prompt-assembler.ts';
@@ -92,6 +92,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
     : runtime === 'antigravity' ? 'antigravity' : 'deepseek';
   const pack = language(spec, spec.target.language);
   const hasCacheEnv = Object.keys(pack.environment.cacheEnv).length > 0;
+  const hasSharedCacheEnv = Object.keys(pack.environment.sharedCacheEnv).length > 0;
   const provider = deepseek.provider ?? (deepseek.auth === 'account' ? 'deepseek-account' : undefined);
   const dshHome = runtime === 'deepseek'
     ? deepseek.home ?? (deepseek.auth === 'account' ? join(homedir(), '.dsh') : undefined)
@@ -141,6 +142,13 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
       await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
       roots.push(cacheRoot);
     }
+    const sharedCacheRoot = grants.shell && !spec.verification.offlineVerify && hasSharedCacheEnv
+      ? join(pipeline.stateDir, 'sandbox', 'shared-cache') : undefined;
+    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
+    if (sharedCacheRoot && sharedCache) {
+      await Promise.all(Object.values(sharedCache).map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
+      roots.push(sharedCacheRoot);
+    }
     try {
       const mcpServers = retrieval ? { lore: { command: retrieval.command, args: [...retrieval.args] } } : undefined;
       const sandbox = new SandboxService({
@@ -186,6 +194,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
           AAMF_SOURCE_PATH: sourceRoot, AAMF_INPUT_PATH: inputRoot,
           ...(dshHome ? { DSH_HOME: dshHome } : {}),
           ...(cacheRoot ? cacheEnvironment(pack, cacheRoot) : {}),
+          ...sharedCache,
           ...(grants.shell && spec.verification.offlineVerify ? pack.environment.offlineEnv : {}),
         },
       });

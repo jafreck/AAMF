@@ -65,6 +65,7 @@ export interface TestReporter {
 
 export interface EnvironmentAdapter {
   readonly cacheEnv: Readonly<Record<string, string>>;
+  readonly sharedCacheEnv: Readonly<Record<string, string>>;
   readonly cacheSeed: readonly string[];
   readonly offlineEnv: Readonly<Record<string, string>>;
   readonly localBinDirs: readonly string[];

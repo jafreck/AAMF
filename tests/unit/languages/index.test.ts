@@ -135,12 +135,55 @@ it('validates Cargo workspace manifests and resolves selectors from package mani
     name: manifest.name, version: '0.1.0', source: null, manifest_path: join(cwd, file),
   }));
   const job = { root: cwd, cwd, paths, async run(command: string) {
-    expect(command).toContain('metadata --locked --offline');
-    return { stdout: JSON.stringify({ packages: metadata }), exitCode: 0 };
+    if (command.includes('metadata --locked --offline')) return { stdout: JSON.stringify({ packages: metadata }), exitCode: 0 };
+    expect(command).toContain('tree --workspace --all-features --locked --offline');
+    return { stdout: metadata.map(pkg => `${pkg.name} v${pkg.version} (${cwd})\n`).join(''), exitCode: 0 };
   } };
   expect((await policy(spec, pack, job, 'crates/util')).packageName).toBe('util');
   metadata.pop();
   await expect(policy(spec, pack, job)).rejects.toThrow(/Unresolved Cargo package/);
+});
+
+it('checks Cargo prohibitedDependencies against active cargo tree packages, ignoring inactive lockfile entries', async () => {
+  const spec = config();
+  spec.policy.prohibitedDependencies = ['cc', 'ring'];
+  const pack = language(spec, 'rust');
+  const cwd = await lease();
+  await writeFile(join(cwd, 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\nrustls = "0.23.0"\n');
+  await writeFile(
+    join(cwd, 'Cargo.lock'),
+    [
+      'version = 4',
+      '[[package]]',
+      'name = "app"',
+      'version = "0.1.0"',
+      '[[package]]',
+      'name = "rustls"',
+      'version = "0.23.0"',
+      'source = "registry+https://github.com/rust-lang/crates.io-index"',
+      '[[package]]',
+      'name = "cc"',
+      'version = "1.15.0"',
+      'source = "registry+https://github.com/rust-lang/crates.io-index"',
+    ].join('\n'),
+  );
+  const paths = ['Cargo.toml', 'Cargo.lock'];
+  const metadata = {
+    packages: [
+      { name: 'app', version: '0.1.0', source: null, manifest_path: join(cwd, 'Cargo.toml') },
+      { name: 'rustls', version: '0.23.0', source: 'registry+https://github.com/rust-lang/crates.io-index', manifest_path: '/cache/rustls/Cargo.toml' },
+      { name: 'cc', version: '1.15.0', source: 'registry+https://github.com/rust-lang/crates.io-index', manifest_path: '/cache/cc/Cargo.toml' },
+    ],
+  };
+  let treeOutput = `app v0.1.0 (${cwd})\nrustls v0.23.0\n`;
+  const job = { root: cwd, cwd, paths, async run(command: string) {
+    if (command.includes('metadata --locked --offline')) return { stdout: JSON.stringify(metadata), exitCode: 0 };
+    if (command.includes('tree --workspace --all-features --locked --offline')) return { stdout: treeOutput, exitCode: 0 };
+    throw new Error(`unexpected command: ${command}`);
+  } };
+  expect((await policy(spec, pack, job, '.')).packageName).toBe('app');
+  treeOutput = `app v0.1.0 (${cwd})\nrustls v0.23.0\ncc v1.15.0 (proc-macro)\n`;
+  await expect(policy(spec, pack, job, '.')).rejects.toThrow(/Disallowed dependency: cc/);
 });
 
 it('requires npm lock edges at a resolvable location and checks the original manifest specifier', async () => {
