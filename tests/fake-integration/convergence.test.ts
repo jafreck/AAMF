@@ -201,7 +201,7 @@ it('recovers a pinned resolver edit interrupted before its round link without re
   expect((await f.run('oracle', 'resume')).name).toBe('oracle');
   using db = f.db();
   expect(f.logs.filter(line => line === 'workspace:a')).toHaveLength(1);
-  expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance IS NOT NULL').get()?.n).toBe(2);
+  expect(readFacts(db).packages.filter(row => row.acceptance !== null)).toHaveLength(2);
 });
 
 it('retains admitted red-baseline progress without granting oracle after a later regression', async () => {
@@ -545,7 +545,7 @@ it('preserves retired-source obligation through repair when an auditor rejects a
   };
   await f.run('verified');
   using db = f.db();
-  const row = db.prepare("SELECT obligations FROM findings WHERE code LIKE 'parity-%'").get();
+  const row = readFacts(db).findings.find(item => item.code.startsWith('parity-'));
   expect(JSON.parse(String(row?.obligations))).toEqual([retiredId]);
 });
 

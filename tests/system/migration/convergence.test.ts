@@ -2,6 +2,7 @@ import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { accepted, required } from '../../../src/state/identity.ts';
+import { readFacts } from '../../../src/state/read-facts.ts';
 import { recovery } from '../helpers/recovery.ts';
 
 const directory = mkdtempSync(resolve('.recovery-'));
@@ -24,23 +25,27 @@ it.each(['edit', 'orphan-pin', 'pinned', 'before-commit', 'after-commit'])('surv
   const committed = point === 'after-commit';
   read(db => {
     expect(Boolean(accepted(db, 'oracle'))).toBe(committed);
-    const progress = db.prepare(`SELECT id FROM current WHERE policy='progress'`).all();
+    const facts = readFacts(db);
+    const workPolicy = new Map(facts.work.map(row => [row.id, row.policy]));
+    const progress = facts.decisions.filter(row => row.applicable === 1 && workPolicy.get(row.work) === 'progress');
     expect(progress).toHaveLength(['before-commit', 'after-commit'].includes(point) ? 1 : 0);
-    expect(db.prepare('SELECT count(acceptance) n FROM packages').get()?.n).toBe(progress.length);
+    expect(facts.repairs.filter(row => row.acceptance !== null)).toHaveLength(progress.length);
   });
   worker('resume', 'oracle');
   read(db => {
     expect(required(db).name).toBe('oracle');
-    const progress = db.prepare(`SELECT id FROM current WHERE policy='progress'`).get();
+    const facts = readFacts(db);
+    const workPolicy = new Map(facts.work.map(row => [row.id, row.policy]));
+    const progress = facts.decisions.find(row => row.applicable === 1 && workPolicy.get(row.work) === 'progress');
     expect(progress?.id).toBe(required(db).base);
-    expect(db.prepare('SELECT acceptance FROM packages WHERE acceptance IS NOT NULL').all())
+    expect(facts.repairs.filter(row => row.acceptance !== null).map(row => ({ acceptance: row.acceptance })))
       .toEqual([{ acceptance: progress!.id }]);
-    expect(db.prepare('SELECT acceptance FROM package_history WHERE acceptance IS NOT NULL').all())
+    expect(facts.packages.filter(row => row.acceptance !== null).map(row => ({ acceptance: row.acceptance })))
       .toEqual([{ acceptance: progress!.id }]);
     expect(required(db, 'unit:lib').id).toBe(required(db, 'unit:app').id);
-    expect(db.prepare("SELECT kind FROM verifications WHERE attempt=? AND kind='unit:lib'")
-      .get(required(db, 'unit:app').attempt)).toBeDefined();
-    expect(db.prepare("SELECT count(*) n FROM decisions WHERE name='oracle'").get()?.n).toBe(1);
+    expect(facts.verifications.find(row => row.attempt === required(db, 'unit:app').attempt && row.kind === 'unit:lib'))
+      .toBeDefined();
+    expect(facts.decisions.filter(row => row.name === 'oracle')).toHaveLength(1);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   });
 }, 60000);

@@ -234,9 +234,9 @@ it('handles path-disjoint findings in one resolver invocation when parallelRepai
   expect(resolvers[0].evidence).toContain('candidate-b');
   expect(JSON.parse(resolvers[0].evidence!).observations).toHaveLength(1);
   const facts = readFacts(db);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM repair_manifest').all()).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM package_findings').all()).toHaveLength(3);
+  expect(new Set(facts.packages.map(row => row.assignment)).size).toBe(1);
+  expect(facts.manifest).toHaveLength(1);
+  expect(facts.packages).toHaveLength(3);
   expect(facts.assignments.filter(row => row.role === 'auditor')).toHaveLength(0);
   expect(facts.confirmations).toHaveLength(3);
   expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(0);
@@ -259,7 +259,7 @@ it('recovers a single combined resolver edit on resume when parallelRepairs is f
   await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, task, { maxAttempts: 1 }, signal);
   const facts = readFacts(db);
   expect(facts.assignments.filter(row => row.role === 'resolver')).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
+  expect(new Set(facts.packages.map(row => row.assignment)).size).toBe(1);
   expect(facts.confirmations).toHaveLength(2);
 });
 
@@ -306,15 +306,16 @@ it('resumes a retained edit at independent confirmation, never repeating the wri
   const pending = db.prepare('SELECT * FROM pending_confirmations').all();
   expect(pending).toHaveLength(1);
   expect(required(db)).toEqual(change.base);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toEqual([]);
+  expect(readFacts(db).confirmations).toEqual([]);
   const writer = claim(db, s.spec);
   const accepted = await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, change, { maxAttempts: 1 }, signal);
   expect(accepted.commit).toBe(pending[0].oid);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
+  const facts = readFacts(db);
+  expect(facts.assignments.filter(row => row.role === 'resolver')).toHaveLength(1);
   expect(db.prepare('SELECT count(*) n FROM repair_proof_inputs WHERE attempt=?').get(accepted.attempt)?.n).toBe(1);
-  const receipt = db.prepare('SELECT * FROM confirmations').get()!;
+  const [receipt] = facts.confirmations;
   expect(receipt.finding).toBe(pending[0].finding);
-  expect(() => assertRepairs(db, accepted.attempt, Number(receipt.verification))).not.toThrow();
+  expect(() => assertRepairs(db, accepted.attempt, receipt.verification)).not.toThrow();
   expect(() => assertRepairs(db, accepted.attempt, 0)).toThrow(/confirmation/);
   expect(db.prepare('SELECT * FROM pending_confirmations').all()).toEqual([]);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
@@ -328,7 +329,10 @@ it('rejects duplicate files from an injected dispatcher before persistence', asy
     return answer;
   };
   await expect(decide({ ...s, dispatch: checked(mutate) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow('Duplicate checked file');
-  expect(db.prepare("SELECT result FROM assignments WHERE role='auditor'").get()).toEqual({ result: null });
+  const facts = readFacts(db);
+  const details = readAttemptDetails(db, facts.attempts.map(row => row.id));
+  expect(details.assignments.filter(row => row.role === 'auditor').map(row => ({ result: row.result })))
+    .toEqual([{ result: null }]);
   expect(required(db)).toEqual(change.base);
 });
 
@@ -368,7 +372,7 @@ it('rejects a noncausal path and accepts a valid causal citation on retry', asyn
     return answer;
   };
   await decide({ ...s, dispatch: checked(retry), writer: claim(db, s.spec) }, change, { maxAttempts: 1 }, signal);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(2);
+  expect(readFacts(db).assignments.filter(row => row.role === 'resolver')).toHaveLength(2);
 });
 
 it('carries rejected audit findings once through repair and causal confirmation', async () => {
@@ -403,7 +407,8 @@ it('records requested scope separately, authorizes only the next assignment with
   };
   await decide({ ...s, dispatch: checked(expand) }, change, { maxAttempts: 3 }, signal);
   expect(scopes).toEqual([['a'], ['a'], ['a', 'b']]);
-  expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY assignment').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
+  expect(readDiagnostics(db).repairScopes.map(row => ({ approved: row.approved })))
+    .toEqual([{ approved: 0 }, { approved: 1 }]);
 });
 
 it('resets semantic no-edit retry budgets per session while keeping prior costs', async () => {
@@ -419,7 +424,7 @@ it('resets semantic no-edit retry budgets per session while keeping prior costs'
   expect(calls).toBe(1);
   await expect(decide({ ...s, writer: claim(db, s.spec), dispatch: checked(noEdit) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/No edit/);
   expect(calls).toBe(2);
-  expect(db.prepare('SELECT disposition FROM repair_dispositions').all()).toEqual([
+  expect(readDiagnostics(db).repairDispositions.map(row => ({ disposition: row.disposition }))).toEqual([
     { disposition: 'no-edit' },
     { disposition: 'no-edit' },
   ]);
@@ -439,7 +444,7 @@ it('reuses an edited sibling when another package returns no delta', async () =>
   };
   const final = await decide({ ...s, dispatch: checked(delayed) }, change, { maxAttempts: 2 }, signal);
   expect(edits.sort()).toEqual(['a', 'b', 'b']);
-  expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(final.id)?.n).toBe(2);
+  expect(readFacts(db).packages.filter(row => row.acceptance === final.id)).toHaveLength(2);
 });
 
 it('reopens only the recurring assertion when one resolver handled two findings', async () => {
@@ -459,14 +464,14 @@ it('reopens only the recurring assertion when one resolver handled two findings'
       attribution: passed ? undefined : { kind: 'attributed', tests: [tests[1]] } }];
   };
   await decide({ ...s, dispatch: checked(repair), verify }, change, { maxAttempts: 2 }, signal);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
+  expect(readFacts(db).confirmations).toHaveLength(2);
 });
 
 it('stops after three non-improving parity rounds even without a new finding envelope', async () => {
   const { s, change, db, signal } = await fixture();
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'unchanged', outputFiles: [] });
   await expect(decide({ ...s, dispatch: checked(noEdit) }, change, { maxAttempts: 9, stallAfter: 3 }, signal)).rejects.toThrow(/no improvement/);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(3);
+  expect(new Set(readFacts(db).packages.map(row => row.assignment)).size).toBe(3);
 });
 
 it('isolates failing packages on their original base and rechecks the retained subset', async () => {
@@ -491,7 +496,7 @@ it('isolates failing packages on their original base and rechecks the retained s
   expect(db.prepare('SELECT kind FROM repair_probes ORDER BY id').all().map(r => r.kind))
     .toEqual([expect.stringMatching(/^isolated:/), expect.stringMatching(/^isolated:/), 'rebuilt']);
   expect(db.prepare('SELECT * FROM repair_exclusions').all()).toHaveLength(1);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(3);
+  expect(readFacts(db).assignments.filter(row => row.role === 'resolver')).toHaveLength(3);
 });
 
 it('clamps an out-of-scope gate finding to the frozen task scope and repairs locally', async () => {
@@ -526,7 +531,8 @@ it('counts a finding that targets a pinned end-to-end reproducer as a refusal in
     protectedPaths: ['app.test.js'], findings: [gap('pinned', 'app.test.js')],
     selection: { obligations: [] }, effects: { disposition: 'retain' as const } };
   await expect(decide(s, guarded, { maxAttempts: 1 }, signal)).rejects.toThrow(/exhausted \(round limit\): Repair targets a protected end-to-end reproducer/);
-  expect(db.prepare("SELECT outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='final:e2e-tester' ORDER BY a.id").all())
+  expect(readFacts(db).attempts.filter(row => row.name === 'final:e2e-tester')
+    .sort((a, b) => a.id - b.id).map(row => ({ outcome: row.outcome })))
     .toEqual([{ outcome: 'failed' }]);
   expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get('final:e2e-tester')).toBeUndefined();
 });
