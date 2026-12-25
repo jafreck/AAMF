@@ -49,4 +49,19 @@ describe('change lint', () => {
     ].join('\n');
     expect(lintChanges('tests/example.test.ts', '', source).map(item => item.line)).toEqual([1, 2, 3, 4, 5, 6]);
   });
+
+  it('redirects raw db.prepare, internal module spies, sandbox imports, and dynamic node imports via AST', () => {
+    const fakeIntegration = [
+      'import { scriptCommands } from "../shared/sandbox.ts";',
+      'import * as state from "../../src/state/rounds.ts";',
+      'const mod = await import("node:fs/promises");',
+      'db.prepare("SELECT id FROM run").all();',
+      'vi.spyOn(state, "recordResolution");',
+      'void scriptCommands; void mod;',
+    ].join('\n');
+    expect(lintChanges('tests/fake-integration/example.test.ts', '', fakeIntegration).map(item => item.line))
+      .toEqual([1, 3, 4, 5]);
+    expect(lintChanges('tests/unit/state/example.test.ts', '', 'db.prepare("SELECT id FROM run").all();')).toEqual([]);
+    expect(lintChanges('tests/shared/ledger-probes.ts', '', 'db.prepare("SELECT id FROM run").all();')).toEqual([]);
+  });
 });
