@@ -11,7 +11,7 @@ import { changed } from '../../../src/observability/projection.ts';
 import { parseExportManifest, parseExportPage, restoreExportRecords } from '../../../src/policy/observations.ts';
 import { acquireSessionLock, clearLiveStatus, writeLiveStatus } from '../../../src/state/live.ts';
 import { claim, finish, open, write } from '../../../src/state/schema.ts';
-import { seedAcceptedStreams, seedPrivateDetail, seedPrivateUsage, seedRestarts } from '../../shared/observability-seed.ts';
+import { SEED_ACCEPTED_STREAMS, SEED_PRIVATE_DETAIL, SEED_PRIVATE_USAGE, SEED_RESTARTS } from '../../sql.generated.ts';
 
 async function openEventReader(url: string) {
   const stream = await fetch(`${url}/events`, { signal: AbortSignal.timeout(4000) });
@@ -47,11 +47,18 @@ function fixture(cleanup: (fn: () => void) => void) {
 
 test('a snapshot ignores uncommitted changes and follows accepted streams, not insertion order', ({ onTestFinished }) => {
   const { file, db, writer } = fixture(onTestFinished);
-  const plan = { architecture: 'PRIVATE', obligations: [{ id: 'rule', description: 'PRIVATE' }],
-    finalization: { tests: ['tests'], documentation: ['docs'] },
-    units: [{ id: 'unit', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
-      tasks: [{ id: 'a', sources: ['source'], paths: ['out'], description: 'PRIVATE', obligations: ['rule'] }] }] };
-  seedAcceptedStreams(writer, plan);
+  write(writer, db => {
+    db.exec(SEED_ACCEPTED_STREAMS);
+    const plan = { architecture: 'PRIVATE', obligations: [{ id: 'rule', description: 'PRIVATE' }],
+      finalization: { tests: ['tests'], documentation: ['docs'] },
+      units: [{ id: 'unit', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
+        tasks: [{ id: 'a', sources: ['source'], paths: ['out'], description: 'PRIVATE', obligations: ['rule'] }] }] };
+    db.prepare(`INSERT INTO plans VALUES('current','src',?,1),('obsolete','src',?,3)`)
+      .run(JSON.stringify(plan), JSON.stringify(plan));
+    db.exec(`UPDATE work SET plan='current' WHERE id='t';
+      INSERT INTO obligations VALUES('current','rule','PRIVATE'),('obsolete','rule','PRIVATE');
+      INSERT INTO witnesses VALUES(2,'current','rule',1)`);
+  });
   db.exec('BEGIN IMMEDIATE; UPDATE run SET revision=500; DELETE FROM applicable');
   const run = inspect(file);
   db.exec('ROLLBACK');
@@ -72,7 +79,7 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
 
 test('usage preserves partial measurements and session provenance without leaking private data', ({ onTestFinished }) => {
   const { file, writer, first } = fixture(onTestFinished);
-  seedPrivateUsage(writer, first.session);
+  write(writer, db => db.exec(SEED_PRIVATE_USAGE));
   const run = inspect(file);
   expect(run.usage).toMatchObject({ calls: 2, cost: { total: 0.2, samples: 1 },
     cacheRead: { total: 70, samples: 1 }, cacheWrite: { total: null, samples: 0 } });
@@ -106,7 +113,7 @@ test('a snapshot names how each generation started and when a session was found 
   });
   const crashed = claim(db, {});
   const writer = claim(db, {});
-  seedRestarts(writer);
+  write(writer, db => db.exec(SEED_RESTARTS));
   const run = inspect(file);
   const session = writer.session;
   expect(run.invalidations).toEqual([
@@ -148,7 +155,15 @@ test('loopback server rejects writes and streams complete revisions on commit', 
 
 test('attempt detail is bounded private text served only on demand by the live server', async ({ onTestFinished }) => {
   const { file, writer } = fixture(onTestFinished);
-  seedPrivateDetail(writer);
+  write(writer, db => {
+    db.exec(SEED_PRIVATE_DETAIL);
+    db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
+      .run('x'.repeat(40_000));
+    db.exec(`INSERT INTO attempts SELECT 2,'w',owner,3,4,'failed',NULL,NULL FROM run`);
+    for (let id = 10; id < 16; id++) {
+      db.prepare(`INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(?,2,?,?,'[]','[]')`).run(id, `noisy-${id}`, 'y'.repeat(40_000));
+    }
+  });
   const [detail] = details(file, [1]);
   expect(details(file, [1, 2])[0]).toEqual(detail);
   const noisy = details(file, [2])[0].findings.map(f => f.message.split('\n')[0].length);
