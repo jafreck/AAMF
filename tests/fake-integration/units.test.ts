@@ -881,3 +881,37 @@ it.each(['serial', 'wide'] as const)('grants unowned shared module entries to in
   expect(integrateScope).toEqual(['crates/cfg/src/lib.rs']);
   expect(f.show(head.commit, 'crates/cfg/src/lib.rs')).toBe('#![forbid(unsafe_code)]\npub mod enums;\npub mod service;\n');
 });
+
+it('resets an exhausted Stage 3 task retry budget on resume without retry or rewind', async () => {
+  const f = await fixture([unit('core')], 1, 1);
+  f.spec.verification.maxTaskRetries = 1;
+  let taskCalls = 0;
+  let succeedAt = Infinity;
+  const attemptNumbers: number[] = [];
+  f.intercept.writer = async a => {
+    if (a.job === 'scaffold' || a.job === 'integrate') return;
+    attemptNumbers.push(a.attempt);
+    if (taskCalls++ < succeedAt) return result.parse({ status: 'failed', summary: `task-fail-${taskCalls}` });
+    return 'recovered';
+  };
+
+  await expect(f.execute('run', 'unit:core')).rejects.toThrow(/task:make-core exhausted \(round limit\)/);
+  expect(taskCalls).toBe(2);
+  expect(attemptNumbers).toEqual([1, 2]);
+
+  await expect(f.execute('resume', 'unit:core')).rejects.toThrow(/task:make-core exhausted \(round limit\)/);
+  expect(taskCalls).toBe(4);
+  expect(attemptNumbers).toEqual([1, 2, 3, 4]);
+
+  succeedAt = 4;
+  const head = await f.execute('resume', 'unit:core');
+  expect(head.name).toBe('publish:core');
+  expect(taskCalls).toBe(5);
+  expect(attemptNumbers).toEqual([1, 2, 3, 4, 5]);
+  using db = f.read();
+  expect(accepted(db, 'task:make-core')).toBeDefined();
+  const rows = db.prepare(`SELECT a.outcome, a.session FROM attempts a JOIN work w ON w.id=a.work
+    WHERE w.name='task:make-core' ORDER BY a.id`).all();
+  expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
+  expect(new Set(rows.map(row => row.session)).size).toBe(3);
+});
