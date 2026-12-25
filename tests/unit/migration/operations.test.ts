@@ -9,7 +9,8 @@ import { materialize } from '../../../src/agents/roles.ts';
 import { result, type Assignment, type Attribution, type CheckedDispatch, type Dispatch, type Gate, type Verify } from '../../../src/contracts.ts';
 import { launchStageAgent } from '../../../src/migration/invocation.ts';
 import { decide, packages } from '../../../src/migration/operations.ts';
-import { assertRepairs } from '../../../src/migration/repair-state.ts';
+import { plan as planStage } from '../../../src/migration/planning.ts';
+import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
 import { required } from '../../../src/state/identity.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { begin, fail } from '../../../src/state/work.ts';
@@ -26,7 +27,7 @@ it('keeps resolver and confirmation assignments stable despite unrelated ledger 
       prompts.push(a);
       return dispatch(a, env, accounting);
     };
-    await decide({ ...s, dispatch: checked(capture) }, change, 1, signal);
+    await decide({ ...s, dispatch: checked(capture) }, change, { maxAttempts: 1 }, signal);
     return prompts;
   };
   expect(await run(true)).toEqual(await run(false));
@@ -47,7 +48,7 @@ it('grants resolvers concrete repair paths without inheriting the original write
   };
   await decide({ ...s, dispatch: checked(edit) }, {
     ...change, role: 'finalizer', job: 'docs', authoredPaths: ['README.md'], protectedPaths: ['api.test.js'],
-  }, 1, signal);
+  }, { maxAttempts: 1 }, signal);
   expect(assignments).toHaveLength(1);
   expect(assignments[0]).toMatchObject({ role: 'resolver', job: 'repair', scope: ['a'], ownedPaths: ['a'] });
   expect(JSON.parse(assignments[0].evidence!)).toMatchObject({ protectedPaths: ['api.test.js'] });
@@ -115,7 +116,7 @@ it.each([
   };
   await expect(decide({ ...s, dispatch: checked(tester), verify: async () => gates }, {
     ...change, role: 'finalizer', job: 'test', authoredPaths: [assertion.path], findings: undefined,
-  }, 2, signal)).rejects.toThrow(reason);
+  }, { maxAttempts: 2 }, signal)).rejects.toThrow(reason);
   expect(attempts.map(a => a.previous?.error)).toEqual([undefined, expect.stringContaining(reason)]);
   if (gates[0].attribution?.kind === 'attributed' && reason === 'Reported tests differ from failures') {
     expect(attempts[1].previous?.error).toContain(gates[0].attribution.tests[0].name);
@@ -129,7 +130,7 @@ it.each([
 it('resumes a rejected implementation with its failure and only the actual changed files', async () => {
   const { s, change, db, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'defer-audit' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a', 'b'], findings: undefined, convergence: false };
+    scope: ['a', 'b'], findings: undefined };
   const implement: Dispatch = async (a, env, accounting) => {
     if (a.attempt === 1) {
       await writeFile(join(env.cwd, 'a'), 'rejected edit');
@@ -143,8 +144,8 @@ it('resumes a rejected implementation with its failure and only the actual chang
     return dispatch(a, env, accounting);
   };
   const services = { ...s, dispatch: checked(implement) };
-  await expect(decide(services, task, 1, signal)).rejects.toThrow('missing case');
-  await decide({ ...services, writer: claim(db, s.spec) }, task, 2, signal);
+  await expect(decide(services, task, { maxAttempts: 1 }, signal)).rejects.toThrow('missing case');
+  await decide({ ...services, writer: claim(db, s.spec) }, task, { maxAttempts: 2 }, signal);
 });
 
 it('carries one package rejection and its scoped patch for multiple original findings', async () => {
@@ -164,13 +165,13 @@ it('carries one package rejection and its scoped patch for multiple original fin
     }
     return dispatch(a, env, accounting);
   };
-  await decide({ ...s, dispatch: checked(edit) }, change, 2, signal);
+  await decide({ ...s, dispatch: checked(edit) }, change, { maxAttempts: 2 }, signal);
 });
 
 it('routes structured local findings and prior patches without duplicating gate output', async () => {
   const { s, change, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a', 'b'], findings: undefined, convergence: false };
+    scope: ['a', 'b'], findings: undefined };
   const findings = ['a', 'b'].map(file => ({ ...gap(`original-${file}`, file), sourceRef: `old.ts::${file}` }));
   let checks = 0;
   const verify: Verify = async () => checks++ ? [{ ...failedGate(), passed: true }] : [{
@@ -195,14 +196,14 @@ it('routes structured local findings and prior patches without duplicating gate 
     }
     return dispatch(a, env, accounting);
   };
-  await decide({ ...s, dispatch: checked(edit), verify }, task, 2, signal);
+  await decide({ ...s, dispatch: checked(edit), verify }, task, { maxAttempts: 2 }, signal);
   expect(packages.sort()).toEqual(['a', 'b']);
 });
 
 it('carries the previous repair summary into the next resolver retry', async () => {
   const { s, change, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a'], findings: [gap('initial', 'a')], convergence: false };
+    scope: ['a'], findings: [gap('initial', 'a')] };
   const previous: (string | undefined)[] = [];
   let checks = 0;
   let repairs = 0;
@@ -221,7 +222,7 @@ it('carries the previous repair summary into the next resolver retry', async () 
     }
     return dispatch(a, env, accounting);
   };
-  await decide({ ...s, dispatch: checked(edit), verify }, task, 2, signal);
+  await decide({ ...s, dispatch: checked(edit), verify }, task, { maxAttempts: 2 }, signal);
   expect(previous).toEqual([undefined, 'first repair']);
 });
 
@@ -231,13 +232,13 @@ it('resumes a retained edit at independent confirmation, never repeating the wri
     if (a.role === 'auditor') throw new Error('lost session');
     return dispatch(a, env, accounting);
   };
-  await expect(decide({ ...s, dispatch: checked(interrupted) }, change, 1, signal)).rejects.toThrow(/lost session/);
+  await expect(decide({ ...s, dispatch: checked(interrupted) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/lost session/);
   const pending = db.prepare('SELECT * FROM pending_confirmations').all();
   expect(pending).toHaveLength(1);
   expect(required(db)).toEqual(change.base);
   expect(db.prepare('SELECT * FROM confirmations').all()).toEqual([]);
   const writer = claim(db, s.spec);
-  const accepted = await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, change, 1, signal);
+  const accepted = await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, change, { maxAttempts: 1 }, signal);
   expect(accepted.commit).toBe(pending[0].oid);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
   expect(db.prepare('SELECT count(*) n FROM repair_proof_inputs WHERE attempt=?').get(accepted.attempt)?.n).toBe(1);
@@ -256,7 +257,7 @@ it('rejects duplicate files from an injected dispatcher before persistence', asy
     if (assignment.role === 'auditor') answer.checkedFiles?.push('a');
     return answer;
   };
-  await expect(decide({ ...s, dispatch: checked(mutate) }, change, 1, signal)).rejects.toThrow('Duplicate checked file');
+  await expect(decide({ ...s, dispatch: checked(mutate) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow('Duplicate checked file');
   expect(db.prepare("SELECT result FROM assignments WHERE role='auditor'").get()).toEqual({ result: null });
   expect(required(db)).toEqual(change.base);
 });
@@ -276,7 +277,7 @@ it('assigns the surviving repair paths and every required file independently of 
     ]);
     return verdict(assignment);
   };
-  await decide({ ...s, dispatch: checked(review) }, change, 1, signal);
+  await decide({ ...s, dispatch: checked(review) }, change, { maxAttempts: 1 }, signal);
 });
 
 it('rejects a noncausal path and accepts a valid causal citation on retry', async () => {
@@ -287,16 +288,16 @@ it('rejects a noncausal path and accepts a valid causal citation on retry', asyn
     for (const citation of answer.citations ?? []) citation.path = 'a';
     return answer;
   };
-  await expect(decide({ ...s, dispatch: checked(bad) }, change, 1, signal)).rejects.toThrow(/causal citation/);
+  await expect(decide({ ...s, dispatch: checked(bad) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/causal citation/);
   expect(db.prepare('SELECT * FROM pending_confirmations').all()).toHaveLength(2);
-  await expect(decide(s, change, 1, signal)).rejects.toThrow(/round limit/);
+  await expect(decide(s, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/round limit/);
   const retry: Dispatch = async (a, env, accounting) => {
     expect(a.previous?.error).toBe('Missing causal citation');
     const answer = await dispatch(a, env, accounting);
     for (const citation of answer.citations ?? []) citation.line = 1;
     return answer;
   };
-  await decide({ ...s, dispatch: checked(retry), writer: claim(db, s.spec) }, change, 1, signal);
+  await decide({ ...s, dispatch: checked(retry), writer: claim(db, s.spec) }, change, { maxAttempts: 1 }, signal);
   expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(2);
 });
 
@@ -312,7 +313,7 @@ it('carries rejected audit findings once through repair and causal confirmation'
     }
     return dispatch(a, env, accounting);
   };
-  await decide({ ...s, dispatch: checked(retry) }, change, 2, signal);
+  await decide({ ...s, dispatch: checked(retry) }, change, { maxAttempts: 2 }, signal);
 });
 
 it('records requested scope separately, authorizes only the next assignment within the frozen roots', async () => {
@@ -329,7 +330,7 @@ it('records requested scope separately, authorizes only the next assignment with
     await writeFile(join(env.cwd, 'b'), 'new');
     return result.parse({ status: 'pass', summary: 'fixed', outputFiles: ['b'] });
   };
-  await decide({ ...s, dispatch: checked(expand) }, change, 3, signal);
+  await decide({ ...s, dispatch: checked(expand) }, change, { maxAttempts: 3 }, signal);
   expect(scopes).toEqual([['a'], ['a'], ['a', 'b']]);
   expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY assignment').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
 });
@@ -338,15 +339,14 @@ it('resets semantic no-edit retry budgets per session while keeping prior costs'
   const { s, change, db, signal } = await fixture();
   change.stage = 3;
   change.policy = 'task';
-  change.convergence = false;
   let calls = 0;
   const noEdit: Dispatch = async () => {
     calls++;
     return result.parse({ status: 'pass', summary: 'no change', outputFiles: [] });
   };
-  await expect(decide({ ...s, dispatch: checked(noEdit) }, change, 1, signal)).rejects.toThrow(/No edit/);
+  await expect(decide({ ...s, dispatch: checked(noEdit) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/No edit/);
   expect(calls).toBe(1);
-  await expect(decide({ ...s, writer: claim(db, s.spec), dispatch: checked(noEdit) }, change, 1, signal)).rejects.toThrow(/No edit/);
+  await expect(decide({ ...s, writer: claim(db, s.spec), dispatch: checked(noEdit) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/No edit/);
   expect(calls).toBe(2);
   expect(db.prepare('SELECT disposition FROM repair_dispositions').all()).toEqual([
     { disposition: 'no-edit' },
@@ -366,7 +366,7 @@ it('reuses an edited sibling when another package returns no delta', async () =>
     }
     return dispatch(a, env, accounting);
   };
-  const final = await decide({ ...s, dispatch: checked(delayed) }, change, 2, signal);
+  const final = await decide({ ...s, dispatch: checked(delayed) }, change, { maxAttempts: 2 }, signal);
   expect(edits.sort()).toEqual(['a', 'b', 'b']);
   expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(final.id)?.n).toBe(2);
 });
@@ -387,14 +387,14 @@ it('reopens only the recurring assertion when one resolver handled two findings'
     return [{ name: 'suite', passed, diagnostics: '', durationMs: 1,
       attribution: passed ? undefined : { kind: 'attributed', tests: [tests[1]] } }];
   };
-  await decide({ ...s, dispatch: checked(repair), verify }, change, 2, signal);
+  await decide({ ...s, dispatch: checked(repair), verify }, change, { maxAttempts: 2 }, signal);
   expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
 });
 
 it('stops after three non-improving parity rounds even without a new finding envelope', async () => {
   const { s, change, db, signal } = await fixture();
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'unchanged', outputFiles: [] });
-  await expect(decide({ ...s, dispatch: checked(noEdit) }, change, 9, signal)).rejects.toThrow(/no improvement/);
+  await expect(decide({ ...s, dispatch: checked(noEdit) }, change, { maxAttempts: 9, stallAfter: 3 }, signal)).rejects.toThrow(/no improvement/);
   expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(3);
 });
 
@@ -414,8 +414,8 @@ it('isolates failing packages on their original base and rechecks the retained s
     return [{ name: 'oracle', passed, diagnostics: 'mismatch', durationMs: 1, exitCode: passed ? 0 : 1 }];
   };
   await expect(decide({ ...s, dispatch: checked(flaky), verify: async () => { throw new Error('interrupted checks'); } },
-    change, 2, signal)).rejects.toThrow(/interrupted checks/);
-  const final = await decide({ ...s, writer: claim(db, s.spec), dispatch: checked(flaky), verify }, change, 2, signal);
+    change, { maxAttempts: 2 }, signal)).rejects.toThrow(/interrupted checks/);
+  const final = await decide({ ...s, writer: claim(db, s.spec), dispatch: checked(flaky), verify }, change, { maxAttempts: 2 }, signal);
   expect(await s.git.changed(change.base, final)).toEqual(['a', 'b']);
   expect(db.prepare('SELECT kind FROM repair_probes ORDER BY id').all().map(r => r.kind))
     .toEqual([expect.stringMatching(/^isolated:/), expect.stringMatching(/^isolated:/), 'rebuilt']);
@@ -441,9 +441,9 @@ it('clamps an out-of-scope gate finding to the frozen task scope and repairs loc
     return result.parse({ status: 'pass', summary: 'done', outputFiles: ['a'] });
   };
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    stream: 'private:test-scope', scope: ['a'], findings: undefined, convergence: false, selection: { obligations: [] },
+    stream: 'private:test-scope', scope: ['a'], findings: undefined, selection: { obligations: [] },
     effects: { disposition: 'retain' as const } };
-  await decide({ ...s, verify, dispatch: checked(custom) }, task, 3, signal);
+  await decide({ ...s, verify, dispatch: checked(custom) }, task, { maxAttempts: 3 }, signal);
   expect(scopes).toEqual([['a']]);
   expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get(change.name)).toBeDefined();
 });
@@ -452,9 +452,9 @@ it('counts a finding that targets a pinned end-to-end reproducer as a refusal in
   const { s, change, signal, db } = await fixture();
   const guarded = { ...change, stage: 5, name: 'final:e2e-tester', policy: 'parity' as const, role: 'finalizer' as const,
     job: 'test' as const, stream: 'private:final', scope: ['.'], authoredPaths: ['app.test.js'],
-    protectedPaths: ['app.test.js'], convergence: false, findings: [gap('pinned', 'app.test.js')],
+    protectedPaths: ['app.test.js'], findings: [gap('pinned', 'app.test.js')],
     selection: { obligations: [] }, effects: { disposition: 'retain' as const } };
-  await expect(decide(s, guarded, 1, signal)).rejects.toThrow(/exhausted \(round limit\): Repair targets a protected end-to-end reproducer/);
+  await expect(decide(s, guarded, { maxAttempts: 1 }, signal)).rejects.toThrow(/exhausted \(round limit\): Repair targets a protected end-to-end reproducer/);
   expect(db.prepare("SELECT outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='final:e2e-tester' ORDER BY a.id").all())
     .toEqual([{ outcome: 'failed' }]);
   expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get('final:e2e-tester')).toBeUndefined();
@@ -467,7 +467,7 @@ it('derives changed files from git when outputFiles is omitted or mismatched wit
     await writeFile(join(env.cwd, 'a'), 'fixed');
     return result.parse({ status: 'pass', summary: 'done' });
   };
-  await expect(decide({ ...s, dispatch: checked(edit) }, change, 1, signal)).resolves.toBeDefined();
+  await expect(decide({ ...s, dispatch: checked(edit) }, change, { maxAttempts: 1 }, signal)).resolves.toBeDefined();
 });
 
 it('routes raw compiler diagnostics without a findings envelope inside unit scope', async () => {
@@ -489,17 +489,17 @@ it('routes raw compiler diagnostics without a findings envelope inside unit scop
   };
   const task = {
     ...change, stage: 3, name: 'task:raw-diag', policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    stream: 'private:raw-diag', scope: ['a'], findings: undefined, convergence: false, selection: { obligations: [] },
+    stream: 'private:raw-diag', scope: ['a'], findings: undefined, selection: { obligations: [] },
     effects: { disposition: 'retain' as const },
   };
-  await decide({ ...s, verify, dispatch: checked(edit) }, task, 2, signal);
+  await decide({ ...s, verify, dispatch: checked(edit) }, task, { maxAttempts: 2 }, signal);
   expect(seen).toHaveLength(1);
   expect(seen[0]).toContain('error[E0308]: mismatched types');
 });
 
 it.each([
   { name: 'skeleton', stage: 2, stream: 'head', policy: 'scaffold' as const, scope: ['.'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'scaffold' as const } },
-  { name: 'task:a', stage: 3, stream: 'private:unit:a', policy: 'task' as const, scope: ['a'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'serial' as const } },
+  { name: 'task:a', stage: 3, stream: 'private:unit:a', policy: 'task' as const, scope: ['a'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'task' as const } },
   { name: 'integrate:a', stage: 3, stream: 'private:unit:a', policy: 'unit' as const, scope: ['a'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'integrate' as const } },
   { name: 'publish:api', stage: 3, stream: 'head', policy: 'unit' as const, scope: ['a'], authoredPaths: ['a'], agent: { role: 'implementer' as const, job: 'integrate' as const } },
   { name: 'final:e2e-tester', stage: 5, stream: 'private:final', policy: 'parity' as const, scope: ['.'], authoredPaths: ['app.test.js'], agent: { role: 'finalizer' as const, job: 'test' as const } },
@@ -519,8 +519,8 @@ it.each([
     const tip = await decide({ ...s, verify }, {
       ...change, stage: 3, name: 'integrate:api', stream: 'private:unit:api', policy: 'unit',
       role: 'implementer', job: 'integrate', scope: ['a'], unit: plan.units[0],
-      findings: undefined, convergence: false, selection: { obligations: [] }, effects: { disposition: 'retain' },
-    }, 1, signal);
+      findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' },
+    }, { maxAttempts: 1 }, signal);
     dependencies = ['private:unit:api'];
     deltas = [{ from: change.base, to: tip }];
   }
@@ -540,20 +540,20 @@ it.each([
     ...change, ...target.agent, stage: target.stage, name: target.name, stream: target.stream, policy: target.policy,
     scope: target.scope, dependencies, deltas, authoredPaths: target.authoredPaths,
     unit: target.policy === 'unit' ? plan.units[0] : undefined,
-    findings: undefined, convergence: false, selection: { obligations: [] }, effects,
+    findings: undefined, selection: { obligations: [] }, effects,
   };
-  await expect(decide({ ...s, verify, dispatch: checked(custom) }, decision, limit, signal))
+  await expect(decide({ ...s, verify, dispatch: checked(custom) }, decision, { maxAttempts: limit }, signal))
     .rejects.toThrow(/exhausted \(round limit\)/);
   expect(calls).toBe(2);
   expect(attempts).toEqual([1, 2]);
 
-  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, decision, limit, signal))
+  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, decision, { maxAttempts: limit }, signal))
     .rejects.toThrow(/exhausted \(round limit\)/);
   expect(calls).toBe(4);
   expect(attempts).toEqual([1, 2, 3, 4]);
 
   succeedAt = 4;
-  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, decision, limit, signal))
+  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, decision, { maxAttempts: limit }, signal))
     .resolves.toBeDefined();
   expect(calls).toBe(5);
   expect(attempts).toEqual([1, 2, 3, 4, 5]);
@@ -561,8 +561,8 @@ it.each([
     .all(target.name);
   expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
   expect(new Set(rows.map(row => row.session)).size).toBe(3);
-  const limits = db.prepare(`SELECT reason FROM repair_limits WHERE name=? ORDER BY id`).all(target.name);
-  expect(limits).toEqual([{ reason: 'round limit' }, { reason: 'round limit' }]);
+  const limits = db.prepare(`SELECT kind, reason FROM limits WHERE name=? ORDER BY id`).all(target.name);
+  expect(limits).toEqual([{ kind: 'repair', reason: 'round limit' }, { kind: 'repair', reason: 'round limit' }]);
 });
 
 it('resets Stage 3 maxAuditRounds per session while enforcing it within each session', async () => {
@@ -583,14 +583,63 @@ it('resets Stage 3 maxAuditRounds per session while enforcing it within each ses
   };
   const task = {
     ...change, stage: 3, name: 'task:audited', stream: 'private:unit:a', policy: 'task' as const,
-    role: 'implementer' as const, job: 'serial' as const, scope: ['a'], authoredPaths: ['a'],
-    findings: undefined, convergence: false, selection: { obligations: [] }, effects: { disposition: 'retain' as const },
+    role: 'implementer' as const, job: 'task' as const, scope: ['a'], authoredPaths: ['a'],
+    findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' as const },
   };
-  await expect(decide({ ...s, verify, dispatch: checked(custom) }, task, 5, signal))
+  const budget = { maxAttempts: 5, maxAudits: s.spec.verification.maxAuditRounds };
+  await expect(decide({ ...s, verify, dispatch: checked(custom) }, task, budget, signal))
     .rejects.toThrow(/exhausted \(audit limit\)/);
   expect(audits).toBe(1);
-  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, task, 5, signal))
+  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, task, budget, signal))
     .resolves.toBeDefined();
   expect(audits).toBe(2);
-  expect(db.prepare(`SELECT reason FROM repair_limits WHERE name='task:audited'`).all()).toEqual([{ reason: 'audit limit' }]);
+  expect(db.prepare(`SELECT kind, reason FROM limits WHERE name='task:audited'`).all()).toEqual([{ kind: 'repair', reason: 'audit limit' }]);
+});
+
+it('records a limit row when plan exhausts its session budget and resets on resume', async () => {
+  const { s, db, signal } = await fixture();
+  s.spec.verification.maxUnitRetries = 1;
+  const validPlan = {
+    architecture: 'public API',
+    obligations: [{ id: 'behavior', description: 'same' }],
+    finalization: { tests: ['api.test.js'], documentation: ['README.md'] },
+    units: [{ id: 'api', root: '.', publicBoundary: true, contract: 'stable',
+      tasks: [{ id: 'port-api', description: 'port', sources: ['old.ts'], paths: ['api.js'], obligations: ['behavior'] }] }],
+  };
+  const services = { ...s, source: { ...s.source, files: ['old.ts'] } };
+  let calls = 0;
+  const custom: Dispatch = async () => {
+    if (calls++ < 2) return result.parse({ status: 'failed', summary: `plan-fail-${calls}` });
+    return result.parse({ status: 'pass', summary: 'valid plan', plan: validPlan });
+  };
+  await expect(planStage({ ...services, dispatch: checked(custom) }, signal))
+    .rejects.toThrow(/No valid plan: plan-fail-2/);
+  expect(calls).toBe(2);
+  expect(db.prepare(`SELECT session, kind, name, reason, remaining FROM limits WHERE name='plan'`).all()).toEqual([
+    { session: s.writer.session, kind: 'repair', name: 'plan', reason: 'round limit', remaining: '[]' },
+  ]);
+
+  await expect(planStage({ ...services, writer: claim(db, s.spec), dispatch: checked(custom) }, signal))
+    .resolves.toBeUndefined();
+  expect(calls).toBe(3);
+});
+
+it('detects stalls via stallAfter even when initial findings are omitted, skipping 0-blocker attempts', async () => {
+  const { s, change, db } = await fixture();
+  const task = { ...change, name: 'verified', policy: 'verified' as const, findings: undefined };
+  const recordFail = (findings: ReturnType<typeof gap>[] = []) => {
+    const job = begin(s.writer, task);
+    fail(s.writer, job, 'failed', findings);
+  };
+  recordFail();
+  recordFail();
+  recordFail();
+  expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 })).toBeUndefined();
+  recordFail([gap('b1', 'a')]);
+  expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 })).toBeUndefined();
+  recordFail([gap('b2', 'a')]);
+  recordFail([gap('b3', 'a')]);
+  recordFail([gap('b4', 'a')]);
+  expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 }))
+    .toBe('no improvement in blockers');
 });

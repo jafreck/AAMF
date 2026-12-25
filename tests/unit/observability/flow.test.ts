@@ -352,6 +352,65 @@ test('the setup chain counts proposal retries, finishes with the scaffold and re
   expect(f.stages.slice(0, 3).map(s => [s.state, s.retries])).toEqual([['done', 0], ['done', 1], ['done', 0]]);
 });
 
+test('an exhausted limit in setup or unit stages marks that node and group exhausted for the latest session', () => {
+  const planExhausted = flow(facts({
+    attempts: [attempt(1, 'init', 0, 'accepted')],
+    decisions: [accepted(1, 'init', 1, null)],
+    limits: [{ session: owner, name: 'plan' }],
+  }));
+  expect(byId(planExhausted).get('plan')).toMatchObject({ state: 'waiting', outcome: 'budget exhausted' });
+  expect(group(planExhausted, 'setup')).toMatchObject({ state: 'failed', caption: 'exhausted' });
+
+  const taskExhausted = flow(facts({
+    plan,
+    decisions: [accepted(1, 'init', 1, null), accepted(2, 'plan', 2, null), accepted(3, 'skeleton', 3)],
+    limits: [{ session: owner, name: 'task:a' }],
+  }));
+  expect(byId(taskExhausted).get('task:a')).toMatchObject({ state: 'waiting', outcome: 'budget exhausted' });
+  expect(group(taskExhausted, 'unit:u')).toMatchObject({ state: 'failed', caption: '2 tasks · exhausted' });
+
+  const inputsExhausted = flow(facts({
+    plan,
+    decisions: [accepted(1, 'init', 1, null), accepted(2, 'plan', 2, null), accepted(3, 'skeleton', 3)],
+    limits: [{ session: owner, name: 'inputs:a:3' }],
+  }));
+  expect(byId(inputsExhausted).get('task:a')).toMatchObject({ state: 'waiting', outcome: 'budget exhausted' });
+  expect(group(inputsExhausted, 'unit:u')).toMatchObject({ state: 'failed', caption: '2 tasks · exhausted' });
+
+  const replanExhausted = flow(facts({
+    plan,
+    decisions: [accepted(1, 'init', 1, null), accepted(2, 'plan', 2, null), accepted(3, 'skeleton', 3)],
+    limits: [{ session: owner, name: 'replan:u:r1' }],
+  }));
+  expect(group(replanExhausted, 'unit:u')).toMatchObject({ state: 'failed', caption: '2 tasks · exhausted' });
+  expect(group(replanExhausted, 'unit:v')).toMatchObject({ state: 'waiting', caption: '1 task' });
+
+  const planFailed = flow(facts({
+    attempts: [attempt(1, 'init', 0, 'accepted'), attempt(2, 'plan', 1, 'failed')],
+    decisions: [accepted(1, 'init', 1, null)],
+    limits: [{ session: owner, name: 'plan' }],
+  }));
+  expect(byId(planFailed).get('plan')).toMatchObject({ state: 'failed' });
+  expect(group(planFailed, 'setup')).toMatchObject({ state: 'failed', caption: 'exhausted' });
+
+  const apiExhausted = flow(facts({
+    plan,
+    decisions: [accepted(1, 'init', 1, null), accepted(2, 'plan', 2, null), accepted(3, 'skeleton', 3)],
+    limits: [{ session: owner, name: 'api:u:7' }],
+  }));
+  expect(group(apiExhausted, 'unit:u')).toMatchObject({ state: 'failed', caption: '2 tasks · exhausted' });
+  expect(group(apiExhausted, 'unit:v')).toMatchObject({ state: 'waiting', caption: '1 task' });
+
+  const resumed = flow(facts({
+    plan,
+    sessions: [{ id: 'old' }, { id: owner }],
+    decisions: [accepted(1, 'init', 1, null), accepted(2, 'plan', 2, null), accepted(3, 'skeleton', 3)],
+    limits: [{ session: 'old', name: 'task:a' }],
+  }));
+  expect(byId(resumed).get('task:a')).toMatchObject({ state: 'ready', outcome: null });
+  expect(group(resumed, 'unit:u')).toMatchObject({ state: 'ready', caption: '2 tasks' });
+});
+
 test('usage keeps partial measurements distinct from zero', () => {
   const total = usage([
     { attempt: 1, input: 5, output: null, cacheRead: null, cacheWrite: null, cost: 0 },

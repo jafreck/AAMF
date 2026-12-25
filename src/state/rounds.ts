@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { issue, result, type Gate, type Issue, type Result, type Revision } from '../contracts.ts';
 import { grant } from '../migration/repair-state.ts';
 import { required, revision, type Decision } from './identity.ts';
+import { recordLimit } from './operator.ts';
 import { hash, integer } from './schema.ts';
 import { write, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
@@ -10,8 +11,7 @@ type Boundary = 'oracle' | 'verified' | 'final';
 
 export function exhausted(writer: Writer, boundary: Boundary, reason: string): never {
   write(writer, db => {
-    db.prepare('INSERT OR REPLACE INTO convergence_limits VALUES(?,?,?,?)')
-      .run(writer.session, boundary, reason, required(db).id);
+    recordLimit(db, writer.session, 'convergence', boundary, reason, String(required(db).id));
   });
   throw new Error(`${boundary} exhausted: ${reason}`);
 }
@@ -31,11 +31,6 @@ export function round(writer: Writer, boundary: Boundary, base: Decision, subjec
 export function rounds(writer: Writer, boundary: Boundary) {
   return integer(writer.db, 'SELECT count(*) n FROM convergence_rounds WHERE boundary=? AND session=?',
     boundary, writer.session);
-}
-
-export function failuresInSession(writer: Writer, name: string) {
-  return integer(writer.db, `SELECT count(*) n FROM attempts a JOIN work w ON w.id=a.work
-    WHERE w.name=? AND a.session=? AND a.outcome IN ('failed','no-edit')`, name, writer.session);
 }
 
 export function blocked(writer: Writer, roundId: number, verification: number, signature: string, scoped: boolean) {

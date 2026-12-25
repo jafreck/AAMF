@@ -70,7 +70,7 @@ export async function fixture() {
       tasks: [{ id: 'api', description: 'port', sources: ['old.ts'], paths: ['api.js'] }] }],
   });
   const change: Change = {
-    stage: 5, name: 'parity:1', convergence: true, policy: 'parity', base, stream: 'head', scope: ['.'],
+    stage: 5, name: 'parity:1', policy: 'parity', base, stream: 'head', scope: ['.'],
     dependencies: [], design: plan, selection: { obligations: [] },
     findings: [gap('a', 'a')], effects: { disposition: 'publish' },
   };
@@ -99,7 +99,7 @@ export async function planned() {
   change.base = await decide(s, {
     ...change, stage: 2, name: 'skeleton', policy: 'scaffold', findings: undefined,
     effects: { disposition: 'certify', boundary: 'skeleton', plan },
-  }, 1, signal);
+  }, { maxAttempts: 1 }, signal);
   change.plan = frozen(db).id;
   return f;
 }
