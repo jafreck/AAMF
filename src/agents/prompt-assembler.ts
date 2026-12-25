@@ -412,7 +412,9 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
   const facts = instructionShape.safeParse(json(assignment.instructions));
   if (facts.success) {
     for (const file of Object.keys(facts.data.mappings ?? {})) locators.add(`source:${assignment.source}:${file}`);
-    for (const item of facts.data.retiredSources ?? []) locators.add(`source:${assignment.source}:${item.path}`);
+    for (const item of facts.data.retiredSources ?? []) {
+      locators.add(`source:${assignment.source}:${item.path}${item.symbolId ? `#${item.symbolId}` : ''}`);
+    }
     if (facts.data.workspace !== undefined && assignment.contextScope?.kind !== 'unit') selected.add('workspace:inventory');
     else if (assignment.contextScope?.kind === 'unit') omitted.add('workspace:inventory');
   }

@@ -80,6 +80,7 @@ export const unit = z.strictObject({
 });
 export const retiredSource = z.strictObject({
   path,
+  symbolId: z.string().trim().min(1).optional(),
   reason: z.string().trim().min(1),
 });
 export type RetiredSource = z.infer<typeof retiredSource>;

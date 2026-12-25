@@ -607,6 +607,236 @@ it('validates retiredSources, tracks obligations for referenced and unreferenced
   expect(() => validate(spec, extendedSource, conflictingPatch, facts)).toThrow(`Retired source cannot be assigned to`);
 });
 
+it('validates symbol-level retiredSources with and without symbolOwnership, seams, and patching', () => {
+  const spec = config();
+  const mixed = 'mixed.java';
+  const entry = 'Main.java';
+  const helperA = { id: symbolId(mixed, { kind: 'method', name: 'keepA', signature: null, startLine: 1 }), name: 'keepA', kind: 'method', signature: null, startLine: 1, endLine: 5 };
+  const jvmOnly = { id: symbolId(mixed, { kind: 'method', name: 'jmxHook', signature: null, startLine: 6 }), name: 'jmxHook', kind: 'method', signature: null, startLine: 6, endLine: 10 };
+  const jvmOnly2 = { id: symbolId(mixed, { kind: 'method', name: 'gcHook', signature: null, startLine: 11 }), name: 'gcHook', kind: 'method', signature: null, startLine: 11, endLine: 14 };
+  const helperB = { id: symbolId(mixed, { kind: 'method', name: 'keepB', signature: null, startLine: 15 }), name: 'keepB', kind: 'method', signature: null, startLine: 15, endLine: 20 };
+  const mainSym = { id: symbolId(entry, { kind: 'method', name: 'main', signature: null, startLine: 1 }), name: 'main', kind: 'method', signature: null, startLine: 1, endLine: 5 };
+  const mainHook = { id: symbolId(entry, { kind: 'method', name: 'jvmShutdown', signature: null, startLine: 6 }), name: 'jvmShutdown', kind: 'method', signature: null, startLine: 6, endLine: 10 };
+  const mixedSource = { ...source, files: [mixed, entry, 'b.ts'] };
+  const facts: Evidence = {
+    lines: new Map([[mixed, 20], [entry, 10], ['b.ts', 5]]),
+    declarations: new Map([
+      [mixed, [helperA, jvmOnly, jvmOnly2, helperB]],
+      [entry, [mainSym, mainHook]],
+      ['b.ts', [{ id: symbolId('b.ts', { kind: 'function', name: 'fb', signature: null, startLine: 1 }), name: 'fb', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+    ]),
+    edges: [
+      { kind: 'call', from: mixed, to: 'b.ts', name: 'fb', line: 7 },
+      { kind: 'call', from: 'b.ts', to: mixed, name: 'jmxHook', line: 2 },
+    ],
+  };
+
+  expect(proposal.safeParse({
+    ...plan(),
+    retiredSources: [{ path: mixed, symbolId: '   ', reason: 'blank' }],
+  }).success).toBe(false);
+
+  const splitPlan = () => proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    retiredSources: [
+      { path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook not applicable to target.' },
+      { path: mixed, symbolId: jvmOnly2.id, reason: 'JVM GC hook not applicable to target.' },
+      { path: entry, symbolId: mainHook.id, reason: 'JVM shutdown hook not used in target.' },
+    ],
+    units: [
+      {
+        id: 'u1', root: 'u1', contract: 'u1 api', dependsOn: [], wiring: {},
+        symbolOwnership: { [mixed]: { symbols: [helperA.id] } },
+        tasks: [{ id: 't1', description: 'keepA', sources: [mixed], paths: ['u1/a.go'], dependsOn: [], obligations: ['compute'] }],
+      },
+      {
+        id: 'u2', root: 'u2', contract: 'u2 api', dependsOn: [], wiring: {},
+        symbolOwnership: { [mixed]: { symbols: [helperB.id] } },
+        tasks: [{ id: 't2', description: 'keepB', sources: [mixed], paths: ['u2/b.go'], dependsOn: [], obligations: [] }],
+      },
+      {
+        id: 'app', root: 'app', contract: 'app api', dependsOn: [], wiring: {},
+        tasks: [
+          { id: 't-entry', description: 'entry', sources: [entry], paths: ['app/main.go'], dependsOn: [], obligations: [] },
+          { id: 't-b', description: 'b', sources: ['b.ts'], paths: ['app/b.go'], dependsOn: [], obligations: [] },
+        ],
+      },
+    ],
+  });
+
+  const entrySpec = config();
+  entrySpec.source.entryPoints = [entry];
+  entrySpec.pipeline.maxLinesPerTask = 30;
+  const specLarge = config();
+  specLarge.pipeline.maxLinesPerTask = 30;
+  const validated = validate(entrySpec, mixedSource, splitPlan(), facts);
+  const jmxId = retiredSourceObligationId(mixed, jvmOnly.id);
+  const gcId = retiredSourceObligationId(mixed, jvmOnly2.id);
+  const hookId = retiredSourceObligationId(entry, mainHook.id);
+  expect(validated.obligations.find(o => o.id === jmxId)?.description).toContain(jvmOnly.id);
+  expect(validated.obligations.find(o => o.id === gcId)?.description).toContain(jvmOnly2.id);
+  expect(validated.obligations.find(o => o.id === hookId)?.description).toContain(mainHook.id);
+  expect(validated.units.find(u => u.id === 'u1')?.tasks.find(t => t.id === 't1')?.obligations).toEqual(expect.arrayContaining([jmxId, gcId]));
+  expect(validated.units.find(u => u.id === 'u2')?.tasks.find(t => t.id === 't2')?.obligations).toEqual(expect.arrayContaining([jmxId, gcId]));
+  expect(validated.units.find(u => u.id === 'app')?.tasks.find(t => t.id === 't-b')?.obligations).toContain(jmxId);
+  expect(validated.units.find(u => u.id === 'app')?.tasks.find(t => t.id === 't-entry')?.obligations).toContain(hookId);
+  expect(validated.units.find(u => u.id === 'u1')?.dependsOn).toEqual([]);
+  expect(validated.units.find(u => u.id === 'app')?.dependsOn).toEqual([]);
+  expect(validated.units.find(u => u.id === 'u1')?.tasks.flatMap(t => t.ranges ?? [])).toEqual([{ path: mixed, start: 1, end: 5 }]);
+  expect(validated.units.find(u => u.id === 'u2')?.tasks.flatMap(t => t.ranges ?? [])).toEqual([{ path: mixed, start: 15, end: 20 }]);
+  expect(validated.units.find(u => u.id === 'app')?.tasks.filter(t => t.id.startsWith('t-entry')).flatMap(t => t.ranges ?? [])).toEqual([{ path: entry, start: 1, end: 5 }]);
+  expect(validated.fileMappings?.[entry]).toBe('app/main.go');
+  expect(validate(entrySpec, mixedSource, validated, facts)).toEqual(validated);
+
+  const singleUnitNoOwnership = proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook.' }],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [], wiring: {},
+      tasks: [
+        { id: 't1', description: 'mixed', sources: [mixed], paths: ['pkg/mixed.go'], dependsOn: [], obligations: ['compute'] },
+        { id: 't2', description: 'rest', sources: [entry, 'b.ts'], paths: ['pkg/rest.go'], dependsOn: [], obligations: [] },
+      ],
+    }],
+  });
+  const singleValidated = validate(specLarge, mixedSource, singleUnitNoOwnership, facts);
+  expect(singleValidated.fileMappings?.[mixed]).toBe('pkg/mixed.go');
+  expect(singleValidated.units[0].tasks.filter(t => t.id.startsWith('t1')).flatMap(t => t.ranges ?? [])).toEqual([
+    { path: mixed, start: 1, end: 5 },
+    { path: mixed, start: 11, end: 20 },
+  ]);
+  expect(singleValidated.units[0].tasks.find(t => t.id === 't1')?.obligations).toContain(jmxId);
+  expect(validate(specLarge, mixedSource, singleValidated, facts)).toEqual(singleValidated);
+
+  const splitSmall = validate(spec, mixedSource, singleUnitNoOwnership, facts);
+  const splitRanges = splitSmall.units[0].tasks.filter(t => t.id.startsWith('t1')).flatMap(t => t.ranges ?? []);
+  expect(splitRanges.every(r => r.end < jvmOnly.startLine || r.start > jvmOnly.endLine)).toBe(true);
+
+  const overlappingTaskRange = structuredClone(singleUnitNoOwnership);
+  overlappingTaskRange.units[0].tasks[0].ranges = [{ path: mixed, start: 1, end: 20 }];
+  expect(() => validate(specLarge, mixedSource, overlappingTaskRange, facts))
+    .toThrow(`Retired symbol cannot be assigned to t1: ${mixed}:${jvmOnly.id}`);
+
+  const multiTaskSlice = structuredClone(singleUnitNoOwnership);
+  multiTaskSlice.units[0].tasks[0].ranges = [{ path: mixed, start: 1, end: 5 }];
+  multiTaskSlice.units[0].tasks.push({
+    id: 't3', description: 'tail', sources: [mixed], paths: ['pkg/mixed_tail.go'],
+    ranges: [{ path: mixed, start: 11, end: 20 }], dependsOn: [], obligations: [],
+  });
+  expect(() => validate(specLarge, mixedSource, multiTaskSlice, facts)).not.toThrow();
+
+  const sharedLineA = { id: symbolId(mixed, { kind: 'const', name: 'sharedA', signature: null, startLine: 5 }), name: 'sharedA', kind: 'const', signature: null, startLine: 5, endLine: 5 };
+  const sharedLineB = { id: symbolId(mixed, { kind: 'const', name: 'sharedB', signature: null, startLine: 5 }), name: 'sharedB', kind: 'const', signature: null, startLine: 5, endLine: 5 };
+  const sharedFacts: Evidence = {
+    lines: new Map([[mixed, 5]]),
+    declarations: new Map([[mixed, [sharedLineA, sharedLineB]]]),
+    edges: [],
+  };
+  const sharedPlan = proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    retiredSources: [{ path: mixed, symbolId: sharedLineB.id, reason: 'JVM-only constant.' }],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [], wiring: {},
+      tasks: [{ id: 't1', description: 'shared', sources: [mixed], paths: ['pkg/mixed.go'], dependsOn: [], obligations: ['compute'] }],
+    }],
+  });
+  const sharedValidated = validate(specLarge, { ...source, files: [mixed] }, sharedPlan, sharedFacts);
+  expect(sharedValidated.units[0].tasks.flatMap(t => t.ranges ?? [])).toEqual([{ path: mixed, start: 1, end: 5 }]);
+
+  const allRetired = structuredClone(sharedPlan);
+  allRetired.retiredSources!.push({ path: mixed, symbolId: sharedLineA.id, reason: 'Also retired.' });
+  const tightFacts: Evidence = {
+    lines: new Map([[mixed, 5]]),
+    declarations: new Map([[mixed, [
+      { ...sharedLineA, startLine: 1, endLine: 3 },
+      { ...sharedLineB, startLine: 4, endLine: 5 },
+    ]]]),
+    edges: [],
+  };
+  allRetired.retiredSources = [
+    { path: mixed, symbolId: sharedLineA.id, reason: 'Retired.' },
+    { path: mixed, symbolId: sharedLineB.id, reason: 'Retired.' },
+  ];
+  expect(() => validate(spec, { ...source, files: [mixed] }, allRetired, tightFacts))
+    .toThrow(`All symbols in ${mixed} are retired; retire the whole file instead`);
+
+  const retiredCallSeam = seamId(facts.edges[1]);
+  const withRetiredSeamBreak = splitPlan();
+  withRetiredSeamBreak.seamBreaks = [{ from: 'app', to: 'u1', obligation: 'compute', seams: [retiredCallSeam] }];
+  withRetiredSeamBreak.units[2].tasks[1].obligations = ['compute'];
+  withRetiredSeamBreak.units[0].tasks[0].obligations = [];
+  expect(() => validate(entrySpec, mixedSource, withRetiredSeamBreak, facts))
+    .toThrow(`references retired seam ${retiredCallSeam}`);
+
+  const withoutIndex = splitPlan();
+  expect(() => validate(entrySpec, mixedSource, withoutIndex))
+    .toThrow(`Retired symbol requires SCIP index for ${mixed}`);
+
+  const unknownSym = splitPlan();
+  unknownSym.retiredSources!.push({ path: mixed, symbolId: 'does-not-exist', reason: 'missing' });
+  expect(() => validate(entrySpec, mixedSource, unknownSym, facts))
+    .toThrow(`Unknown retired symbol does-not-exist in ${mixed}`);
+
+  const dupSym = splitPlan();
+  dupSym.retiredSources!.push({ path: mixed, symbolId: jvmOnly.id, reason: 'dup' });
+  expect(() => validate(entrySpec, mixedSource, dupSym, facts))
+    .toThrow(`Duplicate retired source: ${mixed}:${jvmOnly.id}`);
+
+  const wholeAndSym = splitPlan();
+  wholeAndSym.retiredSources!.push({ path: mixed, reason: 'retire whole file too' });
+  expect(() => validate(entrySpec, mixedSource, wholeAndSym, facts))
+    .toThrow(`Retired source cannot also retire individual symbols: ${mixed}`);
+
+  const ownedRetired = splitPlan();
+  ownedRetired.units[0].symbolOwnership![mixed].symbols.push(jvmOnly.id);
+  expect(() => validate(entrySpec, mixedSource, ownedRetired, facts))
+    .toThrow(`Retired symbol cannot be owned by u1: ${mixed}:${jvmOnly.id}`);
+
+  const rangeMode = splitPlan();
+  rangeMode.units[0].symbolOwnership = { [mixed]: { symbols: [], ranges: [{ path: mixed, start: 1, end: 5 }] } };
+  rangeMode.units[1].symbolOwnership = { [mixed]: { symbols: [], ranges: [{ path: mixed, start: 15, end: 20 }] } };
+  expect(() => validate(entrySpec, mixedSource, rangeMode, facts))
+    .toThrow(`Retired symbols cannot be combined with range ownership in u1 for ${mixed}`);
+
+  const updatedOneReason = mergePlanPatch(validated, {
+    units: validated.units,
+    retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'Updated JMX rationale.' }],
+  });
+  const revalidated = validate(entrySpec, mixedSource, updatedOneReason, facts);
+  expect(revalidated.obligations.find(o => o.id === jmxId)?.description).toContain('Updated JMX rationale.');
+  expect(revalidated.obligations.find(o => o.id === gcId)?.description).toContain('JVM GC hook not applicable to target.');
+  expect(revalidated.fileMappings?.[entry]).toBe('app/main.go');
+
+  expect(() => mergePlanPatch(validated, {
+    units: validated.units,
+    retiredSources: [
+      { path: mixed, symbolId: jvmOnly.id, reason: 'one' },
+      { path: mixed, symbolId: jvmOnly.id, reason: 'two' },
+    ],
+  })).toThrow(`Duplicate retired source: ${mixed}:${jvmOnly.id}`);
+
+  const unretiredUnit = structuredClone(revalidated.units[0]);
+  unretiredUnit.symbolOwnership![mixed].symbols.push(jvmOnly.id);
+  unretiredUnit.tasks[0].ranges = [{ path: mixed, start: 1, end: 10 }];
+  const unretired = mergePlanPatch(revalidated, { units: [unretiredUnit] });
+  expect(unretired.retiredSources?.some(item => item.path === mixed && item.symbolId === jvmOnly.id)).toBe(false);
+  expect(unretired.retiredSources?.some(item => item.path === mixed && item.symbolId === jvmOnly2.id)).toBe(true);
+  expect(unretired.obligations.some(o => o.id === jmxId)).toBe(false);
+  const unretiredFacts: Evidence = { ...facts, edges: [facts.edges[1]] };
+  const unretiredValidated = validate(entrySpec, mixedSource, unretired, unretiredFacts);
+  expect(unretiredValidated.units.find(u => u.id === 'app')?.dependsOn).toContain('u1');
+
+  const keptOnSourceOnly = mergePlanPatch(singleValidated, { units: singleValidated.units });
+  expect(keptOnSourceOnly.retiredSources).toEqual(singleValidated.retiredSources);
+  expect(keptOnSourceOnly.fileMappings?.[mixed]).toBe('pkg/mixed.go');
+});
+
 function serialPlan(
   tasks: Record<string, unknown>[],
   obligations: { id: string; description: string }[] = [{ id: 'compute', description: 'computes a result' }],

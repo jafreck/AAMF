@@ -195,3 +195,31 @@ it('marks consumer units for rebuild when a retired source reason changes while 
   expect(dispositions.get('a')).toBe('rebuild');
   expect(dispositions.get('b')).toBe('unchanged');
 });
+
+it('marks owning and consumer units for rebuild when a retired symbol reason changes while leaving unrelated units unchanged', () => {
+  const spec = config();
+  const src = { ...source, files: ['a.ts', 'b.ts', 'c.ts'] };
+  const keepA = { id: symbolId('a.ts', { kind: 'function', name: 'keep', signature: null, startLine: 1 }), name: 'keep', kind: 'function', signature: null, startLine: 1, endLine: 5 };
+  const dropA = { id: symbolId('a.ts', { kind: 'function', name: 'drop', signature: null, startLine: 6 }), name: 'drop', kind: 'function', signature: null, startLine: 6, endLine: 10 };
+  const facts: Evidence = {
+    lines: new Map([['a.ts', 10], ['b.ts', 5], ['c.ts', 5]]),
+    declarations: new Map([
+      ['a.ts', [keepA, dropA]],
+      ['b.ts', [{ id: symbolId('b.ts', { kind: 'function', name: 'fb', signature: null, startLine: 1 }), name: 'fb', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+      ['c.ts', [{ id: symbolId('c.ts', { kind: 'function', name: 'fc', signature: null, startLine: 1 }), name: 'fc', kind: 'function', signature: null, startLine: 1, endLine: 5 }]],
+    ]),
+    edges: [{ kind: 'call', from: 'b.ts', to: 'a.ts', name: 'drop', line: 2 }],
+  };
+  const initial = validate(spec, src, {
+    ...makePlan([unitSpec('a', 'a.ts'), unitSpec('b', 'b.ts'), unitSpec('c', 'c.ts')]),
+    retiredSources: [{ path: 'a.ts', symbolId: dropA.id, reason: 'JVM helper.' }],
+  }, facts);
+  const updated = validate(spec, src, mergePlanPatch(initial, {
+    units: initial.units,
+    retiredSources: [{ path: 'a.ts', symbolId: dropA.id, reason: 'Updated rationale.' }],
+  }), facts);
+  const dispositions = diffPlans(initial, updated);
+  expect(dispositions.get('a')).toBe('rebuild');
+  expect(dispositions.get('b')).toBe('rebuild');
+  expect(dispositions.get('c')).toBe('unchanged');
+});
