@@ -478,3 +478,37 @@ it('accepts stage 4 resolver edits within scope when outputFiles is omitted and 
   expect(verdicts.length).toBeGreaterThan(0);
   expect(new Set(discoveries).size).toBe(discoveries.length);
 });
+
+it('audits retiredSources on the workspace parity shard and requires citations before settling', async () => {
+  const f = await fixture();
+  const retired = { path: 'jvm/Platform.java', reason: 'JVM-only sun.misc.Unsafe helper' };
+  f.sourceFiles.push(retired.path);
+  f.plan.retiredSources = [retired];
+  const seen: { shard: string; retiredSources?: { key: string; path: string; reason: string }[] }[] = [];
+  let dropCitation = true;
+  f.hooks.shard = async a => {
+    const parsed = JSON.parse(a.instructions) as {
+      shard: string;
+      sourceParity: Record<string, string>;
+      retiredSources?: { key: string; path: string; reason: string }[];
+    };
+    seen.push({ shard: parsed.shard, retiredSources: parsed.retiredSources });
+    const retiredKeys = new Set((parsed.retiredSources ?? []).map(item => item.key));
+    const citations = a.obligations
+      .filter(id => !(dropCitation && a.job === 'verdict' && retiredKeys.has(id)))
+      .map(id => ({ id, path: parsed.sourceParity[id] ?? a.scope[0], reason: 'Verified retirement' }));
+    return result.parse({
+      status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations, citations,
+    });
+  };
+  await expect(f.run('verified')).rejects.toThrow(/Invalid or missing citation/);
+  const workspaceSeen = seen.find(entry => entry.shard === 'workspace');
+  expect(workspaceSeen?.retiredSources).toHaveLength(1);
+  expect(workspaceSeen?.retiredSources?.[0]).toMatchObject({ path: retired.path, reason: retired.reason });
+  const retiredKey = workspaceSeen!.retiredSources![0].key;
+  dropCitation = false;
+  const verified = await f.run('verified', 'resume');
+  using db = f.db();
+  expect(db.prepare('SELECT kind, status FROM shard_settlements WHERE attempt=? AND obligation=?')
+    .get(verified.attempt, retiredKey)).toEqual({ kind: 'review', status: 'satisfied' });
+});

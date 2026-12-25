@@ -192,11 +192,18 @@ async function workspace(s: Services, signal: AbortSignal) {
   if (!accepted(db, 'oracle')) exhausted(s.writer, 'oracle', `limit of ${limit} rounds`);
 }
 
+interface RetiredSourceReview {
+  key: string;
+  path: string;
+  reason: string;
+}
+
 interface Shard {
   key: string;
   files: string[];
   obligations: string[];
   parity: Record<string, string>;
+  retired: RetiredSourceReview[];
   entries: string;
   changes: ParityChange[];
 }
@@ -208,7 +215,8 @@ interface ReviewGroup {
   obligations: string[];
 }
 
-function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map<string, ParityChange>) {
+function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map<string, ParityChange>,
+  retired: readonly RetiredSourceReview[] = []) {
   const shards: Shard[] = [];
   let bytes = 0;
   for (const file of [...group.files].sort()) {
@@ -221,7 +229,7 @@ function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map
     let shard = shards.at(-1);
     if (!shard || shard.files.length >= 128 || bytes + size > 60 * 1024) {
       shard = { key: shards.length ? `${group.key}:${shards.length + 1}` : group.key,
-        files: [], obligations: [], parity: {}, entries: '', changes: [] };
+        files: [], obligations: [], parity: {}, retired: [], entries: '', changes: [] };
       shards.push(shard);
       bytes = 0;
     }
@@ -246,6 +254,7 @@ function partition(group: ReviewGroup, entries: Map<string, Entry>, parity?: Map
     }
   }
   shards[0].obligations.push(...group.obligations.filter(id => !assigned.has(id)));
+  if (retired.length) shards[0].retired.push(...retired);
   return shards;
 }
 
@@ -326,8 +335,18 @@ async function shards(s: Services, plan: Plan, subject: Revision, signal: AbortS
     const opaque = await provenance(s, file, entry, signal);
     route(file, { key: `source-parity-${hash([file, entry])}`, file, opaque });
   }
+  const retired: RetiredSourceReview[] = (plan.retiredSources ?? []).map(item => ({
+    key: `retired-source-${hash([item.path, item.reason])}`,
+    path: item.path,
+    reason: item.reason,
+  }));
+  for (const item of retired) {
+    if (ids.has(item.key)) throw new Error('Ambiguous retired source routing');
+    ids.add(item.key);
+    workspace.obligations.push(item.key);
+  }
   if (!workspace.files.size) workspace.files = new Set(files);
-  return [...assignments.values()].flatMap(group => partition(group, entries)).concat(partition(workspace, entries, parity));
+  return [...assignments.values()].flatMap(group => partition(group, entries)).concat(partition(workspace, entries, parity, retired));
 }
 
 type Review = 'discovery' | 'verdict';
@@ -355,12 +374,13 @@ function shardOutcome(review: Review, output: Result): ShardOutcome {
 }
 
 function parityFinding(shard: Shard, subject: Revision, finding: Issue, citations: Result['citations']): RepairFinding {
+  const retiredKeys = new Set(shard.retired.map(item => item.key));
   const relevant = (id: string, path: string) => finding.obligations.includes(id) || finding.paths.includes(path);
   const parity = shard.changes.filter(({ key }) => relevant(key, shard.parity[key]));
   return {
     ...finding,
     id: `parity-${hash([finding.id, [...finding.paths].sort(), finding.category ?? null])}`, rawId: finding.id,
-    obligations: finding.obligations.filter(id => !Object.hasOwn(shard.parity, id)),
+    obligations: finding.obligations.filter(id => !Object.hasOwn(shard.parity, id) && !retiredKeys.has(id)),
     evidence: { shard: shard.key, subject: subject.tree, parity, citations: citations?.filter(cite => relevant(cite.id, cite.path)) },
   };
 }
@@ -388,7 +408,10 @@ async function reviewShard(s: Services, { kind, base, subject, signal }: RoundRe
     design: plan, unit, contextScope: unit ? { kind: 'unit' as const, unitId: unit.id } : { kind: 'workspace' as const },
     selection: {
       paths: shard.files, obligations: shard.obligations, affected: shard.obligations,
-      details: { shard: shard.key, sourceParity: shard.parity },
+      details: {
+        shard: shard.key, sourceParity: shard.parity,
+        ...(shard.retired.length ? { retiredSources: shard.retired } : {}),
+      },
     },
     job: kind, evidence: parityEvidence(subject.tree, shard.entries, shard.changes),
   };
@@ -459,8 +482,12 @@ function collectReviews(s: Services, subject: Revision, plan: Plan, reviews: Rea
   const verdicts: Verdict[] = [];
   const profile = verificationProfile(s.spec);
   for (const [shard, outcome] of reviews) {
+    const retiredKeys = new Set(shard.retired.map(item => item.key));
     for (const id of shard.obligations) {
-      debt.push({ id, shard: shard.key, kind: pending.has(id) ? 'provisional' : Object.hasOwn(shard.parity, id) ? 'review' : 'routed' });
+      debt.push({
+        id, shard: shard.key,
+        kind: pending.has(id) ? 'provisional' : Object.hasOwn(shard.parity, id) || retiredKeys.has(id) ? 'review' : 'routed',
+      });
     }
     switch (outcome.kind) {
       case 'incomplete': throw new Error(`Failed shard ${shard.key}: incomplete review`);

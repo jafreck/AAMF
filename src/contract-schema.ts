@@ -78,11 +78,14 @@ export const unit = z.strictObject({
   packageName: z.string().min(1).optional(),
   publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
 });
+export const retiredSource = z.strictObject({ path, reason: z.string().trim().min(1) });
+export type RetiredSource = z.infer<typeof retiredSource>;
 export const proposal = z.strictObject({
   architecture: z.string().min(1), units: z.array(unit).min(1),
   obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).min(1),
   finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
   fileMappings: z.record(path, path).optional(),
+  retiredSources: z.array(retiredSource).optional(),
   seamBreaks: z.array(z.strictObject({
     from: id, to: id, obligation: id, seams: z.array(z.string().min(1)).min(1),
   })).optional(),
@@ -98,6 +101,7 @@ export const planPatch = z.strictObject({
   removeUnits: z.array(id).optional(),
   obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).optional(),
   fileMappings: z.record(path, path).optional(),
+  retiredSources: z.array(retiredSource).optional(),
   seamBreaks: z.array(z.strictObject({
     from: id, to: id, obligation: id, seams: z.array(z.string().min(1)).min(1),
   })).optional(),

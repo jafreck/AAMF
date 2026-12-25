@@ -119,6 +119,7 @@ interface OwnershipMap {
   symbolOwners: Map<string, Map<string, Unit>>;
   remainderOwners: Map<string, Unit>;
   rangeOwners: Map<string, { start: number; end: number; unit: Unit }[]>;
+  retiredFiles: Set<string>;
 }
 
 function mergeIntervals(intervals: readonly { start: number; end: number }[]) {
@@ -187,11 +188,21 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
   for (const file of mappings.keys()) {
     if (!files.has(file)) problems.push(`Unknown mapped source: ${file}`);
   }
+  const retiredFiles = new Set<string>();
+  for (const entry of plan.retiredSources ?? []) {
+    if (!files.has(entry.path)) problems.push(`Unknown retired source: ${entry.path}`);
+    if (retiredFiles.has(entry.path)) problems.push(`Duplicate retired source: ${entry.path}`);
+    retiredFiles.add(entry.path);
+    if (mappings.has(entry.path)) problems.push(`Retired source cannot have file mapping: ${entry.path}`);
+  }
   for (const unit of plan.units) {
     for (const [file, entry] of Object.entries(unit.symbolOwnership ?? {})) {
       if (!files.has(file)) {
         problems.push(`Unknown symbol-owned source in ${unit.id}: ${file}`);
         continue;
+      }
+      if (retiredFiles.has(file)) {
+        problems.push(`Retired source cannot have symbol ownership: ${file}`);
       }
       if (mappings.has(file)) {
         problems.push(`Ambiguous file and symbol ownership: ${file}`);
@@ -274,6 +285,10 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
           problems.push(`Unknown or duplicate source in ${task.id}: ${file}`);
           continue;
         }
+        if (retiredFiles.has(file)) {
+          problems.push(`Retired source cannot be assigned to ${task.id}: ${file}`);
+          continue;
+        }
         if (symbolSplitFiles.has(file)) {
           if (!unit.symbolOwnership?.[file]) {
             problems.push(`Unit ${unit.id} references split source without symbolOwnership: ${file}`);
@@ -342,11 +357,11 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
       if (complete) coverExact(file, unit.id, owned, assigned, problems);
     }
   }
-  const missing = source.files.filter(file => !coveredSources.has(file));
+  const missing = source.files.filter(file => !coveredSources.has(file) && !retiredFiles.has(file));
   if (missing.length) problems.push(`Uncovered source files: ${missing.join(', ')}`);
   for (const [file, assigned] of ranges) cover(file, assigned, evidence!.lines.get(file)!, problems);
   if (mappings.size) plan.fileMappings = Object.fromEntries(mappings);
-  return { fileOwners, symbolOwners, remainderOwners, rangeOwners };
+  return { fileOwners, symbolOwners, remainderOwners, rangeOwners, retiredFiles };
 }
 
 function resolveOwner(ownershipMap: OwnershipMap, evidence: Evidence, file: string, line?: number, name?: string): Unit | undefined {
@@ -451,6 +466,7 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   if (evidence) {
     const observed = new Map<string, { consumer: Unit; provider: Unit; edge: Evidence['edges'][number] }>();
     for (const edge of evidence.edges) {
+      if (owners.retiredFiles.has(edge.from)) continue;
       const consumer = resolveOwner(owners, evidence, edge.from, edge.line);
       if (!consumer) {
         problems.push(`Unindexed edge source: ${edge.from}`);
@@ -610,6 +626,28 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
   if (next.fileMappings) {
     for (const file of splitFiles) delete next.fileMappings[file];
     if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
+  }
+  const explicitRetired = new Set((patch.retiredSources ?? []).map(item => item.path));
+  const explicitFileMappings = new Set(Object.keys(patch.fileMappings ?? {}));
+  if (patch.retiredSources?.length) {
+    const byPath = new Map((next.retiredSources ?? []).map(item => [item.path, item]));
+    for (const item of patch.retiredSources) byPath.set(item.path, item);
+    next.retiredSources = [...byPath.values()];
+  }
+  if (next.fileMappings && explicitRetired.size) {
+    for (const file of explicitRetired) {
+      if (!explicitFileMappings.has(file)) delete next.fileMappings[file];
+    }
+    if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
+  }
+  if (next.retiredSources?.length) {
+    const ownedSources = new Set(next.units.flatMap(unit => [
+      ...Object.keys(unit.symbolOwnership ?? {}),
+      ...unit.tasks.flatMap(task => task.sources),
+    ]));
+    next.retiredSources = next.retiredSources.filter(item =>
+      explicitRetired.has(item.path) || (!ownedSources.has(item.path) && !next.fileMappings?.[item.path]));
+    if (!next.retiredSources.length) delete next.retiredSources;
   }
   if (next.seamBreaks?.length && removed.size) {
     next.seamBreaks = next.seamBreaks.filter(item => !removed.has(item.from) && !removed.has(item.to));

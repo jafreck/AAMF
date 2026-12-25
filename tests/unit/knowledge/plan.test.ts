@@ -454,3 +454,133 @@ it('validates symbolOwnership ranges, rejects mixed modes, dropped files, and un
   multiTaskPartitioned.units[1].tasks[1].ranges = [{ path: big, start: 6, end: 10 }];
   expect(validate(spec, splitSource, multiTaskPartitioned, facts).units[1].tasks).toHaveLength(2);
 });
+
+it('accounts for explicitly retired source files with rationale and rejects conflicts or invalid entries', () => {
+  expect(proposal.safeParse({ ...plan(), retiredSources: [{ path: 'lib/a.ts', reason: '   ' }] }).success).toBe(false);
+  expect(proposal.safeParse({ ...plan(), retiredSources: [{ path: '../a.ts', reason: 'jvm only' }] }).success).toBe(false);
+  expect(proposal.safeParse({ ...plan(), retiredSources: [{ path: 'lib/a.ts', reason: 'jvm only', extra: true }] }).success).toBe(false);
+
+  const spec = config();
+  const retired = 'common/unsafe/Platform.java';
+  const withRetiredSource = { ...source, files: [...source.files, retired] };
+  const input = plan();
+  expect(() => validatePlan(spec, withRetiredSource, input)).toThrow(/Uncovered source files: common\/unsafe\/Platform\.java/);
+
+  input.retiredSources = [{ path: retired, reason: 'JVM-only sun.misc.Unsafe helper not used in Rust-native target' }];
+  expect(validatePlan(spec, withRetiredSource, input).retiredSources).toEqual(input.retiredSources);
+
+  const withUnknown = { ...plan(), retiredSources: [{ path: 'missing.java', reason: 'not indexed' }] };
+  expect(() => validatePlan(spec, source, withUnknown)).toThrow(/Unknown retired source: missing\.java/);
+
+  const withDuplicate = {
+    ...plan(),
+    retiredSources: [
+      { path: retired, reason: 'reason 1' },
+      { path: retired, reason: 'reason 2' },
+    ],
+  };
+  expect(() => validatePlan(spec, withRetiredSource, withDuplicate)).toThrow(/Duplicate retired source: common\/unsafe\/Platform\.java/);
+
+  const assignedConflict = plan();
+  assignedConflict.retiredSources = [{ path: 'b.ts', reason: 'should conflict with task b' }];
+  expect(() => validatePlan(spec, source, assignedConflict)).toThrow(/Retired source cannot be assigned to b: b\.ts/);
+
+  const mappingConflict = plan();
+  mappingConflict.fileMappings = { [retired]: 'pkg/platform.go' };
+  mappingConflict.retiredSources = [{ path: retired, reason: 'should conflict with mapping' }];
+  expect(() => validatePlan(spec, withRetiredSource, mappingConflict)).toThrow(/Retired source cannot have file mapping/);
+
+  const facts: Evidence = {
+    lines: new Map([['lib/a.ts', 2], ['b.ts', 2], [retired, 10]]),
+    declarations: new Map([
+      ['lib/a.ts', [sym('lib/a.ts', 'f1', 1, 2)]],
+      ['b.ts', [sym('b.ts', 'bar', 1, 2)]],
+      [retired, [sym(retired, 'allocate', 1, 10)]],
+    ]),
+    edges: [
+      { kind: 'call', from: retired, to: 'b.ts', name: 'bar', line: 3 },
+      { kind: 'call', from: 'lib/a.ts', to: retired, name: 'allocate', line: 1 },
+    ],
+  };
+  const validatedWithEdges = validate(spec, withRetiredSource, input, facts);
+  expect(validatedWithEdges.retiredSources).toEqual(input.retiredSources);
+  expect(validatedWithEdges.units[0].tasks.some(task => task.obligations.includes('seams-pkg'))).toBe(true);
+
+  const symConflict = structuredClone(input);
+  symConflict.units[0].symbolOwnership = { [retired]: { symbols: [sym(retired, 'allocate', 1, 10).id] } };
+  expect(() => validate(spec, withRetiredSource, symConflict, facts)).toThrow(/Retired source cannot have symbol ownership/);
+
+  const seamToRetired = seamId(facts.edges[1]);
+  const badSeamBreak = structuredClone(input);
+  badSeamBreak.seamBreaks = [{ from: 'pkg', to: 'pkg', obligation: 'compute', seams: [seamToRetired] }];
+  expect(() => validate(spec, withRetiredSource, badSeamBreak, facts)).toThrow(/Self seam break/);
+
+  const withOtherUnit = plan();
+  const taskB = withOtherUnit.units[0].tasks.pop()!;
+  taskB.paths = ['api/b.go'];
+  withOtherUnit.units[0].tasks[0].obligations.push('compute');
+  withOtherUnit.units.push({ ...withOtherUnit.units[0], id: 'api', root: 'api', tasks: [taskB] });
+  withOtherUnit.retiredSources = [{ path: retired, reason: 'JVM-only helper' }];
+  withOtherUnit.seamBreaks = [{ from: 'pkg', to: 'api', obligation: 'compute', seams: [seamToRetired] }];
+  expect(() => validate(spec, withRetiredSource, withOtherUnit, facts)).toThrow(new RegExp(`unknown seam ${seamToRetired}`));
+});
+
+it('merges retiredSources in plan patches while supporting in-place retirement, un-retirement, and conflict detection', () => {
+  const spec = config();
+  const retired = 'common/unsafe/Platform.java';
+  const withRetiredSource = { ...source, files: [...source.files, retired] };
+  const base = validate(spec, withRetiredSource, {
+    ...plan(),
+    retiredSources: [{ path: retired, reason: 'initial reason' }],
+  }, {
+    lines: new Map([['lib/a.ts', 2], ['b.ts', 2], [retired, 10]]),
+    declarations: new Map([
+      ['lib/a.ts', [sym('lib/a.ts', 'f1', 1, 2)]],
+      ['b.ts', [sym('b.ts', 'bar', 1, 2)]],
+      [retired, [sym(retired, 'allocate', 1, 10)]],
+    ]),
+    edges: [],
+  });
+
+  const preserved = mergePlanPatch(base, {
+    units: [{ ...base.units[0], contract: 'updated contract' }],
+  });
+  expect(preserved.retiredSources).toEqual([{ path: retired, reason: 'initial reason' }]);
+
+  const updatedReason = mergePlanPatch(base, {
+    units: base.units,
+    retiredSources: [{ path: retired, reason: 'refined reason' }],
+  });
+  expect(updatedReason.retiredSources).toEqual([{ path: retired, reason: 'refined reason' }]);
+
+  const retireMapped = mergePlanPatch(base, {
+    units: [{ ...base.units[0], tasks: [base.units[0].tasks[0]] }],
+    retiredSources: [{ path: 'b.ts', reason: 'runtime-only helper' }],
+  });
+  expect(retireMapped.fileMappings?.['b.ts']).toBeUndefined();
+  expect(retireMapped.retiredSources).toEqual([
+    { path: retired, reason: 'initial reason' },
+    { path: 'b.ts', reason: 'runtime-only helper' },
+  ]);
+
+  const unretired = mergePlanPatch(base, {
+    units: [{
+      ...base.units[0],
+      tasks: [...base.units[0].tasks, {
+        id: 'platform', description: 'port platform', sources: [retired], paths: ['pkg/platform.go'], dependsOn: [], obligations: [],
+      }],
+    }],
+  });
+  expect(unretired.retiredSources).toBeUndefined();
+
+  const conflicting = mergePlanPatch(base, {
+    units: [{
+      ...base.units[0],
+      tasks: [...base.units[0].tasks, {
+        id: 'platform', description: 'port platform', sources: [retired], paths: ['pkg/platform.go'], dependsOn: [], obligations: [],
+      }],
+    }],
+    retiredSources: [{ path: retired, reason: 'still retired' }],
+  });
+  expect(() => validate(spec, withRetiredSource, conflicting)).toThrow(/Retired source cannot be assigned to platform/);
+});

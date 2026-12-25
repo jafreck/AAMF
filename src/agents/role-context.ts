@@ -136,11 +136,11 @@ and assign them to tasks for policy, compatibility and build profiles beyond the
 requirement obligations are added by the validator to every unit; do not declare or paraphrase them. Address every
 configured requirement in the design.`, {
     source: 'overview', tools: 'read',
-    criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
+    criteria: 'Cover every source (assign to a unit or explicitly retire in retiredSources with rationale), seam and obligation. Revise the rejected proposal in previous when present.',
   }, source, design, {
     proposal: defineJob('planner', 'proposal', 'read', [1], source, design),
     replan: defineJob('planner', 'replan', 'read', [3], target, replan, {
-      instruction: 'Inspect the live target checkout and return a minimal planPatch updating only affected units, dependencies, obligations, or seamBreaks without altering unrelated done units.',
+      instruction: 'Inspect the live target checkout and return a minimal planPatch updating only affected units, dependencies, obligations, retiredSources, or seamBreaks without altering unrelated done units.',
     }),
   }),
   implementer: defineRole('implementer', `Port the assigned source behavior and tests into the specified paths, including failures and edge cases.
@@ -201,10 +201,10 @@ Cite existing one-based lines or inclusive ranges only.`,
 Confirm each assigned finding by exact id and cite at least one of that finding's exact paths.`,
     }),
     discovery: defineJob('auditor', 'discovery', 'read', [5], target, review, {
-      evidence: 'parity', instruction: 'Discover shard-wide gaps including omissions, stubs and dependency seams; cite exact parity paths for proven obligations.',
+      evidence: 'parity', instruction: 'Discover shard-wide gaps including omissions, stubs and dependency seams; cite exact parity paths for proven obligations. Verify any listed retiredSources are genuinely language- or runtime-specific with no dropped required behavior.',
     }),
     verdict: defineJob('auditor', 'verdict', 'read', [5], target, review, {
-      evidence: 'parity', instruction: 'Review all assigned files and witness every assigned obligation for certification, citing exact parity paths.',
+      evidence: 'parity', instruction: 'Review all assigned files and witness every assigned obligation for certification, citing exact parity paths. Verify any listed retiredSources are genuinely language- or runtime-specific with no dropped required behavior.',
     }),
   }),
   finalizer: defineRole('finalizer', `Finalize the migrated project with executable end-to-end tests and accurate documentation.
