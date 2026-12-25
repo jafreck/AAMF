@@ -1,5 +1,5 @@
 import '../../shared/migration.ts';
-import { dispatch, fixture, gap, planned, verdict } from '../../shared/operations.ts';
+import { dispatch, fixture, gap, planned, propose, verdict } from '../../shared/operations.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,10 +10,9 @@ import { result, type Assignment, type Attribution, type CheckedDispatch, type D
 import { launchStageAgent } from '../../../src/migration/invocation.ts';
 import { decide, packages } from '../../../src/migration/operations.ts';
 import { assertRepairs } from '../../../src/migration/repair-state.ts';
-import { accept } from '../../../src/state/accept.ts';
-import { proposed, required } from '../../../src/state/identity.ts';
+import { required } from '../../../src/state/identity.ts';
 import { claim } from '../../../src/state/schema.ts';
-import { begin, fail, recordCandidate } from '../../../src/state/work.ts';
+import { begin, fail } from '../../../src/state/work.ts';
 
 it('keeps resolver and confirmation assignments stable despite unrelated ledger activity', async () => {
   const run = async (unrelated: boolean) => {
@@ -506,21 +505,17 @@ it.each([
   { name: 'final:e2e-tester', stage: 5, stream: 'private:final', policy: 'parity' as const, scope: ['.'], authoredPaths: ['app.test.js'], agent: { role: 'finalizer' as const, job: 'test' as const } },
   { name: 'final:doc-writer', stage: 5, stream: 'private:final', policy: 'parity' as const, scope: ['.'], authoredPaths: ['README.md'], agent: { role: 'finalizer' as const, job: 'docs' as const } },
 ])('resets decision retry budget per session while staying bounded for $name', async target => {
-  const { s, change, db, signal, plan } = target.name === 'skeleton' ? await fixture() : await planned();
+  const scaffold = target.name === 'skeleton';
+  const { s, change, db, signal, plan } = scaffold ? await propose() : await planned();
   const verify: Verify = async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
   let dependencies = change.dependencies;
   let deltas: typeof change.deltas;
-  if (target.name === 'skeleton') {
-    const planJob = begin(s.writer, { ...change, stage: 1, name: 'plan', policy: 'plan', scope: [] });
-    await launchStageAgent({ ...s, dispatch: checked(async () => result.parse({ status: 'pass', summary: '', plan })) }, {
-      job: planJob, brief: { ...change, job: 'proposal' }, role: 'planner', target: change.base, cwd: s.source.root, signal, scope: [],
-    });
-    recordCandidate(s.writer, planJob, change.base, change.base);
-    change.base = accept(s.writer, planJob, {
-      disposition: 'administrative', boundary: 'plan', proposal: plan, requirements: [], guidance: [],
-    });
-    change.plan = proposed(db).id;
-  } else if (target.name === 'publish:api') {
+  const effects = scaffold
+    ? { disposition: 'publish' as const, boundary: 'skeleton', plan }
+    : target.name === 'publish:api'
+      ? { disposition: 'publish' as const, boundary: 'cut:api', units: ['api'] }
+      : { disposition: 'retain' as const };
+  if (target.name === 'publish:api') {
     const tip = await decide({ ...s, verify }, {
       ...change, stage: 3, name: 'integrate:api', stream: 'private:unit:api', policy: 'unit',
       role: 'implementer', job: 'integrate', scope: ['a'], unit: plan.units[0],
@@ -542,25 +537,10 @@ it.each([
     return result.parse({ status: 'pass', summary: 'done', outputFiles: [file] });
   };
   const decision = {
-    ...change,
-    ...target.agent,
-    stage: target.stage,
-    name: target.name,
-    stream: target.stream,
-    policy: target.policy,
-    scope: target.scope,
-    dependencies,
-    deltas,
-    authoredPaths: target.authoredPaths,
+    ...change, ...target.agent, stage: target.stage, name: target.name, stream: target.stream, policy: target.policy,
+    scope: target.scope, dependencies, deltas, authoredPaths: target.authoredPaths,
     unit: target.policy === 'unit' ? plan.units[0] : undefined,
-    findings: undefined,
-    convergence: false,
-    selection: { obligations: [] },
-    effects: target.name === 'skeleton'
-      ? { disposition: 'publish' as const, boundary: 'skeleton', plan }
-      : target.name === 'publish:api'
-        ? { disposition: 'publish' as const, boundary: 'cut:api', units: ['api'] }
-        : { disposition: 'retain' as const },
+    findings: undefined, convergence: false, selection: { obligations: [] }, effects,
   };
   await expect(decide({ ...s, verify, dispatch: checked(custom) }, decision, limit, signal))
     .rejects.toThrow(/exhausted \(round limit\)/);
@@ -577,7 +557,40 @@ it.each([
     .resolves.toBeDefined();
   expect(calls).toBe(5);
   expect(attempts).toEqual([1, 2, 3, 4, 5]);
-  const rows = db.prepare(`SELECT a.outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name=? ORDER BY a.id`)
-    .all(target.name) as { outcome: string }[];
+  const rows = db.prepare(`SELECT a.outcome, a.session FROM attempts a JOIN work w ON w.id=a.work WHERE w.name=? ORDER BY a.id`)
+    .all(target.name);
   expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
+  expect(new Set(rows.map(row => row.session)).size).toBe(3);
+  const limits = db.prepare(`SELECT reason FROM repair_limits WHERE name=? ORDER BY id`).all(target.name);
+  expect(limits).toEqual([{ reason: 'round limit' }, { reason: 'round limit' }]);
+});
+
+it('resets Stage 3 maxAuditRounds per session while enforcing it within each session', async () => {
+  const { s, change, db, signal } = await planned();
+  s.spec.verification.maxAuditRounds = 1;
+  let audits = 0;
+  const verify: Verify = async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
+  const custom: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') {
+      if (audits++ === 0) return result.parse({
+        status: 'failed', summary: 'audit-fail', checkedFiles: a.scope,
+        findings: [gap('audit-issue', 'a')],
+      });
+      return verdict(a);
+    }
+    await writeFile(join(env.cwd, 'a'), `v${audits}`);
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: ['a'] });
+  };
+  const task = {
+    ...change, stage: 3, name: 'task:audited', stream: 'private:unit:a', policy: 'task' as const,
+    role: 'implementer' as const, job: 'serial' as const, scope: ['a'], authoredPaths: ['a'],
+    findings: undefined, convergence: false, selection: { obligations: [] }, effects: { disposition: 'retain' as const },
+  };
+  await expect(decide({ ...s, verify, dispatch: checked(custom) }, task, 5, signal))
+    .rejects.toThrow(/exhausted \(audit limit\)/);
+  expect(audits).toBe(1);
+  await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, task, 5, signal))
+    .resolves.toBeDefined();
+  expect(audits).toBe(2);
+  expect(db.prepare(`SELECT reason FROM repair_limits WHERE name='task:audited'`).all()).toEqual([{ reason: 'audit limit' }]);
 });

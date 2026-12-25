@@ -77,7 +77,7 @@ export async function fixture() {
   return { s, change, db, plan, signal: new AbortController().signal };
 }
 
-export async function planned() {
+export async function propose() {
   const f = await fixture();
   const { s, change, signal, db, plan } = f;
   await mkdir(s.source.root);
@@ -87,10 +87,17 @@ export async function planned() {
     job, brief: { ...change, job: 'proposal' }, role: 'planner', target: change.base, cwd: s.source.root, signal, scope: [],
   });
   recordCandidate(s.writer, job, change.base, change.base);
-  const base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan,
+  change.base = accept(s.writer, job, { disposition: 'administrative', boundary: 'plan', proposal: plan,
     requirements: [], guidance: [] });
+  change.plan = proposed(db).id;
+  return f;
+}
+
+export async function planned() {
+  const f = await propose();
+  const { s, change, signal, db, plan } = f;
   change.base = await decide(s, {
-    ...change, stage: 2, base, name: 'skeleton', policy: 'scaffold', plan: proposed(db).id, findings: undefined,
+    ...change, stage: 2, name: 'skeleton', policy: 'scaffold', findings: undefined,
     effects: { disposition: 'certify', boundary: 'skeleton', plan },
   }, 1, signal);
   change.plan = frozen(db).id;

@@ -911,7 +911,7 @@ it('resets an exhausted Stage 3 task retry budget on resume without retry or rew
   using db = f.read();
   expect(accepted(db, 'task:make-core')).toBeDefined();
   const rows = db.prepare(`SELECT a.outcome, a.session FROM attempts a JOIN work w ON w.id=a.work
-    WHERE w.name='task:make-core' ORDER BY a.id`).all() as { outcome: string; session: string }[];
+    WHERE w.name='task:make-core' ORDER BY a.id`).all();
   expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
   expect(new Set(rows.map(row => row.session)).size).toBe(3);
 });
