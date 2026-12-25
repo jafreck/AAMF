@@ -23,16 +23,17 @@ export interface InspectResultByView {
   safePoints: ReturnType<Operational['safePoints']>;
   cost: ReturnType<Operational['cost']>;
   failures: ReturnType<Operational['failures']>;
+  diagnostics: ReturnType<Operational['diagnostics']>;
 }
 
 export type InspectView = keyof InspectResultByView;
-export const inspectViews = ['overview', 'status', 'units', 'tasks', 'obligations', 'safe-points', 'safePoints', 'cost', 'failures'] as const;
+export const inspectViews = ['overview', 'status', 'units', 'tasks', 'obligations', 'safe-points', 'safePoints', 'cost', 'failures', 'diagnostics'] as const;
 
 const queryView = (view: string) => view === 'safe-points' ? 'safePoints' : view;
 
 function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?: RunCursor): InspectResultByView[V] {
   const operational = queries.operational;
-  if (cursor !== undefined && (view === 'overview' || view === 'status' || view === 'cost')) {
+  if (cursor !== undefined && (view === 'overview' || view === 'status' || view === 'cost' || view === 'diagnostics')) {
     validateCursor(cursor, queries.marker, view);
   }
   const result: { [V in InspectView]: () => InspectResultByView[V] } = {
@@ -40,6 +41,7 @@ function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?
     units: () => operational.units(cursor), tasks: () => operational.tasks(cursor), obligations: () => operational.obligations(cursor),
     'safe-points': () => operational.safePoints(cursor), safePoints: () => operational.safePoints(cursor),
     cost: () => operational.cost(), failures: () => operational.failures(cursor),
+    diagnostics: () => operational.diagnostics(),
   };
   return result[view]();
 }

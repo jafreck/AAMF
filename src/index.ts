@@ -131,11 +131,17 @@ export async function main(argv: string[]) {
     await restore(config(), directory);
     print({ ok: true, directory });
   });
-  cli.command('inspect [view]').alias('status').option('--view <view>', 'overview, units, tasks, obligations, safe-points, cost or failures')
-    .action((view, opts) => {
+  cli.command('inspect [view] [id]').alias('status').option('--view <view>', 'overview, units, tasks, obligations, safe-points, cost, failures, diagnostics or invocation')
+    .action((view, item, opts) => {
       const observations = backend.inspect(database(config()));
       const selected = opts.view ?? view;
       if (selected === undefined) return console.log(formatInspectResult(observations.snapshot()));
+      if (selected === 'invocation') {
+        if (!item) throw new Error('Specify an invocation id');
+        const record = observations.invocation(item);
+        if (!record) throw new Error(`Unknown invocation: ${item}`);
+        return console.log(formatInspectResult(record));
+      }
       const parsed = z.enum(inspectViews).safeParse(selected);
       if (!parsed.success) throw new Error(`Invalid inspection view: ${selected}`);
       return console.log(formatInspectResult(observations.inspect(parsed.data)));

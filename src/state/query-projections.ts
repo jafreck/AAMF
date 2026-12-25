@@ -98,8 +98,10 @@ export interface AttemptDetail {
       error: string | null; metadata: unknown; usage: unknown;
     }[];
   }[];
-  gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null }[];
-  findings: { id: number; code: string; severity: string | null; category: string | null; message: string; paths: unknown }[];
+  gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null;
+    waiver?: string | null; findings?: unknown; binding?: string | null }[];
+  findings: { id: number; code: string; severity: string | null; category: string | null; message: string; paths: unknown;
+    evidence?: unknown; test?: unknown }[];
 }
 
 export type InvocationDetail = LedgerFacts['invocations'][number] & {
@@ -382,12 +384,13 @@ export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] 
     const gateBudget = budget(maxDetail, mark);
     const checks = attemptGates.map(g => ({
       verification: g.verification, name: g.name, passed: Boolean(g.passed), exitCode: g.exitCode,
-      diagnostics: gateBudget.text(g.diagnostics, true),
+      diagnostics: gateBudget.text(g.diagnostics, true), waiver: g.waiver, findings: gateBudget.parse(g.findings), binding: g.binding,
     }));
     const findingBudget = budget(maxDetail, mark);
     const found = attemptFindings.map(f => ({
       id: f.id, code: f.code, severity: f.severity, category: f.category,
       message: findingBudget.text(f.message) ?? '', paths: findingBudget.parse(f.paths),
+      evidence: findingBudget.parse(f.evidence), test: findingBudget.parse(f.test),
     }));
     const invocationBudget = budget(maxDetail, mark);
     const calls = attemptAssignments.map(s => {
