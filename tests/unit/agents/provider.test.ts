@@ -4,7 +4,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
-import { PromptAssembler } from '../../../src/agents/prompt-assembler.ts';
 import { materialize } from '../../../src/agents/roles.ts';
 import { createEventLogger, terminal, TransportFailure } from '../../../src/agents/provider.ts';
 import { ResponseCorrection } from '../../../src/contracts.ts';
@@ -217,24 +216,21 @@ it('allows the Lore retrieval server in Copilot invocations', async () => {
   });
 });
 
-it('reuses one prompt assembler across assignments and schema retries in a runtime', async () => {
+it('keeps stable role and workspace segment hashes across assignments and schema retries', async () => {
   spec.agents.runtime = 'claude-code';
-  const assemble = vi.spyOn(PromptAssembler.prototype, 'assemble');
   let calls = 0;
   scriptCommands(async () => {
     calls++;
     return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done', outputFiles: [] }) }) };
   });
   const dispatch = createTestDispatch();
-  try {
-    await dispatch(work, env, accounting);
-    await dispatch(work, env, accounting);
-    expect(assemble).toHaveBeenCalledTimes(3);
-    expect(assemble.mock.contexts[0]).toBe(assemble.mock.contexts[1]);
-    expect(assemble.mock.contexts[1]).toBe(assemble.mock.contexts[2]);
-  } finally {
-    assemble.mockRestore();
-  }
+  await dispatch(work, env, accounting);
+  await dispatch(work, env, accounting);
+  const metadata = accounting.start.mock.calls.map(call => call[3]);
+  expect(metadata).toHaveLength(3);
+  expect(metadata[1]?.segments?.role).toEqual(metadata[0]?.segments?.role);
+  expect(metadata[2]?.segments?.role).toEqual(metadata[0]?.segments?.role);
+  expect(metadata[2]?.segments?.workspace).toEqual(metadata[0]?.segments?.workspace);
 });
 
 it('uses the injected retry sleep and stops when aborted during backoff', async () => {
