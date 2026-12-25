@@ -1,9 +1,9 @@
 import { fixture, request, unit } from './units-fixture.ts';
-import * as decisions from '../../src/state/accept.ts';
+import { apiReservationCount, certificateVersion, foreignKeyViolations, unitVersionsFor } from '../shared/ledger-probes.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import { result } from '../../src/contracts.ts';
 import { accepted } from '../../src/state/identity.ts';
 import { latestPlanRevision } from '../../src/state/plan-revisions.ts';
@@ -27,8 +27,7 @@ it('repairs a breaking API in an already published sibling and replays the coord
   expect(f.show(head.commit, 'client/module')).toBe('compatible');
   {
     using db = f.read();
-    expect(db.prepare('SELECT unit FROM unit_versions WHERE acceptance=? ORDER BY unit').all(head.id))
-      .toEqual([{ unit: 'client' }, { unit: 'consumer' }, { unit: 'lib' }]);
+    expect(unitVersionsFor(db, head.id)).toEqual(['client', 'consumer', 'lib']);
     expect(readFacts(db).confirmations.filter(row => row.acceptance === head.id)).toHaveLength(1);
   }
   const authored = [...f.edits];
@@ -71,11 +70,9 @@ it.each(['compatible', 'rewritten'])('retries a client task after a coordinated 
   const retried = await f.execute({ retry: 'task:make-client' }, 'unit:consumer');
   expect(f.show(retried.commit, 'client/module')).toBe(content);
   using db = f.read();
-  expect(db.prepare('SELECT unit FROM unit_versions WHERE acceptance=? ORDER BY unit').all(retried.id))
-    .toEqual([{ unit: 'client' }, { unit: 'consumer' }, { unit: 'lib' }]);
-  expect(db.prepare("SELECT version FROM certificates WHERE acceptance=? AND unit='client'").get(retried.id)?.version)
-    .toBe(retried.id);
-  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  expect(unitVersionsFor(db, retried.id)).toEqual(['client', 'consumer', 'lib']);
+  expect(certificateVersion(db, retried.id, 'client')).toBe(retried.id);
+  expect(foreignKeyViolations(db)).toEqual([]);
 });
 
 it('rejects a dynamic API request to a transitive ancestor', async () => {
@@ -85,7 +82,7 @@ it('rejects a dynamic API request to a transitive ancestor', async () => {
     .rejects.toThrow(/Unauthorized API request from consumer to lib.*direct dependency/);
   using db = f.read();
   expect(accepted(db, 'publish:consumer')).toBeUndefined();
-  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(0);
+  expect(apiReservationCount(db)).toBe(0);
 });
 
 it('canaries high-fan-out dependents before releasing the remaining wave and persists plan revisions', async () => {
@@ -97,25 +94,15 @@ it('canaries high-fan-out dependents before releasing the remaining wave and per
   f.spec.verification.canaryFanOutThreshold = 4;
   f.spec.verification.canaryCount = 1;
   const startedOrder: string[] = [];
-  let canaryPublished = false;
-  const accept = decisions.accept;
-  const spy = vi.spyOn(decisions, 'accept').mockImplementation((...args) => {
-    const dec = accept(...args);
-    if (dec.name === 'publish:d1') canaryPublished = true;
-    return dec;
-  });
   f.intercept.writer = async a => {
     const name = a.scope[0].split('/')[0];
     if (name.startsWith('d')) {
-      startedOrder.push(`${name}:${canaryPublished ? 'after' : 'before'}`);
+      using db = f.read();
+      startedOrder.push(`${name}:${accepted(db, 'publish:d1') ? 'after' : 'before'}`);
     }
     return undefined;
   };
-  try {
-    await f.execute('run', 'unit:top');
-  } finally {
-    spy.mockRestore();
-  }
+  await f.execute('run', 'unit:top');
   expect(startedOrder[0]).toBe('d1:before');
   expect(startedOrder.slice(1).every(entry => entry.endsWith(':after'))).toBe(true);
   using db = f.read();
@@ -153,7 +140,7 @@ it('coalesces parallel apiChangeRequests from sibling dependents into a single u
   expect(apiReasons[0]).toContain('Add export for a/module');
   expect(apiReasons[0]).toContain('Add export for b/module');
   using db = f.read();
-  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(1);
+  expect(apiReservationCount(db)).toBe(1);
 });
 
 it('does not skip later-wave apiChangeRequests on an upstream previously coalesced in an earlier wave', async () => {

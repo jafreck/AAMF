@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { database } from '../../../src/run.ts'
 import { readDiagnostics, readFacts } from '../../../src/state/read-facts.ts'
 import { open } from '../../../src/state/schema.ts'
+import { apiReservationCount } from '../../shared/ledger-probes.ts'
 import { compiledSample } from './fixture.ts'
 import { createWorld, promptJobs, readFilesAt, removeWorld, start } from './world.ts'
 
@@ -22,7 +23,7 @@ it('covers task DAG execution, integration, and API evolution', async () => {
       'foundations', 'documents', 'analysis',
     ])
     expect(readDiagnostics(db).apiRequests).toHaveLength(1)
-    expect(z.object({ count: z.number() }).parse(db.prepare('SELECT count(*) count FROM api_reservations').get()).count).toBe(1)
+    expect(apiReservationCount(db)).toBe(1)
     const files = await readFilesAt(world, head, [
       'src/documents/index.js', 'src/documents/accounts.js', 'src/foundations/money.js',
     ])

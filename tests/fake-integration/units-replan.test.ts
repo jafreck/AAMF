@@ -1,4 +1,5 @@
 import { fixture, task, unit } from './units-fixture.ts';
+import { pendingConfirmations } from '../shared/ledger-probes.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -415,7 +416,7 @@ it('closes task manifest-policy findings with passing gate evidence without call
   const facts = readFacts(db);
   const taskAttempt = accepted(db, 'task:make-lib')!.attempt;
   expect(facts.assignments.filter(row => row.attempt === taskAttempt && row.role === 'auditor')).toHaveLength(0);
-  expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(0);
+  expect(pendingConfirmations(db)).toHaveLength(0);
   const verifications = new Map(facts.verifications.map(row => [row.id, row]));
   const taskAttempts = new Set(facts.attempts.filter(row => row.name === 'task:make-lib').map(row => row.id));
   expect(facts.confirmations
