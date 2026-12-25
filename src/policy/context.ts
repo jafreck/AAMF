@@ -1,5 +1,6 @@
 import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief, type ContextScope, type Issue, type ParityChange, type Plan, type Revision,
   type Role, type RoleInputs, type Selection, type SelectionDetails, type Task, type TreeEvidence, type Unit } from '../contracts.ts';
+import { retiredSourceObligationId } from '../knowledge/plan.ts';
 import { canonical, type Spec } from '../spec.ts';
 import { finalizationFacts } from './finalization.ts';
 
@@ -100,18 +101,20 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
     for (const obligation of plan.obligations) obligations.add(obligation.id);
   }
   const mappings = Object.fromEntries(sources.map(file => [file, plan.fileMappings?.[file]]));
-  const includeRetired = Boolean(
-    plan.retiredSources?.length
-    && (selection.details?.replan
-      || selection.details?.shard === 'workspace'
-      || selection.details?.shard?.startsWith('workspace:')),
-  );
+  const sortRetired = (items: NonNullable<Plan['retiredSources']>) =>
+    [...items].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  const retiredSources = !plan.retiredSources?.length ? []
+    : selection.details?.replan
+      ? sortRetired(plan.retiredSources)
+      : selection.details?.shard === 'workspace'
+        ? sortRetired(plan.retiredSources.filter(item => obligations.has(retiredSourceObligationId(item.path))))
+        : [];
   return {
     sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),
     instructions: canonical({
       ...selection.details, mappings, contracts: owners.map(unitContract),
       requirements: plan.obligations.filter(item => obligations.has(item.id)),
-      ...(includeRetired ? { retiredSources: plan.retiredSources } : {}),
+      ...(retiredSources.length ? { retiredSources } : {}),
     }),
   };
 }

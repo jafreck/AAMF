@@ -2,6 +2,7 @@ import { expect, expectTypeOf, it, vi } from 'vitest';
 import { AgentContextService } from '../../../src/agents/context.ts';
 import { agentContext } from '../../../src/agents/role-context.ts';
 import { proposal, type Brief, type Plan } from '../../../src/contracts.ts';
+import { retiredSourceObligationId } from '../../../src/knowledge/plan.ts';
 import { schema } from '../../../src/spec.ts';
 
 const spec = schema.parse({
@@ -98,16 +99,32 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(replanBrief.instructions)).toMatchObject({ retiredSources: retired });
 
+  const retiredObligation = retiredSourceObligationId('unsafe.java');
   const shardBrief = await service.build('verdict', { kind: 'workspace' }, {
     role: 'auditor',
     brief: {
       design: withRetired,
       evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
-      selection: { paths: ['lib/a.ts'], details: { shard: 'workspace', sourceParity: {} } },
+      selection: {
+        paths: ['lib/a.ts'],
+        obligations: [retiredObligation],
+        details: { shard: 'workspace', sourceParity: {} },
+      },
     },
     target, scope: ['lib/a.ts'],
   });
   expect(JSON.parse(shardBrief.instructions)).toMatchObject({ retiredSources: retired });
+
+  const siblingShardBrief = await service.build('verdict', { kind: 'workspace' }, {
+    role: 'auditor',
+    brief: {
+      design: withRetired,
+      evidence: { kind: 'parity', tree: target.tree, content: 'entries' },
+      selection: { paths: ['lib/a.ts'], obligations: [], details: { shard: 'workspace:2', sourceParity: {} } },
+    },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(siblingShardBrief.instructions)).not.toHaveProperty('retiredSources');
 
   const unitShardBrief = await service.build('verdict', { kind: 'unit', unitId: 'math' }, {
     role: 'auditor',
