@@ -164,7 +164,7 @@ test('attempt detail is bounded private text served only on demand by the live s
     invocations: [{ id: 'a', error: 'BOOM', metadata: { retries: 2 }, usage: { turns: 3 } }] });
   expect(JSON.stringify(detail.assignments[0].input)).not.toContain('HIDDEN');
   expect(detail.gates[0]).toMatchObject({ name: 'test', passed: false, exitCode: 1 });
-  expect(detail.gates[0].diagnostics).toMatch(/\n… 7232 more characters$/);
+  expect(detail.gates[0].diagnostics).toMatch(/^… 7232 earlier characters\n/);
   expect(detail.findings[0]).toMatchObject({ code: 'bad', message: 'MESSAGE', severity: 'high', paths: ['a.ts'] });
   expect(details(file, [])).toEqual([]);
   expect(details(file, [99])).toEqual([]);
