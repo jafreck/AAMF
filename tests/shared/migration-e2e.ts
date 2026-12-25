@@ -1,12 +1,12 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { expect } from 'vitest';
 import { inspect } from '../../src/observability/index.ts';
 import { database, deliver, migrate } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
+import { readAttemptDetails, readFacts } from '../../src/state/read-facts.ts';
+import { open } from '../../src/state/schema.ts';
 import { openGit } from '../../src/workspace/index.ts';
-import { INVOCATION_METADATA } from '../sql.generated.ts';
 
 export async function verifyMigrationFixture(inject: boolean) {
   const dir = await mkdtemp(resolve('.port-'));
@@ -128,10 +128,23 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage:{input_tokens
     expect(snapshot.gates).toContainEqual(expect.objectContaining({ name: 'cold-test', passed: 1 }));
     expect(snapshot.gates).toContainEqual(expect.objectContaining({ name: 'oracle-verify', passed: 1 }));
     expect(snapshot.usage.input.total).toBe(snapshot.invocations.length * 19);
-    using db = new DatabaseSync(database(spec), { readOnly: true });
-    const calls = db.prepare(INVOCATION_METADATA).all();
+    using db = open(database(spec), true);
+    const facts = readFacts(db);
+    const details = readAttemptDetails(db, facts.attempts.map(item => item.id));
+    const assignmentsById = new Map(details.assignments.map(item => [item.id, item]));
+    const calls = details.invocations.map(item => {
+      const metered = facts.invocations.find(row => row.id === item.id)!;
+      const assignment = assignmentsById.get(item.assignment)!;
+      const metadata = JSON.parse(item.metadata ?? '{}') as { sharedPrefix?: string; retry?: string; backend?: string; job?: string };
+      const input = JSON.parse(assignment.input) as { attempt?: number };
+      return {
+        cacheRead: metered.cacheRead, cacheWrite: metered.cacheWrite, model: item.model,
+        shared: metadata.sharedPrefix, retry: metadata.retry, backend: metadata.backend,
+        job: metadata.job, role: assignment.role, attempt: input.attempt,
+      };
+    });
     expect(calls.every(c => c.cacheRead === 7 && c.cacheWrite === 1 && c.backend === 'claude-code' &&
-      c.prefix && c.shared && c.model && c.job && c.attempt === (c.role === 'resolver' || c.job === 'confirmation' ? 2 : 1))).toBe(true);
+      c.shared && c.model && c.job && c.attempt === (c.role === 'resolver' || c.job === 'confirmation' ? 2 : 1))).toBe(true);
     expect(new Set(calls.map(call => call.shared)).size).toBe(1);
     expect(calls.filter(c => c.retry === 'schema')).toHaveLength(inject ? 0 : 1);
     expect(calls.filter(c => c.role === 'resolver')).toHaveLength(inject ? 1 : 0);

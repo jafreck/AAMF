@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLore, openDb, walkFiles } from '@jafreck/lore';
+import { seedLoreDb } from '../../shared/lore.ts';
 import { afterEach, expect, it } from 'vitest';
 import { releaseSource, reuseSource, sourceManifest, sourceRetrieval, validatePlan } from '../../../src/knowledge/index.ts';
 import { indexerConfiguration } from '../../../src/knowledge/indexers.ts';
@@ -66,26 +67,15 @@ async function createBoundFixture(options: { withAsset?: boolean; executableAsse
   const recordedRoot = join(stateDir, 'source-original', 'project');
   const digestA = sha256(fileA);
   const digestB = sha256(fileB);
-  const loreDb = openDb(dbPath);
-  try {
-    loreDb.prepare("INSERT INTO baseline_generations(branch, generation) VALUES('main', 1)").run();
-    loreDb.prepare(`INSERT INTO index_runs(mode, root_dir, branch, layer, generation, started_at, status, config_json)
-      VALUES('full', ?, 'main', 'baseline', 1, 1, 'completed', '{}')`).run(recordedRoot);
-    const idA = Number(loreDb.prepare(`INSERT INTO files(path, branch, layer, generation, language, size_bytes, last_hash, source, indexed_at)
-      VALUES(?, 'main', 'baseline', 1, 'typescript', ?, ?, 'scip', 1)`).run(join(recordedRoot, 'lib/a.ts'), fileA.length, digestA).lastInsertRowid);
-    const idB = Number(loreDb.prepare(`INSERT INTO files(path, branch, layer, generation, language, size_bytes, last_hash, source, indexed_at)
-      VALUES(?, 'main', 'baseline', 1, 'typescript', ?, ?, 'scip', 1)`).run(join(recordedRoot, 'b.ts'), fileB.length, digestB).lastInsertRowid);
-    const symA = Number(loreDb.prepare(`INSERT INTO symbols(file_id, name, kind, start_line, end_line, layer, generation)
-      VALUES(?, 'run', 'function', 1, 1, 'baseline', 1)`).run(idA).lastInsertRowid);
-    const symB = Number(loreDb.prepare(`INSERT INTO symbols(file_id, name, kind, start_line, end_line, layer, generation)
-      VALUES(?, 'bar', 'function', 0, 0, 'baseline', 1)`).run(idB).lastInsertRowid);
-    loreDb.prepare(`INSERT INTO symbol_refs(file_id, caller_id, callee_name, callee_id, call_line, resolution_method, layer, generation)
-      VALUES(?, ?, 'bar', ?, 1, 'scip_definition', 'baseline', 1)`).run(idA, symA, symB);
-    loreDb.pragma('wal_checkpoint(TRUNCATE)');
-    loreDb.pragma('journal_mode = DELETE');
-  } finally {
-    loreDb.close();
-  }
+  seedLoreDb(dbPath, {
+    rootDir: recordedRoot,
+    files: [
+      { path: 'lib/a.ts', content: fileA, digest: digestA, symbols: [{ name: 'run', kind: 'function', startLine: 1, endLine: 1 }] },
+      { path: 'b.ts', content: fileB, digest: digestB, symbols: [{ name: 'bar', kind: 'function', startLine: 0, endLine: 0 }] },
+    ],
+    calls: [{ fromFile: 'lib/a.ts', caller: 'run', toFile: 'b.ts', callee: 'bar', line: 1 }],
+    checkpoint: true,
+  });
 
   const packs = sourcePacks(spec);
   const indexer = indexerConfiguration(spec);

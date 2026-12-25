@@ -11,6 +11,7 @@ import { schema } from '../../src/spec.ts';
 import { accept } from '../../src/state/accept.ts';
 import { accepted } from '../../src/state/identity.ts';
 import { runIdentity } from '../../src/state/operator.ts';
+import { readFacts } from '../../src/state/read-facts.ts';
 import { claim, finish, open } from '../../src/state/schema.ts';
 import { begin, recordCandidate } from '../../src/state/work.ts';
 
@@ -35,7 +36,7 @@ it('cancels before acceptance, releases ownership and resumes with no invented d
   {
     using db = open(file, true);
     expect(runIdentity(db)?.owner).toBeNull();
-    expect(db.prepare('SELECT outcome FROM sessions').get()?.outcome).toBe('cancelled');
+    expect(readFacts(db).sessions[0]?.outcome).toBe('cancelled');
     expect(accepted(db, 'init')).toBeUndefined();
   }
   const init = await migrate(spec, 'resume', 'init', signal, adapters);
@@ -77,7 +78,7 @@ it('previews an existing run explicitly without claiming a session or initializi
     expectTypeOf(preview.revision).toEqualTypeOf<number | undefined>();
     expect(preview).toMatchObject({ mode: 'Dry-run', executed: false, revision: before?.revision, head: { name: 'init' } });
     expect(runIdentity(db)).toEqual(before);
-    expect(db.prepare('SELECT count(*) n FROM sessions').get()?.n).toBe(1);
+    expect(readFacts(db).sessions).toHaveLength(1);
   }
 });
 
@@ -129,7 +130,7 @@ it('reuses a bound source manifest on resume and rewind, and falls back to index
   {
     using db = open(file, true);
     expect(runIdentity(db)?.owner).toBeNull();
-    const outcomes = db.prepare('SELECT outcome FROM sessions ORDER BY started').all().map(row => row.outcome);
+    const outcomes = [...readFacts(db).sessions].sort((a, b) => a.started - b.started).map(row => row.outcome);
     expect(outcomes.at(-1)).toBe('failed');
   }
 });

@@ -230,7 +230,7 @@ it('replays real recorded leaf assignments at width one after reversed parallel 
     expect(accepted(ledger, 'task:make-sibling')!.base).toBe(skeleton.id);
   }
   expect(replayed.tree).toBe(expected.tree);
-  expect(replay.prepare('SELECT count(*) n FROM invocations WHERE error IS NULL').get()?.n).toBe(records.length);
+  expect(readFacts(replay).invocations.filter(row => row.hasError === 0)).toHaveLength(records.length);
 });
 
 it('overlaps independent units, joins a wide diamond with ordered overlapping paths, and stops at its closure', async () => {
