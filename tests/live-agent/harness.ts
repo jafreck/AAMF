@@ -12,7 +12,7 @@ import { open } from '../../src/state/schema.ts'
 import { schema, type Spec } from '../../src/spec.ts'
 import type { Stop } from '../../src/migration/stages.ts'
 import { inScope } from '../../src/contracts.ts'
-import { createWorld, removeWorld, scriptedDispatch, start, type World } from '../fake-integration/scenarios/testbed/world.ts'
+import { createWorld, removeWorld, scriptedDispatch, start, type World } from '../system/testbed/world.ts'
 
 export type LiveRuntime = Exclude<Spec['agents']['runtime'], 'replay'>
 

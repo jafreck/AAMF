@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
-import { database } from '../../../../src/run.ts'
-import { readFacts } from '../../../../src/state/read-facts.ts'
-import { open } from '../../../../src/state/schema.ts'
+import { database } from '../../../src/run.ts'
+import { readFacts } from '../../../src/state/read-facts.ts'
+import { open } from '../../../src/state/schema.ts'
 import { createWorld, promptJobs, removeWorld, start } from './world.ts'
 
 it('confirms a repaired parity finding independently', async () => {

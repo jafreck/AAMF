@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
-import { deliver, database } from '../../../../src/run.ts'
-import { readFacts } from '../../../../src/state/read-facts.ts'
-import { open } from '../../../../src/state/schema.ts'
+import { deliver, database } from '../../../src/run.ts'
+import { readFacts } from '../../../src/state/read-facts.ts'
+import { open } from '../../../src/state/schema.ts'
 import {
   createWorld, currentHead, observedRef, removeWorld, restoreCheckpoint, resume, retry, rewind,
   saveCheckpoint, start, type World,

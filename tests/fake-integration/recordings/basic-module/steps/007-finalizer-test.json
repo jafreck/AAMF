@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "test-1",
+  "match": {
+    "role": "finalizer",
+    "job": "test",
+    "stage": 5,
+    "scope": ["app.test.js"],
+    "promptHash": "0000000000000000000000000000000000000000000000000000000000000007"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "tests written",
+    "outputFiles": ["app.test.js"]
+  },
+  "files": {
+    "app.test.js": "import { answer } from './src/index.js'; if (answer !== 42) throw Error();\n"
+  },
+  "usage": { "input": 50, "output": 20 }
+}

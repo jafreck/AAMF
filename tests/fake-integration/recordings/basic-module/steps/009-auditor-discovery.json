@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "discovery-workspace",
+  "match": {
+    "role": "auditor",
+    "job": "discovery",
+    "stage": 5,
+    "scope": ["package.json"],
+    "promptHash": "0000000000000000000000000000000000000000000000000000000000000009"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "discovered workspace",
+    "checkedFiles": ["package.json"],
+    "witnessed": [],
+    "citations": []
+  },
+  "files": {},
+  "usage": { "input": 50, "output": 10 }
+}

@@ -5,7 +5,7 @@ import { open } from '../../src/state/schema.ts'
 import {
   createLiveSession, liveModeBlocked, liveSummary, migrateWithLive,
 } from './harness.ts'
-import { createWorld, promptJobs, removeWorld, start } from '../fake-integration/scenarios/testbed/world.ts'
+import { createWorld, promptJobs, removeWorld, start } from '../system/testbed/world.ts'
 
 it('routes one selected invocation through the guarded live dispatcher', async () => {
   const world = createWorld({ responseCorrection: false })

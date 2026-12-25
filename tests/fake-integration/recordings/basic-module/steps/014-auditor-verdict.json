@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "verdict-final-workspace",
+  "match": {
+    "role": "auditor",
+    "job": "verdict",
+    "stage": 5,
+    "scope": ["README.md", "app.test.js", "package.json"],
+    "promptHash": "000000000000000000000000000000000000000000000000000000000000000e"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "verified final workspace",
+    "checkedFiles": ["README.md", "app.test.js", "package.json"],
+    "witnessed": [
+      "source-parity-617e685107a9e9eefbedf3034d4da32e26f0dca6986a459c07f98ff55646d314",
+      "source-parity-b87daa51040a8b6dfb26487ce5edad05c9c84c4b3235db29343841d774720a61"
+    ],
+    "citations": [
+      {
+        "id": "source-parity-617e685107a9e9eefbedf3034d4da32e26f0dca6986a459c07f98ff55646d314",
+        "path": "README.md",
+        "reason": "Verified README matches final output"
+      },
+      {
+        "id": "source-parity-b87daa51040a8b6dfb26487ce5edad05c9c84c4b3235db29343841d774720a61",
+        "path": "app.test.js",
+        "reason": "Verified test matches final output"
+      }
+    ]
+  },
+  "files": {},
+  "usage": { "input": 40, "output": 10 }
+}
