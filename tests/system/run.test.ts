@@ -7,6 +7,7 @@ import { result, type Dispatch, type Source, type Verify } from '../../src/contr
 import { database, deliver, migrate, preview } from '../../src/run.ts';
 import { load } from '../../src/spec.ts';
 import { accepted, required } from '../../src/state/identity.ts';
+import { readDiagnostics, readFacts } from '../../src/state/read-facts.ts';
 import { prepareInvalidation } from '../../src/state/recovery.ts';
 import { exportSource, pendingAdoption, requestAdoption, requestExport, runIdentity } from '../../src/state/operator.ts';
 import { claim, open } from '../../src/state/schema.ts';
@@ -95,7 +96,7 @@ it('journals observed refs, CAS failures and immutable sources without retrying 
   }
   await migrate(spec, 'resume', 'init', signal, adapters);
   using db = open(file, true);
-  expect(db.prepare('SELECT count(*) n FROM exports WHERE ended IS NULL').get()?.n).toBe(1);
+  expect(readFacts(db).exports.filter(row => row.ended === null)).toHaveLength(1);
   expect(execFileSync('git', ['tag'], { cwd: spec.target.outputPath, encoding: 'utf8' })).toBe('');
 }, 30000);
 
@@ -178,8 +179,8 @@ it('rechecks adoption on resume from the pinned intent, leaves the unit version 
   }
   await migrate(spec, retry, 'unit:app', signal, adapters);
   using db = open(file, true);
-  expect(db.prepare('SELECT target,model,guidance FROM retry_options').get())
-    .toEqual({ target: 'port', model: 'operator-model', guidance: '["use a constant"]' });
+  expect(readDiagnostics(db).retryOptions.map(({ target, model, guidance }) => ({ target, model, guidance })))
+    .toEqual([{ target: 'port', model: 'operator-model', guidance: '["use a constant"]' }]);
   expect(exportSource(db, 'unit:app@v2').id).not.toBe(published.id);
   expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown active boundary/);
 }, 60000);
