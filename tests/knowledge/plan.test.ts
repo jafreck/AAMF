@@ -260,6 +260,203 @@ it('breaks individual seams and derives dependencies for every remaining seam', 
   expect(() => validate(spec, source, input, facts)).toThrow(/Duplicate seam break/);
 });
 
+it('coalesces linear serial chains in topological order and deduplicates paths, sources, and adjacent ranges', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 100;
+  const files = ['lib/a.ts', 'lib/b.ts', 'lib/c.ts'];
+  const multiSource = { ...source, files };
+  const input = proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [
+      { id: 'obs-a', description: 'obligation a' },
+      { id: 'obs-c', description: 'obligation c' },
+    ],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'library API', mode: 'serial',
+      tasks: [
+        { id: 'c', sources: ['lib/c.ts'], paths: ['pkg/lib.go', 'pkg/c.go'], dependsOn: ['b'], description: 'step c', obligations: ['obs-c'] },
+        { id: 'b', sources: ['lib/b.ts'], paths: ['pkg/lib.go', 'pkg/b.go'], dependsOn: ['a'], description: 'step b' },
+        { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/lib.go', 'pkg/a.go'], description: 'step a', obligations: ['obs-a'] },
+      ],
+    }],
+  });
+  const facts: Evidence = {
+    lines: new Map([['lib/a.ts', 20], ['lib/b.ts', 30], ['lib/c.ts', 40]]),
+    declarations: new Map([['lib/a.ts', [1]], ['lib/b.ts', [1]], ['lib/c.ts', [1]]]),
+    edges: [],
+  };
+  const combined = validate(spec, multiSource, input, facts);
+  expect(combined.units[0].tasks).toHaveLength(1);
+  expect(combined.units[0].tasks[0]).toMatchObject({
+    id: 'a',
+    description: 'step a\nstep b\nstep c',
+    sources: ['lib/a.ts', 'lib/b.ts', 'lib/c.ts'],
+    paths: ['pkg/lib.go', 'pkg/a.go', 'pkg/b.go', 'pkg/c.go'],
+    dependsOn: [],
+    obligations: ['obs-a', 'obs-c'],
+    estimatedLines: 90,
+  });
+  expect(validate(spec, multiSource, combined, facts)).toEqual(combined);
+
+  spec.pipeline.coalesceSmallTasks = false;
+  expect(validate(spec, multiSource, input, facts).units[0].tasks).toHaveLength(3);
+});
+
+it('merges contiguous source ranges when coalescing linear chain tasks from the same file', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 100;
+  const singleSource = { ...source, files: ['lib/a.ts'] };
+  const input = proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'library API', mode: 'serial',
+      tasks: [
+        {
+          id: 'a', sources: ['lib/a.ts'], paths: ['pkg/a.go'], description: 'first half',
+          ranges: [{ path: 'lib/a.ts', start: 1, end: 25 }],
+        },
+        {
+          id: 'b', sources: ['lib/a.ts'], paths: ['pkg/a.go'], dependsOn: ['a'], description: 'second half',
+          ranges: [{ path: 'lib/a.ts', start: 26, end: 50 }], obligations: ['compute'],
+        },
+      ],
+    }],
+  });
+  const facts: Evidence = {
+    lines: new Map([['lib/a.ts', 50]]),
+    declarations: new Map([['lib/a.ts', [1, 26]]]),
+    edges: [],
+  };
+  const combined = validate(spec, singleSource, input, facts);
+  expect(combined.units[0].tasks).toHaveLength(1);
+  expect(combined.units[0].tasks[0]).toMatchObject({
+    id: 'a',
+    sources: ['lib/a.ts'],
+    paths: ['pkg/a.go'],
+    ranges: [{ path: 'lib/a.ts', start: 1, end: 50 }],
+    estimatedLines: 50,
+    obligations: ['compute'],
+  });
+  expect(validate(spec, singleSource, combined, facts)).toEqual(combined);
+});
+
+it('carries upstream dependencies and rewires dependents without crossing branches or merge points', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 100;
+  const files = ['lib/a.ts', 'lib/b.ts', 'lib/c.ts', 'lib/d.ts', 'lib/e.ts', 'lib/f.ts'];
+  const multiSource = { ...source, files };
+  const input = proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'library API', mode: 'serial',
+      tasks: [
+        { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/a.go'], description: 'a' },
+        { id: 'b', sources: ['lib/b.ts'], paths: ['pkg/b.go'], dependsOn: ['a'], description: 'b' },
+        { id: 'c', sources: ['lib/c.ts'], paths: ['pkg/c.go'], dependsOn: ['b'], description: 'c' },
+        { id: 'd', sources: ['lib/d.ts'], paths: ['pkg/d.go'], dependsOn: ['b'], description: 'd' },
+        { id: 'e', sources: ['lib/e.ts'], paths: ['pkg/e.go'], dependsOn: ['c', 'd'], description: 'e' },
+        { id: 'f', sources: ['lib/f.ts'], paths: ['pkg/f.go'], dependsOn: ['e'], description: 'f', obligations: ['compute'] },
+      ],
+    }],
+  });
+  const facts: Evidence = {
+    lines: new Map(files.map(file => [file, 10])),
+    declarations: new Map(files.map(file => [file, [1]])),
+    edges: [],
+  };
+  const combined = validate(spec, multiSource, input, facts);
+  expect(combined.units[0].tasks.map(task => ({ id: task.id, dependsOn: task.dependsOn, lines: task.estimatedLines }))).toEqual([
+    { id: 'a', dependsOn: [], lines: 20 },
+    { id: 'c', dependsOn: ['a'], lines: 10 },
+    { id: 'd', dependsOn: ['a'], lines: 10 },
+    { id: 'e', dependsOn: ['c', 'd'], lines: 20 },
+  ]);
+  expect(validate(spec, multiSource, combined, facts)).toEqual(combined);
+
+  spec.pipeline.maxLinesPerTask = 15;
+  const bounded = validate(spec, multiSource, proposal.parse({
+    ...input,
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'library API', mode: 'serial',
+      tasks: [
+        { id: 'x', sources: ['lib/a.ts'], paths: ['pkg/a.go'], description: 'x' },
+        { id: 'a', sources: ['lib/b.ts'], paths: ['pkg/b.go'], dependsOn: ['x'], description: 'a' },
+        { id: 'b', sources: ['lib/c.ts'], paths: ['pkg/c.go'], dependsOn: ['a'], description: 'b' },
+        { id: 'c', sources: ['lib/d.ts'], paths: ['pkg/d.go'], dependsOn: ['b'], description: 'c' },
+        { id: 'd', sources: ['lib/e.ts'], paths: ['pkg/e.go'], dependsOn: ['c'], description: 'd' },
+        { id: 'e', sources: ['lib/f.ts'], paths: ['pkg/f.go'], dependsOn: ['d'], description: 'e', obligations: ['compute'] },
+      ],
+    }],
+  }), {
+    lines: new Map([['lib/a.ts', 12], ['lib/b.ts', 5], ['lib/c.ts', 5], ['lib/d.ts', 5], ['lib/e.ts', 6], ['lib/f.ts', 5]]),
+    declarations: new Map(files.map(file => [file, [1]])),
+    edges: [],
+  });
+  expect(bounded.units[0].tasks.map(task => ({ id: task.id, dependsOn: task.dependsOn, lines: task.estimatedLines }))).toEqual([
+    { id: 'x', dependsOn: [], lines: 12 },
+    { id: 'a', dependsOn: ['x'], lines: 15 },
+    { id: 'd', dependsOn: ['a'], lines: 11 },
+  ]);
+});
+
+it('coalesces interleaved chains and merges collapsed isolated chains with isolated roots', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 100;
+  const files = ['lib/a.ts', 'lib/b.ts', 'lib/c.ts', 'lib/d.ts'];
+  const multiSource = { ...source, files };
+  const facts: Evidence = {
+    lines: new Map(files.map(file => [file, 10])),
+    declarations: new Map(files.map(file => [file, [1]])),
+    edges: [],
+  };
+  const interleaved = validate(spec, multiSource, proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'library API', mode: 'serial',
+      tasks: [
+        { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/a.go'], description: 'a' },
+        { id: 'b', sources: ['lib/b.ts'], paths: ['pkg/b.go'], description: 'b' },
+        { id: 'c', sources: ['lib/c.ts'], paths: ['pkg/c.go'], dependsOn: ['a'], description: 'c' },
+        { id: 'd', sources: ['lib/d.ts'], paths: ['pkg/d.go'], dependsOn: ['b'], description: 'd', obligations: ['compute'] },
+      ],
+    }],
+  }), facts);
+  expect(interleaved.units[0].tasks).toHaveLength(1);
+  expect(interleaved.units[0].tasks[0]).toMatchObject({
+    id: 'a',
+    sources: ['lib/a.ts', 'lib/c.ts', 'lib/b.ts', 'lib/d.ts'],
+    estimatedLines: 40,
+    obligations: ['compute'],
+  });
+
+  spec.pipeline.maxLinesPerTask = 25;
+  const separate = validate(spec, multiSource, proposal.parse({
+    architecture: 'library',
+    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    obligations: [{ id: 'compute', description: 'computes a result' }],
+    units: [{
+      id: 'pkg', root: 'pkg', contract: 'library API', mode: 'serial',
+      tasks: [
+        { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/a.go'], description: 'a' },
+        { id: 'b', sources: ['lib/b.ts'], paths: ['pkg/b.go'], description: 'b' },
+        { id: 'c', sources: ['lib/c.ts'], paths: ['pkg/c.go'], dependsOn: ['a'], description: 'c' },
+        { id: 'd', sources: ['lib/d.ts'], paths: ['pkg/d.go'], dependsOn: ['b'], description: 'd', obligations: ['compute'] },
+      ],
+    }],
+  }), facts);
+  expect(separate.units[0].tasks.map(task => ({ id: task.id, sources: task.sources, estimatedLines: task.estimatedLines }))).toEqual([
+    { id: 'a', sources: ['lib/a.ts', 'lib/c.ts'], estimatedLines: 20 },
+    { id: 'b', sources: ['lib/b.ts', 'lib/d.ts'], estimatedLines: 20 },
+  ]);
+});
+
 it('reports independent validation failures in one message', () => {
   const input = plan();
   input.finalization.documentation = ['go.mod'];

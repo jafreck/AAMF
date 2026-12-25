@@ -319,6 +319,73 @@ function split(plan: Plan, task: Task, evidence: Evidence, limit: number): Task[
   return parts;
 }
 
+function mergeRanges(existing: SourceRange[], incoming: SourceRange[]): SourceRange[] {
+  const byPath = new Map<string, SourceRange[]>();
+  for (const range of [...existing, ...incoming]) {
+    const list = byPath.get(range.path);
+    if (list) list.push(range);
+    else byPath.set(range.path, [range]);
+  }
+  const merged: SourceRange[] = [];
+  for (const list of byPath.values()) {
+    list.sort((a, b) => a.start - b.start);
+    for (const range of list) {
+      const last = merged.at(-1);
+      if (last && last.path === range.path && last.end + 1 === range.start) last.end = range.end;
+      else merged.push({ ...range });
+    }
+  }
+  return merged;
+}
+
+function mergeTask(target: Task, source: Task) {
+  target.sources = [...new Set([...target.sources, ...source.sources])];
+  target.description += `\n${source.description}`;
+  target.paths = [...new Set([...target.paths, ...source.paths])];
+  target.ranges = mergeRanges(target.ranges!, source.ranges!);
+  target.estimatedLines! += source.estimatedLines!;
+  target.obligations = [...new Set([...target.obligations, ...source.obligations])];
+}
+
+function coalesceTasks(tasks: Task[], order: readonly string[], plan: Plan, limit: number): Task[] {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const dependents = new Map(tasks.map(task => [task.id, new Set<string>()]));
+  for (const task of tasks) {
+    for (const dep of task.dependsOn) dependents.get(dep)?.add(task.id);
+  }
+  const canMerge = (a: Task, b: Task) =>
+    a.estimatedLines! + b.estimatedLines! <= limit
+    && ![...a.sources, ...b.sources].some(file => plan.submoduleSplits?.[file]);
+  const removed = new Set<string>();
+  for (const id of order) {
+    const task = byId.get(id)!;
+    if (task.dependsOn.length !== 1) continue;
+    const prior = byId.get(task.dependsOn[0]);
+    if (!prior || removed.has(prior.id)) continue;
+    const priorOuts = dependents.get(prior.id)!;
+    if (priorOuts.size !== 1 || !priorOuts.has(id) || !canMerge(prior, task)) continue;
+    mergeTask(prior, task);
+    priorOuts.delete(id);
+    for (const depId of dependents.get(id)!) {
+      const downstream = byId.get(depId)!;
+      downstream.dependsOn = [...new Set(downstream.dependsOn.map(dep => dep === id ? prior.id : dep))];
+      priorOuts.add(depId);
+    }
+    removed.add(id);
+  }
+  const surviving = tasks.filter(task => !removed.has(task.id));
+  const result: Task[] = [];
+  for (const task of surviving) {
+    const isolated = task.dependsOn.length === 0 && dependents.get(task.id)!.size === 0;
+    const prior = isolated
+      ? result.findLast(other => other.dependsOn.length === 0 && dependents.get(other.id)!.size === 0 && canMerge(other, task))
+      : undefined;
+    if (prior) mergeTask(prior, task);
+    else result.push(task);
+  }
+  return result;
+}
+
 function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, problems: string[]) {
   const { maxLinesPerTask: limit, coalesceSmallTasks, wideUnit } = spec.pipeline;
   const parts = new Map(unit.tasks.map(task => [task.id, split(plan, task, evidence, limit)]));
@@ -330,23 +397,9 @@ function decompose(spec: Spec, plan: Plan, unit: Unit, evidence: Evidence, probl
   const pack = language(spec, spec.target.language);
   const eligible = dag.effectiveParallelWidth >= wideUnit.minParallelWidth && lines >= wideUnit.minEstimatedLines;
   unit.mode = eligible && !expanded.some(t => t.paths.some(p => isSharedPath(pack, unit.root, p))) ? 'wide' : 'serial';
-  unit.tasks = [];
-  const dependencies = new Set(expanded.flatMap(task => task.dependsOn));
-  for (const task of expanded) {
-    const prior = unit.tasks.at(-1);
-    if (prior && coalesceSmallTasks && unit.mode === 'serial'
-      && !dependencies.has(prior.id) && !dependencies.has(task.id)
-      && !prior.dependsOn.length && !task.dependsOn.length
-      && prior.estimatedLines! + task.estimatedLines! <= limit
-      && ![...prior.sources, ...task.sources].some(file => plan.submoduleSplits?.[file])) {
-      prior.sources.push(...task.sources);
-      prior.description += `\n${task.description}`;
-      prior.paths.push(...task.paths);
-      prior.ranges!.push(...task.ranges!);
-      prior.estimatedLines! += task.estimatedLines!;
-      prior.obligations = [...new Set([...prior.obligations, ...task.obligations])];
-    } else unit.tasks.push(task);
-  }
+  unit.tasks = coalesceSmallTasks && unit.mode === 'serial'
+    ? coalesceTasks(expanded, dag.topologicalOrder, plan, limit)
+    : expanded;
   checkScopes(unit, problems);
 }
 
