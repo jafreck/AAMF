@@ -53,7 +53,7 @@
     "test:native": "vitest run --project system tests/system/workspace tests/system/state tests/system/migration",
     "test:quality": "vitest run tests/system/qualification/oracle tests/system/e2e tests/system/verification tests/unit/verification",
     "test:replay": "vitest run tests/unit/agents/replay tests/fake-integration/units.test.ts tests/fake-integration/scenarios/migration.test.ts tests/fake-integration/recordings.test.ts",
-    "test:testbed": "vitest run --project fake-integration tests/fake-integration/scenarios/testbed",
+    "test:testbed": "vitest run --project system tests/system/testbed",
     "test:testbed:live": "node tests/live-agent/harness.ts",
     "test:package": "node tests/qualification/package.ts",
     "test:cross": "node tests/qualification/cross.ts",

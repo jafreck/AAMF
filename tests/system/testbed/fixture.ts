@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
-import type { Plan, Task, Unit } from '../../../../src/contracts.ts'
+import type { Plan, Task, Unit } from '../../../src/contracts.ts'
 
 export const sampleRoot = join(import.meta.dirname, 'sample')
 export const sourceRoot = join(sampleRoot, 'src')

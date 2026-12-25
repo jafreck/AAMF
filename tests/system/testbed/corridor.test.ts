@@ -1,8 +1,8 @@
 import { z } from 'zod'
 import { expect, it } from 'vitest'
-import { database } from '../../../../src/run.ts'
-import { readAttemptDetails, readFacts } from '../../../../src/state/read-facts.ts'
-import { open } from '../../../../src/state/schema.ts'
+import { database } from '../../../src/run.ts'
+import { readAttemptDetails, readFacts } from '../../../src/state/read-facts.ts'
+import { open } from '../../../src/state/schema.ts'
 import { acceptanceTest, compiledSample } from './fixture.ts'
 import { createWorld, readFilesAt, removeWorld, start } from './world.ts'
 

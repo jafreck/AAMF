@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "proposal-1",
+  "match": {
+    "role": "planner",
+    "job": "proposal",
+    "stage": 1,
+    "scope": [],
+    "promptHash": "0000000000000000000000000000000000000000000000000000000000000001"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "proposal",
+    "plan": {
+      "architecture": "single library; Preserve fractions",
+      "finalization": {
+        "tests": ["app.test.js"],
+        "documentation": ["README.md"]
+      },
+      "obligations": [{ "id": "behavior", "description": "same result" }],
+      "units": [{
+        "id": "lib",
+        "root": "src",
+        "contract": "same output",
+        "tasks": [{
+          "id": "library",
+          "description": "port library",
+          "sources": ["old.js"],
+          "paths": ["src/index.js"],
+          "obligations": ["behavior"]
+        }]
+      }]
+    }
+  },
+  "files": {},
+  "usage": { "input": 100, "output": 50 }
+}

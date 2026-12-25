@@ -1,6 +1,6 @@
 import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Plan } from '../../../../src/contracts.ts'
+import type { Plan } from '../../../src/contracts.ts'
 import { acceptanceTest, documentation, compiledSample, documentEntry } from './fixture.ts'
 
 export interface ScriptedFailures {

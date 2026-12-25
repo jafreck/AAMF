@@ -2,10 +2,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { writeSessionReport } from '../../src/run.ts';
-import { schema } from '../../src/spec.ts';
-import { finish } from '../../src/state/schema.ts';
-import { fixture } from '../shared/ledger.ts';
+import { writeSessionReport } from '../../../src/run.ts';
+import { schema } from '../../../src/spec.ts';
+import { finish } from '../../../src/state/schema.ts';
+import { fixture } from '../../shared/ledger.ts';
 
 const dirs: string[] = [];
 
