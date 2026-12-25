@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
 import { adopt, type Adoption } from './adoption.ts';
 import { AgentContextService } from './agents/context.ts';
@@ -17,7 +19,8 @@ import { installInvalidation, pendingInvalidation, prepareInvalidation, previewI
 import { objects, revision, tip } from './state/identity.ts';
 import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
   runIdentity, settleExport, sourceBinding } from './state/operator.ts';
-import { runAvailability } from './state/read-model.ts';
+import { queryRun, runAvailability } from './state/read-model.ts';
+import { ReportGenerator } from './reporting/index.ts';
 import { recoveryInputs } from './state/recovery.ts';
 import { claim, finish, open, snapshot, type Writer } from './state/schema.ts';
 import { contribution } from './state/unit-work.ts';
@@ -27,6 +30,23 @@ import { lock, openGit, type Git } from './workspace/index.ts';
 interface Retry { retry: string; model?: string; guidance?: string[] }
 export type Action = { rewind: string } | Retry | Adoption | 'run' | 'resume';
 export const database = (spec: Spec) => join(spec.pipeline.stateDir, 'run.db');
+
+export async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string) {
+  const facts = queryRun(db).reports.facts();
+  const generator = new ReportGenerator();
+  const directory = join(spec.pipeline.stateDir, 'reports');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  for (const [extension, content] of [
+    ['json', JSON.stringify(generator.generate(facts, 'json'), null, 2)],
+    ['md', generator.generate(facts, 'markdown')],
+  ] as const) {
+    const target = join(directory, `${session}.${extension}`);
+    const staged = `${target}.tmp`;
+    await writeFile(staged, content, { mode: 0o600 });
+    await rename(staged, target);
+  }
+  return directory;
+}
 
 export interface PreviewOptions { explicit?: boolean; signal?: AbortSignal }
 
@@ -176,6 +196,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         if (adopting) writer = { ...writer, generation: writer.generation + 1 };
         signal.throwIfAborted();
         finish(writer, head.name === 'final' ? 'completed' : 'paused');
+        await writeSessionReport(spec, db, writer.session);
         return head;
       } finally {
         await releaseSource(source);
@@ -185,6 +206,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
       if (current?.owner === writer.session) {
         finish({ ...writer, generation: current.generation },
           signal.aborted ? 'cancelled' : reachedLimit(writer) ? 'blocked' : 'failed', String(error));
+        await writeSessionReport(spec, db, writer.session);
       }
       throw error;
     }
