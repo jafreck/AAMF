@@ -43,6 +43,7 @@ const indexer = z.strictObject({
   args: z.array(text).optional().refine(value => value === undefined || value.some(arg => arg.includes('{output}')),
     'Indexer args require {output}'),
   cwd: scope.optional(),
+  timeoutMs: timeout.optional(),
   env: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), text).default({}),
 });
 
@@ -101,12 +102,23 @@ const context = z.literal('long_context').nullish();
 const model = z.strictObject({ model: text, effort, context });
 const override = z.strictObject({ tier: tier.optional(), model: text.optional(), effort, context });
 const deepseekEfforts = new Set(['low', 'high', 'max']);
+const antigravityEfforts = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 const deepseek = z.strictObject({
   auth: z.enum(['api-key', 'account']).default('api-key'), provider: text.optional(), profile: text.optional(),
   permissionMode: text.optional(), home: text.optional(), extraArgs: z.array(text).default([]),
 }).prefault({});
+const antigravity = z.strictObject({
+  outputFormat: z.enum(['json', 'stream-json']).optional(),
+  mode: z.enum(['accept-edits', 'auto', 'plan']).optional(),
+  sandbox: z.boolean().optional(),
+  dangerouslySkipPermissions: z.boolean().optional(),
+  disableSlashCommands: z.boolean().optional(),
+  noServer: z.boolean().optional(),
+  printTimeout: text.optional(),
+  extraArgs: z.array(text).default([]),
+}).prefault({});
 const agents = z.strictObject({
-  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'replay']).default('copilot'), cliCommand: text.optional(),
+  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity', 'replay']).default('copilot'), cliCommand: text.optional(),
   replayDir: text.optional(), concurrency: positive.default(4), timeoutMs: timeout.default(600_000),
   inactivityTimeoutMs: timeout.optional(), progressTimeoutMs: timeout.optional(),
   transportRetries: retries.default(1), schemaRetries: retries.default(1),
@@ -115,17 +127,27 @@ const agents = z.strictObject({
   retryEscalation: override.extend({ onAttempt: positive }).optional(), tokenBudget: positive.optional(),
   costOverrides: z.record(key, z.strictObject({
     input: price, output: price, cacheRead: price.optional(), cacheWrite: price.optional(),
-  })).optional(), deepseek,
+  })).optional(), deepseek, antigravity,
 }).superRefine((value, ctx) => {
   function invalid(path: string[], message: string) { ctx.addIssue({ code: 'custom', path, message }); }
   if (value.runtime === 'replay' && !value.replayDir) invalid(['replayDir'], 'Replay requires replayDir');
   if (value.runtime === 'replay' && value.cliCommand) invalid(['cliCommand'], 'Replay does not launch a CLI');
   if (value.runtime !== 'replay' && value.replayDir) invalid(['replayDir'], 'replayDir is only supported for replay');
-  if (value.runtime !== 'copilot' && value.progressTimeoutMs) invalid(['progressTimeoutMs'], 'Requires Copilot');
+  if (value.progressTimeoutMs && value.runtime !== 'copilot'
+    && !(value.runtime === 'antigravity' && value.antigravity.outputFormat !== 'json')) {
+    invalid(['progressTimeoutMs'], 'Requires Copilot or Antigravity stream-json');
+  }
   if (value.runtime !== 'deepseek' && (value.deepseek.auth === 'account' || value.deepseek.provider
     || value.deepseek.profile || value.deepseek.permissionMode || value.deepseek.home
     || value.deepseek.extraArgs.length)) {
     invalid(['deepseek'], 'Requires DeepSeek runtime');
+  }
+  if (value.runtime !== 'antigravity' && (value.antigravity.outputFormat !== undefined
+    || value.antigravity.mode !== undefined || value.antigravity.sandbox !== undefined
+    || value.antigravity.dangerouslySkipPermissions !== undefined
+    || value.antigravity.disableSlashCommands !== undefined || value.antigravity.noServer !== undefined
+    || value.antigravity.printTimeout !== undefined || value.antigravity.extraArgs.length)) {
+    invalid(['antigravity'], 'Requires Antigravity runtime');
   }
   function validate(route: z.infer<typeof override>, path: string[]) {
     if (!route.model && !route.tier && !route.effort && route.context === undefined) invalid(path, 'Empty route');
@@ -135,6 +157,10 @@ const agents = z.strictObject({
     if (value.runtime === 'deepseek' && route.context) invalid(path, 'Unsupported DeepSeek context');
     if (value.runtime === 'deepseek' && route.effort !== undefined && !deepseekEfforts.has(route.effort)) {
       invalid(path, 'Unsupported DeepSeek effort');
+    }
+    if (value.runtime === 'antigravity' && route.context) invalid(path, 'Unsupported Antigravity context');
+    if (value.runtime === 'antigravity' && route.effort !== undefined && !antigravityEfforts.has(route.effort)) {
+      invalid(path, 'Unsupported Antigravity effort');
     }
   }
   for (const [name, route] of Object.entries(value.tiers)) validate(route, ['tiers', name]);

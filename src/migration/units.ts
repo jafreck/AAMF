@@ -8,8 +8,9 @@ import { accepted, frozen, required, revision, tip, type Decision } from '../sta
 import { latestPlanRevision, listPlanRevisions, recordPlanRevision } from '../state/plan-revisions.ts';
 import { hash } from '../state/schema.ts';
 import { ApiChangeRequested, ReplanRequested, completeReplanAttempt, contribution, forkUnit, inputAnchor,
-  invalidateUnitWork, latestWorkspaceSync, recordCoalescedApi, requests, reserveApi, retained,
+  invalidateUnitWork, recordCoalescedApi, requests, reserveApi, retained,
   retainedUnit, retainedVersions } from '../state/unit-work.ts';
+import { existingUnitForkRevision } from '../state/unit-schema.ts';
 import { begin, fail } from '../state/work.ts';
 import { runGraph } from './graph.ts';
 import { launchStageAgent } from './invocation.ts';
@@ -234,7 +235,7 @@ async function replanUnit(
     for (const existing of currentPlan.units) {
       if (!done.has(existing.id)) continue;
       const disposition = dispositions.get(existing.id);
-      if (!disposition || disposition === 'rebuild') {
+      if (disposition !== 'unchanged') {
         throw new Error(`Cannot remove or modify published unit ${existing.id}; use apiChangeRequest to evolve published units`);
       }
     }
@@ -305,7 +306,7 @@ async function replanUnit(
     for (const existing of currentPlan.units) {
       if (done.has(existing.id)) continue;
       const disposition = installed.dispositions.get(existing.id);
-      if (!disposition || disposition === 'rebuild') invalidateUnitWork(s.writer, existing);
+      if (disposition !== 'unchanged') invalidateUnitWork(s.writer, existing);
     }
     await syncWorkspace(s, planId, currentPlan, merged, installed.revision, done, signal);
     return output.planPatch;
@@ -329,6 +330,7 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
       continue;
     }
     if (request.coalescedDone) {
+      if (tip(db, unitWork.stream)) invalidateUnitWork(s.writer, unit);
       base = required(db);
       continue;
     }
@@ -414,21 +416,16 @@ function interruptedBy(error: unknown, kind: typeof ApiChangeRequested | typeof 
   return Boolean(findError(error, kind));
 }
 
-function effectiveFork(s: Services, unit: Unit, planId: string, companions: readonly string[]) {
+function effectiveFork(s: Services, unit: Unit, planId: string, companions: readonly string[], reuseExisting = false) {
   const { db } = s.writer;
-  const planRevision = latestPlanRevision(db, s.writer.generation, planId)?.revision ?? 1;
-  const fork = forkUnit(s.writer, unit, planId, companions, planRevision);
-  const synced = latestWorkspaceSync(db);
-  const tips = unique([...unit.dependsOn, ...companions])
-    .map(dep => tip(db, unitStream(dep)))
-    .filter((item): item is Decision => Boolean(item));
-  const candidates = synced ? [synced, ...tips] : tips;
-  return candidates.reduce((latest, next) => next.id > latest.id ? next : latest, fork);
+  const latestRevision = latestPlanRevision(db, s.writer.generation, planId)?.revision ?? 1;
+  const existingRevision = reuseExisting ? existingUnitForkRevision(db, s.writer.generation, unit.id) : undefined;
+  return forkUnit(s.writer, unit, planId, companions, existingRevision ?? latestRevision);
 }
 
 async function publishInOrder(s: Services, recipe: Recipe, signal: AbortSignal, evolution: EvolutionContext) {
   const { unit, id, plan } = recipe;
-  const fork = effectiveFork(s, unit, id, recipe.companions);
+  const fork = effectiveFork(s, unit, id, recipe.companions, true);
   const done = () => accepted(s.writer.db, publication(unit.id));
   const limit = 2 + plan.units.length * s.spec.verification.maxApiEvolutionsPerUnit;
   await runGraph(`publication:${unit.id}`, [loop<Services>({
@@ -498,6 +495,15 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
     do: [step({
       id: 'wave',
       run: async ctx => {
+        const revisions = listPlanRevisions(db);
+        if (revisions.length >= 2) {
+          const latest = revisions.at(-1)!;
+          const previousRevision = revisions.at(-2)!;
+          if (!accepted(db, `sync:r${latest.revision}`)) {
+            const syncedDone = new Set(latest.plan.units.filter(u => accepted(db, publication(u.id))).map(u => u.id));
+            await syncWorkspace(s, id, previousRevision.plan, latest.plan, latest.revision, syncedDone, ctx.signal);
+          }
+        }
         const { plan: wavePlan, effectivePlan, done, pending, dag, replay, units } = activeState();
         const pendingSet = new Set(pending);
         const order = new Map(pending.map((key, index) => [key, index]));
@@ -553,8 +559,9 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
           const trigger = frozen(db).plan.units.find(u => u.id === item.unit);
           if (!trigger) continue;
           const patch = await replanUnit(s, id, trigger, item.reason, ctx.signal);
-          if (targets.has(item.unit) && patch.removeUnits?.includes(item.unit)) {
-            targets.delete(item.unit);
+          for (const removed of patch.removeUnits ?? []) {
+            if (!targets.has(removed)) continue;
+            targets.delete(removed);
             for (const added of patch.units) targets.add(added.id);
           }
         }
@@ -608,8 +615,9 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
                 const replan = findError(error, ReplanRequested);
                 if (!replan) throw error;
                 const patch = await replanUnit(s, id, liveUnit, replan.reason, pctx.signal);
-                if (targets.has(key) && patch.removeUnits?.includes(key)) {
-                  targets.delete(key);
+                for (const removed of patch.removeUnits ?? []) {
+                  if (!targets.has(removed)) continue;
+                  targets.delete(removed);
                   for (const added of patch.units) targets.add(added.id);
                 }
               }

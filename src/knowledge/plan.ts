@@ -582,17 +582,29 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
   for (const unitId of removed) {
     if (!next.units.some(unit => unit.id === unitId)) throw new Error(`Cannot remove unknown unit: ${unitId}`);
   }
+  const removedRoots = next.units.filter(unit => removed.has(unit.id)).map(unit => unit.root);
   next.units = next.units.filter(unit => !removed.has(unit.id));
   for (const replacement of patch.units) {
     const index = next.units.findIndex(unit => unit.id === replacement.id);
     if (index >= 0) next.units[index] = structuredClone(replacement);
     else next.units.push(structuredClone(replacement));
   }
+  const patchedObligations = new Set<string>();
   if (patch.obligations?.length) {
     for (const item of patch.obligations) {
+      patchedObligations.add(item.id);
       const index = next.obligations.findIndex(existing => existing.id === item.id);
       if (index >= 0) next.obligations[index] = item;
       else next.obligations.push(item);
+    }
+  }
+  if (removed.size) {
+    const referenced = new Set(next.units.flatMap(unit => unit.tasks.flatMap(task => task.obligations)));
+    next.obligations = next.obligations.filter(item => referenced.has(item.id) || patchedObligations.has(item.id));
+  }
+  if (next.fileMappings && removedRoots.length) {
+    for (const [file, target] of Object.entries(next.fileMappings)) {
+      if (removedRoots.some(root => contains(root, target))) delete next.fileMappings[file];
     }
   }
   if (patch.fileMappings) {
@@ -603,11 +615,15 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
     for (const file of splitFiles) delete next.fileMappings[file];
     if (!Object.keys(next.fileMappings).length) delete next.fileMappings;
   }
+  if (next.seamBreaks?.length && removed.size) {
+    next.seamBreaks = next.seamBreaks.filter(item => !removed.has(item.from) && !removed.has(item.to));
+  }
   if (patch.seamBreaks?.length) {
     const byKey = new Map((next.seamBreaks ?? []).map(item => [`${item.from}:${item.to}:${item.obligation}`, item]));
     for (const item of patch.seamBreaks) byKey.set(`${item.from}:${item.to}:${item.obligation}`, item);
     next.seamBreaks = [...byKey.values()];
   }
+  if (next.seamBreaks && !next.seamBreaks.length) delete next.seamBreaks;
   return next;
 }
 

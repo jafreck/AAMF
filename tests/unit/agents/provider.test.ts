@@ -155,7 +155,11 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
   await dispatch({ ...work, job: 'serial', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   await dispatch({ ...work, role: 'resolver', job: 'workspace', scope: ['.'] }, env, accounting);
   await dispatch({ ...work, role: 'auditor', job: 'audit', scope: ['lib'], obligations: [] }, env, accounting);
-  expect(commands.mock.calls.map(([request]) => request.writableRoots)).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
+  const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
+  expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
+  expect(commands.mock.calls[0][0].env?.CARGO_TARGET_DIR).toMatch(/agent-cache-/);
+  expect(commands.mock.calls[2][0].writableRoots).toEqual([]);
+  expect(commands.mock.calls[2][0].env?.CARGO_TARGET_DIR).toBeUndefined();
 });
 
 it('grants parent directories for file paths and does not grant redundant descendants', async () => {
@@ -168,7 +172,8 @@ it('grants parent directories for file paths and does not grant redundant descen
   const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'serial', scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
   await dispatch({ ...work, job: 'serial', scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
-  expect(commands.mock.calls.map(([request]) => request.writableRoots)).toEqual([
+  const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
+  expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([
     [join(env.cwd, 'existing'), join(env.cwd, 'new/nested')], [env.cwd],
   ]);
 });
@@ -365,5 +370,49 @@ it('writes raw DeepSeek output and metadata to the run agent log directory', asy
   expect(actual.readFileSync(join(directory, log!), 'utf8')).toContain('"type":"final"');
   expect(JSON.parse(actual.readFileSync(join(directory, meta!), 'utf8'))).toMatchObject({
     role: 'implementer', model: 'deepseek-flash', status: 'ok',
+  });
+});
+
+it('runs Antigravity through agy stream-json and reports measured usage', async () => {
+  spec.agents.runtime = 'antigravity';
+  spec.verification.offlineVerify = true;
+  spec.agents.tiers = {
+    fast: { model: 'gemini-helium-high', effort: 'high' },
+    balanced: { model: 'gemini-helium-high', effort: 'high' },
+    frontier: { model: 'gemini-helium-high', effort: 'high' },
+  };
+  const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
+  const commands = scriptCommands(async () => ({
+    stdout: [
+      JSON.stringify({ event: 'init', conversation_id: 'conv-1', init: { model: 'gemini-helium-high' } }),
+      JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: result } }),
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'conv-1', status: 'SUCCESS', response: result,
+          usage: { input_tokens: 10, output_tokens: 3, cache_read_tokens: 4, thinking_tokens: 2, total_tokens: 13 },
+        },
+      }),
+    ].join('\n'),
+  }));
+  const request = materialize(spec, work);
+
+  await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
+
+  const [{ args = [], env: launchEnv }] = commands.mock.calls[0];
+  expect(args).toEqual(expect.arrayContaining([
+    '-p', request.prefix + request.suffix,
+    '--output-format', 'stream-json',
+    '--model', 'gemini-helium-high',
+    '--effort', 'high',
+    '--dangerously-skip-permissions',
+    '--disable-slash-commands',
+    '--no-server',
+  ]));
+  expect(launchEnv?.CARGO_TARGET_DIR).toMatch(/agent-cache-/);
+  expect(launchEnv?.CARGO_NET_OFFLINE).toBe('true');
+  expect(accounting.start.mock.calls[0][3]).toMatchObject({ backend: 'antigravity', effort: 'high' });
+  expect(accounting.finish.mock.calls[0][1]).toMatchObject({
+    coverage: 'complete', observedModel: 'gemini-helium-high', input: 14, output: 3, cacheRead: 4,
   });
 });

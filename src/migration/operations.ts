@@ -388,7 +388,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         return;
       }
       pure = await compose(s, change, pure, edits);
-    } else if (!prior || (!prior.resume && change.role && change.job === 'scaffold')) {
+    } else if (!prior || (!prior.resume && change.role && (change.job === 'scaffold' || change.role === 'finalizer'))) {
       if (!prior && change.author) {
         pure = await s.git.checkout(pure, async cwd => {
           await change.author!(cwd, signal);
@@ -402,7 +402,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         });
         if (authored.kind === 'reproducer') return;
         pure = authored.contribution.revision;
-        if (protectedFiles.size && (await s.git.changed(seedBase, pure)).some(file => protectedFiles.has(file))) {
+        if (protectedFiles.size && (await s.git.changed(seedBase, pure)).some(file => [...protectedFiles].some(path => overlap(path, file)))) {
           fail(s.writer, job, 'Cannot modify protected files');
           return;
         }
@@ -412,7 +412,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         }
       }
     }
-    if (protectedFiles.size && !change.author && (await s.git.changed(before, pure)).some(file => protectedFiles.has(file))) {
+    if (protectedFiles.size && !change.author && (await s.git.changed(before, pure)).some(file => [...protectedFiles].some(path => overlap(path, file)))) {
       fail(s.writer, job, 'Cannot replace a pinned end-to-end reproducer');
       return;
     }

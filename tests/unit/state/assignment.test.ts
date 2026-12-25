@@ -7,6 +7,7 @@ import { accept } from '../../../src/state/accept.ts';
 import { assignmentBinding } from '../../../src/state/assignment.ts';
 import { assign } from '../../../src/state/dispatch.ts';
 import { frozen, required } from '../../../src/state/identity.ts';
+import { recordPlanRevision } from '../../../src/state/plan-revisions.ts';
 import { packageEnd, packageStart, unresolved } from '../../../src/state/repair.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { verifyEnd, verifyStart } from '../../../src/state/verification.ts';
@@ -116,4 +117,20 @@ it('scopes prompt finding aliases to their work while retaining distinct databas
   const resolver = assignment(writer, retry, 'resolver', init);
   packageStart(writer, retry, resolver.id, init, [left.finding]);
   expect(db.prepare('SELECT finding FROM package_findings WHERE assignment=?').get(resolver.id)?.finding).toBe(left.key);
+});
+
+it('binds Stage 3 assignments to the latest revised plan revision', () => {
+  const { db, writer, skeleton } = unitFixture();
+  const initial = frozen(db);
+  const job = begin(writer, {
+    stage: 3, name: 'integrate:a', stream: 'private:unit:a', plan: initial.id, base: skeleton,
+    policy: 'unit', dependencies: [], scope: ['a'],
+  });
+  const before = assignmentBinding(db, job, skeleton.tree);
+  const revised = structuredClone(initial.plan);
+  revised.units[0].contract = 'revised contract';
+  recordPlanRevision(writer, { plan: revised, reason: 'refine unit contract', planId: initial.id });
+  const after = assignmentBinding(db, job, skeleton.tree);
+  expect(after.plan).not.toBe(before.plan);
+  expect(after.workId).not.toBe(before.workId);
 });

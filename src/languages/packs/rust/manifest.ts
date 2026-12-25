@@ -34,6 +34,7 @@ async function resolveCargoLocked(job: ToolJob, check: (dep: string) => void, al
 export const cargoManifest: ManifestAdapter = {
   id: 'cargo',
   matches: file => /(^|\/)Cargo\.toml$/.test(file),
+  normalizeName: name => name.toLowerCase().replaceAll('_', '-'),
   parse(text) {
     const toml = parse(text);
     const pkg = attributes.optional().parse(toml.package);

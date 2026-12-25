@@ -36,8 +36,10 @@ function cargoTargets(stderr: string): CargoTarget[] {
 
 function cargoArtifactFor(target: CargoTarget, artifacts: CargoArtifact[]) {
   if (target.kind === 'doc') {
-    return artifacts.find(item => item.target.name === target.name && item.target.doc && item.target.kind.includes('lib'))
-      ?? artifacts.find(item => item.target.name === target.name && item.target.doc);
+    const normalized = target.name.replaceAll('-', '_');
+    const matches = (item: CargoArtifact) => item.target.doc && item.target.name.replaceAll('-', '_') === normalized;
+    return artifacts.find(item => matches(item) && item.target.kind.includes('lib'))
+      ?? artifacts.find(matches);
   }
   const executable = basename(target.executable);
   return artifacts.find(item => item.executable && basename(item.executable) === executable);

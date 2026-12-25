@@ -4,6 +4,7 @@ import { proposal, result } from '../contracts.ts';
 import { requirements } from '../migration/policy.ts';
 import { auditWitnesses } from './audits.ts';
 import { accepted, frozen, proposed, revision, tip, type Decision } from './identity.ts';
+import { carryForwardPlanRevision } from './plan-revisions.ts';
 import { unresolved } from './repair.ts';
 import { workId, type Attempt } from './work.ts';
 import { certify, consume, cut, type Effects } from './lineage.ts';
@@ -178,6 +179,7 @@ function adopt(writer: Writer, job: Attempt, oid: string, effects: Effects) {
       AND error IS NULL`).get(job.name, job.base?.id ?? null, generation, oid)) throw new Error('Invalid adoption intent');
   restoreBoundary(db, Number(boundary.acceptance));
   db.prepare("UPDATE attempts SET outcome='interrupted' WHERE outcome IS NULL AND id<>?").run(job.attempt);
+  carryForwardPlanRevision(db, generation, generation + 1);
   db.prepare('INSERT INTO invalidations VALUES(?,?,?,?)').run(generation + 1, boundary.acceptance, job.name, writer.session);
   db.prepare('UPDATE run SET generation=?').run(generation + 1);
 }

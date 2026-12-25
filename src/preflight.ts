@@ -95,7 +95,8 @@ async function tools(spec: Spec) {
 async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal: AbortSignal) {
   const { runtime, cliCommand, tiers, byRole } = spec.agents;
   if (runtime === 'replay') return { runtime };
-  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : runtime === 'deepseek' ? 'dsh' : 'claude');
+  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : runtime === 'deepseek' ? 'dsh'
+    : runtime === 'antigravity' ? 'agy' : 'claude');
   const resolved = resolveExecutable(command);
   const readableRoots = [dirname(resolve(resolved ?? command))];
   const request = async (args: string[]) => {
@@ -111,9 +112,11 @@ async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal:
   const help = await request(deepseek ? ['--profile', spec.agents.deepseek.profile ?? 'headless', '--help'] : ['--help']);
   const flags = deepseek
     ? ['--json', '--permission-mode', '--approval-policy', '--add-dir']
-    : ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
-      ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user']
-      : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
+    : runtime === 'antigravity'
+      ? ['--print', '--output-format', '--add-dir', '--model', '--dangerously-skip-permissions', '--no-server']
+      : ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
+        ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user']
+        : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
   if (!deepseek && [...Object.values(tiers), ...Object.values(byRole)].some(route => route?.effort)) {
     flags.push(runtime === 'copilot' ? '--reasoning-effort' : '--effort');
   }

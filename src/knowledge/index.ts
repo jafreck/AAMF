@@ -360,7 +360,10 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       execution: { allowSubprocessExecution: true, allowCustomIndexerCommands: Object.keys(indexer.overrides).length > 0 },
       indexing: {
         lsp: false, embeddings: false, history: false,
-        scip: { enabled: true, indexDir: null, indexers: indexer.overrides },
+        scip: {
+          enabled: true, indexDir: null, indexers: indexer.overrides,
+          ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
+        },
         validation: { profile: 'migration-grade', thresholds: { minFiles: files.length, minSymbols: 1 } },
       },
     });
