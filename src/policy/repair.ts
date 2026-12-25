@@ -3,22 +3,28 @@ import { hash } from '../state/schema.ts';
 
 export interface GateRepairObservation {
   gate: string;
+  gates: string[];
   exitCode?: number;
   subject: string;
   log: string;
   diagnostics?: string;
 }
 
+export function gateDiagnostics(failed: readonly Gate[]) {
+  return failed.map(gate => `${gate.name}: ${gate.diagnostics}`).join('\n');
+}
+
 export function gateObservation(gate: Gate, subject: string) {
-  return { gate: gate.name, exitCode: gate.exitCode, subject, log: hash(gate.diagnostics) };
+  return { gate: gate.name, gates: [gate.name], exitCode: gate.exitCode, subject, log: hash(gate.diagnostics) };
 }
 
 export function combinedGateObservation(failed: readonly Gate[], subject: string): GateRepairObservation {
   return {
     ...gateObservation(failed[0], subject),
     gate: failed.map(gate => gate.name).join('+'),
+    gates: failed.map(gate => gate.name),
     log: hash(failed.map(gate => gate.diagnostics)),
-    diagnostics: failed.map(gate => `${gate.name}: ${gate.diagnostics}`).join('\n'),
+    diagnostics: gateDiagnostics(failed),
   };
 }
 

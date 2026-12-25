@@ -4,7 +4,7 @@ import { join, resolve, sep } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { schema } from '../../../src/configuration.ts';
 import {
-  builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isSharedPath, isTestPath,
+  builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isManifestOrLockfile, isSharedPath, isTestPath,
   language, manifests, policy, seedCache, sourcePacks,
 } from '../../../src/languages/index.ts';
 import { applyWiring } from '../../../src/languages/wiring.ts';
@@ -127,6 +127,10 @@ it('validates Cargo workspace manifests and resolves selectors from package mani
   expect(pack.environment.lockCommand!('cargo +nightly test', paths)).toBe('cargo +nightly test --locked');
   expect(pack.environment.lockCommand!('cargo test --locked', paths)).toBe('cargo test --locked');
   expect(isSharedPath(pack, '.', 'Cargo.lock')).toBe(true);
+  expect(isSharedPath(pack, 'crates/util', 'Cargo.lock')).toBe(false);
+  expect(isManifestOrLockfile(pack, 'Cargo.lock')).toBe(true);
+  expect(isManifestOrLockfile(pack, 'crates/util/Cargo.toml')).toBe(true);
+  expect(isManifestOrLockfile(pack, 'crates/util/src/lib.rs')).toBe(false);
   const parsed = await manifests(pack, cwd, paths);
   expect(parsed.get('crates/util/Cargo.toml')?.name).toBe('util');
   expect(parsed.get('Cargo.toml')?.name).toBe('math');

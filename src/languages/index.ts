@@ -135,16 +135,14 @@ export function isTestPath(spec: Spec, file: string): boolean {
   return Boolean(pack.testFilename?.test(basename(file))) || pack.testPatterns.some(pattern => matchesGlob(file, pattern));
 }
 
-export function isManifestOrLockfile(pack: LanguagePack, file: string, root?: string): boolean {
-  const local = root ? relative(root, file) : file;
-  if (local === '..' || local.startsWith('../')) return false;
-  return manifestPath(pack, file) || pack.lockfiles.includes(basename(file)) || pack.lockfiles.includes(local);
+export function isManifestOrLockfile(pack: LanguagePack, file: string): boolean {
+  return manifestPath(pack, file) || pack.lockfiles.includes(basename(file)) || pack.lockfiles.includes(file);
 }
 
 export function isSharedPath(pack: LanguagePack, root: string, file: string): boolean {
   const local = relative(root, file);
   if (local === '..' || local.startsWith('../')) return false;
-  return isManifestOrLockfile(pack, file, root)
+  return isManifestOrLockfile(pack, file) || pack.lockfiles.includes(local)
     || pack.unitRootBarrels.includes(local) || pack.moduleEntryNames.includes(basename(file));
 }
 

@@ -8,11 +8,11 @@ import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { auditGateEvidence, causalEvidence, repairEvidence } from '../policy/context.ts';
 import { verificationProfile } from '../spec.ts';
-import { combinedGateObservation, gateObservation, gateRepairs } from '../policy/repair.ts';
+import { combinedGateObservation, gateDiagnostics, gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
 import { accepted, frozen, object, type Decision } from '../state/identity.ts';
-import { allConfirmedByGates, deterministicGateNames, packageEnd, retainReproducer, unresolved } from '../state/repair.ts';
+import { resolveGateConfirmations, packageEnd, retainReproducer, unresolved, type GateCheckSet } from '../state/repair.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
 import { verifyEnd, verifyStart } from '../state/verification.ts';
 import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
@@ -60,7 +60,7 @@ interface Candidate {
   before: Revision;
   edits: repairs.Contribution[];
 }
-interface Verified extends Candidate { checks: Gate[] }
+interface Verified extends Candidate { checks: Gate[]; checkSets: GateCheckSet[] }
 class RejectedEdit extends Error {}
 class RejectedResponse extends Error {
   readonly assignment: number;
@@ -349,8 +349,8 @@ async function wire(s: Services, pure: Revision, wiring: Record<string, string>)
 }
 
 function pending(s: Services, job: Attempt) {
-  return unresolved(s.writer.db, job.work).map(({ key, finding, evidence }) =>
-    ({ key, evidence, finding: repairs.expanded(s.writer.db, key, finding) }));
+  return unresolved(s.writer.db, job.work).map(({ key, finding, evidence, gateNames }) =>
+    ({ key, evidence, gateNames, finding: repairs.expanded(s.writer.db, key, finding) }));
 }
 
 function entry(file?: { mode: string; blob: string } | null) {
@@ -472,10 +472,6 @@ function deterministic(gate: Gate) {
   return gate.exitCode === 1 || !!gate.findings?.length;
 }
 
-function diagnostics(failed: Gate[]) {
-  return failed.map(g => `${g.name}: ${g.diagnostics}`).join('\n');
-}
-
 function gateFindings(job: Attempt, failed: Gate[], subject: string, recurring: boolean): RepairFinding[] {
   if (recurring) return [];
   const repairs = gateRepairs(failed, subject);
@@ -487,19 +483,19 @@ function gateFindings(job: Attempt, failed: Gate[], subject: string, recurring: 
     && (!gate.name.startsWith('oracle-') || gate.exitCode === 1));
   if (!local && !routable) return findings;
   return [{
-    ...localFinding(job, job.scope, 'Local verification failed', subject, diagnostics(failed)),
+    ...localFinding(job, job.scope, 'Local verification failed', subject, gateDiagnostics(failed)),
     evidence: combinedGateObservation(failed, subject),
   }];
 }
 
 async function shouldVerifyTask(s: Services, change: Change, pure: Revision, unresolvedRows: ReturnType<typeof pending>) {
-  if (unresolvedRows.some(row => deterministicGateNames(row.evidence) !== undefined)) return true;
+  if (unresolvedRows.some(row => row.gateNames !== undefined)) return true;
   const pack = language(s.spec, s.spec.target.language);
   const changed = await s.git.changed(change.base, pure);
-  return changed.some(file => isManifestOrLockfile(pack, file, change.unit?.root));
+  return changed.some(file => isManifestOrLockfile(pack, file));
 }
 
-async function verify(s: Services, change: Change, candidate: Candidate, signal: AbortSignal) {
+async function verify(s: Services, change: Change, candidate: Candidate, signal: AbortSignal): Promise<Verified | undefined> {
   const { job, pure, wired } = candidate;
   const unresolvedRows = pending(s, job);
   const kind = requirements(job.policy, unresolvedRows.length > 0)?.scope;
@@ -508,14 +504,15 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     const execution = verifyStart(s.writer, job, kind, pure, wired, s.writer.profile, change.unit?.id);
     const checks: Gate[] = [{ name: 'manifest-policy', passed: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 0 }];
     verifyEnd(s.writer, execution, checks);
-    return { ...candidate, checks };
+    return { ...candidate, checks, checkSets: [{ id: execution, gates: new Set(['manifest-policy']) }] };
   }
   const certify = (change.certify ?? []).filter(unit => unit.id !== change.unit?.id);
   if (kind !== 'cold') {
     const reused = write(s.writer, db => repairs.reuse(db, job, [kind, ...certify.map(unit => `unit:${unit.id}`)]));
-    if (reused) return { ...candidate, checks: reused };
+    if (reused) return { ...candidate, checks: reused, checkSets: [{ id: 0, gates: new Set(reused.filter(gate => gate.passed).map(gate => gate.name)) }] };
   }
   const completedChecks: Gate[] = [];
+  const checkSets: GateCheckSet[] = [];
   async function check(cwd: string, name: string, scope: Verification['scope'], unit?: Unit) {
     const execution = verifyStart(s.writer, job, name, pure, wired, s.writer.profile, unit?.id);
     const checks = await gates(s, change, { job, tree: wired.tree, cwd, scope, signal, unit });
@@ -525,6 +522,7 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     verifyEnd(s.writer, execution, checks, undefined, assessment);
     const failed = checks.filter(g => !g.passed);
     completedChecks.push(...checks);
+    checkSets.push({ id: execution, gates: new Set(checks.filter(g => g.passed).map(g => g.name)) });
     if (!failed.length) {
       if (assessment === 'blocked') throw new Error('Invalid unit evidence');
       return true;
@@ -532,8 +530,8 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     const recurring = write(s.writer, db => repairs.reopenAssertions(db, job.attempt, failed));
     const isolateBatch = !recurring && job.policy === 'parity' && candidate.edits.length > 1 && failed.every(deterministic);
     const rebuilt = isolateBatch && await isolate(s, change, candidate, signal);
-    if (rebuilt) fail(s.writer, job, `Combined: ${diagnostics(failed)}\nRebuilt: ${diagnostics(rebuilt)}`);
-    else fail(s.writer, job, diagnostics(failed), gateFindings(job, failed, wired.tree, recurring));
+    if (rebuilt) fail(s.writer, job, `Combined: ${gateDiagnostics(failed)}\nRebuilt: ${gateDiagnostics(rebuilt)}`);
+    else fail(s.writer, job, gateDiagnostics(failed), gateFindings(job, failed, wired.tree, recurring));
     return false;
   }
   // Each verification clones its own sandbox, so one pristine checkout serves every scope.
@@ -542,7 +540,7 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     for (const unit of certify) {
       if (!await check(cwd, `unit:${unit.id}`, 'unit', unit)) return;
     }
-    return { ...candidate, checks: completedChecks };
+    return { ...candidate, checks: completedChecks, checkSets };
   });
 }
 
@@ -595,8 +593,8 @@ function reuseIndependentAudit(s: Services, change: Change, candidate: Verified,
 async function audit(s: Services, change: Change, candidate: Verified, signal: AbortSignal) {
   const { job, pure } = candidate;
   const remaining = pending(s, job);
-  const passedGates = new Set(candidate.checks.filter(gate => gate.passed).map(gate => gate.name));
-  const confirmByAudit = remaining.length > 0 && !allConfirmedByGates(remaining, passedGates);
+  const confirmByAudit = remaining.length > 0
+    && resolveGateConfirmations(job.policy, remaining, candidate.checkSets) === undefined;
   if (!requirements(job.policy, confirmByAudit)?.audit) return candidate;
   const causal = (await causes(s, job, job.attempt, pure)).sort((a, b) => a.key - b.key);
   const findings = confirmByAudit ? confirmationFindings(remaining, causal) : [];

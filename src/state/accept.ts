@@ -5,7 +5,7 @@ import { requirements } from '../migration/policy.ts';
 import { auditWitnesses } from './audits.ts';
 import { accepted, frozen, proposed, revision, tip, type Decision } from './identity.ts';
 import { carryForwardPlanRevision } from './plan-revisions.ts';
-import { allConfirmedByGates, deterministicGateNames, unresolved } from './repair.ts';
+import { resolveGateConfirmations, unresolved, type GateCheckSet } from './repair.ts';
 import { workId, type Attempt } from './work.ts';
 import { certify, consume, cut, type Effects } from './lineage.ts';
 import { restoreBoundary } from './recovery.ts';
@@ -65,39 +65,33 @@ function certificatesFor(job: Attempt, effects: Effects, checks: ReturnType<type
   return certificates;
 }
 
-function passedGateMap(writer: Writer, checks: ReturnType<typeof passingChecks>, primaryId?: number) {
-  const ordered = primaryId === undefined ? checks
-    : [...checks.filter(row => Number(row.id) === primaryId), ...checks.filter(row => Number(row.id) !== primaryId)];
-  const map = new Map<string, number>();
-  for (const check of ordered) {
+function gateCheckSets(writer: Writer, checks: ReturnType<typeof passingChecks>, primaryId?: number): GateCheckSet[] {
+  const nonAudit = checks.filter(row => row.kind !== 'audit' && row.kind !== 'shard-audit');
+  const ordered = primaryId === undefined ? nonAudit
+    : [...nonAudit.filter(row => Number(row.id) === primaryId), ...nonAudit.filter(row => Number(row.id) !== primaryId)];
+  return ordered.map(check => {
     const id = Number(check.id);
-    for (const gate of writer.db.prepare('SELECT name FROM gates WHERE verification=? AND passed=1').all(id)) {
-      const name = String(gate.name);
-      if (!map.has(name)) map.set(name, id);
-    }
-  }
-  return map;
+    const names = writer.db.prepare('SELECT name FROM gates WHERE verification=? AND passed=1').all(id);
+    return { id, gates: new Set(names.map(gate => String(gate.name))) };
+  });
 }
 
 function verifyAcceptance(writer: Writer, job: Attempt, subject: Subject, effects: Effects) {
+  const initialScope = requirements(job.policy, false)?.scope;
+  if (!initialScope) return verifyAdministration(writer, job, subject, effects);
+  if (effects.disposition === 'administrative') throw new Error('Cannot bypass verification');
   const confirmations = unresolved(writer.db, job.work);
   const checks = passingChecks(writer, job.attempt, subject);
-  const initialScope = requirements(job.policy, false)?.scope;
-  const primary = initialScope ? checks.find(row => row.kind === initialScope) : undefined;
-  const gateMap = confirmations.length && checks.length ? passedGateMap(writer, checks, primary ? Number(primary.id) : undefined) : new Map<string, number>();
-  const gateConfirmed = allConfirmedByGates(confirmations, new Set(gateMap.keys()));
-  const needsAuditConfirm = confirmations.length > 0 && !gateConfirmed;
-  const required = requirements(job.policy, needsAuditConfirm);
-  if (!required) return verifyAdministration(writer, job, subject, effects);
-  if (effects.disposition === 'administrative') throw new Error('Cannot bypass verification');
+  const primary = checks.find(row => row.kind === initialScope);
+  const gateSets = confirmations.length && checks.length
+    ? gateCheckSets(writer, checks, primary ? Number(primary.id) : undefined) : [];
+  const gateConfirmations = resolveGateConfirmations(job.policy, confirmations, gateSets);
+  const needsAuditConfirm = confirmations.length > 0 && gateConfirmations === undefined;
+  const required = requirements(job.policy, needsAuditConfirm)!;
   const temporary = required.scope === 'task' && effects.disposition === 'retain';
   if (subject.tree !== subject.actual && !temporary) throw new Error('Temporary wiring cannot publish');
   const certificates = certificatesFor(job, effects, checks);
   if (!primary) throw new Error(`Missing passing ${required.scope} evidence`);
-  const gateConfirmations = gateConfirmed ? confirmations.map(row => {
-    const names = deterministicGateNames(row.evidence) ?? [];
-    return { key: row.key, verification: gateMap.get(names[0]) ?? Number(primary.id) };
-  }) : undefined;
   if (!required.audit) return { certificates, witness: undefined, gateConfirmations };
   const audit = checks.find(row => row.kind === 'audit');
   if (!audit) throw new Error('Missing independent audit');

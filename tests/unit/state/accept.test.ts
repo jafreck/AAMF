@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { schema } from '../../../src/spec.ts';
 import { accept, Conflict, invalidate, prepareInvalidation } from '../../../src/state/accept.ts';
 import { accepted, receipt, required, tip } from '../../../src/state/identity.ts';
-import { retainReproducer, unresolved } from '../../../src/state/repair.ts';
+import { resolveGateConfirmations, retainReproducer, unresolved } from '../../../src/state/repair.ts';
 import { claim, open, write } from '../../../src/state/schema.ts';
 import { verifyEnd, verifyStart } from '../../../src/state/verification.ts';
 import { begin, fail, recordCandidate } from '../../../src/state/work.ts';
@@ -223,4 +223,21 @@ it('omits the 5 flattened parent-immutable tables from sqlite_schema', () => {
   for (const dropped of ['receipts', 'plan_inputs', 'assessments', 'audit_proofs', 'audit_rounds']) {
     expect(tables).not.toContain(dropped);
   }
+});
+
+it('requires deterministic gate confirmations on a single verification row and excludes behavioral gates outside task scope', () => {
+  const checks = [
+    { id: 10, gates: new Set(['manifest-policy', 'unit-build']) },
+    { id: 20, gates: new Set(['unit-lint']) },
+  ];
+  expect(resolveGateConfirmations('unit', [{ key: 1, gateNames: ['manifest-policy', 'unit-build'] }], checks))
+    .toEqual([{ key: 1, verification: 10 }]);
+  expect(resolveGateConfirmations('unit', [{ key: 1, gateNames: ['unit-build', 'unit-lint'] }], checks))
+    .toBeUndefined();
+  expect(resolveGateConfirmations('unit', [{ key: 1, gateNames: ['unit-test'] }], [{ id: 10, gates: new Set(['unit-test']) }]))
+    .toBeUndefined();
+  expect(resolveGateConfirmations('unit', [{ key: 1, gateNames: ['oracle-verify'] }], [{ id: 10, gates: new Set(['oracle-verify']) }]))
+    .toBeUndefined();
+  expect(resolveGateConfirmations('task', [{ key: 1, gateNames: ['manifest-policy'] }], checks))
+    .toEqual([{ key: 1, verification: 10 }]);
 });

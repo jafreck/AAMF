@@ -3,7 +3,6 @@ import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief,
 import { retiredSourceObligationId } from '../knowledge/plan.ts';
 import { language } from '../languages/index.ts';
 import { canonical, type Spec } from '../spec.ts';
-import { hash } from '../state/schema.ts';
 import { finalizationFacts } from './finalization.ts';
 
 const overlap = (a: string, b: string) => inScope([a], b) || inScope([b], a);
@@ -252,8 +251,7 @@ function summarizeGates(checks: readonly Gate[]) {
     passed: gate.passed,
     ...(gate.exitCode !== undefined ? { exitCode: gate.exitCode } : {}),
     ...(gate.waiver ? { waiver: gate.waiver } : {}),
-    durationMs: gate.durationMs,
-    log: hash(gate.diagnostics),
+    ...(gate.passed && gate.diagnostics.startsWith('Skipped:') ? { skipped: true } : {}),
   }));
 }
 

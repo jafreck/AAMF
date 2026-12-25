@@ -1031,17 +1031,22 @@ it('closes task manifest-policy findings with passing gate evidence without call
 });
 
 it('skips task audit when verification is manifest-only and audits at integrate', async () => {
-  const f = await fixture([unit('lib')]);
+  const f = await fixture([{ ...unit('lib'), tasks: [
+    { ...task('make-lib', 'lib/module'), paths: ['lib/package.json', 'lib/module'] },
+  ] }]);
+  const verifyScopes: string[] = [];
   const auditedScopes: string[] = [];
-  f.intercept.verify = async ({ scope }) => [
-    { name: scope === 'task' ? 'manifest-policy' : scope, passed: true, diagnostics: '', durationMs: 1 },
-  ];
+  f.intercept.verify = async ({ scope }) => {
+    verifyScopes.push(scope);
+    return [{ name: scope === 'task' ? 'manifest-policy' : scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
   await f.execute('run', 'unit:lib');
   for (const call of f.calls) {
     if (call.role === 'auditor') auditedScopes.push(`${call.job}:${call.scope.join(',')}`);
   }
   using db = f.read();
+  expect(verifyScopes).toContain('task');
   expect(db.prepare("SELECT policy FROM work WHERE name='task:make-lib'").get()?.policy).toBe('task');
   expect(db.prepare("SELECT count(*) n FROM verifications WHERE kind='audit' AND attempt IN (SELECT a.id FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='task:make-lib')").get()?.n).toBe(0);
-  expect(auditedScopes).toEqual(['audit:lib/module']);
+  expect(auditedScopes).toEqual(['audit:lib/package.json']);
 });

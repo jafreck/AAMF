@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { issue, result, type Assignment, type RepairFinding, type Revision } from '../contracts.ts';
+import type { Policy } from '../migration/policy.ts';
 import { object } from './identity.ts';
 import { write, type Statements, type Writer } from './transaction.ts';
 import { assertOpen, insertCandidate, rejectAttempt, type Attempt } from './work.ts';
@@ -9,21 +10,35 @@ const storedEvidence = z.looseObject({
   origin: issue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
 });
 const deterministicGateEvidence = z.looseObject({
-  gate: z.string().min(1),
+  gates: z.array(z.string().min(1)).min(1),
   tests: z.never().optional(),
 });
 
-export function deterministicGateNames(evidence: string | undefined): string[] | undefined {
-  if (!evidence) return undefined;
-  const parsed = deterministicGateEvidence.safeParse(JSON.parse(evidence));
-  return parsed.success ? parsed.data.gate.split('+').filter(Boolean) : undefined;
+function isNonBehavioralGate(name: string): boolean {
+  return !name.endsWith('-test') && !name.startsWith('oracle-');
 }
 
-export function allConfirmedByGates(rows: readonly { evidence?: string }[], passingGates: ReadonlySet<string>): boolean {
-  return rows.length > 0 && rows.every(row => {
-    const names = deterministicGateNames(row.evidence);
-    return names !== undefined && names.length > 0 && names.every(name => passingGates.has(name));
-  });
+export interface GateCheckSet {
+  readonly id: number;
+  readonly gates: ReadonlySet<string>;
+}
+
+export function resolveGateConfirmations(
+  policy: Policy,
+  rows: readonly { key: number; gateNames?: readonly string[] }[],
+  checks: readonly GateCheckSet[],
+): { key: number; verification: number }[] | undefined {
+  if (!rows.length || !checks.length) return undefined;
+  const resolved: { key: number; verification: number }[] = [];
+  for (const row of rows) {
+    const names = row.gateNames;
+    if (!names?.length) return undefined;
+    if (policy !== 'task' && !names.every(isNonBehavioralGate)) return undefined;
+    const match = checks.find(check => names.every(name => check.gates.has(name)));
+    if (!match) return undefined;
+    resolved.push({ key: row.key, verification: match.id });
+  }
+  return resolved;
 }
 
 export function unresolved(db: Statements, work: string) {
@@ -31,10 +46,13 @@ export function unresolved(db: Statements, work: string) {
     WHERE r.work=? AND NOT EXISTS(SELECT 1 FROM confirmations c JOIN applicable USING(acceptance)
       WHERE c.finding=f.id) ORDER BY f.id`).all(work);
   return rows.map(row => {
-    const { origin, ...observation } = storedEvidence.parse(row.evidence ? JSON.parse(z.string().parse(row.evidence)) : {});
+    const parsed = row.evidence ? JSON.parse(z.string().parse(row.evidence)) : {};
+    const { origin, ...observation } = storedEvidence.parse(parsed);
+    const gateMatch = deterministicGateEvidence.safeParse(observation);
     return {
       key: z.number().parse(row.id),
       evidence: Object.keys(observation).length ? JSON.stringify(observation) : undefined,
+      gateNames: gateMatch.success ? gateMatch.data.gates : undefined,
       finding: issue.parse({
         ...origin, id: row.alias, rawId: origin?.rawId ?? row.code, message: row.message,
         severity: row.severity ?? undefined, category: row.category ?? undefined,
