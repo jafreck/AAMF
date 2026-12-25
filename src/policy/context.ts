@@ -152,6 +152,8 @@ function finalizationBrief(source: Extract<RoleInputs['source'], 'test-owners' |
 function scaffoldBrief(plan: Plan, brief: Brief, spec: Spec) {
   const pack = language(spec, spec.target.language);
   const { scaffold, ...details } = brief.selection?.details ?? {};
+  const merged = { ...pack.commands, ...spec.target.commands };
+  const commands = merged.lint?.includes('{unit}') ? { ...merged, lint: undefined } : merged;
   return {
     sources: [],
     ranges: undefined,
@@ -160,12 +162,12 @@ function scaffoldBrief(plan: Plan, brief: Brief, spec: Spec) {
       ...details,
       scaffold: {
         ...scaffold,
-        gitignore: scaffold?.gitignore ?? pack.gitignore,
-        lockfiles: scaffold?.lockfiles ?? pack.lockfiles,
+        gitignore: pack.gitignore,
+        lockfiles: pack.lockfiles,
         workspaceDependencies: Boolean(pack.manifest?.supportsWorkspaceDependencies),
         offlineVerify: spec.verification.offlineVerify,
       },
-      commands: { ...pack.commands, ...spec.target.commands },
+      commands,
       units: plan.units.map(({ id, root, contract, dependsOn, packageName, tasks }) => ({
         id, root, contract, dependsOn: dependsOn.toSorted(), packageName,
         paths: tasks.flatMap(task => task.paths),

@@ -182,7 +182,6 @@ export function packDigestInputs(pack: LanguagePack, spec: Spec) {
     moduleEntryNames: pack.moduleEntryNames,
     gitignore: pack.gitignore,
     lockfiles: pack.lockfiles,
-    workspaceDependencies: Boolean(pack.manifest?.supportsWorkspaceDependencies),
     cacheEnv: pack.environment.cacheEnv,
     cacheSeed: pack.environment.cacheSeed,
     offlineEnv: pack.environment.offlineEnv,

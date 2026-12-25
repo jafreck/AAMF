@@ -77,8 +77,6 @@ export interface SelectionDetails {
   readonly scaffold?: {
     mode: 'initial' | 'replan';
     deliverables?: readonly string[];
-    gitignore?: readonly string[];
-    lockfiles?: readonly string[];
     addedUnits?: readonly string[];
     removedUnits?: readonly string[];
     preservedUnits?: readonly string[];

@@ -8,6 +8,7 @@ import { PromptAssembler } from '../../../src/agents/prompt-assembler.ts';
 import { materialize } from '../../../src/agents/roles.ts';
 import { createEventLogger, terminal, TransportFailure } from '../../../src/agents/provider.ts';
 import { ResponseCorrection } from '../../../src/contracts.ts';
+import { language } from '../../../src/languages/index.ts';
 
 const immediate = async (_ms: number, signal?: AbortSignal) => {
   signal?.throwIfAborted();
@@ -443,4 +444,25 @@ it('writes structured events to events.jsonl instead of discarding them', async 
     { ts: expect.any(String), level: 'warn', message: 'retrying transport failure', context: { attempt: 2, retryAfterMs: 100 } },
     { ts: expect.any(String), level: 'error', message: 'provider exhausted', context: { exitCode: 1 } },
   ]);
+});
+
+it('grants pack toolReadableRoots in the sandbox only for shell-enabled jobs without adding them to addDirs', async () => {
+  spec.agents.runtime = 'claude-code';
+  spec.target.language = 'typescript';
+  const expectedToolRoot = language(spec, 'typescript').environment.toolReadableRoots?.()[0];
+  expect(expectedToolRoot).toBeDefined();
+  const commands = scriptCommands(async ({ args = [] }) => {
+    const prompt = args[args.indexOf('-p') + 1] ?? '';
+    const audit = prompt.includes('"role":"auditor"');
+    const body = audit ? { status: 'pass', summary: 'done', checkedFiles: ['lib'], citations: [] }
+      : { status: 'pass', summary: 'done', outputFiles: [] };
+    return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
+  });
+  const dispatch = createDispatch(spec);
+  await dispatch({ ...work, job: 'scaffold', stage: 2, scope: ['.'], ownedPaths: ['.'] }, env, accounting);
+  await dispatch({ ...work, role: 'auditor', job: 'audit', scope: ['lib'], obligations: [] }, env, accounting);
+  const [shellCall, readCall] = commands.mock.calls.map(([request]) => request);
+  expect(shellCall.readableRoots).toContain(expectedToolRoot);
+  expect(shellCall.args).not.toContain(expectedToolRoot);
+  expect(readCall.readableRoots).not.toContain(expectedToolRoot);
 });

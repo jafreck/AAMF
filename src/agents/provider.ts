@@ -129,7 +129,11 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
     const { cwd, sourceRoot, signal, retrieval } = env;
     const { route, readOnly, work, grants } = input;
     const readableRoots = [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(retrieval?.readable ?? [])];
-    const sandboxReadableRoots = dshPatch ? [...readableRoots, dirname(dshPatch)] : readableRoots;
+    const sandboxReadableRoots = [
+      ...readableRoots,
+      ...(dshPatch ? [dirname(dshPatch)] : []),
+      ...(grants.shell ? (pack.environment.toolReadableRoots?.() ?? []) : []),
+    ];
     const roots = readOnly ? [] : await writableRoots(cwd, work);
     if (dshHome) roots.push(dshHome);
     const cacheRoot = grants.shell && hasCacheEnv ? join(pipeline.stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
