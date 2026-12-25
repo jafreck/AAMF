@@ -52,3 +52,10 @@ it('rejects edits, timeouts, and cancellation and leaves the candidate intact', 
     launch.mockRestore();
   }
 });
+
+it.skipIf(process.platform !== 'darwin')('allows PTY allocation inside macOS verification confinement', async () => {
+  const { spec, verify } = await fixture();
+  spec.target.commands.build = '/usr/bin/script -q /dev/null /bin/sh -c \'stty -a >/dev/null && echo pty-ok\' </dev/null';
+  const gate = (await verify('scaffold')).at(-1);
+  expect(gate).toMatchObject({ name: 'scaffold-build', passed: true });
+});
