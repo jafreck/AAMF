@@ -39,8 +39,9 @@ export type Subject = Awaited<ReturnType<typeof capture>>;
 export function checkChanges(request: Request, before: Subject, after: Subject) {
   const names = new Set([...before.files.keys(), ...after.files.keys()]);
   const changed = [...names].filter(name => before.files.get(name) !== after.files.get(name));
-  if (changed.some(name => name === '.git' || request.readOnly || !inScope(request.work.scope, name))) {
-    throw new UnauthorizedEdit('Agent changed files outside assignment scope');
+  const unauthorized = changed.filter(name => name === '.git' || request.readOnly || !inScope(request.work.scope, name)).sort();
+  if (unauthorized.length) {
+    throw new UnauthorizedEdit(`Agent changed files outside assignment scope: ${unauthorized.join(', ')}`);
   }
   return changed;
 }

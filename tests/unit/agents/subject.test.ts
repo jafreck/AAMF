@@ -13,5 +13,5 @@ it('keeps recovery identities independent of lease paths but refuses in-place po
   writeFileSync(pointer, 'gitdir: second');
   const second = await capture(env);
   expect(first.digest).toBe(second.digest);
-  expect(() => checkChanges(materialize(spec, { ...work, scope: ['.'] }), first, second)).toThrow('outside assignment');
+  expect(() => checkChanges(materialize(spec, { ...work, scope: ['.'] }), first, second)).toThrow('outside assignment scope: .git');
 });

@@ -185,9 +185,15 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         });
         env.signal.throwIfAborted();
         await integrity();
-        if (result.timedOut) throw new GateFailure('Timed out');
+        if (result.timedOut) {
+          const diagnostics = ['Timed out', result.stderr, result.stdout].filter(Boolean).join('\n').trim();
+          throw new GateFailure(diagnostics);
+        }
         if (result.cancelled) throw new GateFailure('Cancelled');
-        if (result.signal) throw new GateFailure(`Signal ${result.signal}`, [], undefined, { kind: 'unattributable', reason: 'non-assertion' });
+        if (result.signal) {
+          const diagnostics = [`Signal ${result.signal}`, result.stderr, result.stdout].filter(Boolean).join('\n').trim();
+          throw new GateFailure(diagnostics, [], undefined, { kind: 'unattributable', reason: 'non-assertion' });
+        }
         const failed = result.exitCode !== 0 && options.alternateExit !== result.exitCode;
         const output = commandOutput(result.stdout, !!options.oracle);
         if (failed || (output.messages.length && !result.exitCode)) {

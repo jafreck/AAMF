@@ -184,8 +184,13 @@ export function terminal(response: AgentResult, edited: boolean): string {
   if (response.cancelled) throw new ProviderFailure('Agent invocation cancelled');
   if (response.timedOut) throw new ProviderFailure(`Agent invocation timed out (${response.timeoutAxis ?? 'total'})`);
   if (!response.success || response.exitCode !== 0) {
-    if (edited && response.failureKind) throw new ProviderFailure('Agent transport failed after edits');
-    if (response.failureKind) throw new TransportFailure(`Agent ${response.failureKind} failure`);
+    const details = [
+      response.exitCode !== null && response.exitCode !== undefined ? `exit ${response.exitCode}` : undefined,
+      response.retryAfterMs !== undefined ? `retry after ${response.retryAfterMs}ms` : undefined,
+    ].filter(Boolean);
+    const suffix = details.length ? ` (${details.join(', ')})` : '';
+    if (edited && response.failureKind) throw new ProviderFailure(`Agent transport failed after edits${suffix}`);
+    if (response.failureKind) throw new TransportFailure(`Agent ${response.failureKind} failure${suffix}`);
     throw new ProviderFailure(`Agent provider failed (exit ${response.exitCode})`);
   }
   if (response.terminal?.status !== 'complete') throw new ProviderFailure('Invalid or incomplete agent terminal result');

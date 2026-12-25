@@ -72,7 +72,7 @@ export async function oracleGates(spec: Spec, subject: Verification, job: Job, v
       loaded = true;
       const result = await job.run(command.replaceAll('{unit}', vars.AAMF_UNIT_PACKAGE ?? ''), vars, { oracle: true });
       if (await serialize(job.oracle) !== subject.baseline) throw new Error('Oracle changed its baseline');
-      return result.stdout.trim() || 'Passed';
+      return [result.stdout, result.stderr].map(text => text.trim()).filter(Boolean).join('\n') || 'Passed';
     })) return;
   }
 }

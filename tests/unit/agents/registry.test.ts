@@ -164,8 +164,8 @@ it('refuses edits outside the concrete grant and any recovery edit', () => {
   const request = materialize(spec, work);
   const before = { files: new Map([['lib/a.ts', 'same']]), digest: 'before' };
   const outside = { files: new Map([['lib/a.ts', 'same'], ['outside', 'new']]), digest: 'outside' };
-  expect(() => checkChanges(request, before, outside)).toThrow(/outside assignment/);
+  expect(() => checkChanges(request, before, outside)).toThrow('outside assignment scope: outside');
   const corrected = materialize(spec, work, { digest: 'edited', edits: [] });
   const changed = { files: new Map([['lib/a.ts', 'changed']]), digest: 'changed' };
-  expect(() => checkChanges(corrected, before, changed)).toThrow(/outside assignment/);
+  expect(() => checkChanges(corrected, before, changed)).toThrow('outside assignment scope: lib/a.ts');
 });

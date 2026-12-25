@@ -1,6 +1,7 @@
 import { chmod, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { SandboxService } from '@cadre-dev/framework/runtime';
+import { expect, it, vi } from 'vitest';
 import { fixture } from '../../shared/verification.ts';
 import { directCommand, disposable } from '../../../src/verification/sandbox.ts';
 
@@ -32,4 +33,25 @@ it('parses only unambiguous direct commands without a shell', () => {
   expect(directCommand('node -e "1"; exit 1')).toBeUndefined();
   expect(directCommand('tool.cmd --flag')).toBeUndefined();
   expect(directCommand('node -e "a\\"b"')).toBeUndefined();
+});
+
+it('preserves stdout and stderr when a verification command times out or receives a signal', async () => {
+  const { spec, env } = await fixture();
+  const exec = vi.spyOn(SandboxService.prototype, 'exec');
+  try {
+    exec.mockResolvedValueOnce({
+      exitCode: -1, stdout: 'partial out', stderr: 'partial err', timedOut: true, cancelled: false, durationMs: 10,
+    });
+    await disposable(spec, env, async job => {
+      await expect(job.run('check')).rejects.toThrow('Timed out\npartial err\npartial out');
+    });
+    exec.mockResolvedValueOnce({
+      exitCode: 137, signal: 'SIGKILL', stdout: 'last line', stderr: 'oom hint', timedOut: false, cancelled: false, durationMs: 10,
+    });
+    await disposable(spec, env, async job => {
+      await expect(job.run('check')).rejects.toThrow('Signal SIGKILL\noom hint\nlast line');
+    });
+  } finally {
+    exec.mockRestore();
+  }
 });

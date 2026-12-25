@@ -6,7 +6,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
 import { PromptAssembler } from '../../../src/agents/prompt-assembler.ts';
 import { materialize } from '../../../src/agents/roles.ts';
-import { TransportFailure } from '../../../src/agents/provider.ts';
+import { terminal, TransportFailure } from '../../../src/agents/provider.ts';
 import { ResponseCorrection } from '../../../src/contracts.ts';
 
 const immediate = async (_ms: number, signal?: AbortSignal) => {
@@ -38,7 +38,7 @@ it('preserves the transport error when its budget is exhausted without spending 
   const commands = scriptCommands(async () => ({ exitCode: 1, stderr: 'ECONNRESET PRIVATE' }));
   await expect(createDispatch(spec)(work, env, accounting)).rejects.toBeInstanceOf(TransportFailure);
   expect(commands).toHaveBeenCalledTimes(1);
-  expect(accounting.finish.mock.calls).toEqual([[expect.any(String), expect.any(Object), 'Agent transport failure']]);
+  expect(accounting.finish.mock.calls).toEqual([[expect.any(String), expect.any(Object), 'Agent transport failure (exit 1)']]);
 });
 
 it('records provider cost and measured models when the envelope has no top-level model', async () => {
@@ -415,4 +415,12 @@ it('runs Antigravity through agy stream-json and reports measured usage', async 
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({
     coverage: 'complete', observedModel: 'gemini-helium-high', input: 14, output: 3, cacheRead: 4,
   });
+});
+
+it('includes exit code and retryAfterMs in transport failure messages without leaking stderr', () => {
+  expect(() => terminal({
+    agent: 'implementer', success: false, exitCode: 429, stdout: '', stderr: 'SECRET_TOKEN',
+    timedOut: false, cancelled: false, duration: 10, failureKind: 'rate-limit', retryAfterMs: 5000,
+    outputPath: '', outputExists: false, tokenUsage: null,
+  }, false)).toThrow('Agent rate-limit failure (exit 429, retry after 5000ms)');
 });
