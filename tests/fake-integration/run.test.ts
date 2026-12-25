@@ -1,4 +1,5 @@
-import '../shared/migration.ts';
+import { repository } from '../shared/migration.ts';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, expectTypeOf, it, vi } from 'vitest';
@@ -7,9 +8,11 @@ import * as knowledge from '../../src/knowledge/index.ts';
 import * as preflight from '../../src/preflight.ts';
 import { database, migrate, retrySettings } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
+import { accept } from '../../src/state/accept.ts';
 import { accepted } from '../../src/state/identity.ts';
 import { runIdentity } from '../../src/state/operator.ts';
-import { open } from '../../src/state/schema.ts';
+import { claim, finish, open } from '../../src/state/schema.ts';
+import { begin, recordCandidate } from '../../src/state/work.ts';
 
 function setup() {
   const spec = schema.parse({
@@ -76,4 +79,81 @@ it('previews an existing run explicitly without claiming a session or initializi
     expect(runIdentity(db)).toEqual(before);
     expect(db.prepare('SELECT count(*) n FROM sessions').get()?.n).toBe(1);
   }
+});
+
+it('reuses a bound source manifest on resume and rewind, and falls back to indexing when reuse returns null', async () => {
+  const { spec, file, signal } = setup();
+  const manifest = '{"bound":true}';
+  const fingerprint = createHash('sha256').update(manifest).digest('hex');
+  const source = {
+    fingerprint, root: spec.source.path, overview: 'main', files: ['main.ts'], context: async () => 'main',
+  };
+  {
+    using db = open(file);
+    const writer = claim(db, spec);
+    const job = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
+    const rev = await repository(spec).git.initial();
+    await repository(spec).git.pin(rev);
+    recordCandidate(writer, job, rev, rev);
+    accept(writer, job, { disposition: 'administrative', boundary: 'init', source: { fingerprint, baseline: null, manifest } });
+    finish(writer, 'paused');
+  }
+  const reuseSpy = vi.spyOn(knowledge, 'reuseSource').mockResolvedValue(source);
+  const indexSpy = vi.spyOn(knowledge, 'indexSource').mockResolvedValue(source);
+  const manifestSpy = vi.spyOn(knowledge, 'sourceManifest').mockReturnValue(manifest);
+  const releaseSpy = vi.spyOn(knowledge, 'releaseSource').mockResolvedValue();
+
+  const resumed = await migrate(spec, 'resume', 'init', signal);
+  expect(resumed.name).toBe('init');
+  expect(reuseSpy).toHaveBeenCalledWith(spec, { fingerprint, manifest }, signal);
+  expect(indexSpy).not.toHaveBeenCalled();
+  expect(releaseSpy).toHaveBeenCalledWith(source);
+
+  const rewound = await migrate(spec, { rewind: 'init' }, 'init', signal);
+  expect(rewound.id).toBe(resumed.id);
+  expect(reuseSpy).toHaveBeenCalledTimes(2);
+  expect(indexSpy).not.toHaveBeenCalled();
+
+  reuseSpy.mockResolvedValueOnce(null);
+  await migrate(spec, 'resume', 'init', signal);
+  expect(indexSpy).toHaveBeenCalledTimes(1);
+  expect(manifestSpy).toHaveBeenCalledWith(source);
+
+  const customIndex = vi.fn(async () => source);
+  await migrate(spec, 'resume', 'init', signal, { index: customIndex });
+  expect(reuseSpy).toHaveBeenCalledTimes(3);
+  expect(customIndex).toHaveBeenCalledTimes(1);
+
+  reuseSpy.mockRejectedValueOnce(new Error('Source identity changed'));
+  await expect(migrate(spec, 'resume', 'init', signal)).rejects.toThrow(/Source identity changed/);
+  {
+    using db = open(file, true);
+    expect(runIdentity(db)?.owner).toBeNull();
+    const outcomes = db.prepare('SELECT outcome FROM sessions ORDER BY started').all().map(row => row.outcome);
+    expect(outcomes.at(-1)).toBe('failed');
+  }
+});
+
+it('falls back to indexing when a bound run has no stored manifest', async () => {
+  const { spec, file, signal } = setup();
+  const source = {
+    fingerprint: 'source', root: spec.source.path, overview: 'main', files: ['main.ts'], context: async () => 'main',
+  };
+  {
+    using db = open(file);
+    const writer = claim(db, spec);
+    const job = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
+    const rev = await repository(spec).git.initial();
+    await repository(spec).git.pin(rev);
+    recordCandidate(writer, job, rev, rev);
+    accept(writer, job, { disposition: 'administrative', boundary: 'init', source: { fingerprint: 'source', baseline: null } });
+    finish(writer, 'paused');
+  }
+  const reuseSpy = vi.spyOn(knowledge, 'reuseSource');
+  const indexSpy = vi.spyOn(knowledge, 'indexSource').mockResolvedValue(source);
+  vi.spyOn(knowledge, 'releaseSource').mockResolvedValue();
+
+  await migrate(spec, 'resume', 'init', signal);
+  expect(reuseSpy).not.toHaveBeenCalled();
+  expect(indexSpy).toHaveBeenCalledTimes(1);
 });
