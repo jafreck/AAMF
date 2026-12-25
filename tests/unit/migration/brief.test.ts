@@ -131,7 +131,10 @@ it('derives scaffold workspace dependency capability, offline flag, pack default
     context: '',
     findings: [],
   });
-  expect(materialized.prompt).toContain('scaffold.mode "replan"');
-  expect(materialized.prompt).toContain('scaffold.lockfiles');
-  expect(materialized.prompt).toContain('verification runs offline');
+  expect(JSON.parse(JSON.parse(materialized.suffix).instructions).scaffold).toMatchObject({
+    mode: 'initial',
+    deliverables: ['assets/schema.proto'],
+    lockfiles: rustPack.lockfiles,
+    offlineVerify: true,
+  });
 });
