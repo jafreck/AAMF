@@ -19,7 +19,9 @@ import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, ty
 import { unitAssessment } from '../verification/index.ts';
 import type { Git } from '../workspace/index.ts';
 import type { ExecutionStage } from '../policy/observations.ts';
+import type { Source } from '../contracts.ts';
 import type { Brief } from '../contracts.ts';
+import type { Spec } from '../spec.ts';
 import { runGraph } from './graph.ts';
 import { launchStageAgent, stageBrief, type InvocationServices } from './invocation.ts';
 import { requirements } from './policy.ts';
@@ -29,6 +31,7 @@ import { validateCitationLines } from '../verification/citations.ts';
 export interface Services extends InvocationServices {
   readonly git: Git;
   readonly verify: Verify;
+  readonly validatePlan?: (spec: Spec, source: Source, plan: Plan) => Plan;
   readonly baseline?: string;
   readonly onStage?: (stage: ExecutionStage) => void;
 }

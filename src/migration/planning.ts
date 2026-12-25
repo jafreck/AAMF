@@ -24,7 +24,7 @@ export async function initialize(s: Services) {
 }
 
 function prepare(s: Services, input: Plan) {
-  const plan = validatePlan(s.spec, s.source, input);
+  const plan = (s.validatePlan ?? validatePlan)(s.spec, s.source, input);
   const assets = deliverables(s.spec);
   return { plan, assets };
 }
