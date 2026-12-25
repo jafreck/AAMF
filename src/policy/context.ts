@@ -100,18 +100,20 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
     for (const obligation of plan.obligations) obligations.add(obligation.id);
   }
   const mappings = Object.fromEntries(sources.map(file => [file, plan.fileMappings?.[file]]));
+  const includeRetired = Boolean(plan.retiredSources?.length && (selection.details?.replan || selection.details?.shard));
   return {
     sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),
     instructions: canonical({
       ...selection.details, mappings, contracts: owners.map(unitContract),
       requirements: plan.obligations.filter(item => obligations.has(item.id)),
+      ...(includeRetired ? { retiredSources: plan.retiredSources } : {}),
     }),
   };
 }
 
 function proposalBrief({ proposal }: Brief) {
   const instructions = proposal ? [
-      'Assign every source file to exactly one unit; choose unit boundaries around the target architecture, not source structure.',
+      'Assign every source file to exactly one unit, or explicitly list language- or runtime-specific files in retiredSources as {path, reason} (never entry points or dead compatibility shims); retired files receive review obligations audited during parity certification. Choose unit boundaries around the target architecture, not source structure.',
       'A unit may own multiple source files. seams lists each indexed cross-file call or type seam as {id, from, to, kind, name, lines}; from and to are source files.',
       'For seamBreaks use consuming unit id (from), provider id (to), an obligation assigned to the consumer that describes the target-native replacement, and the replaced seam ids in seams.',
       'Every seam not named by a seamBreak becomes a consumer-to-provider unit dependency; the validator adds missing dependsOn edges, so declare only dependencies not implied by seams. Seam breaks may coexist with a dependency for other seams between the same units.',
