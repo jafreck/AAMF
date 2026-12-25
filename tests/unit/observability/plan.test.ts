@@ -6,7 +6,7 @@ import { createBackend } from '../../../src/backend.ts';
 
 const plan = {
   architecture: '<architecture>', obligations: [{ id: 'rule', description: 'must hold' }],
-  units: [{ id: 'unit', root: '.', contract: 'contract', mode: 'serial', dependsOn: [], spine: [], wiring: {},
+  units: [{ id: 'unit', root: '.', contract: 'contract', mode: 'serial', dependsOn: [], wiring: {},
     tasks: [{ id: 'task', description: 'task', sources: ['source'], paths: ['target'], dependsOn: [], obligations: ['rule'] }] }],
   finalization: { tests: ['test'], documentation: ['doc'] },
 };

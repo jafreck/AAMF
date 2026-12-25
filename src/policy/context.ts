@@ -156,8 +156,8 @@ function scaffoldBrief(plan: Plan, brief: Brief, spec: Spec) {
     instructions: canonical({
       ...brief.selection?.details,
       commands: spec.target.commands,
-      units: plan.units.map(({ id, root, contract, dependsOn, packageName, spine, tasks }) => ({
-        id, root, contract, dependsOn: dependsOn.toSorted(), packageName, spine,
+      units: plan.units.map(({ id, root, contract, dependsOn, packageName, tasks }) => ({
+        id, root, contract, dependsOn: dependsOn.toSorted(), packageName,
         paths: tasks.flatMap(task => task.paths),
       })),
       finalization: plan.finalization,
@@ -206,8 +206,8 @@ export function reviewSelection(units: readonly Unit[], details?: SelectionDetai
     tasks: units.flatMap(unit => unit.tasks),
     details: {
       ...details,
-      units: units.map(({ id, spine, tasks }) => ({
-        id, spine, tasks: tasks.map(({ id, description, paths, dependsOn, obligations }) =>
+      units: units.map(({ id, tasks }) => ({
+        id, tasks: tasks.map(({ id, description, paths, dependsOn, obligations }) =>
           ({ id, description, paths, dependsOn: dependsOn.toSorted(), obligations })),
       })),
     },

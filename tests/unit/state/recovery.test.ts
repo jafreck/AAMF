@@ -74,7 +74,7 @@ it('carries forward the active plan revision across retry invalidation and rolls
   const revised = structuredClone(initial.plan);
   revised.units.push({
     id: 'd', root: 'd', contract: 'added unit', mode: 'serial', dependsOn: ['a'],
-    spine: [], wiring: {}, tasks: [{ id: 'd', description: 'port d', sources: ['d.ts'], paths: ['d/index.ts'], dependsOn: [], obligations: [] }],
+    wiring: {}, tasks: [{ id: 'd', description: 'port d', sources: ['d.ts'], paths: ['d/index.ts'], dependsOn: [], obligations: [] }],
   });
   recordPlanRevision(writer, { plan: revised, reason: 'split during stage 3', planId: initial.id });
   const intent = prepareInvalidation(writer, { retry: 'task:d' });

@@ -84,20 +84,16 @@ function checkScopes(unit: Unit, problems: string[]) {
     problems.push(error instanceof Error ? error.message : String(error));
     return;
   }
-  disjoint(unit.spine, 'spine paths', problems);
   for (const file of Object.keys(unit.wiring)) {
     if (!contains(unit.root, file) && !file.startsWith('.aamf-wiring/')) problems.push(`Wiring outside unit ${unit.id}: ${file}`);
   }
-  for (const file of [...unit.spine, ...unit.tasks.flatMap(task => task.paths)]) {
+  for (const file of unit.tasks.flatMap(task => task.paths)) {
     if (!contains(unit.root, file)) problems.push(`Path outside unit ${unit.id}: ${file}`);
   }
   const owners: Task[] = [];
   for (const task of unit.tasks) {
     unique(task.paths, 'task path', problems);
     unique(task.dependsOn, 'task dependency', problems);
-    if (task.paths.some(file => unit.spine.some(other => overlap(file, other)))) {
-      problems.push(`Task ${task.id} conflicts with shared spine`);
-    }
     for (const prior of owners) {
       if (!task.paths.some(file => prior.paths.some(other => overlap(file, other)))) continue;
       if (!(dag.nodes.get(prior.id)!.downstreamIds.includes(task.id)
@@ -648,7 +644,7 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
       problems.push(`Invalid documentation target: ${file}`);
     }
   }
-  const owned = plan.units.flatMap(u => [...u.spine, ...u.tasks.flatMap(t => t.paths)]);
+  const owned = plan.units.flatMap(u => u.tasks.flatMap(t => t.paths));
   const assets = spec.source.assets.filter(a => a.role === 'deliverable').map(a => a.targetPath!);
   disjoint([...tests, ...documentation, ...assets], 'finalization or asset scopes', problems);
   for (const file of [...tests, ...documentation, ...assets]) {

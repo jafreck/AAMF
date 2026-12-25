@@ -15,7 +15,7 @@ export type PlanGraph = {
   fileMappings: Record<string, string>;
   seamBreaks: { from: string; to: string; obligation: string; seams: string[] }[];
   units: {
-    id: string; root: string; dependsOn: string[]; mode: 'serial' | 'wide'; spine: string[]; retained: number | null;
+    id: string; root: string; dependsOn: string[]; mode: 'serial' | 'wide'; retained: number | null;
     integrated: number | null; published: number | null;
     symbolOwnership: Record<string, SymbolOwnershipEntry>;
     tasks: { id: string; acceptance: number | null; dependsOn: string[]; paths: string[]; sources: string[];
@@ -141,8 +141,8 @@ function graph(facts: LedgerFacts, active?: z.infer<typeof proposal>): PlanGraph
     id: row.id, source: row.source, attempt: row.attempt, acceptance: row.acceptance,
     fileMappings: active.fileMappings ?? {},
     seamBreaks: active.seamBreaks ?? [],
-    units: active.units.map(({ id, root, dependsOn, mode, spine, symbolOwnership, tasks }) => ({
-      id, root, dependsOn, mode, spine, retained: retained.get(id) ?? null,
+    units: active.units.map(({ id, root, dependsOn, mode, symbolOwnership, tasks }) => ({
+      id, root, dependsOn, mode, retained: retained.get(id) ?? null,
       integrated: decisions.get(`integrate:${id}`) ?? null, published: streams.get(`unit:${id}`) ?? null,
       symbolOwnership: symbolOwnership ?? {},
       tasks: tasks.map(({ id, dependsOn, paths, sources, obligations, ranges }) => ({
@@ -214,7 +214,7 @@ function observed(rows: LedgerFacts['attempts']) {
 export function operationalUnits(facts: LedgerFacts, projected: DashboardFacts): OperationalUnit[] {
   return projected.plan?.units.map(unit => {
     const tasks = new Set(unit.tasks.map(task => task.id));
-    const names = new Set([`spine:${unit.id}`, `integrate:${unit.id}`, `publish:${unit.id}`]);
+    const names = new Set([`integrate:${unit.id}`, `publish:${unit.id}`]);
     const rows = facts.attempts.filter(a => (names.has(a.name) || a.stream === `private:unit:${unit.id}` ||
       (a.name.startsWith('task:') && tasks.has(a.name.slice(5))) ||
       (a.name.startsWith('inputs:') && tasks.has(a.name.split(':')[1]))) &&

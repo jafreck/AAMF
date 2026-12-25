@@ -11,7 +11,7 @@ export interface ScriptedFailures {
   readonly parityFinding: boolean
 }
 
-export function scriptedAgent(plan: Plan, failures: ScriptedFailures): string {
+export function scriptedAgent(plan: Plan, failures: ScriptedFailures, wideDocuments = false): string {
   const template = readFileSync(join(import.meta.dirname, 'agent-template.mjs'), 'utf8')
   const model = {
     plan,
@@ -19,13 +19,14 @@ export function scriptedAgent(plan: Plan, failures: ScriptedFailures): string {
     acceptance: acceptanceTest(),
     documentation: documentation(),
     spines: documentSpine(),
+    wideDocuments,
     failures,
   }
   return template.replace("'__MODEL_DATA__'", () => JSON.stringify(model))
 }
 
-export function installScriptedAgent(path: string, plan: Plan, failures: ScriptedFailures): void {
-  const text = scriptedAgent(plan, failures)
+export function installScriptedAgent(path: string, plan: Plan, failures: ScriptedFailures, wideDocuments = false): void {
+  const text = scriptedAgent(plan, failures, wideDocuments)
   writeFileSync(path, text)
   chmodSync(path, 0o755)
 }

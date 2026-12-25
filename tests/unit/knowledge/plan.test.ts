@@ -101,12 +101,8 @@ it('requires scoped writes and dependency-ordered conflicts in serial and wide D
   a.dependsOn = ['b'];
   expect(validatePlan(config(), source, input)).toEqual(input);
   unit.mode = 'wide';
-  unit.spine = ['pkg/main.go'];
-  expect(validatePlan(config(), source, input)).toEqual(input);
   a.dependsOn = [];
   expect(() => validatePlan(config(), source, input)).toThrow(/conflict/i);
-  b.paths = ['pkg/main.go'];
-  expect(() => validatePlan(config(), source, input)).toThrow(/spine/);
   b.paths = ['pkg/b.go'];
   unit.wiring = { 'outside/b.go': 'package pkg' };
   expect(() => validatePlan(config(), source, input)).toThrow(/wiring/i);

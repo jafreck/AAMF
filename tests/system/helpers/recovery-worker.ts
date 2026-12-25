@@ -22,7 +22,7 @@ const plan = proposal.parse({
   finalization: { tests: ['tests/example.test.ts'], documentation: ['README.md'] },
   obligations: [{ id: 'behavior', description: 'same public behavior' }],
   units: [
-    { id: 'lib', root: 'lib', contract: 'library', mode: 'wide', spine: ['lib/index'], wiring: { 'lib/index': 'TEMP' },
+    { id: 'lib', root: 'lib', contract: 'library', mode: 'wide', wiring: { 'lib/index': 'TEMP' },
       tasks: [
         { id: 'left', description: 'left', sources: ['left'], paths: ['lib/left'], obligations: ['behavior'] },
         { id: 'right', description: 'right', sources: ['right'], paths: ['lib/right'] },

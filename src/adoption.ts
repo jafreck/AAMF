@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isBuildArtifact, language } from './languages/index.ts';
+import { isBuildArtifact, isSharedPath, language } from './languages/index.ts';
 import type { Services } from './migration/operations.ts';
 import { accept } from './state/accept.ts';
 import { accepted, frozen, required } from './state/identity.ts';
@@ -26,8 +26,14 @@ export async function adopt(s: Services, action: Adoption | undefined, signal: A
   const pack = language(spec, spec.target.language);
   const reserved = new Set([...plan.finalization.tests, ...plan.finalization.documentation,
     ...spec.source.assets.map(asset => asset.targetPath ?? asset.path)]);
-  const paths = new Set(plan.units.flatMap(u => [...u.spine, ...u.tasks.flatMap(t => t.paths)])
-    .filter(path => !reserved.has(path) && !isBuildArtifact(pack, path)));
+  const entries = await git.entries(base);
+  const paths = new Set([
+    ...plan.units.flatMap(u => u.tasks.flatMap(t => t.paths)),
+    ...plan.units.flatMap(u => [...entries.keys()].filter(file =>
+      (u.root === '.' || file === u.root || file.startsWith(`${u.root}/`))
+      && pack.extensions.some(ext => file.endsWith(ext))
+      && isSharedPath(pack, u.root, file))),
+  ].filter(path => !reserved.has(path) && !isBuildArtifact(pack, path)));
   let intent = pendingAdoption(db);
   if (!intent) {
     if (!action) throw new Error('Missing adoption input');

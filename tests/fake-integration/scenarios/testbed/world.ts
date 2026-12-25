@@ -64,7 +64,7 @@ export function createWorld(options: WorldOptions = {}): World {
     workspaceRepair: options.workspaceRepair ?? false,
     parityFinding: options.parityFinding ?? false,
   }
-  installScriptedAgent(agent, plan({ wideDocuments: options.wideDocuments }), failures)
+  installScriptedAgent(agent, plan(), failures, Boolean(options.wideDocuments))
   const settings = {
     version: 2,
     projectName: 'ledger-testbed',

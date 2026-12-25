@@ -24,7 +24,7 @@ const task = (id: string, source: string, path: string, description: string,
   dependsOn: after, obligations: obligation ? [obligation] : [],
 });
 const unit = (id: string, root: string, mode: 'serial' | 'wide', dependsOn: string[], contract: string,
-  tasks: ReturnType<typeof task>[], spine: string[] = []) => ({ id, root, mode, dependsOn, contract, tasks, spine });
+  tasks: ReturnType<typeof task>[]) => ({ id, root, mode, dependsOn, contract, tasks });
 
 function blueprint(scale: number) {
   const units = [
@@ -32,7 +32,7 @@ function blueprint(scale: number) {
       task('result', 'lib/core/result.js', 'src/core/result', 'Port the Result and Option helpers', { obligation: 'error-model' }),
       task('errors', 'lib/core/errors.js', 'src/core/errors', 'Port the typed error hierarchy', { after: ['result'] }),
       task('util', 'lib/core/util.js', 'src/core/util', 'Port clamp, chunk and hexdump helpers', { after: ['errors'] }),
-    ], ['src/core/index.ts']),
+    ]),
     unit('parser', 'src/parser', 'wide', ['core'], 'Tokenize and parse documents into a typed syntax tree', [
       task('lexer', 'lib/parser/lexer.js', 'src/parser/lexer', 'Port the streaming lexer'),
       task('tokens', 'lib/parser/tokens.js', 'src/parser/tokens', 'Port the token table and kinds'),
@@ -50,7 +50,7 @@ function blueprint(scale: number) {
     unit('io', 'src/io', 'serial', ['parser', 'codec'], 'Streaming readers and writers over frames and documents', [
       task('reader', 'lib/io/reader.js', 'src/io/reader', 'Port the chunked stream reader', { obligation: 'stream-semantics' }),
       task('writer', 'lib/io/writer.js', 'src/io/writer', 'Port the buffered stream writer', { after: ['reader'] }),
-    ], ['src/io/index.ts']),
+    ]),
     unit('cli', 'src/cli', 'serial', ['io', 'parser'], 'Command line surface with stable exit codes', [
       task('args', 'lib/cli/args.js', 'src/cli/args', 'Port the argument parser'),
       task('commands', 'lib/cli/commands.js', 'src/cli/commands', 'Port the subcommand table', { obligation: 'cli-exit-codes' }),
@@ -402,14 +402,11 @@ export async function demo(root: string, options: { scale?: number } = {}) {
   async function integrate(a: Assignment, cwd: string): Promise<Result> {
     const [file] = a.scope;
     const surface = dirname(file);
-    const spine = !a.obligations.length;
-    const modules = spine ? [] : (await readdir(join(cwd, surface))).filter(name =>
+    const modules = (await readdir(join(cwd, surface))).filter(name =>
       name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== basename(file)).sort();
-    await put(cwd, file, spine
-      ? `// ${surface} public surface, populated once every task is accepted\nexport {};\n`
-      : [`// ${surface} public surface`, ...modules.map(name => `export * from './${name}';`), ''].join('\n'));
+    await put(cwd, file, [`// ${surface} public surface`, ...modules.map(name => `export * from './${name}';`), ''].join('\n'));
     return result.parse({ status: 'pass', outputFiles: [file],
-      summary: spine ? `Reserved the ${surface} barrel.` : `Re-exported ${modules.length} modules from the ${surface} barrel.` });
+      summary: `Re-exported ${modules.length} modules from the ${surface} barrel.` });
   }
 
   async function finalize(a: Assignment, cwd: string): Promise<Result> {
