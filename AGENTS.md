@@ -8,7 +8,7 @@
 - Use typed state operations and bind SQL values. Keep inline SQL to at most 240 characters and four lines. Put longer statements in separate `.sql` files under `src/state/sql/` or `tests/sql/`; do not split them to evade the limit. Keep all visualizer reads behind `src/state/read-model.ts` with queries in `src/state/sql/read-model/`. `npm run sql` generates named exports from unique kebab-case filenames.
 - Test suite boundaries are enforced by folder:
   - `tests/unit/` (`npm run test:unit`): single class/function/module tests with in-memory fakes only; no `child_process`, network, `src/run.ts`, or imports from other suites.
-  - `tests/fake-integration/` (`npm run test:fake-integration`): end-to-end migrations with inline fake agents or recorded suites under `tests/fake-integration/recordings/`; strict `promptHash` matching is the default, `"matching": "semantic"` is opt-in per `suite.json`. No live providers or network.
+  - `tests/fake-integration/` (`npm run test:fake-integration`): end-to-end migrations with inline fake agents or recorded suites under `tests/fake-integration/recordings/`; `"matching": "semantic"` is the default, strict `promptHash` matching is opt-in per `suite.json`. No live providers or network.
   - `tests/system/` (`npm run test:system`): non-migration tests that exercise real OS subprocesses, Git, on-disk SQLite, sandboxes, or sockets.
   - `tests/scale/` (`npm run test:scale`): scale and round-count tests.
   - `tests/live-agent/` (`npm run test:live-agent`): opt-in `FakeIntegration` scenarios with selected invocation(s) routed to a real agent launch; always guarded by `liveModeBlocked(process.env)` and never run in CI.

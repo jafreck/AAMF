@@ -21,7 +21,7 @@ export const suiteManifestSchema = z.strictObject({
   name: z.string().min(1),
   sourceLanguage: z.string().min(1),
   targetLanguage: z.string().min(1),
-  matching: z.enum(['promptHash', 'semantic']).default('promptHash'),
+  matching: z.enum(['promptHash', 'semantic']).default('semantic'),
   capturedAt: z.string().min(1).optional(),
   runtime: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
@@ -126,7 +126,7 @@ export async function loadRecordingSuite(dir: string): Promise<LoadedRecordingSu
   };
 }
 
-export async function writeRecordingSuite(dir: string, manifest: SuiteManifest, steps: readonly RecordedStep[]) {
+export async function writeRecordingSuite(dir: string, manifest: z.input<typeof suiteManifestSchema>, steps: readonly RecordedStep[]) {
   const validManifest = suiteManifestSchema.parse(manifest);
   const stepsDir = join(dir, 'steps');
   await mkdir(stepsDir, { recursive: true });

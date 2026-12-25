@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -44,7 +46,7 @@ it('shares committed operational, dashboard and report facts and recorded assura
 });
 
 it('binds reader markers to committed snapshots and rejects stale or mismatched cursors', ({ onTestFinished }) => {
-  const file = `.state-query-${randomUUID()}.db`;
+  const file = join(tmpdir(), `aamf-state-query-${randomUUID()}.db`);
   onTestFinished(() => {
     for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
   });
@@ -75,7 +77,7 @@ it('binds reader markers to committed snapshots and rejects stale or mismatched 
 });
 
 it('reports absence and uninitialized state without creating a ledger', ({ onTestFinished }) => {
-  const file = `.state-query-${randomUUID()}.db`;
+  const file = join(tmpdir(), `aamf-state-query-${randomUUID()}.db`);
   onTestFinished(() => { for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true }); });
   const reader = openRunReader(file);
   expect(reader.availability()).toBe('absent');
@@ -98,7 +100,7 @@ it('reports absence and uninitialized state without creating a ledger', ({ onTes
 });
 
 it('validates same-version schema drift before unchanged markers without changing baseline corruption behavior', ({ onTestFinished }) => {
-  const file = `.state-query-${randomUUID()}.db`;
+  const file = join(tmpdir(), `aamf-state-query-${randomUUID()}.db`);
   onTestFinished(() => {
     for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
   });

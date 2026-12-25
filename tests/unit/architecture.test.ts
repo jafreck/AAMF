@@ -51,6 +51,12 @@ function violations(files: Record<string, string>): string[] {
       if (file.startsWith('observability/') && (target === 'node:sqlite' || target === 'state/sql.generated.ts')) {
         report(`bypasses state read model: ${target}`);
       }
+      if (file === 'backend.ts' && ['commander', 'chalk', 'node:process', 'index.ts'].includes(target)) {
+        report(`CLI wiring in backend: ${target}`);
+      }
+      if (file === 'reporting/index.ts' && /^(observability|migration)\//.test(target)) {
+        report(`layer leak in reporting: ${target}`);
+      }
       if (/^(state|verification)\//.test(file) && target.startsWith('migration/')
         && !['migration/policy.ts', 'migration/repair-state.ts'].includes(target)) {
         report(`stage dependency: ${target}`);
@@ -67,7 +73,11 @@ function violations(files: Record<string, string>): string[] {
         if (node.moduleSpecifier) dependency(node.moduleSpecifier);
       } else if (ts.isExternalModuleReference(node)) dependency(node.expression);
       else if (ts.isImportTypeNode(node)) dependency(ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined);
-      else if (ts.isCallExpression(node)) {
+      else if (ts.isPropertyAccessExpression(node) && file === 'backend.ts'
+        && ['console', 'process'].includes(node.expression.getText(ast))
+        && ['log', 'error', 'exit', 'on', 'off'].includes(node.name.text)) {
+        report(`CLI side effect in backend: ${node.getText(ast)}`);
+      } else if (ts.isCallExpression(node)) {
         const callee = node.expression.getText(ast);
         if (['import', 'require', 'require.resolve'].includes(callee)) dependency(node.arguments[0]);
         if (migration && /^Promise\.(all|allSettled|race|any)$/.test(callee)) report(`parallel work outside Cadre: ${callee}`);

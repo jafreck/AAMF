@@ -1,7 +1,8 @@
 import '../shared/migration.ts';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { proposal, result, type Plan } from '../../src/contracts.ts';
 import { scriptCommands } from '../shared/sandbox.ts';
@@ -14,7 +15,7 @@ import { open } from '../../src/state/schema.ts';
 import { schema } from '../../src/spec.ts';
 
 it('starts a new plan attempt with the rejected proposal after semantic validation failure', async () => {
-  const dir = resolve(`plan-validation-${randomUUID()}`);
+  const dir = join(tmpdir(), `aamf-plan-validation-${randomUUID()}`);
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const spec = schema.parse({
     projectName: 'plan-validation', source: { path: `${dir}/source`, language: 'js' },
@@ -65,7 +66,7 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
 });
 
 it('converges a large synthetic seam graph with aggregated semantic repair', async () => {
-  const dir = resolve(`plan-validation-${randomUUID()}`);
+  const dir = join(tmpdir(), `aamf-plan-validation-${randomUUID()}`);
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const spec = schema.parse({
     projectName: 'plan-validation-large', source: { path: `${dir}/source`, language: 'js' },
@@ -132,7 +133,7 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
 });
 
 it('grants a fresh plan attempt budget and applies updated planner routing on resume without rewind', async () => {
-  const dir = resolve(`plan-resume-${randomUUID()}`);
+  const dir = join(tmpdir(), `aamf-plan-resume-${randomUUID()}`);
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   const spec = schema.parse({
     projectName: 'plan-resume', source: { path: `${dir}/source`, language: 'js' },
