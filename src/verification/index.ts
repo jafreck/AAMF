@@ -82,15 +82,15 @@ function suite(spec: Spec, subject: Subject) {
   }
   const build = scoped ? commands.unitBuild ?? commands.build : commands.build;
   const profiles = applicableProfiles(spec);
-  const builds = profiles.map(item => command(`${scope}-build:${item.name}`, build, {
+  const builds = scope === 'task' ? [] : profiles.map(item => command(`${scope}-build:${item.name}`, build, {
     extra: { AAMF_BUILD_PROFILE: item.name, AAMF_BUILD_PROFILE_DEFINES: item.defines.join('\n') },
   }));
-  if (!builds.length) builds.push(command(`${scope}-build`, build));
+  if (scope !== 'task' && !builds.length) builds.push(command(`${scope}-build`, build));
   if (scope === 'scaffold') {
     if (scaffoldUnitBuilds) {
       for (const member of units) command(`scaffold-unit-build:${member.id}`, commands.unitBuild, { member });
     }
-  } else {
+  } else if (scope !== 'task') {
     if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary || unit?.externalContract)) {
       command('unit-boundary', commands.unitBoundaryCheck);
     }
@@ -146,7 +146,8 @@ export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   if (expected.includes('oracle-verify')) {
     return 'differential';
   }
-  return subject.scope === 'scaffold' ? 'build-only' : 'tests-only';
+  if (subject.scope === 'scaffold') return 'build-only';
+  return subject.scope === 'task' ? 'manifest-only' : 'tests-only';
 }
 
 export function unitAssessment(spec: Spec, subject: Subject, gates: readonly Gate[]) {
