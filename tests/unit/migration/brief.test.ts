@@ -1,5 +1,7 @@
 import { expect, it } from 'vitest';
+import { agentContext } from '../../../src/agents/role-context.ts';
 import { proposal } from '../../../src/contracts.ts';
+import { language } from '../../../src/languages/index.ts';
 import { jobContext, resolveContextScope, reviewSelection, taskSelection } from '../../../src/policy/context.ts';
 import { schema } from '../../../src/spec.ts';
 
@@ -42,4 +44,56 @@ it('keeps review and task facts typed without leaking sibling units', () => {
   expect(review.details?.units?.[0]).toMatchObject({ id: 'math', tasks: [{ id: 'one' }, { id: 'two' }] });
   const selected = jobContext('audit', 'assigned', { design: plan, selection: review }, { scope: ['lib'], findings: [] }, spec);
   expect(JSON.parse(selected.instructions).contracts).toEqual([{ contract: 'math', id: 'math', root: 'lib' }]);
+});
+
+it('derives scaffold workspace dependency capability, offline flag, pack defaults, and merged commands', () => {
+  const workspaceSpec = schema.parse({
+    projectName: 'workspace-app',
+    source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'rust', commands: { build: 'custom build' } },
+    verification: { offlineVerify: true },
+  });
+  const rustPack = language(workspaceSpec, 'rust');
+  const workspaceBrief = jobContext('scaffold', 'assigned', {
+    design: plan,
+    selection: { details: { scaffold: { mode: 'initial', deliverables: ['assets/schema.proto'] } } },
+  }, { scope: ['.'], findings: [] }, workspaceSpec);
+  expect(JSON.parse(workspaceBrief.instructions)).toMatchObject({
+    commands: { ...rustPack.commands, build: 'custom build' },
+    scaffold: {
+      mode: 'initial',
+      deliverables: ['assets/schema.proto'],
+      gitignore: rustPack.gitignore,
+      lockfiles: rustPack.lockfiles,
+      workspaceDependencies: true,
+      offlineVerify: true,
+    },
+  });
+
+  const standaloneSpec = schema.parse({
+    projectName: 'standalone-app',
+    source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'zig' },
+  });
+  const zigPack = language(standaloneSpec, 'zig');
+  const standaloneBrief = jobContext('scaffold', 'assigned', {
+    design: plan,
+    selection: { details: { scaffold: { mode: 'replan', addedUnits: ['new'] } } },
+  }, { scope: ['.'], findings: [] }, standaloneSpec);
+  expect(JSON.parse(standaloneBrief.instructions)).toMatchObject({
+    commands: zigPack.commands,
+    scaffold: {
+      mode: 'replan',
+      addedUnits: ['new'],
+      gitignore: zigPack.gitignore,
+      lockfiles: zigPack.lockfiles,
+      workspaceDependencies: false,
+      offlineVerify: false,
+    },
+  });
+
+  const scaffoldContext = agentContext('implementer', 'scaffold');
+  expect(scaffoldContext.criteria).toContain('scaffold.workspaceDependencies');
+  expect(scaffoldContext.criteria).toContain('scaffold.offlineVerify');
+  expect(scaffoldContext.instruction).toContain('build and lint');
 });

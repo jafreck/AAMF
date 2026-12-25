@@ -35,6 +35,7 @@ export interface ParsedManifest {
 export interface ManifestAdapter {
   readonly id: string;
   readonly requiresLockfileForExternal?: boolean;
+  readonly supportsWorkspaceDependencies?: boolean;
   readonly matches: (file: string) => boolean;
   readonly parse: (text: string, file: string) => ParsedManifest;
   readonly parseWithTool?: (job: ToolJob, file: string) => Promise<ParsedManifest>;
@@ -109,6 +110,7 @@ export interface PackCapabilities {
   };
   readonly manifest: string | null;
   readonly lockfiles: readonly string[];
+  readonly workspaceDependencies: boolean;
   readonly reporter: string | null;
   readonly cache: readonly string[];
 }

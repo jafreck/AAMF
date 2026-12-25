@@ -158,8 +158,8 @@ replanRequest explaining the reason.`, {
       instruction: 'Work in isolation; preserve shared manifests, lockfiles and barrel files.',
     }),
     scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
-      criteria: 'Create or synchronize workspace manifests, lockfiles, and minimal compiling unit roots matching the plan, instructions, policy, and target commands.',
-      instruction: 'Create or update the target project skeleton and workspace manifests for every planned unit root without modifying completed units or deliverable assets.',
+      criteria: 'Create or synchronize workspace manifests, lockfiles, and minimal compiling unit roots matching the plan, instructions, policy, and target commands. When scaffold.workspaceDependencies is true, declare and lock the external dependencies required by the plan using the latest compatible versions that satisfy configured requirements, policy, and scaffold.offlineVerify constraints. Run the configured build command (and lint command when configured) via shell before returning pass; if required commands cannot run or required dependencies cannot be resolved or locked, return failed with the blocker.',
+      instruction: 'Create or update the target project skeleton and workspace manifests for every planned unit root without modifying completed units or deliverable assets. When scaffold.workspaceDependencies is true, declare shared/workspace and unit external dependencies named by the architecture and unit contracts, respecting policy.prohibitedDependencies, policy.allowedDependencies, policy.allowExternalDependencies, and configured requirements (never fetch uncached packages when scaffold.offlineVerify is true). Confirm the scaffold with the configured build and lint commands rather than static inspection.',
     }, undefined, true),
     integrate: defineJob('implementer', 'integrate', 'edit', [3], owned, edit, {
       criteria: 'Preserve task behavior, pass unit checks and never deliver temporary verification wiring.',

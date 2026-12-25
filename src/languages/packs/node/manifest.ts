@@ -76,6 +76,7 @@ async function resolveNpmLocked(job: ToolJob, check: (dep: string) => void, all:
 export const npmManifest: ManifestAdapter = {
   id: 'npm',
   requiresLockfileForExternal: false,
+  supportsWorkspaceDependencies: true,
   matches: file => /(^|\/)package\.json$/.test(file),
   parse(text) {
     const json = attributes.parse(JSON.parse(text));

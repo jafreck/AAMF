@@ -166,6 +166,7 @@ export function capabilities(pack: LanguagePack): PackCapabilities {
     },
     manifest: pack.manifest?.id ?? null,
     lockfiles: pack.lockfiles,
+    workspaceDependencies: Boolean(pack.manifest?.supportsWorkspaceDependencies),
     reporter: pack.commands.testRunner ?? null,
     cache: Object.keys(pack.environment.cacheEnv),
   };
@@ -181,6 +182,7 @@ export function packDigestInputs(pack: LanguagePack, spec: Spec) {
     moduleEntryNames: pack.moduleEntryNames,
     gitignore: pack.gitignore,
     lockfiles: pack.lockfiles,
+    workspaceDependencies: Boolean(pack.manifest?.supportsWorkspaceDependencies),
     cacheEnv: pack.environment.cacheEnv,
     cacheSeed: pack.environment.cacheSeed,
     offlineEnv: pack.environment.offlineEnv,

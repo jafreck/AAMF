@@ -17,6 +17,7 @@ function parseGoModJson(stdout: string): ParsedManifest {
 
 export const goManifest: ManifestAdapter = {
   id: 'go',
+  supportsWorkspaceDependencies: true,
   matches: file => /(^|\/)go\.mod$/.test(file),
   parse(text) {
     const match = /^\s*module\s+("?)([^\s"]+)\1/m.exec(text);

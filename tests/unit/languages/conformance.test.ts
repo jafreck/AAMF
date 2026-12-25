@@ -30,6 +30,7 @@ it.each(builtins.map(pack => pack.id))('satisfies uniform LanguagePack contract 
   const support = capabilities(pack);
   expect(support).toMatchObject({
     id,
+    workspaceDependencies: Boolean(pack.manifest?.supportsWorkspaceDependencies),
     commands: {
       build: expect.any(Boolean),
       lint: expect.any(Boolean),
@@ -37,6 +38,7 @@ it.each(builtins.map(pack => pack.id))('satisfies uniform LanguagePack contract 
       format: expect.any(Boolean),
     },
   });
+  expect(support.workspaceDependencies).toBe(Boolean(pack.manifest));
   expect(support).not.toHaveProperty('scaffold');
   expect(support.commands.build).toBe(true);
   expect(support.commands.test).toBe(true);

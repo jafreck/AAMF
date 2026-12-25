@@ -1,5 +1,6 @@
 import { inScope, type AgentJob, type AgentJobRole, type Assignment, type Brief, type ContextScope, type Issue, type ParityChange, type Plan, type Revision,
   type Role, type RoleInputs, type Selection, type SelectionDetails, type Task, type TreeEvidence, type Unit } from '../contracts.ts';
+import { language } from '../languages/index.ts';
 import { canonical, type Spec } from '../spec.ts';
 import { finalizationFacts } from './finalization.ts';
 
@@ -149,13 +150,22 @@ function finalizationBrief(source: Extract<RoleInputs['source'], 'test-owners' |
 }
 
 function scaffoldBrief(plan: Plan, brief: Brief, spec: Spec) {
+  const pack = language(spec, spec.target.language);
+  const { scaffold, ...details } = brief.selection?.details ?? {};
   return {
     sources: [],
     ranges: undefined,
     obligations: [],
     instructions: canonical({
-      ...brief.selection?.details,
-      commands: spec.target.commands,
+      ...details,
+      scaffold: {
+        ...scaffold,
+        gitignore: scaffold?.gitignore ?? pack.gitignore,
+        lockfiles: scaffold?.lockfiles ?? pack.lockfiles,
+        workspaceDependencies: Boolean(pack.manifest?.supportsWorkspaceDependencies),
+        offlineVerify: spec.verification.offlineVerify,
+      },
+      commands: { ...pack.commands, ...spec.target.commands },
       units: plan.units.map(({ id, root, contract, dependsOn, packageName, tasks }) => ({
         id, root, contract, dependsOn: dependsOn.toSorted(), packageName,
         paths: tasks.flatMap(task => task.paths),
