@@ -114,7 +114,8 @@ export async function loadRecordingSuite(dir: string): Promise<LoadedRecordingSu
         try {
           const parsed = request.parse(step.result);
           await env.validateResponse?.(parsed);
-          await applyReplay(env, spec, work.scope, step.files);
+          const replaySpec = spec.agents.replayDir ? spec : { ...spec, agents: { ...spec.agents, replayDir: dir } };
+          await applyReplay(env, replaySpec, work.scope, step.files);
           accounting.finish(id, simulated(step.usage));
           return parsed;
         } catch (error) {

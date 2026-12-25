@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "audit-docs",
+  "match": {
+    "role": "auditor",
+    "job": "audit",
+    "stage": 5,
+    "scope": ["README.md"],
+    "promptHash": "000000000000000000000000000000000000000000000000000000000000000c"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "audited docs",
+    "checkedFiles": ["README.md"],
+    "witnessed": [],
+    "citations": []
+  },
+  "files": {},
+  "usage": { "input": 40, "output": 10 }
+}

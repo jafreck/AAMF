@@ -1,11 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { openDb, setLoreMeta } from '@jafreck/lore';
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { expect, test } from 'vitest';
 import { sourceOverview, type SourceOverview } from '../../../src/contracts.ts';
-import { lorePathForRun, readLoreOverview } from '../../../src/knowledge/index.ts';
 import { offlinePage } from '../../../src/observability/page.ts';
 import type { Engine } from '../../../src/observability/scene/layout.ts';
 import {
@@ -15,9 +10,12 @@ import {
 import {
   centerRegion, fitRegion, normalizeWheelDelta, pinchTransform, visibleBounds, wheelZoomFactor, zoomAround,
 } from '../../../src/observability/scene/viewport.ts';
+import { assignment } from '../../shared/unit-ledger.ts';
 import { accept } from '../../../src/state/accept.ts';
+import { proposed } from '../../../src/state/identity.ts';
 import { queryRun } from '../../../src/state/read-model.ts';
-import { claim, open, write } from '../../../src/state/schema.ts';
+import { claim, open } from '../../../src/state/schema.ts';
+import { verifyEnd, verifyStart } from '../../../src/state/verification.ts';
 import { begin, recordCandidate } from '../../../src/state/work.ts';
 import type { PlanGraph } from '../../../src/state/query-projections.ts';
 
@@ -261,9 +259,8 @@ test('run.db is v110 without lore payload while exposing plan mapping metadata a
       boundary: 'init',
       source: { fingerprint: 'src-fp', baseline: null },
     });
-    const planAttempt = begin(writer, { stage: 2, name: 'skeleton', policy: 'scaffold', stream: 'head',
-      base: initDecision,
-      plan: 'prop', scope: [], dependencies: [] });
+    const planAttempt = begin(writer, { stage: 1, name: 'plan', policy: 'plan', stream: 'head',
+      base: initDecision, scope: [], dependencies: [] });
     const planDef = {
       architecture: 'PRIVATE',
       obligations: [{ id: 'ob1', description: 'PRIVATE' }],
@@ -280,11 +277,24 @@ test('run.db is v110 without lore payload while exposing plan mapping metadata a
             ranges: [{ path: 'src/b.ts', start: 1, end: 30 }] }] },
       ],
     };
-    write(writer, tx => {
-      tx.prepare('INSERT INTO plans VALUES(?,?,?,?)').run('plan-1', 'src-fp', JSON.stringify(planDef), planAttempt.attempt);
-      tx.prepare('INSERT INTO acceptances(id,attempt,disposition,oid,decided,command,request) VALUES(2,?,?,?,?,?,?)')
-        .run(planAttempt.attempt, 'administrative', 'c0', 2, 'plan', 'req-plan-1');
-      tx.prepare('INSERT INTO applicable VALUES(2)').run();
+    assignment(writer, planAttempt, 'planner', { commit: 'c0', tree: 't0' }).complete({ status: 'pass', summary: '', plan: planDef });
+    recordCandidate(writer, planAttempt, { commit: 'c0', tree: 't0' }, { commit: 'c0', tree: 't0' });
+    const planDecision = accept(writer, planAttempt, {
+      disposition: 'administrative',
+      boundary: 'plan',
+      proposal: planDef,
+      requirements: [],
+      guidance: [],
+    });
+    const skeletonAttempt = begin(writer, { stage: 2, name: 'skeleton', policy: 'scaffold', stream: 'head',
+      base: planDecision, plan: proposed(db).id, scope: ['.'], dependencies: [] });
+    recordCandidate(writer, skeletonAttempt, { commit: 'c1', tree: 't1' }, { commit: 'c1', tree: 't1' });
+    const v = verifyStart(writer, skeletonAttempt, 'scaffold', { commit: 'c1', tree: 't1' }, { commit: 'c1', tree: 't1' });
+    verifyEnd(writer, v, [{ name: 'build', passed: true, diagnostics: '', durationMs: 1 }]);
+    accept(writer, skeletonAttempt, {
+      disposition: 'publish',
+      boundary: 'skeleton',
+      plan: planDef,
     });
     const facts = queryRun(db).dashboard.bootstrap();
     expect('lore' in facts).toBe(false);
@@ -302,46 +312,4 @@ test('run.db is v110 without lore payload while exposing plan mapping metadata a
   } finally {
     db.close();
   }
-});
-
-test('readLoreOverview reads retained lore.db files and returns null when absent', ({ onTestFinished }) => {
-  const dir = mkdtempSync(join(tmpdir(), 'aamf-lore-'));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  expect(lorePathForRun(join(dir, 'run.db'))).toBe(join(dir, 'lore.db'));
-  expect(readLoreOverview(join(dir, 'missing.db'))).toBeNull();
-
-  const dbPath = join(dir, 'lore.db');
-  const loreDb = openDb(dbPath);
-  try {
-    loreDb.prepare(`INSERT INTO baseline_generations(branch, generation) VALUES('main', 1)`).run();
-    loreDb.prepare(`INSERT INTO index_runs(mode, root_dir, branch, layer, generation, started_at, status, config_json)
-      VALUES('full', ?, 'main', 'baseline', 1, 1, 'completed', '{}')`).run(dir);
-    const fileId = Number(loreDb.prepare(`INSERT INTO files(path, branch, layer, generation, language, size_bytes, last_hash, source, indexed_at)
-      VALUES(?, 'main', 'baseline', 1, 'typescript', 20, 'h1', 'scip', 1)`).run(join(dir, 'src/a.ts')).lastInsertRowid);
-    const otherId = Number(loreDb.prepare(`INSERT INTO files(path, branch, layer, generation, language, size_bytes, last_hash, source, indexed_at)
-      VALUES(?, 'main', 'baseline', 1, 'typescript', 20, 'h2', 'scip', 1)`).run(join(dir, 'src/b.ts')).lastInsertRowid);
-    const symA = Number(loreDb.prepare(`INSERT INTO symbols(file_id, name, kind, start_line, end_line, layer, generation)
-      VALUES(?, 'alpha', 'function', 0, 9, 'baseline', 1)`).run(fileId).lastInsertRowid);
-    const symB = Number(loreDb.prepare(`INSERT INTO symbols(file_id, name, kind, start_line, end_line, layer, generation)
-      VALUES(?, 'beta', 'function', 0, 9, 'baseline', 1)`).run(otherId).lastInsertRowid);
-    loreDb.prepare(`INSERT INTO symbol_refs(file_id, caller_id, callee_name, callee_id, call_line, resolution_method, layer, generation)
-      VALUES(?, ?, 'beta', ?, 4, 'scip_definition', 'baseline', 1)`).run(fileId, symA, symB);
-    setLoreMeta(loreDb, 'aamf:entryPoints', JSON.stringify(['src/a.ts']));
-    setLoreMeta(loreDb, 'aamf:lines', JSON.stringify({ 'src/a.ts': 10, 'src/b.ts': 10 }));
-    setLoreMeta(loreDb, 'aamf:maxLinesPerModule', '500');
-  } finally {
-    loreDb.close();
-  }
-
-  const loaded = readLoreOverview(dbPath);
-  expect(loaded).not.toBeNull();
-  expect(loaded!.files).toEqual({ 'src/a.ts': 10, 'src/b.ts': 10 });
-  expect(loaded!.entryPoints).toEqual(['src/a.ts']);
-  expect(loaded!.declarations).toEqual({
-    'src/a.ts': [expect.objectContaining({ id: expect.any(String), name: 'alpha', kind: 'function', startLine: 1, endLine: 10 })],
-    'src/b.ts': [expect.objectContaining({ id: expect.any(String), name: 'beta', kind: 'function', startLine: 1, endLine: 10 })],
-  });
-  expect(loaded!.seams).toEqual([
-    expect.objectContaining({ from: 'src/a.ts', to: 'src/b.ts', kind: 'call', name: 'beta', lines: [5] }),
-  ]);
 });

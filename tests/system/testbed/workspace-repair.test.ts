@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
-import { database } from '../../../../src/run.ts'
-import { readFacts } from '../../../../src/state/read-facts.ts'
-import { open } from '../../../../src/state/schema.ts'
+import { database } from '../../../src/run.ts'
+import { readFacts } from '../../../src/state/read-facts.ts'
+import { open } from '../../../src/state/schema.ts'
 import { compiledSample } from './fixture.ts'
 import { createWorld, promptJobs, readFilesAt, removeWorld, start } from './world.ts'
 

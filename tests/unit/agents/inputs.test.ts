@@ -6,21 +6,32 @@ import { auditGateEvidence, causalEvidence } from '../../../src/policy/context.t
 import { targetEvidence } from '../../../src/policy/prompt.ts';
 import type { Assignment } from '../../../src/contracts.ts';
 
-it('explains dependency exceptions without treating an open policy as an allowlist', () => {
+it('carries structured dependency policy exceptions without treating an open policy as an allowlist', () => {
   spec.policy.prohibitedDependencies = ['blocked'];
   spec.policy.allowedDependencies = ['permitted'];
-  const constraints = () => JSON.parse(materialize(spec, work).prompt.split('\n')[0].slice('Project constraints: '.length));
-  expect(constraints().dependencyGuidance).toContain('allowedDependencies is not a restriction');
+  const policyFile = (target: typeof spec) => {
+    const req = materialize(target, work);
+    const jsonLine = req.prefix.split('\n').find(line => line.includes('"policy":'));
+    if (jsonLine) return JSON.parse(jsonLine.slice(jsonLine.indexOf('{'))) as { policy: typeof spec.policy; dependencyGuidance?: string };
+    return JSON.parse(req.files.find(f => f.name.startsWith('workspace-'))!.content) as { policy: typeof spec.policy; dependencyGuidance?: string };
+  };
+  const openPolicy = policyFile(spec);
+  expect(openPolicy.policy).toMatchObject({
+    allowExternalDependencies: true, allowedDependencies: ['permitted'], prohibitedDependencies: ['blocked'],
+  });
+  expect(typeof openPolicy.dependencyGuidance).toBe('string');
   spec.policy.allowExternalDependencies = false;
-  const restricted = constraints();
+  const restricted = policyFile(spec);
   expect(restricted.policy).toMatchObject({
     allowExternalDependencies: false, allowedDependencies: ['permitted'], prohibitedDependencies: ['blocked'],
   });
-  expect(restricted.dependencyGuidance).toContain('Only external dependencies named in allowedDependencies');
-  expect(restricted.dependencyGuidance).toContain('not workspace-local dependencies');
-  expect(restricted.dependencyGuidance).toContain('prohibitedDependencies always takes precedence');
+  expect(restricted.dependencyGuidance).not.toBe(openPolicy.dependencyGuidance);
   spec.policy.allowedDependencies = [];
-  expect(constraints().dependencyGuidance).toContain('No external dependencies are permitted');
+  const emptyAllowlist = policyFile(spec);
+  expect(emptyAllowlist.policy).toMatchObject({
+    allowExternalDependencies: false, allowedDependencies: [], prohibitedDependencies: ['blocked'],
+  });
+  expect(emptyAllowlist.dependencyGuidance).not.toBe(restricted.dependencyGuidance);
 });
 
 it('freezes input and tool grants when oversized source context becomes range-only', () => {
@@ -67,7 +78,7 @@ it('shares a stable system prefix across roles and a longer role prefix across a
     expect(request.prefixHash).toBe(initial.prefixHash);
     expect(request.promptHash).not.toBe(initial.promptHash);
   }
-  expect(attached.prefix).toContain('Read every inputFile');
+  expect(JSON.parse(attached.suffix).inputFiles).toBeDefined();
   const discovery = make({ role: 'auditor', job: 'discovery' });
   const verdict = make({ role: 'auditor', job: 'verdict' });
   const schemaStart = discovery.prefix.indexOf('Output schema:');

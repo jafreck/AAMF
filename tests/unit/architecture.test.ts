@@ -123,6 +123,74 @@ it('keeps production self-contained, acyclic and within ownership boundaries, in
   expect(violations(Object.fromEntries(files.map(file => [file, readFileSync(join(source, file), 'utf8')])))).toEqual([]);
 });
 
+it('keeps unit tests free of child_process, src/run.ts, and cross-suite imports', () => {
+  const unitRoot = join(source, '../tests/unit');
+  const unitFiles = readdirSync(unitRoot, { recursive: true, encoding: 'utf8' })
+    .filter(file => file.endsWith('.ts'))
+    .map(toPosixPath);
+  const errors: string[] = [];
+  for (const file of unitFiles) {
+    const ast = ts.createSourceFile(file, readFileSync(join(unitRoot, file), 'utf8'), ts.ScriptTarget.Latest, true);
+    const check = (specifier: string) => {
+      if (specifier === 'node:child_process' || specifier === 'child_process') {
+        errors.push(`${file}: forbidden child_process import`);
+      }
+      if (specifier.endsWith('/src/run.ts') || specifier === '../run.ts') {
+        errors.push(`${file}: forbidden src/run.ts import`);
+      }
+      if (/\.\.\/(?:system|fake-integration|scale|live-agent)(?:\/|$)/.test(specifier)) {
+        errors.push(`${file}: cross-suite import ${specifier}`);
+      }
+    };
+    const visit = (node: ts.Node) => {
+      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+        && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+        check(node.moduleSpecifier.text);
+      } else if (ts.isCallExpression(node) && ['import', 'require'].includes(node.expression.getText(ast))
+        && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])) {
+        check(node.arguments[0].text);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(ast);
+  }
+  expect(errors).toEqual([]);
+});
+
+it('keeps fake-integration tests free of child_process, live-agent, and provider imports', () => {
+  const root = join(source, '../tests/fake-integration');
+  const files = readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .filter(file => file.endsWith('.ts'))
+    .map(toPosixPath);
+  const errors: string[] = [];
+  for (const file of files) {
+    const ast = ts.createSourceFile(file, readFileSync(join(root, file), 'utf8'), ts.ScriptTarget.Latest, true);
+    const check = (specifier: string) => {
+      if (specifier === 'node:child_process' || specifier === 'child_process') {
+        errors.push(`${file}: forbidden child_process import`);
+      }
+      if (specifier.includes('/live-agent/') || specifier.endsWith('/live-agent')) {
+        errors.push(`${file}: forbidden live-agent import ${specifier}`);
+      }
+      if (specifier.endsWith('/src/agents/provider.ts')) {
+        errors.push(`${file}: forbidden provider import ${specifier}`);
+      }
+    };
+    const visit = (node: ts.Node) => {
+      if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+        && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+        check(node.moduleSpecifier.text);
+      } else if (ts.isCallExpression(node) && ['import', 'require'].includes(node.expression.getText(ast))
+        && node.arguments[0] && ts.isStringLiteralLike(node.arguments[0])) {
+        check(node.arguments[0].text);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(ast);
+  }
+  expect(errors).toEqual([]);
+});
+
 it('rejects hidden dependencies and orchestration shortcuts', () => {
   const findings = violations({
     'migration/operations.ts': `

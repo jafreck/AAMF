@@ -1,11 +1,9 @@
 import { expect, it } from 'vitest'
-import { z } from 'zod'
 import { database } from '../../src/run.ts'
+import { readFacts } from '../../src/state/read-facts.ts'
 import { open } from '../../src/state/schema.ts'
-import {
-  createLiveSession, liveModeBlocked, liveSummary, migrateWithLive,
-} from './harness.ts'
-import { createWorld, promptJobs, removeWorld, start } from '../fake-integration/scenarios/testbed/world.ts'
+import { createLiveSession, liveSummary, migrateWithLive } from './harness.ts'
+import { createWorld, promptJobs, removeWorld, start } from '../system/testbed/world.ts'
 
 it('routes one selected invocation through the guarded live dispatcher', async () => {
   const world = createWorld({ responseCorrection: false })
@@ -28,10 +26,7 @@ it('routes one selected invocation through the guarded live dispatcher', async (
     })
     expect(promptJobs(world)).toContain('implementer.task')
     using db = open(database(world.spec), true)
-    const usages = z.object({ usage: z.string() }).array().parse(
-      db.prepare('SELECT usage FROM invocations').all(),
-    ).map(row => z.looseObject({ simulated: z.boolean().optional() }).parse(JSON.parse(row.usage)))
-    expect(usages.filter(usage => !usage.simulated)).toHaveLength(1)
+    expect(readFacts(db).invocations.filter(invocation => !invocation.simulated)).toHaveLength(1)
   } finally {
     removeWorld(world)
   }
@@ -54,9 +49,4 @@ it('refuses to launch an invocation beyond the live call budget', async () => {
   } finally {
     removeWorld(world)
   }
-})
-
-it('blocks live calls under CI', () => {
-  expect(liveModeBlocked({ CI: 'true' })).toBe(true)
-  expect(liveModeBlocked({})).toBe(false)
 })

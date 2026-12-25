@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result } from '../../../src/contracts.ts';
 import { accepted, frozen, required } from '../../../src/state/identity.ts';
+import { readFacts } from '../../../src/state/read-facts.ts';
 
 it('ports a module from proposal through audited finalization without external tools', async () => {
   const { hooks, run, spec, db } = await fixture();
@@ -27,8 +28,8 @@ it('ports a module from proposal through audited finalization without external t
   const decisions = boundaries.map(name => accepted(ledger, name)!);
   expect(decisions.map(item => item.name)).toEqual(boundaries);
   expect(decisions.map(item => item.id)).toEqual(decisions.map(item => item.id).sort((a, b) => a - b));
-  expect(ledger.prepare('SELECT obligation FROM witnesses WHERE acceptance=?').all(final.id))
-    .toEqual([{ obligation: 'behavior' }]);
+  expect(readFacts(ledger).witnesses.filter(item => item.acceptance === final.id).map(item => item.obligation))
+    .toEqual(['behavior']);
   for (const [path, contents] of output) expect(repository(spec).show(final.commit, path)).toBe(contents);
 });
 

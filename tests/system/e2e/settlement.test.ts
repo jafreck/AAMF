@@ -5,8 +5,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result, type Dispatch } from '../../../src/contracts.ts';
-import { verificationProfile } from '../../../src/spec.ts';
-import { SETTLED_SHARDS } from '../../sql.generated.ts';
+import { readFacts } from '../../../src/state/read-facts.ts';
 
 it('requires a provisional unit verdict and exact cold oracle proof before recording both settlements', async () => {
   const { database, migrate } = await import('../../../src/run.ts');
@@ -79,14 +78,23 @@ it('requires a provisional unit verdict and exact cold oracle proof before recor
   await expect(migrate(spec, 'run', 'verified', signal, adapters)).rejects.toThrow(/Missing obligation verdict/);
   {
     using db = open(database(spec), true);
-    expect(db.prepare("SELECT count(*) n FROM current WHERE name='verified'").get()?.n).toBe(0);
+    const facts = readFacts(db);
+    expect(facts.decisions.filter(item => item.name === 'verified' && item.applicable === 1)).toHaveLength(0);
     expect(db.prepare(`SELECT c.unit,v.assessment status FROM certificates c JOIN verifications v ON v.id=c.verification
       ORDER BY c.unit`).all()).toEqual([{ unit: 'api', status: 'provisional' }, { unit: 'math', status: 'provisional' }]);
   }
   omit = false;
   const accepted = await migrate(spec, 'resume', 'verified', signal, adapters);
   using db = open(database(spec), true);
-  const settlements = db.prepare(SETTLED_SHARDS).all(accepted.attempt, accepted.tree, verificationProfile(spec));
+  const facts = readFacts(db);
+  const cold = facts.verifications.find(item => item.attempt === accepted.attempt && item.kind === 'cold' && item.subject === accepted.tree);
+  expect(cold).toBeDefined();
+  const coldGates = facts.gates.filter(item => item.verification === cold!.id && item.passed === 1).map(item => item.name);
+  expect(coldGates).toEqual(expect.arrayContaining(['oracle-verify', 'cold-boundary:api', 'cold-lint:math']));
+  const settlements = facts.settlements
+    .filter(item => item.attempt === accepted.attempt && item.subject === accepted.tree)
+    .map(({ obligation, kind, status, shard }) => ({ obligation, kind, status, shard }))
+    .sort((a, b) => a.obligation.localeCompare(b.obligation) || a.shard.localeCompare(b.shard));
   expect(settlements).toEqual([
     { obligation: 'contract-api', kind: 'provisional', status: 'satisfied', shard: 'unit:api' },
     { obligation: 'durability', kind: 'provisional', status: 'satisfied', shard: 'unit:api' },

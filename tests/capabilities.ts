@@ -81,7 +81,7 @@ add('scheduling', 'M5', 'Join the remaining keyed manifest with bounded workers,
 for (const [scope, expected] of Object.entries(gates)) {
   for (const gate of expected) {
     add(`gate:${scope}:${gate}`, 'M6', 'Run on the bound tree; block assurance on absent or failed evidence',
-      `unit/verification/index:${scope} runs the exact`, `unit/verification/index:${scope} blocks missing or failed ${gate}`);
+      `system/verification/index:${scope} runs the exact`, `system/verification/index:${scope} blocks missing or failed ${gate}`);
   }
 }
 add('oracle:capture', 'M6', 'Preserve binary evidence; detect behaviorally wrong mutations',

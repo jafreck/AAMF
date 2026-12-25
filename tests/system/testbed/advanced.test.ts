@@ -1,8 +1,9 @@
 import { expect, it } from 'vitest'
 import { z } from 'zod'
-import { database } from '../../../../src/run.ts'
-import { readFacts } from '../../../../src/state/read-facts.ts'
-import { open } from '../../../../src/state/schema.ts'
+import { database } from '../../../src/run.ts'
+import { readDiagnostics, readFacts } from '../../../src/state/read-facts.ts'
+import { open } from '../../../src/state/schema.ts'
+import { apiReservationCount } from '../../shared/ledger-probes.ts'
 import { compiledSample } from './fixture.ts'
 import { createWorld, promptJobs, readFilesAt, removeWorld, start } from './world.ts'
 
@@ -21,9 +22,8 @@ it('covers task DAG execution, integration, and API evolution', async () => {
     expect(plan.units.map(unit => unit.id)).toEqual([
       'foundations', 'documents', 'analysis',
     ])
-    const counts = z.object({ requests: z.number(), reservations: z.number() }).parse(db.prepare(`SELECT
-      (SELECT count(*) FROM api_requests) requests, (SELECT count(*) FROM api_reservations) reservations`).get())
-    expect(counts).toEqual({ requests: 1, reservations: 1 })
+    expect(readDiagnostics(db).apiRequests).toHaveLength(1)
+    expect(apiReservationCount(db)).toBe(1)
     const files = await readFilesAt(world, head, [
       'src/documents/index.js', 'src/documents/accounts.js', 'src/foundations/money.js',
     ])

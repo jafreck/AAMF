@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "task-1",
+  "match": {
+    "role": "implementer",
+    "job": "task",
+    "stage": 3,
+    "scope": ["src/index.js"],
+    "promptHash": "0000000000000000000000000000000000000000000000000000000000000003"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "implemented",
+    "outputFiles": ["src/index.js"]
+  },
+  "files": {
+    "src/index.js": "export const answer = 42;\n"
+  },
+  "usage": { "input": 90, "output": 20 }
+}

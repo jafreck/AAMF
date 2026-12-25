@@ -1,11 +1,11 @@
 import '../../shared/migration.ts';
+import { activeSlots, foreignKeyViolations, pendingConfirmations, repairExclusionCount, repairProbes } from '../../shared/ledger-probes.ts';
 import { dispatch, fixture, gap, planned, propose, verdict } from '../../shared/operations.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checked } from '../../../src/agents/protocol.ts';
-import { materialize } from '../../../src/agents/roles.ts';
 import { result, type Assignment, type Attribution, type CheckedDispatch, type Dispatch, type Gate, type Verify } from '../../../src/contracts.ts';
 import { launchStageAgent } from '../../../src/migration/invocation.ts';
 import { decide, packages } from '../../../src/migration/operations.ts';
@@ -13,6 +13,7 @@ import { requirements } from '../../../src/migration/policy.ts';
 import { plan as planStage } from '../../../src/migration/planning.ts';
 import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
 import { required } from '../../../src/state/identity.ts';
+import { readAttemptDetails, readDiagnostics, readFacts } from '../../../src/state/read-facts.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { begin, fail } from '../../../src/state/work.ts';
 
@@ -62,7 +63,7 @@ it('rejects a stage ownership mismatch before recording an assignment or calling
     job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'task' },
     target: change.base, cwd: s.source.root, signal, scope: ['outside.js'], ownedPaths: job.scope,
   })).rejects.toThrow(/outside its declared ownership/);
-  expect(db.prepare('SELECT id FROM assignments WHERE attempt=?').get(job.attempt)).toBeUndefined();
+  expect(readFacts(db).assignments.filter(row => row.attempt === job.attempt)).toEqual([]);
 });
 
 it.each([true, false])('rejects an integrate API request before it can reach the ledger (dispatch validation: %s)', async validates => {
@@ -80,10 +81,12 @@ it.each([true, false])('rejects an integrate API request before it can reach the
     job, role: 'implementer', brief: { design: plan, unit: plan.units[0], job: 'integrate' },
     target: change.base, cwd, signal, scope: ['api.js'],
   }))).rejects.toThrow(/API evolution requires a failed unit implementation/);
-  const assignment = db.prepare("SELECT input,result FROM assignments WHERE role='implementer'").get();
+  const facts = readFacts(db);
+  const details = readAttemptDetails(db, facts.attempts.map(row => row.id));
+  const assignment = details.assignments.find(row => row.role === 'implementer');
   expect(JSON.parse(String(assignment?.input))).toMatchObject({ job: 'integrate', scope: ['api.js'] });
   expect(assignment?.result).toBeNull();
-  expect(db.prepare('SELECT * FROM api_requests').all()).toEqual([]);
+  expect(readDiagnostics(db).apiRequests).toEqual([]);
 });
 
 const assertion = { path: 'api.test.js', name: 'fractions' };
@@ -123,9 +126,10 @@ it.each([
     expect(attempts[1].previous?.error).toContain(gates[0].attribution.tests[0].name);
   }
   expect(attempts[1].instructions).not.toContain(reason);
-  expect(attempts[1].previous?.error?.split(reason)).toHaveLength(2);
-  expect(JSON.stringify(attempts)).not.toContain('private gate output');
-  expect(db.prepare('SELECT * FROM repairs').all()).toEqual([]);
+  expect(attempts[1].previous?.error).toContain(reason);
+  expect(attempts[1].previous?.error).not.toContain('private gate output');
+  expect(attempts[1].evidence).toBeUndefined();
+  expect(readFacts(db).repairs).toEqual([]);
 });
 
 it('resumes a rejected implementation with its failure and only the actual changed files', async () => {
@@ -158,11 +162,11 @@ it('carries one package rejection and its scoped patch for multiple original fin
         await writeFile(join(env.cwd, 'a'), 'wrong approach');
         return result.parse({ status: 'failed', summary: 'incomplete repair', outputFiles: ['a'] });
       }
-      const prompt = materialize(s.spec, a).prompt;
-      for (const text of ['missing first', 'missing second', 'incomplete repair', '+wrong approach']) {
-        expect(prompt.split(text)).toHaveLength(2);
-      }
       expect(a.findings.map(f => f.rawId)).toEqual(['first', 'second']);
+      expect(a.findings.map(f => f.message)).toEqual(['missing first', 'missing second']);
+      expect(a.previous?.error).toContain('incomplete repair');
+      expect(a.previous?.patch?.diff).toContain('+wrong approach');
+      expect(a.previous?.findings).toBeUndefined();
     }
     return dispatch(a, env, accounting);
   };
@@ -188,9 +192,8 @@ it('routes structured local findings and prior patches without duplicating gate 
       const [file] = a.scope;
       packages.push(file);
       const sibling = file === 'a' ? 'b' : 'a';
-      expect(a.findings).toMatchObject([{ rawId: `original-${file}`, sourceRef: `old.ts::${file}` }]);
-      expect(JSON.stringify(a).split(`missing original-${file}`)).toHaveLength(2);
-      expect(JSON.stringify(a)).not.toContain(`original-${sibling}`);
+      expect(a.findings).toMatchObject([{ rawId: `original-${file}`, sourceRef: `old.ts::${file}`, message: `missing original-${file}` }]);
+      expect(a.previous).toBeUndefined();
       expect(a.evidence).toContain(`candidate-${file}`);
       expect(a.evidence).not.toContain(`candidate-${sibling}`);
       expect(a.evidence).toContain('suite');
@@ -231,12 +234,13 @@ it('handles path-disjoint findings in one resolver invocation when parallelRepai
   expect(resolvers[0].evidence).toContain('candidate-package.json');
   expect(resolvers[0].evidence).toContain('candidate-b');
   expect(JSON.parse(resolvers[0].evidence!).observations).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM repair_manifest').all()).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM package_findings').all()).toHaveLength(3);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='auditor'").get()?.n).toBe(0);
-  expect(db.prepare('SELECT count(*) n FROM confirmations').get()?.n).toBe(3);
-  expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(0);
+  const facts = readFacts(db);
+  expect(new Set(facts.packages.map(row => row.assignment)).size).toBe(1);
+  expect(facts.manifest).toHaveLength(1);
+  expect(facts.packages).toHaveLength(3);
+  expect(facts.assignments.filter(row => row.role === 'auditor')).toHaveLength(0);
+  expect(facts.confirmations).toHaveLength(3);
+  expect(pendingConfirmations(db)).toEqual([]);
 });
 
 it('recovers a single combined resolver edit on resume when parallelRepairs is false', async () => {
@@ -254,9 +258,10 @@ it('recovers a single combined resolver edit on resume when parallelRepairs is f
   await expect(decide({ ...s, dispatch: checked(interrupted) }, task, { maxAttempts: 1 }, signal)).rejects.toThrow(/lost session/);
   const writer = claim(db, s.spec);
   await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, task, { maxAttempts: 1 }, signal);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
+  const facts = readFacts(db);
+  expect(facts.assignments.filter(row => row.role === 'resolver')).toHaveLength(1);
+  expect(new Set(facts.packages.map(row => row.assignment)).size).toBe(1);
+  expect(facts.confirmations).toHaveLength(2);
 });
 
 it('rejects out-of-scope findings when parallelRepairs is false', async () => {
@@ -299,21 +304,22 @@ it('resumes a retained edit at independent confirmation, never repeating the wri
     return dispatch(a, env, accounting);
   };
   await expect(decide({ ...s, dispatch: checked(interrupted) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/lost session/);
-  const pending = db.prepare('SELECT * FROM pending_confirmations').all();
+  const pending = pendingConfirmations(db);
   expect(pending).toHaveLength(1);
   expect(required(db)).toEqual(change.base);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toEqual([]);
+  expect(readFacts(db).confirmations).toEqual([]);
   const writer = claim(db, s.spec);
   const accepted = await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, change, { maxAttempts: 1 }, signal);
   expect(accepted.commit).toBe(pending[0].oid);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
+  const facts = readFacts(db);
+  expect(facts.assignments.filter(row => row.role === 'resolver')).toHaveLength(1);
   expect(db.prepare('SELECT count(*) n FROM repair_proof_inputs WHERE attempt=?').get(accepted.attempt)?.n).toBe(1);
-  const receipt = db.prepare('SELECT * FROM confirmations').get()!;
+  const [receipt] = facts.confirmations;
   expect(receipt.finding).toBe(pending[0].finding);
-  expect(() => assertRepairs(db, accepted.attempt, Number(receipt.verification))).not.toThrow();
+  expect(() => assertRepairs(db, accepted.attempt, receipt.verification)).not.toThrow();
   expect(() => assertRepairs(db, accepted.attempt, 0)).toThrow(/confirmation/);
-  expect(db.prepare('SELECT * FROM pending_confirmations').all()).toEqual([]);
-  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  expect(pendingConfirmations(db)).toEqual([]);
+  expect(foreignKeyViolations(db)).toEqual([]);
 });
 
 it('rejects duplicate files from an injected dispatcher before persistence', async () => {
@@ -324,7 +330,10 @@ it('rejects duplicate files from an injected dispatcher before persistence', asy
     return answer;
   };
   await expect(decide({ ...s, dispatch: checked(mutate) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow('Duplicate checked file');
-  expect(db.prepare("SELECT result FROM assignments WHERE role='auditor'").get()).toEqual({ result: null });
+  const facts = readFacts(db);
+  const details = readAttemptDetails(db, facts.attempts.map(row => row.id));
+  expect(details.assignments.filter(row => row.role === 'auditor').map(row => ({ result: row.result })))
+    .toEqual([{ result: null }]);
   expect(required(db)).toEqual(change.base);
 });
 
@@ -355,7 +364,7 @@ it('rejects a noncausal path and accepts a valid causal citation on retry', asyn
     return answer;
   };
   await expect(decide({ ...s, dispatch: checked(bad) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/causal citation/);
-  expect(db.prepare('SELECT * FROM pending_confirmations').all()).toHaveLength(2);
+  expect(pendingConfirmations(db)).toHaveLength(2);
   await expect(decide(s, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/round limit/);
   const retry: Dispatch = async (a, env, accounting) => {
     expect(a.previous?.error).toBe('Missing causal citation');
@@ -364,7 +373,7 @@ it('rejects a noncausal path and accepts a valid causal citation on retry', asyn
     return answer;
   };
   await decide({ ...s, dispatch: checked(retry), writer: claim(db, s.spec) }, change, { maxAttempts: 1 }, signal);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(2);
+  expect(readFacts(db).assignments.filter(row => row.role === 'resolver')).toHaveLength(2);
 });
 
 it('carries rejected audit findings once through repair and causal confirmation', async () => {
@@ -374,7 +383,8 @@ it('carries rejected audit findings once through repair and causal confirmation'
       return result.parse({ status: 'failed', summary: 'gap remains', findings: [gap('b', 'b')] });
     }
     if (a.attempt === 2) {
-      expect(JSON.stringify(a).match(/missing b/g)).toHaveLength(1);
+      expect(a.findings.filter(f => f.message === 'missing b')).toHaveLength(1);
+      expect(a.previous?.findings).toBeUndefined();
       if (a.role === 'auditor') expect(a.previous?.error).toBe('Rejected: gap remains');
     }
     return dispatch(a, env, accounting);
@@ -398,7 +408,8 @@ it('records requested scope separately, authorizes only the next assignment with
   };
   await decide({ ...s, dispatch: checked(expand) }, change, { maxAttempts: 3 }, signal);
   expect(scopes).toEqual([['a'], ['a'], ['a', 'b']]);
-  expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY assignment').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
+  expect(readDiagnostics(db).repairScopes.map(row => ({ approved: row.approved })))
+    .toEqual([{ approved: 0 }, { approved: 1 }]);
 });
 
 it('resets semantic no-edit retry budgets per session while keeping prior costs', async () => {
@@ -414,7 +425,7 @@ it('resets semantic no-edit retry budgets per session while keeping prior costs'
   expect(calls).toBe(1);
   await expect(decide({ ...s, writer: claim(db, s.spec), dispatch: checked(noEdit) }, change, { maxAttempts: 1 }, signal)).rejects.toThrow(/No edit/);
   expect(calls).toBe(2);
-  expect(db.prepare('SELECT disposition FROM repair_dispositions').all()).toEqual([
+  expect(readDiagnostics(db).repairDispositions.map(row => ({ disposition: row.disposition }))).toEqual([
     { disposition: 'no-edit' },
     { disposition: 'no-edit' },
   ]);
@@ -434,7 +445,7 @@ it('reuses an edited sibling when another package returns no delta', async () =>
   };
   const final = await decide({ ...s, dispatch: checked(delayed) }, change, { maxAttempts: 2 }, signal);
   expect(edits.sort()).toEqual(['a', 'b', 'b']);
-  expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance=?').get(final.id)?.n).toBe(2);
+  expect(readFacts(db).packages.filter(row => row.acceptance === final.id)).toHaveLength(2);
 });
 
 it('reopens only the recurring assertion when one resolver handled two findings', async () => {
@@ -454,14 +465,14 @@ it('reopens only the recurring assertion when one resolver handled two findings'
       attribution: passed ? undefined : { kind: 'attributed', tests: [tests[1]] } }];
   };
   await decide({ ...s, dispatch: checked(repair), verify }, change, { maxAttempts: 2 }, signal);
-  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
+  expect(readFacts(db).confirmations).toHaveLength(2);
 });
 
 it('stops after three non-improving parity rounds even without a new finding envelope', async () => {
   const { s, change, db, signal } = await fixture();
   const noEdit: Dispatch = async () => result.parse({ status: 'pass', summary: 'unchanged', outputFiles: [] });
   await expect(decide({ ...s, dispatch: checked(noEdit) }, change, { maxAttempts: 9, stallAfter: 3 }, signal)).rejects.toThrow(/no improvement/);
-  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(3);
+  expect(new Set(readFacts(db).packages.map(row => row.assignment)).size).toBe(3);
 });
 
 it('isolates failing packages on their original base and rechecks the retained subset', async () => {
@@ -483,10 +494,10 @@ it('isolates failing packages on their original base and rechecks the retained s
     change, { maxAttempts: 2 }, signal)).rejects.toThrow(/interrupted checks/);
   const final = await decide({ ...s, writer: claim(db, s.spec), dispatch: checked(flaky), verify }, change, { maxAttempts: 2 }, signal);
   expect(await s.git.changed(change.base, final)).toEqual(['a', 'b']);
-  expect(db.prepare('SELECT kind FROM repair_probes ORDER BY id').all().map(r => r.kind))
+  expect(repairProbes(db).map(r => r.kind))
     .toEqual([expect.stringMatching(/^isolated:/), expect.stringMatching(/^isolated:/), 'rebuilt']);
-  expect(db.prepare('SELECT * FROM repair_exclusions').all()).toHaveLength(1);
-  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(3);
+  expect(repairExclusionCount(db)).toBe(1);
+  expect(readFacts(db).assignments.filter(row => row.role === 'resolver')).toHaveLength(3);
 });
 
 it('clamps an out-of-scope gate finding to the frozen task scope and repairs locally', async () => {
@@ -511,7 +522,7 @@ it('clamps an out-of-scope gate finding to the frozen task scope and repairs loc
   };
   await decide({ ...s, verify: fileVerify, dispatch: checked(fileCustom) }, task, { maxAttempts: 3 }, signal);
   expect(scopes).toEqual([['package.json']]);
-  expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get(change.name)).toBeDefined();
+  expect(activeSlots(db).some(row => row.name === change.name)).toBe(true);
 });
 
 it('counts a finding that targets a pinned end-to-end reproducer as a refusal instead of throwing', async () => {
@@ -521,9 +532,10 @@ it('counts a finding that targets a pinned end-to-end reproducer as a refusal in
     protectedPaths: ['app.test.js'], findings: [gap('pinned', 'app.test.js')],
     selection: { obligations: [] }, effects: { disposition: 'retain' as const } };
   await expect(decide(s, guarded, { maxAttempts: 1 }, signal)).rejects.toThrow(/exhausted \(round limit\): Repair targets a protected end-to-end reproducer/);
-  expect(db.prepare("SELECT outcome FROM attempts a JOIN work w ON w.id=a.work WHERE w.name='final:e2e-tester' ORDER BY a.id").all())
+  expect(readFacts(db).attempts.filter(row => row.name === 'final:e2e-tester')
+    .sort((a, b) => a.id - b.id).map(row => ({ outcome: row.outcome })))
     .toEqual([{ outcome: 'failed' }]);
-  expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get('final:e2e-tester')).toBeUndefined();
+  expect(activeSlots(db).some(row => row.name === 'final:e2e-tester')).toBe(false);
 });
 
 it('derives changed files from git when outputFiles is omitted or mismatched within scope', async () => {
@@ -623,12 +635,11 @@ it.each([
     .resolves.toBeDefined();
   expect(calls).toBe(5);
   expect(attempts).toEqual([1, 2, 3, 4, 5]);
-  const rows = db.prepare(`SELECT a.outcome, a.session FROM attempts a JOIN work w ON w.id=a.work WHERE w.name=? ORDER BY a.id`)
-    .all(target.name);
+  const rows = [...readFacts(db).attempts].filter(row => row.name === target.name).sort((a, b) => a.id - b.id);
   expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
   expect(new Set(rows.map(row => row.session)).size).toBe(3);
-  const limits = db.prepare(`SELECT kind, reason FROM limits WHERE name=? ORDER BY id`).all(target.name);
-  expect(limits).toEqual([{ kind: 'repair', reason: 'round limit' }, { kind: 'repair', reason: 'round limit' }]);
+  expect(readDiagnostics(db).limits.filter(row => row.name === target.name).map(({ kind, reason }) => ({ kind, reason })))
+    .toEqual([{ kind: 'repair', reason: 'round limit' }, { kind: 'repair', reason: 'round limit' }]);
 });
 
 it('resets Stage 3 maxAuditRounds per session while enforcing it within each session', async () => {
@@ -659,7 +670,9 @@ it('resets Stage 3 maxAuditRounds per session while enforcing it within each ses
   await expect(decide({ ...s, verify, writer: claim(db, s.spec), dispatch: checked(custom) }, unitWork, budget, signal))
     .resolves.toBeDefined();
   expect(audits).toBe(2);
-  expect(db.prepare(`SELECT kind, reason FROM limits WHERE name='integrate:api'`).all()).toEqual([{ kind: 'repair', reason: 'audit limit' }]);
+  expect(readDiagnostics(db).limits
+    .filter(row => row.name === 'integrate:api').map(({ kind, reason }) => ({ kind, reason })))
+    .toEqual([{ kind: 'repair', reason: 'audit limit' }]);
 });
 
 it('defers non-repairing task audits until unit verification runs runtime gates', () => {
@@ -687,7 +700,7 @@ it('records a limit row when plan exhausts its session budget and resets on resu
   await expect(planStage({ ...services, dispatch: checked(custom) }, signal))
     .rejects.toThrow(/No valid plan: plan-fail-2/);
   expect(calls).toBe(2);
-  expect(db.prepare(`SELECT session, kind, name, reason, remaining FROM limits WHERE name='plan'`).all()).toEqual([
+  expect(readDiagnostics(db).limits.filter(row => row.name === 'plan')).toEqual([
     { session: s.writer.session, kind: 'repair', name: 'plan', reason: 'round limit', remaining: '[]' },
   ]);
 

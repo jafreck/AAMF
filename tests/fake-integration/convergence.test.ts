@@ -1,4 +1,5 @@
 import { fixture, finding } from './scenarios/scripted-migration.ts';
+import { repairExclusionCount, repairProbes } from '../shared/ledger-probes.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import * as knowledge from '../../src/knowledge/index.ts';
 import { retiredSourceObligationId, symbolId, validate } from '../../src/knowledge/plan.ts';
 import { jobContext } from '../../src/policy/context.ts';
 import { accepted, required } from '../../src/state/identity.ts';
+import { readDiagnostics, readFacts } from '../../src/state/read-facts.ts';
 import * as roundsState from '../../src/state/rounds.ts';
 
 it('bounds large parity shards without losing a deletion, splitting a patch, or repeating completed discovery', async () => {
@@ -66,8 +68,8 @@ it('bounds large parity shards without losing a deletion, splitting a patch, or 
   expect(checks).toContain('workspace');
   expect(checks).toContain('cold');
   using db = f.db();
-  const owners = db.prepare(`SELECT obligation,shard FROM shard_settlements WHERE attempt=? AND kind='review'`)
-    .all(verified.attempt);
+  const owners = readFacts(db).settlements
+    .filter(row => row.attempt === verified.attempt && row.kind === 'review');
   expect(new Set(owners.map(row => row.obligation)).size).toBe(paths.length);
   expect(new Set(owners.map(row => row.shard)).size).toBeGreaterThan(1);
 });
@@ -101,7 +103,8 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
     using db = f.db();
     expect(required(db).name).toBe('parity:1');
     expect(accepted(db, 'verified')).toBeUndefined();
-    expect(db.prepare('SELECT shard,blockers FROM shard_reviews WHERE blockers>0').all()).toEqual([{ shard: 'unit:lib', blockers: 1 }]);
+    expect(readFacts(db).reviews.filter(row => row.blockers > 0).map(({ shard, blockers }) => ({ shard, blockers })))
+      .toEqual([{ shard: 'unit:lib', blockers: 1 }]);
   }
   wrongOwner = false;
   await expect(f.run('verified', 'resume')).rejects.toThrow(/Missing checked citation/);
@@ -109,8 +112,8 @@ it('preserves confirmed repairs but rejects wrong-shard claims and citations aga
   const verified = await f.run('verified', 'resume');
   expect(f.logs.filter(line => line === 'repair:left')).toHaveLength(1);
   using db = f.db();
-  expect(db.prepare(`SELECT count(*) n FROM shard_settlements
-    WHERE attempt=? AND shard='workspace' AND kind='review' AND status='satisfied'`).get(verified.attempt)?.n).toBe(2);
+  expect(readFacts(db).settlements.filter(row => row.attempt === verified.attempt && row.shard === 'workspace'
+    && row.kind === 'review' && row.status === 'satisfied')).toHaveLength(2);
 });
 
 it('keeps shared gate output out of sibling workspace repairs while preserving reported identities', async () => {
@@ -125,9 +128,8 @@ it('keeps shared gate output out of sibling workspace repairs while preserving r
   f.hooks.resolver = async (a, { cwd }) => {
     const [file] = a.scope;
     resolved.push(file);
-    expect(a.findings).toMatchObject([{ rawId: file, sourceRef: `old.js::${file}`, filePath: 'diagnostic.js', line: 7 }]);
-    expect(JSON.stringify(a).split(`Missing ${file}`)).toHaveLength(2);
-    expect(JSON.stringify(a)).not.toContain(file === 'a' ? 'Missing b' : 'Missing a');
+    expect(a.findings).toMatchObject([{ rawId: file, sourceRef: `old.js::${file}`, filePath: 'diagnostic.js', line: 7, message: `Missing ${file}` }]);
+    expect(a.findings).toHaveLength(1);
     expect(a.evidence).not.toContain('shared log');
     expect(JSON.parse(a.evidence!).gates).toMatchObject([{ gate: 'behavior', log: expect.any(String), subject: a.target }]);
     await writeFile(join(cwd, file), 'fixed');
@@ -150,8 +152,9 @@ it('regroups only authorized scope requests, stops after two stalled rounds and 
   await expect(f.run('oracle')).rejects.toThrow(/two rounds without progress/);
   {
     using db = f.db();
-    expect(db.prepare('SELECT approved FROM repair_scopes ORDER BY approved').all()).toEqual([{ approved: 0 }, { approved: 1 }]);
-    expect(db.prepare('SELECT conclusion FROM workspace_failures ORDER BY round').all().map(row => row.conclusion))
+    const facts = readFacts(db);
+    expect(readDiagnostics(db).repairScopes.map(row => row.approved).sort((a, b) => a - b)).toEqual([0, 1]);
+    expect([...facts.failures].sort((a, b) => a.round - b.round).map(row => row.conclusion))
       .toEqual(['expanded', 'stalled', 'stalled', null]);
     expect(required(db).name).toBe('publish:lib');
   }
@@ -199,7 +202,7 @@ it('recovers a pinned resolver edit interrupted before its round link without re
   expect((await f.run('oracle', 'resume')).name).toBe('oracle');
   using db = f.db();
   expect(f.logs.filter(line => line === 'workspace:a')).toHaveLength(1);
-  expect(db.prepare('SELECT count(*) n FROM package_history WHERE acceptance IS NOT NULL').get()?.n).toBe(2);
+  expect(readFacts(db).packages.filter(row => row.acceptance !== null)).toHaveLength(2);
 });
 
 it('retains admitted red-baseline progress without granting oracle after a later regression', async () => {
@@ -210,16 +213,16 @@ it('retains admitted red-baseline progress without granting oracle after a later
     using db = f.db();
     expect(required(db).name).toMatch(/^progress:/);
     expect(accepted(db, 'oracle')).toBeUndefined();
-    expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
-      .toEqual([{ admitted: 1 }, { admitted: 0 }]);
+    expect([...readFacts(db).admissions].sort((a, b) => a.attempt - b.attempt).map(row => row.admitted))
+      .toEqual([1, 0]);
   }
   f.options.regress = false;
   expect((await f.run('oracle', 'resume')).name).toBe('oracle');
   expect(f.logs.filter(line => line === 'workspace:a')).toHaveLength(1);
   const verified = await f.run('verified', 'resume');
   using db = f.db();
-  expect(db.prepare(`SELECT count(*) n FROM shard_settlements
-    WHERE attempt=? AND kind='review' AND shard='workspace' AND status='satisfied'`).get(verified.attempt)?.n).toBe(2);
+  expect(readFacts(db).settlements.filter(row => row.attempt === verified.attempt && row.kind === 'review'
+    && row.shard === 'workspace' && row.status === 'satisfied')).toHaveLength(2);
 });
 
 it('does not spend a nonexistent repair round when explicit findings reach the round limit', async () => {
@@ -249,8 +252,8 @@ it('rejects combined-only failures without blaming either individual package', a
   await expect(f.run('verified')).rejects.toThrow(/exhausted/);
   using db = f.db();
   expect(required(db).name).toBe('oracle');
-  expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind LIKE 'isolated:%'").get()?.n).toBe(2);
-  expect(db.prepare('SELECT count(*) n FROM repair_exclusions').get()?.n).toBe(0);
+  expect(repairProbes(db).filter(row => row.kind.startsWith('isolated:'))).toHaveLength(2);
+  expect(repairExclusionCount(db)).toBe(0);
 });
 
 it('does not let a passing oracle or broad review certify undeclared binary changes', async () => {
@@ -287,7 +290,7 @@ it('does not settle cited witnesses on a failed shard with only advisory finding
   await expect(f.run('verified')).rejects.toThrow(/incomplete review/);
   using db = f.db();
   expect(required(db).name).toBe('oracle');
-  expect(db.prepare("SELECT * FROM shard_settlements WHERE status='satisfied'").all()).toEqual([]);
+  expect(readFacts(db).settlements.filter(row => row.status === 'satisfied')).toEqual([]);
 });
 
 it('separates configured test inputs from documentation evidence on the accepted workspace', async () => {
@@ -360,7 +363,7 @@ it.each(['app.test.js', 'package.json'])('denies end-to-end repair expansion to 
   });
   await expect(f.run('final')).rejects.toThrow(/round limit/);
   using db = f.db();
-  expect(db.prepare('SELECT approved FROM repair_scopes').all()).toEqual([{ approved: 0 }]);
+  expect(readDiagnostics(db).repairScopes.map(row => row.approved)).toEqual([0]);
   expect(required(db).name).toBe('verified');
 });
 
@@ -380,7 +383,7 @@ it('reopens a recurring assertion on the retained candidate without duplicating 
   expect((await f.run('final')).name).toBe('final');
   expect(attempts).toEqual([2, 3]);
   using db = f.db();
-  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(1);
+  expect(readFacts(db).confirmations).toHaveLength(1);
 });
 
 it('rejects a resolver replacing the independently reproduced test and leaves verified head intact', async () => {
@@ -395,7 +398,7 @@ it('rejects a resolver replacing the independently reproduced test and leaves ve
   await expect(f.run('final')).rejects.toThrow(/reproducer|protected|scope/i);
   using db = f.db();
   expect(required(db).name).toBe('verified');
-  expect(db.prepare("SELECT count(*) n FROM repair_probes WHERE kind='reproduction' AND ended IS NOT NULL").get()?.n).toBe(1);
+  expect(repairProbes(db).filter(row => row.kind === 'reproduction' && row.ended !== null)).toHaveLength(1);
   expect(accepted(db, 'final')).toBeUndefined();
 });
 
@@ -424,8 +427,8 @@ it('admits a repair that exposes a later gate and repairs the newly exposed fail
   expect((await f.run('oracle')).name).toBe('oracle');
   expect(edits).toEqual(['resolver:build', 'resolver:tests']);
   using db = f.db();
-  expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
-    .toEqual([{ admitted: 1 }, { admitted: 1 }]);
+  expect([...readFacts(db).admissions].sort((a, b) => a.attempt - b.attempt).map(row => row.admitted))
+    .toEqual([1, 1]);
 });
 
 it('admits a same-id finding whose severity improved after repair', async () => {
@@ -446,8 +449,8 @@ it('admits a same-id finding whose severity improved after repair', async () => 
   expect((await f.run('oracle')).name).toBe('oracle');
   expect(calls).toBe(2);
   using db = f.db();
-  expect(db.prepare('SELECT admitted FROM workspace_admissions ORDER BY attempt').all())
-    .toEqual([{ admitted: 1 }, { admitted: 1 }]);
+  expect([...readFacts(db).admissions].sort((a, b) => a.attempt - b.attempt).map(row => row.admitted))
+    .toEqual([1, 1]);
 });
 
 it('stops with unchanged failures when edited and stalled rounds alternate', async () => {
@@ -510,8 +513,8 @@ it('audits unreferenced retiredSources only on the owning workspace parity shard
   dropCitation = false;
   const verified = await f.run('verified', 'resume');
   using db = f.db();
-  expect(db.prepare('SELECT status FROM shard_settlements WHERE attempt=? AND obligation=?')
-    .get(verified.attempt, retiredId)).toEqual({ status: 'satisfied' });
+  expect(readFacts(db).settlements.find(row => row.attempt === verified.attempt && row.obligation === retiredId)?.status)
+    .toBe('satisfied');
 });
 
 it('preserves retired-source obligation through repair when an auditor rejects a retirement', async () => {
@@ -543,7 +546,7 @@ it('preserves retired-source obligation through repair when an auditor rejects a
   };
   await f.run('verified');
   using db = f.db();
-  const row = db.prepare("SELECT obligations FROM findings WHERE code LIKE 'parity-%'").get();
+  const row = readFacts(db).findings.find(item => item.code.startsWith('parity-'));
   expect(JSON.parse(String(row?.obligations))).toEqual([retiredId]);
 });
 
