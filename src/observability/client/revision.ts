@@ -61,7 +61,6 @@ export function offlineSnapshot(manifest: unknown, pages: readonly unknown[]): u
 }
 
 function sameLive(current: RevisionSnapshot, event: RunInvalidation) {
-  if (event.liveness === undefined && event.phase === undefined && event.stage === undefined) return true;
   return (current.liveness ?? null) === (event.liveness ?? null)
     && (current.live?.phase ?? null) === (event.phase ?? null)
     && (current.live?.stage ?? null) === (event.stage ?? null);

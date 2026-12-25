@@ -22,7 +22,7 @@ export async function lock(spec: Spec): Promise<() => Promise<void>> {
     const db = new DatabaseSync(file);
     locks.push(db);
     try {
-      db.exec('PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
+      db.exec('PRAGMA busy_timeout=250; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
     } catch (cause) {
       throw new Error(`Workspace locked: ${file}`, { cause });
     }

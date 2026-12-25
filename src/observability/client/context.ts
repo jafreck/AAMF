@@ -47,8 +47,12 @@ export function end(c: Ctx, attempt: { ended: number | null; session: string }):
   return attempt.ended ?? (running(c, attempt) ? c.now : null);
 }
 
-export function sessionState(_c: Ctx, s: Item<'sessions'>): Extract<State, 'done' | 'unknown' | 'failed' | 'interrupted'> {
-  if (s.outcome === null) return 'unknown';
+export function sessionState(c: Ctx, s: Item<'sessions'>): Extract<State, 'done' | 'running' | 'unknown' | 'failed' | 'interrupted'> {
+  if (s.outcome === null) {
+    if (s.id === c.run.owner && c.run.liveness === 'running') return 'running';
+    if (s.id === c.run.owner && c.run.liveness === 'stopped') return 'interrupted';
+    return 'unknown';
+  }
   if (s.ended === null) return s.outcome === 'interrupted' ? 'interrupted' : 'unknown';
   if (s.outcome === 'failed' || s.outcome === 'blocked') return 'failed';
   return s.outcome === 'cancelled' ? 'interrupted' : 'done';

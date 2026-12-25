@@ -449,14 +449,15 @@ function start() {
       total('Attempts', String(run.attempts.length), retries ? plural(retries, 'retry', 'retries') : ''),
       stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head'),
     );
+    const trailingPhase = active.running && (run.live?.phase === 'adopting' || run.live?.phase === 'finishing');
     const phaseChip = active.preStage
-      ? [h('span', { class: 'stg s-running phase', 'aria-current': 'step' },
+      ? h('span', { class: 'stg s-running phase', 'aria-current': 'step' },
         h('i', { class: 'sd s-running' }),
         h('span', { class: 'sn' }, active.preStage),
-        h('small', { class: 'st-run' }, 'running'))]
-      : [];
-    strip.replaceChildren(...phaseChip, ...run.flow.stages.map(s => {
-      const stageRunning = s.state === 'running' || (active.running && active.preStage === null && active.stage === s.stage);
+        h('small', { class: 'st-run' }, 'running'))
+      : null;
+    const stageButtons = run.flow.stages.map(s => {
+      const stageRunning = active.running && (s.state === 'running' || (active.preStage === null && active.stage === s.stage));
       const displayState: State = stageRunning ? 'running' : s.state;
       const details = [
         stageRunning ? h('span', { class: 'st-run' }, 'running') : null,
@@ -478,7 +479,12 @@ function start() {
           else { state.view = 'graph'; focus = { all: true }; sync(); update(); }
         },
       }, h('i', { class: `sd s-${displayState}` }), h('span', { class: 'sn' }, `${s.stage} ${s.label}`), meta);
-    }));
+    });
+    strip.replaceChildren(
+      ...(phaseChip && !trailingPhase ? [phaseChip] : []),
+      ...stageButtons,
+      ...(phaseChip && trailingPhase ? [phaseChip] : []),
+    );
   }
 
   let chipKey = '';
@@ -717,7 +723,7 @@ function start() {
   update();
   if (live) {
     setInterval(() => {
-      if (run.liveness === 'running' && runStart !== null && elapsedValue) {
+      if (state.connection === 'Live' && run.liveness === 'running' && runStart !== null && elapsedValue) {
         elapsedValue.textContent = duration(Math.max(ctx.latest, Date.now()) - runStart);
       }
     }, 1000);

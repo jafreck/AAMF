@@ -21,7 +21,7 @@ interface Row {
   marked?: boolean;
 }
 
-const tones: Record<ReturnType<typeof sessionState>, Tone> = { done: 'ok', failed: 'bad', interrupted: 'warn', unknown: 'warn' };
+const tones: Record<ReturnType<typeof sessionState>, Tone> = { done: 'ok', running: 'run', failed: 'bad', interrupted: 'warn', unknown: 'warn' };
 
 const rowHeight = 24;
 const axisHeight = 30;

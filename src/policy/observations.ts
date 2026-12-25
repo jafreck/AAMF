@@ -25,7 +25,9 @@ export function validAttemptSelection(ids: readonly number[]) {
   return ids.length <= maxAttempts && ids.every(id => Number.isSafeInteger(id) && id > 0);
 }
 
-const migrationPhases = new Set<MigrationPhase>(['starting', 'indexing', 'baseline', 'recovery', 'executing', 'adopting', 'finishing']);
+const migrationPhases: ReadonlySet<string> = new Set<MigrationPhase>([
+  'starting', 'indexing', 'baseline', 'recovery', 'executing', 'adopting', 'finishing',
+]);
 
 export function sessionLiveness(session: { outcome: string | null } | undefined, active?: boolean): SessionLiveness | undefined {
   if (!session) return undefined;
@@ -40,7 +42,7 @@ export function isSessionLiveness(value: unknown): value is SessionLiveness {
 }
 
 export function isMigrationPhase(value: unknown): value is MigrationPhase {
-  return typeof value === 'string' && migrationPhases.has(value as MigrationPhase);
+  return typeof value === 'string' && migrationPhases.has(value);
 }
 
 export function parseLiveStatus(value: unknown): LiveStatus | null {

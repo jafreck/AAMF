@@ -2,13 +2,13 @@ import { statSync } from 'node:fs';
 import type { SourceOverview } from '../contracts.ts';
 import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
 import { CursorError, openRunReader, readLiveObservation, runCursor, validateCursor, type RunCursor, type RunMarker, type RunQueries, type RunReader } from '../state/read-model.ts';
-import { validAttemptSelection, type LiveObservation } from '../policy/observations.ts';
+import { assertExportRevision, validAttemptSelection, type LiveObservation } from '../policy/observations.ts';
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { observationsEvidence, type EvidenceLocator, type EvidenceOptions, type EvidenceReader, type EvidenceResult } from './evidence.ts';
 import { offline } from './export.ts';
 import type { AttemptDetail } from './model.ts';
 import { offlinePage } from './page.ts';
-import { projectQueries } from './projection.ts';
+import { project, projectQueries } from './projection.ts';
 import { invalidation } from './sse.ts';
 
 type Operational = RunQueries['operational'];
@@ -90,18 +90,29 @@ export class RunObservations {
     return this.reader.snapshot(queries => inspection(queries, view, cursor));
   }
 
-  snapshot() {
-    return this.reader.snapshot(queries => {
+  observe(previous?: { id: string; revision: number } | RunMarker) {
+    const projectWithLive = (queries: RunQueries) => {
       const facts = queries.dashboard.bootstrap();
-      return projectQueries(queries, this.liveReader({ runId: facts.id, owner: facts.owner }));
-    });
+      assertExportRevision(queries.marker, facts.marker);
+      const live = this.liveReader({ runId: facts.id, owner: facts.owner });
+      return {
+        snapshot: project(facts, live),
+        observedLive: live.active !== undefined || live.status !== null,
+      };
+    };
+    if (previous) {
+      const queries = this.reader.changed(previous);
+      return queries ? projectWithLive(queries) : null;
+    }
+    return this.reader.snapshot(projectWithLive);
+  }
+
+  snapshot() {
+    return this.observe()!.snapshot;
   }
 
   changed(previous: { id: string; revision: number } | RunMarker) {
-    const queries = this.reader.changed(previous);
-    if (!queries) return null;
-    const facts = queries.dashboard.bootstrap();
-    return projectQueries(queries, this.liveReader({ runId: facts.id, owner: facts.owner }));
+    return this.observe(previous)?.snapshot ?? null;
   }
 
   timeline(cursor?: RunCursor) {

@@ -3,7 +3,7 @@ import { AamfRuntime, createBackend, type CostSummary, type MigrationBackend } f
 import { formatInspectResult, main } from '../../../src/index.ts';
 import { offline } from '../../../src/observability/export.ts';
 import { RunObservations } from '../../../src/observability/observations.ts';
-import { offlineSnapshot, parseInvalidation, refetch } from '../../../src/observability/client/revision.ts';
+import { offlineSnapshot, parseInvalidation, refetch, type RevisionSnapshot } from '../../../src/observability/client/revision.ts';
 import { event, SseRevisions } from '../../../src/observability/sse.ts';
 import { restoreExportRecords } from '../../../src/policy/observations.ts';
 import { queryRun, type RunReader } from '../../../src/state/read-model.ts';
@@ -140,6 +140,9 @@ it('emits only invalidations and refetches a newer snapshot without regressing',
   expect(await refetch(liveRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'indexing', stage: null } }, stageOne))
     .toEqual({ id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } });
   expect(await refetch(liveRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } }, stageOne)).toBeNull();
+  const clearedRead = vi.fn(async (): Promise<RevisionSnapshot> => ({ id: 'run', revision: 1, liveness: 'unknown', live: null }));
+  expect(await refetch(clearedRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } }, first))
+    .toEqual({ id: 'run', revision: 1, liveness: 'unknown', live: null });
 });
 
 it('projects active live status only when the lock probe reports running for the owning session', () => {

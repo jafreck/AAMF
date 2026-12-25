@@ -20,7 +20,7 @@ import { objects, revision, tip } from './state/identity.ts';
 import { exportSource, matchingRun, pendingAdoption, reachedLimit, recordRetry, requestExport,
   runIdentity, settleExport, sourceBinding } from './state/operator.ts';
 import type { MigrationPhase } from './policy/observations.ts';
-import { clearLiveStatus, writeLiveStatus } from './state/live.ts';
+import { acquireSessionLock, clearLiveStatus, writeLiveStatus } from './state/live.ts';
 import { queryRun, runAvailability } from './state/read-model.ts';
 import { ReportGenerator } from './reporting/index.ts';
 import { recoveryInputs } from './state/recovery.ts';
@@ -166,17 +166,22 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
     const selection = retry ?? rewind;
     if (selection) previewInvalidation(db, selection);
     let writer = claim(db, spec, rewind?.rewind);
+    const releaseSessionLock = acquireSessionLock(file);
     const sessionStarted = Date.now();
     const reportPhase = (phase: MigrationPhase, stage: number | null) => {
-      writeLiveStatus(file, {
-        runId: writer.runId,
-        session: writer.session,
-        phase,
-        stage,
-        started: sessionStarted,
-        updated: Date.now(),
-        pid: process.pid,
-      });
+      try {
+        writeLiveStatus(file, {
+          runId: writer.runId,
+          session: writer.session,
+          phase,
+          stage,
+          started: sessionStarted,
+          updated: Date.now(),
+          pid: process.pid,
+        });
+      } catch (error) {
+        process.emitWarning(`Failed to update live status (${phase}): ${error instanceof Error ? error.message : String(error)}`, { code: 'AAMF_LIVE_STATUS' });
+      }
     };
     try {
       reportPhase('starting', null);
@@ -231,7 +236,13 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
       }
       throw error;
     } finally {
-      clearLiveStatus(file);
+      try {
+        clearLiveStatus(file, process.pid);
+      } catch (error) {
+        process.emitWarning(`Failed to clear live status: ${error instanceof Error ? error.message : String(error)}`, { code: 'AAMF_LIVE_STATUS' });
+      } finally {
+        releaseSessionLock();
+      }
     }
   } finally {
     await release();

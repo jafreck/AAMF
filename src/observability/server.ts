@@ -73,18 +73,18 @@ export async function serve(file: string, port: number): Promise<Server> {
       publish(invalidation(state));
       return;
     }
-    const next = snapshot ? observations.changed(snapshot.marker) : observations.snapshot();
+    const next = snapshot ? observations.observe(snapshot.marker) : observations.observe();
     if (next) {
-      snapshot = next;
-      json = JSON.stringify(next);
-      lastLive = liveKey(next);
-      if (next.liveness === 'running' || next.live !== null) observedLive = true;
+      snapshot = next.snapshot;
+      json = JSON.stringify(next.snapshot);
+      lastLive = liveKey(next.snapshot);
+      observedLive = next.observedLive;
     } else if (snapshot) {
       const live = observations.live({ runId: snapshot.id, owner: snapshot.owner });
       const liveness = sessionLiveness(snapshot.sessions.at(-1), live.active);
       const status = liveness === 'running' && live.status && live.status.runId === snapshot.id && live.status.session === snapshot.owner
         ? live.status : null;
-      if (live.active !== undefined || status !== null) observedLive = true;
+      observedLive = live.active !== undefined || status !== null;
       const nextKey = JSON.stringify([liveness ?? null, status?.phase ?? null, status?.stage ?? null]);
       if (nextKey !== lastLive) {
         snapshot = { ...snapshot, liveness, live: status };
