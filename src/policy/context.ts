@@ -110,11 +110,10 @@ function mappedBrief(plan: Plan, selection: Selection = {}) {
       ? sortRetired(plan.retiredSources)
       : sortRetired(plan.retiredSources.filter(item => {
         const id = retiredSourceObligationId(item.path, item.symbolId);
-        if (item.symbolId !== undefined) {
-          return obligations.has(id)
-            || ((!selection.details?.shard || selection.details.shard.startsWith('unit:')) && sourceSet.has(item.path));
-        }
-        return selection.details?.shard === 'workspace' && obligations.has(id);
+        if (obligations.has(id)) return true;
+        return item.symbolId !== undefined
+          && (!selection.details?.shard || selection.details.shard.startsWith('unit:'))
+          && sourceSet.has(item.path);
       }));
   return {
     sources, ranges: ranges.length ? ranges : undefined, obligations: [...obligations].sort(),

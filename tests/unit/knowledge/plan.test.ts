@@ -595,7 +595,10 @@ it('validates retiredSources, tracks obligations for referenced and unreferenced
   const unretiredUnit = structuredClone(revalidated.units[0]);
   unretiredUnit.tasks[0].sources.push(reflect);
   unretiredUnit.tasks[0].ranges?.push({ path: reflect, start: 1, end: 5 });
-  const unretired = mergePlanPatch(revalidated, { units: [unretiredUnit] });
+  const unretired = mergePlanPatch(revalidated, {
+    units: [unretiredUnit],
+    removeRetiredSources: [{ path: reflect }],
+  });
   expect(unretired.retiredSources?.map(item => item.path)).toEqual([unsafe]);
   expect(unretired.obligations.some(o => o.id === reflectId)).toBe(false);
   expect(() => validate(spec, extendedSource, unretired, facts)).not.toThrow();
@@ -892,7 +895,10 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
   const unretiredUnit = structuredClone(revalidated.units[0]);
   unretiredUnit.symbolOwnership![mixed].symbols.push(jvmOnly.id);
   unretiredUnit.tasks[0].ranges = [{ path: mixed, start: 1, end: 10 }];
-  const unretired = mergePlanPatch(revalidated, { units: [unretiredUnit] });
+  const unretired = mergePlanPatch(revalidated, {
+    units: [unretiredUnit],
+    removeRetiredSources: [{ path: mixed, symbolId: jvmOnly.id }],
+  });
   expect(unretired.retiredSources?.some(item => item.path === mixed && item.symbolId === jvmOnly.id)).toBe(false);
   expect(unretired.retiredSources?.some(item => item.path === mixed && item.symbolId === jvmOnly2.id)).toBe(true);
   expect(unretired.obligations.some(o => o.id === jmxId)).toBe(false);

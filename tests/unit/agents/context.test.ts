@@ -188,6 +188,15 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(consumerTaskBrief.instructions)).toMatchObject({ retiredSources: [retiredSymbol] });
 
+  bind(withRetired);
+  const consumerWholeRetiredBrief = await service.build('task', { kind: 'unit', unitId: 'math' }, {
+    role: 'implementer',
+    brief: { design: withRetired, selection: { tasks: [withRetired.units[0].tasks[0]], obligations: [retiredObligation] } },
+    target, scope: ['lib/a.ts'],
+  });
+  expect(JSON.parse(consumerWholeRetiredBrief.instructions)).toMatchObject({ retiredSources: retired });
+  bind(withRetiredSym);
+
   const unrelatedTaskBrief = await service.build('task', { kind: 'unit', unitId: 'math' }, {
     role: 'implementer', brief: { design: withRetiredSym, selection: { tasks: [withRetiredSym.units[0].tasks[1]] } },
     target, scope: ['lib/b.ts'],

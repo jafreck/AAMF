@@ -236,19 +236,13 @@ function checkNoRetiredOverlap(
   return hit;
 }
 
-function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, problems: string[]): OwnershipMap {
-  const files = new Set(source.files);
-  const fileOwners = new Map<string, Unit>();
-  const symbolOwners = new Map<string, Map<string, Unit>>();
-  const remainderOwners = new Map<string, Unit>();
-  const rangeOwners = new Map<string, { start: number; end: number; unit: Unit }[]>();
-  const symbolSplitFiles = new Set<string>();
-  const splitMode = new Map<string, Set<'symbols' | 'ranges'>>();
-  const ranges = new Map<string, SourceRange[]>();
-  const mappings = new Map(Object.entries(plan.fileMappings ?? {}));
-  for (const file of mappings.keys()) {
-    if (!files.has(file)) problems.push(`Unknown mapped source: ${file}`);
-  }
+function parseRetiredSources(
+  plan: Plan,
+  files: ReadonlySet<string>,
+  mappings: ReadonlyMap<string, string>,
+  evidence: Evidence | undefined,
+  problems: string[],
+) {
   const retiredFiles = new Map<string, string>();
   const retiredSymbols = new Map<string, Map<string, string>>();
   unique((plan.retiredSources ?? []).map(item => retiredSourceKey(item.path, item.symbolId)), 'retired source', problems);
@@ -288,6 +282,24 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
       problems.push(`All symbols in ${file} are retired; retire the whole file instead`);
     }
   }
+  return { retiredFiles, retiredSymbols };
+}
+
+function collectSymbolOwnership(
+  plan: Plan,
+  files: ReadonlySet<string>,
+  mappings: ReadonlyMap<string, string>,
+  retiredFiles: ReadonlyMap<string, string>,
+  retiredSymbols: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  evidence: Evidence | undefined,
+  problems: string[],
+) {
+  const symbolOwners = new Map<string, Map<string, Unit>>();
+  const remainderOwners = new Map<string, Unit>();
+  const rangeOwners = new Map<string, { start: number; end: number; unit: Unit }[]>();
+  const symbolSplitFiles = new Set<string>();
+  const splitMode = new Map<string, Set<'symbols' | 'ranges'>>();
+  const ranges = new Map<string, SourceRange[]>();
   for (const unit of plan.units) {
     for (const [file, entry] of Object.entries(unit.symbolOwnership ?? {})) {
       if (!files.has(file)) {
@@ -331,30 +343,30 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
         const owned = rangeOwners.get(file) ?? [];
         for (const range of matching) owned.push({ start: range.start, end: range.end, unit });
         rangeOwners.set(file, owned);
-      } else {
-        const validIds = new Set(indexed.map(symbol => symbol.id));
-        const retiredForFile = retiredSymbols.get(file);
-        const claimed = symbolOwners.get(file) ?? new Map<string, Unit>();
-        symbolOwners.set(file, claimed);
-        for (const id of entry.symbols) {
-          if (!validIds.has(id)) {
-            problems.push(`Unknown symbol ${id} in ${unit.id} for ${file}`);
-            continue;
-          }
-          if (retiredForFile?.has(id)) {
-            problems.push(`Retired symbol cannot be owned by ${unit.id}: ${file}:${id}`);
-            continue;
-          }
-          if (claimed.has(id)) {
-            problems.push(`Duplicate symbol owner for ${file}:${id}`);
-            continue;
-          }
-          claimed.set(id, unit);
+        continue;
+      }
+      const validIds = new Set(indexed.map(symbol => symbol.id));
+      const retiredForFile = retiredSymbols.get(file);
+      const claimed = symbolOwners.get(file) ?? new Map<string, Unit>();
+      symbolOwners.set(file, claimed);
+      for (const id of entry.symbols) {
+        if (!validIds.has(id)) {
+          problems.push(`Unknown symbol ${id} in ${unit.id} for ${file}`);
+          continue;
         }
-        if (entry.includeRemainder) {
-          if (remainderOwners.has(file)) problems.push(`Duplicate remainder owner for ${file}`);
-          else remainderOwners.set(file, unit);
+        if (retiredForFile?.has(id)) {
+          problems.push(`Retired symbol cannot be owned by ${unit.id}: ${file}:${id}`);
+          continue;
         }
+        if (claimed.has(id)) {
+          problems.push(`Duplicate symbol owner for ${file}:${id}`);
+          continue;
+        }
+        claimed.set(id, unit);
+      }
+      if (entry.includeRemainder) {
+        if (remainderOwners.has(file)) problems.push(`Duplicate remainder owner for ${file}`);
+        else remainderOwners.set(file, unit);
       }
     }
   }
@@ -375,13 +387,32 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
         problems.push(`Uncovered symbol ${symbol.id} (${symbol.name}) in ${file}`);
       }
     }
-    const remainder = remainderRanges(size, indexed);
-    if (remainder.length && !remainderOwners.has(file)) {
+    if (remainderRanges(size, indexed).length && !remainderOwners.has(file)) {
       problems.push(`Missing remainder owner for ${file}`);
     }
   }
+  return { symbolOwners, remainderOwners, rangeOwners, symbolSplitFiles, ranges };
+}
+
+function assignTaskSources(
+  plan: Plan,
+  files: ReadonlySet<string>,
+  mappings: Map<string, string>,
+  retiredFiles: ReadonlyMap<string, string>,
+  retiredSymbols: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  symbolSplitFiles: ReadonlySet<string>,
+  ranges: Map<string, SourceRange[]>,
+  evidence: Evidence | undefined,
+  problems: string[],
+) {
+  const fileOwners = new Map<string, Unit>();
   const coveredSources = new Set<string>();
   const coveredSplitTasks = new Map<string, Map<string, Task[]>>();
+  const recordSplitTask = (file: string, unitId: string, task: Task) => {
+    const byUnit = coveredSplitTasks.get(file) ?? new Map<string, Task[]>();
+    coveredSplitTasks.set(file, byUnit);
+    byUnit.set(unitId, [...(byUnit.get(unitId) ?? []), task]);
+  };
   for (const unit of plan.units) {
     for (const task of unit.tasks) {
       const inputs = unique(task.sources, 'source', problems);
@@ -404,9 +435,7 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
             problems.push(`Missing source range for ${file}`);
             continue;
           }
-          const byUnit = coveredSplitTasks.get(file) ?? new Map<string, Task[]>();
-          coveredSplitTasks.set(file, byUnit);
-          byUnit.set(unit.id, [...(byUnit.get(unit.id) ?? []), task]);
+          recordSplitTask(file, unit.id, task);
           coveredSources.add(file);
           continue;
         }
@@ -429,9 +458,7 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
           continue;
         }
         if (hasRetiredSymbols) {
-          const byUnit = coveredSplitTasks.get(file) ?? new Map<string, Task[]>();
-          coveredSplitTasks.set(file, byUnit);
-          byUnit.set(unit.id, [...(byUnit.get(unit.id) ?? []), task]);
+          recordSplitTask(file, unit.id, task);
         } else if (size) {
           const slices = assigned ?? [{ path: file, start: 1, end: size }];
           ranges.set(file, [...(ranges.get(file) ?? []), ...slices]);
@@ -446,8 +473,22 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
       }
     }
   }
+  return { fileOwners, coveredSources, coveredSplitTasks };
+}
+
+function applyOwnedTaskRanges(
+  plan: Plan,
+  files: ReadonlySet<string>,
+  fileOwners: ReadonlyMap<string, Unit>,
+  retiredFiles: ReadonlyMap<string, string>,
+  retiredSymbols: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  symbolSplitFiles: ReadonlySet<string>,
+  coveredSplitTasks: ReadonlyMap<string, ReadonlyMap<string, Task[]>>,
+  evidence: Evidence | undefined,
+  problems: string[],
+) {
   const deferredFiles = new Set<string>([...symbolSplitFiles, ...retiredSymbols.keys()]);
-  const applyOwnedRanges = (file: string, unit: Unit, tasksForFile: Task[], owned: SourceRange[], retired?: ReadonlyMap<string, string>) => {
+  const apply = (file: string, unit: Unit, tasksForFile: Task[], owned: SourceRange[], retired?: ReadonlyMap<string, string>) => {
     if (!owned.length) return;
     if (tasksForFile.length === 1 && !tasksForFile[0].ranges?.some(range => range.path === file)) {
       const task = tasksForFile[0];
@@ -473,9 +514,7 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
     if (!complete) return;
     const size = evidence?.lines.get(file);
     const indexed = evidence?.declarations.get(file);
-    if (retired && size && indexed) {
-      if (checkNoRetiredOverlap(file, size, tasksForFile, owned, indexed, retired, problems)) return;
-    }
+    if (retired && size && indexed && checkNoRetiredOverlap(file, size, tasksForFile, owned, indexed, retired, problems)) return;
     coverExact(file, unit.id, owned, assigned, problems);
   };
   for (const unit of plan.units) {
@@ -486,19 +525,31 @@ function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, p
         problems.push(`Uncovered symbol ownership in ${unit.id} for ${file}`);
         continue;
       }
-      applyOwnedRanges(file, unit, tasksForFile, unitOwnedRanges(file, unit, evidence));
+      apply(file, unit, tasksForFile, unitOwnedRanges(file, unit, evidence));
     }
   }
   for (const [file, retiredForFile] of retiredSymbols) {
     if (retiredFiles.has(file) || symbolSplitFiles.has(file)) continue;
     const unit = fileOwners.get(file);
-    if (!unit) continue;
     const size = evidence?.lines.get(file);
     const indexed = evidence?.declarations.get(file);
-    if (!size || !indexed) continue;
-    const tasksForFile = coveredSplitTasks.get(file)?.get(unit.id) ?? [];
-    applyOwnedRanges(file, unit, tasksForFile, nonRetiredOwnedRanges(file, size, indexed, retiredForFile), retiredForFile);
+    if (!unit || !size || !indexed) continue;
+    apply(file, unit, coveredSplitTasks.get(file)?.get(unit.id) ?? [], nonRetiredOwnedRanges(file, size, indexed, retiredForFile), retiredForFile);
   }
+}
+
+function ownership(plan: Plan, source: Source, evidence: Evidence | undefined, problems: string[]): OwnershipMap {
+  const files = new Set(source.files);
+  const mappings = new Map(Object.entries(plan.fileMappings ?? {}));
+  for (const file of mappings.keys()) {
+    if (!files.has(file)) problems.push(`Unknown mapped source: ${file}`);
+  }
+  const { retiredFiles, retiredSymbols } = parseRetiredSources(plan, files, mappings, evidence, problems);
+  const { symbolOwners, remainderOwners, rangeOwners, symbolSplitFiles, ranges } =
+    collectSymbolOwnership(plan, files, mappings, retiredFiles, retiredSymbols, evidence, problems);
+  const { fileOwners, coveredSources, coveredSplitTasks } =
+    assignTaskSources(plan, files, mappings, retiredFiles, retiredSymbols, symbolSplitFiles, ranges, evidence, problems);
+  applyOwnedTaskRanges(plan, files, fileOwners, retiredFiles, retiredSymbols, symbolSplitFiles, coveredSplitTasks, evidence, problems);
   const missing = source.files.filter(file => !coveredSources.has(file) && !retiredFiles.has(file));
   if (missing.length) problems.push(`Uncovered source files: ${missing.join(', ')}`);
   for (const [file, assigned] of ranges) cover(file, assigned, evidence!.lines.get(file)!, problems);
@@ -934,27 +985,6 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
       if (entry.path === file && entry.symbolId !== undefined) {
         retiredByKey.delete(key);
         dropRetiredObligations.add(retiredSourceObligationId(entry.path, entry.symbolId));
-      }
-    }
-  }
-  for (const unit of patch.units) {
-    const claimedFiles = new Set([
-      ...Object.keys(unit.symbolOwnership ?? {}),
-      ...unit.tasks.flatMap(task => task.sources),
-    ]);
-    for (const file of claimedFiles) {
-      if (retiredByKey.has(file) && !patchedRetiredKeys.has(file)) {
-        retiredByKey.delete(file);
-        dropRetiredObligations.add(retiredSourceObligationId(file));
-      }
-    }
-    for (const [file, entry] of Object.entries(unit.symbolOwnership ?? {})) {
-      for (const symId of entry.symbols) {
-        const key = retiredSourceKey(file, symId);
-        if (retiredByKey.has(key) && !patchedRetiredKeys.has(key)) {
-          retiredByKey.delete(key);
-          dropRetiredObligations.add(retiredSourceObligationId(file, symId));
-        }
       }
     }
   }
