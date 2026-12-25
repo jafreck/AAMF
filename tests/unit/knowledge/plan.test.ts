@@ -852,3 +852,48 @@ it('skips coalescing only when pipeline.coalesceSmallTasks is false', () => {
   ));
   expect(uncoalesced.units[0].tasks).toHaveLength(4);
 });
+
+it('handles partial diamonds, transitive shortcuts, and shared-path units during coalescing', () => {
+  const spec = config();
+  spec.pipeline.maxLinesPerTask = 25;
+  const diamondFiles = ['lib/a.ts', 'lib/b.ts', 'lib/c.ts', 'lib/d.ts'];
+  const partialDiamond = serialPlan([
+    { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/a.go'], description: 'root' },
+    { id: 'b', sources: ['lib/b.ts'], paths: ['pkg/b.go'], dependsOn: ['a'], description: 'fits' },
+    { id: 'c', sources: ['lib/c.ts'], paths: ['pkg/c.go'], dependsOn: ['a'], description: 'too big' },
+    { id: 'd', sources: ['lib/d.ts'], paths: ['pkg/d.go'], dependsOn: ['b', 'c'], description: 'join', obligations: ['compute'] },
+  ]);
+  const oneBranch = validate(spec, { ...source, files: diamondFiles }, partialDiamond, evidenceFor(
+    { 'lib/a.ts': 10, 'lib/b.ts': 10, 'lib/c.ts': 25, 'lib/d.ts': 10 },
+  ));
+  expect(oneBranch.units[0].tasks.map(task => ({ id: task.id, dependsOn: task.dependsOn, lines: task.estimatedLines }))).toEqual([
+    { id: 'a', dependsOn: [], lines: 20 },
+    { id: 'c', dependsOn: ['a'], lines: 25 },
+    { id: 'd', dependsOn: ['a', 'c'], lines: 10 },
+  ]);
+
+  const shortcutFiles = ['lib/a.ts', 'lib/b.ts', 'lib/d.ts'];
+  const shortcut = serialPlan([
+    { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/a.go'], description: 'root' },
+    { id: 'b', sources: ['lib/b.ts'], paths: ['pkg/b.go'], dependsOn: ['a'], description: 'middle' },
+    { id: 'd', sources: ['lib/d.ts'], paths: ['pkg/d.go'], dependsOn: ['b', 'a'], description: 'sink', obligations: ['compute'] },
+  ]);
+  const deduped = validate(spec, { ...source, files: shortcutFiles }, shortcut, evidenceFor(
+    { 'lib/a.ts': 10, 'lib/b.ts': 10, 'lib/d.ts': 10 },
+  ));
+  expect(deduped.units[0].tasks.map(task => ({ id: task.id, dependsOn: task.dependsOn, lines: task.estimatedLines }))).toEqual([
+    { id: 'a', dependsOn: [], lines: 20 },
+    { id: 'd', dependsOn: ['a'], lines: 10 },
+  ]);
+
+  spec.pipeline.maxLinesPerTask = 100;
+  const shared = serialPlan([
+    { id: 'a', sources: ['lib/a.ts'], paths: ['pkg/go.mod', 'pkg/a.go'], description: 'shared root' },
+    { id: 'b', sources: ['lib/b.ts'], paths: ['pkg/b.go'], dependsOn: ['a'], description: 'child', obligations: ['compute'] },
+  ]);
+  const coalescedShared = validate(spec, { ...source, files: ['lib/a.ts', 'lib/b.ts'] }, shared, evidenceFor(
+    { 'lib/a.ts': 10, 'lib/b.ts': 10 },
+  ));
+  expect(coalescedShared.units[0].tasks).toHaveLength(1);
+  expect(coalescedShared.units[0].tasks[0].sources).toEqual(['lib/a.ts', 'lib/b.ts']);
+});
