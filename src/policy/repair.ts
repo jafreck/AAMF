@@ -13,6 +13,15 @@ export function gateObservation(gate: Gate, subject: string) {
   return { gate: gate.name, exitCode: gate.exitCode, subject, log: hash(gate.diagnostics) };
 }
 
+export function combinedGateObservation(failed: readonly Gate[], subject: string): GateRepairObservation {
+  return {
+    ...gateObservation(failed[0], subject),
+    gate: failed.map(gate => gate.name).join('+'),
+    log: hash(failed.map(gate => gate.diagnostics)),
+    diagnostics: failed.map(gate => `${gate.name}: ${gate.diagnostics}`).join('\n'),
+  };
+}
+
 export function gateRepairs(gates: readonly Gate[], subject: string,
   fallback?: { paths: readonly string[]; id: string }) {
   const findings: Issue[] = [];
@@ -32,11 +41,7 @@ export function gateRepairs(gates: readonly Gate[], subject: string,
     if (failed.length) {
       findings.push({ id: fallback.id, rawId: fallback.id, message: 'Local verification failed',
         paths: [...fallback.paths], obligations: [] });
-      evidence.set(fallback.id, {
-        ...gateObservation(failed[0], subject), gate: failed.map(gate => gate.name).join('+'),
-        log: hash(failed.map(gate => gate.diagnostics)),
-        diagnostics: failed.map(gate => `${gate.name}: ${gate.diagnostics}`).join('\n'),
-      });
+      evidence.set(fallback.id, combinedGateObservation(failed, subject));
     }
   }
   function observation(id: string) {

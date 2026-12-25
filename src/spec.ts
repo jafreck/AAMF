@@ -36,7 +36,7 @@ export function digest(domain: string, value: unknown): string {
   return createHash('sha256').update(canonical(['aamf', 1, domain, value]), 'utf8').digest('hex');
 }
 
-type Rule = 'immutable' | 'plan' | 'verification' | 'audit' | 'assignment' | 'presentation';
+type Rule = 'immutable' | 'plan' | 'verification' | 'assignment' | 'presentation';
 type Rules<T, Name = 'root'> =
   T extends readonly (infer E)[] ? E extends object ? { '*': Rules<E> } : Rule :
   T extends object ? string extends keyof T ? { '*': Rules<T[string]> } :
@@ -75,7 +75,7 @@ const rules = {
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
   },
   verification: {
-    auditMode: 'audit', sampleRate: 'audit', maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
+    maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
     stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
     maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
@@ -195,7 +195,7 @@ function evaluate(spec: Spec, sources: Pack[], target: Pack) {
     confined: spec.pipeline.confinement.enabled,
     profiles: profiles.map(({ name, defines, platform }) => ({ name, defines, platform })),
   });
-  const verification = digest('verification', { compiler, audit: select('audit') });
+  const verification = digest('verification', { compiler });
   return { profiles, source, plan, compiler, verification };
 }
 

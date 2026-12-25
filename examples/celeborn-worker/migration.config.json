@@ -157,7 +157,6 @@
     ]
   },
   "verification": {
-    "auditMode": "every-task",
     "maxAuditRounds": 3,
     "maxFinalRetries": 5,
     "offlineVerify": false,

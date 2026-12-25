@@ -130,7 +130,7 @@ it.each([
 
 it('resumes a rejected implementation with its failure and only the actual changed files', async () => {
   const { s, change, db, signal } = await fixture();
-  const task = { ...change, stage: 3, policy: 'defer-audit' as const, job: 'task' as const, role: 'implementer' as const,
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
     scope: ['a', 'b'], findings: undefined };
   const implement: Dispatch = async (a, env, accounting) => {
     if (a.attempt === 1) {
@@ -170,9 +170,9 @@ it('carries one package rejection and its scoped patch for multiple original fin
 });
 
 it('routes structured local findings and prior patches without duplicating gate output', async () => {
-  const { s, change, signal } = await fixture();
-  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a', 'b'], findings: undefined };
+  const { s, change, plan, signal } = await planned();
+  const task = { ...change, stage: 3, stream: 'private:unit:api', policy: 'unit' as const, job: 'integrate' as const, role: 'implementer' as const,
+    unit: plan.units[0], scope: ['a', 'b'], findings: undefined, effects: { disposition: 'retain' as const } };
   const findings = ['a', 'b'].map(file => ({ ...gap(`original-${file}`, file), sourceRef: `old.ts::${file}` }));
   let checks = 0;
   const verify: Verify = async () => checks++ ? [{ ...failedGate(), passed: true }] : [{
@@ -204,8 +204,8 @@ it('routes structured local findings and prior patches without duplicating gate 
 it('handles path-disjoint findings in one resolver invocation when parallelRepairs is false', async () => {
   const { s, change, db, signal } = await fixture();
   const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a', 'b'], findings: undefined, parallelRepairs: false };
-  const findings = [gap('first', 'a'), gap('second', 'b'), gap('third', 'a')];
+    scope: ['package.json', 'b'], findings: undefined, parallelRepairs: false };
+  const findings = [gap('first', 'package.json'), gap('second', 'b'), gap('third', 'package.json')];
   let checks = 0;
   const verify: Verify = async () => checks++ ? [{ ...failedGate(), passed: true }] : [{
     ...failedGate(), findings, diagnostics: 'shared gate failure',
@@ -225,15 +225,18 @@ it('handles path-disjoint findings in one resolver invocation when parallelRepai
   };
   await decide({ ...s, dispatch: checked(edit), verify }, task, { maxAttempts: 2 }, signal);
   expect(resolvers).toHaveLength(1);
-  expect(resolvers[0].scope).toEqual(['a', 'b']);
-  expect(resolvers[0].ownedPaths).toEqual(['a', 'b']);
+  expect(resolvers[0].scope).toEqual(['package.json', 'b']);
+  expect(resolvers[0].ownedPaths).toEqual(['package.json', 'b']);
   expect(resolvers[0].findings.map(f => f.rawId)).toEqual(['first', 'second', 'third']);
-  expect(resolvers[0].evidence).toContain('candidate-a');
+  expect(resolvers[0].evidence).toContain('candidate-package.json');
   expect(resolvers[0].evidence).toContain('candidate-b');
   expect(JSON.parse(resolvers[0].evidence!).observations).toHaveLength(1);
   expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
   expect(db.prepare('SELECT * FROM repair_manifest').all()).toHaveLength(1);
   expect(db.prepare('SELECT * FROM package_findings').all()).toHaveLength(3);
+  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='auditor'").get()?.n).toBe(0);
+  expect(db.prepare('SELECT count(*) n FROM confirmations').get()?.n).toBe(3);
+  expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(0);
 });
 
 it('recovers a single combined resolver edit on resume when parallelRepairs is false', async () => {
@@ -264,9 +267,9 @@ it('rejects out-of-scope findings when parallelRepairs is false', async () => {
 });
 
 it('carries the previous repair summary into the next resolver retry', async () => {
-  const { s, change, signal } = await fixture();
-  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    scope: ['a'], findings: [gap('initial', 'a')] };
+  const { s, change, plan, signal } = await planned();
+  const task = { ...change, stage: 3, stream: 'private:unit:api', policy: 'unit' as const, job: 'integrate' as const, role: 'implementer' as const,
+    unit: plan.units[0], scope: ['a'], findings: [gap('initial', 'a')], effects: { disposition: 'retain' as const } };
   const previous: (string | undefined)[] = [];
   let checks = 0;
   let repairs = 0;
@@ -488,26 +491,26 @@ it('isolates failing packages on their original base and rechecks the retained s
 
 it('clamps an out-of-scope gate finding to the frozen task scope and repairs locally', async () => {
   const { s, change, signal, db } = await fixture();
-  const verify: Verify = async subject => {
-    const file = join(subject.cwd, 'a');
+  const scopes: (readonly string[])[] = [];
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
+    stream: 'private:test-scope', scope: ['package.json'], findings: undefined, selection: { obligations: [] },
+    effects: { disposition: 'retain' as const } };
+  const fileVerify: Verify = async subject => {
+    const file = join(subject.cwd, 'package.json');
     if (existsSync(file) && readFileSync(file, 'utf8') === 'resolved') {
       return [{ name: 'suite', passed: true, diagnostics: '', durationMs: 1 }];
     }
     return [{ name: 'suite', passed: false, diagnostics: 'dependency failed in b', durationMs: 1, exitCode: 1,
       findings: [{ id: 'outside', message: 'dependency failed in b', paths: ['b'], obligations: [] }] }];
   };
-  const scopes: (readonly string[])[] = [];
-  const custom: Dispatch = async (assignment, env) => {
+  const fileCustom: Dispatch = async (assignment, env) => {
     if (assignment.role === 'auditor') return verdict(assignment);
-    await writeFile(join(env.cwd, 'a'), assignment.role === 'resolver' ? 'resolved' : 'implemented');
+    await writeFile(join(env.cwd, 'package.json'), assignment.role === 'resolver' ? 'resolved' : 'implemented');
     if (assignment.role === 'resolver') scopes.push(assignment.scope);
-    return result.parse({ status: 'pass', summary: 'done', outputFiles: ['a'] });
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: ['package.json'] });
   };
-  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    stream: 'private:test-scope', scope: ['a'], findings: undefined, selection: { obligations: [] },
-    effects: { disposition: 'retain' as const } };
-  await decide({ ...s, verify, dispatch: checked(custom) }, task, { maxAttempts: 3 }, signal);
-  expect(scopes).toEqual([['a']]);
+  await decide({ ...s, verify: fileVerify, dispatch: checked(fileCustom) }, task, { maxAttempts: 3 }, signal);
+  expect(scopes).toEqual([['package.json']]);
   expect(db.prepare('SELECT 1 FROM slots WHERE name=?').get(change.name)).toBeDefined();
 });
 
@@ -544,18 +547,18 @@ it('routes raw compiler diagnostics without a findings envelope inside unit scop
     return [{ name: `${scope}-build`, passed: true, diagnostics: '', durationMs: 1 }];
   };
   const seen: string[] = [];
-  const edit: Dispatch = async (a, env) => {
-    if (a.role === 'resolver') seen.push(a.evidence ?? '');
-    if (a.role === 'auditor') return verdict(a);
-    await writeFile(join(env.cwd, 'a'), a.role === 'resolver' ? 'repaired' : 'initial');
-    return result.parse({ status: 'pass', summary: 'done' });
-  };
   const task = {
     ...change, stage: 3, name: 'task:raw-diag', policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
-    stream: 'private:raw-diag', scope: ['a'], findings: undefined, selection: { obligations: [] },
+    stream: 'private:raw-diag', scope: ['package.json'], findings: undefined, selection: { obligations: [] },
     effects: { disposition: 'retain' as const },
   };
-  await decide({ ...s, verify, dispatch: checked(edit) }, task, { maxAttempts: 2 }, signal);
+  const diagEdit: Dispatch = async (a, env) => {
+    if (a.role === 'resolver') seen.push(a.evidence ?? '');
+    if (a.role === 'auditor') return verdict(a);
+    await writeFile(join(env.cwd, 'package.json'), a.role === 'resolver' ? 'repaired' : 'initial');
+    return result.parse({ status: 'pass', summary: 'done' });
+  };
+  await decide({ ...s, verify, dispatch: checked(diagEdit) }, task, { maxAttempts: 2 }, signal);
   expect(seen).toHaveLength(1);
   expect(seen[0]).toContain('error[E0308]: mismatched types');
 });
@@ -662,8 +665,6 @@ it('resets Stage 3 maxAuditRounds per session while enforcing it within each ses
 it('defers non-repairing task audits until unit verification runs runtime gates', () => {
   expect(requirements('task', false)).toEqual({ scope: 'task', audit: false, settle: false });
   expect(requirements('task', true)).toEqual({ scope: 'task', audit: true, settle: false });
-  expect(requirements('defer-audit', false)).toEqual({ scope: 'task', audit: false, settle: false });
-  expect(requirements('defer-audit', true)).toEqual({ scope: 'task', audit: true, settle: false });
   expect(requirements('unit', false)).toEqual({ scope: 'unit', audit: true, settle: false });
 });
 

@@ -25,7 +25,7 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2, targetLang
   const spec = schema.parse({
     projectName: 'units', source: { language: 'typescript', path: join(root, 'source') },
     target: { language: targetLanguage, outputPath: join(root, 'target') },
-    verification: { sampleRate: 0, maxApiEvolutionsPerUnit: budget },
+    verification: { maxApiEvolutionsPerUnit: budget },
     pipeline: { stateDir: join(root, 'state') }, agents: { concurrency },
   });
   await mkdir(spec.source.path);
@@ -45,6 +45,7 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2, targetLang
   let peak = 0;
   const intercept: {
     writer?: (assignment: Assignment, cwd: string) => Promise<Result | string | undefined>;
+    auditor?: (assignment: Assignment, cwd: string) => Promise<Result | undefined>;
     verify?: Verify;
   } = {};
   const execute = (action: Action, stop: Stop, signal = new AbortController().signal) =>
@@ -62,6 +63,8 @@ async function fixture(units: unknown[], budget = 1, concurrency = 2, targetLang
           return result.parse({ status: 'pass', summary: 'plan', plan });
         }
         if (a.role === 'auditor') {
+          const custom = await intercept.auditor?.(a, cwd);
+          if (custom) return custom;
           return result.parse({ status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
             confirmed: a.findings.map(f => f.id), citations: [
               ...a.obligations.map(id => ({ id, path: a.scope[0], reason: 'checked against source' })),
@@ -160,15 +163,26 @@ it('carries a rejected implementation question exactly once without treating it 
   expect(f.calls.filter(a => a.role === 'implementer' && a.job === 'task')).toHaveLength(2);
 });
 
-it('shows a task re-auditor the repaired file, not the full local repair grant', async () => {
+it('shows a re-auditor the repaired file, not the full local repair grant', async () => {
   const f = await fixture([{ ...unit('lib'), tasks: [
     { ...task('make-lib', 'lib/module'), paths: ['lib/module', 'lib/unused'] },
   ] }]);
-  f.intercept.verify = async ({ scope, cwd }) => [{
-    name: scope, durationMs: 1, diagnostics: 'local check',
-    passed: scope !== 'task' || readFileSync(join(cwd, 'lib/module'), 'utf8') === 'fixed',
-  }];
-  f.intercept.writer = async a => a.role === 'resolver' ? 'fixed' : undefined;
+  let rejected = false;
+  f.intercept.auditor = async a => {
+    if (a.job === 'audit' && !rejected) {
+      rejected = true;
+      return result.parse({
+        status: 'failed', summary: 'missing edge case', checkedFiles: a.scope,
+        findings: [{ id: 'edge', message: 'handle edge case', paths: ['lib/module', 'lib/unused'], obligations: [] }],
+      });
+    }
+    return undefined;
+  };
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role !== 'resolver') return undefined;
+    await writeFile(join(cwd, 'lib/module'), 'fixed');
+    return result.parse({ status: 'pass', summary: 'fixed', outputFiles: ['lib/module'] });
+  };
   await f.execute('run', 'unit:lib');
   expect(f.calls.find(a => a.role === 'resolver')?.scope).toEqual(['lib/module', 'lib/unused']);
   expect(f.calls.find(a => a.job === 'confirmation')).toMatchObject({
@@ -283,7 +297,7 @@ it('prioritizes the weighted leaf at width one and allows deliverable content wi
   using db = f.read();
   expect(required(db).name).toBe('publish:lib');
   expect(db.prepare("SELECT count(*) n FROM verifications WHERE subject<>actual AND kind='task'").get()?.n).toBe(2);
-  expect(db.prepare('SELECT policy FROM work WHERE name=?').get('task:heavy')?.policy).toBe('defer-audit');
+  expect(db.prepare('SELECT policy FROM work WHERE name=?').get('task:heavy')?.policy).toBe('task');
   expect(db.prepare(`SELECT path FROM audit_files f JOIN verifications v ON v.id=f.verification
     WHERE v.attempt=? AND path='lib/heavy'`).get(accepted(db, 'integrate:lib')!.attempt)).toEqual({ path: 'lib/heavy' });
 });
@@ -398,30 +412,29 @@ it('orders retained replay by the publication chain after out-of-order unit chec
   expect(f.calls.slice(before).some(a => a.role === 'implementer' && a.scope[0] === 'later/module')).toBe(true);
 });
 
-it('repairs a failing wide join preimage with the composed dependency scope', async () => {
+it('repairs a failing wide join preimage manifest-policy check without auditor confirmation', async () => {
   const f = await fixture([{ ...unit('a'), tasks: [
-    task('seed', 'a/seed'), task('left', 'a/left', ['seed']), task('right', 'a/right', ['seed']), task('join', 'a/join', ['right', 'left']),
+    { ...task('seed', 'a/seed'), paths: ['a/package.json', 'a/seed'] },
+    task('left', 'a/left', ['seed']), task('right', 'a/right', ['seed']), task('join', 'a/join', ['right', 'left']),
   ] }]);
   f.intercept.verify = async ({ scope, cwd }) => {
     const combined = existsSync(join(cwd, 'a/left')) && existsSync(join(cwd, 'a/right'));
-    const passed = !combined || readFileSync(join(cwd, 'a/left'), 'utf8') === 'fixed';
-    return [{ name: scope, passed, diagnostics: 'combined preimage fails task gate', durationMs: 1 }];
+    const passed = scope !== 'task' || !combined || readFileSync(join(cwd, 'a/package.json'), 'utf8') === 'fixed';
+    return [{ name: scope === 'task' ? 'manifest-policy' : scope, passed, diagnostics: 'combined preimage fails manifest-policy', durationMs: 1 }];
   };
   const scopes: string[][] = [];
   f.intercept.writer = async (a, cwd) => {
     if (a.role !== 'resolver') return undefined;
     scopes.push([...a.scope]);
-    await writeFile(join(cwd, 'a/left'), 'fixed');
-    return result.parse({ status: 'pass', summary: 'fixed the preimage', outputFiles: ['a/left'] });
+    await writeFile(join(cwd, 'a/package.json'), 'fixed');
+    return result.parse({ status: 'pass', summary: 'fixed the preimage', outputFiles: ['a/package.json'] });
   };
   const head = await f.execute('run', 'unit:a');
-  expect(scopes).toEqual([['a/seed', 'a/left', 'a/right']]);
-  expect(f.show(head.commit, 'a/left')).toBe('fixed');
+  expect(scopes).toEqual([['a/package.json', 'a/seed', 'a/left', 'a/right']]);
+  expect(f.show(head.commit, 'a/package.json')).toBe('fixed');
   expect(f.show(head.commit, 'a/join')).toBe('a/join');
   expect(f.calls.some(a => a.role === 'implementer' && a.scope.includes('a/join'))).toBe(true);
-  const confirmation = f.calls.find(a => a.job === 'confirmation');
-  expect(JSON.parse(confirmation!.instructions).units[0].tasks.map((t: { id: string }) => t.id))
-    .toEqual(['seed', 'left', 'right']);
+  expect(f.calls.filter(a => a.job === 'confirmation')).toHaveLength(0);
   expect((await f.execute('resume', 'unit:a')).name).toBe('publish:a');
 });
 
@@ -918,17 +931,17 @@ it('resets an exhausted Stage 3 task retry budget on resume without retry or rew
 
 it('repairs path-disjoint Stage 3 single-task findings in one resolver while unit integration fans out', async () => {
   const f = await fixture([{ ...unit('core'), tasks: [
-    { ...task('make-core', 'core/a'), paths: ['core/a', 'core/b'] },
+    { ...task('make-core', 'core/a'), paths: ['core/package.json', 'core/b'] },
   ] }]);
   let taskFailed = false;
   let unitFailed = false;
   f.intercept.verify = async ({ scope, cwd }) => {
-    if (scope === 'task' && !taskFailed && readFileSync(join(cwd, 'core/a'), 'utf8') === 'initial') {
+    if (scope === 'task' && !taskFailed && readFileSync(join(cwd, 'core/package.json'), 'utf8') === 'initial') {
       taskFailed = true;
       return [{
-        name: 'task-check', passed: false, durationMs: 1, diagnostics: 'two task defects',
+        name: 'manifest-policy', passed: false, durationMs: 1, diagnostics: 'two task defects',
         findings: [
-          { id: 'task-a', message: 'fix a', paths: ['core/a'], obligations: [] },
+          { id: 'task-a', message: 'fix a', paths: ['core/package.json'], obligations: [] },
           { id: 'task-b', message: 'fix b', paths: ['core/b'], obligations: [] },
         ],
       }];
@@ -938,12 +951,12 @@ it('repairs path-disjoint Stage 3 single-task findings in one resolver while uni
       return [{
         name: 'unit-check', passed: false, durationMs: 1, diagnostics: 'two unit defects',
         findings: [
-          { id: 'unit-a', message: 'fix unit a', paths: ['core/a'], obligations: [] },
+          { id: 'unit-a', message: 'fix unit a', paths: ['core/package.json'], obligations: [] },
           { id: 'unit-b', message: 'fix unit b', paths: ['core/b'], obligations: [] },
         ],
       }];
     }
-    return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+    return [{ name: scope === 'task' ? 'manifest-policy' : 'unit-check', passed: true, diagnostics: '', durationMs: 1 }];
   };
   const taskResolvers: Assignment[] = [];
   const unitResolvers: Assignment[] = [];
@@ -965,15 +978,60 @@ it('repairs path-disjoint Stage 3 single-task findings in one resolver while uni
   };
   await f.execute('run', 'unit:core');
   expect(taskResolvers).toHaveLength(1);
-  expect(taskResolvers[0].scope).toEqual(['core/a', 'core/b']);
+  expect(taskResolvers[0].scope).toEqual(['core/package.json', 'core/b']);
   expect(taskResolvers[0].findings.map(finding => finding.rawId)).toEqual(['task-a', 'task-b']);
   expect(unitResolvers.map(resolver => resolver.scope).sort((a, b) => a[0].localeCompare(b[0])))
-    .toEqual([['core/a'], ['core/b']]);
+    .toEqual([['core/b'], ['core/package.json']]);
 });
 
-it('skips task audit under every-task when verification is manifest-only and audits at integrate', async () => {
+it('skips task manifest-policy verification when no manifest or lockfile changed and passes gate outcomes to auditor', async () => {
   const f = await fixture([unit('lib')]);
-  f.spec.verification.auditMode = 'every-task';
+  const verifyScopes: string[] = [];
+  f.intercept.verify = async ({ scope }) => {
+    verifyScopes.push(scope);
+    return [{ name: scope === 'task' ? 'manifest-policy' : scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  await f.execute('run', 'unit:lib');
+  expect(verifyScopes).not.toContain('task');
+  expect(verifyScopes).toContain('unit');
+  const auditor = f.calls.find(call => call.role === 'auditor' && call.job === 'audit')!;
+  expect(JSON.parse(auditor.evidence!)).toMatchObject({
+    gates: [{ gate: 'unit', passed: true }],
+  });
+});
+
+it('closes task manifest-policy findings with passing gate evidence without calling auditor or witnessing obligations', async () => {
+  const f = await fixture([{ ...unit('lib'), tasks: [
+    { ...task('make-lib', 'lib/module'), paths: ['lib/package.json', 'lib/module'] },
+  ] }]);
+  let failed = false;
+  f.intercept.verify = async ({ scope, cwd }) => {
+    if (scope === 'task' && !failed && existsSync(join(cwd, 'lib/package.json'))) {
+      failed = true;
+      return [{ name: 'manifest-policy', passed: false, diagnostics: 'Disallowed dependency: bad', durationMs: 1, exitCode: 1 }];
+    }
+    return [{ name: scope === 'task' ? 'manifest-policy' : scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role === 'resolver') {
+      await writeFile(join(cwd, 'lib/package.json'), '{"name":"lib"}');
+      return result.parse({ status: 'pass', summary: 'removed bad dep', outputFiles: ['lib/package.json'] });
+    }
+    return undefined;
+  };
+  await f.execute('run', 'unit:lib');
+  const taskAudits = f.calls.filter(call => call.role === 'auditor' && call.scope.includes('lib/package.json') && call.job === 'confirmation');
+  expect(taskAudits).toHaveLength(0);
+  using db = f.read();
+  const taskAttempt = accepted(db, 'task:make-lib')!.attempt;
+  expect(db.prepare("SELECT count(*) n FROM assignments WHERE attempt=? AND role='auditor'").get(taskAttempt)?.n).toBe(0);
+  expect(db.prepare('SELECT count(*) n FROM pending_confirmations').get()?.n).toBe(0);
+  expect(db.prepare(`SELECT v.kind FROM confirmations c JOIN verifications v ON v.id=c.verification
+    JOIN attempts a ON a.id=v.attempt JOIN work w ON w.id=a.work WHERE w.name='task:make-lib'`).all()).toEqual([{ kind: 'task' }]);
+});
+
+it('skips task audit when verification is manifest-only and audits at integrate', async () => {
+  const f = await fixture([unit('lib')]);
   const auditedScopes: string[] = [];
   f.intercept.verify = async ({ scope }) => [
     { name: scope === 'task' ? 'manifest-policy' : scope, passed: true, diagnostics: '', durationMs: 1 },

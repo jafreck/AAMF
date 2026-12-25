@@ -70,14 +70,6 @@ function brief({ plan, id, unit, dag, companions }: Recipe) {
   };
 }
 
-function deferReview(s: Services, unit: Unit, task: Task, split: ReadonlySet<string>) {
-  const { auditMode, sampleRate } = s.spec.verification;
-  if (auditMode === 'every-task' || task.dependsOn.length || task.obligations.length || unit.publicBoundary ||
-      unit.externalContract || task.sources.some(file => split.has(file)) || unit.evolves?.length) return false;
-  const sample = Number.parseInt(hash(['task-audit', s.source.fingerprint, unit.id, task]).slice(0, 8), 16) / 2 ** 32;
-  return sample >= sampleRate;
-}
-
 function completedTask(s: Services, key: string) {
   const decision = accepted(s.writer.db, taskName(key));
   if (!decision || required(s.writer.db, leaf(key)).id !== decision.id) throw new Error(`Missing leaf result: ${key}`);
@@ -96,7 +88,7 @@ async function leafBase(s: Services, recipe: Recipe, task: Task, dag: DagPlan, a
   const inputsBrief = brief(recipe);
   const ancestors = inputs.map(key => recipe.unit.tasks.find(candidate => candidate.id === key)!);
   return decide(s, {
-    ...inputsBrief, name, stream, base: prior ?? anchor, job: 'task', policy: 'defer-audit',
+    ...inputsBrief, name, stream, base: prior ?? anchor, job: 'task', policy: 'task',
     dependencies: [...inputsBrief.dependencies, ...inputs.map(leaf), ...(anchor.stream === inputsBrief.stream ? [inputsBrief.stream] : [])],
     wiring: recipe.unit.wiring,
     deltas: prior ? [{ from: inputAnchor(s.writer, recipe.unit, prior), to: anchor }]
@@ -112,12 +104,6 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
   const unitWork = brief(recipe);
   const dag = planDag({ nodes: unit.tasks.map(t => ({ ...t, weight: weight(t) })) });
   const byId = new Map(unit.tasks.map(t => [t.id, t]));
-  const seen = new Set<string>();
-  const split = new Set<string>();
-  for (const task of unit.tasks) for (const file of task.sources) {
-    if (seen.has(file)) split.add(file);
-    seen.add(file);
-  }
   const remaining = dag.topologicalOrder.filter(key => !accepted(db, taskName(key)));
   const pending = new Set(remaining);
   const nodes = remaining.map(key => {
@@ -131,7 +117,7 @@ async function tasks(s: Services, recipe: Recipe, anchor: Decision, signal: Abor
         const replay = retained(s.writer, unit.id, key);
         return decide(s, {
           ...unitWork, name: taskName(key), priority, base, role: replay ? undefined : 'implementer',
-          job: 'task', policy: !replay && deferReview(s, unit, task, split) ? 'defer-audit' : 'task',
+          job: 'task', policy: 'task',
           stream: leaf(key), scope: task.paths, deltas: replay ? [replay] : [],
           dependencies: [...unitWork.dependencies, ...task.dependsOn.map(leaf),
             ...(anchor.stream === unitWork.stream ? [unitWork.stream] : [])],
@@ -258,7 +244,7 @@ async function replanUnit(
     label: 'replan',
     work: {
       stage: 3, name: replanName, stream: `private:replan:${triggerUnit.id}`,
-      base, plan: planId, policy: 'defer-audit', scope: [], dependencies: [],
+      base, plan: planId, policy: 'task', scope: [], dependencies: [],
     },
     base,
     budget: { maxAttempts: 1 + maxUnitRetries },

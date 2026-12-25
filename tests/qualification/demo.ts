@@ -321,7 +321,7 @@ export async function demo(root: string, options: { scale?: number } = {}) {
     projectName: 'textkit', guidance: 'Port the textkit toolkit to strict TypeScript. Keep exit codes and wire formats identical.',
     source: { language: 'javascript', path: join(dir, 'source') },
     target: { language: 'typescript', outputPath: join(dir, 'target') },
-    verification: { auditMode: 'every-task', stage4ParallelWidth: 3 },
+    verification: { stage4ParallelWidth: 3 },
     pipeline: { stateDir: join(dir, 'state') },
     agents: {
       concurrency: 6,

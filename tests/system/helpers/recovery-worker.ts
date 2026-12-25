@@ -12,7 +12,6 @@ const [, , root, action, until, fault] = process.argv;
 const spec = schema.parse({
   projectName: 'test', source: { language: 'typescript', path: join(root, 'source') },
   target: { language: 'typescript', outputPath: join(root, 'target') },
-  verification: { auditMode: 'every-task' },
   pipeline: { stateDir: join(root, 'run'), coalesceSmallTasks: false },
   agents: { concurrency: 3 },
 });

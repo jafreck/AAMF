@@ -8,6 +8,23 @@ import * as sql from './sql.generated.ts';
 const storedEvidence = z.looseObject({
   origin: issue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
 });
+const deterministicGateEvidence = z.looseObject({
+  gate: z.string().min(1),
+  tests: z.never().optional(),
+});
+
+export function deterministicGateNames(evidence: string | undefined): string[] | undefined {
+  if (!evidence) return undefined;
+  const parsed = deterministicGateEvidence.safeParse(JSON.parse(evidence));
+  return parsed.success ? parsed.data.gate.split('+').filter(Boolean) : undefined;
+}
+
+export function allConfirmedByGates(rows: readonly { evidence?: string }[], passingGates: ReadonlySet<string>): boolean {
+  return rows.length > 0 && rows.every(row => {
+    const names = deterministicGateNames(row.evidence);
+    return names !== undefined && names.length > 0 && names.every(name => passingGates.has(name));
+  });
+}
 
 export function unresolved(db: Statements, work: string) {
   const rows = db.prepare(`SELECT f.*,r.alias FROM findings f JOIN repairs r ON r.finding=f.id

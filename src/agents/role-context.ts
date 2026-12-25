@@ -193,10 +193,11 @@ Failed never certifies anything; report actionable defects as major or critical.
 Cite existing one-based lines or inclusive ranges only.`,
   }, target, review, {
     audit: defineJob('auditor', 'audit', 'read', [3, 4, 5], target, review, {
-      instruction: 'Pass only with all obligations witnessed and no findings.',
+      evidence: 'gates',
+      instruction: 'Pass only with all obligations witnessed and no findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically against contract, policy and obligations.',
     }),
     confirmation: defineJob('auditor', 'confirmation', 'read', [3, 4, 5], target, confirmation, {
-      evidence: 'causal', instruction: `Pass only with all obligations witnessed and no new findings.
+      evidence: 'causal', instruction: `Pass only with all obligations witnessed and no new findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically.
 Confirm each assigned finding by exact id and cite at least one of that finding's exact paths.`,
     }),
     discovery: defineJob('auditor', 'discovery', 'read', [5], target, review, {

@@ -23,7 +23,7 @@ export function initialize(root: string, agents: object) {
       assets: [{ path: 'fixture.bin', targetPath: 'data/fixture.bin', role: 'deliverable' }] },
     target: { outputPath: './target', language: 'javascript' },
     pipeline: { stateDir: './state' }, agents,
-    verification: { offlineVerify: true, auditMode: 'every-task' },
+    verification: { offlineVerify: true },
     oracle: {
       captureCommand: `node --input-type=module -e "import {writeFileSync} from 'node:fs'; import {join} from 'node:path'; import {twice} from './twice.ts'; writeFileSync(join(process.env.AAMF_ORACLE_DIR,'answer'), String(twice(-11))+'\\n')"`,
       verifyCommand: `node --input-type=module -e "import {twice} from './src/index.js'; import {readFileSync} from 'node:fs'; import {join} from 'node:path'; if(String(twice(-11))!==readFileSync(join(process.env.AAMF_ORACLE_DIR,'answer'),'utf8').trim()) process.exit(1)"`,
