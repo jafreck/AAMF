@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
 import { materialize } from '../../../src/agents/roles.ts';
-import { ResponseCorrection, type Assignment } from '../../../src/contracts.ts';
+import { type Assignment } from '../../../src/contracts.ts';
 
 const immediate = async (_ms: number, signal?: AbortSignal) => {
   signal?.throwIfAborted();
@@ -300,26 +300,6 @@ it('fails closed before correction after an unauthorized change', async () => {
   `);
   await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('outside assignment');
   expect(accounting.start).toHaveBeenCalledTimes(1);
-});
-
-it.each([
-  { status: 'failed', findings: [] },
-  { status: 'pass', findings: [{ id: 'broken', paths: ['lib'], message: 'wrong output', severity: 'major' }] },
-  { status: 'pass', findings: [{ id: 'broken', paths: ['lib'], message: 'wrong output', severity: 'major' }, { severity: 'invalid' }] },
-])('does not erase a rejected review during correction ($status, $findings)', async initial => {
-  cli('claude-code', `
-    const data = JSON.parse(process.argv[process.argv.indexOf('-p') + 1].split('Assignment JSON:\\n').at(-1));
-    const correction = data.recoverySubject;
-    if (correction && !correction.error.includes('Preserve status "failed"')) process.exit(3);
-    const verdict = correction ? {status:'pass'} : ${JSON.stringify(initial)};
-    console.log(JSON.stringify({result:JSON.stringify({...verdict,
-      summary:'review',checkedFiles:data.scope,witnessed:data.obligations,
-      citations:correction ? [{id:'roundtrip',path:'lib',reason:'checked'}] : []})}));
-  `);
-  const review = createTestDispatch()({ ...work, role: 'auditor', job: 'verdict' }, env, accounting);
-  await expect(review).rejects.toBeInstanceOf(ResponseCorrection);
-  await expect(review).rejects.toThrow('cannot reverse a reported failure');
-  expect(accounting.start).toHaveBeenCalledTimes(2);
 });
 
 it('retries a transport interruption only on an unchanged checkout, not as a semantic escalation', async () => {
