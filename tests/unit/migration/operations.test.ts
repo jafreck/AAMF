@@ -231,6 +231,35 @@ it('handles path-disjoint findings in one resolver invocation when parallelRepai
   expect(resolvers[0].evidence).toContain('candidate-b');
   expect(JSON.parse(resolvers[0].evidence!).observations).toHaveLength(1);
   expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
+  expect(db.prepare('SELECT * FROM repair_manifest').all()).toHaveLength(1);
+  expect(db.prepare('SELECT * FROM package_findings').all()).toHaveLength(3);
+});
+
+it('recovers a single combined resolver edit on resume when parallelRepairs is false', async () => {
+  const { s, change, db, signal } = await fixture();
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
+    scope: ['a', 'b'], findings: [gap('first', 'a'), gap('second', 'b')], convergence: false, parallelRepairs: false };
+  const interrupted: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'auditor') throw new Error('lost session');
+    if (a.role === 'resolver') {
+      for (const file of a.scope) await writeFile(join(env.cwd, file), `fixed-${file}`);
+      return result.parse({ status: 'pass', summary: 'fixed all', outputFiles: a.scope });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await expect(decide({ ...s, dispatch: checked(interrupted) }, task, 1, signal)).rejects.toThrow(/lost session/);
+  const writer = claim(db, s.spec);
+  await decide({ ...s, writer, verify: async () => { throw new Error('Repeated verified repair'); } }, task, 1, signal);
+  expect(db.prepare("SELECT count(*) n FROM assignments WHERE role='resolver'").get()?.n).toBe(1);
+  expect(db.prepare('SELECT * FROM repair_packages').all()).toHaveLength(1);
+  expect(db.prepare('SELECT * FROM confirmations').all()).toHaveLength(2);
+});
+
+it('rejects out-of-scope findings when parallelRepairs is false', async () => {
+  const { s, change, signal } = await fixture();
+  const task = { ...change, stage: 3, policy: 'task' as const, job: 'task' as const, role: 'implementer' as const,
+    scope: ['a'], findings: [gap('invalid', 'outside')], convergence: false, parallelRepairs: false };
+  await expect(decide(s, task, 1, signal)).rejects.toThrow(/Unauthorized repair scope/);
 });
 
 it('carries the previous repair summary into the next resolver retry', async () => {
