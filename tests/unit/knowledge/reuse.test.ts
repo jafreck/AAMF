@@ -8,7 +8,8 @@ import { releaseSource, reuseSource, sourceManifest, sourceRetrieval, validatePl
 import { indexerConfiguration } from '../../../src/knowledge/indexers.ts';
 import { projectInputs } from '../../../src/knowledge/project.ts';
 import { sourcePacks } from '../../../src/languages/index.ts';
-import { applicableProfiles, canonical, schema, type Spec } from '../../../src/spec.ts';
+import { preservesPosixMode } from '../../../src/platform.ts';
+import { applicableProfiles, canonical, schema } from '../../../src/spec.ts';
 import { plan } from '../../shared/knowledge.ts';
 
 const created: string[] = [];
@@ -88,7 +89,12 @@ async function createBoundFixture(options: { withAsset?: boolean; executableAsse
 
   const packs = sourcePacks(spec);
   const indexer = indexerConfiguration(spec);
-  const excludeGlobs = [...spec.source.exclude, 'state/**', 'output/**', ...spec.source.assets.map(a => a.path)];
+  const excludeGlobs = [
+    ...spec.source.exclude,
+    'state/**',
+    'output/**',
+    ...spec.source.assets.map(a => a.path.replace(/[\\*?[\]{}()!+@]/g, '\\$&')),
+  ];
   const projectExclude = [...spec.source.exclude, 'state/**', 'output/**'];
   const walker = {
     rootDir: dir,
@@ -151,7 +157,7 @@ async function createBoundFixture(options: { withAsset?: boolean; executableAsse
     'lib/a.ts': digestA,
   };
   const lines = { 'b.ts': countLines(fileB), 'lib/a.ts': countLines(fileA) };
-  const executable = options.executableAsset ? ['data.bin'] : [];
+  const executable = options.executableAsset && preservesPosixMode() ? ['data.bin'] : [];
   const manifest = canonical({
     selected,
     inputs,
@@ -170,7 +176,7 @@ async function createBoundFixture(options: { withAsset?: boolean; executableAsse
     dir,
     stateDir,
     dbPath,
-    spec: spec as Spec,
+    spec,
     binding: { fingerprint: sha256(manifest), manifest },
     fileA,
     fileB,
@@ -179,7 +185,7 @@ async function createBoundFixture(options: { withAsset?: boolean; executableAsse
 }
 
 it('reuses verified lore.db, materializes a read-only snapshot, and preserves lore.db on release', async () => {
-  const { spec, stateDir, dbPath, binding, fileA, assetBytes } = await createBoundFixture({ withAsset: true });
+  const { spec, stateDir, dbPath, binding, fileA, assetBytes } = await createBoundFixture({ withAsset: true, executableAsset: true });
   const signal = new AbortController().signal;
   const source = await reuseSource(spec, binding, signal);
   expect(source).not.toBeNull();
@@ -194,8 +200,11 @@ it('reuses verified lore.db, materializes a read-only snapshot, and preserves lo
     expect(JSON.parse(source!.overview).seams).toEqual([
       expect.objectContaining({ from: 'lib/a.ts', to: 'b.ts', kind: 'call', name: 'bar', lines: [2] }),
     ]);
-    expect((await stat(source!.root)).mode & 0o222).toBe(0);
-    expect((await stat(join(source!.root, 'lib/a.ts'))).mode & 0o222).toBe(0);
+    if (preservesPosixMode()) {
+      expect((await stat(source!.root)).mode & 0o222).toBe(0);
+      expect((await stat(join(source!.root, 'lib/a.ts'))).mode & 0o222).toBe(0);
+      expect((await stat(join(source!.root, 'data.bin'))).mode & 0o777).toBe(0o500);
+    }
     expect(await readFile(join(source!.root, 'data.bin'))).toEqual(assetBytes);
     const [context] = JSON.parse(await source!.context(['lib/a.ts']));
     expect(context).toEqual({
@@ -214,6 +223,26 @@ it('reuses verified lore.db, materializes a read-only snapshot, and preserves lo
   expect(await readdir(stateDir)).toEqual(['lore.db']);
 });
 
+it('recomputes overview for changed maxLinesPerTask and ignores asset notes', async () => {
+  const fixture = await createBoundFixture({ withAsset: true });
+  const updated = {
+    ...fixture.spec,
+    source: {
+      ...fixture.spec.source,
+      assets: fixture.spec.source.assets.map(asset => ({ ...asset, notes: 'updated note' })),
+    },
+    pipeline: { ...fixture.spec.pipeline, maxLinesPerTask: 100 },
+  };
+  const source = await reuseSource(updated, fixture.binding, new AbortController().signal);
+  expect(source).not.toBeNull();
+  try {
+    expect(source!.fingerprint).toBe(fixture.binding.fingerprint);
+    expect(JSON.parse(source!.overview).assets).toEqual([expect.objectContaining({ notes: 'updated note' })]);
+  } finally {
+    await releaseSource(source!);
+  }
+});
+
 it('returns null to fall back when lore.db is missing, corrupt, or fails structure checks', async () => {
   const signal = new AbortController().signal;
 
@@ -225,16 +254,39 @@ it('returns null to fall back when lore.db is missing, corrupt, or fails structu
   await writeFile(corrupt.dbPath, 'not a sqlite database');
   expect(await reuseSource(corrupt.spec, corrupt.binding, signal)).toBeNull();
 
-  const tampered = await createBoundFixture();
-  const db = openDb(tampered.dbPath);
+  const tamperedHash = await createBoundFixture();
+  const hashDb = openDb(tamperedHash.dbPath);
   try {
-    db.prepare("UPDATE files SET last_hash='wrong' WHERE path LIKE '%b.ts'").run();
-    db.pragma('wal_checkpoint(TRUNCATE)');
-    db.pragma('journal_mode = DELETE');
+    hashDb.prepare("UPDATE files SET last_hash='wrong' WHERE path LIKE '%b.ts'").run();
+    hashDb.pragma('wal_checkpoint(TRUNCATE)');
+    hashDb.pragma('journal_mode = DELETE');
   } finally {
-    db.close();
+    hashDb.close();
   }
-  expect(await reuseSource(tampered.spec, tampered.binding, signal)).toBeNull();
+  expect(await reuseSource(tamperedHash.spec, tamperedHash.binding, signal)).toBeNull();
+
+  const tamperedStructure = await createBoundFixture();
+  const structDb = openDb(tamperedStructure.dbPath);
+  try {
+    structDb.prepare("UPDATE symbols SET name='renamed' WHERE name='bar'").run();
+    structDb.pragma('wal_checkpoint(TRUNCATE)');
+    structDb.pragma('journal_mode = DELETE');
+  } finally {
+    structDb.close();
+  }
+  expect(await reuseSource(tamperedStructure.spec, tamperedStructure.binding, signal)).toBeNull();
+
+  const extraFile = await createBoundFixture();
+  const extraDb = openDb(extraFile.dbPath);
+  try {
+    extraDb.prepare(`INSERT INTO files(path, branch, layer, generation, language, size_bytes, last_hash, source, indexed_at)
+      VALUES(?, 'main', 'baseline', 1, 'typescript', 1, 'extra', 'scip', 1)`).run(join(extraFile.stateDir, 'source-original', 'project', 'extra.ts'));
+    extraDb.pragma('wal_checkpoint(TRUNCATE)');
+    extraDb.pragma('journal_mode = DELETE');
+  } finally {
+    extraDb.close();
+  }
+  expect(await reuseSource(extraFile.spec, extraFile.binding, signal)).toBeNull();
 
   const missingRoot = await createBoundFixture();
   const rootDb = openDb(missingRoot.dbPath);
@@ -249,20 +301,29 @@ it('returns null to fall back when lore.db is missing, corrupt, or fails structu
   expect(await readdir(missingRoot.stateDir)).toEqual(['lore.db']);
 });
 
-it('returns null when the stored manifest cannot be parsed against the schema', async () => {
+it('returns null when the stored manifest cannot be parsed or carries unknown keys', async () => {
   const fixture = await createBoundFixture();
+  const signal = new AbortController().signal;
   const badJson = '{not-json';
-  expect(await reuseSource(fixture.spec, { fingerprint: sha256(badJson), manifest: badJson }, new AbortController().signal))
-    .toBeNull();
+  expect(await reuseSource(fixture.spec, { fingerprint: sha256(badJson), manifest: badJson }, signal)).toBeNull();
   const wrongShape = JSON.stringify({ unexpected: true });
-  expect(await reuseSource(fixture.spec, { fingerprint: sha256(wrongShape), manifest: wrongShape }, new AbortController().signal))
-    .toBeNull();
+  expect(await reuseSource(fixture.spec, { fingerprint: sha256(wrongShape), manifest: wrongShape }, signal)).toBeNull();
+  const extraKey = canonical({ ...JSON.parse(fixture.binding.manifest), extraField: 1 });
+  expect(await reuseSource(fixture.spec, { fingerprint: sha256(extraKey), manifest: extraKey }, signal)).toBeNull();
 });
 
-it('fails immediately without leaving snapshots when bound source, assets, mode, project inputs, or manifest drift', async () => {
+it('fails immediately without leaving snapshots when bound source, assets, mode, project inputs, index config, or manifest drift', async () => {
   const signal = new AbortController().signal;
 
+  const aborted = await createBoundFixture();
+  const stop = new AbortController();
+  stop.abort();
+  await expect(reuseSource(aborted.spec, aborted.binding, stop.signal)).rejects.toThrow();
+
   const badDigest = await createBoundFixture();
+  await expect(reuseSource(badDigest.spec, { ...badDigest.binding, fingerprint: '0'.repeat(64) }, signal))
+    .rejects.toThrow(/Invalid source manifest/);
+  await rm(badDigest.dbPath);
   await expect(reuseSource(badDigest.spec, { ...badDigest.binding, fingerprint: '0'.repeat(64) }, signal))
     .rejects.toThrow(/Invalid source manifest/);
 
@@ -276,10 +337,12 @@ it('fails immediately without leaving snapshots when bound source, assets, mode,
   await expect(reuseSource(changedAsset.spec, changedAsset.binding, signal)).rejects.toThrow(/Source identity changed/);
   expect(await readdir(changedAsset.stateDir)).toEqual(['lore.db']);
 
-  const changedMode = await createBoundFixture({ withAsset: true, executableAsset: true });
-  await chmod(join(changedMode.dir, 'data.bin'), 0o644);
-  await expect(reuseSource(changedMode.spec, changedMode.binding, signal)).rejects.toThrow(/Source identity changed/);
-  expect(await readdir(changedMode.stateDir)).toEqual(['lore.db']);
+  if (preservesPosixMode()) {
+    const changedMode = await createBoundFixture({ withAsset: true, executableAsset: true });
+    await chmod(join(changedMode.dir, 'data.bin'), 0o644);
+    await expect(reuseSource(changedMode.spec, changedMode.binding, signal)).rejects.toThrow(/Source identity changed/);
+    expect(await readdir(changedMode.stateDir)).toEqual(['lore.db']);
+  }
 
   const changedProject = await createBoundFixture();
   await writeFile(join(changedProject.dir, 'tsconfig.json'), '{"compilerOptions":{"strict":false}}\n');
@@ -290,4 +353,10 @@ it('fails immediately without leaving snapshots when bound source, assets, mode,
   const updatedSpec = { ...changedEntry.spec, source: { ...changedEntry.spec.source, entryPoints: ['lib/a.ts'] } };
   await expect(reuseSource(updatedSpec, changedEntry.binding, signal)).rejects.toThrow(/Source identity changed/);
   expect(await readdir(changedEntry.stateDir)).toEqual(['lore.db']);
+
+  const changedIndex = await createBoundFixture();
+  const alteredManifest = canonical({ ...JSON.parse(changedIndex.binding.manifest), index: { changed: true } });
+  await expect(reuseSource(changedIndex.spec, { fingerprint: sha256(alteredManifest), manifest: alteredManifest }, signal))
+    .rejects.toThrow(/Source identity changed/);
+  expect(await readdir(changedIndex.stateDir)).toEqual(['lore.db']);
 });

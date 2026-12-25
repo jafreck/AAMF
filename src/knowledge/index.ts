@@ -5,8 +5,8 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildCodebaseSummary, createLore, getFileByPath, getLoreMeta, listResolvedEdges, listSymbols, listTypeRefs,
-  openDb, openReadOnly, readRecordedIndexRoot, resolveScipExecutablePath, setLoreMeta, walkFiles,
-  type FileRow, type WalkerConfig,
+  LoreSchemaCompatibilityError, openDb, openReadOnly, readRecordedIndexRoot, resolveScipExecutablePath, setLoreMeta,
+  walkFiles, type FileRow, type WalkerConfig,
 } from '@jafreck/lore';
 import { z } from 'zod';
 import { path, sourceOverview as sourceOverviewSchema, type Plan, type PlanPatch, type Source, type SourceOverview,
@@ -339,9 +339,9 @@ export async function cleanupOrphans(stateDir: string) {
   }
 }
 
-const manifestSchema = z.object({
-  selected: z.object({
-    walker: z.object({
+const manifestSchema = z.strictObject({
+  selected: z.strictObject({
+    walker: z.strictObject({
       rootDir: z.string(),
       branch: z.string().optional(),
       includeGlobs: z.array(z.string()),
@@ -360,13 +360,13 @@ const manifestSchema = z.object({
   lines: z.record(z.string(), z.int().nonnegative()),
   executable: z.array(z.string()),
   entryPoints: z.array(z.string()),
-  assets: z.array(z.object({
+  assets: z.array(z.strictObject({
     path: z.string(),
     kind: z.string().optional(),
     role: z.string().optional(),
     targetPath: z.string().optional(),
   })),
-  buildProfiles: z.array(z.object({
+  buildProfiles: z.array(z.strictObject({
     name: z.string(),
     platform: z.string().optional(),
     defines: z.array(z.string()).optional(),
@@ -417,15 +417,16 @@ function readIndexEvidence(
   files: string[],
   digests: Map<string, string>,
   maxLinesPerModule: number,
+  createError: (message: string) => Error = message => new Error(message),
 ) {
   const declarations: Evidence['declarations'] = new Map();
   const edges: Evidence['edges'] = [];
   const structure = createHash('sha256');
   for (const file of files) {
     const row = getFileByPath(db, join(rootDir, file));
-    if (!row || row.last_hash !== digests.get(file)) throw new Error(`Lore snapshot mismatch: ${file}`);
+    if (!row || row.last_hash !== digests.get(file)) throw createError(`Lore snapshot mismatch: ${file}`);
     const { symbols, calls, types } = references(db, rootDir, row);
-    if (!symbols.length) throw new Error(`Missing SCIP declarations: ${file}`);
+    if (!symbols.length) throw createError(`Missing SCIP declarations: ${file}`);
     declarations.set(file, symbols.filter(s => !s.parent_symbol_id).map(s => ({
       id: symbolId(file, { kind: s.kind, name: s.name, signature: s.signature, startLine: s.start_line }),
       name: s.name, kind: s.kind, signature: s.signature, startLine: s.start_line, endLine: s.end_line,
@@ -436,7 +437,7 @@ function readIndexEvidence(
     }
   }
   const summary = buildCodebaseSummary(db, { maxLinesPerModule });
-  if (summary.totalFiles !== files.length) throw new Error('Lore source selection changed during indexing');
+  if (summary.totalFiles !== files.length) throw createError('Lore source selection changed during indexing');
   return {
     declarations,
     edges,
@@ -505,11 +506,24 @@ function createSourceSnapshot(params: {
   return Object.freeze(snapshot);
 }
 
+class BoundLoreMismatch extends Error {}
+
+const sqliteFallbackCodes = new Set([
+  'SQLITE_CORRUPT',
+  'SQLITE_CORRUPT_VTAB',
+  'SQLITE_NOTADB',
+  'SQLITE_ERROR',
+  'SQLITE_FORMAT',
+  'SQLITE_RANGE',
+  'SQLITE_SCHEMA',
+  'SQLITE_MISMATCH',
+]);
+
 function isRecoverableLoreError(error: unknown) {
-  return error instanceof Error
-    && !(error instanceof TypeError)
-    && !(error instanceof RangeError)
-    && !(error instanceof ReferenceError);
+  if (error instanceof BoundLoreMismatch || error instanceof LoreSchemaCompatibilityError) return true;
+  if (!(error instanceof Error)) return false;
+  const code = 'code' in error ? error.code : undefined;
+  return typeof code === 'string' && sqliteFallbackCodes.has(code);
 }
 
 function tryLoadBoundEvidence(
@@ -525,7 +539,9 @@ function tryLoadBoundEvidence(
       if (db.pragma('quick_check(1)', { simple: true }) !== 'ok') return null;
       const recordedRoot = readRecordedIndexRoot(db);
       if (!recordedRoot) return null;
-      const evidence = readIndexEvidence(db, recordedRoot, files, digests, maxLinesPerModule);
+      const evidence = readIndexEvidence(
+        db, recordedRoot, files, digests, maxLinesPerModule, message => new BoundLoreMismatch(message),
+      );
       if (evidence.structure !== expectedStructure) return null;
       return evidence;
     } finally {
@@ -543,10 +559,10 @@ export async function reuseSource(
   signal: AbortSignal,
 ): Promise<Source | null> {
   signal.throwIfAborted();
+  if (digest(binding.manifest) !== binding.fingerprint) throw new Error('Invalid source manifest');
   const state = resolve(spec.pipeline.stateDir);
   const dbPath = join(state, 'lore.db');
   if (!existsSync(dbPath)) return null;
-  if (digest(binding.manifest) !== binding.fingerprint) throw new Error('Invalid source manifest');
   let raw: unknown;
   try {
     raw = JSON.parse(binding.manifest);
@@ -584,7 +600,6 @@ export async function reuseSource(
       await lore.close();
     }
   });
-  if (config.scip?.indexDir) return null;
   if (canonical(config) !== canonical(saved.index)) {
     throw new Error('Source identity changed');
   }

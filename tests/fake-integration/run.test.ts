@@ -118,4 +118,42 @@ it('reuses a bound source manifest on resume and rewind, and falls back to index
   await migrate(spec, 'resume', 'init', signal);
   expect(indexSpy).toHaveBeenCalledTimes(1);
   expect(manifestSpy).toHaveBeenCalledWith(source);
+
+  const customIndex = vi.fn(async () => source);
+  await migrate(spec, 'resume', 'init', signal, { index: customIndex });
+  expect(reuseSpy).toHaveBeenCalledTimes(3);
+  expect(customIndex).toHaveBeenCalledTimes(1);
+
+  reuseSpy.mockRejectedValueOnce(new Error('Source identity changed'));
+  await expect(migrate(spec, 'resume', 'init', signal)).rejects.toThrow(/Source identity changed/);
+  {
+    using db = open(file, true);
+    expect(runIdentity(db)?.owner).toBeNull();
+    const outcomes = db.prepare('SELECT outcome FROM sessions ORDER BY started').all().map(row => row.outcome);
+    expect(outcomes.at(-1)).toBe('failed');
+  }
+});
+
+it('falls back to indexing when a bound run has no stored manifest', async () => {
+  const { spec, file, signal } = setup();
+  const source = {
+    fingerprint: 'source', root: spec.source.path, overview: 'main', files: ['main.ts'], context: async () => 'main',
+  };
+  {
+    using db = open(file);
+    const writer = claim(db, spec);
+    const job = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
+    const rev = await repository(spec).git.initial();
+    await repository(spec).git.pin(rev);
+    recordCandidate(writer, job, rev, rev);
+    accept(writer, job, { disposition: 'administrative', boundary: 'init', source: { fingerprint: 'source', baseline: null } });
+    finish(writer, 'paused');
+  }
+  const reuseSpy = vi.spyOn(knowledge, 'reuseSource');
+  const indexSpy = vi.spyOn(knowledge, 'indexSource').mockResolvedValue(source);
+  vi.spyOn(knowledge, 'releaseSource').mockResolvedValue();
+
+  await migrate(spec, 'resume', 'init', signal);
+  expect(reuseSpy).not.toHaveBeenCalled();
+  expect(indexSpy).toHaveBeenCalledTimes(1);
 });
