@@ -83,7 +83,8 @@ export async function launchStageAgent(s: InvocationServices, request: Invocatio
       || assignment.job === 'integrate')) {
       throw new ResponseCorrection('API evolution requires a failed unit implementation');
     }
-    if (output.replanRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed')) {
+    if (output.replanRequest && (role !== 'implementer' || job.stage !== 3 || output.status !== 'failed'
+      || assignment.job === 'scaffold')) {
       throw new ResponseCorrection('Replan requests require a failed Stage 3 unit implementation');
     }
   }

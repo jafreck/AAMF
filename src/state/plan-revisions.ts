@@ -80,6 +80,19 @@ export function latestPlanRevision(db: Statements, generation?: number, planId?:
   return row ? parseRow(row) : undefined;
 }
 
+export function carryForwardPlanRevision(db: Statements, fromGeneration: number, toGeneration: number, now = Date.now()) {
+  const latest = latestPlanRevision(db, fromGeneration);
+  if (!latest) return;
+  const existing = db.prepare(
+    'SELECT 1 FROM plan_revisions WHERE generation=? AND plan_id=? LIMIT 1',
+  ).get(toGeneration, latest.planId);
+  if (existing) return;
+  db.prepare(
+    `INSERT INTO plan_revisions(generation,plan_id,parent_revision,plan_json,reason,trigger_unit,created_at)
+     VALUES(?,?,NULL,?,?,NULL,?)`,
+  ).run(toGeneration, latest.planId, JSON.stringify(latest.plan), 'carried-forward', now);
+}
+
 export function listPlanRevisions(db: Statements, generation?: number, planId?: string): PlanRevisionRecord[] {
   const scope = activeScope(db, generation, planId);
   return db.prepare(

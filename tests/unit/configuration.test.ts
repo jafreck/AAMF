@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { changeMatrix, planProfile, schema } from '../../src/spec.ts';
 
@@ -16,6 +18,16 @@ const deepseekConfig = {
   target: { outputPath: 'target', language: 'javascript' },
   agents: { runtime: 'deepseek', deepseek },
 };
+const antigravity = {
+  outputFormat: 'stream-json', mode: 'auto', sandbox: false,
+  dangerouslySkipPermissions: true, disableSlashCommands: true, noServer: true,
+  printTimeout: '10m', extraArgs: ['--log-file', 'agy.log'],
+};
+const antigravityConfig = {
+  projectName: 'antigravity', source: { path: 'source', language: 'typescript' },
+  target: { outputPath: 'target', language: 'javascript' },
+  agents: { runtime: 'antigravity', antigravity },
+};
 const config = {
   version: 2, projectName: 'addition', guidance: ['Use pure functions'],
   requirements: [{ id: 'bounded-memory', description: 'Bounded memory use' }],
@@ -24,7 +36,7 @@ const config = {
     include: ['lib/**'], exclude: ['**/generated/**'], entryPoints: ['lib/index.ts'],
     buildProfiles: [{ name: 'base', defines: ['CHECKS'], platform: 'darwin', notes: 'Host build' }],
     indexers: { typescript: {
-      command: 'scip-ts', args: ['index', '--output', '{output}'], cwd: '.', env: { INDEX_MODE: 'strict' },
+      command: 'scip-ts', args: ['index', '--output', '{output}'], cwd: '.', timeoutMs: 600_000, env: { INDEX_MODE: 'strict' },
     } },
     assets: [{ path: 'terms.txt', targetPath: 'LICENSE', kind: 'text', role: 'deliverable', notes: 'Keep license' }],
   },
@@ -90,7 +102,9 @@ for (const option of Object.keys(changeMatrix)) {
     ? { ...config, agents: { runtime: 'replay', replayDir: 'captures' } }
     : option.startsWith('agents.deepseek.')
       ? deepseekConfig
-      : config;
+      : option.startsWith('agents.antigravity.')
+        ? antigravityConfig
+        : config;
   it(`accepts explicit ${option}`, () => {
     expect(locate(schema.parse(input), option).value).toEqual(locate(input, option).value);
   });
@@ -134,6 +148,48 @@ it('rejects DeepSeek routes with unsupported context or effort', () => {
     const result = schema.safeParse({ ...base, agents: { runtime: 'deepseek', tiers: { balanced: route } } });
     expect(result.success).toBe(false);
   }
+});
+
+it('accepts the Antigravity runtime and validates supported effort, context, and progress timeout', () => {
+  const base = {
+    projectName: 'antigravity', source: { path: 'source', language: 'typescript' },
+    target: { outputPath: 'target', language: 'javascript' },
+  };
+  const parsed = schema.parse({
+    ...base,
+    agents: {
+      runtime: 'antigravity',
+      progressTimeoutMs: 60_000,
+      tiers: { balanced: { model: 'gemini-helium-high', effort: 'high' } },
+    },
+  });
+  expect(parsed.agents.runtime).toBe('antigravity');
+  for (const effort of ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const) {
+    expect(schema.safeParse({
+      ...base, agents: { runtime: 'antigravity', tiers: { balanced: { model: 'gemini-helium-high', effort } } },
+    }).success).toBe(true);
+  }
+  for (const invalid of [
+    { runtime: 'antigravity', tiers: { balanced: { model: 'gemini-helium-high', context: 'long_context' as const } } },
+    { runtime: 'antigravity', tiers: { balanced: { model: 'gemini-helium-high', effort: 'minimal' as const } } },
+    { runtime: 'antigravity', progressTimeoutMs: 60_000, antigravity: { outputFormat: 'json' as const } },
+    { runtime: 'copilot', antigravity: { noServer: true } },
+  ]) {
+    expect(schema.safeParse({ ...base, agents: invalid }).success).toBe(false);
+  }
+});
+
+it('parses the Celeborn Worker migration config with Antigravity Gemini Helium High', () => {
+  const file = join(import.meta.dirname, '../../examples/celeborn-worker/migration.config.json');
+  const parsed = schema.parse(JSON.parse(readFileSync(file, 'utf8')));
+  expect(parsed.agents.runtime).toBe('antigravity');
+  expect(parsed.agents.tiers).toEqual({
+    fast: { model: 'gemini-helium-high', effort: 'high' },
+    balanced: { model: 'gemini-helium-high', effort: 'high' },
+    frontier: { model: 'gemini-helium-high', effort: 'high' },
+  });
+  expect(parsed.source.indexers.scala.timeoutMs).toBe(1_800_000);
+  expect(parsed.source.indexers.java.timeoutMs).toBe(1_800_000);
 });
 
 it('does not bind mutable requirements or guidance into the plan identity', () => {

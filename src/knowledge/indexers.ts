@@ -11,6 +11,7 @@ export interface IndexerConfiguration {
   effective: Record<string, Indexer>;
   overrides: Record<string, Indexer>;
   environment: Record<string, string>;
+  timeoutMs?: number;
 }
 
 export function indexerConfiguration(spec: Spec): IndexerConfiguration {
@@ -22,6 +23,7 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
   }
   const overrides: Record<string, Indexer> = {};
   const environment: Record<string, string> = {};
+  let timeoutMs: number | undefined;
   for (const [language, setting] of Object.entries(spec.source.indexers)) {
     const prior = effective[language];
     if (!prior) throw new Error(`Unknown SCIP indexer language: ${language}`);
@@ -30,6 +32,9 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
     const cwd = setting.cwd ?? prior.cwd ?? '.';
     effective[language] = { command, args, ...(cwd !== undefined ? { cwd } : {}) };
     overrides[language] = { command, args: [...args], ...(cwd !== undefined ? { cwd } : {}) };
+    if (setting.timeoutMs !== undefined) {
+      timeoutMs = timeoutMs === undefined ? setting.timeoutMs : Math.max(timeoutMs, setting.timeoutMs);
+    }
     for (const [name, value] of Object.entries(setting.env)) {
       if (environment[name] !== undefined && environment[name] !== value) {
         throw new Error(`Conflicting indexer environment for ${name}`);
@@ -37,5 +42,5 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
       environment[name] = value;
     }
   }
-  return { effective, overrides, environment };
+  return { effective, overrides, environment, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
 }

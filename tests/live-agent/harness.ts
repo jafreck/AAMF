@@ -57,7 +57,7 @@ export interface LiveSession {
 }
 
 const commands: Readonly<Record<LiveRuntime, string>> = {
-  copilot: 'copilot', 'claude-code': 'claude', deepseek: 'dsh',
+  copilot: 'copilot', 'claude-code': 'claude', deepseek: 'dsh', antigravity: 'agy',
 }
 
 function scopeMatches(root: string, selected: string): boolean {
@@ -180,7 +180,7 @@ export async function migrateWithLive(world: World, action: Action, until: Stop,
   return migrate(world.spec, action, until, new AbortController().signal, { checkedDispatch: session.dispatch })
 }
 
-const runtime = z.enum(['copilot', 'claude-code', 'deepseek'])
+const runtime = z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity'])
 
 function parseStop(value: string): Stop {
   switch (value) {
@@ -198,7 +198,7 @@ function parseStop(value: string): Stop {
 
 function usage(): string {
   return [
-    'Usage: npm run test:testbed:live -- --authorize --runtime <copilot|claude-code|deepseek>',
+    'Usage: npm run test:testbed:live -- --authorize --runtime <copilot|claude-code|deepseek|antigravity>',
     '  --model <model> --max-calls <n> [--cli <executable>] [--from <boundary>] [--until <boundary>]',
     '  [--all | --role <role> --job <job> [--stage <n>] [--scope <path>]] [--keep]',
     '  [--deepseek-auth <api-key|account>] [--dsh-home <path>]',

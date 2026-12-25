@@ -13,16 +13,19 @@ it('collects configured indexer arguments and environment', () => {
           command: 'scip-java-0.11.2',
           args: ['index', '--build-tool', 'sbt', '--output', '{output}'],
           cwd: 'worker',
+          timeoutMs: 1_800_000,
           env: { SBT_MAVEN_PROFILES: 'aws,aliyun', A: '1' },
         },
         java: {
           args: ['index', '--build-tool', 'sbt', '--output', '{output}'],
+          timeoutMs: 600_000,
         },
       },
     },
     target: { outputPath: 'target', language: 'rust' },
   });
   const configured = indexerConfiguration(spec);
+  expect(configured.timeoutMs).toBe(1_800_000);
   expect(configured.effective.scala).toEqual({
     command: 'scip-java-0.11.2',
     args: ['index', '--build-tool', 'sbt', '--output', '{output}'],

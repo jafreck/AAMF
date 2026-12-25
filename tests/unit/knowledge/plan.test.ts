@@ -358,6 +358,26 @@ it('merges localized plan patches without disturbing unrelated units', () => {
   expect(patched.units[0].contract).toBe('updated contract');
   expect(patched.obligations.map(o => o.id)).toContain('extra');
   expect(() => mergePlanPatch(base, { units: base.units, removeUnits: ['missing'] })).toThrow(/unknown unit/i);
+
+  const splitBase = proposal.parse({
+    ...base,
+    obligations: [...base.obligations, { id: 'contract-old', description: 'old contract' }],
+    fileMappings: { 'a.c': 'old/a.go', 'b.c': 'b/b.go' },
+    seamBreaks: [{ from: 'old', to: 'b', obligation: 'contract-old', seams: ['s1'] }],
+    units: [
+      { ...base.units[0], id: 'old', root: 'old', tasks: [{ ...base.units[0].tasks[0], id: 't-old', sources: ['a.c'], paths: ['old/a.go'], obligations: ['contract-old'] }] },
+      { ...base.units[0], id: 'b', root: 'b', tasks: [{ ...base.units[0].tasks[0], id: 't-b', sources: ['b.c'], paths: ['b/b.go'], obligations: ['compute'] }] },
+    ],
+  });
+  const splitPatched = mergePlanPatch(splitBase, {
+    removeUnits: ['old'],
+    units: [
+      { ...splitBase.units[0], id: 'new-1', root: 'new-1', tasks: [{ ...splitBase.units[0].tasks[0], id: 't-new-1', sources: ['a.c'], paths: ['new-1/a.go'], obligations: ['compute'] }] },
+    ],
+  });
+  expect(splitPatched.seamBreaks).toBeUndefined();
+  expect(splitPatched.obligations.map(o => o.id)).not.toContain('contract-old');
+  expect(splitPatched.fileMappings).toEqual({ 'b.c': 'b/b.go' });
 });
 
 it('validates symbolOwnership ranges, rejects mixed modes, dropped files, and unpartitioned multi-task splits', () => {

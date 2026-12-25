@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { result, type Gate } from '../contracts.ts';
 import { assertRepairs } from '../migration/repair-state.ts';
 import type { Attempt } from './work.ts';
+import { latestPlanRevision } from './plan-revisions.ts';
 import { hash } from './schema.ts';
 import { write, type Writer } from './transaction.ts';
 import * as sql from './sql.generated.ts';
@@ -58,7 +59,10 @@ export function auditWitnesses(writer: Writer, job: Attempt, verification: numbe
   });
   const witnessed = new Set(witnesses);
   const assigned = z.object({ obligations: z.array(z.string()) });
-  const obligations = proof.settle ? db.prepare('SELECT name FROM obligations WHERE plan=?').all(job.plan ?? null).map(row => String(row.name))
+  const activePlan = proof.settle && job.plan ? latestPlanRevision(db, writer.generation, job.plan)?.plan : undefined;
+  const obligations = proof.settle
+    ? (activePlan ? activePlan.obligations.map(item => item.id)
+      : db.prepare('SELECT name FROM obligations WHERE plan=?').all(job.plan ?? null).map(row => String(row.name)))
     : sources.flatMap(row => assigned.parse(JSON.parse(String(row.input))).obligations);
   if ((!proof.settle && witnessed.size !== witnesses.length) || obligations.some(name => !witnessed.has(name))) {
     throw new Error('Outstanding obligations');

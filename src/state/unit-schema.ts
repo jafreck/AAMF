@@ -6,9 +6,13 @@ import type { Statements } from './transaction.ts';
 
 export const unitSchema = sql.UNIT_SCHEMA;
 
-export function activeUnitForkRevision(db: Statements, generation: number, unit: string): number {
+export function existingUnitForkRevision(db: Statements, generation: number, unit: string): number | undefined {
   const row = db.prepare('SELECT max(plan_revision) rev FROM unit_forks WHERE generation=? AND unit=?').get(generation, unit);
-  return row?.rev != null ? z.number().parse(row.rev) : 1;
+  return row?.rev != null ? z.number().parse(row.rev) : undefined;
+}
+
+export function activeUnitForkRevision(db: Statements, generation: number, unit: string): number {
+  return existingUnitForkRevision(db, generation, unit) ?? 1;
 }
 
 export function storeApiRequest(db: Statements, job: { attempt: number; name: string; plan?: string },

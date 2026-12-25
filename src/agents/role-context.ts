@@ -177,7 +177,7 @@ Recheck the reported gate against the mapped unit. An empty patch means no scope
     }, 'wave', undefined, 'balanced'),
     repair: defineJob('resolver', 'repair', 'shell', [3, 4, 5], owned, repair, {
       evidence: 'repair', instruction: 'Use gate or shard observations. Pass independent gates and causal patch confirmation.',
-    }, 'scoped', undefined, 'frontier'),
+    }, 'scoped', true, 'frontier'),
   }),
   auditor: defineRole('auditor', `Independently inspect source, target, contract, policy and obligations. Do not rely on writer claims.
 Return checkedFiles listing every assigned target file actually inspected, including new files and deletions.

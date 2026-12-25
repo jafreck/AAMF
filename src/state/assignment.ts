@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { latestPlanRevision } from './plan-revisions.ts';
 import { hash } from './schema.ts';
+import * as sql from './sql.generated.ts';
 import type { Statements } from './transaction.ts';
 
 // Some durable slot names embed a row key. Resolve those keys before building
@@ -26,13 +27,11 @@ function slot(db: Statements, name: string) {
 }
 
 export function assignmentBinding(db: Statements, job: { work: string }, target: string) {
-  const row = db.prepare(`SELECT w.stage,w.name,w.stream,w.policy,w.scope,w.profile,w.expected IS NOT NULL continued,
-    w.plan IS NOT NULL planned,coalesce(p.definition,q.definition) definition,
-    (SELECT fingerprint FROM sources) source FROM work w
-    LEFT JOIN plans p ON p.id=w.plan LEFT JOIN proposals q ON q.id=w.plan WHERE w.id=?`).get(job.work);
+  const row = db.prepare(sql.ASSIGNMENT_WORK).get(job.work);
   if (!row) throw new Error('Missing assignment work');
-  const latest = Number(row.stage) >= 3 && row.planned ? latestPlanRevision(db, undefined, String(row.planned))?.plan : undefined;
-  const plan = row.planned
+  const planId = row.plan !== null && row.plan !== undefined ? String(row.plan) : undefined;
+  const latest = Number(row.stage) >= 3 && planId ? latestPlanRevision(db, undefined, planId)?.plan : undefined;
+  const plan = planId
     ? hash(['assignment-plan', row.source, latest ?? JSON.parse(z.string().parse(row.definition))])
     : null;
   const inputs = db.prepare(`WITH inputs(kind,stream,ordinal,version) AS (

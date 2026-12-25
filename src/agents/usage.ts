@@ -35,7 +35,9 @@ function modelUsage(rows: NonNullable<TokenUsageDetail['byModel']>): NonNullable
 }
 
 export function measured(response: AgentResult, overrides: Spec['agents']['costOverrides']): Receipt {
-  const usage: Receipt = { durationMs: response.duration, queueMs: response.queueDelayMs ?? 0, coverage: 'unknown' };
+  const usage: Receipt = {
+    durationMs: Math.max(0, response.duration), queueMs: Math.max(0, response.queueDelayMs ?? 0), coverage: 'unknown',
+  };
   const tokens = response.tokenUsage;
   if (response.observedModel) usage.observedModel = response.observedModel;
   else if (tokens && typeof tokens === 'object' && tokens.byModel) {
@@ -55,12 +57,14 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
     if (overrides && tokens.status === 'complete') {
       let total = 0;
       const prices: NonNullable<typeof overrides> = {};
-      for (const [model, row] of Object.entries(tokens.byModel ?? { [tokens.model]: tokens })) {
+      const fallbackModel = !Object.hasOwn(overrides, tokens.model) && response.observedModel
+        ? response.observedModel : tokens.model;
+      for (const [model, row] of Object.entries(tokens.byModel ?? { [fallbackModel]: tokens })) {
         if (unpriced(row, model, overrides)) { total = NaN; break; }
         const price = overrides[model];
         prices[model] = price;
         const { cachedInput: read = 0, cacheWriteInput: write = 0 } = row;
-        total += (row.input - read - write) * price.input + row.output * price.output
+        total += Math.max(0, row.input - read - write) * price.input + row.output * price.output
           + read * (price.cacheRead ?? price.input) + write * (price.cacheWrite ?? price.input);
       }
       if (Number.isFinite(total)) {

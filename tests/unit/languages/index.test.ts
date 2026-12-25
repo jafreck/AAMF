@@ -182,13 +182,14 @@ it.each([
   ['go', 'go.mod', 'module test\nrequire bad v1.0.0', 'module test\nrequire (\n'],
   ['python', 'pyproject.toml', '[project]\ndependencies = ["bad>=1"]', 'invalid'],
   ['rust', 'Cargo.toml', '[package]\nname="lib"\n[dependencies]\nok={package="bad"}', '[bad]'],
+  ['rust', 'Cargo.toml', '[package]\nname="lib"\n[dependencies]\nprohibited_crate="1.0"', '[bad]'],
   ['csharp', 'Lib.csproj', '<Project><ItemGroup><PackageReference Include="bad"/></ItemGroup></Project>', '<unrelated/>'],
   ['java', 'pom.xml', '<project><dependency><artifactId>bad</artifactId></dependency></project>', '<bad/>'],
   ['php', 'composer.json', '{"require-dev":{"org/bad":"^1"}}', '{"require":42}'],
 ])('rejects prohibited declarations and malformed %s manifests', async (id, file, text, invalid) => {
   const cwd = await lease();
   const spec = config(id);
-  spec.policy.prohibitedDependencies.push('bad', 'org/bad');
+  spec.policy.prohibitedDependencies.push('bad', 'org/bad', 'prohibited-crate');
   const pack = language(spec, id);
   const job = { root: cwd, cwd, paths: [file], async run(command: string) {
     if (command.startsWith('go mod edit -json')) {

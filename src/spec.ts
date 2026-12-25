@@ -61,7 +61,7 @@ const rules = {
     path: 'immutable', language: 'immutable', languages: 'immutable', branch: 'immutable', include: 'immutable',
     exclude: 'immutable', entryPoints: 'immutable',
     buildProfiles: { '*': { name: 'immutable', defines: 'immutable', platform: 'immutable', notes: 'presentation' } },
-    indexers: { '*': { command: 'immutable', args: 'immutable', cwd: 'immutable', env: { '*': 'immutable' } } },
+    indexers: { '*': { command: 'immutable', args: 'immutable', cwd: 'immutable', timeoutMs: 'immutable', env: { '*': 'immutable' } } },
     assets: { '*': { path: 'immutable', targetPath: 'immutable', kind: 'immutable', role: 'immutable', notes: 'presentation' } },
   },
   target: {
@@ -96,6 +96,9 @@ const rules = {
     costOverrides: { '*': { input: 'assignment', output: 'assignment', cacheRead: 'assignment', cacheWrite: 'assignment' } },
     deepseek: { auth: 'assignment', provider: 'assignment', profile: 'assignment', permissionMode: 'assignment',
       home: 'assignment', extraArgs: 'assignment' },
+    antigravity: { outputFormat: 'assignment', mode: 'assignment', sandbox: 'assignment',
+      dangerouslySkipPermissions: 'assignment', disableSlashCommands: 'assignment', noServer: 'assignment',
+      printTimeout: 'assignment', extraArgs: 'assignment' },
   },
   pipeline: {
     stateDir: 'immutable', confinement: { enabled: 'immutable' }, maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',

@@ -47,4 +47,16 @@ it('keeps partial and estimated usage distinct while retaining model counters an
   expect(priced).toMatchObject({ coverage: 'complete', cost: 0.000047, costSource: 'estimated',
     pricing: { first: { input: 2, output: 4 }, second: { input: 3, output: 5 }, unknown: { input: 1, output: 1 } } });
   expect(measured(response(4), undefined)).toEqual({ durationMs: 12, queueMs: 0, coverage: 'unknown' });
+
+  const clamped = measured(
+    response(
+      { model: 'unknown', status: 'complete', input: 5, output: 2, cachedInput: 10 },
+      { observedModel: 'gemini-helium-high', duration: -5, queueDelayMs: -1 },
+    ),
+    { 'gemini-helium-high': { input: 2, output: 4, cacheRead: 0.5 } },
+  );
+  expect(clamped).toMatchObject({
+    durationMs: 0, queueMs: 0, observedModel: 'gemini-helium-high',
+    cost: 0.000013, costSource: 'estimated',
+  });
 });
