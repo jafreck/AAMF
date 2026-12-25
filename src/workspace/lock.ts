@@ -1,40 +1,30 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { acquireAdvisoryLock } from '../advisory-lock.ts';
 import type { Spec } from '../spec.ts';
 import { repository } from './repository.ts';
 
 export const workspaceDirectory = (spec: Spec) => resolve(spec.pipeline.stateDir, 'workspaces');
 
-export async function lock(spec: Spec): Promise<() => Promise<void>> {
-  const locks: DatabaseSync[] = [];
+export async function lock(spec: Spec, options: { session?: boolean } = {}): Promise<() => Promise<void>> {
+  const releases: (() => void)[] = [];
   const release = async () => {
-    while (locks.length) locks.pop()!.close();
+    while (releases.length) releases.pop()!();
   };
-  // Empty files only. The OS releases SQLite's advisory locks on process exit,
-  // including SIGKILL. Never unlink a lock inode while other openers exist.
-  async function acquire(file: string) {
-    const info = await lstat(file).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-    if (info && (!info.isFile() || info.nlink !== 1 || info.size !== 0)) throw new Error(`Invalid workspace lock: ${file}`);
-    const db = new DatabaseSync(file);
-    locks.push(db);
-    try {
-      db.exec('PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
-    } catch (cause) {
-      throw new Error(`Workspace locked: ${file}`, { cause });
-    }
-  }
   try {
     await mkdir(spec.pipeline.stateDir, { recursive: true });
-    await acquire(join(spec.pipeline.stateDir, 'run.lock'));
+    releases.push(acquireAdvisoryLock(join(spec.pipeline.stateDir, 'run.lock'), 'Workspace'));
+    if (options.session) {
+      releases.push(acquireAdvisoryLock(join(spec.pipeline.stateDir, 'session.lock'), 'Migration session'));
+    }
     await mkdir(spec.target.outputPath, { recursive: true });
     const { common } = await repository(spec);
     const key = createHash('sha256').update(common).digest('hex');
-    // Linked worktrees and aliases share one common object/ref store.
-    await acquire(join(basename(common) === '.git' ? dirname(dirname(common)) : dirname(common), `.aamf-${key}.lock`));
+    releases.push(acquireAdvisoryLock(
+      join(basename(common) === '.git' ? dirname(dirname(common)) : dirname(common), `.aamf-${key}.lock`),
+      'Workspace',
+    ));
     return release;
   } catch (error) {
     await release();

@@ -12,6 +12,7 @@ import * as sql from './sql.generated.ts';
 import type { Statements } from './transaction.ts';
 
 export { maxAttemptDetailRows } from './read-facts.ts';
+export { readLiveObservation } from './live.ts';
 export type { AdmissionRecord, AttemptDetailRows, AttemptRecord, DecisionRecord, DiagnosticsFacts, FailureRecord, LedgerFacts, LimitRecord,
   MeteredRecord, PackageRecord, ReviewRecord, RoundRecord, SettlementRecord, ShardRecord } from './read-facts.ts';
 export { CursorError, runCursor, usage, validateCursor } from './query-projections.ts';

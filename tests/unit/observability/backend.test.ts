@@ -3,7 +3,7 @@ import { AamfRuntime, createBackend, type CostSummary, type MigrationBackend } f
 import { formatInspectResult, main } from '../../../src/index.ts';
 import { offline } from '../../../src/observability/export.ts';
 import { RunObservations } from '../../../src/observability/observations.ts';
-import { offlineSnapshot, parseInvalidation, refetch } from '../../../src/observability/client/revision.ts';
+import { offlineSnapshot, parseInvalidation, refetch, type RevisionSnapshot } from '../../../src/observability/client/revision.ts';
 import { event, SseRevisions } from '../../../src/observability/sse.ts';
 import { restoreExportRecords } from '../../../src/policy/observations.ts';
 import { queryRun, type RunReader } from '../../../src/state/read-model.ts';
@@ -127,6 +127,42 @@ it('emits only invalidations and refetches a newer snapshot without regressing',
   await expect(refetch(async () => ({ id: 'replaced', revision: 8 }), { id: 'run', revision: 1 }, { ...first, revision: 2 }))
     .rejects.toThrow(/Stale snapshot/);
   expect(await refetch(read, { id: 'run', revision: 1 }, { availability: 'absent', runId: null, revision: null })).toBeNull();
+  const running = { availability: 'ready', runId: 'run', revision: 1, liveness: 'running' as const, phase: 'indexing' as const, stage: null };
+  expect(updates.next(running)).toBe(`id: 1\ndata: ${JSON.stringify(running)}\n\n`);
+  expect(updates.next(running)).toBeNull();
+  const stageOne = { ...running, phase: 'executing' as const, stage: 1 as const };
+  expect(updates.next(stageOne)).toBe(`id: 1\ndata: ${JSON.stringify(stageOne)}\n\n`);
+  expect(parseInvalidation(stageOne)).toEqual(stageOne);
+  expect(() => parseInvalidation({ ...stageOne, liveness: 'alive' })).toThrow(/Invalid/);
+  expect(() => parseInvalidation({ ...stageOne, phase: 'unknown' })).toThrow(/Invalid/);
+  const liveRead = vi.fn(async (): Promise<RevisionSnapshot> => ({
+    id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 },
+  }));
+  expect(await refetch(liveRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'indexing', stage: null } }, stageOne))
+    .toEqual({ id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } });
+  expect(await refetch(liveRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } }, stageOne)).toBeNull();
+  const clearedRead = vi.fn(async (): Promise<RevisionSnapshot> => ({ id: 'run', revision: 1, liveness: 'unknown', live: null }));
+  expect(await refetch(clearedRead, { id: 'run', revision: 1, liveness: 'running', live: { phase: 'executing', stage: 1 } }, first))
+    .toEqual({ id: 'run', revision: 1, liveness: 'unknown', live: null });
+});
+
+it('projects active live status only when the lock probe reports running for the owning session', () => {
+  const { db, reader, evidence } = observations();
+  try {
+    const overview = new RunObservations(reader, evidence).snapshot();
+    let current = { active: true as boolean | undefined, status: {
+      runId: overview.id, session: overview.owner!, phase: 'indexing' as const, stage: null, started: 1, updated: 2, pid: 42,
+    } };
+    const service = new RunObservations(reader, evidence, () => null, () => current);
+    expect(service.snapshot()).toMatchObject({ liveness: 'running', live: current.status });
+    current = { ...current, status: { ...current.status, session: 'other' } };
+    expect(service.snapshot()).toMatchObject({ liveness: 'running', live: null });
+    current = { ...current, active: false, status: { ...current.status, session: overview.owner! } };
+    expect(service.snapshot()).toMatchObject({ liveness: 'stopped', live: null });
+    expect(service.exportOffline().html).not.toContain('"phase":"indexing"');
+  } finally {
+    db.close();
+  }
 });
 
 it('keeps explicit CLI plan preview separate from lifecycle execution', async () => {

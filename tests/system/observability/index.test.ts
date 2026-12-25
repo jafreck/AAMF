@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { Script } from 'node:vm';
 import { expect, test, vi } from 'vitest';
@@ -7,8 +9,28 @@ import { details } from '../../../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../../../src/observability/index.ts';
 import { changed } from '../../../src/observability/projection.ts';
 import { parseExportManifest, parseExportPage, restoreExportRecords } from '../../../src/policy/observations.ts';
+import { acquireSessionLock, clearLiveStatus, writeLiveStatus } from '../../../src/state/live.ts';
 import { claim, finish, open, write } from '../../../src/state/schema.ts';
 import { SEED_ACCEPTED_STREAMS, SEED_PRIVATE_DETAIL, SEED_PRIVATE_USAGE, SEED_RESTARTS } from '../../sql.generated.ts';
+
+async function openEventReader(url: string) {
+  const stream = await fetch(`${url}/events`, { signal: AbortSignal.timeout(4000) });
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let data = '';
+  return {
+    async next() {
+      while (!data.includes('\n\n')) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error('Unexpected end of stream');
+        data += value;
+      }
+      const event = data.slice(0, data.indexOf('\n\n'));
+      data = data.slice(event.length + 2);
+      return JSON.parse(event.split('data: ')[1]);
+    },
+    cancel: () => reader.cancel(),
+  };
+}
 
 function fixture(cleanup: (fn: () => void) => void) {
   const file = `.observability-${randomUUID()}.db`;
@@ -120,24 +142,12 @@ test('loopback server rejects writes and streams complete revisions on commit', 
     expect(await (await fetch(url)).text()).toContain('data-live="true"');
     expect(await (await fetch(url + '/report.md')).text()).toBe(report(file));
     const snapshot = await (await fetch(url + '/api/snapshot')).json();
-    const stream = await fetch(url + '/events', { signal: AbortSignal.timeout(4000) });
-    const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
-    let data = '';
-    async function next() {
-      while (!data.includes('\n\n')) {
-        const { done, value } = await reader.read();
-        if (done) throw new Error('Unexpected end of stream');
-        data += value;
-      }
-      const event = data.slice(0, data.indexOf('\n\n'));
-      data = data.slice(event.length + 2);
-      return JSON.parse(event.split('data: ')[1]);
-    }
-    expect(await next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: snapshot.revision });
+    const events = await openEventReader(url);
+    expect(await events.next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: snapshot.revision });
     finish(writer, 'completed');
     vi.advanceTimersToNextTimer();
-    expect(await next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: inspect(file).revision });
-    await reader.cancel();
+    expect(await events.next()).toEqual({ availability: 'ready', runId: snapshot.id, revision: inspect(file).revision });
+    await events.cancel();
   } finally {
     await server[Symbol.asyncDispose]();
   }
@@ -209,4 +219,111 @@ test('a live poll relies on the validation done at startup and still rejects a r
   expect(() => inspect(file)).toThrow(/Corrupt/);
   db.exec('PRAGMA user_version=0');
   expect(() => changed(file, run)).toThrow(/Incompatible/);
+});
+
+test('loopback server streams liveness and phase changes without requiring a run.db revision bump', async ({ onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const dir = mkdtempSync(join(tmpdir(), 'aamf-obs-live-'));
+  const file = join(dir, 'run.db');
+  const db = open(file);
+  const first = claim(db, {});
+  finish(first, 'failed', 'PRIVATE');
+  const writer = claim(db, {});
+  const releaseSession = acquireSessionLock(file);
+  let released = false;
+  const unlock = () => {
+    if (!released) {
+      released = true;
+      releaseSession();
+    }
+  };
+  onTestFinished(() => {
+    unlock();
+    db.close();
+    clearLiveStatus(file, process.pid);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeLiveStatus(file, {
+    runId: writer.runId,
+    session: writer.session,
+    phase: 'indexing',
+    stage: null,
+    started: Date.now(),
+    updated: Date.now(),
+    pid: process.pid,
+  });
+  const server = await serve(file, 0);
+  try {
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}`;
+    const initial = await (await fetch(`${url}/api/snapshot`)).json();
+    expect(initial).toMatchObject({ liveness: 'running', live: { phase: 'indexing', stage: null } });
+    const events = await openEventReader(url);
+    expect(await events.next()).toEqual({
+      availability: 'ready', runId: initial.id, revision: initial.revision,
+      liveness: 'running', phase: 'indexing', stage: null,
+    });
+    writeLiveStatus(file, {
+      runId: writer.runId,
+      session: writer.session,
+      phase: 'executing',
+      stage: 1,
+      started: Date.now(),
+      updated: Date.now(),
+      pid: process.pid,
+    });
+    vi.advanceTimersToNextTimer();
+    expect(await events.next()).toEqual({
+      availability: 'ready', runId: initial.id, revision: initial.revision,
+      liveness: 'running', phase: 'executing', stage: 1,
+    });
+    unlock();
+    vi.advanceTimersToNextTimer();
+    expect(await events.next()).toEqual({
+      availability: 'ready', runId: initial.id, revision: initial.revision,
+      liveness: 'stopped', phase: null, stage: null,
+    });
+    const stopped = await (await fetch(`${url}/api/snapshot`)).json();
+    expect(stopped).toMatchObject({ revision: initial.revision, liveness: 'stopped', live: null });
+    await events.cancel();
+  } finally {
+    await server[Symbol.asyncDispose]();
+  }
+});
+
+test('loopback server does not emit a duplicate SSE event when session.lock starts unlocked', async ({ onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const dir = mkdtempSync(join(tmpdir(), 'aamf-obs-idle-'));
+  const file = join(dir, 'run.db');
+  const db = open(file);
+  const writer = claim(db, {});
+  finish(writer, 'completed');
+  const releaseSession = acquireSessionLock(file);
+  releaseSession();
+  onTestFinished(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const server = await serve(file, 0);
+  try {
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}`;
+    const events = await openEventReader(url);
+    const first = await events.next();
+    expect(first).toEqual({
+      availability: 'ready', runId: writer.runId, revision: inspect(file).revision,
+      liveness: 'stopped', phase: null, stage: null,
+    });
+    vi.advanceTimersToNextTimer();
+    finish(claim(db, {}), 'completed');
+    vi.advanceTimersToNextTimer();
+    const second = await events.next();
+    expect(second.revision).toBeGreaterThan(first.revision);
+    expect(second.liveness).toBe('stopped');
+    await events.cancel();
+  } finally {
+    await server[Symbol.asyncDispose]();
+  }
 });
