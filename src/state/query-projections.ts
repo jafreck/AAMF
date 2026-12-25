@@ -83,6 +83,7 @@ export type OperationalFailure =
 export interface AttemptDetail {
   id: number;
   feedback: string | null;
+  truncated?: boolean;
   assignments: {
     id: number; role: string; input: unknown; result: unknown; invocations: {
       id: string; model: string | null; started: number | null; ended: number | null;
@@ -310,16 +311,25 @@ export function costSummary({ marker, usage, coverage, bySession, byRole, byMode
 const maxText = 32 * 1024;
 const maxDetail = 128 * 1024;
 
-function budget() {
-  let left = maxDetail;
-  const cap = (value: unknown): unknown => {
-    if (typeof value === 'string') {
-      const keep = Math.min(value.length, maxText, left);
-      left -= keep;
-      return keep === value.length ? value : `${value.slice(0, keep)}\n… ${value.length - keep} more characters`;
+function budget(limit = maxDetail, onTruncate?: () => void) {
+  let left = limit;
+  const clip = (value: string, tail: boolean) => {
+    const keep = Math.min(value.length, maxText, left);
+    left -= keep;
+    if (keep === value.length) return value;
+    onTruncate?.();
+    const omitted = value.length - keep;
+    return tail
+      ? `… ${omitted} earlier characters\n${value.slice(value.length - keep)}`
+      : `${value.slice(0, keep)}\n… ${omitted} more characters`;
+  };
+  const cap = (value: unknown, tail = false): unknown => {
+    if (typeof value === 'string') return clip(value, tail);
+    if (Array.isArray(value)) {
+      if (value.length > maxAttemptDetailRows) onTruncate?.();
+      return value.slice(0, maxAttemptDetailRows).map(item => cap(item, tail));
     }
-    if (Array.isArray(value)) return value.slice(0, maxAttemptDetailRows).map(cap);
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cap(item)]));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cap(item, tail)]));
     return value;
   };
   const parse = (value: string | null): unknown => {
@@ -330,7 +340,7 @@ function budget() {
       return cap(value);
     }
   };
-  const text = (value: string | null) => typeof value === 'string' ? z.string().parse(cap(value)) : null;
+  const text = (value: string | null, tail = false) => typeof value === 'string' ? z.string().parse(cap(value, tail)) : null;
   return { parse, text };
 }
 
@@ -340,22 +350,40 @@ export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] 
   const gates = Map.groupBy(rows.gates, g => g.attempt);
   const findings = Map.groupBy(rows.findings, f => f.attempt);
   return rows.attempts.map(a => {
-    const { parse, text } = budget();
-    const feedback = text(a.feedback);
-    const checks = (gates.get(a.id) ?? []).map(g => ({
-      verification: g.verification, name: g.name, passed: Boolean(g.passed), exitCode: g.exitCode, diagnostics: text(g.diagnostics),
+    let truncated = false;
+    const mark = () => { truncated = true; };
+    const attemptAssignments = assignments.get(a.id) ?? [];
+    const attemptGates = gates.get(a.id) ?? [];
+    const attemptFindings = findings.get(a.id) ?? [];
+    if (attemptAssignments.length >= maxAttemptDetailRows || attemptGates.length >= maxAttemptDetailRows ||
+      attemptFindings.length >= maxAttemptDetailRows) truncated = true;
+    const feedbackBudget = budget(maxText, mark);
+    const feedback = feedbackBudget.text(a.feedback);
+    const gateBudget = budget(maxDetail, mark);
+    const checks = attemptGates.map(g => ({
+      verification: g.verification, name: g.name, passed: Boolean(g.passed), exitCode: g.exitCode,
+      diagnostics: gateBudget.text(g.diagnostics, true),
     }));
-    const found = (findings.get(a.id) ?? []).map(f => ({
-      id: f.id, code: f.code, severity: f.severity, category: f.category, message: text(f.message) ?? '', paths: parse(f.paths),
+    const findingBudget = budget(maxDetail, mark);
+    const found = attemptFindings.map(f => ({
+      id: f.id, code: f.code, severity: f.severity, category: f.category,
+      message: findingBudget.text(f.message) ?? '', paths: findingBudget.parse(f.paths),
     }));
-    const calls = (assignments.get(a.id) ?? []).map(s => (invocations.get(s.id) ?? []).map(i => ({
-      id: i.id, model: i.model, started: i.started, ended: i.ended, error: text(i.error), metadata: parse(i.metadata), usage: parse(i.usage),
-    })));
-    const results = (assignments.get(a.id) ?? []).map(s => parse(s.result));
+    const invocationBudget = budget(maxDetail, mark);
+    const calls = attemptAssignments.map(s => {
+      const list = invocations.get(s.id) ?? [];
+      if (list.length >= maxAttemptDetailRows) truncated = true;
+      return list.map(i => ({
+        id: i.id, model: i.model, started: i.started, ended: i.ended,
+        error: invocationBudget.text(i.error), metadata: invocationBudget.parse(i.metadata), usage: invocationBudget.parse(i.usage),
+      }));
+    });
+    const assignmentBudget = budget(maxDetail, mark);
+    const results = attemptAssignments.map(s => assignmentBudget.parse(s.result));
     return {
-      id: a.id, feedback,
-      assignments: (assignments.get(a.id) ?? []).map((s, k) => ({
-        id: s.id, role: s.role, input: parse(s.input), result: results[k], invocations: calls[k],
+      id: a.id, feedback, ...(truncated ? { truncated } : {}),
+      assignments: attemptAssignments.map((s, k) => ({
+        id: s.id, role: s.role, input: assignmentBudget.parse(s.input), result: results[k], invocations: calls[k],
       })),
       gates: checks, findings: found,
     };

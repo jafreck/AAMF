@@ -3,6 +3,7 @@ import { Details } from '../../../src/observability/client/details.ts';
 import { detailHeaders, type AttemptDetail } from '../../../src/observability/model.ts';
 import { RunObservations } from '../../../src/observability/observations.ts';
 import { attemptResponse } from '../../../src/observability/server.ts';
+import { projectAttemptDetails } from '../../../src/state/query-projections.ts';
 import { CursorError, queryRun, type RunReader } from '../../../src/state/read-model.ts';
 import { finish, snapshot } from '../../../src/state/schema.ts';
 import { fixture } from '../../shared/ledger.ts';
@@ -143,4 +144,24 @@ it('rejects mismatched response markers and stale cursor responses and retains s
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('preserves gate diagnostic tails and prevents verbose gates from starving invocation errors', () => {
+  const noisy = `${'x'.repeat(40_000)}FINAL_COMPILER_ERROR`;
+  const [projected] = projectAttemptDetails({
+    attempts: [{ id: 1, feedback: 'failed' }],
+    assignments: [{ id: 10, attempt: 1, role: 'implementer', input: '{}', result: '{"summary":"ok"}' }],
+    invocations: [{ id: 'inv-1', assignment: 10, attempt: 1, model: 'm', started: 1, ended: 2,
+      error: 'Agent transport failure', metadata: '{"retry":"initial"}', usage: '{"coverage":"unknown"}' }],
+    gates: [1, 2, 3, 4, 5].map(verification => ({
+      attempt: 1, verification, name: `gate-${verification}`, passed: 0, exitCode: 1, diagnostics: noisy,
+    })),
+    findings: [{ id: 20, attempt: 1, code: 'err-1', severity: 'major', category: 'build', message: 'boom', paths: '["a.ts"]' }],
+  });
+  expect(projected.truncated).toBe(true);
+  expect(projected.gates[0].diagnostics).toContain('FINAL_COMPILER_ERROR');
+  expect(projected.gates[0].diagnostics).toContain('earlier characters');
+  expect(projected.assignments[0].invocations[0].error).toBe('Agent transport failure');
+  expect(projected.assignments[0].result).toEqual({ summary: 'ok' });
+  expect(projected.findings[0]).toMatchObject({ code: 'err-1', message: 'boom', paths: ['a.ts'] });
 });
