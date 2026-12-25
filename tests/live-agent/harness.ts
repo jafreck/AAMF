@@ -4,24 +4,17 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
-import { agentJob, role, type AgentJobId, type CheckedDispatch, type Role, type Usage } from '../../src/contracts.ts'
+import { agentJob, role, type CheckedDispatch, type Usage } from '../../src/contracts.ts'
 import { createDispatch } from '../../src/agents/index.ts'
 import { database, migrate, type Action } from '../../src/run.ts'
 import { readFacts } from '../../src/state/read-facts.ts'
 import { open } from '../../src/state/schema.ts'
 import { schema, type Spec } from '../../src/spec.ts'
 import type { Stop } from '../../src/migration/stages.ts'
-import { inScope } from '../../src/contracts.ts'
+import { liveMatches, liveModeBlocked, type LiveRuntime, type LiveSelector } from '../shared/live-policy.ts'
 import { createWorld, removeWorld, scriptedDispatch, start, type World } from '../system/testbed/world.ts'
 
-export type LiveRuntime = Exclude<Spec['agents']['runtime'], 'replay'>
-
-export interface LiveSelector {
-  readonly role?: Role
-  readonly job?: AgentJobId
-  readonly stage?: number
-  readonly scope?: string
-}
+export { liveMatches, liveModeBlocked, type LiveRuntime, type LiveSelector }
 
 export interface LiveOptions {
   readonly runtime: LiveRuntime
@@ -40,10 +33,6 @@ export interface LiveGuard {
   count(): number
 }
 
-export function liveModeBlocked(env: NodeJS.ProcessEnv): boolean {
-  return Boolean(env.CI)
-}
-
 export interface LiveStats {
   routed: number
   attempts: number
@@ -58,24 +47,6 @@ export interface LiveSession {
 
 const commands: Readonly<Record<LiveRuntime, string>> = {
   copilot: 'copilot', 'claude-code': 'claude', deepseek: 'dsh', antigravity: 'agy',
-}
-
-function scopeMatches(root: string, selected: string): boolean {
-  return inScope([root], selected) || inScope([selected], root)
-}
-
-export function liveMatches(selector: LiveSelector | undefined, work: {
-  readonly role: Role
-  readonly job?: AgentJobId
-  readonly stage?: number
-  readonly scope: readonly string[]
-}): boolean {
-  if (!selector) return true
-  if (selector.role !== undefined && selector.role !== work.role) return false
-  if (selector.job !== undefined && selector.job !== work.job) return false
-  if (selector.stage !== undefined && selector.stage !== work.stage) return false
-  if (selector.scope !== undefined && !work.scope.some(root => scopeMatches(root, selector.scope!))) return false
-  return true
 }
 
 export function createLiveGuard(directory: string, command: string, maxCalls: number): LiveGuard {
