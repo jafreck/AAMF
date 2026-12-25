@@ -216,7 +216,7 @@ it('replays real recorded leaf assignments at width one after reversed parallel 
   expect(replay.prepare('SELECT count(*) n FROM invocations WHERE error IS NULL').get()?.n).toBe(records.length);
 });
 
-it('overlaps independent units, joins a zero-spine diamond with ordered overlapping paths, and stops at its closure', async () => {
+it('overlaps independent units, joins a wide diamond with ordered overlapping paths, and stops at its closure', async () => {
   const f = await fixture([
     { ...unit('a'), mode: 'wide', tasks: [
       task('seed', 'a/value'), task('left', 'a/value', ['seed']), task('right', 'a/right', ['seed']),

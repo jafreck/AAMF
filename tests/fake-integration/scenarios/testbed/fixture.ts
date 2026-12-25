@@ -71,7 +71,7 @@ function paths(directory: string, name: string) {
   }
 }
 
-export function documentSpine(): Readonly<Record<string, string>> {
+export function documentEntry(): Readonly<Record<string, string>> {
   return Object.freeze({
     'src/documents/index.js': [
       "export * from './csv.js'",

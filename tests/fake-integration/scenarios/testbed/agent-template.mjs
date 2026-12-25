@@ -155,7 +155,7 @@ function respond(work, cwd) {
     return pass({ outputFiles: Object.keys(files) })
   }
   if (work.role === 'implementer' && work.job === 'integrate') {
-    const files = Object.fromEntries(Object.entries(model.spines)
+    const files = Object.fromEntries(Object.entries(model.entries)
       .filter(([path]) => work.scope.includes(path)))
     if (Object.keys(files).length) {
       write(cwd, files)
