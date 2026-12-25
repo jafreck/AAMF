@@ -90,3 +90,12 @@ it('keeps failed API and repair scope requests separate from edited or unrelated
   expect(() => proposalJob.parse({ status: 'pass', summary: 'patched', plan, planPatch })).toThrow('planPatch');
   expect(() => materialize(spec, work).parse({ status: 'pass', summary: 'patched', outputFiles: ['lib/a.rs'], planPatch })).toThrow('planPatch');
 });
+
+it('aligns planner prompt guidance on root units and sources with plan validation', () => {
+  const { prompt } = materialize(spec, request('planner').work);
+  expect(prompt).not.toMatch(/use a unit\s+rooted at "\."/);
+  expect(prompt).toContain('strictly disjoint unit roots');
+  expect(prompt).toContain('do not create a "."-rooted unit alongside subdirectory units');
+  expect(prompt).toContain('every task must map at least one source file');
+  expect(prompt).toContain('Stage 2 scaffolding');
+});

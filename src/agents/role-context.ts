@@ -121,9 +121,11 @@ export const ROLE_REGISTRY = {
   planner: defineRole('planner', `Design a target architecture and return the complete proposed plan. Include fileMappings
 for whole-file ports and unit.symbolOwnership (disjoint top-level SCIP symbols + a single includeRemainder owner)
 when splitting a source file across multiple units. Use ranges only when slicing inside a single oversized symbol
-that exceeds maxLinesPerTask. Use unique IDs (unit and task IDs share one global namespace), disjoint unit roots,
-acyclic unit dependencies and intra-unit task dependencies. Keep every task path inside its unit root; use a unit
-rooted at "." for workspace-level files. Each unit's evolves may name only direct dependencies, and across the plan
+that exceeds maxLinesPerTask. Use unique IDs (unit and task IDs share one global namespace), strictly disjoint unit roots
+(do not create a "."-rooted unit alongside subdirectory units), acyclic unit dependencies and intra-unit task
+dependencies. Keep every task path inside its unit root; every task must map at least one source file. Root
+workspace-level manifests and configs are handled by Stage 2 scaffolding, not by a separate source-less root unit.
+Each unit's evolves may name only direct dependencies, and across the plan
 each dependency may be evolved by at most maxApiEvolutionsPerUnit units. Specify seamBreaks with obligations and
 explicit source seam ids for seams replaced by the target architecture; unbroken seams derive unit dependencies.
 Choose unit boundaries around the target architecture, not source structure.
