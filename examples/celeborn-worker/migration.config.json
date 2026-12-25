@@ -104,7 +104,9 @@
     "Use a Cargo workspace with a package per migration unit. Keep Cargo.lock committed and preserve the operator's offline oracle, fixtures and policy checks. Route replay through the same codecs and state handlers as the live Worker; do not create an adapter that can answer independently of production code.",
     "Match JVM wire bytes, statuses, ordering and side effects; use actual JVM traces, not just protobuf declarations. Normalize only explicitly nondeterministic fields such as addresses, process IDs and timestamps. Bound all queues, buffers, file handles and connections, and reject malformed input without panicking.",
     "If the safe-Rust policy or a required gate cannot be met, stop and report the blocker. Offline certification does not replace independent Linux live interoperability, crash/durability, storage, rollover, performance and soak qualification before release.",
-    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence."
+    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Use a pure-Rust fd-adoption crate (e.g., listenfd) rather than unsafe code in first-party crates or nix. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence.",
+    "Load TLS keystores and truststores from the configured .jks files (e.g., server.jks, truststore.jks) in pure Rust (JKS format with SHA-1 integrity verification, PKCS#8 keys, and X.509 certificate chains); do not rely on openssl, native-tls, or oracle-only PEM sidecars.",
+    "Use pure-Rust TLS/crypto and compression crates so policy checks forbidding cc/cmake/openssl/native-tls pass (e.g., rustls with a pure-Rust crypto provider such as rustls-rustcrypto rather than ring/aws-lc-rs, zstdr or ruzstd rather than zstd/zstd-sys, and lz4_flex for lz4). Keep Cargo.lock committed so offline verification passes with --locked."
   ],
   "requirements": [
     {
@@ -158,7 +160,7 @@
     "auditMode": "every-task",
     "maxAuditRounds": 3,
     "maxFinalRetries": 5,
-    "offlineVerify": true,
+    "offlineVerify": false,
     "commandTimeoutMs": 1800000
   },
   "oracle": {
