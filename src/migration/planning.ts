@@ -43,9 +43,9 @@ function validateProposal(s: Services, output: Result) {
 
 export async function plan(s: Services, signal: AbortSignal) {
   const { writer } = s;
-  const { db, generation } = writer;
+  const { db, generation, session } = writer;
   const limit = 1 + s.spec.verification.maxUnitRetries;
-  const needed = () => !accepted(db, 'plan') && failures(db, 'plan', generation) < limit;
+  const needed = () => !accepted(db, 'plan') && failures(db, 'plan', generation, session) < limit;
   if (needed()) await runGraph('planning', [loop<Services>({
     id: 'proposal', while: needed, maxIterations: limit, do: [step({
       id: 'planner', run: async ctx => {

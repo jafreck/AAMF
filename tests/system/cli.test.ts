@@ -97,3 +97,44 @@ it('keeps invocation settings, stop boundaries and export destinations isolated 
   expect(JSON.parse(replay.output).provider).toEqual({ runtime: 'replay' });
   expect(process.listenerCount('SIGINT')).toBe(listeners);
 }, 60000);
+
+it('resumes planning after exhausted plan attempts without requiring rewind init', async () => {
+  const { cli, config, root, settings } = environment();
+  const isWin = process.platform === 'win32';
+  const script = join(root, 'planner-fixture.mjs');
+  const provider = isWin ? join(root, 'planner-fixture.cmd') : script;
+  const writeReply = (payload: object) => {
+    writeFileSync(script, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('1.0.0 (fixture)'); process.exit(0); }
+if (args.includes('--help')) { console.log('--output-format --model --append-system-prompt --strict-mcp-config --tools --add-dir'); process.exit(0); }
+console.log(JSON.stringify({ result: JSON.stringify(${JSON.stringify(payload)}), usage: { input_tokens: 1, output_tokens: 1 } }));
+`);
+    chmodSync(script, 0o755);
+  };
+  writeReply({ status: 'failed', summary: 'first session failed' });
+  if (isWin) writeFileSync(provider, `@echo off\r\n"${process.execPath}" "%~dp0planner-fixture.mjs" %*\r\n`);
+  writeFileSync(config, JSON.stringify({
+    ...settings,
+    verification: { ...settings.verification, maxUnitRetries: 0 },
+    agents: { ...settings.agents, cliCommand: provider, schemaRetries: 0 },
+  }));
+  const init = await cli('run', '--until', 'init');
+  expect(init.code, init.diagnostic).toBe(0);
+  const first = await cli('resume', '--until', 'plan');
+  expect(first.code).not.toBe(0);
+  expect(first.diagnostic).toContain('No valid plan: first session failed');
+  writeReply({
+    status: 'pass', summary: 'recovered', plan: {
+      architecture: 'ES modules', fileMappings: { 'twice.ts': 'src/index.js' },
+      obligations: [{ id: 'signed', description: 'Double signed numbers' }],
+      finalization: { tests: ['public.test.js'], documentation: ['README.md'] },
+      units: [{ id: 'math', root: '.', contract: 'Export twice', mode: 'serial',
+        tasks: [{ id: 'multiply', description: 'Port twice', sources: ['twice.ts'],
+          paths: ['src/index.js'], obligations: ['signed'] }] }],
+    },
+  });
+  const second = await cli('resume', '--until', 'plan');
+  expect(second.code, second.diagnostic).toBe(0);
+  expect(JSON.parse(second.output).name).toBe('plan');
+});
