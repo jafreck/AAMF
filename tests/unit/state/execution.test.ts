@@ -24,7 +24,6 @@ import {
   pauseStep,
   recordFindings,
   recordGateRuns,
-  recordInvocation,
   recordOutOfScopeEdits,
   reopenFindings,
   resetUnitForReplan,
@@ -143,16 +142,9 @@ describe('execution state', () => {
     expect(totalTokensUsed(db)).toBe(100);
     expect(() => accounting.start('pref-2', 'model-a', 'prompt-2')).toThrow('Token budget exhausted');
 
-    const direct = recordInvocation(writer, {
-      stepId: step.id,
-      role: 'auditor',
-      job: 'task',
-      model: 'model-b',
-      prefixHash: 'pref-3',
-      promptHash: 'prompt-3',
-      usage: { input: 10, output: 5, cost: 0.05 },
-    });
-    expect(direct.inputTokens).toBe(10);
+    const acct2 = createAccounting(writer, step.id, { role: 'auditor', job: 'task' });
+    const directId = acct2.start('pref-3', 'model-b', 'prompt-3');
+    acct2.finish(directId, { input: 10, output: 5, cost: 0.05 });
     expect(totalTokensUsed(db)).toBe(115);
 
     const listed = listInvocations(db, { stepId: step.id });

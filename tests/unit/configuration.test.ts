@@ -69,7 +69,7 @@ const config = {
     costOverrides: { example: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 } },
   },
   pipeline: {
-    stateDir: 'state', confinement: { enabled: true }, maxLinesPerTask: 200,
+    stateDir: 'state', maxLinesPerTask: 200,
     coalesceSmallTasks: false,
   },
   languages: {

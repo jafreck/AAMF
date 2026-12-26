@@ -10,13 +10,14 @@ import { html } from '../src/observability/page.ts';
 import { serve } from '../src/observability/server.ts';
 import { activatePlan, recordCheckpoint, recordProposal, recordSource } from '../src/state/checkpoints.ts';
 import {
+  completeInvocation,
   completeStep,
+  createAccounting,
   initTaskState,
   initUnitState,
   pauseStep,
   recordFindings,
   recordGateRuns,
-  recordInvocation,
   recordOutOfScopeEdits,
   startStep,
   updateTaskState,
@@ -362,17 +363,12 @@ function seedRunDb(runDbPath: string) {
       const step = startStep(writer, {
         stage: 3, kind: 'implement', name: `task:${rec.taskId}`, unitId: rec.unitId, taskId: rec.taskId, base: c0,
       });
-      recordInvocation(writer, {
-        stepId: step.id,
-        role: 'implementer',
-        job: 'task',
-        model: rec.model,
-        prefixHash: 'demo-prefix',
-        promptHash: `prompt-${rec.taskId}`,
-        input: { task: rec.taskId },
-        output: rec.status === 'running' ? null : { status: rec.status === 'done' ? 'pass' : 'failed', summary: rec.taskId, findings: [], outOfScopeEdits: [] },
-        usage: { input: rec.inTok, output: rec.outTok, cacheRead: 6_000, cacheWrite: 1_200, cost: rec.cost, coverage: 'complete' },
-      });
+      const accounting = createAccounting(writer, step.id, { role: 'implementer', job: 'task', task: rec.taskId });
+      const invId = accounting.start('demo-prefix', rec.model, `prompt-${rec.taskId}`);
+      accounting.finish(invId, { input: rec.inTok, output: rec.outTok, cacheRead: 6_000, cacheWrite: 1_200, cost: rec.cost, coverage: 'complete' });
+      if (rec.status !== 'running') {
+        completeInvocation(writer, invId, { status: rec.status === 'done' ? 'pass' : 'failed', summary: rec.taskId, findings: [], outOfScopeEdits: [] });
+      }
       if (rec.taskId === 't-parser-lexer') {
         recordOutOfScopeEdits(writer, step.id, { unitId: rec.unitId, taskId: rec.taskId }, [
           { path: 'out/parser/index.js', justification: 'export tokenize helper from parser barrel' },

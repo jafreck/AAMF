@@ -15,7 +15,7 @@ export type { DryRunPreview } from './run.ts';
 export type { PlanPreview, PlanPreviewOptions } from './plan-preview.ts';
 export type { InspectResultByView, InspectView } from './observability/observations.ts';
 export { inspectViews, RunObservations } from './observability/observations.ts';
-export type { EvidenceLocator, EvidenceOptions, EvidenceReader, EvidenceResult, EvidenceState } from './observability/evidence.ts';
+export type { EvidenceResult, EvidenceState } from './observability/observations.ts';
 export type { RunInvalidation } from './observability/sse.ts';
 export type { ReportFacts, ReportJson } from './reporting/index.ts';
 export { ReportGenerator } from './reporting/index.ts';

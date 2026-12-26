@@ -347,7 +347,7 @@ for (const scope of Object.keys(scopeGates) as Verification['scope'][]) describe
           build: 'build', unitBoundaryCheck: 'boundary', test: 'tests', testRunner: 'json',
           lint: scoped ? 'lint {unit}' : 'lint', format: 'format',
         } },
-        pipeline: { stateDir: join(root, 'state'), confinement: { enabled: true } },
+        pipeline: { stateDir: join(root, 'state') },
         oracle: {
           verifyCommand: 'compare',
           differentialCommand: 'differential',
@@ -409,7 +409,7 @@ it('runs pack formatting inside a sandbox copy and copies back only allowed file
     const makeSpec = (lang: string, commands: Record<string, string> = {}) => schema.parse({
       projectName: 'fmt', source: { path: join(root, 'source'), language: 'typescript' },
       target: { outputPath: cwd, language: lang, commands },
-      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+      pipeline: { stateDir: join(root, 'state') },
     });
     expect(createFormat(makeSpec('javascript'))).toBeUndefined();
     expect(createFormat(makeSpec('rust', { format: 'custom-fmt --check' }))).toBeUndefined();

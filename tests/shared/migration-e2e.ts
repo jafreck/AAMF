@@ -22,7 +22,7 @@ export async function verifyMigrationFixture(inject: boolean) {
       verifyCommand: `node --input-type=module -e "import { readFileSync } from 'node:fs'; import { stripTypeScriptTypes } from 'node:module'; import { join } from 'node:path'; const code = stripTypeScriptTypes(readFileSync(join(process.env.AAMF_SOURCE_PATH, 'original.ts'), 'utf8')); const { double: src } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64')); const { double } = await import('./src/index.js'); if (double(4) !== src(4)) process.exit(1)"`,
     },
     agents: { runtime: 'claude-code', cliCommand: cli },
-    pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: true } },
+    pipeline: { stateDir: join(dir, 'state') },
   });
   try {
     await mkdir(source);

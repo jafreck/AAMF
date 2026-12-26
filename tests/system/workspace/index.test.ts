@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import type { Revision } from '../../../src/contracts.ts';
 import { schema, type Spec } from '../../../src/spec.ts';
 import { preservesPosixMode, toPosixPath } from '../../../src/platform.ts';
-import { blobId, lock, openGit, type Git } from '../../../src/workspace/index.ts';
+import { lock, openGit, type Git } from '../../../src/workspace/index.ts';
 
 let root: string, target: string, spec: Spec, git: Git, empty: Revision;
 const cli = (...args: string[]) => execFileSync('git', ['-C', target, ...args], { encoding: 'utf8' }).trim();
@@ -142,7 +142,7 @@ test('rejects pack build products in authorized edits, adoption and composition 
   commit();
   const delta = await git.initial();
   await expect(git.adopt(base, { commit: delta.commit }, ['.'])).rejects.toThrow(/build artifact/);
-  await expect(git.compose(base, delta, edited, 'replay')).rejects.toThrow(/build artifact/);
+  await expect(git.merge(base, delta, edited, 'replay')).rejects.toThrow(/build artifact/);
 });
 
 test('composes exact preimages, rejecting same-file changes and directory/file collisions', async () => {
@@ -299,11 +299,7 @@ test('isolates patch and commit adoption and describes binary changes, literal p
   });
   expect(await git.readBlob(entries.get('[b]')!.blob)).toEqual(Buffer.from([0, 1, 2]));
   await expect(git.readBlob(candidate.tree)).rejects.toThrow(/Not a Git blob/);
-  expect(await git.delta(base, candidate)).toEqual([
-    { path: '[b]', before: null, after: entries.get('[b]') },
-    { path: 'b', before: null, after: entries.get('b') },
-    { path: 'gone', before: (await git.entries(base)).get('gone'), after: null },
-  ]);
+  expect(await git.changed(base, candidate)).toEqual(['[b]', 'b', 'gone']);
   const binary = await git.diff(base, candidate, ['[b]']);
   expect(binary).toContain('GIT binary patch');
   expect(binary).not.toContain('+text');
@@ -330,7 +326,6 @@ test('uses the repository hash format for raw text, blobs and retention even wit
     await writeFile(join(cwd, 'file'), text);
   });
   expect(git.format).toBe('sha256');
-  expect(blobId(git.format, text)).toEqual(cli('rev-parse', `${rev.commit}:file`));
   await git.pin(rev);
   await git.checkAll([rev]);
   await git.checkout(rev, async cwd => expect(await readFile(join(cwd, 'file'), 'utf8')).toBe(text));

@@ -21,8 +21,7 @@ function observationsFixture() {
     maybeMarker: () => queryRun(db).marker,
     availability: () => 'ready',
   };
-  const evidence = { read: async () => ({ state: 'not-included' as const }) };
-  return { writer, candidate, service: new RunObservations(reader, evidence) };
+  return { writer, candidate, service: new RunObservations(reader) };
 }
 
 function detail(id: number, error: string | null): BoundedStepDetail {

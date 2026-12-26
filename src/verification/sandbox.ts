@@ -146,7 +146,7 @@ async function withSandbox<T>(
     }
     const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
     const sandbox = new SandboxService({
-      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
+      confinementEnabled: true, scratchBaseDir: scratch,
       protectedRoots: { defaultDenyParentRoots: [state] },
     });
     return await fn({

@@ -24,7 +24,6 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
     pipeline: { stateDir: `${dir}/state` },
   });
   spec.agents.runtime = 'claude-code';
-  spec.pipeline.confinement.enabled = false;
   const snapshot = { ...source, root: spec.source.path, files: ['api.js'] };
   const validatePlan = (spec: Spec, input: Source, plan: Plan) => validate(spec, input, plan, {
     lines: new Map([['api.js', 1]]), declarations: new Map(), edges: [],
@@ -73,7 +72,6 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
     pipeline: { stateDir: `${dir}/state` },
   });
   spec.agents.runtime = 'claude-code';
-  spec.pipeline.confinement.enabled = false;
   const files = Array.from({ length: 60 }, (_, index) => `unit-${String(index).padStart(2, '0')}.js`);
   const snapshot = { ...source, root: spec.source.path, files };
   const evidence = {
@@ -140,7 +138,6 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
     verification: { maxUnitVerifyRepairs: 1 },
     agents: { runtime: 'claude-code', schemaRetries: 0, byRole: { planner: { model: 'model-a' } } },
   });
-  spec.pipeline.confinement.enabled = false;
   const snapshot = { ...source, root: spec.source.path, files: ['api.js'] };
   const validatePlan = (config: Spec, input: Source, inputPlan: Plan) => validate(config, input, inputPlan, {
     lines: new Map([['api.js', 1]]), declarations: new Map(), edges: [],

@@ -18,7 +18,6 @@ import {
   type Result,
   type Revision,
   type TestIdentity,
-  type Usage,
 } from '../contracts.ts';
 import { currentGeneration, ensureObject } from './checkpoints.ts';
 import { integer } from './schema.ts';
@@ -151,24 +150,6 @@ export interface InvocationRecord {
   error: string | null;
   startedAt: number;
   endedAt: number | null;
-}
-
-export interface RecordInvocationInput {
-  id?: string;
-  stepId: number;
-  role: string;
-  job?: string | null;
-  model: string;
-  prefixHash: string;
-  promptHash: string;
-  input?: unknown;
-  output?: Result | null;
-  usage?: Usage | null;
-  diagnostics?: InvocationDiagnostics | null;
-  metadata?: DispatchMetadata | null;
-  error?: string | null;
-  startedAt?: number;
-  endedAt?: number | null;
 }
 
 export interface StepAccounting extends Accounting {
@@ -989,43 +970,6 @@ export function completeInvocation(writer: Writer, invocationId: string, output:
     if (!changed) throw new Error(`Unknown invocation: ${invocationId}`);
   });
   return parsed;
-}
-
-export function recordInvocation(writer: Writer, input: RecordInvocationInput): InvocationRecord {
-  const parsedOutput = input.output === undefined || input.output === null ? null : result.parse(input.output);
-  const parsedUsage = input.usage === undefined || input.usage === null ? null : meterSchema.parse(input.usage);
-  const parsedDiag = input.diagnostics && Object.values(input.diagnostics).some(v => v !== undefined)
-    ? diagnosticsSchema.parse(input.diagnostics)
-    : null;
-  const parsedMeta = input.metadata ? invocationMetadataSchema.parse(input.metadata) : null;
-  const id = input.id ?? randomUUID();
-  const startedAt = input.startedAt ?? Date.now();
-  const endedAt = input.endedAt === undefined ? startedAt : input.endedAt;
-  return write(writer, db => {
-    db.prepare(sql.INSERT_INVOCATION).run(
-      id,
-      input.stepId,
-      input.role,
-      input.job ?? parsedMeta?.job ?? null,
-      input.model,
-      input.prefixHash,
-      input.promptHash,
-      input.input === undefined ? null : JSON.stringify(input.input),
-      parsedOutput === null ? null : JSON.stringify(parsedOutput),
-      parsedUsage === null ? null : JSON.stringify(parsedUsage),
-      parsedDiag === null ? null : JSON.stringify(parsedDiag),
-      parsedMeta === null ? null : JSON.stringify(parsedMeta),
-      parsedUsage?.input ?? null,
-      parsedUsage?.output ?? null,
-      parsedUsage?.cacheRead ?? null,
-      parsedUsage?.cacheWrite ?? null,
-      parsedUsage?.cost ?? null,
-      input.error ?? null,
-      startedAt,
-      endedAt,
-    );
-    return mapInvocation(db.prepare('SELECT * FROM invocations WHERE id=?').get(id));
-  });
 }
 
 export function listInvocations(

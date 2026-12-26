@@ -145,13 +145,6 @@ export async function mergeTrees(
   return { tree: merged, conflicts };
 }
 
-export function compose(base: Tree, delta: Tree, onto: Tree, pack: Pack): Tree {
-  const { merged, conflicts } = planMerge(base, delta, onto, pack);
-  if (conflicts.length) throw new PreimageConflictError(conflicts);
-  assertNoDirectoryConflict(merged);
-  return merged;
-}
-
 function link(name: string, data: Buffer) {
   const raw = utf8.decode(data);
   const target = preservesPosixMode() ? raw : toPosixPath(raw);
@@ -245,13 +238,4 @@ export async function captureSnapshot(
     pack: options.pack,
     enforceScope: options.enforceScope ?? false,
   });
-}
-
-export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope: readonly string[]; pack: Pack }): Promise<Tree> {
-  const result = await scanWorkspace(run, cwd, base, {
-    scope: edit?.scope ?? [],
-    pack: edit?.pack,
-    enforceScope: true,
-  });
-  return result.files;
 }

@@ -7,7 +7,7 @@ import { language } from '../../src/languages/index.ts';
 import type { Spec } from '../../src/spec.ts';
 import { files, snapshot } from '../../src/verification/tree.ts';
 import type { Git } from '../../src/workspace/index.ts';
-import { compose, differences, entry, mergeTrees, type Tree } from '../../src/workspace/trees.ts';
+import { differences, entry, mergeTrees, type Tree } from '../../src/workspace/trees.ts';
 
 function splitLines(text: string): string[] {
   if (!text) return [];
@@ -166,7 +166,6 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
       changed = differences(base, next);
       extra = changed.filter(path => !inScope(scope, path));
       if (enforceScope && extra.length) throw new Error(`Changes outside scope: ${extra.join(', ')}`);
-      compose(base, next, base, pack);
     }
     const commit = createHash('sha1').update(JSON.stringify([tree, parent?.commit, message])).digest('hex');
     revisions.set(commit, { tree, files: next });
@@ -208,10 +207,6 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
       if (base?.commit !== parent.commit || base.tree !== parent.tree) throw new Error('Wrong checkout base');
       return save(cwd, message, parent, declaredScope, false);
     },
-    async compose(base, delta, onto, message) {
-      const merged = compose(load(base), load(delta), load(onto), pack);
-      return materialize(merged, async cwd => (await save(cwd, message, onto, ['.'])).revision);
-    },
     async merge(base, delta, onto, message) {
       const result = await mergeTrees(load(base), load(delta), load(onto), pack, {
         readBlob: async oid => Buffer.from(blobs.get(oid)!),
@@ -239,15 +234,12 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
     async readBlob(oid) {
       return Buffer.from(blobs.get(oid)!);
     },
-    async delta(base, head) {
+    async diff(base, head, paths) {
       const before = await git.entries(base);
       const after = await git.entries(head);
-      return (await git.changed(base, head)).map(path => ({
+      const changes = (await git.changed(base, head)).map(path => ({
         path, before: before.get(path) ?? null, after: after.get(path) ?? null,
       }));
-    },
-    async diff(base, head, paths) {
-      const changes = await git.delta(base, head);
       return changes.filter(({ path }) => !paths || inScope(paths, path)).map(({ path, before, after }) => {
         const left = before && blobs.get(before.blob);
         const right = after && blobs.get(after.blob);
