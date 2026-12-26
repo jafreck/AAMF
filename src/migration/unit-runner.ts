@@ -15,6 +15,7 @@ import {
   getTaskState,
   getUnitState,
   initUnitState,
+  listSteps,
   listUnitStates,
   markUnitNeedsReverify,
   startStep,
@@ -235,6 +236,10 @@ async function runUnit(
   };
 
   const currentPhase = existing?.phase ?? 'pending';
+  const lastUnitStep = currentPhase === 'paused'
+    ? listSteps(db, { generation: gen, stage: 3, unitId: unit.id }).at(-1)
+    : undefined;
+  const pausedInParity = lastUnitStep?.kind === 'parity-audit' || lastUnitStep?.kind === 'parity-repair';
   const taskDag = planDag({
     nodes: unit.tasks.map(t => ({ id: t.id, dependsOn: t.dependsOn, weight: taskWeight(t) })),
   });
@@ -263,7 +268,8 @@ async function runUnit(
     await wireSharedEntries(s, plan, unit, forkBase, unitBranch, unitPriority, signal);
   }
 
-  if (currentPhase !== 'auditing') {
+  let verifyPassed = true;
+  if (currentPhase !== 'auditing' && !pausedInParity) {
     updateUnitState(s.writer, unit.id, { phase: 'verifying', current: branchTip });
     const verifyResult = await runVerifyCycle(
       s,
@@ -281,6 +287,7 @@ async function runUnit(
       },
       signal,
     );
+    verifyPassed = verifyResult.passed;
     branchTip = verifyResult.revision;
     updateUnitState(s.writer, unit.id, { current: branchTip });
   }
@@ -383,6 +390,7 @@ async function runUnit(
           || unitChangedPaths.includes(file)
           || upstreamRoots.some(root => pathsOverlap(root, file)),
       );
+      let postMergePassed = true;
       if (concurrentOverlap || reverifyMutated) {
         const postMergeVerify = await runVerifyCycle(
           s,
@@ -400,6 +408,7 @@ async function runUnit(
           },
           signal,
         );
+        postMergePassed = postMergeVerify.passed;
         mergedRev = postMergeVerify.revision;
       }
 
@@ -412,7 +421,7 @@ async function runUnit(
         stepId: mergeStep.id,
       });
       updateUnitState(s.writer, unit.id, {
-        phase: parityResult.passed ? 'done' : 'escalated',
+        phase: verifyPassed && parityResult.passed && postMergePassed ? 'done' : 'escalated',
         current: mergedRev,
         merged: mergedRev,
       });
