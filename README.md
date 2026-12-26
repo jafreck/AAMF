@@ -18,7 +18,7 @@ AAMF is an agent orchestration framework for large-scale language migrations, su
 
 **Delivery is explicit:** AAMF retains checkpoints in Git but does not check out a result on your branch. Use `export` to publish a selected checkpoint to a branch you choose.
 
-See the [flow guide](docs/flow.md) for the end-to-end migration pipeline and the [verification guide](verification.md) for gate and oracle contracts.
+See the [migration flow guide](docs/flow.md) for the end-to-end pipeline ([planning & decomposition](docs/planning-and-decomposition.md), [execution & concurrency](docs/execution-and-concurrency.md), [verification & repair](docs/verification-and-repair.md), [state & recovery](docs/state-and-recovery.md)) and the [verification guide](verification.md) for gate and oracle contracts.
 
 ## Projects Ported Using AAMF
 
