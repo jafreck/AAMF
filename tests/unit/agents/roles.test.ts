@@ -38,7 +38,7 @@ it.each(role.options)('accepts authorized %s result', name => {
   expect(job.parse({ status: 'pass', summary: 'Signed addition', ...fields })).toMatchObject(fields);
 });
 
-it.each(role.options)('enforces authorization on %s result claims', name => {
+it.each(role.options)('rejects unauthorized %s result', name => {
   const job = request(name);
   const claim = name === 'planner' ? { plan, outputFiles: [path] } : name === 'auditor'
     ? { witnessed: ['overflow'], checkedFiles: [path], citations: [{ id: 'overflow', path, reason: 'not assigned' }] }

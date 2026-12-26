@@ -298,7 +298,8 @@ it('fails closed before correction after an unauthorized change', async () => {
     writeFileSync('outside','edit');
     console.log(JSON.stringify({result:'not JSON'}));
   `);
-  await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('outside assignment');
+  const restricted = { ...work, role: 'finalizer' as const, job: 'docs' as const, stage: 5, scope: ['README.md'], ownedPaths: ['README.md'] };
+  await expect(createDispatch(spec)(restricted, env, accounting)).rejects.toThrow('outside assignment');
   expect(accounting.start).toHaveBeenCalledTimes(1);
 });
 
