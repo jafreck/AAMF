@@ -167,7 +167,7 @@ const modelRouteSchema = z.strictObject({
 export type ModelRoute = z.infer<typeof modelRouteSchema>;
 
 const agentsSchema = z.strictObject({
-  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity', 'replay']).default('copilot'),
+  runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity', 'replay']).default('antigravity'),
   cliCommand: text.optional(),
   replayDir: text.optional(),
   extraArgs: z.array(text).default([]),
@@ -177,7 +177,7 @@ const agentsSchema = z.strictObject({
   inactivityTimeoutMs: timeout.optional(),
   progressTimeoutMs: timeout.optional(),
   transportRetries: nonNegInt.default(1),
-  schemaRetries: nonNegInt.default(1),
+  schemaRetries: nonNegInt.default(2),
   models: z.strictObject({
     default: modelRouteSchema.optional(),
     planner: modelRouteSchema.optional(),

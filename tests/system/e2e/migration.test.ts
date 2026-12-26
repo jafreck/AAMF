@@ -12,7 +12,7 @@ import type { Plan } from '../../../src/contracts.ts';
 import { lorePathForRun, readLoreOverview } from '../../../src/knowledge/index.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
 import { preflight } from '../../../src/preflight.ts';
-import { database, deliver, migrate, preview, undo } from '../../../src/run.ts';
+import { database, deliver, migrate, preview, rewind, undo } from '../../../src/run.ts';
 import { queryRun, readFacts } from '../../../src/state/read-model.ts';
 import { createFakeCliAgent, type FakeCliScenario } from '../../shared/fake-cli-agent.ts';
 import { createRecordingDispatch } from '../../shared/replay-recorder.ts';
@@ -132,6 +132,11 @@ function makeJsScenario(): { readonly plan: Plan; readonly scenario: FakeCliScen
 
   const scenario: FakeCliScenario = {
     plan,
+    planStep: {
+      requireMcpSymbol: 'add',
+      requireReadOnlyHooks: true,
+      intermediateProse: 'Inspecting source graph and module seams before finalizing plan.',
+    },
     scaffold: {
       result: { status: 'pass', summary: 'Scaffolded JS workspace', findings: [] },
       files: {
@@ -146,8 +151,9 @@ function makeJsScenario(): { readonly plan: Plan; readonly scenario: FakeCliScen
       'math-impl': {
         result: { status: 'pass', summary: 'Ported math.ts', findings: [] },
         invalidRawOnce: 'not valid json',
+        wrapInFenceWithProse: 'Completed math.ts port and verified exports.',
         requireSourceFile: 'math.ts',
-        requireMcpConfig: true,
+        requireMcpSymbol: 'add',
         files: {
           'src/math/math.js': 'export function add(a, b) {\n  return a + b;\n}\n',
         },
@@ -194,7 +200,10 @@ function makeJsScenario(): { readonly plan: Plan; readonly scenario: FakeCliScen
       },
     ],
     reviews: {
-      default: { result: { status: 'pass', summary: 'Verified parity', findings: [] } },
+      default: {
+        result: { status: 'pass', summary: 'Verified parity', findings: [] },
+        requireReadOnlyHooks: true,
+      },
     },
   };
 
@@ -429,14 +438,14 @@ describe('end-to-end real-subsystem migrations', () => {
       const replayDir = join(root, 'replay');
       await writeTsSourceFixture(sourceDir);
       const { scenario } = makeJsScenario();
-      const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), scenario);
+      const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), scenario, 'antigravity');
 
       const liveSpec = jsSpec(root, sourceDir, 'cli', {
-        runtime: 'claude-code',
+        runtime: 'antigravity',
         cliCommand,
         concurrency: 1,
         schemaRetries: 1,
-        models: { default: { model: 'fake-claude-model' } },
+        models: { default: { model: 'fake-antigravity-model' } },
       });
 
       const signal = new AbortController().signal;
@@ -492,7 +501,7 @@ describe('end-to-end real-subsystem migrations', () => {
         runtime: 'replay',
         replayDir,
         concurrency: 1,
-        models: { default: { model: 'fake-claude-model' } },
+        models: { default: { model: 'fake-antigravity-model' } },
       });
 
       const replayHealth = await preflight(replaySpec, false, signal);
@@ -520,7 +529,7 @@ describe('end-to-end real-subsystem migrations', () => {
       const sourceDir = join(root, 'source');
       const replayDir = join(root, 'replay');
       await writeTsSourceFixture(sourceDir);
-      const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), makeRustScenario());
+      const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), makeRustScenario(), 'antigravity');
       const signal = new AbortController().signal;
 
       const makeRustSpec = (suffix: string, agents: Record<string, unknown>) => parseConfig({
@@ -546,10 +555,10 @@ describe('end-to-end real-subsystem migrations', () => {
       }, root);
 
       const cliSpec = makeRustSpec('cli', {
-        runtime: 'claude-code',
+        runtime: 'antigravity',
         cliCommand,
         concurrency: 1,
-        models: { default: { model: 'fake-claude-model' } },
+        models: { default: { model: 'fake-antigravity-model' } },
       });
       const recorded = createRecordingDispatch(cliSpec, createDispatch(cliSpec), replayDir);
       const cliHead = await migrate(cliSpec, 'run', 'final', signal, { dispatch: recorded.dispatch });
@@ -559,7 +568,7 @@ describe('end-to-end real-subsystem migrations', () => {
         runtime: 'replay',
         replayDir,
         concurrency: 1,
-        models: { default: { model: 'fake-claude-model' } },
+        models: { default: { model: 'fake-antigravity-model' } },
       });
       const replayHead = await migrate(replaySpec, 'run', 'final', signal);
       expect(replayHead.name).toBe('final');
@@ -586,7 +595,7 @@ describe('end-to-end real-subsystem migrations', () => {
       const sourceDir = join(root, 'source');
       const replayDir = join(root, 'replay');
       await writeTsSourceFixture(sourceDir);
-      const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), makePythonScenario());
+      const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), makePythonScenario(), 'antigravity');
       const signal = new AbortController().signal;
 
       const makePythonSpec = (suffix: string, agents: Record<string, unknown>) => parseConfig({
@@ -618,10 +627,10 @@ describe('end-to-end real-subsystem migrations', () => {
       }, root);
 
       const cliSpec = makePythonSpec('cli', {
-        runtime: 'claude-code',
+        runtime: 'antigravity',
         cliCommand,
         concurrency: 1,
-        models: { default: { model: 'fake-claude-model' } },
+        models: { default: { model: 'fake-antigravity-model' } },
       });
       const recorded = createRecordingDispatch(cliSpec, createDispatch(cliSpec), replayDir);
       const cliHead = await migrate(cliSpec, 'run', 'final', signal, { dispatch: recorded.dispatch });
@@ -631,7 +640,7 @@ describe('end-to-end real-subsystem migrations', () => {
         runtime: 'replay',
         replayDir,
         concurrency: 1,
-        models: { default: { model: 'fake-claude-model' } },
+        models: { default: { model: 'fake-antigravity-model' } },
       });
       const replayHead = await migrate(replaySpec, 'run', 'final', signal);
       expect(replayHead.name).toBe('final');
@@ -648,6 +657,133 @@ describe('end-to-end real-subsystem migrations', () => {
         'pyproject.toml',
       ]);
       expect(exported.some(file => file.includes('__pycache__'))).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runs concurrent units with real Git, resolves real merge/replay conflict, reads spilled attachments, and supports rewind', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-e2e-concurrent-'));
+    try {
+      const sourceDir = join(root, 'source');
+      await writeTsSourceFixture(sourceDir);
+      const basePlan = makeJsScenario().plan;
+      const plan: Plan = {
+        ...basePlan,
+        architecture: `${basePlan.architecture}\n${'A'.repeat(70 * 1024)}`,
+      };
+
+      const scenario: FakeCliScenario = {
+        plan,
+        scaffold: {
+          result: { status: 'pass', summary: 'Scaffolded JS workspace', findings: [] },
+          requireAttachment: true,
+          files: {
+            'package.json': '{"name":"concurrent-js","type":"module"}\n',
+            'src/registry.js': 'export const registered = [];\n',
+            'src/math/math.js': 'export function add() { return 0; }\n',
+            'src/format/format.js': 'export function label() { return ""; }\n',
+            'src/app/app.js': 'export function summary() { return ""; }\n',
+            'src/app/test.js': 'process.exit(0);\n',
+          },
+        },
+        tasks: {
+          'math-impl': {
+            result: { status: 'pass', summary: 'Ported math.ts', findings: [] },
+            requireAttachment: true,
+            files: {
+              'src/math/math.js': 'export function add(a, b) {\n  return a + b;\n}\n',
+              'src/registry.js': 'export const registered = ["math"];\n',
+            },
+          },
+          'format-impl': {
+            result: { status: 'pass', summary: 'Ported format.ts', findings: [] },
+            files: {
+              'src/format/format.js': 'export function label(name, value) {\n  return `${name}=${value}`;\n}\n',
+              'src/registry.js': 'export const registered = ["format"];\n',
+            },
+          },
+          'app-impl': {
+            result: { status: 'pass', summary: 'Ported app.ts', findings: [] },
+            files: {
+              'src/app/app.js': [
+                "import { add } from '../math/math.js';",
+                "import { label } from '../format/format.js';",
+                'export function summary(a, b) {',
+                "  return label('sum', add(a, b));",
+                '}',
+              ].join('\n') + '\n',
+              'src/app/test.js': [
+                "import { registered } from '../registry.js';",
+                "import { summary } from './app.js';",
+                "if (registered.includes('needs-repair')) {",
+                "  console.error('NEEDS_REPAIR_MARKER');",
+                '  process.exit(1);',
+                '}',
+                "if (summary(4, 6) !== 'sum=10') {",
+                "  console.error('ORACLE_BAD');",
+                '  process.exit(1);',
+                '}',
+              ].join('\n') + '\n',
+            },
+          },
+        },
+        conflicts: [
+          {
+            matchFile: 'src/registry.js',
+            result: { status: 'pass', summary: 'Resolved registry conflict', findings: [] },
+            files: {
+              'src/registry.js': 'export const registered = ["math", "format", "needs-repair"];\n',
+            },
+          },
+        ],
+        repairs: [
+          {
+            matchDiagnostics: 'NEEDS_REPAIR_MARKER',
+            requireAttachment: true,
+            result: { status: 'pass', summary: 'Removed needs-repair marker', findings: [] },
+            files: {
+              'src/registry.js': 'export const registered = ["math", "format"];\n',
+            },
+          },
+        ],
+        reviews: {
+          default: { result: { status: 'pass', summary: 'OK', findings: [] } },
+        },
+      };
+
+      const cliCommand = await createFakeCliAgent(join(root, 'fake-cli'), scenario, 'antigravity');
+      const spec = jsSpec(root, sourceDir, 'concurrent', {
+        runtime: 'antigravity',
+        cliCommand,
+        concurrency: 2,
+        models: { default: { model: 'fake-antigravity-model' } },
+      });
+
+      const signal = new AbortController().signal;
+      const first = await migrate(spec, 'run', 'final', signal);
+      expect(first.name).toBe('final');
+
+      const factsBefore = queryRun(database(spec), readFacts)!;
+      const skeletonCommit = factsBefore.checkpoints.find(cp => cp.name === 'skeleton')!.commit;
+      const firstMergedLeaf = factsBefore.units.find(
+        u => (u.id === 'math' || u.id === 'format') && u.baseCommit === skeletonCommit,
+      ) ?? factsBefore.units.find(u => u.id === 'math')!;
+
+      const undone = await undo(spec, `unit:${firstMergedLeaf.id}`, signal);
+      expect(undone.invalidatedUnits).toContain(firstMergedLeaf.id);
+      expect(undone.invalidatedUnits).toContain('app');
+
+      const resumed = await migrate(spec, 'resume', 'final', signal);
+      expect(resumed.name).toBe('final');
+      const facts = queryRun(database(spec), readFacts)!;
+      expect(facts.run.status).toBe('completed');
+      expect(facts.attempts.some(a => a.kind === 'conflict' && a.status === 'passed')).toBe(true);
+      expect(facts.attempts.some(a => a.kind === 'repair' && a.status === 'passed')).toBe(true);
+
+      const rewound = await rewind(spec, 'skeleton', signal);
+      expect(rewound.target).toBe('skeleton');
+      expect(queryRun(database(spec), readFacts)!.run.status).toBe('scaffolded');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
