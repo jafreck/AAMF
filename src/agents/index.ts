@@ -48,13 +48,60 @@ async function withAttachments<T>(
   }
 }
 
-function parseJsonResponse(text: string): unknown {
+function balancedJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      if (depth > 0) inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        candidates.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return candidates;
+}
+
+export function parseJsonResponse(text: string): unknown {
   const trimmed = text.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  const payload = fenced ? fenced[1] : trimmed;
+  if (!trimmed) throw new ResponseCorrection('Invalid agent response JSON');
   try {
-    return JSON.parse(payload);
+    return JSON.parse(trimmed);
   } catch {
+    const blocks = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)].map(match => match[1].trim());
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(blocks[i]);
+      } catch {
+        continue;
+      }
+    }
+    const objects = balancedJsonObjects(trimmed);
+    for (let i = objects.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(objects[i]);
+      } catch {
+        continue;
+      }
+    }
     throw new ResponseCorrection('Invalid agent response JSON');
   }
 }

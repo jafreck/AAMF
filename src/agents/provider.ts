@@ -4,7 +4,8 @@ import { mkdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   AgentLauncher,
-  createCopilotProgressTracker,
+  createJsonlProgressTracker,
+  getAgentBackendDescriptor,
   SandboxService,
   type AgentInvocationOptions,
   type AgentResult,
@@ -65,6 +66,12 @@ function ensureConfinement(sandbox: SandboxService, stateDir: string): Promise<v
     verifiedConfinement.set(key, check);
   }
   return check;
+}
+
+export function progressTrackerFor(backend: string, progressTimeoutMs?: number) {
+  if (!progressTimeoutMs) return undefined;
+  const predicate = getAgentBackendDescriptor(backend)?.isProgressEvent;
+  return predicate ? createJsonlProgressTracker(predicate) : undefined;
 }
 
 export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, logger: LoggerLike) {
@@ -185,7 +192,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
           attempt: assignment.attempt,
           taskId: assignment.workId,
         },
-        isProgressChunk: progressTimeoutMs && runtime === 'copilot' ? createCopilotProgressTracker() : undefined,
+        isProgressChunk: progressTrackerFor(backend, progressTimeoutMs),
         sandbox,
         writableRoots,
         readableRoots,

@@ -17,6 +17,8 @@ describe('config schema', () => {
     expect(spec.checks.autoFormat).toBe(true);
     expect(spec.budgets.maxRepairAttempts).toBe(3);
     expect(spec.budgets.onExhausted).toBe('pause');
+    expect(spec.agents.runtime).toBe('antigravity');
+    expect(spec.agents.schemaRetries).toBe(2);
   });
 
   it('accepts string, scoped object, or false opt-out for commands', () => {

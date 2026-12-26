@@ -36,15 +36,6 @@ export default defineConfig({
           testTimeout: process.platform === 'win32' ? 60_000 : 120_000,
         },
       },
-      {
-        test: {
-          name: 'live-agent',
-          pool: 'forks',
-          isolate: true,
-          include: ['tests/live-agent/**/*.test.ts'],
-          testTimeout: process.platform === 'win32' ? 60_000 : 180_000,
-        },
-      },
     ],
     coverage: {
       provider: 'v8',
