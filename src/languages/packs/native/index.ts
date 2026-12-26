@@ -9,7 +9,6 @@ function nativePack(id: string, extensions: string, aliases: string, compiler: s
     unitRootBarrels: ['CMakeLists.txt'],
     testReporters: [junitReporter],
     environment: { cacheEnv: { CCACHE_DIR: 'ccache' } },
-    toolchain: { helperTools: { cmake: ['cc', 'c++'] } },
     indexing: {
       scip: compiler === 'OBJC' ? undefined : 'scip-clang',
       requiresCompilationDb: args => args.some(arg => arg.includes('{compdb}')),

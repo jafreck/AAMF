@@ -18,7 +18,7 @@ const spec = schema.parse({
 });
 const plan = proposal.parse({
   architecture: 'separate modules',
-  finalization: { tests: ['tests/example.test.ts'], documentation: ['README.md'] },
+  finalization: { tests: ['tests/example.test.ts'] },
   obligations: [{ id: 'behavior', description: 'same public behavior' }],
   units: [
     {
@@ -67,7 +67,7 @@ DatabaseSync.prototype.exec = function(sql) {
     crash('every-decision');
   }
   if (reachedOracle) crash('after-commit');
-  if (writing && this.prepare("SELECT 1 FROM steps WHERE kind='finalize-docs' AND outcome='completed'").get()) {
+  if (writing && this.prepare("SELECT 1 FROM steps WHERE kind='finalize-test' AND outcome='completed'").get()) {
     crash('private');
   }
   if (writing && this.prepare("SELECT 1 FROM task_states WHERE task_id='left' AND status='done'").get()) {
@@ -113,9 +113,7 @@ const dispatch: Dispatch = async (a, env, ledger) => {
       ? (a.scope[0] === '.' || !a.scope[0] ? 'fixed' : a.scope[0])
       : a.role === 'finalizer' && a.job === 'test'
         ? 'tests/example.test.ts'
-        : a.role === 'finalizer' && a.job === 'docs'
-          ? 'README.md'
-          : a.scope[0];
+        : a.scope[0];
     const dest = join(env.cwd, file);
     await mkdir(dirname(dest), { recursive: true });
     await writeFile(dest, file);
@@ -128,7 +126,7 @@ const dispatch: Dispatch = async (a, env, ledger) => {
 
 const verify: Verify = async subject => {
   const has = (file: string) => existsSync(join(subject.cwd, file));
-  if (subject.scope === 'cold' && fault === 'cold') throw new Error('Cold verification interrupted');
+  if (subject.stage === 5 && subject.scope === 'workspace' && fault === 'verify') throw new Error('Final verification interrupted');
   const missing = subject.stage === 4 && !has('fixed');
   return [{
     name: subject.scope,

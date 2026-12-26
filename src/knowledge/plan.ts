@@ -1044,23 +1044,17 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
     if (obligation) obligation.description = requirement.description;
     else plan.obligations.push({ id: requirement.id, description: requirement.description });
   }
-  const { tests, documentation } = plan.finalization;
+  const { tests } = plan.finalization;
   const pack = language(spec, spec.target.language);
   for (const file of tests) {
     if (!isTestPath(spec, file) || isBuildArtifact(pack, file)) {
       problems.push(`Expected a ${pack.id} test file outside build outputs: ${file}`);
     }
   }
-  for (const file of documentation) {
-    if (!/^(?:(?:README|ARCHITECTURE|API|MIGRATION|migration-notes)|docs\/.+)\.md$/.test(file) ||
-        isBuildArtifact(pack, file)) {
-      problems.push(`Invalid documentation target: ${file}`);
-    }
-  }
   const owned = plan.units.flatMap(u => u.tasks.flatMap(t => t.paths));
   const assets = spec.source.assets.filter(a => a.role === 'deliverable').map(a => a.targetPath!);
-  disjoint([...tests, ...documentation, ...assets], 'finalization or asset scopes', problems);
-  for (const file of [...tests, ...documentation, ...assets]) {
+  disjoint([...tests, ...assets], 'finalization or asset scopes', problems);
+  for (const file of [...tests, ...assets]) {
     if (owned.some(other => overlap(file, other))) problems.push(`Finalization or asset overlaps implementation: ${file}`);
   }
   const obligations = unique(plan.obligations.map(item => item.id), 'obligation', problems);

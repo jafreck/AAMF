@@ -10,7 +10,7 @@ import { indexerConfiguration } from '../../../src/knowledge/indexers.ts';
 import { projectInputs } from '../../../src/knowledge/project.ts';
 import { sourcePacks } from '../../../src/languages/index.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
-import { applicableProfiles, canonical, schema } from '../../../src/spec.ts';
+import { canonical, schema } from '../../../src/spec.ts';
 import { plan } from '../../shared/knowledge.ts';
 
 const created: string[] = [];
@@ -155,8 +155,6 @@ async function createBoundFixture(options: { withAsset?: boolean; executableAsse
     executable,
     entryPoints: spec.source.entryPoints,
     assets: spec.source.assets.map(({ path, kind, role, targetPath }) => ({ path, kind, role, targetPath })),
-    buildProfiles: spec.source.buildProfiles.map(({ name, platform, defines }) => ({ name, platform, defines })),
-    profiles: applicableProfiles(spec).map(profile => profile.name),
     index: config,
     project,
     structure: structure.digest('hex'),

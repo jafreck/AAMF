@@ -1,12 +1,12 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { preservesPosixMode, toPosixPath } from '../../../platform.ts';
 import { files } from '../../../verification/tree.ts';
-import type { TestReportCounts, TestReporter, ToolJob } from '../../contract.ts';
-import { assertReport, NonAssertionFailure } from '../../reporters.ts';
-import { attributeFromReport, count, envReference, nonEmpty } from '../shared.ts';
+import type { TestReportCounts, TestReporter } from '../../contract.ts';
+import { assertReport } from '../../reporters.ts';
+import { count, envReference, nonEmpty } from '../shared.ts';
 
 const nodeReporterSource = `export default async function* report(events) {
   for await (const { type, data } of events) {
@@ -36,7 +36,6 @@ const nodeEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('test:summary'), data: nodeSummary }),
   z.object({ type: z.enum(['test:pass', 'test:fail']), data: nodeTest }),
 ]);
-const assertionError = z.object({ failureType: z.literal('testCodeFailure'), cause: z.object({ code: z.literal('ERR_ASSERTION') }) });
 
 function nodePass({ line, column, name, file, skip, todo }: z.infer<typeof nodeTest>) {
   const normalized = toPosixPath(file);
@@ -51,40 +50,27 @@ function nodeOutcome({ type, data }: z.infer<typeof nodeEvent>) {
   if (type === 'test:pass') return category === 'suite' ? 'suite' : nodePass(data);
   assertReport(error);
   if (category === 'suite' && error.failureType === 'subtestsFailed') return 'suite';
-  if (category === 'test' && assertionError.safeParse(error).success) return 'failed';
-  throw new NonAssertionFailure('Node reported a non-assertion failure');
+  assertReport(category === 'test');
+  return 'failed';
 }
 
-function parseNodeReport(output: string, job: ToolJob): TestReportCounts {
+function parseNodeReport(output: string): TestReportCounts {
   const events = output.trim().split('\n').map(line => nodeEvent.parse(JSON.parse(line)));
   const last = events.pop();
   assertReport(last?.type === 'test:summary' && !last.data.file);
   const groups = Map.groupBy(events, nodeOutcome);
   assertReport(!groups.has('summary'));
-  const identities = (outcome: 'passed' | 'failed' | 'skipped' | 'todo') => (groups.get(outcome) ?? []).map(({ data }) => {
-    assertReport('name' in data);
-    return { path: toPosixPath(relative(job.cwd, data.file)), name: data.name };
-  });
-  const failedTests = identities('failed');
-  const passedTests = identities('passed');
   const size = (outcome: ReturnType<typeof nodeOutcome>) => groups.get(outcome)?.length ?? 0;
-  const passed = passedTests.length;
+  const passed = size('passed');
+  const failed = size('failed');
   const skipped = size('skipped');
   const todo = size('todo');
   const loaded = size('loaded');
   const { counts, success } = last.data;
-  const total = passed + skipped + todo + failedTests.length;
-  assertReport(success === !failedTests.length && counts.cancelled === 0 && counts.failed === failedTests.length &&
+  const total = passed + skipped + todo + failed;
+  assertReport(success === !failed && counts.cancelled === 0 && counts.failed === failed &&
     counts.tests === total + loaded && counts.passed === passed + loaded && counts.skipped === skipped && counts.todo === todo);
-  return {
-    total,
-    passed,
-    skipped: skipped + todo,
-    failed: failedTests.length,
-    failedTests,
-    passedTests,
-    skippedTests: identities('skipped').concat(identities('todo')),
-  };
+  return { total, passed, skipped: skipped + todo, failed };
 }
 
 function parseJestReport(output: string): TestReportCounts {
@@ -126,15 +112,8 @@ export const nodeReporter: TestReporter = {
     }
     return command;
   },
-  async parse(job, stdout) {
-    return parseNodeReport(stdout, job);
-  },
-  attributeFailure(job, stdout) {
-    try {
-      return attributeFromReport(job, parseNodeReport(stdout, job));
-    } catch (error) {
-      return attributeFromReport(job, undefined, error);
-    }
+  async parse(_job, stdout) {
+    return parseNodeReport(stdout);
   },
 };
 

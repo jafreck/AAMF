@@ -1,10 +1,9 @@
 import { readFile } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { SaxesParser } from 'saxes';
 import { z } from 'zod';
 import type { Spec } from '../../configuration.ts';
-import type { Attribution, TestIdentity } from '../../contracts.ts';
-import { preservesPosixMode, toPosixPath } from '../../platform.ts';
+import { preservesPosixMode } from '../../platform.ts';
 import { files } from '../../verification/tree.ts';
 import type {
   EnvironmentAdapter,
@@ -17,7 +16,7 @@ import type {
   TestReporter,
   ToolJob,
 } from '../contract.ts';
-import { assertReport, duplicateTest, InvalidReport, NonAssertionFailure, passingTotals } from '../reporters.ts';
+import { assertReport, passingTotals } from '../reporters.ts';
 
 export const count = z.int().nonnegative();
 export const nonEmpty = z.string().min(1);
@@ -35,7 +34,6 @@ export const zeroCounts = () => ({ total: 0, passed: 0, skipped: 0, failed: 0 })
 export const defaultEnvironment = (overrides: Partial<EnvironmentAdapter> = {}): EnvironmentAdapter => ({
   cacheEnv: { XDG_CACHE_HOME: 'cache' },
   sharedCacheEnv: {},
-  cacheSeed: [],
   offlineEnv: {},
   localBinDirs: [],
   scopeGuardFiles: {},
@@ -55,7 +53,6 @@ export interface DeclarativePackOptions {
   readonly moduleEntryNames?: readonly string[];
   readonly manifest?: ManifestAdapter;
   readonly environment?: Partial<EnvironmentAdapter>;
-  readonly toolchain?: LanguagePack['toolchain'];
   readonly indexing?: IndexingAdapter;
   readonly testReporters?: readonly TestReporter[];
 }
@@ -76,49 +73,9 @@ export function definePack(options: DeclarativePackOptions): LanguagePack {
     moduleEntryNames: options.moduleEntryNames ?? [],
     manifest: options.manifest,
     environment: defaultEnvironment(options.environment),
-    toolchain: options.toolchain,
     indexing: options.indexing ?? {},
     testReporters: options.testReporters,
   };
-}
-
-export function attributeFromReport(
-  job: ToolJob,
-  report: TestReportCounts | undefined,
-  error?: unknown,
-): Attribution {
-  if (!report) {
-    if (error instanceof NonAssertionFailure) return { kind: 'unattributable', reason: 'non-assertion' };
-    if (error instanceof SyntaxError || error instanceof InvalidReport || error instanceof z.ZodError) {
-      return { kind: 'unattributable', reason: 'invalid-report' };
-    }
-    return { kind: 'unattributable', reason: 'no-identities' };
-  }
-  const { total, passed, skipped, failed, failedTests } = report;
-  if (!failed || total !== passed + skipped + failed) return { kind: 'unattributable', reason: 'invalid-report' };
-  if (!failedTests?.length) return { kind: 'unattributable', reason: 'no-identities' };
-  if (failedTests.length !== failed || !failedTests.every(test => job.paths.includes(test.path))) {
-    return { kind: 'unattributable', reason: 'invalid-report' };
-  }
-  const duplicate = duplicateTest(report);
-  if (duplicate) return { kind: 'unattributable', reason: 'duplicate-name', test: duplicate };
-  return { kind: 'attributed', tests: [...failedTests] };
-}
-
-export function locatePath(job: ToolJob, file: string): string | undefined {
-  const direct = toPosixPath(relative(job.cwd, resolve(job.cwd, file)));
-  if (job.paths.includes(direct)) return direct;
-  const matches = job.paths.filter(candidate => direct.endsWith(`/${candidate}`) || candidate.endsWith(`/${direct}`));
-  const longest = Math.max(0, ...matches.map(candidate => candidate.length));
-  const best = matches.filter(candidate => candidate.length === longest);
-  if (best.length === 1) return best[0];
-  if (best.length > 1) return undefined;
-  return direct && !direct.startsWith('../') && direct !== '..' ? direct : undefined;
-}
-
-export function choosePath(job: ToolJob, candidates: readonly (string | undefined)[]) {
-  const defined = candidates.filter((file): file is string => file !== undefined);
-  return defined.find(file => job.paths.includes(file)) ?? defined[0];
 }
 
 export function parseProjectXml(text: string, dotnet: boolean): ParsedManifest {
@@ -248,30 +205,16 @@ export async function xmlSuiteTotals(job: ToolJob, dotnet: boolean, reports: str
 
 export const assertionReportSchema = passingTotals.extend({
   failed: count,
-  failedTests: z.array(z.strictObject({ path: nonEmpty, name: nonEmpty })).optional(),
-  passedTests: z.array(z.strictObject({ path: nonEmpty, name: nonEmpty })).optional(),
 });
 
-export function parseJsonTestReport(output: string, job: ToolJob): TestReportCounts {
-  const report = assertionReportSchema.parse(JSON.parse(output));
-  if (report.passedTests) {
-    assertReport(report.passedTests.length === report.passed, 'Incomplete passedTests: expected one identity per passing test');
-    assertReport(report.passedTests.every(test => job.paths.includes(test.path)), 'Invalid path in passedTests');
-  }
-  return report;
+export function parseJsonTestReport(output: string): TestReportCounts {
+  return assertionReportSchema.parse(JSON.parse(output));
 }
 
 export const jsonReporter: TestReporter = {
   id: 'json',
-  async parse(job, stdout) {
-    return parseJsonTestReport(stdout, job);
-  },
-  attributeFailure(job, stdout) {
-    try {
-      return attributeFromReport(job, parseJsonTestReport(stdout, job));
-    } catch (error) {
-      return attributeFromReport(job, undefined, error);
-    }
+  async parse(_job, stdout) {
+    return parseJsonTestReport(stdout);
   },
 };
 
@@ -291,5 +234,3 @@ export const junitReporter: TestReporter = {
     return xmlSuiteTotals(job, false, reportsDir, prior);
   },
 };
-
-export type { TestIdentity };

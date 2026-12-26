@@ -11,9 +11,9 @@ export function recovery(root: string) {
     const child = spawnSync(process.execPath, [script, root, JSON.stringify(action), until, fault],
       { encoding: 'utf8', timeout: 55_000 });
     if (child.error) throw child.error;
-    if (fault === 'cold' || fault === 'drift') {
+    if (fault === 'verify' || fault === 'drift') {
       expect(child.status).toBe(1);
-      expect(child.stderr).toContain(fault === 'cold' ? 'Cold verification interrupted' : 'Source identity changed');
+      expect(child.stderr).toContain(fault === 'verify' ? 'Final verification interrupted' : 'Source identity changed');
     } else if (fault && fault !== 'overlap') {
       if (process.platform === 'win32') expect(child.status, child.stderr).not.toBe(0);
       else expect(child.signal, child.stderr).toBe('SIGKILL');

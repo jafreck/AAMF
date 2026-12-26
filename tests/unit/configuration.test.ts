@@ -9,32 +9,12 @@ const commands = {
 };
 const model = { model: 'example', effort: 'high', context: 'long_context' };
 const route = { ...model, tier: 'fast' };
-const deepseek = {
-  auth: 'account', provider: 'deepseek-account', profile: 'headless', permissionMode: 'danger-full-access',
-  home: '~/.dsh', extraArgs: ['--verbose'],
-};
-const deepseekConfig = {
-  projectName: 'deepseek', source: { path: 'source', language: 'typescript' },
-  target: { outputPath: 'target', language: 'javascript' },
-  agents: { runtime: 'deepseek', deepseek },
-};
-const antigravity = {
-  outputFormat: 'stream-json', mode: 'auto', sandbox: false,
-  dangerouslySkipPermissions: true, disableSlashCommands: true, noServer: true,
-  printTimeout: '10m', extraArgs: ['--log-file', 'agy.log'],
-};
-const antigravityConfig = {
-  projectName: 'antigravity', source: { path: 'source', language: 'typescript' },
-  target: { outputPath: 'target', language: 'javascript' },
-  agents: { runtime: 'antigravity', antigravity },
-};
 const config = {
   version: 2, projectName: 'addition', guidance: ['Use pure functions'],
   requirements: [{ id: 'bounded-memory', description: 'Bounded memory use', scope: 'workspace' }],
   source: {
     path: 'source', language: 'typescript', languages: ['typescript', 'javascript'], branch: 'release',
     include: ['lib/**'], exclude: ['**/generated/**'], entryPoints: ['lib/index.ts'],
-    buildProfiles: [{ name: 'base', defines: ['CHECKS'], platform: 'darwin', notes: 'Host build' }],
     indexers: { typescript: {
       command: 'scip-ts', args: ['index', '--output', '{output}'], cwd: '.', timeoutMs: 600_000, env: { INDEX_MODE: 'strict' },
     } },
@@ -48,7 +28,6 @@ const config = {
     apiCompatibility: 'strict',
     prohibitedDependencies: ['left-pad'], allowedDependencies: ['zod'], allowExternalDependencies: false,
     strictDeadCodeLint: false,
-    waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
   },
   verification: {
     maxTaskAuditFailures: 3, maxUnitVerifyRepairs: 4, maxUnitParityRounds: 5,
@@ -63,7 +42,8 @@ const config = {
     loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
   },
   agents: {
-    runtime: 'copilot', cliCommand: 'provider', concurrency: 2, timeoutMs: 3000, inactivityTimeoutMs: 500,
+    runtime: 'copilot', cliCommand: 'provider', extraArgs: ['--verbose'], env: { AGENT_MODE: 'strict' },
+    concurrency: 2, timeoutMs: 3000, inactivityTimeoutMs: 500,
     progressTimeoutMs: 1000, transportRetries: 2, schemaRetries: 3, tiers: { fast: model }, byRole: { resolver: route },
     retryEscalation: { ...route, onAttempt: 2 }, tokenBudget: 10000,
     costOverrides: { example: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 } },
@@ -77,7 +57,7 @@ const config = {
       aliases: ['customlang'], sourceExtension: 'xyz', sourceExtensions: ['xy'], defaultCommands: { ...commands },
       unitRootBarrels: ['lib'], moduleEntryNames: ['index.js'], gitignore: ['build/'],
       testPatterns: ['**/*.test.js'], manifest: 'npm',
-      lockfiles: ['package-lock.json'], cacheEnv: { TOOL_CACHE: 'cache' }, cacheSeed: ['cache/seed'],
+      lockfiles: ['package-lock.json'], cacheEnv: { TOOL_CACHE: 'cache' },
     },
   },
 };
@@ -100,11 +80,7 @@ function locate(input: unknown, option: string) {
 for (const option of Object.keys(changeMatrix)) {
   const input = option === 'agents.replayDir'
     ? { ...config, agents: { runtime: 'replay', replayDir: 'captures' } }
-    : option.startsWith('agents.deepseek.')
-      ? deepseekConfig
-      : option.startsWith('agents.antigravity.')
-        ? antigravityConfig
-        : config;
+    : config;
   it(`accepts explicit ${option}`, () => {
     expect(locate(schema.parse(input), option).value).toEqual(locate(input, option).value);
   });
@@ -172,8 +148,9 @@ it('accepts the Antigravity runtime and validates supported effort, context, and
   for (const invalid of [
     { runtime: 'antigravity', tiers: { balanced: { model: 'gemini-helium-high', context: 'long_context' as const } } },
     { runtime: 'antigravity', tiers: { balanced: { model: 'gemini-helium-high', effort: 'minimal' as const } } },
-    { runtime: 'antigravity', progressTimeoutMs: 60_000, antigravity: { outputFormat: 'json' as const } },
+    { runtime: 'claude-code', progressTimeoutMs: 60_000 },
     { runtime: 'copilot', antigravity: { noServer: true } },
+    { runtime: 'deepseek', deepseek: { profile: 'headless' } },
   ]) {
     expect(schema.safeParse({ ...base, agents: invalid }).success).toBe(false);
   }

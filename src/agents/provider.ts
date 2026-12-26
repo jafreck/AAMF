@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
-import { lstat, mkdir, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { lstat, mkdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { AgentLauncher, createCopilotProgressTracker, SandboxService, type AgentInvocationOptions,
   type AgentResult, type LoggerLike, type RateLimitGate } from '@cadre-dev/framework/runtime';
@@ -86,18 +85,12 @@ function ensureConfinement(sandbox: SandboxService, stateDir: string) {
 
 export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: LoggerLike) {
   const { agents, pipeline } = spec;
-  const { runtime, cliCommand, timeoutMs, inactivityTimeoutMs, progressTimeoutMs, deepseek, antigravity } = agents;
+  const { runtime, cliCommand, extraArgs, env: agentEnv, timeoutMs, inactivityTimeoutMs, progressTimeoutMs } = agents;
   const backend = runtime === 'copilot' ? 'copilot' : runtime === 'claude-code' ? 'claude'
     : runtime === 'antigravity' ? 'antigravity' : 'deepseek';
   const pack = language(spec, spec.target.language);
   const hasCacheEnv = Object.keys(pack.environment.cacheEnv).length > 0;
   const hasSharedCacheEnv = Object.keys(pack.environment.sharedCacheEnv).length > 0;
-  const provider = deepseek.provider ?? (deepseek.auth === 'account' ? 'deepseek-account' : undefined);
-  const dshHome = runtime === 'deepseek'
-    ? deepseek.home ?? (deepseek.auth === 'account' ? join(homedir(), '.dsh') : undefined)
-    : undefined;
-  const dshPatch = dshHome ? join(pipeline.stateDir, '.aamf-deepseek', 'patch.json') : undefined;
-  const dshExtraArgs = dshPatch ? [...deepseek.extraArgs, '--patch', dshPatch] : deepseek.extraArgs;
   const inlineSystem = runtime === 'deepseek' || runtime === 'antigravity';
   const launcher = new AgentLauncher({
     agent: {
@@ -106,23 +99,18 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
       claude: { cliCommand, strictMcpConfig: true, structuredUsageOnly: true },
       deepseek: {
         cliCommand, agentDir: join(pipeline.stateDir, '.aamf-agent-instructions'),
-        approvalPolicy: 'never', permissionMode: deepseek.permissionMode ?? 'workspace-write', structuredUsageOnly: true,
-        provider, profile: deepseek.profile, extraArgs: dshExtraArgs,
+        approvalPolicy: 'never', permissionMode: 'workspace-write', structuredUsageOnly: true,
+        extraArgs,
       },
       antigravity: {
         cliCommand, agentDir: join(pipeline.stateDir, '.aamf-agent-instructions'),
-        outputFormat: antigravity.outputFormat ?? 'stream-json', mode: antigravity.mode,
-        sandbox: antigravity.sandbox ?? false,
-        dangerouslySkipPermissions: antigravity.dangerouslySkipPermissions ?? true,
-        disableSlashCommands: antigravity.disableSlashCommands ?? true,
-        noServer: antigravity.noServer ?? true,
-        printTimeout: antigravity.printTimeout, extraArgs: antigravity.extraArgs,
-        structuredUsageOnly: true,
+        outputFormat: 'stream-json', sandbox: false,
+        dangerouslySkipPermissions: true, disableSlashCommands: true, noServer: true,
+        extraArgs, structuredUsageOnly: true,
       },
     },
     environment: { extraPath: [] },
   }, logger, { rateLimitGate, agentLogDir: join(pipeline.stateDir, '.aamf-agent-logs') });
-  let patch: Promise<void> | undefined;
 
   return async (input: Request, env: DispatchEnvironment, onInvocation: NonNullable<AgentInvocationOptions['onInvocation']>,
     inputRoot?: string, logInvocationId?: string) => {
@@ -131,11 +119,9 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
     const readableRoots = [sourceRoot, ...(inputRoot ? [inputRoot] : []), ...(retrieval?.readable ?? [])];
     const sandboxReadableRoots = [
       ...readableRoots,
-      ...(dshPatch ? [dirname(dshPatch)] : []),
       ...(grants.shell ? (pack.environment.toolReadableRoots?.() ?? []) : []),
     ];
     const roots = readOnly ? [] : input.allowSpillover ? [cwd] : await writableRoots(cwd, work);
-    if (dshHome) roots.push(dshHome);
     const cacheRoot = grants.shell && hasCacheEnv ? join(pipeline.stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
       await mkdir(cacheRoot, { recursive: true, mode: 0o700 });
@@ -160,10 +146,6 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
         },
       });
       await ensureConfinement(sandbox, pipeline.stateDir);
-      if (dshPatch) await (patch ??= (async () => {
-        await mkdir(dirname(dshPatch), { recursive: true });
-        await writeFile(dshPatch, JSON.stringify(deepseekPatch(deepseek.auth)), { encoding: 'utf8', mode: 0o600 });
-      })());
       await launcher.init();
       signal.throwIfAborted();
       const tools = ['Read', 'Grep', 'Glob', ...(grants.write ? ['Write', 'Edit'] : []), ...(grants.shell ? ['Bash'] : [])];
@@ -190,8 +172,8 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
         isProgressChunk: progressTimeoutMs && runtime === 'copilot' ? createCopilotProgressTracker() : undefined,
         sandbox, writableRoots: roots, readableRoots: sandboxReadableRoots,
         env: {
+          ...agentEnv,
           AAMF_SOURCE_PATH: sourceRoot, AAMF_INPUT_PATH: inputRoot,
-          ...(dshHome ? { DSH_HOME: dshHome } : {}),
           ...(cacheRoot ? cacheEnvironment(pack, cacheRoot) : {}),
           ...sharedCache,
           ...(grants.shell && spec.verification.offlineVerify ? pack.environment.offlineEnv : {}),
@@ -204,14 +186,6 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
       }
     }
   };
-}
-
-function deepseekPatch(auth: 'api-key' | 'account') {
-  return [
-    { id: 'credentials', disabled: false },
-    ...(auth === 'account'
-      ? [{ id: 'authorization', disabled: false }, { id: 'deepseek-account', disabled: false }] : []),
-  ];
 }
 
 export function terminal(response: AgentResult, edited: boolean): string {

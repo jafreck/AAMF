@@ -1,4 +1,4 @@
-import { assertExportRevision, resolveLiveState, type LiveObservation } from '../policy/observations.ts';
+import { resolveLiveState, type LiveObservation } from '../policy/observations.ts';
 import { openRunReader, readLiveObservation, type DashboardFacts, type RunQueries } from '../state/read-model.ts';
 import { flow } from './flow.ts';
 
@@ -14,15 +14,8 @@ export function project(facts: DashboardFacts, live?: LiveObservation) {
   };
 }
 
-export function projectQueries(queries: RunQueries, live?: LiveObservation) {
-  const facts = queries.facts();
-  assertExportRevision(queries.marker, facts.marker);
-  return project(facts, live);
-}
-
 export function observeQueries(queries: RunQueries, readLive: LiveReader) {
   const facts = queries.facts();
-  assertExportRevision(queries.marker, facts.marker);
   const live = readLive({ runId: facts.id, owner: facts.owner });
   return {
     snapshot: project(facts, live),

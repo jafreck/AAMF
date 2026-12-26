@@ -49,7 +49,7 @@ const samplePlan: Plan = {
     }],
   }],
   obligations: [{ id: 'ob-1', description: 'core behavior parity' }],
-  finalization: { tests: ['tests/e2e.test.ts'], documentation: ['README.md'] },
+  finalization: { tests: ['tests/e2e.test.ts'] },
 };
 
 describe('schema', () => {

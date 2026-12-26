@@ -87,7 +87,7 @@ function threeWayMerge(baseBuf: Buffer, oursBuf: Buffer, theirsBuf: Buffer): { c
 }
 
 function nativeOnly(): never {
-  throw new Error('Use the native Git suite for adoption, bundles and export');
+  throw new Error('Use the native Git suite for export');
 }
 
 export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
@@ -248,7 +248,7 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
         return header + (left ? `-${left.toString()}\n` : '') + (right ? `+${right.toString()}\n` : '');
       }).join('');
     },
-    adopt: nativeOnly, bundle: nativeOnly, unbundle: nativeOnly, exportRef: nativeOnly, observeRef: nativeOnly,
+    exportRef: nativeOnly, observeRef: nativeOnly,
   };
   return {
     git,

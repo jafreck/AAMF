@@ -16,7 +16,7 @@ import { Graph, type Look } from './graph.ts';
 import { Inspector, type Subject } from './inspector.ts';
 import { Ledger } from './ledger.ts';
 import { LoreGraph, type LoreLook } from './lore-graph.ts';
-import { dashboardSnapshot, offlineSnapshot, parseInvalidation, refetch } from './revision.ts';
+import { dashboardSnapshot, parseInvalidation, refetch } from './revision.ts';
 import { Timeline } from './timeline.ts';
 
 type View = 'graph' | 'timeline' | 'ledger' | 'lore';
@@ -41,12 +41,10 @@ const phaseDisplay: Record<NonExecutingPhase, { label: string; placement: 'leadi
   starting: { label: 'starting session', placement: 'leading' },
   indexing: { label: 'indexing source', placement: 'leading' },
   recovery: { label: 'recovering state', placement: 'leading' },
-  adopting: { label: 'adopting change', placement: 'trailing' },
   finishing: { label: 'finishing session', placement: 'trailing' },
 };
 
-function liveBadgeClass(live: boolean, connected: boolean, liveness: SessionLiveness | undefined): string {
-  if (!live) return 'live off';
+function liveBadgeClass(connected: boolean, liveness: SessionLiveness | undefined): string {
   if (!connected) return 'live';
   if (liveness === 'running') return 'live run';
   if (liveness === 'stopped') return 'live idle';
@@ -86,25 +84,14 @@ function isSourceOverview(value: unknown): value is SourceOverview {
 function start() {
   const app = document.getElementById('app')!;
   const embedded = document.getElementById('snapshot')!;
-  const pages = Array.from(document.querySelectorAll('script[data-export-page]'), page => JSON.parse(page.textContent!));
-  const value: unknown = JSON.parse(embedded.textContent!);
-  const initial = pages.length ? offlineSnapshot(value, pages) : value;
+  const initial: unknown = JSON.parse(embedded.textContent!);
   if (!dashboardSnapshot(initial)) throw new Error('Invalid dashboard snapshot');
   let run = initial;
-  const live = document.body.dataset.live === 'true' && location.protocol === 'http:';
-  const embeddedLore = document.getElementById('lore');
   let loreData: SourceOverview | null = null;
-  let loreStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error' = live ? 'idle' : 'empty';
+  let loreStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error' = 'idle';
   let loreError = '';
-  if (embeddedLore?.textContent) {
-    const parsed: unknown = JSON.parse(embeddedLore.textContent);
-    if (isSourceOverview(parsed)) {
-      loreData = parsed;
-      loreStatus = 'ready';
-    }
-  }
-  const details = new Details(live);
-  let ctx = context(run, live);
+  const details = new Details();
+  let ctx = context(run);
 
   const state = {
     view: 'graph' as View,
@@ -117,7 +104,7 @@ function start() {
     filters: new Set<Filter>(),
     loreFilters: new Set<LoreFilter>(),
     selected: null as string | null,
-    connection: live ? 'Connecting' : 'Offline snapshot',
+    connection: 'Connecting',
   };
   let sc: Scene | null = null;
   let sceneKey = '';
@@ -138,7 +125,7 @@ function start() {
   }
 
   function ensureLore() {
-    if (!live || loreStatus === 'loading' || loreStatus === 'ready') return;
+    if (loreStatus === 'loading' || loreStatus === 'ready') return;
     loreStatus = 'loading';
     loreError = '';
     void fetch('/api/lore', { cache: 'no-store' }).then(async response => {
@@ -243,7 +230,7 @@ function start() {
     setTimeout(() => { URL.revokeObjectURL(link.href); }, 1000);
   } }, 'Save JSON');
   app.replaceChildren(h('header', { class: 'top' },
-    h('div', { class: 'brand' }, h('strong', {}, 'AAMF'), identity, connection, h('span', { class: 'grow' }), live ? h('a', { class: 'btn', href: '/report.md' }, 'Report') : null, save),
+    h('div', { class: 'brand' }, h('strong', {}, 'AAMF'), identity, connection, h('span', { class: 'grow' }), h('a', { class: 'btn', href: '/report.md' }, 'Report'), save),
     totals, strip),
     toolbar, h('div', { class: 'main' }, area, inspector.root));
 
@@ -467,14 +454,14 @@ function start() {
       } }, `generation ${run.generation}`) : `generation ${run.generation}`,
       ` · revision ${run.revision}`);
     const active = activeStageInfo();
-    const isLiveConnected = live && state.connection === 'Live';
-    connection.className = liveBadgeClass(live, isLiveConnected, run.liveness);
+    const isLiveConnected = state.connection === 'Live';
+    connection.className = liveBadgeClass(isLiveConnected, run.liveness);
     const activity = active.phase?.label
       ?? (active.stageInfo ? `stage ${active.stageInfo.stage} ${active.stageInfo.label}` : null);
     const liveness = run.liveness === 'running'
       ? activity ? `running · ${activity}` : 'running'
       : run.liveness === 'unknown' ? 'liveness unknown' : run.liveness === 'stopped' ? 'stopped' : 'no session';
-    connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? ` · ${liveness}` : ''}` : state.connection;
+    connection.textContent = isLiveConnected ? `${state.connection} · ${liveness}` : state.connection;
     const u = run.usage;
     let first = Infinity;
     for (const step of run.steps) first = Math.min(first, step.startedAt);
@@ -536,7 +523,7 @@ function start() {
   }
 
   function update() {
-    ctx = context(run, live);
+    ctx = context(run);
     details.bind({ runId: run.id, revision: run.revision });
     if (state.selected && !kind(state.selected)) state.selected = null;
     header();
@@ -744,44 +731,42 @@ function start() {
 
   sync();
   update();
-  if (live) {
-    const ticker = setInterval(() => {
-      if (state.connection === 'Live' && run.liveness === 'running' && runStart !== null && elapsedValue) {
-        elapsedValue.textContent = duration(Math.max(ctx.latest, Date.now()) - runStart);
-      }
-    }, 1000);
-    window.addEventListener('pagehide', () => { clearInterval(ticker); }, { once: true });
-    const stream = new EventSource('/events');
-    let request = 0;
-    stream.onmessage = event => {
-      const current = ++request;
-      let invalidation: RunInvalidation;
-      try { invalidation = parseInvalidation(JSON.parse(event.data)); }
-      catch { state.connection = 'Disconnected · invalid update'; header(); return; }
-      if (invalidation.availability !== 'ready') {
-        state.connection = `Unavailable · ${invalidation.availability}`;
-        header();
-        return;
-      }
-      state.connection = 'Live';
-      void refetch(async () => {
-        const response = await fetch('/api/snapshot', { cache: 'no-store' });
-        if (!response.ok) throw new Error(String(response.status));
-        const next: unknown = await response.json();
-        if (!dashboardSnapshot(next)) throw new Error('Invalid dashboard snapshot');
-        return next;
-      }, run, invalidation).then(next => {
-        if (current !== request) return;
-        if (next) run = next;
-        update();
-      }, () => {
-        if (current !== request) return;
-        state.connection = 'Disconnected · snapshot unavailable';
-        header();
-      });
-    };
-    stream.onerror = () => { state.connection = 'Disconnected · retrying'; header(); };
-  }
+  const ticker = setInterval(() => {
+    if (state.connection === 'Live' && run.liveness === 'running' && runStart !== null && elapsedValue) {
+      elapsedValue.textContent = duration(Math.max(ctx.latest, Date.now()) - runStart);
+    }
+  }, 1000);
+  window.addEventListener('pagehide', () => { clearInterval(ticker); }, { once: true });
+  const stream = new EventSource('/events');
+  let request = 0;
+  stream.onmessage = event => {
+    const current = ++request;
+    let invalidation: RunInvalidation;
+    try { invalidation = parseInvalidation(JSON.parse(event.data)); }
+    catch { state.connection = 'Disconnected · invalid update'; header(); return; }
+    if (invalidation.availability !== 'ready') {
+      state.connection = `Unavailable · ${invalidation.availability}`;
+      header();
+      return;
+    }
+    state.connection = 'Live';
+    void refetch(async () => {
+      const response = await fetch('/api/snapshot', { cache: 'no-store' });
+      if (!response.ok) throw new Error(String(response.status));
+      const next: unknown = await response.json();
+      if (!dashboardSnapshot(next)) throw new Error('Invalid dashboard snapshot');
+      return next;
+    }, run, invalidation).then(next => {
+      if (current !== request) return;
+      if (next) run = next;
+      update();
+    }, () => {
+      if (current !== request) return;
+      state.connection = 'Disconnected · snapshot unavailable';
+      header();
+    });
+  };
+  stream.onerror = () => { state.connection = 'Disconnected · retrying'; header(); };
 }
 
 start();

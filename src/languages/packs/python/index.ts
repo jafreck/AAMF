@@ -1,7 +1,6 @@
 import { preservesPosixMode } from '../../../platform.ts';
 import { definePack, envReference } from '../shared.ts';
 import { pythonManifest } from './manifest.ts';
-import { extractPythonModules, installedPythonModules } from './modules.ts';
 import { pytestReporter } from './reporter.ts';
 
 const pythonBin = preservesPosixMode() ? 'python3' : 'python';
@@ -19,12 +18,6 @@ export const pythonPack = definePack({
   indexing: {
     scip: 'scip-python',
     metadataFiles: ['pyproject.toml', 'setup.cfg', 'setup.py', 'pyrightconfig.json'],
-  },
-  toolchain: {
-    interpreters: ['python', 'py'],
-    scriptExtensions: ['.py'],
-    extractModules: extractPythonModules,
-    fingerprintModules: installedPythonModules,
   },
   environment: {
     cacheEnv: { PIP_CACHE_DIR: 'pip' },

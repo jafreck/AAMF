@@ -10,7 +10,6 @@ import {
   type ParityChange,
   type Plan,
   type Revision,
-  type TestIdentity,
   type Unit,
   type Verification,
 } from '../contracts.ts';
@@ -365,7 +364,7 @@ export async function mergeWithSpilloverRecovery(
             unit: context.unit,
             job: 'verify',
             contextScope: context.unit ? { kind: 'unit', unitId: context.unit.id } : { kind: 'workspace' },
-            evidence: repairEvidence(current.tree, incomingDiff, [{ conflict: conflict.path, reason: conflict.reason }], []),
+            evidence: repairEvidence(current.tree, incomingDiff, [{ conflict: conflict.path, reason: conflict.reason }]),
           },
         });
         const content = await readFile(join(cwd, conflict.path), 'utf8').catch(() => '');
@@ -400,15 +399,11 @@ export async function formatAndReconcile(
   message: string,
   signal: AbortSignal,
   runFormat = true,
-  protectedPaths: readonly string[] = [],
 ): Promise<Revision> {
   if ((!runFormat || !s.format) && !s.reconcile) return rev;
-  const formatPaths = protectedPaths.length
-    ? changedPaths.filter(file => !protectedPaths.some(guard => pathsOverlap(guard, file)))
-    : changedPaths;
   return s.git.checkout(rev, async cwd => {
-    if (runFormat && s.format && formatPaths.length) {
-      await s.format(cwd, formatPaths, signal);
+    if (runFormat && s.format && changedPaths.length) {
+      await s.format(cwd, changedPaths, signal);
     }
     if (s.reconcile) {
       await s.reconcile(cwd, changedPaths, signal);
@@ -449,15 +444,9 @@ function issueToFindingInput(
     message: finding.message,
     paths: finding.paths,
     obligations: finding.obligations,
-    test: finding.test ?? null,
     status,
     deferredToStage: finding.deferredToStage ?? null,
   };
-}
-
-function touchesProtected(changed: readonly string[], protectedPaths: readonly string[]): string | undefined {
-  if (!protectedPaths.length) return undefined;
-  return changed.find(file => protectedPaths.some(guard => pathsOverlap(guard, file)));
 }
 
 export interface VerifyCycleOptions {
@@ -471,8 +460,6 @@ export interface VerifyCycleOptions {
   readonly units?: readonly Unit[];
   readonly maxRounds: number;
   readonly maxParallelRepairs?: number;
-  readonly requiredTests?: readonly TestIdentity[];
-  readonly protectedPaths?: readonly string[];
   readonly priority?: number;
 }
 
@@ -503,7 +490,6 @@ async function runDeterministicGates(
       units: options.units ?? options.plan.units,
       tree: rev.tree,
       profile: s.writer.profile,
-      requiredTests: options.requiredTests,
     }),
     signal,
   ));
@@ -516,7 +502,6 @@ export async function runVerifyCycle(
 ): Promise<VerifyCycleResult> {
   const maxAgents = options.maxParallelRepairs ?? s.spec.verification.maxParallelRepairs;
   const fallbackPaths = options.unit ? [options.unit.root] : ['.'];
-  const protectedPaths = options.protectedPaths ?? [];
   let current = options.subject;
   let prefetched: { tree: string; gates: Gate[] } | undefined;
   let protectedViolation: string | undefined;
@@ -533,7 +518,6 @@ export async function runVerifyCycle(
         `${options.name}:format:${round}`,
         signal,
         true,
-        protectedPaths,
       );
       current = formatted;
     }
@@ -669,17 +653,10 @@ export async function runVerifyCycle(
                     job: 'verify',
                     contextScope: options.unit ? { kind: 'unit', unitId: options.unit.id } : { kind: 'workspace' },
                     priority: options.priority,
-                    evidence: repairEvidence(preMerge.tree, patch, observations, protectedPaths),
+                    evidence: repairEvidence(preMerge.tree, patch, observations),
                   },
                 });
                 const captured = await s.git.captureEdits(cwd, preMerge, cluster.paths, `${options.name}:repair:${cluster.id}`);
-                const violated = touchesProtected(captured.changed, protectedPaths);
-                if (violated) {
-                  const message = `Cannot modify protected path: ${violated}`;
-                  protectedViolation = message;
-                  failStep(s.writer, repairStep.id, message, { result: preMerge });
-                  return { cluster, revision: preMerge };
-                }
                 await s.git.pin(captured.revision);
                 recordCapturedSpillovers(s, repairStep.id, { unitId: options.unit?.id ?? null }, captured.extra, output.outOfScopeEdits);
                 completeStep(s.writer, repairStep.id, { result: captured.revision, summary: output.summary });
@@ -730,7 +707,6 @@ export async function runVerifyCycle(
         `${options.name}:format-merge:${round + 1}`,
         signal,
         true,
-        protectedPaths,
       );
       const combinedGates = await runDeterministicGates(s, combined, options, signal);
       const regressed = combinedGates.some(g => !g.passed && prevPassing.has(g.name));
@@ -748,7 +724,6 @@ export async function runVerifyCycle(
             `${options.name}:format-branch:${round + 1}:${branch.cluster.id}`,
             signal,
             true,
-            protectedPaths,
           );
           const branchGates = await runDeterministicGates(s, formattedBranch, options, signal);
           const branchRegressed = branchGates.some(g => !g.passed && prevPassing.has(g.name));
@@ -833,8 +808,6 @@ export interface ParityCycleOptions {
   readonly maxVerifyRepairs?: number;
   readonly files?: readonly string[];
   readonly obligations?: readonly string[];
-  readonly requiredTests?: readonly TestIdentity[];
-  readonly protectedPaths?: readonly string[];
   readonly priority?: number;
   readonly verifyScope?: Verification['scope'];
 }
@@ -853,7 +826,6 @@ export async function runParityCycle(
   signal: AbortSignal,
 ): Promise<ParityCycleResult> {
   const maxAgents = options.maxParallelRepairs ?? s.spec.verification.maxParallelRepairs;
-  const protectedPaths = options.protectedPaths ?? [];
   let current = options.subject;
   let protectedViolation: string | undefined;
   const recordedFindingIds: number[] = [];
@@ -1126,17 +1098,10 @@ export async function runParityCycle(
                       message: f.message,
                       paths: f.paths,
                       repairGroup: f.repairGroup,
-                    })), protectedPaths),
+                    }))),
                   },
                 });
                 const captured = await s.git.captureEdits(cwd, preMerge, cluster.paths, `${options.name}:parity-repair:${cluster.id}`);
-                const violated = touchesProtected(captured.changed, protectedPaths);
-                if (violated) {
-                  const message = `Cannot modify protected path: ${violated}`;
-                  protectedViolation = message;
-                  failStep(s.writer, repairStep.id, message, { result: preMerge });
-                  return { cluster, revision: preMerge };
-                }
                 await s.git.pin(captured.revision);
                 recordCapturedSpillovers(s, repairStep.id, { unitId: options.unit?.id ?? null }, captured.extra, output.outOfScopeEdits);
                 completeStep(s.writer, repairStep.id, { result: captured.revision, summary: output.summary });
@@ -1192,8 +1157,6 @@ export async function runParityCycle(
         unit: options.unit,
         maxRounds: options.maxVerifyRepairs ?? s.spec.verification.maxUnitVerifyRepairs,
         maxParallelRepairs: maxAgents,
-        requiredTests: options.requiredTests,
-        protectedPaths,
         priority: options.priority,
       },
       signal,

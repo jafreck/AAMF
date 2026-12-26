@@ -1,4 +1,4 @@
-import type { Plan, Revision, TestIdentity } from '../contracts.ts';
+import type { Plan, Revision } from '../contracts.ts';
 import { isTestPath } from '../languages/index.ts';
 import {
   activePlan,
@@ -11,11 +11,9 @@ import {
   completeStep,
   failStep,
   listDeferredFindings,
-  listGateRuns,
   listOpenFindings,
   startStep,
 } from '../state/execution.ts';
-import { hash } from '../state/schema.ts';
 import { launchStageAgent, type RetryPrevious } from './invocation.ts';
 import { pathsOverlap } from './locks.ts';
 import { runParityCycle, runVerifyCycle } from './repair.ts';
@@ -56,30 +54,10 @@ export async function verifyWorkspace(s: Services, signal: AbortSignal): Promise
   if (!workspaceResult.passed) {
     throw new Error(`Workspace verification failed (${workspaceResult.openFindings.length} open findings)`);
   }
-
-  const coldResult = await runVerifyCycle(
-    s,
-    {
-      stage: 4,
-      scope: 'cold',
-      name: 'oracle:cold',
-      base: baseRev,
-      subject: workspaceResult.revision,
-      plan,
-      units: plan.units,
-      maxRounds: s.spec.verification.maxWorkspaceVerifyRounds,
-      maxParallelRepairs: s.spec.verification.maxParallelRepairs,
-    },
-    signal,
-  );
-  if (!coldResult.passed) {
-    throw new Error(`Cold workspace verification failed (${coldResult.openFindings.length} open findings)`);
-  }
-
   recordCheckpoint(s.writer, {
     name: 'oracle',
     stage: 4,
-    revision: coldResult.revision,
+    revision: workspaceResult.revision,
     parent: headCp.id,
   });
 }
@@ -169,49 +147,12 @@ export async function verifyParity(s: Services, signal: AbortSignal): Promise<vo
   if (!parityResult.passed) {
     throw new Error(`Workspace parity failed (${parityResult.openFindings.length} open findings)`);
   }
-
-  const coldResult = await runVerifyCycle(
-    s,
-    {
-      stage: 5,
-      scope: 'cold',
-      name: 'verified:cold',
-      base: oracleRev,
-      subject: parityResult.revision,
-      plan,
-      units: plan.units,
-      maxRounds: s.spec.verification.maxWorkspaceVerifyRounds,
-      maxParallelRepairs: s.spec.verification.maxParallelRepairs,
-    },
-    signal,
-  );
-  if (!coldResult.passed) {
-    throw new Error(`Cold parity verification failed (${coldResult.openFindings.length} open findings)`);
-  }
-
   recordCheckpoint(s.writer, {
     name: 'verified',
     stage: 5,
-    revision: coldResult.revision,
+    revision: parityResult.revision,
     parent: oracleCp.id,
   });
-}
-
-async function assertPinnedReproducers(
-  s: Services,
-  pinnedEntries: ReadonlyMap<string, { mode: string; blob: string }>,
-  candidate: Revision,
-  protectedPaths: readonly string[],
-): Promise<void> {
-  if (!protectedPaths.length) return;
-  const currentEntries = await s.git.entries(candidate);
-  for (const file of protectedPaths) {
-    const before = pinnedEntries.get(file);
-    const after = currentEntries.get(file);
-    if (!before || !after || hash(before) !== hash(after)) {
-      throw new Error(`Cannot replace a pinned end-to-end reproducer: ${file}`);
-    }
-  }
 }
 
 export async function finalize(s: Services, signal: AbortSignal): Promise<void> {
@@ -224,15 +165,13 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   if (!verifiedCp) throw new Error('Finalization requires verified checkpoint');
   const verifiedRev: Revision = { commit: verifiedCp.commit, tree: verifiedCp.tree };
 
-  const { tests, documentation } = plan.finalization;
+  const { tests } = plan.finalization;
   if (tests.some(file => !isTestPath(s.spec, file))) {
     throw new Error('E2E paths must be pack-declared test files');
   }
 
   const maxAttempts = 1 + s.spec.verification.maxFinalRetries;
   let current = verifiedRev;
-  const protectedSet = new Set<string>();
-  const requiredTestMap = new Map<string, TestIdentity>();
   let e2eDone = false;
   let previousTest: RetryPrevious | undefined;
   let lastTestError: string | undefined;
@@ -245,6 +184,7 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
       name: 'final:test',
       base: current,
     });
+    let hasFindings = false;
     try {
       const files = await s.git.entries(current);
       const outcome = await s.git.checkout(current, async cwd => {
@@ -277,42 +217,32 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
         break;
       }
 
-      const defectTests = outcome.output.findings
-        .map(f => f.test)
-        .filter((item): item is TestIdentity => item !== undefined);
-      for (const testItem of defectTests) {
-        protectedSet.add(testItem.path);
-        requiredTestMap.set(`${testItem.path}\u0000${testItem.name}`, testItem);
-      }
-
+      hasFindings = outcome.output.findings.length > 0;
       lastTestError = outcome.output.summary || 'E2E finalization reported failures';
       failStep(s.writer, testStep.id, lastTestError, { result: current });
       previousTest = {
         error: lastTestError,
         summary: outcome.output.summary,
-        findings: outcome.output.findings.length ? outcome.output.findings : undefined,
+        findings: hasFindings ? outcome.output.findings : undefined,
       };
     } catch (error) {
       failStep(s.writer, testStep.id, String(error), { result: current });
       throw error;
     }
 
-    if (requiredTestMap.size > 0) {
-      const protectedPaths = [...protectedSet].sort();
+    if (hasFindings) {
       const repaired = await runVerifyCycle(
         s,
         {
           stage: 5,
           scope: 'workspace',
-          name: `final:reproducer-repair:${attempt + 1}`,
+          name: `final:repair:${attempt + 1}`,
           base: verifiedRev,
           subject: current,
           plan,
           units: plan.units,
           maxRounds: s.spec.verification.maxWorkspaceVerifyRounds,
           maxParallelRepairs: s.spec.verification.maxParallelRepairs,
-          requiredTests: [...requiredTestMap.values()],
-          protectedPaths,
         },
         signal,
       );
@@ -325,94 +255,29 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   }
   if (!e2eDone) throw new Error(`Finalization E2E tests failed: ${lastTestError ?? 'no attempts'}`);
 
-  const testEntries = await s.git.entries(current);
-  const protectedPaths = [...protectedSet].filter(file => testEntries.has(file)).sort();
-  const requiredTests = [...requiredTestMap.values()];
-
-  const gateRuns = listGateRuns(db, { generation: gen });
-  const latestChecks = new Map<string, { name: string; waiver: string | null }>();
-  for (const run of gateRuns) {
-    if (run.passed) latestChecks.set(run.gateName, { name: run.gateName, waiver: run.waiver });
-  }
-  const checks = [...latestChecks.values()];
-
-  let docsDone = false;
-  let previousDocs: RetryPrevious | undefined;
-  let lastDocsError: string | undefined;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    signal.throwIfAborted();
-    const docsStep = startStep(s.writer, {
-      stage: 5,
-      kind: 'finalize-docs',
-      name: 'final:docs',
-      base: current,
-    });
-    try {
-      const files = await s.git.entries(current);
-      const outcome = await s.git.checkout(current, async cwd => {
-        const { output } = await launchStageAgent(s, {
-          step: docsStep,
-          role: 'finalizer',
-          target: current,
-          cwd,
-          signal,
-          scope: documentation,
-          ownedPaths: documentation,
-          previous: previousDocs,
-          brief: {
-            design: plan,
-            job: 'docs',
-            contextScope: { kind: 'workspace' },
-            selection: { paths: documentation, obligations: [] },
-            finalization: { files, checks },
-          },
-        });
-        const captured = await s.git.snapshot(cwd, current, documentation, 'final:docs');
-        await s.git.pin(captured);
-        return { output, revision: captured };
-      });
-      current = outcome.revision;
-      if (outcome.output.status === 'pass' && !outcome.output.findings.length) {
-        completeStep(s.writer, docsStep.id, { result: current, summary: outcome.output.summary });
-        docsDone = true;
-        break;
-      }
-      lastDocsError = outcome.output.summary || 'Documentation finalization failed';
-      previousDocs = { error: lastDocsError, summary: outcome.output.summary };
-      failStep(s.writer, docsStep.id, lastDocsError, { result: current });
-    } catch (error) {
-      failStep(s.writer, docsStep.id, String(error), { result: current });
-      throw error;
-    }
-  }
-  if (!docsDone) throw new Error(`Finalization documentation failed: ${lastDocsError ?? 'no attempts'}`);
-
   const finalEntries = await s.git.entries(current);
-  const missing = [...tests, ...documentation].filter(file => !finalEntries.has(file));
+  const missing = tests.filter(file => !finalEntries.has(file));
   if (missing.length) {
     throw new Error(`Finalization is missing planned files: ${missing.sort().join(', ')}`);
   }
 
-  const coldResult = await runVerifyCycle(
+  const verifyResult = await runVerifyCycle(
     s,
     {
       stage: 5,
-      scope: 'cold',
-      name: 'final:cold',
+      scope: 'workspace',
+      name: 'final:verify',
       base: verifiedRev,
       subject: current,
       plan,
       units: plan.units,
       maxRounds: s.spec.verification.maxWorkspaceVerifyRounds,
       maxParallelRepairs: s.spec.verification.maxParallelRepairs,
-      requiredTests,
-      protectedPaths,
     },
     signal,
   );
-  await assertPinnedReproducers(s, testEntries, coldResult.revision, protectedPaths);
-  if (!coldResult.passed) {
-    throw new Error(`Final cold verification failed (${coldResult.openFindings.length} open findings)`);
+  if (!verifyResult.passed) {
+    throw new Error(`Final verification failed (${verifyResult.openFindings.length} open findings)`);
   }
 
   const parityResult = await runParityCycle(
@@ -422,19 +287,16 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
       scope: 'workspace',
       name: 'final:parity',
       base: verifiedRev,
-      subject: coldResult.revision,
+      subject: verifyResult.revision,
       plan,
-      files: [...new Set([...tests, ...documentation, ...(await s.git.changed(verifiedRev, coldResult.revision))])].sort(),
+      files: [...new Set([...tests, ...(await s.git.changed(verifiedRev, verifyResult.revision))])].sort(),
       maxRounds: s.spec.verification.maxWorkspaceParityRounds,
       maxParallelRepairs: s.spec.verification.maxParallelRepairs,
       maxVerifyRepairs: s.spec.verification.maxWorkspaceVerifyRounds,
-      requiredTests,
-      protectedPaths,
-      verifyScope: 'cold',
+      verifyScope: 'workspace',
     },
     signal,
   );
-  await assertPinnedReproducers(s, testEntries, parityResult.revision, protectedPaths);
   if (!parityResult.passed) {
     throw new Error(`Final parity failed (${parityResult.openFindings.length} open findings)`);
   }

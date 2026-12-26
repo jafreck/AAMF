@@ -60,9 +60,6 @@ export const rustPack = definePack({
     scip: 'rust-analyzer',
     metadataFiles: ['Cargo.toml', 'Cargo.lock'],
   },
-  toolchain: {
-    helperTools: { cargo: ['rustc'] },
-  },
   environment: {
     cacheEnv: { CARGO_TARGET_DIR: 'target' },
     sharedCacheEnv: { CARGO_HOME: 'cargo' },

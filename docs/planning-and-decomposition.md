@@ -14,7 +14,7 @@ flowchart TD
   Pin --> Record["Record source binding + init checkpoint"]
 ```
 
-- **Deterministic source identity**: AAMF hashes the selected file list, file contents, executable modes, build profiles, deliverable assets, indexer config, and SCIP structure into a canonical `manifest` and `fingerprint`. On `resume`, `reuseSource` validates the existing `lore.db` against this manifest so Stage 0 does not re-index unchanged sources.
+- **Deterministic source identity**: AAMF hashes the selected file list, file contents, executable modes, deliverable assets, indexer config, and SCIP structure into a canonical `manifest` and `fingerprint`. On `resume`, `reuseSource` validates the existing `lore.db` against this manifest so Stage 0 does not re-index unchanged sources.
 - **Lore MCP retrieval**: During later stages, agents receive `lore_snippet` retrieval access against the read-only `lore.db` alongside pre-sliced source snippets for their assigned ranges.
 
 ## Stage 1 — Structural Proposal & DAG Validation (`plan`)
@@ -57,7 +57,7 @@ flowchart LR
 - **Seam-derived unit edges**: Any cross-unit SCIP call or type reference not listed in `seamBreaks` automatically becomes a `dependsOn` edge on the consuming unit. An inverted dependency without a `seamBreak` fails validation with the exact seam ID and source line.
 - **Declaration-aware task splitting**: Tasks exceeding `pipeline.maxLinesPerTask` (default `1500`) are split along SCIP declaration start lines into ordered parts (`<taskId>.part-1`, ..., `<taskId>`), chaining parts that touch overlapping target paths.
 - **Small task coalescing**: When `pipeline.coalesceSmallTasks` is enabled (default `true`), single-parent connected tasks whose combined line estimate fits within `maxLinesPerTask` are merged to reduce unnecessary agent round-trips.
-- **Disjoint boundaries**: Unit roots must be strictly disjoint, and finalization paths (`plan.finalization.tests`, `plan.finalization.documentation`) plus deliverable assets must not overlap unit task paths.
+- **Disjoint boundaries**: Unit roots must be strictly disjoint, and finalization paths (`plan.finalization.tests`) plus deliverable assets must not overlap unit task paths.
 
 ## Stage 2 — Target Scaffolding (`skeleton`)
 

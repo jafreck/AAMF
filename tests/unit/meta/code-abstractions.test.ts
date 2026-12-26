@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { registeredJob } from '../../../src/agents/role-context.ts';
 import { validateJobDispatch } from '../../../src/policy/agent-jobs.ts';
-import { assertExportRevision, exportPageBytes, exportPageRecords, exportPages, sessionLiveness } from '../../../src/policy/observations.ts';
+import { sessionLiveness } from '../../../src/policy/observations.ts';
 
 it('binds jobs to roles, stages and effective capabilities', () => {
   expect(registeredJob('auditor', 'task').role).toBe('auditor');
@@ -14,7 +14,7 @@ it('binds jobs to roles, stages and effective capabilities', () => {
   expect(() => validateJobDispatch('parity', 'resolver', 3, ['lib'], ['lib'], ['shell']))
     .toThrow(/Unauthorized/);
   expect(() => validateJobDispatch('task', 'implementer', 4, ['lib'], ['lib'], ['write'])).toThrow(/stage 4/);
-  expect(() => validateJobDispatch('docs', 'finalizer', 5, ['README.md'], ['README.md'], ['shell']))
+  expect(() => validateJobDispatch('test', 'finalizer', 5, ['app.test.js'], ['app.test.js'], ['delegate']))
     .toThrow(/Unauthorized/);
 });
 
@@ -32,14 +32,4 @@ it('does not infer process liveness from a started session', () => {
   expect(sessionLiveness({ outcome: null })).toBe('unknown');
   expect(sessionLiveness({ outcome: 'interrupted' })).toBe('stopped');
   expect(sessionLiveness({ outcome: 'completed' })).toBe('stopped');
-});
-
-it('bounds offline export pages and rejects mixed revisions', () => {
-  expect(exportPageRecords).toBe(25);
-  expect(exportPageBytes).toBe(50 * 1024 * 1024);
-  expect(exportPages(Array.from({ length: 26 }, (_, index) => index)).map(page => page.length)).toEqual([25, 1]);
-  expect(exportPages(['é', 'a'], 2, 8)).toEqual([['é'], ['a']]);
-  expect(() => exportPages(['é'], 2, 4)).toThrow(/byte limit/);
-  expect(() => assertExportRevision({ runId: 'run', revision: 2 }, { runId: 'run', revision: 3 })).toThrow(/Mixed export revisions/);
-  expect(() => assertExportRevision({ runId: 'run', revision: 2 }, { runId: 'other', revision: 2 })).toThrow(/Mixed export revisions/);
 });

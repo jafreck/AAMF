@@ -26,7 +26,7 @@ function serialPlan(
 ) {
   return proposal.parse({
     architecture: 'library',
-    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    finalization: { tests: ['tests/e2e_test.go'] },
     obligations,
     units: [{ id: 'pkg', root: 'pkg', contract: 'library API', tasks }],
     ...extra,
@@ -56,9 +56,6 @@ it('rejects a planner charter because requirements carry the binding intent', ()
 
 it('rejects production or build paths disguised as finalization assignments before freezing a plan', () => {
   const input = plan();
-  input.finalization.documentation = ['go.mod'];
-  expect(() => validatePlan(config(), source, input)).toThrow(/documentation target/);
-  input.finalization.documentation = ['README.md'];
   input.finalization.tests = ['server.go'];
   expect(() => validatePlan(config(), source, input)).toThrow(/test file/);
   input.finalization.tests = ['dist/server.test.js'];
@@ -215,7 +212,6 @@ it('splits at indexed declaration boundaries and leaves isolated small roots sep
 
 it('reports independent validation failures in one message', () => {
   const input = plan();
-  input.finalization.documentation = ['go.mod'];
   input.finalization.tests = ['server.go'];
   input.units[0].tasks[1].obligations = ['missing'];
   let message = '';
@@ -224,7 +220,6 @@ it('reports independent validation failures in one message', () => {
   } catch (error) {
     message = error instanceof Error ? error.message : String(error);
   }
-  expect(message).toContain('Invalid documentation target: go.mod');
   expect(message).toContain('Expected a go test file outside build outputs: server.go');
   expect(message).toContain('Unknown obligation in b: missing');
   expect(message).toContain('Unassigned obligation: compute');

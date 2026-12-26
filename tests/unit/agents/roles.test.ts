@@ -16,7 +16,7 @@ const plan = {
     tasks: [{ id: 'sum', description: 'Implement sum', sources: ['add.ts'], paths: [path], obligations: ['signed'] }],
   }],
   obligations: [{ id: 'signed', description: 'Accept negative values' }],
-  finalization: { tests: ['test.js'], documentation: ['README.md'] },
+  finalization: { tests: ['test.js'] },
 };
 
 function request(name: Role) {

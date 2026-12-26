@@ -155,7 +155,7 @@ it('allows justified spillover on spillover-enabled jobs while refusing recovery
   const before = { files: new Map([['lib/a.ts', 'same']]), digest: 'before' };
   const outside = { files: new Map([['lib/a.ts', 'same'], ['outside', 'new']]), digest: 'outside' };
   expect(checkChanges(request, before, outside)).toEqual(['outside']);
-  const finalizer = materialize(spec, { ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['README.md'], ownedPaths: ['README.md'] });
+  const finalizer = materialize(spec, { ...work, role: 'finalizer', job: 'test', stage: 5, scope: ['app.test.js'], ownedPaths: ['app.test.js'] });
   expect(() => checkChanges(finalizer, before, outside)).toThrow('outside assignment scope: outside');
   const corrected = materialize(spec, work, { digest: 'edited', edits: [] });
   const changed = { files: new Map([['lib/a.ts', 'changed']]), digest: 'changed' };

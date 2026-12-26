@@ -3,13 +3,11 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { Script } from 'node:vm';
 import { expect, test, vi } from 'vitest';
 import { proposal } from '../../../src/contracts.ts';
 import { details } from '../../../src/observability/detail.ts';
-import { html, inspect, report, serve } from '../../../src/observability/index.ts';
+import { inspect, report, serve } from '../../../src/observability/index.ts';
 import { changed } from '../../../src/observability/projection.ts';
-import { parseExportManifest, parseExportPage, restoreExportRecords } from '../../../src/policy/observations.ts';
 import { activatePlan, recordCheckpoint, recordProposal, recordSource } from '../../../src/state/checkpoints.ts';
 import {
   completeInvocation,
@@ -27,7 +25,7 @@ import {
 } from '../../../src/state/execution.ts';
 import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
 import { clearLiveStatus, writeLiveStatus } from '../../../src/state/live.ts';
-import { recordAdoption, requestExport, retryTarget, rewindRun } from '../../../src/state/operator.ts';
+import { requestExport, retryTarget, rewindRun } from '../../../src/state/operator.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
 
 async function openEventReader(url: string) {
@@ -70,7 +68,7 @@ test('a snapshot ignores uncommitted changes and projects active generation stat
   const plan = proposal.parse({
     architecture: 'Modular layout',
     obligations: [{ id: 'rule', description: 'Preserve behavior' }],
-    finalization: { tests: ['tests'], documentation: ['docs'] },
+    finalization: { tests: ['tests'] },
     units: [{
       id: 'unit',
       root: '.',
@@ -109,7 +107,7 @@ test('a snapshot ignores uncommitted changes and projects active generation stat
   expect(run.exports).toMatchObject([{ oid: 'main', endedAt: null }]);
 });
 
-test('usage preserves partial measurements, session provenance and offline html round-trips cleanly', ({ onTestFinished }) => {
+test('usage preserves partial measurements and session provenance', ({ onTestFinished }) => {
   const file = join(tmpdir(), `aamf-observability-${randomUUID()}.db`);
   const db = open(file);
   onTestFinished(() => {
@@ -144,19 +142,9 @@ test('usage preserves partial measurements, session provenance and offline html 
   expect(run.findings).toMatchObject([{ code: 'bad', repairGroup: 'g1', status: 'open' }]);
   const md = report(file);
   expect(md).toContain(first.session);
-  const offline = html(file);
-  expect(offline).toContain('data-live="false"');
-  expect(offline).not.toContain('<script>alert');
-  const embedded = offline.match(/id="snapshot">([^<]+)<\/script>/)![1];
-  const manifest = parseExportManifest(JSON.parse(embedded));
-  const pages = [...offline.matchAll(/data-export-page="\d+">([^<]+)<\/script>/g)].map(match => parseExportPage(JSON.parse(match[1])));
-  expect(pages).toHaveLength(manifest.pages);
-  expect(restoreExportRecords(pages.flatMap(page => page.records), manifest.shape)).toEqual(JSON.parse(JSON.stringify(run)));
-  const script = offline.match(/<script>([\s\S]+?)<\/script>/)![1];
-  expect(() => new Script(script)).not.toThrow();
 });
 
-test('a snapshot records rewind, retry and adopt generation transitions and interrupted sessions', ({ onTestFinished }) => {
+test('a snapshot records rewind and retry generation transitions and interrupted sessions', ({ onTestFinished }) => {
   const file = join(tmpdir(), `aamf-observability-${randomUUID()}.db`);
   const db = open(file);
   onTestFinished(() => {
@@ -172,7 +160,7 @@ test('a snapshot records rewind, retry and adopt generation transitions and inte
   const plan = proposal.parse({
     architecture: 'arch',
     obligations: [{ id: 'ob1', description: 'Preserve behavior' }],
-    finalization: { tests: ['tests/app.test.ts'], documentation: ['README.md'] },
+    finalization: { tests: ['tests/app.test.ts'] },
     units: [{ id: 'u', root: 'u', contract: 'c', tasks: [{ id: 'a', description: 'a', sources: ['a'], paths: ['u/a'], obligations: ['ob1'] }] }],
   });
   const prop = recordProposal(writer, { plan });
@@ -186,15 +174,13 @@ test('a snapshot records rewind, retry and adopt generation transitions and inte
   updateTaskState(writer, 'u', 'a', { status: 'done', result: rev2 });
 
   const w2 = rewindRun(writer, 'skeleton');
-  const w3 = retryTarget(w2, 'task:a');
-  recordAdoption(w3, { revision: rev2, boundary: 'adopted' });
+  retryTarget(w2, 'task:a');
 
   const run = inspect(file);
   const session = writer.session;
   expect(run.exports.map(e => ({ generation: e.generation, session: e.session, kind: e.kind, boundary: e.boundary }))).toEqual([
     { generation: 2, session, kind: 'rewind', boundary: 'skeleton' },
     { generation: 3, session, kind: 'retry', boundary: 'skeleton' },
-    { generation: 4, session, kind: 'adopt', boundary: 'adopted' },
   ]);
   expect(run.sessions).toMatchObject([
     { id: crashed.session, ended: null, outcome: 'interrupted', interruptedAt: run.sessions[1].started },
@@ -214,7 +200,7 @@ test('loopback server rejects writes and streams complete revisions on commit', 
     expect((await fetch(url, { method: 'POST' })).status).toBe(405);
     expect((await fetch(url, { headers: { Origin: 'https://example.org' } })).status).toBe(403);
     expect((await fetch(url + '/run.db')).status).toBe(404);
-    expect(await (await fetch(url)).text()).toContain('data-live="true"');
+    expect(await (await fetch(url)).text()).toContain('id="snapshot"');
     expect(await (await fetch(url + '/report.md')).text()).toBe(report(file));
     const snapshot = await (await fetch(url + '/api/snapshot')).json();
     const events = await openEventReader(url);

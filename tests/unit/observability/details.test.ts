@@ -93,7 +93,7 @@ it('sends scoped browser cursors and discards stale responses without releasing 
     .mockImplementationOnce(() => second.promise);
   vi.stubGlobal('fetch', fetch);
   try {
-    const details = new Details(true);
+    const details = new Details();
     details.bind({ runId: 'run', revision: 1 });
     const old = details.load([1], new Set([1]));
     const initial = url(fetch.mock.calls[0][0]);
@@ -131,7 +131,7 @@ it('rejects mismatched response markers and stale cursor responses and retains s
     .mockResolvedValueOnce(new Response(JSON.stringify([detail(2, 'unmarked')])));
   vi.stubGlobal('fetch', fetch);
   try {
-    const details = new Details(true);
+    const details = new Details();
     details.bind({ runId: 'run', revision: 1 });
     expect(await details.load([1], new Set([1]))).toBe(true);
     expect(details.provisional(1)).toBe(true);
@@ -174,12 +174,12 @@ it('preserves gate diagnostic tails and prevents verbose gates from starving inv
     gateRuns: [1, 2, 3, 4, 5].map(id => ({
       id, stepId: 1, scope: 'unit', unitId: 'u1', gateName: `gate-${id}`, severity: 'hard',
       passed: id === 5, skipped: id === 5, exitCode: id === 5 ? null : 1,
-      durationMs: 10, diagnostics: noisy, waiver: null, findings: null, attribution: null, createdAt: 1,
+      durationMs: 10, diagnostics: noisy, findings: null, createdAt: 1,
     })),
     findings: [{
       id: 20, generation: 1, unitId: 'u1', taskId: 't1', originStepId: 1,
       code: 'err-1', severity: 'major', category: 'build', repairGroup: 'g1',
-      message: 'boom', paths: ['a.ts'], obligations: [], evidence: null, test: null,
+      message: 'boom', paths: ['a.ts'], obligations: [], evidence: null,
       status: 'open', deferredToStage: null, resolvedStepId: null, createdAt: 1, updatedAt: 1,
     }],
     outOfScopeEdits: [],
