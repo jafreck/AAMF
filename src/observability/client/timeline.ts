@@ -2,8 +2,24 @@ import type { StepKind } from '../../policy/observations.ts';
 import type { FlowGroup, FlowNode } from '../model.ts';
 import { duration, money, plural, tone, type Tone } from '../scene/format.ts';
 import { end, gateStatus, ordinals, running, sessionState, type Ctx } from './context.ts';
-import type { Look } from './graph.ts';
-import { clip, h } from './dom.ts';
+import type { Look } from './graph-types.ts';
+import { clip } from './text.ts';
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string | boolean | null | undefined> = {},
+  ...children: (Node | string | null | undefined)[]
+): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) continue;
+    element.setAttribute(key, value === true ? '' : value);
+  }
+  for (const child of children) {
+    if (child !== null && child !== undefined) element.append(child);
+  }
+  return element;
+}
 
 export interface TimelineHost {
   pick(id: string): void;

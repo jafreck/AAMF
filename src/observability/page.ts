@@ -1,4 +1,4 @@
-import client from './client.generated.ts';
+import client, { css as vendorStyle } from './client.generated.ts';
 import type { SourceOverview } from '../contracts.ts';
 import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
 import type { ExportShape } from '../policy/observations.ts';
@@ -13,7 +13,7 @@ function htmlPage(live: boolean, embedded: string) {
   return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AAMF · Migration</title>
-<style>${style}</style>
+<style>${vendorStyle}${style}</style>
 <body data-live="${live}"><div id="app"><noscript>This page needs JavaScript to draw the migration.</noscript></div>
 ${embedded}
 <script>${client}</script></body></html>`;

@@ -37,7 +37,7 @@
     "prebuild": "npm run sql && npm run client",
     "prepack": "npm run build",
     "pretypecheck": "npm run sql && npm run client",
-    "typecheck": "tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.client.json",
     "lint:changes": "node scripts/lint-changes.ts",
     "lint": "npm run typecheck && oxlint --type-aware src scripts tests examples/celeborn-worker/oracle/test vitest.config.ts vitest.live.config.ts vitest.celeborn.config.ts && npm run lint:changes",
     "test": "vitest run --project unit --project fake-integration",
@@ -74,11 +74,16 @@
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@vitest/coverage-v8": "5.1.2",
+    "@xyflow/react": "^13.1.0",
     "elkjs": "^0.12.2",
     "esbuild": "^0.28.2",
     "memfs": "^4.80.1",
     "oxlint-tsgolint": "^7.1.2000",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "vitest": "5.1.2"
   }
 }
