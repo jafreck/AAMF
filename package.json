@@ -43,6 +43,8 @@
     "test:unit": "vitest run --project unit",
     "test:fake-integration": "vitest run --project fake-integration",
     "test:system": "vitest run --project system",
+    "test:live": "vitest run --project live-agent",
+    "live:migrate": "node tests/live-agent/harness.ts",
     "test:all": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:platform": "vitest run tests/unit/verification/sandbox.test.ts tests/system/workspace/git-undo.test.ts tests/system/verification/checker.test.ts tests/system/observability/server.test.ts tests/system/cli.test.ts",
