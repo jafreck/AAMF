@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { access, copyFile, mkdir, mkdtemp, rm, writeFile, readdir } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, rm, writeFile, readdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -80,7 +80,18 @@ async function main() {
     await mkdir(fixturesDir, { recursive: true });
     const sourceSsl = join(source, 'common', 'src', 'test', 'resources', 'ssl');
     for (const name of ['server.jks', 'server_another.jks', 'truststore.jks', 'truststore-without-ca.jks']) {
-      await copyFile(join(sourceSsl, name), join(fixturesDir, name));
+      run('keytool', [
+        '-importkeystore',
+        '-srckeystore', join(sourceSsl, name),
+        '-srcstorepass', 'password',
+        '-destkeystore', join(fixturesDir, name),
+        '-deststoretype', 'PKCS12',
+        '-deststorepass', 'password',
+        '-J-Dkeystore.pkcs12.certPbeAlgorithm=PBEWithHmacSHA256AndAES_256',
+        '-J-Dkeystore.pkcs12.keyPbeAlgorithm=PBEWithHmacSHA256AndAES_256',
+        '-J-Dkeystore.pkcs12.macAlgorithm=HmacPBESHA256',
+        '-noprompt',
+      ]);
     }
     for (const [store, alias, name] of [
       ['truststore.jks', 'cacert', 'ca.pem'],
@@ -94,7 +105,7 @@ async function main() {
     }
     for (const [store, keyName] of [['server.jks', 'server.key.pem'],
       ['server_another.jks', 'server-another.key.pem']]) {
-      const p12 = run('openssl', ['pkcs12', '-legacy', '-in', join(fixturesDir, store), '-nocerts', '-nodes',
+      const p12 = run('openssl', ['pkcs12', '-in', join(fixturesDir, store), '-nocerts', '-nodes',
         '-passin', 'pass:password']).stdout;
       const key = spawnSync('openssl', ['pkey'], { encoding: 'utf8', input: p12 });
       if (key.status !== 0) throw new Error(`openssl pkey failed: ${key.stderr}`);

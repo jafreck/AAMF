@@ -100,13 +100,13 @@
   },
   "guidance": [
     "Replace the full Apache Celeborn 0.7.0 Worker from commit 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23. Unchanged JVM Masters, JVM Workers and shipped Spark, Flink, MapReduce, Tez and C++ clients must interoperate with the Rust Worker. Do not port or fork the Master, LifecycleManager or clients.",
-    "Cover reduce and map partitions, ordinary and merged push, replication, commit, chunk and credit-stream fetch, partition sorting, memory/HDD/SSD/HDFS/S3/OSS storage, tiering, multipart upload, same-directory crash recovery, HA Master registration, TLS/SASL, v1 REST, metrics and graceful drain. Do not omit, stub or silently downgrade any mode.",
+    "Cover reduce and map partitions, ordinary and merged push, replication, commit, chunk and credit-stream fetch, partition sorting, memory/HDD/SSD/HDFS/S3/OSS storage, tiering, multipart upload, same-directory crash recovery (Rust Worker recovering its own persisted state; on-disk compatibility with JVM RocksDB/LevelDB recovery DBs is not required), HA Master registration, TLS/SASL, v1 REST, metrics and graceful drain. Use production-ready client libraries/SDKs for HDFS, S3 and OSS (porting Celeborn's adapter logic rather than reimplementing those protocols). Do not omit, stub or silently downgrade any mode.",
     "Use a Cargo workspace with a package per migration unit. Keep Cargo.lock committed and preserve the operator's offline oracle, fixtures and policy checks. Route replay through the same codecs and state handlers as the live Worker; do not create an adapter that can answer independently of production code.",
     "Match JVM wire bytes, statuses, ordering and side effects; use actual JVM traces, not just protobuf declarations. Normalize only explicitly nondeterministic fields such as addresses, process IDs and timestamps. Bound all queues, buffers, file handles and connections, and reject malformed input without panicking.",
     "If the safe-Rust policy or a required gate cannot be met, stop and report the blocker. Offline certification does not replace independent Linux live interoperability, crash/durability, storage, rollover, performance and soak qualification before release.",
-    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Use a pure-Rust fd-adoption crate (e.g., listenfd, which wraps FromRawFd internally so first-party crates keep #![forbid(unsafe_code)] without nix); map LISTEN_FDNAMES indices to take_tcp_listener(index) because listenfd does not parse LISTEN_FDNAMES or CADRE_LOOPBACK_PORTS. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence.",
-    "Load TLS keystores and truststores from the configured .jks files (e.g., server.jks, truststore.jks) in pure Rust (JKS format with SHA-1 integrity verification, Java KeyProtector OID 1.3.6.1.4.1.42.2.17.1.1 private key decryption, PKCS#8 keys, and X.509 certificate chains); do not rely on openssl, native-tls, or oracle-only PEM sidecars.",
-    "Use rustls and tokio-rustls with the aws-lc-rs crypto provider (avoid openssl, native-tls, and experimental rustls-rustcrypto). Keep pure-Rust compression crates so native compression libraries are not pulled in (avoid zstd/zstd-sys; prefer ruzstd or zstdr for zstd and lz4_flex for lz4). offlineVerify is false so online agent turns can fetch and lock dependencies, while verification still runs network-isolated with --locked against committed Cargo.lock."
+    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Use a pure-Rust fd-adoption crate (e.g., listenfd, which wraps FromRawFd internally on Unix so first-party crates keep #![forbid(unsafe_code)] without nix); read LISTEN_FDNAMES before ListenFd::from_env() consumes the env vars and map LISTEN_FDNAMES indices to take_tcp_listener(index) because listenfd does not parse LISTEN_FDNAMES or CADRE_LOOPBACK_PORTS. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence.",
+    "Load TLS keystores and truststores from the configured modern PKCS#12 files (including .jks-named PKCS#12 fixtures such as server.jks and truststore.jks using PBES2/AES-256-CBC/HMAC-SHA256) with a production-ready library without relying on openssl, native-tls, or oracle-only PEM sidecars. Legacy pre-JDK 9 JKS format and legacy PKCS#12 ciphers (3DES/RC2) are not required.",
+    "Select production-ready third-party dependencies for TLS/crypto, compression and remote storage (e.g., rustls and tokio-rustls with aws-lc-rs instead of openssl, native-tls or experimental rustls-rustcrypto; zstd for zstd and lz4_flex matching lz4-java raw block framing for lz4). Keep #![forbid(unsafe_code)] on all first-party crates. offlineVerify is false so online agent turns can fetch and lock dependencies; verification runs with --locked against committed Cargo.lock (and --offline in locked dependency resolution, with network isolation relying on sandbox confinement when enabled)."
   ],
   "requirements": [
     {
@@ -115,7 +115,7 @@
     },
     {
       "id": "safe-rust",
-      "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No first-party FFI, mmap, sendfile, io_uring, JNI or native bindings; rustls with aws-lc-rs is explicitly permitted as the TLS/crypto provider."
+      "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No first-party FFI, mmap, sendfile, io_uring, JNI or native bindings. Production-ready third-party dependencies (including native libraries for TLS/crypto, compression and remote storage) are governed by policy.prohibitedDependencies."
     },
     {
       "id": "durability",
@@ -125,11 +125,11 @@
     {
       "id": "performance",
       "scope": "workspace",
-      "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement."
+      "description": "Measure performance on --release builds (not target/debug/celeborn-worker): throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile, with a preregistered >= 20% CPU or RSS improvement. Revisit thresholds only with profiling evidence after enabling production native TLS/crypto and compression dependencies."
     },
     {
       "id": "settings-validation",
-      "description": "Reject unknown or unsupported Worker settings at startup."
+      "description": "Reject unknown or unsupported celeborn.worker.* settings (and explicitly unsupported modes) at startup, while ignoring non-worker namespaces (e.g., celeborn.master.*, celeborn.client.*) and supporting celeborn.metrics.conf.* wildcards so shared Celeborn configuration files load cleanly."
     }
   ],
   "policy": {
@@ -148,9 +148,6 @@
       "tokio-uring",
       "glommio",
       "nix",
-      "hdfs-sys",
-      "libhdfs3-sys",
-      "fs-hdfs3",
       "openssl",
       "openssl-sys",
       "native-tls"
