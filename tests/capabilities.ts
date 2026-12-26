@@ -106,8 +106,9 @@ add('recovery:private', 'M9', 'Resume across crashes and process loss after ever
   'system/state/retry:resumes across crashes', 'system/state/recovery:can lose the entire process');
 add('convergence', 'M10', 'Repair workspace failures in cohesive clusters and isolate regressing branches',
   'fake-integration/convergence:repairs Stage 4 workspace failures in parallel cohesive clusters', 'fake-integration/convergence:falls back to non-regressing individual branches');
-add('finalization', 'M10', 'Repair Stage 5 E2E reproducer failures while protecting pinned test files',
-  'fake-integration/convergence:repairs Stage 5 E2E reproducer failure', 'fake-integration/convergence:rejects a resolver modifying the pinned end-to-end reproducer test');
+add('finalization', 'M10', 'Repair Stage 5 E2E defect findings and require planned test files',
+  'fake-integration/convergence:repairs Stage 5 E2E defect findings and completes finalization',
+  'fake-integration/convergence:rejects finalization when planned E2E test files are missing');
 const lifecycle = {
   preflight: ['Check prerequisites without creating a target', 'system/comparison:CLI: ready', 'system/comparison:CLI: absent source'],
   run: ['Execute only through the requested boundary', 'system/e2e/migration:ports a real indexed', 'system/comparison:CLI: invalid stop'],
