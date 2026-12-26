@@ -17,7 +17,19 @@ const packages = new Set([
 ]);
 const bundled = (JSON.parse(readFileSync(join(source, '../tsconfig.json'), 'utf8')) as { exclude: string[] }).exclude
   .map(dir => `${toPosixPath(relative(source, join(source, '..', dir)))}/`);
-const browser = new Set(['elkjs/lib/elk-api.js', 'elkjs/lib/elk-worker.min.js']);
+const browser = new Set([
+  'elkjs/lib/elk-api.js',
+  'elkjs/lib/elk-worker.min.js',
+  'react',
+  'react-dom/client',
+  'react/jsx-runtime',
+  '@xyflow/react',
+  '@xyflow/react/dist/style.css',
+]);
+const packageRoot = (name: string) => {
+  const parts = name.split('/');
+  return name.startsWith('@') ? `${parts[0]}/${parts[1]}` : parts[0];
+};
 const languages = new Set(packIds);
 const ecosystemLeak = /(?:^|\b)(?:CARGO_NET_OFFLINE|CARGO_TARGET_DIR|npm_config_offline|npm_config_cache|GOPROXY|GOMODCACHE|PIP_NO_INDEX|PIP_CACHE_DIR|RUSTFLAGS|Cargo\.(?:toml|lock)|package-lock\.json|node_modules|pom\.xml|compile_commands\.json)(?:\b|$)/;
 
@@ -41,7 +53,7 @@ function violations(files: Record<string, string>): string[] {
         if (!Object.hasOwn(files, target)) return report(`outside production graph: ${name}`);
         if (!client && bundled.some(dir => target.startsWith(dir))) report(`server imports bundled client: ${name}`);
         edges.add(target);
-      } else if (client ? !(browser.has(name) && Object.hasOwn(devDependencies, name.split('/')[0]))
+      } else if (client ? !(browser.has(name) && Object.hasOwn(devDependencies, packageRoot(name)))
         : !isBuiltin(name) && !(packages.has(name) && Object.hasOwn(dependencies,
           name.startsWith('@cadre-dev/framework/') ? '@cadre-dev/framework'
             : name === 'oxlint/package.json' ? 'oxlint' : name))) {
@@ -117,7 +129,7 @@ function violations(files: Record<string, string>): string[] {
 
 it('keeps production self-contained, acyclic and within ownership boundaries, including type edges', () => {
   const files = readdirSync(source, { recursive: true, encoding: 'utf8' })
-    .filter(file => file.endsWith('.ts'))
+    .filter(file => file.endsWith('.ts') || file.endsWith('.tsx'))
     .map(toPosixPath);
   expect(files).toEqual(expect.arrayContaining(['index.ts', 'migration/operations.ts', 'migration/policy.ts']));
   expect(violations(Object.fromEntries(files.map(file => [file, readFileSync(join(source, file), 'utf8')])))).toEqual([]);
