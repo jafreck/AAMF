@@ -30,8 +30,12 @@ export function attemptResponse(observations: Pick<RunObservations, 'inspector'>
     return { status: 200, headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(result.value ?? []) };
   } catch (error) {
     if (!(error instanceof CursorError)) throw error;
-    return { status: 409, headers: { [detailHeaders.runId]: error.marker.runId, [detailHeaders.revision]: String(error.marker.revision) },
-      body: invalid ? 'Invalid cursor' : error.message };
+    const headers: Record<string, string> = {};
+    if (error.marker) {
+      headers[detailHeaders.runId] = error.marker.runId;
+      headers[detailHeaders.revision] = String(error.marker.revision);
+    }
+    return { status: 409, headers, body: invalid ? 'Invalid cursor' : error.message };
   }
 }
 

@@ -1,48 +1,34 @@
-import { classifyStep, parseInputComposition } from '../policy/observations.ts';
-import { usage } from '../policy/usage.ts';
+import { classifyStep } from '../policy/observations.ts';
+import { usage, type UsageCall } from '../policy/usage.ts';
 import type {
-  AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
-  MeteredRecord as Metered, PackageRecord as Package, ReviewRecord as Review, RoundRecord as Round, ShardRecord as Shard,
+  CheckpointRecord,
+  FindingRecord,
+  InvocationRecord,
+  OutOfScopeEditRecord,
+  PlanRecord,
+  StepRecord,
+  TaskStateRecord,
+  UnitStateRecord,
 } from '../state/read-model.ts';
 import type { Flow, FlowEdge, FlowGroup, FlowNode, Kind, Stage, StageSummary, State } from './model.ts';
-
-export type {
-  AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
-  MeteredRecord as Metered, PackageRecord as Package, ReviewRecord as Review, RoundRecord as Round, ShardRecord as Shard,
-} from '../state/read-model.ts';
-
-export interface PlanView {
-  id: string;
-  units: {
-    id: string; dependsOn: string[]; root: string;
-    retained: number | null;
-    tasks: { id: string; dependsOn: string[]; paths: string[] }[];
-  }[];
-}
 
 export interface FlowFacts {
   generation: number;
   owner: string | null;
-  plan: PlanView | null;
-  sessions: { id: string }[];
-  attempts: Attempt[];
-  assignments: { attempt: number }[];
-  invocations: Metered[];
-  decisions: { id: number; name: string; attempt: number; applicable: number; plan: string | null }[];
-  findings: { attempt: number }[];
-  manifest: { attempt: number }[];
-  rounds: Round[];
-  shards: Shard[];
-  reviews: Review[];
-  failures: Failure[];
-  packages: Package[];
-  admissions: Admission[];
-  limits: Limit[];
+  activePlan: PlanRecord | null;
+  checkpoints: readonly CheckpointRecord[];
+  unitStates: readonly UnitStateRecord[];
+  taskStates: readonly TaskStateRecord[];
+  steps: readonly StepRecord[];
+  invocations: readonly InvocationRecord[];
+  findings: readonly FindingRecord[];
+  outOfScopeEdits: readonly OutOfScopeEditRecord[];
 }
 
 export { usage } from '../policy/usage.ts';
 
-const unsuccessful = new Set(['failed', 'no-edit', 'error']);
+const unsuccessful = new Set(['failed', 'cancelled']);
+const pausedOrEscalated = new Set(['paused', 'escalated', 'interrupted']);
 const stageNames = ['Source', 'Proposal', 'Scaffold', 'Units', 'Oracle', 'Parity'];
 const setup = [['init', 'source'], ['plan', 'proposal'], ['skeleton', 'scaffold']] as const;
 
@@ -53,77 +39,112 @@ function rollup(states: readonly State[]): State {
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
-const ids = (rows: readonly Attempt[]) => rows.map(a => a.id);
+const ids = (rows: readonly StepRecord[]) => rows.map(a => a.id);
+
+function toUsageCall(call: InvocationRecord): UsageCall {
+  return {
+    input: call.inputTokens,
+    output: call.outputTokens,
+    cacheRead: call.cacheRead,
+    cacheWrite: call.cacheWrite,
+    cost: call.cost,
+  };
+}
 
 export function flow(f: FlowFacts): Flow {
-  const { generation, plan } = f;
-  const backing = new Set(f.decisions.filter(d => d.applicable).map(d => d.attempt));
-  const scoped = f.attempts.filter(a => a.generation === generation || backing.has(a.id));
-  const byName = Map.groupBy(scoped, a => a.name);
-  const byStage = Map.groupBy(scoped, a => a.stage);
-  const calls = Map.groupBy(f.invocations, c => c.attempt);
-  const agentAttempts = new Set<number>();
-  for (const row of f.assignments) agentAttempts.add(row.attempt);
-  for (const row of f.invocations) agentAttempts.add(row.attempt);
-  const found = Map.groupBy(f.findings, x => x.attempt);
-  const fanned = Map.groupBy(f.manifest, m => m.attempt);
-  const accepted = new Map(f.decisions.filter(d => d.applicable).map(d => [d.name, d.id]));
-  const applicable = new Map(f.decisions.filter(d => d.applicable && d.plan === plan?.id).map(d => [d.name, d.id]));
+  const { generation, activePlan } = f;
+  const plan = activePlan?.plan ?? null;
+  const scoped = f.steps.filter(s => s.generation === generation);
+  const byStage = Map.groupBy(scoped, s => s.stage);
+  const calls = Map.groupBy(f.invocations, c => c.stepId);
+  const found = Map.groupBy(f.findings.filter(x => x.generation === generation), x => x.originStepId);
+  const spilloversByStep = Map.groupBy(f.outOfScopeEdits.filter(x => x.generation === generation), x => x.stepId);
+  const checkpointByName = new Map(f.checkpoints.map(c => [c.name, c]));
+  const unitStateById = new Map(f.unitStates.map(u => [u.unitId, u]));
+  const taskStateByKey = new Map(f.taskStates.map(t => [`${t.unitId}:${t.taskId}`, t]));
+
   const nodes = new Map<string, FlowNode>();
-  const rowsOf = new Map<string, Attempt[]>();
+  const rowsOf = new Map<string, StepRecord[]>();
   const members = new Map<string, FlowNode[]>();
   const links: FlowEdge[] = [];
   const deps: FlowEdge[] = [];
   const pending = new Set<string>();
 
-  function measure(rows: readonly Attempt[]) {
+  function measure(rows: readonly StepRecord[]) {
     let started: number | null = null;
     let ended: number | null = null;
     let open = false;
     let findings = 0;
-    const seenAgentWork = new Set<string>();
+    const seenAgentKey = new Set<string>();
     let retries = 0;
-    for (const a of rows) {
-      started = started === null ? a.started : Math.min(started, a.started);
-      if (a.ended === null) open = true;
-      else ended = ended === null ? a.ended : Math.max(ended, a.ended);
-      findings += found.get(a.id)?.length ?? 0;
-      if (classifyStep(a, agentAttempts.has(a.id)).kind === 'agent') {
-        if (seenAgentWork.has(a.work)) retries++;
-        else seenAgentWork.add(a.work);
+    for (const s of rows) {
+      started = started === null ? s.startedAt : Math.min(started, s.startedAt);
+      if (s.endedAt === null) open = true;
+      else ended = ended === null ? s.endedAt : Math.max(ended, s.endedAt);
+      findings += found.get(s.id)?.length ?? 0;
+      const hasAgent = (calls.get(s.id)?.length ?? 0) > 0;
+      if (classifyStep({ name: s.name, outcome: s.outcome, kind: s.kind }, hasAgent).kind === 'agent') {
+        const key = `${s.kind}:${s.name}`;
+        if (s.kind === 'task-repair' || s.kind === 'verify-repair' || s.kind === 'parity-repair') retries++;
+        else if (seenAgentKey.has(key)) retries++;
+        else seenAgentKey.add(key);
       }
     }
     return {
-      usage: usage(rows.flatMap(a => calls.get(a.id) ?? [])),
+      usage: usage(rows.flatMap(s => (calls.get(s.id) ?? []).map(toUsageCall))),
       retries,
-      findings, started, ended: open ? null : ended,
+      findings,
+      started,
+      ended: open ? null : ended,
     };
   }
 
-  function observe(rows: readonly Attempt[]): State | null {
-    const latest = rows.findLast(a => a.generation === generation);
+  function observe(rows: readonly StepRecord[]): State | null {
+    const latest = rows.at(-1);
     if (!latest) return null;
     if (latest.outcome === null) return latest.session === f.owner ? 'running' : 'interrupted';
-    if (latest.outcome === 'interrupted') return 'interrupted';
+    if (pausedOrEscalated.has(latest.outcome)) return 'interrupted';
     return unsuccessful.has(latest.outcome) ? 'failed' : null;
   }
 
   interface Spec {
-    id: string; kind: Kind; stage: Stage; group: string; label: string; caption?: string;
-    attempts?: readonly Attempt[]; acceptance?: number | null;
-    state?: State | null; outcome?: string | null; findings?: number;
+    id: string;
+    kind: Kind;
+    stage: Stage;
+    group: string;
+    label: string;
+    caption?: string;
+    steps?: readonly StepRecord[];
+    acceptance?: number | null;
+    state?: State | null;
+    outcome?: string | null;
+    findings?: number;
+    fanout?: number;
   }
+
   function node(spec: Spec): FlowNode {
-    const rows = [...spec.attempts ?? []].sort((a, b) => a.id - b.id);
+    const rows = [...spec.steps ?? []].sort((a, b) => a.id - b.id);
     const m = measure(rows);
     const acceptance = spec.acceptance ?? null;
-    const state = spec.state === undefined ? acceptance !== null ? 'done' : observe(rows) : spec.state;
+    const state = spec.state === undefined ? (acceptance !== null ? 'done' : observe(rows)) : spec.state;
+    const fanout = spec.fanout ?? rows.reduce((n, s) => n + (spilloversByStep.get(s.id)?.length ?? 0), 0);
     const out: FlowNode = {
-      id: spec.id, kind: spec.kind, stage: spec.stage, group: spec.group, label: spec.label, caption: spec.caption ?? '',
-      state: state ?? 'waiting', outcome: spec.outcome === undefined ? rows.at(-1)?.outcome ?? null : spec.outcome,
-      attempts: ids(rows), retries: m.retries,
-      fanout: rows.reduce((n, a) => n + (fanned.get(a.id)?.length ?? 0), 0),
-      findings: spec.findings ?? m.findings, usage: m.usage, started: m.started, ended: m.ended, acceptance,
+      id: spec.id,
+      kind: spec.kind,
+      stage: spec.stage,
+      group: spec.group,
+      label: spec.label,
+      caption: spec.caption ?? '',
+      state: state ?? 'waiting',
+      outcome: spec.outcome === undefined ? rows.at(-1)?.outcome ?? null : spec.outcome,
+      attempts: ids(rows),
+      retries: m.retries,
+      fanout,
+      findings: spec.findings ?? m.findings,
+      usage: m.usage,
+      started: m.started,
+      ended: m.ended,
+      acceptance,
     };
     nodes.set(out.id, out);
     rowsOf.set(out.id, rows);
@@ -133,248 +154,325 @@ export function flow(f: FlowFacts): Flow {
     if (state === null) pending.add(out.id);
     return out;
   }
+
   const link = (from: string, to: string) => links.push({ from, to });
 
-  function group(id: string, kind: FlowGroup['kind'], stage: Stage, label: string, caption: string,
-    state: State, rows: readonly Attempt[]): FlowGroup {
+  function group(
+    id: string,
+    kind: FlowGroup['kind'],
+    stage: Stage,
+    label: string,
+    caption: string,
+    state: State,
+    rows: readonly StepRecord[],
+  ): FlowGroup {
     const own = members.get(id) ?? [];
     const m = measure(rows);
     return {
-      id, kind, stage, label, caption, state, done: own.filter(n => n.state === 'done').length, total: own.length,
-      attempts: ids(rows), retries: m.retries, findings: m.findings, usage: m.usage, started: m.started, ended: m.ended,
+      id,
+      kind,
+      stage,
+      label,
+      caption,
+      state,
+      done: own.filter(n => n.state === 'done').length,
+      total: own.length,
+      attempts: ids(rows),
+      retries: m.retries,
+      findings: m.findings,
+      usage: m.usage,
+      started: m.started,
+      ended: m.ended,
     };
   }
 
-  const owned = Map.groupBy(byStage.get(3) ?? [], a => {
-    const task = /^task:(.+)$/.exec(a.name)?.[1] ?? parseInputComposition(a.name)?.task;
-    if (task !== undefined) return `task:${task}`;
-    if (/^(integrate|publish):/.test(a.name)) return a.name;
-    const unit = /^private:unit:(.+)$/.exec(a.stream)?.[1];
-    return unit === undefined ? '' : `publish:${unit}`;
-  });
   const units = plan?.units ?? [];
-  const tasks = units.reduce((n, u) => n + u.tasks.length, 0);
+  const taskCount = units.reduce((n, u) => n + u.tasks.length, 0);
   setup.forEach(([name, kind], stage) => {
-    node({ id: name, kind, stage: stage as Stage, group: 'setup', label: kind,
-      caption: name === 'skeleton' && plan ? `${name} · ${plural(units.length, 'unit')} · ${plural(tasks, 'task')}` : name,
-      attempts: byStage.get(stage), acceptance: accepted.get(name) ?? null });
+    const cp = checkpointByName.get(name);
+    node({
+      id: name,
+      kind,
+      stage: stage as Stage,
+      group: 'setup',
+      label: kind,
+      caption: name === 'skeleton' && plan ? `${name} · ${plural(units.length, 'unit')} · ${plural(taskCount, 'task')}` : name,
+      steps: byStage.get(stage),
+      acceptance: cp?.id ?? null,
+    });
     if (stage) link(setup[stage - 1][0], name);
   });
-  const published = (id: string) => applicable.has(`publish:${id}`);
+
+  const unitDone = (unitId: string) => checkpointByName.has(`unit:${unitId}`) || unitStateById.get(unitId)?.phase === 'done';
+  const stage3 = byStage.get(3) ?? [];
+
   for (const unit of units) {
-    const id = `unit:${unit.id}`;
-    const step = (kind: Kind, key: string, label: string, caption = '') =>
-      node({ id: key, kind, stage: 3, group: id, label, caption, attempts: owned.get(key), acceptance: applicable.get(key) });
-    const work = (kind: Kind, key: string, label: string, caption: string) => unit.retained === null
-      ? step(kind, key, label, caption)
-      : node({ id: key, kind, stage: 3, group: id, label, caption, attempts: owned.get(key), acceptance: unit.retained,
-        state: 'done', outcome: 'retained' });
-    const integrate = `integrate:${unit.id}`;
+    const groupId = `unit:${unit.id}`;
+    const uState = unitStateById.get(unit.id);
+    const unitSteps = stage3.filter(s => s.unitId === unit.id);
+    const verifySteps = unitSteps.filter(s => s.taskId === null && (s.kind === 'verify' || s.kind === 'verify-repair' || s.kind === 'reverify'));
+    const paritySteps = unitSteps.filter(s => s.taskId === null && (s.kind === 'parity-audit' || s.kind === 'parity-repair' || s.kind === 'merge' || s.kind === 'replan'));
+    const unitCp = checkpointByName.get(groupId);
+
     for (const task of unit.tasks) {
+      const tState = taskStateByKey.get(`${unit.id}:${task.id}`);
+      const taskSteps = unitSteps.filter(s => s.taskId === task.id);
       const where = task.paths[0] ?? '';
-      work('task', `task:${task.id}`, task.id, task.paths.length > 1 ? `${where} +${task.paths.length - 1}` : where);
+      const pathLabel = task.paths.length > 1 ? `${where} +${task.paths.length - 1}` : where;
+      const spilloverCount = taskSteps.reduce((n, s) => n + (spilloversByStep.get(s.id)?.length ?? 0), 0);
+      const caption = spilloverCount > 0 ? `${pathLabel} · ${plural(spilloverCount, 'spillover')}` : pathLabel;
+      let taskNodeState: State | null = null;
+      let taskOutcome: string | null | undefined = undefined;
+      if (tState?.status === 'done') {
+        taskNodeState = 'done';
+        taskOutcome = 'completed';
+      } else if (tState?.status === 'paused' || tState?.status === 'escalated') {
+        taskNodeState = 'interrupted';
+        taskOutcome = tState.status;
+      } else if (tState?.status === 'running' || tState?.status === 'audited') {
+        taskNodeState = observe(taskSteps) ?? 'running';
+      } else {
+        taskNodeState = observe(taskSteps);
+      }
+      node({
+        id: `task:${task.id}`,
+        kind: 'task',
+        stage: 3,
+        group: groupId,
+        label: task.id,
+        caption,
+        steps: taskSteps,
+        state: taskNodeState,
+        outcome: taskOutcome,
+        fanout: spilloverCount,
+      });
     }
-    step('integrate', integrate, 'integrate', unit.root);
-    step('publish', `publish:${unit.id}`, 'publish');
+
+    const verifyId = `verify:${unit.id}`;
+    const parityId = `parity:${unit.id}`;
+    const verifyDone = uState?.phase === 'auditing' || uState?.phase === 'done' || unitCp !== undefined;
+    const verifyFanout = verifySteps.filter(s => s.kind === 'verify-repair').length;
+    node({
+      id: verifyId,
+      kind: 'integrate',
+      stage: 3,
+      group: groupId,
+      label: 'verify',
+      caption: uState?.needsReverify ? `${unit.root} · reverify` : unit.root,
+      steps: verifySteps,
+      state: verifyDone ? 'done' : uState?.phase === 'verifying' ? (observe(verifySteps) ?? 'running') : observe(verifySteps),
+      outcome: verifyDone ? 'completed' : undefined,
+      fanout: verifyFanout,
+    });
+
+    const parityFanout = paritySteps.filter(s => s.kind === 'parity-repair').length;
+    const parityDone = unitCp !== undefined || uState?.phase === 'done';
+    node({
+      id: parityId,
+      kind: 'publish',
+      stage: 3,
+      group: groupId,
+      label: 'parity',
+      caption: uState?.phase === 'paused' || uState?.phase === 'escalated' ? uState.phase : 'audit & merge',
+      steps: paritySteps,
+      acceptance: unitCp?.id ?? null,
+      state: parityDone
+        ? 'done'
+        : uState?.phase === 'auditing'
+          ? (observe(paritySteps) ?? 'running')
+          : uState?.phase === 'paused' || uState?.phase === 'escalated'
+            ? 'interrupted'
+            : observe(paritySteps),
+      outcome: parityDone ? 'completed' : uState?.phase === 'paused' || uState?.phase === 'escalated' ? uState.phase : undefined,
+      fanout: parityFanout,
+    });
+
     const local = new Set(unit.tasks.map(t => t.id));
-    const downstream = new Set(unit.tasks.flatMap(t => t.dependsOn.filter(d => local.has(d))));
+    const hasDownstream = new Set(unit.tasks.flatMap(t => t.dependsOn.filter(d => local.has(d))));
     for (const task of unit.tasks) {
-      const upstream = task.dependsOn.filter(d => local.has(d));
-      for (const dep of upstream) link(`task:${dep}`, `task:${task.id}`);
-      if (!downstream.has(task.id)) link(`task:${task.id}`, integrate);
+      for (const dep of task.dependsOn.filter(d => local.has(d))) link(`task:${dep}`, `task:${task.id}`);
+      if (!hasDownstream.has(task.id)) link(`task:${task.id}`, verifyId);
     }
-    link(integrate, `publish:${unit.id}`);
-    for (const dep of unit.dependsOn) deps.push({ from: `unit:${dep}`, to: id });
+    link(verifyId, parityId);
+    for (const dep of unit.dependsOn) deps.push({ from: `unit:${dep}`, to: groupId });
   }
 
-  const oracle = new Map(f.rounds.filter(r => r.boundary === 'oracle').map(r => [r.pass, r]));
-  const failure = new Map(f.failures.map(x => [x.round, x]));
-  const outcomes = new Map(f.packages.map(p => [`${p.round}:${p.ordinal}`, p.outcome]));
-  const admitted = new Map(f.admissions.map(a => [a.attempt, a.admitted === 1]));
-  const stage4 = byStage.get(4) ?? [];
-  const resolvers = new Map<number, Map<number, Attempt[]>>();
-  for (const attempt of stage4) {
-    const [, round, ordinal] = /^resolver:(\d+):(\d+)$/.exec(attempt.name) ?? [];
-    if (round === undefined) continue;
-    const byOrdinal = resolvers.get(Number(round)) ?? new Map<number, Attempt[]>();
-    byOrdinal.set(Number(ordinal), [...byOrdinal.get(Number(ordinal)) ?? [], attempt]);
-    resolvers.set(Number(round), byOrdinal);
-  }
-  let previous: string[] = [];
-  let latest: FlowNode[] = [];
-  for (const [i, attempt] of stage4.filter(a => a.name === 'oracle').entries()) {
-    const round = oracle.get(attempt.id);
-    const failed = round && failure.get(round.id);
-    const routed = failed && failed.conclusion !== 'stalled' && failed.conclusion !== 'blocked';
-    const check = node({
-      id: `check:${attempt.id}`, kind: 'check', stage: 4, group: 'stage:4', label: `check ${i + 1}`,
-      attempts: [attempt], acceptance: attempt.outcome === 'accepted' ? applicable.get('oracle') ?? null : null,
-      outcome: attempt.outcome === 'accepted' ? 'passed' : failed ? failed.conclusion ?? 'repairing' : attempt.outcome,
-      state: attempt.outcome === 'failed' && routed ? 'done' : undefined,
-    });
-    for (const from of previous) link(from, check.id);
-    latest = [check];
-    const batch: string[] = [];
-    const followed = new Set<string>();
-    let gate: string[] = [];
-    for (const [ordinal, rows] of [...round ? resolvers.get(round.id) ?? [] : []].sort(([a], [b]) => a - b)) {
-      const result = outcomes.get(`${round!.id}:${ordinal}`) ?? null;
-      const resolve = node({
-        id: `resolve:${round!.id}:${ordinal}`, kind: 'resolve', stage: 4, group: 'stage:4', label: `resolve ${ordinal + 1}`,
-        attempts: rows, outcome: result ?? rows.at(-1)?.outcome ?? null,
-        state: result === null ? undefined : result === 'edited' ? 'done' : 'failed',
-      });
-      link(check.id, resolve.id);
-      latest.push(resolve);
-      batch.push(resolve.id);
-      const progress = byName.get(`progress:${round!.id}:${ordinal}`) ?? [];
-      if (!progress.length) {
-        gate.push(resolve.id);
-        continue;
-      }
-      const verdict = admitted.get(progress.at(-1)!.id);
-      const admit = node({
-        id: `accept:${round!.id}:${ordinal}`, kind: 'accept', stage: 4, group: 'stage:4', label: `admit ${ordinal + 1}`,
-        attempts: progress, outcome: verdict === undefined ? progress.at(-1)!.outcome : verdict ? 'admitted' : 'regressed',
-        state: verdict ? 'done' : undefined,
-      });
-      for (const from of [resolve.id, ...gate]) {
-        link(from, admit.id);
-        followed.add(from);
-      }
-      gate = [admit.id];
-      latest.push(admit);
-      batch.push(admit.id);
-    }
-    const tails = batch.filter(id => !followed.has(id));
-    previous = tails.length ? tails : [check.id];
-  }
-
-  const reviews = new Map(f.reviews.map(r => [`${r.round}:${r.shard}`, r]));
-  const blockers = new Map<number, number>();
-  for (const r of f.reviews) blockers.set(r.round, (blockers.get(r.round) ?? 0) + r.blockers);
-  const shards = Map.groupBy(f.shards, s => s.round);
-  const audits = f.rounds.filter(r => r.boundary !== 'oracle' && r.generation === generation).sort((a, b) => a.id - b.id);
-  const roundsOf = (boundary: Round['boundary'], pass: number, kind: string) =>
-    audits.filter(r => r.boundary === boundary && r.pass === pass && (r.kind ?? 'discovery') === kind);
-  function audit(round: Round, label: string) {
-    const kind = round.kind ?? 'discovery';
-    const reviewers = (shards.get(round.id) ?? []).map(shard => {
-      const reviewed = reviews.get(`${round.id}:${shard.key}`);
-      const rows = byName.get(`${kind}:${round.id}:${shard.key}`) ?? [];
-      return node({
-        id: `shard:${round.id}:${shard.key}`, kind: 'shard', stage: 5, group: 'stage:5', label: shard.key,
-        caption: `${plural(shard.files, 'file')} · ${plural(shard.obligations, 'obligation')}`, attempts: rows,
-        state: reviewed ? 'done' : observe(rows) ?? 'ready', findings: reviewed?.findings ?? 0,
-      });
-    });
-    const hub = node({
-      id: `round:${round.id}`, kind: 'round', stage: 5, group: 'stage:5', label, outcome: null,
-      caption: `${plural(reviewers.length, 'shard')}${blockers.get(round.id) ? ` · ${blockers.get(round.id)} blocking` : ''}`,
-      attempts: reviewers.flatMap(m => rowsOf.get(m.id)!),
-      state: reviewers.length ? rollup(reviewers.map(m => m.state)) : 'done', findings: reviewers.reduce((n, m) => n + m.findings, 0),
-    });
-    for (const shard of reviewers) link(hub.id, shard.id);
-    return { hub: hub.id, exits: reviewers.length ? reviewers.map(m => m.id) : [hub.id] };
-  }
-  let chain: string[] = [];
-  const follow = (entry: string, exits: string[]) => {
-    for (const from of chain) link(from, entry);
-    chain = exits;
-  };
-  const budgets = new Set(['verified', 'final']);
-  const decision = (name: string, kind: Kind, label: string, id = name, verdicts: Round[] = []) => {
-    budgets.add(name);
-    node({ id, kind, stage: 5, group: 'stage:5', label, attempts: byName.get(name)?.filter(a => a.stage === 5), acceptance: applicable.get(name) });
-    follow(id, [id]);
-    verdicts.forEach((round, i) => { link(id, audit(round, `verdict ${i + 1}`).hub); });
-  };
-  if (plan) {
-    for (const pass of [1, 2]) {
-      const name = `parity:${pass}`;
-      const discovered = roundsOf('verified', pass, 'discovery');
-      for (const round of discovered) {
-        const { hub, exits } = audit(round, `discovery ${pass}`);
-        follow(hub, exits);
-      }
-      if (!applicable.has(name) && !byName.get(name)?.some(a => a.stage === 5)) {
-        const last = discovered.at(-1);
-        if (applicable.has('verified') || last && !blockers.get(last.id)) break;
-        if (!last) {
-          node({ id: `discovery:${pass}`, kind: 'round', stage: 5, group: 'stage:5', label: `discovery ${pass}`, state: null });
-          follow(`discovery:${pass}`, [`discovery:${pass}`]);
-          break;
+  const stage4 = (byStage.get(4) ?? []).sort((a, b) => a.id - b.id);
+  const oracleCp = checkpointByName.get('oracle');
+  const stage4Nodes: FlowNode[] = [];
+  if (stage4.length) {
+    let verifyIndex = 0;
+    let repairIndex = 0;
+    let previousIds: string[] = [];
+    for (let i = 0; i < stage4.length; i++) {
+      const s = stage4[i];
+      if (s.kind === 'verify-repair') {
+        const batch: StepRecord[] = [s];
+        while (i + 1 < stage4.length && stage4[i + 1].kind === 'verify-repair') batch.push(stage4[++i]);
+        const batchIds: string[] = [];
+        for (const item of batch) {
+          repairIndex++;
+          const n = node({
+            id: `resolve:${item.id}`,
+            kind: 'resolve',
+            stage: 4,
+            group: 'stage:4',
+            label: `repair ${repairIndex}`,
+            caption: item.name,
+            steps: [item],
+            state: item.outcome === 'completed' ? 'done' : observe([item]),
+          });
+          for (const prev of previousIds) link(prev, n.id);
+          stage4Nodes.push(n);
+          batchIds.push(n.id);
         }
+        previousIds = batchIds;
+      } else {
+        verifyIndex++;
+        const passed = s.outcome === 'completed';
+        const n = node({
+          id: `check:${s.id}`,
+          kind: 'check',
+          stage: 4,
+          group: 'stage:4',
+          label: `verify ${verifyIndex}`,
+          caption: s.name,
+          steps: [s],
+          acceptance: passed && oracleCp?.stepId === s.id ? oracleCp.id : null,
+          state: passed ? 'done' : observe([s]),
+        });
+        for (const prev of previousIds) link(prev, n.id);
+        stage4Nodes.push(n);
+        previousIds = [n.id];
       }
-      decision(name, 'repair', `repair ${pass}`, `repair:${name}`, roundsOf('verified', pass, 'verdict'));
     }
-    decision('verified', 'verified', 'verified', 'verified', roundsOf('verified', 0, 'verdict'));
-    decision('final:e2e-tester', 'e2e', 'end-to-end tests');
-    decision('final:doc-writer', 'docs', 'documentation');
-    decision('final', 'final', 'final', 'final', roundsOf('final', 0, 'verdict'));
+  } else if (plan) {
+    const n = node({
+      id: 'oracle',
+      kind: 'check',
+      stage: 4,
+      group: 'stage:4',
+      label: 'oracle',
+      acceptance: oracleCp?.id ?? null,
+      state: oracleCp ? 'done' : null,
+    });
+    stage4Nodes.push(n);
   }
 
-  const session = f.sessions.at(-1)?.id;
-  const spent = new Set(f.limits.filter(l => l.session === session).map(l => l.name));
-  const exhaustedInputs = new Set<string>();
-  const exhaustedUnits = new Set<string>();
-  for (const name of spent) {
-    const input = parseInputComposition(name)?.task;
-    if (input !== undefined) exhaustedInputs.add(input);
-    const unit = /^(?:replan|api):([^:]+):/.exec(name)?.[1];
-    if (unit !== undefined) exhaustedUnits.add(unit);
-  }
-  const spent4 = spent.has('oracle');
-  const spent5 = [...budgets].some(name => spent.has(name));
-  const nodeExhausted = (n: FlowNode) => spent.has(n.id)
-    || (n.kind === 'task' && exhaustedInputs.has(n.label))
-    || (n.stage === 4 && spent4)
-    || (n.stage === 5 && spent5);
-  const groupExhausted = (id: string) => {
-    if (id === 'stage:4') return spent4;
-    if (id === 'stage:5') return spent5;
-    if (id.startsWith('unit:') && exhaustedUnits.has(id.slice(5))) return true;
-    return (members.get(id) ?? []).some(nodeExhausted);
-  };
+  const stage5 = (byStage.get(5) ?? []).sort((a, b) => a.id - b.id);
+  const verifiedCp = checkpointByName.get('verified');
+  const finalCp = checkpointByName.get('final');
+  if (plan) {
+    const paritySteps = stage5.filter(s => s.kind === 'parity-audit' || s.kind === 'parity-repair');
+    const e2eSteps = stage5.filter(s => s.kind === 'finalize-test');
+    const docsSteps = stage5.filter(s => s.kind === 'finalize-docs');
+    const finalSteps = stage5.filter(s => s.kind === 'finalize-verify');
 
-  const entry = new Map(units.map(u => [`unit:${u.id}`, u.dependsOn.every(published)]));
+    node({
+      id: 'verified',
+      kind: 'verified',
+      stage: 5,
+      group: 'stage:5',
+      label: 'parity',
+      steps: paritySteps,
+      acceptance: verifiedCp?.id ?? null,
+      fanout: paritySteps.filter(s => s.kind === 'parity-repair').length,
+    });
+    node({
+      id: 'final:test',
+      kind: 'e2e',
+      stage: 5,
+      group: 'stage:5',
+      label: 'end-to-end tests',
+      steps: e2eSteps,
+      state: e2eSteps.some(s => s.outcome === 'completed') || finalCp ? 'done' : observe(e2eSteps),
+    });
+    node({
+      id: 'final:docs',
+      kind: 'docs',
+      stage: 5,
+      group: 'stage:5',
+      label: 'documentation',
+      steps: docsSteps,
+      state: docsSteps.some(s => s.outcome === 'completed') || finalCp ? 'done' : observe(docsSteps),
+    });
+    node({
+      id: 'final',
+      kind: 'final',
+      stage: 5,
+      group: 'stage:5',
+      label: 'final',
+      steps: finalSteps,
+      acceptance: finalCp?.id ?? null,
+    });
+    link('verified', 'final:test');
+    link('final:test', 'final:docs');
+    link('final:docs', 'final');
+  }
+
+  const entry = new Map<string, boolean>(units.map(u => [`unit:${u.id}`, checkpointByName.has('skeleton') && u.dependsOn.every(unitDone)]));
   entry.set('setup', true);
-  entry.set('stage:5', applicable.has('oracle'));
+  entry.set('stage:4', units.every(u => unitDone(u.id)));
+  entry.set('stage:5', oracleCp !== undefined);
   const incoming = Map.groupBy(links, l => l.to);
   for (const id of pending) {
     const n = nodes.get(id)!;
     const before = incoming.get(id);
-    const ready = before ? before.every(l => nodes.get(l.from)?.state === 'done') : entry.get(n.group);
-    const halted = ready && nodeExhausted(n);
-    n.state = ready && !halted ? 'ready' : 'waiting';
-    if (halted) n.outcome = 'budget exhausted';
+    const ready = before ? before.every(l => nodes.get(l.from)?.state === 'done') : (entry.get(n.group) ?? false);
+    n.state = ready ? 'ready' : 'waiting';
   }
 
-  const settle = (done: boolean, exhausted: boolean, states: State[]): State => {
+  const settle = (done: boolean, states: State[]): State => {
     if (done) return 'done';
     const state = rollup(states);
-    return exhausted && state !== 'running' ? 'failed' : state === 'done' ? 'ready' : state;
+    return state === 'done' ? 'ready' : state;
   };
-  const setupDone = accepted.has('skeleton');
-  const spentSetup = !setupDone && groupExhausted('setup');
-  const groups: FlowGroup[] = [group('setup', 'setup', 0, 'setup', spentSetup ? 'exhausted' : 'stages 0–2',
-    settle(setupDone, spentSetup, members.get('setup')!.map(n => n.state)),
-    setup.flatMap((_, stage) => byStage.get(stage) ?? []).sort((a, b) => a.id - b.id))];
+
+  const setupDone = checkpointByName.has('skeleton');
+  const groups: FlowGroup[] = [group(
+    'setup',
+    'setup',
+    0,
+    'setup',
+    'stages 0–2',
+    settle(setupDone, members.get('setup')!.map(n => n.state)),
+    setup.flatMap((_, stage) => byStage.get(stage) ?? []).sort((a, b) => a.id - b.id),
+  )];
+
   if (plan) {
     for (const unit of units) {
       const own = members.get(`unit:${unit.id}`) ?? [];
-      const unitDone = published(unit.id);
-      const spentUnit = !unitDone && groupExhausted(`unit:${unit.id}`);
-      groups.push(group(`unit:${unit.id}`, 'unit', 3, unit.id,
-        spentUnit ? `${plural(unit.tasks.length, 'task')} · exhausted` : plural(unit.tasks.length, 'task'),
-        settle(unitDone, spentUnit, own.map(n => n.state)),
-        own.flatMap(n => rowsOf.get(n.id)!).sort((a, b) => a.id - b.id)));
+      const uState = unitStateById.get(unit.id);
+      const isDone = unitDone(unit.id);
+      const phaseTag = uState && uState.phase !== 'pending' && uState.phase !== 'done' ? ` · ${uState.phase}` : '';
+      const groupState = isDone
+        ? 'done'
+        : uState?.phase === 'paused' || uState?.phase === 'escalated'
+          ? 'interrupted'
+          : settle(false, own.map(n => n.state));
+      groups.push(group(
+        `unit:${unit.id}`,
+        'unit',
+        3,
+        unit.id,
+        `${plural(unit.tasks.length, 'task')}${phaseTag}`,
+        groupState,
+        own.flatMap(n => rowsOf.get(n.id)!).sort((a, b) => a.id - b.id),
+      ));
     }
-    const states4: State[] = latest.length ? latest.map(n => n.state) : [units.every(u => published(u.id)) ? 'ready' : 'waiting'];
-    groups.push(group('stage:4', 'stage', 4, 'oracle', spent4 ? 'exhausted' : '',
-      settle(applicable.has('oracle'), spent4, states4), stage4));
-    groups.push(group('stage:5', 'stage', 5, 'parity', spent5 ? 'exhausted' : '',
-      settle(applicable.has('final'), spent5, (members.get('stage:5') ?? []).map(n => n.state)), byStage.get(5) ?? []));
+    const states4: State[] = stage4Nodes.length
+      ? stage4Nodes.map(n => n.state)
+      : [units.every(u => unitDone(u.id)) ? 'ready' : 'waiting'];
+    groups.push(group('stage:4', 'stage', 4, 'oracle', '', settle(oracleCp !== undefined, states4), stage4));
+    groups.push(group(
+      'stage:5',
+      'stage',
+      5,
+      'parity',
+      '',
+      settle(finalCp !== undefined, (members.get('stage:5') ?? []).map(n => n.state)),
+      stage5,
+    ));
     const upstream = new Set(units.flatMap(u => u.dependsOn));
     for (const unit of units) {
       if (!unit.dependsOn.length) deps.push({ from: 'setup', to: `unit:${unit.id}` });
@@ -390,7 +488,7 @@ export function flow(f: FlowFacts): Flow {
     const m = measure(rows);
     const target = targets[stage];
     const state: State = target === null
-      ? plan ? rollup(groups.filter(g => g.kind === 'unit').map(g => g.state)) : 'waiting'
+      ? (plan ? rollup(groups.filter(g => g.kind === 'unit').map(g => g.state)) : 'waiting')
       : nodes.get(target)?.state ?? groups.find(g => g.id === target)?.state ?? 'waiting';
     return { stage, label, target, state, attempts: ids(rows), retries: m.retries, usage: m.usage, started: m.started, ended: m.ended };
   });

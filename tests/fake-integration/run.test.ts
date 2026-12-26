@@ -8,40 +8,44 @@ import * as knowledge from '../../src/knowledge/index.ts';
 import * as preflight from '../../src/preflight.ts';
 import { database, migrate, retrySettings } from '../../src/run.ts';
 import { schema } from '../../src/spec.ts';
-import { accept } from '../../src/state/accept.ts';
-import { accepted } from '../../src/state/identity.ts';
+import { checkpoint, recordCheckpoint, recordSource } from '../../src/state/checkpoints.ts';
+import { completeStep, startStep } from '../../src/state/execution.ts';
 import { runIdentity } from '../../src/state/operator.ts';
-import { readFacts } from '../../src/state/read-facts.ts';
+import { readFacts } from '../../src/state/read-model.ts';
 import { claim, finish, open } from '../../src/state/schema.ts';
-import { begin, recordCandidate } from '../../src/state/work.ts';
 
 function setup() {
   const spec = schema.parse({
     projectName: 'test', source: { language: 'typescript', path: resolve('source') },
     target: { language: 'javascript', outputPath: resolve('target') }, pipeline: { stateDir: resolve('state') },
   });
-  const adapters = { index: async () => ({
-    fingerprint: 'source', root: spec.source.path, overview: 'main', files: ['main.ts'], context: async () => 'main',
-  }) };
+  const adapters = {
+    index: async () => ({
+      fingerprint: 'source', root: spec.source.path, overview: 'main', files: ['main.ts'], context: async () => 'main',
+    }),
+  };
   return { spec, file: database(spec), adapters, signal: new AbortController().signal };
 }
 
 it('cancels before acceptance, releases ownership and resumes with no invented decisions', async () => {
   const { spec, adapters, file, signal } = setup();
   const stop = new AbortController();
-  await expect(migrate(spec, 'run', 'init', stop.signal, { ...adapters, index: async () => {
-    stop.abort();
-    return adapters.index();
-  } })).rejects.toThrow();
+  await expect(migrate(spec, 'run', 'init', stop.signal, {
+    ...adapters,
+    index: async () => {
+      stop.abort();
+      return adapters.index();
+    },
+  })).rejects.toThrow();
   {
     using db = open(file, true);
     expect(runIdentity(db)?.owner).toBeNull();
     expect(readFacts(db).sessions[0]?.outcome).toBe('cancelled');
-    expect(accepted(db, 'init')).toBeUndefined();
+    expect(checkpoint(db, 'init')).toBeUndefined();
   }
   const init = await migrate(spec, 'resume', 'init', signal, adapters);
   expect(init.name).toBe('init');
-  expect((await migrate(spec, { rewind: 'init' }, 'init', signal, adapters)).id).toBe(init.id);
+  expect((await migrate(spec, { rewind: 'init' }, 'init', signal, adapters)).name).toBe('init');
 });
 
 it('overrides model routing without folding retry guidance into planning guidance', () => {
@@ -92,11 +96,12 @@ it('reuses a bound source manifest on resume and rewind, and falls back to index
   {
     using db = open(file);
     const writer = claim(db, spec);
-    const job = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
     const rev = await repository(spec).git.initial();
     await repository(spec).git.pin(rev);
-    recordCandidate(writer, job, rev, rev);
-    accept(writer, job, { disposition: 'administrative', boundary: 'init', source: { fingerprint, baseline: null, manifest } });
+    recordSource(writer, { fingerprint, baseline: null, manifest });
+    const step = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: rev });
+    completeStep(writer, step.id, { result: rev });
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev, stepId: step.id });
     finish(writer, 'paused');
   }
   const reuseSpy = vi.spyOn(knowledge, 'reuseSource').mockResolvedValue(source);
@@ -111,7 +116,7 @@ it('reuses a bound source manifest on resume and rewind, and falls back to index
   expect(releaseSpy).toHaveBeenCalledWith(source);
 
   const rewound = await migrate(spec, { rewind: 'init' }, 'init', signal);
-  expect(rewound.id).toBe(resumed.id);
+  expect(rewound.name).toBe('init');
   expect(reuseSpy).toHaveBeenCalledTimes(2);
   expect(indexSpy).not.toHaveBeenCalled();
 
@@ -143,11 +148,12 @@ it('falls back to indexing when a bound run has no stored manifest', async () =>
   {
     using db = open(file);
     const writer = claim(db, spec);
-    const job = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
     const rev = await repository(spec).git.initial();
     await repository(spec).git.pin(rev);
-    recordCandidate(writer, job, rev, rev);
-    accept(writer, job, { disposition: 'administrative', boundary: 'init', source: { fingerprint: 'source', baseline: null } });
+    recordSource(writer, { fingerprint: 'source', baseline: null });
+    const step = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: rev });
+    completeStep(writer, step.id, { result: rev });
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev, stepId: step.id });
     finish(writer, 'paused');
   }
   const reuseSpy = vi.spyOn(knowledge, 'reuseSource');

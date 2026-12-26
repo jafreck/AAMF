@@ -43,7 +43,7 @@ async function replay(spec: Spec, env: DispatchEnvironment, request: Request, fi
   if (request.readOnly && files.length) throw new UnauthorizedEdit('Read-only role cannot write replay files');
   const response = request.parse(fixture.result);
   await env.validateResponse?.(response);
-  await applyReplay(env, spec, request.work.scope, fixture.files);
+  await applyReplay(env, spec, request.work.scope, fixture.files, request.allowSpillover);
   return response;
 }
 

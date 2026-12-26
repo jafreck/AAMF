@@ -36,13 +36,13 @@ it('derives explicit unit scope from unit facts or selected tasks, not a sole-un
     .toEqual({ kind: 'unit', unitId: 'math' });
   expect(resolveContextScope({ design: plan }, 'implementer', 'task', 3, ['lib/a.ts'])).toEqual({ kind: 'unit', unitId: 'math' });
   expect(() => resolveContextScope({ design: plan }, 'implementer', 'task', 3, [])).toThrow('Missing context unit');
-  expect(resolveContextScope({ design: plan }, 'resolver', 'repair', 5, ['.'])).toEqual({ kind: 'workspace' });
+  expect(resolveContextScope({ design: plan }, 'resolver', 'verify', 5, ['.'])).toEqual({ kind: 'workspace' });
 });
 
 it('keeps review and task facts typed without leaking sibling units', () => {
   const review = reviewSelection([plan.units[0]]);
   expect(review.details?.units?.[0]).toMatchObject({ id: 'math', tasks: [{ id: 'one' }, { id: 'two' }] });
-  const selected = jobContext('audit', 'assigned', { design: plan, selection: review }, { scope: ['lib'], findings: [] }, spec);
+  const selected = jobContext('parity', 'assigned', { design: plan, selection: review }, { scope: ['lib'], findings: [] }, spec);
   expect(JSON.parse(selected.instructions).contracts).toEqual([{ contract: 'math', id: 'math', root: 'lib' }]);
 });
 

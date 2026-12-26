@@ -9,15 +9,21 @@ import type { Spec } from '../spec.ts';
 import { retention } from './integrity.ts';
 import { workspaceDirectory } from './lock.ts';
 import { mergeFile, repository, runner } from './repository.ts';
-import { compose, differences, entries, entry, mergeTrees, snapshot, type Delta, type Entry, type MergeConflict, type Tree } from './trees.ts';
+import { captureSnapshot, compose, differences, entries, entry, mergeTrees, type Delta, type Entry, type MergeConflict, type Tree } from './trees.ts';
 
 export { lock } from './lock.ts';
 export { PreimageConflictError } from './trees.ts';
-export type { Entry, Delta, MergeConflict } from './trees.ts';
+export type { Entry, Delta, MergeConflict, SnapshotCapture } from './trees.ts';
 
 export interface MergeResult {
   readonly revision: Revision;
   readonly conflicts: readonly MergeConflict[];
+}
+
+export interface CapturedEdits {
+  readonly revision: Revision;
+  readonly changed: readonly string[];
+  readonly extra: readonly string[];
 }
 
 export function blobId(format: Git['format'], data: string | Buffer): string {
@@ -34,6 +40,7 @@ export interface Git extends AsyncDisposable {
   sweep(retained: readonly string[]): Promise<void>;
   checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>): Promise<T>;
   snapshot(cwd: string, parent: Revision, scope: readonly string[], message: string): Promise<Revision>;
+  captureEdits(cwd: string, parent: Revision, declaredScope: readonly string[], message: string): Promise<CapturedEdits>;
   compose(base: Revision, delta: Revision, onto: Revision, message: string): Promise<Revision>;
   merge(base: Revision, delta: Revision, onto: Revision, message: string): Promise<MergeResult>;
   changed(base: Revision, head: Revision): Promise<string[]>;
@@ -121,8 +128,19 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
     }
     await subject.lease.validate();
     const base = subject.files;
-    const files = await snapshot(run, cwd, base, { scope, pack });
+    const { files } = await captureSnapshot(run, cwd, base, { scope, pack, enforceScope: true });
     return files === base ? parent : save(files, parent, message);
+  }
+  async function captureEdits(cwd: string, parent: Revision, declaredScope: readonly string[], message: string): Promise<CapturedEdits> {
+    const subject = preimages.get(cwd);
+    if (!subject || subject.base.commit !== parent.commit || subject.base.tree !== parent.tree) {
+      throw new Error('Workspace does not belong to the requested base revision');
+    }
+    await subject.lease.validate();
+    const base = subject.files;
+    const { files, changed, extra } = await captureSnapshot(run, cwd, base, { scope: declaredScope, pack, enforceScope: false });
+    const revision = files === base ? parent : await save(files, parent, message);
+    return { revision, changed, extra };
   }
   async function diff(base: Revision, head: Revision, paths?: readonly string[]) {
     await Promise.all([verify(base), verify(head)]);
@@ -135,7 +153,7 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   const revision = async (hash: string) => ({ commit: oid(hash), tree: oid(await text('rev-parse', `${hash}^{tree}`)) });
   return {
     [Symbol.asyncDispose]: () => pool.dispose(),
-    format, ...refs, checkout, snapshot: capture, diff,
+    format, ...refs, checkout, snapshot: capture, captureEdits, diff,
     async initial() {
       let head: string;
       try {

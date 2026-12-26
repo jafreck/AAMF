@@ -243,7 +243,7 @@ export function parseInputComposition(name: string): { task: string; anchor: str
 }
 
 export function classifyStep(
-  attempt: { readonly name: string; readonly outcome: string | null },
+  attempt: { readonly name: string; readonly outcome: string | null; readonly kind?: string },
   hasAgent: boolean,
 ): StepInfo {
   const input = parseInputComposition(attempt.name);
@@ -252,12 +252,17 @@ export function classifyStep(
       ? { kind: 'agent', label: 'Attempt', detail: `input composition · anchor #${input.anchor}` }
       : { kind: 'deterministic', label: 'Input composition', detail: `anchor #${input.anchor}` };
   }
-  if (!hasAgent && attempt.name === 'init') return { kind: 'deterministic', label: 'Source index', detail: null };
-  if (!hasAgent && attempt.name.startsWith('publish:')) return { kind: 'deterministic', label: 'Publish', detail: null };
-  if (!hasAgent && attempt.name.startsWith('progress:')) return { kind: 'deterministic', label: 'Admission check', detail: null };
-  if (!hasAgent && attempt.name.startsWith('integrate:')) return { kind: 'deterministic', label: 'Integrate', detail: null };
-  if (!hasAgent && attempt.outcome === 'accepted' && attempt.name.startsWith('task:')) {
-    return { kind: 'deterministic', label: 'Retained replay', detail: null };
+  if (!hasAgent && (attempt.kind === 'init' || attempt.name === 'init')) {
+    return { kind: 'deterministic', label: 'Source index', detail: null };
+  }
+  if (!hasAgent && (attempt.kind === 'merge' || attempt.name.startsWith('merge:') || attempt.name.startsWith('publish:'))) {
+    return { kind: 'deterministic', label: 'Merge', detail: null };
+  }
+  if (!hasAgent && (attempt.kind === 'verify' || attempt.kind === 'reverify' || attempt.name.endsWith(':verify'))) {
+    return { kind: 'deterministic', label: 'Verify', detail: null };
+  }
+  if (!hasAgent && attempt.kind === 'adopt') {
+    return { kind: 'deterministic', label: 'Adopt', detail: null };
   }
   return { kind: 'agent', label: 'Attempt', detail: null };
 }

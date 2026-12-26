@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "unit-parity-1",
+  "match": {
+    "role": "auditor",
+    "job": "parity",
+    "stage": 3,
+    "scope": ["src/index.js"],
+    "promptHash": "0000000000000000000000000000000000000000000000000000000000000005"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "unit parity passed",
+    "witnessed": ["behavior"],
+    "citations": [{ "id": "behavior", "path": "src/index.js", "reason": "Matches source parity" }]
+  },
+  "files": {},
+  "usage": { "input": 60, "output": 15 }
+}

@@ -8,9 +8,21 @@ import { readLoreOverview } from '../src/knowledge/index.ts';
 import { seamId, symbolId } from '../src/knowledge/plan.ts';
 import { html } from '../src/observability/page.ts';
 import { serve } from '../src/observability/server.ts';
-import { accept } from '../src/state/accept.ts';
-import { claim, open, write } from '../src/state/schema.ts';
-import { begin, recordCandidate } from '../src/state/work.ts';
+import { activatePlan, recordCheckpoint, recordProposal, recordSource } from '../src/state/checkpoints.ts';
+import {
+  completeStep,
+  initTaskState,
+  initUnitState,
+  pauseStep,
+  recordFindings,
+  recordGateRuns,
+  recordInvocation,
+  recordOutOfScopeEdits,
+  startStep,
+  updateTaskState,
+  updateUnitState,
+} from '../src/state/execution.ts';
+import { claim, open } from '../src/state/schema.ts';
 
 interface DemoSymbol {
   name: string;
@@ -312,124 +324,89 @@ function seedRunDb(runDbPath: string) {
 
   const db = open(runDbPath);
   try {
-    const baseTime = Date.UTC(2026, 11, 24, 22, 0, 0);
     const writer = claim(db, {});
-    const init = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
-    recordCandidate(writer, init, { commit: 'c0', tree: 't0' }, { commit: 'c0', tree: 't0' });
-    const initDecision = accept(writer, init, {
-      disposition: 'administrative',
-      boundary: 'init',
-      source: { fingerprint: 'demo-src-fp', baseline: null },
-    });
-    const planWork = begin(writer, {
-      stage: 2,
-      name: 'skeleton',
-      policy: 'scaffold',
-      stream: 'head',
-      base: initDecision,
-      plan: 'plan-demo',
-      scope: [],
-      dependencies: [],
-    });
+    recordSource(writer, { fingerprint: 'demo-src-fp' });
+    const c0 = { commit: 'c0', tree: 't0' };
+    const initStep = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: c0 });
+    completeStep(writer, initStep.id, { result: c0, summary: 'Indexed source' });
+    const cpInit = recordCheckpoint(writer, { name: 'init', stage: 0, revision: c0, stepId: initStep.id });
 
-    write(writer, tx => {
-      tx.prepare('INSERT INTO objects VALUES(?,?)').run('c-ast', 't-ast');
-      tx.prepare('INSERT INTO objects VALUES(?,?)').run('c-lex', 't-lex');
-      tx.prepare('INSERT INTO objects VALUES(?,?)').run('c-parse', 't-parse');
-      tx.prepare('INSERT INTO objects VALUES(?,?)').run('c-enc', 't-enc');
-      tx.prepare('INSERT INTO objects VALUES(?,?)').run('c-rt', 't-rt');
-      tx.prepare('INSERT INTO objects VALUES(?,?)').run('c-eng', 't-eng');
-      tx.prepare('INSERT INTO objects VALUES(?,?)').run('c-cli', 't-cli');
+    const planStep = startStep(writer, { stage: 1, kind: 'plan', name: 'plan', base: c0 });
+    const proposed = recordProposal(writer, { planId: 'plan-demo', plan: planDef });
+    completeStep(writer, planStep.id, { result: c0, summary: 'Proposed plan' });
+    const cpPlan = recordCheckpoint(writer, { name: 'plan', stage: 1, revision: c0, parent: cpInit.id, stepId: planStep.id });
 
-      tx.prepare('INSERT INTO plans VALUES(?,?,?,?)').run('plan-demo', 'demo-src-fp', JSON.stringify(planDef), planWork.attempt);
-      for (const ob of planDef.obligations) {
-        tx.prepare('INSERT INTO obligations VALUES(?,?,?)').run('plan-demo', ob.id, ob.description);
+    const skelStep = startStep(writer, { stage: 2, kind: 'scaffold', name: 'skeleton', base: c0 });
+    activatePlan(writer, proposed.revision);
+    completeStep(writer, skelStep.id, { result: c0, summary: 'Scaffolded target' });
+    recordCheckpoint(writer, { name: 'skeleton', stage: 2, revision: c0, parent: cpPlan.id, stepId: skelStep.id });
+
+    for (const unit of planDef.units) {
+      initUnitState(writer, unit.id, c0);
+      for (const task of unit.tasks) initTaskState(writer, unit.id, task.id, c0);
+    }
+
+    const records: {
+      taskId: string; unitId: string; oid: string; status: 'done' | 'paused' | 'running';
+      model: string; inTok: number; outTok: number; cost: number;
+    }[] = [
+      { taskId: 't-parser-ast', unitId: 'parser', oid: 'c-ast', status: 'done', model: 'claude-sonnet-4', inTok: 18_400, outTok: 2_300, cost: 0.089 },
+      { taskId: 't-parser-lexer', unitId: 'parser', oid: 'c-lex', status: 'done', model: 'claude-sonnet-4', inTok: 22_100, outTok: 3_100, cost: 0.112 },
+      { taskId: 't-parser-parse', unitId: 'parser', oid: 'c-parse', status: 'paused', model: 'gpt-5.2-codex', inTok: 29_500, outTok: 4_200, cost: 0.145 },
+      { taskId: 't-storage-decode', unitId: 'storage', oid: 'c-dec', status: 'done', model: 'claude-sonnet-4', inTok: 14_200, outTok: 1_900, cost: 0.068 },
+      { taskId: 't-storage-engine', unitId: 'storage', oid: 'c-eng', status: 'running', model: 'gpt-5.2-codex', inTok: 25_000, outTok: 3_600, cost: 0.128 },
+    ];
+
+    for (const rec of records) {
+      const rev = { commit: rec.oid, tree: `t-${rec.oid}` };
+      const step = startStep(writer, {
+        stage: 3, kind: 'implement', name: `task:${rec.taskId}`, unitId: rec.unitId, taskId: rec.taskId, base: c0,
+      });
+      recordInvocation(writer, {
+        stepId: step.id,
+        role: 'implementer',
+        job: 'task',
+        model: rec.model,
+        prefixHash: 'demo-prefix',
+        promptHash: `prompt-${rec.taskId}`,
+        input: { task: rec.taskId },
+        output: rec.status === 'running' ? null : { status: rec.status === 'done' ? 'pass' : 'failed', summary: rec.taskId, findings: [], witnessed: [], outOfScopeEdits: [] },
+        usage: { input: rec.inTok, output: rec.outTok, cacheRead: 6_000, cacheWrite: 1_200, cost: rec.cost, coverage: 'complete' },
+      });
+      if (rec.taskId === 't-parser-lexer') {
+        recordOutOfScopeEdits(writer, step.id, { unitId: rec.unitId, taskId: rec.taskId }, [
+          { path: 'out/parser/index.js', justification: 'export tokenize helper from parser barrel' },
+        ]);
       }
-
-      tx.prepare('INSERT INTO acceptances(id,attempt,disposition,oid,decided,command,request) VALUES(2,?,?,?,?,?,?)')
-        .run(planWork.attempt, 'administrative', 'c0', baseTime + 20_000, 'plan', 'req-plan-demo');
-      tx.prepare('INSERT INTO applicable VALUES(2)').run();
-      tx.prepare('INSERT INTO effects VALUES(2,?)').run('head');
-      tx.prepare('INSERT OR REPLACE INTO tips VALUES(?,2)').run('head');
-      tx.prepare('UPDATE attempts SET ended=?, outcome=? WHERE id=?').run(baseTime + 20_000, 'accepted', planWork.attempt);
-
-      const session = (tx.prepare('SELECT owner FROM run').get() as { owner: string }).owner;
-      const insertWork = tx.prepare('INSERT INTO work VALUES(?,1,3,?,?,2,NULL,?,?,?,?)');
-      const insertAttempt = tx.prepare('INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?)');
-      const insertAssign = tx.prepare('INSERT INTO assignments VALUES(?,?,?,?,?,?)');
-      const insertInv = tx.prepare(`INSERT INTO invocations(id,assignment,started,ended,model,prefix,prompt,input,output,cacheRead,cacheWrite,cost,error,metadata,usage)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)`);
-      const insertAcc = tx.prepare('INSERT INTO acceptances(id,attempt,disposition,oid,decided,command,request) VALUES(?,?,?,?,?,?,?)');
-      const insertApp = tx.prepare('INSERT INTO applicable VALUES(?)');
-      const insertEffect = tx.prepare('INSERT INTO effects VALUES(?,?)');
-      const insertCand = tx.prepare('INSERT INTO candidates(attempt,oid,wired) VALUES(?,?,?)');
-      const insertVer = tx.prepare(`INSERT INTO verifications(id,attempt,kind,subject,actual,started,ended,audit,profile,unit,assessment)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
-
-      let nextAttempt = planWork.attempt + 1;
-      let nextAssign = 1;
-      let nextAcc = 3;
-      let nextVer = 1;
-
-      const records: {
-        taskId: string; unitId: string; oid: string; status: 'accepted' | 'failed' | 'running';
-        startMs: number; durMs: number; model: string; inTok: number; outTok: number; cost: number;
-      }[] = [
-        { taskId: 't-parser-ast', unitId: 'parser', oid: 'c-ast', status: 'accepted', startMs: 30_000, durMs: 42_000, model: 'claude-sonnet-4', inTok: 18_400, outTok: 2_300, cost: 0.089 },
-        { taskId: 't-parser-lexer', unitId: 'parser', oid: 'c-lex', status: 'accepted', startMs: 75_000, durMs: 51_000, model: 'claude-sonnet-4', inTok: 22_100, outTok: 3_100, cost: 0.112 },
-        { taskId: 't-parser-parse', unitId: 'parser', oid: 'c-parse', status: 'failed', startMs: 130_000, durMs: 65_000, model: 'gpt-5.2-codex', inTok: 29_500, outTok: 4_200, cost: 0.145 },
-        { taskId: 't-storage-engine', unitId: 'storage', oid: 'c-eng', status: 'accepted', startMs: 45_000, durMs: 58_000, model: 'claude-sonnet-4', inTok: 25_000, outTok: 3_600, cost: 0.128 },
-        { taskId: 't-storage-decode', unitId: 'storage', oid: 'c-eng', status: 'running', startMs: 140_000, durMs: 35_000, model: 'gpt-5.2-codex', inTok: 14_200, outTok: 1_900, cost: 0.068 },
-        { taskId: 't-core-codec', unitId: 'core', oid: 'c-enc', status: 'accepted', startMs: 80_000, durMs: 44_000, model: 'claude-sonnet-4', inTok: 19_800, outTok: 2_500, cost: 0.097 },
-        { taskId: 't-core-runtime', unitId: 'core', oid: 'c-rt', status: 'accepted', startMs: 128_000, durMs: 48_000, model: 'claude-sonnet-4', inTok: 21_300, outTok: 2_900, cost: 0.106 },
-        { taskId: 't-cli-main', unitId: 'cli', oid: 'c-cli', status: 'accepted', startMs: 178_000, durMs: 32_000, model: 'claude-sonnet-4', inTok: 13_600, outTok: 1_700, cost: 0.066 },
-      ];
-
-      for (const rec of records) {
-        const workId = `task:${rec.taskId}`;
-        const stream = `unit:${rec.unitId}`;
-        const attemptId = nextAttempt++;
-        const assignId = nextAssign++;
-        const started = baseTime + rec.startMs;
-        const ended = rec.status === 'running' ? null : started + rec.durMs;
-        insertWork.run(workId, rec.taskId, stream, 'plan-demo', 'workspace', '[]', 'default');
-        insertAttempt.run(
-          attemptId, workId, session, started, ended,
-          rec.status === 'running' ? null : rec.status,
-          rec.status === 'failed' ? 'Missing syntax diagnostic line number' : null,
-          rec.status === 'accepted' ? rec.oid : null,
-        );
-        insertAssign.run(
-          assignId, attemptId, 'implementer', workId,
-          JSON.stringify({ task: rec.taskId }),
-          rec.status === 'running' ? null : JSON.stringify({ status: rec.status === 'accepted' ? 'pass' : 'failed', summary: rec.taskId }),
-        );
-        insertInv.run(
-          `inv-${assignId}`, assignId, started + 500, ended === null ? null : ended - 500,
-          rec.model, 'demo-prefix', 'demo-prompt', rec.inTok, rec.outTok, 6_000, 1_200, rec.cost,
-          rec.status === 'failed' ? 'Assertion failed: expected diagnostic line 14' : null,
-        );
-
-        if (rec.status === 'accepted') {
-          const accId = nextAcc++;
-          const verId = nextVer++;
-          insertCand.run(attemptId, rec.oid, rec.oid);
-          insertVer.run(verId, attemptId, 'task', rec.oid, rec.oid, ended! - 2_000, ended!, null, 'default', rec.unitId, 'certified');
-          insertAcc.run(accId, attemptId, 'retain', rec.oid, ended!, 'task', `req-${rec.taskId}`);
-          insertApp.run(accId);
-          insertEffect.run(accId, stream);
-          if (rec.taskId === 't-cli-main') {
-            tx.prepare('INSERT INTO witnesses VALUES(?,?,?,?)').run(accId, 'plan-demo', 'cli-exit', verId);
-          }
-          if (rec.taskId === 't-storage-engine') {
-            tx.prepare('INSERT INTO witnesses VALUES(?,?,?,?)').run(accId, 'plan-demo', 'break-cycle', verId);
-          }
-        } else if (rec.status === 'failed') {
-          tx.prepare('INSERT INTO findings(id,attempt,code,message,paths,obligations,severity) VALUES(?,?,?,?,?,?,?)')
-            .run(1, attemptId, 'PARSE_DIAG_LINE', 'Missing line number on unexpected token error', '["out/parser/parse.js"]', '["parser-errors"]', 'major');
-        }
+      if (rec.status === 'done') {
+        completeStep(writer, step.id, { result: rev, summary: `Implemented ${rec.taskId}` });
+        updateTaskState(writer, rec.unitId, rec.taskId, { status: 'done', result: rev });
+      } else if (rec.status === 'paused') {
+        recordFindings(writer, step.id, { unitId: rec.unitId, taskId: rec.taskId }, [
+          {
+            code: 'PARSE_DIAG_LINE',
+            severity: 'major',
+            repairGroup: 'parser-errors',
+            message: 'Missing line number on unexpected token error',
+            paths: ['out/parser/parse.js'],
+            obligations: ['parser-errors'],
+          },
+        ]);
+        pauseStep(writer, step.id, { error: 'Task audit budget exhausted', result: rev });
+        updateTaskState(writer, rec.unitId, rec.taskId, { status: 'paused', result: rev, auditFailures: 3 });
+        updateUnitState(writer, rec.unitId, { phase: 'paused', current: rev });
+      } else {
+        updateTaskState(writer, rec.unitId, rec.taskId, { status: 'running' });
+        updateUnitState(writer, rec.unitId, { phase: 'tasks' });
       }
-    });
+    }
+
+    const verifyStep = startStep(writer, { stage: 3, kind: 'verify', name: 'verify:parser', unitId: 'parser', base: c0 });
+    recordGateRuns(writer, verifyStep.id, 'unit', [
+      { name: 'build', passed: true, severity: 'hard', diagnostics: '', durationMs: 420, exitCode: 0 },
+      { name: 'lint', passed: false, severity: 'advisory', diagnostics: 'unused export warning', durationMs: 110, exitCode: 0 },
+    ], 'parser');
+    completeStep(writer, verifyStep.id, { summary: 'Unit gates recorded', result: c0 });
   } finally {
     db.close();
   }

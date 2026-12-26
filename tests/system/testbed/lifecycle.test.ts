@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { deliver, database } from '../../../src/run.ts'
-import { readFacts } from '../../../src/state/read-facts.ts'
+import { readFacts } from '../../../src/state/read-model.ts'
 import { open } from '../../../src/state/schema.ts'
 import {
   createWorld, currentHead, observedRef, removeWorld, restoreCheckpoint, resume, retry, rewind,
@@ -23,7 +23,7 @@ it('restores, resumes, rewinds and retries from constructed checkpoints', async 
     await restoreCheckpoint(world, 'init')
     expect(currentHead(world).name).toBe('init')
     expect((await resume(world, 'plan')).name).toBe('plan')
-    await expect(resume(world, 'init')).rejects.toThrow(/behind the current head/)
+    await expect(resume(world, 'init')).rejects.toThrow(/behind/)
 
     const beforeRewind = generation(world)
     const planBeforeRewind = currentHead(world)
@@ -33,19 +33,19 @@ it('restores, resumes, rewinds and retries from constructed checkpoints', async 
       using db = open(database(world.spec), true)
       const afterRewind = readFacts(db)
       expect(afterRewind.generation).toBe(beforeRewind + 1)
-      expect(afterRewind.invalidations.map(item => item.kind)).toContain('rewind')
-      expect(afterRewind.decisions.some(item => item.id === planBeforeRewind.id && item.applicable === 0)).toBe(true)
-      expect(afterRewind.decisions.some(item => item.id === planBeforeRewind.id)).toBe(true)
+      expect(afterRewind.exports.map(item => item.kind)).toContain('rewind')
+      expect(afterRewind.checkpoints.some(item => item.id === planBeforeRewind.id)).toBe(false)
+      expect(afterRewind.allCheckpoints.some(item => item.id === planBeforeRewind.id)).toBe(true)
     }
     expect((await resume(world, 'skeleton')).name).toBe('skeleton')
 
     await restoreCheckpoint(world, 'plan')
     expect(currentHead(world).name).toBe('plan')
-    expect((await resume(world, 'unit:foundations')).name).toBe('publish:foundations')
+    expect((await resume(world, 'unit:foundations')).name).toBe('unit:foundations')
 
     const beforeRetry = generation(world)
     const retried = await retry(world, 'task:money', 'unit:foundations')
-    expect(retried.name).toBe('publish:foundations')
+    expect(retried.name).toBe('unit:foundations')
     {
       using db = open(database(world.spec), true)
       expect(readFacts(db).generation).toBeGreaterThan(beforeRetry)

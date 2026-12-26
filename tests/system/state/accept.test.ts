@@ -1,16 +1,11 @@
-import { fixture, publish } from '../../shared/ledger.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
-import {
-  accept, installInvalidation, pendingInvalidation, prepareInvalidation,
-  rejectInvalidation,
-} from '../../../src/state/accept.ts';
-import { required } from '../../../src/state/identity.ts';
-import { runIdentity } from '../../../src/state/operator.ts';
+import { checkpoint, latestCheckpoint, recordCheckpoint } from '../../../src/state/checkpoints.ts';
+import { previewRewind, rewindRun, runIdentity } from '../../../src/state/operator.ts';
 import { claim, open, snapshot, write } from '../../../src/state/schema.ts';
-import { begin } from '../../../src/state/work.ts';
+import { fixture } from '../../shared/ledger.ts';
 
 function filePath() {
   const root = mkdtempSync('.schema-');
@@ -22,7 +17,7 @@ it('rejects incompatible and altered schemas for readers and writers without upg
   const file = filePath();
   const db = new DatabaseSync(file);
   db.exec("CREATE TABLE old(value TEXT); INSERT INTO old VALUES('intact')");
-  for (const version of [0, 12, 101, 102, 103, 104]) {
+  for (const version of [0, 12, 101, 102, 103, 104, 199]) {
     db.exec(`PRAGMA user_version=${version}`);
     for (const readOnly of [false, true]) expect(() => open(file, readOnly)).toThrow(/Incompatible/);
     expect(db.prepare('SELECT value FROM old').get()?.value).toBe('intact');
@@ -37,47 +32,46 @@ it('holds a coherent on-disk snapshot through another writer commit and fences t
   const a = candidate('next');
   a.check();
   snapshot(reader, connection => {
-    expect(required(connection)).toEqual(init);
-    accept(writer, a.input, publish);
-    expect(required(connection)).toEqual(init);
+    expect(latestCheckpoint(connection)).toEqual(init);
+    recordCheckpoint(writer, { name: 'verified', stage: 4, revision: a.revision, parent: init.id, stepId: a.step.id });
+    expect(latestCheckpoint(connection)).toEqual(init);
   });
-  expect(required(reader).name).toBe('next');
+  expect(latestCheckpoint(reader)?.name).toBe('verified');
   using contender = open(file);
   const pending = candidate('lost');
   claim(contender, {});
   expect(() => pending.check()).toThrow(/Stale session/);
   expect(db.prepare('SELECT outcome,ended FROM sessions WHERE id=?').get(writer.session))
     .toEqual({ outcome: 'interrupted', ended: null });
-  expect(db.prepare('SELECT outcome FROM attempts WHERE id=?').get(pending.input.attempt)?.outcome).toBe('interrupted');
+  expect(db.prepare('SELECT outcome FROM steps WHERE id=?').get(pending.step.id)?.outcome).toBe('interrupted');
 });
 
-it('recovers a fenced but not installed rewind without exposing a partial selection', () => {
+it('advances generation atomically on rewind while preserving prior generation history', () => {
   const file = filePath();
   const { db, writer, init, candidate } = fixture(file);
   const a = candidate('before');
   a.check();
-  const before = accept(writer, a.input, publish);
-  const next = prepareInvalidation(writer, { rewind: 'init' });
-  expect(required(db)).toEqual(before);
-  expect(() => prepareInvalidation(next, { rewind: 'oracle' })).toThrow(/Pending recovery/);
+  const before = recordCheckpoint(writer, {
+    name: 'verified',
+    stage: 4,
+    revision: a.revision,
+    parent: init.id,
+    stepId: a.step.id,
+  });
+  expect(latestCheckpoint(db)).toEqual(before);
+  const preview = previewRewind(db, 'init');
+  expect(preview.generation).toBe(1);
+  expect(preview.nextGeneration).toBe(2);
+  expect(preview.preservedCheckpoints).toEqual(['init']);
+  expect(preview.discardedCheckpoints).toEqual(['verified']);
+  const next = rewindRun(writer, 'init');
+  expect(next.generation).toBe(2);
+  expect(runIdentity(db)?.generation).toBe(2);
   expect(() => write(writer, () => undefined)).toThrow(/generation/);
-  expect(() => begin(next, { ...a.input, name: 'bad', base: before })).toThrow(/Pending recovery/);
-  using reopened = open(file);
-  const owner = claim(reopened, {});
-  expect(pendingInvalidation(reopened)).toMatchObject({ generation: next.generation, boundary: init.id });
-  const rolled = rejectInvalidation(owner, 'missing preparation');
-  expect(rolled.generation).toBe(1);
-  expect(runIdentity(reopened)?.generation).toBe(1);
-  expect(db.prepare('SELECT generation FROM invalidations').all()).toEqual([]);
-  expect(() => rejectInvalidation(rolled, 'overwrite')).toThrow(/Invalid recovery intent/);
-  expect(required(reopened)).toEqual(before);
-  const resumed = installInvalidation(prepareInvalidation(rolled, { rewind: 'init' }));
-  expect(resumed.generation).toBe(next.generation + 1);
-  expect(runIdentity(reopened)?.generation).toBe(resumed.generation);
-  expect(db.prepare('SELECT generation FROM invalidations ORDER BY generation').all())
-    .toEqual([{ generation: resumed.generation }]);
-  expect(required(db)).toEqual(init);
-  expect(() => installInvalidation(resumed)).toThrow(/intent/);
-  expect(db.prepare('SELECT outcome FROM recovery_intents ORDER BY generation').all())
-    .toEqual([{ outcome: 'rejected' }, { outcome: 'installed' }]);
+  expect(latestCheckpoint(db)?.name).toBe('init');
+  expect(latestCheckpoint(db)?.generation).toBe(2);
+  expect(checkpoint(db, 'verified')).toBeUndefined();
+  expect(checkpoint(db, 'verified', 1)?.commit).toBe(before.commit);
+  expect(db.prepare("SELECT kind,generation,boundary FROM exports WHERE kind='rewind'").all())
+    .toEqual([{ kind: 'rewind', generation: 2, boundary: 'init' }]);
 });

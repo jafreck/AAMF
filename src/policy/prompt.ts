@@ -29,7 +29,11 @@ export interface TreeEvidence {
 }
 
 export function targetEvidence(kind: RoleInputs['evidence'], tree: string, evidence?: TreeEvidence) {
-  if (!kind) return;
+  if (!kind) {
+    if (!evidence) return;
+    if (evidence.tree !== tree) throw new Error(`Stale ${evidence.kind} evidence for target tree ${tree}`);
+    return evidence.content;
+  }
   if (evidence?.kind !== kind || !evidence.content) throw new Error(`Missing ${kind} evidence`);
   if (evidence.tree !== tree) throw new Error(`Stale ${kind} evidence for target tree ${tree}`);
   return evidence.content;

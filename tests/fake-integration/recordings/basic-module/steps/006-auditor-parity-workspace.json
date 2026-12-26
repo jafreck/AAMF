@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "workspace-parity-1",
+  "match": {
+    "role": "auditor",
+    "job": "parity",
+    "stage": 5,
+    "scope": ["package.json"],
+    "promptHash": "0000000000000000000000000000000000000000000000000000000000000006"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "workspace parity passed",
+    "witnessed": ["behavior"],
+    "citations": [{ "id": "behavior", "path": "package.json", "reason": "Workspace seams verified" }]
+  },
+  "files": {},
+  "usage": { "input": 50, "output": 10 }
+}

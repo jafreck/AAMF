@@ -1,9 +1,9 @@
-import { detailHeaders, maxAttempts, type AttemptDetail, type DetailMarker } from '../model.ts';
+import { detailHeaders, maxAttempts, type BoundedStepDetail, type DetailMarker } from '../model.ts';
 
 const capacity = 256;
 
 export class Details {
-  private cache = new Map<number, AttemptDetail>();
+  private cache = new Map<number, BoundedStepDetail>();
   private stale = new Set<number>();
   private pending = new Map<number, symbol>();
   private marker: DetailMarker | null = null;
@@ -55,19 +55,20 @@ export class Details {
       for (const id of batch) this.pending.set(id, token);
       try {
         const scope = batch.join(',');
-        const cursor = { ...marker, view: 'inspector', scope, ordering: 'id', offset: 0 };
+        const cursor = { ...marker, view: 'inspector', scope, ordering: 'id', offset: 0, limit: 100 };
         const response = await fetch(`/api/attempts?${new URLSearchParams({ ids: scope, cursor: JSON.stringify(cursor) })}`);
         if (marker !== this.marker || response.status === 409) return changed;
         if (!response.ok) throw new Error(String(response.status));
         const returned = responseMarker(response);
         if (returned.runId !== marker.runId || returned.revision !== marker.revision) return changed;
-        const rows = await response.json() as AttemptDetail[];
+        const rows = await response.json() as BoundedStepDetail[];
         if (marker !== this.marker) return changed;
         for (const row of rows) {
-          this.cache.delete(row.id);
-          this.cache.set(row.id, row);
-          if (open.has(row.id)) this.stale.add(row.id);
-          else this.stale.delete(row.id);
+          const stepId = row.step.id;
+          this.cache.delete(stepId);
+          this.cache.set(stepId, row);
+          if (open.has(stepId)) this.stale.add(stepId);
+          else this.stale.delete(stepId);
         }
         for (const id of this.cache.keys()) {
           if (this.cache.size <= capacity) break;

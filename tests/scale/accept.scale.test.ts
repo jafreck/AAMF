@@ -1,11 +1,11 @@
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
-import { accept, invalidate } from '../../src/state/accept.ts';
-import { accepted, required } from '../../src/state/identity.ts';
+import { checkpoint, latestCheckpoint, recordCheckpoint, recordSource } from '../../src/state/checkpoints.ts';
+import { completeStep, recordGateRuns, startStep } from '../../src/state/execution.ts';
+import { rewindRun } from '../../src/state/operator.ts';
+import { readFacts } from '../../src/state/read-model.ts';
 import { claim, open } from '../../src/state/schema.ts';
-import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
-import { begin, recordCandidate } from '../../src/state/work.ts';
 
 function measure(count: number) {
   const root = mkdtempSync(resolve('.scale-'));
@@ -14,12 +14,11 @@ function measure(count: number) {
   const started = performance.now();
   using db = open(file);
   const writer = claim(db, {});
-  const start = begin(writer, { name: 'init', stage: 0, stream: 'head', policy: 'init', scope: [], dependencies: [] });
   const initial = { commit: 'empty', tree: 'empty' };
-  recordCandidate(writer, start, initial, initial);
-  let head = accept(writer, start, {
-    disposition: 'administrative', boundary: 'init', source: { fingerprint: 'source', baseline: null },
-  });
+  recordSource(writer, { fingerprint: 'source', baseline: null });
+  const initStep = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: initial });
+  completeStep(writer, initStep.id, { result: initial });
+  let head = recordCheckpoint(writer, { name: 'init', stage: 0, revision: initial, stepId: initStep.id });
   const costs: number[] = [];
   const statements = new Set<string>();
   const prepare = db.prepare.bind(db);
@@ -38,17 +37,34 @@ function measure(count: number) {
   };
   for (let index = 0; index < count; index++) {
     const name = `round-${index}`;
-    const job = begin(writer, {
-      name, stage: 4, stream: 'head', policy: 'workspace', base: head, scope: ['.'], dependencies: [],
+    const step = startStep(writer, {
+      stage: 4,
+      kind: 'verify',
+      name,
+      base: { commit: head.commit, tree: head.tree },
     });
     const tree = { commit: name, tree: `tree-${index}` };
-    recordCandidate(writer, job, tree, tree);
-    const check = verifyStart(writer, job, 'workspace', tree, tree);
-    verifyEnd(writer, check, Array.from({ length: 16 }, (_, i) => ({
-      name: `gate-${i}`, diagnostics: `${name}: ${'e'.repeat(512)}`, passed: true, durationMs: 0,
-    })));
+    recordGateRuns(
+      writer,
+      step.id,
+      'workspace',
+      Array.from({ length: 16 }, (_, i) => ({
+        name: `gate-${i}`,
+        severity: 'hard' as const,
+        diagnostics: `${name}: ${'e'.repeat(512)}`,
+        passed: true,
+        durationMs: 0,
+      })),
+    );
+    completeStep(writer, step.id, { result: tree });
     const before = performance.now();
-    head = accept(writer, job, { disposition: 'publish', boundary: `cut:round-${index}` });
+    head = recordCheckpoint(writer, {
+      name: `cut:round-${index}`,
+      stage: 4,
+      revision: tree,
+      parent: head.id,
+      stepId: step.id,
+    });
     costs.push(performance.now() - before);
   }
   const built = performance.now();
@@ -56,34 +72,47 @@ function measure(count: number) {
   db.prepare = prepare;
   const cold = open(file, true);
   try {
-    expect(required(cold)).toEqual(head);
-    expect(accepted(cold, `round-${count - 1}`)).toEqual(head);
+    expect(latestCheckpoint(cold)).toEqual(head);
+    expect(checkpoint(cold, `cut:round-${count - 1}`)).toEqual(head);
   } finally {
     cold.close();
   }
   const reopened = performance.now();
-  const plans = [...statements].filter(sql => /FROM (tips|slots|verifications)\b/.test(sql))
+  const plans = [...statements]
+    .filter(sql => /FROM (checkpoints|steps|gate_runs)\b/.test(sql) && sql.includes('WHERE'))
     .flatMap(sql => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => String(row.detail)));
   expect(plans.length).toBeGreaterThan(0);
   for (const plan of plans) expect(plan).not.toMatch(/^SCAN /);
-  const members = Number(db.prepare('SELECT count(*) n FROM members').get()?.n);
-  expect(members).toBeLessThanOrEqual(count + 1);
-  expect(db.prepare('SELECT count(*) n FROM gates').get()?.n).toBe(count * 16);
+  const beforeRewind = readFacts(db);
+  const checkpoints = beforeRewind.checkpoints.length;
+  expect(checkpoints).toBe(count + 1);
+  expect(beforeRewind.gateRuns.length).toBe(count * 16);
   const walBytes = statSync(`${file}-wal`).size;
-  invalidate(writer, { rewind: `cut-${count - 1}` });
-  expect(required(db).name).toBe(`round-${count - 2}`);
-  expect(accepted(db, head.name)).toBeUndefined();
-  expect(db.prepare('SELECT count(*) n FROM decisions').get()?.n).toBe(count + 1);
+  rewindRun(writer, `cut:round-${count - 2}`);
+  expect(latestCheckpoint(db)?.name).toBe(`cut:round-${count - 2}`);
+  expect(checkpoint(db, head.name)).toBeUndefined();
+  expect(readFacts(db).steps.length).toBe(count + 1);
   expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   costs.sort((a, b) => a - b);
   return {
-    count, checks: count * 16, members, plans, preparations, sqlBytes, lockMs, buildMs: built - started, reopenMs: reopened - built,
-    medianAcceptMs: costs[Math.floor(count / 2)], p95AcceptMs: costs[Math.floor(count * 0.95)],
-    walBytes, databaseBytes: statSync(file).size, rssBytes: process.memoryUsage.rss(),
+    count,
+    checks: count * 16,
+    checkpoints,
+    plans,
+    preparations,
+    sqlBytes,
+    lockMs,
+    buildMs: built - started,
+    reopenMs: reopened - built,
+    medianAcceptMs: costs[Math.floor(count / 2)],
+    p95AcceptMs: costs[Math.floor(count * 0.95)],
+    walBytes,
+    databaseBytes: statSync(file).size,
+    rssBytes: process.memoryUsage.rss(),
   };
 }
 
-it('keeps indexed lookups, bounded cut membership and exact sparse rewind across 10x more rounds', () => {
+it('keeps indexed lookups, bounded checkpoints and exact rewind across 10x more rounds', () => {
   const small = measure(32);
   const large = measure(320);
   expect(large.plans).toEqual(small.plans);

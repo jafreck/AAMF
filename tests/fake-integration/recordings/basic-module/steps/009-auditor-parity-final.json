@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "final-parity-1",
+  "match": {
+    "role": "auditor",
+    "job": "parity",
+    "stage": 5,
+    "scope": ["README.md", "app.test.js"],
+    "promptHash": "0000000000000000000000000000000000000000000000000000000000000009"
+  },
+  "result": {
+    "status": "pass",
+    "summary": "final deliverables verified",
+    "witnessed": ["behavior"],
+    "citations": [
+      { "id": "behavior", "path": "app.test.js", "reason": "Verified test covers answer = 42" }
+    ]
+  },
+  "files": {},
+  "usage": { "input": 40, "output": 10 }
+}

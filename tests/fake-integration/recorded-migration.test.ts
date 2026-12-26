@@ -4,8 +4,8 @@ import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { schema } from '../../src/configuration.ts';
 import { database, migrate } from '../../src/run.ts';
-import { required } from '../../src/state/identity.ts';
-import { readFacts } from '../../src/state/read-facts.ts';
+import { latestCheckpoint } from '../../src/state/checkpoints.ts';
+import { readFacts } from '../../src/state/read-model.ts';
 import { open } from '../../src/state/schema.ts';
 import { repository } from '../shared/migration.ts';
 import { loadRecordingSuite } from './harness/recordings.ts';
@@ -41,9 +41,13 @@ it('runs a full end-to-end migration from a checked-in semantic recording suite'
     verify: async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }],
   });
   using db = open(database(spec), true);
-  expect(required(db)).toEqual(final);
+  expect(latestCheckpoint(db)).toEqual(final);
   expect(final.name).toBe('final');
-  expect(readFacts(db).witnesses.filter(item => item.acceptance === final.id).map(item => item.obligation))
-    .toEqual(['behavior']);
+  const facts = readFacts(db);
+  expect(facts.checkpoints.map(c => c.name)).toEqual([
+    'init', 'plan', 'skeleton', 'unit:lib', 'oracle', 'verified', 'final',
+  ]);
+  expect(facts.unitStates).toMatchObject([{ unitId: 'lib', phase: 'done' }]);
+  expect(facts.taskStates).toMatchObject([{ unitId: 'lib', taskId: 'library', status: 'done' }]);
   expect(repository(spec).show(final.commit, 'src/index.js')).toBe('export const answer = 42;\n');
 });

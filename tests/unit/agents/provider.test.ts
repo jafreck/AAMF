@@ -63,7 +63,7 @@ it('keeps changing tree evidence in the Claude user message only', async () => {
   }));
   const dispatch = createDispatch(spec);
   for (const tree of ['initial-tree', 'revised-tree']) {
-    await dispatch({ ...work, role: 'resolver', job: 'repair', target: tree, evidence: `patch:${tree}` }, env, accounting);
+    await dispatch({ ...work, role: 'resolver', job: 'parity', target: tree, evidence: `patch:${tree}` }, env, accounting);
   }
   const [first, second] = commands.mock.calls.map(([{ args = [] }]) => ({
     system: args[args.indexOf('--append-system-prompt') + 1], prompt: args[args.indexOf('-p') + 1],
@@ -150,14 +150,14 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
   const commands = scriptCommands(async ({ args = [] }) => {
     const prompt = args[args.indexOf('-p') + 1] ?? '';
     const audit = prompt.includes('"role":"auditor"');
-    const body = audit ? { status: 'pass', summary: 'done', checkedFiles: ['lib'], citations: [] }
+    const body = audit ? { status: 'pass', summary: 'done', citations: [] }
       : { status: 'pass', summary: 'done', outputFiles: [] };
     return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
   });
   const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'task', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
-  await dispatch({ ...work, role: 'resolver', job: 'workspace', scope: ['.'] }, env, accounting);
-  await dispatch({ ...work, role: 'auditor', job: 'audit', scope: ['lib'], obligations: [] }, env, accounting);
+  await dispatch({ ...work, role: 'resolver', job: 'verify', scope: ['.'] }, env, accounting);
+  await dispatch({ ...work, role: 'auditor', job: 'parity', scope: ['lib'], obligations: [] }, env, accounting);
   const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
   expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
   const taskArgs = commands.mock.calls[0][0].args ?? [];
@@ -283,7 +283,8 @@ it('selects the DSH provider, profile, home and extra arguments from agent confi
     };
   });
 
-  await createDispatch(spec)(work, env, accounting);
+  const shellWork = { ...work, job: 'scaffold' as const, stage: 2, scope: ['.'], ownedPaths: ['.'] };
+  await createDispatch(spec)(shellWork, env, accounting);
 
   const request = commands.mock.calls[0][0];
   expect(request.args).toEqual(expect.arrayContaining([
@@ -335,9 +336,10 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
       ].join('\n'),
     };
   });
-  const request = materialize(spec, work);
+  const shellWork = { ...work, job: 'scaffold' as const, stage: 2, scope: ['.'], ownedPaths: ['.'] };
+  const request = materialize(spec, shellWork);
 
-  await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
+  await expect(createDispatch(spec)(shellWork, env, accounting)).resolves.toMatchObject(JSON.parse(result));
 
   const [{ args, stdin }] = commands.mock.calls[0];
   expect(args).toEqual(expect.arrayContaining([
@@ -421,9 +423,10 @@ it('runs Antigravity through agy stream-json and reports measured usage', async 
       }),
     ].join('\n'),
   }));
-  const request = materialize(spec, work);
+  const shellWork = { ...work, job: 'scaffold' as const, stage: 2, scope: ['.'], ownedPaths: ['.'] };
+  const request = materialize(spec, shellWork);
 
-  await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
+  await expect(createDispatch(spec)(shellWork, env, accounting)).resolves.toMatchObject(JSON.parse(result));
 
   const [{ args = [], env: launchEnv }] = commands.mock.calls[0];
   expect(args).toEqual(expect.arrayContaining([
@@ -471,13 +474,13 @@ it('grants pack toolReadableRoots in the sandbox only for shell-enabled jobs wit
   const commands = scriptCommands(async ({ args = [] }) => {
     const prompt = args[args.indexOf('-p') + 1] ?? '';
     const audit = prompt.includes('"role":"auditor"');
-    const body = audit ? { status: 'pass', summary: 'done', checkedFiles: ['lib'], citations: [] }
+    const body = audit ? { status: 'pass', summary: 'done', citations: [] }
       : { status: 'pass', summary: 'done', outputFiles: [] };
     return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
   });
   const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'scaffold', stage: 2, scope: ['.'], ownedPaths: ['.'] }, env, accounting);
-  await dispatch({ ...work, role: 'auditor', job: 'audit', scope: ['lib'], obligations: [] }, env, accounting);
+  await dispatch({ ...work, role: 'auditor', job: 'parity', scope: ['lib'], obligations: [] }, env, accounting);
   const [shellCall, readCall] = commands.mock.calls.map(([request]) => request);
   expect(shellCall.readableRoots).toContain(expectedToolRoot);
   expect(shellCall.args).not.toContain(expectedToolRoot);
@@ -505,16 +508,19 @@ it('allows a correction retry to return pass after an info or minor finding on a
           status: 'pass',
           summary: 'complete plan with advisory note',
           plan,
-          findings: [{ id: 'note', message: 'advisory', paths: ['.'], obligations: ['outside'], severity }],
+          findings: [
+            { id: 'note', message: 'advisory', paths: ['.'], obligations: [], severity },
+            { id: 'note', message: 'duplicate', paths: ['.'], obligations: [], severity },
+          ],
         }
-        : { status: 'pass', summary: 'removed invalid obligation claim', plan, findings: [] };
+        : { status: 'pass', summary: 'removed duplicate finding', plan, findings: [] };
       return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
     });
 
     const result = await createTestDispatch()(proposalWork, env, accounting);
     expect(result).toMatchObject({ status: 'pass', plan, findings: [] });
     const [, correction] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
-    expect(correction.recoverySubject.error).toContain('Claim outside assignment');
+    expect(correction.recoverySubject.error).toContain('Duplicate finding');
     expect(correction.recoverySubject.error).not.toContain('Preserve status "failed"');
   }
 });
@@ -533,10 +539,10 @@ it('keeps status failed locked on correction retries for blocking, malformed, or
     { assignment: work, first: { status: 'pass', summary: 'non-object finding', findings: [null] } },
     { assignment: work, first: { status: 'failed', summary: 'failed upfront', findings: [] } },
     {
-      assignment: { ...work, role: 'auditor' as const, job: 'audit' as const, obligations: [] },
+      assignment: { ...work, role: 'auditor' as const, job: 'parity' as const, obligations: [] },
       first: {
-        status: 'pass', summary: 'audit note', checkedFiles: ['lib'], witnessed: [], citations: [],
-        findings: [{ id: 'note', message: 'advisory', paths: ['lib'], obligations: [], severity: 'info' }],
+        status: 'pass', summary: 'audit note', witnessed: [], citations: [],
+        findings: [{ id: 'note', message: 'minor defect', paths: ['lib'], obligations: [], severity: 'minor' }],
       },
     },
   ];
@@ -547,7 +553,7 @@ it('keeps status failed locked on correction retries for blocking, malformed, or
       prompts.push(args[args.indexOf('-p') + 1]);
       calls++;
       const retry = assignment.role === 'auditor'
-        ? { status: 'pass', summary: 'tried to drop finding', checkedFiles: ['lib'], witnessed: [], citations: [], findings: [] }
+        ? { status: 'pass', summary: 'tried to drop finding', witnessed: [], citations: [], findings: [] }
         : { status: 'pass', summary: 'tried to clear failure', outputFiles: [] };
       return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? first : retry) }) };
     });

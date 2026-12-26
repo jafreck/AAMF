@@ -1,1 +1,1 @@
-SELECT id,generation,revision,owner FROM run;
+SELECT id, config, owner, generation, revision, profile, planning FROM runs LIMIT 1

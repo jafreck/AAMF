@@ -5,22 +5,23 @@ import { flow } from './flow.ts';
 export type LiveReader = (expected: { runId: string; owner: string | null }) => LiveObservation;
 
 export function project(facts: DashboardFacts, live?: LiveObservation) {
-  const state = resolveLiveState({ runId: facts.id, owner: facts.owner }, facts.sessions.at(-1), live);
+  const active = (facts.owner ? facts.sessions.find(s => s.id === facts.owner) : undefined) ?? facts.sessions.at(-1);
+  const state = resolveLiveState({ runId: facts.id, owner: facts.owner }, active, live);
   return {
     ...facts,
     ...state,
-    flow: flow({ ...facts, packages: facts.resolutions }),
+    flow: flow(facts),
   };
 }
 
 export function projectQueries(queries: RunQueries, live?: LiveObservation) {
-  const facts = queries.dashboard.bootstrap();
+  const facts = queries.facts();
   assertExportRevision(queries.marker, facts.marker);
   return project(facts, live);
 }
 
 export function observeQueries(queries: RunQueries, readLive: LiveReader) {
-  const facts = queries.dashboard.bootstrap();
+  const facts = queries.facts();
   assertExportRevision(queries.marker, facts.marker);
   const live = readLive({ runId: facts.id, owner: facts.owner });
   return {

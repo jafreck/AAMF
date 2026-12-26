@@ -19,7 +19,7 @@ function selector(unit: Unit, manifestName?: string): Selector {
 
 function suite(spec: Spec, subject: Subject) {
   const { scope, unit } = subject;
-  const scoped = scope === 'unit' || scope === 'task';
+  const scoped = scope === 'unit';
   const workspace = scope === 'workspace' || scope === 'cold';
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
@@ -61,7 +61,6 @@ function suite(spec: Spec, subject: Subject) {
     }
     return result.diagnostics;
   });
-  if (scope === 'task') return { steps, vars };
   function expand(job: Job, value: string, selected?: Selector) {
     if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
     if (pack.environment.lockCommand) value = pack.environment.lockCommand(value, job.paths);
@@ -139,7 +138,7 @@ function binding(subject: Subject) {
 
 export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
   if (!subject.tree || subject.profile !== verificationProfile(spec)
-    || (subject.scope === 'unit' || subject.scope === 'task') !== !!subject.unit) return 'blocked';
+    || (subject.scope === 'unit') !== !!subject.unit) return 'blocked';
   const expected = requiredGates(spec, subject);
   const key = binding(subject);
   if (gates.length !== expected.length || gates.some((gate, i) => !gate.passed || gate.name !== expected[i]
@@ -148,60 +147,7 @@ export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
     return 'differential';
   }
   if (subject.scope === 'scaffold') return 'build-only';
-  return subject.scope === 'task' ? 'manifest-only' : 'tests-only';
-}
-
-export function unitAssessment(spec: Spec, subject: Subject, gates: readonly Gate[]) {
-  const evidence = subject.scope === 'unit' ? assess(spec, subject, gates) : 'blocked';
-  if (evidence === 'tests-only') return { status: spec.oracle ? 'provisional' : 'certified', evidence } as const;
-  // An external adapter can supply its own unclassified results, not an AAMF certificate.
-  if (!spec.oracle && subject.scope === 'unit' && subject.unit && subject.tree && subject.profile === verificationProfile(spec)
-    && gates.length && gates.every(gate => gate.passed && !('binding' in gate))) {
-    return { status: undefined, evidence: 'unclassified' } as const;
-  }
-  return { status: 'blocked', evidence: 'blocked' } as const;
-}
-
-export interface Debt {
-  id: string;
-  shard: string;
-  kind: 'provisional' | 'routed' | 'review';
-}
-export interface Verdict {
-  id: string;
-  shard: string;
-  tree: string;
-  profile: string;
-  passed: boolean;
-}
-
-export function settle(spec: Spec, subject: Subject, gates: readonly Gate[], debt: readonly Debt[], verdicts: readonly Verdict[]) {
-  const owners = new Map<string, Set<string>>();
-  for (const item of debt) {
-    const shards = owners.get(item.id) ?? new Set<string>();
-    if (shards.has(item.shard)) throw new Error('Duplicate debt ownership');
-    shards.add(item.shard);
-    owners.set(item.id, shards);
-  }
-  const answers = new Map<string, Verdict>();
-  for (const answer of verdicts) {
-    const key = `${answer.shard}\u0000${answer.id}`;
-    if (!owners.get(answer.id)?.has(answer.shard) || answers.has(key)) throw new Error(`Invalid verdict for ${answer.id}`);
-    answers.set(key, answer);
-  }
-  const evidence = assess(spec, subject, gates);
-  const full = subject.scope === 'cold' && evidence === 'differential';
-  const valid = !!subject.tree && subject.profile === verificationProfile(spec) && gates.length > 0
-    && gates.every(gate => gate.passed) && (!gates.some(gate => 'binding' in gate) || evidence !== 'blocked');
-  return debt.map(item => {
-    const verdict = answers.get(`${item.shard}\u0000${item.id}`);
-    const waiver = item.kind === 'provisional'
-      ? spec.policy.waivers.find(w => w.scope === `provisional:${item.id}`) : undefined;
-    const passed = valid && verdict?.passed && verdict.tree === subject.tree && verdict.profile === subject.profile;
-    if (passed && (item.kind !== 'provisional' || full)) return { ...item, status: 'satisfied' } as const;
-    if (waiver && passed) return { ...item, status: 'waived', waiver: waiver.id } as const;
-    return { ...item, status: 'open' } as const;
-  });
+  return 'tests-only';
 }
 
 export function createFormat(spec: Spec) {

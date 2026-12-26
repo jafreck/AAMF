@@ -57,7 +57,7 @@ function answer(work: Assignment, port: Port) {
     },
   };
   if (work.role === 'auditor') {
-    const parity = work.job === 'discovery' || work.job === 'verdict' ? JSON.parse(work.instructions).sourceParity : {};
+    const parity = work.job === 'parity' ? (JSON.parse(work.instructions).sourceParity ?? {}) : {};
     const checkedFiles = readdirSync('.', { recursive: true, withFileTypes: true })
       .filter(entry => entry.isFile()).map(entry => relative('.', join(entry.parentPath, entry.name)))
       .filter(file => work.scope.some(path => path === '.' || path === file || file.startsWith(`${path}/`))).sort();
@@ -65,7 +65,7 @@ function answer(work: Assignment, port: Port) {
       throw new Error('Unexpected arithmetic');
     }
     return {
-      ...pass, checkedFiles, witnessed: work.obligations,
+      ...pass, witnessed: work.obligations,
       citations: work.obligations.map(id => ({
         id, path: parity[id] ?? (checkedFiles.includes(port.entry) ? port.entry : checkedFiles[0]),
         reason: 'twice adds the input to itself, preserving sign',

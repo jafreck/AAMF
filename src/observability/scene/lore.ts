@@ -1,9 +1,60 @@
 import type { ElkExtendedEdge, ElkNode } from 'elkjs/lib/elk-api.js';
-import type { SourceOverview, SourceOverviewSeam, SourceRange } from '../../contracts.ts';
-import type { PlanGraph } from '../../state/query-projections.ts';
+import type { Plan, SourceOverview, SourceOverviewSeam, SourceRange, SymbolOwnershipEntry } from '../../contracts.ts';
+import type { CheckpointRecord, PlanRecord, TaskStateRecord, UnitStateRecord } from '../../state/read-model.ts';
 import type { Engine, Point } from './layout.ts';
 
 export type LoreMode = 'index' | 'mapping';
+
+export interface LorePlanView {
+  fileMappings: Record<string, string>;
+  seamBreaks: NonNullable<Plan['seamBreaks']>;
+  units: {
+    id: string;
+    root: string;
+    dependsOn: string[];
+    published: boolean;
+    retained: boolean;
+    symbolOwnership?: Record<string, SymbolOwnershipEntry>;
+    tasks: {
+      id: string;
+      paths: string[];
+      sources: string[];
+      ranges: SourceRange[];
+      accepted: boolean;
+    }[];
+  }[];
+}
+
+export function lorePlanFromFacts(
+  activePlan: PlanRecord | null,
+  checkpoints: readonly CheckpointRecord[],
+  unitStates: readonly UnitStateRecord[],
+  taskStates: readonly TaskStateRecord[],
+): LorePlanView | null {
+  if (!activePlan) return null;
+  const doneCheckpoints = new Set(checkpoints.map(c => c.name));
+  const unitById = new Map(unitStates.map(u => [u.unitId, u]));
+  const taskByKey = new Map(taskStates.map(t => [`${t.unitId}:${t.taskId}`, t]));
+  return {
+    fileMappings: activePlan.plan.fileMappings ?? {},
+    seamBreaks: activePlan.plan.seamBreaks ?? [],
+    units: activePlan.plan.units.map(unit => ({
+      id: unit.id,
+      root: unit.root,
+      dependsOn: unit.dependsOn,
+      published: doneCheckpoints.has(`unit:${unit.id}`) || unitById.get(unit.id)?.phase === 'done',
+      retained: false,
+      symbolOwnership: unit.symbolOwnership,
+      tasks: unit.tasks.map(task => ({
+        id: task.id,
+        paths: task.paths,
+        sources: task.sources,
+        ranges: task.ranges ?? [],
+        accepted: taskByKey.get(`${unit.id}:${task.id}`)?.status === 'done',
+      })),
+    })),
+  };
+}
 
 export interface LoreFileNode {
   id: string;
@@ -97,7 +148,7 @@ export interface LoreModel {
   edges: LoreSeamEdge[];
   mappings: LoreFileMapping[];
   units: LoreUnitSummary[];
-  seamBreaks: PlanGraph['seamBreaks'];
+  seamBreaks: LorePlanView['seamBreaks'];
   hasPlan: boolean;
 }
 
@@ -199,7 +250,7 @@ function splitPath(file: string) {
   return slash < 0 ? { dir: '', label: file } : { dir: file.slice(0, slash), label: file.slice(slash + 1) };
 }
 
-export function buildLoreModel(lore: SourceOverview, plan: PlanGraph | null): LoreModel {
+export function buildLoreModel(lore: SourceOverview, plan: LorePlanView | null): LoreModel {
   const cycleGroups = lore.cycles.filter(group => group.length > 0);
   const cycleModules = new Set(cycleGroups.flatMap(group => group));
   const cycleGroupOf = new Map<number, Set<number>>();
@@ -313,7 +364,7 @@ export function buildLoreModel(lore: SourceOverview, plan: PlanGraph | null): Lo
         paths: task.paths,
         sources: task.sources,
         ranges: task.ranges,
-        accepted: task.acceptance !== null,
+        accepted: task.accepted,
       });
       for (const file of task.sources) {
         sources.add(file);
@@ -324,7 +375,7 @@ export function buildLoreModel(lore: SourceOverview, plan: PlanGraph | null): Lo
           unitId: unit.id,
           paths: task.paths,
           ranges: task.ranges.filter(range => range.path === file),
-          accepted: task.acceptance !== null,
+          accepted: task.accepted,
         });
         tasksOfFile.set(file, list);
       }
@@ -334,8 +385,8 @@ export function buildLoreModel(lore: SourceOverview, plan: PlanGraph | null): Lo
       nodeId: `unit:${unit.id}`,
       root: unit.root,
       dependsOn: unit.dependsOn,
-      published: unit.published !== null,
-      retained: unit.retained !== null,
+      published: unit.published,
+      retained: unit.retained,
       sources: [...sources].sort(),
       crossUnitIn: 0,
       crossUnitOut: 0,

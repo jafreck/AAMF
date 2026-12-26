@@ -33,7 +33,7 @@ function cli(runtime: 'copilot' | 'claude-code', body: string) {
 it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only parity patch and replays the exact bytes', async runtime => {
   const patch = `@@\n${'+例\n'.repeat(50000)}+last line`;
   const evidence = `["target.rs"]\n${JSON.stringify({ key: 'parity', patch })}`;
-  const assignment: Assignment = { ...work, job: 'discovery', role: 'auditor', obligations: [], scope: ['target.rs'], evidence };
+  const assignment: Assignment = { ...work, job: 'parity', role: 'auditor', obligations: [], scope: ['target.rs'], evidence };
   writeFileSync(join(env.cwd, 'target.rs'), 'last line');
   mkdirSync(spec.pipeline.stateDir);
   writeFileSync(join(spec.pipeline.stateDir, 'private'), 'not an input');
@@ -61,7 +61,7 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
     const patch = JSON.parse(bytes.toString().split('\\n')[1]).patch;
     if (!patch.endsWith('+' + readFileSync('target.rs','utf8'))) process.exit(5);
     const summary = JSON.stringify({ patch:digest(patch), lease:digest(dir) });
-    const content = JSON.stringify({status:'pass',summary,checkedFiles:['target.rs'],citations:[]});
+    const content = JSON.stringify({status:'pass',summary,citations:[]});
     if (claude) console.log(JSON.stringify({type:'result',result:content}));
     else {
       console.log(JSON.stringify({type:'assistant.message',data:{content}}));
@@ -156,8 +156,9 @@ it('counts Cadre’s physical Copilot fallback separately and reads the final as
   `);
   spec.agents.byRole = { implementer: { model: 'chosen', context: 'long_context', effort: 'medium' } };
   const dispatch = createDispatch(spec);
-  const { args, stdin } = JSON.parse((await dispatch(work, env, accounting)).summary);
-  const { prefix, suffix } = materialize(spec, work);
+  const scaffoldWork = { ...work, job: 'scaffold' as const };
+  const { args, stdin } = JSON.parse((await dispatch(scaffoldWork, env, accounting)).summary);
+  const { prefix, suffix } = materialize(spec, scaffoldWork);
   expect(stdin).toBe(prefix + suffix);
   expect(args).not.toContain('-p');
   expect(args).not.toContain('--allow-all-tools');
@@ -179,7 +180,7 @@ it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentati
     const args = process.argv.slice(2);
     const claude = args.includes('-p');
     const text = (claude ? args[args.indexOf('-p') + 1] : readFileSync(0, 'utf8')).split('Assignment JSON:\\n').at(-1);
-    const fields = JSON.parse(text).role === 'auditor' ? {checkedFiles:[],citations:[]} : {outputFiles:[]};
+    const fields = JSON.parse(text).role === 'auditor' ? {citations:[]} : {outputFiles:[]};
     const content = JSON.stringify({status:'pass',summary:JSON.stringify(args),...fields});
     if (claude) console.log(JSON.stringify({type:'result',result:content}));
     else {
@@ -267,17 +268,17 @@ it('recovers malformed writer output read-only against the edited subject and fr
   expect(accounting.finish.mock.calls[1][1]).toMatchObject({ observedModel: 'reported', cost: 0.000012, coverage: 'complete' });
 });
 
-it('corrects extra edit claims and missing audit citations without repeating edits', async () => {
+it('corrects duplicate audit witnesses read-only without repeating edits', async () => {
   cli('copilot', `
     import { readFileSync, writeFileSync } from 'node:fs';
     const data = JSON.parse(readFileSync(0, 'utf8').split('Assignment JSON:\\n').at(-1));
     const recovery = data.recoverySubject;
     const audit = data.role === 'auditor';
-    if (recovery && (!recovery.error.includes(audit ? 'citation' : 'outputFiles') ||
+    if (recovery && (!recovery.error.includes(audit ? 'Duplicate witness' : 'outputFiles') ||
       !process.argv.includes('--deny-tool=write') || !process.argv.includes('--deny-tool=shell'))) process.exit(2);
     if (!audit && !recovery) writeFileSync('lib','content',{flag:'wx'});
-    const fields = audit ? { checkedFiles:['lib'],witnessed:['roundtrip'],
-      citations:recovery ? [{id:'roundtrip',path:'lib',reason:'checked'}] : [] }
+    const fields = audit ? { witnessed: recovery ? ['roundtrip'] : ['roundtrip', 'roundtrip'],
+      citations: [{id:'roundtrip',path:'lib',reason:'checked'}] }
       : { outputFiles:recovery ? recovery.edits : ['lib','lib/extra'] };
     const content = JSON.stringify({status:'pass',summary:'ok',...fields});
     console.log(JSON.stringify({type:'assistant.message',data:{content}}));
@@ -285,7 +286,8 @@ it('corrects extra edit claims and missing audit citations without repeating edi
   `);
   const dispatch = createTestDispatch();
   await expect(dispatch(work, env, accounting)).resolves.toMatchObject({ outputFiles: ['lib', 'lib/extra'] });
-  await expect(dispatch({ ...work, role: 'auditor', job: 'audit' }, env, accounting)).resolves.toMatchObject({
+  await expect(dispatch({ ...work, role: 'auditor', job: 'task' }, env, accounting)).resolves.toMatchObject({
+    witnessed: ['roundtrip'],
     citations: [{ id: 'roundtrip' }],
   });
   expect(accounting.start.mock.calls.map(call => call[3]?.retry)).toEqual(['initial', 'initial', 'schema']);
@@ -382,7 +384,7 @@ it.runIf(process.platform === 'darwin' || process.platform === 'linux' || proces
       catch { summary.push('blocked'); }
     }
     const role = JSON.parse(process.argv[process.argv.indexOf('-p') + 1].split('Assignment JSON:\\n').at(-1)).role;
-    const fields = role === 'auditor' ? {checkedFiles:['target'],citations:[]} : {outputFiles:['target']};
+    const fields = role === 'auditor' ? {citations:[]} : {outputFiles:['target']};
     console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:summary.join(' '),...fields})}));
   `);
   spec.pipeline.confinement.enabled = true;

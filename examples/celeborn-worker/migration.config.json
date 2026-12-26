@@ -159,7 +159,8 @@
     ]
   },
   "verification": {
-    "maxAuditRounds": 3,
+    "maxUnitParityRounds": 3,
+    "maxWorkspaceParityRounds": 3,
     "maxFinalRetries": 5,
     "offlineVerify": false,
     "commandTimeoutMs": 1800000

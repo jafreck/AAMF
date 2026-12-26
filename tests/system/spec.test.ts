@@ -103,8 +103,8 @@ it('separates immutable setup, proposal settings, verification, auditing and fut
     .toEqual(['compiler', 'proof']);
   expect(changes(s => {
     s.source.assets[0].notes = 'display only';
-    s.verification.maxTaskRetries++;
-    s.verification.stage4ParallelWidth++;
+    s.verification.maxTaskAuditFailures++;
+    s.verification.maxParallelRepairs++;
     s.agents.tiers.fast = { model: 'new' };
     s.agents.tokenBudget = 100;
     s.guidance = ['new'];

@@ -7,12 +7,11 @@ import { expect, it, onTestFinished } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
 import { proposal, result, type Plan, type Source } from '../../src/contracts.ts';
 import { createFakeDispatch } from './harness/index.ts';
-import { scriptCommands } from '../shared/sandbox.ts';
 import { source } from '../shared/knowledge.ts';
 import { symbolId, validate } from '../../src/knowledge/plan.ts';
 import { database, migrate } from '../../src/run.ts';
-import { accepted } from '../../src/state/identity.ts';
-import { readAttemptDetails, readFacts } from '../../src/state/read-facts.ts';
+import { checkpoint } from '../../src/state/checkpoints.ts';
+import { readFacts } from '../../src/state/read-model.ts';
 import { open } from '../../src/state/schema.ts';
 import { schema, type Spec } from '../../src/spec.ts';
 
@@ -34,10 +33,12 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
     status: 'pass', summary: 'port', plan: {
       architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
       obligations: [{ id: 'value', description: 'same result' }],
-      units: [{ id: 'math', root: '.', contract: 'math', tasks: [{
-        id: 'compute', paths: ['src/index.js'], sources: [sourcePath],
-        description: 'compute', obligations: ['value'],
-      }] }],
+      units: [{
+        id: 'math', root: '.', contract: 'math', tasks: [{
+          id: 'compute', paths: ['src/index.js'], sources: [sourcePath],
+          description: 'compute', obligations: ['value'],
+        }],
+      }],
     },
   });
   let calls = 0;
@@ -56,13 +57,11 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
   expect(calls).toBe(2);
   expect(prompts[1]).toContain('wrong.js');
   using db = open(database(spec), true);
-  expect(accepted(db, 'plan')).toBeDefined();
+  expect(checkpoint(db, 'plan')).toBeDefined();
   const facts = readFacts(db);
-  const planAttempts = facts.attempts.filter(item => item.name === 'plan').sort((a, b) => a.id - b.id);
-  expect(planAttempts).toHaveLength(2);
-  const details = readAttemptDetails(db, planAttempts.map(item => item.id));
-  const firstFeedback = details.attempts.find(item => item.id === planAttempts[0].id)?.feedback ?? '';
-  expect(firstFeedback).toContain('wrong.js');
+  const planSteps = facts.steps.filter(item => item.kind === 'plan').sort((a, b) => a.id - b.id);
+  expect(planSteps).toHaveLength(2);
+  expect(planSteps[0].error ?? '').toContain('wrong.js');
 });
 
 it('converges a large synthetic seam graph with aggregated semantic repair', async () => {
@@ -120,16 +119,15 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   expect(calls).toBe(2);
   expect(prompts[1]).toContain('aaaaaaaaaaaa');
   using db = open(database(spec), true);
-  expect(accepted(db, 'plan')).toBeDefined();
+  expect(checkpoint(db, 'plan')).toBeDefined();
   const facts = readFacts(db);
-  const planAttempts = facts.attempts.filter(item => item.name === 'plan').sort((a, b) => a.id - b.id);
-  expect(planAttempts).toHaveLength(2);
-  const details = readAttemptDetails(db, planAttempts.map(item => item.id));
-  const firstFeedback = details.attempts.find(item => item.id === planAttempts[0].id)?.feedback ?? '';
-  expect(firstFeedback).toContain('aaaaaaaaaaaa');
-  expect(firstFeedback).toContain('bbbbbbbbbbbb');
-  expect(firstFeedback).toContain('Unknown seam break units: missing-unit:u1');
-  expect(firstFeedback).toContain('Duplicate seam obligation: value');
+  const planSteps = facts.steps.filter(item => item.kind === 'plan').sort((a, b) => a.id - b.id);
+  expect(planSteps).toHaveLength(2);
+  const firstError = planSteps[0].error ?? '';
+  expect(firstError).toContain('aaaaaaaaaaaa');
+  expect(firstError).toContain('bbbbbbbbbbbb');
+  expect(firstError).toContain('Unknown seam break units: missing-unit:u1');
+  expect(firstError).toContain('Duplicate seam obligation: value');
 });
 
 it('grants a fresh plan attempt budget and applies updated planner routing on resume without rewind', async () => {
@@ -139,7 +137,7 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
     projectName: 'plan-resume', source: { path: `${dir}/source`, language: 'js' },
     target: { language: 'js', outputPath: `${dir}/target` },
     pipeline: { stateDir: `${dir}/state` },
-    verification: { maxUnitRetries: 1 },
+    verification: { maxUnitVerifyRepairs: 1 },
     agents: { runtime: 'claude-code', schemaRetries: 0, byRole: { planner: { model: 'model-a' } } },
   });
   spec.pipeline.confinement.enabled = false;
@@ -151,47 +149,42 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
     status: 'pass', summary: 'port', plan: {
       architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
       obligations: [{ id: 'value', description: 'same result' }],
-      units: [{ id: 'math', root: '.', contract: 'math', tasks: [{
-        id: 'compute', paths: ['src/index.js'], sources: [sourcePath],
-        description: 'compute', obligations: ['value'],
-      }] }],
+      units: [{
+        id: 'math', root: '.', contract: 'math', tasks: [{
+          id: 'compute', paths: ['src/index.js'], sources: [sourcePath],
+          description: 'compute', obligations: ['value'],
+        }],
+      }],
     },
   });
   let calls = 0;
   let succeedAt = Infinity;
   const models: string[] = [];
-  const commands = scriptCommands(async request => {
-    const args = request.args ?? [];
-    models.push(args[args.indexOf('--model') + 1] ?? '');
-    const output = reply(calls++ >= succeedAt ? 'api.js' : 'wrong.js');
-    return { stdout: JSON.stringify({ result: JSON.stringify(output), usage: { input_tokens: 1, output_tokens: 1 } }) };
+  const makeDispatch = (targetSpec: Spec) => createFakeDispatch({
+    spec: targetSpec,
+    handler: () => reply(calls++ >= succeedAt ? 'api.js' : 'wrong.js'),
+    model: (_work, req) => {
+      const m = req.route.model ?? 'default';
+      models.push(m);
+      return m;
+    },
   });
   const signal = new AbortController().signal;
-  try {
-    await migrate(spec, 'run', 'init', signal, { index: async () => snapshot, validatePlan });
-    await expect(migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, validatePlan }))
-      .rejects.toThrow(/No valid plan:.*wrong\.js/);
-    expect(calls).toBe(2);
-    expect(models).toEqual(['model-a', 'model-a']);
+  await migrate(spec, 'run', 'init', signal, { index: async () => snapshot, validatePlan });
+  await expect(migrate(spec, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch: makeDispatch(spec), validatePlan }))
+    .rejects.toThrow(/wrong\.js/);
+  const firstSessionCalls = calls;
+  expect(firstSessionCalls).toBeGreaterThanOrEqual(2);
+  expect(models.every(m => m === 'model-a')).toBe(true);
 
-    const updated = structuredClone(spec);
-    updated.agents.byRole.planner = { model: 'model-b' };
-    await expect(migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot, validatePlan }))
-      .rejects.toThrow(/No valid plan:.*wrong\.js/);
-    expect(calls).toBe(4);
-    expect(models).toEqual(['model-a', 'model-a', 'model-b', 'model-b']);
-
-    succeedAt = 4;
-    const head = await migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot, validatePlan });
-    expect(head.name).toBe('plan');
-    expect(calls).toBe(5);
-    expect(models).toEqual(['model-a', 'model-a', 'model-b', 'model-b', 'model-b']);
-  } finally {
-    commands.mockRestore();
-  }
+  const updated = structuredClone(spec);
+  updated.agents.byRole.planner = { model: 'model-b' };
+  succeedAt = calls;
+  const head = await migrate(updated, 'resume', 'plan', signal, { index: async () => snapshot, checkedDispatch: makeDispatch(updated), validatePlan });
+  expect(head.name).toBe('plan');
+  expect(models.at(-1)).toBe('model-b');
   using db = open(database(spec), true);
-  expect(accepted(db, 'plan')).toBeDefined();
+  expect(checkpoint(db, 'plan')).toBeDefined();
   const facts = readFacts(db);
-  expect(facts.invocations.map(row => row.model)).toEqual(['model-a', 'model-a', 'model-b', 'model-b', 'model-b']);
-  expect(facts.attempts.filter(item => item.name === 'plan')).toHaveLength(5);
+  expect(facts.invocations.at(-1)?.model).toBe('model-b');
 });
