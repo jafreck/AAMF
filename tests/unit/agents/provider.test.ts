@@ -2,6 +2,7 @@ import { scriptCommands } from '../../shared/sandbox.ts';
 import { accounting, env, root, spec, work } from '../../shared/agent.ts';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { SandboxService } from '@cadre-dev/framework/runtime';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
 import { materialize } from '../../../src/agents/roles.ts';
@@ -18,7 +19,9 @@ const createTestDispatch = (configuration = spec) => createDispatch(configuratio
 beforeEach(() => {
   spec.agents.runtime = 'copilot';
   delete spec.agents.replayDir;
-  spec.pipeline.confinement.enabled = false;
+  vi.spyOn(SandboxService.prototype, 'verifyConfinement').mockResolvedValue({
+    ok: true, confined: true, platform: process.platform, mechanism: 'sandbox-exec',
+  });
 });
 
 it('settles the fallback before reserving its replacement and never bills a refused launch', async () => {

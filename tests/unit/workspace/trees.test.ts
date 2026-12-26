@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { language } from '../../../src/languages/index.ts';
 import { schema } from '../../../src/spec.ts';
-import { captureSnapshot, snapshot, type Run, type Tree } from '../../../src/workspace/trees.ts';
+import { captureSnapshot, type Run, type Tree } from '../../../src/workspace/trees.ts';
 import { createKeyedFakeWorkspace } from '../../shared/fake-git-workspace.ts';
 
 function sha1Blob(data: Buffer): string {
@@ -111,10 +111,6 @@ describe('captureSnapshot', () => {
 
     await expect(captureSnapshot(run, cwd, new Map(), { scope: ['src/owned.ts'], pack, enforceScope: true }))
       .rejects.toThrow(/Changes outside scope: src\/extra\.ts/);
-    expect(writtenBlobs.size).toBe(0);
-
-    await expect(snapshot(run, cwd, new Map()))
-      .rejects.toThrow(/Changes outside scope/);
     expect(writtenBlobs.size).toBe(0);
   });
 

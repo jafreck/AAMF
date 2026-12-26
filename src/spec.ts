@@ -103,7 +103,7 @@ const rules = {
       printTimeout: 'assignment', extraArgs: 'assignment' },
   },
   pipeline: {
-    stateDir: 'immutable', confinement: { enabled: 'immutable' }, maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
+    stateDir: 'immutable', maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
   },
   languages: { '*': {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,
@@ -187,7 +187,7 @@ function evaluate(spec: Spec, sources: Pack[], target: Pack) {
     tools: pinned, modules: installed.get(spec),
     commands: { ...target.commands, ...spec.target.commands },
     pack: digestInputs, policy: spec.policy,
-    confined: spec.pipeline.confinement.enabled,
+    confined: true,
     profiles: profiles.map(({ name, defines, platform }) => ({ name, defines, platform })),
   });
   const verification = digest('verification', { compiler });
@@ -277,9 +277,6 @@ export function load(file: string): Spec {
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw new ConfigurationError(parsed.error.issues);
   const spec = parsed.data;
-  if (!spec.pipeline.confinement.enabled) {
-    throw new ConfigurationError([{ path: ['pipeline', 'confinement', 'enabled'], message: 'Confinement is mandatory' }]);
-  }
   const root = dirname(resolve(file));
   spec.source.path = absolute(root, spec.source.path);
   spec.target.outputPath = absolute(root, spec.target.outputPath);

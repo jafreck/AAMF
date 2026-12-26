@@ -12,11 +12,11 @@ import {
 } from '../../../src/state/checkpoints.ts';
 import {
   completeStep,
+  createAccounting,
   initTaskState,
   initUnitState,
   recordFindings,
   recordGateRuns,
-  recordInvocation,
   recordOutOfScopeEdits,
   startStep,
   updateTaskState,
@@ -66,16 +66,10 @@ function populate(db: DatabaseSync) {
   updateUnitState(writer, 'u1', { phase: 'done', current: { commit: 'c1', tree: 't1' }, merged: { commit: 'c1', tree: 't1' } });
 
   const s1 = startStep(writer, { stage: 3, kind: 'implement', name: 'task:t1', unitId: 'u1', taskId: 't1' });
-  const inv1 = recordInvocation(writer, {
-    id: 'inv-live',
-    stepId: s1.id,
-    role: 'implementer',
-    job: 'task',
-    model: 'model-a',
-    prefixHash: 'p1',
-    promptHash: 'h1',
-    usage: { input: 100, output: 50, cost: 0.4, coverage: 'complete' },
-  });
+  const a1 = createAccounting(writer, s1.id, { role: 'implementer', job: 'task' });
+  const inv1Id = a1.start('p1', 'model-a', 'h1', undefined, 'inv-live');
+  a1.finish(inv1Id, { input: 100, output: 50, cost: 0.4, coverage: 'complete' });
+  const inv1 = { id: inv1Id };
   recordOutOfScopeEdits(writer, s1.id, { unitId: 'u1', taskId: 't1' }, [
     { path: 'src/index.ts', justification: 'wire export' },
   ]);
@@ -88,16 +82,9 @@ function populate(db: DatabaseSync) {
   recordFindings(writer, s2.id, { unitId: 'u1' }, [
     { code: 'f1', severity: 'minor', message: 'note', paths: ['src/u1/a.ts'], status: 'deferred', deferredToStage: 4 },
   ]);
-  recordInvocation(writer, {
-    id: 'inv-sim',
-    stepId: s2.id,
-    role: 'auditor',
-    job: 'parity',
-    model: 'model-b',
-    prefixHash: 'p2',
-    promptHash: 'h2',
-    usage: { input: 20, output: 10, cost: 0, costSource: 'simulated', coverage: 'unknown' },
-  });
+  const a2 = createAccounting(writer, s2.id, { role: 'auditor', job: 'parity' });
+  const inv2Id = a2.start('p2', 'model-b', 'h2', undefined, 'inv-sim');
+  a2.finish(inv2Id, { input: 20, output: 10, cost: 0, costSource: 'simulated', coverage: 'unknown' });
   completeStep(writer, s2.id);
 
   return { writer, cUnit, s1, s2, inv1 };

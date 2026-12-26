@@ -23,7 +23,7 @@ function observations() {
     availability: () => 'ready',
   };
   const evidence = { read: vi.fn(async () => ({ state: 'not-included' as const })) };
-  return { db, reader, evidence, service: new RunObservations(reader, evidence) };
+  return { db, reader, evidence, service: new RunObservations(reader) };
 }
 
 it('exposes typed operational views and shares marker, liveness and report facts', () => {
@@ -46,14 +46,11 @@ it('exposes typed operational views and shares marker, liveness and report facts
   }
 });
 
-it('exposes bounded evidence availability separately from snapshots and offline export', async () => {
-  const { db, service, evidence } = observations();
+it('exposes bounded inspector availability separately from snapshots and offline export', async () => {
+  const { db, service } = observations();
   try {
     expect(service.inspector([])).toEqual({ state: 'not-included', value: [] });
     expect(service.inspector([99])).toEqual({ state: 'absent', value: [], marker: service.marker() });
-    await expect(service.evidence({ kind: 'transcript', path: 'private.log' }, { offline: true }))
-      .resolves.toEqual({ state: 'not-included' });
-    expect(evidence.read).toHaveBeenCalledOnce();
     const output = service.exportOffline();
     expect(output.marker).toEqual(service.marker());
     expect(output.html).not.toContain('private.log');
@@ -147,13 +144,13 @@ it('emits only invalidations and refetches a newer snapshot without regressing',
 });
 
 it('projects active live status only when the lock probe reports running for the owning session', () => {
-  const { db, reader, evidence } = observations();
+  const { db, reader } = observations();
   try {
-    const overview = new RunObservations(reader, evidence).snapshot();
+    const overview = new RunObservations(reader).snapshot();
     let current = { active: true as boolean | undefined, status: {
       runId: overview.id, session: overview.owner!, phase: 'indexing' as const, stage: null, started: 1, updated: 2, pid: 42,
     } };
-    const service = new RunObservations(reader, evidence, () => null, () => current);
+    const service = new RunObservations(reader, () => null, () => current);
     expect(service.snapshot()).toMatchObject({ liveness: 'running', live: current.status });
     current = { ...current, status: { ...current.status, session: 'other' } };
     expect(service.snapshot()).toMatchObject({ liveness: 'running', live: null });

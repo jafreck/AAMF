@@ -12,13 +12,14 @@ import { changed } from '../../../src/observability/projection.ts';
 import { parseExportManifest, parseExportPage, restoreExportRecords } from '../../../src/policy/observations.ts';
 import { activatePlan, recordCheckpoint, recordProposal, recordSource } from '../../../src/state/checkpoints.ts';
 import {
+  completeInvocation,
   completeStep,
+  createAccounting,
   failStep,
   initTaskState,
   initUnitState,
   recordFindings,
   recordGateRuns,
-  recordInvocation,
   recordOutOfScopeEdits,
   startStep,
   updateTaskState,
@@ -118,30 +119,16 @@ test('usage preserves partial measurements, session provenance and offline html 
   const base = { commit: 'c0', tree: 't0' };
   const first = claim(db, {});
   const s1 = startStep(first, { stage: 1, kind: 'plan', name: 'plan', base });
-  recordInvocation(first, {
-    stepId: s1.id,
-    id: 'inv-1',
-    role: 'planner',
-    job: 'proposal',
-    model: 'model-a',
-    prefixHash: 'p1',
-    promptHash: 'q1',
-    usage: { input: 100, output: 40, cacheRead: 70, cost: 0.2, coverage: 'partial' },
-  });
+  const a1 = createAccounting(first, s1.id, { role: 'planner', job: 'proposal' });
+  const inv1 = a1.start('p1', 'model-a', 'q1', undefined, 'inv-1');
+  a1.finish(inv1, { input: 100, output: 40, cacheRead: 70, cost: 0.2, coverage: 'partial' });
   completeStep(first, s1.id, { result: base });
   finish(first, 'failed', 'PRIVATE');
   const writer = claim(db, {});
   const s2 = startStep(writer, { stage: 4, kind: 'parity-audit', name: 'parity:workspace', base });
-  recordInvocation(writer, {
-    stepId: s2.id,
-    id: 'inv-2',
-    role: 'auditor',
-    job: 'parity',
-    model: 'model-b',
-    prefixHash: 'p2',
-    promptHash: 'q2',
-    usage: { input: 50, output: 10, coverage: 'partial' },
-  });
+  const a2 = createAccounting(writer, s2.id, { role: 'auditor', job: 'parity' });
+  const inv2 = a2.start('p2', 'model-b', 'q2', undefined, 'inv-2');
+  a2.finish(inv2, { input: 50, output: 10, coverage: 'partial' });
   recordFindings(writer, s2.id, {}, [
     { code: 'bad', severity: 'major', category: 'parity', repairGroup: 'g1', message: '<script>alert(1)</script>', paths: ['a.ts'], obligations: [] },
   ]);
@@ -244,20 +231,10 @@ test('loopback server rejects writes and streams complete revisions on commit', 
 test('step detail is bounded and served on demand by the live server', async ({ onTestFinished }) => {
   const { file, writer } = fixture(onTestFinished);
   const s1 = startStep(writer, { stage: 3, kind: 'verify-repair', name: 'repair:1' });
-  recordInvocation(writer, {
-    stepId: s1.id,
-    id: 'a',
-    role: 'resolver',
-    job: 'verify',
-    model: 'test-model',
-    prefixHash: 'p',
-    promptHash: 'q',
-    input: { task: 'BRIEF' },
-    output: { status: 'failed', summary: 'failed', findings: [], outOfScopeEdits: [] },
-    usage: { input: 30, output: 10 },
-    metadata: { backend: 'claude', job: 'verify', retry: 'initial', toolsHash: 't1', environmentHash: 'e1' },
-    error: 'BOOM',
-  });
+  const a = createAccounting(writer, s1.id, { role: 'resolver', job: 'verify', task: 'BRIEF' });
+  const invA = a.start('p', 'test-model', 'q', { backend: 'claude', job: 'verify', retry: 'initial', toolsHash: 't1', environmentHash: 'e1' }, 'a');
+  a.finish(invA, { input: 30, output: 10 }, 'BOOM');
+  completeInvocation(writer, invA, { status: 'failed', summary: 'failed', findings: [], outOfScopeEdits: [] });
   recordGateRuns(writer, s1.id, 'unit', [
     { name: 'test', severity: 'hard', passed: false, diagnostics: 'x'.repeat(40_000), durationMs: 5, exitCode: 1 },
   ]);

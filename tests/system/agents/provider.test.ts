@@ -1,6 +1,7 @@
 import { accounting, env, root, spec, work } from '../../shared/agent.ts';
+import { SandboxService } from '@cadre-dev/framework/runtime';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
@@ -26,7 +27,6 @@ function cli(runtime: 'copilot' | 'claude-code', body: string) {
   } else {
     spec.agents.cliCommand = script;
   }
-  spec.pipeline.confinement.enabled = false;
   vi.stubEnv('TMPDIR', root);
 }
 
@@ -68,7 +68,6 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
       console.log(JSON.stringify({type:'result',exitCode:0}));
     }
   `);
-  spec.pipeline.confinement.enabled = process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32';
   const dispatch = createDispatch(spec);
   const first = await dispatch(assignment, env, accounting);
   const second = await dispatch(assignment, env, accounting);
@@ -89,17 +88,25 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
 }, 15000);
 
 it('rejects mutation of pinned overflow files even by a test adapter and cleans up', async () => {
-  cli('claude-code', `
-    import { chmodSync, writeFileSync, readdirSync } from 'node:fs';
-    const dir = process.env.AAMF_INPUT_PATH;
-    const file = dir + '/' + readdirSync(dir).find(name => name.endsWith('.txt'));
-    chmodSync(file, 0o600);
-    writeFileSync(file, 'y'.repeat(150000));
-    chmodSync(file, 0o400);
-    console.log(JSON.stringify({result:'{}',usage:{input_tokens:3,output_tokens:1}}));
-  `);
-  await expect(createDispatch(spec)({ ...work, context: 'x'.repeat(150000) }, env, accounting))
-    .rejects.toThrow('input changed');
+  cli('claude-code', `console.log('{}');`);
+  const original = Reflect.get(SandboxService.prototype, 'exec') as SandboxService['exec'];
+  const spy = vi.spyOn(SandboxService.prototype, 'exec').mockImplementation(async function (this: SandboxService, req) {
+    if (req.command === spec.agents.cliCommand) {
+      const dir = req.env?.AAMF_INPUT_PATH ?? '';
+      const file = join(dir, readdirSync(dir).find(name => name.endsWith('.txt'))!);
+      chmodSync(file, 0o600);
+      writeFileSync(file, 'y'.repeat(150000));
+      chmodSync(file, 0o400);
+      return { exitCode: 0, stdout: JSON.stringify({ result: '{}', usage: { input_tokens: 3, output_tokens: 1 } }), stderr: '', timedOut: false, cancelled: false, durationMs: 1 };
+    }
+    return original.call(this, req);
+  });
+  try {
+    await expect(createDispatch(spec)({ ...work, context: 'x'.repeat(150000) }, env, accounting))
+      .rejects.toThrow('input changed');
+  } finally {
+    spy.mockRestore();
+  }
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({ input: 3, output: 1 });
   expect(readdirSync(spec.pipeline.stateDir).filter(name => name.startsWith('aamf-input-'))).toEqual([]);
 });
@@ -311,19 +318,25 @@ it('fails closed before correction after an unauthorized change', async () => {
 });
 
 it('retries a transport interruption only on an unchanged checkout, not as a semantic escalation', async () => {
-  cli('claude-code', `
-    import { existsSync, writeFileSync } from 'node:fs';
-    const marker = ${JSON.stringify(join(root, 'attempt'))};
-    if (!existsSync(marker)) {
-      writeFileSync(marker,'1');
-      console.error('ECONNRESET');
-      process.exit(1);
+  cli('claude-code', `console.log('{}');`);
+  let attempts = 0;
+  const original = Reflect.get(SandboxService.prototype, 'exec') as SandboxService['exec'];
+  const spy = vi.spyOn(SandboxService.prototype, 'exec').mockImplementation(async function (this: SandboxService, req) {
+    if (req.command === spec.agents.cliCommand) {
+      if (++attempts === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'ECONNRESET', timedOut: false, cancelled: false, durationMs: 1 };
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'ok' }) }), stderr: '', timedOut: false, cancelled: false, durationMs: 1 };
     }
-    console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'ok'})}));
-  `);
+    return original.call(this, req);
+  });
   spec.agents.byRole = { implementer: { model: 'initial' } };
   spec.agents.retryEscalation = { onAttempt: 2, model: 'other' };
-  await createTestDispatch()(work, env, accounting);
+  try {
+    await createTestDispatch()(work, env, accounting);
+  } finally {
+    spy.mockRestore();
+  }
   expect(accounting.start.mock.calls.map(call => call[1])).toEqual(['initial', 'initial']);
   expect(accounting.start.mock.calls[0][2]).toBe(accounting.start.mock.calls[1][2]);
   expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({ retry: 'transport' }));
@@ -356,7 +369,7 @@ it('terminates timed-out children and leaves unreported usage unknown', async ()
 });
 
 it('cancels a running provider, drains its child process and settles exactly once', async () => {
-  const ready = join(root, 'ready');
+  const ready = join(env.cwd, 'ready');
   cli('claude-code', `
     import { spawn } from 'node:child_process';
     import { writeFileSync } from 'node:fs';
@@ -393,7 +406,6 @@ it.runIf(process.platform === 'darwin' || process.platform === 'linux' || proces
     const fields = role === 'auditor' ? {citations:[]} : {};
     console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:summary.join(' '),...fields})}));
   `);
-  spec.pipeline.confinement.enabled = true;
   const dispatch = createDispatch(spec);
   expect((await dispatch({ ...work, scope: ['target'] }, env, accounting)).summary).toBe('original blocked wrote');
   expect((await dispatch({ ...work, role: 'auditor', scope: ['target'], obligations: [] }, env, accounting)).summary).toBe('original blocked blocked');

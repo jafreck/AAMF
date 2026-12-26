@@ -137,25 +137,6 @@ export async function serve(file: string, port: number): Promise<Server> {
         return response.writeHead(503).end('Lore database unavailable');
       }
     }
-    if (path === '/api/diagnostics' && !url.search) {
-      try {
-        return response.writeHead(200, { 'Content-Type': 'application/json' })
-          .end(JSON.stringify(observations.inspect('diagnostics')));
-      } catch {
-        return response.writeHead(503).end('Diagnostics unavailable');
-      }
-    }
-    if (path.startsWith('/api/invocations/') && !url.search) {
-      const id = path.slice('/api/invocations/'.length);
-      if (!/^[a-zA-Z0-9._:-]+$/.test(id)) return response.writeHead(400).end();
-      try {
-        const record = observations.invocation(id);
-        if (!record) return response.writeHead(404).end();
-        return response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(record));
-      } catch {
-        return response.writeHead(503).end('Invocation unavailable');
-      }
-    }
     if (url.search || !['/', '/api/snapshot', '/report.md', '/events'].includes(path)) return response.writeHead(404).end();
     try {
       refresh();

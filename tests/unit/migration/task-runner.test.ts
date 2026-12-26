@@ -70,12 +70,10 @@ function createFakeGit(options: {
       const revision = next.changed.length ? rev(++seq) : parent;
       return { revision, changed: next.changed, extra: next.extra };
     },
-    async compose(_base, delta) { return delta; },
     async merge(_base, delta) { return { revision: delta, conflicts: [] }; },
     async changed() { return []; },
     async entries() { return new Map<string, Entry>(); },
     async readBlob() { return Buffer.alloc(0); },
-    async delta() { return []; },
     async diff(_base, _head, paths) { return `diff --git ${(paths ?? []).join(' ')}`; },
     async adopt(_base) { return rev(++seq); },
     async observeRef() { return ''; },

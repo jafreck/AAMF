@@ -24,8 +24,10 @@ import {
   type Usage,
 } from '../state/read-model.ts';
 import { boundStepDetail } from './detail.ts';
-import { observationsEvidence, type EvidenceLocator, type EvidenceOptions, type EvidenceReader, type EvidenceResult } from './evidence.ts';
 import { offline } from './export.ts';
+
+export type EvidenceState = 'available' | 'absent' | 'unavailable' | 'unreadable' | 'not-included';
+export type EvidenceResult<T = string> = { state: EvidenceState; value?: T; reason?: string };
 import type { BoundedStepDetail } from './model.ts';
 import { offlinePage } from './page.ts';
 import { observeQueries, projectQueries, type LiveReader, type Snapshot } from './projection.ts';
@@ -209,18 +211,15 @@ function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?
 
 export class RunObservations {
   private readonly reader: RunReader;
-  private readonly evidenceReader: EvidenceReader;
   private readonly loreReader: () => SourceOverview | null;
   private readonly liveReader: LiveReader;
 
   constructor(
     reader: RunReader,
-    evidenceReader: EvidenceReader,
     loreReader: () => SourceOverview | null = () => null,
     liveReader: LiveReader = () => ({}),
   ) {
     this.reader = reader;
-    this.evidenceReader = evidenceReader;
     this.loreReader = loreReader;
     this.liveReader = liveReader;
   }
@@ -304,10 +303,6 @@ export class RunObservations {
     }));
   }
 
-  evidence(locator: EvidenceLocator | undefined, options?: EvidenceOptions) {
-    return this.evidenceReader.read(locator, options);
-  }
-
   report(): string;
   report(format: 'markdown'): string;
   report(format: 'json'): ReportJson;
@@ -351,10 +346,9 @@ function cachedLoreReader(file: string): () => SourceOverview | null {
   };
 }
 
-export function createObservations(file: string, evidence?: EvidenceReader) {
+export function createObservations(file: string) {
   return new RunObservations(
     openRunReader(file),
-    evidence ?? observationsEvidence(file),
     cachedLoreReader(file),
     expected => readLiveObservation(file, expected),
   );

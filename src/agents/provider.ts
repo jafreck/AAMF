@@ -71,8 +71,7 @@ async function writableRoots(cwd: string, work: Request['work']) {
 
 const verifiedConfinement = new Map<string, Promise<void>>();
 
-function ensureConfinement(sandbox: SandboxService, enabled: boolean, stateDir: string) {
-  if (!enabled) return Promise.resolve();
+function ensureConfinement(sandbox: SandboxService, stateDir: string) {
   const key = resolve(stateDir);
   let check = verifiedConfinement.get(key);
   if (!check) {
@@ -152,7 +151,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
     try {
       const mcpServers = retrieval ? { lore: { command: retrieval.command, args: [...retrieval.args] } } : undefined;
       const sandbox = new SandboxService({
-        confinementEnabled: pipeline.confinement.enabled,
+        confinementEnabled: true,
         scratchBaseDir: join(pipeline.stateDir, 'sandbox'),
         extraAuthEnvKeys: ['DEEPSEEK_API_KEY'],
         protectedRoots: {
@@ -160,7 +159,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
           deniedWriteRoots: [spec.target.outputPath],
         },
       });
-      await ensureConfinement(sandbox, pipeline.confinement.enabled, pipeline.stateDir);
+      await ensureConfinement(sandbox, pipeline.stateDir);
       if (dshPatch) await (patch ??= (async () => {
         await mkdir(dirname(dshPatch), { recursive: true });
         await writeFile(dshPatch, JSON.stringify(deepseekPatch(deepseek.auth)), { encoding: 'utf8', mode: 0o600 });

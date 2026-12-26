@@ -83,7 +83,6 @@ export function createWorld(options: WorldOptions = {}): World {
     pipeline: {
       stateDir: state,
       maxLinesPerTask: 500,
-      confinement: { enabled: false },
       ...(options.wideDocuments ? { coalesceSmallTasks: false } : {}),
     },
     agents: {
