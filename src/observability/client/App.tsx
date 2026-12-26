@@ -26,12 +26,8 @@ const views: [View, string][] = [['graph', 'Graph'], ['lore', 'Lore'], ['timelin
 const modes: [Mode, string][] = [['unit', 'Units'], ['task', 'Tasks']];
 const loreModes: [LoreMode, string][] = [['index', 'Index'], ['mapping', 'Mapping']];
 const filters: Filter[] = ['running', 'failed', 'interrupted', 'waiting', 'done', 'retried'];
-const loreIndexFilters: [LoreFilter, string][] = [
-  ['cycles', 'cycles'], ['entry', 'entry points'], ['unresolved', 'unresolved'], ['call', 'call'], ['type', 'type'],
-];
-const loreMappingFilters: [LoreFilter, string][] = [
-  ['splits', 'splits'], ['breaks', 'seam breaks'], ['cross', 'cross-unit'],
-];
+const loreIndexFilters: [LoreFilter, string][] = [['cycles', 'cycles'], ['entry', 'entry points'], ['unresolved', 'unresolved'], ['call', 'call'], ['type', 'type']];
+const loreMappingFilters: [LoreFilter, string][] = [['splits', 'splits'], ['breaks', 'seam breaks'], ['cross', 'cross-unit']];
 const unmeasured: Sum = { total: null, samples: 0 };
 const idle: Usage = { calls: 0, input: unmeasured, output: unmeasured, cacheRead: unmeasured, cacheWrite: unmeasured, cost: unmeasured };
 const phaseDisplay: Record<NonExecutingPhase, { label: string; placement: 'leading' | 'trailing' }> = {
@@ -46,9 +42,7 @@ const phaseDisplay: Record<NonExecutingPhase, { label: string; placement: 'leadi
 function liveBadgeClass(live: boolean, connected: boolean, liveness: SessionLiveness | undefined): string {
   if (!live) return 'live off';
   if (!connected) return 'live';
-  if (liveness === 'running') return 'live run';
-  if (liveness === 'stopped') return 'live idle';
-  return 'live';
+  return liveness === 'running' ? 'live run' : liveness === 'stopped' ? 'live idle' : 'live';
 }
 
 export function isSourceOverview(value: unknown): value is SourceOverview {
@@ -62,41 +56,35 @@ export function isSourceOverview(value: unknown): value is SourceOverview {
     && 'unresolved' in value && Array.isArray(value.unresolved);
 }
 
+const toggleSet = <T,>(prev: ReadonlySet<T>, item: T) => {
+  const next = new Set(prev);
+  if (next.has(item)) next.delete(item); else next.add(item);
+  return next;
+};
+
 function Segmented<T extends string>({ items, title, value, onChange }: {
-  items: readonly [T, string][];
-  title: string;
-  value: T;
-  onChange: (next: T) => void;
+  items: readonly [T, string][]; title: string; value: T; onChange: (next: T) => void;
 }) {
   return (
     <div className="seg" role="group" aria-label={title}>
       {items.map(([key, label]) => (
-        <button
-          key={key}
-          className={key === value ? 'on' : undefined}
-          aria-pressed={key === value}
-          onClick={() => { onChange(key); }}
-        >
-          {label}
-        </button>
+        <button key={key} className={key === value ? 'on' : undefined} aria-pressed={key === value} onClick={() => { onChange(key); }}>{label}</button>
       ))}
     </div>
   );
 }
 
-export interface AppProps {
-  initialRun: Snapshot;
-  live: boolean;
-  initialLore: SourceOverview | null;
-}
+const Total = ({ label, value, note }: { label: string; value: string; note?: string }) => (
+  <div className="tot"><small>{label}</small><strong>{value}</strong>{note ? <small>{note}</small> : null}</div>
+);
+
+export interface AppProps { initialRun: Snapshot; live: boolean; initialLore: SourceOverview | null }
 
 export function App({ initialRun, live, initialLore }: AppProps) {
   const initialHash = useMemo(() => new URLSearchParams(location.hash.slice(1)), []);
   const [run, setRun] = useState<Snapshot>(initialRun);
   const [loreData, setLoreData] = useState<SourceOverview | null>(initialLore);
-  const [loreStatus, setLoreStatus] = useState<'idle' | 'loading' | 'ready' | 'empty' | 'error'>(
-    initialLore ? 'ready' : live ? 'idle' : 'empty',
-  );
+  const [loreStatus, setLoreStatus] = useState<'idle' | 'loading' | 'ready' | 'empty' | 'error'>(initialLore ? 'ready' : live ? 'idle' : 'empty');
   const [loreError, setLoreError] = useState('');
   const [view, setView] = useState<View>(() => {
     const wanted = initialHash.get('view');
@@ -127,21 +115,16 @@ export function App({ initialRun, live, initialLore }: AppProps) {
 
   const ctx = useMemo(() => context(run, live), [run, live]);
   details.bind({ runId: run.id, revision: run.revision });
-
   const loreModel = useMemo<LoreModel | null>(() => (loreData ? buildLoreModel(loreData, run.plan) : null), [loreData, run.plan]);
   const automaticOpen = useMemo(() => defaultOpen(run.flow), [run.flow]);
 
   const isOpen = useCallback((id: string) => {
     if (mode === 'unit') return false;
     const override = overrides.get(id);
-    if (override !== undefined) return override;
-    return bulk === 'all' ? true : bulk === 'none' ? false : automaticOpen.has(id);
+    return override !== undefined ? override : bulk === 'all' ? true : bulk === 'none' ? false : automaticOpen.has(id);
   }, [mode, overrides, bulk, automaticOpen]);
 
-  const openSet = useMemo(
-    () => new Set(run.flow.groups.filter(g => isOpen(g.id)).map(g => g.id)),
-    [run.flow.groups, isOpen],
-  );
+  const openSet = useMemo(() => new Set(run.flow.groups.filter(g => isOpen(g.id)).map(g => g.id)), [run.flow.groups, isOpen]);
 
   const ensureLore = useCallback(() => {
     if (!live || loreStatus === 'loading' || loreStatus === 'ready') return;
@@ -151,25 +134,16 @@ export function App({ initialRun, live, initialLore }: AppProps) {
       if (!response.ok) throw new Error(String(response.status));
       const payload: unknown = await response.json();
       const value = payload && typeof payload === 'object' && 'lore' in payload ? payload.lore : null;
-      if (value === null) {
-        setLoreData(null);
-        setLoreStatus('empty');
-      } else if (isSourceOverview(value)) {
-        setLoreData(value);
-        setLoreStatus('ready');
-      } else {
-        throw new Error('Invalid Lore payload');
-      }
+      if (value === null) { setLoreData(null); setLoreStatus('empty'); }
+      else if (isSourceOverview(value)) { setLoreData(value); setLoreStatus('ready'); }
+      else throw new Error('Invalid Lore payload');
     }, (error: unknown) => {
       setLoreStatus('error');
       setLoreError(error instanceof Error ? error.message : String(error));
     });
   }, [live, loreStatus]);
 
-  useEffect(() => {
-    if (view === 'lore' && loreStatus === 'idle') ensureLore();
-  }, [view, loreStatus, ensureLore]);
-
+  useEffect(() => { if (view === 'lore' && loreStatus === 'idle') ensureLore(); }, [view, loreStatus, ensureLore]);
   useEffect(() => {
     const next = new URLSearchParams({ view, mode, lore: loreMode });
     if (selected) next.set('sel', selected);
@@ -186,10 +160,7 @@ export function App({ initialRun, live, initialLore }: AppProps) {
       let invalidation: RunInvalidation;
       try { invalidation = parseInvalidation(JSON.parse(event.data)); }
       catch { setConnection('Disconnected · invalid update'); return; }
-      if (invalidation.availability !== 'ready') {
-        setConnection(`Unavailable · ${invalidation.availability}`);
-        return;
-      }
+      if (invalidation.availability !== 'ready') { setConnection(`Unavailable · ${invalidation.availability}`); return; }
       setConnection('Live');
       void refetch(async () => {
         const response = await fetch('/api/snapshot', { cache: 'no-store' });
@@ -197,19 +168,11 @@ export function App({ initialRun, live, initialLore }: AppProps) {
         const next: unknown = await response.json();
         if (!dashboardSnapshot(next)) throw new Error('Invalid dashboard snapshot');
         return next;
-      }, runRef.current, invalidation).then(next => {
-        if (current !== request) return;
-        if (next) setRun(next);
-      }, () => {
-        if (current !== request) return;
-        setConnection('Disconnected · snapshot unavailable');
-      });
+      }, runRef.current, invalidation).then(next => { if (current === request && next) setRun(next); },
+        () => { if (current === request) setConnection('Disconnected · snapshot unavailable'); });
     };
     stream.onerror = () => { setConnection('Disconnected · retrying'); };
-    return () => {
-      clearInterval(ticker);
-      stream.close();
-    };
+    return () => { clearInterval(ticker); stream.close(); };
   }, [live]);
 
   const subjectKind = useCallback((id: string): Subject['kind'] | null => {
@@ -220,76 +183,41 @@ export function App({ initialRun, live, initialLore }: AppProps) {
     return id.startsWith('session:') && ctx.sessions.has(id.slice(8)) ? 'session' : null;
   }, [ctx, loreData, loreStatus]);
 
-  useEffect(() => {
-    if (selected && !subjectKind(selected)) setSelected(null);
-  }, [selected, subjectKind]);
+  useEffect(() => { if (selected && !subjectKind(selected)) setSelected(null); }, [selected, subjectKind]);
 
   const select = useCallback((id: string | null, reveal = false) => {
     setSelected(id);
-    if (id && reveal) {
-      if (id.startsWith('lore:')) {
-        setView('lore');
-        ensureLore();
-      } else if (view === 'lore') {
-        if (id.startsWith('unit:')) {
-          setLoreMode('mapping');
-        } else if (id.startsWith('task:')) {
-          setLoreMode('mapping');
-          setLoreTasks(true);
-        } else if (!id.startsWith('session:')) {
-          setView('graph');
-        }
-      } else {
-        const node = ctx.nodes.get(id);
-        if (node && view === 'graph') {
-          if (mode === 'unit') {
-            setMode('task');
-            setBulk('auto');
-            setOverrides(new Map([[node.group, true]]));
-            flowRef.current?.reset();
-          } else if (!isOpen(node.group)) {
-            setOverrides(prev => {
-              const next = new Map(prev);
-              next.set(node.group, true);
-              return next;
-            });
-          }
-        }
+    if (!id || !reveal) return;
+    if (id.startsWith('lore:')) { setView('lore'); ensureLore(); }
+    else if (view === 'lore') {
+      if (id.startsWith('unit:')) setLoreMode('mapping');
+      else if (id.startsWith('task:')) { setLoreMode('mapping'); setLoreTasks(true); }
+      else if (!id.startsWith('session:')) setView('graph');
+    } else {
+      const node = ctx.nodes.get(id);
+      if (node && view === 'graph') {
+        if (mode === 'unit') { setMode('task'); setBulk('auto'); setOverrides(new Map([[node.group, true]])); flowRef.current?.reset(); }
+        else if (!isOpen(node.group)) setOverrides(prev => new Map(prev).set(node.group, true));
       }
-      if (view === 'timeline') timelineRef.current?.center(id);
-      setFocus({ center: id });
     }
+    if (view === 'timeline') timelineRef.current?.center(id);
+    setFocus({ center: id });
   }, [ctx, ensureLore, view, mode, isOpen]);
 
   const handleToggle = useCallback((id: string) => {
     if (!ctx.groups.has(id)) return;
-    if (mode === 'unit') {
-      setMode('task');
-      setBulk('auto');
-      setOverrides(new Map([[id, true]]));
-      flowRef.current?.reset();
-    } else {
-      setOverrides(prev => {
-        const next = new Map(prev);
-        next.set(id, !isOpen(id));
-        return next;
-      });
-    }
+    if (mode === 'unit') { setMode('task'); setBulk('auto'); setOverrides(new Map([[id, true]])); flowRef.current?.reset(); }
+    else setOverrides(prev => new Map(prev).set(id, !isOpen(id)));
     setFocus({ fit: [id] });
   }, [ctx.groups, mode, isOpen]);
 
   useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
+    const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const typing = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
-      if (event.key === '/' && !typing) {
-        event.preventDefault();
-        searchRef.current?.focus();
-      } else if (event.key === 'Escape') {
-        if (typing) target?.blur();
-        else if (selected) select(null);
-      }
-    }
+      if (event.key === '/' && !typing) { event.preventDefault(); searchRef.current?.focus(); }
+      else if (event.key === 'Escape') { if (typing) target?.blur(); else if (selected) select(null); }
+    };
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('keydown', onKeyDown); };
   }, [selected, select]);
@@ -298,50 +226,27 @@ export function App({ initialRun, live, initialLore }: AppProps) {
     if (!selected) return null;
     const type = subjectKind(selected);
     if (type === 'node') {
-      const n = ctx.nodes.get(selected)!;
-      const g = ctx.groups.get(n.group);
-      return {
-        id: selected, kind: 'node', title: n.label, subtitle: `${n.kind}${g ? ` · ${g.label}` : ''}`,
-        state: n.state, outcome: n.outcome, attempts: n.attempts, retries: n.retries, findings: n.findings,
-        usage: n.usage, started: n.started, ended: n.ended,
-      };
+      const n = ctx.nodes.get(selected)!; const g = ctx.groups.get(n.group);
+      return { id: selected, kind: 'node', title: n.label, subtitle: `${n.kind}${g ? ` · ${g.label}` : ''}`, state: n.state, outcome: n.outcome, attempts: n.attempts, retries: n.retries, findings: n.findings, usage: n.usage, started: n.started, ended: n.ended };
     }
     if (type === 'group') {
       const g = ctx.groups.get(selected)!;
       const title = { setup: 'Setup · stages 0–2', unit: `Unit ${g.label}`, stage: `Stage ${g.stage} · ${g.label}` }[g.kind];
-      return {
-        id: selected, kind: 'group', title, subtitle: g.caption, state: g.state, outcome: null,
-        attempts: g.attempts, retries: g.retries, findings: g.findings, usage: g.usage, started: g.started, ended: g.ended,
-      };
+      return { id: selected, kind: 'group', title, subtitle: g.caption, state: g.state, outcome: null, attempts: g.attempts, retries: g.retries, findings: g.findings, usage: g.usage, started: g.started, ended: g.ended };
     }
     if (type === 'session') {
       const s = ctx.sessions.get(selected.slice(8))!;
       const own = run.attempts.filter(a => a.session === s.id);
       const began = run.invalidations.filter(i => i.session === s.id).map(i => i.generation);
-      return {
-        id: selected, kind: 'session', title: `Session ${run.sessions.indexOf(s) + 1}`,
-        subtitle: [s.id.slice(0, 8), began.length ? `started generation ${began.join(', ')}` : ''].filter(Boolean).join(' · '),
-        state: sessionState(ctx, s), outcome: s.outcome, attempts: own.map(a => a.id),
-        retries: summarizeSteps(ctx, own.map(a => a.id)).retries,
-        findings: own.reduce((sum, a) => sum + (ctx.findings.get(a.id)?.length ?? 0), 0),
-        usage: run.bySession.find(u => u.key === s.id) ?? idle, started: s.started, ended: s.ended,
-      };
+      return { id: selected, kind: 'session', title: `Session ${run.sessions.indexOf(s) + 1}`, subtitle: [s.id.slice(0, 8), began.length ? `started generation ${began.join(', ')}` : ''].filter(Boolean).join(' · '), state: sessionState(ctx, s), outcome: s.outcome, attempts: own.map(a => a.id), retries: summarizeSteps(ctx, own.map(a => a.id)).retries, findings: own.reduce((sum, a) => sum + (ctx.findings.get(a.id)?.length ?? 0), 0), usage: run.bySession.find(u => u.key === s.id) ?? idle, started: s.started, ended: s.ended };
     }
     if (type === 'lore-file' && loreData) {
       const file = selected.slice('lore:file:'.length);
-      const slash = file.lastIndexOf('/');
-      return {
-        id: selected, kind: 'lore-file', title: slash < 0 ? file : file.slice(slash + 1), subtitle: file,
-        state: 'ready', outcome: null, attempts: [], retries: 0, findings: 0, usage: idle, started: null, ended: null,
-      };
+      return { id: selected, kind: 'lore-file', title: file.slice(file.lastIndexOf('/') + 1), subtitle: file, state: 'ready', outcome: null, attempts: [], retries: 0, findings: 0, usage: idle, started: null, ended: null };
     }
     if (type === 'lore-module' && loreData) {
       const key = selected.slice('lore:mod:'.length);
-      return {
-        id: selected, kind: 'lore-module', title: key === 'unassigned' ? 'Unassigned files' : `Module ${key}`,
-        subtitle: 'Lore module', state: 'ready', outcome: null, attempts: [], retries: 0, findings: 0,
-        usage: idle, started: null, ended: null,
-      };
+      return { id: selected, kind: 'lore-module', title: key === 'unassigned' ? 'Unassigned files' : `Module ${key}`, subtitle: 'Lore module', state: 'ready', outcome: null, attempts: [], retries: 0, findings: 0, usage: idle, started: null, ended: null };
     }
     return null;
   }, [selected, subjectKind, ctx, run, loreData]);
@@ -349,25 +254,18 @@ export function App({ initialRun, live, initialLore }: AppProps) {
   const lowered = query.trim().toLowerCase();
   const matcher = useMemo(() => {
     const on = Boolean(lowered) || activeFilters.size > 0;
-    const stateHit = (item: { state: string; retries: number }) => !activeFilters.size
-      || [...activeFilters].some(f => f === 'retried' ? item.retries > 0 : item.state === f);
+    const stateHit = (item: { state: string; retries: number }) => !activeFilters.size || [...activeFilters].some(f => f === 'retried' ? item.retries > 0 : item.state === f);
     const textHit = (...parts: string[]) => !lowered || parts.some(p => p.toLowerCase().includes(lowered));
     const node = (n: FlowNode) => stateHit(n) && textHit(n.label, n.id, n.caption, n.outcome ?? '');
     const hit = new Set<string>();
     let nodes = 0;
-    for (const n of run.flow.nodes) {
-      if (node(n)) {
-        nodes++;
-        hit.add(n.group);
-      }
-    }
+    for (const n of run.flow.nodes) if (node(n)) { nodes++; hit.add(n.group); }
     const group = (g: FlowGroup) => hit.has(g.id) || (stateHit(g) && textHit(g.label, g.id, g.caption) && (Boolean(lowered) || !run.flow.nodes.some(n => n.group === g.id)));
     return { on, node, group, nodes };
   }, [lowered, activeFilters, run.flow.nodes]);
 
   const flowLook = useMemo<Look>(() => ({
-    selected,
-    toggles: mode === 'task',
+    selected, toggles: mode === 'task',
     dim: item => matcher.on && !('group' in item ? matcher.node(item) : matcher.group(item)),
   }), [selected, mode, matcher]);
 
@@ -378,88 +276,74 @@ export function App({ initialRun, live, initialLore }: AppProps) {
     const modLabelByFile = new Map<string, string>();
     for (const mod of loreModel.modules) for (const file of mod.files) modLabelByFile.set(file, mod.label);
     const symbolParts = new Map<string, string[]>();
+    const push = (key: string, names: string[]) => {
+      const list = symbolParts.get(key);
+      if (list) list.push(...names); else symbolParts.set(key, [...names]);
+    };
     for (const edge of loreModel.edges) {
       const names = edge.seams.map(s => s.name);
-      const fromList = symbolParts.get(edge.fromFile);
-      if (fromList) fromList.push(...names);
-      else symbolParts.set(edge.fromFile, [...names]);
-      const toList = symbolParts.get(edge.toFile);
-      if (toList) toList.push(...names);
-      else symbolParts.set(edge.toFile, [...names]);
+      push(edge.fromFile, names);
+      push(edge.toFile, names);
     }
     const fileText = new Map<string, string>();
     for (const file of loreModel.files) {
-      const mapping = mappingByFile.get(file.file);
-      const owned = mapping?.ownerships.flatMap(o => o.symbolNames).join(' ') ?? '';
-      const syms = symbolParts.get(file.file)?.join(' ') ?? '';
-      fileText.set(file.file, `${file.file} ${file.unitIds.join(' ')} ${modLabelByFile.get(file.file) ?? ''} ${syms} ${owned}`.toLowerCase());
+      const owned = mappingByFile.get(file.file)?.ownerships.flatMap(o => o.symbolNames).join(' ') ?? '';
+      fileText.set(file.file, `${file.file} ${file.unitIds.join(' ')} ${modLabelByFile.get(file.file) ?? ''} ${symbolParts.get(file.file)?.join(' ') ?? ''} ${owned}`.toLowerCase());
     }
     return { mappingByFile, unitById, fileText };
   }, [loreModel]);
 
   const loreLook = useMemo<LoreLook>(() => {
     const hasFilter = Boolean(lowered) || activeLoreFilters.size > 0;
-    const isSplit = (mapping: LoreModel['mappings'][number] | undefined) =>
-      Boolean(mapping && (mapping.ownerships.length > 0 || mapping.unitIds.length > 1));
+    const isSplit = (mapping: LoreModel['mappings'][number] | undefined) => Boolean(mapping && (mapping.ownerships.length > 0 || mapping.unitIds.length > 1));
     return {
       selected,
       dimFile: file => {
         if (!hasFilter || !loreSearchIndex) return false;
         const mapping = loreSearchIndex.mappingByFile.get(file.file);
-        if (lowered && !(loreSearchIndex.fileText.get(file.file) ?? '').includes(lowered)) return true;
-        if (activeLoreFilters.has('cycles') && !file.inCycle) return true;
-        if (activeLoreFilters.has('entry') && !file.entryPoint) return true;
-        if (activeLoreFilters.has('unresolved') && !file.unresolved) return true;
-        if (activeLoreFilters.has('splits') && !isSplit(mapping)) return true;
-        if (activeLoreFilters.has('breaks') && !mapping?.brokenSeams) return true;
-        if (activeLoreFilters.has('cross') && !mapping?.crossUnitSeams) return true;
-        return false;
+        return (Boolean(lowered) && !(loreSearchIndex.fileText.get(file.file) ?? '').includes(lowered))
+          || (activeLoreFilters.has('cycles') && !file.inCycle)
+          || (activeLoreFilters.has('entry') && !file.entryPoint)
+          || (activeLoreFilters.has('unresolved') && !file.unresolved)
+          || (activeLoreFilters.has('splits') && !isSplit(mapping))
+          || (activeLoreFilters.has('breaks') && !mapping?.brokenSeams)
+          || (activeLoreFilters.has('cross') && !mapping?.crossUnitSeams);
       },
       dimUnit: unitId => {
         if (!hasFilter || !loreSearchIndex) return false;
         const unit = loreSearchIndex.unitById.get(unitId);
-        if (!unit) return false;
-        if (lowered && !`${unit.id} ${unit.root} ${unit.sources.join(' ')}`.toLowerCase().includes(lowered)) return true;
-        if (activeLoreFilters.has('breaks') && !unit.brokenCount) return true;
-        if (activeLoreFilters.has('cross') && !(unit.crossUnitIn || unit.crossUnitOut)) return true;
-        if (activeLoreFilters.has('splits') && !unit.sources.some(file => isSplit(loreSearchIndex.mappingByFile.get(file)))) return true;
-        return false;
+        return Boolean(unit) && (
+          (Boolean(lowered) && !`${unit!.id} ${unit!.root} ${unit!.sources.join(' ')}`.toLowerCase().includes(lowered))
+          || (activeLoreFilters.has('breaks') && !unit!.brokenCount)
+          || (activeLoreFilters.has('cross') && !(unit!.crossUnitIn || unit!.crossUnitOut))
+          || (activeLoreFilters.has('splits') && !unit!.sources.some(file => isSplit(loreSearchIndex.mappingByFile.get(file))))
+        );
       },
       dimTask: (task, unitId) => {
         if (!hasFilter || !loreSearchIndex) return false;
-        if (lowered && !`${task.id} ${unitId} ${task.paths.join(' ')} ${task.sources.join(' ')}`.toLowerCase().includes(lowered)) return true;
-        if (activeLoreFilters.has('splits') && !task.sources.some(file => isSplit(loreSearchIndex.mappingByFile.get(file)))) return true;
-        if (activeLoreFilters.has('breaks') && !loreSearchIndex.unitById.get(unitId)?.brokenCount) return true;
-        if (activeLoreFilters.has('cross')) {
-          const unit = loreSearchIndex.unitById.get(unitId);
-          if (!unit || !(unit.crossUnitIn || unit.crossUnitOut)) return true;
-        }
-        return false;
+        const unit = loreSearchIndex.unitById.get(unitId);
+        return (Boolean(lowered) && !`${task.id} ${unitId} ${task.paths.join(' ')} ${task.sources.join(' ')}`.toLowerCase().includes(lowered))
+          || (activeLoreFilters.has('splits') && !task.sources.some(file => isSplit(loreSearchIndex.mappingByFile.get(file))))
+          || (activeLoreFilters.has('breaks') && !unit?.brokenCount)
+          || (activeLoreFilters.has('cross') && (!unit || !(unit.crossUnitIn || unit.crossUnitOut)));
       },
       edgeVisible: (kinds, cycle, broken) => {
         if (activeLoreFilters.has('cycles') && !cycle) return false;
-        const wantCall = activeLoreFilters.has('call');
-        const wantType = activeLoreFilters.has('type');
+        const wantCall = activeLoreFilters.has('call'); const wantType = activeLoreFilters.has('type');
         if ((wantCall || wantType) && !kinds.some(k => (wantCall && k === 'call') || (wantType && k === 'type'))) return false;
-        if (activeLoreFilters.has('breaks') && !broken) return false;
-        return true;
+        return !activeLoreFilters.has('breaks') || broken;
       },
-      mappingWireVisible: kind => {
-        if (activeLoreFilters.has('breaks') && kind !== 'seam-break') return false;
-        if (activeLoreFilters.has('splits') && kind !== 'split') return false;
-        return true;
-      },
+      mappingWireVisible: kind => (!activeLoreFilters.has('breaks') || kind === 'seam-break') && (!activeLoreFilters.has('splits') || kind === 'split'),
     };
   }, [selected, lowered, activeLoreFilters, loreSearchIndex]);
 
   const runningNow = run.liveness === 'running';
   const liveStatus = runningNow ? run.live : null;
-  const activeStage = (liveStatus?.phase === 'executing' ? liveStatus.stage : null)
-    ?? run.flow.stages.find(s => s.state === 'running')?.stage ?? null;
+  const activeStage = (liveStatus?.phase === 'executing' ? liveStatus.stage : null) ?? run.flow.stages.find(s => s.state === 'running')?.stage ?? null;
   const activeStageInfo = activeStage !== null ? run.flow.stages.find(s => s.stage === activeStage) ?? null : null;
   const activePhase = liveStatus && liveStatus.phase !== 'executing' ? phaseDisplay[liveStatus.phase] : null;
   const activity = activePhase?.label ?? (activeStageInfo ? `stage ${activeStageInfo.stage} ${activeStageInfo.label}` : null);
-  const livenessLabel = run.liveness === 'running' ? (activity ? `running · ${activity}` : 'running')
+  const livenessLabel = runningNow ? (activity ? `running · ${activity}` : 'running')
     : run.liveness === 'unknown' ? 'liveness unknown' : run.liveness === 'stopped' ? 'stopped' : 'no session';
   const isLiveConnected = live && connection === 'Live';
   const beganGen = run.invalidations.find(i => i.generation === run.generation)?.session;
@@ -470,23 +354,16 @@ export function App({ initialRun, live, initialLore }: AppProps) {
   const workRunning = runningNow || run.flow.nodes.some(n => n.state === 'running');
   const elapsedMs = startAt !== null ? (workRunning ? (isLiveConnected && runningNow ? Math.max(ctx.latest, tickNow) : ctx.now) : ctx.latest) - startAt : null;
   const stepTotals = useMemo(() => summarizeSteps(ctx, run.attempts.map(a => a.id)), [ctx, run.attempts]);
-  const attemptNote = [
-    stepTotals.retries ? plural(stepTotals.retries, 'retry', 'retries') : '',
-    stepTotals.deterministic ? `${stepTotals.deterministic} det.` : '',
-  ].filter(Boolean).join(' · ');
+  const attemptNote = [stepTotals.retries ? plural(stepTotals.retries, 'retry', 'retries') : '', stepTotals.deterministic ? `${stepTotals.deterministic} det.` : ''].filter(Boolean).join(' · ');
   const genNote = run.generation > 1 ? 'all generations' : '';
+  const joinNote = (...parts: string[]) => parts.filter(Boolean).join(' · ');
   const stateCounts = useMemo(() => Map.groupBy(run.flow.nodes, n => n.state), [run.flow.nodes]);
   const retriedCount = useMemo(() => run.flow.nodes.filter(n => n.retries > 0).length, [run.flow.nodes]);
-
   const loreEmptyMessage = !loreModel
-    ? loreStatus === 'error'
-      ? `Could not load lore.db: ${loreError}`
-      : loreStatus === 'loading' ? null : 'No retained lore.db found for this run. It is written when source indexing completes.'
-    : loreMode === 'mapping' && !loreModel.hasPlan
-      ? 'No accepted plan yet. Target-unit mappings appear once stage 1 and stage 2 complete.'
-      : null;
-
+    ? loreStatus === 'error' ? `Could not load lore.db: ${loreError}` : loreStatus === 'loading' ? null : 'No retained lore.db found for this run. It is written when source indexing completes.'
+    : loreMode === 'mapping' && !loreModel.hasPlan ? 'No accepted plan yet. Target-unit mappings appear once stage 1 and stage 2 complete.' : null;
   const clearFocus = useCallback(() => { setFocus({}); }, []);
+  const activeHandle = () => view === 'timeline' ? timelineRef.current : view === 'lore' ? loreRef.current : flowRef.current;
 
   function saveJson() {
     const link = document.createElement('a');
@@ -496,57 +373,10 @@ export function App({ initialRun, live, initialLore }: AppProps) {
     setTimeout(() => { URL.revokeObjectURL(link.href); }, 1000);
   }
 
-  function renderStageButtons() {
-    return run.flow.stages.map(s => {
-      const stageRunning = runningNow && (s.state === 'running' || (activePhase === null && activeStage === s.stage));
-      const displayState: State = stageRunning ? 'running' : s.state;
-      const stageCounts = summarizeSteps(ctx, s.attempts);
-      const parts = [
-        stageRunning ? <span key="run" className="st-run">running</span> : null,
-        stageCounts.attempts ? plural(stageCounts.attempts, 'attempt') : null,
-        stageCounts.deterministic ? `${stageCounts.deterministic} det.` : null,
-        stageCounts.retries ? `↻${stageCounts.retries}` : null,
-        s.usage.cost.total === null ? null : money(s.usage.cost.total),
-      ].filter(part => part !== null);
-      return (
-        <button
-          key={s.stage}
-          className={`stg s-${displayState}${s.target !== null && selected === s.target ? ' sel' : ''}`}
-          aria-current={stageRunning ? 'step' : undefined}
-          title={`${s.label}: ${displayState}`}
-          onClick={() => {
-            if (s.target !== null) select(s.target, true);
-            else {
-              setView('graph');
-              setFocus({ all: true });
-            }
-          }}
-        >
-          <i className={`sd s-${displayState}`} />
-          <span className="sn">{`${s.stage} ${s.label}`}</span>
-          <small>
-            {parts.map((part, i) => (
-              <span key={i}>
-                {i > 0 ? ' · ' : null}
-                {part}
-              </span>
-            ))}
-          </small>
-        </button>
-      );
-    });
-  }
-
   const phaseChip = activePhase ? (
-    <span key="phase" className="stg s-running phase" aria-current="step">
-      <i className="sd s-running" />
-      <span className="sn">{activePhase.label}</span>
-      <small className="st-run">running</small>
-    </span>
+    <span key="phase" className="stg s-running phase" aria-current="step"><i className="sd s-running" /><span className="sn">{activePhase.label}</span><small className="st-run">running</small></span>
   ) : null;
-
   const loreChipList = loreMode === 'index' ? loreIndexFilters : loreMappingFilters;
-  const joinNote = (...parts: string[]) => parts.filter(Boolean).join(' · ');
 
   return (
     <>
@@ -555,93 +385,45 @@ export function App({ initialRun, live, initialLore }: AppProps) {
           <strong>AAMF</strong>
           <div className="ident">
             {`Run ${run.id.slice(0, 8)} · `}
-            {beganGen ? (
-              <button
-                className="link"
-                title="Show the session that started this generation"
-                onClick={() => {
-                  setView('timeline');
-                  select(`session:${beganGen}`, true);
-                }}
-              >
-                {`generation ${run.generation}`}
-              </button>
-            ) : `generation ${run.generation}`}
+            {beganGen ? <button className="link" title="Show the session that started this generation" onClick={() => { setView('timeline'); select(`session:${beganGen}`, true); }}>{`generation ${run.generation}`}</button> : `generation ${run.generation}`}
             {` · revision ${run.revision}`}
           </div>
-          <span className={liveBadgeClass(live, isLiveConnected, run.liveness)}>
-            {live ? `${connection}${connection === 'Live' ? ` · ${livenessLabel}` : ''}` : connection}
-          </span>
+          <span className={liveBadgeClass(live, isLiveConnected, run.liveness)}>{live ? `${connection}${connection === 'Live' ? ` · ${livenessLabel}` : ''}` : connection}</span>
           <span className="grow" />
           {live ? <a className="btn" href="/report.md">Report</a> : null}
           <button className="btn" title="Download this snapshot as JSON" onClick={saveJson}>Save JSON</button>
         </div>
         <div className="totals">
-          <div className="tot">
-            <small>Elapsed</small>
-            <strong>{duration(elapsedMs)}</strong>
-            {genNote ? <small>{genNote}</small> : null}
-          </div>
-          <div className="tot">
-            <small>Cost</small>
-            <strong>{measured(run.usage.cost, money)}</strong>
-            {joinNote(coverage(run.usage.calls, run.usage.cost), genNote) ? <small>{joinNote(coverage(run.usage.calls, run.usage.cost), genNote)}</small> : null}
-          </div>
-          <div className="tot">
-            <small>Tokens in / out</small>
-            <strong>{`${measured(run.usage.input, count)} / ${measured(run.usage.output, count)}`}</strong>
-            {joinNote(coverage(run.usage.calls, run.usage.input, run.usage.output), genNote)
-              ? <small>{joinNote(coverage(run.usage.calls, run.usage.input, run.usage.output), genNote)}</small>
-              : null}
-          </div>
-          <div className="tot">
-            <small>Agent calls</small>
-            <strong>{String(run.usage.calls)}</strong>
-            {genNote ? <small>{genNote}</small> : null}
-          </div>
-          <div className="tot">
-            <small>Attempts</small>
-            <strong>{String(stepTotals.attempts)}</strong>
-            {joinNote(attemptNote, genNote) ? <small>{joinNote(attemptNote, genNote)}</small> : null}
-          </div>
-          <div className="tot">
-            <small>Obligations</small>
-            <strong>{`${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`}</strong>
-            <small>witnessed at head</small>
-          </div>
+          <Total label="Elapsed" value={duration(elapsedMs)} note={genNote || undefined} />
+          <Total label="Cost" value={measured(run.usage.cost, money)} note={joinNote(coverage(run.usage.calls, run.usage.cost), genNote) || undefined} />
+          <Total label="Tokens in / out" value={`${measured(run.usage.input, count)} / ${measured(run.usage.output, count)}`} note={joinNote(coverage(run.usage.calls, run.usage.input, run.usage.output), genNote) || undefined} />
+          <Total label="Agent calls" value={String(run.usage.calls)} note={genNote || undefined} />
+          <Total label="Attempts" value={String(stepTotals.attempts)} note={joinNote(attemptNote, genNote) || undefined} />
+          <Total label="Obligations" value={`${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`} note="witnessed at head" />
         </div>
         <nav className="strip" aria-label="Stages">
           {phaseChip && activePhase?.placement === 'leading' ? phaseChip : null}
-          {renderStageButtons()}
+          {run.flow.stages.map(s => {
+            const stageRunning = runningNow && (s.state === 'running' || (activePhase === null && activeStage === s.stage));
+            const displayState: State = stageRunning ? 'running' : s.state;
+            const sc = summarizeSteps(ctx, s.attempts);
+            const parts = [stageRunning ? <span key="run" className="st-run">running</span> : null, sc.attempts ? plural(sc.attempts, 'attempt') : null, sc.deterministic ? `${sc.deterministic} det.` : null, sc.retries ? `↻${sc.retries}` : null, s.usage.cost.total === null ? null : money(s.usage.cost.total)].filter(p => p !== null);
+            return (
+              <button key={s.stage} className={`stg s-${displayState}${s.target !== null && selected === s.target ? ' sel' : ''}`} aria-current={stageRunning ? 'step' : undefined} title={`${s.label}: ${displayState}`}
+                onClick={() => { if (s.target !== null) select(s.target, true); else { setView('graph'); setFocus({ all: true }); } }}>
+                <i className={`sd s-${displayState}`} /><span className="sn">{`${s.stage} ${s.label}`}</span>
+                <small>{parts.map((part, i) => <span key={i}>{i > 0 ? ' · ' : null}{part}</span>)}</small>
+              </button>
+            );
+          })}
           {phaseChip && activePhase?.placement === 'trailing' ? phaseChip : null}
         </nav>
       </header>
-
       <div className="toolbar">
-        <Segmented
-          items={views}
-          title="View"
-          value={view}
-          onChange={next => {
-            setView(next);
-            if (next === 'lore' && (loreStatus === 'empty' || loreStatus === 'error')) setLoreStatus('idle');
-            setFocus({ all: true });
-          }}
-        />
+        <Segmented items={views} title="View" value={view} onChange={next => { setView(next); if (next === 'lore' && (loreStatus === 'empty' || loreStatus === 'error')) setLoreStatus('idle'); setFocus({ all: true }); }} />
         {view === 'graph' && (
           <div className="tools graph-only">
-            <Segmented
-              items={modes}
-              title="Graph level"
-              value={mode}
-              onChange={next => {
-                setMode(next);
-                setBulk('auto');
-                setOverrides(new Map());
-                flowRef.current?.reset();
-                setFocus({ all: true });
-              }}
-            />
+            <Segmented items={modes} title="Graph level" value={mode} onChange={next => { setMode(next); setBulk('auto'); setOverrides(new Map()); flowRef.current?.reset(); setFocus({ all: true }); }} />
             {mode === 'task' && (
               <>
                 <button className="btn" title="Open every unit" onClick={() => { setBulk('all'); setOverrides(new Map()); setFocus({ all: true }); }}>Expand all</button>
@@ -652,195 +434,54 @@ export function App({ initialRun, live, initialLore }: AppProps) {
         )}
         {view === 'lore' && (
           <div className="tools lore-only">
-            <Segmented
-              items={loreModes}
-              title="Lore view"
-              value={loreMode}
-              onChange={next => {
-                setLoreMode(next);
-                setActiveLoreFilters(new Set());
-                loreRef.current?.reset();
-                setFocus({ all: true });
-              }}
-            />
-            {loreMode === 'mapping' && (
-              <button
-                className={`btn${loreTasks ? ' on' : ''}`}
-                title="Toggle task breakdown in Mapping view"
-                onClick={() => {
-                  setLoreTasks(prev => !prev);
-                  loreRef.current?.reset();
-                  setFocus({ all: true });
-                }}
-              >
-                {loreTasks ? 'Hide tasks' : 'Show tasks'}
-              </button>
-            )}
+            <Segmented items={loreModes} title="Lore view" value={loreMode} onChange={next => { setLoreMode(next); setActiveLoreFilters(new Set()); loreRef.current?.reset(); setFocus({ all: true }); }} />
+            {loreMode === 'mapping' && <button className={`btn${loreTasks ? ' on' : ''}`} title="Toggle task breakdown in Mapping view" onClick={() => { setLoreTasks(prev => !prev); loreRef.current?.reset(); setFocus({ all: true }); }}>{loreTasks ? 'Hide tasks' : 'Show tasks'}</button>}
           </div>
         )}
         {view !== 'ledger' && (
-          <div className="tools filter-bar">
-            <input
-              ref={searchRef}
-              type="search"
-              className="search"
-              placeholder={view === 'lore' ? 'Search files, modules, units  ( / )' : 'Search steps  ( / )'}
-              aria-label="Search steps"
-              value={query}
-              onChange={event => { setQuery(event.target.value); }}
-            />
-            <div className="filters" role="group" aria-label="Filter by state">
-              {view === 'lore'
-                ? loreChipList.map(([id, label]) => (
-                  <button
-                    key={id}
-                    className={`chip fl${id === 'cycles' || id === 'splits' ? ' s-interrupted' : id === 'breaks' ? ' s-failed' : id === 'entry' ? ' s-running' : ''}${activeLoreFilters.has(id) ? ' on' : ''}`}
-                    aria-pressed={activeLoreFilters.has(id)}
-                    onClick={() => {
-                      setActiveLoreFilters(prev => {
-                        const next = new Set(prev);
-                        if (next.has(id)) next.delete(id);
-                        else next.add(id);
-                        return next;
-                      });
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))
-                : filters.filter(f => f === 'retried' ? retriedCount > 0 : (stateCounts.get(f)?.length ?? 0) > 0 || activeFilters.has(f)).map(f => (
-                  <button
-                    key={f}
-                    className={`chip fl s-${f}${activeFilters.has(f) ? ' on' : ''}`}
-                    aria-pressed={activeFilters.has(f)}
-                    onClick={() => {
-                      setActiveFilters(prev => {
-                        const next = new Set(prev);
-                        if (next.has(f)) next.delete(f);
-                        else next.add(f);
-                        return next;
-                      });
-                    }}
-                  >
-                    {f === 'retried' ? `↻ retried ${retriedCount}` : `${f} ${stateCounts.get(f)?.length ?? 0}`}
-                  </button>
-                ))}
+          <>
+            <div className="tools filter-bar">
+              <input ref={searchRef} type="search" className="search" placeholder={view === 'lore' ? 'Search files, modules, units  ( / )' : 'Search steps  ( / )'} aria-label="Search steps" value={query} onChange={event => { setQuery(event.target.value); }} />
+              <div className="filters" role="group" aria-label="Filter by state">
+                {view === 'lore'
+                  ? loreChipList.map(([id, label]) => (
+                    <button key={id} className={`chip fl${id === 'cycles' || id === 'splits' ? ' s-interrupted' : id === 'breaks' ? ' s-failed' : id === 'entry' ? ' s-running' : ''}${activeLoreFilters.has(id) ? ' on' : ''}`} aria-pressed={activeLoreFilters.has(id)} onClick={() => { setActiveLoreFilters(prev => toggleSet(prev, id)); }}>{label}</button>
+                  ))
+                  : filters.filter(f => f === 'retried' ? retriedCount > 0 : (stateCounts.get(f)?.length ?? 0) > 0 || activeFilters.has(f)).map(f => (
+                    <button key={f} className={`chip fl s-${f}${activeFilters.has(f) ? ' on' : ''}`} aria-pressed={activeFilters.has(f)} onClick={() => { setActiveFilters(prev => toggleSet(prev, f)); }}>{f === 'retried' ? `↻ retried ${retriedCount}` : `${f} ${stateCounts.get(f)?.length ?? 0}`}</button>
+                  ))}
+              </div>
+              <span className="muted matches">{view === 'lore' ? '' : matcher.on ? plural(matcher.nodes, 'match', 'matches') : ''}</span>
             </div>
-            <span className="muted matches">{view === 'lore' ? '' : matcher.on ? plural(matcher.nodes, 'match', 'matches') : ''}</span>
-          </div>
-        )}
-        {view !== 'ledger' && (
-          <div className="tools nav-only">
-            <button
-              className="btn"
-              title="Fit everything (0)"
-              onClick={() => {
-                if (view === 'timeline') timelineRef.current?.fit();
-                else if (view === 'lore') loreRef.current?.fit();
-                else flowRef.current?.fit();
-              }}
-            >
-              Fit
-            </button>
-            <button
-              className="btn icon"
-              title="Zoom out (−)"
-              aria-label="Zoom out"
-              onClick={() => {
-                if (view === 'timeline') timelineRef.current?.zoom(1 / 1.5);
-                else if (view === 'lore') loreRef.current?.zoom(0.8);
-                else flowRef.current?.zoom(0.8);
-              }}
-            >
-              −
-            </button>
-            <button
-              className="btn icon"
-              title="Zoom in (+)"
-              aria-label="Zoom in"
-              onClick={() => {
-                if (view === 'timeline') timelineRef.current?.zoom(1.5);
-                else if (view === 'lore') loreRef.current?.zoom(1.25);
-                else flowRef.current?.zoom(1.25);
-              }}
-            >
-              +
-            </button>
-          </div>
+            <div className="tools nav-only">
+              <button className="btn" title="Fit everything (0)" onClick={() => { activeHandle()?.fit(); }}>Fit</button>
+              <button className="btn icon" title="Zoom out (−)" aria-label="Zoom out" onClick={() => { activeHandle()?.zoom(view === 'timeline' ? 1 / 1.5 : 0.8); }}>−</button>
+              <button className="btn icon" title="Zoom in (+)" aria-label="Zoom in" onClick={() => { activeHandle()?.zoom(view === 'timeline' ? 1.5 : 1.25); }}>+</button>
+            </div>
+          </>
         )}
       </div>
-
       <div className="main">
         <div className="area" data-view={view}>
-          <FlowGraph
-            ref={flowRef}
-            ctx={ctx}
-            open={openSet}
-            look={flowLook}
-            hidden={view !== 'graph'}
-            onPick={id => { select(id); }}
-            onClear={() => { select(null); }}
-            onToggle={handleToggle}
-            focus={view === 'graph' ? focus : {}}
-            onFocusHandled={clearFocus}
-          />
-          <LoreGraph
-            ref={loreRef}
-            model={loreModel}
-            mode={loreMode}
-            showTasks={loreTasks}
-            look={loreLook}
-            emptyMessage={loreEmptyMessage}
-            loading={loreStatus === 'loading'}
-            hidden={view !== 'lore'}
-            onPick={id => { select(id); }}
-            onClear={() => { select(null); }}
-            focus={view === 'lore' ? focus : {}}
-            onFocusHandled={clearFocus}
-          />
-          <TimelineView
-            ref={timelineRef}
-            ctx={ctx}
-            look={flowLook}
-            hidden={view !== 'timeline'}
-            onPick={id => { select(id); }}
-          />
+          <FlowGraph ref={flowRef} ctx={ctx} open={openSet} look={flowLook} hidden={view !== 'graph'} onPick={id => { select(id); }} onClear={() => { select(null); }} onToggle={handleToggle} focus={view === 'graph' ? focus : {}} onFocusHandled={clearFocus} />
+          <LoreGraph ref={loreRef} model={loreModel} mode={loreMode} showTasks={loreTasks} look={loreLook} emptyMessage={loreEmptyMessage} loading={loreStatus === 'loading'} hidden={view !== 'lore'} onPick={id => { select(id); }} onClear={() => { select(null); }} focus={view === 'lore' ? focus : {}} onFocusHandled={clearFocus} />
+          <TimelineView ref={timelineRef} ctx={ctx} look={flowLook} hidden={view !== 'timeline'} onPick={id => { select(id); }} />
           <Ledger run={run} hidden={view !== 'ledger'} />
           {view === 'graph' && (
             <div className="legend" aria-hidden="true">
-              {(['done', 'running', 'failed', 'interrupted', 'ready', 'waiting'] as State[]).map(s => (
-                <span key={s}>
-                  <i className={`sd s-${s}`} />
-                  {s === 'running' ? 'work running' : s}
-                </span>
-              ))}
-              <span><i className="sd det" />deterministic step</span>
-              <span><b className="b-retry">↻</b>retries</span>
-              <span><b className="b-fan">⑂</b>repair fan-out</span>
+              {(['done', 'running', 'failed', 'interrupted', 'ready', 'waiting'] as State[]).map(s => <span key={s}><i className={`sd s-${s}`} />{s === 'running' ? 'work running' : s}</span>)}
+              <span><i className="sd det" />deterministic step</span><span><b className="b-retry">↻</b>retries</span><span><b className="b-fan">⑂</b>repair fan-out</span>
               <span className="hint">running is work state · process liveness is shown above · drag to pan · scroll or pinch to zoom · double-click a unit to open it</span>
             </div>
           )}
           {view === 'lore' && (
             <div className="legend" aria-hidden="true">
-              <span><i className="sd s-interrupted" />cycle / split</span>
-              <span><i className="sd s-failed" />seam break</span>
-              <span><i className="sd s-running" />entry point</span>
-              <span className="hint">
-                {loreMode === 'mapping'
-                  ? 'drag to pan · scroll or pinch to zoom · dashed amber = split · dashed red = seam break'
-                  : 'drag to pan · scroll or pinch to zoom · solid = call · dashed = type'}
-              </span>
+              <span><i className="sd s-interrupted" />cycle / split</span><span><i className="sd s-failed" />seam break</span><span><i className="sd s-running" />entry point</span>
+              <span className="hint">{loreMode === 'mapping' ? 'drag to pan · scroll or pinch to zoom · dashed amber = split · dashed red = seam break' : 'drag to pan · scroll or pinch to zoom · solid = call · dashed = type'}</span>
             </div>
           )}
         </div>
-        <Inspector
-          ctx={ctx}
-          subject={subject}
-          loreModel={loreModel}
-          details={details}
-          onPick={(id: string, _kind: PickKind) => { select(id, true); }}
-          onClose={() => { select(null); }}
-        />
+        <Inspector ctx={ctx} subject={subject} loreModel={loreModel} details={details} onPick={(id: string, _kind: PickKind) => { select(id, true); }} onClose={() => { select(null); }} />
       </div>
     </>
   );

@@ -18,10 +18,7 @@ function formatValue(value: unknown): string {
 
 const cellText = (key: string, value: unknown) => flags.has(key) ? (value ? 'yes' : 'no') : formatValue(value);
 const isBad = (key: string, value: unknown) => (key === 'passed' && !value) || (key === 'hasError' && Boolean(value)) || value === 'failed';
-
-function asRows(rows: readonly object[]): Rows {
-  return rows.map(row => ({ ...row }));
-}
+const asRows = (rows: readonly object[]): Rows => rows.map(row => ({ ...row }));
 
 function buildTables(run: Snapshot): Record<string, TableDef[]> {
   return {
@@ -102,31 +99,12 @@ export function Ledger({ run, hidden }: { run: Snapshot; hidden: boolean }) {
       <div className="ledger-bar">
         <nav className="ledger-tabs">
           {Object.keys(sets).map(key => (
-            <button
-              key={key}
-              className={key === tab ? 'on' : undefined}
-              aria-pressed={key === tab}
-              onClick={() => {
-                setTab(key);
-                setQuery('');
-                setShown(new Map());
-              }}
-            >
-              {key}
-            </button>
+            <button key={key} className={key === tab ? 'on' : undefined} aria-pressed={key === tab}
+              onClick={() => { setTab(key); setQuery(''); setShown(new Map()); }}>{key}</button>
           ))}
         </nav>
-        <input
-          type="search"
-          className="ledger-search"
-          placeholder="Filter tables in this tab"
-          aria-label="Filter tables"
-          value={query}
-          onChange={event => {
-            setQuery(event.target.value);
-            setShown(new Map());
-          }}
-        />
+        <input type="search" className="ledger-search" placeholder="Filter tables in this tab" aria-label="Filter tables"
+          value={query} onChange={event => { setQuery(event.target.value); setShown(new Map()); }} />
       </div>
       <p className="muted ledger-note">
         Times in Unix milliseconds · — not recorded · View opens the complete record at this revision. Free-form text is not part of this snapshot.
@@ -136,27 +114,17 @@ export function Ledger({ run, hidden }: { run: Snapshot; hidden: boolean }) {
           const filtered = lowered ? table.rows.filter(row => JSON.stringify(row).toLowerCase().includes(lowered)) : table.rows;
           const limit = shown.get(table.title) ?? pageSize;
           const columns = filtered.length ? Object.keys(filtered[0]) : [];
-          const heading = `${table.title} · ${filtered.length}${filtered.length === table.rows.length ? '' : ` of ${table.rows.length}`}`;
           return (
             <section key={table.title} className="lt">
-              <h3>{heading}</h3>
+              <h3>{`${table.title} · ${filtered.length}${filtered.length === table.rows.length ? '' : ` of ${table.rows.length}`}`}</h3>
               {filtered.length > 0 && (
                 <div className="scroll">
                   <table>
-                    <thead>
-                      <tr>
-                        <th />
-                        {columns.map(col => <th key={col}>{col}</th>)}
-                      </tr>
-                    </thead>
+                    <thead><tr><th />{columns.map(col => <th key={col}>{col}</th>)}</tr></thead>
                     <tbody>
-                      {filtered.slice(0, limit).map((record, rowIndex) => (
-                        <tr key={rowIndex}>
-                          <td>
-                            <button className="view" onClick={() => { openRecord(table.title, table.details ? table.details(record) : record); }}>
-                              View
-                            </button>
-                          </td>
+                      {filtered.slice(0, limit).map((record, i) => (
+                        <tr key={i}>
+                          <td><button className="view" onClick={() => { openRecord(table.title, table.details ? table.details(record) : record); }}>View</button></td>
                           {columns.map(key => {
                             const text = cellText(key, record[key]);
                             return <td key={key} className={isBad(key, record[key]) ? 'bad' : undefined} title={text}>{text}</td>;
@@ -168,16 +136,7 @@ export function Ledger({ run, hidden }: { run: Snapshot; hidden: boolean }) {
                 </div>
               )}
               {filtered.length > limit && (
-                <button
-                  className="btn more"
-                  onClick={() => {
-                    setShown(prev => {
-                      const next = new Map(prev);
-                      next.set(table.title, limit + pageSize);
-                      return next;
-                    });
-                  }}
-                >
+                <button className="btn more" onClick={() => { setShown(prev => new Map(prev).set(table.title, limit + pageSize)); }}>
                   {`Show ${Math.min(pageSize, filtered.length - limit)} more of ${filtered.length - limit}`}
                 </button>
               )}
@@ -186,9 +145,7 @@ export function Ledger({ run, hidden }: { run: Snapshot; hidden: boolean }) {
         })}
       </div>
       <dialog ref={dialogRef} className="record">
-        <form method="dialog">
-          <button className="btn">Close</button>
-        </form>
+        <form method="dialog"><button className="btn">Close</button></form>
         <h2>{modal?.title ?? ''}</h2>
         <pre>{modal?.content ?? ''}</pre>
       </dialog>
