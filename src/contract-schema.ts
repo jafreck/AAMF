@@ -74,8 +74,6 @@ export type SymbolOwnershipEntry = z.infer<typeof symbolOwnershipEntry>;
 export const unit = z.strictObject({
   id, root: scope, contract: z.string().min(1), dependsOn: z.array(id).default([]),
   tasks: z.array(task).min(1),
-  wiring: z.record(path, z.string()).default({}),
-  evolves: z.array(id).optional(),
   symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),
   packageName: z.string().min(1).optional(),
   publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
@@ -100,7 +98,14 @@ export type Plan = z.infer<typeof proposal>;
 export type Unit = z.infer<typeof unit>;
 export type Task = z.infer<typeof task>;
 export const citation = z.strictObject({ id, path, line: line.optional(), reason: z.string().trim().min(1) });
-export const apiChangeRequest = z.strictObject({ unit: id, reason: z.string().trim().min(1) });
+export const outOfScopeEdit = z.strictObject({ path, reason: z.string().trim().min(1) });
+export type OutOfScopeEdit = z.infer<typeof outOfScopeEdit>;
+export const spilloverReview = z.strictObject({
+  path,
+  approved: z.boolean(),
+  note: z.string().trim().min(1).optional(),
+});
+export type SpilloverReview = z.infer<typeof spilloverReview>;
 export const replanRequest = z.strictObject({ reason: z.string().trim().min(1) });
 export const planPatch = z.strictObject({
   units: z.array(unit).min(1),
@@ -117,16 +122,15 @@ export const planPatch = z.strictObject({
   })).optional(),
 });
 export type PlanPatch = z.infer<typeof planPatch>;
-export const scopeRequest = z.strictObject({ id, paths: z.array(scope).min(1), reason: z.string().trim().min(1) });
 export const result = z.strictObject({
   status: z.enum(['pass', 'failed']), summary: z.string(),
   findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]),
   plan: proposal.optional(), planPatch: planPatch.optional(),
-  confirmed: z.array(id).optional(),
-  citations: z.array(citation).optional(), checkedFiles: z.array(path).optional(),
-  apiChangeRequest: apiChangeRequest.optional(), replanRequest: replanRequest.optional(),
-  scopeRequests: z.array(scopeRequest).optional(),
+  citations: z.array(citation).optional(),
+  replanRequest: replanRequest.optional(),
   outputFiles: z.array(path).optional(),
+  outOfScopeEdits: z.array(outOfScopeEdit).optional(),
+  spilloverReview: z.array(spilloverReview).optional(),
 });
 export type Result = z.infer<typeof result>;
 

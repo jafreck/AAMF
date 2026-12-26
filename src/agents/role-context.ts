@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { citation, id, path, planPatch, proposal, reportedIssue, result, testIdentity, type AgentAssignment, type AgentCapability,
+import { citation, id, path, planPatch, proposal, reportedIssue, result, spilloverReview, testIdentity, type AgentAssignment, type AgentCapability,
   type AssignmentFields, type ContextScope, type Role, type RoleInputs, type WorkspacePermission } from '../contract-schema.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
@@ -42,6 +42,7 @@ export interface JobDefinition<R extends Role, J extends string, O extends z.Zod
   output: O;
   workspace: W;
   allowWorkspaceRoot?: boolean;
+  allowSpillover?: boolean;
   capabilities: readonly AgentCapability[];
   tools: T;
   stages: readonly number[];
@@ -60,21 +61,31 @@ const replan = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('pass'), planPatch }),
   base.extend({ status: z.literal('failed') }),
 ]);
-const audit = result.omit({ plan: true, planPatch: true, outputFiles: true, scopeRequests: true, apiChangeRequest: true, replanRequest: true })
-  .extend({ findings: z.array(reportedIssue.omit({ test: true })).default([]), checkedFiles: z.array(path), citations: z.array(citation) });
-const review = audit.extend({ confirmed: z.array(z.never()).optional() });
-const confirmation = audit.extend({ confirmed: z.array(id) });
+const audit = result.omit({ plan: true, planPatch: true, outputFiles: true, replanRequest: true, outOfScopeEdits: true }).extend({
+  findings: z.array(reportedIssue.omit({ test: true })).default([]),
+  citations: z.array(citation).optional(),
+  spilloverReview: z.array(spilloverReview).optional(),
+});
 const pass = base.extend({ status: z.literal('pass'), outputFiles: z.array(path).optional() });
 const failed = base.extend({ status: z.literal('failed'), outputFiles: z.array(path).optional() });
 const edit = z.discriminatedUnion('status', [pass, failed.extend({ replanRequest: result.shape.replanRequest })]);
 const e2e = z.discriminatedUnion('status', [pass, failed.extend({
   findings: z.array(reportedIssue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
 })]);
-const implement = z.discriminatedUnion('status', [pass, failed.extend({
-  apiChangeRequest: result.shape.apiChangeRequest,
-  replanRequest: result.shape.replanRequest,
-})]);
-const repair = z.discriminatedUnion('status', [pass, failed.extend({ scopeRequests: result.shape.scopeRequests })]);
+const implement = z.discriminatedUnion('status', [
+  pass.extend({ outOfScopeEdits: result.shape.outOfScopeEdits }),
+  failed.extend({
+    outOfScopeEdits: result.shape.outOfScopeEdits,
+    replanRequest: result.shape.replanRequest,
+  }),
+]);
+const repair = z.discriminatedUnion('status', [
+  pass.extend({ outOfScopeEdits: result.shape.outOfScopeEdits }),
+  failed.extend({
+    outOfScopeEdits: result.shape.outOfScopeEdits,
+    replanRequest: result.shape.replanRequest,
+  }),
+]);
 
 const read = ['read'] as const satisfies readonly AgentCapability[];
 const write = ['read', 'write'] as const satisfies readonly AgentCapability[];
@@ -88,14 +99,23 @@ function contextFor(role: Role, tools: Tools, context: JobContext = {}): RoleCon
   return { ...ROLE_REGISTRY[role].context, tools, ...context };
 }
 
+interface DefineJobOptions<P extends ProfileId | undefined> {
+  profile?: P;
+  allowWorkspaceRoot?: boolean;
+  allowSpillover?: boolean;
+  tier?: Tier;
+}
+
 function defineJob<R extends Role, J extends string, O extends z.ZodType, W extends WorkspaceFor<R>,
   T extends ToolsFor<R>, P extends ProfileId | undefined = undefined>(
   role: R, id: J, tools: T, stages: readonly number[], workspace: W, output: O,
-  context: JobContext = {}, profile?: P, allowWorkspaceRoot?: boolean, tier?: Tier,
+  context: JobContext = {}, options: DefineJobOptions<P> = {},
 ): JobDefinition<R, J, O, W, T, P> {
+  const { profile, allowWorkspaceRoot, allowSpillover, tier } = options;
   return {
     role, id, qualifiedId: `${role}.${id}`, tools, stages, workspace, output, context, profile, capabilities: capabilitiesFor(tools),
     ...(allowWorkspaceRoot === undefined ? {} : { allowWorkspaceRoot }),
+    ...(allowSpillover === undefined ? {} : { allowSpillover }),
     ...(tier === undefined ? {} : { tier }),
     input(facts) {
       if (facts.role !== role || facts.job !== id) throw new Error(`Agent job ${id} belongs to ${role}, not ${facts.role}`);
@@ -129,16 +149,13 @@ that exceeds maxLinesPerTask. Use unique IDs (unit and task IDs share one global
 (do not create a "."-rooted unit alongside subdirectory units), acyclic unit dependencies and intra-unit task
 dependencies. Keep every task path inside its unit root; every task must map at least one source file. Root
 workspace-level manifests and configs are handled by Stage 2 scaffolding, not by a separate source-less root unit.
-Each unit's evolves may name only direct dependencies, and across the plan
-each dependency may be evolved by at most maxApiEvolutionsPerUnit units. Specify seamBreaks with obligations and
-explicit source seam ids for seams replaced by the target architecture; unbroken seams derive unit dependencies.
-Choose unit boundaries around the target architecture, not source structure.
-Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
-Order overlapping tasks by dependency. Include temporary verification
-wiring under .aamf-wiring/ scratch paths when needed. Reserve disjoint finalization test and documentation paths. Define observable obligations
-and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured requirement obligations are runtime-managed (unit-scoped requirements are added to every unit;
-workspace-scoped requirements are audited at parity); do not declare or paraphrase them. Address every
-configured requirement in the design.`, {
+Specify seamBreaks with obligations and explicit source seam ids for seams replaced by the target architecture;
+unbroken seams derive unit dependencies. Choose unit boundaries around the target architecture, not source structure.
+Describe public boundaries and external contracts. Order overlapping tasks by dependency. Reserve disjoint finalization
+test and documentation paths. Define observable obligations and assign them to tasks for policy, compatibility and
+build profiles beyond the runtime-managed ones. Configured requirement obligations are runtime-managed (unit-scoped
+requirements are added to every unit; workspace-scoped requirements are audited at parity); do not declare or paraphrase
+them. Address every configured requirement in the design.`, {
     source: 'overview', tools: 'read',
     criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
   }, source, design, {
@@ -150,72 +167,56 @@ configured requirement in the design.`, {
     }),
   }),
   implementer: defineRole('implementer', `Port the assigned source behavior and tests into the specified paths, including failures and edge cases.
-Honor the unit contract. Never change unrelated APIs or weaken verification. If a permitted upstream API change
-is essential, stop without edits and return failed with apiChangeRequest identifying the unit and reason. If the
-unit plan itself needs splitting, new dependencies, or restructuring, stop without edits and return failed with
-replanRequest explaining the reason.`, {
-    source: 'assigned', tools: 'shell',
+Honor the unit contract. Never weaken verification. Prefer editing assigned paths; if an edit outside assigned paths
+is genuinely needed (such as registering a module export, updating a shared type, or adding a dependency), make the
+edit directly and document each extra file in outOfScopeEdits with path and reason. If the unit plan itself needs
+splitting, new dependencies, or restructuring, return failed with replanRequest explaining the reason.`, {
+    source: 'assigned', tools: 'edit',
     criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements.',
   }, owned, implement, {
-    task: defineJob('implementer', 'task', 'edit', [3], owned, implement, {
-      criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements inside ownedPaths; do not run builds, lints, tests, or scratch harnesses.',
-      instruction: 'Preserve already accepted predecessor work and leave unowned shared manifests, lockfiles and entry files for integration. Verification is deferred to unit integration.',
-    }),
     scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
       criteria: 'Create or synchronize workspace manifests, lockfiles (when scaffold.lockfiles is nonempty), and minimal compiling unit roots matching the plan, instructions, policy, and target commands. On scaffold.mode "initial" when scaffold.workspaceDependencies is true, declare (and lock when scaffold.lockfiles is nonempty) the external dependencies required by the plan using the latest compatible versions that satisfy configured requirements, policy, and local cache constraints (verification runs offline). On scaffold.mode "replan", keep existing locked dependency versions for scaffold.preservedUnits and only add or remove entries required for scaffold.addedUnits and scaffold.removedUnits. Run the configured build command via shell before returning pass (and commands.lint when present); if required build commands cannot run or required dependencies cannot be resolved or verified offline, return failed with the blocker.',
       instruction: 'Create or update the target project skeleton and workspace manifests for every planned unit root without modifying completed units or deliverable assets. When scaffold.workspaceDependencies is true: for scaffold.mode "initial", declare shared/workspace and unit external dependencies named by the architecture and unit contracts respecting policy.prohibitedDependencies, policy.allowedDependencies, policy.allowExternalDependencies, and configured requirements (never fetch uncached packages when scaffold.offlineVerify is true); for scaffold.mode "replan", preserve locked dependency versions for preserved units. Confirm the scaffold with the configured build command (and commands.lint when present) rather than static inspection.',
-    }, undefined, true),
-    integrate: defineJob('implementer', 'integrate', 'edit', [3], owned, edit, {
-      criteria: 'Preserve task behavior, pass unit checks and never deliver temporary verification wiring.',
-      instruction: 'Compose completed unit work, register completed modules and public exports in ownedPaths entry files, and apply authorized API updates without overwriting independent changes.',
-    }, undefined, true),
+    }, { allowWorkspaceRoot: true }),
+    task: defineJob('implementer', 'task', 'edit', [3], owned, implement, {
+      criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements; do not run builds, lints, tests, or scratch harnesses. Document any justified edits outside ownedPaths in outOfScopeEdits.',
+      instruction: 'Preserve already committed predecessor work. Verification is run deterministically after unit tasks complete.',
+    }, { allowSpillover: true }),
   }),
-  resolver: defineRole('resolver', `Repair assigned findings at their cause. Add regression coverage where appropriate.
-If a repair needs a path outside the grant, stop without edits and return failed with scopeRequests naming the
-finding id, exact proposed paths and reason. Do not infer write authority from diagnostic text.`, {
+  resolver: defineRole('resolver', `Repair assigned findings at their root cause. Add regression coverage where appropriate.
+Prefer editing assigned paths; if a repair genuinely requires touching an additional file outside assigned paths,
+make the edit directly and document each extra file in outOfScopeEdits with path and reason.`, {
     source: 'repair', tools: 'shell',
-    criteria: `Make a causal edit for every finding. Preserve protected tests. Diagnostics and patches grant no writes.
-Use id for responses; rawId and sourceRef identify the original report. A log identifies shared verification output in the ledger, not a file in the checkout.
-Recheck the reported gate against the mapped unit. An empty patch means no scoped delta; a missing patch means no baseline was available.`,
+    criteria: `Resolve every assigned finding at its cause. Preserve protected tests.
+Use id for responses; rawId and sourceRef identify the original report. A log identifies shared verification output in the ledger, not a file in the checkout.`,
   }, workspace, repair, {
-    workspace: defineJob('resolver', 'workspace', 'shell', [4], workspace, repair, {
-      evidence: 'workspace', instruction: 'Remove the workspace failure without new regressions; rechecks include cold verification.',
-    }, 'wave', undefined, 'balanced'),
-    repair: defineJob('resolver', 'repair', 'shell', [3, 4, 5], owned, repair, {
-      evidence: 'repair', instruction: 'Use gate or shard observations. Pass independent gates and causal patch confirmation.',
-    }, 'scoped', true, 'frontier'),
+    verify: defineJob('resolver', 'verify', 'shell', [3, 4, 5], workspace, repair, {
+      evidence: 'repair',
+      instruction: 'Fix the reported build, lint, test, boundary, or oracle failures and verify with the relevant target commands before returning pass. Document any edits outside assigned scope in outOfScopeEdits.',
+    }, { profile: 'wave', allowWorkspaceRoot: true, allowSpillover: true, tier: 'balanced' }),
+    parity: defineJob('resolver', 'parity', 'edit', [3, 5], owned, repair, {
+      evidence: 'repair',
+      criteria: 'Fix every assigned semantic parity finding in the cohesive repair group without running builds, lints, or tests. Document any justified edits outside assigned scope in outOfScopeEdits.',
+      instruction: 'Apply cohesive semantic parity fixes across the assigned findings; deterministic build, lint, and test verification runs once after merging all parity repair branches.',
+    }, { profile: 'scoped', allowWorkspaceRoot: true, allowSpillover: true, tier: 'frontier' }),
   }),
   auditor: defineRole('auditor', `Independently inspect source, target, contract, policy and obligations. Do not rely on writer claims.
-Return checkedFiles listing every assigned target file actually inspected, including new files and deletions.
-For each directly verified obligation put its exact id in witnessed. Independently recheck each supplied finding
-against the original failure and list its exact id in confirmed only if resolved. Provide citations for every
-witnessed and confirmed id: checked target path, relevant line if present, and a concrete reason explaining
-the evidence. Confirmations must cite the causal change. Report actionable gaps as findings with unique ids,
-severity, category, affected paths and obligation ids. Missing evidence is failed, not a waiver.
-Failed never certifies anything. Report every actionable defect at the current stage (including real minor source-parity
-defects) without deferredToStage so it is repaired. Optionally set repairGroup (short id) on non-deferred findings to group
-cohesive fixes into one repair package without splitting tightly coupled work or creating oversized batches. Set
-deferredToStage (4 or 5) only on minor/info findings that genuinely cannot be satisfied until workspace integration (4) or
-full-workspace parity (5), such as end-to-end benchmarks or workspace-wide unused dependencies before all crates are wired;
-deferred findings are recorded in the audit result and re-evaluated during later stages (Stage 5 parity scans the full
-workspace).`, {
+Focus on semantic correctness: logic parity, edge cases, error handling, invariants, data types, omissions, and stubs.
+Report actionable gaps as findings with unique ids, severity, category, affected paths and obligation ids.
+Optionally set repairGroup (short id) on non-deferred findings to group tightly coupled fixes into one cohesive repair batch.
+Set deferredToStage (4 or 5) only on minor/info findings that genuinely cannot be satisfied until workspace integration (4)
+or full-workspace parity (5). When out-of-scope spillover edits are present, review each path in spilloverReview with
+approved and an optional note; if a spillover edit is harmful or breaks a contract, emit a finding to revert or fix it.
+List directly verified obligation ids in witnessed and include citations where helpful.`, {
     source: 'assigned', tools: 'read',
-    criteria: `checkedFiles must equal scope, including additions, manifests and deletions even if absent from a patch.
-Cite existing one-based lines or inclusive ranges only.`,
-  }, target, review, {
-    audit: defineJob('auditor', 'audit', 'read', [3, 4, 5], target, review, {
-      evidence: 'gates',
-      instruction: 'Pass only with all obligations witnessed and no non-deferred findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically against contract, policy and obligations.',
+    criteria: 'Judge semantic parity independently from source and target code. Cite existing one-based lines when providing citations.',
+  }, target, audit, {
+    task: defineJob('auditor', 'task', 'read', [3], target, audit, {
+      instruction: 'Audit the task diff and target files semantically against the mapped source slice, unit contract, task obligations, and any out-of-scope edits. Focus on behavioral parity rather than compiler diagnostics that unit verification will catch.',
     }),
-    confirmation: defineJob('auditor', 'confirmation', 'read', [3, 4, 5], target, confirmation, {
-      evidence: 'causal', instruction: `Pass only with all obligations witnessed and no new non-deferred findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically.
-Confirm each assigned finding by exact id and cite at least one of that finding's exact paths.`,
-    }),
-    discovery: defineJob('auditor', 'discovery', 'read', [5], target, review, {
-      evidence: 'parity', instruction: 'Discover shard-wide gaps including omissions, stubs and dependency seams; cite exact parity paths for proven obligations.',
-    }),
-    verdict: defineJob('auditor', 'verdict', 'read', [5], target, review, {
-      evidence: 'parity', instruction: 'Review all assigned files and witness every assigned obligation for certification, citing exact parity paths.',
+    parity: defineJob('auditor', 'parity', 'read', [3, 5], target, audit, {
+      evidence: 'parity',
+      instruction: 'Perform a semantic parity audit of the unit or workspace seams against all owned reference sources, contracts, obligations, deferred debt, and spillovers. Group tightly coupled findings using repairGroup.',
     }),
   }),
   finalizer: defineRole('finalizer', `Finalize the migrated project with executable end-to-end tests and accurate documentation.
@@ -249,35 +250,34 @@ export type AgentJobId = RegisteredJob;
 export type AgentJobFor<R extends Role = Role> = R extends Role ? keyof (typeof ROLE_REGISTRY)[R]['jobs'] : never;
 type Entries = { [R in Role]: (typeof ROLE_REGISTRY)[R]['jobs'][keyof (typeof ROLE_REGISTRY)[R]['jobs']] }[Role];
 export type RegistryCoverage = Complete<[Exclude<RegistryJobs, Entries['id']>, Exclude<Entries['id'], RegistryJobs>]>[number];
-type Entry<J extends RegisteredJob> = Extract<Entries, { id: J }>;
+type Entry<J extends RegisteredJob, R extends Role = Role> = Extract<Entries, { role: R; id: J }>;
 export type JobRole<J extends RegisteredJob> = Entry<J>['role'];
-export type JobInput<J extends RegisteredJob> = Entry<J> extends { input(facts: infer I): JobContextRequest } ? I : never;
-export type JobOutput<J extends RegisteredJob> = Entry<J> extends { output: z.ZodType<infer O> } ? O : never;
-export type JobWorkspace<J extends RegisteredJob> = Entry<J>['workspace'];
-export type JobTools<J extends RegisteredJob> = Entry<J>['tools'];
-export type JobProfile<J extends RegisteredJob | undefined = undefined> = J extends RegisteredJob ? NonNullable<Entry<J>['profile']> : ProfileId;
+export type JobInput<J extends RegisteredJob, R extends Role = Role> = Entry<J, R> extends { input(facts: infer I): JobContextRequest } ? I : never;
+export type JobOutput<J extends RegisteredJob, R extends Role = Role> = Entry<J, R> extends { output: z.ZodType<infer O> } ? O : never;
+export type JobWorkspace<J extends RegisteredJob, R extends Role = Role> = Entry<J, R>['workspace'];
+export type JobTools<J extends RegisteredJob, R extends Role = Role> = Entry<J, R>['tools'];
+export type JobProfile<J extends RegisteredJob | undefined = undefined, R extends Role = Role> = J extends RegisteredJob ? NonNullable<Entry<J, R>['profile']> : ProfileId;
 
 type Values<T> = T extends object ? T[keyof T] : never;
 function values<T extends object>(object: T): Values<T>[];
 function values(object: object): unknown[] { return Object.values(object); }
 
-export const agentJob = z.enum(values(ROLE_REGISTRY).flatMap(entry => values(entry.jobs).map(job => job.id)));
+export const agentJob = z.enum([...new Set(values(ROLE_REGISTRY).flatMap(entry => values(entry.jobs).map(job => job.id)))]);
 
 export function ownsAgentJob(role: Role, job: AgentJobId) {
   return Object.hasOwn(ROLE_REGISTRY[role].jobs, job);
 }
 
-export function registeredJob<J extends RegisteredJob>(job: J): Entry<J>;
-export function registeredJob(job: AgentJobId): JobDefinition<Role, AgentJobId> {
-  const entries = values(ROLE_REGISTRY).flatMap(entry => values(entry.jobs));
-  const match = entries.find(entry => entry.id === job);
-  if (!match) throw new Error(`Unknown agent job ${job}`);
+export function registeredJob<R extends Role, J extends AgentJobFor<R>>(role: R, job: J): Entry<J, R>;
+export function registeredJob(role: Role, job: AgentJobId): Entries;
+export function registeredJob(role: Role, job: AgentJobId): Entries {
+  const match = values(ROLE_REGISTRY[role].jobs).find(entry => entry.id === job);
+  if (!match) throw new Error(`Agent job ${job} is not registered for role ${role}`);
   return match;
 }
 
 export function agentContext<R extends Role>(role: R, job?: AgentJobFor<R>, recovery = false): RoleContext {
-  const selected = job && registeredJob(job);
-  if (selected && selected.role !== role) throw new Error(`Agent job ${job} belongs to ${selected.role}, not ${role}`);
+  const selected = job ? registeredJob(role, job) : undefined;
   const context = selected ? contextFor(role, selected.tools, selected.context) : ROLE_REGISTRY[role].context;
   const resolved = role === 'finalizer' && job === 'docs' ? { ...context, source: 'verified-examples' as const } : context;
   return recovery ? { ...resolved, tools: 'read' } : resolved;
@@ -285,15 +285,18 @@ export function agentContext<R extends Role>(role: R, job?: AgentJobFor<R>, reco
 
 export function jobContext(work: AgentAssignment<AgentJobId>): JobContextRequest | undefined {
   if (!work.job) return;
-  const entry: JobDefinition<Role, AgentJobId> = registeredJob(work.job);
-  if (entry.role !== work.role) throw new Error(`Agent job ${work.job} belongs to ${entry.role}, not ${work.role}`);
-  const request = entry.input({ ...work, job: work.job });
+  const entry = registeredJob(work.role, work.job);
+  const request: JobContextRequest = {
+    ...contextFor(work.role, entry.tools, entry.context),
+    role: work.role,
+    job: work.job,
+    scope: work.contextScope,
+  };
   if (work.role === 'finalizer' && work.job === 'docs') return { ...request, source: 'verified-examples' };
   return request;
 }
 
 export function responseSchema(work: AgentAssignment<AgentJobId>) {
-  const selected = work.job && registeredJob(work.job);
-  if (selected && selected.role !== work.role) throw new Error(`Agent job ${work.job} belongs to ${selected.role}, not ${work.role}`);
+  const selected = work.job ? registeredJob(work.role, work.job) : undefined;
   return selected?.output ?? ROLE_REGISTRY[work.role].output;
 }

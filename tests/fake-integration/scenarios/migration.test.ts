@@ -4,8 +4,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result } from '../../../src/contracts.ts';
-import { accepted, frozen, required } from '../../../src/state/identity.ts';
-import { readFacts } from '../../../src/state/read-facts.ts';
+import { activePlan, checkpoint, latestCheckpoint } from '../../../src/state/checkpoints.ts';
+import { readFacts } from '../../../src/state/read-model.ts';
 
 it('ports a module from proposal through audited finalization without external tools', async () => {
   const { hooks, run, spec, db } = await fixture();
@@ -23,13 +23,14 @@ it('ports a module from proposal through audited finalization without external t
   };
   const final = await run('final');
   using ledger = db();
-  expect(required(ledger)).toEqual(final);
-  const boundaries = ['init', 'plan', 'skeleton', 'publish:lib', 'oracle', 'verified', 'final'];
-  const decisions = boundaries.map(name => accepted(ledger, name)!);
-  expect(decisions.map(item => item.name)).toEqual(boundaries);
-  expect(decisions.map(item => item.id)).toEqual(decisions.map(item => item.id).sort((a, b) => a - b));
-  expect(readFacts(ledger).witnesses.filter(item => item.acceptance === final.id).map(item => item.obligation))
-    .toEqual(['behavior']);
+  expect(latestCheckpoint(ledger)).toEqual(final);
+  const boundaries = ['init', 'plan', 'skeleton', 'unit:lib', 'oracle', 'verified', 'final'];
+  const checkpoints = boundaries.map(name => checkpoint(ledger, name)!);
+  expect(checkpoints.map(item => item.name)).toEqual(boundaries);
+  expect(checkpoints.map(item => item.id)).toEqual(checkpoints.map(item => item.id).sort((a, b) => a - b));
+  const facts = readFacts(ledger);
+  expect(facts.unitStates).toMatchObject([{ unitId: 'lib', phase: 'done' }]);
+  expect(facts.taskStates).toMatchObject([{ unitId: 'lib', taskId: 'library', status: 'done' }]);
   for (const [path, contents] of output) expect(repository(spec).show(final.commit, path)).toBe(contents);
 });
 
@@ -48,5 +49,5 @@ it('requires a rewind before changed planning inputs can replace the accepted pl
   expect((await run('skeleton', 'resume')).name).toBe('skeleton');
 
   using ledger = db();
-  expect(frozen(ledger).plan.units[0].tasks[0].obligations).toContain('bounded-memory');
+  expect(activePlan(ledger)?.plan.units[0].tasks[0].obligations).toContain('bounded-memory');
 });

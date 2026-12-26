@@ -2,76 +2,67 @@ import { expect, test } from 'vitest';
 import { context, gateStatus, ordinals, summarizeSteps } from '../../../src/observability/client/context.ts';
 import { project } from '../../../src/observability/projection.ts';
 import { classifyStep, parseInputComposition } from '../../../src/policy/observations.ts';
-import type { DashboardFacts } from '../../../src/state/read-model.ts';
+import type { StepKind, StepOutcome } from '../../../src/state/execution.ts';
+import type { DashboardFacts, StepRecord } from '../../../src/state/read-model.ts';
 
 function snapshot(over: Partial<DashboardFacts>) {
-  const attempts = over.attempts ?? [];
   const zero = { total: null, samples: 0 };
   const emptyUsage = { calls: 0, input: zero, output: zero, cacheRead: zero, cacheWrite: zero, cost: zero };
   const base: DashboardFacts = {
+    marker: { runId: 'run', revision: 1 },
     id: 'run',
     generation: 1,
     revision: 1,
     owner: 'live',
-    sessions: [{ id: 'live', started: 1, ended: null, outcome: null, interruptedAt: null, hasError: 0 }],
-    attempts,
-    invocations: [],
-    assignments: [],
-    gates: [],
-    findings: [],
-    manifest: [],
-    decisions: [],
-    rounds: [],
-    shards: [],
-    reviews: [],
-    failures: [],
-    resolutions: [],
-    admissions: [],
-    limits: [],
-    plan: null,
+    profile: 'default',
+    planning: 'default',
     head: null,
-    tips: [],
+    source: null,
+    activePlan: null,
     plans: [],
-    sources: [],
-    work: [],
-    dependencies: [],
-    compositions: [],
-    objects: [],
-    verifications: [],
-    repairs: [],
-    packages: [],
-    confirmations: [],
-    effects: [],
-    obligations: [],
-    witnesses: [],
-    boundaries: [],
-    members: [],
-    invalidations: [],
-    retained: [],
-    retainedTasks: [],
+    sessions: [{
+      id: 'live', started: 1, ended: null, outcome: null, error: null, interruptedAt: null,
+      settings: {}, profile: 'default', planning: 'default', retryTarget: null, retryModel: null, retryGuidance: [],
+    }],
+    checkpoints: [],
+    allCheckpoints: [],
+    unitStates: [],
+    taskStates: [],
+    steps: [],
+    invocations: [],
+    outOfScopeEdits: [],
+    gateRuns: [],
+    findings: [],
     exports: [],
-    settlements: [],
-    marker: { runId: 'run', revision: 1 },
-    assurance: [],
-    convergence: [],
     usage: emptyUsage,
     liveUsage: emptyUsage,
     simulatedCalls: 0,
-    unknownCostInvocations: [],
     bySession: [],
     byRole: [],
     byModel: [],
-    byObservedModel: [],
     coverage: { complete: 0, partial: 0, estimated: 0, unknown: 0, unreported: 0 },
     ...over,
   };
   return project(base);
 }
 
-const attempt = (id: number, name: string, work: string, outcome: string | null) => ({
-  id, name, stage: 3, generation: 1, stream: 'private:unit:u', session: 'live',
-  started: id * 1000, ended: outcome === null ? null : id * 1000 + 300, outcome, work,
-  authored: null, candidate: null, wired: null,
+const step = (id: number, name: string, kind: StepKind, outcome: StepOutcome | null): StepRecord => ({
+  id,
+  generation: 1,
+  session: 'live',
+  stage: 3,
+  unitId: 'u',
+  taskId: name.startsWith('task:') ? name.slice(5) : null,
+  kind,
+  name,
+  attemptNo: 1,
+  baseOid: null,
+  resultOid: null,
+  outcome,
+  summary: null,
+  error: null,
+  startedAt: id * 1000,
+  endedAt: outcome === null ? null : id * 1000 + 300,
 });
 
 test('parseInputComposition extracts task and anchor id including task ids with colons', () => {
@@ -80,96 +71,68 @@ test('parseInputComposition extracts task and anchor id including task ids with 
   expect(parseInputComposition('task:cfg-dynamic-service')).toBeNull();
 });
 
-test('classifyStep distinguishes deterministic steps from agent invocations without flipping running tasks', () => {
-  expect(classifyStep({ name: 'inputs:svc:12', outcome: 'accepted' }, false)).toEqual({
-    kind: 'deterministic', label: 'Input composition', detail: 'anchor #12',
+test('classifyStep distinguishes deterministic steps from agent invocations', () => {
+  expect(classifyStep({ name: 'init', kind: 'init', outcome: 'completed' }, false)).toEqual({
+    kind: 'deterministic', label: 'Source index', detail: null,
   });
-  expect(classifyStep({ name: 'inputs:svc:12', outcome: 'failed' }, true)).toEqual({
-    kind: 'agent', label: 'Attempt', detail: 'input composition · anchor #12',
+  expect(classifyStep({ name: 'merge:u', kind: 'merge', outcome: 'completed' }, false)).toEqual({
+    kind: 'deterministic', label: 'Merge', detail: null,
   });
-  expect(classifyStep({ name: 'task:svc', outcome: null }, false)).toEqual({
+  expect(classifyStep({ name: 'verify:u', kind: 'verify', outcome: 'completed' }, false)).toEqual({
+    kind: 'deterministic', label: 'Verify', detail: null,
+  });
+  expect(classifyStep({ name: 'task:svc', kind: 'implement', outcome: 'completed' }, true)).toEqual({
     kind: 'agent', label: 'Attempt', detail: null,
   });
-  expect(classifyStep({ name: 'task:svc', outcome: 'accepted' }, true)).toEqual({
-    kind: 'agent', label: 'Attempt', detail: null,
-  });
-  expect(classifyStep({ name: 'task:svc', outcome: 'accepted' }, false)).toEqual({
-    kind: 'deterministic', label: 'Retained replay', detail: null,
-  });
-  expect(classifyStep({ name: 'publish:u', outcome: 'accepted' }, false)).toEqual({
-    kind: 'deterministic', label: 'Publish', detail: null,
-  });
-  expect(classifyStep({ name: 'integrate:u', outcome: 'accepted' }, false)).toEqual({
-    kind: 'deterministic', label: 'Integrate', detail: null,
-  });
-  expect(classifyStep({ name: 'integrate:u', outcome: 'accepted' }, true)).toEqual({
+  expect(classifyStep({ name: 'task:svc', kind: 'implement', outcome: null }, false)).toEqual({
     kind: 'agent', label: 'Attempt', detail: null,
   });
 });
 
-test('ordinals and summarizeSteps do not number or count deterministic inputs steps as Attempt 1 or retries', () => {
+test('ordinals and summarizeSteps count deterministic steps, agent steps, and repairs cleanly', () => {
   const ctx = context(snapshot({
-    attempts: [
-      attempt(50, 'inputs:cfg-dynamic-service:12', 'w-in-12', 'accepted'),
-      attempt(51, 'task:cfg-dynamic-service', 'w-task-1', 'failed'),
-      attempt(52, 'task:cfg-dynamic-service', 'w-task-1', 'failed'),
-      attempt(53, 'inputs:cfg-dynamic-service:15', 'w-in-15', 'accepted'),
-      attempt(54, 'inputs:cfg-dynamic-service:15', 'w-in-15', 'accepted'),
-      attempt(55, 'task:cfg-dynamic-service', 'w-task-2', null),
+    steps: [
+      step(50, 'task:svc', 'implement', 'completed'),
+      step(51, 'task:svc', 'task-audit', 'failed'),
+      step(52, 'task:svc', 'task-repair', 'completed'),
+      step(53, 'verify:u', 'verify', 'completed'),
+      step(54, 'merge:u', 'merge', 'completed'),
     ],
-    assignments: [
-      { id: 1, attempt: 51, role: 'implementer', target: 't1', status: 'fail' },
-      { id: 2, attempt: 52, role: 'implementer', target: 't1', status: 'fail' },
+    invocations: [
+      {
+        id: 'i1', stepId: 50, role: 'implementer', job: 'task', model: 'm', prefixHash: 'p', promptHash: 'h',
+        targetTree: null, input: null, output: null, usage: null, diagnostics: null, metadata: null,
+        inputTokens: null, outputTokens: null, cacheRead: null, cacheWrite: null, cost: null, error: null,
+        startedAt: 50_000, endedAt: 50_200,
+      },
+      {
+        id: 'i2', stepId: 51, role: 'auditor', job: 'task', model: 'm', prefixHash: 'p', promptHash: 'h',
+        targetTree: null, input: null, output: null, usage: null, diagnostics: null, metadata: null,
+        inputTokens: null, outputTokens: null, cacheRead: null, cacheWrite: null, cost: null, error: null,
+        startedAt: 51_000, endedAt: 51_200,
+      },
+      {
+        id: 'i3', stepId: 52, role: 'implementer', job: 'task', model: 'm', prefixHash: 'p', promptHash: 'h',
+        targetTree: null, input: null, output: null, usage: null, diagnostics: null, metadata: null,
+        inputTokens: null, outputTokens: null, cacheRead: null, cacheWrite: null, cost: null, error: null,
+        startedAt: 52_000, endedAt: 52_200,
+      },
     ],
   }), true);
-  expect(ordinals(ctx, [50, 51, 52, 53, 54, 55])).toEqual([
-    { kind: 'deterministic', label: 'Input composition', note: 'anchor #12', retry: false },
-    { kind: 'agent', label: 'Attempt 1', note: null, retry: false },
-    { kind: 'agent', label: 'Attempt 2', note: 'retry', retry: true },
-    { kind: 'deterministic', label: 'Input composition', note: 'anchor #15', retry: false },
-    { kind: 'deterministic', label: 'Input composition', note: 'retry', retry: true },
-    { kind: 'agent', label: 'Attempt 3', note: 'new inputs', retry: false },
+  expect(ordinals(ctx, [50, 51, 52, 53, 54])).toEqual([
+    { kind: 'agent', label: 'Attempt 1', note: 'implement', retry: false },
+    { kind: 'agent', label: 'Attempt 2', note: 'task-audit', retry: false },
+    { kind: 'agent', label: 'Attempt 3', note: 'task-repair', retry: true },
+    { kind: 'deterministic', label: 'Verify', note: null, retry: false },
+    { kind: 'deterministic', label: 'Merge', note: null, retry: false },
   ]);
-  expect(summarizeSteps(ctx, [50, 51, 52, 53, 54, 55])).toMatchObject({
+  expect(summarizeSteps(ctx, [50, 51, 52, 53, 54])).toMatchObject({
     attempts: 3,
-    deterministic: 3,
+    deterministic: 2,
     retries: 1,
   });
-});
-
-test('ordinals and summarizeSteps keep deterministic and agent work sets isolated across unrelated items', () => {
-  const ctx = context(snapshot({
-    attempts: [
-      attempt(1, 'task:a', 'w-a', 'accepted'),
-      attempt(2, 'integrate:u', 'w-int', 'failed'),
-      attempt(3, 'integrate:u', 'w-int', 'accepted'),
-      attempt(4, 'inputs:b:7', 'w-in', 'failed'),
-      attempt(5, 'inputs:b:7', 'w-in', 'accepted'),
-    ],
-    assignments: [
-      { id: 1, attempt: 1, role: 'implementer', target: 't1', status: 'pass' },
-      { id: 2, attempt: 3, role: 'resolver', target: 't2', status: 'pass' },
-      { id: 3, attempt: 4, role: 'resolver', target: 't3', status: 'fail' },
-      { id: 4, attempt: 5, role: 'resolver', target: 't3', status: 'pass' },
-    ],
-  }), true);
-  expect(ordinals(ctx, [2, 3])).toEqual([
-    { kind: 'deterministic', label: 'Integrate', note: null, retry: false },
-    { kind: 'agent', label: 'Attempt 1', note: null, retry: false },
-  ]);
-  expect(ordinals(ctx, [1, 2, 3])).toEqual([
-    { kind: 'agent', label: 'Attempt 1', note: null, retry: false },
-    { kind: 'deterministic', label: 'Integrate', note: null, retry: false },
-    { kind: 'agent', label: 'Attempt 2', note: 'new inputs', retry: false },
-  ]);
-  expect(summarizeSteps(ctx, [1, 2, 3]).retries).toBe(0);
-  expect(ordinals(ctx, [4, 5])).toEqual([
-    { kind: 'agent', label: 'Attempt 1', note: 'input composition · anchor #7', retry: false },
-    { kind: 'agent', label: 'Attempt 2', note: 'retry', retry: true },
-  ]);
-  expect(summarizeSteps(ctx, [4, 5])).toMatchObject({ attempts: 2, deterministic: 0, retries: 1 });
   expect(gateStatus({ passed: false, skipped: true })).toEqual({ label: 'skipped', tone: 'neutral' });
-  expect(gateStatus({ passed: true, skipped: true })).toEqual({ label: 'skipped', tone: 'neutral' });
   expect(gateStatus({ passed: true, skipped: false })).toEqual({ label: 'pass', tone: 'ok' });
-  expect(gateStatus({ passed: false, skipped: false })).toEqual({ label: 'fail', tone: 'bad' });
+  expect(gateStatus({ passed: false, skipped: false, severity: 'advisory' })).toEqual({ label: 'advisory', tone: 'warn' });
+  expect(gateStatus({ passed: false, skipped: false, severity: 'hard' })).toEqual({ label: 'fail', tone: 'bad' });
 });

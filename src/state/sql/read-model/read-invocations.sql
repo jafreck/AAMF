@@ -1,7 +1,3 @@
-SELECT i.id,a.attempt,t.session,a.role,i.model,i.started,i.ended,i.error IS NOT NULL hasError,
-  i.input,i.output,i.cacheRead,i.cacheWrite,i.cost,i.assignment,
-  json_extract(i.usage,'$.coverage') coverage,json_extract(i.usage,'$.costSource') costSource,
-  json_extract(i.usage,'$.observedModel') observedModel,json_extract(i.usage,'$.byModel') byModel,
-  json_extract(i.usage,'$.simulated') simulated
-FROM invocations i JOIN assignments a ON a.id=i.assignment JOIN attempts t ON t.id=a.attempt
-ORDER BY i.rowid;
+SELECT id, step_id, role, job, model, prefix_hash, prompt_hash, target_tree, input_json, output_json, usage_json, diagnostics_json, metadata_json, input_tokens, output_tokens, cache_read, cache_write, cost, error, started_at, ended_at
+FROM invocations
+ORDER BY started_at, id

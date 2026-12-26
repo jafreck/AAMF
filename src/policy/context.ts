@@ -50,7 +50,7 @@ export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | un
   }
   if (brief.unit) return { kind: 'unit', unitId: brief.unit.id };
   if (job === 'proposal' || role === 'planner') return { kind: 'run' };
-  if (job === 'scaffold' || job === 'workspace' || job === 'test' || job === 'docs') return { kind: 'workspace' };
+  if (job === 'scaffold' || job === 'test' || job === 'docs') return { kind: 'workspace' };
   if (brief.selection?.tasks?.length && brief.design) {
     const ids = new Set(brief.selection.tasks.map(task => task.id));
     const owners = brief.design.units.filter(unit => unit.tasks.some(task => ids.has(task.id)));
@@ -64,17 +64,15 @@ export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | un
     const owners = brief.design.units.filter(unit => paths.some(path => overlap(unit.root, path)));
     if (owners.length === 1) return { kind: 'unit', unitId: owners[0].id };
   }
-  if (job === 'task' || job === 'integrate') {
-    throw new Error(`Missing context unit for ${job}`);
+  if (job === 'task') {
+    throw new Error(`Missing context unit for ${role}.${job}`);
   }
   return { kind: 'run' };
 }
 
 export function contextBudget(assignment: Pick<Assignment, 'job' | 'stage' | 'role'>): number {
   if (assignment.stage !== undefined) return assignment.stage === 3 ? 192 * 1024 : 96 * 1024;
-  const jobs: readonly AgentJob[] = ['task', 'scaffold', 'integrate'];
-  return assignment.role === 'implementer' || assignment.job && jobs.includes(assignment.job)
-    ? 192 * 1024 : 96 * 1024;
+  return assignment.role === 'implementer' || assignment.job === 'scaffold' ? 192 * 1024 : 96 * 1024;
 }
 
 function unitContract({ id, root, contract, externalContract, publicBoundary }: Unit) {
@@ -202,15 +200,11 @@ export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: B
       return scaffoldBrief(plan, brief, spec);
     case 'replan':
     case 'task':
-    case 'integrate':
-    case 'audit':
-    case 'confirmation':
-    case 'discovery':
-    case 'verdict':
       return mappedBrief(plan, brief.selection);
-    case 'workspace':
-    case 'repair':
+    case 'verify':
       return repairBrief(plan, target);
+    case 'parity':
+      return source === 'repair' ? repairBrief(plan, target) : mappedBrief(plan, brief.selection);
     case 'test':
     case 'docs':
       if (source !== 'test-owners' && source !== 'verified-examples') throw new Error(`Invalid finalization source: ${source}`);

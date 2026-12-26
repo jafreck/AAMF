@@ -13,8 +13,7 @@ export function effectiveCapabilities(tools: RoleContext['tools'], requested?: r
 
 export function validateJobDispatch(job: AgentJob, role: Role, stage: number, scope: readonly string[],
   declared: readonly string[], capabilities?: readonly AgentCapability[]): void {
-  const policy = registeredJob(job);
-  if (role !== policy.role) throw new Error(`Agent job ${job} belongs to ${policy.role}, not ${role}`);
+  const policy = registeredJob(role, job);
   if (!policy.stages.includes(stage)) throw new Error(`Agent job ${job} is unavailable in stage ${stage}`);
   effectiveCapabilities(policy.tools, capabilities);
   const invalid = (path: string) => !pathScope.safeParse(path).success;

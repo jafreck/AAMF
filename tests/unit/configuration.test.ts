@@ -51,9 +51,9 @@ const config = {
     waivers: [{ id: 'empty', scope: 'unit-test', reason: 'Constants only', approvedBy: 'owner' }],
   },
   verification: {
-    maxTaskRetries: 1, maxUnitRetries: 4, maxAuditRounds: 5,
-    maxFinalRetries: 6, maxConvergenceRounds: 10, stage4ParallelWidth: 2, maxParallelRepairs: 2, maxApiEvolutionsPerUnit: 0,
-    maxReplansPerUnit: 2, maxGlobalReplans: 8, canaryFanOutThreshold: 4, canaryCount: 2,
+    maxTaskAuditFailures: 3, maxUnitVerifyRepairs: 4, maxUnitParityRounds: 5,
+    maxParallelRepairs: 2, maxWorkspaceVerifyRounds: 6, maxWorkspaceParityRounds: 4,
+    maxFinalRetries: 6, maxReplansPerUnit: 2, maxGlobalReplans: 8, escalationPolicy: 'pause',
     offlineVerify: true, commandTimeoutMs: 1000,
   },
   oracle: {

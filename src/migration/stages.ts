@@ -1,40 +1,44 @@
 import { step, type FlowNode } from '@cadre-dev/framework/flow';
 import type { Stop } from '../contracts.ts';
-import { accepted, frozen, required } from '../state/identity.ts';
+import { activePlan, hasCheckpoint, latestCheckpoint, type CheckpointRecord } from '../state/checkpoints.ts';
 import { snapshot } from '../state/schema.ts';
-import { converge, finalize } from './convergence.ts';
 import { runGraph } from './graph.ts';
-import type { Services } from './operations.ts';
 import { initialize, plan, scaffold } from './planning.ts';
-import { migrate } from './units.ts';
+import type { Services } from './services.ts';
+import { migrateUnits } from './unit-runner.ts';
+import { finalize, verifyParity, verifyWorkspace } from './workspace.ts';
 
 export type { Stop } from '../contracts.ts';
 
-export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
+export async function execute(s: Services, stop: Stop, signal: AbortSignal): Promise<CheckpointRecord> {
   signal.throwIfAborted();
   const unit = stop.startsWith('unit:') ? stop.slice(5) : undefined;
   const stages = [
     ['init', () => initialize(s)],
     ['plan', (abort: AbortSignal) => plan(s, abort)],
     ['skeleton', (abort: AbortSignal) => scaffold(s, abort)],
-    ['units', (abort: AbortSignal) => migrate(s, abort, stop)],
-    ['oracle', (abort: AbortSignal) => converge(s, abort, false)],
-    ['verified', (abort: AbortSignal) => converge(s, abort, true)],
+    ['units', (abort: AbortSignal) => migrateUnits(s, stop, abort)],
+    ['oracle', (abort: AbortSignal) => verifyWorkspace(s, abort)],
+    ['verified', (abort: AbortSignal) => verifyParity(s, abort)],
     ['final', (abort: AbortSignal) => finalize(s, abort)],
   ] as const;
   const last = stages.findIndex(([id]) => id === (unit ? 'units' : stop));
   if (last === -1) throw new Error(`Unknown stop boundary: ${stop}`);
+
   const { db } = s.writer;
-  const remaining = snapshot(db, db => {
+  const gen = s.writer.generation;
+  const remaining = snapshot(db, tx => {
     const nodes: FlowNode<Services>[] = [];
     for (const [id, run] of stages.slice(0, last + 1)) {
       let done: boolean;
       if (id === 'units') {
-        const units = accepted(db, 'skeleton') && frozen(db).plan.units;
-        if (units && unit && !units.some(u => u.id === unit)) throw new Error(`Unknown stop unit ${unit}`);
-        done = !!units && units.every(u => (unit && unit !== u.id) || accepted(db, `publish:${u.id}`));
+        const current = hasCheckpoint(tx, 'skeleton', gen) ? activePlan(tx, gen)?.plan.units : undefined;
+        if (current && unit && !current.some(u => u.id === unit)) {
+          throw new Error(`Unknown stop unit ${unit}`);
+        }
+        done = !!current && current.every(u => (unit && unit !== u.id) || hasCheckpoint(tx, `unit:${u.id}`, gen));
       } else {
-        done = !!accepted(db, id);
+        done = hasCheckpoint(tx, id, gen);
       }
       if (done) {
         if (nodes.length) throw new Error(`Inconsistent migration: ${id} precedes missing ${nodes[0].id}`);
@@ -42,7 +46,9 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
       }
       const previous = nodes.at(-1);
       nodes.push(step<Services>({
-        id, dependsOn: previous ? [previous.id] : [], run: ctx => {
+        id,
+        dependsOn: previous ? [previous.id] : [],
+        run: ctx => {
           s.onStage?.(id);
           return run(ctx.signal);
         },
@@ -50,16 +56,24 @@ export async function execute(s: Services, stop: Stop, signal: AbortSignal) {
     }
     return nodes;
   });
+
   await runGraph('migration', remaining, s, signal);
-  const currentUnits = unit && accepted(db, 'skeleton') ? frozen(db).plan.units : undefined;
+
+  const currentUnits = unit && hasCheckpoint(db, 'skeleton', gen) ? activePlan(db, gen)?.plan.units : undefined;
   if (unit && currentUnits && !currentUnits.some(u => u.id === unit)) {
-    const head = required(db);
-    if (!head.name.startsWith('publish:')) throw new Error(`Requested boundary not reached: ${stop}`);
+    const head = latestCheckpoint(db, gen);
+    if (!head || !head.name.startsWith('unit:')) {
+      throw new Error(`Requested boundary not reached: ${stop}`);
+    }
     return head;
   }
-  const expected = unit ? `publish:${unit}` : stop;
-  if (!accepted(db, expected)) throw new Error(`Requested boundary not reached: ${stop}`);
-  const head = required(db);
+
+  const expected = unit ? `unit:${unit}` : stop;
+  if (!hasCheckpoint(db, expected, gen)) {
+    throw new Error(`Requested boundary not reached: ${stop}`);
+  }
+  const head = latestCheckpoint(db, gen);
+  if (!head) throw new Error('Missing migration head checkpoint');
   if (head.name !== expected) {
     throw new Error(`Requested boundary ${stop} is behind the current head ${head.name}; rewind to request it`);
   }

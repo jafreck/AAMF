@@ -116,7 +116,7 @@ console.log(JSON.stringify({ result: JSON.stringify(${JSON.stringify(payload)}),
   if (isWin) writeFileSync(provider, `@echo off\r\n"${process.execPath}" "%~dp0planner-fixture.mjs" %*\r\n`);
   writeFileSync(config, JSON.stringify({
     ...settings,
-    verification: { ...settings.verification, maxUnitRetries: 0 },
+    verification: { ...settings.verification, maxUnitVerifyRepairs: 0 },
     agents: { ...settings.agents, cliCommand: provider, schemaRetries: 0 },
   }));
   const init = await cli('run', '--until', 'init');

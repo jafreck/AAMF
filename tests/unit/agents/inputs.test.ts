@@ -79,14 +79,14 @@ it('shares a stable system prefix across roles and a longer role prefix across a
     expect(request.promptHash).not.toBe(initial.promptHash);
   }
   expect(JSON.parse(attached.suffix).inputFiles).toBeDefined();
-  const discovery = make({ role: 'auditor', job: 'discovery' });
-  const verdict = make({ role: 'auditor', job: 'verdict' });
-  const schemaStart = discovery.prefix.indexOf('Output schema:');
+  const taskAudit = make({ role: 'auditor', job: 'task' });
+  const parityAudit = make({ role: 'auditor', job: 'parity' });
+  const schemaStart = taskAudit.prefix.indexOf('Output schema:');
   expect(schemaStart).toBeGreaterThan(0);
-  expect(verdict.prefix.startsWith(discovery.prefix.slice(0, schemaStart))).toBe(true);
+  expect(parityAudit.prefix.startsWith(taskAudit.prefix.slice(0, schemaStart))).toBe(true);
   const planner = make({ role: 'planner', job: 'proposal', architecture: '' });
   const differentProject = materialize({ ...spec, projectName: 'different' }, work);
-  for (const request of [planner, discovery, verdict, differentProject]) {
+  for (const request of [planner, taskAudit, parityAudit, differentProject]) {
     expect(request.system).toBe(initial.system);
     expect(request.prefix.startsWith(initial.system)).toBe(true);
   }
@@ -120,16 +120,14 @@ it('provides planning guidance only to the planner and requirements to every rol
   const planner = materialize(constrained, { ...work, role: 'planner' });
   const implementer = materialize(constrained, work);
   expect(planner.prompt).toContain('Use one crate per worker role.');
-  expect(planner.prompt).toContain('"maxApiEvolutionsPerUnit":2');
   expect(implementer.prompt).not.toContain('Use one crate per worker role.');
-  expect(implementer.prompt).not.toContain('"maxApiEvolutionsPerUnit":2');
   expect(implementer.prompt).toContain('Keep p99 latency bounded.');
 });
 
 it('rejects evidence from a different tree and never carries it in the shared prefix', () => {
   const old = { tree: 'old-tree', kind: 'parity' as const, content: 'obsolete excerpt' };
   const make = (target: string, snapshot: typeof old) => materialize(spec, {
-    ...work, role: 'auditor', job: 'verdict', target, evidence: targetEvidence('parity', target, snapshot),
+    ...work, role: 'auditor', job: 'parity', target, evidence: targetEvidence('parity', target, snapshot),
   });
   const original = make(old.tree, old);
   expect(() => make('new-tree', old)).toThrow('Stale parity evidence');

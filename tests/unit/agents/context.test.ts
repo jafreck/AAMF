@@ -39,7 +39,7 @@ function brief(selection: Brief['selection'] = { tasks: [plan.units[0].tasks[0]]
 
 it('binds plan context once and memoizes identical source requests by content', async () => {
   const { service, source, bind } = fixture();
-  expectTypeOf<Parameters<typeof service.build<'task'>>[2]['role']>().toEqualTypeOf<'implementer'>();
+  expectTypeOf<Parameters<typeof service.build<'task'>>[2]['role']>().toEqualTypeOf<'implementer' | 'auditor'>();
   bind();
   const input = { role: 'implementer' as const, brief: brief(), target, scope: ['lib/a.ts'] };
   const first = await service.build('task', { kind: 'unit', unitId: 'math' }, input);
@@ -100,7 +100,7 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   expect(JSON.parse(replanBrief.instructions)).toMatchObject({ retiredSources: retired });
 
   const retiredObligation = retiredSourceObligationId('unsafe.java');
-  const shardBrief = await service.build('verdict', { kind: 'workspace' }, {
+  const shardBrief = await service.build('parity', { kind: 'workspace' }, {
     role: 'auditor',
     brief: {
       design: withRetired,
@@ -115,7 +115,7 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(shardBrief.instructions)).toMatchObject({ retiredSources: retired });
 
-  const siblingShardBrief = await service.build('verdict', { kind: 'workspace' }, {
+  const siblingShardBrief = await service.build('parity', { kind: 'workspace' }, {
     role: 'auditor',
     brief: {
       design: withRetired,
@@ -126,7 +126,7 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(siblingShardBrief.instructions)).not.toHaveProperty('retiredSources');
 
-  const unitShardBrief = await service.build('verdict', { kind: 'unit', unitId: 'math' }, {
+  const unitShardBrief = await service.build('parity', { kind: 'unit', unitId: 'math' }, {
     role: 'auditor',
     brief: {
       design: withRetired,
@@ -148,7 +148,7 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(symTaskBrief.instructions)).toMatchObject({ retiredSources: [retiredSymbol] });
 
-  const symShardBrief = await service.build('verdict', { kind: 'unit', unitId: 'math' }, {
+  const symShardBrief = await service.build('parity', { kind: 'unit', unitId: 'math' }, {
     role: 'auditor',
     brief: {
       design: withRetiredSym,
@@ -159,7 +159,7 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(symShardBrief.instructions)).toMatchObject({ retiredSources: [retiredSymbol] });
 
-  const siblingUnitShardBrief = await service.build('verdict', { kind: 'unit', unitId: 'math' }, {
+  const siblingUnitShardBrief = await service.build('parity', { kind: 'unit', unitId: 'math' }, {
     role: 'auditor',
     brief: {
       design: withRetiredSym,
@@ -170,7 +170,7 @@ it('surfaces retiredSources in replan and parity shard briefs without polluting 
   });
   expect(JSON.parse(siblingUnitShardBrief.instructions)).toMatchObject({ retiredSources: [retiredSymbol] });
 
-  const symWorkspaceShardBrief = await service.build('verdict', { kind: 'workspace' }, {
+  const symWorkspaceShardBrief = await service.build('parity', { kind: 'workspace' }, {
     role: 'auditor',
     brief: {
       design: withRetiredSym,
@@ -209,7 +209,7 @@ it('narrows repair source context to sources mapped from the failed target paths
   const mapped = structuredClone(plan);
   mapped.fileMappings = { 'old.ts': 'lib/a.ts', 'other.ts': 'lib/b.ts', 'third.ts': 'other/a.ts' };
   bind(mapped);
-  const result = await service.build('repair', { kind: 'unit', unitId: 'math' }, {
+  const result = await service.build('parity', { kind: 'unit', unitId: 'math' }, {
     role: 'resolver', target, scope: ['lib/a.ts'],
     brief: { design: mapped, evidence: { kind: 'repair', tree: target.tree, content: 'evidence' } },
     findings: [{ id: 'bad', message: 'broken', paths: ['lib/a.ts'], obligations: [] }],
@@ -229,8 +229,8 @@ it('keeps retry evidence independent of finding source references and memoizes e
     role: 'resolver' as const, brief: { design: plan, evidence: { kind: 'repair' as const, tree: target.tree, content: 'evidence' } },
     target, scope: ['lib/a.ts'], findings: [finding], retry: { base, edited },
   };
-  const first = await service.build('repair', { kind: 'unit', unitId: 'math' }, input);
-  const second = await service.build('repair', { kind: 'unit', unitId: 'math' }, {
+  const first = await service.build('parity', { kind: 'unit', unitId: 'math' }, input);
+  const second = await service.build('parity', { kind: 'unit', unitId: 'math' }, {
     ...input, findings: [{ ...finding, sourceRef: 'old.ts:2-2', severity: 'minor' }],
   });
   expect(second).toEqual(first);
@@ -244,8 +244,8 @@ it('rejects stale or missing tree evidence and keeps workspace finalization fact
   const { service, bind } = fixture();
   bind();
   const input = { role: 'auditor' as const, brief: { design: plan, selection: { paths: ['lib/a.ts'] } }, target, scope: ['lib/a.ts'] };
-  await expect(service.build('discovery', { kind: 'workspace' }, input)).rejects.toThrow('Missing parity evidence');
-  await expect(service.build('discovery', { kind: 'workspace' }, {
+  await expect(service.build('parity', { kind: 'workspace' }, input)).rejects.toThrow('Missing parity evidence');
+  await expect(service.build('parity', { kind: 'workspace' }, {
     ...input, brief: { ...input.brief, evidence: { kind: 'parity', tree: 'old', content: 'old excerpt' } },
   })).rejects.toThrow('Stale parity evidence');
   const finalization = await service.build('test', { kind: 'workspace' }, {

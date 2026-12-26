@@ -13,12 +13,12 @@ import { unit, type Gate, type Verification } from '../../../src/contracts.ts';
 import { language } from '../../../src/languages/index.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
 import { schema, verificationProfile, type Spec } from '../../../src/spec.ts';
-import { assess, captureBaseline, createFormat, createVerify, requiredGates, settle, unitAssessment } from '../../../src/verification/index.ts';
+import { assess, captureBaseline, createFormat, createVerify, requiredGates } from '../../../src/verification/index.ts';
 import { files, snapshot } from '../../../src/verification/tree.ts';
 import { gates as scopeGates } from '../../behavior-corpus.ts';
 
 const assurance = {
-  scaffold: 'build-only', task: 'manifest-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
+  scaffold: 'build-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
 };
 
 const isOxlintCheck = (command: string, args?: readonly string[]) => {
@@ -119,12 +119,13 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   expect(gates.filter(g => g.passed).map(g => g.name)).toEqual([
     'manifest-policy', 'unit-build', 'unit-boundary', 'unit-test',
   ]);
-  expect((await verify('task', { unit: member })).map(g => g.name)).toEqual(['manifest-policy']);
   delete spec.languages.javascript.defaultCommands.unitBoundaryCheck;
   expect((await verify('unit', { unit: member })).at(-1)).toMatchObject({ name: 'unit-boundary', passed: false });
   await put('lib/package.json', '{}');
   spec.target.commands.unitBuild = node("if('{unit}'!=='declared')process.exit(1);");
-  expect((await verify('task', { unit: member })).map(g => g.name)).toEqual(['manifest-policy']);
+  expect((await verify('unit', { unit: { ...member, publicBoundary: false } })).map(g => g.name)).toEqual([
+    'manifest-policy', 'unit-build', 'unit-test',
+  ]);
 });
 
 it('rechecks public and external boundaries and scoped lint on workspace and cold heads', async () => {
@@ -194,15 +195,8 @@ it('binds exact proof to the tree, profile, baseline, stage, unit and complete s
     tasks: [{ id: 't', paths: ['src/index.js'], sources: ['input'], description: 'port' }] });
   const scoped = { ...subject, scope: 'unit' as const, unit: member, stage: 3 };
   const checks = await verify('unit', scoped);
-  expect(unitAssessment(spec, scoped, checks)).toEqual({ status: 'provisional', evidence: 'tests-only' });
-  expect(unitAssessment(spec, { ...scoped, unit: { ...member, id: 'other' } }, checks).status).toBe('blocked');
-  const debt = [{ id: 'item', shard: 'u', kind: 'provisional' as const }];
-  const verdict = { id: 'item', shard: 'u', tree, profile: subject.profile, passed: true };
-  expect(settle(spec, subject, gates, debt, [verdict])[0].status).toBe('satisfied');
-  expect(settle(spec, subject, checks, debt, [verdict])[0].status).toBe('open');
-  expect(settle(spec, subject, gates, debt, [{ ...verdict, tree: 'stale' }])[0].status).toBe('open');
-  expect(settle(spec, subject, gates, debt, [])[0].status).toBe('open');
-  expect(() => settle(spec, subject, gates, debt, [verdict, verdict])).toThrow('Invalid verdict');
+  expect(assess(spec, scoped, checks)).toBe('tests-only');
+  expect(assess(spec, { ...scoped, unit: { ...member, id: 'other' } }, checks)).toBe('blocked');
 });
 
 it('distinguishes missing, conflicting and incomplete identities from attributable test failures', async () => {
@@ -351,7 +345,7 @@ for (const scope of Object.keys(scopeGates) as Verification['scope'][]) describe
       await mkdir(cwd);
       await writeFile(join(sourceRoot, 'expected'), '42');
       await writeFile(join(cwd, 'value.js'), '42');
-      const scoped = scope === 'task' || scope === 'unit';
+      const scoped = scope === 'unit';
       spec = schema.parse({
         projectName: 'value', source: { language: 'typescript', path: sourceRoot },
         target: { language: 'javascript', outputPath: cwd, commands: {
@@ -401,8 +395,8 @@ it('requires per-unit build gates at scaffold scope when unitBuild and units are
   expect(requiredGates(spec, {
     scope: 'scaffold',
     units: [
-      { id: 'core', root: 'crates/core', contract: 'core', dependsOn: [], wiring: {}, tasks: [{ id: 't1', description: 'd', sources: ['a.ts'], paths: ['crates/core/src/lib.rs'], dependsOn: [], obligations: [] }] },
-      { id: 'app', root: 'crates/app', contract: 'app', dependsOn: ['core'], wiring: {}, tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
+      { id: 'core', root: 'crates/core', contract: 'core', dependsOn: [], tasks: [{ id: 't1', description: 'd', sources: ['a.ts'], paths: ['crates/core/src/lib.rs'], dependsOn: [], obligations: [] }] },
+      { id: 'app', root: 'crates/app', contract: 'app', dependsOn: ['core'], tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
     ],
   })).toEqual(['manifest-policy', 'scaffold-build', 'scaffold-unit-build:core', 'scaffold-unit-build:app']);
 });

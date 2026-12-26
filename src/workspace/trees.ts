@@ -6,7 +6,7 @@ import { isBuildArtifact, type Pack } from '../languages/index.ts';
 import { preservesPosixMode, toPosixPath } from '../platform.ts';
 
 export type Run = (args: string[], input?: string | Buffer, index?: string) => Promise<Buffer>;
-export type Tree = Map<string, string>; // path -> "<mode> <blob>"
+export type Tree = Map<string, string>;
 export type Entry = { mode: string; blob: string };
 export type Delta = { path: string; before: Entry | null; after: Entry | null };
 export const entry = (value: string): Entry => ({ mode: value.slice(0, 6), blob: value.slice(7) });
@@ -48,7 +48,6 @@ export class PreimageConflictError extends Error {
 }
 
 export function assertNoDirectoryConflict(merged: Tree) {
-  // update-index silently replaces an obstructing file or subtree.
   for (const name of merged.keys()) {
     for (let dir = posix.dirname(name); dir !== '.'; dir = posix.dirname(dir)) {
       if (merged.has(dir)) throw new Error(`File/directory conflict: ${dir}`);
@@ -157,7 +156,6 @@ function link(name: string, data: Buffer) {
   const raw = utf8.decode(data);
   const target = preservesPosixMode() ? raw : toPosixPath(raw);
   const resolved = posix.join(posix.dirname(name), target);
-  // A ".." after a named component might traverse another link before backing up.
   const ambiguous = target.replace(/^(\.\.?\/)*/, '').split('/').slice(1).includes('..');
   if (!target || ambiguous || posix.isAbsolute(target) || resolved === '..' || resolved.startsWith('../') ||
     resolved.toLowerCase().split('/').includes('.git')) {
@@ -166,10 +164,19 @@ function link(name: string, data: Buffer) {
   return target;
 }
 
-// Traverse the directory ourselves: git add would miss ignored files, nested
-// repositories and paths hidden by a process-controlled index or attributes.
-export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope: readonly string[]; pack: Pack }) {
-  const prefixes = (edit?.scope ?? []).map(value => scope.parse(value));
+export interface SnapshotCapture {
+  readonly files: Tree;
+  readonly changed: string[];
+  readonly extra: string[];
+}
+
+async function scanWorkspace(
+  run: Run,
+  cwd: string,
+  base: Tree,
+  options: { scope: readonly string[]; pack?: Pack; enforceScope: boolean },
+): Promise<SnapshotCapture> {
+  const prefixes = options.scope.map(value => scope.parse(value));
   const files: Tree = new Map();
   const links = new Map<string, Buffer>();
   const regular: string[] = [];
@@ -212,16 +219,39 @@ export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope
   await walk('');
   await hash(regular, false);
   const changed = differences(base, files);
-  const outside = changed.filter(name =>
+  const extra = changed.filter(name =>
     !prefixes.some(prefix => prefix === '.' || name === prefix || name.startsWith(prefix + '/')));
-  if (outside.length) throw new Error(`Changes outside scope: ${outside.join(', ')}`);
-  if (!changed.length) return base;
-  if (edit) for (const name of changed) assertDeliverable(edit.pack, name);
-  // Keep denied edits (including read-only audit output) out of the object store.
+  if (options.enforceScope && extra.length) {
+    throw new Error(`Changes outside scope: ${extra.join(', ')}`);
+  }
+  if (!changed.length) return { files: base, changed: [], extra: [] };
+  if (options.pack) for (const name of changed) assertDeliverable(options.pack, name);
   await hash(changed.filter(name => files.has(name) && !links.has(name)), true);
   for (const name of changed) {
     const data = links.get(name);
     if (data) await run(['hash-object', '-w', '--stdin'], data);
   }
-  return files;
+  return { files, changed, extra };
+}
+
+export async function captureSnapshot(
+  run: Run,
+  cwd: string,
+  base: Tree,
+  options: { scope: readonly string[]; pack: Pack; enforceScope?: boolean },
+): Promise<SnapshotCapture> {
+  return scanWorkspace(run, cwd, base, {
+    scope: options.scope,
+    pack: options.pack,
+    enforceScope: options.enforceScope ?? false,
+  });
+}
+
+export async function snapshot(run: Run, cwd: string, base: Tree, edit?: { scope: readonly string[]; pack: Pack }): Promise<Tree> {
+  const result = await scanWorkspace(run, cwd, base, {
+    scope: edit?.scope ?? [],
+    pack: edit?.pack,
+    enforceScope: true,
+  });
+  return result.files;
 }

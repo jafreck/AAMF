@@ -16,8 +16,6 @@ export function immutable<T>(value: T): T {
   return value;
 }
 
-// Typed sequences preserve order. Sets encode their sorted membership. Optional
-// object properties are absent when undefined; null is a distinct payload.
 export function canonical(value: unknown): string {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
     (typeof value === 'number' && Number.isFinite(value))) return JSON.stringify(value);
@@ -52,8 +50,6 @@ const commands = {
 const model = { model: 'assignment', context: 'assignment', effort: 'assignment' } as const;
 const route = { ...model, tier: 'assignment' } as const;
 
-// The mapped type makes even optional, nested additions a compile-time error
-// until they have an applicability rule. Dynamic keys are not dotted paths.
 const rules = {
   version: 'immutable', projectName: 'immutable', guidance: 'assignment',
   requirements: { '*': { id: 'assignment', description: 'assignment', scope: 'assignment' } },
@@ -75,12 +71,18 @@ const rules = {
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
   },
   verification: {
-    maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
-    maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
-    stage4ParallelWidth: 'assignment', maxParallelRepairs: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
-    maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
-    canaryFanOutThreshold: 'assignment', canaryCount: 'assignment',
-    offlineVerify: 'verification', commandTimeoutMs: 'verification',
+    maxTaskAuditFailures: 'assignment',
+    maxUnitVerifyRepairs: 'assignment',
+    maxUnitParityRounds: 'assignment',
+    maxParallelRepairs: 'assignment',
+    maxWorkspaceVerifyRounds: 'assignment',
+    maxWorkspaceParityRounds: 'assignment',
+    maxFinalRetries: 'assignment',
+    maxReplansPerUnit: 'assignment',
+    maxGlobalReplans: 'assignment',
+    escalationPolicy: 'assignment',
+    offlineVerify: 'verification',
+    commandTimeoutMs: 'verification',
   },
   oracle: {
     captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
@@ -175,7 +177,6 @@ export function applicableProfiles(spec: Spec): Spec['source']['buildProfiles'] 
 function evaluate(spec: Spec, sources: Pack[], target: Pack) {
   const profiles = hostProfiles(spec);
   const pinned = tools.get(spec);
-  // Bind pack inputs by their resolved values, not by unused overrides.
   const inputs = settings(spec).filter(({ path }) => path[0] !== 'languages' &&
     !(path[0] === 'target' && path[1] === 'commands'));
   const select = (rule: Rule) => Object.fromEntries(inputs.filter(item => item.rule === rule)

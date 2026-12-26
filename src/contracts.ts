@@ -5,10 +5,10 @@ import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInpu
 
 export { agentJob, ownsAgentJob };
 export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
-export { agentCapability, apiChangeRequest, citation, id, issue, path, planPatch, proposal, replanRequest, reportedIssue, result, retiredSource, role, scope, scopeRequest,
-  sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, task, testIdentity, unit } from './contract-schema.ts';
-export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, RetiredSource, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
-  SourceOverviewModule, SourceOverviewSeam, SourceRange, SymbolOwnershipEntry, Task, TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
+export { agentCapability, citation, id, issue, outOfScopeEdit, path, planPatch, proposal, replanRequest, reportedIssue, result, retiredSource, role, scope,
+  sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, spilloverReview, task, testIdentity, unit } from './contract-schema.ts';
+export type { AgentCapability, ContextScope, Issue, OutOfScopeEdit, Plan, PlanPatch, Result, RetiredSource, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
+  SourceOverviewModule, SourceOverviewSeam, SourceRange, SpilloverReview, SymbolOwnershipEntry, Task, TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
 export type Attribution =
   | { kind: 'attributed'; tests: TestIdentity[] }
@@ -176,9 +176,11 @@ export function exactMembers(expected: readonly string[], actual: readonly strin
   return expected.length === actual.length && expected.every(name => members.delete(name));
 }
 export interface Revision { commit: string; tree: string }
+export type GateSeverity = 'hard' | 'advisory';
 export interface Gate {
   name: string;
   passed: boolean;
+  severity?: GateSeverity;
   skipped?: boolean;
   diagnostics: string;
   durationMs: number;
@@ -189,7 +191,7 @@ export interface Gate {
 }
 export interface Verification extends Environment {
   requiredTests?: readonly TestIdentity[];
-  scope: 'task' | 'unit' | 'workspace' | 'cold' | 'scaffold';
+  scope: 'unit' | 'workspace' | 'cold' | 'scaffold';
   stage?: number;
   unit?: Unit;
   units?: readonly Unit[];

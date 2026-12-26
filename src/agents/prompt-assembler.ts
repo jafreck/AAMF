@@ -116,7 +116,7 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
   const facts = instructions.success ? instructions.data : undefined;
   const unit = Array.isArray(facts?.contracts) && facts.contracts.length > 0 || Array.isArray(facts?.units) && facts.units.length > 0;
   const scopedUnit = assignment.contextScope ? assignment.contextScope.kind === 'unit'
-    : assignment.job && ['task', 'integrate'].includes(assignment.job);
+    : assignment.job === 'task';
   const hasParity = facts?.sourceParity !== undefined;
   const unitFacts: Record<string, unknown> | undefined = unit && scopedUnit ? {
     contracts: facts?.contracts, units: facts?.units,
@@ -154,7 +154,7 @@ function assignmentParts(assignment: Assignment, recovery: Recovery | undefined)
     }
     if (key === 'obligations' && targetObligations) {
       volatile[key] = value;
-    } else if (key === 'scope' && (assignment.job === 'discovery' || assignment.job === 'verdict')) {
+    } else if (key === 'scope' && assignment.role === 'auditor' && assignment.job === 'parity') {
       volatile[key] = value;
     } else if (stable.has(key) || key === 'context' || key === 'instructions' || key === 'scope' || key === 'obligations') {
       task[key] = value;
@@ -281,7 +281,7 @@ function optional<T>(value: T | undefined, selected: Set<string>, omitted: Set<s
 function stableScope(assignment: Assignment): ContextScope | undefined {
   if (assignment.contextScope) return assignment.contextScope;
   if (assignment.job === 'proposal' || assignment.role === 'planner') return { kind: 'run' };
-  if (assignment.job === 'scaffold' || assignment.job === 'workspace' || assignment.job === 'test' || assignment.job === 'docs') return { kind: 'workspace' };
+  if (assignment.job === 'scaffold' || assignment.job === 'test' || assignment.job === 'docs') return { kind: 'workspace' };
   return undefined;
 }
 
@@ -368,7 +368,6 @@ function compilePrompt(request: PromptRequest, cache: PromptCache): AssembledPro
     context.tools, context.criteria, context.instruction ?? null, request.schema], () => join([
     projectLine, request.readInputs,
     'The target field is the current tree OID. Evidence applies to that tree; observations labeled with other subjects are historical.',
-    'For unit compositions, check every deferred task and shared path. Never deliver temporary verification wiring.',
     `AAMF role: ${request.role}. ${ROLE_REGISTRY[request.role].duties}`,
     directive[context.tools], context.criteria,
     section('Output schema', request.schema), context.instruction,

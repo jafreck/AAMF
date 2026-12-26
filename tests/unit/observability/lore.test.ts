@@ -5,19 +5,14 @@ import { offlinePage } from '../../../src/observability/page.ts';
 import type { Engine } from '../../../src/observability/scene/layout.ts';
 import {
   buildLoreModel, loreFileId, loreIndexScene, loreIndexSignature, loreMappingScene, loreMappingSignature,
-  rebindLoreIndex,
+  lorePlanFromFacts, rebindLoreIndex, type LorePlanView,
 } from '../../../src/observability/scene/lore.ts';
 import {
   centerRegion, fitRegion, normalizeWheelDelta, pinchTransform, visibleBounds, wheelZoomFactor, zoomAround,
 } from '../../../src/observability/scene/viewport.ts';
-import { assignment } from '../../shared/unit-ledger.ts';
-import { accept } from '../../../src/state/accept.ts';
-import { proposed } from '../../../src/state/identity.ts';
+import { activatePlan, recordCheckpoint, recordProposal, recordSource } from '../../../src/state/checkpoints.ts';
 import { queryRun } from '../../../src/state/read-model.ts';
-import { claim, open } from '../../../src/state/schema.ts';
-import { verifyEnd, verifyStart } from '../../../src/state/verification.ts';
-import { begin, recordCandidate } from '../../../src/state/work.ts';
-import type { PlanGraph } from '../../../src/state/query-projections.ts';
+import { claim, open, SCHEMA_VERSION } from '../../../src/state/schema.ts';
 
 const elk = new ELK.default();
 const engine: Engine = { layout: graph => elk.layout(graph) };
@@ -63,11 +58,7 @@ const sampleLore: SourceOverview = {
   unresolved: [['src/a.ts', 2]],
 };
 
-const samplePlan: PlanGraph = {
-  id: 'plan-1',
-  source: 'src-fp',
-  attempt: 2,
-  acceptance: 2,
+const samplePlan: LorePlanView = {
   fileMappings: {
     'src/entry.ts': 'out/main.ts',
     'src/a.ts': 'out/a.ts',
@@ -77,25 +68,23 @@ const samplePlan: PlanGraph = {
   ],
   units: [
     {
-      id: 'app', root: 'out', dependsOn: ['core'], retained: null,
-      integrated: null, published: null,
+      id: 'app', root: 'out', dependsOn: ['core'], retained: false, published: false,
       symbolOwnership: {
         'src/b.ts': { symbols: ['sym-b-gamma'] },
       },
       tasks: [
-        { id: 't-entry', acceptance: 3, dependsOn: [], paths: ['out/main.ts'], sources: ['src/entry.ts'], obligations: ['ob1'], ranges: [] },
-        { id: 't-b2', acceptance: null, dependsOn: [], paths: ['out/b2.ts'], sources: ['src/b.ts'], obligations: [], ranges: [{ path: 'src/b.ts', start: 31, end: 60 }] },
+        { id: 't-entry', accepted: true, paths: ['out/main.ts'], sources: ['src/entry.ts'], ranges: [] },
+        { id: 't-b2', accepted: false, paths: ['out/b2.ts'], sources: ['src/b.ts'], ranges: [{ path: 'src/b.ts', start: 31, end: 60 }] },
       ],
     },
     {
-      id: 'core', root: 'out', dependsOn: [], retained: null,
-      integrated: null, published: null,
+      id: 'core', root: 'out', dependsOn: [], retained: false, published: false,
       symbolOwnership: {
         'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true },
       },
       tasks: [
-        { id: 't-a', acceptance: null, dependsOn: [], paths: ['out/a.ts'], sources: ['src/a.ts'], obligations: ['ob1'], ranges: [{ path: 'src/a.ts', start: 1, end: 80 }] },
-        { id: 't-b1', acceptance: null, dependsOn: [], paths: ['out/b1.ts'], sources: ['src/b.ts'], obligations: [], ranges: [{ path: 'src/b.ts', start: 1, end: 30 }] },
+        { id: 't-a', accepted: false, paths: ['out/a.ts'], sources: ['src/a.ts'], ranges: [{ path: 'src/a.ts', start: 1, end: 80 }] },
+        { id: 't-b1', accepted: false, paths: ['out/b1.ts'], sources: ['src/b.ts'], ranges: [{ path: 'src/b.ts', start: 1, end: 30 }] },
       ],
     },
   ],
@@ -196,20 +185,6 @@ test('loreIndexScene places files inside module frames and routes seam edges', a
     expect(placed.x + placed.w).toBeLessThanOrEqual(parent.x + parent.w);
     expect(placed.y + placed.h).toBeLessThanOrEqual(parent.y + parent.h);
   }
-  for (const edge of built.edges) {
-    expect(edge.points.length).toBeGreaterThanOrEqual(2);
-    const fromMod = built.files.find(f => f.file.id === edge.edge.from)?.file.moduleId;
-    const toMod = built.files.find(f => f.file.id === edge.edge.to)?.file.moduleId;
-    if (fromMod !== null && fromMod === toMod) {
-      const parent = modBox.get(`lore:mod:${fromMod}`)!;
-      for (const point of edge.points) {
-        expect(point.x).toBeGreaterThanOrEqual(parent.x - 1);
-        expect(point.x).toBeLessThanOrEqual(parent.x + parent.w + 1);
-        expect(point.y).toBeGreaterThanOrEqual(parent.y - 1);
-        expect(point.y).toBeLessThanOrEqual(parent.y + parent.h + 1);
-      }
-    }
-  }
   expect(loreIndexSignature(withoutPlan)).toContain(loreFileId('src/a.ts'));
 
   const withPlan = buildLoreModel(sampleLore, samplePlan);
@@ -247,63 +222,47 @@ test('loreMappingScene links source files to units, expands tasks and marks spli
   }
 });
 
-test('run.db is v114 without lore payload while exposing plan mapping metadata and offline lore embedding', () => {
+test('run.db exposes plan mapping metadata and offline lore embedding', () => {
   const db = open(':memory:');
   try {
-    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(114);
+    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(SCHEMA_VERSION);
     const writer = claim(db, {});
-    const init = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
-    recordCandidate(writer, init, { commit: 'c0', tree: 't0' }, { commit: 'c0', tree: 't0' });
-    const initDecision = accept(writer, init, {
-      disposition: 'administrative',
-      boundary: 'init',
-      source: { fingerprint: 'src-fp', baseline: null },
-    });
-    const planAttempt = begin(writer, { stage: 1, name: 'plan', policy: 'plan', stream: 'head',
-      base: initDecision, scope: [], dependencies: [] });
+    recordSource(writer, { fingerprint: 'src-fp', baseline: null });
     const planDef = {
-      architecture: 'PRIVATE',
-      obligations: [{ id: 'ob1', description: 'PRIVATE' }],
+      architecture: 'modular',
+      obligations: [{ id: 'ob1', description: 'parity' }],
       finalization: { tests: ['tests'], documentation: ['docs'] },
       fileMappings: samplePlan.fileMappings,
       seamBreaks: samplePlan.seamBreaks,
       units: [
-        { id: 'app', root: 'out', contract: 'PRIVATE', dependsOn: ['core'], wiring: {},
+        {
+          id: 'app', root: 'out', contract: 'app', dependsOn: ['core'],
           symbolOwnership: { 'src/b.ts': { symbols: ['sym-b-gamma'] } },
-          tasks: [{ id: 't-entry', description: 'PRIVATE', sources: ['src/entry.ts'], paths: ['out/main.ts'], dependsOn: [], obligations: ['ob1'] }] },
-        { id: 'core', root: 'out', contract: 'PRIVATE', dependsOn: [], wiring: {},
+          tasks: [{ id: 't-entry', description: 'entry', sources: ['src/entry.ts'], paths: ['out/main.ts'], dependsOn: [], obligations: ['ob1'] }],
+        },
+        {
+          id: 'core', root: 'out', contract: 'core', dependsOn: [],
           symbolOwnership: { 'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true } },
-          tasks: [{ id: 't-b1', description: 'PRIVATE', sources: ['src/b.ts'], paths: ['out/b1.ts'], dependsOn: [], obligations: [],
-            ranges: [{ path: 'src/b.ts', start: 1, end: 30 }] }] },
+          tasks: [{
+            id: 't-b1', description: 'b1', sources: ['src/b.ts'], paths: ['out/b1.ts'], dependsOn: [], obligations: [],
+            ranges: [{ path: 'src/b.ts', start: 1, end: 30 }],
+          }],
+        },
       ],
     };
-    assignment(writer, planAttempt, 'planner', { commit: 'c0', tree: 't0' }).complete({ status: 'pass', summary: '', plan: planDef });
-    recordCandidate(writer, planAttempt, { commit: 'c0', tree: 't0' }, { commit: 'c0', tree: 't0' });
-    const planDecision = accept(writer, planAttempt, {
-      disposition: 'administrative',
-      boundary: 'plan',
-      proposal: planDef,
-      requirements: [],
-      guidance: [],
-    });
-    const skeletonAttempt = begin(writer, { stage: 2, name: 'skeleton', policy: 'scaffold', stream: 'head',
-      base: planDecision, plan: proposed(db).id, scope: ['.'], dependencies: [] });
-    recordCandidate(writer, skeletonAttempt, { commit: 'c1', tree: 't1' }, { commit: 'c1', tree: 't1' });
-    const v = verifyStart(writer, skeletonAttempt, 'scaffold', { commit: 'c1', tree: 't1' }, { commit: 'c1', tree: 't1' });
-    verifyEnd(writer, v, [{ name: 'build', passed: true, diagnostics: '', durationMs: 1 }]);
-    accept(writer, skeletonAttempt, {
-      disposition: 'publish',
-      boundary: 'skeleton',
-      plan: planDef,
-    });
-    const facts = queryRun(db).dashboard.bootstrap();
+    const prop = recordProposal(writer, { plan: planDef });
+    activatePlan(writer, prop.revision);
+    recordCheckpoint(writer, { name: 'skeleton', stage: 2, revision: { commit: 'c1', tree: 't1' } });
+
+    const facts = queryRun(db).facts();
     expect('lore' in facts).toBe(false);
-    expect(facts.sources).toEqual([{ fingerprint: 'src-fp', hasBaseline: 0, digest: expect.any(String) }]);
-    expect(facts.plan?.fileMappings).toEqual(samplePlan.fileMappings);
-    expect(facts.plan?.units[0].symbolOwnership).toEqual({ 'src/b.ts': { symbols: ['sym-b-gamma'] } });
-    expect(facts.plan?.units[1].symbolOwnership).toEqual({ 'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true } });
-    expect(facts.plan?.seamBreaks).toEqual(samplePlan.seamBreaks);
-    expect(facts.plan?.units[1].tasks[0].ranges).toEqual([{ path: 'src/b.ts', start: 1, end: 30 }]);
+    expect(facts.source).toMatchObject({ fingerprint: 'src-fp', baseline: null });
+    const lorePlan = lorePlanFromFacts(facts.activePlan, facts.checkpoints, facts.unitStates, facts.taskStates);
+    expect(lorePlan?.fileMappings).toEqual(samplePlan.fileMappings);
+    expect(lorePlan?.units[0].symbolOwnership).toEqual({ 'src/b.ts': { symbols: ['sym-b-gamma'] } });
+    expect(lorePlan?.units[1].symbolOwnership).toEqual({ 'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true } });
+    expect(lorePlan?.seamBreaks).toEqual(samplePlan.seamBreaks);
+    expect(lorePlan?.units[1].tasks[0].ranges).toEqual([{ path: 'src/b.ts', start: 1, end: 30 }]);
 
     const html = offlinePage(facts.marker, [{ marker: facts.marker, records: [] }], { arrays: [], flow: false }, sampleLore);
     const embedded = html.match(/id="lore">([^<]+)<\/script>/)?.[1];

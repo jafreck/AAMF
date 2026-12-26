@@ -1,5 +1,6 @@
 import type { MigrationPhase, SessionLiveness, StageIndex } from '../policy/observations.ts';
 import type { Usage } from '../reporting/usage.ts';
+import type { StepDetail } from '../state/read-model.ts';
 
 export type { Sum, Usage } from '../reporting/usage.ts';
 
@@ -80,4 +81,7 @@ export interface Flow {
 }
 
 export { maxAttempts } from '../policy/observations.ts';
-export type { AttemptDetail } from '../state/read-model.ts';
+export type { StepDetail } from '../state/read-model.ts';
+export interface BoundedStepDetail extends StepDetail {
+  truncated?: boolean;
+}

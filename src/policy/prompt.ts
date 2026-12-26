@@ -6,7 +6,7 @@ export function projectConstraints(spec: Spec, planning: boolean) {
   const { source, target, policy } = spec;
   return {
     project: spec.projectName,
-    ...(planning ? { guidance: spec.guidance, maxApiEvolutionsPerUnit: spec.verification.maxApiEvolutionsPerUnit } : {}),
+    ...(planning ? { guidance: spec.guidance } : {}),
     requirements: spec.requirements, dependencyGuidance: dependencyGuidance(policy),
     policy: { ...policy, allowedDependencies: policy.allowedDependencies.toSorted(), prohibitedDependencies: policy.prohibitedDependencies.toSorted() },
     source: {
@@ -29,7 +29,11 @@ export interface TreeEvidence {
 }
 
 export function targetEvidence(kind: RoleInputs['evidence'], tree: string, evidence?: TreeEvidence) {
-  if (!kind) return;
+  if (!kind) {
+    if (!evidence) return;
+    if (evidence.tree !== tree) throw new Error(`Stale ${evidence.kind} evidence for target tree ${tree}`);
+    return evidence.content;
+  }
   if (evidence?.kind !== kind || !evidence.content) throw new Error(`Missing ${kind} evidence`);
   if (evidence.tree !== tree) throw new Error(`Stale ${kind} evidence for target tree ${tree}`);
   return evidence.content;

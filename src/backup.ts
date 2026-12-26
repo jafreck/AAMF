@@ -6,8 +6,8 @@ import { backup as sqliteBackup, type DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { preservesPosixMode } from './platform.ts';
 import { bindVerificationEnvironment, type Spec } from './spec.ts';
-import { objects } from './state/identity.ts';
-import { backupSource, matchingRun, sourceBinding } from './state/operator.ts';
+import { allObjects, boundSource, sourceBinding } from './state/checkpoints.ts';
+import { matchingRun } from './state/operator.ts';
 import { hash, open } from './state/schema.ts';
 import { validateBaseline } from './verification/oracle.ts';
 import { lock, openGit } from './workspace/index.ts';
@@ -40,15 +40,15 @@ async function digest(path: string) {
 
 function retained(db: DatabaseSync, spec: Spec) {
   const { id, config, revision } = matchingRun(db, spec);
-  const source = backupSource(db);
-  if (!source.manifest) throw new Error('Missing source manifest');
+  const source = boundSource(db);
+  if (!source?.manifest) throw new Error('Missing source manifest');
   sourceBinding(db, source.fingerprint);
   if (spec.oracle && !source.baseline) throw new Error('Missing oracle baseline');
   if (source.baseline !== null) validateBaseline(source.baseline);
   return {
     id, config, revision, source: source.fingerprint,
     baseline: source.baseline === null ? null : hash(source.baseline),
-    pins: objects(db).sort((a, b) => a.commit.localeCompare(b.commit)),
+    pins: allObjects(db).sort((a, b) => a.commit.localeCompare(b.commit)),
   };
 }
 
@@ -85,7 +85,6 @@ export async function backup(spec: Spec, destination: string, options: BackupOpt
     try {
       const database = join(root, 'run.db');
       const bundle = join(root, 'git.bundle');
-      // Source manifest and immutable baseline bytes live inside this same DB snapshot.
       await sqliteBackup(db, database);
       await git.bundle(bundle, binding.pins);
       await sync(database);

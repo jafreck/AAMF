@@ -99,9 +99,6 @@ function checkScopes(unit: Unit, problems: string[]) {
     problems.push(error instanceof Error ? error.message : String(error));
     return;
   }
-  for (const file of Object.keys(unit.wiring)) {
-    if (!contains(unit.root, file) && !file.startsWith('.aamf-wiring/')) problems.push(`Wiring outside unit ${unit.id}: ${file}`);
-  }
   for (const file of unit.tasks.flatMap(task => task.paths)) {
     if (!contains(unit.root, file)) problems.push(`Path outside unit ${unit.id}: ${file}`);
   }
@@ -1088,15 +1085,8 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
   } catch (error) {
     problems.push(error instanceof Error ? error.message : String(error));
   }
-  const evolutions = new Map<string, number>();
   for (const unit of plan.units) {
     unique(unit.dependsOn, 'unit dependency', problems);
-    for (const key of unique(unit.evolves ?? [], 'API evolution', problems)) {
-      if (!unit.dependsOn.includes(key)) problems.push(`API evolution requires a direct dependency on ${key}`);
-      const count = (evolutions.get(key) ?? 0) + 1;
-      if (count > spec.verification.maxApiEvolutionsPerUnit) problems.push(`API evolution budget exceeded: ${key}`);
-      evolutions.set(key, count);
-    }
   }
   const assigned = new Set<string>();
   for (const unit of plan.units) for (const task of unit.tasks) {

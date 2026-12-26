@@ -71,9 +71,6 @@ it('breaks individual seams and derives dependencies for every remaining seam', 
   expect(validate(spec, source, input, facts).seamBreaks).toEqual(input.seamBreaks);
   unit.dependsOn = [];
   expect(validate(spec, source, input, facts).units[0].dependsOn).toEqual(['api']);
-  unit.evolves = ['api'];
-  expect(validate(spec, source, input, facts).units[0].dependsOn).toEqual(['api']);
-  unit.evolves = undefined;
   input.seamBreaks[0].seams = [callSeam, typeSeam];
   expect(validate(spec, source, input, facts).units[0].dependsOn).toEqual([]);
   input.seamBreaks[0].seams = [callSeam, typeSeam, 'ffffffffffff', 'eeeeeeeeeeee'];

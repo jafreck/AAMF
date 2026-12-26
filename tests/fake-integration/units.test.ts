@@ -1,13 +1,14 @@
-import { fixture, request, task, unit } from './units-fixture.ts';
-import * as decisions from '../../src/state/accept.ts';
+import { fixture, task, unit } from './units-fixture.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
 import { result } from '../../src/contracts.ts';
-import { accepted, required, tip } from '../../src/state/identity.ts';
-import { readFacts } from '../../src/state/read-facts.ts';
+import { TaskBudgetPausedError } from '../../src/migration/services.ts';
+import { checkpoint } from '../../src/state/checkpoints.ts';
+import { readFacts } from '../../src/state/read-model.ts';
+import { taskStatusOf, unitPhaseOf } from '../shared/ledger-probes.ts';
 
 it('limits implementation context to the assigned task even when the unit has dependencies', async () => {
   const f = await fixture([unit('library'), unit('consumer', ['library'])]);
@@ -56,264 +57,151 @@ it('scopes retry guidance to the retry session as an explicit assignment instruc
   expect(f.spec.guidance).toEqual(['Design one crate for the library.']);
 });
 
-it('carries a rejected implementation question exactly once without treating it as resolver authority', async () => {
-  const f = await fixture([unit('lib'), unit('unrelated')]);
-  f.intercept.writer = async a => {
-    if (a.job === 'scaffold') return undefined;
-    if (a.attempt === 1) return result.parse({ status: 'failed', summary: 'Clarify',
-      findings: [{ id: 'rounding', message: 'Round fractions?', paths: ['lib/module'], obligations: ['behavior'] }] });
-    expect(a.role).toBe('implementer');
-    expect(a.previous).toMatchObject({ error: 'Edit rejected: Clarify', findings: [{ message: 'Round fractions?' }] });
-    expect(a.findings).toEqual([]);
-    expect(a.instructions).not.toContain('unrelated');
-  };
-  await f.execute('run', 'unit:lib');
-  expect(f.calls.filter(a => a.role === 'implementer' && a.job === 'task')).toHaveLength(2);
-});
+it('runs edit-only implementer -> semantic auditor -> bounded repair loop, pauses cleanly on exhaustion, and resumes', async () => {
+  const f = await fixture([unit('core')], 1);
+  f.spec.verification.maxTaskAuditFailures = 3;
+  f.spec.verification.escalationPolicy = 'pause';
+  let taskWrites = 0;
+  let auditCalls = 0;
+  let allowPass = false;
 
-it('shows a re-auditor the repaired file, not the full local repair grant', async () => {
-  const f = await fixture([{ ...unit('lib'), tasks: [
-    { ...task('make-lib', 'lib/module'), paths: ['lib/module', 'lib/unused'] },
-  ] }]);
-  let rejected = false;
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role === 'implementer' && a.job === 'task') {
+      const req = materialize(f.spec, a);
+      expect(req.grants).toEqual({ read: true, write: true, shell: false, delegate: false });
+      taskWrites++;
+      await mkdir(join(cwd, 'core'), { recursive: true });
+      await writeFile(join(cwd, 'core/module'), allowPass ? 'fixed-v4' : `draft-${taskWrites}`);
+      return result.parse({ status: 'pass', summary: `write ${taskWrites}`, outputFiles: ['core/module'] });
+    }
+    return undefined;
+  };
   f.intercept.auditor = async a => {
-    if (a.job === 'audit' && !rejected) {
-      rejected = true;
-      return result.parse({
-        status: 'failed', summary: 'missing edge case', checkedFiles: a.scope,
-        findings: [{ id: 'edge', message: 'handle edge case', paths: ['lib/module', 'lib/unused'], obligations: [] }],
-      });
+    if (a.job === 'task') {
+      auditCalls++;
+      if (!allowPass) {
+        return result.parse({
+          status: 'failed',
+          summary: `semantic bug #${auditCalls}`,
+          findings: [{ id: `bug-${auditCalls}`, message: `missing edge case ${auditCalls}`, paths: ['core/module'], obligations: ['behavior'], severity: 'major' }],
+        });
+      }
     }
     return undefined;
   };
-  f.intercept.writer = async (a, cwd) => {
-    if (a.role !== 'resolver') return undefined;
-    await writeFile(join(cwd, 'lib/module'), 'fixed');
-    return result.parse({ status: 'pass', summary: 'fixed', outputFiles: ['lib/module'] });
-  };
-  await f.execute('run', 'unit:lib');
-  expect(f.calls.find(a => a.role === 'resolver')?.scope).toEqual(['lib/module', 'lib/unused']);
-  expect(f.calls.find(a => a.job === 'confirmation')).toMatchObject({
-    scope: ['lib/module'], findings: [{ id: 'finding-1', paths: ['lib/module'] }],
-  });
-});
 
-it('replays real recorded leaf assignments at width one after reversed parallel acceptance', async () => {
-  const units = [{ ...unit('lib'), tasks: [
-    { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }, task('light', 'lib/light'),
-  ] }, unit('sibling'), unit('finish', ['lib', 'sibling'])];
-  const parallel = await fixture(units);
-  const light = Promise.withResolvers<void>();
-  const accept = decisions.accept;
-  const listener = vi.spyOn(decisions, 'accept').mockImplementation((...args) => {
-    const decision = accept(...args);
-    if (decision.name === 'task:light') light.resolve();
-    return decision;
-  });
-  parallel.intercept.writer = async work => {
-    if (work.scope[0] === 'lib/heavy') await light.promise;
-  };
-  const expected = await parallel.execute('run', 'unit:finish');
-  listener.mockRestore();
-  using db = parallel.read();
-  expect(accepted(db, 'task:light')!.id).toBeLessThan(accepted(db, 'task:heavy')!.id);
-  const replayDir = join(parallel.spec.pipeline.stateDir, 'recordings');
-  await mkdir(replayDir);
-  const records = db.prepare('SELECT input,result FROM assignments').all();
-  for (const row of records) {
-    const prompt = materialize(parallel.spec, JSON.parse(String(row.input)));
-    const answer = result.parse(JSON.parse(String(row.result)));
-    const files = Object.fromEntries((answer.outputFiles ?? []).map(path => [path, parallel.show(expected.commit, path)]));
-    await writeFile(join(replayDir, `${prompt.promptHash}.json`), JSON.stringify({ result: answer, files }));
-  }
-
-  const serial = await fixture(units, 1, 1);
-  serial.spec.agents.runtime = 'replay';
-  serial.spec.agents.replayDir = replayDir;
-  const replayed = await serial.execute('run', 'unit:finish');
-  using replay = serial.read();
-  expect(accepted(replay, 'task:heavy')!.id).toBeLessThan(accepted(replay, 'task:light')!.id);
-  for (const ledger of [db, replay]) {
-    const skeleton = accepted(ledger, 'skeleton')!;
-    expect(accepted(ledger, 'task:make-sibling')!.base).toBe(skeleton.id);
-  }
-  expect(replayed.tree).toBe(expected.tree);
-  expect(readFacts(replay).invocations.filter(row => row.hasError === 0)).toHaveLength(records.length);
-});
-
-it('overlaps independent units, joins a wide diamond with ordered overlapping paths, and stops at its closure', async () => {
-  const f = await fixture([
-    { ...unit('a'), tasks: [
-      task('seed', 'a/value'), task('left', 'a/value', ['seed']), task('right', 'a/right', ['seed']),
-      task('join', 'a/join', ['right', 'left']),
-    ] },
-    unit('b'), unit('finish', ['a', 'b']), unit('later', ['finish']),
-  ]);
-  const started = Promise.withResolvers<void>();
-  const fast = Promise.withResolvers<void>();
-  f.intercept.writer = async (a, cwd) => {
-    const [file] = a.scope;
-    const read = (file: string) => readFileSync(join(cwd, file), 'utf8');
-    if (file === 'a/value' && !existsSync(join(cwd, file))) {
-      started.resolve();
-      await fast.promise;
-      return 'seed';
-    }
-    if (file === 'b/module') {
-      await started.promise;
-      fast.resolve();
-    }
-    if (file === 'a/value' || file === 'a/right') expect(read('a/value')).toBe('seed');
-    if (file === 'a/join') expect([read('a/value'), read('a/right')]).toEqual(['a/value', 'a/right']);
-    if (file === 'finish/module') expect([read('a/join'), read('b/module')]).toEqual(['a/join', 'b/module']);
-    return undefined;
-  };
-  const head = await f.execute('run', 'unit:finish');
-  expect(f.peak()).toBe(2);
-  expect(f.show(head.commit, 'a/value')).toBe('a/value');
-  expect(f.calls.some(a => a.job === 'integrate')).toBe(false);
-  using db = f.read();
-  const facts = readFacts(db);
-  expect(accepted(db, 'publish:later')).toBeUndefined();
-  expect(tip(db, 'leaf:seed')).toBeUndefined();
-  expect(facts.boundaries.filter(row => row.name.startsWith('cut:')).map(row => row.name))
-    .toEqual(['cut:a', 'cut:b', 'cut:finish']);
-  expect(facts.compositions.filter(row => row.work === accepted(db, 'integrate:a')!.work)).toHaveLength(4);
-});
-
-it('prioritizes the weighted leaf at width one and allows deliverable content without byte-inequality rejection', async () => {
-  const f = await fixture([{
-    ...unit('lib'), wiring: { 'lib/index.ts': 'temporary' },
-    tasks: [task('light', 'lib/light'), { ...task('heavy', 'lib/heavy'), estimatedLines: 100 }],
-  }], 1, 1);
-  f.intercept.writer = async (a, cwd) => {
-    if (a.job === 'scaffold') {
-      await mkdir(join(cwd, 'lib'), { recursive: true });
-      await writeFile(join(cwd, 'lib/index.ts'), 'export {};\n');
-      await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
-      return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json', 'lib/index.ts'] });
-    }
-    if (a.job === 'integrate' && a.scope.length === 1 && a.scope[0] === 'lib/index.ts') return 'temporary';
-    if (a.job === 'integrate' && a.scope[0] === 'lib') {
-      return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
-    }
-    return undefined;
-  };
-  const head = await f.execute('run', 'unit:lib');
-  expect(f.show(head.commit, 'lib/index.ts')).toBe('temporary');
-  expect(f.edits).toEqual(['lib/heavy', 'lib/light', 'lib/index.ts']);
-  using db = f.read();
-  const facts = readFacts(db);
-  expect(required(db).name).toBe('publish:lib');
-  expect(facts.verifications.filter(row => row.subject !== row.actual && row.kind === 'task')).toHaveLength(2);
-  expect(facts.work.find(row => row.name === 'task:heavy')?.policy).toBe('task');
-  expect(db.prepare(`SELECT path FROM audit_files f JOIN verifications v ON v.id=f.verification
-    WHERE v.attempt=? AND path='lib/heavy'`).get(accepted(db, 'integrate:lib')!.attempt)).toEqual({ path: 'lib/heavy' });
-});
-
-it('recovers an interrupted API reservation, rechecks dependents and advances certificates without inventing edits', async () => {
-  const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['client', 'lib'])]);
-  const abort = new AbortController();
-  f.intercept.writer = async (a, cwd) => {
-    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) {
-      return { ...request('lib'), findings: [{ id: 'missing', message: 'needs a typed export', paths: ['consumer/module'], obligations: [] }] };
-    }
-    if (a.job === 'integrate' && JSON.parse(a.instructions).requester && !abort.signal.aborted) abort.abort();
-    return undefined;
-  };
-  await expect(f.execute('run', 'unit:consumer', abort.signal)).rejects.toThrow();
+  await expect(f.execute('run', 'unit:core')).rejects.toBeInstanceOf(TaskBudgetPausedError);
+  expect(taskWrites).toBe(3);
+  expect(auditCalls).toBe(3);
   {
     using db = f.read();
-    expect(required(db).name).toBe('publish:client');
-    expect(db.prepare('SELECT upstream FROM api_requests JOIN api_reservations ON request=id').all())
-      .toEqual([{ upstream: 'lib' }]);
+    expect(taskStatusOf(db, 'core', 'make-core')).toBe('paused');
+    expect(unitPhaseOf(db, 'core')).toBe('paused');
+    expect(checkpoint(db, 'unit:core')).toBeUndefined();
+    const facts = readFacts(db);
+    expect(facts.steps.filter(s => s.kind === 'task-repair')).toHaveLength(2);
+    expect(facts.sessions.at(-1)?.outcome).toBe('paused');
   }
-  const final = await f.execute('resume', 'unit:consumer');
-  const resumed = f.calls.filter(a => a.job === 'integrate' && JSON.parse(a.instructions).requester).at(-1);
-  expect(JSON.parse(resumed!.instructions)).toMatchObject({
-    reason: 'Add a typed entry point',
-    proposal: { summary: 'missing upstream function', findings: [{ id: 'missing', message: 'needs a typed export' }] },
-  });
-  expect(resumed?.findings).toEqual([]);
-  expect(f.show(final.commit, 'lib/api')).toBe('lib/api');
+
+  allowPass = true;
+  const resumed = await f.execute('resume', 'unit:core');
+  expect(resumed.name).toBe('unit:core');
+  expect(f.show(resumed.commit, 'core/module')).toBe('fixed-v4');
   using db = f.read();
-  expect(required(db, 'unit:lib').id).toBe(final.id);
-  expect(required(db, 'unit:client').id).toBe(final.id);
-  expect(db.prepare("SELECT version FROM certificates WHERE unit='client' AND acceptance=?").get(final.id)?.version)
-    .toBe(accepted(db, 'publish:client')!.id);
-  expect(db.prepare("SELECT certificate FROM certificate_dependencies WHERE acceptance=? AND unit='client'").get(final.id))
-    .toEqual({ certificate: final.id });
-  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(1);
-  expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  expect(taskStatusOf(db, 'core', 'make-core')).toBe('done');
+  expect(unitPhaseOf(db, 'core')).toBe('done');
 });
 
-it.each(['unrelated', 'exhausted'])('does not convert a blocked %s API request to a local retry', async reason => {
-  const f = await fixture([unit('lib'), unit('client', ['lib'])], 0);
-  f.intercept.writer = async a => a.scope[0] === 'client/module' ? request(reason === 'unrelated' ? 'client' : 'lib') : undefined;
-  for (const action of ['run', 'resume'] as const) {
-    await expect(f.execute(action, 'unit:client')).rejects.toThrow(reason === 'unrelated' ? /Unauthorized API/ : /API evolution budget/);
-  }
-  expect(f.calls.filter(a => a.role === 'implementer' && a.scope[0] === 'client/module')).toHaveLength(1);
-  expect(f.edits).toEqual(['lib/module']);
-  using db = f.read();
-  expect(accepted(db, 'publish:client')).toBeUndefined();
-  expect(db.prepare('SELECT count(*) n FROM api_reservations').get()?.n).toBe(0);
-});
+it('supports opt-in escalate policy when task audit budget exhausts and carries findings into unit parity', async () => {
+  const f = await fixture([unit('core')], 1);
+  f.spec.verification.maxTaskAuditFailures = 1;
+  f.spec.verification.escalationPolicy = 'escalate';
+  let paritySawOpenDebt = false;
 
-it('does not overwrite a newer upstream when resuming a conflicting retained proposal', async () => {
-  const f = await fixture([unit('lib'), { ...unit('a', ['lib']), evolves: ['lib'] },
-    { ...unit('b', ['lib']), evolves: ['lib'] }], 2);
-  const abort = new AbortController();
-  f.intercept.writer = async a => {
-    if (a.scope[0] === 'a/module' && !abort.signal.aborted) abort.abort();
-    return a.job === 'integrate' && JSON.parse(a.instructions).requester ? (abort.signal.aborted ? 'new' : 'old') : undefined;
+  f.intercept.auditor = async a => {
+    if (a.job === 'task') {
+      return result.parse({
+        status: 'failed',
+        summary: 'unresolved task edge case',
+        findings: [{ id: 'task-debt', message: 'needs unit-level fix', paths: ['core/module'], obligations: ['behavior'], severity: 'major' }],
+      });
+    }
+    if (a.job === 'parity') {
+      paritySawOpenDebt = a.findings.some(item => item.message.includes('needs unit-level fix'));
+      return result.parse({ status: 'pass', summary: 'parity clean', witnessed: a.obligations });
+    }
+    return undefined;
   };
-  await expect(f.execute('run', 'unit:a', abort.signal)).rejects.toThrow();
-  const head = await f.execute('resume', 'unit:b');
-  await expect(f.execute('resume', 'unit:a')).rejects.toThrow(/preimage conflict/i);
+
+  const head = await f.execute('run', 'unit:core');
+  expect(head.name).toBe('unit:core');
+  expect(paritySawOpenDebt).toBe(true);
   using db = f.read();
-  expect(required(db).id).toBe(head.id);
-  expect(f.show(head.commit, 'lib/api')).toBe('new');
-  expect(accepted(db, 'publish:a')).toBeUndefined();
+  expect(taskStatusOf(db, 'core', 'make-core')).toBe('escalated');
+  expect(unitPhaseOf(db, 'core')).toBe('done');
+});
+
+it('overlaps independent units, joins a diamond DAG with exclusive file locking, and stops at closure', async () => {
+  const f = await fixture([
+    {
+      ...unit('a'),
+      tasks: [
+        task('seed', 'a/value'),
+        task('left', 'a/value', ['seed']),
+        task('right', 'a/right', ['seed']),
+        task('join', 'a/join', ['right', 'left']),
+      ],
+    },
+    unit('b'),
+    unit('finish', ['a', 'b']),
+    unit('later', ['finish']),
+  ], 2);
+  const started = Promise.withResolvers<void>();
+  const fast = Promise.withResolvers<void>();
+  let concurrentOnSameFile = false;
+  const activeFiles = new Set<string>();
+
+  f.intercept.writer = async (a, cwd) => {
+    const [file] = a.scope;
+    if (a.job === 'task') {
+      if (activeFiles.has(file)) concurrentOnSameFile = true;
+      activeFiles.add(file);
+    }
+    try {
+      const read = (target: string) => readFileSync(join(cwd, target), 'utf8');
+      if (file === 'a/value' && !existsSync(join(cwd, file))) {
+        started.resolve();
+        await fast.promise;
+        return 'seed';
+      }
+      if (file === 'b/module') {
+        await started.promise;
+        fast.resolve();
+      }
+      if (file === 'a/value' || file === 'a/right') expect(read('a/value')).toBe('seed');
+      if (file === 'a/join') expect([read('a/value'), read('a/right')]).toEqual(['a/value', 'a/right']);
+      if (file === 'finish/module') expect([read('a/join'), read('b/module')]).toEqual(['a/join', 'b/module']);
+      return undefined;
+    } finally {
+      activeFiles.delete(file);
+    }
+  };
+
+  const head = await f.execute('run', 'unit:finish');
+  expect(f.peak()).toBe(2);
+  expect(concurrentOnSameFile).toBe(false);
+  expect(f.show(head.commit, 'a/value')).toBe('a/value');
+  using db = f.read();
+  expect(checkpoint(db, 'unit:a')).toBeDefined();
+  expect(checkpoint(db, 'unit:b')).toBeDefined();
+  expect(checkpoint(db, 'unit:finish')).toBeDefined();
+  expect(checkpoint(db, 'unit:later')).toBeUndefined();
 });
 
 it('rejects a stop boundary behind the current head while keeping the exact boundary idempotent', async () => {
   const f = await fixture([unit('lib')]);
   await f.execute('run', 'unit:lib');
   await expect(f.execute('resume', 'plan'))
-    .rejects.toThrow(/Requested boundary plan is behind the current head publish:lib/);
-  expect((await f.execute('resume', 'unit:lib')).name).toBe('publish:lib');
-});
-
-it('resets an exhausted Stage 3 task retry budget on resume without retry or rewind', async () => {
-  const f = await fixture([unit('core')], 1, 1);
-  f.spec.verification.maxTaskRetries = 1;
-  let taskCalls = 0;
-  let succeedAt = Infinity;
-  const attemptNumbers: number[] = [];
-  f.intercept.writer = async a => {
-    if (a.job === 'scaffold' || a.job === 'integrate') return;
-    attemptNumbers.push(a.attempt);
-    if (taskCalls++ < succeedAt) return result.parse({ status: 'failed', summary: `task-fail-${taskCalls}` });
-    return 'recovered';
-  };
-
-  await expect(f.execute('run', 'unit:core')).rejects.toThrow(/task:make-core exhausted \(round limit\)/);
-  expect(taskCalls).toBe(2);
-  expect(attemptNumbers).toEqual([1, 2]);
-
-  await expect(f.execute('resume', 'unit:core')).rejects.toThrow(/task:make-core exhausted \(round limit\)/);
-  expect(taskCalls).toBe(4);
-  expect(attemptNumbers).toEqual([1, 2, 3, 4]);
-
-  succeedAt = 4;
-  const head = await f.execute('resume', 'unit:core');
-  expect(head.name).toBe('publish:core');
-  expect(taskCalls).toBe(5);
-  expect(attemptNumbers).toEqual([1, 2, 3, 4, 5]);
-  using db = f.read();
-  expect(accepted(db, 'task:make-core')).toBeDefined();
-  const rows = readFacts(db).attempts.filter(row => row.name === 'task:make-core');
-  expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
-  expect(new Set(rows.map(row => row.session)).size).toBe(3);
+    .rejects.toThrow(/Requested boundary plan is behind the current head unit:lib/);
+  expect((await f.execute('resume', 'unit:lib')).name).toBe('unit:lib');
 });
