@@ -273,3 +273,16 @@ it('scopes Rust formatting to owning Cargo manifests', async () => {
   ]);
   expect(await run(['src/lib.rs'], ['src/lib.rs'])).toEqual([]);
 });
+
+it('couples manifest paths with existing sibling or ancestor lockfiles', async () => {
+  const { coupledLockfiles, isLockfile } = await import('../../../src/languages/index.ts');
+  const rust = language(config('rust'), 'rust');
+  const entries = new Map([['Cargo.lock', {}], ['crates/a/Cargo.toml', {}], ['crates/b/Cargo.lock', {}]]);
+  expect(isLockfile(rust, 'Cargo.lock')).toBe(true);
+  expect(isLockfile(rust, 'crates/b/Cargo.lock')).toBe(true);
+  expect(isLockfile(rust, 'crates/a/Cargo.toml')).toBe(false);
+  expect(coupledLockfiles(rust, ['crates/a/Cargo.toml'], entries)).toEqual(['Cargo.lock']);
+  expect(coupledLockfiles(rust, ['crates/b/Cargo.toml'], entries)).toEqual(['Cargo.lock', 'crates/b/Cargo.lock']);
+  expect(coupledLockfiles(rust, ['crates/a/src/lib.rs'], entries)).toEqual([]);
+  expect(coupledLockfiles(rust, ['crates/a/Cargo.toml'], new Map())).toEqual([]);
+});

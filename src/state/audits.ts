@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { result, type Gate } from '../contracts.ts';
+import { isDeferredFinding, result, type Gate } from '../contracts.ts';
 import { assertRepairs } from '../migration/repair-state.ts';
 import type { Attempt } from './work.ts';
 import { latestPlanRevision } from './plan-revisions.ts';
@@ -54,7 +54,9 @@ export function auditWitnesses(writer: Writer, job: Attempt, verification: numbe
   if (!sources.length) throw new Error('Missing independent audit');
   const witnesses = sources.flatMap(source => {
     const verdict = result.parse(JSON.parse(String(source.result)));
-    if (verdict.status !== 'pass' || verdict.findings.length) throw new Error('Unresolved audit findings');
+    if (verdict.status !== 'pass' || verdict.findings.some(finding => !isDeferredFinding(finding, job.stage))) {
+      throw new Error('Unresolved audit findings');
+    }
     return verdict.witnessed;
   });
   const witnessed = new Set(witnesses);
@@ -68,7 +70,7 @@ export function auditWitnesses(writer: Writer, job: Attempt, verification: numbe
     throw new Error('Outstanding obligations');
   }
   if (proof.settle) assertSettlements(writer, job, obligations, proof);
-  if (proof.repairing) assertRepairs(db, job.attempt, verification);
+  if (proof.repairing) assertRepairs(db, job.attempt, verification, job.stage);
   return obligations;
 }
 

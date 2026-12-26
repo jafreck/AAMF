@@ -136,8 +136,8 @@ Choose unit boundaries around the target architecture, not source structure.
 Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
 Order overlapping tasks by dependency. Include temporary verification
 wiring under .aamf-wiring/ scratch paths when needed. Reserve disjoint finalization test and documentation paths. Define observable obligations
-and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured
-requirement obligations are added by the validator to every unit; do not declare or paraphrase them. Address every
+and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured requirement obligations are runtime-managed (unit-scoped requirements are added to every unit;
+workspace-scoped requirements are audited at parity); do not declare or paraphrase them. Address every
 configured requirement in the design.`, {
     source: 'overview', tools: 'read',
     criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
@@ -192,17 +192,20 @@ against the original failure and list its exact id in confirmed only if resolved
 witnessed and confirmed id: checked target path, relevant line if present, and a concrete reason explaining
 the evidence. Confirmations must cite the causal change. Report actionable gaps as findings with unique ids,
 severity, category, affected paths and obligation ids. Missing evidence is failed, not a waiver.
-Failed never certifies anything; report actionable defects as major or critical. Minor/info are advisory.`, {
+Failed never certifies anything. Report every actionable defect at the current stage (including real minor source-parity
+defects) without deferredToStage so it is repaired. Set deferredToStage (4 or 5) only for findings that genuinely cannot be
+satisfied until workspace integration (4) or full-workspace parity (5), such as end-to-end benchmarks or workspace-wide unused
+dependencies before all crates are wired.`, {
     source: 'assigned', tools: 'read',
     criteria: `checkedFiles must equal scope, including additions, manifests and deletions even if absent from a patch.
 Cite existing one-based lines or inclusive ranges only.`,
   }, target, review, {
     audit: defineJob('auditor', 'audit', 'read', [3, 4, 5], target, review, {
       evidence: 'gates',
-      instruction: 'Pass only with all obligations witnessed and no findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically against contract, policy and obligations.',
+      instruction: 'Pass only with all obligations witnessed and no non-deferred findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically against contract, policy and obligations.',
     }),
     confirmation: defineJob('auditor', 'confirmation', 'read', [3, 4, 5], target, confirmation, {
-      evidence: 'causal', instruction: `Pass only with all obligations witnessed and no new findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically.
+      evidence: 'causal', instruction: `Pass only with all obligations witnessed and no new non-deferred findings. Passing runtime gate outcomes in evidence are authoritative for build/boundary/test/lint/policy verification; inspect source and target statically and semantically.
 Confirm each assigned finding by exact id and cite at least one of that finding's exact paths.`,
     }),
     discovery: defineJob('auditor', 'discovery', 'read', [5], target, review, {

@@ -12,7 +12,7 @@ import { decide, packages } from '../../../src/migration/operations.ts';
 import { requirements } from '../../../src/migration/policy.ts';
 import { plan as planStage } from '../../../src/migration/planning.ts';
 import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
-import { required } from '../../../src/state/identity.ts';
+import { frozen, required } from '../../../src/state/identity.ts';
 import { readAttemptDetails, readDiagnostics, readFacts } from '../../../src/state/read-facts.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { begin, fail } from '../../../src/state/work.ts';
@@ -794,4 +794,161 @@ it('formats only changed, non-protected files before verification', async () => 
     selection: { obligations: [] }, effects: { disposition: 'retain' },
   }, { maxAttempts: 1 }, signal);
   expect(formatted).toEqual([['prod.js']]);
+});
+
+it('caps Stage 3 parallel repair packages at 2 even with 4 disjoint findings', async () => {
+  const { s, change, plan, signal } = await planned();
+  const seenScopes: (readonly string[])[] = [];
+  const edit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'resolver') {
+      seenScopes.push(a.scope);
+      for (const file of a.scope) {
+        await mkdir(join(env.cwd, file, '..'), { recursive: true });
+        await writeFile(join(env.cwd, file), 'fixed');
+      }
+      return result.parse({ status: 'pass', summary: 'fixed', outputFiles: a.scope });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit) }, {
+    ...change, stage: 3, stream: 'private:unit:api', policy: 'unit', unit: plan.units[0], scope: ['src'],
+    findings: [gap('f1', 'src/a'), gap('f2', 'src/b'), gap('f3', 'src/c'), gap('f4', 'src/d')],
+    effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(seenScopes).toHaveLength(2);
+  expect(seenScopes.flat().sort()).toEqual(['src/a', 'src/b', 'src/c', 'src/d']);
+});
+
+it('couples existing lockfiles into manifest repair packages', async () => {
+  const { s, change, db, plan, signal } = await propose();
+  const baseWithLock = await decide({
+    ...s,
+    verify: async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }],
+    dispatch: checked(async (a, env) => {
+      if (a.role === 'auditor') return verdict(a);
+      await mkdir(join(env.cwd, 'pkg'), { recursive: true });
+      await writeFile(join(env.cwd, 'pkg/package.json'), '{"name":"pkg"}\n');
+      await writeFile(join(env.cwd, 'package-lock.json'), '{"lockfileVersion":3}\n');
+      return result.parse({ status: 'pass', summary: 'seeded', outputFiles: ['pkg/package.json', 'package-lock.json'] });
+    }),
+  }, {
+    ...change, stage: 2, name: 'skeleton', policy: 'scaffold', scope: ['.'],
+    role: 'implementer', job: 'scaffold', authoredPaths: ['pkg/package.json', 'package-lock.json'],
+    findings: undefined, effects: { disposition: 'publish', boundary: 'skeleton', plan },
+  }, { maxAttempts: 1 }, signal);
+  const scopes: (readonly string[])[] = [];
+  const edit: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    scopes.push(a.scope);
+    await writeFile(join(env.cwd, 'pkg/package.json'), '{"name":"pkg","version":"1.0.0"}\n');
+    await writeFile(join(env.cwd, 'package-lock.json'), '{"lockfileVersion":3,"packages":{}}\n');
+    return result.parse({ status: 'pass', summary: 'updated manifest and lockfile', outputFiles: ['pkg/package.json', 'package-lock.json'] });
+  };
+  await decide({ ...s, dispatch: checked(edit) }, {
+    ...change, name: 'integrate:pkg', stream: 'private:unit:pkg', base: baseWithLock, plan: frozen(db).id,
+    stage: 3, policy: 'unit', unit: plan.units[0], scope: ['pkg'],
+    findings: [gap('manifest-fix', 'pkg/package.json')], effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(scopes).toEqual([['pkg/package.json', 'package-lock.json']]);
+});
+
+it('preserves completed sibling edits when another parallel repair package fails first', async () => {
+  const { s, change, signal } = await fixture();
+  const calls: string[] = [];
+  let failOnce = true;
+  const siblingFailed = Promise.withResolvers<void>();
+  const edit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'resolver') {
+      const file = a.scope[0];
+      calls.push(file);
+      if (file === 'b' && failOnce) {
+        failOnce = false;
+        siblingFailed.resolve();
+        return result.parse({ status: 'failed', summary: 'blocked on b' });
+      }
+      if (file === 'a') await siblingFailed.promise;
+      await writeFile(join(env.cwd, file), `fixed-${file}`);
+      return result.parse({ status: 'pass', summary: `fixed ${file}`, outputFiles: [file] });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit) }, {
+    ...change, findings: [gap('a', 'a'), gap('b', 'b')],
+  }, { maxAttempts: 2 }, signal);
+  expect(calls.sort()).toEqual(['a', 'b', 'b']);
+});
+
+it('records rejection feedback for all failed parallel packages', async () => {
+  const { s, change, signal } = await fixture();
+  const seenFeedback: Record<string, string | undefined> = {};
+  let attempt = 0;
+  const edit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'resolver') {
+      const file = a.scope[0];
+      if (attempt < 2) {
+        attempt++;
+        return result.parse({ status: 'failed', summary: `fail-${file}` });
+      }
+      seenFeedback[file] = a.previous?.error;
+      await writeFile(join(env.cwd, file), `fixed-${file}`);
+      return result.parse({ status: 'pass', summary: `fixed ${file}`, outputFiles: [file] });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(edit) }, {
+    ...change, findings: [gap('a', 'a'), gap('b', 'b')],
+  }, { maxAttempts: 2 }, signal);
+  expect(seenFeedback.a).toContain('fail-a');
+  expect(seenFeedback.a).toContain('fail-b');
+  expect(seenFeedback.b).toContain('fail-a');
+  expect(seenFeedback.b).toContain('fail-b');
+});
+
+it('defers stage-inapplicable audit findings without dropping real minor defects', async () => {
+  const { s, change, plan, signal } = await planned();
+  let audited = false;
+  const resolverIds: string[] = [];
+  const custom: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'auditor' && !audited) {
+      audited = true;
+      return result.parse({
+        status: 'failed', summary: 'mixed findings', checkedFiles: a.scope,
+        findings: [
+          gap('auth-bug', 'a'),
+          { id: 'hdfs-floor', message: 'minor parity defect', paths: ['a'], obligations: [], severity: 'minor' },
+          { id: 'unused-deps', message: 'wait for all crates', paths: ['a'], obligations: [], severity: 'minor', deferredToStage: 5 },
+          { id: 'perf-bench', message: 'needs binary', paths: ['a'], obligations: [], severity: 'info', deferredToStage: 5 },
+        ],
+      });
+    }
+    if (a.role === 'resolver') {
+      resolverIds.push(...a.findings.map(f => f.rawId ?? f.id));
+      await writeFile(join(env.cwd, a.scope[0]), 'repaired');
+      return result.parse({ status: 'pass', summary: 'repaired', outputFiles: [a.scope[0]] });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await decide({ ...s, dispatch: checked(custom) }, {
+    ...change, stage: 3, name: 'integrate:api', stream: 'private:unit:api', policy: 'unit',
+    role: 'implementer', job: 'integrate', unit: plan.units[0], scope: ['a'],
+    findings: undefined, effects: { disposition: 'retain' },
+  }, { maxAttempts: 2 }, signal);
+  expect(resolverIds.sort()).toEqual(['auth-bug', 'hdfs-floor']);
+  const auditPass = await decide({
+    ...s,
+    dispatch: checked(async (a, env, accounting) => {
+      if (a.role === 'auditor') {
+        return result.parse({
+          status: 'pass', summary: 'unit ok', checkedFiles: a.scope,
+          findings: [{ id: 'perf-bench', message: 'needs binary', paths: ['a'], obligations: [], severity: 'info', deferredToStage: 5 }],
+        });
+      }
+      return dispatch(a, env, accounting);
+    }),
+  }, {
+    ...change, stage: 3, name: 'integrate:pass-deferred', stream: 'private:unit:pass', policy: 'unit',
+    role: 'implementer', job: 'integrate', unit: plan.units[0], scope: ['a'],
+    findings: undefined, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(auditPass).toBeDefined();
 });

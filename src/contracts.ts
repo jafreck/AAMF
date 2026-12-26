@@ -15,6 +15,8 @@ export type Attribution =
   | { kind: 'unattributable'; reason: 'non-assertion' | 'no-identities' | 'invalid-report' }
   | { kind: 'unattributable'; reason: 'duplicate-name'; test: TestIdentity };
 export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
+export const isDeferredFinding = (finding: Pick<Issue, 'deferredToStage'>, stage?: number) =>
+  stage !== undefined && finding.deferredToStage !== undefined && stage < finding.deferredToStage;
 type FileEntry = { blob: string; mode: string };
 export type ParityChange = { key: string; opaque?: FileEntry & { path: string; digest: string } } & (
   | { delta: { path: string; before: FileEntry | null; after: FileEntry | null }; patch?: string }

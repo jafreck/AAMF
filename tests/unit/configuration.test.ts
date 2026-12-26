@@ -30,7 +30,7 @@ const antigravityConfig = {
 };
 const config = {
   version: 2, projectName: 'addition', guidance: ['Use pure functions'],
-  requirements: [{ id: 'bounded-memory', description: 'Bounded memory use' }],
+  requirements: [{ id: 'bounded-memory', description: 'Bounded memory use', scope: 'workspace' }],
   source: {
     path: 'source', language: 'typescript', languages: ['typescript', 'javascript'], branch: 'release',
     include: ['lib/**'], exclude: ['**/generated/**'], entryPoints: ['lib/index.ts'],
@@ -191,6 +191,9 @@ it('parses the Celeborn Worker migration config with Antigravity Gemini Helium H
   expect(parsed.source.indexers.scala.timeoutMs).toBe(1_800_000);
   expect(parsed.source.indexers.java.timeoutMs).toBe(1_800_000);
   expect(parsed.verification.offlineVerify).toBe(false);
+  expect(parsed.requirements.filter(r => r.scope === 'workspace').map(r => r.id)).toEqual(['durability', 'performance']);
+  expect(parsed.requirements.filter(r => r.scope !== 'workspace').map(r => r.id))
+    .toEqual(['rust-native-architecture', 'safe-rust', 'settings-validation']);
 });
 
 it('does not bind mutable requirements or guidance into the plan identity', () => {

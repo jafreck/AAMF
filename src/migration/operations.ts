@@ -1,9 +1,9 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { inScope, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
+import { inScope, isDeferredFinding, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
-import { isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
+import { coupledLockfiles, isManifestOrLockfile, isTestPath, language, manifestPath } from '../languages/index.ts';
 import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { auditGateEvidence, causalEvidence, repairEvidence } from '../policy/context.ts';
@@ -67,9 +67,9 @@ interface Candidate {
 interface Verified extends Candidate { checks: Gate[]; checkSets: GateCheckSet[] }
 class RejectedEdit extends Error {}
 class RejectedResponse extends Error {
-  readonly assignment: number;
+  readonly assignment?: number;
   readonly revision?: Revision;
-  constructor(reason: string, assignment: number, revision?: Revision) {
+  constructor(reason: string, assignment?: number, revision?: Revision) {
     super(reason);
     this.assignment = assignment;
     this.revision = revision;
@@ -110,11 +110,27 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
   return groups;
 }
 
-function repairPackages(findings: readonly Issue[], scope: readonly string[], parallel: boolean): repairs.Package[] {
-  if (parallel) return packages(findings, scope);
-  const validated = parseScopedFindings(findings, scope);
-  if (!validated.length) return [];
-  return [{ paths: [...new Set(validated.flatMap(finding => finding.paths))], findings: validated }];
+function repairPackages(
+  findings: readonly Issue[],
+  scope: readonly string[],
+  parallel: boolean,
+  maxPackages?: number,
+): repairs.Package[] {
+  if (!parallel || maxPackages === 1) {
+    const validated = parseScopedFindings(findings, scope);
+    if (!validated.length) return [];
+    return [{ paths: [...new Set(validated.flatMap(finding => finding.paths))], findings: validated }];
+  }
+  const groups = packages(findings, scope);
+  if (maxPackages === undefined || groups.length <= maxPackages) return groups;
+  const limit = Math.max(1, maxPackages);
+  while (groups.length > limit) {
+    const tail = groups.pop()!;
+    const target = groups.at(-1)!;
+    target.paths = [...new Set([...target.paths, ...tail.paths])];
+    target.findings.push(...tail.findings);
+  }
+  return groups;
 }
 
 function scopedFindings(findings: readonly RepairFinding[], scope: readonly string[]): RepairFinding[] {
@@ -315,7 +331,17 @@ async function compose(s: Services, change: Change, base: Revision, edits: repai
 }
 
 async function repair(s: Services, job: Attempt, change: Change, base: Revision, findings: readonly Issue[], signal: AbortSignal) {
-  const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true);
+  const pack = language(s.spec, s.spec.target.language);
+  const needsLockfiles = pack.lockfiles.length > 0 && findings.some(f => f.paths.some(p => manifestPath(pack, p)));
+  const entries = needsLockfiles ? await s.git.entries(base) : undefined;
+  const protectedPaths = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
+  const maxPackages = change.stage === 3 ? 2 : s.spec.verification.stage4ParallelWidth;
+  const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true, maxPackages).map(group => {
+    if (!entries) return group;
+    const lockfiles = coupledLockfiles(pack, group.paths, entries)
+      .filter(file => !protectedPaths.some(path => overlap(path, file)) && !Object.hasOwn(change.wiring ?? {}, file));
+    return lockfiles.length ? { ...group, paths: [...new Set([...group.paths, ...lockfiles])] } : group;
+  });
   await s.git.pin(base);
   write(s.writer, db => {
     object(db, base);
@@ -324,21 +350,30 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
   const edits = groups.map((_, i) => repairs.recovered(s.writer.db, job, i));
   const pendingEvidence = unresolved(s.writer.db, job.work);
   const prior = change.stage === 5 ? accepted(s.writer.db, 'skeleton') : change.base;
-  const protectedPaths = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
+  const failures: RejectedResponse[] = [];
   const nodes = groups.flatMap((group, i) => edits[i] ? [] : [step<Services>({
     id: `package-${i}`, run: async ctx => {
-      const ids = new Set(group.findings.map(finding => finding.id));
-      const relevant = pendingEvidence.filter(row => ids.has(row.finding.id));
-      const patch = prior && await s.git.diff(prior, base, group.paths.includes('.') ? undefined : group.paths);
-      const evidence = repairEvidence(base.tree, patch, observations(relevant), protectedPaths);
-      const authored = await author(s, {
-        job, change: { ...change, evidence }, agent: { role: 'resolver', job: 'repair' }, base,
-        paths: group.paths, findings: group.findings, signal: ctx.signal,
-      });
-      if (authored.kind === 'edit') edits[i] = authored.contribution;
+      try {
+        const ids = new Set(group.findings.map(finding => finding.id));
+        const relevant = pendingEvidence.filter(row => ids.has(row.finding.id));
+        const patch = prior && await s.git.diff(prior, base, group.paths.includes('.') ? undefined : group.paths);
+        const evidence = repairEvidence(base.tree, patch, observations(relevant), protectedPaths);
+        const authored = await author(s, {
+          job, change: { ...change, evidence }, agent: { role: 'resolver', job: 'repair' }, base,
+          paths: group.paths, findings: group.findings, signal: ctx.signal,
+        });
+        if (authored.kind === 'edit') edits[i] = authored.contribution;
+      } catch (error) {
+        if (!(error instanceof RejectedResponse)) throw error;
+        failures.push(error);
+      }
     },
   })]);
   await runGraph('repair', nodes, s, signal, true);
+  if (failures.length) {
+    if (failures.length === 1) throw failures[0];
+    throw new RejectedResponse(failures.map(f => f.message).join('\n'));
+  }
   return edits.map(edit => {
     if (!edit) throw new Error('Missing repair contribution');
     return edit;
@@ -476,7 +511,10 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     signal.throwIfAborted();
     const reason = error instanceof FlowExecutionError ? error.cause : error;
     if (!(reason instanceof RejectedResponse)) throw error;
-    if (repairs.active(db, job)) rejectEdit(s.writer, job, reason.assignment, reason.message, reason.revision);
+    if (repairs.active(db, job)) {
+      if (reason.assignment !== undefined) rejectEdit(s.writer, job, reason.assignment, reason.message, reason.revision);
+      else fail(s.writer, job, reason.message);
+    }
     return;
   }
 }
@@ -654,11 +692,14 @@ async function audit(s: Services, change: Change, candidate: Verified, signal: A
       if (after.tree !== pure.tree) throw new Error('Auditor modified subject');
       return response;
     });
-    const passed = output.status === 'pass' && !output.findings.length;
-    const diagnostics = passed ? output.summary : `Rejected: ${output.summary}`;
+    const deferred = output.findings.filter(finding => isDeferredFinding(finding, job.stage));
+    const actionable = output.findings.filter(finding => !isDeferredFinding(finding, job.stage));
+    const passed = output.status === 'pass' && !actionable.length;
+    const deferredNote = deferred.length ? ` (deferred: ${deferred.map(f => `${f.id}->stage${f.deferredToStage}`).join(', ')})` : '';
+    const diagnostics = `${passed ? output.summary : `Rejected: ${output.summary}`}${deferredNote}`;
     verifyEnd(s.writer, execution, [{ name: 'audit', passed, diagnostics, durationMs: performance.now() - started }], id);
     if (passed) return candidate;
-    const reported = output.findings.map(finding => ({ ...finding, rawId: finding.id, id: `audit-${finding.id}` }));
+    const reported = actionable.map(finding => ({ ...finding, rawId: finding.id, id: `audit-${finding.id}` }));
     const scoped = scopedFindings(reported, change.scope);
     const failures = reported.length && !scoped.length && change.scope.length
       ? [localFinding(job, change.scope, `Audit findings outside the assigned scope: ${output.summary}`,

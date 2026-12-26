@@ -56,7 +56,7 @@ const route = { ...model, tier: 'assignment' } as const;
 // until they have an applicability rule. Dynamic keys are not dotted paths.
 const rules = {
   version: 'immutable', projectName: 'immutable', guidance: 'assignment',
-  requirements: { '*': { id: 'assignment', description: 'assignment' } },
+  requirements: { '*': { id: 'assignment', description: 'assignment', scope: 'assignment' } },
   source: {
     path: 'immutable', language: 'immutable', languages: 'immutable', branch: 'immutable', include: 'immutable',
     exclude: 'immutable', entryPoints: 'immutable',

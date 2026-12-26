@@ -52,6 +52,7 @@ export const reportedIssue = z.strictObject({
   id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
   severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
   test: testIdentity.optional(), sourceRef: z.string().min(1).optional(),
+  deferredToStage: z.literal([4, 5]).optional(),
 });
 export const issue = reportedIssue.extend({ rawId: id.optional(), filePath: path.optional(), line: line.optional() });
 export type Issue = z.infer<typeof issue>;

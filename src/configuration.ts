@@ -171,7 +171,11 @@ const agents = z.strictObject({
 export const schema = z.strictObject({
   version: z.literal(2).default(2), projectName: id,
   guidance: z.union([text, z.array(text)]).default([]).transform(value => Array.isArray(value) ? value : [value]),
-  requirements: z.array(z.strictObject({ id, description: text })).default([])
+  requirements: z.array(z.strictObject({
+    id,
+    description: text,
+    scope: z.enum(['unit', 'workspace']).optional(),
+  })).default([])
     .superRefine((value, ctx) => unique(value.map(item => item.id), 'requirement id', ctx)),
   source,
   target: z.strictObject({

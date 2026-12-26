@@ -1,7 +1,7 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
 import { SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
 import { applyPlanPatch } from '../knowledge/index.ts';
-import { isSharedPath, language } from '../languages/index.ts';
+import { isLockfile, isSharedPath, language } from '../languages/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
@@ -150,7 +150,7 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
     ...unitWork, name, job: 'integrate', policy: 'unit', base: current(), scope: [unit.root], deltas,
     dependencies: [...unitWork.dependencies, ...(!saved ? unit.tasks.map(t => leaf(t.id)) : [])],
     role: shared.length ? 'implementer' : undefined, authoredPaths: shared.length ? shared : undefined,
-    effects: retain,
+    effects: retain, parallelRepairs: false,
   }, unitBudget(s), signal);
 }
 
@@ -339,7 +339,7 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
       dependencies: unique([...unitWork.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),
       base: privateTip ?? head, role: 'implementer', scope: [upstream.root],
       deltas: privateTip && base.id !== head.id ? [{ from: base, to: head }] : [],
-      effects: retain,
+      effects: retain, parallelRepairs: false,
     }, unitBudget(s), signal);
     if (batch && batch.length > 1) {
       for (const item of batch) {
@@ -377,7 +377,8 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
     deltas: [{ from: fork, to }], certify, effects,
     effectsFor: async candidate => {
       const changed = await s.git.changed(base, candidate);
-      const outside = changed.find(path => !certify.some(u => contains(u, path)));
+      const pack = language(s.spec, s.spec.target.language);
+      const outside = changed.find(path => !certify.some(u => contains(u, path)) && !isLockfile(pack, path));
       if (outside) throw new Error(`Publication outside certified units: ${outside}`);
       const wiring = certify.flatMap(u => Object.keys(u.wiring).filter(file => file.startsWith('.aamf-wiring/')));
       if (wiring.length) {

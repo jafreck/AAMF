@@ -644,6 +644,7 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
     for (const unit of plan.units) requireReview(unit, `compatibility-${unit.id}`, `Preserve API exactly: ${unit.contract}`);
   }
   for (const requirement of spec.requirements) {
+    if (requirement.scope === 'workspace') continue;
     for (const unit of plan.units) requireReview(unit, requirement.id, requirement.description);
   }
   const units = new Map(plan.units.map(unit => [unit.id, unit]));
@@ -1104,8 +1105,13 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
   const retiredObligations = new Set(
     allRetiredEntries(owners).map(item => retiredSourceObligationId(item.file, item.symbolId)),
   );
+  const workspaceObligations = new Set(
+    spec.requirements.filter(item => item.scope === 'workspace').map(item => item.id),
+  );
   for (const id of obligations) {
-    if (!assigned.has(id) && !retiredObligations.has(id)) problems.push(`Unassigned obligation: ${id}`);
+    if (!assigned.has(id) && !retiredObligations.has(id) && !workspaceObligations.has(id)) {
+      problems.push(`Unassigned obligation: ${id}`);
+    }
   }
   if (evidence && problems.length === 0) {
     for (const unit of plan.units) {

@@ -1,4 +1,4 @@
-import { basename, matchesGlob, relative } from 'node:path/posix';
+import { basename, dirname, matchesGlob, relative } from 'node:path/posix';
 import type { Spec } from '../configuration.ts';
 import { path } from '../contracts.ts';
 import { cacheEnvironment, seedCache, sharedCacheEnvironment } from './cache.ts';
@@ -136,8 +136,30 @@ export function isTestPath(spec: Spec, file: string): boolean {
   return Boolean(pack.testFilename?.test(basename(file))) || pack.testPatterns.some(pattern => matchesGlob(file, pattern));
 }
 
+export function isLockfile(pack: LanguagePack, file: string): boolean {
+  return pack.lockfiles.includes(basename(file)) || pack.lockfiles.includes(file);
+}
+
 export function isManifestOrLockfile(pack: LanguagePack, file: string): boolean {
-  return manifestPath(pack, file) || pack.lockfiles.includes(basename(file)) || pack.lockfiles.includes(file);
+  return manifestPath(pack, file) || isLockfile(pack, file);
+}
+
+export function coupledLockfiles(pack: LanguagePack, paths: readonly string[], entries: ReadonlyMap<string, unknown>): string[] {
+  if (!pack.lockfiles.length) return [];
+  const found = new Set<string>();
+  for (const file of paths) {
+    if (!manifestPath(pack, file)) continue;
+    let dir = dirname(file);
+    while (true) {
+      for (const lockfile of pack.lockfiles) {
+        const candidate = dir === '.' ? lockfile : `${dir}/${lockfile}`;
+        if (entries.has(candidate)) found.add(candidate);
+      }
+      if (dir === '.') break;
+      dir = dirname(dir);
+    }
+  }
+  return [...found].sort();
 }
 
 export function isSharedPath(pack: LanguagePack, root: string, file: string): boolean {
