@@ -139,7 +139,7 @@ dependencies. Keep every task path inside its unit root; every task must map at 
 workspace-level manifests and configs are handled by Stage 2 scaffolding, not by a separate source-less root unit.
 Specify seamBreaks with obligations and explicit source seam ids for seams replaced by the target architecture;
 unbroken seams derive unit dependencies. Choose unit boundaries around the target architecture, not source structure.
-Describe public boundaries and external contracts. Order overlapping tasks by dependency. Reserve disjoint finalization
+Set publicBoundary: true on units exposing an external contract and describe every unit's contract in unit.contract. Order overlapping tasks by dependency. Reserve disjoint finalization
 test paths. Define observable obligations and assign them to tasks for policy and compatibility
 beyond the runtime-managed ones. Configured requirement obligations are runtime-managed (unit-scoped
 requirements are added to every unit; workspace-scoped requirements are audited at parity); do not declare or paraphrase

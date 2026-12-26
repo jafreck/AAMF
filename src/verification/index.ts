@@ -22,7 +22,7 @@ function suite(spec: Spec, subject: Subject) {
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
   const units = workspace || scope === 'scaffold' ? subject.units ?? [] : [];
-  const boundaries = workspace ? units.filter(member => member.publicBoundary || member.externalContract) : [];
+  const boundaries = workspace ? units.filter(member => member.publicBoundary) : [];
   const scopedLint = commands.lint?.includes('{unit}');
   const scaffoldUnitBuilds = scope === 'scaffold' && Boolean(commands.unitBuild) && units.length > 0;
   const selectedUnits = scopedLint || scaffoldUnitBuilds ? units : boundaries;
@@ -84,7 +84,7 @@ function suite(spec: Spec, subject: Subject) {
       for (const member of units) command(`scaffold-unit-build:${member.id}`, commands.unitBuild, { member });
     }
   } else {
-    if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary || unit?.externalContract)) {
+    if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary)) {
       command('unit-boundary', commands.unitBoundaryCheck);
     }
     for (const member of boundaries) {

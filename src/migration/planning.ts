@@ -56,7 +56,6 @@ function unitCodeSignature(unit: Unit, plan: Plan): string {
     root: unit.root,
     packageName: unit.packageName ?? null,
     contract: unit.contract,
-    externalContract: unit.externalContract ?? null,
     publicBoundary: unit.publicBoundary ?? false,
     symbolOwnership: unit.symbolOwnership ?? null,
     obligations: referenced,

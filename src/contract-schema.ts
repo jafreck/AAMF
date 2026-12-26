@@ -74,7 +74,7 @@ export const unit = z.strictObject({
   tasks: z.array(task).min(1),
   symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),
   packageName: z.string().min(1).optional(),
-  publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
+  publicBoundary: z.boolean().optional(),
 });
 export const retiredSource = z.strictObject({
   path,
