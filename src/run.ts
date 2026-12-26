@@ -8,7 +8,7 @@ import { AgentContextService } from './agents/context.ts';
 import { createDispatch } from './agents/index.ts';
 import { checked } from './agents/protocol.ts';
 import { agentContext } from './agents/role-context.ts';
-import type { CheckedDispatch, Dispatch, Revision, Verify } from './contracts.ts';
+import type { CheckedDispatch, Dispatch, Formatter, Revision, Verify } from './contracts.ts';
 import { cleanupOrphans, indexSource, probeSource, releaseSource, reuseSource, sourceManifest, validatePlan } from './knowledge/index.ts';
 import { checkCapabilities } from './languages/index.ts';
 import { execute, type Stop } from './migration/stages.ts';
@@ -26,7 +26,7 @@ import { ReportGenerator } from './reporting/index.ts';
 import { recoveryInputs } from './state/recovery.ts';
 import { claim, finish, open, snapshot, type Writer } from './state/schema.ts';
 import { contribution } from './state/unit-work.ts';
-import { captureBaseline, createVerify, validateBaseline } from './verification/index.ts';
+import { captureBaseline, createFormat, createVerify, validateBaseline } from './verification/index.ts';
 import { lock, openGit, type Git } from './workspace/index.ts';
 
 interface Retry { retry: string; model?: string; guidance?: string[] }
@@ -141,7 +141,7 @@ export async function preview(spec: Spec, action: Action, until: Stop, options: 
 
 export async function migrate(input: Spec, action: Action, until: Stop, signal: AbortSignal,
   adapters: { index?: typeof indexSource; dispatch?: Dispatch; checkedDispatch?: CheckedDispatch;
-    verify?: Verify; validatePlan?: typeof validatePlan; git?: Git } = {}) {
+    verify?: Verify; format?: Formatter; validatePlan?: typeof validatePlan; git?: Git } = {}) {
   signal.throwIfAborted();
   const retry = typeof action === 'object' && 'retry' in action ? action : undefined;
   const rewind = typeof action === 'object' && 'rewind' in action ? action : undefined;
@@ -198,6 +198,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         writer = await recover(writer, git, signal);
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
+          format: adapters.format ?? (adapters.verify ? undefined : createFormat(spec)),
           validatePlan: adapters.validatePlan,
           contextService: new AgentContextService({ source, git, role: agentContext }),
           dispatch: adapters.checkedDispatch ?? (adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec)),

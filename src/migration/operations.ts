@@ -1,5 +1,5 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { inScope, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
+import { inScope, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Formatter, type Gate, type Issue, type Plan, type RepairFinding,
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
@@ -31,6 +31,7 @@ import { validateCitationLines } from '../verification/citations.ts';
 export interface Services extends InvocationServices {
   readonly git: Git;
   readonly verify: Verify;
+  readonly format?: Formatter;
   readonly validatePlan?: (spec: Spec, source: Source, plan: Plan) => Plan;
   readonly baseline?: string;
   readonly onStage?: (stage: ExecutionStage) => void;
@@ -382,6 +383,32 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
   return [...result.values()].filter(c => c.before !== c.after);
 }
 
+async function formattablePaths(s: Services, change: Change, pure: Revision, protectedFiles: ReadonlySet<string>) {
+  const excluded = (file: string) => Object.hasOwn(change.wiring ?? {}, file)
+    || [...protectedFiles].some(path => overlap(path, file));
+  if (change.policy === 'unit' || change.authoredPaths) {
+    const baseScope = change.policy === 'unit' ? change.scope : (change.authoredPaths ?? change.scope);
+    const changed = await s.git.changed(change.base, pure);
+    return changed.filter(file => inScope(baseScope, file) && !excluded(file));
+  }
+  const entries = await s.git.entries(pure);
+  return [...entries.keys()].filter(file => inScope(change.scope, file) && !excluded(file));
+}
+
+async function formatCandidate(s: Services, change: Change, pure: Revision,
+  protectedFiles: ReadonlySet<string>, signal: AbortSignal): Promise<Revision> {
+  if (!s.format) return pure;
+  const scope = requirements(change.policy, false)?.scope;
+  if (scope !== 'unit' && scope !== 'workspace' && scope !== 'cold') return pure;
+  const allowed = await formattablePaths(s, change, pure, protectedFiles);
+  if (!allowed.length || !s.format.canFormat(allowed)) return pure;
+  return s.git.checkout(pure, async cwd => {
+    await s.format!.run({ cwd, paths: allowed, signal });
+    signal.throwIfAborted();
+    return s.git.snapshot(cwd, pure, allowed, `format ${change.name}`);
+  });
+}
+
 async function edit(s: Services, change: Change, signal: AbortSignal): Promise<Candidate | undefined> {
   const job = begin(s.writer, change);
   const { db } = s.writer;
@@ -439,12 +466,15 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     if (change.stream === 'head' && pure.commit !== change.base.commit && !prior?.resume) {
       pure = await s.git.compose(change.base, pure, change.base, change.name);
     }
+    const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
+    if (reused === undefined) {
+      pure = await formatCandidate(s, change, pure, protectedFiles, signal);
+    }
     const wired = change.wiring && Object.keys(change.wiring).length ? await wire(s, pure, change.wiring) : pure;
     await s.git.pin(pure);
     if (wired !== pure) await s.git.pin(wired);
     signal.throwIfAborted();
     write(s.writer, tx => repairs.attach(tx, job, prior?.attempt, edits));
-    const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
     recordCandidate(s.writer, job, pure, wired, [], reused);
     const batch = reused ? repairs.resumeBatch(db, reused) : undefined;
     return { job, pure, wired, ...(batch ?? { before, edits }) };

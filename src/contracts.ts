@@ -195,4 +195,13 @@ export interface Verification extends Environment {
   tree?: string;
   profile?: string;
 }
+export interface FormatRequest {
+  readonly cwd: string;
+  readonly paths: readonly string[];
+  readonly signal: AbortSignal;
+}
+export interface Formatter {
+  canFormat(paths: readonly string[]): boolean;
+  run(request: FormatRequest): Promise<void>;
+}
 export type Verify = (subject: Verification) => Promise<Gate[]>;

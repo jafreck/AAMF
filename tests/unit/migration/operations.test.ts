@@ -2,7 +2,7 @@ import '../../shared/migration.ts';
 import { activeSlots, foreignKeyViolations, pendingConfirmations, repairExclusionCount, repairProbes } from '../../shared/ledger-probes.ts';
 import { dispatch, fixture, gap, planned, propose, verdict } from '../../shared/operations.ts';
 import { existsSync, readFileSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checked } from '../../../src/agents/protocol.ts';
@@ -727,4 +727,93 @@ it('detects stalls via stallAfter even when initial findings are omitted, skippi
   recordFail([gap('b4', 'a')]);
   expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 }))
     .toBe('no improvement in blockers');
+});
+
+it('runs deterministic formatting before verification with scoped, non-protected targets', async () => {
+  const { s, change, plan, signal } = await planned();
+  const formatted: string[][] = [];
+  const events: string[] = [];
+  const format = {
+    canFormat: (paths: readonly string[]) => paths.some(file => file.endsWith('.js')),
+    async run(request: { cwd: string; paths: readonly string[]; signal: AbortSignal }) {
+      events.push('format');
+      formatted.push([...request.paths].sort());
+      for (const file of request.paths) {
+        if (file.endsWith('.js')) await writeFile(join(request.cwd, file), 'formatted');
+      }
+    },
+  };
+  const custom: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    const file = a.scope[0];
+    await mkdir(join(env.cwd, file, '..'), { recursive: true });
+    await writeFile(join(env.cwd, file), 'authored');
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: [file] });
+  };
+  const verify: Verify = async subject => {
+    events.push('verify');
+    return [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  const services = { ...s, format, verify, dispatch: checked(custom) };
+
+  const taskTip = await decide(services, {
+    ...change, stage: 3, name: 'task:skip', stream: 'leaf:skip', policy: 'task',
+    role: 'implementer', job: 'task', scope: ['crates/api/task.js'], authoredPaths: ['crates/api/task.js'],
+    findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(formatted).toEqual([]);
+
+  events.length = 0;
+  const unitTip = await decide(services, {
+    ...change, stage: 3, name: 'integrate:api', base: change.base, stream: 'private:unit:api', policy: 'unit',
+    role: 'implementer', job: 'integrate', unit: plan.units[0], scope: ['crates/api'],
+    authoredPaths: ['crates/api/entry.js'], protectedPaths: ['crates/api/protected.js'],
+    findings: undefined,
+    deltas: [{ from: change.base, to: taskTip }],
+    dependencies: ['leaf:skip'],
+    author: async cwd => {
+      await mkdir(join(cwd, 'crates/api'), { recursive: true });
+      await writeFile(join(cwd, 'crates/api/entry.js'), 'unformatted');
+    },
+    selection: { obligations: [] }, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(events.slice(0, 2)).toEqual(['format', 'verify']);
+  expect(formatted).toEqual([['crates/api/entry.js', 'crates/api/task.js']]);
+  await s.git.checkout(unitTip, async cwd => {
+    expect(await readFile(join(cwd, 'crates/api/task.js'), 'utf8')).toBe('formatted');
+    expect(await readFile(join(cwd, 'crates/api/entry.js'), 'utf8')).toBe('formatted');
+  });
+});
+
+it('formats only non-protected files in finalization and workspace scopes', async () => {
+  const { s, change, signal } = await planned();
+  const formatted: string[][] = [];
+  const format = {
+    canFormat: (paths: readonly string[]) => paths.some(file => file.endsWith('.js')),
+    async run(request: { cwd: string; paths: readonly string[] }) {
+      formatted.push([...request.paths].sort());
+    },
+  };
+  const custom: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    await mkdir(join(env.cwd, 'tests'), { recursive: true });
+    await writeFile(join(env.cwd, 'tests/e2e.js'), 'raw');
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: ['tests/e2e.js'] });
+  };
+  const verify: Verify = async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
+  await decide({ ...s, format, verify, dispatch: checked(custom) }, {
+    ...change, stage: 5, name: 'final:e2e-tester', stream: 'private:final', policy: 'parity',
+    role: 'finalizer', job: 'test', scope: ['.'], authoredPaths: ['tests/e2e.js'],
+    protectedPaths: ['a'], findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(formatted).toEqual([['tests/e2e.js']]);
+
+  formatted.length = 0;
+  await decide({ ...s, format, verify }, {
+    ...change, stage: 4, name: 'workspace', stream: 'head', policy: 'workspace',
+    scope: ['.'], protectedPaths: ['a'], findings: undefined, selection: { obligations: [] },
+    author: async cwd => { await writeFile(join(cwd, 'other.js'), 'raw'); },
+    effects: { disposition: 'publish' },
+  }, { maxAttempts: 1 }, signal);
+  expect(formatted).toEqual([['other.js']]);
 });

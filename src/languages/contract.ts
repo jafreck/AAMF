@@ -72,6 +72,7 @@ export interface EnvironmentAdapter {
   readonly scopeGuardFiles: Readonly<Record<string, string>>;
   readonly unitEnv?: (spec: Spec) => Record<string, string>;
   readonly lockCommand?: (command: string, paths: readonly string[]) => string;
+  readonly format?: (job: ToolJob, targets: readonly string[]) => Promise<void>;
   readonly toolReadableRoots?: () => readonly string[];
 }
 

@@ -45,6 +45,11 @@ it('derives typed jobs, inputs and outputs from the role registry', () => {
   expect(ROLE_REGISTRY.resolver.jobs.workspace.workspace).toEqual({ kind: 'workspace', scope: 'target' });
   expect(ROLE_REGISTRY.resolver.jobs.repair.workspace).toEqual({ kind: 'owned-paths', scope: 'target' });
   expect(ROLE_REGISTRY.implementer.jobs.integrate.allowWorkspaceRoot).toBe(true);
+  expect(ROLE_REGISTRY.planner.jobs.proposal.context.instruction).toBeTruthy();
+  expect(ROLE_REGISTRY.planner.jobs.proposal.context.instruction)
+    .not.toBe(ROLE_REGISTRY.planner.jobs.replan.context.instruction);
+  expect(agentContext('planner', 'proposal').instruction)
+    .toBe(ROLE_REGISTRY.planner.jobs.proposal.context.instruction);
   expect(ROLE_REGISTRY.auditor.jobs.confirmation.output).not.toBe(ROLE_REGISTRY.auditor.jobs.audit.output);
   expect(ROLE_REGISTRY.implementer.jobs.integrate.output).not.toBe(ROLE_REGISTRY.implementer.output);
   expect(agentJob.safeParse('missing').success).toBe(false);

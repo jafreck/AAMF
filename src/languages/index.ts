@@ -73,6 +73,8 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
     if (custom.manifest && !manifest) throw new Error(`Unsupported manifest parser: ${custom.manifest}`);
     const cacheEnv = { ...base?.environment.cacheEnv, ...custom.cacheEnv };
     const cacheSeed = custom.cacheSeed ?? base?.environment.cacheSeed ?? [];
+    const formatOverridden = custom.defaultCommands.format !== undefined
+      && custom.defaultCommands.format !== base?.commands.format;
     const pack: LanguagePack = {
       id: key,
       aliases: [...(base?.aliases ?? []), ...custom.aliases],
@@ -94,6 +96,7 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
         scopeGuardFiles: base?.environment.scopeGuardFiles ?? {},
         unitEnv: base?.environment.unitEnv,
         lockCommand: base?.environment.lockCommand,
+        format: formatOverridden ? undefined : base?.environment.format,
         toolReadableRoots: base?.environment.toolReadableRoots,
       },
       toolchain: base?.toolchain,
