@@ -49,7 +49,7 @@ export interface JobDefinition<R extends Role, J extends string, O extends z.Zod
 }
 
 const base = result.pick({ status: true, summary: true }).extend({
-  findings: z.array(reportedIssue.omit({ test: true, deferredToStage: true })).default([]),
+  findings: z.array(reportedIssue.omit({ test: true, deferredToStage: true, repairGroup: true })).default([]),
   witnessed: z.array(z.never()).default([]),
 });
 const design = z.discriminatedUnion('status', [
@@ -193,10 +193,12 @@ witnessed and confirmed id: checked target path, relevant line if present, and a
 the evidence. Confirmations must cite the causal change. Report actionable gaps as findings with unique ids,
 severity, category, affected paths and obligation ids. Missing evidence is failed, not a waiver.
 Failed never certifies anything. Report every actionable defect at the current stage (including real minor source-parity
-defects) without deferredToStage so it is repaired. Set deferredToStage (4 or 5) only on minor/info findings that genuinely
-cannot be satisfied until workspace integration (4) or full-workspace parity (5), such as end-to-end benchmarks or
-workspace-wide unused dependencies before all crates are wired; deferred findings are recorded in the audit result and
-re-evaluated during later stages (Stage 5 parity scans the full workspace).`, {
+defects) without deferredToStage so it is repaired. Optionally set repairGroup (short id) on non-deferred findings to group
+cohesive fixes into one repair package without splitting tightly coupled work or creating oversized batches. Set
+deferredToStage (4 or 5) only on minor/info findings that genuinely cannot be satisfied until workspace integration (4) or
+full-workspace parity (5), such as end-to-end benchmarks or workspace-wide unused dependencies before all crates are wired;
+deferred findings are recorded in the audit result and re-evaluated during later stages (Stage 5 parity scans the full
+workspace).`, {
     source: 'assigned', tools: 'read',
     criteria: `checkedFiles must equal scope, including additions, manifests and deletions even if absent from a patch.
 Cite existing one-based lines or inclusive ranges only.`,

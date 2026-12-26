@@ -77,7 +77,7 @@ const rules = {
   verification: {
     maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
-    stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
+    stage4ParallelWidth: 'assignment', maxParallelRepairs: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
     maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
     canaryFanOutThreshold: 'assignment', canaryCount: 'assignment',
     offlineVerify: 'verification', commandTimeoutMs: 'verification',

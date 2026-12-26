@@ -90,8 +90,6 @@ function parseScopedFindings(findings: readonly Issue[], scope: readonly string[
   });
 }
 
-const STAGE3_REPAIR_FANOUT = 2;
-
 function groupFindings(
   findings: readonly Issue[],
   scope: readonly string[],
@@ -103,7 +101,9 @@ function groupFindings(
     let position = groups.length;
     for (let i = groups.length - 1; i >= 0; i--) {
       const other = groups[i];
-      if (group.paths.some(path => other.paths.some(root => overlap(path, root)))) {
+      const sameGroup = finding.repairGroup !== undefined
+        && other.findings.some(item => item.repairGroup === finding.repairGroup);
+      if (sameGroup || group.paths.some(path => other.paths.some(root => overlap(path, root)))) {
         groups.splice(i, 1);
         position = i;
         group.paths = [...new Set([...other.paths, ...group.paths])];
@@ -126,7 +126,8 @@ function repairPackages(
   maxPackages?: number,
   coupled?: (paths: readonly string[]) => string[],
 ): repairs.Package[] {
-  if (!parallel || (maxPackages !== undefined && maxPackages <= 1)) {
+  const distinctGroups = new Set(findings.flatMap(finding => finding.repairGroup ? [finding.repairGroup] : []));
+  if ((!parallel && distinctGroups.size < 2) || (maxPackages !== undefined && maxPackages <= 1)) {
     const validated = parseScopedFindings(findings, scope);
     if (!validated.length) return [];
     const paths = [...new Set(validated.flatMap(finding => finding.paths))];
@@ -348,7 +349,7 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
     ? (paths: readonly string[]) => coupledLockfiles(pack, paths, entries)
       .filter(file => !protectedPaths.some(path => overlap(path, file)) && !Object.hasOwn(change.wiring ?? {}, file))
     : undefined;
-  const maxPackages = change.stage === 3 ? STAGE3_REPAIR_FANOUT : s.spec.verification.stage4ParallelWidth;
+  const maxPackages = s.spec.verification.maxParallelRepairs;
   const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true, maxPackages, coupled);
   await s.git.pin(base);
   write(s.writer, db => {

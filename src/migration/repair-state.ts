@@ -23,8 +23,9 @@ export function seed(db: Statements, job: Job, issues: readonly RepairFinding[],
 
 export function recordFindings(db: Statements, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
   for (const [index, finding] of issues.entries()) {
-    const { rawId, sourceRef, filePath, line, evidence } = finding;
-    const origin = rawId || sourceRef || filePath || line ? { rawId, sourceRef, filePath, line } : undefined;
+    const { rawId, sourceRef, filePath, line, repairGroup, evidence } = finding;
+    const origin = rawId || sourceRef || filePath || line || repairGroup
+      ? { rawId, sourceRef, filePath, line, repairGroup } : undefined;
     const inserted = db.prepare(`INSERT INTO findings(attempt,code,message,paths,obligations,severity,category,evidence,test)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(job.attempt, finding.id, finding.message, JSON.stringify(finding.paths),
       JSON.stringify(finding.obligations), finding.severity ?? null, finding.category ?? null,

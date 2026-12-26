@@ -319,7 +319,7 @@ it.each(['sequential', 'parallel'] as const)('grants unowned shared module entri
   expect(f.show(head.commit, 'crates/cfg/src/lib.rs')).toBe('#![forbid(unsafe_code)]\npub mod enums;\npub mod service;\n');
 });
 
-it('repairs path-disjoint Stage 3 single-task findings in one resolver while unit integration fans out', async () => {
+it('repairs path-disjoint Stage 3 single-task and unit integration findings in one resolver', async () => {
   const f = await fixture([{ ...unit('core'), tasks: [
     { ...task('make-core', 'core/a'), paths: ['core/package.json', 'core/b'] },
   ] }]);
@@ -370,8 +370,9 @@ it('repairs path-disjoint Stage 3 single-task findings in one resolver while uni
   expect(taskResolvers).toHaveLength(1);
   expect(taskResolvers[0].scope).toEqual(['core/package.json', 'core/b']);
   expect(taskResolvers[0].findings.map(finding => finding.rawId)).toEqual(['task-a', 'task-b']);
-  expect(unitResolvers.map(resolver => resolver.scope).sort((a, b) => a[0].localeCompare(b[0])))
-    .toEqual([['core/b'], ['core/package.json']]);
+  expect(unitResolvers).toHaveLength(1);
+  expect(unitResolvers[0].scope).toEqual(['core/package.json', 'core/b']);
+  expect(unitResolvers[0].findings.map(finding => finding.rawId)).toEqual(['unit-a', 'unit-b']);
 });
 
 it('skips task manifest-policy verification when no manifest or lockfile changed and passes gate outcomes to auditor', async () => {

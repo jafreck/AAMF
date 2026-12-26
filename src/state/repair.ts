@@ -7,7 +7,7 @@ import { assertOpen, insertCandidate, rejectAttempt, type Attempt } from './work
 import * as sql from './sql.generated.ts';
 
 const storedEvidence = z.looseObject({
-  origin: issue.pick({ rawId: true, sourceRef: true, filePath: true, line: true }).optional(),
+  origin: issue.pick({ rawId: true, sourceRef: true, filePath: true, line: true, repairGroup: true }).optional(),
 });
 const deterministicGateEvidence = z.looseObject({
   gates: z.array(z.string().min(1)).min(1),
