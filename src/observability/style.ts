@@ -30,6 +30,7 @@ button,input{font:inherit;color:inherit}
 .stg .st-run{color:var(--running);font-weight:600}
 .stg .sn{font-weight:600}.stg small{color:var(--muted);font-size:11.5px;white-space:nowrap}
 .sd{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--c);margin-right:6px;flex:none}
+.sd.det{background:var(--panel);border:2px solid var(--waiting)}
 .stg .sd{margin-right:0}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:8px 16px;border-bottom:1px solid var(--line)}
 .tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.filter-bar{flex:1;min-width:260px}
@@ -63,7 +64,7 @@ background-image:radial-gradient(color-mix(in srgb,var(--muted) 28%,transparent)
 .s-running>.bar{animation:pulse 1.4s infinite}
 .nt{fill:var(--fg);font:600 12.5px system-ui,sans-serif}.nb{font:700 11px system-ui,sans-serif}
 .b-retry{color:var(--failed);fill:var(--failed);font-weight:700}.b-fan{color:var(--accent);fill:var(--accent);font-weight:700}
-.d{fill:var(--c)}.d.t-run{animation:pulse 1.4s infinite}
+.d{fill:var(--c)}.d.t-run{animation:pulse 1.4s infinite}.d.det{fill:var(--panel);stroke:var(--c);stroke-width:1.5}
 .n.lin .card,.f.lin .fr{stroke:var(--accent);stroke-width:1.8}.f.lin .fr{fill:color-mix(in srgb,var(--accent) 7%,var(--panel))}
 .n.sel .card,.f.sel .fr{stroke:var(--accent);stroke-width:2.6}.dim,.fade{opacity:.2}
 .labels{pointer-events:none}.lab{paint-order:stroke;stroke:var(--bg);stroke-width:3px;stroke-linejoin:round}
@@ -115,6 +116,7 @@ box-shadow:0 6px 18px rgba(0,0,0,.18);font-size:12px}.tip strong{display:block}
 .timeline{list-style:none;margin:0 0 12px 6px;padding:0 0 0 14px;border-left:2px solid var(--line)}
 .at{position:relative;margin:0 0 14px;padding-left:8px}
 .rail{position:absolute;left:-23px;top:5px;width:10px;height:10px;border-radius:50%;background:var(--c);border:2px solid var(--panel)}
+.rail.det{background:var(--panel);border:2px solid var(--c)}
 .at-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.at-head .muted{font-size:12px;font-variant-numeric:tabular-nums}
 .meter{flex:1;min-width:36px;height:4px;border-radius:2px;background:var(--panel2);overflow:hidden}.meter i{display:block;height:100%;background:var(--c)}
 .fan{margin-top:7px;padding:6px 8px;border:1px dashed color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:8px;background:color-mix(in srgb,var(--accent) 6%,var(--panel))}

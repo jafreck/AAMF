@@ -177,6 +177,7 @@ export interface Revision { commit: string; tree: string }
 export interface Gate {
   name: string;
   passed: boolean;
+  skipped?: boolean;
   diagnostics: string;
   durationMs: number;
   exitCode?: number;

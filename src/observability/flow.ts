@@ -1,3 +1,4 @@
+import { parseInputComposition } from '../policy/observations.ts';
 import { usage } from '../policy/usage.ts';
 import type {
   AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
@@ -82,9 +83,10 @@ export function flow(f: FlowFacts): Flow {
       else ended = ended === null ? a.ended : Math.max(ended, a.ended);
       findings += found.get(a.id)?.length ?? 0;
     }
+    const retriable = rows.filter(a => !parseInputComposition(a.name));
     return {
       usage: usage(rows.flatMap(a => calls.get(a.id) ?? [])),
-      retries: rows.length - new Set(rows.map(a => a.work)).size,
+      retries: retriable.length - new Set(retriable.map(a => a.work)).size,
       findings, started, ended: open ? null : ended,
     };
   }
@@ -135,7 +137,7 @@ export function flow(f: FlowFacts): Flow {
   }
 
   const owned = Map.groupBy(byStage.get(3) ?? [], a => {
-    const task = /^task:(.+)$/.exec(a.name)?.[1] ?? /^inputs:(.+):\d+$/.exec(a.name)?.[1];
+    const task = /^task:(.+)$/.exec(a.name)?.[1] ?? parseInputComposition(a.name)?.task;
     if (task !== undefined) return `task:${task}`;
     if (/^(integrate|publish):/.test(a.name)) return a.name;
     const unit = /^private:unit:(.+)$/.exec(a.stream)?.[1];
@@ -308,7 +310,7 @@ export function flow(f: FlowFacts): Flow {
   const exhaustedInputs = new Set<string>();
   const exhaustedUnits = new Set<string>();
   for (const name of spent) {
-    const input = /^inputs:([^:]+):/.exec(name)?.[1];
+    const input = parseInputComposition(name)?.task;
     if (input !== undefined) exhaustedInputs.add(input);
     const unit = /^(?:replan|api):([^:]+):/.exec(name)?.[1];
     if (unit !== undefined) exhaustedUnits.add(unit);

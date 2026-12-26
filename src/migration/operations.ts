@@ -505,14 +505,14 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
   if (!kind) throw new Error('Unexpected administrative verification');
   if (kind === 'task' && !await shouldVerifyTask(s, change, pure, unresolvedRows)) {
     const execution = verifyStart(s.writer, job, kind, pure, wired, s.writer.profile, change.unit?.id);
-    const checks: Gate[] = [{ name: 'manifest-policy', passed: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 0 }];
+    const checks: Gate[] = [{ name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 0 }];
     verifyEnd(s.writer, execution, checks);
-    return { ...candidate, checks, checkSets: [{ id: execution, gates: new Set(['manifest-policy']) }] };
+    return { ...candidate, checks, checkSets: [{ id: execution, gates: new Set() }] };
   }
   const certify = (change.certify ?? []).filter(unit => unit.id !== change.unit?.id);
   if (kind !== 'cold') {
     const reused = write(s.writer, db => repairs.reuse(db, job, [kind, ...certify.map(unit => `unit:${unit.id}`)]));
-    if (reused) return { ...candidate, checks: reused, checkSets: [{ id: 0, gates: new Set(reused.filter(gate => gate.passed).map(gate => gate.name)) }] };
+    if (reused) return { ...candidate, checks: reused, checkSets: [{ id: 0, gates: new Set(reused.filter(gate => gate.passed && !gate.skipped).map(gate => gate.name)) }] };
   }
   const completedChecks: Gate[] = [];
   const checkSets: GateCheckSet[] = [];
@@ -525,7 +525,7 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     verifyEnd(s.writer, execution, checks, undefined, assessment);
     const failed = checks.filter(g => !g.passed);
     completedChecks.push(...checks);
-    checkSets.push({ id: execution, gates: new Set(checks.filter(g => g.passed).map(g => g.name)) });
+    checkSets.push({ id: execution, gates: new Set(checks.filter(g => g.passed && !g.skipped).map(g => g.name)) });
     if (!failed.length) {
       if (assessment === 'blocked') throw new Error('Invalid unit evidence');
       return true;

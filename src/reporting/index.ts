@@ -49,7 +49,7 @@ export function markdown(run: ReportFacts) {
   table('Attempts', run.attempts);
   table('Decisions', run.decisions);
   table('Verification trees', run.verifications);
-  table('Gates', run.gates.map(g => ({ ...g, passed: Boolean(g.passed) })));
+  table('Gates', run.gates.map(g => ({ ...g, passed: Boolean(g.passed), skipped: Boolean(g.skipped) })));
   table('Assurance · current plan', run.assurance);
   table('Assurance settlements', run.settlements);
   table('Witnesses · all plans', run.witnesses);

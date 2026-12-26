@@ -48,13 +48,14 @@ export interface Batch {
 }
 
 const recordedGates = z.array(z.object({
-  name: z.string(), passed: z.boolean(), diagnostics: z.string(), durationMs: z.number(),
+  name: z.string(), passed: z.boolean(), skipped: z.boolean().optional(), diagnostics: z.string(), durationMs: z.number(),
   findings: z.array(issue).optional(), exitCode: z.number().optional(),
 })).min(1);
 
 function checks(writer: Writer, verification: number) {
   return recordedGates.parse(writer.db.prepare('SELECT * FROM gates WHERE verification=? ORDER BY rowid')
     .all(verification).map(g => ({ ...g, durationMs: g.duration, passed: !!g.passed,
+      skipped: g.skipped ? true : undefined,
       exitCode: g.exitCode ?? undefined, findings: g.findings ? JSON.parse(z.string().parse(g.findings)) : undefined })));
 }
 

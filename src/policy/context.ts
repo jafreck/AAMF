@@ -256,7 +256,7 @@ function summarizeGates(checks: readonly Gate[]) {
     passed: gate.passed,
     ...(gate.exitCode !== undefined ? { exitCode: gate.exitCode } : {}),
     ...(gate.waiver ? { waiver: gate.waiver } : {}),
-    ...(gate.passed && gate.diagnostics.startsWith('Skipped:') ? { skipped: true } : {}),
+    ...(gate.skipped ? { skipped: true } : {}),
   }));
 }
 

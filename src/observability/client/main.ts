@@ -8,7 +8,7 @@ import {
   type LoreIndexScene, type LoreMappingScene, type LoreMode, type LoreModel,
 } from '../scene/lore.ts';
 import { defaultOpen, rebind, scene, signature, type Scene } from '../scene/scene.ts';
-import { context, sessionState } from './context.ts';
+import { context, sessionState, summarizeSteps } from './context.ts';
 import { Details } from './details.ts';
 import { h } from './dom.ts';
 import { engine } from './engine.ts';
@@ -227,6 +227,7 @@ function start() {
 
   const legend = h('div', { class: 'legend', 'aria-hidden': 'true' },
     ...(['done', 'running', 'failed', 'interrupted', 'ready', 'waiting'] as State[]).map(s => h('span', {}, h('i', { class: `sd s-${s}` }), s === 'running' ? 'work running' : s)),
+    h('span', {}, h('i', { class: 'sd det' }), 'deterministic step'),
     h('span', {}, h('b', { class: 'b-retry' }, '↻'), 'retries'),
     h('span', {}, h('b', { class: 'b-fan' }, '⑂'), 'repair fan-out'),
     h('span', { class: 'hint' }, 'running is work state · process liveness is shown above · drag to pan · scroll or pinch to zoom · double-click a unit to open it'));
@@ -481,7 +482,11 @@ function start() {
     runStart = startAt;
     const workRunning = active.running || run.flow.nodes.some(n => n.state === 'running');
     const elapsed = startAt !== null ? (workRunning ? ctx.now : ctx.latest) - startAt : null;
-    const retries = run.attempts.length - new Set(run.attempts.map(a => a.work)).size;
+    const stepTotals = summarizeSteps(ctx, run.attempts.map(a => a.id));
+    const attemptNote = [
+      stepTotals.retries ? plural(stepTotals.retries, 'retry', 'retries') : '',
+      stepTotals.deterministic ? `${stepTotals.deterministic} det.` : '',
+    ].filter(Boolean).join(' · ');
     const stat = (label: string, value: string, note = '') => {
       const valueEl = h('strong', {}, value);
       return { root: h('div', { class: 'tot' }, h('small', {}, label), valueEl, note && h('small', {}, note)), value: valueEl };
@@ -495,7 +500,7 @@ function start() {
       total('Cost', measured(u.cost, money), coverage(u.calls, u.cost)).root,
       total('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`, coverage(u.calls, u.input, u.output)).root,
       total('Agent calls', String(u.calls)).root,
-      total('Attempts', String(run.attempts.length), retries ? plural(retries, 'retry', 'retries') : '').root,
+      total('Attempts', String(stepTotals.attempts), attemptNote).root,
       stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head').root,
     );
     renderStrip(active);

@@ -5,7 +5,7 @@ type Rows = readonly object[];
 interface Table { title: string; rows: Rows; details?: (row: Record<string, unknown>) => unknown }
 
 const pageSize = 200;
-const flags = new Set(['applicable', 'passed', 'hasError', 'hasBaseline', 'witnessed', 'atHead']);
+const flags = new Set(['applicable', 'passed', 'skipped', 'hasError', 'hasBaseline', 'witnessed', 'atHead']);
 
 function text(value: unknown): string {
   if (value === null || value === undefined) return '—';

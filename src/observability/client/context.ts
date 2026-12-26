@@ -1,3 +1,4 @@
+import { classifyStep, type StepKind } from '../../policy/observations.ts';
 import type { FlowGroup, FlowNode, State } from '../model.ts';
 import type { Snapshot } from '../projection.ts';
 
@@ -58,14 +59,46 @@ export function sessionState(c: Ctx, s: Item<'sessions'>): Extract<State, 'done'
   return s.outcome === 'cancelled' ? 'interrupted' : 'done';
 }
 
-export function ordinals(c: Ctx, ids: readonly number[]) {
+export interface StepOrdinal {
+  kind: StepKind;
+  label: string;
+  note: string | null;
+}
+
+export function ordinals(c: Ctx, ids: readonly number[]): StepOrdinal[] {
   const seen = new Set<string>();
-  return ids.map((id, i) => {
-    const work = c.attempts.get(id)?.work;
-    const note = i === 0 ? null : work !== undefined && seen.has(work) ? 'retry' : 'new inputs';
+  let agentIndex = 0;
+  let seenAgent = false;
+  return ids.map(id => {
+    const attempt = c.attempts.get(id);
+    const hasAgent = (c.assignments.get(id)?.length ?? 0) > 0 || (c.invocations.get(id)?.length ?? 0) > 0;
+    const step = attempt ? classifyStep(attempt, hasAgent) : { kind: 'agent' as const, label: 'Attempt', detail: null };
+    const work = attempt?.work;
+    const repeated = work !== undefined && seen.has(work);
     if (work !== undefined) seen.add(work);
-    return { label: `Attempt ${i + 1}`, note };
+    if (step.kind === 'deterministic') {
+      return { kind: 'deterministic', label: step.label, note: repeated ? 'retry' : step.detail };
+    }
+    agentIndex++;
+    const note = !seenAgent ? null : repeated ? 'retry' : 'new inputs';
+    seenAgent = true;
+    return { kind: 'agent', label: `Attempt ${agentIndex}`, note };
   });
+}
+
+export function summarizeSteps(c: Ctx, ids: readonly number[]) {
+  const steps = ordinals(c, ids);
+  let attempts = 0;
+  let deterministic = 0;
+  let retries = 0;
+  for (const step of steps) {
+    if (step.kind === 'deterministic') deterministic++;
+    else {
+      attempts++;
+      if (step.note === 'retry') retries++;
+    }
+  }
+  return { steps, attempts, deterministic, retries };
 }
 
 export function wall(c: Ctx, n: { state: string; started: number | null; ended: number | null }): number | null {

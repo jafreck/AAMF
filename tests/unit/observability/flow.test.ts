@@ -411,6 +411,21 @@ test('an exhausted limit in setup or unit stages marks that node and group exhau
   expect(group(resumed, 'unit:u')).toMatchObject({ state: 'ready', caption: '2 tasks' });
 });
 
+test('deterministic inputs composition stays visible under its task without inflating retry counts', () => {
+  const f = flow(facts({
+    plan,
+    attempts: [
+      attempt(1, 'inputs:a:3', 3, 'failed', { work: 'w-in' }),
+      attempt(2, 'inputs:a:3', 3, 'accepted', { work: 'w-in' }),
+      attempt(3, 'task:a', 3, 'failed', { work: 'w-task' }),
+      attempt(4, 'task:a', 3, 'accepted', { work: 'w-task' }),
+    ],
+    decisions: [accepted(1, 'inputs:a:3', 2), accepted(2, 'task:a', 4)],
+  }));
+  expect(byId(f).get('task:a')).toMatchObject({ state: 'done', attempts: [1, 2, 3, 4], retries: 1 });
+  expect(group(f, 'unit:u')).toMatchObject({ attempts: [1, 2, 3, 4], retries: 1 });
+});
+
 test('usage keeps partial measurements distinct from zero', () => {
   const total = usage([
     { attempt: 1, input: 5, output: null, cacheRead: null, cacheWrite: null, cost: 0 },
