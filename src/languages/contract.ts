@@ -73,6 +73,11 @@ export interface EnvironmentAdapter {
   readonly unitEnv?: (spec: Spec) => Record<string, string>;
   readonly lockCommand?: (command: string, paths: readonly string[]) => string;
   readonly format?: (job: ToolJob, targets: readonly string[]) => Promise<void>;
+  readonly reconcile?: (
+    job: ToolJob,
+    changedPaths: readonly string[],
+    options: { readonly offline: boolean },
+  ) => Promise<readonly string[]>;
   readonly toolReadableRoots?: () => readonly string[];
 }
 

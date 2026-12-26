@@ -38,22 +38,45 @@ function assertDeliverable(pack: Pack, name: string) {
   if (isBuildArtifact(pack, name)) throw new Error(`Cannot publish build artifact: ${name}`);
 }
 
-export function compose(base: Tree, delta: Tree, onto: Tree, pack: Pack): Tree {
-  const merged = new Map(onto);
-  for (const name of differences(base, delta)) {
-    const value = delta.get(name);
-    if (value === onto.get(name)) continue;
-    assertDeliverable(pack, name);
-    if (base.get(name) !== onto.get(name)) throw new Error(`Preimage conflict: ${name}`);
-    if (value) merged.set(name, value);
-    else merged.delete(name);
+export class PreimageConflictError extends Error {
+  readonly paths: readonly string[];
+  constructor(paths: readonly string[]) {
+    super(`Preimage conflict: ${paths.join(', ')}`);
+    this.name = 'PreimageConflictError';
+    this.paths = paths;
   }
+}
+
+export function assertNoDirectoryConflict(merged: Tree) {
   // update-index silently replaces an obstructing file or subtree.
   for (const name of merged.keys()) {
     for (let dir = posix.dirname(name); dir !== '.'; dir = posix.dirname(dir)) {
       if (merged.has(dir)) throw new Error(`File/directory conflict: ${dir}`);
     }
   }
+}
+
+export function planMerge(base: Tree, delta: Tree, onto: Tree, pack: Pack): { merged: Tree; conflicts: string[] } {
+  const merged = new Map(onto);
+  const conflicts: string[] = [];
+  for (const name of differences(base, delta)) {
+    const value = delta.get(name);
+    if (value === onto.get(name)) continue;
+    assertDeliverable(pack, name);
+    if (base.get(name) !== onto.get(name)) {
+      conflicts.push(name);
+      continue;
+    }
+    if (value) merged.set(name, value);
+    else merged.delete(name);
+  }
+  return { merged, conflicts };
+}
+
+export function compose(base: Tree, delta: Tree, onto: Tree, pack: Pack): Tree {
+  const { merged, conflicts } = planMerge(base, delta, onto, pack);
+  if (conflicts.length) throw new PreimageConflictError(conflicts);
+  assertNoDirectoryConflict(merged);
   return merged;
 }
 

@@ -17,7 +17,7 @@ import { hash, write, type Writer } from '../state/schema.ts';
 import { verifyEnd, verifyStart } from '../state/verification.ts';
 import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
 import { unitAssessment } from '../verification/index.ts';
-import type { Git } from '../workspace/index.ts';
+import { PreimageConflictError, type Git, type MergeConflict } from '../workspace/index.ts';
 import type { ExecutionStage } from '../policy/observations.ts';
 import type { Source } from '../contracts.ts';
 import type { Brief } from '../contracts.ts';
@@ -32,6 +32,7 @@ export interface Services extends InvocationServices {
   readonly git: Git;
   readonly verify: Verify;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
+  readonly reconcile?: (cwd: string, changedPaths: readonly string[], signal: AbortSignal) => Promise<readonly string[]>;
   readonly validatePlan?: (spec: Spec, source: Source, plan: Plan) => Plan;
   readonly baseline?: string;
   readonly onStage?: (stage: ExecutionStage) => void;
@@ -46,7 +47,9 @@ export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & Optional
   authoredPaths?: readonly string[];
   unit?: Unit;
   effects: Effects;
-  effectsFor?: (candidate: Revision) => Promise<Effects>;
+  effectsFor?: (candidate: Revision, reconciledPaths: readonly string[]) => Promise<Effects>;
+  reconcile?: boolean;
+  rejectMergeConflict?: (path: string) => boolean;
   wiring?: Record<string, string>;
   certify?: readonly Unit[];
   protectedPaths?: readonly string[];
@@ -63,6 +66,7 @@ interface Candidate {
   wired: Revision;
   before: Revision;
   edits: repairs.Contribution[];
+  reconciledPaths: readonly string[];
 }
 interface Verified extends Candidate { checks: Gate[]; checkSets: GateCheckSet[] }
 class RejectedEdit extends Error {}
@@ -403,6 +407,23 @@ async function formatCandidate(s: Services, change: Change, pure: Revision,
   });
 }
 
+async function reconcileCandidate(
+  s: Services,
+  change: Change,
+  pure: Revision,
+  signal: AbortSignal,
+): Promise<{ revision: Revision; paths: readonly string[] }> {
+  if (!change.reconcile || !s.reconcile) return { revision: pure, paths: [] };
+  const changed = await s.git.changed(change.base, pure);
+  if (!changed.length) return { revision: pure, paths: [] };
+  return s.git.checkout(pure, async cwd => {
+    const updated = await s.reconcile!(cwd, changed, signal);
+    signal.throwIfAborted();
+    if (!updated.length) return { revision: pure, paths: [] };
+    return { revision: await s.git.snapshot(cwd, pure, updated, `reconcile ${change.name}`), paths: updated };
+  });
+}
+
 async function edit(s: Services, change: Change, signal: AbortSignal): Promise<Candidate | undefined> {
   const job = begin(s.writer, change);
   const { db } = s.writer;
@@ -411,7 +432,30 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     const prior = repairs.priorCandidate(db, job.work);
     let pure: Revision = prior?.revision ?? change.base;
     if (!prior) {
-      for (const delta of change.deltas ?? []) pure = await s.git.compose(delta.from, delta.to, pure, change.name);
+      const mergeConflicts: MergeConflict[] = [];
+      for (const delta of change.deltas ?? []) {
+        if (change.reconcile) {
+          const merged = await s.git.merge(delta.from, delta.to, pure, change.name);
+          pure = merged.revision;
+          mergeConflicts.push(...merged.conflicts);
+        } else {
+          pure = await s.git.compose(delta.from, delta.to, pure, change.name);
+        }
+      }
+      if (mergeConflicts.length) {
+        const rejected = mergeConflicts
+          .filter(conflict => !inScope(change.scope, conflict.path) || change.rejectMergeConflict?.(conflict.path))
+          .map(conflict => conflict.path);
+        if (rejected.length) throw new PreimageConflictError([...new Set(rejected)]);
+        seedFindings(s.writer, job, mergeConflicts.map((conflict, index) => ({
+          id: `merge-conflict-${index + 1}`,
+          rawId: `merge-conflict-${index + 1}`,
+          message: `Merge conflict in ${conflict.path}: ${conflict.reason}`,
+          paths: [conflict.path],
+          obligations: [],
+          evidence: { subject: pure.tree, diagnostics: conflict.markers ?? conflict.reason },
+        })));
+      }
     }
     const before = pure;
     const covered = prior ? await causes(s, job, prior.attempt, pure) : [];
@@ -461,7 +505,11 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
       pure = await s.git.compose(change.base, pure, change.base, change.name);
     }
     const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
+    let reconciledPaths: readonly string[] = [];
     if (reused === undefined) {
+      const reconciled = await reconcileCandidate(s, change, pure, signal);
+      pure = reconciled.revision;
+      reconciledPaths = reconciled.paths;
       pure = await formatCandidate(s, change, pure, protectedFiles, edits.length > 0, signal);
     }
     const wired = change.wiring && Object.keys(change.wiring).length ? await wire(s, pure, change.wiring) : pure;
@@ -471,7 +519,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     write(s.writer, tx => repairs.attach(tx, job, prior?.attempt, edits));
     recordCandidate(s.writer, job, pure, wired, [], reused);
     const batch = reused ? repairs.resumeBatch(db, reused) : undefined;
-    return { job, pure, wired, ...(batch ?? { before, edits }) };
+    return { job, pure, wired, reconciledPaths, ...(batch ?? { before, edits }) };
   } catch (error) {
     signal.throwIfAborted();
     const reason = error instanceof FlowExecutionError ? error.cause : error;
@@ -757,7 +805,7 @@ export async function decide(s: Services, change: Change, budget: repairs.RetryB
         step({ id: 'accept', run: async ctx => {
           const candidate = ctx.getStepOutput<Candidate>('audit');
           if (!candidate) return;
-          const effects = await change.effectsFor?.(candidate.pure) ?? change.effects;
+          const effects = await change.effectsFor?.(candidate.pure, candidate.reconciledPaths) ?? change.effects;
           const certify = effects.disposition === 'publish' && !effects.units?.length && candidate.pure.tree === change.base.tree;
           ctx.signal.throwIfAborted();
           return accept(s.writer, candidate.job, certify ? { ...effects, disposition: 'certify' } : effects);

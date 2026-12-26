@@ -26,7 +26,7 @@ import { ReportGenerator } from './reporting/index.ts';
 import { recoveryInputs } from './state/recovery.ts';
 import { claim, finish, open, snapshot, type Writer } from './state/schema.ts';
 import { contribution } from './state/unit-work.ts';
-import { captureBaseline, createFormat, createVerify, validateBaseline } from './verification/index.ts';
+import { captureBaseline, createFormat, createReconcile, createVerify, validateBaseline } from './verification/index.ts';
 import { lock, openGit, type Git } from './workspace/index.ts';
 
 interface Retry { retry: string; model?: string; guidance?: string[] }
@@ -141,7 +141,8 @@ export async function preview(spec: Spec, action: Action, until: Stop, options: 
 
 export async function migrate(input: Spec, action: Action, until: Stop, signal: AbortSignal,
   adapters: { index?: typeof indexSource; dispatch?: Dispatch; checkedDispatch?: CheckedDispatch;
-    verify?: Verify; validatePlan?: typeof validatePlan; git?: Git } = {}) {
+    verify?: Verify; validatePlan?: typeof validatePlan; git?: Git;
+    reconcile?: (cwd: string, changedPaths: readonly string[], signal: AbortSignal) => Promise<readonly string[]> } = {}) {
   signal.throwIfAborted();
   const retry = typeof action === 'object' && 'retry' in action ? action : undefined;
   const rewind = typeof action === 'object' && 'rewind' in action ? action : undefined;
@@ -199,6 +200,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
           format: adapters.verify ? undefined : createFormat(spec),
+          reconcile: adapters.reconcile ?? (adapters.verify ? undefined : createReconcile(spec)),
           validatePlan: adapters.validatePlan,
           contextService: new AgentContextService({ source, git, role: agentContext }),
           dispatch: adapters.checkedDispatch ?? (adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec)),

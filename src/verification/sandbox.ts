@@ -4,7 +4,7 @@ import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } fro
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
-import type { Attribution, Environment, Verification } from '../contracts.ts';
+import { path as relPath, type Attribution, type Environment, type Verification } from '../contracts.ts';
 import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache, sharedCacheEnvironment,
   type ToolJob } from '../languages/index.ts';
 import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
@@ -165,6 +165,93 @@ export async function formatInSandbox(
       const next = await readFile(src);
       if (!next.equals(await readFile(dst))) await writeFile(dst, next);
     }
+  } finally {
+    await removeTree(root);
+  }
+}
+
+export async function reconcileInSandbox(
+  spec: Spec,
+  cwd: string,
+  changedPaths: readonly string[],
+  signal: AbortSignal,
+  fn: (job: ToolJob, changed: readonly string[], options: { readonly offline: boolean }) => Promise<readonly string[]>,
+): Promise<readonly string[]> {
+  signal.throwIfAborted();
+  const state = resolve(spec.pipeline.stateDir);
+  const base = join(state, 'verification');
+  await mkdir(base, { recursive: true, mode: 0o700 });
+  const root = await mkdtemp(join(base, 'rec-'));
+  let completed = true;
+  try {
+    const copy = join(root, 'tree');
+    const scratch = join(root, 'scratch');
+    await mkdir(copy);
+    await mkdir(scratch);
+    await clone(resolve(cwd), copy, [join(resolve(cwd), '.git'), state], signal);
+    const toolPaths = await files(copy);
+    const pack = language(spec, spec.target.language);
+    const offline = spec.verification.offlineVerify;
+    const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
+    const sharedCacheRoot = !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
+      ? join(scratch, 'shared-cache') : undefined;
+    if (sharedCacheRoot && !await cloneDirCow(sharedCacheSource, sharedCacheRoot, { fallbackToCopy: true })) {
+      throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
+    }
+    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
+    const sandbox = new SandboxService({
+      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
+      protectedRoots: { defaultDenyParentRoots: [state] },
+    });
+    const candidates = await fn({
+      root, cwd: copy, paths: toolPaths,
+      async run(command, vars) {
+        signal.throwIfAborted();
+        const direct = directCommand(command);
+        const result = await sandbox.exec({
+          command: direct ? direct.command : command, args: direct?.args,
+          cwd: copy, shell: !direct, signal, profile: 'offline-verify',
+          writableRoots: [scratch, copy],
+          readableRoots: [root, ...(pack.environment.toolReadableRoots?.() ?? [])],
+          timeoutMs: spec.verification.commandTimeoutMs,
+          env: {
+            CI: '1', ...cacheEnvironment(pack, scratch),
+            ...sharedCache,
+            PATH: [...pack.environment.localBinDirs.map(dir => join(copy, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
+            ...(!sandbox.confined && { TMPDIR: scratch, ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }) }),
+            ...(offline && pack.environment.offlineEnv),
+            ...vars,
+          },
+        });
+        signal.throwIfAborted();
+        if (result.timedOut || result.cancelled || result.signal) completed = false;
+        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+      },
+    }, changedPaths, { offline });
+    signal.throwIfAborted();
+    if (!completed) throw new Error('Reconciliation command timed out or was interrupted');
+    const updated: string[] = [];
+    for (const raw of new Set(candidates)) {
+      const file = relPath.parse(raw);
+      const src = join(copy, file);
+      const stat = await lstat(src).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!stat?.isFile()) continue;
+      const dst = join(cwd, file);
+      const next = await readFile(src);
+      const prior = await readFile(dst).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!prior || !next.equals(prior)) {
+        await mkdir(dirname(dst), { recursive: true });
+        await writeFile(dst, next);
+        updated.push(file);
+      }
+    }
+    return updated.sort();
   } finally {
     await removeTree(root);
   }
