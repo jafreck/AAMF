@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { citation, id, planPatch, proposal, reportedIssue, result, spilloverReview, testIdentity, type AgentAssignment, type AgentCapability,
+import { citation, id, planPatch, proposal, reportedIssue, result, spilloverReview, type AgentAssignment, type AgentCapability,
   type ContextScope, type Role, type RoleInputs, type WorkspacePermission } from '../contract-schema.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
@@ -44,7 +44,7 @@ export interface JobDefinition<R extends Role, J extends string, O extends z.Zod
 }
 
 const base = result.pick({ status: true, summary: true }).extend({
-  findings: z.array(reportedIssue.omit({ test: true, deferredToStage: true, repairGroup: true })).default([]),
+  findings: z.array(reportedIssue.omit({ deferredToStage: true, repairGroup: true })).default([]),
 });
 const design = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('pass'), plan: proposal }),
@@ -55,7 +55,7 @@ const replan = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('failed') }),
 ]);
 const audit = result.omit({ plan: true, planPatch: true, replanRequest: true, outOfScopeEdits: true }).extend({
-  findings: z.array(reportedIssue.omit({ test: true })).default([]),
+  findings: z.array(reportedIssue).default([]),
   citations: z.array(citation).optional(),
   spilloverReview: z.array(spilloverReview).optional(),
 });
@@ -63,7 +63,7 @@ const pass = base.extend({ status: z.literal('pass') });
 const failed = base.extend({ status: z.literal('failed') });
 const edit = z.discriminatedUnion('status', [pass, failed.extend({ replanRequest: result.shape.replanRequest })]);
 const e2e = z.discriminatedUnion('status', [pass, failed.extend({
-  findings: z.array(reportedIssue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
+  findings: z.array(reportedIssue.extend({ obligations: z.array(id).min(1) })).default([]),
 })]);
 const implement = z.discriminatedUnion('status', [
   pass.extend({ outOfScopeEdits: result.shape.outOfScopeEdits }),
@@ -139,9 +139,9 @@ dependencies. Keep every task path inside its unit root; every task must map at 
 workspace-level manifests and configs are handled by Stage 2 scaffolding, not by a separate source-less root unit.
 Specify seamBreaks with obligations and explicit source seam ids for seams replaced by the target architecture;
 unbroken seams derive unit dependencies. Choose unit boundaries around the target architecture, not source structure.
-Describe public boundaries and external contracts. Order overlapping tasks by dependency. Reserve disjoint finalization
-test and documentation paths. Define observable obligations and assign them to tasks for policy, compatibility and
-build profiles beyond the runtime-managed ones. Configured requirement obligations are runtime-managed (unit-scoped
+Set publicBoundary: true on units exposing an external contract and describe every unit's contract in unit.contract. Order overlapping tasks by dependency. Reserve disjoint finalization
+test paths. Define observable obligations and assign them to tasks for policy and compatibility
+beyond the runtime-managed ones. Configured requirement obligations are runtime-managed (unit-scoped
 requirements are added to every unit; workspace-scoped requirements are audited at parity); do not declare or paraphrase
 them. Address every configured requirement in the design.`, {
     source: 'overview', tools: 'read',
@@ -175,7 +175,7 @@ splitting, new dependencies, or restructuring, return failed with replanRequest 
 Prefer editing assigned paths; if a repair genuinely requires touching an additional file outside assigned paths,
 make the edit directly and document each extra file in outOfScopeEdits with path and reason.`, {
     source: 'repair', tools: 'shell',
-    criteria: `Resolve every assigned finding at its cause. Preserve protected tests.
+    criteria: `Resolve every assigned finding at its cause.
 Use id for responses; rawId and sourceRef identify the original report. A log identifies shared verification output in the ledger, not a file in the checkout.`,
   }, workspace, repair, {
     verify: defineJob('resolver', 'verify', 'shell', [3, 4, 5], workspace, repair, {
@@ -206,7 +206,7 @@ approved and an optional note; if a spillover edit is harmful or breaks a contra
       instruction: 'Perform a semantic parity audit of the unit or workspace seams against all owned reference sources, contracts, obligations, deferred debt, and spillovers. Group tightly coupled findings using repairGroup.',
     }),
   }),
-  finalizer: defineRole('finalizer', `Finalize the migrated project with executable end-to-end tests and accurate documentation.
+  finalizer: defineRole('finalizer', `Finalize the migrated project with executable end-to-end tests.
 Do not modify production code.`, {
     source: 'test-owners', tools: 'shell',
     criteria: 'Edit only the exact assigned files in scope. Use workspace commands and configured entry points.',
@@ -214,18 +214,9 @@ Do not modify production code.`, {
     test: defineJob('finalizer', 'test', 'shell', [5], owned, e2e, {
       criteria: `Edit only the exact tests in scope. Use workspace commands and the configured entry points and assets.
 Oracle commands describe independent verification, not files or commands available in the checkout.
-Use unique test names per file. Each defect needs a failing assertion.
-Assert production crashes: unasserted crashes, hook and load failures cannot be attributed.
-For defects return failed and one finding per failing assertion with test:{path,name},
-affected obligation ids and task-owned production paths. Match runner results. Tests are pinned during repair.
+For defects return failed and findings naming affected obligation ids and task-owned production paths.
 For incomplete runs return failed without findings.`,
       instruction: 'Write executable end-to-end tests for observable behavior, realistic inputs and failures derived from the source.',
-    }),
-    docs: defineJob('finalizer', 'docs', 'edit', [5], owned, edit, {
-      criteria: `Edit only the exact documentation files in scope. Use workspace commands and public contracts.
-Read the listed tests for examples. Workspace checks are suite evidence, not proof of individual examples.
-Do not claim waived checks, missing tests or unconfigured usage as verified.`,
-      instruction: 'Document how to build, test, operate and use the migrated project and verify examples against the implementation.',
     }),
   }),
 };
@@ -254,21 +245,18 @@ export function registeredJob(role: Role, job: AgentJobId): Entries {
 export function agentContext<R extends Role>(role: R, job?: AgentJobFor<R>, recovery = false): RoleContext {
   const selected = job ? registeredJob(role, job) : undefined;
   const context = selected ? contextFor(role, selected.tools, selected.context) : ROLE_REGISTRY[role].context;
-  const resolved = role === 'finalizer' && job === 'docs' ? { ...context, source: 'verified-examples' as const } : context;
-  return recovery ? { ...resolved, tools: 'read' } : resolved;
+  return recovery ? { ...context, tools: 'read' } : context;
 }
 
 export function jobContext(work: AgentAssignment<AgentJobId>): JobContextRequest | undefined {
   if (!work.job) return;
   const entry = registeredJob(work.role, work.job);
-  const request: JobContextRequest = {
+  return {
     ...contextFor(work.role, entry.tools, entry.context),
     role: work.role,
     job: work.job,
     scope: work.contextScope,
   };
-  if (work.role === 'finalizer' && work.job === 'docs') return { ...request, source: 'verified-examples' };
-  return request;
 }
 
 export function responseSchema(work: AgentAssignment<AgentJobId>) {

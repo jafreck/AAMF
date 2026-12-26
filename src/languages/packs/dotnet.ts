@@ -32,7 +32,6 @@ export const csharpPack = definePack({
   testFilename: /Tests?\.cs$/,
   manifest: dotnetManifest,
   testReporters: [dotnetReporter],
-  toolchain: { interpreters: ['dotnet'], scriptExtensions: ['.dll'] },
   indexing: {
     scip: 'scip-dotnet',
     metadataFiles: ['global.json'],

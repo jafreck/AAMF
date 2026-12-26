@@ -4,8 +4,8 @@ import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFil
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecRequest, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
-import { path as relPath, type Attribution, type Environment, type Verification } from '../contracts.ts';
-import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache, sharedCacheEnvironment,
+import { path as relPath, type Environment, type Verification } from '../contracts.ts';
+import { builtins, cacheEnvironment, isBuildArtifact, language, sharedCacheEnvironment,
   type ToolJob } from '../languages/index.ts';
 import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
 import type { Spec } from '../spec.ts';
@@ -22,7 +22,6 @@ export interface Job {
   run(command: string, vars?: Record<string, string>, options?: {
     oracle?: boolean; reports?: string; alternateExit?: number;
     stdin?: string; readOnly?: boolean; readableRoots?: readonly string[];
-    failedTests?: (stdout: string, stderr?: string) => Attribution;
   }): Promise<SandboxExecResult>;
 }
 
@@ -120,7 +119,7 @@ async function withSandbox<T>(
   prefix: string,
   sourceCwd: string,
   signal: AbortSignal,
-  options: { seed?: boolean; sharedCache?: boolean; beforeClone?: (root: string, scratch: string) => Promise<void> },
+  options: { sharedCache?: boolean; beforeClone?: (root: string, scratch: string) => Promise<void> },
   fn: (ctx: SandboxContext) => Promise<T>,
 ): Promise<T> {
   signal.throwIfAborted();
@@ -136,7 +135,6 @@ async function withSandbox<T>(
     await options.beforeClone?.(root, scratch);
     const pack = language(spec, spec.target.language);
     await clone(resolve(sourceCwd), cwd, [join(resolve(sourceCwd), '.git'), state], signal);
-    if (options.seed) await seedCache(pack, cwd, scratch);
     const offline = spec.verification.offlineVerify;
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
     const sharedCacheRoot = options.sharedCache && !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
@@ -227,7 +225,7 @@ export async function reconcileInSandbox(
   fn: (job: ToolJob, changed: readonly string[], options: { readonly offline: boolean }) => Promise<readonly string[]>,
 ): Promise<readonly string[]> {
   let completed = true;
-  return withSandbox(spec, 'rec-', cwd, signal, { seed: true, sharedCache: true }, async ctx => {
+  return withSandbox(spec, 'rec-', cwd, signal, { sharedCache: true }, async ctx => {
     const toolPaths = await files(ctx.cwd);
     const candidates = await fn({
       root: ctx.root, cwd: ctx.cwd, paths: toolPaths,
@@ -278,7 +276,6 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
   let paths: string[] = [];
   const state = resolve(spec.pipeline.stateDir);
   return withSandbox(spec, 'run-', env.cwd, env.signal, {
-    seed: Boolean(env.scope && env.scope !== 'cold'),
     sharedCache: true,
     beforeClone: async root => {
       oracleNetworkDir = oracleNetwork ? join(root, 'oracle-network') : undefined;
@@ -345,15 +342,14 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         if (result.cancelled) throw new GateFailure('Cancelled');
         if (result.signal) {
           const diagnostics = [`Signal ${result.signal}`, result.stderr, result.stdout].filter(Boolean).join('\n').trim();
-          throw new GateFailure(diagnostics, [], undefined, { kind: 'unattributable', reason: 'non-assertion' });
+          throw new GateFailure(diagnostics);
         }
         const failed = result.exitCode !== 0 && options.alternateExit !== result.exitCode;
         const output = commandOutput(result.stdout, !!options.oracle);
         if (failed || (output.messages.length && !result.exitCode)) {
           const diagnostics = [failed ? `Exit ${result.exitCode}` : 'Command reported findings', result.stderr, output.stdout, ...output.messages];
           const scoped = !options.oracle || result.exitCode === 1;
-          throw new GateFailure(diagnostics.join('\n').trim(), scoped ? output.findings : [], result.exitCode,
-            options.failedTests?.(output.stdout, result.stderr));
+          throw new GateFailure(diagnostics.join('\n').trim(), scoped ? output.findings : [], result.exitCode);
         }
         return { ...result, stdout: output.stdout };
       },

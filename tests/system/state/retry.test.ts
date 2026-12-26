@@ -4,14 +4,14 @@ import { expect, it } from 'vitest';
 import { checkpoint, latestCheckpoint } from '../../../src/state/checkpoints.ts';
 import { fixture } from '../helpers/recovery.ts';
 
-it('resumes across crashes, cold verification failure, source drift, rewind and task/unit retry', () => {
+it('resumes across crashes, final verification failure, source drift, rewind and task/unit retry', () => {
   const { worker, read, root } = fixture();
   worker('run', 'final', 'leaf');
   worker('resume', 'final', 'serial');
   worker('resume', 'final', 'private');
   const verified = read(db => checkpoint(db, 'verified')!);
   expect(verified.name).toBe('verified');
-  worker('resume', 'final', 'cold');
+  worker('resume', 'final', 'verify');
   expect(read(db => latestCheckpoint(db)?.name)).toBe('verified');
   worker('resume');
   expect(readdirSync(join(root, 'run/workspaces'))).toEqual([]);

@@ -73,7 +73,7 @@ function tables(run: Snapshot): Record<string, Table[]> {
         rows: run.gateRuns.map(g => ({
           id: g.id, stepId: g.stepId, scope: g.scope, unitId: g.unitId, gateName: g.gateName,
           severity: g.severity, passed: g.passed, skipped: g.skipped, exitCode: g.exitCode,
-          durationMs: g.durationMs, waiver: g.waiver,
+          durationMs: g.durationMs,
         })),
         details: row => run.gateRuns.find(g => g.id === row.id) ?? row,
       },

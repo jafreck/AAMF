@@ -19,7 +19,7 @@ const pack = z.strictObject({
   aliases: z.array(names).default([]), sourceExtension: extension.optional(),
   sourceExtensions: z.array(extension).default([]), defaultCommands: commands.prefault({}),
   unitRootBarrels: z.array(path).optional(), moduleEntryNames: z.array(path).optional(),
-  gitignore: z.array(text).optional(), cacheSeed: z.array(path).optional(), testPatterns: z.array(text).optional(),
+  gitignore: z.array(text).optional(), testPatterns: z.array(text).optional(),
   lockfiles: z.array(path).optional(),
   manifest: names.optional(),
   cacheEnv: z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), path).optional(),
@@ -67,14 +67,9 @@ const source = z.strictObject({
   path: text, language: z.union([names, z.array(names).min(1)]), languages: z.array(names).default([]),
   branch: text.default('main'), include: z.array(glob).min(1).default(['**/*']), exclude,
   entryPoints: z.array(path).default([]),
-  buildProfiles: z.array(z.strictObject({
-    name: id, defines: z.array(text.refine(value => !/[\r\n]/.test(value))).default([]),
-    platform: text.optional(), notes: text.optional(),
-  })).default([]),
   indexers: z.record(z.string().regex(/^[a-z0-9][a-z0-9.+#_-]*$/), indexer).default({}),
   assets: z.array(asset).default([]),
 }).superRefine((value, ctx) => {
-  unique(value.buildProfiles.map(profile => profile.name), 'build profile', ctx);
   unique(value.entryPoints, 'entry point', ctx);
   unique(value.assets.map(item => item.path), 'asset path', ctx);
   unique(value.assets.flatMap(item => item.role === 'deliverable' ? [item.targetPath!] : []), 'asset target', ctx);
@@ -88,12 +83,10 @@ const policy = z.strictObject({
   apiCompatibility: z.enum(['idiomatic', 'strict', 'contract-defined']).default('idiomatic'),
   prohibitedDependencies: dependencies, allowedDependencies: dependencies, allowExternalDependencies: z.boolean().default(true),
   strictDeadCodeLint: z.boolean().default(true),
-  waivers: z.array(z.strictObject({ id, scope: text, reason: text, approvedBy: text })).default([]),
 }).superRefine((value, ctx) => {
   if (value.prohibitedDependencies.some(name => value.allowedDependencies.includes(name))) {
     ctx.addIssue({ code: 'custom', path: ['allowedDependencies'], message: 'Cannot allow a prohibited dependency' });
   }
-  unique(value.waivers.map(item => item.id), 'waiver id', ctx);
 });
 
 const tier = z.enum(['fast', 'balanced', 'frontier']);
@@ -101,25 +94,16 @@ const effort = z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max
 const context = z.literal('long_context').nullish();
 const model = z.strictObject({ model: text, effort, context });
 const override = z.strictObject({ tier: tier.optional(), model: text.optional(), effort, context });
-const deepseekEfforts = new Set(['low', 'high', 'max']);
-const antigravityEfforts = new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
-const deepseek = z.strictObject({
-  auth: z.enum(['api-key', 'account']).default('api-key'), provider: text.optional(), profile: text.optional(),
-  permissionMode: text.optional(), home: text.optional(), extraArgs: z.array(text).default([]),
-}).prefault({});
-const antigravity = z.strictObject({
-  outputFormat: z.enum(['json', 'stream-json']).optional(),
-  mode: z.enum(['accept-edits', 'auto', 'plan']).optional(),
-  sandbox: z.boolean().optional(),
-  dangerouslySkipPermissions: z.boolean().optional(),
-  disableSlashCommands: z.boolean().optional(),
-  noServer: z.boolean().optional(),
-  printTimeout: text.optional(),
-  extraArgs: z.array(text).default([]),
-}).prefault({});
+const envMap = z.record(z.string().regex(/^[A-Z_][A-Z_0-9]*$/i), text).default({});
+const runtimeEfforts: Partial<Record<'claude-code' | 'deepseek' | 'antigravity', ReadonlySet<string>>> = {
+  'claude-code': new Set(['low', 'medium', 'high', 'xhigh', 'max']),
+  deepseek: new Set(['low', 'high', 'max']),
+  antigravity: new Set(['none', 'low', 'medium', 'high', 'xhigh', 'max']),
+};
 const agents = z.strictObject({
   runtime: z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity', 'replay']).default('copilot'), cliCommand: text.optional(),
-  replayDir: text.optional(), concurrency: positive.default(4), timeoutMs: timeout.default(600_000),
+  replayDir: text.optional(), extraArgs: z.array(text).default([]), env: envMap,
+  concurrency: positive.default(4), timeoutMs: timeout.default(600_000),
   inactivityTimeoutMs: timeout.optional(), progressTimeoutMs: timeout.optional(),
   transportRetries: retries.default(1), schemaRetries: retries.default(1),
   tiers: z.partialRecord(tier, model).default({}),
@@ -127,40 +111,23 @@ const agents = z.strictObject({
   retryEscalation: override.extend({ onAttempt: positive }).optional(), tokenBudget: positive.optional(),
   costOverrides: z.record(key, z.strictObject({
     input: price, output: price, cacheRead: price.optional(), cacheWrite: price.optional(),
-  })).optional(), deepseek, antigravity,
+  })).optional(),
 }).superRefine((value, ctx) => {
   function invalid(path: string[], message: string) { ctx.addIssue({ code: 'custom', path, message }); }
   if (value.runtime === 'replay' && !value.replayDir) invalid(['replayDir'], 'Replay requires replayDir');
   if (value.runtime === 'replay' && value.cliCommand) invalid(['cliCommand'], 'Replay does not launch a CLI');
   if (value.runtime !== 'replay' && value.replayDir) invalid(['replayDir'], 'replayDir is only supported for replay');
-  if (value.progressTimeoutMs && value.runtime !== 'copilot'
-    && !(value.runtime === 'antigravity' && value.antigravity.outputFormat !== 'json')) {
-    invalid(['progressTimeoutMs'], 'Requires Copilot or Antigravity stream-json');
+  if (value.progressTimeoutMs && value.runtime !== 'copilot' && value.runtime !== 'antigravity') {
+    invalid(['progressTimeoutMs'], 'Requires Copilot or Antigravity');
   }
-  if (value.runtime !== 'deepseek' && (value.deepseek.auth === 'account' || value.deepseek.provider
-    || value.deepseek.profile || value.deepseek.permissionMode || value.deepseek.home
-    || value.deepseek.extraArgs.length)) {
-    invalid(['deepseek'], 'Requires DeepSeek runtime');
-  }
-  if (value.runtime !== 'antigravity' && (value.antigravity.outputFormat !== undefined
-    || value.antigravity.mode !== undefined || value.antigravity.sandbox !== undefined
-    || value.antigravity.dangerouslySkipPermissions !== undefined
-    || value.antigravity.disableSlashCommands !== undefined || value.antigravity.noServer !== undefined
-    || value.antigravity.printTimeout !== undefined || value.antigravity.extraArgs.length)) {
-    invalid(['antigravity'], 'Requires Antigravity runtime');
-  }
+  const allowedEfforts = value.runtime === 'claude-code' || value.runtime === 'deepseek' || value.runtime === 'antigravity'
+    ? runtimeEfforts[value.runtime]
+    : undefined;
   function validate(route: z.infer<typeof override>, path: string[]) {
     if (!route.model && !route.tier && !route.effort && route.context === undefined) invalid(path, 'Empty route');
-    if (value.runtime === 'claude-code' && (route.context || route.effort === 'none' || route.effort === 'minimal')) {
-      invalid(path, 'Unsupported Claude context or effort');
-    }
-    if (value.runtime === 'deepseek' && route.context) invalid(path, 'Unsupported DeepSeek context');
-    if (value.runtime === 'deepseek' && route.effort !== undefined && !deepseekEfforts.has(route.effort)) {
-      invalid(path, 'Unsupported DeepSeek effort');
-    }
-    if (value.runtime === 'antigravity' && route.context) invalid(path, 'Unsupported Antigravity context');
-    if (value.runtime === 'antigravity' && route.effort !== undefined && !antigravityEfforts.has(route.effort)) {
-      invalid(path, 'Unsupported Antigravity effort');
+    if (allowedEfforts && route.context) invalid(path, `Unsupported ${value.runtime} context`);
+    if (allowedEfforts && route.effort !== undefined && !allowedEfforts.has(route.effort)) {
+      invalid(path, `Unsupported ${value.runtime} effort`);
     }
   }
   for (const [name, route] of Object.entries(value.tiers)) validate(route, ['tiers', name]);

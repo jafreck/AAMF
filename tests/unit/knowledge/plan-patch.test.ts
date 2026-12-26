@@ -243,7 +243,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
 
   const splitPlan = () => proposal.parse({
     architecture: 'library',
-    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    finalization: { tests: ['tests/e2e_test.go'] },
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [
       { path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook not applicable to target.' },
@@ -297,7 +297,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
 
   const singleUnitNoOwnership = proposal.parse({
     architecture: 'library',
-    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    finalization: { tests: ['tests/e2e_test.go'] },
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook.' }],
     units: [{
@@ -343,7 +343,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
   };
   const sharedPlan = proposal.parse({
     architecture: 'library',
-    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    finalization: { tests: ['tests/e2e_test.go'] },
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [{ path: mixed, symbolId: sharedLineB.id, reason: 'JVM-only constant.' }],
     units: [{
@@ -369,7 +369,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
 
   const coLocatedTask = proposal.parse({
     architecture: 'library',
-    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    finalization: { tests: ['tests/e2e_test.go'] },
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook.' }],
     units: [{
@@ -406,7 +406,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
   };
   const overloadPlan = proposal.parse({
     architecture: 'library',
-    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    finalization: { tests: ['tests/e2e_test.go'] },
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [
       { path: mixed, symbolId: overloadA.id, reason: 'Retired overload 1.' },

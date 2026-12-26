@@ -98,13 +98,11 @@ it('canonicalizes unordered constraints without changing guidance or commands', 
   spec.guidance = ['second', 'first'];
   spec.target.commands.build = 'compile z && compile a';
   spec.source.languages = ['c', 'zig', 'cpp'];
-  spec.source.buildProfiles = [{ name: 'release', defines: ['ZZ', 'AA'] }];
   spec.policy.allowedDependencies = ['z', 'a'];
   spec.policy.prohibitedDependencies = ['y', 'b'];
   const design = { ...work, role: 'planner' as const };
   const first = materialize(spec, design);
   spec.source.languages.reverse();
-  spec.source.buildProfiles[0].defines.reverse();
   spec.policy.allowedDependencies.reverse();
   spec.policy.prohibitedDependencies.reverse();
   expect(materialize(spec, design).prompt).toBe(first.prompt);

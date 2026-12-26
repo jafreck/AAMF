@@ -4,7 +4,6 @@ import type { Stop } from '../../../src/migration/stages.ts'
 import type { CheckedDispatch, Revision } from '../../../src/contracts.ts'
 import { createDispatch } from '../../../src/agents/index.ts'
 import { simulated } from '../../../src/agents/usage.ts'
-import { backup, restore } from '../../../src/backup.ts'
 import { database, migrate } from '../../../src/run.ts'
 import { schema, type Spec } from '../../../src/spec.ts'
 import { checkpoint, latestCheckpoint } from '../../../src/state/checkpoints.ts'
@@ -124,16 +123,20 @@ export async function retry(world: World, target: string, until: Stop) {
 
 export async function saveCheckpoint(world: World, name: string): Promise<string> {
   const destination = join(world.checkpoints, name)
-  await backup(world.spec, destination)
+  rmSync(destination, { recursive: true, force: true })
+  mkdirSync(destination, { recursive: true })
+  cpSync(world.state, join(destination, 'state'), { recursive: true })
+  cpSync(world.target, join(destination, 'target'), { recursive: true })
   return destination
 }
 
 export async function restoreCheckpoint(world: World, name: string): Promise<void> {
+  const source = join(world.checkpoints, name)
   for (const directory of [world.state, world.target]) {
     rmSync(directory, { recursive: true, force: true })
-    mkdirSync(directory, { recursive: true })
   }
-  await restore(world.spec, join(world.checkpoints, name))
+  cpSync(join(source, 'state'), world.state, { recursive: true })
+  cpSync(join(source, 'target'), world.target, { recursive: true })
 }
 
 export function removeWorld(world: World): void {

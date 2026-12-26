@@ -198,7 +198,6 @@ export async function runTask(
             message: f.message,
             paths: f.paths,
             obligations: f.obligations,
-            test: f.test ?? null,
             status: 'deferred',
             deferredToStage: f.deferredToStage ?? null,
           })),
@@ -249,7 +248,6 @@ export async function runTask(
           message: f.message,
           paths: f.paths,
           obligations: f.obligations,
-          test: f.test ?? null,
           status: 'open',
         })),
       );

@@ -1,12 +1,12 @@
 import { dirname } from 'node:path/posix';
 import type { Gate, Unit, Verification, Verify } from '../contracts.ts';
 import { language, manifests, policy, resolveReporter, runTestsWithReporter } from '../languages/index.ts';
-import { applicableProfiles, digest, verificationProfile, type Spec } from '../spec.ts';
+import { digest, verificationProfile, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
 import { disposable, formatInSandbox, reconcileInSandbox, type Job } from './sandbox.ts';
 
-type Subject = Pick<Verification, 'scope' | 'stage' | 'unit' | 'units' | 'tree' | 'profile' | 'requiredTests'>;
+type Subject = Pick<Verification, 'scope' | 'stage' | 'unit' | 'units' | 'tree' | 'profile'>;
 type Selector = { AAMF_UNIT_ID: string; AAMF_UNIT_PATH: string; AAMF_UNIT_PACKAGE: string };
 
 function selector(unit: Unit, manifestName?: string): Selector {
@@ -18,28 +18,27 @@ function selector(unit: Unit, manifestName?: string): Selector {
 function suite(spec: Spec, subject: Subject) {
   const { scope, unit } = subject;
   const scoped = scope === 'unit';
-  const workspace = scope === 'workspace' || scope === 'cold';
+  const workspace = scope === 'workspace';
   const pack = language(spec, spec.target.language);
   const commands = { ...pack.commands, ...spec.target.commands };
   const units = workspace || scope === 'scaffold' ? subject.units ?? [] : [];
-  const boundaries = workspace ? units.filter(member => member.publicBoundary || member.externalContract) : [];
+  const boundaries = workspace ? units.filter(member => member.publicBoundary) : [];
   const scopedLint = commands.lint?.includes('{unit}');
   const scaffoldUnitBuilds = scope === 'scaffold' && Boolean(commands.unitBuild) && units.length > 0;
   const selectedUnits = scopedLint || scaffoldUnitBuilds ? units : boundaries;
   const selectors = new Map<string, Selector>();
   const vars: Record<string, string> = { AAMF_SCOPE: scope };
-  type Run = (job: Job, waive: (id: string) => void) => Promise<string>;
+  type Run = (job: Job) => Promise<string>;
   const steps: { name: string; run: Run }[] = [];
   function step(name: string, run: Run) {
     steps.push({ name, run });
   }
-  step('manifest-policy', async (job, waive) => {
+  step('manifest-policy', async job => {
     if (!job.paths.length) throw new Error('Cannot verify an empty candidate');
     if (scoped !== !!unit) throw new Error(`Invalid ${scope} unit scope`);
     if (workspace && scopedLint && !units.length) throw new Error('Scoped lint requires the workspace units');
     if (new Set(units.map(member => member.id)).size !== units.length) throw new Error('Duplicate workspace unit');
     const result = await policy(spec, pack, job, unit?.root);
-    if (result.waiver) waive(result.waiver);
     if (unit) {
       const selected = selector(unit, result.packageName);
       selectors.set(unit.id, selected);
@@ -64,14 +63,14 @@ function suite(spec: Spec, subject: Subject) {
     if (pack.environment.lockCommand) value = pack.environment.lockCommand(value, job.paths);
     return value.replaceAll('{unit}', selected?.AAMF_UNIT_PACKAGE ?? '');
   }
-  function command(name: string, value?: string, options: { member?: Unit; extra?: Record<string, string> } = {}) {
+  function command(name: string, value?: string, options: { member?: Unit } = {}) {
     const run = async (job: Job) => {
       if (!value) throw new Error(`Missing ${name} command`);
       const member = options.member ?? unit;
       const selected = member && selectors.get(member.id);
       if (member && !selected) throw new Error(`Missing package selector for ${member.id}`);
       const result = await job.run(expand(job, value, selected), {
-        ...vars, ...(options.member && pack.environment.unitEnv?.(spec)), ...selected, ...options.extra,
+        ...vars, ...(options.member && pack.environment.unitEnv?.(spec)), ...selected,
       });
       return [result.stdout, result.stderr].join('\n').trim() || 'Exit 0';
     };
@@ -79,17 +78,13 @@ function suite(spec: Spec, subject: Subject) {
     return run;
   }
   const build = scoped ? commands.unitBuild ?? commands.build : commands.build;
-  const profiles = applicableProfiles(spec);
-  const builds = profiles.map(item => command(`${scope}-build:${item.name}`, build, {
-    extra: { AAMF_BUILD_PROFILE: item.name, AAMF_BUILD_PROFILE_DEFINES: item.defines.join('\n') },
-  }));
-  if (!builds.length) builds.push(command(`${scope}-build`, build));
+  command(`${scope}-build`, build);
   if (scope === 'scaffold') {
     if (scaffoldUnitBuilds) {
       for (const member of units) command(`scaffold-unit-build:${member.id}`, commands.unitBuild, { member });
     }
   } else {
-    if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary || unit?.externalContract)) {
+    if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary)) {
       command('unit-boundary', commands.unitBoundaryCheck);
     }
     for (const member of boundaries) {
@@ -97,19 +92,15 @@ function suite(spec: Spec, subject: Subject) {
     }
     const test = scoped ? commands.unitTest ?? commands.test : commands.test;
     const runner = scoped ? commands.unitTestRunner ?? commands.testRunner : commands.testRunner;
-    const stage = subject.stage ?? (scope === 'cold' ? 5 : 4);
-    step(`${scope}-test`, async (job, waive) => {
+    step(`${scope}-test`, async job => {
       if (!test) throw new Error(`Missing ${scope}-test command`);
       const adapter = resolveReporter(runner);
       if (!adapter) throw new Error('A structured testRunner is required');
       return runTestsWithReporter(
-        { ...job, requiredTests: subject.requiredTests },
-        spec,
+        job,
         expand(job, test, unit && selectors.get(unit.id)),
         adapter,
         vars,
-        workspace ? `stage${stage}` : `${scope}-test`,
-        waive,
       );
     });
     if (workspace && scopedLint) {
@@ -128,9 +119,9 @@ export function requiredGates(spec: Spec, subject: Subject): string[] {
 }
 
 function binding(subject: Subject) {
-  const { scope, stage, unit, tree, profile, requiredTests } = subject;
-  const units = scope === 'workspace' || scope === 'cold' || scope === 'scaffold' ? subject.units : undefined;
-  const key = digest('verification-subject', { scope, stage, unit, units, tree, profile, requiredTests });
+  const { scope, stage, unit, tree, profile } = subject;
+  const units = scope === 'workspace' || scope === 'scaffold' ? subject.units : undefined;
+  const key = digest('verification-subject', { scope, stage, unit, units, tree, profile });
   return (name: string) => digest('verification-gate', { key, name });
 }
 
@@ -181,10 +172,8 @@ export function createVerify(spec: Spec): Verify {
           const start = performance.now();
           const gate: Gate & { binding: string } = { name, passed: false, diagnostics: '', durationMs: 0, binding: key(name) };
           try {
-            const waivers = new Set<string>();
-            const diagnostics = await run(id => waivers.add(id));
+            const diagnostics = await run();
             subject.signal.throwIfAborted();
-            if (waivers.size) gate.waiver = [...waivers].join(',');
             gate.diagnostics = diagnostics;
             gate.passed = true;
           } catch (error) {
@@ -192,7 +181,6 @@ export function createVerify(spec: Spec): Verify {
             gate.diagnostics = String(error);
             if (error instanceof GateFailure) {
               if (error.findings.length) gate.findings = error.findings;
-              if (error.attribution) gate.attribution = error.attribution;
               gate.exitCode = error.exitCode;
             }
           }
@@ -201,7 +189,7 @@ export function createVerify(spec: Spec): Verify {
           return gate.passed;
         };
         const { steps, vars } = suite(spec, subject);
-        for (const step of steps) if (!await record(step.name, waive => step.run(job, waive))) return;
+        for (const step of steps) if (!await record(step.name, () => step.run(job))) return;
         await oracleGates(spec, subject, job, vars, record);
         if (gates.every(gate => gate.passed) && assess(spec, subject, gates) === 'blocked') {
           throw new Error('Verification coverage or identity mismatch');

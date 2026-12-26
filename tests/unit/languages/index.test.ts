@@ -1,11 +1,11 @@
 import '../../shared/memory-workspace-fs.ts';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { schema } from '../../../src/configuration.ts';
 import {
   builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isManifestOrLockfile, isSharedPath, isTestPath,
-  language, manifests, policy, seedCache, sourcePacks,
+  language, manifests, policy, sourcePacks,
 } from '../../../src/languages/index.ts';
 import { quoteShellArg } from '../../../src/languages/packs/shared.ts';
 
@@ -62,7 +62,7 @@ it('selects mixed source languages in order and admits a synthetic target withou
     gitignore: ['.cache/'],
     defaultCommands: { build: 'demo compile', test: 'demo report', testRunner: 'json' },
     moduleEntryNames: ['app.demo'], unitRootBarrels: ['api.demo'],
-    cacheEnv: { DEMO_CACHE: '.cache' }, cacheSeed: ['.cache/vendor'],
+    cacheEnv: { DEMO_CACHE: '.cache' },
   } });
   spec.source.languages = ['ts', 'python', 'typescript', 'js'];
   expect(sourcePacks(spec).map(pack => pack.id)).toEqual(['typescript', 'python', 'javascript']);
@@ -75,14 +75,6 @@ it('selects mixed source languages in order and admits a synthetic target withou
   expect(isSharedPath(pack, 'one', 'one/api.demo')).toBe(true);
   expect(isTestPath(spec, 'pkg/demo.check.dm')).toBe(true);
   expect(isBuildArtifact(pack, '.cache/vendor')).toBe(true);
-  const scratch = await lease();
-  await mkdir(join(cwd, '.cache'));
-  await writeFile(join(cwd, '.cache/vendor'), 'seed');
-  await seedCache(pack, cwd, scratch);
-  expect(await readFile(join(cacheEnvironment(pack, scratch).DEMO_CACHE, 'vendor'), 'utf8')).toBe('seed');
-  await rm(join(cwd, '.cache/vendor'));
-  await symlink(join(cwd, 'app.demo'), join(cwd, '.cache/vendor'));
-  await expect(seedCache(pack, cwd, scratch)).rejects.toThrow(/symlink/);
   expect(() => language(config('x', { x: {} }), 'x')).toThrow(/sourceExtension/);
 });
 
@@ -124,91 +116,18 @@ it('validates Cargo workspace manifests and resolves selectors from package mani
   expect(parsed.get('crates/util/Cargo.toml')?.name).toBe('util');
   expect(parsed.get('Cargo.toml')?.name).toBe('math');
   spec.policy.allowExternalDependencies = false;
-  const metadata = [...parsed].map(([file, manifest]) => ({
-    name: manifest.name, version: '0.1.0', source: null, manifest_path: join(cwd, file),
-  }));
-  const job = { root: cwd, cwd, paths, async run(command: string) {
-    if (command.includes('metadata --locked --offline')) return { stdout: JSON.stringify({ packages: metadata }), exitCode: 0 };
-    expect(command).toContain('tree --workspace --all-features --locked --offline');
-    return { stdout: metadata.map(pkg => `${pkg.name} v${pkg.version} (${cwd})\n`).join(''), exitCode: 0 };
-  } };
-  expect((await policy(spec, pack, job, 'crates/util')).packageName).toBe('util');
-  metadata.pop();
-  await expect(policy(spec, pack, job)).rejects.toThrow(/Unresolved Cargo package/);
-});
-
-it('checks Cargo prohibitedDependencies against active cargo tree packages, ignoring inactive lockfile entries', async () => {
-  const spec = config();
-  spec.policy.prohibitedDependencies = ['cc', 'ring'];
-  const pack = language(spec, 'rust');
-  const cwd = await lease();
-  await writeFile(join(cwd, 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\nrustls = "0.23.0"\n');
-  await writeFile(
-    join(cwd, 'Cargo.lock'),
-    [
-      'version = 4',
-      '[[package]]',
-      'name = "app"',
-      'version = "0.1.0"',
-      '[[package]]',
-      'name = "rustls"',
-      'version = "0.23.0"',
-      'source = "registry+https://github.com/rust-lang/crates.io-index"',
-      '[[package]]',
-      'name = "cc"',
-      'version = "1.15.0"',
-      'source = "registry+https://github.com/rust-lang/crates.io-index"',
-    ].join('\n'),
-  );
-  const paths = ['Cargo.toml', 'Cargo.lock'];
-  const metadata = {
-    packages: [
-      { name: 'app', version: '0.1.0', source: null, manifest_path: join(cwd, 'Cargo.toml') },
-      { name: 'rustls', version: '0.23.0', source: 'registry+https://github.com/rust-lang/crates.io-index', manifest_path: '/cache/rustls/Cargo.toml' },
-      { name: 'cc', version: '1.15.0', source: 'registry+https://github.com/rust-lang/crates.io-index', manifest_path: '/cache/cc/Cargo.toml' },
-    ],
-  };
-  let treeOutput = `app v0.1.0 (${cwd})\nrustls v0.23.0\n`;
-  const job = { root: cwd, cwd, paths, async run(command: string) {
-    if (command.includes('metadata --locked --offline')) return { stdout: JSON.stringify(metadata), exitCode: 0 };
-    if (command.includes('tree --workspace --all-features --locked --offline')) return { stdout: treeOutput, exitCode: 0 };
-    throw new Error(`unexpected command: ${command}`);
-  } };
-  expect((await policy(spec, pack, job, '.')).packageName).toBe('app');
-  treeOutput = `app v0.1.0 (${cwd})\nrustls v0.23.0\ncc v1.15.0 (proc-macro)\n`;
-  await expect(policy(spec, pack, job, '.')).rejects.toThrow(/Disallowed dependency: cc/);
-});
-
-it('requires npm lock edges at a resolvable location and checks the original manifest specifier', async () => {
-  const spec = config();
-  spec.policy.prohibitedDependencies = ['forbidden'];
-  const pack = language(spec, 'js');
-  const cwd = await lease();
-  const paths = ['package.json', 'package-lock.json'];
   const job = { root: cwd, cwd, paths, async run(): Promise<never> { throw new Error('unexpected execution'); } };
-  const root = { name: 'demo', dependencies: { math: '^1' } };
-  await writeFile(join(cwd, 'package.json'), JSON.stringify(root));
-  const lock = (location: string) => writeFile(join(cwd, 'package-lock.json'), JSON.stringify({
-    packages: { '': root, 'node_modules/math': { version: '1.0.0', dependencies: { op: '2' } }, [location]: { version: '2.0.0' } },
-  }));
-  await lock('node_modules/math/node_modules/op');
-  expect((await policy(spec, pack, job, '.')).packageName).toEqual('demo');
-  await lock('node_modules/other/node_modules/op');
-  await expect(policy(spec, pack, job)).rejects.toThrow(/Missing locked dependency/);
-  root.dependencies.math = '^2';
-  await lock('node_modules/op');
-  await expect(policy(spec, pack, job)).rejects.toThrow(/Stale package-lock/);
+  expect((await policy(spec, pack, job, 'crates/util')).packageName).toBe('util');
 });
 
-it('applies a resolved-dependency waiver only in the absence of evidence, never to prohibited names', async () => {
+it('checks declared manifest dependencies against prohibited and external dependency policy', async () => {
   const spec = config('python');
   const cwd = await lease();
   const pack = language(spec, 'python');
   const job = { root: cwd, cwd, paths: ['requirements.txt'], async run(): Promise<never> { throw new Error('unexpected execution'); } };
   spec.policy.prohibitedDependencies.push('danger-lib');
-  spec.policy.waivers.push({ id: 'reviewed', scope: 'resolved-dependencies', reason: 'manual review', approvedBy: 'ops' });
   await writeFile(join(cwd, 'requirements.txt'), 'ok==1\n');
-  expect((await policy(spec, pack, job)).waiver).toBe('reviewed');
+  expect((await policy(spec, pack, job)).diagnostics).toBe('Checked 1 manifests');
   await writeFile(join(cwd, 'requirements.txt'), 'Danger_Lib==1\n');
   await expect(policy(spec, pack, job)).rejects.toThrow(/Disallowed dependency/);
 });

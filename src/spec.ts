@@ -1,10 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { schema, type Spec } from './configuration.ts';
-import { builtins, collectToolchain, fingerprintModules, language, packDigestInputs, sourcePacks,
-  type Pack } from './languages/index.ts';
+import { language, packDigestInputs, sourcePacks, type Pack } from './languages/index.ts';
 
 export { schema, type Spec };
 
@@ -56,7 +54,6 @@ const rules = {
   source: {
     path: 'immutable', language: 'immutable', languages: 'immutable', branch: 'immutable', include: 'immutable',
     exclude: 'immutable', entryPoints: 'immutable',
-    buildProfiles: { '*': { name: 'immutable', defines: 'immutable', platform: 'immutable', notes: 'presentation' } },
     indexers: { '*': { command: 'immutable', args: 'immutable', cwd: 'immutable', timeoutMs: 'immutable', env: { '*': 'immutable' } } },
     assets: { '*': { path: 'immutable', targetPath: 'immutable', kind: 'immutable', role: 'immutable', notes: 'presentation' } },
   },
@@ -68,7 +65,6 @@ const rules = {
     apiCompatibility: 'plan',
     prohibitedDependencies: 'verification', allowedDependencies: 'verification', allowExternalDependencies: 'verification',
     strictDeadCodeLint: 'verification',
-    waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
   },
   verification: {
     maxTaskAuditFailures: 'assignment',
@@ -91,16 +87,12 @@ const rules = {
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
   },
   agents: {
-    runtime: 'assignment', cliCommand: 'assignment', replayDir: 'assignment', concurrency: 'assignment',
+    runtime: 'assignment', cliCommand: 'assignment', replayDir: 'assignment',
+    extraArgs: 'assignment', env: { '*': 'assignment' }, concurrency: 'assignment',
     timeoutMs: 'assignment', inactivityTimeoutMs: 'assignment', progressTimeoutMs: 'assignment',
     transportRetries: 'assignment', schemaRetries: 'assignment', tokenBudget: 'assignment',
     tiers: { '*': model }, byRole: { '*': route }, retryEscalation: { ...route, onAttempt: 'assignment' },
     costOverrides: { '*': { input: 'assignment', output: 'assignment', cacheRead: 'assignment', cacheWrite: 'assignment' } },
-    deepseek: { auth: 'assignment', provider: 'assignment', profile: 'assignment', permissionMode: 'assignment',
-      home: 'assignment', extraArgs: 'assignment' },
-    antigravity: { outputFormat: 'assignment', mode: 'assignment', sandbox: 'assignment',
-      dangerouslySkipPermissions: 'assignment', disableSlashCommands: 'assignment', noServer: 'assignment',
-      printTimeout: 'assignment', extraArgs: 'assignment' },
   },
   pipeline: {
     stateDir: 'immutable', maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
@@ -109,7 +101,7 @@ const rules = {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,
     unitRootBarrels: 'plan', moduleEntryNames: 'plan', gitignore: 'plan',
     testPatterns: 'plan', manifest: 'plan', lockfiles: 'plan',
-    cacheEnv: { '*': 'verification' }, cacheSeed: 'verification',
+    cacheEnv: { '*': 'verification' },
   } },
 } as const satisfies Rules<Spec>;
 
@@ -133,65 +125,25 @@ function settings(value: unknown, tree: Tree = rules, path: string[] = []): Sett
 
 const host = Object.freeze({ platform: process.platform, arch: process.arch, node: process.versions.node });
 const resolved = new WeakMap<Spec, ReturnType<typeof evaluate>>();
-const tools = new WeakMap<Spec, ReturnType<typeof collectToolchain>>();
-const installed = new WeakMap<Spec, string[]>();
-
-export async function bindVerificationEnvironment(spec: Spec, signal?: AbortSignal) {
-  pinVerificationTools(spec);
-  const pins = tools.get(spec)!;
-  const verification = pins.verification.modules;
-  if (!verification.length) return;
-  installed.set(spec, await fingerprintModules(verification, signal));
-  resolved.set(spec, immutable(evaluate(spec, sourcePacks(spec), language(spec, spec.target.language))));
-}
-
-export function pinVerificationTools(spec: Spec): void {
-  if (resolved.has(spec)) return;
-  const commands = { ...language(spec, spec.target.language).commands, ...spec.target.commands };
-  pin(spec, commands);
-}
-
-function pin(spec: Spec, commands: Spec['target']['commands']) {
-  try {
-    tools.set(spec, collectToolchain(builtins, spec, commands));
-  } catch (error) {
-    const message = error instanceof Error && !('code' in error) ? error.message : 'Verification tool or script missing or unreadable';
-    throw new ConfigurationError([{ path: ['verification'], message }]);
-  }
-}
-
-function hostProfiles(spec: Spec) {
-  return spec.source.buildProfiles.filter(({ platform }) => !platform || platform === host.platform ||
-    platform === `${host.platform}-${host.arch}`);
-}
-
-export function applicableProfiles(spec: Spec): Spec['source']['buildProfiles'] {
-  return resolved.get(spec)?.profiles ?? hostProfiles(spec);
-}
 
 function evaluate(spec: Spec, sources: Pack[], target: Pack) {
-  const profiles = hostProfiles(spec);
-  const pinned = tools.get(spec);
   const inputs = settings(spec).filter(({ path }) => path[0] !== 'languages' &&
     !(path[0] === 'target' && path[1] === 'commands'));
   const select = (rule: Rule) => Object.fromEntries(inputs.filter(item => item.rule === rule)
     .map(item => [JSON.stringify(item.path), item.value]));
   const source = {
-    inputs: select('immutable'), profiles: profiles.map(item => item.name),
+    inputs: select('immutable'),
     indexing: sources.map(({ id, extensions, indexing }) => ({ id, extensions: [...extensions], scip: indexing.scip })),
   };
   const digestInputs = packDigestInputs(target, spec);
   const plan = digest('proposal', { inputs: select('plan'), ...digestInputs });
-  const compiler = digest('compiler', {
+  const verification = digest('verification', {
     host, analyzerVersion: 1, reporterVersion: 1, inputs: select('verification'),
-    tools: pinned, modules: installed.get(spec),
     commands: { ...target.commands, ...spec.target.commands },
     pack: digestInputs, policy: spec.policy,
     confined: true,
-    profiles: profiles.map(({ name, defines, platform }) => ({ name, defines, platform })),
   });
-  const verification = digest('verification', { compiler });
-  return { profiles, source, plan, compiler, verification };
+  return { source, plan, verification };
 }
 
 function effective(spec: Spec) {
@@ -204,10 +156,6 @@ export function binding(spec: Spec): unknown {
 
 export function planProfile(spec: Spec): string {
   return effective(spec).plan;
-}
-
-export function compilerProfile(spec: Spec): string {
-  return effective(spec).compiler;
 }
 
 export function verificationProfile(spec: Spec): string {
@@ -235,7 +183,7 @@ function origin(input: unknown, spec: Spec, path: string[]): Origin {
 
 export function sessionSettings(spec: Spec) {
   return settings(spec).map(({ path, value, rule }) => {
-    const sensitive = path.some(part => /command|args|env|guidance|notes|defines|reason|requirements/i.test(part));
+    const sensitive = path.some(part => /command|args|env|guidance|notes|reason|requirements/i.test(part));
     return {
       path, rule, origin: origins.get(spec)?.get(JSON.stringify(path)) ?? 'derived',
       value: sensitive ? { digest: digest('setting', value) } : value,
@@ -245,7 +193,7 @@ export function sessionSettings(spec: Spec) {
 
 export function explain(spec: Spec) {
   return {
-    host, profiles: applicableProfiles(spec).map(profile => profile.name),
+    host,
     settings: sessionSettings(spec), plan: planProfile(spec), verification: verificationProfile(spec),
   };
 }
@@ -283,11 +231,6 @@ export function load(file: string): Spec {
   spec.pipeline.stateDir = absolute(root, spec.pipeline.stateDir);
   if (spec.oracle?.assetsPath) spec.oracle.assetsPath = absolute(root, spec.oracle.assetsPath);
   if (spec.agents.replayDir) spec.agents.replayDir = absolute(root, spec.agents.replayDir);
-  if (spec.agents.deepseek.home) {
-    const home = spec.agents.deepseek.home;
-    spec.agents.deepseek.home = absolute(root, home === '~' ? homedir()
-      : home.startsWith('~/') ? resolve(homedir(), home.slice(2)) : home);
-  }
   try {
     const sources = sourcePacks(spec);
     spec.source.languages = sources.map(pack => pack.id);
@@ -295,7 +238,6 @@ export function load(file: string): Spec {
     const pack = language(spec, spec.target.language);
     spec.target.language = pack.id;
     spec.target.commands = { ...pack.commands, ...spec.target.commands };
-    pin(spec, spec.target.commands);
     resolved.set(spec, immutable(evaluate(spec, sources, pack)));
   } catch (error) {
     if (error instanceof ConfigurationError) throw error;

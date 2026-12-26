@@ -5,10 +5,8 @@ import {
   agentJob,
   issue,
   result,
-  testIdentity,
   usageCoverage,
   type Accounting,
-  type Attribution,
   type DispatchMetadata,
   type Gate,
   type GateSeverity,
@@ -17,7 +15,6 @@ import {
   type QualifiedAgentJob,
   type Result,
   type Revision,
-  type TestIdentity,
 } from '../contracts.ts';
 import { currentGeneration, ensureObject } from './checkpoints.ts';
 import { integer } from './schema.ts';
@@ -42,9 +39,7 @@ export type StepKind =
   | 'reverify'
   | 'replan'
   | 'finalize-test'
-  | 'finalize-docs'
-  | 'finalize-verify'
-  | 'adopt';
+  | 'finalize-verify';
 export type StepOutcome = 'completed' | 'failed' | 'paused' | 'cancelled' | 'interrupted' | 'escalated';
 export type AuditStatus = 'pending' | 'confirmed' | 'rejected';
 export type FindingStatus = 'open' | 'repaired' | 'confirmed' | 'deferred';
@@ -194,9 +189,7 @@ export interface GateRunRecord {
   exitCode: number | null;
   durationMs: number;
   diagnostics: string;
-  waiver: string | null;
   findings: Issue[] | null;
-  attribution: Attribution | null;
   createdAt: number;
 }
 
@@ -209,7 +202,6 @@ export interface RecordFindingInput {
   paths: readonly string[];
   obligations?: readonly string[];
   evidence?: unknown;
-  test?: TestIdentity | null;
   status?: FindingStatus;
   deferredToStage?: 4 | 5 | null;
 }
@@ -228,7 +220,6 @@ export interface FindingRecord {
   paths: string[];
   obligations: string[];
   evidence: unknown;
-  test: TestIdentity | null;
   status: FindingStatus;
   deferredToStage: 4 | 5 | null;
   resolvedStepId: number | null;
@@ -241,7 +232,7 @@ const taskStatusSchema = z.enum(['pending', 'running', 'done', 'paused', 'escala
 const stepKindSchema = z.enum([
   'init', 'plan', 'scaffold', 'implement', 'task-audit', 'task-repair',
   'verify', 'verify-repair', 'parity-audit', 'parity-repair', 'merge',
-  'reverify', 'replan', 'finalize-test', 'finalize-docs', 'finalize-verify', 'adopt',
+  'reverify', 'replan', 'finalize-test', 'finalize-verify',
 ]);
 const stepOutcomeSchema = z.enum(['completed', 'failed', 'paused', 'cancelled', 'interrupted', 'escalated']);
 const auditStatusSchema = z.enum(['pending', 'confirmed', 'rejected']);
@@ -313,7 +304,6 @@ const qualifiedAgentJobSchema: z.ZodType<QualifiedAgentJob> = z.enum([
   'auditor.task',
   'auditor.parity',
   'finalizer.test',
-  'finalizer.docs',
 ]);
 
 export const invocationMetadataSchema = z.object({
@@ -406,12 +396,6 @@ const outOfScopeEditRow = z.object({
   created_at: z.number(),
 });
 
-const attributionSchema: z.ZodType<Attribution> = z.union([
-  z.object({ kind: z.literal('attributed'), tests: z.array(testIdentity) }),
-  z.object({ kind: z.literal('unattributable'), reason: z.enum(['non-assertion', 'no-identities', 'invalid-report']) }),
-  z.object({ kind: z.literal('unattributable'), reason: z.literal('duplicate-name'), test: testIdentity }),
-]);
-
 const gateRunRow = z.object({
   id: z.number(),
   step_id: z.number(),
@@ -424,9 +408,7 @@ const gateRunRow = z.object({
   exit_code: z.number().nullable(),
   duration_ms: z.number(),
   diagnostics: z.string(),
-  waiver: z.string().nullable(),
   findings_json: z.string().nullable(),
-  attribution_json: z.string().nullable(),
   created_at: z.number(),
 });
 
@@ -444,7 +426,6 @@ const findingRow = z.object({
   paths_json: z.string(),
   obligations_json: z.string(),
   evidence_json: z.string().nullable(),
-  test_json: z.string().nullable(),
   status: findingStatusSchema,
   deferred_to_stage: z.literal([4, 5]).nullable(),
   resolved_step_id: z.number().nullable(),
@@ -569,9 +550,7 @@ export function mapGateRun(raw: unknown): GateRunRecord {
     exitCode: row.exit_code,
     durationMs: row.duration_ms,
     diagnostics: row.diagnostics,
-    waiver: row.waiver,
     findings: row.findings_json === null ? null : z.array(issue).parse(JSON.parse(row.findings_json)),
-    attribution: row.attribution_json === null ? null : attributionSchema.parse(JSON.parse(row.attribution_json)),
     createdAt: row.created_at,
   };
 }
@@ -592,7 +571,6 @@ export function mapFinding(raw: unknown): FindingRecord {
     paths: z.array(z.string()).parse(JSON.parse(row.paths_json)),
     obligations: z.array(z.string()).parse(JSON.parse(row.obligations_json)),
     evidence: row.evidence_json === null ? null : JSON.parse(row.evidence_json),
-    test: row.test_json === null ? null : testIdentity.parse(JSON.parse(row.test_json)),
     status: row.status,
     deferredToStage: row.deferred_to_stage,
     resolvedStepId: row.resolved_step_id,
@@ -1095,7 +1073,7 @@ export function recordGateRuns(
   return write(writer, db => {
     const now = Date.now();
     const stmt = db.prepare(
-      'INSERT INTO gate_runs(step_id,scope,unit_id,gate_name,severity,passed,skipped,exit_code,duration_ms,diagnostics,waiver,findings_json,attribution_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO gate_runs(step_id,scope,unit_id,gate_name,severity,passed,skipped,exit_code,duration_ms,diagnostics,findings_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
     );
     const created: GateRunRecord[] = [];
     for (const gate of gates) {
@@ -1111,9 +1089,7 @@ export function recordGateRuns(
         gate.exitCode ?? null,
         Math.max(0, Math.round(gate.durationMs)),
         gate.diagnostics,
-        gate.waiver ?? null,
         gate.findings ? JSON.stringify(gate.findings) : null,
-        gate.attribution ? JSON.stringify(gate.attribution) : null,
         now,
       ).lastInsertRowid);
       created.push({
@@ -1128,9 +1104,7 @@ export function recordGateRuns(
         exitCode: gate.exitCode ?? null,
         durationMs: Math.max(0, Math.round(gate.durationMs)),
         diagnostics: gate.diagnostics,
-        waiver: gate.waiver ?? null,
         findings: gate.findings ?? null,
-        attribution: gate.attribution ?? null,
         createdAt: now,
       });
     }
@@ -1205,7 +1179,6 @@ export function recordFindings(
         JSON.stringify(paths),
         JSON.stringify(obligations),
         item.evidence === undefined ? null : JSON.stringify(item.evidence),
-        item.test ? JSON.stringify(item.test) : null,
         status,
         item.deferredToStage ?? null,
         now,
@@ -1225,7 +1198,6 @@ export function recordFindings(
         paths,
         obligations,
         evidence: item.evidence === undefined ? null : item.evidence,
-        test: item.test ?? null,
         status,
         deferredToStage: item.deferredToStage ?? null,
         resolvedStepId: null,

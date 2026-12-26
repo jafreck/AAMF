@@ -1,16 +1,16 @@
 # Verification command contracts
 
-Verification runs through Cadre in a fresh copy of the requested Git tree. The copy does not expose Git metadata. Commands must leave all deliverable bytes, paths and file modes intact. Write generated files to the pack's build directories, the supplied cache locations, or `$TMPDIR`; a command that adds source files, changes a manifest or regenerates a tracked lockfile fails. Cold checks start without a cache seed.
+Verification runs through Cadre in a fresh copy of the requested Git tree. The copy does not expose Git metadata. Commands must leave all deliverable bytes, paths and file modes intact. Write generated files to the pack's build directories, the supplied cache locations, or `$TMPDIR`; a command that adds source files, changes a manifest or regenerates a tracked lockfile fails.
 
 ## Gates and scopes
 
-- Manifest policy precedes every build. Scaffolding (`scaffold`) requires the build gates, not completed implementations or tests. Individual tasks are edit-only plus semantic audit and do not run build, lint, or test commands. Unit (`unit`), workspace (`workspace`), and cold (`cold`) scopes run builds, structured tests, configured boundary checks, lint, and format checks. Applicable build profiles run separately, with `AAMF_BUILD_PROFILE` and newline-separated `AAMF_BUILD_PROFILE_DEFINES`. `AAMF_SCOPE` is `scaffold`, `unit`, `workspace`, or `cold`.
-- Before running deterministic gates in a verification cycle, AAMF runs the language pack's auto-formatter (excluding protected reproducer paths) and manifest/lockfile reconciler so formatting drift and lockfile updates do not waste repair turns.
-- Unit selectors supply `AAMF_UNIT_ID`, `AAMF_UNIT_PACKAGE`, and `AAMF_UNIT_PATH`. The `{unit}` selector uses the parsed manifest name, then the unit's `packageName`, then its ID. Public boundaries and external contracts require `unitBoundaryCheck` in addition to the build. Workspace and cold checks rerun these boundaries on the current tree. They run lint once per unit when `lint` contains `{unit}`, otherwise once for the workspace. A configured format check runs once.
-- Test adapters require a complete, consistent machine report. For a custom `json` runner, emit `{"total":1,"passed":1,"failed":0,"skipped":0}` with the actual counts on stdout. File reporters use the newly allocated `$AAMF_TEST_REPORT_DIR`. An exact `zero-tests:unit-test`, `zero-tests:stage4`, or `zero-tests:stage5` waiver permits a **verified empty** suite, never a skipped, failed, or unparseable suite.
+- Manifest policy precedes every build. Scaffolding (`scaffold`) requires the build gates, not completed implementations or tests. Individual tasks are edit-only plus semantic audit and do not run build, lint, or test commands. Unit (`unit`) and workspace (`workspace`) scopes run builds, structured tests, configured boundary checks, lint, and format checks. `AAMF_SCOPE` is `scaffold`, `unit`, or `workspace`.
+- Before running deterministic gates in a verification cycle, AAMF runs the language pack's auto-formatter and manifest/lockfile reconciler so formatting drift and lockfile updates do not waste repair turns.
+- Unit selectors supply `AAMF_UNIT_ID`, `AAMF_UNIT_PACKAGE`, and `AAMF_UNIT_PATH`. The `{unit}` selector uses the parsed manifest name, then the unit's `packageName`, then its ID. Public boundaries and external contracts require `unitBoundaryCheck` in addition to the build. Workspace checks rerun these boundaries on the current tree. They run lint once per unit when `lint` contains `{unit}`, otherwise once for the workspace. A configured format check runs once.
+- Test adapters require a complete, consistent machine report with at least one passing test. For a custom `json` runner, emit `{"total":1,"passed":1,"failed":0,"skipped":0}` with the actual counts on stdout. File reporters use the newly allocated `$AAMF_TEST_REPORT_DIR`.
 - Gate failures are classified into **`hard`** and **`advisory`** severities. Compile errors, failing tests, and policy violations are `hard` and drive the cohesive repair loop (`runVerifyCycle`). Non-blocking warnings (such as `minor`/`info` or stage-deferred findings) are recorded as `advisory` / `deferred` so deterministic gates identify issues without blocking progress prematurely.
-- Evidence binds the exact tree, verification profile, stage, scope, and unit. Without an oracle, verification provides tests-only assurance; with an oracle configured, `oracle-verify` (and optional `oracle-differential`) run in `workspace` and `cold` scopes.
-- Finalization requires every path declared in `plan.finalization.tests` and `plan.finalization.documentation` to exist in the final tree; missing planned artifacts fail finalization while `verified` remains the active checkpoint. End-to-end tests that reproduce a defect are pinned and protected from repair and auto-formatting.
+- Evidence binds the exact tree, verification profile, stage, scope, and unit. Without an oracle, verification provides tests-only assurance; with an oracle configured, `oracle-verify` (and optional `oracle-differential`) run in `workspace` scope.
+- Finalization requires every path declared in `plan.finalization.tests` to exist in the final tree; missing planned artifacts fail finalization while `verified` remains the active checkpoint.
 
 ## Findings and repair routing
 
@@ -26,29 +26,13 @@ Use unique, stable IDs consisting of letters, digits, `.`, `_` and `-`, starting
 - A hard gate failure that emits no structured findings envelope routes to a unit- or workspace-scoped fallback repair package rather than aborting with zero authority.
 - Repair agents and task implementers are not blocked from touching files outside their assigned paths when a genuine fix requires it: out-of-scope changes are captured with structured `outOfScopeEdits` justifications (`{ path, reason }`), 3-way merged safely, and confirmed by post-audit.
 
-## Resolved dependencies
+## Manifest policy
 
-Manifest declarations are always inspected. A prohibited dependency or disabled external dependencies require resolved evidence. Supported Cargo and npm manifests can use the pack's lockfile checks. A `resolved-dependencies` waiver covers unavailable built-in evidence, not a known prohibited dependency.
-
-An explicit `target.commands.dependencyGraph` replaces the built-in resolved provider. It receives `AAMF_DEPENDENCY_COMMANDS` (JSON command array), `AAMF_DEPENDENCY_TREE_OID`, `AAMF_DEPENDENCY_PROFILE_ID`, and `AAMF_DEPENDENCY_LOCK_DIGEST`. Inspect the pinned resolution, including transitive edges. Print one JSON object, echoing those three identity values:
-
-```json
-{
-  "schemaVersion": 1, "complete": true,
-  "treeOid": "<tree>", "profileId": "<profile>", "lockDigest": "<digest>",
-  "manifests": ["package.json"], "roots": ["app"],
-  "packages": [
-    {"id":"app","name":"app","version":"1","manifestPath":"package.json","dependencies":["lib@2"]},
-    {"id":"lib@2","name":"lib","version":"2","source":"registry","dependencies":[]}
-  ]
-}
-```
-
-Report every tracked project manifest exactly once. Roots must be local package IDs. Each package has either a tracked local `manifestPath` or an external `source`. External packages require a tracked lockfile. Dependency IDs must resolve, direct declarations must have matching edges, and every reported package must be reachable. Unsupported cyclic graphs block verification.
+Manifest declarations are inspected on every verification pass against `policy.prohibitedDependencies`, `policy.allowedDependencies`, and `policy.allowExternalDependencies`. Prohibited dependencies always take precedence (including for local dependencies and aliases), while workspace-local dependencies are permitted when external dependencies are restricted.
 
 ## Behavioral comparisons
 
-Configure behavioral verification commands with `oracle.verifyCommand` (and optional `oracle.differentialCommand`). They run in `workspace` and `cold` scopes against the target with `$AAMF_SOURCE_PATH`, `$AAMF_TARGET_PATH`, and optional `$AAMF_ORACLE_ASSETS` / `$AAMF_ORACLE_SOCKET_DIR`. Return **0** for a match, **1** for a behavioral mismatch, and **2 or higher** for setup or execution failure. Translate tool failures to exit 2 explicitly rather than forwarding an ambiguous exit 1. Timeout, setup failure, or verifier edits fail the gate.
+Configure behavioral verification commands with `oracle.verifyCommand` (and optional `oracle.differentialCommand`). They run in `workspace` scope against the target with `$AAMF_SOURCE_PATH`, `$AAMF_TARGET_PATH`, and optional `$AAMF_ORACLE_ASSETS` / `$AAMF_ORACLE_SOCKET_DIR`. Return **0** for a match, **1** for a behavioral mismatch, and **2 or higher** for setup or execution failure. Translate tool failures to exit 2 explicitly rather than forwarding an ambiguous exit 1. Timeout, setup failure, or verifier edits fail the gate.
 
 `oracle.loopbackListeners` is supported on macOS, Linux (in-namespace `bwrap` binding with `LISTEN_FDS`/`LISTEN_FDNAMES`/`CADRE_LOOPBACK_PORTS`), and Windows (AppContainer launcher binding on `127.0.0.1` with `CADRE_LOOPBACK_PORTS` and `CADRE_LOOPBACK_HANDLES`).
 

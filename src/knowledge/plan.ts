@@ -627,15 +627,15 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
   const pack = language(spec, spec.target.language);
   for (const unit of plan.units) {
     if (!unit.contract.trim()) problems.push(`Missing contract: ${unit.id}`);
-    if (unit.publicBoundary || unit.externalContract) {
+    if (unit.publicBoundary) {
       if (!(spec.target.commands.unitBoundaryCheck ?? pack.commands.unitBoundaryCheck)?.trim()) {
         problems.push(`Missing executable unitBoundaryCheck for ${unit.id}`);
       }
-      requireReview(unit, `contract-${unit.id}`, [unit.contract, unit.externalContract].filter(Boolean).join('\n'));
+      requireReview(unit, `contract-${unit.id}`, unit.contract);
     }
   }
-  if (spec.policy.apiCompatibility === 'contract-defined' && !plan.units.some(unit => unit.externalContract)) {
-    problems.push('Contract-defined compatibility requires an external contract');
+  if (spec.policy.apiCompatibility === 'contract-defined' && !plan.units.some(unit => unit.publicBoundary)) {
+    problems.push('Contract-defined compatibility requires a publicBoundary unit');
   }
   if (spec.policy.apiCompatibility === 'strict') {
     for (const unit of plan.units) requireReview(unit, `compatibility-${unit.id}`, `Preserve API exactly: ${unit.contract}`);
@@ -770,7 +770,7 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
     }
   }
   for (const unit of providers) {
-    requireReview(unit, `contract-${unit.id}`, [unit.contract, unit.externalContract].filter(Boolean).join('\n'));
+    requireReview(unit, `contract-${unit.id}`, unit.contract);
   }
   for (const unit of unresolved) {
     requireReview(unit, `seams-${unit.id}`, `Review unresolved SCIP calls and type references in ${unit.id} against the source`);
@@ -1044,23 +1044,17 @@ export function validate(spec: Spec, source: Source, input: Plan, evidence?: Evi
     if (obligation) obligation.description = requirement.description;
     else plan.obligations.push({ id: requirement.id, description: requirement.description });
   }
-  const { tests, documentation } = plan.finalization;
+  const { tests } = plan.finalization;
   const pack = language(spec, spec.target.language);
   for (const file of tests) {
     if (!isTestPath(spec, file) || isBuildArtifact(pack, file)) {
       problems.push(`Expected a ${pack.id} test file outside build outputs: ${file}`);
     }
   }
-  for (const file of documentation) {
-    if (!/^(?:(?:README|ARCHITECTURE|API|MIGRATION|migration-notes)|docs\/.+)\.md$/.test(file) ||
-        isBuildArtifact(pack, file)) {
-      problems.push(`Invalid documentation target: ${file}`);
-    }
-  }
   const owned = plan.units.flatMap(u => u.tasks.flatMap(t => t.paths));
   const assets = spec.source.assets.filter(a => a.role === 'deliverable').map(a => a.targetPath!);
-  disjoint([...tests, ...documentation, ...assets], 'finalization or asset scopes', problems);
-  for (const file of [...tests, ...documentation, ...assets]) {
+  disjoint([...tests, ...assets], 'finalization or asset scopes', problems);
+  for (const file of [...tests, ...assets]) {
     if (owned.some(other => overlap(file, other))) problems.push(`Finalization or asset overlaps implementation: ${file}`);
   }
   const obligations = unique(plan.obligations.map(item => item.id), 'obligation', problems);

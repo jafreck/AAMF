@@ -3,7 +3,6 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { PriorityWorkerPool } from '@cadre-dev/framework/flow';
-import { adopt, type Adoption } from './adoption.ts';
 import { AgentContextService } from './agents/context.ts';
 import { createDispatch } from './agents/index.ts';
 import { checked } from './agents/protocol.ts';
@@ -17,7 +16,7 @@ import { execute, type Stop } from './migration/stages.ts';
 import { stageIndexByExecution } from './policy/observations.ts';
 import { checkPaths } from './preflight.ts';
 import { ReportGenerator } from './reporting/index.ts';
-import { bindVerificationEnvironment, immutable, type Spec } from './spec.ts';
+import { immutable, type Spec } from './spec.ts';
 import {
   allObjects,
   boundSource,
@@ -46,7 +45,7 @@ import { createFormat, createReconcile, createVerify } from './verification/inde
 import { lock, openGit, type Git } from './workspace/index.ts';
 
 interface Retry { retry: string; model?: string; guidance?: string[] }
-export type Action = { rewind: string } | Retry | Adoption | 'run' | 'resume';
+export type Action = { rewind: string } | Retry | 'run' | 'resume';
 export const database = (spec: Spec) => join(spec.pipeline.stateDir, 'run.db');
 
 export async function writeSessionReport(spec: Spec, db: DatabaseSync, session: string) {
@@ -105,7 +104,6 @@ export async function preview(spec: Spec, action: Action, until: Stop, options: 
   const projection = previewProjection(spec, until, await probeSource(spec, true));
   options.signal?.throwIfAborted();
   if (!existsSync(file)) return projection;
-  await bindVerificationEnvironment(spec, options.signal);
   let connection: ReturnType<typeof open>;
   try {
     connection = open(file, true);
@@ -122,7 +120,7 @@ export async function preview(spec: Spec, action: Action, until: Stop, options: 
       return run ? { ...projection, generation: run.generation, revision: run.revision, head: latestCheckpoint(db) } : projection;
     }
     const { generation, revision } = matchingRun(db, spec);
-    const invalidation = typeof action !== 'object' || 'adopt' in action
+    const invalidation = typeof action !== 'object'
       ? undefined
       : 'rewind' in action
         ? previewRewind(db, action.rewind)
@@ -149,9 +147,7 @@ export async function migrate(
   signal.throwIfAborted();
   const retry = typeof action === 'object' && 'retry' in action ? action : undefined;
   const rewind = typeof action === 'object' && 'rewind' in action ? action : undefined;
-  const adoption = typeof action === 'object' && 'adopt' in action ? action : undefined;
   const spec = retry ? retrySettings(input, retry) : input;
-  await bindVerificationEnvironment(spec, signal);
   const file = database(spec);
   if (action !== 'run' && !existsSync(file)) throw new Error('No run to resume');
   const release = await lock(spec, { session: true });
@@ -209,9 +205,7 @@ export async function migrate(
             liveSession.report({ phase: 'executing', stage: stageIndexByExecution[stage] });
           },
         };
-        if (adoption) liveSession.report({ phase: 'adopting', stage: null });
-        const head = adoption ? await adopt(services, adoption, signal) : await execute(services, until, signal);
-        if (adoption) writer = { ...writer, generation: head.generation };
+        const head = await execute(services, until, signal);
         signal.throwIfAborted();
         liveSession.report({ phase: 'finishing', stage: null });
         finish(writer, head.name === 'final' ? 'completed' : 'paused');
@@ -243,7 +237,6 @@ export async function migrate(
 export async function deliver(spec: Spec, source: string, ref: string, expected?: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
   if (!existsSync(database(spec))) throw new Error('No run to export');
-  await bindVerificationEnvironment(spec, signal);
   const release = await lock(spec);
   try {
     using db = open(database(spec));

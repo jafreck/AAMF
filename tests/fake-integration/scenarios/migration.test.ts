@@ -12,7 +12,6 @@ it('ports a module from proposal through audited finalization without external t
   const output = new Map([
     ['src/index.js', 'export const answer = 42;'],
     ['app.test.js', `import { answer } from './src/index.js'; if (answer !== 42) throw Error();`],
-    ['README.md', 'The answer is 42.'],
   ]);
   hooks.writer = async ({ scope: [path], role }, { cwd }) => {
     if (role !== 'implementer') {

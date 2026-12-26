@@ -114,7 +114,7 @@ export function plan(): Plan {
     ].join(' '),
     units,
     obligations: Object.entries(obligationDescriptions).map(([id, description]) => ({ id, description })),
-    finalization: { tests: ['tests/acceptance.test.js'], documentation: ['README.md'] },
+    finalization: { tests: ['tests/acceptance.test.js'] },
     fileMappings: mappings,
   }
 }
@@ -181,23 +181,5 @@ export function acceptanceTest(): string {
     '  const rules = validateRules([{ id: "tag", when: { kind: "memo-contains", text: "sale" }, action: { addTags: { kind: "income" } } }])',
     '  assert.equal(evaluateRules(rules, { date: parseDate("2024-01-01"), amount: money("1", "USD"), memo: "Sale" }).tags.kind, "income")',
     '})',
-  ].join('\n')
-}
-
-export function documentation(): string {
-  return [
-    '# Migrated ledger library',
-    '',
-    'This package contains ES modules for exact decimals, currencies, dates, CSV,',
-    'accounts, journal entries, classification rules, reports and reconciliation.',
-    '',
-    'The public entry point is `src/analysis/index.js`. Every module has behavior',
-    'tests; run them with `node --test`. `node --check` validates syntax through',
-    'the configured build command.',
-    '',
-    'Amounts are decimal strings until parsed, and currencies round at their own',
-    'precision. Journal entries must balance. Imported CSV rows with invalid',
-    'fields are reported instead of becoming entries.',
-    '',
   ].join('\n')
 }

@@ -77,10 +77,6 @@ it('keeps invocation settings, stop boundaries and export destinations isolated 
   expect(resume.code, resume.diagnostic).toBe(0);
   expect(JSON.parse(resume.output).name).toBe('plan');
   expect(resume.diagnostic).toBe('');
-  const archive = join(root, 'backup');
-  const backup = await cli('backup', archive);
-  expect(backup.code, backup.diagnostic).toBe(0);
-  expect((await cli('restore', archive)).code).not.toBe(0);
   const rewound = await cli('resume', '--from-safe-point', 'init', '--until', 'init');
   expect(rewound.code, rewound.diagnostic).toBe(0);
   const first = JSON.parse(initial.output);
@@ -89,7 +85,6 @@ it('keeps invocation settings, stop boundaries and export destinations isolated 
   expect(execFileSync('git', ['rev-parse', 'refs/heads/checkpoint'], { cwd: target, encoding: 'utf8' }).trim()).toBe(first.commit);
   expect((await cli('export', 'safe:plan', '--ref', 'refs/heads/invalid')).code).toBe(1);
   expect((await cli('retry', 'task:unknown', '--guidance', 'extra tests', '--dry-run')).code).toBe(1);
-  expect((await cli('adopt', 'nonexistent')).code).toBe(1);
   mkdirSync(join(root, 'replay'));
   writeFileSync(config, JSON.stringify({ ...settings, agents: { runtime: 'replay', replayDir: 'replay' } }));
   const replay = await cli('preflight', '--skip-index');
@@ -128,7 +123,7 @@ console.log(JSON.stringify({ result: JSON.stringify(${JSON.stringify(payload)}),
     status: 'pass', summary: 'recovered', plan: {
       architecture: 'ES modules', fileMappings: { 'twice.ts': 'src/index.js' },
       obligations: [{ id: 'signed', description: 'Double signed numbers' }],
-      finalization: { tests: ['public.test.js'], documentation: ['README.md'] },
+      finalization: { tests: ['public.test.js'] },
       units: [{ id: 'math', root: '.', contract: 'Export twice',
         tasks: [{ id: 'multiply', description: 'Port twice', sources: ['twice.ts'],
           paths: ['src/index.js'], obligations: ['signed'] }] }],

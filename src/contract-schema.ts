@@ -46,12 +46,10 @@ export type SourceOverviewDeclaration = z.infer<typeof sourceOverviewDeclaration
 export type SourceOverviewModule = z.infer<typeof sourceOverviewModule>;
 export type SourceOverviewSeam = z.infer<typeof sourceOverviewSeam>;
 export type SourceOverview = z.infer<typeof sourceOverview>;
-export const testIdentity = z.strictObject({ path, name: z.string().min(1) });
-export type TestIdentity = z.infer<typeof testIdentity>;
 export const reportedIssue = z.strictObject({
   id, message: z.string().min(1), paths: z.array(scope).min(1), obligations: z.array(id).default([]),
   severity: z.enum(['critical', 'major', 'minor', 'info']).optional(), category: z.string().min(1).optional(),
-  test: testIdentity.optional(), sourceRef: z.string().min(1).optional(),
+  sourceRef: z.string().min(1).optional(),
   deferredToStage: z.literal([4, 5]).optional(),
   repairGroup: id.optional(),
 });
@@ -76,7 +74,7 @@ export const unit = z.strictObject({
   tasks: z.array(task).min(1),
   symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),
   packageName: z.string().min(1).optional(),
-  publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),
+  publicBoundary: z.boolean().optional(),
 });
 export const retiredSource = z.strictObject({
   path,
@@ -87,7 +85,7 @@ export type RetiredSource = z.infer<typeof retiredSource>;
 export const proposal = z.strictObject({
   architecture: z.string().min(1), units: z.array(unit).min(1),
   obligations: z.array(z.strictObject({ id, description: z.string().min(1) })).min(1),
-  finalization: z.strictObject({ tests: z.array(path).min(1), documentation: z.array(path).min(1) }),
+  finalization: z.strictObject({ tests: z.array(path).min(1) }),
   fileMappings: z.record(path, path).optional(),
   retiredSources: z.array(retiredSource).optional(),
   seamBreaks: z.array(z.strictObject({
@@ -143,7 +141,7 @@ export type WorkspacePermission =
   | { kind: 'workspace'; scope: 'target' };
 export type ContextScope = { kind: 'run' } | { kind: 'unit'; unitId: string } | { kind: 'workspace' };
 export interface RoleInputs {
-  source: 'overview' | 'assigned' | 'repair' | 'test-owners' | 'verified-examples';
+  source: 'overview' | 'assigned' | 'repair' | 'test-owners';
   evidence?: 'workspace' | 'repair' | 'causal' | 'parity' | 'gates';
 }
 

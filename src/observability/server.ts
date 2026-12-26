@@ -160,7 +160,7 @@ export async function serve(file: string, port: number): Promise<Server> {
         response.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' }).end(markdown(snapshot));
         break;
       case '/':
-        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page(snapshot, true));
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page(snapshot));
     }
   });
   server.listen(port, '127.0.0.1');

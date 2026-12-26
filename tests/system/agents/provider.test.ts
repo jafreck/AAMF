@@ -189,7 +189,7 @@ it('counts Cadre’s physical Copilot fallback separately and reads the final as
   }
 });
 
-it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentation grants at the CLI boundary', async runtime => {
+it.each(['copilot', 'claude-code'] as const)('restricts %s audit and edit grants at the CLI boundary', async runtime => {
   cli(runtime, `
     import { readFileSync } from 'node:fs';
     const args = process.argv.slice(2);
@@ -205,15 +205,15 @@ it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentati
   `);
   const dispatch = createDispatch(spec);
   const audit = JSON.parse((await dispatch({ ...work, role: 'auditor', scope: [], obligations: [] }, env, accounting)).summary);
-  const docs = JSON.parse((await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5 }, env, accounting)).summary);
+  const edit = JSON.parse((await dispatch({ ...work, role: 'implementer', job: 'task', stage: 3 }, env, accounting)).summary);
   if (runtime === 'copilot') {
     expect(audit).toEqual(expect.arrayContaining(['--deny-tool=shell', '--deny-tool=write', '--allow-tool=read']));
-    expect(docs).toEqual(expect.arrayContaining(['--deny-tool=shell', '--allow-tool=write']));
+    expect(edit).toEqual(expect.arrayContaining(['--deny-tool=shell', '--allow-tool=write']));
     expect(audit).not.toContain('edit');
-    expect(docs).not.toContain('bash');
+    expect(edit).not.toContain('bash');
   } else {
     expect(audit[audit.indexOf('--tools') + 1]).toBe('Read,Grep,Glob');
-    expect(docs[docs.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,Write,Edit');
+    expect(edit[edit.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,Write,Edit');
   }
   expect(accounting.start.mock.calls[0][3]?.toolsHash).not.toBe(accounting.start.mock.calls[1][3]?.toolsHash);
 });

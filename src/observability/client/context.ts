@@ -6,7 +6,6 @@ type Item<K extends keyof Snapshot> = Snapshot[K] extends readonly (infer T)[] ?
 
 export interface Ctx {
   run: Snapshot;
-  live: boolean;
   latest: number;
   now: number;
   steps: Map<number, Item<'steps'>>;
@@ -19,15 +18,14 @@ export interface Ctx {
   outOfScopeEdits: Map<number, Item<'outOfScopeEdits'>[]>;
 }
 
-export function context(run: Snapshot, live: boolean): Ctx {
+export function context(run: Snapshot): Ctx {
   let latest = 0;
   for (const s of run.steps) latest = Math.max(latest, s.startedAt, s.endedAt ?? 0);
   for (const i of run.invocations) latest = Math.max(latest, i.startedAt, i.endedAt ?? 0);
   for (const s of run.sessions) latest = Math.max(latest, s.started, s.ended ?? 0);
-  const active = live && (run.liveness === 'running' || run.flow.nodes.some(n => n.state === 'running'));
+  const active = run.liveness === 'running' || run.flow.nodes.some(n => n.state === 'running');
   return {
     run,
-    live,
     latest,
     now: active ? Math.max(latest, Date.now()) : latest,
     steps: new Map(run.steps.map(s => [s.id, s])),

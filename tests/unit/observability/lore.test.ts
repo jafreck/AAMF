@@ -1,7 +1,6 @@
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { expect, test } from 'vitest';
 import { sourceOverview, type SourceOverview } from '../../../src/contracts.ts';
-import { offlinePage } from '../../../src/observability/page.ts';
 import type { Engine } from '../../../src/observability/scene/layout.ts';
 import {
   buildLoreModel, loreFileId, loreIndexScene, loreIndexSignature, loreMappingScene, loreMappingSignature,
@@ -222,7 +221,7 @@ test('loreMappingScene links source files to units, expands tasks and marks spli
   }
 });
 
-test('run.db exposes plan mapping metadata and offline lore embedding', () => {
+test('run.db exposes plan mapping metadata and strict sourceOverview schema', () => {
   const db = open(':memory:');
   try {
     expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(SCHEMA_VERSION);
@@ -231,7 +230,7 @@ test('run.db exposes plan mapping metadata and offline lore embedding', () => {
     const planDef = {
       architecture: 'modular',
       obligations: [{ id: 'ob1', description: 'parity' }],
-      finalization: { tests: ['tests'], documentation: ['docs'] },
+      finalization: { tests: ['tests'] },
       fileMappings: samplePlan.fileMappings,
       seamBreaks: samplePlan.seamBreaks,
       units: [
@@ -263,10 +262,6 @@ test('run.db exposes plan mapping metadata and offline lore embedding', () => {
     expect(lorePlan?.units[1].symbolOwnership).toEqual({ 'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true } });
     expect(lorePlan?.seamBreaks).toEqual(samplePlan.seamBreaks);
     expect(lorePlan?.units[1].tasks[0].ranges).toEqual([{ path: 'src/b.ts', start: 1, end: 30 }]);
-
-    const html = offlinePage(facts.marker, [{ marker: facts.marker, records: [] }], { arrays: [], flow: false }, sampleLore);
-    const embedded = html.match(/id="lore">([^<]+)<\/script>/)?.[1];
-    expect(embedded ? JSON.parse(embedded) : null).toEqual(sampleLore);
     expect(() => sourceOverview.parse({ ...sampleLore, unexpected: true })).toThrow();
   } finally {
     db.close();

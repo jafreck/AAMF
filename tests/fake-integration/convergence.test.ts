@@ -7,7 +7,7 @@ import { expect, it } from 'vitest';
 import { result } from '../../src/contracts.ts';
 import { VerificationBudgetPausedError } from '../../src/migration/services.ts';
 import { jobContext } from '../../src/policy/context.ts';
-import { checkpoint, latestCheckpoint } from '../../src/state/checkpoints.ts';
+import { checkpoint } from '../../src/state/checkpoints.ts';
 import { readFacts } from '../../src/state/read-model.ts';
 
 it('repairs Stage 4 workspace failures in parallel cohesive clusters and reaches oracle', async () => {
@@ -111,7 +111,7 @@ it('treats advisory gates as non-blocking while recording them in the ledger', a
   expect(facts.gateRuns.some(g => g.gateName === 'lint' && g.severity === 'advisory' && !g.passed)).toBe(true);
 });
 
-it('separates configured test inputs from documentation evidence on the accepted workspace', async () => {
+it('passes configured test inputs and locked workspace commands to finalizer.test', async () => {
   const f = await fixture();
   f.spec.source.entryPoints.push('old.js');
   f.spec.source.assets.push({ path: 'cases.json', kind: 'fixture', role: 'fixture', notes: 'negative fractions' });
@@ -124,52 +124,36 @@ it('separates configured test inputs from documentation evidence on the accepted
     const instructions = JSON.parse(a.instructions);
     expect(instructions.entryPoints).toEqual(['old.js']);
     expect(instructions.workspace).toEqual({ build: 'node --check src/index.js', test: 'node --test app.test.js', testRunner: 'node' });
-    if (a.role === 'finalizer' && a.job === 'test') {
-      expect(a.scope).toEqual(['app.test.js', 'unused.test.js']);
-      expect(instructions.assets).toEqual(f.spec.source.assets);
-      expect(instructions.owners).toEqual([{ paths: ['src/index.js'], obligations: ['behavior'] }]);
-      expect(instructions.oracle).toBeNull();
-      expect(instructions.workspaceChecks).toBeUndefined();
-    } else {
-      expect(a.scope).toEqual(['README.md']);
-      expect(instructions.tests).toEqual(['app.test.js', 'unused.test.js']);
-      expect(instructions.workspaceChecks).toEqual([{ name: 'checks', waiver: null }]);
-      expect(a.instructions).not.toContain('cases.json');
-      expect(a.instructions).not.toContain('diagnostic only');
-    }
+    expect(a.scope).toEqual(['app.test.js', 'unused.test.js']);
+    expect(instructions.assets).toEqual(f.spec.source.assets);
+    expect(instructions.owners).toEqual([{ paths: ['src/index.js'], obligations: ['behavior'] }]);
+    expect(instructions.oracle).toBeNull();
     for (const file of a.scope) await writeFile(join(env.cwd, file), a.role);
     return result.parse({ status: 'pass', summary: 'done' });
   };
   const final = await f.run('final', 'resume');
   expect(final.name).toBe('final');
-  expect(jobs).toEqual(['finalizer:test', 'finalizer:docs']);
+  expect(jobs).toEqual(['finalizer:test']);
 });
 
-it('uses locked workspace commands and keeps oracle commands out of documentation claims', async () => {
+it('uses locked workspace commands and exposes configured oracle commands to finalizer.test', async () => {
   const { spec, plan } = await fixture();
   spec.target.language = 'rust';
   spec.oracle = { verifyCommand: 'compare', differentialCommand: 'diff' };
-  const finalization = {
-    files: new Map([['Cargo.lock', true]]),
-    checks: [{ name: 'workspace-test', waiver: 'no-runner' }],
-  };
-  const brief = { design: plan, finalization };
+  const brief = { design: plan, finalization: { files: new Map([['Cargo.lock', true]]) } };
   const tester = jobContext('test', 'test-owners', brief, { scope: plan.finalization.tests, findings: [] }, spec);
   expect(JSON.parse(tester.instructions)).toMatchObject({
     workspace: { build: 'cargo build --locked --workspace', test: expect.stringContaining('test --locked') },
     oracle: { verify: 'compare', differential: 'diff' },
   });
   expect(tester.instructions).not.toContain('mutate');
-  const docs = jobContext('docs', 'verified-examples', brief, { scope: plan.finalization.documentation, findings: [] }, spec);
-  expect(JSON.parse(docs.instructions)).toMatchObject({ tests: [], workspaceChecks: finalization.checks });
-  expect(docs.instructions).not.toContain('compare');
 });
 
-it('repairs Stage 5 E2E reproducer failure while protecting the pinned test file', async () => {
+it('repairs Stage 5 E2E defect findings and completes finalization', async () => {
   const f = await fixture();
   f.options.reproduce = true;
   let repaired = false;
-  f.hooks.resolver = async (a, env) => {
+  f.hooks.resolver = async (_a, env) => {
     repaired = true;
     await writeFile(join(env.cwd, 'src/index.js'), 'resolver:fixed');
     return result.parse({ status: 'pass', summary: 'fixed production bug' });
@@ -179,18 +163,4 @@ it('repairs Stage 5 E2E reproducer failure while protecting the pinned test file
   expect(repaired).toBe(true);
   expect(repository(f.spec).show(final.commit, 'src/index.js')).toBe('resolver:fixed');
   expect(repository(f.spec).show(final.commit, 'app.test.js')).toBe('finalizer:app.test.js');
-});
-
-it('rejects a resolver modifying the pinned end-to-end reproducer test and leaves verified intact', async () => {
-  const f = await fixture();
-  f.spec.verification.maxWorkspaceVerifyRounds = 1;
-  f.options.reproduce = true;
-  f.hooks.resolver = async (_a, env) => {
-    await writeFile(join(env.cwd, 'app.test.js'), 'removed assertion');
-    return result.parse({ status: 'pass', summary: 'tampered with test' });
-  };
-  await expect(f.run('final')).rejects.toThrow(/paused|protected|exhausted|reproducer/i);
-  using db = f.db();
-  expect(latestCheckpoint(db)?.name).toBe('verified');
-  expect(checkpoint(db, 'final')).toBeUndefined();
 });

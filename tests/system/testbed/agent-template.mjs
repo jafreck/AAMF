@@ -139,10 +139,6 @@ function respond(work, cwd) {
     write(cwd, { 'tests/acceptance.test.js': model.acceptance })
     return pass({})
   }
-  if (work.role === 'finalizer' && work.job === 'docs') {
-    write(cwd, { 'README.md': model.documentation })
-    return pass({})
-  }
   if (work.role === 'implementer' && work.job === 'scaffold') {
     const pkg = { name: 'ledger_testbed', version: '0.1.0', private: true, type: 'module' }
     const lock = {

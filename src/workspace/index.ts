@@ -1,7 +1,7 @@
 import { PrivateWorktreePool, type PrivateWorktree } from '@cadre-dev/framework/workspace';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { id, path, type Revision } from '../contracts.ts';
 import { language } from '../languages/index.ts';
 import type { Spec } from '../spec.ts';
@@ -25,7 +25,6 @@ export interface CapturedEdits {
   readonly extra: readonly string[];
 }
 
-type Adoption = { commit: string } | { patch: string } | { diff: string };
 export interface Git extends AsyncDisposable {
   format: 'sha1' | 'sha256';
   initial(): Promise<Revision>;
@@ -41,14 +40,11 @@ export interface Git extends AsyncDisposable {
   entries(rev: Revision): Promise<Map<string, Entry>>;
   readBlob(oid: string): Promise<Buffer>;
   diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string>;
-  adopt(base: Revision, source: Adoption, scope: readonly string[]): Promise<Revision>;
   observeRef(ref: string): Promise<string>;
   exportRef(rev: Revision, ref: string, expected?: string): Promise<void>;
-  bundle(file: string, revisions: readonly Revision[]): Promise<void>;
-  unbundle(file: string, revisions: readonly Revision[]): Promise<void>;
 }
 
-export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['format']): Promise<Git> {
+export async function openGit(spec: Spec, runId: string): Promise<Git> {
   const pack = language(spec, spec.target.language);
   const run = runner(spec);
   const text = async (...args: string[]) => (await run(args)).toString().trimEnd();
@@ -56,10 +52,10 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   await mkdir(spec.target.outputPath, { recursive: true });
   const { common, exists } = await repository(spec);
   if (!exists) {
-    if (!spec.target.git.autoInit && !restoreFormat) {
+    if (!spec.target.git.autoInit) {
       throw new Error(`No Git repository at ${spec.target.outputPath} and autoInit is disabled`);
     }
-    await run(['init', '--quiet', '--template=', '--initial-branch=main', `--object-format=${restoreFormat ?? 'sha1'}`]);
+    await run(['init', '--quiet', '--template=', '--initial-branch=main', '--object-format=sha1']);
   }
   for (const name of ['objects/info/alternates', 'info/grafts']) {
     const marker = await lstat(join(common, name)).catch((error: NodeJS.ErrnoException) => {
@@ -187,45 +183,6 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
     },
     async entries(rev) {
       return new Map([...(await load(rev))].map(([name, value]) => [name, entry(value)]));
-    },
-    async adopt(base, source, scope) {
-      let patch: Buffer;
-      if ('commit' in source) {
-        const name = source.commit;
-        if (name.startsWith('refs/') && !/^refs\/(heads|tags)\//.test(name)) throw new Error('Invalid adoption ref');
-        await run(['check-ref-format', '--allow-onelevel', name]);
-        const hash = oid(await text('rev-parse', '--verify', '--end-of-options', `${name}^{commit}`));
-        const parents = (await text('rev-list', '--parents', '-1', hash)).split(' ').slice(1);
-        if (parents.length !== 1) throw new Error('Adoption requires a single-parent commit');
-        patch = await run(['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
-          '--no-renames', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', oid(parents[0]), hash, '--']);
-      } else if ('patch' in source) {
-        if (!isAbsolute(source.patch)) throw new Error('Adoption requires an absolute patch path');
-        patch = await readFile(source.patch);
-      } else patch = Buffer.from(source.diff);
-      return checkout(base, async cwd => {
-        await runner(spec, cwd)(['apply', '--index', '--whitespace=nowarn', '-'], patch);
-        const result = await capture(cwd, base, scope, 'Adopt operator change');
-        if (result.tree === base.tree) throw new Error('Empty adoption');
-        return result;
-      });
-    },
-    async bundle(file, revisions) {
-      if (!revisions.length || !isAbsolute(file)) throw new Error('Backup requires retained revisions and an absolute path');
-      await refs.checkAll(revisions);
-      await run(['bundle', 'create', '--version=3', file, '--stdin'],
-        revisions.map(rev => prefix + rev.commit + '\n').join(''));
-    },
-    async unbundle(file, revisions) {
-      if (!revisions.length || !isAbsolute(file)) throw new Error('Invalid Git backup');
-      await run(['bundle', 'verify', file]);
-      const contents = (await text('bundle', 'list-heads', file)).split(/\r?\n/).sort();
-      const expected = revisions.map(rev => `${oid(rev.commit)} ${prefix}${rev.commit}`).sort();
-      if (contents.join('\n') !== expected.join('\n')) throw new Error('Backup pins do not match retained revisions');
-      await run(['bundle', 'unbundle', file]);
-      await run(['update-ref', '--no-deref', '--stdin'],
-        revisions.map(rev => `create ${prefix}${rev.commit} ${rev.commit}\n`).join(''));
-      await refs.checkAll(revisions);
     },
   };
 }

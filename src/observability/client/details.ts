@@ -8,11 +8,6 @@ export class Details {
   private pending = new Map<number, symbol>();
   private marker: DetailMarker | null = null;
   private failed = false;
-  readonly available: boolean;
-
-  constructor(available: boolean) {
-    this.available = available;
-  }
 
   bind(marker: DetailMarker) {
     if (!marker.runId || !Number.isSafeInteger(marker.revision) || marker.revision < 0) throw new Error('Invalid run marker');
@@ -45,7 +40,7 @@ export class Details {
   }
 
   async load(ids: readonly number[], open: ReadonlySet<number>): Promise<boolean> {
-    if (!this.available || !this.marker) return false;
+    if (!this.marker) return false;
     const marker = this.marker;
     const want = ids.filter(id => !this.pending.has(id) && (!this.cache.has(id) || this.stale.has(id) || open.has(id)));
     let changed = false;

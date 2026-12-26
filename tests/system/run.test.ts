@@ -6,8 +6,8 @@ import { expect, it, onTestFinished } from 'vitest';
 import { result, type Dispatch, type Source, type Verify } from '../../src/contracts.ts';
 import { database, deliver, migrate, preview } from '../../src/run.ts';
 import { load } from '../../src/spec.ts';
-import { checkpoint, latestCheckpoint } from '../../src/state/checkpoints.ts';
-import { exportSource, requestExport, runIdentity } from '../../src/state/operator.ts';
+import { checkpoint } from '../../src/state/checkpoints.ts';
+import { exportSource, requestExport } from '../../src/state/operator.ts';
 import { readFacts } from '../../src/state/read-model.ts';
 import { open } from '../../src/state/schema.ts';
 
@@ -48,7 +48,7 @@ function setup() {
             contract: 'export value',
             tasks: [{ id: 'port', paths: ['value.js'], sources: ['main.ts'], obligations: ['same'], description: 'port' }],
           }],
-          finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+          finalization: { tests: ['value.test.js'] },
         },
       });
     }
@@ -124,69 +124,20 @@ it('journals observed refs, CAS failures and immutable sources without retrying 
   expect(execFileSync('git', ['tag'], { cwd: spec.target.outputPath, encoding: 'utf8' })).toBe('');
 }, 30000);
 
-const patch = `--- a/value.js
-+++ b/value.js
-@@ -1 +1 @@
--export const value = 1;
-+export const value = 2;
-`;
-
-it('does not publish a failed or aborted adoption and leaves the unit checkpoint intact', async () => {
+it('preserves unit versions and previews and executes task retry', async () => {
   const { spec, adapters, file, signal } = setup();
   const published = await migrate(spec, 'run', 'unit:app', signal, adapters);
-  const stop = new AbortController();
-  await expect(migrate(spec, { adopt: patch }, 'final', stop.signal, {
-    ...adapters,
-    verify: async () => {
-      stop.abort(new Error('Pause adoption'));
-      stop.signal.throwIfAborted();
-      return [];
-    },
-  })).rejects.toThrow('Pause adoption');
-  {
-    using db = open(file, true);
-    expect(latestCheckpoint(db)).toEqual(published);
-  }
-  await expect(migrate(spec, { adopt: patch }, 'final', signal, {
-    ...adapters,
-    verify: async ({ scope }) => [
-      { name: `${scope}-boundary:app`, severity: 'hard', passed: false, diagnostics: 'contract changed', durationMs: 1 },
-    ],
-  })).rejects.toThrow('contract changed');
-  using db = open(file, true);
-  expect(latestCheckpoint(db)).toEqual(published);
-  expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown safe point/);
-}, 30000);
-
-it('records verified adoption, preserves unit versions, and previews and executes task retry', async () => {
-  const { spec, adapters, file, signal } = setup();
-  const published = await migrate(spec, 'run', 'unit:app', signal, adapters);
-  const oracle = await migrate(spec, 'resume', 'oracle', signal, adapters);
+  await migrate(spec, 'resume', 'oracle', signal, adapters);
   const retry = { retry: 'port', model: 'operator-model', guidance: ['use a constant'] };
   expect(await preview(spec, retry, 'unit:app')).toMatchObject({
     invalidation: { invalidatedTasks: ['port'], invalidatedUnits: ['app'] },
   });
-  await expect(migrate(spec, { adopt: patch }, 'final', signal, {
-    ...adapters,
-    verify: async () => [{ name: 'oracle', severity: 'hard', passed: false, diagnostics: 'wrong answer', durationMs: 0 }],
-  })).rejects.toThrow(/wrong answer/);
-  {
-    using db = open(file, true);
-    expect(latestCheckpoint(db)).toEqual(oracle);
-  }
-  const adopted = await migrate(spec, { adopt: patch }, 'final', signal, adapters);
-  {
-    using db = open(file, true);
-    expect(exportSource(db, 'safe:adopted')).toEqual(adopted);
-    expect(exportSource(db, 'unit:app@v1')).toEqual(published);
-    expect(checkpoint(db, 'final')).toBeUndefined();
-    expect(runIdentity(db)?.generation).toBe(2);
-  }
   await migrate(spec, retry, 'unit:app', signal, adapters);
   using db = open(file, true);
+  expect(exportSource(db, 'unit:app@v1')).toEqual(published);
+  expect(checkpoint(db, 'final')).toBeUndefined();
   const retrySessions = readFacts(db).sessions.filter(s => s.retryTarget !== null);
   expect(retrySessions.map(s => ({ target: s.retryTarget, model: s.retryModel, guidance: s.retryGuidance })))
     .toEqual([{ target: 'port', model: 'operator-model', guidance: ['use a constant'] }]);
   expect(exportSource(db, 'unit:app@v2').id).not.toBe(published.id);
-  expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown safe point/);
 }, 60000);

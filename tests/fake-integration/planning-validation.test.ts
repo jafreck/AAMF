@@ -30,7 +30,7 @@ it('starts a new plan attempt with the rejected proposal after semantic validati
   });
   const plan = (sourcePath: string) => result.parse({
     status: 'pass', summary: 'port', plan: {
-      architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+      architecture: 'library', finalization: { tests: ['value.test.js'] },
       obligations: [{ id: 'value', description: 'same result' }],
       units: [{
         id: 'math', root: '.', contract: 'math', tasks: [{
@@ -88,7 +88,7 @@ it('converges a large synthetic seam graph with aggregated semantic repair', asy
   };
   const validatePlan = (spec: Spec, _source: Source, plan: Plan) => validate(spec, _source, plan, evidence);
   const base: Plan = proposal.parse({
-    architecture: 'linear', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+    architecture: 'linear', finalization: { tests: ['value.test.js'] },
     obligations: [{ id: 'value', description: 'same result' }],
     units: files.map((file, index) => ({
       id: `u${index}`, root: `pkg/u${index}`, contract: `unit ${index}`,
@@ -144,7 +144,7 @@ it('grants a fresh plan attempt budget and applies updated planner routing on re
   });
   const reply = (sourcePath: string) => result.parse({
     status: 'pass', summary: 'port', plan: {
-      architecture: 'library', finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+      architecture: 'library', finalization: { tests: ['value.test.js'] },
       obligations: [{ id: 'value', description: 'same result' }],
       units: [{
         id: 'math', root: '.', contract: 'math', tasks: [{

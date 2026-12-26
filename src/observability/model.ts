@@ -20,7 +20,7 @@ export const detailHeaders = { runId: 'X-Run-Id', revision: 'X-Run-Revision' } a
 export type Stage = StageIndex;
 
 export type Kind = 'source' | 'proposal' | 'scaffold' | 'task' | 'integrate' | 'publish' | 'check' | 'resolve'
-  | 'verified' | 'e2e' | 'docs' | 'final';
+  | 'verified' | 'e2e' | 'final';
 
 export interface FlowNode {
   id: string;
