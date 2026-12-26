@@ -119,6 +119,22 @@ export async function runTask(
         throw error;
       }
 
+      if (unit.tasks.length === 1) {
+        const committed = await unitBranch.commit(
+          taskBase,
+          candidate,
+          { unitId: unit.id, taskId: task.id, message: `task:${unit.id}:${task.id}` },
+          signal,
+        );
+        updateTaskState(s.writer, unit.id, task.id, { status: 'done', result: committed, auditFailures });
+        return {
+          status: 'done',
+          revision: committed,
+          auditFailures,
+          openFindings: [],
+        };
+      }
+
       signal.throwIfAborted();
       const auditStep = startStep(s.writer, {
         stage: 3,

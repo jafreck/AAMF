@@ -58,7 +58,10 @@ it('scopes retry guidance to the retry session as an explicit assignment instruc
 });
 
 it('runs edit-only implementer -> semantic auditor -> bounded repair loop, pauses cleanly on exhaustion, and resumes', async () => {
-  const f = await fixture([unit('core')], 1);
+  const f = await fixture([{
+    ...unit('core'),
+    tasks: [task('make-core', 'core/module'), task('make-helper', 'core/helper')],
+  }], 1);
   f.spec.verification.maxTaskAuditFailures = 3;
   f.spec.verification.escalationPolicy = 'pause';
   let taskWrites = 0;
@@ -66,7 +69,7 @@ it('runs edit-only implementer -> semantic auditor -> bounded repair loop, pause
   let allowPass = false;
 
   f.intercept.writer = async (a, cwd) => {
-    if (a.role === 'implementer' && a.job === 'task') {
+    if (a.role === 'implementer' && a.job === 'task' && a.scope.includes('core/module')) {
       const req = materialize(f.spec, a);
       expect(req.grants).toEqual({ read: true, write: true, shell: false, delegate: false });
       taskWrites++;
@@ -77,7 +80,7 @@ it('runs edit-only implementer -> semantic auditor -> bounded repair loop, pause
     return undefined;
   };
   f.intercept.auditor = async a => {
-    if (a.job === 'task') {
+    if (a.job === 'task' && a.scope.includes('core/module')) {
       auditCalls++;
       if (!allowPass) {
         return result.parse({
@@ -113,13 +116,16 @@ it('runs edit-only implementer -> semantic auditor -> bounded repair loop, pause
 });
 
 it('supports opt-in escalate policy when task audit budget exhausts and carries findings into unit parity', async () => {
-  const f = await fixture([unit('core')], 1);
+  const f = await fixture([{
+    ...unit('core'),
+    tasks: [task('make-core', 'core/module'), task('make-helper', 'core/helper')],
+  }], 1);
   f.spec.verification.maxTaskAuditFailures = 1;
   f.spec.verification.escalationPolicy = 'escalate';
   let paritySawOpenDebt = false;
 
   f.intercept.auditor = async a => {
-    if (a.job === 'task') {
+    if (a.job === 'task' && a.scope.includes('core/module')) {
       return result.parse({
         status: 'failed',
         summary: 'unresolved task edge case',

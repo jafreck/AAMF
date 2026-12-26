@@ -63,7 +63,10 @@ it('captures justified outOfScopeEdits, confirms them in task audit, and merges 
 });
 
 it('rejects harmful spillover via task audit findings and repairs it in the bounded task repair loop', async () => {
-  const f = await fixture([unit('lib')], 1);
+  const f = await fixture([{
+    ...unit('lib'),
+    tasks: [task('make-lib', 'lib/module'), task('make-helper', 'lib/helper.ts')],
+  }], 1);
   let repaired = false;
 
   f.intercept.writer = async (a, cwd) => {
@@ -73,7 +76,7 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
       await writeFile(join(cwd, 'shared.ts'), 'export const safe = true;\n');
       return result.parse({ status: 'pass', summary: 'scaffold' });
     }
-    if (a.job === 'task') {
+    if (a.job === 'task' && a.scope.includes('lib/module')) {
       await mkdir(join(cwd, 'lib'), { recursive: true });
       await writeFile(join(cwd, 'lib/module'), 'export const lib = 1;\n');
       if (a.findings.length === 0) {
@@ -95,7 +98,7 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
     return undefined;
   };
   f.intercept.auditor = async (a, cwd) => {
-    if (a.job === 'task') {
+    if (a.job === 'task' && a.scope.includes('lib/module')) {
       const content = readFileSync(join(cwd, 'shared.ts'), 'utf8');
       if (content.includes('false')) {
         return result.parse({
