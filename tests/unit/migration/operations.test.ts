@@ -12,7 +12,7 @@ import { decide, packages } from '../../../src/migration/operations.ts';
 import { requirements } from '../../../src/migration/policy.ts';
 import { plan as planStage } from '../../../src/migration/planning.ts';
 import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
-import { frozen, required } from '../../../src/state/identity.ts';
+import { required } from '../../../src/state/identity.ts';
 import { readAttemptDetails, readDiagnostics, readFacts } from '../../../src/state/read-facts.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { begin, fail } from '../../../src/state/work.ts';
@@ -858,50 +858,6 @@ it('partitions repairs by auditor-assigned repairGroup even when parallelRepairs
     { scope: ['a', 'b'], ids: ['auth-1', 'auth-2'], groups: ['auth', 'auth'] },
     { scope: ['c'], ids: ['defaults-1'], groups: ['defaults'] },
   ]);
-});
-
-it('coalesces parallel manifest repairs that share an ancestor lockfile and couples directory scopes', async () => {
-  const { s, change, db, plan, signal } = await propose();
-  const baseWithLock = await decide({
-    ...s,
-    verify: async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }],
-    dispatch: checked(async (a, env) => {
-      if (a.role === 'auditor') return verdict(a);
-      await mkdir(join(env.cwd, 'pkg-a'), { recursive: true });
-      await mkdir(join(env.cwd, 'pkg-b'), { recursive: true });
-      await writeFile(join(env.cwd, 'pkg-a/package.json'), '{"name":"a"}\n');
-      await writeFile(join(env.cwd, 'pkg-b/package.json'), '{"name":"b"}\n');
-      await writeFile(join(env.cwd, 'package-lock.json'), '{"lockfileVersion":3}\n');
-      return result.parse({
-        status: 'pass', summary: 'seeded',
-        outputFiles: ['pkg-a/package.json', 'pkg-b/package.json', 'package-lock.json'],
-      });
-    }),
-  }, {
-    ...change, stage: 2, name: 'skeleton', policy: 'scaffold', scope: ['.'],
-    role: 'implementer', job: 'scaffold',
-    authoredPaths: ['pkg-a/package.json', 'pkg-b/package.json', 'package-lock.json'],
-    findings: undefined, effects: { disposition: 'publish', boundary: 'skeleton', plan },
-  }, { maxAttempts: 1 }, signal);
-  const scopes: (readonly string[])[] = [];
-  const edit: Dispatch = async (a, env) => {
-    if (a.role === 'auditor') return verdict(a);
-    scopes.push(a.scope);
-    await writeFile(join(env.cwd, 'pkg-a/package.json'), '{"name":"a","version":"1.0.0"}\n');
-    await writeFile(join(env.cwd, 'pkg-b/package.json'), '{"name":"b","version":"1.0.0"}\n');
-    await writeFile(join(env.cwd, 'package-lock.json'), '{"lockfileVersion":3,"packages":{}}\n');
-    return result.parse({
-      status: 'pass', summary: 'updated manifests and lockfile',
-      outputFiles: ['pkg-a/package.json', 'pkg-b/package.json', 'package-lock.json'],
-    });
-  };
-  await decide({ ...s, dispatch: checked(edit) }, {
-    ...change, name: 'integrate:pkg', stream: 'private:unit:pkg', base: baseWithLock, plan: frozen(db).id,
-    stage: 3, policy: 'unit', unit: plan.units[0], scope: ['.'],
-    findings: [gap('manifest-a', 'pkg-a'), gap('manifest-b', 'pkg-b/package.json')],
-    effects: { disposition: 'retain' },
-  }, { maxAttempts: 1 }, signal);
-  expect(scopes).toEqual([['pkg-a', 'package-lock.json', 'pkg-b/package.json']]);
 });
 
 it('preserves completed sibling edits when another parallel repair package fails first', async () => {

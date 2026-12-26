@@ -4,8 +4,8 @@ import { join, resolve, sep } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { schema } from '../../../src/configuration.ts';
 import {
-  builtins, cacheEnvironment, capabilities, checkCapabilities, coupledLockfiles, isAncestorLockfile, isBuildArtifact, isLockfile,
-  isManifestOrLockfile, isSharedPath, isTestPath, language, manifests, policy, seedCache, sourcePacks,
+  builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isManifestOrLockfile, isSharedPath, isTestPath,
+  language, manifests, policy, seedCache, sourcePacks,
 } from '../../../src/languages/index.ts';
 import { quoteShellArg } from '../../../src/languages/packs/shared.ts';
 import { applyWiring } from '../../../src/languages/wiring.ts';
@@ -272,24 +272,4 @@ it('scopes Rust formatting to owning Cargo manifests', async () => {
     `cargo fmt --manifest-path ${quoteShellArg('tools/gen/Cargo.toml')}`,
   ]);
   expect(await run(['src/lib.rs'], ['src/lib.rs'])).toEqual([]);
-});
-
-it('couples manifest paths and directories with existing sibling or ancestor lockfiles', () => {
-  const rust = language(config('rust'), 'rust');
-  const entries = new Map([['Cargo.lock', {}], ['crates/a/Cargo.toml', {}], ['crates/b/Cargo.lock', {}], ['crates/b/Cargo.toml', {}]]);
-  expect(isLockfile(rust, 'Cargo.lock')).toBe(true);
-  expect(isLockfile(rust, 'crates/b/Cargo.lock')).toBe(true);
-  expect(isLockfile(rust, 'crates/a/Cargo.toml')).toBe(false);
-  expect(isAncestorLockfile(rust, ['crates/a'], 'Cargo.lock')).toBe(true);
-  expect(isAncestorLockfile(rust, ['crates/a'], 'crates/b/Cargo.lock')).toBe(false);
-  expect(isAncestorLockfile(rust, ['crates/b'], 'crates/b/Cargo.lock')).toBe(true);
-  expect(coupledLockfiles(rust, ['crates/a/Cargo.toml'], entries)).toEqual(['Cargo.lock']);
-  expect(coupledLockfiles(rust, ['crates/a'], entries)).toEqual(['Cargo.lock']);
-  expect(coupledLockfiles(rust, ['crates/b/Cargo.toml'], entries)).toEqual(['Cargo.lock', 'crates/b/Cargo.lock']);
-  expect(coupledLockfiles(rust, ['crates/a/src/lib.rs'], entries)).toEqual([]);
-  expect(coupledLockfiles(rust, ['crates/a/Cargo.toml'], new Map())).toEqual([]);
-  const nested = language(config('rust', { rust: { lockfiles: ['locks/custom.lock'] } }), 'rust');
-  expect(isLockfile(nested, 'crates/a/locks/custom.lock')).toBe(true);
-  expect(isAncestorLockfile(nested, ['crates/a'], 'crates/a/locks/custom.lock')).toBe(true);
-  expect(isAncestorLockfile(nested, ['crates/b'], 'crates/a/locks/custom.lock')).toBe(false);
 });

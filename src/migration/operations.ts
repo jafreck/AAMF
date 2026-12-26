@@ -3,7 +3,7 @@ import { inScope, isDeferredFinding, issue, ResponseCorrection, type AgentJobFor
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
-import { coupledLockfiles, isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
+import { isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
 import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { auditGateEvidence, causalEvidence, repairEvidence } from '../policy/context.ts';
@@ -90,14 +90,10 @@ function parseScopedFindings(findings: readonly Issue[], scope: readonly string[
   });
 }
 
-function groupFindings(
-  findings: readonly Issue[],
-  scope: readonly string[],
-  coupled?: (paths: readonly string[]) => string[],
-): repairs.Package[] {
+function groupFindings(findings: readonly Issue[], scope: readonly string[]): repairs.Package[] {
   const groups: repairs.Package[] = [];
   for (const finding of parseScopedFindings(findings, scope)) {
-    const group = { paths: [...new Set([...finding.paths, ...(coupled?.(finding.paths) ?? [])])], findings: [finding] };
+    const group = { paths: [...new Set(finding.paths)], findings: [finding] };
     let position = groups.length;
     for (let i = groups.length - 1; i >= 0; i--) {
       const other = groups[i];
@@ -124,16 +120,14 @@ function repairPackages(
   scope: readonly string[],
   parallel: boolean,
   maxPackages?: number,
-  coupled?: (paths: readonly string[]) => string[],
 ): repairs.Package[] {
   const distinctGroups = new Set(findings.flatMap(finding => finding.repairGroup ? [finding.repairGroup] : []));
   if ((!parallel && distinctGroups.size < 2) || (maxPackages !== undefined && maxPackages <= 1)) {
     const validated = parseScopedFindings(findings, scope);
     if (!validated.length) return [];
-    const paths = [...new Set(validated.flatMap(finding => finding.paths))];
-    return [{ paths: [...new Set([...paths, ...(coupled?.(paths) ?? [])])], findings: validated }];
+    return [{ paths: [...new Set(validated.flatMap(finding => finding.paths))], findings: validated }];
   }
-  const groups = groupFindings(findings, scope, coupled);
+  const groups = groupFindings(findings, scope);
   if (maxPackages === undefined || groups.length <= maxPackages) return groups;
   const overflow = groups.splice(maxPackages);
   for (const extra of overflow) {
@@ -342,15 +336,8 @@ async function compose(s: Services, change: Change, base: Revision, edits: repai
 }
 
 async function repair(s: Services, job: Attempt, change: Change, base: Revision, findings: readonly Issue[], signal: AbortSignal) {
-  const pack = language(s.spec, s.spec.target.language);
-  const entries = pack.lockfiles.length ? await s.git.entries(base) : undefined;
   const protectedPaths = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
-  const coupled = entries
-    ? (paths: readonly string[]) => coupledLockfiles(pack, paths, entries)
-      .filter(file => !protectedPaths.some(path => overlap(path, file)) && !Object.hasOwn(change.wiring ?? {}, file))
-    : undefined;
-  const maxPackages = s.spec.verification.maxParallelRepairs;
-  const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true, maxPackages, coupled);
+  const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true, s.spec.verification.maxParallelRepairs);
   await s.git.pin(base);
   write(s.writer, db => {
     object(db, base);
