@@ -124,6 +124,47 @@ async function wireSharedEntries(
   }
 }
 
+function transitiveUpstreamIds(plan: Plan, unitId: string): Set<string> {
+  const byId = new Map(plan.units.map(u => [u.id, u]));
+  const result = new Set<string>();
+  const stack = [...(byId.get(unitId)?.dependsOn ?? [])];
+  while (stack.length) {
+    const dep = stack.pop()!;
+    if (result.has(dep)) continue;
+    result.add(dep);
+    for (const next of byId.get(dep)?.dependsOn ?? []) {
+      if (!result.has(next)) stack.push(next);
+    }
+  }
+  return result;
+}
+
+function completedBlastRadius(
+  plan: Plan,
+  dag: DagPlan,
+  completedUnitIds: ReadonlySet<string>,
+  changedPaths: readonly string[],
+  excludeUnitId: string,
+): Unit[] {
+  const byId = new Map(plan.units.map(u => [u.id, u]));
+  const affected = new Set<string>();
+  for (const id of completedUnitIds) {
+    if (id === excludeUnitId) continue;
+    const candidate = byId.get(id);
+    if (!candidate) continue;
+    if (!changedPaths.some(file => pathsOverlap(candidate.root, file))) continue;
+    affected.add(id);
+    for (const downstreamId of dag.nodes.get(id)?.downstreamIds ?? []) {
+      if (downstreamId !== excludeUnitId && completedUnitIds.has(downstreamId)) {
+        affected.add(downstreamId);
+      }
+    }
+  }
+  return dag.topologicalOrder
+    .filter(id => affected.has(id))
+    .map(id => byId.get(id)!);
+}
+
 function isUnitDone(s: Services, unitId: string): boolean {
   if (hasCheckpoint(s.writer.db, `unit:${unitId}`, s.writer.generation)) return true;
   const state = getUnitState(s.writer.db, unitId, s.writer.generation);
@@ -303,23 +344,25 @@ async function runUnit(
       }
       const unitChangedPaths = await s.git.changed(latestRev, mergedRev);
 
-      const completedUpstreams = listUnitStates(db, gen)
-        .filter(u => (u.phase === 'done' || u.phase === 'escalated') && u.unitId !== unit.id);
-      for (const upstreamState of completedUpstreams) {
-        const upstreamUnit = plan.units.find(u => u.id === upstreamState.unitId);
-        if (!upstreamUnit) continue;
-        if (!unitChangedPaths.some(file => pathsOverlap(upstreamUnit.root, file))) continue;
-        markUnitNeedsReverify(s.writer, upstreamUnit.id, true);
+      const completedUnitIds = new Set(
+        listUnitStates(db, gen)
+          .filter(u => (u.phase === 'done' || u.phase === 'escalated') && u.unitId !== unit.id)
+          .map(u => u.unitId),
+      );
+      const blastRadius = completedBlastRadius(plan, dag, completedUnitIds, unitChangedPaths, unit.id);
+      const preBlastTree = mergedRev.tree;
+      for (const affectedUnit of blastRadius) {
+        markUnitNeedsReverify(s.writer, affectedUnit.id, true);
         const reverifyResult = await runVerifyCycle(
           s,
           {
             stage: 3,
             scope: 'unit',
-            name: `reverify:${upstreamUnit.id}`,
+            name: `reverify:${affectedUnit.id}`,
             base: latestRev,
             subject: mergedRev,
             plan,
-            unit: upstreamUnit,
+            unit: affectedUnit,
             maxRounds: s.spec.verification.maxUnitVerifyRepairs,
             maxParallelRepairs: s.spec.verification.maxParallelRepairs,
             priority: unitPriority,
@@ -327,13 +370,20 @@ async function runUnit(
           signal,
         );
         mergedRev = reverifyResult.revision;
-        markUnitNeedsReverify(s.writer, upstreamUnit.id, false);
+        markUnitNeedsReverify(s.writer, affectedUnit.id, false);
       }
 
+      const unitById = new Map(plan.units.map(u => [u.id, u]));
+      const upstreamRoots = [...transitiveUpstreamIds(plan, unit.id)]
+        .map(id => unitById.get(id)?.root)
+        .filter((root): root is string => root !== undefined);
+      const reverifyMutated = mergedRev.tree !== preBlastTree;
       const concurrentOverlap = concurrentChanges.some(
-        file => pathsOverlap(unit.root, file) || unitChangedPaths.includes(file),
+        file => pathsOverlap(unit.root, file)
+          || unitChangedPaths.includes(file)
+          || upstreamRoots.some(root => pathsOverlap(root, file)),
       );
-      if (concurrentOverlap) {
+      if (concurrentOverlap || reverifyMutated) {
         const postMergeVerify = await runVerifyCycle(
           s,
           {

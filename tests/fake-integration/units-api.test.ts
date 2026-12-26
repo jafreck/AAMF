@@ -188,3 +188,177 @@ it('eagerly reverifies and repairs a completed upstream unit when downstream spi
   expect(readFacts(db).steps.some(s => s.name === 'reverify:lib:verify' && s.unitId === 'lib')).toBe(true);
   expect(foreignKeyViolations(db)).toEqual([]);
 });
+
+it('re-verifies already-completed sibling dependents in topological order and re-checks the merging unit after upstream repair', async () => {
+  const f = await fixture([
+    unit('lib'),
+    { ...unit('sibling', ['lib']), tasks: [{ ...task('sibling-task', 'sibling/module'), estimatedLines: 100 }] },
+    unit('consumer', ['lib']),
+    unit('app', ['sibling', 'consumer']),
+  ], 1);
+  const events: string[] = [];
+
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'task' && a.scope[0] === 'sibling/module') {
+      await mkdir(dirname(join(cwd, 'sibling/module')), { recursive: true });
+      await writeFile(join(cwd, 'sibling/module'), 'sibling-uses-v1');
+      return result.parse({ status: 'pass', summary: 'sibling v1', outputFiles: ['sibling/module'] });
+    }
+    if (a.job === 'task' && a.scope[0] === 'consumer/module') {
+      await mkdir(dirname(join(cwd, 'consumer/module')), { recursive: true });
+      await writeFile(join(cwd, 'consumer/module'), 'consumer-uses-v2');
+      await writeFile(join(cwd, 'lib/module'), 'lib-v2-raw');
+      return result.parse({
+        status: 'pass',
+        summary: 'updated lib to v2 for consumer',
+        outputFiles: ['consumer/module'],
+        outOfScopeEdits: [{ path: 'lib/module', reason: 'bump lib API to v2' }],
+      });
+    }
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'lib/module') {
+      await writeFile(join(cwd, 'lib/module'), 'lib-v2-fixed');
+      return result.parse({ status: 'pass', summary: 'fixed lib v2', outputFiles: ['lib/module'] });
+    }
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'sibling/module') {
+      await writeFile(join(cwd, 'sibling/module'), 'sibling-uses-v2');
+      return result.parse({ status: 'pass', summary: 'adapted sibling to lib v2', outputFiles: ['sibling/module'] });
+    }
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'consumer/module') {
+      await writeFile(join(cwd, 'consumer/module'), 'consumer-uses-v2-fixed');
+      return result.parse({ status: 'pass', summary: 'adapted consumer to lib v2 fixed', outputFiles: ['consumer/module'] });
+    }
+    return undefined;
+  };
+
+  f.intercept.verify = async ({ scope, unit: targetUnit, cwd }) => {
+    if (scope !== 'unit' || !targetUnit) return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+    const lib = existsSync(join(cwd, 'lib/module')) ? readFileSync(join(cwd, 'lib/module'), 'utf8') : '';
+    const sibling = existsSync(join(cwd, 'sibling/module')) ? readFileSync(join(cwd, 'sibling/module'), 'utf8') : '';
+    const consumer = existsSync(join(cwd, 'consumer/module')) ? readFileSync(join(cwd, 'consumer/module'), 'utf8') : '';
+    if (targetUnit.id === 'lib' && lib === 'lib-v2-raw') {
+      events.push('reverify:lib:fail');
+      return [{
+        name: 'unit-build',
+        passed: false,
+        diagnostics: 'lib v2 raw failed',
+        durationMs: 1,
+        findings: [{ id: 'lib-v2', message: 'fix lib', paths: ['lib/module'], obligations: [] }],
+      }];
+    }
+    if (targetUnit.id === 'lib' && lib === 'lib-v2-fixed') events.push('reverify:lib:pass');
+    if (targetUnit.id === 'sibling' && lib === 'lib-v2-fixed' && sibling === 'sibling-uses-v1') {
+      events.push('reverify:sibling:fail');
+      return [{
+        name: 'unit-build',
+        passed: false,
+        diagnostics: 'sibling incompatible with lib v2',
+        durationMs: 1,
+        findings: [{ id: 'sibling-v2', message: 'update sibling to v2', paths: ['sibling/module'], obligations: [] }],
+      }];
+    }
+    if (targetUnit.id === 'sibling' && lib === 'lib-v2-fixed' && sibling === 'sibling-uses-v2') {
+      events.push('reverify:sibling:pass');
+    }
+    if (targetUnit.id === 'consumer' && lib === 'lib-v2-fixed' && consumer === 'consumer-uses-v2') {
+      events.push('post-merge:consumer:fail');
+      return [{
+        name: 'unit-build',
+        passed: false,
+        diagnostics: 'consumer needs updated lib-v2-fixed signature',
+        durationMs: 1,
+        findings: [{ id: 'consumer-v2', message: 'update consumer', paths: ['consumer/module'], obligations: [] }],
+      }];
+    }
+    if (targetUnit.id === 'consumer' && lib === 'lib-v2-fixed' && consumer === 'consumer-uses-v2-fixed') {
+      events.push('post-merge:consumer:pass');
+    }
+    return [{ name: 'unit-build', passed: true, diagnostics: '', durationMs: 1 }];
+  };
+
+  const head = await f.execute('run', 'unit:app');
+  expect(events).toEqual([
+    'reverify:lib:fail',
+    'reverify:lib:pass',
+    'reverify:sibling:fail',
+    'reverify:sibling:pass',
+    'post-merge:consumer:fail',
+    'post-merge:consumer:pass',
+  ]);
+  expect(f.show(head.commit, 'lib/module')).toBe('lib-v2-fixed');
+  expect(f.show(head.commit, 'sibling/module')).toBe('sibling-uses-v2');
+  expect(f.show(head.commit, 'consumer/module')).toBe('consumer-uses-v2-fixed');
+  using db = f.read();
+  const stepNames = readFacts(db).steps.map(s => s.name);
+  expect(stepNames).toContain('reverify:lib:verify');
+  expect(stepNames).toContain('reverify:sibling:verify');
+  expect(stepNames).toContain('post-merge:consumer:verify');
+});
+
+it('runs post-merge verification on an in-flight sibling when its upstream dependency changed concurrently', async () => {
+  const f = await fixture([
+    unit('lib'),
+    unit('fast', ['lib']),
+    unit('slow', ['lib']),
+    unit('app', ['fast', 'slow']),
+  ], 2);
+  let releaseSlow!: () => void;
+  const slowWait = new Promise<void>(resolve => { releaseSlow = resolve; });
+  let slowForked!: () => void;
+  const slowStarted = new Promise<void>(resolve => { slowForked = resolve; });
+  let slowAdapted = false;
+
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'task' && a.scope[0] === 'slow/module') {
+      slowForked();
+      await slowWait;
+      await mkdir(dirname(join(cwd, 'slow/module')), { recursive: true });
+      await writeFile(join(cwd, 'slow/module'), 'slow-against-v1');
+      return result.parse({ status: 'pass', summary: 'slow against v1', outputFiles: ['slow/module'] });
+    }
+    if (a.job === 'task' && a.scope[0] === 'fast/module') {
+      await slowStarted;
+      await mkdir(dirname(join(cwd, 'fast/module')), { recursive: true });
+      await writeFile(join(cwd, 'fast/module'), 'fast-against-v2');
+      await writeFile(join(cwd, 'lib/module'), 'lib-v2');
+      return result.parse({
+        status: 'pass',
+        summary: 'fast bumped lib to v2',
+        outputFiles: ['fast/module'],
+        outOfScopeEdits: [{ path: 'lib/module', reason: 'bump lib to v2' }],
+      });
+    }
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'slow/module') {
+      slowAdapted = true;
+      await writeFile(join(cwd, 'slow/module'), 'slow-against-v2');
+      return result.parse({ status: 'pass', summary: 'adapted slow to v2', outputFiles: ['slow/module'] });
+    }
+    return undefined;
+  };
+
+  f.intercept.verify = async ({ scope, unit: targetUnit, cwd }) => {
+    const lib = existsSync(join(cwd, 'lib/module')) ? readFileSync(join(cwd, 'lib/module'), 'utf8') : '';
+    if (scope === 'unit' && targetUnit?.id === 'lib' && lib === 'lib-v2') {
+      releaseSlow();
+    }
+    if (scope === 'unit' && targetUnit?.id === 'slow') {
+      const slow = existsSync(join(cwd, 'slow/module')) ? readFileSync(join(cwd, 'slow/module'), 'utf8') : '';
+      if (lib === 'lib-v2' && slow === 'slow-against-v1') {
+        return [{
+          name: 'unit-build',
+          passed: false,
+          diagnostics: 'slow failed to compile against lib-v2',
+          durationMs: 1,
+          findings: [{ id: 'slow-drift', message: 'adapt slow to lib-v2', paths: ['slow/module'], obligations: [] }],
+        }];
+      }
+    }
+    return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+
+  const head = await f.execute('run', 'unit:app');
+  expect(slowAdapted).toBe(true);
+  expect(f.show(head.commit, 'lib/module')).toBe('lib-v2');
+  expect(f.show(head.commit, 'slow/module')).toBe('slow-against-v2');
+  using db = f.read();
+  expect(readFacts(db).steps.some(s => s.name === 'post-merge:slow:verify' && s.unitId === 'slow')).toBe(true);
+});
