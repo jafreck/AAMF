@@ -67,7 +67,7 @@ test('a snapshot ignores uncommitted changes and follows accepted streams, not i
   expect(run.plan).toMatchObject({ id: 'current', units: [{ published: null, tasks: [{ id: 'a', acceptance: 2 }] }] });
   expect(run.dependencies).toMatchObject([{ work: 't', version: 1 }]);
   expect(run.verifications).toMatchObject([{ subject: 'pure', actual: 'actual' }]);
-  expect(run.gates).toMatchObject([{ durationMs: 12, passed: 1 }]);
+  expect(run.gates).toMatchObject([{ durationMs: 12, passed: 1, skipped: 0 }]);
   expect(run.exports).toMatchObject([{ oid: 'main', ended: null }]);
   expect(run.assurance).toEqual([{ name: 'rule', witnessed: true, atHead: false }]);
   expect(JSON.stringify(run)).not.toContain('PRIVATE');
@@ -173,7 +173,7 @@ test('attempt detail is bounded private text served only on demand by the live s
   expect(detail.assignments[0]).toMatchObject({ role: 'resolver', input: { task: 'BRIEF' }, result: { status: 'failed' },
     invocations: [{ id: 'a', error: 'BOOM', metadata: { retries: 2 }, usage: { turns: 3 } }] });
   expect(JSON.stringify(detail.assignments[0].input)).not.toContain('HIDDEN');
-  expect(detail.gates[0]).toMatchObject({ name: 'test', passed: false, exitCode: 1 });
+  expect(detail.gates[0]).toMatchObject({ name: 'test', passed: false, skipped: false, exitCode: 1 });
   expect(detail.gates[0].diagnostics).toMatch(/^… 7232 earlier characters\n/);
   expect(detail.findings[0]).toMatchObject({ code: 'bad', message: 'MESSAGE', severity: 'high', paths: ['a.ts'] });
   expect(details(file, [])).toEqual([]);

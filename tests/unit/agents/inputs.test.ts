@@ -141,11 +141,11 @@ it('rejects evidence from a different tree and never carries it in the shared pr
 
 it('builds deterministic auditor gate evidence without wall-clock timings and marks skipped gates', () => {
   const first = auditGateEvidence('tree-a', [
-    { name: 'manifest-policy', passed: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 1 },
+    { name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 1 },
     { name: 'unit-build', passed: true, diagnostics: 'ok', durationMs: 5 },
   ]);
   const second = auditGateEvidence('tree-a', [
-    { name: 'manifest-policy', passed: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 99 },
+    { name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 99 },
     { name: 'unit-build', passed: true, diagnostics: 'ok', durationMs: 420 },
   ]);
   expect(first.content).toBe(second.content);

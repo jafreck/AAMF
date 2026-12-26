@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { proposal, type SourceRange, type SymbolOwnershipEntry } from '../contracts.ts';
-import { sessionLiveness } from '../policy/observations.ts';
+import { parseInputComposition, sessionLiveness } from '../policy/observations.ts';
 import { usage, type Usage, type UsageCall } from '../policy/usage.ts';
 import type { AttemptDetailRows, InvocationDetailRow, LedgerFacts, SettlementRecord } from './read-facts.ts';
 import { maxAttemptDetailRows } from './read-facts.ts';
@@ -107,7 +107,7 @@ export interface AttemptDetail {
       error: string | null; metadata: unknown; usage: unknown; diagnostics?: InvocationDiagnosticsView | null;
     }[];
   }[];
-  gates: { verification: number; name: string; passed: boolean; exitCode: number | null; diagnostics: string | null;
+  gates: { verification: number; name: string; passed: boolean; skipped: boolean; exitCode: number | null; diagnostics: string | null;
     waiver?: string | null; findings?: unknown; binding?: string | null }[];
   findings: { id: number; code: string; severity: string | null; category: string | null; message: string; paths: unknown;
     evidence?: unknown; test?: unknown }[];
@@ -232,7 +232,7 @@ export function operationalOverview(facts: LedgerFacts, projected: DashboardFact
 }
 
 function taskAttempts(facts: LedgerFacts, id: string) {
-  return facts.attempts.filter(a => (a.name === `task:${id}` || a.name.startsWith(`inputs:${id}:`)) &&
+  return facts.attempts.filter(a => (a.name === `task:${id}` || parseInputComposition(a.name)?.task === id) &&
     (a.generation === facts.generation || facts.decisions.some(d => d.applicable && d.attempt === a.id)));
 }
 
@@ -246,10 +246,13 @@ export function operationalUnits(facts: LedgerFacts, projected: DashboardFacts):
   return projected.plan?.units.map(unit => {
     const tasks = new Set(unit.tasks.map(task => task.id));
     const names = new Set([`integrate:${unit.id}`, `publish:${unit.id}`]);
-    const rows = facts.attempts.filter(a => (names.has(a.name) || a.stream === `private:unit:${unit.id}` ||
-      (a.name.startsWith('task:') && tasks.has(a.name.slice(5))) ||
-      (a.name.startsWith('inputs:') && tasks.has(a.name.split(':')[1]))) &&
-      (a.generation === facts.generation || facts.decisions.some(d => d.applicable && d.attempt === a.id)));
+    const rows = facts.attempts.filter(a => {
+      const inputTask = parseInputComposition(a.name)?.task;
+      return (names.has(a.name) || a.stream === `private:unit:${unit.id}` ||
+        (a.name.startsWith('task:') && tasks.has(a.name.slice(5))) ||
+        (inputTask !== undefined && tasks.has(inputTask))) &&
+        (a.generation === facts.generation || facts.decisions.some(d => d.applicable && d.attempt === a.id));
+    });
     const state = observed(rows);
     return { ...unit, ...state, status: unit.published !== null ? 'published' : unit.retained !== null ? 'retained' : state.status };
   }) ?? [];
@@ -401,7 +404,7 @@ export function projectAttemptDetails(rows: AttemptDetailRows): AttemptDetail[] 
     const feedback = feedbackBudget.text(a.feedback);
     const gateBudget = budget(maxDetail, mark);
     const checks = attemptGates.map(g => ({
-      verification: g.verification, name: g.name, passed: Boolean(g.passed), exitCode: g.exitCode,
+      verification: g.verification, name: g.name, passed: Boolean(g.passed), skipped: Boolean(g.skipped), exitCode: g.exitCode,
       diagnostics: gateBudget.text(g.diagnostics, true), waiver: g.waiver, findings: gateBudget.parse(g.findings), binding: g.binding,
     }));
     const findingBudget = budget(maxDetail, mark);

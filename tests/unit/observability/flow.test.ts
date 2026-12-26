@@ -13,7 +13,7 @@ function attempt(id: number, name: string, stage: number, outcome: string | null
 
 function facts(over: Partial<FlowFacts> = {}): FlowFacts {
   return {
-    generation: 1, owner, plan: null, sessions: [{ id: owner }], attempts: [], invocations: [], decisions: [], findings: [],
+    generation: 1, owner, plan: null, sessions: [{ id: owner }], attempts: [], assignments: [], invocations: [], decisions: [], findings: [],
     manifest: [], rounds: [], shards: [], reviews: [], failures: [], packages: [], admissions: [], limits: [], ...over,
   };
 }
@@ -73,6 +73,7 @@ test('a retry reruns the same work, while an attempt of new work ran because its
       attempt(1, 'task:a', 3, 'failed', { work: 'w1' }), attempt(2, 'task:a', 3, 'interrupted', { work: 'w2' }),
       attempt(3, 'task:a', 3, 'accepted', { work: 'w2' }),
     ],
+    assignments: [{ attempt: 1 }, { attempt: 2 }, { attempt: 3 }],
     decisions: [accepted(1, 'task:a', 3)],
   }));
   expect(byId(f).get('task:a')).toMatchObject({ attempts: [1, 2, 3], retries: 1 });
@@ -409,6 +410,42 @@ test('an exhausted limit in setup or unit stages marks that node and group exhau
   }));
   expect(byId(resumed).get('task:a')).toMatchObject({ state: 'ready', outcome: null });
   expect(group(resumed, 'unit:u')).toMatchObject({ state: 'ready', caption: '2 tasks' });
+});
+
+test('deterministic inputs composition stays visible under its task without inflating retry counts', () => {
+  const f = flow(facts({
+    plan,
+    attempts: [
+      attempt(1, 'inputs:a:3', 3, 'failed', { work: 'w-in' }),
+      attempt(2, 'inputs:a:3', 3, 'accepted', { work: 'w-in' }),
+      attempt(3, 'task:a', 3, 'failed', { work: 'w-task' }),
+      attempt(4, 'task:a', 3, 'accepted', { work: 'w-task' }),
+    ],
+    assignments: [{ attempt: 3 }, { attempt: 4 }],
+    decisions: [accepted(1, 'inputs:a:3', 2), accepted(2, 'task:a', 4)],
+  }));
+  expect(byId(f).get('task:a')).toMatchObject({ state: 'done', attempts: [1, 2, 3, 4], retries: 1 });
+  expect(group(f, 'unit:u')).toMatchObject({ attempts: [1, 2, 3, 4], retries: 1 });
+});
+
+test('flow counts agent retries when inputs or unit steps invoke an agent and excludes deterministic retries', () => {
+  const f = flow(facts({
+    plan,
+    attempts: [
+      attempt(1, 'inputs:a:3', 3, 'failed', { work: 'w-in' }),
+      attempt(2, 'inputs:a:3', 3, 'accepted', { work: 'w-in' }),
+      attempt(3, 'integrate:u', 3, 'failed', { work: 'w-int' }),
+      attempt(4, 'integrate:u', 3, 'accepted', { work: 'w-int' }),
+      attempt(5, 'publish:u', 3, 'failed', { work: 'w-pub' }),
+      attempt(6, 'publish:u', 3, 'accepted', { work: 'w-pub' }),
+    ],
+    assignments: [{ attempt: 1 }, { attempt: 2 }],
+    decisions: [accepted(1, 'inputs:a:3', 2), accepted(2, 'integrate:u', 4), accepted(3, 'publish:u', 6)],
+  }));
+  expect(byId(f).get('task:a')?.retries).toBe(1);
+  expect(byId(f).get('integrate:u')?.retries).toBe(0);
+  expect(byId(f).get('publish:u')?.retries).toBe(0);
+  expect(group(f, 'unit:u').retries).toBe(1);
 });
 
 test('usage keeps partial measurements distinct from zero', () => {

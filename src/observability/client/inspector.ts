@@ -1,7 +1,7 @@
 import type { FlowNode, State, Usage } from '../model.ts';
 import { count, coverage, duration, clock, dash, measured, money, plural, tone } from '../scene/format.ts';
 import { loreFileId, loreModuleId, type LoreModel } from '../scene/lore.ts';
-import { active, end, ordinals, running, sessionState, wall, type Ctx } from './context.ts';
+import { active, end, gateStatus, running, sessionState, summarizeSteps, wall, type Ctx, type StepOrdinal } from './context.ts';
 import type { Details } from './details.ts';
 import { clip, h } from './dom.ts';
 
@@ -27,7 +27,7 @@ export interface InspectorHost {
   close(): void;
 }
 
-const tabs: [Tab, string][] = [['overview', 'Overview'], ['attempts', 'Attempts'], ['agents', 'Agents'], ['checks', 'Checks']];
+const tabs: [Tab, string][] = [['overview', 'Overview'], ['attempts', 'Steps'], ['agents', 'Agents'], ['checks', 'Checks']];
 
 const chip = (text: string, kind = 'neutral') => h('span', { class: `chip c-${kind}` }, text);
 const stateChip = (state: string) => h('span', { class: `chip s-${state}` }, state);
@@ -152,14 +152,19 @@ export class Inspector {
     const u = s.usage;
     const out = h('div', { class: 'pane' });
     const wallTime = wall(c, s);
+    const counts = summarizeSteps(c, s.attempts);
+    const attemptNote = [
+      counts.retries ? plural(counts.retries, 'retry', 'retries') : 'no retries',
+      counts.deterministic ? plural(counts.deterministic, 'deterministic step') : '',
+    ].filter(Boolean).join(' · ');
     out.append(h('div', { class: 'stats' },
       stat('Wall time', duration(wallTime), s.started === null ? '' : `since ${clock(s.started)}`),
-      stat('Active time', s.attempts.length ? duration(active(c, s.attempts)) : dash, 'sum of attempt spans'),
+      stat('Active time', s.attempts.length ? duration(active(c, s.attempts)) : dash, 'sum of step spans'),
       stat('Cost', measured(u.cost, money), coverage(u.calls, u.cost)),
       stat('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`,
         [`cache ${measured(u.cacheRead, count)} read · ${measured(u.cacheWrite, count)} written`, coverage(u.calls, u.input, u.output, u.cacheRead, u.cacheWrite)].filter(Boolean).join(' · ')),
       stat('Agent calls', String(u.calls)),
-      stat('Attempts', String(s.attempts.length), s.retries ? plural(s.retries, 'retry', 'retries') : 'no retries'),
+      stat('Attempts', String(counts.attempts), attemptNote),
       s.findings ? stat('Findings', String(s.findings)) : null,
     ));
     if (s.kind === 'node') out.append(...this.nodeDetail(c.nodes.get(s.id)!, c));
@@ -350,14 +355,14 @@ export class Inspector {
   private attempts(s: Subject, c: Ctx) {
     const out = h('div', { class: 'pane' });
     const sections = this.sections(s, c);
-    if (!sections.length) return this.note('No attempts yet.');
+    if (!sections.length) return this.note('No steps yet.');
     if (!this.details().available) out.append(this.note('Failure feedback is available from the live "aamf visualize" server. This page shows structure only.'));
     let budget = limit;
     for (const section of sections) {
       if (budget <= 0) break;
       const ids = section.ids.slice(0, budget);
       budget -= ids.length;
-      const labels = ordinals(c, section.ids);
+      const counts = summarizeSteps(c, section.ids);
       const body = h('ol', { class: 'timeline' });
       let longest = 1;
       for (const id of ids) {
@@ -365,20 +370,24 @@ export class Inspector {
         const to = a && end(c, a);
         if (a && to !== null && to !== undefined) longest = Math.max(longest, to - a.started);
       }
-      ids.forEach((id, i) => body.append(this.attemptRow(id, labels[i], longest, c)));
+      ids.forEach((id, i) => body.append(this.attemptRow(id, counts.steps[i], longest, c)));
       if (section.title === null) out.append(body);
       else {
-        const retried = section.ids.length > 1;
+        const retried = counts.retries > 0;
+        const summary = [
+          counts.attempts > 0 || !counts.deterministic ? plural(counts.attempts, 'attempt') : '',
+          counts.deterministic ? plural(counts.deterministic, 'deterministic step') : '',
+        ].filter(Boolean).join(' · ');
         out.append(h('details', { class: 'sec', open: sections.length < 4 || retried || section.state === 'failed' }, h('summary', {},
-          section.state && h('i', { class: `sd s-${section.state}` }), section.title, h('span', { class: 'muted' }, ` ${plural(section.ids.length, 'attempt')}`)), body));
+          section.state && h('i', { class: `sd s-${section.state}` }), section.title, h('span', { class: 'muted' }, ` ${summary}`)), body));
       }
     }
     const total = sections.reduce((n, section) => n + section.ids.length, 0);
-    if (total > limit) out.append(this.note(`Showing the first ${limit} of ${total} attempts.`));
+    if (total > limit) out.append(this.note(`Showing the first ${limit} of ${total} steps.`));
     return out;
   }
 
-  private attemptRow(id: number, ordinal: { label: string; note: string | null }, longest: number, c: Ctx) {
+  private attemptRow(id: number, ordinal: StepOrdinal, longest: number, c: Ctx) {
     const a = c.attempts.get(id);
     const li = h('li', { class: 'at' });
     if (!a) return li;
@@ -390,15 +399,21 @@ export class Inspector {
     const calls = c.invocations.get(id) ?? [];
     const cost = calls.reduce((sum, call) => sum + (call.cost ?? 0), 0);
     const priced = calls.some(call => call.cost !== null);
-    li.className = `at t-${kind}`;
-    li.append(h('div', { class: 'at-head' }, h('i', { class: `rail t-${kind}` }),
-      h('strong', {}, ordinal.label), ordinal.note && h('span', { class: 'muted' }, ordinal.note),
+    const deterministic = ordinal.kind === 'deterministic';
+    li.className = `at t-${kind}${deterministic ? ' at-det' : ''}`;
+    li.append(h('div', { class: 'at-head' }, h('i', { class: `rail t-${kind}${deterministic ? ' det' : ''}` }),
+      h('strong', {}, ordinal.label),
+      deterministic ? chip('deterministic', 'neutral') : null,
+      ordinal.note && h('span', { class: 'muted' }, ordinal.note),
       chip(outcome, kind),
       h('span', { class: 'muted' }, [`#${id}`, span === null ? 'end not recorded' : duration(span), priced ? money(cost) : null].filter(Boolean).join(' · ')),
       h('span', { class: 'meter' }, h('i', { style: `width:${span === null ? 0 : Math.max(2, Math.round(100 * span / longest))}%` }))));
     const chips: HTMLElement[] = [];
     for (const asg of c.assignments.get(id) ?? []) chips.push(chip(`${asg.role}${asg.status ? ` ${asg.status}` : ''}`, asg.status === 'pass' ? 'ok' : asg.status === 'fail' ? 'bad' : 'neutral'));
-    for (const g of c.gates.get(id) ?? []) chips.push(chip(`${g.name} ${g.passed ? '✓' : '✗'}`, g.passed ? 'ok' : 'bad'));
+    for (const g of c.gates.get(id) ?? []) {
+      const status = gateStatus(g);
+      chips.push(chip(g.skipped ? `${g.name} skipped` : `${g.name} ${g.passed ? '✓' : '✗'}`, status.tone));
+    }
     const found = c.findings.get(id) ?? [];
     if (found.length) chips.push(chip(`${found.length} finding${found.length === 1 ? '' : 's'}`, 'warn'));
     if (chips.length) li.append(h('div', { class: 'chips' }, ...chips));
@@ -415,9 +430,9 @@ export class Inspector {
 
   private rows(s: Subject, c: Ctx): Listed[] {
     return this.sections(s, c).flatMap(section => {
-      const labels = ordinals(c, section.ids);
+      const { steps } = summarizeSteps(c, section.ids);
       return section.ids.map((id, i) => ({
-        id, label: `${section.title ? `${section.title} · ` : ''}${labels[i].label}`, note: labels[i].note,
+        id, label: `${section.title ? `${section.title} · ` : ''}${steps[i].label}`, note: steps[i].note,
       }));
     });
   }
@@ -487,15 +502,29 @@ export class Inspector {
     if (!rows.length) return h('div', { class: 'pane' }, note, this.note('No build, lint or test checks were recorded for this selection.'));
     rows.slice(0, limit).forEach((row, i) => {
       const gates = c.gates.get(row.id)!;
-      const failed = gates.filter(g => !g.passed).length;
+      const failed = gates.filter(g => !g.skipped && !g.passed).length;
+      const skipped = gates.filter(g => g.skipped).length;
+      const passed = gates.length - failed - skipped;
+      const summary = failed
+        ? ` ${failed} failed${skipped ? ` · ${skipped} skipped` : ''}`
+        : skipped && !passed
+          ? ` ${skipped} skipped`
+          : skipped
+            ? ` ${passed} passed · ${skipped} skipped`
+            : ' all passed';
       const box = h('details', { class: 'sec', open: rows.length <= 3 || failed > 0 && i < 4 }, h('summary', {},
-        row.label, row.note && h('span', { class: 'muted' }, ` · ${row.note}`), h('span', { class: failed ? 'b-retry' : 'muted' }, failed ? ` ${failed} failed` : ' all passed')));
+        row.label, row.note && h('span', { class: 'muted' }, ` · ${row.note}`), h('span', { class: failed ? 'b-retry' : 'muted' }, summary)));
       const detail = this.details().get(row.id);
       for (const g of gates) {
         const full = detail?.gates.find(x => x.verification === g.verification && x.name === g.name);
-        box.append(h('div', { class: 'gate' }, h('div', { class: 'ag-head' }, chip(g.passed ? 'pass' : 'fail', g.passed ? 'ok' : 'bad'), h('strong', {}, g.name),
-          h('span', { class: 'muted' }, [g.durationMs === null ? null : duration(g.durationMs), full?.exitCode === null || full?.exitCode === undefined ? null : `exit ${full.exitCode}`].filter(Boolean).join(' · '))),
-          full?.diagnostics ? pre(full.diagnostics, 'Output (last 32 KB)') : null));
+        const status = gateStatus(g);
+        const meta = [
+          g.skipped ? null : g.durationMs === null ? null : duration(g.durationMs),
+          full?.exitCode === null || full?.exitCode === undefined ? null : `exit ${full.exitCode}`,
+        ].filter(Boolean).join(' · ');
+        box.append(h('div', { class: 'gate' }, h('div', { class: 'ag-head' }, chip(status.label, status.tone), h('strong', {}, g.name),
+          meta && h('span', { class: 'muted' }, meta)),
+          full?.diagnostics ? pre(full.diagnostics, g.skipped ? 'Reason' : 'Output (last 32 KB)') : null));
       }
       if (detail?.truncated) box.append(this.note('Attempt detail was truncated to stay within inspection limits.'));
       if (detail?.findings.length) {

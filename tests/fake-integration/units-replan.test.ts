@@ -388,6 +388,12 @@ it('skips task manifest-policy verification when no manifest or lockfile changed
   expect(JSON.parse(auditor.evidence!)).toMatchObject({
     gates: [{ gate: 'unit', passed: true }],
   });
+  using db = f.read();
+  const facts = readFacts(db);
+  const taskAttempt = accepted(db, 'task:make-lib')!.attempt;
+  expect(facts.gates.filter(row => row.attempt === taskAttempt)).toMatchObject([
+    { name: 'manifest-policy', passed: 1, skipped: 1 },
+  ]);
 });
 
 it('closes task manifest-policy findings with passing gate evidence without calling auditor or witnessing obligations', async () => {

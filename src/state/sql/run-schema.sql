@@ -51,8 +51,10 @@ CREATE TRIGGER immutable_execution BEFORE UPDATE ON verifications WHEN OLD.ended
 CREATE TRIGGER immutable_response BEFORE UPDATE ON assignments WHEN OLD.result IS NOT NULL
   BEGIN SELECT RAISE(ABORT,'Immutable response'); END;
 CREATE TABLE gates(verification INTEGER REFERENCES verifications, name TEXT, passed INTEGER NOT NULL CHECK(passed IN (0,1)),
+  skipped INTEGER NOT NULL DEFAULT 0 CHECK(skipped IN (0,1)),
   diagnostics TEXT NOT NULL, duration REAL NOT NULL CHECK(duration>=0), findings TEXT, waiver TEXT, exitCode INTEGER, binding TEXT,
   attribution TEXT CHECK(attribution IS NULL OR json_valid(attribution)),
+  CHECK(skipped=0 OR passed=1),
   PRIMARY KEY(verification,name)) STRICT;
 CREATE TABLE findings(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES attempts, code TEXT NOT NULL,
   message TEXT NOT NULL, paths TEXT NOT NULL, obligations TEXT NOT NULL, severity TEXT, category TEXT,

@@ -1,3 +1,4 @@
+import { classifyStep, parseInputComposition } from '../policy/observations.ts';
 import { usage } from '../policy/usage.ts';
 import type {
   AdmissionRecord as Admission, AttemptRecord as Attempt, FailureRecord as Failure, LimitRecord as Limit,
@@ -25,6 +26,7 @@ export interface FlowFacts {
   plan: PlanView | null;
   sessions: { id: string }[];
   attempts: Attempt[];
+  assignments: { attempt: number }[];
   invocations: Metered[];
   decisions: { id: number; name: string; attempt: number; applicable: number; plan: string | null }[];
   findings: { attempt: number }[];
@@ -60,6 +62,9 @@ export function flow(f: FlowFacts): Flow {
   const byName = Map.groupBy(scoped, a => a.name);
   const byStage = Map.groupBy(scoped, a => a.stage);
   const calls = Map.groupBy(f.invocations, c => c.attempt);
+  const agentAttempts = new Set<number>();
+  for (const row of f.assignments) agentAttempts.add(row.attempt);
+  for (const row of f.invocations) agentAttempts.add(row.attempt);
   const found = Map.groupBy(f.findings, x => x.attempt);
   const fanned = Map.groupBy(f.manifest, m => m.attempt);
   const accepted = new Map(f.decisions.filter(d => d.applicable).map(d => [d.name, d.id]));
@@ -76,15 +81,21 @@ export function flow(f: FlowFacts): Flow {
     let ended: number | null = null;
     let open = false;
     let findings = 0;
+    const seenAgentWork = new Set<string>();
+    let retries = 0;
     for (const a of rows) {
       started = started === null ? a.started : Math.min(started, a.started);
       if (a.ended === null) open = true;
       else ended = ended === null ? a.ended : Math.max(ended, a.ended);
       findings += found.get(a.id)?.length ?? 0;
+      if (classifyStep(a, agentAttempts.has(a.id)).kind === 'agent') {
+        if (seenAgentWork.has(a.work)) retries++;
+        else seenAgentWork.add(a.work);
+      }
     }
     return {
       usage: usage(rows.flatMap(a => calls.get(a.id) ?? [])),
-      retries: rows.length - new Set(rows.map(a => a.work)).size,
+      retries,
       findings, started, ended: open ? null : ended,
     };
   }
@@ -135,7 +146,7 @@ export function flow(f: FlowFacts): Flow {
   }
 
   const owned = Map.groupBy(byStage.get(3) ?? [], a => {
-    const task = /^task:(.+)$/.exec(a.name)?.[1] ?? /^inputs:(.+):\d+$/.exec(a.name)?.[1];
+    const task = /^task:(.+)$/.exec(a.name)?.[1] ?? parseInputComposition(a.name)?.task;
     if (task !== undefined) return `task:${task}`;
     if (/^(integrate|publish):/.test(a.name)) return a.name;
     const unit = /^private:unit:(.+)$/.exec(a.stream)?.[1];
@@ -308,7 +319,7 @@ export function flow(f: FlowFacts): Flow {
   const exhaustedInputs = new Set<string>();
   const exhaustedUnits = new Set<string>();
   for (const name of spent) {
-    const input = /^inputs:([^:]+):/.exec(name)?.[1];
+    const input = parseInputComposition(name)?.task;
     if (input !== undefined) exhaustedInputs.add(input);
     const unit = /^(?:replan|api):([^:]+):/.exec(name)?.[1];
     if (unit !== undefined) exhaustedUnits.add(unit);

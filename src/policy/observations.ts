@@ -229,6 +229,39 @@ export function parseExportManifest(value: unknown) {
   return { marker: parseExportMarker(value.marker), pages: value.pages, shape: { arrays: value.shape.arrays, flow: value.shape.flow } };
 }
 
+export type StepKind = 'agent' | 'deterministic';
+
+export interface StepInfo {
+  readonly kind: StepKind;
+  readonly label: string;
+  readonly detail: string | null;
+}
+
+export function parseInputComposition(name: string): { task: string; anchor: string } | null {
+  const match = /^inputs:(.+):(\d+)$/.exec(name);
+  return match ? { task: match[1], anchor: match[2] } : null;
+}
+
+export function classifyStep(
+  attempt: { readonly name: string; readonly outcome: string | null },
+  hasAgent: boolean,
+): StepInfo {
+  const input = parseInputComposition(attempt.name);
+  if (input) {
+    return hasAgent
+      ? { kind: 'agent', label: 'Attempt', detail: `input composition · anchor #${input.anchor}` }
+      : { kind: 'deterministic', label: 'Input composition', detail: `anchor #${input.anchor}` };
+  }
+  if (!hasAgent && attempt.name === 'init') return { kind: 'deterministic', label: 'Source index', detail: null };
+  if (!hasAgent && attempt.name.startsWith('publish:')) return { kind: 'deterministic', label: 'Publish', detail: null };
+  if (!hasAgent && attempt.name.startsWith('progress:')) return { kind: 'deterministic', label: 'Admission check', detail: null };
+  if (!hasAgent && attempt.name.startsWith('integrate:')) return { kind: 'deterministic', label: 'Integrate', detail: null };
+  if (!hasAgent && attempt.outcome === 'accepted' && attempt.name.startsWith('task:')) {
+    return { kind: 'deterministic', label: 'Retained replay', detail: null };
+  }
+  return { kind: 'agent', label: 'Attempt', detail: null };
+}
+
 export function parseExportPage(value: unknown) {
   if (!object(value) || !Array.isArray(value.records) || value.records.length > exportPageRecords) throw new Error('Invalid export page');
   const records = value.records.map((record): ExportRecord => {

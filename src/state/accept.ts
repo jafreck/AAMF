@@ -48,7 +48,7 @@ export function workspaceChecks(writer: Writer, { attempt, tree }: Decision) {
   const check = passingChecks(writer, attempt, { tree, actual: tree }).find(row => row.kind === 'workspace');
   if (!check) return [];
   const gate = z.object({ name: z.string(), waiver: z.string().nullable() });
-  return writer.db.prepare('SELECT name,waiver FROM gates WHERE verification=? ORDER BY name')
+  return writer.db.prepare('SELECT name,waiver FROM gates WHERE verification=? AND skipped=0 ORDER BY name')
     .all(check.id).map(row => gate.parse(row));
 }
 
@@ -71,7 +71,7 @@ function gateCheckSets(writer: Writer, checks: ReturnType<typeof passingChecks>,
     : [...nonAudit.filter(row => Number(row.id) === primaryId), ...nonAudit.filter(row => Number(row.id) !== primaryId)];
   return ordered.map(check => {
     const id = Number(check.id);
-    const names = writer.db.prepare('SELECT name FROM gates WHERE verification=? AND passed=1').all(id);
+    const names = writer.db.prepare('SELECT name FROM gates WHERE verification=? AND passed=1 AND skipped=0').all(id);
     return { id, gates: new Set(names.map(gate => String(gate.name))) };
   });
 }

@@ -4,7 +4,7 @@ import { block, type Point } from '../scene/layout.ts';
 import { lineage, markGroup, markNode, markRoute, type Lineage, type Mark } from '../scene/lineage.ts';
 import { empty, size, type Frame, type Lot, type Placed, type Scene, type Wire } from '../scene/scene.ts';
 import { mergeBounds, type Bounds } from '../scene/viewport.ts';
-import { running, wall, type Ctx } from './context.ts';
+import { running, summarizeSteps, wall, type Ctx } from './context.ts';
 import { clip, esc } from './dom.ts';
 import { Viewport } from './viewport.ts';
 
@@ -319,20 +319,29 @@ export class Graph {
   private node(p: Placed, grow: number) {
     const n = p.node;
     const cls = `n s-${n.state}${marked(this.chain ? markNode(this.chain, n.id, n.group) : '', this.look.dim(n))}`;
+    const counts = summarizeSteps(this.ctx, n.attempts);
+    const stepSummary = [
+      counts.attempts > 0 || !counts.deterministic ? plural(counts.attempts, 'attempt') : '',
+      counts.retries ? plural(counts.retries, 'retry', 'retries') : counts.attempts > 0 ? 'no retries' : '',
+      counts.deterministic ? plural(counts.deterministic, 'deterministic step') : '',
+      n.fanout ? plural(n.fanout, 'repair package') : '',
+    ].filter(Boolean).join(', ');
     const out = `<g class="${cls}" data-k="node" data-id="${esc(n.id)}" transform="translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})">`
-      + `<title>${esc(`${n.label} · ${n.state}${n.outcome ? ` (${n.outcome})` : ''} · ${plural(n.attempts.length, 'attempt')}, ${plural(n.retries, 'retry', 'retries')}${n.fanout ? `, ${plural(n.fanout, 'repair package')}` : ''}`)}</title>`
+      + `<title>${esc(`${n.label} · ${n.state}${n.outcome ? ` (${n.outcome})` : ''} · ${stepSummary}`)}</title>`
       + `<rect class="card" width="${p.w}" height="${p.h}" rx="8"/><rect class="bar" width="5" height="${p.h}" rx="2.5"/>`;
     if (grow > 1) {
       const t = title(n.label, p.w - 22, 12.5, Math.min(grow, p.h * 0.6 / 12.5));
       return `${out}${scaled('nt', 14, p.h / 2 + 12.5 * t.scale * 0.36, t)}</g>`;
     }
     const badges = (n.retries ? `<tspan class="b-retry">↻${n.retries}</tspan>` : '') + (n.fanout ? `<tspan class="b-fan"> ⑂${n.fanout}</tspan>` : '');
-    const shown = n.attempts.slice(-maxDots);
+    const start = Math.max(0, n.attempts.length - maxDots);
+    const shown = n.attempts.slice(start);
     let dots = '';
     shown.forEach((id, i) => {
       const a = this.ctx.attempts.get(id);
       const t = a ? tone(a.outcome ?? (running(this.ctx, a) ? null : 'interrupted')) : 'warn';
-      dots += `<circle class="d t-${t}" cx="${16 + i * 10}" cy="${p.h - 10}" r="3.4"/>`;
+      const det = counts.steps[start + i]?.kind === 'deterministic' ? ' det' : '';
+      dots += `<circle class="d t-${t}${det}" cx="${16 + i * 10}" cy="${p.h - 10}" r="3.4"/>`;
     });
     if (n.attempts.length > maxDots) dots += `<text class="fs" x="${16 + shown.length * 10}" y="${p.h - 7}">+${n.attempts.length - maxDots}</text>`;
     const meta = this.stats(n);

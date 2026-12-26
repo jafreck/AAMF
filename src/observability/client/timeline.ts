@@ -1,6 +1,7 @@
+import type { StepKind } from '../../policy/observations.ts';
 import type { FlowGroup, FlowNode } from '../model.ts';
 import { duration, money, plural, tone, type Tone } from '../scene/format.ts';
-import { end, ordinals, running, sessionState, type Ctx } from './context.ts';
+import { end, gateStatus, ordinals, running, sessionState, type Ctx } from './context.ts';
 import type { Look } from './graph.ts';
 import { clip, h } from './dom.ts';
 
@@ -8,7 +9,7 @@ export interface TimelineHost {
   pick(id: string): void;
 }
 
-interface Span { from: number; to: number; open: boolean; tone: Tone; attempt: number; outcome: string; ordinal: string }
+interface Span { from: number; to: number; open: boolean; tone: Tone; attempt: number; outcome: string; ordinal: string; stepKind: StepKind }
 interface Row {
   id: string;
   kind: 'header' | 'session' | 'group' | 'node';
@@ -121,7 +122,8 @@ export class Timeline {
         const to = end(c, a);
         return [{ from: a.started, to: to === null ? a.started : Math.max(to, a.started), open: to === null,
           tone: tone(a.outcome ?? (running(c, a) ? null : 'interrupted')), attempt: id, outcome,
-          ordinal: labels[i].note ? `${labels[i].label} (${labels[i].note})` : labels[i].label }];
+          ordinal: labels[i].note ? `${labels[i].label} (${labels[i].note})` : labels[i].label,
+          stepKind: labels[i].kind }];
       });
     };
     const extent = (g: FlowGroup): Span[] => {
@@ -136,7 +138,7 @@ export class Timeline {
         to = Math.max(to, last ?? a.started);
       }
       const state = g.state === 'done' ? 'accepted' : g.state === 'failed' ? 'failed' : g.state === 'running' ? null : 'interrupted';
-      return [{ from: g.started, to, open: open && g.state !== 'running', tone: tone(state), attempt: 0, outcome: g.state, ordinal: '' }];
+      return [{ from: g.started, to, open: open && g.state !== 'running', tone: tone(state), attempt: 0, outcome: g.state, ordinal: '', stepKind: 'agent' }];
     };
     const rows = this.sessions(c);
     const members = Map.groupBy(c.run.flow.nodes, n => n.group);
@@ -171,7 +173,7 @@ export class Timeline {
       let to = s.ended ?? s.started;
       if (s.ended === null) for (const a of attempts) to = Math.max(to, end(c, a) ?? a.started);
       const generations = began.get(s.id) ?? [];
-      const span: Span = { from: s.started, to, open: s.ended === null, tone: tones[state], attempt: 0, outcome: s.outcome ?? state, ordinal: '' };
+      const span: Span = { from: s.started, to, open: s.ended === null, tone: tones[state], attempt: 0, outcome: s.outcome ?? state, ordinal: '', stepKind: 'agent' };
       return {
         id: `session:${s.id}`, kind: 'session',
         label: `session ${i + 1}${generations.length ? ` → gen ${generations.map(g => g.generation).join(', ')}` : ''}`,
@@ -288,8 +290,19 @@ export class Timeline {
     const lines = [hit.row.label, [hit.row.state, hit.row.note].filter(Boolean).join(' · '), ...hit.row.tip ?? []];
     if (hit.span && hit.span.attempt) {
       const a = this.ctx.attempts.get(hit.span.attempt);
-      lines.push(`${hit.span.ordinal} · #${hit.span.attempt} · ${hit.span.outcome} · ${hit.span.open ? 'end not recorded' : duration(hit.span.to - hit.span.from)}`);
+      lines.push(`${hit.span.ordinal} · ${hit.span.stepKind} · #${hit.span.attempt} · ${hit.span.outcome} · ${hit.span.open ? 'end not recorded' : duration(hit.span.to - hit.span.from)}`);
       if (a) lines.push(`${a.name} · ${a.session.slice(0, 8)}`);
+      const gateList = this.ctx.gates.get(hit.span.attempt) ?? [];
+      if (gateList.length) {
+        const verifications = new Set(gateList.map(g => g.verification));
+        if (verifications.size > 1) {
+          for (const [id, group] of Map.groupBy(gateList, g => g.verification)) {
+            lines.push(`v${id}: ${group.map(g => `${g.name}: ${gateStatus(g).label}`).join(' · ')}`);
+          }
+        } else {
+          lines.push(gateList.map(g => `${g.name}: ${gateStatus(g).label}`).join(' · '));
+        }
+      }
     }
     this.tip.replaceChildren(...lines.filter(Boolean).map((text, i) => h(i === 0 ? 'strong' : 'div', {}, text)));
     this.tip.hidden = false;
@@ -367,6 +380,12 @@ export class Timeline {
         if (folds) {
           g.globalAlpha = (dim ? 0.28 : 1) * 0.5;
           g.fillRect(x1, y + 9, w, 6);
+        } else if (s.stepKind === 'deterministic') {
+          g.fillStyle = this.color('bg');
+          g.fillRect(x1, y + 6, w, rowHeight - 12);
+          g.strokeStyle = this.fill(s.tone);
+          g.lineWidth = 1.5;
+          g.strokeRect(x1 + 0.75, y + 6.75, Math.max(1, w - 1.5), rowHeight - 13.5);
         } else {
           g.fillRect(x1, y + 5, w, rowHeight - 10);
           g.fillStyle = this.color('bg');

@@ -1,3 +1,4 @@
+import { classifyStep, type StepKind } from '../../policy/observations.ts';
 import type { FlowGroup, FlowNode, State } from '../model.ts';
 import type { Snapshot } from '../projection.ts';
 
@@ -58,14 +59,54 @@ export function sessionState(c: Ctx, s: Item<'sessions'>): Extract<State, 'done'
   return s.outcome === 'cancelled' ? 'interrupted' : 'done';
 }
 
-export function ordinals(c: Ctx, ids: readonly number[]) {
-  const seen = new Set<string>();
-  return ids.map((id, i) => {
-    const work = c.attempts.get(id)?.work;
-    const note = i === 0 ? null : work !== undefined && seen.has(work) ? 'retry' : 'new inputs';
-    if (work !== undefined) seen.add(work);
-    return { label: `Attempt ${i + 1}`, note };
+export interface StepOrdinal {
+  kind: StepKind;
+  label: string;
+  note: string | null;
+  retry: boolean;
+}
+
+export function gateStatus(g: { passed: number | boolean; skipped?: number | boolean }) {
+  return g.skipped ? { label: 'skipped', tone: 'neutral' as const }
+    : g.passed ? { label: 'pass', tone: 'ok' as const }
+    : { label: 'fail', tone: 'bad' as const };
+}
+
+export function ordinals(c: Ctx, ids: readonly number[]): StepOrdinal[] {
+  const seenAgentWork = new Set<string>();
+  const seenDeterministicWork = new Set<string>();
+  let agentIndex = 0;
+  return ids.map(id => {
+    const attempt = c.attempts.get(id);
+    const hasAgent = (c.assignments.get(id)?.length ?? 0) > 0 || (c.invocations.get(id)?.length ?? 0) > 0;
+    const step = attempt ? classifyStep(attempt, hasAgent) : { kind: 'agent' as const, label: 'Attempt', detail: null };
+    const work = attempt?.work;
+    if (step.kind === 'deterministic') {
+      const retry = work !== undefined && seenDeterministicWork.has(work);
+      if (work !== undefined) seenDeterministicWork.add(work);
+      return { kind: 'deterministic', label: step.label, note: retry ? 'retry' : step.detail, retry };
+    }
+    agentIndex++;
+    const retry = work !== undefined && seenAgentWork.has(work);
+    const note = retry ? 'retry' : seenAgentWork.size > 0 ? 'new inputs' : step.detail;
+    if (work !== undefined) seenAgentWork.add(work);
+    return { kind: 'agent', label: `${step.label} ${agentIndex}`, note, retry };
   });
+}
+
+export function summarizeSteps(c: Ctx, ids: readonly number[]) {
+  const steps = ordinals(c, ids);
+  let attempts = 0;
+  let deterministic = 0;
+  let retries = 0;
+  for (const step of steps) {
+    if (step.kind === 'deterministic') deterministic++;
+    else {
+      attempts++;
+      if (step.retry) retries++;
+    }
+  }
+  return { steps, attempts, deterministic, retries };
 }
 
 export function wall(c: Ctx, n: { state: string; started: number | null; ended: number | null }): number | null {

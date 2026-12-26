@@ -32,7 +32,7 @@ const invocation = metered.extend({ id: text, session: text, role: text, model: 
   simulated: nullable(flag) });
 const verification = z.object({ id: number, attempt: number, kind: text, subject: text, actual: text, started: number,
   ended: nullable(number), audit: nullable(number) });
-const gate = z.object({ attempt: number, verification: number, name: text, passed: flag, durationMs: number });
+const gate = z.object({ attempt: number, verification: number, name: text, passed: flag, skipped: flag, durationMs: number });
 const finding = z.object({ id: number, attempt: number, code: text, paths: text, obligations: text });
 const repair = z.object({ finding: number, name: text, generation: number, acceptance: nullable(number), applicable: flag, work: text });
 const packageRecord = z.object({ assignment: number, base: text, authored: nullable(text), outcome: nullable(text),
@@ -86,7 +86,7 @@ const detailInvocation = z.object({ id: text, assignment: number, attempt: numbe
   ended: nullable(number), error: nullable(text), metadata: nullable(text), usage: nullable(text),
   rawResponseBytes: nullable(number), exitCode: nullable(number), failureKind: nullable(text),
   retryAfterMs: nullable(number), reasoningTokens: nullable(number), premiumRequests: nullable(number) });
-const detailGate = z.object({ attempt: number, verification: number, name: text, passed: flag, exitCode: nullable(number),
+const detailGate = z.object({ attempt: number, verification: number, name: text, passed: flag, skipped: flag, exitCode: nullable(number),
   diagnostics: text, waiver: nullable(text), findings: nullable(text), binding: nullable(text) });
 const detailFinding = z.object({ id: number, attempt: number, code: text, severity: nullable(text), category: nullable(text),
   message: text, paths: text, evidence: nullable(text), test: nullable(text) });
