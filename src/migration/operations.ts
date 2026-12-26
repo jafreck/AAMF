@@ -814,13 +814,10 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
       if (!await check(cwd, `unit:${unit.id}`, 'unit', unit)) return;
     }
     if (needsWorkspace && !await check(cwd, 'workspace', 'workspace')) return;
-    if (change.stream === 'head' && change.policy === 'unit') {
-      const unbound = extraUnits.filter(unit => !job.dependencies.includes(`unit:${unit.id}`));
-      if (unbound.length) {
-        const ids = unbound.map(unit => unit.id);
-        fail(s.writer, job, `Spillover expanded affected units: ${ids.join(', ')}`);
-        throw new SpilloverExpandedError(pure, ids, spillovers);
-      }
+    if (change.stream === 'head' && change.policy === 'unit' && extraUnits.length) {
+      const ids = extraUnits.map(unit => unit.id);
+      fail(s.writer, job, `Spillover expanded affected units: ${ids.join(', ')}`);
+      throw new SpilloverExpandedError(pure, ids, spillovers);
     }
     return { ...candidate, checks: completedChecks, checkSets };
   });

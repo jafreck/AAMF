@@ -27,7 +27,7 @@ import { baselineScenarios } from '../verification/oracle.ts';
 import { launchStageAgent } from './invocation.ts';
 import { runGraph } from './graph.ts';
 import { affectedSpilloverUnits, decide, isWiringPath, packages, seedFindings, type RetryBudget, type Services } from './operations.ts';
-import { activeProtectedPaths, protectedTests } from './repair-state.ts';
+import { activeProtectedPaths, protectedPaths as storedProtectedPaths, protectedTests } from './repair-state.ts';
 
 function failures(gates: readonly Gate[]) {
   return gates.filter(g => !g.passed).map(g => ({

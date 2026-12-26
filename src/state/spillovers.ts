@@ -75,7 +75,7 @@ export function readPriorSpillovers(db: Statements, attempt: number): ScopeSpill
   while (cursor !== null && !seen.has(cursor)) {
     seen.add(cursor);
     collected.push(...parseRows(db.prepare('SELECT role,assigned,paths FROM attempt_spillovers WHERE attempt=? ORDER BY id').all(cursor)));
-    const row = db.prepare('SELECT prior FROM candidates WHERE attempt=?').get(cursor);
+    const row: { prior?: unknown } | undefined = db.prepare('SELECT prior FROM candidates WHERE attempt=?').get(cursor);
     cursor = row?.prior != null ? z.number().parse(row.prior) : null;
   }
   return dedupeSpillovers(collected);

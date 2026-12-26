@@ -431,18 +431,19 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
         },
       }, unitBudget(s), signal);
     } catch (error) {
-      if (!(error instanceof SpilloverExpandedError)) throw error;
+      const expanded = findError(error, SpilloverExpandedError);
+      if (!expanded) throw error;
       const beforeSize = affected.size;
-      for (const extraId of error.units) {
+      for (const extraId of expanded.units) {
         if (!tip(db, unitStream(extraId))) continue;
         affected.add(extraId);
         for (const child of dag.nodes.get(extraId)!.downstreamIds) {
           if (tip(db, unitStream(child))) affected.add(child);
         }
       }
-      if (affected.size === beforeSize) throw error;
-      spilloverSeed = error.revision;
-      currentSpillovers = [...error.spillovers];
+      if (affected.size === beforeSize) throw expanded;
+      spilloverSeed = expanded.revision;
+      currentSpillovers = [...expanded.spillovers];
     }
   }
   throw new Error(`Spillover expansion limit exceeded for ${unit.id}`);

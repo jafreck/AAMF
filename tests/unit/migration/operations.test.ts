@@ -14,6 +14,7 @@ import { plan as planStage } from '../../../src/migration/planning.ts';
 import { assertRepairs, limitReason } from '../../../src/migration/repair-state.ts';
 import { required } from '../../../src/state/identity.ts';
 import { readAttemptDetails, readDiagnostics, readFacts } from '../../../src/state/read-facts.ts';
+import { readSpillovers } from '../../../src/state/spillovers.ts';
 import { claim } from '../../../src/state/schema.ts';
 import { begin, fail } from '../../../src/state/work.ts';
 
@@ -994,7 +995,7 @@ it('defers stage-inapplicable minor/info audit findings without dropping real mi
   }, { maxAttempts: 1 }, signal)).rejects.toThrow(/exhausted/);
 });
 
-it('warns and accepts resolver spillover edits outside assigned scope without hard failure', async () => {
+it('records and accepts resolver spillover edits outside assigned scope without hard failure', async () => {
   const { s, change, signal, db } = await fixture();
   change.findings = [gap('fix-a', 'a')];
   const spilloverDispatch: Dispatch = async (a, env, accounting) => {
@@ -1007,17 +1008,14 @@ it('warns and accepts resolver spillover edits outside assigned scope without ha
   };
   const decision = await decide({ ...s, dispatch: checked(spilloverDispatch) }, change, { maxAttempts: 1 }, signal);
   expect(await s.git.changed(change.base, decision)).toEqual(['a', 'shared.config']);
-  const details = readAttemptDetails(db, [decision.attempt]);
-  const warning = details.gates.find(gate => gate.name === 'scope-spillover');
-  expect(warning).toMatchObject({ passed: 1, skipped: 1, waiver: 'soft-scope-spillover' });
-  expect(JSON.parse(warning!.diagnostics!)).toMatchObject({
-    warning: 'scope-spillover',
+  expect(readSpillovers(db, decision.attempt)).toEqual({
     spillovers: [{ role: 'resolver', assigned: ['a'], paths: ['shared.config'] }],
-    affectedUnits: ['api'],
+    affectedUnits: [],
   });
+  expect(readAttemptDetails(db, [decision.attempt]).gates.some(gate => gate.name === 'scope-spillover')).toBe(false);
 });
 
-it('re-verifies another unit when a resolver spillover touches that unit root', async () => {
+it('ignores unpublished sibling units on spillover and re-verifies only published units', async () => {
   const { s, change, signal, db, plan } = await planned();
   const unitA = { ...plan.units[0], id: 'unit-a', root: 'pkg-a', tasks: [{ ...plan.units[0].tasks[0], id: 'task-a', paths: ['pkg-a/mod'] }] };
   const unitB = { ...plan.units[0], id: 'unit-b', root: 'pkg-b', dependsOn: [], tasks: [{ ...plan.units[0].tasks[0], id: 'task-b', paths: ['pkg-b/mod'] }] };
@@ -1043,13 +1041,78 @@ it('re-verifies another unit when a resolver spillover touches that unit root', 
     effects: { disposition: 'retain' as const },
   };
   const decision = await decide({ ...s, verify, dispatch: checked(spilloverDispatch) }, unitChange, { maxAttempts: 1 }, signal);
-  expect(verifiedUnits).toEqual(['unit-a', 'unit-b']);
-  const warning = readAttemptDetails(db, [decision.attempt]).gates.find(gate => gate.name === 'scope-spillover');
-  expect(warning).toMatchObject({ passed: 1, skipped: 1, waiver: 'soft-scope-spillover' });
-  expect(JSON.parse(warning!.diagnostics!)).toMatchObject({
-    warning: 'scope-spillover',
-    affectedUnits: ['unit-b'],
+  expect(verifiedUnits).toEqual(['unit-a']);
+  expect(readSpillovers(db, decision.attempt)).toEqual({
+    spillovers: [{ role: 'resolver', assigned: ['pkg-a/mod'], paths: ['pkg-b/helper'] }],
+    affectedUnits: [],
   });
+});
+
+it('preserves spillover records across crash-resume and formats spillover files', async () => {
+  const { s, change, signal, db } = await fixture();
+  change.findings = [gap('fix-a', 'a')];
+  const formatted: string[] = [];
+  const format = async (_cwd: string, paths: readonly string[]) => { formatted.push(...paths); };
+  const spilloverDispatch: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'resolver') {
+      await writeFile(join(env.cwd, 'a'), 'fixed');
+      await writeFile(join(env.cwd, 'shared.js'), 'const x = 1;');
+      return result.parse({ status: 'pass', summary: 'fixed with spillover', outputFiles: ['a', 'shared.js'] });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await expect(decide({
+    ...s, format, dispatch: checked(spilloverDispatch),
+    verify: async () => { throw new Error('crash during verify'); },
+  }, change, { maxAttempts: 2 }, signal)).rejects.toThrow(/crash during verify/);
+  const resumed = await decide({
+    ...s, writer: claim(db, s.spec), format, dispatch: checked(spilloverDispatch),
+  }, change, { maxAttempts: 2 }, signal);
+  expect(formatted).toContain('shared.js');
+  expect(readSpillovers(db, resumed.attempt).spillovers).toEqual([
+    { role: 'resolver', assigned: ['a'], paths: ['shared.js'] },
+  ]);
+});
+
+it('rejects parallel resolver spillovers conflicting on the same file without uncaught PreimageConflictError', async () => {
+  const { s, change, signal } = await fixture();
+  change.findings = [gap('fix-a', 'a'), gap('fix-b', 'b')];
+  const conflicting: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'resolver') {
+      const target = a.scope[0];
+      await writeFile(join(env.cwd, target), `fixed-${target}`);
+      await writeFile(join(env.cwd, 'shared.txt'), `from-${target}`);
+      return result.parse({ status: 'pass', summary: 'fixed', outputFiles: [target, 'shared.txt'] });
+    }
+    return dispatch(a, env, accounting);
+  };
+  await expect(decide({ ...s, dispatch: checked(conflicting) }, change, { maxAttempts: 1 }, signal))
+    .rejects.toThrow(/Parallel repair conflict in shared\.txt/);
+});
+
+it('does not falsely flag authoredPaths edits after change.deltas as implementer spillovers', async () => {
+  const { s, change, signal, db, plan } = await planned();
+  const baseEdit: Dispatch = async (_a, env) => {
+    await writeFile(join(env.cwd, 'dep.js'), 'dep');
+    return result.parse({ status: 'pass', summary: 'dep', outputFiles: ['dep.js'] });
+  };
+  const dep = await decide({ ...s, dispatch: checked(baseEdit) }, {
+    ...change, stage: 3, name: 'task:dep', stream: 'private:dep', policy: 'task', scope: ['dep.js'],
+    unit: plan.units[0], role: 'implementer', job: 'task', findings: undefined, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  const integrateEdit: Dispatch = async (a, env, accounting) => {
+    if (a.role === 'implementer') {
+      await writeFile(join(env.cwd, 'entry.js'), 'export * from "./dep.js";');
+      return result.parse({ status: 'pass', summary: 'entry', outputFiles: ['entry.js'] });
+    }
+    return dispatch(a, env, accounting);
+  };
+  const integrated = await decide({ ...s, dispatch: checked(integrateEdit) }, {
+    ...change, stage: 3, name: 'integrate:with-delta', stream: 'private:unit:delta', policy: 'unit',
+    unit: plan.units[0], scope: ['.'], authoredPaths: ['entry.js'], deltas: [{ from: change.base, to: dep }],
+    role: 'implementer', job: 'integrate', findings: undefined, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(readSpillovers(db, integrated.attempt)).toEqual({ spillovers: [], affectedUnits: [] });
 });
 
 it('keeps protected paths, temporary wiring and finalizer exact files hard-blocked', async () => {
