@@ -5,7 +5,6 @@ export const phpAdapter = defineAdapter({
   id: 'php',
   extensions: 'php phtml',
   ignorePatterns: ['vendor/'],
-  build: { workspace: 'php -l src/Library.php' },
   test: { workspace: 'phpunit' },
   lockfile: { files: ['composer.lock'] },
   scip: { command: 'scip-php', metadataFiles: ['composer.json'] },

@@ -556,7 +556,7 @@ export async function reuseSource(
   }
 }
 
-export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Source> {
+export async function indexSource(spec: Spec, signal: AbortSignal, expectedFingerprint?: string): Promise<Source> {
   signal.throwIfAborted();
   const state = resolve(spec.stateDir);
   await mkdir(state, { recursive: true, mode: 0o700 });
@@ -630,6 +630,10 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       executable,
       structure: evidence.structure,
     });
+    const fingerprint = sha256(manifest);
+    if (expectedFingerprint && fingerprint !== expectedFingerprint) {
+      throw new Error('Source identity changed');
+    }
     const { lineCounts, overview } = buildOverview(spec, lines, evidence);
     await promoteLoreDatabase(staging, dbPath, { entryPoints: spec.source.entryPoints, lines: lineCounts });
     for (const dir of dirs) await chmod(dir, 0o500);
@@ -637,7 +641,7 @@ export async function indexSource(spec: Spec, signal: AbortSignal): Promise<Sour
       root,
       files,
       manifest,
-      fingerprint: sha256(manifest),
+      fingerprint,
       overview,
       lines,
       declarations: evidence.declarations,

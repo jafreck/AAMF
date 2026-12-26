@@ -174,11 +174,17 @@ async function withServices<T>(
       signal.throwIfAborted();
       liveSession.report({ phase: 'indexing' });
       const runRow = getRun(db);
+      const expectedFingerprint = runRow?.sourceFingerprint ?? undefined;
       const reused = !adapters.index && runRow?.sourceFingerprint && runRow.sourceManifest
         ? await reuseSource(spec, { fingerprint: runRow.sourceFingerprint, manifest: runRow.sourceManifest }, signal)
         : null;
-      const source = reused ?? await (adapters.index ?? indexSource)(spec, signal);
+      const source = reused ?? await (adapters.index
+        ? adapters.index(spec, signal)
+        : indexSource(spec, signal, expectedFingerprint));
       try {
+        if (expectedFingerprint && source.fingerprint !== expectedFingerprint) {
+          throw new Error('Source identity changed');
+        }
         const services: Services = {
           spec,
           writer,
@@ -198,7 +204,8 @@ async function withServices<T>(
         signal.throwIfAborted();
         liveSession.report({ phase: 'finishing' });
         const finalRun = getRun(db);
-        const finalStatus = finalRun?.status === 'completed' ? 'completed' : 'paused';
+        const resting = new Set(['init', 'planned', 'scaffolded', 'completed', 'paused']);
+        const finalStatus = finalRun && resting.has(finalRun.status) ? finalRun.status : 'paused';
         finish(writer, finalStatus);
         await writeSessionReport(spec, db, writer.session);
         return result;
@@ -360,8 +367,21 @@ export async function deliver(
     const run = getRun(db);
     if (!run) throw new Error('No run to export');
     let target: CheckpointRecord | undefined;
-    if (source === 'head') target = latestCheckpoint(db);
-    else if (source.startsWith('safe:')) target = getCheckpoint(db, source.slice(5));
+    if (source === 'head') {
+      if (run.headCommit && run.headTree) {
+        const latest = latestCheckpoint(db);
+        target = latest?.commit === run.headCommit
+          ? latest
+          : {
+              name: 'head',
+              stage: latest?.stage ?? 0,
+              commit: run.headCommit,
+              tree: run.headTree,
+              unitId: null,
+              createdAt: run.updatedAt,
+            };
+      }
+    } else if (source.startsWith('safe:')) target = getCheckpoint(db, source.slice(5));
     else target = getCheckpoint(db, source);
     if (!target) throw new Error(`Unknown export source: ${source}`);
 

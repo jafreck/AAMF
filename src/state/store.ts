@@ -635,21 +635,22 @@ export function updateTask(writer: Writer, taskId: string, patch: TaskPatch): vo
   });
 }
 
-export function seedConfigGuidance(writer: Writer, entries: readonly string[]): void {
+export function syncConfigGuidance(writer: Writer, entries: readonly string[]): void {
   write(writer, db => {
-    const existing = new Set(
-      listGuidance(db)
-        .filter(item => item.scope === 'global' && item.origin === 'config')
-        .map(item => item.body),
-    );
+    const desired = new Set(entries);
+    const existing = listGuidance(db).filter(item => item.scope === 'global' && item.origin === 'config');
+    const byBody = new Map(existing.map(item => [item.body, item]));
     const now = Date.now();
-    const stmt = db.prepare(
+    const updateActive = db.prepare('UPDATE guidance SET active = ? WHERE id = ?');
+    for (const item of existing) {
+      const wantActive = desired.has(item.body);
+      if (item.active !== wantActive) updateActive.run(wantActive ? 1 : 0, item.id);
+    }
+    const insert = db.prepare(
       "INSERT INTO guidance(scope, target_id, body, active, origin, created_at) VALUES('global', NULL, ?, 1, 'config', ?)",
     );
-    for (const body of entries) {
-      if (existing.has(body)) continue;
-      stmt.run(body, now);
-      existing.add(body);
+    for (const body of desired) {
+      if (!byBody.has(body)) insert.run(body, now);
     }
   });
 }
@@ -735,6 +736,18 @@ export function startAttempt(
       Date.now(),
     ).lastInsertRowid,
   ));
+}
+
+export function setAttemptModel(writer: Writer, attemptId: number, model: string, promptHash: string): void {
+  write(writer, db => {
+    db.prepare('UPDATE attempts SET model = ?, prompt_hash = ? WHERE id = ?').run(model, promptHash, attemptId);
+  });
+}
+
+export function setAttemptCommit(writer: Writer, attemptId: number, commit: string): void {
+  write(writer, db => {
+    db.prepare('UPDATE attempts SET result_commit = ? WHERE id = ?').run(commit, attemptId);
+  });
 }
 
 export function finishAttempt(

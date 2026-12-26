@@ -57,7 +57,6 @@ export const rubyAdapter = defineAdapter({
   id: 'ruby',
   extensions: 'rb rake',
   aliases: 'rb',
-  build: { workspace: 'ruby -c lib/library.rb' },
   test: { workspace: 'rspec' },
   lockfile: { files: ['Gemfile.lock'] },
   scip: { command: 'scip-ruby', metadataFiles: ['Gemfile', 'Gemfile.lock'] },
@@ -66,7 +65,6 @@ export const rubyAdapter = defineAdapter({
 export const luaAdapter = defineAdapter({
   id: 'lua',
   extensions: 'lua',
-  build: { workspace: 'luac -p init.lua' },
   test: { workspace: 'busted' },
 });
 

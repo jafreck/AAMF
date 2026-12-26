@@ -166,7 +166,7 @@ export function createChecker(spec: Spec): CheckRunner {
       const lintEnabled = spec.checks.lint !== 'off' && request.includeLint !== false;
       const lintCmd = scoped ? commands.lint?.unit : commands.lint?.workspace;
       if (lintEnabled && lintCmd) {
-        const lintSeverity = spec.checks.lint === 'hard' || request.scope === 'workspace' ? 'hard' : 'advisory';
+        const lintSeverity = spec.checks.lint === 'hard' ? 'hard' : 'advisory';
         results.push(await runCommandCheck(
           job,
           'lint',

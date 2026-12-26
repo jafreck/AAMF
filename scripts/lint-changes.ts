@@ -105,7 +105,7 @@ function findings(path: string, source: string): Finding[] {
         && node.expression.name.text === 'prepare'
         && ts.isIdentifier(node.expression.expression)
         && dbReceivers.has(node.expression.expression.text)) {
-        reject('Use readFacts, readAttemptDetails, readDiagnostics, or tests/shared/ledger-probes.ts instead of raw db.prepare()');
+        reject('Use readFacts or queryRun instead of raw db.prepare()');
       }
       const name = node.expression.getText(file);
       if ((fakeIntegrationTest || path.startsWith('tests/system/')) && name === 'vi.spyOn'

@@ -36,11 +36,13 @@ describe('sandboxed invariant checks', () => {
           commands: {
             build: 'node --check src/index.js',
             test: 'node index.test.js',
+            lint: 'node -e "process.exit(1)"',
           },
           oracle: {
             command: 'node "$AAMF_SOURCE_PATH/oracle.mjs"',
           },
         },
+        checks: { lint: 'advisory' },
         policy: { allowExternalDependencies: false },
       }, root);
 
@@ -53,11 +55,12 @@ describe('sandboxed invariant checks', () => {
         includeOracle: true,
       });
 
-      expect(results.map(r => [r.name, r.passed])).toEqual([
-        ['dependencies', true],
-        ['build', true],
-        ['test', true],
-        ['oracle', true],
+      expect(results.map(r => [r.name, r.passed, r.severity])).toEqual([
+        ['dependencies', true, 'hard'],
+        ['build', true, 'hard'],
+        ['test', true, 'hard'],
+        ['lint', false, 'advisory'],
+        ['oracle', true, 'hard'],
       ]);
 
       await writeFile(join(targetDir, 'src/index.js'), 'export const add = (a, b) => a - b;\n', 'utf8');

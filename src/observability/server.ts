@@ -4,51 +4,69 @@ import { createObservations } from './observations.ts';
 import { renderDashboardPage } from './page.ts';
 import { attachEventStream } from './sse.ts';
 
+function safeLore(lorePath: string) {
+  try {
+    return readLoreOverview(lorePath);
+  } catch (error) {
+    process.emitWarning(`Failed to read Lore overview: ${String(error)}`, { code: 'AAMF_LORE_OVERVIEW' });
+    return null;
+  }
+}
+
 export async function serve(dbPath: string, port = 0): Promise<Server> {
   const observations = createObservations(dbPath);
   const lorePath = lorePathForRun(dbPath);
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (url.pathname === '/') {
-      const snapshot = observations.snapshot();
-      const lore = readLoreOverview(lorePath);
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(renderDashboardPage(snapshot, lore, true));
-      return;
-    }
-    if (url.pathname === '/api/snapshot') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(observations.snapshot()));
-      return;
-    }
-    if (url.pathname === '/api/lore') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(readLoreOverview(lorePath)));
-      return;
-    }
-    if (url.pathname === '/api/events') {
-      attachEventStream(res, observations);
-      return;
-    }
-    if (url.pathname.startsWith('/api/attempt/')) {
-      const id = Number(url.pathname.slice('/api/attempt/'.length));
-      if (!Number.isInteger(id)) {
-        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Invalid attempt id' }));
+    try {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/') {
+        const snapshot = observations.snapshot();
+        const lore = safeLore(lorePath);
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(renderDashboardPage(snapshot, lore, true));
         return;
       }
-      const attempt = observations.attempt(id);
-      if (!attempt) {
-        res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Attempt not found' }));
+      if (url.pathname === '/api/snapshot') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(observations.snapshot()));
         return;
       }
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(attempt));
-      return;
+      if (url.pathname === '/api/lore') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(safeLore(lorePath)));
+        return;
+      }
+      if (url.pathname === '/api/events') {
+        attachEventStream(res, observations);
+        return;
+      }
+      if (url.pathname.startsWith('/api/attempt/')) {
+        const id = Number(url.pathname.slice('/api/attempt/'.length));
+        if (!Number.isInteger(id)) {
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Invalid attempt id' }));
+          return;
+        }
+        const attempt = observations.attempt(id);
+        if (!attempt) {
+          res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Attempt not found' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(attempt));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    } catch (error) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+      }
+      if (!res.writableEnded) {
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+      }
     }
-    res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Not found' }));
   });
 
   await new Promise<void>((resolveListen, rejectListen) => {

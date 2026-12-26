@@ -24,6 +24,10 @@ const SHELL_BUILTINS = new Set([
   'export', 'source', 'test', 'true', 'false', 'pwd', 'eval', 'exec',
 ]);
 
+export function isShellBuiltin(name: string): boolean {
+  return SHELL_BUILTINS.has(name.toLowerCase());
+}
+
 export function directCommand(command: string): { command: string; args: string[] } | undefined {
   if (!command.trim() || /[&|<>^%$`\r\n]/.test(command) || /![A-Za-z_]\w*!/.test(command)) return undefined;
   const tokens: string[] = [];

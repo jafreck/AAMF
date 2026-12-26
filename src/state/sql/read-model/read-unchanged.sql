@@ -1,1 +1,1 @@
-SELECT id, revision FROM runs LIMIT 1
+SELECT id, revision, owner FROM runs LIMIT 1

@@ -30,7 +30,7 @@ export interface UnitBranch {
     delta: Revision,
     context: { readonly unitId: string; readonly taskId?: string; readonly message: string; readonly attemptId?: number },
     signal: AbortSignal,
-  ): Promise<Revision>;
+  ): Promise<Revision | null>;
 }
 
 export class MigrationPausedError extends Error {
