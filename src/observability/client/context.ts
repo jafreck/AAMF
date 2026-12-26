@@ -63,26 +63,34 @@ export interface StepOrdinal {
   kind: StepKind;
   label: string;
   note: string | null;
+  retry: boolean;
+}
+
+export function gateStatus(g: { passed: number | boolean; skipped?: number | boolean }) {
+  return g.skipped ? { label: 'skipped', tone: 'neutral' as const }
+    : g.passed ? { label: 'pass', tone: 'ok' as const }
+    : { label: 'fail', tone: 'bad' as const };
 }
 
 export function ordinals(c: Ctx, ids: readonly number[]): StepOrdinal[] {
-  const seen = new Set<string>();
+  const seenAgentWork = new Set<string>();
+  const seenDeterministicWork = new Set<string>();
   let agentIndex = 0;
-  let seenAgent = false;
   return ids.map(id => {
     const attempt = c.attempts.get(id);
     const hasAgent = (c.assignments.get(id)?.length ?? 0) > 0 || (c.invocations.get(id)?.length ?? 0) > 0;
     const step = attempt ? classifyStep(attempt, hasAgent) : { kind: 'agent' as const, label: 'Attempt', detail: null };
     const work = attempt?.work;
-    const repeated = work !== undefined && seen.has(work);
-    if (work !== undefined) seen.add(work);
     if (step.kind === 'deterministic') {
-      return { kind: 'deterministic', label: step.label, note: repeated ? 'retry' : step.detail };
+      const retry = work !== undefined && seenDeterministicWork.has(work);
+      if (work !== undefined) seenDeterministicWork.add(work);
+      return { kind: 'deterministic', label: step.label, note: retry ? 'retry' : step.detail, retry };
     }
     agentIndex++;
-    const note = !seenAgent ? null : repeated ? 'retry' : 'new inputs';
-    seenAgent = true;
-    return { kind: 'agent', label: `Attempt ${agentIndex}`, note };
+    const retry = work !== undefined && seenAgentWork.has(work);
+    const note = retry ? 'retry' : seenAgentWork.size > 0 ? 'new inputs' : step.detail;
+    if (work !== undefined) seenAgentWork.add(work);
+    return { kind: 'agent', label: `${step.label} ${agentIndex}`, note, retry };
   });
 }
 
@@ -95,7 +103,7 @@ export function summarizeSteps(c: Ctx, ids: readonly number[]) {
     if (step.kind === 'deterministic') deterministic++;
     else {
       attempts++;
-      if (step.note === 'retry') retries++;
+      if (step.retry) retries++;
     }
   }
   return { steps, attempts, deterministic, retries };

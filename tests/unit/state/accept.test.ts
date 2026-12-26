@@ -1,5 +1,6 @@
 import { fixture, publish } from '../../shared/ledger.ts';
 import { expect, it } from 'vitest';
+import { gateObservation } from '../../../src/policy/repair.ts';
 import { schema } from '../../../src/spec.ts';
 import { accept, Conflict, invalidate, prepareInvalidation } from '../../../src/state/accept.ts';
 import { accepted, receipt, required, tip } from '../../../src/state/identity.ts';
@@ -240,4 +241,35 @@ it('requires deterministic gate confirmations on a single verification row and e
     .toBeUndefined();
   expect(resolveGateConfirmations('task', [{ key: 1, gateNames: ['manifest-policy'] }], checks))
     .toEqual([{ key: 1, verification: 10 }]);
+});
+
+it('rejects failed skipped gates in SQL and excludes skipped gates from finding confirmations', () => {
+  const { writer, db, init } = fixture();
+  const job = begin(writer, { name: 'task:skipped-check', stage: 3, policy: 'task', stream: 'private:unit:u',
+    base: init, scope: ['src/a.ts'], dependencies: [] });
+  const rev = { commit: 'c1', tree: 't1' };
+  recordCandidate(writer, job, rev, rev);
+  const bad = verifyStart(writer, job, 'task', rev, rev);
+  expect(() => verifyEnd(writer, bad, [{ name: 'manifest-policy', passed: false, skipped: true, diagnostics: 'bad', durationMs: 0 }]))
+    .toThrow(/CHECK constraint/);
+
+  const seeded = begin(writer, { name: 'task:confirm-check', stage: 3, policy: 'task', stream: 'private:unit:u',
+    base: init, scope: ['src/b.ts'], dependencies: [] });
+  recordCandidate(writer, seeded, rev, rev);
+  fail(writer, seeded, 'manifest failed', [{
+    id: 'gate-1', paths: ['src/b.ts'], message: 'manifest-policy failed', obligations: [],
+    evidence: gateObservation({ name: 'manifest-policy', passed: false, diagnostics: 'bad', durationMs: 1 }, 't0'),
+  }]);
+  const retry = begin(writer, { name: 'task:confirm-check', stage: 3, policy: 'task', stream: 'private:unit:u',
+    base: init, scope: ['src/b.ts'], dependencies: [] });
+  const rev2 = { commit: 'c2', tree: 't2' };
+  recordCandidate(writer, retry, rev2, rev2);
+  const skipped = verifyStart(writer, retry, 'task', rev2, rev2);
+  verifyEnd(writer, skipped, [{ name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: none', durationMs: 0 }]);
+  expect(() => accept(writer, retry, { disposition: 'retain' })).toThrow(/Missing independent audit/);
+  expect(db.prepare('SELECT passed,skipped FROM gates WHERE verification=?').get(skipped)).toEqual({ passed: 1, skipped: 1 });
+
+  const realPass = verifyStart(writer, retry, 'task', rev2, rev2);
+  verifyEnd(writer, realPass, [{ name: 'manifest-policy', passed: true, diagnostics: 'ok', durationMs: 1 }]);
+  expect(accept(writer, retry, { disposition: 'retain' }).name).toBe('task:confirm-check');
 });

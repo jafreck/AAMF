@@ -1,7 +1,7 @@
 import type { FlowNode, State, Usage } from '../model.ts';
 import { count, coverage, duration, clock, dash, measured, money, plural, tone } from '../scene/format.ts';
 import { loreFileId, loreModuleId, type LoreModel } from '../scene/lore.ts';
-import { active, end, ordinals, running, sessionState, summarizeSteps, wall, type Ctx, type StepOrdinal } from './context.ts';
+import { active, end, gateStatus, running, sessionState, summarizeSteps, wall, type Ctx, type StepOrdinal } from './context.ts';
 import type { Details } from './details.ts';
 import { clip, h } from './dom.ts';
 
@@ -31,8 +31,6 @@ const tabs: [Tab, string][] = [['overview', 'Overview'], ['attempts', 'Steps'], 
 
 const chip = (text: string, kind = 'neutral') => h('span', { class: `chip c-${kind}` }, text);
 const stateChip = (state: string) => h('span', { class: `chip s-${state}` }, state);
-const gateStatus = (g: { passed: number | boolean; skipped?: number | boolean }) =>
-  g.skipped ? { label: 'skipped', tone: 'neutral' } : g.passed ? { label: 'pass', tone: 'ok' } : { label: 'fail', tone: 'bad' };
 
 function stat(label: string, value: string, note = '') {
   return h('div', { class: 'stat' }, h('span', { class: 'sl' }, label), h('strong', {}, value), note && h('small', {}, note));
@@ -377,7 +375,7 @@ export class Inspector {
       else {
         const retried = counts.retries > 0;
         const summary = [
-          plural(counts.attempts, 'attempt'),
+          counts.attempts > 0 || !counts.deterministic ? plural(counts.attempts, 'attempt') : '',
           counts.deterministic ? plural(counts.deterministic, 'deterministic step') : '',
         ].filter(Boolean).join(' · ');
         out.append(h('details', { class: 'sec', open: sections.length < 4 || retried || section.state === 'failed' }, h('summary', {},
@@ -432,9 +430,9 @@ export class Inspector {
 
   private rows(s: Subject, c: Ctx): Listed[] {
     return this.sections(s, c).flatMap(section => {
-      const labels = ordinals(c, section.ids);
+      const { steps } = summarizeSteps(c, section.ids);
       return section.ids.map((id, i) => ({
-        id, label: `${section.title ? `${section.title} · ` : ''}${labels[i].label}`, note: labels[i].note,
+        id, label: `${section.title ? `${section.title} · ` : ''}${steps[i].label}`, note: steps[i].note,
       }));
     });
   }
@@ -504,7 +502,7 @@ export class Inspector {
     if (!rows.length) return h('div', { class: 'pane' }, note, this.note('No build, lint or test checks were recorded for this selection.'));
     rows.slice(0, limit).forEach((row, i) => {
       const gates = c.gates.get(row.id)!;
-      const failed = gates.filter(g => !g.passed).length;
+      const failed = gates.filter(g => !g.skipped && !g.passed).length;
       const skipped = gates.filter(g => g.skipped).length;
       const passed = gates.length - failed - skipped;
       const summary = failed

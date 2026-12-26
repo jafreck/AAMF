@@ -247,7 +247,11 @@ export function classifyStep(
   hasAgent: boolean,
 ): StepInfo {
   const input = parseInputComposition(attempt.name);
-  if (input) return { kind: 'deterministic', label: 'Input composition', detail: `anchor #${input.anchor}` };
+  if (input) {
+    return hasAgent
+      ? { kind: 'agent', label: 'Attempt', detail: `input composition · anchor #${input.anchor}` }
+      : { kind: 'deterministic', label: 'Input composition', detail: `anchor #${input.anchor}` };
+  }
   if (!hasAgent && attempt.name === 'init') return { kind: 'deterministic', label: 'Source index', detail: null };
   if (!hasAgent && attempt.name.startsWith('publish:')) return { kind: 'deterministic', label: 'Publish', detail: null };
   if (!hasAgent && attempt.name.startsWith('progress:')) return { kind: 'deterministic', label: 'Admission check', detail: null };

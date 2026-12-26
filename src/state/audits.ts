@@ -81,7 +81,7 @@ function assertSettlements(writer: Writer, job: Attempt, obligations: string[], 
     throw new Error('Missing shard settlement');
   }
   if (settlements.some(row => row.kind === 'provisional' && row.status === 'satisfied') &&
-    !db.prepare(`SELECT 1 FROM gates WHERE verification=? AND name='oracle-verify' AND passed=1 AND binding IS NOT NULL`).get(cold)) {
+    !db.prepare(`SELECT 1 FROM gates WHERE verification=? AND name='oracle-verify' AND passed=1 AND skipped=0 AND binding IS NOT NULL`).get(cold)) {
     throw new Error('Missing provisional behavioral proof');
   }
 }

@@ -361,7 +361,7 @@ function start() {
       return { id, kind: 'session', title: `Session ${run.sessions.indexOf(s) + 1}`,
         subtitle: [s.id.slice(0, 8), began.length ? `started generation ${began.join(', ')}` : ''].filter(Boolean).join(' · '),
         state: sessionState(ctx, s), outcome: s.outcome, attempts: own.map(a => a.id),
-        retries: own.length - new Set(own.map(a => a.work)).size,
+        retries: summarizeSteps(ctx, own.map(a => a.id)).retries,
         findings: own.reduce((sum, a) => sum + (ctx.findings.get(a.id)?.length ?? 0), 0),
         usage: run.bySession.find(u => u.key === s.id) ?? idle, started: s.started, ended: s.ended };
     }
@@ -428,10 +428,12 @@ function start() {
     const stageButtons = run.flow.stages.map(s => {
       const stageRunning = active.running && (s.state === 'running' || (active.phase === null && active.stage === s.stage));
       const displayState: State = stageRunning ? 'running' : s.state;
+      const stageCounts = summarizeSteps(ctx, s.attempts);
       const details = [
         stageRunning ? h('span', { class: 'st-run' }, 'running') : null,
-        s.attempts.length ? plural(s.attempts.length, 'attempt') : null,
-        s.retries ? `↻${s.retries}` : null,
+        stageCounts.attempts ? plural(stageCounts.attempts, 'attempt') : null,
+        stageCounts.deterministic ? `${stageCounts.deterministic} det.` : null,
+        stageCounts.retries ? `↻${stageCounts.retries}` : null,
         s.usage.cost.total === null ? null : money(s.usage.cost.total),
       ].filter((part): part is string | HTMLElement => part !== null);
       const meta = h('small', {});

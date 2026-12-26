@@ -321,8 +321,8 @@ export class Graph {
     const cls = `n s-${n.state}${marked(this.chain ? markNode(this.chain, n.id, n.group) : '', this.look.dim(n))}`;
     const counts = summarizeSteps(this.ctx, n.attempts);
     const stepSummary = [
-      plural(counts.attempts, 'attempt'),
-      plural(counts.retries, 'retry', 'retries'),
+      counts.attempts > 0 || !counts.deterministic ? plural(counts.attempts, 'attempt') : '',
+      counts.retries ? plural(counts.retries, 'retry', 'retries') : counts.attempts > 0 ? 'no retries' : '',
       counts.deterministic ? plural(counts.deterministic, 'deterministic step') : '',
       n.fanout ? plural(n.fanout, 'repair package') : '',
     ].filter(Boolean).join(', ');

@@ -247,7 +247,7 @@ test('loreMappingScene links source files to units, expands tasks and marks spli
   }
 });
 
-test('run.db is v110 without lore payload while exposing plan mapping metadata and offline lore embedding', () => {
+test('run.db is v113 without lore payload while exposing plan mapping metadata and offline lore embedding', () => {
   const db = open(':memory:');
   try {
     expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(113);

@@ -1,7 +1,7 @@
 import type { StepKind } from '../../policy/observations.ts';
 import type { FlowGroup, FlowNode } from '../model.ts';
 import { duration, money, plural, tone, type Tone } from '../scene/format.ts';
-import { end, ordinals, running, sessionState, type Ctx } from './context.ts';
+import { end, gateStatus, ordinals, running, sessionState, type Ctx } from './context.ts';
 import type { Look } from './graph.ts';
 import { clip, h } from './dom.ts';
 
@@ -294,7 +294,14 @@ export class Timeline {
       if (a) lines.push(`${a.name} · ${a.session.slice(0, 8)}`);
       const gateList = this.ctx.gates.get(hit.span.attempt) ?? [];
       if (gateList.length) {
-        lines.push(gateList.map(g => `${g.name}: ${g.skipped ? 'skipped' : g.passed ? 'pass' : 'fail'}`).join(' · '));
+        const verifications = new Set(gateList.map(g => g.verification));
+        if (verifications.size > 1) {
+          for (const [id, group] of Map.groupBy(gateList, g => g.verification)) {
+            lines.push(`v${id}: ${group.map(g => `${g.name}: ${gateStatus(g).label}`).join(' · ')}`);
+          }
+        } else {
+          lines.push(gateList.map(g => `${g.name}: ${gateStatus(g).label}`).join(' · '));
+        }
       }
     }
     this.tip.replaceChildren(...lines.filter(Boolean).map((text, i) => h(i === 0 ? 'strong' : 'div', {}, text)));
