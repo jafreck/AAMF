@@ -29,7 +29,6 @@ import { offline } from './export.ts';
 import type { BoundedStepDetail } from './model.ts';
 import { offlinePage } from './page.ts';
 import { observeQueries, projectQueries, type LiveReader, type Snapshot } from './projection.ts';
-import { invalidation } from './sse.ts';
 
 export interface ScopedCursor extends RunCursor {
   readonly runId: string;
@@ -86,7 +85,6 @@ export interface InspectResultByView {
   tasks: RunPage<TaskStateRecord>;
   obligations: RunPage<ObligationView>;
   'safe-points': RunPage<CheckpointRecord>;
-  safePoints: RunPage<CheckpointRecord>;
   cost: CostSummary;
   failures: RunPage<FindingRecord>;
   diagnostics: DiagnosticsView;
@@ -95,7 +93,7 @@ export interface InspectResultByView {
 export type InspectView = keyof InspectResultByView;
 export const inspectViews = [
   'overview', 'status', 'units', 'tasks', 'obligations',
-  'safe-points', 'safePoints', 'cost', 'failures', 'diagnostics',
+  'safe-points', 'cost', 'failures', 'diagnostics',
 ] as const;
 
 const queryView = (view: string) => view === 'safe-points' ? 'safePoints' : view;
@@ -202,7 +200,6 @@ function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?
     tasks: () => queries.tasks(pageCursor),
     obligations: () => buildObligations(queries, pageCursor),
     'safe-points': () => queries.checkpoints(pageCursor),
-    safePoints: () => queries.checkpoints(pageCursor),
     cost: () => queries.cost(),
     failures: () => queries.findings(pageCursor),
     diagnostics: () => buildDiagnostics(queries),
@@ -250,10 +247,6 @@ export class RunObservations {
     return this.reader.marker();
   }
 
-  maybeMarker(): RunMarker | null {
-    return this.reader.maybeMarker();
-  }
-
   inspect(): InspectResultByView['overview'];
   inspect<V extends InspectView>(view: V, cursor?: RunCursor | ScopedCursor): InspectResultByView[V];
   inspect(view: InspectView = 'overview', cursor?: RunCursor | ScopedCursor) {
@@ -275,14 +268,6 @@ export class RunObservations {
 
   changed(previous: { id: string; revision: number } | RunMarker) {
     return this.observeChanged(previous)?.snapshot ?? null;
-  }
-
-  timeline(cursor?: RunCursor) {
-    return this.reader.snapshot(queries => queries.timeline(cursor));
-  }
-
-  spillovers(cursor?: RunCursor) {
-    return this.reader.snapshot(queries => queries.spillovers(cursor));
   }
 
   inspector(ids: readonly number[], cursor?: unknown): EvidenceResult<BoundedStepDetail[]> & { marker?: RunMarker } {
@@ -319,19 +304,8 @@ export class RunObservations {
     }));
   }
 
-  validateCursor(cursor: unknown, view: string, scope = '', ordering = 'id'): ScopedCursor {
-    return this.reader.snapshot(queries => {
-      assertScopedCursor(cursor, queries.marker, view, scope, ordering);
-      return cursor as ScopedCursor;
-    });
-  }
-
   evidence(locator: EvidenceLocator | undefined, options?: EvidenceOptions) {
     return this.evidenceReader.read(locator, options);
-  }
-
-  reportFacts() {
-    return this.reader.snapshot(queries => queries.report());
   }
 
   report(): string;
@@ -352,18 +326,6 @@ export class RunObservations {
 
   exportHtml() {
     return this.exportOffline().html;
-  }
-
-  invalidation() {
-    const availability = this.reader.availability();
-    if (availability !== 'ready') return invalidation(availability);
-    try {
-      return invalidation(availability, this.reader.marker());
-    } catch (error) {
-      const next = this.reader.availability();
-      if (next === 'ready') throw error;
-      return invalidation(next);
-    }
   }
 }
 

@@ -375,7 +375,7 @@ export async function demo(root: string, options: { scale?: number } = {}) {
       const { n, state } = next(file);
       await put(cwd, file, render(file, state, n));
     }
-    return result.parse({ status: 'pass', outputFiles: [...a.scope],
+    return result.parse({ status: 'pass',
       summary: `${item.description}. Ported ${a.scope.length} files with the original signatures and mirrored the reference cases.` });
   }
 
@@ -396,12 +396,12 @@ export async function demo(root: string, options: { scale?: number } = {}) {
     const summary = changed.length
       ? `Repaired ${a.findings.length} finding${a.findings.length > 1 ? 's' : ''} in ${changed.join(', ')}: ${a.findings[0].message.split('\n')[0]}`
       : 'The reported failure could not be reproduced from the assigned paths; no edit was made.';
-    return result.parse({ status: 'pass', summary, outputFiles: changed });
+    return result.parse({ status: 'pass', summary });
   }
 
   async function finalize(a: Assignment, cwd: string): Promise<Result> {
     for (const file of a.scope) await put(cwd, file, (a.job === 'test' ? e2eSuites : docs)[file]);
-    return result.parse({ status: 'pass', outputFiles: [...a.scope],
+    return result.parse({ status: 'pass',
       summary: a.job === 'test' ? `Authored ${a.scope.length} end-to-end suites that cross package boundaries.`
         : `Documented the ${a.scope.length} entry points and the exit code table.` });
   }
@@ -417,13 +417,13 @@ export async function demo(root: string, options: { scale?: number } = {}) {
         id: `${basename(file, '.ts')}-${shard ? 'parity' : 'semantics'}`, paths: [file], obligations: [], severity: 'major' as const,
         category: shard ? 'parity' : 'semantics', message: defects[file] ?? `${file} diverges from the reference behavior.`,
       }));
-      return result.parse({ status: 'failed', findings, witnessed: [],
+      return result.parse({ status: 'failed', findings,
         summary: `Found ${findings.length} behavioral difference${findings.length > 1 ? 's' : ''} while comparing with the source.` });
     }
     const reasons = ['Compared exported signatures and error paths with the source module',
       'Traced the documented cases through the ported implementation', 'Checked boundary values against the reference tests'];
     return result.parse({
-      status: 'pass', witnessed: [...a.obligations],
+      status: 'pass',
       summary: `Read ${a.scope.length} files against ${a.obligations.length} obligation${a.obligations.length === 1 ? '' : 's'}; behavior matches the source.`,
       citations: [
         ...a.obligations.map(id => ({ id, path: cite(a, id, parity), line: between(`${a.workId}:${id}`, 1, 60),
@@ -445,7 +445,7 @@ export async function demo(root: string, options: { scale?: number } = {}) {
         if (a.job === 'scaffold') {
           await put(cwd, 'package.json', '{"name":"textkit","private":true,"type":"module"}\n');
           await put(cwd, 'tsconfig.json', '{"compilerOptions":{"strict":true}}\n');
-          return result.parse({ status: 'pass', outputFiles: ['package.json', 'tsconfig.json'],
+          return result.parse({ status: 'pass',
             summary: 'Scaffolded package.json and tsconfig.json for textkit.' });
         }
         return implement(a, cwd);

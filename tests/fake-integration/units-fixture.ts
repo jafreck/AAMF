@@ -66,7 +66,6 @@ export async function fixture(units: unknown[], concurrency = 2, targetLanguage 
           return result.parse({
             status: 'pass',
             summary: 'checked',
-            witnessed: a.obligations,
             citations: a.obligations.map(id => ({ id, path: a.scope[0] ?? 'package.json', reason: 'checked against source' })),
           });
         }
@@ -76,7 +75,7 @@ export async function fixture(units: unknown[], concurrency = 2, targetLanguage 
             const custom = await intercept.writer?.(a, cwd);
             if (typeof custom === 'object') return custom;
             await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
-            return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json'] });
+            return result.parse({ status: 'pass', summary: 'scaffolded' });
           }
           const custom = await intercept.writer?.(a, cwd);
           if (typeof custom === 'object') return custom;
@@ -84,7 +83,7 @@ export async function fixture(units: unknown[], concurrency = 2, targetLanguage 
           await mkdir(dirname(join(cwd, file)), { recursive: true });
           await writeFile(join(cwd, file), custom ?? file);
           edits.push(file);
-          return result.parse({ status: 'pass', summary: 'edit', outputFiles: [file] });
+          return result.parse({ status: 'pass', summary: 'edit' });
         } finally {
           active--;
         }

@@ -61,7 +61,7 @@ function pass(extra = {}) {
 function contribution(work, cwd) {
   const files = Object.fromEntries(work.scope.filter(path => model.ports[path] !== undefined).map(path => [path, model.ports[path]]))
   write(cwd, files)
-  return pass({ outputFiles: Object.keys(files) })
+  return pass({})
 }
 
 function evidence(work) {
@@ -104,7 +104,6 @@ function evidence(work) {
   }))
   return pass({
     summary: 'Audited the assigned files',
-    witnessed: [...obligations],
     citations,
     ...(spilloverReview.length ? { spilloverReview } : {}),
   })
@@ -113,7 +112,7 @@ function evidence(work) {
 function respond(work, cwd) {
   if (work.recoverySubject) {
     if (work.role === 'auditor') return evidence(work)
-    return pass({ summary: 'Corrected only the response trailer', outputFiles: [...work.recoverySubject.edits] })
+    return pass({ summary: 'Corrected only the response trailer' })
   }
   if (work.role === 'planner') return pass({ summary: 'Proposed the ledger modules', plan: model.plan })
   if (work.role === 'auditor') {
@@ -123,7 +122,6 @@ function respond(work, cwd) {
       return {
         status: 'failed',
         summary: 'Reports retain an unreviewed drift marker',
-        witnessed: [],
         citations: [],
         findings: [{
           id: 'parity-report-gap',
@@ -139,11 +137,11 @@ function respond(work, cwd) {
   }
   if (work.role === 'finalizer' && work.job === 'test') {
     write(cwd, { 'tests/acceptance.test.js': model.acceptance })
-    return pass({ outputFiles: ['tests/acceptance.test.js'] })
+    return pass({})
   }
   if (work.role === 'finalizer' && work.job === 'docs') {
     write(cwd, { 'README.md': model.documentation })
-    return pass({ outputFiles: ['README.md'] })
+    return pass({})
   }
   if (work.role === 'implementer' && work.job === 'scaffold') {
     const pkg = { name: 'ledger_testbed', version: '0.1.0', private: true, type: 'module' }
@@ -163,7 +161,7 @@ function respond(work, cwd) {
       Object.assign(files, model.entries)
     }
     write(cwd, files)
-    return pass({ outputFiles: Object.keys(files) })
+    return pass({})
   }
   if (work.role === 'implementer') {
     const result = contribution(work, cwd)
@@ -175,13 +173,12 @@ function respond(work, cwd) {
       write(cwd, { [path]: contents })
       return pass({
         summary: 'Implemented rules and added accountByName helper',
-        outputFiles: [...result.outputFiles, path],
         outOfScopeEdits: [{ path, reason: 'Expose accountByName for classification.' }],
       })
     }
     if (model.failures.responseCorrection && work.attempt === 1
       && work.scope.includes('src/foundations/decimal.js')) {
-      return pass({ summary: 'Wrote the decimal module', outputFiles: [] })
+      return pass({ summary: 'Wrote the decimal module' })
     }
     if (model.failures.gateFailure && work.attempt === 1
       && work.scope.includes('src/foundations/dates.js')) {
@@ -221,7 +218,7 @@ function respond(work, cwd) {
       work.scope.some(root => root === '.' || path === root || path.startsWith(`${root}/`))
       && (!existsSync(join(cwd, path)) || readFileSync(join(cwd, path), 'utf8') !== contents)))
     write(cwd, files)
-    return pass({ outputFiles: Object.keys(files) })
+    return pass({})
   }
   throw new Error(`No scripted response for ${work.role}`)
 }

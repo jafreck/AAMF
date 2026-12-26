@@ -5,15 +5,25 @@
     "role": "auditor",
     "job": "task",
     "stage": 3,
-    "scope": ["src/index.js"],
+    "scope": [
+      "src/index.js"
+    ],
     "promptHash": "0000000000000000000000000000000000000000000000000000000000000004"
   },
   "result": {
     "status": "pass",
     "summary": "task audited",
-    "witnessed": ["behavior"],
-    "citations": [{ "id": "behavior", "path": "src/index.js", "reason": "Exports answer = 42" }]
+    "citations": [
+      {
+        "id": "behavior",
+        "path": "src/index.js",
+        "reason": "Exports answer = 42"
+      }
+    ]
   },
   "files": {},
-  "usage": { "input": 60, "output": 15 }
+  "usage": {
+    "input": 60,
+    "output": 15
+  }
 }

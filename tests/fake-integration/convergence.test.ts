@@ -24,7 +24,7 @@ it('repairs Stage 4 workspace failures in parallel cohesive clusters and reaches
       resolved.push(file);
       await writeFile(join(cwd, file), 'fixed');
     }
-    return result.parse({ status: 'pass', summary: 'done', outputFiles: [...a.scope] });
+    return result.parse({ status: 'pass', summary: 'done' });
   };
   const oracle = await f.run('oracle');
   expect(oracle.name).toBe('oracle');
@@ -61,7 +61,7 @@ it('falls back to non-regressing individual branches when a combined parallel ba
         await writeFile(join(cwd, file), 'good');
       }
     }
-    return result.parse({ status: 'pass', summary: 'repaired', outputFiles: [...a.scope] });
+    return result.parse({ status: 'pass', summary: 'repaired' });
   };
 
   const oracle = await f.run('oracle');
@@ -77,7 +77,7 @@ it('authorizes an opaque workspace failure with zero structured paths as a singl
   f.hooks.resolver = async (assignment, env) => {
     scopes.push(assignment.scope);
     for (const file of ['a', 'b']) await writeFile(join(env.cwd, file), 'repaired');
-    return result.parse({ status: 'pass', summary: 'repaired opaque failure', outputFiles: ['a', 'b'] });
+    return result.parse({ status: 'pass', summary: 'repaired opaque failure' });
   };
   expect((await f.run('oracle')).name).toBe('oracle');
   expect(scopes).toEqual([['.']]);
@@ -138,7 +138,7 @@ it('separates configured test inputs from documentation evidence on the accepted
       expect(a.instructions).not.toContain('diagnostic only');
     }
     for (const file of a.scope) await writeFile(join(env.cwd, file), a.role);
-    return result.parse({ status: 'pass', summary: 'done', outputFiles: a.scope });
+    return result.parse({ status: 'pass', summary: 'done' });
   };
   const final = await f.run('final', 'resume');
   expect(final.name).toBe('final');
@@ -172,7 +172,7 @@ it('repairs Stage 5 E2E reproducer failure while protecting the pinned test file
   f.hooks.resolver = async (a, env) => {
     repaired = true;
     await writeFile(join(env.cwd, 'src/index.js'), 'resolver:fixed');
-    return result.parse({ status: 'pass', summary: 'fixed production bug', outputFiles: ['src/index.js'] });
+    return result.parse({ status: 'pass', summary: 'fixed production bug' });
   };
   const final = await f.run('final');
   expect(final.name).toBe('final');
@@ -187,7 +187,7 @@ it('rejects a resolver modifying the pinned end-to-end reproducer test and leave
   f.options.reproduce = true;
   f.hooks.resolver = async (_a, env) => {
     await writeFile(join(env.cwd, 'app.test.js'), 'removed assertion');
-    return result.parse({ status: 'pass', summary: 'tampered with test', outputFiles: ['app.test.js'] });
+    return result.parse({ status: 'pass', summary: 'tampered with test' });
   };
   await expect(f.run('final')).rejects.toThrow(/paused|protected|exhausted|reproducer/i);
   using db = f.db();

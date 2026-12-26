@@ -30,17 +30,18 @@ function request(name: Role) {
 it.each(role.options)('accepts authorized %s result', name => {
   const job = request(name);
   const fields = name === 'planner' ? { plan } : name === 'auditor'
-    ? { witnessed: ['signed'], citations: [{ id: 'signed', path, line: 1, reason: 'No sign conversion' }] }
-    : { outputFiles: [path] };
+    ? { citations: [{ id: 'signed', path, line: 1, reason: 'No sign conversion' }] }
+    : {};
   const shell = ['resolver', 'finalizer'].includes(name);
-  expect(job.grants).toEqual({ read: true, write: 'outputFiles' in fields, shell, delegate: false });
+  const write = !['planner', 'auditor'].includes(name);
+  expect(job.grants).toEqual({ read: true, write, shell, delegate: false });
   expect(materialize(spec, job.work, { digest: 'candidate', edits: [] }).grants).toMatchObject({ write: false, shell: false });
   expect(job.parse({ status: 'pass', summary: 'Signed addition', ...fields })).toMatchObject(fields);
 });
 
 it('rejects malformed or cross-role fields', () => {
-  expect(() => request('planner').parse({ status: 'pass', summary: 'Extra', plan, outputFiles: [path] })).toThrow(/outputFiles/);
-  expect(() => request('auditor').parse({ status: 'pass', summary: 'Extra', outputFiles: [path] })).toThrow(/outputFiles/);
+  expect(() => request('planner').parse({ status: 'pass', summary: 'Extra', plan, citations: [] })).toThrow(/citations/);
+  expect(() => request('auditor').parse({ status: 'pass', summary: 'Extra', plan })).toThrow(/plan/);
   expect(() => request('auditor').parse({
     status: 'pass', summary: 'Dup findings',
     findings: [
@@ -106,5 +107,5 @@ it('accepts justified outOfScopeEdits and replanRequest on implementer and resol
   expect(replanJob.parse({ status: 'pass', summary: 'patched', planPatch })).toMatchObject({ planPatch });
   const proposalJob = materialize(spec, { ...work, role: 'planner', job: 'proposal', plan: null, scope: [] });
   expect(() => proposalJob.parse({ status: 'pass', summary: 'patched', plan, planPatch })).toThrow('planPatch');
-  expect(() => taskJob.parse({ status: 'pass', summary: 'patched', outputFiles: ['lib/a.rs'], planPatch })).toThrow('planPatch');
+  expect(() => taskJob.parse({ status: 'pass', summary: 'patched', planPatch })).toThrow('planPatch');
 });

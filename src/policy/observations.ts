@@ -237,25 +237,14 @@ export interface StepInfo {
   readonly detail: string | null;
 }
 
-export function parseInputComposition(name: string): { task: string; anchor: string } | null {
-  const match = /^inputs:(.+):(\d+)$/.exec(name);
-  return match ? { task: match[1], anchor: match[2] } : null;
-}
-
 export function classifyStep(
   attempt: { readonly name: string; readonly outcome: string | null; readonly kind?: string },
   hasAgent: boolean,
 ): StepInfo {
-  const input = parseInputComposition(attempt.name);
-  if (input) {
-    return hasAgent
-      ? { kind: 'agent', label: 'Attempt', detail: `input composition · anchor #${input.anchor}` }
-      : { kind: 'deterministic', label: 'Input composition', detail: `anchor #${input.anchor}` };
-  }
   if (!hasAgent && (attempt.kind === 'init' || attempt.name === 'init')) {
     return { kind: 'deterministic', label: 'Source index', detail: null };
   }
-  if (!hasAgent && (attempt.kind === 'merge' || attempt.name.startsWith('merge:') || attempt.name.startsWith('publish:'))) {
+  if (!hasAgent && (attempt.kind === 'merge' || attempt.name.startsWith('merge:'))) {
     return { kind: 'deterministic', label: 'Merge', detail: null };
   }
   if (!hasAgent && (attempt.kind === 'verify' || attempt.kind === 'reverify' || attempt.name.endsWith(':verify'))) {

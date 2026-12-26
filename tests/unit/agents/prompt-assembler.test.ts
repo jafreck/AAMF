@@ -157,14 +157,13 @@ it('uses range-only source context before attaching oversized evidence', () => {
   expect(required.files.find(file => file.name === JSON.parse(required.suffix).inputFiles.evidence.name)?.content).toBe(evidence);
 });
 
-it('content-addresses stable rendered segments and explicitly invalidates the compiler cache', () => {
+it('content-addresses stable rendered segments across attempts', () => {
   const assembler = new PromptAssembler();
   const first = assembler.assemble(request());
   const second = assembler.assemble(request({ workId: 'other', attempt: 2 }));
   expect(second.segments.role).toEqual(first.segments.role);
   expect(second.segments.workspace).toEqual(first.segments.workspace);
   expect(second.segments.unit).toEqual(first.segments.unit);
-  assembler.invalidate();
   const refreshed = assembler.assemble(request());
   expect(refreshed.segments.role).toEqual(first.segments.role);
   expect(refreshed.segments.attempt.sha256).toBe(first.segments.attempt.sha256);

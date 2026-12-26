@@ -53,7 +53,6 @@ function inv(id: string, stepId: number, over: Partial<InvocationRecord> = {}): 
     model: 'model-a',
     prefixHash: 'p',
     promptHash: 'h',
-    targetTree: null,
     input: null,
     output: null,
     usage: null,

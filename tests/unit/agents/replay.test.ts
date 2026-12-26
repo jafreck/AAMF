@@ -14,7 +14,7 @@ function record(value: unknown, role = work.role) {
   writeFileSync(join(dir, `${key}.json`), JSON.stringify(value));
 }
 
-it('accepts replay edits within scope even when outputFiles is omitted or differs', async () => {
+it('accepts replay edits within scope', async () => {
   record({ result: { status: 'pass', summary: 'done' }, files: { 'lib/main.rs': 'edit' } });
   await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject({ status: 'pass', summary: 'done' });
   expect(readFileSync(join(env.cwd, 'lib/main.rs'), 'utf8')).toBe('edit');
@@ -62,8 +62,7 @@ it('rejects write-through links, read-only writes and invalid role outputs befor
 });
 
 it('refuses an entire replay before applying any unauthorized edit', async () => {
-  record({ result: { ...pass, outputFiles: ['lib/main.rs', 'library/other.rs'] },
-    files: { 'lib/main.rs': 'allowed', 'library/other.rs': 'forbidden' } });
+  record({ result: pass, files: { 'lib/main.rs': 'allowed', 'library/other.rs': 'forbidden' } });
   await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('outside assignment scope');
   record({ result: pass, files: { 'lib/main.rs': 'authorized in a lease only' } });
   spec.target.outputPath = env.cwd;

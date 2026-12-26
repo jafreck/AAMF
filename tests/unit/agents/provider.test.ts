@@ -47,7 +47,7 @@ it('preserves the transport error when its budget is exhausted without spending 
 it('records provider cost and measured models when the envelope has no top-level model', async () => {
   spec.agents.runtime = 'claude-code';
   scriptCommands(async () => ({ stdout: JSON.stringify({
-    result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }),
+    result: JSON.stringify({ status: 'pass', summary: 'done' }),
     modelUsage: { measured: { inputTokens: 7, outputTokens: 2 } }, total_cost_usd: 0.02,
   }) }));
   await createDispatch(spec)(work, env, accounting);
@@ -59,7 +59,7 @@ it('records provider cost and measured models when the envelope has no top-level
 it('keeps changing tree evidence in the Claude user message only', async () => {
   spec.agents.runtime = 'claude-code';
   const commands = scriptCommands(async () => ({
-    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   const dispatch = createDispatch(spec);
   for (const tree of ['initial-tree', 'revised-tree']) {
@@ -88,7 +88,7 @@ it('preserves rejected task evidence and adds the current schema failure on corr
   const prompts: string[] = [];
   scriptCommands(async ({ args = [] }) => {
     prompts.push(args[args.indexOf('-p') + 1]);
-    const response = prompts.length === 1 ? { status: 'pass' } : { status: 'pass', summary: 'fixed', outputFiles: [] };
+    const response = prompts.length === 1 ? { status: 'pass' } : { status: 'pass', summary: 'fixed' };
     return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
   });
   await createTestDispatch()({ ...work, previous }, env, accounting);
@@ -104,7 +104,7 @@ it('returns the rejected response in the correction prompt', async () => {
   const prompts: string[] = [];
   scriptCommands(async ({ args = [] }) => {
     prompts.push(args[args.indexOf('-p') + 1]);
-    return { stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }) };
+    return { stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }) };
   });
   let rejected: unknown;
   let calls = 0;
@@ -128,7 +128,7 @@ it('records qualified jobs, segment manifests and backend framing separately fro
   let calls = 0;
   scriptCommands(async () => {
     calls++;
-    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'fixed', outputFiles: [] }),
+    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'fixed' }),
       usage: { input_tokens: 4, output_tokens: 1 } }) };
   });
   await createTestDispatch()({ ...work, job: 'task', stage: 3 }, env, accounting);
@@ -151,7 +151,7 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
     const prompt = args[args.indexOf('-p') + 1] ?? '';
     const audit = prompt.includes('"role":"auditor"');
     const body = audit ? { status: 'pass', summary: 'done', citations: [] }
-      : { status: 'pass', summary: 'done', outputFiles: [] };
+      : { status: 'pass', summary: 'done' };
     return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
   });
   const dispatch = createDispatch(spec);
@@ -174,7 +174,7 @@ it('grants parent directories for file paths and does not grant redundant descen
   mkdirSync(join(env.cwd, 'existing'));
   writeFileSync(join(env.cwd, 'existing/edited.ts'), '');
   const commands = scriptCommands(async () => ({
-    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'task', scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
@@ -191,7 +191,7 @@ it('gives agents read-only access to Lore snippet retrieval', async () => {
   mkdirSync(directory);
   const retrieval = { command: process.execPath, args: ['lore-cli.js', 'mcp', '--db', 'lore.db'], readable: [directory] };
   const commands = scriptCommands(async () => ({
-    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   await createTestDispatch()(work, { ...env, retrieval }, accounting);
   const [{ args = [], readableRoots = [] }] = commands.mock.calls.at(-1)!;
@@ -207,7 +207,7 @@ it('allows the Lore retrieval server in Copilot invocations', async () => {
   const commands = scriptCommands(async () => ({
     stdout: [
       JSON.stringify({ type: 'assistant.message', data: { content: JSON.stringify({
-        status: 'pass', summary: 'done', outputFiles: [],
+        status: 'pass', summary: 'done',
       }) } }),
       JSON.stringify({ type: 'result', exitCode: 0 }),
     ].join('\n'),
@@ -225,7 +225,7 @@ it('keeps stable role and workspace segment hashes across assignments and schema
   let calls = 0;
   scriptCommands(async () => {
     calls++;
-    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done', outputFiles: [] }) }) };
+    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done' }) }) };
   });
   const dispatch = createTestDispatch();
   await dispatch(work, env, accounting);
@@ -278,7 +278,7 @@ it('selects the DSH provider, profile, home and extra arguments from agent confi
       stdout: [
         JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: env.cwd }),
         JSON.stringify({ type: 'final', sessionId: 'session-1', reason: { kind: 'completed' },
-          text: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+          text: JSON.stringify({ status: 'pass', summary: 'done' }) }),
       ].join('\n'),
     };
   });
@@ -318,7 +318,7 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
     frontier: { model: 'deepseek-flash', effort: 'high' },
   };
   spec.agents.byRole = { planner: { model: 'deepseek-v4-pro' } };
-  const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
+  const result = JSON.stringify({ status: 'pass', summary: 'done' });
   let patch: unknown;
   const commands = scriptCommands(async ({ args = [] }) => {
     const index = args.indexOf('--patch');
@@ -376,7 +376,7 @@ it('writes raw DeepSeek output and metadata to the run agent log directory', asy
     JSON.stringify({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { inputTokens: 4, outputTokens: 1 } }),
     JSON.stringify({
       type: 'final', sessionId: 'session-1', reason: { kind: 'completed' },
-      text: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }),
+      text: JSON.stringify({ status: 'pass', summary: 'done' }),
     }),
   ].join('\n');
   scriptCommands(async () => ({ stdout }));
@@ -409,7 +409,7 @@ it('runs Antigravity through agy stream-json and reports measured usage', async 
     balanced: { model: 'gemini-helium-high', effort: 'high' },
     frontier: { model: 'gemini-helium-high', effort: 'high' },
   };
-  const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
+  const result = JSON.stringify({ status: 'pass', summary: 'done' });
   const commands = scriptCommands(async () => ({
     stdout: [
       JSON.stringify({ event: 'init', conversation_id: 'conv-1', init: { model: 'gemini-helium-high' } }),
@@ -475,7 +475,7 @@ it('grants pack toolReadableRoots in the sandbox only for shell-enabled jobs wit
     const prompt = args[args.indexOf('-p') + 1] ?? '';
     const audit = prompt.includes('"role":"auditor"');
     const body = audit ? { status: 'pass', summary: 'done', citations: [] }
-      : { status: 'pass', summary: 'done', outputFiles: [] };
+      : { status: 'pass', summary: 'done' };
     return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
   });
   const dispatch = createDispatch(spec);
@@ -541,7 +541,7 @@ it('keeps status failed locked on correction retries for blocking, malformed, or
     {
       assignment: { ...work, role: 'auditor' as const, job: 'parity' as const, obligations: [] },
       first: {
-        status: 'pass', summary: 'audit note', witnessed: [], citations: [],
+        status: 'pass', summary: 'audit note', citations: [],
         findings: [{ id: 'note', message: 'minor defect', paths: ['lib'], obligations: [], severity: 'minor' }],
       },
     },
@@ -553,8 +553,8 @@ it('keeps status failed locked on correction retries for blocking, malformed, or
       prompts.push(args[args.indexOf('-p') + 1]);
       calls++;
       const retry = assignment.role === 'auditor'
-        ? { status: 'pass', summary: 'tried to drop finding', witnessed: [], citations: [], findings: [] }
-        : { status: 'pass', summary: 'tried to clear failure', outputFiles: [] };
+        ? { status: 'pass', summary: 'tried to drop finding', citations: [], findings: [] }
+        : { status: 'pass', summary: 'tried to clear failure' };
       return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? first : retry) }) };
     });
 

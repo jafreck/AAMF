@@ -90,14 +90,14 @@ it('runs Unit Phase B verification + resolver.verify, then Phase C parity audit 
       expect(req.grants.shell).toBe(true);
       verifyRepaired = true;
       await writeFile(join(cwd, 'core/a.ts'), 'compiled-a');
-      return result.parse({ status: 'pass', summary: 'fixed build', outputFiles: ['core/a.ts'] });
+      return result.parse({ status: 'pass', summary: 'fixed build' });
     }
     if (a.role === 'resolver' && a.job === 'parity') {
       const req = materialize(f.spec, a);
       expect(req.grants).toEqual({ read: true, write: true, shell: false, delegate: false });
       parityRepairs.push(a);
       for (const file of a.scope) await writeFile(join(cwd, file), `parity-fixed:${file}`);
-      return result.parse({ status: 'pass', summary: 'fixed parity cluster', outputFiles: [...a.scope] });
+      return result.parse({ status: 'pass', summary: 'fixed parity cluster' });
     }
     return undefined;
   };
@@ -146,7 +146,7 @@ it('lands concurrent Stage 3 units editing different manifests via the reconcile
     if (a.job === 'scaffold') {
       await writeFile(join(cwd, 'Cargo.toml'), '[workspace]\nmembers = ["alpha", "beta", "top"]\n');
       await writeFile(join(cwd, 'Cargo.lock'), 'lock:\ninitial\n');
-      return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['Cargo.toml', 'Cargo.lock'] });
+      return result.parse({ status: 'pass', summary: 'scaffolded' });
     }
     if (a.job === 'task' && (a.scope[0] === 'alpha' || a.scope[0] === 'beta')) {
       const name = a.scope[0];
@@ -155,7 +155,6 @@ it('lands concurrent Stage 3 units editing different manifests via the reconcile
       await writeFile(join(cwd, name, 'lib.rs'), `pub fn ${name}() {}\n`);
       return result.parse({
         status: 'pass', summary: `implemented ${name}`,
-        outputFiles: [`${name}/Cargo.toml`, `${name}/lib.rs`],
       });
     }
     return undefined;
@@ -183,7 +182,7 @@ it('recovers cleanly from a 3-way text conflict on a shared spillover file witho
     if (a.job === 'scaffold') {
       await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
       await writeFile(join(cwd, 'registry.ts'), 'export const entries = [\n  "base",\n];\n');
-      return result.parse({ status: 'pass', summary: 'scaffold', outputFiles: ['package.json', 'registry.ts'] });
+      return result.parse({ status: 'pass', summary: 'scaffold' });
     }
     if (a.job === 'task' && (a.scope[0] === 'a/mod.ts' || a.scope[0] === 'b/mod.ts')) {
       const tag = a.scope[0].startsWith('a/') ? 'a' : 'b';
@@ -193,14 +192,13 @@ it('recovers cleanly from a 3-way text conflict on a shared spillover file witho
       return result.parse({
         status: 'pass',
         summary: `added ${tag}`,
-        outputFiles: [a.scope[0]],
         outOfScopeEdits: [{ path: 'registry.ts', reason: `register ${tag}` }],
       });
     }
     if (a.role === 'resolver' && a.scope.includes('registry.ts')) {
       conflictResolved = true;
       await writeFile(join(cwd, 'registry.ts'), 'export const entries = [\n  "a",\n  "b",\n];\n');
-      return result.parse({ status: 'pass', summary: 'merged registry entries', outputFiles: ['registry.ts'] });
+      return result.parse({ status: 'pass', summary: 'merged registry entries' });
     }
     return undefined;
   };

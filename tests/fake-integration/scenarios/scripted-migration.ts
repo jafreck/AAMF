@@ -45,7 +45,6 @@ export async function fixture(rounds = 3, width = 3) {
       if (a.job === 'parity' && hooks.parity) return hooks.parity(a, env, ledger);
       return result.parse({
         ...answer,
-        witnessed: a.obligations,
         citations: a.obligations.map(id => ({ id, path: a.scope[0] ?? 'src/index.js', reason: 'Inspected' })),
       });
     }
@@ -54,24 +53,24 @@ export async function fixture(rounds = 3, width = 3) {
       await mkdir(join(env.cwd, 'src'), { recursive: true });
       await writeFile(join(env.cwd, 'package.json'), '{"name":"convergence","private":true,"type":"module"}\n');
       await writeFile(join(env.cwd, 'src/index.js'), 'export {};\n');
-      return result.parse({ ...answer, outputFiles: ['package.json', 'src/index.js'] });
+      return result.parse({ ...answer });
     }
     if (options.noEdit && a.role === 'finalizer') {
-      return result.parse({ ...answer, outputFiles: [] });
+      return result.parse({ ...answer });
     }
     const file = a.scope[0] ?? 'src/index.js';
     await mkdir(dirname(join(env.cwd, file)), { recursive: true });
     await writeFile(join(env.cwd, file), `${a.role}:${file}`);
     if (options.reproduce && a.role === 'finalizer' && a.job === 'test') {
       return result.parse({
-        ...answer, status: 'failed', outputFiles: [file],
+        ...answer, status: 'failed',
         findings: [{
           ...finding('fractions'), test: { path: file, name: 'fractional' },
           paths: ['src/index.js'], obligations: ['behavior'],
         }],
       });
     }
-    return result.parse({ ...answer, outputFiles: [file] });
+    return result.parse({ ...answer });
   };
   const verify: Verify = async subject => {
     const has = (path: string) => existsSync(join(subject.cwd, path));

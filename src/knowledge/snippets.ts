@@ -18,7 +18,7 @@ export async function assignedSnippets(requested: readonly string[], ranges: rea
     const count = lines.get(file);
     if (count === undefined) throw new Error(`Unknown indexed source: ${file}`);
     const assigned = assignments.get(file);
-    if (paths.has(file) && ranges?.length && !assigned) throw new Error(`Missing assigned range: ${file}`);
+    if (ranges?.length && !assigned) throw new Error(`Missing assigned range: ${file}`);
     const source = await read(file);
     let text = source;
     if (assigned && !(assigned.length === 1 && assigned[0].start === 1 && assigned[0].end === count)) {

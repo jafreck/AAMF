@@ -21,8 +21,6 @@ export function validateClaims(_work: Assignment, value: Result): asserts value 
   if (value.findings.some(finding => finding.deferredToStage !== undefined && blockingFinding(finding))) {
     throw new ResponseCorrection('Only minor or info findings may set deferredToStage');
   }
-  unique(value.witnessed, 'witness');
-  if (value.outputFiles) unique(value.outputFiles, 'output file');
   if (value.outOfScopeEdits) unique(value.outOfScopeEdits.map(item => item.path), 'out-of-scope edit');
   if (value.spilloverReview) unique(value.spilloverReview.map(item => item.path), 'spillover review');
 }

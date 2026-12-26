@@ -20,7 +20,7 @@ it('captures justified outOfScopeEdits, confirms them in task audit, and merges 
       await mkdir(join(cwd, 'lib'), { recursive: true });
       await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
       await writeFile(join(cwd, 'lib/index.ts'), 'export const version = 1;\n');
-      return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json', 'lib/index.ts'] });
+      return result.parse({ status: 'pass', summary: 'scaffolded' });
     }
     if (a.job === 'task' && a.scope[0] === 'lib/a.ts') {
       await writeFile(join(cwd, 'lib/a.ts'), 'export const a = 1;\n');
@@ -28,7 +28,6 @@ it('captures justified outOfScopeEdits, confirms them in task audit, and merges 
       return result.parse({
         status: 'pass',
         summary: 'implemented a and registered export',
-        outputFiles: ['lib/a.ts'],
         outOfScopeEdits: [{ path: 'lib/index.ts', reason: 'export module a from unit barrel' }],
       });
     }
@@ -40,7 +39,6 @@ it('captures justified outOfScopeEdits, confirms them in task audit, and merges 
       return result.parse({
         status: 'pass',
         summary: 'spillover approved',
-        witnessed: a.obligations,
         spilloverReview: [{ path: 'lib/index.ts', approved: true, note: 'barrel export needed' }],
       });
     }
@@ -73,7 +71,7 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
       await mkdir(join(cwd, 'lib'), { recursive: true });
       await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
       await writeFile(join(cwd, 'shared.ts'), 'export const safe = true;\n');
-      return result.parse({ status: 'pass', summary: 'scaffold', outputFiles: ['package.json', 'shared.ts'] });
+      return result.parse({ status: 'pass', summary: 'scaffold' });
     }
     if (a.job === 'task') {
       await mkdir(join(cwd, 'lib'), { recursive: true });
@@ -83,7 +81,6 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
         return result.parse({
           status: 'pass',
           summary: 'modified shared',
-          outputFiles: ['lib/module'],
           outOfScopeEdits: [{ path: 'shared.ts', reason: 'attempted shortcut' }],
         });
       }
@@ -92,7 +89,6 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
       return result.parse({
         status: 'pass',
         summary: 'reverted harmful spillover',
-        outputFiles: ['lib/module'],
         outOfScopeEdits: [{ path: 'shared.ts', reason: 'reverted shortcut' }],
       });
     }
@@ -112,7 +108,6 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
       return result.parse({
         status: 'pass',
         summary: 'clean after revert',
-        witnessed: a.obligations,
         spilloverReview: [{ path: 'shared.ts', approved: true, note: 'reverted cleanly' }],
       });
     }
@@ -145,14 +140,13 @@ it('eagerly reverifies and repairs a completed upstream unit when downstream spi
       return result.parse({
         status: 'pass',
         summary: 'added helper in lib and implemented consumer',
-        outputFiles: ['consumer/module'],
         outOfScopeEdits: [{ path: 'lib/module', reason: 'expose helper needed by consumer' }],
       });
     }
     if (a.role === 'resolver' && a.job === 'verify') {
       libRepaired = true;
       await writeFile(join(cwd, 'lib/module'), 'lib-repaired-compatible');
-      return result.parse({ status: 'pass', summary: 'repaired upstream lib', outputFiles: ['lib/module'] });
+      return result.parse({ status: 'pass', summary: 'repaired upstream lib' });
     }
     return undefined;
   };
@@ -202,7 +196,7 @@ it('re-verifies already-completed sibling dependents in topological order and re
     if (a.job === 'task' && a.scope[0] === 'sibling/module') {
       await mkdir(dirname(join(cwd, 'sibling/module')), { recursive: true });
       await writeFile(join(cwd, 'sibling/module'), 'sibling-uses-v1');
-      return result.parse({ status: 'pass', summary: 'sibling v1', outputFiles: ['sibling/module'] });
+      return result.parse({ status: 'pass', summary: 'sibling v1' });
     }
     if (a.job === 'task' && a.scope[0] === 'consumer/module') {
       await mkdir(dirname(join(cwd, 'consumer/module')), { recursive: true });
@@ -211,21 +205,20 @@ it('re-verifies already-completed sibling dependents in topological order and re
       return result.parse({
         status: 'pass',
         summary: 'updated lib to v2 for consumer',
-        outputFiles: ['consumer/module'],
         outOfScopeEdits: [{ path: 'lib/module', reason: 'bump lib API to v2' }],
       });
     }
     if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'lib/module') {
       await writeFile(join(cwd, 'lib/module'), 'lib-v2-fixed');
-      return result.parse({ status: 'pass', summary: 'fixed lib v2', outputFiles: ['lib/module'] });
+      return result.parse({ status: 'pass', summary: 'fixed lib v2' });
     }
     if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'sibling/module') {
       await writeFile(join(cwd, 'sibling/module'), 'sibling-uses-v2');
-      return result.parse({ status: 'pass', summary: 'adapted sibling to lib v2', outputFiles: ['sibling/module'] });
+      return result.parse({ status: 'pass', summary: 'adapted sibling to lib v2' });
     }
     if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'consumer/module') {
       await writeFile(join(cwd, 'consumer/module'), 'consumer-uses-v2-fixed');
-      return result.parse({ status: 'pass', summary: 'adapted consumer to lib v2 fixed', outputFiles: ['consumer/module'] });
+      return result.parse({ status: 'pass', summary: 'adapted consumer to lib v2 fixed' });
     }
     return undefined;
   };
@@ -313,7 +306,7 @@ it('runs post-merge verification on an in-flight sibling when its upstream depen
       await slowWait;
       await mkdir(dirname(join(cwd, 'slow/module')), { recursive: true });
       await writeFile(join(cwd, 'slow/module'), 'slow-against-v1');
-      return result.parse({ status: 'pass', summary: 'slow against v1', outputFiles: ['slow/module'] });
+      return result.parse({ status: 'pass', summary: 'slow against v1' });
     }
     if (a.job === 'task' && a.scope[0] === 'fast/module') {
       await slowStarted;
@@ -323,14 +316,13 @@ it('runs post-merge verification on an in-flight sibling when its upstream depen
       return result.parse({
         status: 'pass',
         summary: 'fast bumped lib to v2',
-        outputFiles: ['fast/module'],
         outOfScopeEdits: [{ path: 'lib/module', reason: 'bump lib to v2' }],
       });
     }
     if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'slow/module') {
       slowAdapted = true;
       await writeFile(join(cwd, 'slow/module'), 'slow-against-v2');
-      return result.parse({ status: 'pass', summary: 'adapted slow to v2', outputFiles: ['slow/module'] });
+      return result.parse({ status: 'pass', summary: 'adapted slow to v2' });
     }
     return undefined;
   };

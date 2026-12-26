@@ -1,11 +1,6 @@
 import type { Spec } from '../configuration.ts';
-import type { Plan, RoleInputs, Task } from '../contracts.ts';
+import type { FinalizationEvidence, Plan, RoleInputs, Task } from '../contracts.ts';
 import { isTestPath, language } from '../languages/index.ts';
-
-export interface FinalizationEvidence {
-  files: ReadonlyMap<string, unknown>;
-  checks?: readonly { name: string; waiver: string | null }[];
-}
 
 function workspaceCommands(spec: Spec, files: FinalizationEvidence['files'] | undefined) {
   const pack = language(spec, spec.target.language);

@@ -124,11 +124,10 @@ export const planPatch = z.strictObject({
 export type PlanPatch = z.infer<typeof planPatch>;
 export const result = z.strictObject({
   status: z.enum(['pass', 'failed']), summary: z.string(),
-  findings: z.array(reportedIssue).default([]), witnessed: z.array(id).default([]),
+  findings: z.array(reportedIssue).default([]),
   plan: proposal.optional(), planPatch: planPatch.optional(),
   citations: z.array(citation).optional(),
   replanRequest: replanRequest.optional(),
-  outputFiles: z.array(path).optional(),
   outOfScopeEdits: z.array(outOfScopeEdit).optional(),
   spilloverReview: z.array(spilloverReview).optional(),
 });

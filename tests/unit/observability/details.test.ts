@@ -164,8 +164,8 @@ it('preserves gate diagnostic tails and prevents verbose gates from starving inv
     step: detail(1, 'failed').step,
     invocations: [{
       id: 'inv-1', stepId: 1, role: 'implementer', job: 'task', model: 'm',
-      prefixHash: 'p', promptHash: 'h', targetTree: null, input: {},
-      output: { status: 'pass', summary: 'ok', findings: [], witnessed: [], outOfScopeEdits: [] },
+      prefixHash: 'p', promptHash: 'h', input: {},
+      output: { status: 'pass', summary: 'ok', findings: [], outOfScopeEdits: [] },
       usage: { coverage: 'unknown' },
       diagnostics: { exitCode: 1, failureKind: 'transport', retryAfterMs: 500 },
       metadata: null,

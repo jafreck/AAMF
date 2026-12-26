@@ -54,20 +54,19 @@ function setup() {
     }
     if (a.role === 'implementer' && a.job === 'scaffold') {
       writeFileSync(join(env.cwd, 'package.json'), '{"name":"test","private":true,"type":"module"}\n');
-      return result.parse({ ...success, outputFiles: ['package.json'] });
+      return result.parse({ ...success });
     }
     if (a.role === 'implementer') {
       writeFileSync(join(env.cwd, 'value.js'), 'export const value = 1;\n');
-      return result.parse({ ...success, outputFiles: ['value.js'] });
+      return result.parse({ ...success });
     }
     if (a.role === 'auditor') {
       return result.parse({
         ...success,
-        witnessed: a.obligations,
         citations: a.obligations.map(id => ({ id, path: 'value.js', reason: 'export' })),
       });
     }
-    return result.parse({ ...success, outputFiles: [] });
+    return result.parse({ ...success });
   };
   const verify: Verify = async ({ scope }) => [{ name: scope, severity: 'hard', passed: true, durationMs: 0, diagnostics: '' }];
   const adapters = { dispatch, index, verify };

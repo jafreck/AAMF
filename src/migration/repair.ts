@@ -243,8 +243,7 @@ export function classifyGates(
     const nonBlockingOnly = Boolean(gate.findings?.length)
       && gate.findings!.every(f => !blockingFinding(f) || isDeferredFinding(f, stage));
     const isAdvisory = gate.severity === 'advisory'
-      || (gate.severity === undefined && nonBlockingOnly)
-      || (gate.severity === undefined && scope === 'unit' && stage === 3 && gate.name.includes('lint') && nonBlockingOnly);
+      || (gate.severity === undefined && nonBlockingOnly);
     const tagged: Gate = { ...gate, severity: isAdvisory ? 'advisory' : 'hard' };
     classified.push(tagged);
     if (isAdvisory) advisory.push(tagged);
@@ -776,15 +775,7 @@ export async function runVerifyCycle(
       current = combined;
     }
   }
-
-  return {
-    passed: false,
-    revision: current,
-    gates: [],
-    advisoryFindings: [],
-    openFindings: [],
-    rounds: options.maxRounds,
-  };
+  throw new Error(`Unreachable verification cycle exit for ${options.name}`);
 }
 
 interface ParityShard {
@@ -1218,12 +1209,5 @@ export async function runParityCycle(
       };
     }
   }
-
-  return {
-    passed: false,
-    revision: current,
-    openFindings: [],
-    deferredFindings: [],
-    rounds: options.maxRounds,
-  };
+  throw new Error(`Unreachable parity cycle exit for ${options.name}`);
 }

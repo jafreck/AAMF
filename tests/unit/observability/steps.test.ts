@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { context, gateStatus, ordinals, summarizeSteps } from '../../../src/observability/client/context.ts';
 import { project } from '../../../src/observability/projection.ts';
-import { classifyStep, parseInputComposition } from '../../../src/policy/observations.ts';
+import { classifyStep } from '../../../src/policy/observations.ts';
 import type { StepKind, StepOutcome } from '../../../src/state/execution.ts';
 import type { DashboardFacts, StepRecord } from '../../../src/state/read-model.ts';
 
@@ -65,12 +65,6 @@ const step = (id: number, name: string, kind: StepKind, outcome: StepOutcome | n
   endedAt: outcome === null ? null : id * 1000 + 300,
 });
 
-test('parseInputComposition extracts task and anchor id including task ids with colons', () => {
-  expect(parseInputComposition('inputs:cfg-dynamic-service:12')).toEqual({ task: 'cfg-dynamic-service', anchor: '12' });
-  expect(parseInputComposition('inputs:unit:sub:42')).toEqual({ task: 'unit:sub', anchor: '42' });
-  expect(parseInputComposition('task:cfg-dynamic-service')).toBeNull();
-});
-
 test('classifyStep distinguishes deterministic steps from agent invocations', () => {
   expect(classifyStep({ name: 'init', kind: 'init', outcome: 'completed' }, false)).toEqual({
     kind: 'deterministic', label: 'Source index', detail: null,
@@ -101,19 +95,19 @@ test('ordinals and summarizeSteps count deterministic steps, agent steps, and re
     invocations: [
       {
         id: 'i1', stepId: 50, role: 'implementer', job: 'task', model: 'm', prefixHash: 'p', promptHash: 'h',
-        targetTree: null, input: null, output: null, usage: null, diagnostics: null, metadata: null,
+        input: null, output: null, usage: null, diagnostics: null, metadata: null,
         inputTokens: null, outputTokens: null, cacheRead: null, cacheWrite: null, cost: null, error: null,
         startedAt: 50_000, endedAt: 50_200,
       },
       {
         id: 'i2', stepId: 51, role: 'auditor', job: 'task', model: 'm', prefixHash: 'p', promptHash: 'h',
-        targetTree: null, input: null, output: null, usage: null, diagnostics: null, metadata: null,
+        input: null, output: null, usage: null, diagnostics: null, metadata: null,
         inputTokens: null, outputTokens: null, cacheRead: null, cacheWrite: null, cost: null, error: null,
         startedAt: 51_000, endedAt: 51_200,
       },
       {
         id: 'i3', stepId: 52, role: 'implementer', job: 'task', model: 'm', prefixHash: 'p', promptHash: 'h',
-        targetTree: null, input: null, output: null, usage: null, diagnostics: null, metadata: null,
+        input: null, output: null, usage: null, diagnostics: null, metadata: null,
         inputTokens: null, outputTokens: null, cacheRead: null, cacheWrite: null, cost: null, error: null,
         startedAt: 52_000, endedAt: 52_200,
       },

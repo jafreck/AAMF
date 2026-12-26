@@ -1,4 +1,4 @@
-import type { Plan, RoleInputs } from '../contracts.ts';
+import type { Plan, RoleInputs, TreeEvidence } from '../contracts.ts';
 import type { Spec } from '../configuration.ts';
 import { dependencyGuidance } from './dependencies.ts';
 
@@ -20,12 +20,6 @@ export function projectConstraints(spec: Spec, planning: boolean) {
 
 export function frozenArchitecture(plan: Plan | undefined) {
   return plan?.architecture ?? '';
-}
-
-export interface TreeEvidence {
-  readonly tree: string;
-  readonly kind: NonNullable<RoleInputs['evidence']>;
-  readonly content: string;
 }
 
 export function targetEvidence(kind: RoleInputs['evidence'], tree: string, evidence?: TreeEvidence) {

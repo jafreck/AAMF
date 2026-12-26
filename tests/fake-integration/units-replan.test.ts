@@ -139,11 +139,11 @@ it('runs agent scaffolding with guidance and retries on verification failure', a
     expect(prompt).toContain('Use strict ESM workspace layout');
     await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
     if (scaffoldAttempts === 1) {
-      return result.parse({ status: 'pass', summary: 'partial scaffold', outputFiles: ['package.json'] });
+      return result.parse({ status: 'pass', summary: 'partial scaffold' });
     }
     expect(a.previous?.error).toContain('Missing tsconfig.json');
     await writeFile(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n');
-    return result.parse({ status: 'pass', summary: 'fixed scaffold', outputFiles: ['tsconfig.json'] });
+    return result.parse({ status: 'pass', summary: 'fixed scaffold' });
   };
   const head = await f.execute('run', 'skeleton');
   expect(scaffoldAttempts).toBe(2);
@@ -168,10 +168,10 @@ it('syncs workspace manifests on replan and reverts plan on rewind to skeleton',
         expect(details.removedUnits).toEqual(['app']);
         expect(details.preservedUnits).toEqual(['lib']);
         await writeFile(join(cwd, 'workspace-manifest.json'), JSON.stringify({ members: ['lib', 'app-a', 'app-b'] }));
-        return result.parse({ status: 'pass', summary: 'synced workspace', outputFiles: ['workspace-manifest.json'] });
+        return result.parse({ status: 'pass', summary: 'synced workspace' });
       }
       await writeFile(join(cwd, 'workspace-manifest.json'), JSON.stringify({ members: ['lib', 'app'] }));
-      return result.parse({ status: 'pass', summary: 'initial scaffold', outputFiles: ['workspace-manifest.json'] });
+      return result.parse({ status: 'pass', summary: 'initial scaffold' });
     }
     if (a.role === 'planner' && a.job === 'replan') {
       replanned = true;

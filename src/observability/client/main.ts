@@ -103,7 +103,6 @@ function start() {
       loreStatus = 'ready';
     }
   }
-  const liveLore = live;
   const details = new Details(live);
   let ctx = context(run, live);
 
@@ -139,7 +138,7 @@ function start() {
   }
 
   function ensureLore() {
-    if (!liveLore || loreStatus === 'loading' || loreStatus === 'ready') return;
+    if (!live || loreStatus === 'loading' || loreStatus === 'ready') return;
     loreStatus = 'loading';
     loreError = '';
     void fetch('/api/lore', { cache: 'no-store' }).then(async response => {

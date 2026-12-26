@@ -26,14 +26,6 @@ Use unique, stable IDs consisting of letters, digits, `.`, `_` and `-`, starting
 - A hard gate failure that emits no structured findings envelope routes to a unit- or workspace-scoped fallback repair package rather than aborting with zero authority.
 - Repair agents and task implementers are not blocked from touching files outside their assigned paths when a genuine fix requires it: out-of-scope changes are captured with structured `outOfScopeEdits` justifications (`{ path, reason }`), 3-way merged safely, and confirmed by post-audit.
 
-## Source checks
-
-Each language pack owns its source checks. AAMF supplies the pack with the files in scope, active profiles, active rules, the FFI policy, and the prohibited dependency names; the pack returns findings per rule. Rules are `stub` (placeholder implementations), `ffi` (unsafe or native linkage, prohibited crate references, and crate-root unsafe policy where the pack defines one), and `lint-suppression` when strict lint is enabled.
-
-The Node/TypeScript pack uses its built-in syntax analyzer for placeholder exceptions and calls, explicit native delegation, and suppression directives in comments; nonliteral module resolution can make `ffi` checking unavailable. The Rust pack scans comment- and string-masked source for placeholders, unsafe/FFI/native linkage, prohibited crate references, and crate-root `#![forbid(unsafe_code)]`, plus lint suppression. These checks are lexical/structural, not full parsing or macro expansion, and do not prove semantic equivalence.
-
-Rules a pack does not support, and checks a pack marks unavailable, require exact `source-checks-unavailable:<rule>` waivers. A waiver does not excuse a reported violation, a missing result, or a stale response. Findings need unique stable IDs, a covered path, a message, and optionally a positive line.
-
 ## Resolved dependencies
 
 Manifest declarations are always inspected. A prohibited dependency or disabled external dependencies require resolved evidence. Supported Cargo and npm manifests can use the pack's lockfile checks. A `resolved-dependencies` waiver covers unavailable built-in evidence, not a known prohibited dependency.

@@ -61,17 +61,14 @@ switch (assignment.role) {
       mkdirSync('src', { recursive: true });
       writeFileSync('package.json', '{"name":"arithmetic","private":true,"type":"module"}\\n');
       writeFileSync('src/index.js', 'export {};\\n');
-      answer.outputFiles = ['package.json', 'src/index.js'];
       break;
     }
     if (correction) {
-      answer.outputFiles = correction.edits;
       break;
     }
     if (!existsSync('src/index.js')) throw Error('missing scaffold');
     writeFileSync('src/index.js', inject ? 'export function double(n) { return Math.trunc(n) * 2; }' : 'export function double(n) { return n * 2; }');
     writeFileSync('double.test.js', "import {test} from 'node:test'; import {double} from './src/index.js'; test('double',()=>{if(double(3)!==6)throw Error()});");
-    answer.outputFiles = ['src/index.js', 'double.test.js'];
     break;
   case 'auditor': {
     const files = assignment.scope.filter(existsSync);
@@ -79,17 +76,14 @@ switch (assignment.role) {
       const text = readFileSync(file, 'utf8');
       if (file === 'src/index.js' && !text.includes(' * 2')) throw Error('missing arithmetic');
     }
-    answer.witnessed = assignment.obligations;
     answer.citations = assignment.obligations.map(id => ({ id, path: 'src/index.js', line: 1, reason: 'double returns n * 2' }));
     if (!inject && assignment.job === 'task' && assignment.scope.includes('src/index.js') && !correction) {
-      answer.witnessed = ['even', 'even'];
     }
     break;
   }
   case 'finalizer':
     if (assignment.job === 'test') {
       writeFileSync('example.test.js', "import {test} from 'node:test'; import {strictEqual} from 'node:assert'; import {double} from './src/index.js'; test('fractions',()=>strictEqual(double(0.25),0.5));");
-      answer.outputFiles = ['example.test.js'];
       if (inject) {
         answer.status = 'failed';
         answer.findings = [{
@@ -102,12 +96,10 @@ switch (assignment.role) {
       }
     } else {
       writeFileSync('README.md', 'double(4) returns 8');
-      answer.outputFiles = ['README.md'];
     }
     break;
   case 'resolver': {
     writeFileSync('src/index.js', 'export function double(n) { return n * 2; }');
-    answer.outputFiles = ['src/index.js'];
     break;
   }
   default: throw Error(JSON.stringify(assignment.findings));

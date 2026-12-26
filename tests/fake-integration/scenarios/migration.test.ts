@@ -19,7 +19,7 @@ it('ports a module from proposal through audited finalization without external t
       expect(await readFile(join(cwd, 'src/index.js'), 'utf8')).toBe(output.get('src/index.js'));
     }
     await writeFile(join(cwd, path), output.get(path)!);
-    return result.parse({ status: 'pass', summary: role, outputFiles: [path] });
+    return result.parse({ status: 'pass', summary: role });
   };
   const final = await run('final');
   using ledger = db();
