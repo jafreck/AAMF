@@ -59,7 +59,7 @@ CREATE TABLE steps (
   kind TEXT NOT NULL CHECK (kind IN (
     'init', 'plan', 'scaffold', 'implement', 'task-audit', 'task-repair',
     'verify', 'verify-repair', 'parity-audit', 'parity-repair', 'merge',
-    'reverify', 'replan', 'finalize-test', 'finalize-docs', 'finalize-verify', 'adopt'
+    'reverify', 'replan', 'finalize-test', 'finalize-verify'
   )),
   name TEXT NOT NULL,
   attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no >= 1),
@@ -159,9 +159,7 @@ CREATE TABLE gate_runs (
   exit_code INTEGER,
   duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
   diagnostics TEXT NOT NULL DEFAULT '',
-  waiver TEXT,
   findings_json TEXT,
-  attribution_json TEXT,
   created_at INTEGER NOT NULL
 ) STRICT;
 
@@ -179,7 +177,6 @@ CREATE TABLE findings (
   paths_json TEXT NOT NULL,
   obligations_json TEXT NOT NULL DEFAULT '[]',
   evidence_json TEXT,
-  test_json TEXT,
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'repaired', 'confirmed', 'deferred')),
   deferred_to_stage INTEGER CHECK (deferred_to_stage IS NULL OR deferred_to_stage IN (4, 5)),
   resolved_step_id INTEGER REFERENCES steps(id),
@@ -189,7 +186,7 @@ CREATE TABLE findings (
 
 CREATE TABLE exports (
   id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  kind TEXT NOT NULL CHECK (kind IN ('export', 'rewind', 'retry', 'adopt')),
+  kind TEXT NOT NULL CHECK (kind IN ('export', 'rewind', 'retry')),
   generation INTEGER NOT NULL CHECK (generation >= 1),
   session TEXT REFERENCES sessions(id),
   source TEXT,

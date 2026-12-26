@@ -21,7 +21,7 @@ const plan = proposal.parse({
     ] },
   ],
   obligations: [{ id: 'signed', description: 'signed values' }],
-  finalization: { tests: ['test.js'], documentation: ['README.md'] },
+  finalization: { tests: ['test.js'] },
 });
 const target = { commit: 'commit', tree: 'tree' };
 

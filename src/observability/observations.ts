@@ -24,13 +24,10 @@ import {
   type Usage,
 } from '../state/read-model.ts';
 import { boundStepDetail } from './detail.ts';
-import { offline } from './export.ts';
-
 export type EvidenceState = 'available' | 'absent' | 'unavailable' | 'unreadable' | 'not-included';
 export type EvidenceResult<T = string> = { state: EvidenceState; value?: T; reason?: string };
 import type { BoundedStepDetail } from './model.ts';
-import { offlinePage } from './page.ts';
-import { observeQueries, projectQueries, type LiveReader, type Snapshot } from './projection.ts';
+import { observeQueries, type LiveReader, type Snapshot } from './projection.ts';
 
 export interface ScopedCursor extends RunCursor {
   readonly runId: string;
@@ -309,18 +306,6 @@ export class RunObservations {
   report(format: 'markdown' | 'json'): string | ReportJson;
   report(format: 'markdown' | 'json' = 'markdown') {
     return this.reader.snapshot(queries => new ReportGenerator().generate(queries.report(), format));
-  }
-
-  exportOffline() {
-    const lore = this.loreReader();
-    return offline({
-      start: () => this.reader.snapshot(queries => ({ marker: queries.marker, value: projectQueries(queries) })),
-      marker: () => this.reader.marker(),
-    }, (snapshot, pages, shape) => offlinePage(snapshot.marker, pages, shape, lore));
-  }
-
-  exportHtml() {
-    return this.exportOffline().html;
   }
 }
 

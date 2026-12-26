@@ -1,12 +1,11 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { openDb, setLoreMeta } from '@jafreck/lore';
 import { proposal } from '../src/contracts.ts';
 import { readLoreOverview } from '../src/knowledge/index.ts';
 import { seamId, symbolId } from '../src/knowledge/plan.ts';
-import { html } from '../src/observability/page.ts';
 import { serve } from '../src/observability/server.ts';
 import { activatePlan, recordCheckpoint, recordProposal, recordSource } from '../src/state/checkpoints.ts';
 import {
@@ -231,7 +230,7 @@ function seedRunDb(runDbPath: string) {
       { id: 'break-cycle', description: 'Storage accepts a factory interface instead of importing createRuntime' },
       { id: 'parser-errors', description: 'Parser reports line/column diagnostics for syntax errors' },
     ],
-    finalization: { tests: ['tests/e2e.test.ts'], documentation: ['README.md'] },
+    finalization: { tests: ['tests/e2e.test.ts'] },
     fileMappings: {
       'src/cli/main.ts': 'out/cli/main.js',
       'src/core/runtime.ts': 'out/core/runtime.js',
@@ -420,7 +419,6 @@ async function main() {
     options: {
       out: { type: 'string', default: '.cache/visualize-demo' },
       port: { type: 'string', default: '4173' },
-      html: { type: 'string' },
       open: { type: 'boolean', default: false },
       'seed-only': { type: 'boolean', default: false },
     },
@@ -452,14 +450,6 @@ async function main() {
   console.log(`  run.db:  ${runDbPath}`);
   console.log(`  lore.db: ${loreDbPath} (${Object.keys(overview.files).length} files, ${overview.seams.length} seams, ${overview.cycles.length} cycle)`);
   console.log(`  config:  ${configPath}`);
-
-  if (values.html) {
-    const target = resolve(values.html);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, html(runDbPath));
-    console.log(`Wrote static HTML export to ${target}`);
-    return;
-  }
 
   if (values['seed-only']) return;
 

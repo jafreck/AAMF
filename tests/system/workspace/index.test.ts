@@ -117,7 +117,7 @@ test('checks every path including deletions, mode changes, ignored files and com
   });
 });
 
-test('rejects pack build products in authorized edits, adoption and composition without stripping tracked files', async () => {
+test('rejects pack build products in authorized edits and composition without stripping tracked files', async () => {
   const commit = () => cli('-c', 'user.name=test', '-c', 'user.email=test@local',
     '-c', 'commit.gpgsign=false', 'commit', '-m', 'operator');
   await writeFile(join(target, '.gitignore'), 'target/\n');
@@ -141,7 +141,6 @@ test('rejects pack build products in authorized edits, adoption and composition 
   cli('add', '-f', 'pkg/target/.cache/output');
   commit();
   const delta = await git.initial();
-  await expect(git.adopt(base, { commit: delta.commit }, ['.'])).rejects.toThrow(/build artifact/);
   await expect(git.merge(base, delta, edited, 'replay')).rejects.toThrow(/build artifact/);
 });
 
@@ -285,7 +284,7 @@ test('exports pinned revisions using compare-and-swap without touching active br
   await expect(git.exportRef(rev, 'refs/aamf/run/fake')).rejects.toThrow(/Invalid export/);
 });
 
-test('isolates patch and commit adoption and describes binary changes, literal pathspecs and absence', async () => {
+test('describes binary changes, literal pathspecs and absence', async () => {
   const base = await edit(empty, cwd => writeFile(join(cwd, 'gone'), 'old'));
   const candidate = await edit(base, async cwd => {
     await rm(join(cwd, 'gone'));
@@ -303,14 +302,6 @@ test('isolates patch and commit adoption and describes binary changes, literal p
   const binary = await git.diff(base, candidate, ['[b]']);
   expect(binary).toContain('GIT binary patch');
   expect(binary).not.toContain('+text');
-  const patch = join(root, 'change.patch');
-  await writeFile(patch, await git.diff(base, candidate));
-  await expect(git.adopt(base, { patch }, ['b'])).rejects.toThrow(/outside scope/);
-  await expect(git.adopt(base, { patch }, ['.'])).resolves.toMatchObject({ tree: candidate.tree });
-  cli('update-ref', 'refs/heads/operator', candidate.commit);
-  await expect(git.adopt(base, { commit: 'operator' }, ['.'])).resolves.toMatchObject({ tree: candidate.tree });
-  const partial = await git.adopt(base, { diff: binary }, ['[b]']);
-  expect(await git.changed(base, partial)).toEqual(['[b]']);
   expect(cli('status', '--porcelain')).toBe('');
 });
 

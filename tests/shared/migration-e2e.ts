@@ -41,7 +41,7 @@ switch (assignment.role) {
     answer.plan = {
       architecture: 'ESM',
       obligations: [{ id: 'even', description: 'doubles' }],
-      finalization: { tests: ['example.test.js'], documentation: ['README.md'] },
+      finalization: { tests: ['example.test.js'] },
       units: [{
         id: 'math',
         root: '.',
@@ -83,20 +83,15 @@ switch (assignment.role) {
     break;
   }
   case 'finalizer':
-    if (assignment.job === 'test') {
-      writeFileSync('example.test.js', "import {test} from 'node:test'; import {strictEqual} from 'node:assert'; import {double} from './src/index.js'; test('fractions',()=>strictEqual(double(0.25),0.5));");
-      if (inject) {
-        answer.status = 'failed';
-        answer.findings = [{
-          id: 'writer-id',
-          paths: ['src/index.js'],
-          message: 'Truncating input',
-          obligations: ['even'],
-          test: { path: 'example.test.js', name: 'fractions' },
-        }];
-      }
-    } else {
-      writeFileSync('README.md', 'double(4) returns 8');
+    writeFileSync('example.test.js', "import {test} from 'node:test'; import {strictEqual} from 'node:assert'; import {double} from './src/index.js'; test('fractions',()=>strictEqual(double(0.25),0.5));");
+    if (inject) {
+      answer.status = 'failed';
+      answer.findings = [{
+        id: 'writer-id',
+        paths: ['src/index.js'],
+        message: 'Truncating input',
+        obligations: ['even'],
+      }];
     }
     break;
   case 'resolver': {
@@ -117,7 +112,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage: { input_toke
     const final = await migrate(spec, 'resume', 'final', signal);
     const snapshot = inspect(database(spec));
     expect(snapshot.head?.id).toBe(final.id);
-    expect(snapshot.gateRuns).toContainEqual(expect.objectContaining({ gateName: 'cold-test', passed: true }));
+    expect(snapshot.gateRuns).toContainEqual(expect.objectContaining({ gateName: 'workspace-test', passed: true }));
     expect(snapshot.gateRuns).toContainEqual(expect.objectContaining({ gateName: 'oracle-verify', passed: true }));
     expect(snapshot.usage.input.total).toBe(snapshot.invocations.length * 19);
     using db = open(database(spec), true);
@@ -142,7 +137,7 @@ console.log(JSON.stringify({ result: JSON.stringify(answer), usage: { input_toke
     await deliver(spec, 'head', 'refs/heads/delivery');
     await using git = await openGit(spec, 'verify-delivery');
     expect(await git.observeRef('refs/heads/delivery')).toBe(final.commit);
-    expect(await git.checkout(final, cwd => readFile(join(cwd, 'README.md'), 'utf8'))).toBe('double(4) returns 8');
+    expect(await git.checkout(final, cwd => readFile(join(cwd, 'example.test.js'), 'utf8'))).toContain('fractions');
     expect(inspect(database(spec)).head).toEqual(snapshot.head);
   } finally {
     await rm(dir, { recursive: true, force: true });

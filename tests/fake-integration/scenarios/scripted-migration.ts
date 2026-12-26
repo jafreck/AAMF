@@ -2,7 +2,7 @@ import '../../shared/migration.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { expect, onTestFinished } from 'vitest';
+import { onTestFinished } from 'vitest';
 import { proposal, result, type Dispatch, type Issue, type Stop, type Verify } from '../../../src/contracts.ts';
 import { database, migrate } from '../../../src/run.ts';
 import { schema } from '../../../src/spec.ts';
@@ -27,7 +27,7 @@ export async function fixture(rounds = 3, width = 3) {
   });
   await mkdir(spec.source.path);
   const plan = proposal.parse({
-    architecture: 'single library; Preserve fractions', finalization: { tests: ['app.test.js'], documentation: ['README.md'] },
+    architecture: 'single library; Preserve fractions', finalization: { tests: ['app.test.js'] },
     obligations: [{ id: 'behavior', description: 'same result' }],
     units: [{ id: 'lib', root: 'src', contract: 'same output', tasks: [
       { id: 'library', description: 'port library', sources: ['old.js'], paths: ['src/index.js'], obligations: ['behavior'] },
@@ -65,7 +65,7 @@ export async function fixture(rounds = 3, width = 3) {
       return result.parse({
         ...answer, status: 'failed',
         findings: [{
-          ...finding('fractions'), test: { path: file, name: 'fractional' },
+          ...finding('fractions'),
           paths: ['src/index.js'], obligations: ['behavior'],
         }],
       });
@@ -85,10 +85,8 @@ export async function fixture(rounds = 3, width = 3) {
       if (!readFileSync(join(subject.cwd, 'src/index.js'), 'utf8').startsWith('resolver:')) {
         return [{
           ...gate, name: 'assertions', exitCode: 101, passed: false,
-          attribution: { kind: 'attributed', tests: [{ path: 'app.test.js', name: 'fractional' }] },
         }];
       }
-      expect(subject.requiredTests).toEqual([{ path: 'app.test.js', name: 'fractional' }]);
     }
     return [gate];
   };

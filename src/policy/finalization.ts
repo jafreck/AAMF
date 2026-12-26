@@ -1,7 +1,6 @@
 import type { Spec } from '../configuration.ts';
-import type { FinalizationEvidence, Plan, RoleInputs, Task } from '../contracts.ts';
+import type { FinalizationEvidence, Task } from '../contracts.ts';
 import { isTestPath, language } from '../languages/index.ts';
-
 function workspaceCommands(spec: Spec, files: FinalizationEvidence['files'] | undefined) {
   const pack = language(spec, spec.target.language);
   const { build, test, testRunner } = { ...pack.commands, ...spec.target.commands };
@@ -10,28 +9,19 @@ function workspaceCommands(spec: Spec, files: FinalizationEvidence['files'] | un
   return { build: resolve(build), test: resolve(test), testRunner: testRunner ?? null };
 }
 
-export function finalizationFacts(source: Extract<RoleInputs['source'], 'test-owners' | 'verified-examples'>,
-  spec: Spec, plan: Plan, tasks: readonly Task[], evidence?: FinalizationEvidence) {
+export function finalizationFacts(spec: Spec, tasks: readonly Task[], evidence?: FinalizationEvidence) {
   const { entryPoints, assets } = spec.source;
   const workspace = workspaceCommands(spec, evidence?.files);
-  if (source === 'test-owners') {
-    const owners = tasks.filter(task => task.obligations.length).map(({ obligations, paths }) =>
-      ({ obligations, paths: paths.filter(path => !isTestPath(spec, path)) })).filter(owner => owner.paths.length);
-    return {
-      entryPoints, workspace, owners,
-      assets: assets.map(({ role, kind, notes, path, targetPath }) => ({
-        role, kind, notes, path, targetPath: role === 'deliverable' ? targetPath : undefined,
-      })),
-      oracle: spec.oracle ? {
-        verify: spec.oracle.verifyCommand,
-        differential: spec.oracle.differentialCommand ?? null,
-      } : null,
-    };
-  }
+  const owners = tasks.filter(task => task.obligations.length).map(({ obligations, paths }) =>
+    ({ obligations, paths: paths.filter(path => !isTestPath(spec, path)) })).filter(owner => owner.paths.length);
   return {
-    entryPoints, workspace,
-    deliverables: assets.filter(asset => asset.role === 'deliverable' && asset.targetPath && evidence?.files.has(asset.targetPath)),
-    tests: plan.finalization.tests.filter(path => evidence?.files.has(path)),
-    workspaceChecks: evidence?.checks ?? [],
+    entryPoints, workspace, owners,
+    assets: assets.map(({ role, kind, notes, path, targetPath }) => ({
+      role, kind, notes, path, targetPath: role === 'deliverable' ? targetPath : undefined,
+    })),
+    oracle: spec.oracle ? {
+      verify: spec.oracle.verifyCommand,
+      differential: spec.oracle.differentialCommand ?? null,
+    } : null,
   };
 }

@@ -8,15 +8,12 @@ export const gates = {
   unit: ['manifest-policy', 'unit-build', 'unit-boundary', 'unit-test', 'unit-lint'],
   workspace: ['manifest-policy', 'workspace-build', 'workspace-test', 'workspace-lint', 'workspace-format',
     'oracle-verify', 'oracle-differential'],
-  cold: ['manifest-policy', 'cold-build', 'cold-test', 'cold-lint', 'cold-format',
-    'oracle-verify', 'oracle-differential'],
 };
 export const options = {
   preflight: ['--json', '--skip-index'],
   run: ['--until', '--dry-run'],
   resume: ['--from-safe-point', '--until'],
   retry: ['--guidance', '--model'],
-  adopt: ['--message'],
   export: ['--ref', '--expect'],
 };
 
@@ -41,6 +38,5 @@ export const corpus: Scenario[] = [
   { name: 'invalid stop', args: ['run', '--until', 'nonsense'], status: 1, output: /unsupported|invalid|until|boundary/i },
   { name: 'resume without state', args: ['resume', '--from-safe-point', 'plan', '--until', 'verified'], status: 1, output: missingRun },
   { name: 'retry without state', args: ['retry', 'add', '--guidance', 'Check domain', '--model', 'test'], status: 1, output: missingRun },
-  { name: 'adopt without state', args: ['adopt', 'fix.patch', '--message', 'Fix addition'], status: 1, output: missingRun },
   { name: 'export without state', args: ['export', 'head', '--ref', 'refs/heads/port', '--expect', '0'.repeat(40)], status: 1, output: missingRun },
 ];

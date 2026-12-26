@@ -18,7 +18,7 @@ import { files, snapshot } from '../../../src/verification/tree.ts';
 import { gates as scopeGates } from '../../behavior-corpus.ts';
 
 const assurance = {
-  scaffold: 'build-only', unit: 'tests-only', workspace: 'differential', cold: 'differential',
+  scaffold: 'build-only', unit: 'tests-only', workspace: 'differential',
 };
 
 const isOxlintCheck = (command: string, args?: readonly string[]) => {
@@ -28,70 +28,20 @@ const isOxlintCheck = (command: string, args?: readonly string[]) => {
 
 const node = (code: string) => `node -e "${code}"`;
 
-it('runs real Node evidence, profiles and cold verification on disposable candidates', async () => {
+it('runs real Node evidence on disposable candidates without mutating the checkout', async () => {
   const { spec, env, verify } = await fixture();
-  spec.source.buildProfiles = [{ name: 'debug', defines: ['A', 'B'] }];
   spec.target.commands.build = node(
-    "const fs=require('fs');if(process.env.AAMF_BUILD_PROFILE!=='debug'||process.env.AAMF_BUILD_PROFILE_DEFINES!=='A\\nB'||fs.existsSync('dist'))process.exit(1);fs.mkdirSync('dist');fs.writeFileSync('dist/cache','');",
+    "const fs=require('fs');if(fs.existsSync('dist'))process.exit(1);fs.mkdirSync('dist');fs.writeFileSync('dist/cache','');",
   );
-  for (const scope of ['workspace', 'cold'] as const) {
-    const gates = await verify(scope);
-    expect(gates).toMatchObject([
-      { name: 'manifest-policy', passed: true },
-      { name: `${scope}-build:debug`, passed: true },
-      { name: `${scope}-test`, passed: true, diagnostics: 'node: 1 passed, 0 skipped' },
-      { name: `${scope}-lint`, passed: true },
-    ]);
-  }
+  const gates = await verify('workspace');
+  expect(gates).toMatchObject([
+    { name: 'manifest-policy', passed: true },
+    { name: 'workspace-build', passed: true },
+    { name: 'workspace-test', passed: true, diagnostics: 'node: 1 passed, 0 skipped' },
+    { name: 'workspace-lint', passed: true },
+  ]);
   expect(await readdir(env.cwd)).not.toContain('dist');
   expect(await readdir(join(spec.pipeline.stateDir, 'verification'))).toEqual([]);
-});
-
-it('binds test identities only to complete failing reports, not malformed reports or setup errors', async () => {
-  const { spec, verify, put } = await fixture();
-  await put('index.test.js', 'throw Error("setup failed");');
-  const setup = (await verify()).at(-1);
-  expect(setup?.passed).toBe(false);
-  expect(setup?.attribution).toMatchObject({ kind: 'unattributable', reason: 'non-assertion' });
-  const failedTests = [{ path: 'index.test.js', name: 'preserves fractions' }];
-  await put('index.test.js', `import { describe, it } from 'node:test'; import { strictEqual } from 'node:assert';
-    describe('arithmetic', () => it('preserves fractions', () => strictEqual(0, 0.5)));`);
-  const attribution = { kind: 'attributed', tests: failedTests };
-  expect((await verify()).at(-1)).toMatchObject({ passed: false, exitCode: 1, attribution });
-  spec.target.commands.testRunner = 'json';
-  const run = async (failed: number) => {
-    const report = { total: 1, passed: 0, skipped: 0, failed, failedTests };
-    const encoded = Buffer.from(JSON.stringify(report)).toString('base64');
-    spec.target.commands.test = node(
-      `process.stdout.write(Buffer.from('${encoded}','base64'));process.exit(101);`,
-    );
-    return (await verify()).at(-1);
-  };
-  expect(await run(1)).toMatchObject({ passed: false, exitCode: 101, attribution });
-  const invalid = await run(2);
-  expect(invalid?.passed).toBe(false);
-  expect(invalid?.attribution).toMatchObject({ kind: 'unattributable', reason: 'invalid-report' });
-});
-
-it('requires the protected assertion itself to pass, not just an unrelated test', async () => {
-  const { verify, put, spec } = await fixture();
-  const requiredTests = [{ path: 'index.test.js', name: 'fractions' }];
-  const check = async (skip: boolean) => {
-    await put('index.test.js', `import { test } from 'node:test';
-      test('unrelated', () => {}); test('fractions', { skip: ${skip} }, () => {});`);
-    return (await verify('cold', { requiredTests })).at(-1);
-  };
-  expect(await check(true)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('fractions') });
-  expect(await check(false)).toMatchObject({ passed: true });
-  spec.target.commands.testRunner = 'json';
-  const counts = { total: 1, passed: 1, skipped: 0, failed: 0 };
-  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64');
-  spec.target.commands.test = node(`process.stdout.write(Buffer.from('${encode(counts)}','base64'));`);
-  expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(false);
-  spec.target.commands.test = node(
-    `process.stdout.write(Buffer.from('${encode({ ...counts, passedTests: requiredTests })}','base64'));`,
-  );
-  expect((await verify('workspace', { requiredTests })).at(-1)?.passed).toBe(true);
 });
 
 it('uses custom packs, manifest package selectors and explicit unit boundaries', async () => {
@@ -127,7 +77,7 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   ]);
 });
 
-it('rechecks public and external boundaries and scoped lint on workspace and cold heads', async () => {
+it('rechecks public and external boundaries and scoped lint on workspace heads', async () => {
   const { spec, env, put, verify } = await fixture();
   const member = (id: string, root: string) => unit.parse({
     id, root, contract: 'same answer', tasks: [
@@ -151,23 +101,21 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
   const head = async () => (await snapshot(env.cwd, await files(env.cwd), 'sha1')).tree;
   const tree = await head();
   const profile = verificationProfile(spec);
-  for (const scope of ['workspace', 'cold'] as const) {
-    const subject = { scope, units, profile, tree };
-    const gates = await verify(scope, subject);
-    expect(assess(spec, subject, gates)).toBe('tests-only');
-    expect(gates.map(gate => gate.name)).toEqual([
-      'manifest-policy', `${scope}-build`, `${scope}-boundary:core`, `${scope}-boundary:api`,
-      `${scope}-test`, `${scope}-lint:core`, `${scope}-lint:api`, `${scope}-lint:internal`,
-    ]);
-    expect(assess(spec, subject, gates.filter(g => g.name !== `${scope}-boundary:api`))).toBe('blocked');
-    expect(assess(spec, subject, gates.map(g => g.name === `${scope}-boundary:api`
-      ? { ...gates[2], name: g.name } : g))).toBe('blocked');
-    expect(assess(spec, { ...subject, units: units.map(u => ({ ...u, contract: 'new' })) }, gates)).toBe('blocked');
-  }
+  const subject = { scope: 'workspace' as const, units, profile, tree };
+  const gates = await verify('workspace', subject);
+  expect(assess(spec, subject, gates)).toBe('tests-only');
+  expect(gates.map(gate => gate.name)).toEqual([
+    'manifest-policy', 'workspace-build', 'workspace-boundary:core', 'workspace-boundary:api',
+    'workspace-test', 'workspace-lint:core', 'workspace-lint:api', 'workspace-lint:internal',
+  ]);
+  expect(assess(spec, subject, gates.filter(g => g.name !== 'workspace-boundary:api'))).toBe('blocked');
+  expect(assess(spec, subject, gates.map(g => g.name === 'workspace-boundary:api'
+    ? { ...gates[2], name: g.name } : g))).toBe('blocked');
+  expect(assess(spec, { ...subject, units: units.map(u => ({ ...u, contract: 'new' })) }, gates)).toBe('blocked');
   await put('facade/index.js', 'export const value = -1;');
   const changed = await head();
-  expect((await verify('cold', { units, tree: changed, profile })).at(-1))
-    .toMatchObject({ name: 'cold-boundary:api', passed: false });
+  expect((await verify('workspace', { units, tree: changed, profile })).at(-1))
+    .toMatchObject({ name: 'workspace-boundary:api', passed: false });
   expect((await verify('workspace')).at(-1)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('Scoped lint') });
 });
 
@@ -177,15 +125,15 @@ it('binds exact proof to the tree, profile, stage, unit and complete suite', asy
     verifyCommand: node("if(!require('fs').readFileSync('src/index.js','utf8').includes('42'))process.exit(1);"),
   };
   const tree = (await snapshot(env.cwd, await files(env.cwd), 'sha1')).tree;
-  const subject = { ...env, scope: 'cold' as const, tree, stage: 5, profile: verificationProfile(spec) };
-  const gates = await verify('cold', subject);
+  const subject = { ...env, scope: 'workspace' as const, tree, stage: 5, profile: verificationProfile(spec) };
+  const gates = await verify('workspace', subject);
   expect(assess(spec, subject, gates)).toBe('differential');
   expect(assess(spec, { ...subject, stage: 4 }, gates)).toBe('blocked');
   expect(assess(spec, subject, [...gates, gates[0]])).toBe('blocked');
   expect(assess(spec, subject, gates.slice(0, -1))).toBe('blocked');
   for (const mismatch of [{ tree: '0'.repeat(40) }, { profile: 'other' }]) {
     expect(assess(spec, { ...subject, ...mismatch }, gates)).toBe('blocked');
-    expect(await verify('cold', mismatch)).toMatchObject([{ name: 'verification', passed: false }]);
+    expect(await verify('workspace', mismatch)).toMatchObject([{ name: 'verification', passed: false }]);
   }
   const member = unit.parse({ id: 'u', root: '.', contract: 'api',
     tasks: [{ id: 't', paths: ['src/index.js'], sources: ['input'], description: 'port' }] });
@@ -195,98 +143,7 @@ it('binds exact proof to the tree, profile, stage, unit and complete suite', asy
   expect(assess(spec, { ...scoped, unit: { ...member, id: 'other' } }, checks)).toBe('blocked');
 });
 
-it('distinguishes missing, conflicting and incomplete identities from attributable test failures', async () => {
-  const { spec, verify, env, put } = await fixture();
-  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
-  const test = { path: 'index.test.js', name: 'the answer' };
-  const report = { total: 2, passed: 1, failed: 1, skipped: 0 };
-  let stdout = JSON.stringify(report);
-  let stderr = '';
-  const commands = scriptCommands(async ({ command, args }) => {
-    if (isOxlintCheck(command, args)) return { stdout: '{"diagnostics":[]}' };
-    return command === 'tests' ? { stdout, stderr, exitCode: 101 } : {};
-  });
-  try {
-    const failure = async () => (await verify()).at(-1)?.attribution;
-    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'no-identities' });
-    stdout = JSON.stringify({ ...report, failedTests: [test], passedTests: [test] });
-    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'duplicate-name', test });
-    stdout = JSON.stringify({ ...report, failedTests: [test], passedTests: [] });
-    expect(await failure()).toEqual({ kind: 'unattributable', reason: 'invalid-report' });
-    stdout = JSON.stringify({ ...report, failedTests: [test] });
-    expect(await failure()).toEqual({ kind: 'attributed', tests: [test] });
-    await put('crates/a/tests/e2e.rs', '#[test] fn e2e_fails() {}');
-    const executable = join(env.cwd, 'target/debug/deps/e2e-1234');
-    stdout = [
-      JSON.stringify({ reason: 'compiler-artifact', executable,
-        target: { name: 'e2e', kind: ['test'], doc: false, src_path: join(env.cwd, 'crates/a/tests/e2e.rs') } }),
-      JSON.stringify({ type: 'suite', event: 'started', test_count: 1 }),
-      JSON.stringify({ type: 'test', event: 'started', name: 'e2e_fails' }),
-      JSON.stringify({ type: 'test', event: 'failed', name: 'e2e_fails',
-        stdout: "thread 'e2e_fails' panicked at crates/a/tests/e2e.rs:1:1:\nassertion failed" }),
-      JSON.stringify({ type: 'suite', event: 'failed', passed: 0, failed: 1, ignored: 0 }),
-    ].join('\n');
-    stderr = '     Running tests/e2e.rs (target/debug/deps/e2e-1234)';
-    spec.target.commands.testRunner = 'cargo';
-    expect(await failure()).toEqual({ kind: 'attributed', tests: [{ path: 'crates/a/tests/e2e.rs', name: 'e2e_fails' }] });
-  } finally {
-    commands.mockRestore();
-  }
-});
-
-it('requires complete passing identities on protected runs and validates them whenever supplied', async () => {
-  const { spec, verify } = await fixture();
-  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
-  const report = { total: 1, passed: 1, failed: 0, skipped: 0 };
-  const requiredTests = [{ path: 'index.test.js', name: 'the answer' }];
-  let stdout = JSON.stringify(report);
-  const commands = scriptCommands(async ({ command, args }) => ({
-    stdout: isOxlintCheck(command, args) ? '{"diagnostics":[]}' : command === 'tests' ? stdout : '',
-  }));
-  try {
-    expect((await verify()).at(-1)?.passed).toBe(true);
-    const pinned = async () => (await verify('cold', { requiredTests })).at(-1);
-    expect(await pinned()).toMatchObject({ passed: false, diagnostics: expect.stringContaining('Missing passedTests') });
-    stdout = JSON.stringify({ ...report, passedTests: [] });
-    expect((await verify()).at(-1)?.diagnostics).toContain('Incomplete passedTests');
-    stdout = JSON.stringify({ ...report, passedTests: [{ path: 'outside.js', name: 'the answer' }] });
-    expect((await verify()).at(-1)?.diagnostics).toContain('Invalid path in passedTests');
-    stdout = JSON.stringify({ ...report, passedTests: requiredTests });
-    expect(await pinned()).toMatchObject({ passed: true });
-  } finally {
-    commands.mockRestore();
-  }
-});
-
-it('binds protected reproducers to passing cargo identities through the sandbox', async () => {
-  const { spec, verify, env, put } = await fixture();
-  await put('crates/a/src/lib.rs', 'pub fn add() {}');
-  spec.target.commands = { build: 'build', test: 'tests', testRunner: 'cargo' };
-  const requiredTests = [{ path: 'crates/a/src/lib.rs', name: 'tests::unit_ok' }];
-  const stdout = [
-    JSON.stringify({ reason: 'compiler-artifact', executable: join(env.cwd, 'target/debug/deps/a-1'),
-      target: { name: 'a', kind: ['lib'], doc: true, src_path: join(env.cwd, 'crates/a/src/lib.rs') } }),
-    JSON.stringify({ type: 'suite', event: 'started', test_count: 1 }),
-    JSON.stringify({ type: 'test', event: 'started', name: 'tests::unit_ok' }),
-    JSON.stringify({ type: 'test', event: 'ok', name: 'tests::unit_ok' }),
-    JSON.stringify({ type: 'suite', event: 'ok', passed: 1, failed: 0, ignored: 0 }),
-  ].join('\n');
-  const stderr = '     Running unittests src/lib.rs (target/debug/deps/a-1)';
-  const commands = scriptCommands(async ({ command, args }) => {
-    if (isOxlintCheck(command, args)) return { stdout: '{"diagnostics":[]}' };
-    return command === 'tests' ? { stdout, stderr } : {};
-  });
-  try {
-    expect((await verify('cold', { requiredTests })).find(gate => gate.name === 'cold-test')).toMatchObject({ name: 'cold-test', passed: true });
-    expect((await verify('cold', { requiredTests: [{ ...requiredTests[0], name: 'absent' }] })).find(gate => gate.name === 'cold-test')).toMatchObject({
-      name: 'cold-test', passed: false, diagnostics: expect.stringContaining('Expected one passing reproducer'),
-    });
-  } finally {
-    commands.mockRestore();
-  }
-});
-
-it('waives an empty suite only at its declared stage, never skipped or malformed evidence', async () => {
+it('rejects empty, skipped-only, and malformed test suite evidence', async () => {
   const { spec, verify } = await fixture();
   spec.target.commands = { build: 'build', test: 'tests', testRunner: 'json' };
   let stdout = '{"total":0,"passed":0,"failed":0,"skipped":0}';
@@ -295,10 +152,6 @@ it('waives an empty suite only at its declared stage, never skipped or malformed
   }));
   try {
     expect((await verify()).find(gate => gate.name === 'workspace-test')).toMatchObject({ passed: false, diagnostics: expect.stringContaining('No tests passed') });
-    spec.policy.waivers.push({ id: 'w', scope: 'zero-tests:stage4', approvedBy: 'lead', reason: 'reviewed' });
-    expect((await verify()).find(gate => gate.name === 'workspace-test')).toMatchObject({ passed: true, waiver: 'w', diagnostics: expect.stringContaining('waived by w') });
-    expect((await verify('cold', { stage: 4 })).find(gate => gate.name === 'cold-test')).toMatchObject({ passed: true, waiver: 'w' });
-    expect((await verify('cold')).find(gate => gate.name === 'cold-test')).toMatchObject({ name: 'cold-test', passed: false });
     for (stdout of ['{"total":1,"passed":0,"failed":0,"skipped":1}', '1 passed']) {
       expect((await verify()).find(gate => gate.name === 'workspace-test')).toMatchObject({ name: 'workspace-test', passed: false });
     }

@@ -8,7 +8,7 @@ import { SandboxService } from '@cadre-dev/framework/runtime';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language } from './languages/index.ts';
 import { containsPath, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
-import { bindVerificationEnvironment, explain, type Spec } from './spec.ts';
+import { explain, type Spec } from './spec.ts';
 
 const exec = promisify(execFile);
 
@@ -105,7 +105,7 @@ async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal:
     return `${result.stdout}\n${result.stderr}`.trim();
   };
   const deepseek = runtime === 'deepseek';
-  const help = await request(deepseek ? ['--profile', spec.agents.deepseek.profile ?? 'headless', '--help'] : ['--help']);
+  const help = await request(deepseek ? ['--profile', 'headless', '--help'] : ['--help']);
   const flags = deepseek
     ? ['--json', '--permission-mode', '--approval-policy', '--add-dir']
     : runtime === 'antigravity'
@@ -136,7 +136,6 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   const git = await gitHealth(target.path, spec.target.git.autoInit, signal);
   const source = await probeSource(spec, skipIndex);
   const commands = await tools(spec);
-  await bindVerificationEnvironment(spec, signal);
   const scratch = join(state.existing, `.aamf-probe-${randomUUID()}`);
   await mkdir(scratch, { mode: 0o700 });
   try {

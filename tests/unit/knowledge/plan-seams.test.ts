@@ -110,7 +110,7 @@ it('validates cross-unit hybrid symbol and remainder splits with symbol-level se
   const makePlan = () => proposal.parse({
     architecture: 'modular split',
     obligations: [{ id: 'o1', description: 'preserve behavior' }],
-    finalization: { tests: ['e2e_test.go'], documentation: ['README.md'] },
+    finalization: { tests: ['e2e_test.go'] },
     units: [
       {
         id: 'helper', root: 'helper', contract: 'helper api',
@@ -184,7 +184,7 @@ it('validates symbolOwnership ranges, rejects mixed modes, dropped files, and un
   const rangedPlan = proposal.parse({
     architecture: 'range split',
     obligations: [{ id: 'o1', description: 'preserve behavior' }],
-    finalization: { tests: ['e2e_test.go'], documentation: ['README.md'] },
+    finalization: { tests: ['e2e_test.go'] },
     units: [
       {
         id: 'helper', root: 'helper', contract: 'helper api',

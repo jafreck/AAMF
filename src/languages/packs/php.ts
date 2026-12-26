@@ -22,7 +22,6 @@ export const phpPack = definePack({
   testFilename: /Test\.php$/,
   manifest: composerManifest,
   testReporters: [junitReporter],
-  toolchain: { interpreters: ['php'], scriptExtensions: ['.php'] },
   indexing: { scip: 'scip-php', metadataFiles: ['composer.json'] },
   environment: { cacheEnv: { COMPOSER_CACHE_DIR: 'composer' } },
   commands: {

@@ -1,5 +1,5 @@
 import { scriptCommands } from '../../shared/sandbox.ts';
-import { accounting, env, root, spec, work } from '../../shared/agent.ts';
+import { accounting, env, spec, work } from '../../shared/agent.ts';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SandboxService } from '@cadre-dev/framework/runtime';
@@ -161,7 +161,7 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
   await dispatch({ ...work, job: 'task', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   await dispatch({ ...work, role: 'resolver', job: 'verify', scope: ['.'] }, env, accounting);
   await dispatch({ ...work, role: 'auditor', job: 'parity', scope: ['lib'], obligations: [] }, env, accounting);
-  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'test', stage: 5, scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
   expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([
     [env.cwd], [env.cwd], [], [join(env.cwd, 'lib')],
@@ -183,8 +183,8 @@ it('grants parent directories for file paths and does not grant redundant descen
     stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   const dispatch = createDispatch(spec);
-  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
-  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'test', stage: 5, scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'test', stage: 5, scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
   const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
   expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([
     [join(env.cwd, 'existing'), join(env.cwd, 'new/nested')], [env.cwd],
@@ -261,59 +261,28 @@ it('uses the injected retry sleep and stops when aborted during backoff', async 
   expect(delays[0]).toBeGreaterThan(0);
 });
 
-it('selects the DSH provider, profile, home and extra arguments from agent config', async () => {
+it('forwards uniform extraArgs and env from agent config to the backend', async () => {
   spec.agents.runtime = 'deepseek';
   spec.agents.tiers = { balanced: { model: 'deepseek-flash', effort: 'high' } };
-  const home = join(root, 'dsh');
-  mkdirSync(home, { recursive: true });
-  spec.agents.deepseek = {
-    auth: 'account', profile: 'custom', permissionMode: 'danger-full-access', home, extraArgs: ['--from-config'],
-  };
-  const patches: unknown[] = [];
-  const commands = scriptCommands(async ({ args = [] }) => {
-    for (let index = 0; index < args.length; index++) {
-      if (args[index] !== '--patch') continue;
-      const path = args[index + 1]!;
-      const text = path === join(spec.pipeline.stateDir, '.aamf-deepseek', 'patch.json')
-        ? readFileSync(path, 'utf8')
-        : process.getBuiltinModule('node:fs').readFileSync(path, 'utf8');
-      patches.push(JSON.parse(text));
-      index++;
-    }
-    return {
-      stdout: [
-        JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: env.cwd }),
-        JSON.stringify({ type: 'final', sessionId: 'session-1', reason: { kind: 'completed' },
-          text: JSON.stringify({ status: 'pass', summary: 'done' }) }),
-      ].join('\n'),
-    };
-  });
+  spec.agents.extraArgs = ['--from-config'];
+  spec.agents.env = { CUSTOM_AGENT_FLAG: 'enabled' };
+  const commands = scriptCommands(async () => ({
+    stdout: [
+      JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: env.cwd }),
+      JSON.stringify({ type: 'final', sessionId: 'session-1', reason: { kind: 'completed' },
+        text: JSON.stringify({ status: 'pass', summary: 'done' }) }),
+    ].join('\n'),
+  }));
 
   const shellWork = { ...work, job: 'scaffold' as const, stage: 2, scope: ['.'], ownedPaths: ['.'] };
   await createDispatch(spec)(shellWork, env, accounting);
 
   const request = commands.mock.calls[0][0];
   expect(request.args).toEqual(expect.arrayContaining([
-    '--profile', 'custom', '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '--from-config',
+    '--profile', 'headless', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '--from-config',
   ]));
-  const disabledDelegatePlugins = [
-    { id: 'tool-subagent', disabled: true },
-    { id: 'tool-subagent-fork', disabled: true },
-    { id: 'tool-subagent-control', disabled: true },
-    { id: 'tool-agent-team', disabled: true },
-    { id: 'tool-workflow', disabled: true },
-  ];
-  expect(patches).toEqual(expect.arrayContaining([
-    [
-      { id: 'agent-default-model', config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } },
-      ...disabledDelegatePlugins,
-    ],
-    [{ id: 'credentials', disabled: false }, { id: 'authorization', disabled: false },
-      { id: 'deepseek-account', disabled: false }],
-  ]));
-  expect(request.env?.DSH_HOME).toBe(home);
-  expect(request.writableRoots).toContain(home);
-  expect(request.readableRoots).toContain(join(spec.pipeline.stateDir, '.aamf-deepseek'));
+  expect(request.env?.CUSTOM_AGENT_FLAG).toBe('enabled');
+  expect(request.env?.AAMF_SOURCE_PATH).toBe(env.sourceRoot);
 });
 
 it('runs DeepSeek through the DSH headless JSON stream and reports measured usage', async () => {
@@ -505,7 +474,7 @@ it('allows a correction retry to return pass after an info or minor finding on a
         tasks: [{ id: 'sum', description: 'Implement sum', sources: ['add.ts'], paths: ['lib/add.ts'], obligations: [] }],
       }],
       obligations: [{ id: 'signed', description: 'Accept negative values' }],
-      finalization: { tests: ['test.ts'], documentation: ['README.md'] },
+      finalization: { tests: ['test.ts'] },
     };
     scriptCommands(async ({ args = [] }) => {
       prompts.push(args[args.indexOf('-p') + 1]);

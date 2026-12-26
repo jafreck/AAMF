@@ -50,7 +50,7 @@ export function resolveContextScope(brief: Brief, role: Role, job: AgentJob | un
   }
   if (brief.unit) return { kind: 'unit', unitId: brief.unit.id };
   if (job === 'proposal' || role === 'planner') return { kind: 'run' };
-  if (job === 'scaffold' || job === 'test' || job === 'docs') return { kind: 'workspace' };
+  if (job === 'scaffold' || job === 'test') return { kind: 'workspace' };
   if (brief.selection?.tasks?.length && brief.design) {
     const ids = new Set(brief.selection.tasks.map(task => task.id));
     const owners = brief.design.units.filter(unit => unit.tasks.some(task => ids.has(task.id)));
@@ -133,7 +133,6 @@ function proposalBrief({ proposal }: Brief) {
       'unresolved lists [file,count]. Use fileMappings for whole-file mappings or unit.symbolOwnership (disjoint SCIP symbol ids + single includeRemainder owner) when splitting one source across units.',
       'Target write paths must be strictly disjoint across units. Leave decomposition and estimates to the runtime.',
       `Reserve test files matching the target patterns: ${proposal.testPatterns.join(', ')}.`,
-      'Reserve Markdown docs under docs/ or use README.md, ARCHITECTURE.md, API.md, MIGRATION.md or migration-notes.md.',
     ].join('\n') : '';
   return { instructions, sources: [], obligations: [], ranges: undefined };
 }
@@ -156,10 +155,9 @@ function repairBrief(plan: Plan, target: { scope: readonly string[]; findings: r
   return mappedBrief(plan, { tasks, affected });
 }
 
-function finalizationBrief(source: Extract<RoleInputs['source'], 'test-owners' | 'verified-examples'>,
-  plan: Plan, brief: Brief, spec: Spec) {
+function finalizationBrief(plan: Plan, brief: Brief, spec: Spec) {
   const tasks = finalizationTasks(plan, spec);
-  return mappedBrief(plan, { tasks, details: finalizationFacts(source, spec, plan, tasks, brief.finalization) });
+  return mappedBrief(plan, { tasks, details: finalizationFacts(spec, tasks, brief.finalization) });
 }
 
 function scaffoldBrief(plan: Plan, brief: Brief, spec: Spec) {
@@ -206,9 +204,8 @@ export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: B
     case 'parity':
       return source === 'repair' ? repairBrief(plan, target) : mappedBrief(plan, brief.selection);
     case 'test':
-    case 'docs':
-      if (source !== 'test-owners' && source !== 'verified-examples') throw new Error(`Invalid finalization source: ${source}`);
-      return finalizationBrief(source, plan, brief, spec);
+      if (source !== 'test-owners') throw new Error(`Invalid finalization source: ${source}`);
+      return finalizationBrief(plan, brief, spec);
   }
 }
 
@@ -234,11 +231,9 @@ export function reviewSelection(units: readonly Unit[], details?: SelectionDetai
   };
 }
 
-export function repairEvidence(tree: string, patch: string | undefined, observations: readonly unknown[],
-  protectedPaths: readonly string[]): TreeEvidence {
-  return { kind: 'repair', tree, content: JSON.stringify({ patch, observations, protectedPaths }) };
+export function repairEvidence(tree: string, patch: string | undefined, observations: readonly unknown[]): TreeEvidence {
+  return { kind: 'repair', tree, content: JSON.stringify({ patch, observations }) };
 }
-
 export function parityEvidence(tree: string, entries: string, changes: readonly ParityChange[]): TreeEvidence {
   return { kind: 'parity', tree, content: [entries, ...changes.map(change => JSON.stringify(change))].join('\n') };
 }

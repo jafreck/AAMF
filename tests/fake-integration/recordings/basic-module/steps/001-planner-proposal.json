@@ -14,8 +14,7 @@
     "plan": {
       "architecture": "single library; Preserve fractions",
       "finalization": {
-        "tests": ["app.test.js"],
-        "documentation": ["README.md"]
+        "tests": ["app.test.js"]
       },
       "obligations": [{ "id": "behavior", "description": "same result" }],
       "units": [{

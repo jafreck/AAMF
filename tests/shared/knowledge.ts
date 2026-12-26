@@ -18,7 +18,7 @@ export const source: Source = {
 export function plan() {
   return proposal.parse({
     architecture: 'library',
-    finalization: { tests: ['tests/e2e_test.go'], documentation: ['docs/usage.md'] },
+    finalization: { tests: ['tests/e2e_test.go'] },
     obligations: [{ id: 'compute', description: 'computes a result' }],
     units: [{
       id: 'pkg', root: 'pkg', contract: 'library API',

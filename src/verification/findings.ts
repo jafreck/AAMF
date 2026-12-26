@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { id, issue, path, type Attribution, type Issue } from '../contracts.ts';
+import { id, issue, path, type Issue } from '../contracts.ts';
 
 const text = z.string().trim().min(1);
 const envelope = z.strictObject({
@@ -13,13 +13,11 @@ const envelope = z.strictObject({
 export class GateFailure extends Error {
   readonly findings: Issue[];
   readonly exitCode?: number;
-  readonly attribution?: Attribution;
 
-  constructor(message: string, findings: Issue[] = [], exitCode?: number, attribution?: Attribution) {
+  constructor(message: string, findings: Issue[] = [], exitCode?: number) {
     super(message);
     this.findings = findings;
     this.exitCode = exitCode;
-    this.attribution = attribution;
   }
 }
 
@@ -35,7 +33,6 @@ export function commandOutput(stdout: string, oracle: boolean) {
   for (const { repairPaths, id, message, severity, category, sourceRef, filePath, line } of findings) {
     if (ids.has(id)) throw new Error(`Duplicate finding: ${id}`);
     ids.add(id);
-    // A diagnostic location never expands the authorized repair scope.
     if (repairPaths) {
       if (new Set(repairPaths).size !== repairPaths.length) throw new Error(`Duplicate repair path: ${id}`);
       scoped.push({ id, message, severity, category, paths: repairPaths, obligations: [], sourceRef, filePath, line });

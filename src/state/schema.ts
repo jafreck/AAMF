@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { z } from 'zod';
-import { binding, canonical, digest, pinVerificationTools, planProfile, sessionSettings, verificationProfile, type Spec } from '../spec.ts';
+import { binding, canonical, digest, planProfile, sessionSettings, verificationProfile, type Spec } from '../spec.ts';
 import * as sql from './sql.generated.ts';
 import { atomic, write, type Statements, type Writer } from './transaction.ts';
 
@@ -121,7 +121,6 @@ export function integer(db: Statements, query: string, ...values: SQLInputValue[
 }
 
 export function claim(db: DatabaseSync, config: unknown, rewindTarget?: string): Writer {
-  if (isSpec(config)) pinVerificationTools(config);
   const key = configDigest(config);
   const profile = isSpec(config) ? verificationProfile(config) : key;
   const planning = isSpec(config) ? planProfile(config) : key;

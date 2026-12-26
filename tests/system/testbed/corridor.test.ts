@@ -24,10 +24,9 @@ it('migrates the ledger sample through every stage with real checks', async () =
     expect(facts.unitStates.every(item => item.phase === 'done')).toBe(true)
 
     const ports = compiledSample()
-    const files = await readFilesAt(world, final, [...Object.keys(ports), 'tests/acceptance.test.js', 'README.md'])
+    const files = await readFilesAt(world, final, [...Object.keys(ports), 'tests/acceptance.test.js'])
     for (const [path, contents] of Object.entries(ports)) expect(files[path]).toBe(contents)
     expect(files['tests/acceptance.test.js']).toBe(acceptanceTest())
-    expect(files['README.md'].length).toBeGreaterThan(0)
 
     const prompts = new Set(facts.invocations.flatMap(item => {
       const jobId = item.metadata?.jobId
@@ -35,7 +34,7 @@ it('migrates the ledger sample through every stage with real checks', async () =
     }))
     expect([...prompts].sort()).toEqual([
       'auditor.parity', 'auditor.task',
-      'finalizer.docs', 'finalizer.test', 'implementer.scaffold', 'implementer.task', 'planner.proposal',
+      'finalizer.test', 'implementer.scaffold', 'implementer.task', 'planner.proposal',
     ])
     const schemaRetries = facts.invocations.filter(item => item.metadata?.retry === 'schema')
     expect(schemaRetries).toHaveLength(0)

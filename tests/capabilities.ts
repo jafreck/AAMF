@@ -48,10 +48,6 @@ add('recovery:objects', 'M3', 'Restore pinned bytes and modes after GC, refusing
   'system/workspace/integrity:recreates binary', 'system/workspace/index:validates named pins');
 add('composition', 'M3', 'Compose only scoped, unmodified preimages; reject workspace aliasing',
   'system/workspace/index:composes exact preimages', 'system/workspace/index:rejects mismatched trees');
-for (const command of ['backup', 'restore']) {
-  add(`cli:${command}`, 'M3', 'Preserve WAL and Git holders as one checked backup; refuse occupied destinations',
-    'system/backup:backs up SQLite', 'system/backup:backs up SQLite');
-}
 
 const packs = builtins.map(capabilities);
 for (const { id, ...support } of packs) {
@@ -62,11 +58,11 @@ add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source sele
   'unit/languages/index:selects mixed', 'unit/languages/index:rejects indexer overrides for unselected');
 for (const reporter of reporterIds) {
   const proof = `unit/languages/reporters:validates ${reporter} test evidence`;
-  add(`reporter:${reporter}`, 'M4', 'Require fresh, consistent, nonempty structured cases or a scoped empty waiver', proof, proof);
+  add(`reporter:${reporter}`, 'M4', 'Require fresh, consistent, nonempty structured test counts', proof, proof);
 }
 const duties: Record<Role, string> = {
   planner: 'Propose a plan read-only', implementer: 'Write assigned unit paths', resolver: 'Repair authorized paths',
-  auditor: 'Cite only checked paths and assigned obligations', finalizer: 'Write assigned E2E tests and documentation',
+  auditor: 'Cite only checked paths and assigned obligations', finalizer: 'Write assigned E2E tests',
 };
 for (const name of role.options) {
   add(`role:${name}`, 'M5', duties[name], `unit/agents/roles:accepts authorized ${name}`, 'unit/agents/roles:rejects malformed or cross-role fields');
@@ -116,8 +112,7 @@ const lifecycle = {
   preflight: ['Check prerequisites without creating a target', 'system/comparison:CLI: ready', 'system/comparison:CLI: absent source'],
   run: ['Execute only through the requested boundary', 'system/e2e/migration:ports a real indexed', 'system/comparison:CLI: invalid stop'],
   resume: ['Continue interrupted work or rewind to an immutable safe point', 'fake-integration/run:cancels before', 'system/comparison:CLI: resume without'],
-  retry: ['Record affected work and scoped overrides', 'system/run:records verified adoption', 'system/comparison:CLI: retry without'],
-  adopt: ['Verify the selected patch or commit exactly once', 'system/workspace/index:isolates patch', 'system/comparison:CLI: adopt without'],
+  retry: ['Record affected work and scoped overrides', 'system/run:journals observed', 'system/comparison:CLI: retry without'],
   export: ['Journal CAS delivery and do not repeat ambiguous requests', 'system/run:journals observed', 'system/comparison:CLI: export without'],
 } as const;
 for (const command of Object.keys(lifecycle) as (keyof typeof lifecycle)[]) {
@@ -131,8 +126,6 @@ add('cli:global', 'M11', 'Parse -c/--config, --json and --log-level; --dry-run n
   'system/comparison:CLI: project only', 'system/comparison:CLI: invalid level');
 add('cli:help', 'M11', 'Report --version and --help, rejecting unknown options',
   'system/comparison:CLI: version', 'system/comparison:CLI: unknown option');
-add('recovery:adoption', 'M11', 'Finish a pending adoption before ordinary work and reject failed adoptions',
-  'system/run:records verified adoption', 'system/run:does not publish a failed or aborted adoption');
 add('scale', 'M13', 'Retain indexed lookups under growth and drain under saturation',
   'scale/accept.scale:keeps indexed lookups', 'unit/migration/graph:drains concurrent');
 

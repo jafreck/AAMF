@@ -75,7 +75,7 @@ export function markdown(run: ReportFacts) {
   })));
   table('Gate runs', run.gateRuns.map(g => ({
     id: g.id, stepId: g.stepId, scope: g.scope, unit: g.unitId, gate: g.gateName, severity: g.severity,
-    passed: g.passed, skipped: g.skipped, exitCode: g.exitCode, durationMs: g.durationMs, waiver: g.waiver,
+    passed: g.passed, skipped: g.skipped, exitCode: g.exitCode, durationMs: g.durationMs,
   })));
   table('Out-of-scope edits', run.outOfScopeEdits.map(e => ({
     id: e.id, stepId: e.stepId, unit: e.unitId, task: e.taskId, path: e.path,

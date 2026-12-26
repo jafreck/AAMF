@@ -50,7 +50,7 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
       summary: 'port',
       plan: {
         architecture: 'library',
-        finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+        finalization: { tests: ['value.test.js'] },
         obligations: [{ id: 'value', description: 'same result' }],
         units: [{
           id: 'math',

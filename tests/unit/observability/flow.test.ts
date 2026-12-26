@@ -90,7 +90,7 @@ function tState(unitId: string, taskId: string, status: TaskStateRecord['status'
 const samplePlan: Plan = {
   architecture: 'modular',
   obligations: [{ id: 'ob1', description: 'parity' }],
-  finalization: { tests: ['tests/e2e.test.ts'], documentation: ['README.md'] },
+  finalization: { tests: ['tests/e2e.test.ts'] },
   units: [
     {
       id: 'u',
@@ -169,7 +169,7 @@ test('stage 3 shows tasks in dependency order with retries, spillovers and prere
     findings: [{
       id: 1, generation: 1, unitId: 'u', taskId: 'a', originStepId: 1, code: 'f1', severity: 'major',
       category: 'semantic', repairGroup: 'g1', message: 'bug', paths: ['src/u/a.ts'], obligations: [],
-      evidence: null, test: null, status: 'repaired', deferredToStage: null, resolvedStepId: 2, createdAt: 1, updatedAt: 2,
+      evidence: null, status: 'repaired', deferredToStage: null, resolvedStepId: 2, createdAt: 1, updatedAt: 2,
     }],
     outOfScopeEdits: [{
       id: 1, stepId: 1, generation: 1, unitId: 'u', taskId: 'a', path: 'src/index.ts',
@@ -257,7 +257,7 @@ test('stage 4 chains verify and parallel repair steps and finishes at the oracle
   expect(f.deps).toContainEqual({ from: 'stage:4', to: 'stage:5' });
 });
 
-test('stage 5 links parity through e2e tests, docs, and final verification', () => {
+test('stage 5 links parity through e2e tests and final verification', () => {
   const f = flow(facts({
     activePlan,
     checkpoints: [
@@ -273,11 +273,9 @@ test('stage 5 links parity through e2e tests, docs, and final verification', () 
   const nodes = byId(f);
   expect(nodes.get('verified')!.state).toBe('done');
   expect(nodes.get('final:test')!.state).toBe('running');
-  expect(nodes.get('final:docs')!.state).toBe('waiting');
   expect(nodes.get('final')!.state).toBe('waiting');
   expect(edge(f, 'verified', 'final:test')).toBe(true);
-  expect(edge(f, 'final:test', 'final:docs')).toBe(true);
-  expect(edge(f, 'final:docs', 'final')).toBe(true);
+  expect(edge(f, 'final:test', 'final')).toBe(true);
   expect(group(f, 'stage:5').state).toBe('running');
 });
 

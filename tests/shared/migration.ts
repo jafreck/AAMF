@@ -2,7 +2,6 @@ import './memory-workspace-fs.ts';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { afterEach, beforeEach, vi } from 'vitest';
-import * as tools from '../../src/languages/toolchain.ts';
 import type { Spec } from '../../src/spec.ts';
 import * as schema from '../../src/state/schema.ts';
 import * as workspace from '../../src/workspace/index.ts';
@@ -18,9 +17,6 @@ export function repository(spec: Spec) {
 }
 
 beforeEach(() => {
-  vi.spyOn(tools, 'collectToolchain').mockReturnValue({
-    verification: { executables: {}, modules: [] },
-  });
   vi.spyOn(workspace, 'openGit').mockImplementation(async spec => repository(spec).git);
   vi.spyOn(workspace, 'lock').mockImplementation(async () => async () => {});
   const open = schema.open;

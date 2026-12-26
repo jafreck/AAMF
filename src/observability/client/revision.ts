@@ -1,7 +1,6 @@
 import type { RunInvalidation } from '../model.ts';
 import type { Snapshot } from '../projection.ts';
-import { assertExportRevision, isMigrationPhase, isSessionLiveness, isStageIndex, liveKey, parseExportManifest,
-  parseExportMarker, parseExportPage, restoreExportRecords, sameLiveState,
+import { isMigrationPhase, isSessionLiveness, isStageIndex, liveKey, sameLiveState,
   type LiveActivity, type SessionLiveness } from '../../policy/observations.ts';
 
 export interface RevisionSnapshot {
@@ -42,21 +41,6 @@ export function dashboardSnapshot(value: unknown): value is Snapshot {
   return revisionSnapshot(value) && 'flow' in value && !!value.flow && typeof value.flow === 'object' &&
     'sessions' in value && Array.isArray(value.sessions) && 'steps' in value && Array.isArray(value.steps) &&
     'usage' in value && !!value.usage && typeof value.usage === 'object';
-}
-
-export function offlineSnapshot(manifest: unknown, pages: readonly unknown[]): unknown {
-  const data = parseExportManifest(manifest);
-  if (pages.length !== data.pages) throw new Error('Invalid export page count');
-  const records = pages.flatMap(value => {
-    const page = parseExportPage(value);
-    assertExportRevision(data.marker, page.marker);
-    return page.records;
-  });
-  const snapshot = restoreExportRecords(records, data.shape);
-  if (!dashboardSnapshot(snapshot)) throw new Error('Invalid dashboard snapshot');
-  assertExportRevision(data.marker, parseExportMarker(snapshot.marker));
-  assertExportRevision(data.marker, { runId: snapshot.id, revision: snapshot.revision });
-  return snapshot;
 }
 
 export async function refetch<T extends RevisionSnapshot>(read: () => Promise<T>, current: T, event: RunInvalidation): Promise<T | null> {

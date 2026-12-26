@@ -20,7 +20,6 @@ function jvm(id: string, extensions: string, aliases = '') {
     testPatterns: ['**/src/test/**'],
     testFilename: /(?:Test|Spec)\.(?:java|kt|scala)$/,
     environment: { cacheEnv: { MAVEN_USER_HOME: 'maven' } },
-    toolchain: { helperTools: { mvn: ['java', 'javac'] }, scriptExtensions: ['.jar'] },
     indexing: {
       scip: 'scip-java',
       metadataFiles: ['pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'],

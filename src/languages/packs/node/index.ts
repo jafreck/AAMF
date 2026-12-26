@@ -12,11 +12,6 @@ const sharedNode = {
     scip: 'scip-typescript',
     metadataFiles: ['package.json', 'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'],
   },
-  toolchain: {
-    helperTools: { npm: ['node'], npx: ['node'] },
-    interpreters: ['node', 'deno', 'bun'],
-    scriptExtensions: ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts'],
-  },
   environment: {
     cacheEnv: { npm_config_cache: 'npm' },
     offlineEnv: { npm_config_offline: 'true' },
