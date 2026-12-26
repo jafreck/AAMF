@@ -238,6 +238,19 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     ])).stdout.toString('utf8');
   }
 
+  async function assertRegularTree(tree: string): Promise<void> {
+    const out = (await run(['ls-tree', '-r', '-z', assertOid(tree)])).stdout.toString('utf8');
+    for (const record of out.split('\0')) {
+      if (!record) continue;
+      const space = record.indexOf(' ');
+      const tab = record.indexOf('\t');
+      const mode = space >= 0 ? record.slice(0, space) : '';
+      const entryPath = tab >= 0 ? record.slice(tab + 1) : record;
+      if (mode === '120000') throw new Error(`Refusing to commit symlink: ${entryPath}`);
+      if (mode === '160000') throw new Error(`Refusing to commit gitlink: ${entryPath}`);
+    }
+  }
+
   async function commitWorktree(
     cwd: string,
     parent: Revision,
@@ -255,17 +268,17 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
         [...wtArgs, '-c', `core.excludesFile=${excludeFile}`, 'add', '-A'],
         { cwd, indexFile },
       );
-      const tree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
+      let tree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
       if (tree === parent.tree) return { revision: parent, changed: [] };
-      const diffPaths = await changed(parent, { commit: parent.commit, tree });
+      let diffPaths = await changed(parent, { commit: parent.commit, tree });
       const ignored = diffPaths.filter(file => isIgnoredPath(adapter, file));
       if (ignored.length) {
         await run([...wtArgs, 'rm', '--cached', '--ignore-unmatch', '-q', '--', ...ignored], { cwd, indexFile });
-        const cleanTree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
-        if (cleanTree === parent.tree) return { revision: parent, changed: [] };
-        const revision = await commitTree(cleanTree, message, parent, { runId, ...trailers });
-        return { revision, changed: await changed(parent, revision) };
+        tree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
+        if (tree === parent.tree) return { revision: parent, changed: [] };
+        diffPaths = await changed(parent, { commit: parent.commit, tree });
       }
+      await assertRegularTree(tree);
       const revision = await commitTree(tree, message, parent, { runId, ...trailers });
       return { revision, changed: diffPaths };
     } finally {

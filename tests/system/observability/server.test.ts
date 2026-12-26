@@ -53,8 +53,29 @@ describe('React Flow dashboard HTTP and SSE server', () => {
 
         const missingRes = await fetch(`${baseUrl}/api/attempt/999`);
         expect(missingRes.status).toBe(404);
-      } finally {
+
+        const sseRes = await fetch(`${baseUrl}/api/events`, {
+          headers: { accept: 'text/event-stream' },
+        });
+        expect(sseRes.status).toBe(200);
+        expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+        const reader = sseRes.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!buffer.includes('\n\n')) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+        }
+        expect(buffer).toContain('event: invalidation');
+        expect(buffer).toContain('"availability":"ready"');
+
         await new Promise<void>(resolve => server.close(() => resolve()));
+        await reader.cancel().catch(() => undefined);
+      } finally {
+        if (server.listening) {
+          await new Promise<void>(resolve => server.close(() => resolve()));
+        }
       }
 
       const emptyServer = await serve(join(root, 'missing.db'), 0);

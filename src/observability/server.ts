@@ -16,6 +16,7 @@ function safeLore(lorePath: string) {
 export async function serve(dbPath: string, port = 0): Promise<Server> {
   const observations = createObservations(dbPath);
   const lorePath = lorePathForRun(dbPath);
+  const activeStreams = new Set<() => void>();
   const server = createServer((req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -37,7 +38,10 @@ export async function serve(dbPath: string, port = 0): Promise<Server> {
         return;
       }
       if (url.pathname === '/api/events') {
-        attachEventStream(res, observations);
+        const closeStream = attachEventStream(res, observations, 500, () => {
+          activeStreams.delete(closeStream);
+        });
+        activeStreams.add(closeStream);
         return;
       }
       if (url.pathname.startsWith('/api/attempt/')) {
@@ -68,6 +72,15 @@ export async function serve(dbPath: string, port = 0): Promise<Server> {
       }
     }
   });
+
+  const originalClose = server.close.bind(server);
+  server.close = function close(callback?: (err?: Error) => void) {
+    for (const cleanup of activeStreams) cleanup();
+    activeStreams.clear();
+    const result = originalClose(callback);
+    server.closeAllConnections();
+    return result;
+  };
 
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once('error', rejectListen);

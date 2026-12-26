@@ -53,7 +53,12 @@ function ensureConfinement(sandbox: SandboxService, stateDir: string): Promise<v
   const key = resolve(stateDir);
   let check = verifiedConfinement.get(key);
   if (!check) {
-    check = sandbox.verifyConfinement().then(() => undefined, error => {
+    check = sandbox.verifyConfinement().then(result => {
+      if (!result.confined || !result.ok) {
+        verifiedConfinement.delete(key);
+        throw new Error('OS confinement is required');
+      }
+    }, error => {
       verifiedConfinement.delete(key);
       throw error;
     });
@@ -164,7 +169,7 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
           allowTools: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(retrieval ? ['lore'] : [])],
         },
         builtInTools: tools,
-        allowedTools: [...tools, ...(retrieval ? ['mcp__lore__lore_snippet'] : [])],
+        allowedTools: [...tools, ...(retrieval ? ['mcp__lore__*'] : [])],
         excludedTools: ['task'],
         denyTools: [...(grants.shell ? [] : ['shell']), ...(grants.write ? [] : ['write'])],
       }, cwd, {

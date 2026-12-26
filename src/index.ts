@@ -192,6 +192,7 @@ export async function main(argv: string[]): Promise<number> {
       await new Promise<void>(resolveShutdown => {
         const shutdown = () => {
           server.close(() => resolveShutdown());
+          server.closeAllConnections();
         };
         process.once('SIGINT', shutdown);
         process.once('SIGTERM', shutdown);

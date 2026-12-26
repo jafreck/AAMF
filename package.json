@@ -14,8 +14,7 @@
   "files": [
     "dist",
     "examples/weekday/migration.config.json",
-    "examples/weekday/source",
-    "verification.md"
+    "examples/weekday/source"
   ],
   "bin": {
     "aamf": "dist/index.js"

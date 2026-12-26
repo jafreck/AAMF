@@ -279,7 +279,10 @@ async function main() {
   const url = address && typeof address === 'object' ? `http://127.0.0.1:${address.port}` : `http://127.0.0.1:${port}`;
   console.log(`Visualizer live at ${url}`);
   if (values.open) openBrowser(url);
-  const shutdown = () => { server.close(() => process.exit(0)); };
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    server.closeAllConnections();
+  };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
 }

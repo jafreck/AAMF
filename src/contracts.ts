@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
+export const packageName = z.string().regex(
+  /^(?:@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9][a-zA-Z0-9_./:-]*$/,
+  'Expected a valid package name without whitespace or shell metacharacters',
+).refine(value => !value.includes('..'), 'Package name must not contain ".."');
 export const path = z.string().min(1).refine(
   value => !/[\0\\:\r\n]/.test(value)
     && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
@@ -86,7 +90,7 @@ export const unitSchema = z.strictObject({
   contract: z.string().min(1),
   dependsOn: z.array(id).default([]),
   tasks: z.array(taskSchema).min(1),
-  packageName: z.string().min(1).optional(),
+  packageName: packageName.optional(),
 });
 export type Unit = z.infer<typeof unitSchema>;
 
@@ -144,17 +148,19 @@ export interface Revision {
   readonly tree: string;
 }
 
-export type CheckName = 'build' | 'test' | 'lint' | 'format' | 'oracle' | 'dependencies';
+export const checkNameSchema = z.enum(['build', 'test', 'lint', 'format', 'oracle', 'dependencies']);
+export type CheckName = z.infer<typeof checkNameSchema>;
 
-export interface CheckResult {
-  readonly name: CheckName;
-  readonly passed: boolean;
-  readonly severity: 'hard' | 'advisory';
-  readonly exitCode: number | null;
-  readonly durationMs: number;
-  readonly output: string;
-  readonly skipped?: boolean;
-}
+export const checkResultSchema = z.strictObject({
+  name: checkNameSchema,
+  passed: z.boolean(),
+  severity: z.enum(['hard', 'advisory']),
+  exitCode: z.number().int().nullable(),
+  durationMs: z.number(),
+  output: z.string(),
+  skipped: z.boolean().optional(),
+});
+export type CheckResult = z.infer<typeof checkResultSchema>;
 
 export type GuidanceScope = 'global' | 'unit' | 'task';
 export type GuidanceOrigin = 'config' | 'operator' | 'replan';

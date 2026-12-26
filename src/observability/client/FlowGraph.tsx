@@ -1,15 +1,28 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   Controls,
   MarkerType,
   MiniMap,
   ReactFlow,
+  useReactFlow,
   type Edge,
   type Node,
 } from '@xyflow/react';
 import type { DashboardSnapshot } from '../model.ts';
 import { layoutGraph } from './layout.ts';
+
+function FitViewOnLayout({ layoutKey }: { readonly layoutKey: string }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    if (!layoutKey) return;
+    const frame = requestAnimationFrame(() => {
+      void fitView({ padding: 0.15 });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [fitView, layoutKey]);
+  return null;
+}
 
 export type GraphMode = 'unit' | 'task';
 
@@ -33,7 +46,10 @@ const statusColors: Record<string, { bg: string; border: string; text: string }>
 };
 
 export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, onSelect }: FlowGraphProps) {
-  const [positions, setPositions] = useState<Map<string, { readonly x: number; readonly y: number }>>(new Map());
+  const [layoutState, setLayoutState] = useState<{
+    readonly key: string;
+    readonly positions: Map<string, { readonly x: number; readonly y: number }>;
+  }>({ key: '', positions: new Map() });
 
   const query = search.trim().toLowerCase();
 
@@ -76,14 +92,22 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
     return { visibleUnits: [], visibleTasks: visible, layoutNodes, layoutEdges };
   }, [snapshot.units, snapshot.tasks, mode, statusFilter, query]);
 
+  const topologyKey = `${mode}|${rawGraph.layoutNodes.map(n => `${n.id}:${n.width}x${n.height}`).join(',')}|${rawGraph.layoutEdges.map(e => e.id).join(',')}`;
+  const layoutNodesRef = useRef(rawGraph.layoutNodes);
+  const layoutEdgesRef = useRef(rawGraph.layoutEdges);
+  layoutNodesRef.current = rawGraph.layoutNodes;
+  layoutEdgesRef.current = rawGraph.layoutEdges;
+
   useEffect(() => {
     let active = true;
-    layoutGraph(rawGraph.layoutNodes, rawGraph.layoutEdges, 'RIGHT').then(
-      next => { if (active) setPositions(next); },
-      () => { if (active) setPositions(new Map()); },
+    layoutGraph(layoutNodesRef.current, layoutEdgesRef.current, 'RIGHT').then(
+      next => { if (active) setLayoutState({ key: topologyKey, positions: next }); },
+      () => { if (active) setLayoutState({ key: topologyKey, positions: new Map() }); },
     );
     return () => { active = false; };
-  }, [rawGraph, mode]);
+  }, [topologyKey]);
+
+  const { positions } = layoutState;
 
   const { nodes, edges } = useMemo(() => {
     const computedNodes: Node[] = mode === 'unit'
@@ -177,6 +201,7 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
         onNodeClick={(_event, node) => onSelect(mode, node.id)}
         proOptions={{ hideAttribution: true }}
       >
+        <FitViewOnLayout layoutKey={layoutState.key} />
         <Background color="#30363d" gap={20} />
         <Controls />
         <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />

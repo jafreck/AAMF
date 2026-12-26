@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -83,6 +83,15 @@ describe('real Git state store and selective replay undo', () => {
       const expectedOld = await git.observeRef('refs/heads/exported-result');
       await git.exportRef(conflictReplay.revision, 'refs/heads/exported-result', expectedOld);
       expect(await git.observeRef('refs/heads/exported-result')).toBe(conflictReplay.revision.commit);
+
+      await expect(
+        git.checkout(init, async cwd => {
+          const target = join(root, 'outside.txt');
+          await writeFile(target, 'outside', 'utf8');
+          await symlink(target, join(cwd, 'evil-link.js'));
+          await git.commitWorktree(cwd, init, 'attempt symlink commit', { kind: 'task' });
+        }),
+      ).rejects.toThrow(/symlink/i);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

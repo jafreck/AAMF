@@ -176,7 +176,14 @@ export async function readManifests(
   if (!deps) return result;
   for (const file of files.filter(item => deps.matches(item))) {
     const text = await readFile(join(cwd, path.parse(file)), 'utf8');
-    result.set(file, deps.parse(text, file));
+    try {
+      result.set(file, deps.parse(text, file));
+    } catch (error) {
+      throw new Error(
+        `Invalid manifest ${file}: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
   }
   return result;
 }
@@ -194,7 +201,12 @@ export async function checkDependencyPolicy(
   if (!adapter.dependencies) {
     return { ok: true, output: `Adapter ${adapter.id} does not declare a dependency parser; skipping` };
   }
-  const parsed = await readManifests(adapter, cwd, files);
+  let parsed: Map<string, ParsedPackageManifest>;
+  try {
+    parsed = await readManifests(adapter, cwd, files);
+  } catch (error) {
+    return { ok: false, output: error instanceof Error ? error.message : String(error) };
+  }
   const normalizeDep = (name: string) => (adapter.dependencies?.normalizeName ? adapter.dependencies.normalizeName(name) : name.toLowerCase());
   const forbidden = new Set(prohibitedDependencies.map(normalizeDep));
   const allowed = new Set(allowedDependencies.map(normalizeDep));

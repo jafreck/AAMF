@@ -81,6 +81,7 @@ async function runCheckAndRepair(
     readonly includeFormatCheck?: boolean;
     readonly includeOracle?: boolean;
     readonly priority?: number;
+    readonly onHead?: boolean;
   },
   signal: AbortSignal,
 ): Promise<{ readonly passed: boolean; readonly revision: Revision; readonly checks: readonly CheckResult[] }> {
@@ -150,7 +151,17 @@ async function runCheckAndRepair(
     if (round >= maxRepairs) {
       if (s.spec.budgets.onExhausted === 'pause') {
         if (params.unit) {
-          updateUnit(s.writer, params.unit.id, { status: 'paused', branch: current, repairAttempts: round });
+          if (params.onHead) {
+            const unitState = getUnit(s.writer.db, params.unit.id);
+            const keepReverify = unitState?.status === 'done' && unitState.needsReverify;
+            updateUnit(
+              s.writer,
+              params.unit.id,
+              keepReverify ? { repairAttempts: round } : { status: 'paused', repairAttempts: round },
+            );
+          } else {
+            updateUnit(s.writer, params.unit.id, { status: 'paused', branch: current, repairAttempts: round });
+          }
         }
         throw new MigrationPausedError(params.scope, params.unit?.id ?? null, round, diagnostics.slice(0, 500));
       }
@@ -158,7 +169,11 @@ async function runCheckAndRepair(
     }
 
     if (params.unit) {
-      updateUnit(s.writer, params.unit.id, { repairAttempts: round + 1, branch: current });
+      updateUnit(
+        s.writer,
+        params.unit.id,
+        params.onHead ? { repairAttempts: round + 1 } : { repairAttempts: round + 1, branch: current },
+      );
     }
 
     const guidance = activeGuidanceFor(s.writer.db, params.unit?.id);
@@ -519,60 +534,93 @@ async function runTask(
   try {
     signal.throwIfAborted();
     const taskBase = unitBranch.current();
-    const attemptNo = (existing?.attempts ?? 0) + 1;
-    updateTask(s.writer, task.id, { status: 'running', baseCommit: taskBase.commit, attempts: attemptNo });
-
     const guidance = activeGuidanceFor(s.writer.db, unit.id, task.id);
     const sourceContext = await s.source.context(task.sources, task.ranges);
     const upstream = upstreamContractsFor(plan, unit);
+    const maxRetries = s.spec.budgets.maxRepairAttempts;
+    let attemptNo = existing?.attempts ?? 0;
+    let previousError: string | undefined;
+    let taskCandidate: Revision | undefined;
+    let attemptId: number | undefined;
 
-    const { revision: taskCandidate, attemptId } = await s.git.checkout(taskBase, async cwd => {
-      const { attemptId: id, output } = await dispatchAttempt(s, {
-        kind: 'task',
-        unitId: unit.id,
-        taskId: task.id,
-        base: taskBase,
-        cwd,
-        priority,
-        signal,
-        assignment: {
-          role: 'worker',
-          job: 'task',
-          workId: `task:${task.id}`,
-          attempt: attemptNo,
-          architecture: plan.architecture,
-          unit: {
-            id: unit.id,
-            root: unit.root,
-            contract: unit.contract,
-            packageName: unit.packageName,
-            dependsOn: unit.dependsOn,
+    for (let round = 0; round <= maxRetries; round++) {
+      signal.throwIfAborted();
+      attemptNo += 1;
+      updateTask(s.writer, task.id, { status: 'running', baseCommit: taskBase.commit, attempts: attemptNo });
+
+      const outcome = await s.git.checkout(taskBase, async cwd => {
+        const { attemptId: id, output } = await dispatchAttempt(s, {
+          kind: 'task',
+          unitId: unit.id,
+          taskId: task.id,
+          base: taskBase,
+          cwd,
+          priority,
+          signal,
+          assignment: {
+            role: 'worker',
+            job: 'task',
+            workId: `task:${task.id}`,
+            attempt: attemptNo,
+            architecture: plan.architecture,
+            unit: {
+              id: unit.id,
+              root: unit.root,
+              contract: unit.contract,
+              packageName: unit.packageName,
+              dependsOn: unit.dependsOn,
+            },
+            upstreamContracts: upstream,
+            task: {
+              id: task.id,
+              description: task.description,
+              sources: task.sources,
+              paths: task.paths,
+              dependsOn: task.dependsOn,
+              ranges: task.ranges,
+            },
+            scope: task.paths,
+            guidance,
+            sourceContext,
+            previousError,
           },
-          upstreamContracts: upstream,
-          task: {
-            id: task.id,
-            description: task.description,
-            sources: task.sources,
-            paths: task.paths,
-            dependsOn: task.dependsOn,
-            ranges: task.ranges,
-          },
-          scope: task.paths,
-          guidance,
-          sourceContext,
-        },
+        });
+        if (output.status !== 'pass') {
+          return {
+            passed: false as const,
+            error: output.summary || `Task ${task.id} returned failed status`,
+          };
+        }
+        const { revision } = await s.git.commitWorktree(
+          cwd,
+          taskBase,
+          `task(${unit.id}/${task.id}): ${task.description.split('\n')[0].slice(0, 72)}`,
+          { unitId: unit.id, taskId: task.id, attemptId: id, kind: 'task' },
+        );
+        return { passed: true as const, revision, attemptId: id };
       });
-      if (output.status !== 'pass') {
-        throw new Error(`Task ${task.id} failed: ${output.summary}`);
+
+      if (outcome.passed) {
+        taskCandidate = outcome.revision;
+        attemptId = outcome.attemptId;
+        break;
       }
-      const { revision } = await s.git.commitWorktree(
-        cwd,
-        taskBase,
-        `task(${unit.id}/${task.id}): ${task.description.split('\n')[0].slice(0, 72)}`,
-        { unitId: unit.id, taskId: task.id, attemptId: id, kind: 'task' },
-      );
-      return { revision, attemptId: id };
-    });
+
+      previousError = outcome.error;
+      if (round >= maxRetries) {
+        if (s.spec.budgets.onExhausted === 'pause') {
+          updateTask(s.writer, task.id, { status: 'paused' });
+          updateUnit(s.writer, unit.id, { status: 'paused' });
+          throw new MigrationPausedError('task', task.id, round, previousError.slice(0, 500));
+        }
+        updateTask(s.writer, task.id, { status: 'failed' });
+        return;
+      }
+    }
+
+    if (!taskCandidate || attemptId === undefined) {
+      throw new Error(`Task ${task.id} exhausted retries without producing output`);
+    }
 
     let finalCandidate = taskCandidate;
     if (s.spec.checks.review === 'task') {
@@ -686,6 +734,16 @@ async function runTask(
     );
     if (committed) setAttemptCommit(s.writer, attemptId, committed.commit);
     updateTask(s.writer, task.id, { status: 'done', commitSha: committed?.commit ?? null });
+  } catch (error) {
+    if (error instanceof MigrationPausedError || error instanceof ReplanRequestedError || signal.aborted) {
+      const currentTask = getTask(s.writer.db, task.id);
+      if (currentTask && currentTask.status !== 'done' && currentTask.status !== 'paused') {
+        updateTask(s.writer, task.id, { status: 'paused' });
+      }
+    } else {
+      updateTask(s.writer, task.id, { status: 'failed' });
+    }
+    throw error;
   } finally {
     s.locks.release(lockOwner);
   }
@@ -721,6 +779,7 @@ async function runUnit(
           plan,
           unit,
           priority: unitPriority,
+          onHead: true,
         },
         signal,
       );
@@ -788,44 +847,26 @@ async function runUnit(
   const taskById = new Map(unit.tasks.map(t => [t.id, t]));
   const remaining = taskDag.topologicalOrder.filter(taskId => getTask(s.writer.db, taskId)?.status !== 'done');
 
-  if (remaining.length) {
-    updateUnit(s.writer, unit.id, { status: 'running', branch: branchTip });
-    const remainingSet = new Set(remaining);
-    const nodes: FlowNode<Services>[] = remaining.map(taskId => {
-      const task = taskById.get(taskId)!;
-      const taskTail = taskDag.nodes.get(taskId)!.criticalPathTail;
-      const priority = -(unitNode.criticalPathTail - unitNode.weight + taskTail);
-      return step<Services>({
-        id: taskId,
-        dependsOn: task.dependsOn.filter(dep => remainingSet.has(dep)),
-        priority,
-        run: ctx => runTask(s, plan, unit, task, unitBranch, priority, ctx.signal),
+  try {
+    if (remaining.length) {
+      updateUnit(s.writer, unit.id, { status: 'running', branch: branchTip });
+      const remainingSet = new Set(remaining);
+      const nodes: FlowNode<Services>[] = remaining.map(taskId => {
+        const task = taskById.get(taskId)!;
+        const taskTail = taskDag.nodes.get(taskId)!.criticalPathTail;
+        const priority = -(unitNode.criticalPathTail - unitNode.weight + taskTail);
+        return step<Services>({
+          id: taskId,
+          dependsOn: task.dependsOn.filter(dep => remainingSet.has(dep)),
+          priority,
+          run: ctx => runTask(s, plan, unit, task, unitBranch, priority, ctx.signal),
+        });
       });
-    });
-    await runGraph(`tasks:${unit.id}`, nodes, s, signal, true);
-  }
+      await runGraph(`tasks:${unit.id}`, nodes, s, signal, true);
+    }
 
-  updateUnit(s.writer, unit.id, { status: 'verifying', branch: branchTip });
-  const checked = await runCheckAndRepair(
-    s,
-    {
-      scope: 'unit',
-      name: `unit:${unit.id}`,
-      base: forkBase,
-      subject: branchTip,
-      plan,
-      unit,
-      priority: unitPriority,
-    },
-    signal,
-  );
-  branchTip = checked.revision;
-  await s.git.setRef(unitBranchRef, branchTip);
-  updateUnit(s.writer, unit.id, { branch: branchTip });
-
-  if (s.spec.checks.review === 'unit') {
-    updateUnit(s.writer, unit.id, { status: 'reviewing', branch: branchTip });
-    const reviewed = await runReviewLoop(
+    updateUnit(s.writer, unit.id, { status: 'verifying', branch: branchTip });
+    const checked = await runCheckAndRepair(
       s,
       {
         scope: 'unit',
@@ -838,89 +879,120 @@ async function runUnit(
       },
       signal,
     );
-    branchTip = reviewed.revision;
+    branchTip = checked.revision;
     await s.git.setRef(unitBranchRef, branchTip);
     updateUnit(s.writer, unit.id, { branch: branchTip });
-  }
 
-  await s.mainQueue.run(async () => {
-    signal.throwIfAborted();
-    const latestRun = getRun(s.writer.db);
-    if (!latestRun?.headCommit) throw new Error(`Missing head commit while merging ${unit.id}`);
-    const latestHead = await s.git.resolveCommit(latestRun.headCommit);
-    const mergeAttemptId = startAttempt(s.writer, {
-      unitId: unit.id,
-      kind: 'merge',
-      baseCommit: latestHead.commit,
-    });
-    try {
-      const concurrentChanges = latestHead.tree === forkBase.tree
-        ? []
-        : await s.git.changed(forkBase, latestHead);
-      let mergedRev = await mergeWithWorkerRecovery(s, {
-        base: forkBase,
-        ours: latestHead,
-        theirs: branchTip,
-        unit,
-        unitId: unit.id,
-        plan,
-        message: `unit(${unit.id}): merge verified unit`,
-        kind: 'merge',
-        priority: unitPriority,
+    if (s.spec.checks.review === 'unit') {
+      updateUnit(s.writer, unit.id, { status: 'reviewing', branch: branchTip });
+      const reviewed = await runReviewLoop(
+        s,
+        {
+          scope: 'unit',
+          name: `unit:${unit.id}`,
+          base: forkBase,
+          subject: branchTip,
+          plan,
+          unit,
+          priority: unitPriority,
+        },
         signal,
-      });
-      const changedOnMain = await s.git.changed(latestHead, mergedRev);
-      if (s.reconcile && changedOnMain.length) {
-        mergedRev = await formatAndReconcile(s, mergedRev, [], `reconcile:${unit.id}`, signal, unit.id, 'check');
-      }
-
-      const upstreamRoots = plan.units
-        .filter(candidate => unit.dependsOn.includes(candidate.id))
-        .map(candidate => candidate.root);
-      const concurrentOverlap = concurrentChanges.some(
-        file => pathsOverlap(unit.root, file)
-          || changedOnMain.includes(file)
-          || upstreamRoots.some(root => pathsOverlap(root, file)),
       );
-      if (concurrentOverlap) {
-        const postMerge = await runCheckAndRepair(
-          s,
-          {
-            scope: 'unit',
-            name: `post-merge:${unit.id}`,
-            base: latestHead,
-            subject: mergedRev,
-            plan,
-            unit,
-            priority: unitPriority,
-          },
-          signal,
-        );
-        mergedRev = postMerge.revision;
-      }
-
-      await s.git.setRef(`${s.git.runPrefix}/head`, mergedRev);
-      await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unit.id}`, mergedRev);
-      setRunHead(s.writer, mergedRev, 'running');
-      finishAttempt(s.writer, mergeAttemptId, {
-        status: 'passed',
-        resultCommit: mergedRev.commit,
-        summary: `Merged unit ${unit.id}`,
-      });
-      recordCheckpoint(s.writer, { name: `unit:${unit.id}`, stage: 3, revision: mergedRev, unitId: unit.id });
-      updateUnit(s.writer, unit.id, {
-        status: 'done',
-        mergedCommit: mergedRev.tree === latestHead.tree ? null : mergedRev.commit,
-        needsReverify: false,
-      });
-    } catch (error) {
-      finishAttempt(s.writer, mergeAttemptId, {
-        status: signal.aborted ? 'cancelled' : 'failed',
-        diagnostics: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
+      branchTip = reviewed.revision;
+      await s.git.setRef(unitBranchRef, branchTip);
+      updateUnit(s.writer, unit.id, { branch: branchTip });
     }
-  }, signal);
+
+    await s.mainQueue.run(async () => {
+      signal.throwIfAborted();
+      const latestRun = getRun(s.writer.db);
+      if (!latestRun?.headCommit) throw new Error(`Missing head commit while merging ${unit.id}`);
+      const latestHead = await s.git.resolveCommit(latestRun.headCommit);
+      const mergeAttemptId = startAttempt(s.writer, {
+        unitId: unit.id,
+        kind: 'merge',
+        baseCommit: latestHead.commit,
+      });
+      try {
+        const concurrentChanges = latestHead.tree === forkBase.tree
+          ? []
+          : await s.git.changed(forkBase, latestHead);
+        let mergedRev = await mergeWithWorkerRecovery(s, {
+          base: forkBase,
+          ours: latestHead,
+          theirs: branchTip,
+          unit,
+          unitId: unit.id,
+          plan,
+          message: `unit(${unit.id}): merge verified unit`,
+          kind: 'merge',
+          priority: unitPriority,
+          signal,
+        });
+        const changedOnMain = await s.git.changed(latestHead, mergedRev);
+        if (s.reconcile && changedOnMain.length) {
+          mergedRev = await formatAndReconcile(s, mergedRev, [], `reconcile:${unit.id}`, signal, unit.id, 'check');
+        }
+
+        const upstreamRoots = plan.units
+          .filter(candidate => unit.dependsOn.includes(candidate.id))
+          .map(candidate => candidate.root);
+        const concurrentOverlap = concurrentChanges.some(
+          file => pathsOverlap(unit.root, file)
+            || changedOnMain.includes(file)
+            || upstreamRoots.some(root => pathsOverlap(root, file)),
+        );
+        if (concurrentOverlap) {
+          const postMerge = await runCheckAndRepair(
+            s,
+            {
+              scope: 'unit',
+              name: `post-merge:${unit.id}`,
+              base: latestHead,
+              subject: mergedRev,
+              plan,
+              unit,
+              priority: unitPriority,
+              onHead: true,
+            },
+            signal,
+          );
+          mergedRev = postMerge.revision;
+        }
+
+        await s.git.setRef(`${s.git.runPrefix}/head`, mergedRev);
+        await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unit.id}`, mergedRev);
+        setRunHead(s.writer, mergedRev, 'running');
+        finishAttempt(s.writer, mergeAttemptId, {
+          status: 'passed',
+          resultCommit: mergedRev.commit,
+          summary: `Merged unit ${unit.id}`,
+        });
+        recordCheckpoint(s.writer, { name: `unit:${unit.id}`, stage: 3, revision: mergedRev, unitId: unit.id });
+        updateUnit(s.writer, unit.id, {
+          status: 'done',
+          mergedCommit: mergedRev.tree === latestHead.tree ? null : mergedRev.commit,
+          needsReverify: false,
+        });
+      } catch (error) {
+        finishAttempt(s.writer, mergeAttemptId, {
+          status: signal.aborted ? 'cancelled' : 'failed',
+          diagnostics: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
+    }, signal);
+  } catch (error) {
+    if (error instanceof MigrationPausedError || error instanceof ReplanRequestedError || signal.aborted) {
+      const currentUnit = getUnit(s.writer.db, unit.id);
+      if (currentUnit && currentUnit.status !== 'done' && currentUnit.status !== 'paused') {
+        updateUnit(s.writer, unit.id, { status: 'paused' });
+      }
+    } else {
+      updateUnit(s.writer, unit.id, { status: 'failed' });
+    }
+    throw error;
+  }
 }
 
 function selectTargetUnits(plan: Plan, dag: DagPlan, untilUnit?: string): Unit[] {

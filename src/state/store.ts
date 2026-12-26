@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import {
+  checkResultSchema,
   issue,
   skippedSourceSchema,
   sourceRange,
@@ -343,7 +344,7 @@ export function mapAttempt(raw: unknown): AttemptRecord {
     summary: row.summary,
     diagnostics: row.diagnostics,
     findings: row.findings_json ? z.array(issue).parse(JSON.parse(row.findings_json)) : [],
-    checks: row.checks_json ? JSON.parse(row.checks_json) as CheckResult[] : [],
+    checks: row.checks_json ? z.array(checkResultSchema).parse(JSON.parse(row.checks_json)) : [],
     inputTokens: row.input_tokens,
     outputTokens: row.output_tokens,
     cacheRead: row.cache_read,
@@ -520,6 +521,8 @@ export function savePlan(writer: Writer, plan: Plan): void {
         for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
       }
     }
+    db.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
+    db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
   });
 }
 
@@ -573,6 +576,8 @@ export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds
         for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
       }
     }
+    db.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
+    db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
   });
 }
 

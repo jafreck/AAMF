@@ -18,12 +18,6 @@ export const attributes = z.record(z.string(), z.unknown());
 
 export const envReference = (name: string) => (preservesPosixMode() ? `$${name}` : `%${name}%`);
 
-export const quoteShellArg = (value: string) => (
-  preservesPosixMode()
-    ? `'${value.replaceAll("'", "'\\''")}'`
-    : `"${value.replaceAll('"', '""')}"`
-);
-
 export const defaultEnv = (overrides: Partial<LanguageEnv> = {}): LanguageEnv => ({
   cache: { XDG_CACHE_HOME: 'cache' },
   sharedCache: {},

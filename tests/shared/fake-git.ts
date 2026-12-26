@@ -36,6 +36,7 @@ async function readTreeFromDir(root: string): Promise<Map<string, string>> {
     for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
       if (!dir && entry.name === '.git') continue;
       const rel = dir ? `${dir}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) throw new Error(`Refusing to commit symlink: ${rel}`);
       if (entry.isDirectory()) await walk(rel);
       else if (entry.isFile()) result.set(rel, await readFile(join(root, rel), 'utf8'));
     }

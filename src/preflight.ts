@@ -98,9 +98,8 @@ export function targetTools(spec: Spec): string[] {
     commands.build?.unit,
     commands.test?.workspace,
     commands.test?.unit,
-    commands.lint?.workspace,
-    commands.lint?.unit,
-    commands.format?.fix,
+    ...(spec.checks.lint !== 'off' ? [commands.lint?.workspace, commands.lint?.unit] : []),
+    ...(spec.checks.autoFormat ? [commands.format?.fix] : []),
     commands.format?.check,
   ].filter((cmd): cmd is string => Boolean(cmd));
   const env = adapter.env.localBinDirs.length

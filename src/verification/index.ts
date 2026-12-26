@@ -1,12 +1,13 @@
 import { dirname } from 'node:path/posix';
 import type { Spec } from '../config.ts';
-import type { CheckName, CheckRequest, CheckResult, CheckRunner, Unit } from '../contracts.ts';
+import { packageName, type CheckName, type CheckRequest, type CheckResult, type CheckRunner, type Unit } from '../contracts.ts';
 import {
   checkDependencyPolicy,
   language,
   readManifests,
   resolveCommands,
   type LanguageAdapter,
+  type ParsedPackageManifest,
 } from '../languages/index.ts';
 import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
@@ -20,25 +21,44 @@ function trimOutput(stdout: string, stderr: string, prefix?: string): string {
   return `${combined.slice(0, half)}\n... [truncated] ...\n${combined.slice(-half)}`;
 }
 
+function assertSafePackageName(value: string): string {
+  const parsed = packageName.safeParse(value);
+  if (!parsed.success) throw new Error(`Unsafe unit package name: ${value}`);
+  return parsed.data;
+}
+
 async function resolveUnitPackage(
   adapter: LanguageAdapter,
   cwd: string,
   files: readonly string[],
   unit: Pick<Unit, 'id' | 'root' | 'packageName'>,
 ): Promise<string> {
-  if (unit.packageName) return unit.packageName;
+  if (unit.packageName) return assertSafePackageName(unit.packageName);
   if (adapter.dependencies) {
-    const parsed = await readManifests(adapter, cwd, files);
-    for (const [manifestFile, manifest] of parsed) {
-      if (dirname(manifestFile) === unit.root && manifest.name) return manifest.name;
+    let parsed: Map<string, ParsedPackageManifest> | undefined;
+    try {
+      parsed = await readManifests(adapter, cwd, files);
+    } catch (error) {
+      process.emitWarning(
+        `Falling back to unit id ${unit.id}: ${error instanceof Error ? error.message : String(error)}`,
+        { code: 'AAMF_MANIFEST_PARSE' },
+      );
+    }
+    if (parsed) {
+      for (const [manifestFile, manifest] of parsed) {
+        if (dirname(manifestFile) === unit.root && manifest.name) {
+          return assertSafePackageName(manifest.name);
+        }
+      }
     }
   }
-  return unit.id;
+  return assertSafePackageName(unit.id);
 }
 
 function expandCommand(command: string, unitPkg: string | undefined, unitPath: string | undefined): string {
+  const safePkg = unitPkg !== undefined ? assertSafePackageName(unitPkg) : '';
   return command
-    .replaceAll('{unit}', unitPkg ?? '')
+    .replaceAll('{unit}', safePkg)
     .replaceAll('{unitPath}', unitPath ?? '.');
 }
 

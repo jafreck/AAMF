@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -40,10 +41,49 @@ import {
   type UnitRecord,
 } from '../state/store.ts';
 import { atomic } from '../state/transaction.ts';
-import type { ReplayConflictContext } from '../workspace/index.ts';
+import type { CommitRecord, ReplayConflictContext, ReplayOutcome } from '../workspace/index.ts';
 import { ReplanBudgetExhaustedError, ReplanRequestedError, TokenBudgetExceededError, type Services } from './services.ts';
 
 const conflictMarkerPattern = /^(?:<{7}|={7}|>{7})(?:\s|$)/m;
+
+function archiveName(runPrefix: string, label: string): string {
+  return `${runPrefix}/archive/${label}-${Date.now()}-${randomBytes(3).toString('hex')}`;
+}
+
+async function replayCommitsOnto(
+  git: Services['git'],
+  oldBase: Revision,
+  oldTip: Revision,
+  newAnchor: Revision,
+  excludedCommits: ReadonlySet<string>,
+  resolveConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
+): Promise<ReplayOutcome> {
+  const history = await git.listCommits(oldBase.commit, oldTip.commit);
+  let current = newAnchor;
+  const replayed: { original: CommitRecord; replayed: Revision }[] = [];
+  const conflictResolved: CommitRecord[] = [];
+  for (const entry of history) {
+    if (excludedCommits.has(entry.commit)) continue;
+    const parentRev = entry.parent ? await git.resolveCommit(entry.parent) : oldBase;
+    const theirsRev: Revision = { commit: entry.commit, tree: entry.tree };
+    const merged = await git.merge(parentRev, current, theirsRev, entry.message, entry.trailers);
+    if (!merged.conflicts.length) {
+      current = merged.revision;
+    } else {
+      current = await resolveConflict({
+        base: parentRev,
+        ours: current,
+        theirs: theirsRev,
+        conflictRevision: merged.revision,
+        conflicts: merged.conflicts,
+        commit: entry,
+      });
+      conflictResolved.push(entry);
+    }
+    replayed.push({ original: entry, replayed: current });
+  }
+  return { revision: current, replayed, conflictResolved };
+}
 
 function sumOptional(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined) return b;
@@ -277,7 +317,11 @@ async function replayHeadExcludingUnits(
   invalidatedSet: ReadonlySet<string>,
   allUnits: readonly UnitRecord[],
   resolveReplayConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
-): Promise<{ readonly head: Revision; readonly archiveRef: string | null }> {
+): Promise<{
+  readonly head: Revision;
+  readonly archiveRef: string | null;
+  readonly headMap: ReadonlyMap<string, Revision>;
+}> {
   const headRef = `${s.git.runPrefix}/head`;
   const invalidatedMerged = new Set(
     allUnits.filter(u => invalidatedSet.has(u.id) && u.mergedCommit).map(u => u.mergedCommit!),
@@ -293,22 +337,37 @@ async function replayHeadExcludingUnits(
       excluded.add(entry.commit);
     }
   }
-  if (!excluded.size) return { head: currentHead, archiveRef: null };
+  if (!excluded.size) return { head: currentHead, archiveRef: null, headMap: new Map() };
 
-  const archiveRef = `${s.git.runPrefix}/archive/undo-${Date.now()}`;
+  const archiveRef = archiveName(s.git.runPrefix, 'undo');
   await s.git.archiveRef(headRef, archiveRef);
   const replayed = await s.git.replayExcluding(baseHeadRev, currentHead, excluded, resolveReplayConflict);
   await s.git.setRef(headRef, replayed.revision);
 
+  const headMap = new Map<string, Revision>([[baseHeadRev.commit, baseHeadRev]]);
+  const replayedByOrig = new Map(replayed.replayed.map(item => [item.original.commit, item.replayed]));
+  let cursor = baseHeadRev;
+  for (const entry of headHistory) {
+    const next = replayedByOrig.get(entry.commit);
+    if (next) cursor = next;
+    headMap.set(entry.commit, cursor);
+  }
+  const newHeadAncestors = new Set<string>([
+    baseHeadRev.commit,
+    ...replayed.replayed.map(item => item.replayed.commit),
+  ]);
+
   const unitById = new Map(allUnits.map(u => [u.id, u]));
+  const firstIndexByUnit = new Map<string, number>();
   const latestByUnit = new Map<string, Revision>();
-  for (const item of replayed.replayed) {
+  replayed.replayed.forEach((item, index) => {
     const unitId = item.original.trailers.unitId;
     if (unitId && !invalidatedSet.has(unitId) && unitById.has(unitId)) {
+      if (!firstIndexByUnit.has(unitId)) firstIndexByUnit.set(unitId, index);
       latestByUnit.delete(unitId);
       latestByUnit.set(unitId, item.replayed);
     }
-  }
+  });
   const conflictedUnitIds = new Set(
     replayed.conflictResolved.map(c => c.trailers.unitId).filter((u): u is string => Boolean(u)),
   );
@@ -321,7 +380,43 @@ async function replayHeadExcludingUnits(
     recordCheckpoint(s.writer, { name: `unit:${unitId}`, stage: 3, revision: nextRev, unitId });
     await s.git.setRef(`${s.git.runPrefix}/checkpoints/unit/${unitId}`, nextRev);
   }
-  return { head: replayed.revision, archiveRef };
+
+  for (const unit of allUnits) {
+    if (invalidatedSet.has(unit.id) || !unit.baseCommit || !unit.branchCommit) continue;
+    if (newHeadAncestors.has(unit.baseCommit)) continue;
+    const firstIdx = firstIndexByUnit.get(unit.id);
+    const anchorRev = headMap.get(unit.baseCommit)
+      ?? (firstIdx !== undefined
+        ? (firstIdx === 0 ? baseHeadRev : replayed.replayed[firstIdx - 1].replayed)
+        : replayed.revision);
+    const oldBase = await s.git.resolveCommit(unit.baseCommit);
+    const oldTip = await s.git.resolveCommit(unit.branchCommit);
+    const rebased = await replayCommitsOnto(s.git, oldBase, oldTip, anchorRev, new Set(), resolveReplayConflict);
+    await s.git.setRef(`${s.git.runPrefix}/units/${unit.id}`, rebased.revision);
+    const freshUnit = getUnit(s.writer.db, unit.id) ?? unit;
+    updateUnit(s.writer, unit.id, {
+      baseCommit: anchorRev.commit,
+      branch: rebased.revision,
+      needsReverify: freshUnit.needsReverify || rebased.conflictResolved.length > 0,
+    });
+    const byOrigCommit = new Map(rebased.replayed.map(item => [item.original.commit, item.replayed.commit]));
+    for (const task of listTasks(s.writer.db, unit.id)) {
+      const nextBase = task.baseCommit === unit.baseCommit
+        ? anchorRev.commit
+        : task.baseCommit
+          ? byOrigCommit.get(task.baseCommit)
+          : undefined;
+      const nextSha = task.commitSha ? byOrigCommit.get(task.commitSha) : undefined;
+      if (nextBase !== undefined || nextSha !== undefined) {
+        updateTask(s.writer, task.id, {
+          ...(nextBase !== undefined ? { baseCommit: nextBase } : {}),
+          ...(nextSha !== undefined ? { commitSha: nextSha } : {}),
+        });
+      }
+    }
+  }
+
+  return { head: replayed.revision, archiveRef, headMap };
 }
 
 export async function undoTarget(
@@ -448,7 +543,7 @@ export async function undoTarget(
     .filter(u => !impactedUnits.has(u.id) && u.status === 'done')
     .map(u => u.id);
 
-  let { head: newHead, archiveRef } = await replayHeadExcludingUnits(
+  let { head: newHead, archiveRef, headMap } = await replayHeadExcludingUnits(
     s,
     baseHeadRev,
     currentHead,
@@ -496,6 +591,7 @@ export async function undoTarget(
   } else if (unit.baseCommit && unit.branchCommit) {
     const unitBaseRev = await s.git.resolveCommit(unit.baseCommit);
     const unitTipRev = await s.git.resolveCommit(unit.branchCommit);
+    const anchorRev = headMap.get(unit.baseCommit) ?? unitBaseRev;
     const excludedTaskCommits = new Set<string>(
       unitTasks.filter(t => invalidatedTaskSet.has(t.id) && t.commitSha).map(t => t.commitSha!),
     );
@@ -505,26 +601,39 @@ export async function undoTarget(
         excludedTaskCommits.add(entry.commit);
       }
     }
-    if (excludedTaskCommits.size) {
-      const branchArchive = `${s.git.runPrefix}/archive/undo-unit-${unit.id}-${Date.now()}`;
+    if (excludedTaskCommits.size || anchorRev.commit !== unitBaseRev.commit) {
+      const branchArchive = archiveName(s.git.runPrefix, `undo-unit-${unit.id}`);
       await s.git.archiveRef(unitBranchRef, branchArchive);
       archiveRef ??= branchArchive;
-      const replayedBranch = await s.git.replayExcluding(
+      const replayedBranch = await replayCommitsOnto(
+        s.git,
         unitBaseRev,
         unitTipRev,
+        anchorRev,
         excludedTaskCommits,
         resolveReplayConflict,
       );
       await s.git.setRef(unitBranchRef, replayedBranch.revision);
       const byOrigTaskCommit = new Map(replayedBranch.replayed.map(item => [item.original.commit, item.replayed.commit]));
       for (const task of unitTasks) {
-        if (!invalidatedTaskSet.has(task.id) && task.commitSha) {
-          const nextSha = byOrigTaskCommit.get(task.commitSha);
-          if (nextSha) updateTask(s.writer, task.id, { commitSha: nextSha });
+        if (!invalidatedTaskSet.has(task.id)) {
+          const nextBase = task.baseCommit === unit.baseCommit
+            ? anchorRev.commit
+            : task.baseCommit
+              ? byOrigTaskCommit.get(task.baseCommit)
+              : undefined;
+          const nextSha = task.commitSha ? byOrigTaskCommit.get(task.commitSha) : undefined;
+          if (nextBase !== undefined || nextSha !== undefined) {
+            updateTask(s.writer, task.id, {
+              ...(nextBase !== undefined ? { baseCommit: nextBase } : {}),
+              ...(nextSha !== undefined ? { commitSha: nextSha } : {}),
+            });
+          }
         }
       }
       updateUnit(s.writer, unit.id, {
         status: 'running',
+        baseCommit: anchorRev.commit,
         branch: replayedBranch.revision,
         mergedCommit: null,
         needsReverify: false,
@@ -597,7 +706,7 @@ export async function rewindTarget(
   if (!target) throw new Error(`Unknown checkpoint: ${checkpointName}`);
   const run = getRun(db);
   const headRef = `${s.git.runPrefix}/head`;
-  const archiveRef = `${s.git.runPrefix}/archive/rewind-${Date.now()}`;
+  const archiveRef = archiveName(s.git.runPrefix, 'rewind');
   const archived = await s.git.archiveRef(headRef, archiveRef);
   const targetRev: Revision = { commit: target.commit, tree: target.tree };
   await s.git.setRef(headRef, targetRev);
@@ -632,6 +741,7 @@ export async function rewindTarget(
       db.prepare('DELETE FROM tasks').run();
       db.prepare('DELETE FROM unit_deps').run();
       db.prepare('DELETE FROM units').run();
+      db.prepare("DELETE FROM guidance WHERE scope IN ('unit', 'task')").run();
       db.prepare("UPDATE runs SET architecture = NULL, skipped_sources_json = '[]' WHERE id = ?").run(s.writer.runId);
     }
   });
@@ -663,7 +773,13 @@ export async function rewindTarget(
     await s.git.deleteRef(`${s.git.runPrefix}/checkpoints/${refSuffix}`);
   }
 
-  const nextStatus = target.stage === 0 ? 'init' : target.stage === 1 ? 'planned' : 'paused';
+  const nextStatus = target.stage === 0
+    ? 'init'
+    : target.stage === 1
+      ? 'planned'
+      : target.stage === 2
+        ? 'scaffolded'
+        : 'paused';
   setRunHead(s.writer, targetRev, nextStatus);
   recordEvent(db, {
     sessionId: s.writer.session,

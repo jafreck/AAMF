@@ -8,6 +8,7 @@ export function attachEventStream(
   res: ServerResponse,
   observations: RunObservations,
   pollMs = 500,
+  onClose?: () => void,
 ): () => void {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -15,7 +16,9 @@ export function attachEventStream(
     connection: 'keep-alive',
   });
   let lastKey = '';
+  let closed = false;
   const push = () => {
+    if (closed || res.writableEnded) return;
     let inv: RunInvalidation;
     try {
       inv = observations.invalidation();
@@ -31,7 +34,11 @@ export function attachEventStream(
   push();
   const timer = setInterval(push, pollMs);
   const cleanup = () => {
+    if (closed) return;
+    closed = true;
     clearInterval(timer);
+    if (!res.writableEnded) res.end();
+    onClose?.();
   };
   res.once('close', cleanup);
   return cleanup;

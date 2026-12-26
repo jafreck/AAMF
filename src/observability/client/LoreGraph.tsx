@@ -1,8 +1,29 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Background, Controls, MarkerType, MiniMap, ReactFlow, type Edge, type Node } from '@xyflow/react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Background,
+  Controls,
+  MarkerType,
+  MiniMap,
+  ReactFlow,
+  useReactFlow,
+  type Edge,
+  type Node,
+} from '@xyflow/react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
 import { layoutGraph } from './layout.ts';
+
+function FitViewOnLayout({ layoutKey }: { readonly layoutKey: string }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    if (!layoutKey) return;
+    const frame = requestAnimationFrame(() => {
+      void fitView({ padding: 0.15 });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [fitView, layoutKey]);
+  return null;
+}
 
 export type LoreViewMode = 'modules' | 'mapping';
 
@@ -15,8 +36,10 @@ export interface LoreGraphProps {
 }
 
 export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGraphProps) {
-  const [nodes, setNodes] = useState<Node[]>([]);
-  const [edges, setEdges] = useState<Edge[]>([]);
+  const [layoutState, setLayoutState] = useState<{
+    readonly key: string;
+    readonly positions: Map<string, { readonly x: number; readonly y: number }>;
+  }>({ key: '', positions: new Map() });
   const query = search.trim().toLowerCase();
 
   const model = useMemo(() => {
@@ -92,46 +115,57 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
     return { items, links };
   }, [lore, snapshot.units, snapshot.tasks, mode, query]);
 
+  const topologyKey = `${mode}|${model.items.map(item => item.id).join(',')}|${model.links.map(link => link.id).join(',')}`;
+  const layoutNodesRef = useRef(model.items.map(item => ({ id: item.id, width: 240, height: 74 })));
+  const layoutEdgesRef = useRef(model.links);
+  layoutNodesRef.current = model.items.map(item => ({ id: item.id, width: 240, height: 74 }));
+  layoutEdgesRef.current = model.links;
+
   useEffect(() => {
     let active = true;
-    void layoutGraph(
-      model.items.map(item => ({ id: item.id, width: 240, height: 74 })),
-      model.links,
-      'RIGHT',
-    ).then(positions => {
-      if (!active) return;
-      setNodes(model.items.map(item => ({
-        id: item.id,
-        position: positions.get(item.id) ?? { x: 0, y: 0 },
-        data: {
-          unitId: item.unitId,
-          label: (
-            <div className="rf-node-body">
-              <div className="rf-node-head"><strong>{item.title}</strong></div>
-              <div className="rf-node-meta"><span>{item.subtitle}</span></div>
-              <div className="rf-node-flags"><span>{item.detail}</span></div>
-            </div>
-          ),
-        },
-        style: {
-          width: 240,
-          background: item.bg,
-          border: `2px solid ${item.border}`,
-          borderRadius: 8,
-          color: '#e6edf3',
-          padding: 8,
-        },
-      })));
-      setEdges(model.links.map(link => ({
-        id: link.id,
-        source: link.source,
-        target: link.target,
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
-        style: { stroke: '#6e7681', strokeWidth: 1.5 },
-      })));
-    });
+    layoutGraph(layoutNodesRef.current, layoutEdgesRef.current, 'RIGHT').then(
+      positions => {
+        if (active) setLayoutState({ key: topologyKey, positions });
+      },
+      () => {
+        if (active) setLayoutState({ key: topologyKey, positions: new Map() });
+      },
+    );
     return () => { active = false; };
-  }, [model]);
+  }, [topologyKey]);
+
+  const { nodes, edges } = useMemo(() => {
+    const computedNodes: Node[] = model.items.map(item => ({
+      id: item.id,
+      position: layoutState.positions.get(item.id) ?? { x: 0, y: 0 },
+      data: {
+        unitId: item.unitId,
+        label: (
+          <div className="rf-node-body">
+            <div className="rf-node-head"><strong>{item.title}</strong></div>
+            <div className="rf-node-meta"><span>{item.subtitle}</span></div>
+            <div className="rf-node-flags"><span>{item.detail}</span></div>
+          </div>
+        ),
+      },
+      style: {
+        width: 240,
+        background: item.bg,
+        border: `2px solid ${item.border}`,
+        borderRadius: 8,
+        color: '#e6edf3',
+        padding: 8,
+      },
+    }));
+    const computedEdges: Edge[] = model.links.map(link => ({
+      id: link.id,
+      source: link.source,
+      target: link.target,
+      markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
+      style: { stroke: '#6e7681', strokeWidth: 1.5 },
+    }));
+    return { nodes: computedNodes, edges: computedEdges };
+  }, [model, layoutState.positions]);
 
   if (!lore) return <div className="empty-pane">No Lore SCIP index available for this run yet.</div>;
   if (!model.items.length) return <div className="empty-pane">No Lore nodes match the filter.</div>;
@@ -148,6 +182,7 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
         }}
         proOptions={{ hideAttribution: true }}
       >
+        <FitViewOnLayout layoutKey={layoutState.key} />
         <Background color="#30363d" gap={20} />
         <Controls />
         <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />

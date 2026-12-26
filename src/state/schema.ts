@@ -89,6 +89,8 @@ export function claim(db: DatabaseSync, spec: Spec): Writer {
       }
       runId = row.id;
       db.prepare("UPDATE attempts SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
+      db.prepare("UPDATE units SET status = 'paused', updated_at = ? WHERE status IN ('running', 'verifying', 'reviewing')").run(now);
+      db.prepare("UPDATE tasks SET status = 'paused', updated_at = ? WHERE status = 'running'").run(now);
       db.prepare('UPDATE runs SET owner = ?, updated_at = ? WHERE id = ?').run(session, now, runId);
     }
     db.prepare("INSERT INTO events(session_id, kind, target, detail_json, created_at) VALUES(?, 'session', ?, ?, ?)")
@@ -107,6 +109,13 @@ export function finish(writer: Writer, status: RunStatus, error?: string): void 
         : 'interrupted';
     db.prepare("UPDATE attempts SET status = ?, ended_at = ? WHERE session_id = ? AND status = 'running'")
       .run(attemptOutcome, now, writer.session);
+    if (status === 'cancelled' || status === 'paused' || status === 'failed') {
+      const workOutcome = status === 'failed' ? 'failed' : 'paused';
+      db.prepare("UPDATE units SET status = ?, updated_at = ? WHERE status IN ('running', 'verifying', 'reviewing')")
+        .run(workOutcome, now);
+      db.prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE status = 'running'")
+        .run(workOutcome, now);
+    }
     db.prepare('UPDATE runs SET owner = NULL, status = ?, error = ?, updated_at = ? WHERE id = ?')
       .run(status, error ?? null, now, writer.runId);
   });

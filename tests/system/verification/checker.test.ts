@@ -78,4 +78,69 @@ describe('sandboxed invariant checks', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('reports malformed target manifests as a failed dependencies check and rejects unsafe package names', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-manifest-'));
+    try {
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      await mkdir(join(targetDir, 'pkg'), { recursive: true });
+      await mkdir(sourceDir, { recursive: true });
+      await writeFile(join(targetDir, 'package.json'), '{ malformed json', 'utf8');
+
+      const spec = parseConfig({
+        name: 'manifest-sys',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: {
+          path: targetDir,
+          language: 'javascript',
+          commands: {
+            build: { workspace: 'true', unit: 'echo {unit}' },
+            test: 'true',
+          },
+        },
+        checks: { lint: 'off', autoFormat: false },
+        policy: { allowExternalDependencies: false },
+      }, root);
+
+      const checker = createChecker(spec);
+      const results = await checker({
+        cwd: targetDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        scope: 'unit',
+        unit: { id: 'alpha', root: 'pkg' },
+      });
+      const depCheck = results.find(r => r.name === 'dependencies');
+      expect(depCheck).toBeDefined();
+      expect(depCheck?.passed).toBe(false);
+      expect(depCheck?.severity).toBe('hard');
+      expect(depCheck?.output).toContain('package.json');
+
+      await writeFile(join(targetDir, 'package.json'), '{"name":"root"}\n', 'utf8');
+      await writeFile(join(targetDir, 'pkg/package.json'), '{"name":"bad; rm -rf /"}\n', 'utf8');
+      await expect(
+        checker({
+          cwd: targetDir,
+          sourceRoot: sourceDir,
+          signal: new AbortController().signal,
+          scope: 'unit',
+          unit: { id: 'alpha', root: 'pkg' },
+        }),
+      ).rejects.toThrow(/Unsafe unit package name/);
+
+      await expect(
+        checker({
+          cwd: targetDir,
+          sourceRoot: sourceDir,
+          signal: new AbortController().signal,
+          scope: 'unit',
+          unit: { id: 'alpha', root: 'pkg', packageName: 'bad $(whoami)' },
+        }),
+      ).rejects.toThrow(/Unsafe unit package name/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -66,18 +66,33 @@ export function directCommand(command: string): { command: string; args: string[
   return { command: executable, args: tokens.slice(1) };
 }
 
-async function cloneDirectory(src: string, dest: string, exclude: readonly string[], signal: AbortSignal) {
+async function assertNoSymlinks(src: string, exclude: readonly string[], signal: AbortSignal): Promise<void> {
+  for (const entry of await readdir(src, { withFileTypes: true })) {
+    signal.throwIfAborted();
+    const from = join(src, entry.name);
+    if (exclude.includes(from)) continue;
+    if (entry.isSymbolicLink()) throw new Error(`Refusing to copy symlink into sandbox: ${from}`);
+    if (entry.isDirectory()) await assertNoSymlinks(from, exclude, signal);
+  }
+}
+
+export async function cloneDirectory(src: string, dest: string, exclude: readonly string[], signal: AbortSignal) {
   for (const entry of await readdir(src, { withFileTypes: true })) {
     signal.throwIfAborted();
     const from = join(src, entry.name);
     const to = join(dest, entry.name);
     if (exclude.includes(from)) continue;
-    if (!entry.isDirectory()) await copyFile(from, to, constants.COPYFILE_FICLONE);
-    else if (exclude.some(item => item.startsWith(from + sep))) {
+    if (entry.isSymbolicLink()) throw new Error(`Refusing to copy symlink into sandbox: ${from}`);
+    if (!entry.isDirectory()) {
+      await copyFile(from, to, constants.COPYFILE_FICLONE);
+    } else if (exclude.some(item => item.startsWith(from + sep))) {
       await mkdir(to);
       await cloneDirectory(from, to, exclude, signal);
-    } else if (!await cloneDirCow(from, to, { fallbackToCopy: true })) {
-      throw new Error(`Cannot copy ${from}`);
+    } else {
+      await assertNoSymlinks(from, exclude, signal);
+      if (!await cloneDirCow(from, to, { fallbackToCopy: true })) {
+        throw new Error(`Cannot copy ${from}`);
+      }
     }
   }
 }
