@@ -1,7 +1,7 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
 import { SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
 import { applyPlanPatch } from '../knowledge/index.ts';
-import { isLockfile, isSharedPath, language } from '../languages/index.ts';
+import { isSharedPath, language } from '../languages/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
@@ -371,21 +371,21 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
   const certify = plan.units.filter(u => affected.has(u.id));
   const expected = unique(certify.flatMap(u => [u.id, ...u.dependsOn])).filter(key => key !== unit.id);
   const evolvedUnits = plan.units.filter(u => evolvedUpstreams.includes(u.id));
-  const pack = language(s.spec, s.spec.target.language);
   const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
   return decide(s, {
     ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'integrate', base, stream: 'head', policy: 'unit',
     dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
     deltas: [{ from: fork, to }], certify, effects,
+    merge: true,
     reconcile: true,
+    parallelRepairs: false,
     rejectMergeConflict: path => evolvedUnits.some(u => contains(u, path)),
     effectsFor: async (candidate, reconciledPaths) => {
       const allowedReconciled = new Set(reconciledPaths);
       const changed = await s.git.changed(base, candidate);
       const outside = changed.find(path =>
         !certify.some(u => contains(u, path))
-        && !allowedReconciled.has(path)
-        && !(s.reconcile && isLockfile(pack, path)));
+        && !allowedReconciled.has(path));
       if (outside) throw new Error(`Publication outside certified units: ${outside}`);
       const wiring = certify.flatMap(u => Object.keys(u.wiring).filter(file => file.startsWith('.aamf-wiring/')));
       if (wiring.length) {

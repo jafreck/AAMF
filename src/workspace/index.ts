@@ -9,17 +9,11 @@ import type { Spec } from '../spec.ts';
 import { retention } from './integrity.ts';
 import { workspaceDirectory } from './lock.ts';
 import { mergeFile, repository, runner } from './repository.ts';
-import { assertNoDirectoryConflict, compose, differences, entries, entry, planMerge, snapshot, type Delta, type Entry, type Tree } from './trees.ts';
+import { compose, differences, entries, entry, mergeTrees, snapshot, type Delta, type Entry, type MergeConflict, type Tree } from './trees.ts';
 
 export { lock } from './lock.ts';
 export { PreimageConflictError } from './trees.ts';
-export type { Entry, Delta } from './trees.ts';
-
-export interface MergeConflict {
-  readonly path: string;
-  readonly reason: 'content' | 'modify-delete' | 'mode' | 'binary' | 'symlink';
-  readonly markers?: string;
-}
+export type { Entry, Delta, MergeConflict } from './trees.ts';
 
 export interface MergeResult {
   readonly revision: Revision;
@@ -165,55 +159,23 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
       const start = load(base);
       const [before, after, current] = await Promise.all([start, load(delta),
         base.commit === onto.commit && base.tree === onto.tree ? start : load(onto)]);
-      const { merged, conflicts: conflictPaths } = planMerge(before, after, current, pack);
-      const conflicts: MergeConflict[] = [];
-      if (conflictPaths.length) {
-        const dir = await mkdtemp(join(tmpdir(), 'aamf-merge-'));
-        try {
-          for (const name of conflictPaths) {
-            const bVal = before.get(name);
-            const dVal = after.get(name);
-            const oVal = current.get(name);
-            if (!bVal || !dVal || !oVal) {
-              conflicts.push({ path: name, reason: 'modify-delete' });
-              continue;
-            }
-            const bEntry = entry(bVal);
-            const dEntry = entry(dVal);
-            const oEntry = entry(oVal);
-            if (bEntry.mode === '120000' || dEntry.mode === '120000' || oEntry.mode === '120000') {
-              conflicts.push({ path: name, reason: 'symlink' });
-              continue;
-            }
-            if (bEntry.mode !== dEntry.mode || bEntry.mode !== oEntry.mode) {
-              conflicts.push({ path: name, reason: 'mode' });
-              continue;
-            }
-            const [bBuf, dBuf, oBuf] = await Promise.all([
-              refs.readBlob(bEntry.blob), refs.readBlob(dEntry.blob), refs.readBlob(oEntry.blob),
-            ]);
-            if (bBuf.includes(0) || dBuf.includes(0) || oBuf.includes(0)) {
-              conflicts.push({ path: name, reason: 'binary' });
-              continue;
-            }
+      const dir = await mkdtemp(join(tmpdir(), 'aamf-merge-'));
+      try {
+        const result = await mergeTrees(before, after, current, pack, {
+          readBlob: refs.readBlob,
+          writeBlob: async data => (await run(['hash-object', '-w', '--stdin'], data)).toString().trim(),
+          mergeText: async (_name, bBuf, oBuf, dBuf) => {
             const oFile = join(dir, 'current');
             const bFile = join(dir, 'base');
             const dFile = join(dir, 'incoming');
             await Promise.all([writeFile(oFile, oBuf), writeFile(bFile, bBuf), writeFile(dFile, dBuf)]);
-            const result = await mergeFile(spec, oFile, bFile, dFile);
-            if (result.exitCode === 0) {
-              const oid = (await run(['hash-object', '-w', '--stdin'], result.stdout)).toString().trim();
-              merged.set(name, `${oEntry.mode} ${oid}`);
-            } else {
-              conflicts.push({ path: name, reason: 'content', markers: result.stdout.toString('utf8') });
-            }
-          }
-        } finally {
-          await rm(dir, { recursive: true, force: true });
-        }
+            return mergeFile(spec, oFile, bFile, dFile);
+          },
+        });
+        return { revision: await save(result.tree, onto, message), conflicts: result.conflicts };
+      } finally {
+        await rm(dir, { recursive: true, force: true });
       }
-      assertNoDirectoryConflict(merged);
-      return { revision: await save(merged, onto, message), conflicts };
     },
     async changed(base, head) {
       return differences(await load(base), await load(head));

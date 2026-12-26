@@ -149,6 +149,12 @@ export function rebuild(db: DatabaseSync, attempt: number, subject: Revision, ex
 export interface Cause { assignment: number; key: number; path: string; before: string | null; after: string | null }
 export function retain(db: DatabaseSync, job: Job, causes: Cause[], checks: Gate[]) {
   if (!active(db, job)) throw new Error('Cannot retain a closed repair');
+  for (const c of causes) {
+    if (c.before === c.after) {
+      const row = db.prepare('SELECT category FROM findings WHERE id=?').get(c.key);
+      if (row?.category !== 'merge-conflict') throw new Error('Causal repair requires a changed file');
+    }
+  }
   db.prepare('INSERT INTO repair_retentions VALUES(?,?,?)').run(job.attempt, Date.now(), JSON.stringify(checks));
   for (const c of causes) db.prepare('INSERT INTO repair_causes VALUES(?,?,?,?,?,?)')
     .run(job.attempt, c.key, c.assignment, c.path, c.before, c.after);

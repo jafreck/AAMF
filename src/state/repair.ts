@@ -100,11 +100,11 @@ export function packageStart(writer: Writer, job: Attempt, assignment: number, b
   });
 }
 
-export function packageEnd(writer: Writer, assignment: number, authored: Revision) {
+export function packageEnd(writer: Writer, assignment: number, authored: Revision, acceptUnchanged = false) {
   write(writer, db => {
     object(db, authored);
     const change = db.prepare(sql.END_REPAIR_PACKAGE)
-      .run(authored.commit, authored.tree, assignment, writer.session, writer.generation);
+      .run(authored.commit, acceptUnchanged ? 1 : 0, authored.tree, assignment, writer.session, writer.generation);
     if (!change.changes) throw new Error('Invalid repair assignment');
   });
 }

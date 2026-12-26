@@ -31,7 +31,7 @@ CREATE VIEW applicable_verifications AS SELECT v.*,v.attempt consumer FROM verif
 CREATE TABLE repair_causes(attempt INTEGER REFERENCES repair_retentions, finding INTEGER REFERENCES findings,
   assignment INTEGER NOT NULL, path TEXT, preimage TEXT, postimage TEXT,
   PRIMARY KEY(attempt,finding,path), FOREIGN KEY(assignment,finding) REFERENCES package_findings,
-  FOREIGN KEY(attempt,assignment) REFERENCES repair_inputs, CHECK(preimage IS NOT postimage)) STRICT;
+  FOREIGN KEY(attempt,assignment) REFERENCES repair_inputs) STRICT;
 CREATE TABLE audit_files(verification INTEGER REFERENCES verifications, path TEXT, entry TEXT,
   PRIMARY KEY(verification,path)) STRICT;
 CREATE TABLE limits(id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions,

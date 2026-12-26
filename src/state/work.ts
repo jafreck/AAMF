@@ -119,23 +119,29 @@ export function fail(writer: Writer, job: Attempt, reason: string, issues: reado
   });
 }
 
+export function reconciledPaths(db: Statements, attempt: number): string[] {
+  return db.prepare('SELECT path FROM reconciled_paths WHERE attempt=? ORDER BY path')
+    .all(attempt).map(row => z.string().parse(row.path));
+}
+
 export function insertCandidate(db: Statements, attempt: Attempt, pure: Revision, wired: Revision,
-  protectedPaths: string[], priorAttempt?: number) {
+  protectedPaths: string[], priorAttempt?: number, reconciled: readonly string[] = []) {
   object(db, pure);
   object(db, wired);
   db.prepare('INSERT INTO candidates VALUES(?,?,?,?)').run(attempt.attempt, pure.commit, wired.commit, priorAttempt ?? null);
   db.prepare('UPDATE attempts SET authored=? WHERE id=?').run(pure.commit, attempt.attempt);
   for (const file of protectedPaths) db.prepare('INSERT INTO protected_paths VALUES(?,?,?)').run(attempt.work, file, pure.commit);
+  for (const file of new Set(reconciled)) db.prepare('INSERT INTO reconciled_paths VALUES(?,?)').run(attempt.attempt, file);
 }
 
 export function recordCandidate(writer: Writer, attempt: Attempt, pure: Revision, wired: Revision,
-  protectedPaths: string[] = [], priorAttempt?: number) {
+  protectedPaths: string[] = [], priorAttempt?: number, reconciled: readonly string[] = []) {
   write(writer, db => {
     assertOpen(writer, attempt);
     if (priorAttempt !== undefined && !db.prepare(`SELECT 1 FROM candidates c JOIN attempts a ON a.id=c.attempt
       WHERE c.attempt=? AND a.work=? AND c.oid=? AND a.outcome IS NOT NULL`).get(priorAttempt, attempt.work, pure.commit)) {
       throw new Error('Invalid retained candidate');
     }
-    insertCandidate(db, attempt, pure, wired, protectedPaths, priorAttempt);
+    insertCandidate(db, attempt, pure, wired, protectedPaths, priorAttempt, reconciled);
   });
 }
