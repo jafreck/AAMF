@@ -181,9 +181,12 @@ export function exportSource(db: Statements, source: string, generation?: number
       return found;
     }
     const offset = z.int().positive().parse(Number(match[2])) - 1;
-    const raw = db.prepare(`SELECT c.id,c.generation,c.name,c.stage,c.oid,o.tree,c.parent,c.step_id,c.created_at
-      FROM checkpoints c JOIN git_objects o ON o.oid=c.oid WHERE c.name=? ORDER BY c.id LIMIT 1 OFFSET ?`)
-      .get(unitName, offset);
+    const sql = generation === undefined
+      ? 'SELECT c.id,c.generation,c.name,c.stage,c.oid,o.tree,c.parent,c.step_id,c.created_at FROM checkpoints c JOIN git_objects o ON o.oid=c.oid WHERE c.name=? ORDER BY c.id LIMIT 1 OFFSET ?'
+      : 'SELECT c.id,c.generation,c.name,c.stage,c.oid,o.tree,c.parent,c.step_id,c.created_at FROM checkpoints c JOIN git_objects o ON o.oid=c.oid WHERE c.generation=? AND c.name=? ORDER BY c.id LIMIT 1 OFFSET ?';
+    const raw = generation === undefined
+      ? db.prepare(sql).get(unitName, offset)
+      : db.prepare(sql).get(generation, unitName, offset);
     if (!raw) throw new Error(`Unknown unit version: ${source}`);
     const row = checkpointRow.parse(raw);
     return {

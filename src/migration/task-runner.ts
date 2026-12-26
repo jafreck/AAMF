@@ -21,6 +21,7 @@ import {
   updateUnitState,
   type OutOfScopeEditRecord,
 } from '../state/execution.ts';
+import { validateCitationLines } from '../verification/citations.ts';
 import { launchStageAgent } from './invocation.ts';
 import { recordCapturedSpillovers } from './repair.ts';
 import { TaskBudgetPausedError, type Services, type UnitBranch } from './services.ts';
@@ -157,6 +158,7 @@ export async function runTask(
               selection: taskSelection(task),
               evidence: { kind: 'causal', tree: candidate.tree, content: evidenceContent },
             },
+            validate: output => validateCitationLines(cwd, output),
           });
           const after = await s.git.snapshot(cwd, candidate, [], `check read-only audit ${task.id}`);
           if (after.tree !== candidate.tree) {

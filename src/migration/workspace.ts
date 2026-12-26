@@ -54,6 +54,10 @@ export async function verifyWorkspace(s: Services, signal: AbortSignal): Promise
     signal,
   );
 
+  if (!workspaceResult.passed) {
+    throw new Error(`Workspace verification failed (${workspaceResult.openFindings.length} open findings)`);
+  }
+
   const coldResult = await runVerifyCycle(
     s,
     {
@@ -69,6 +73,9 @@ export async function verifyWorkspace(s: Services, signal: AbortSignal): Promise
     },
     signal,
   );
+  if (!coldResult.passed) {
+    throw new Error(`Cold workspace verification failed (${coldResult.openFindings.length} open findings)`);
+  }
 
   recordCheckpoint(s.writer, {
     name: 'oracle',
@@ -160,6 +167,10 @@ export async function verifyParity(s: Services, signal: AbortSignal): Promise<vo
     signal,
   );
 
+  if (!parityResult.passed) {
+    throw new Error(`Workspace parity failed (${parityResult.openFindings.length} open findings)`);
+  }
+
   const coldResult = await runVerifyCycle(
     s,
     {
@@ -175,6 +186,9 @@ export async function verifyParity(s: Services, signal: AbortSignal): Promise<vo
     },
     signal,
   );
+  if (!coldResult.passed) {
+    throw new Error(`Cold parity verification failed (${coldResult.openFindings.length} open findings)`);
+  }
 
   recordCheckpoint(s.writer, {
     name: 'verified',
@@ -399,6 +413,9 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
     signal,
   );
   await assertPinnedReproducers(s, testEntries, coldResult.revision, protectedPaths);
+  if (!coldResult.passed) {
+    throw new Error(`Final cold verification failed (${coldResult.openFindings.length} open findings)`);
+  }
 
   const parityResult = await runParityCycle(
     s,
@@ -420,6 +437,9 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
     signal,
   );
   await assertPinnedReproducers(s, testEntries, parityResult.revision, protectedPaths);
+  if (!parityResult.passed) {
+    throw new Error(`Final parity failed (${parityResult.openFindings.length} open findings)`);
+  }
 
   recordCheckpoint(s.writer, {
     name: 'final',

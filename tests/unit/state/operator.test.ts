@@ -220,4 +220,13 @@ describe('operator transitions and exports', () => {
     expect(listUnitStates(db)).toHaveLength(3);
     expect(listExports(db, 'adopt')).toHaveLength(1);
   });
+
+  it('filters unit:<id>@vN exportSource lookups by generation', () => {
+    using db = open(':memory:');
+    const writer = seedRun(db);
+    const next = retryTarget(writer, 'unit:u1');
+    expect(exportSource(db, 'unit:u3@v1', 1).generation).toBe(1);
+    expect(exportSource(db, 'unit:u3@v1', next.generation).generation).toBe(next.generation);
+    expect(() => exportSource(db, 'unit:u1@v1', next.generation)).toThrow();
+  });
 });
