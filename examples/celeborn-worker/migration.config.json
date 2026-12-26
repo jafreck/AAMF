@@ -1,9 +1,9 @@
 {
-  "version": 2,
-  "projectName": "celeborn-worker-rs",
+  "name": "celeborn-worker-rs",
+  "stateDir": "./state",
   "source": {
     "path": "./source",
-    "language": [
+    "languages": [
       "scala",
       "java"
     ],
@@ -48,11 +48,11 @@
     "assets": [
       {
         "path": "common/src/main/proto/TransportMessages.proto",
-        "role": "schema"
+        "role": "reference"
       },
       {
         "path": "openapi/openapi-client/src/main/openapi3/worker_rest_v1.yaml",
-        "role": "schema"
+        "role": "reference"
       },
       {
         "path": "docs/configuration/worker.md",
@@ -85,17 +85,52 @@
     ]
   },
   "target": {
-    "outputPath": "./target",
+    "path": "./target",
     "language": "rust",
     "commands": {
-      "build": "cargo build --workspace --all-targets --all-features --locked",
-      "test": "cargo +nightly test --workspace --all-features --locked -- -Z unstable-options --format json",
-      "testRunner": "cargo",
-      "unitBuild": "cargo build -p {unit} --all-targets --all-features --locked",
-      "unitTest": "cargo +nightly test -p {unit} --all-features --locked -- -Z unstable-options --format json",
-      "unitBoundaryCheck": "cargo check -p {unit} --all-targets --all-features --locked",
-      "lint": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D unsafe_code",
-      "format": "cargo fmt --all --check"
+      "build": {
+        "workspace": "cargo build --workspace --all-targets --all-features --locked",
+        "unit": "cargo build -p {unit} --all-targets --all-features --locked"
+      },
+      "test": {
+        "workspace": "cargo test --workspace --all-features --locked",
+        "unit": "cargo test -p {unit} --all-features --locked"
+      },
+      "lint": {
+        "workspace": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D unsafe_code",
+        "unit": "cargo clippy -p {unit} --all-targets --all-features --locked -- -D warnings -D unsafe_code"
+      },
+      "format": {
+        "fix": "cargo fmt --all",
+        "check": "cargo fmt --all --check"
+      }
+    },
+    "oracle": {
+      "command": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\"",
+      "timeoutMs": 3600000,
+      "assetsPath": "oracle",
+      "loopbackListeners": [
+        { "name": "master-rpc", "host": "127.0.0.1" },
+        { "name": "worker-rpc", "host": "127.0.0.1" },
+        { "name": "worker-push", "host": "127.0.0.1" },
+        { "name": "worker-fetch", "host": "127.0.0.1" },
+        { "name": "worker-replicate", "host": "127.0.0.1" },
+        { "name": "worker-http", "host": "127.0.0.1" },
+        { "name": "worker1-rpc", "host": "127.0.0.1" },
+        { "name": "worker1-push", "host": "127.0.0.1" },
+        { "name": "worker1-fetch", "host": "127.0.0.1" },
+        { "name": "worker1-replicate", "host": "127.0.0.1" },
+        { "name": "worker1-http", "host": "127.0.0.1" },
+        { "name": "worker2-rpc", "host": "127.0.0.1" },
+        { "name": "worker2-push", "host": "127.0.0.1" },
+        { "name": "worker2-fetch", "host": "127.0.0.1" },
+        { "name": "worker2-replicate", "host": "127.0.0.1" },
+        { "name": "worker2-http", "host": "127.0.0.1" },
+        { "name": "master1-rpc", "host": "127.0.0.1" },
+        { "name": "master2-rpc", "host": "127.0.0.1" },
+        { "name": "worker-internal", "host": "127.0.0.1" },
+        { "name": "master-internal-rpc", "host": "127.0.0.1" }
+      ]
     }
   },
   "guidance": [
@@ -103,34 +138,13 @@
     "Cover reduce and map partitions, ordinary and merged push, replication, commit, chunk and credit-stream fetch, partition sorting, memory/HDD/SSD/HDFS/S3/OSS storage, tiering, multipart upload, same-directory crash recovery, HA Master registration, TLS/SASL, v1 REST, metrics, and graceful drain without omitting, stubbing, or downgrading any mode. Use redb for the Worker's own recovery metadata under celeborn.worker.graceful.shutdown.recoverPath (never inside celeborn.worker.storage.dirs; JVM RocksDB/LevelDB compatibility is not required), and use production-ready client libraries/SDKs for HDFS, S3, and OSS.",
     "Use a Cargo workspace with one package per migration unit, keep Cargo.lock committed, and route replay through production codecs and state handlers. Match JVM wire bytes, on-disk storage layout/hashes, statuses, ordering, and side effects from actual JVM traces (not just protobuf declarations), normalizing only explicitly nondeterministic fields (addresses, PIDs, timestamps). Bound queues, buffers, file handles, and connections, and reject malformed input without panicking.",
     "Expose target/debug/celeborn-worker accepting --host and --properties-file, adopting inherited listeners from LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES, and CADRE_LOOPBACK_PORTS without calling listen. Use an fd-adoption crate (e.g., listenfd); read LISTEN_FDNAMES before ListenFd::from_env() consumes the env vars and map indices to take_tcp_listener(index).",
-    "Use production-ready dependencies for TLS/crypto, compression, and remote storage: rustls + tokio-rustls with aws-lc-rs, zstd, and lz4_flex matching lz4-java raw block framing. Load TLS keystores/truststores from modern PKCS#12 files (including .jks-named fixtures without keyStoreType/trustStoreType, supporting TLSv1.2) without oracle-only PEM sidecars; legacy JKS and legacy PKCS#12 ciphers (3DES/RC2) are not required. If a policy or required gate cannot be met, stop and report the blocker."
-  ],
-  "requirements": [
-    {
-      "id": "rust-native-architecture",
-      "description": "Design a Rust-native Worker that satisfies the external contract, durability, safety, resource bounds, and performance targets without mirroring JVM-specific internals (GC/off-heap buffers, pools, thread layouts, or JVM-only synchronization) unless their observable effects are required. Identify consequential source-structure departures and their Rust replacements in the proposal and affected unit contracts."
-    },
-    {
-      "id": "safe-rust",
-      "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No first-party FFI, mmap, sendfile, io_uring, JNI or native bindings. Production-ready third-party dependencies (including native libraries for TLS/crypto, compression and remote storage) are governed by policy.prohibitedDependencies."
-    },
-    {
-      "id": "durability",
-      "scope": "workspace",
-      "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data."
-    },
-    {
-      "id": "performance",
-      "scope": "workspace",
-      "description": "Measure performance on --release builds (not target/debug/celeborn-worker): throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile, with a preregistered >= 20% CPU or RSS improvement. Revisit thresholds only with profiling evidence after enabling production native TLS/crypto and compression dependencies."
-    },
-    {
-      "id": "settings-validation",
-      "description": "Reject unknown or unsupported celeborn.worker.* settings (and explicitly unsupported modes) at startup, while ignoring non-worker namespaces (e.g., celeborn.master.*, celeborn.client.*) and supporting celeborn.metrics.conf.* wildcards so shared Celeborn configuration files load cleanly."
-    }
+    "Use production-ready dependencies for TLS/crypto, compression, and remote storage: rustls + tokio-rustls with aws-lc-rs, zstd, and lz4_flex matching lz4-java raw block framing. Load TLS keystores/truststores from modern PKCS#12 files (including .jks-named fixtures without keyStoreType/trustStoreType, supporting TLSv1.2) without oracle-only PEM sidecars; legacy JKS and legacy PKCS#12 ciphers (3DES/RC2) are not required. If a policy or required gate cannot be met, stop and report the blocker.",
+    "Design a Rust-native Worker without mirroring JVM-specific internals unless their observable effects are required. Every first-party crate root uses #![forbid(unsafe_code)] with no first-party FFI, mmap, sendfile, io_uring, JNI, or native bindings.",
+    "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata, and never publish partial, stale, or expired data. Reject unknown or unsupported celeborn.worker.* settings at startup while ignoring non-worker namespaces and supporting celeborn.metrics.conf.* wildcards.",
+    "Measure performance on --release builds: throughput >= 0.90x and p99 push, commit, and fetch latency <= 1.15x the tuned JVM Worker, targeting >= 20% CPU or RSS improvement."
   ],
   "policy": {
-    "apiCompatibility": "contract-defined",
+    "apiCompatibility": "idiomatic",
     "prohibitedDependencies": [
       "jni",
       "j4rs",
@@ -150,127 +164,28 @@
       "native-tls"
     ]
   },
-  "verification": {
-    "maxUnitParityRounds": 3,
-    "maxWorkspaceParityRounds": 3,
-    "maxFinalRetries": 5,
-    "offlineVerify": false,
-    "commandTimeoutMs": 1800000
+  "checks": {
+    "lint": "hard",
+    "offline": false,
+    "timeoutMs": 1800000
   },
-  "oracle": {
-    "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\"",
-    "timeoutMs": 3600000,
-    "loopbackListeners": [
-      {
-        "name": "master-rpc",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker-rpc",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker-push",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker-fetch",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker-replicate",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker-http",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker1-rpc",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker1-push",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker1-fetch",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker1-replicate",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker1-http",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker2-rpc",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker2-push",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker2-fetch",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker2-replicate",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker2-http",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "master1-rpc",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "master2-rpc",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "worker-internal",
-        "host": "127.0.0.1"
-      },
-      {
-        "name": "master-internal-rpc",
-        "host": "127.0.0.1"
-      }
-    ],
-    "assetsPath": "oracle"
+  "budgets": {
+    "maxRepairAttempts": 5,
+    "maxReviewRounds": 3
   },
   "agents": {
     "runtime": "antigravity",
     "concurrency": 4,
     "timeoutMs": 3600000,
-    "tiers": {
-      "fast": {
+    "models": {
+      "default": {
         "model": "gemini-helium-high",
         "effort": "high"
       },
-      "balanced": {
-        "model": "gemini-helium-high",
-        "effort": "high"
-      },
-      "frontier": {
-        "model": "gemini-helium-high",
-        "effort": "high"
-      }
-    },
-    "byRole": {
       "planner": {
         "model": "gemini-4-neon-high",
         "effort": "high"
       }
     }
-  },
-  "pipeline": {
-    "stateDir": "./state",
-    "maxLinesPerTask": 5000
   }
 }

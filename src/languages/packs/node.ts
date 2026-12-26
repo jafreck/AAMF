@@ -49,7 +49,6 @@ export const javascriptAdapter = defineAdapter({
   extensions: 'js jsx mjs cjs',
   aliases: 'js jsx node nodejs',
   ...nodeShared,
-  build: { workspace: 'node --check src/index.js' },
   test: { workspace: 'node --test' },
   scip: {
     command: 'scip-typescript',

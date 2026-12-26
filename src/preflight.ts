@@ -2,13 +2,14 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { SandboxService } from '@cadre-dev/framework/runtime';
 import { explain, type Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
-import { checkCapabilities, resolveCommands } from './languages/index.ts';
+import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
 import { containsPath, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
+import { isShellBuiltin } from './verification/sandbox.ts';
 
 const exec = promisify(execFile);
 
@@ -89,7 +90,8 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
   return { version, format: format.stdout.trim(), initializationRequired: false };
 }
 
-function targetTools(spec: Spec): string[] {
+export function targetTools(spec: Spec): string[] {
+  const adapter = language(spec, spec.target.language);
   const commands = resolveCommands(spec);
   const raw = [
     commands.build?.workspace,
@@ -101,11 +103,20 @@ function targetTools(spec: Spec): string[] {
     commands.format?.fix,
     commands.format?.check,
   ].filter((cmd): cmd is string => Boolean(cmd));
+  const env = adapter.env.localBinDirs.length
+    ? {
+        ...process.env,
+        PATH: [
+          ...adapter.env.localBinDirs.map(dir => join(spec.target.path, dir)),
+          process.env.PATH ?? '',
+        ].join(delimiter),
+      }
+    : process.env;
   const executables = new Set<string>();
   for (const command of raw) {
     const name = /^([a-zA-Z0-9_+.-]+)(?:\s|$)/.exec(command.trim())?.[1];
-    if (!name || executables.has(name)) continue;
-    if (!resolveExecutable(name)) {
+    if (!name || isShellBuiltin(name) || executables.has(name)) continue;
+    if (!resolveExecutable(name, env)) {
       throw new Error(`Missing target tool executable: ${name}`);
     }
     executables.add(name);

@@ -31,6 +31,10 @@ export interface RunMarker {
   readonly revision: number;
 }
 
+export interface RunHeadMarker extends RunMarker {
+  readonly owner: string | null;
+}
+
 export interface CostTotals {
   readonly calls: number;
   readonly inputTokens: number;
@@ -53,7 +57,7 @@ export interface RunFacts {
 }
 
 const versionRow = z.object({ user_version: z.number() });
-const unchangedRow = z.object({ id: z.string(), revision: z.number() });
+const unchangedRow = z.object({ id: z.string(), revision: z.number(), owner: z.string().nullable() });
 const unitDepRow = z.object({ unit_id: z.string(), depends_on: z.string() });
 const taskDepRow = z.object({ task_id: z.string(), depends_on: z.string() });
 
@@ -74,11 +78,16 @@ export function runAvailability(file: string): RunAvailability {
   }
 }
 
-export function readMarker(db: Statements): RunMarker | null {
+export function readHeadMarker(db: Statements): RunHeadMarker | null {
   const row = db.prepare(sql.READ_UNCHANGED).get();
   if (!row) return null;
   const parsed = unchangedRow.parse(row);
-  return { runId: parsed.id, revision: parsed.revision };
+  return { runId: parsed.id, revision: parsed.revision, owner: parsed.owner };
+}
+
+export function readMarker(db: Statements): RunMarker | null {
+  const marker = readHeadMarker(db);
+  return marker ? { runId: marker.runId, revision: marker.revision } : null;
 }
 
 export function summarizeCost(attempts: readonly AttemptRecord[]): CostTotals {

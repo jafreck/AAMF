@@ -1,5 +1,6 @@
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ConfigurationError, parseConfig, runIdentityDigest } from '../../src/config.ts';
+import { ConfigurationError, load, parseConfig, runIdentityDigest } from '../../src/config.ts';
 
 describe('config schema', () => {
   it('parses minimal config with clean defaults', () => {
@@ -68,5 +69,13 @@ describe('config schema', () => {
       target: { path: './out', language: 'rust' },
       policy: { allowedDependencies: ['serde'], prohibitedDependencies: ['serde'] },
     }, '/workspace')).toThrow(ConfigurationError);
+  });
+
+  it('loads shipped example migration configs cleanly', () => {
+    const weekday = load(resolve('examples/weekday/migration.config.json'));
+    expect(weekday.name).toBe('weekday');
+    const celeborn = load(resolve('examples/celeborn-worker/migration.config.json'));
+    expect(celeborn.name).toBe('celeborn-worker-rs');
+    expect(celeborn.target.language).toBe('rust');
   });
 });

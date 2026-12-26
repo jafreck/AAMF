@@ -41,7 +41,7 @@ function mergeScoped(
 ): ScopedCommand | undefined {
   if (override === false) return undefined;
   if (override === undefined) return base;
-  return { workspace: override.workspace, unit: override.unit ?? base?.unit };
+  return { workspace: override.workspace, unit: override.unit };
 }
 
 function mergeFormat(
@@ -50,7 +50,7 @@ function mergeFormat(
 ): FormatCapability | undefined {
   if (override === false) return undefined;
   if (override === undefined) return base;
-  return { fix: override.fix ?? base?.fix, check: override.check ?? base?.check };
+  return { fix: override.fix, check: override.check };
 }
 
 export function language(spec: Pick<Spec, 'languages'>, id: string): LanguageAdapter {
@@ -198,14 +198,20 @@ export async function checkDependencyPolicy(
   const normalizeDep = (name: string) => (adapter.dependencies?.normalizeName ? adapter.dependencies.normalizeName(name) : name.toLowerCase());
   const forbidden = new Set(prohibitedDependencies.map(normalizeDep));
   const allowed = new Set(allowedDependencies.map(normalizeDep));
+  const workspacePackages = new Set(
+    [...parsed.values()].flatMap(manifest => (manifest.name ? [normalizeDep(manifest.name)] : [])),
+  );
   const violations: string[] = [];
   for (const [manifestFile, manifest] of parsed) {
     for (const dep of manifest.dependencies) {
       const localTarget = dep.local && !dep.local.startsWith('/')
         ? normalize(posixJoin(dirname(manifestFile), dep.local))
         : undefined;
-      const isLocal = Boolean(localTarget && [...parsed.keys()].some(file => dirname(file) === localTarget));
       const key = normalizeDep(dep.name);
+      const isLocal = Boolean(
+        (localTarget && [...parsed.keys()].some(file => dirname(file) === localTarget))
+        || (dep.workspace && workspacePackages.has(key)),
+      );
       if (forbidden.has(key)) {
         violations.push(`${manifestFile}: prohibited dependency ${dep.name}`);
       } else if (!isLocal && !allowExternalDependencies && !allowed.has(key)) {

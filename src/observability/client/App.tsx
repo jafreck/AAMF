@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
 import { FlowGraph, type GraphMode } from './FlowGraph.tsx';
@@ -20,6 +20,8 @@ const statusOptions = ['running', 'verifying', 'reviewing', 'done', 'paused', 'f
 export function App({ initialRun, initialLore, live }: AppProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(initialRun);
   const [lore, setLore] = useState<SourceOverview | null>(initialLore);
+  const hasLore = useRef(Boolean(initialLore));
+  hasLore.current = Boolean(lore);
   const [connected, setConnected] = useState(false);
   const [view, setView] = useState<View>('graph');
   const [graphMode, setGraphMode] = useState<GraphMode>('unit');
@@ -51,19 +53,19 @@ export function App({ initialRun, initialLore, live }: AppProps) {
         return;
       }
     };
-    if (!lore) void loadLore();
+    if (!hasLore.current) void loadLore();
     const events = new EventSource('/api/events');
     events.onopen = () => { if (!cancelled) setConnected(true); };
     events.onerror = () => { if (!cancelled) setConnected(false); };
     events.addEventListener('invalidation', () => {
       void refresh();
-      if (!lore) void loadLore();
+      if (!hasLore.current) void loadLore();
     });
     return () => {
       cancelled = true;
       events.close();
     };
-  }, [live, lore]);
+  }, [live]);
 
   const toggleStatus = (status: string) => {
     setStatusFilter(prev => {

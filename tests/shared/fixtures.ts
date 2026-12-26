@@ -1,5 +1,5 @@
 import { parseConfig, type Spec } from '../../src/config.ts';
-import type { Plan, Source } from '../../src/contracts.ts';
+import { digest, type Plan, type Source } from '../../src/contracts.ts';
 
 export function makeSpec(root: string, overrides: Record<string, unknown> = {}): Spec {
   return parseConfig({
@@ -20,7 +20,7 @@ export function makeSpec(root: string, overrides: Record<string, unknown> = {}):
 export function makeSource(root: string, files: Record<string, string>): Source {
   const names = Object.keys(files).sort();
   return {
-    fingerprint: 'fp-sample',
+    fingerprint: digest('fake-source', files),
     root: `${root}/source`,
     files: names,
     overview: JSON.stringify({

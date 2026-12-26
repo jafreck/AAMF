@@ -1,6 +1,17 @@
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../src/config.ts';
-import { builtins, checkCapabilities, isIgnoredPath, isLockfile, language, resolveCommands } from '../../src/languages/index.ts';
+import {
+  builtins,
+  checkCapabilities,
+  checkDependencyPolicy,
+  isIgnoredPath,
+  isLockfile,
+  language,
+  resolveCommands,
+} from '../../src/languages/index.ts';
 
 describe('unified LanguageAdapter registry', () => {
   it('supports every built-in language without requiring test reporters', () => {
@@ -12,7 +23,6 @@ describe('unified LanguageAdapter registry', () => {
       }, '/workspace');
       expect(() => checkCapabilities(spec)).not.toThrow();
       const commands = resolveCommands(spec);
-      expect(commands.build?.workspace).toBeTruthy();
       expect(commands.test?.workspace).toBeTruthy();
     }
   });
@@ -63,6 +73,76 @@ describe('unified LanguageAdapter registry', () => {
     expect(adapter.extensions).toEqual(['.ml', '.mli']);
     expect(isIgnoredPath(adapter, '_build/default/main.exe')).toBe(true);
     expect(resolveCommands(spec).test?.workspace).toBe('dune runtest');
+  });
+
+  it('does not inherit built-in unit or format.check commands when overridden with a string', () => {
+    const spec = parseConfig({
+      name: 'override-check',
+      source: { path: './src', languages: ['c'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        commands: {
+          build: 'cargo build',
+          test: 'cargo nextest run',
+          format: 'rustfmt --edition 2024',
+        },
+      },
+    }, '/workspace');
+    const commands = resolveCommands(spec);
+    expect(commands.build).toEqual({ workspace: 'cargo build', unit: undefined });
+    expect(commands.test).toEqual({ workspace: 'cargo nextest run', unit: undefined });
+    expect(commands.format).toEqual({ fix: 'rustfmt --edition 2024', check: undefined });
+  });
+
+  it('allows Cargo workspace-local crates and ignores pip flag lines in requirements.txt', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-lang-deps-'));
+    try {
+      await mkdir(join(root, 'crates/core'), { recursive: true });
+      await mkdir(join(root, 'crates/app'), { recursive: true });
+      await writeFile(
+        join(root, 'Cargo.toml'),
+        '[workspace]\nmembers = ["crates/core", "crates/app"]\n[workspace.dependencies]\ncore = { path = "crates/core" }\n',
+      );
+      await writeFile(join(root, 'crates/core/Cargo.toml'), '[package]\nname = "core"\nversion = "0.1.0"\n');
+      await writeFile(
+        join(root, 'crates/app/Cargo.toml'),
+        '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\ncore = { workspace = true }\n',
+      );
+      const rustSpec = parseConfig({
+        name: 'rust-ws',
+        source: { path: root, languages: ['c'] },
+        target: { path: root, language: 'rust' },
+        policy: { allowExternalDependencies: false },
+      }, root);
+      const rustPolicy = await checkDependencyPolicy(
+        rustSpec,
+        language(rustSpec, 'rust'),
+        root,
+        ['Cargo.toml', 'crates/core/Cargo.toml', 'crates/app/Cargo.toml'],
+      );
+      expect(rustPolicy.ok, rustPolicy.output).toBe(true);
+
+      await writeFile(
+        join(root, 'requirements.txt'),
+        '-r base.txt\n--index-url https://example.invalid/simple\n-e .\npytest>=8.0\n',
+      );
+      const pySpec = parseConfig({
+        name: 'py-deps',
+        source: { path: root, languages: ['typescript'] },
+        target: { path: root, language: 'python' },
+        policy: { allowExternalDependencies: false, allowedDependencies: ['pytest'] },
+      }, root);
+      const pyPolicy = await checkDependencyPolicy(
+        pySpec,
+        language(pySpec, 'python'),
+        root,
+        ['requirements.txt'],
+      );
+      expect(pyPolicy.ok, pyPolicy.output).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('identifies lockfiles cleanly', () => {

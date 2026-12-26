@@ -20,6 +20,7 @@ function parseCargoToml(text: string) {
           name: source,
           alias: source === dep ? undefined : dep,
           local: nonEmpty.optional().parse(table.path),
+          workspace: table.workspace === true ? true : undefined,
         });
       }
     }

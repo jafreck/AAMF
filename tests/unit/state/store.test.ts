@@ -9,9 +9,9 @@ import {
   recordCheckpoint,
   resolveSelector,
   savePlan,
-  seedConfigGuidance,
   setGuidanceActive,
   startAttempt,
+  syncConfigGuidance,
   transitiveDependents,
 } from '../../../src/state/store.ts';
 import { makeMultiUnitPlan, makeSpec } from '../../shared/fixtures.ts';
@@ -23,7 +23,7 @@ describe('relational SQLite plan and guidance store', () => {
     const writer = claim(db, spec);
     const plan = makeMultiUnitPlan();
     savePlan(writer, plan);
-    seedConfigGuidance(writer, spec.guidance);
+    syncConfigGuidance(writer, spec.guidance);
 
     expect(loadPlan(db)).toEqual(plan);
 
@@ -35,6 +35,11 @@ describe('relational SQLite plan and guidance store', () => {
       'Keep alpha pure',
       'Use Map for lookup',
     ]);
+    expect(activeGuidanceFor(db, 'beta')).toEqual(['Global rule A']);
+
+    syncConfigGuidance(writer, ['Global rule B']);
+    expect(activeGuidanceFor(db, 'beta')).toEqual(['Global rule B']);
+    syncConfigGuidance(writer, ['Global rule A']);
     expect(activeGuidanceFor(db, 'beta')).toEqual(['Global rule A']);
 
     setGuidanceActive(db, unitG.id, false);
@@ -67,7 +72,7 @@ describe('relational SQLite plan and guidance store', () => {
     const facts = readFacts(db)!;
     expect(facts.units).toHaveLength(3);
     expect(facts.tasks).toHaveLength(4);
-    expect(facts.guidance).toHaveLength(3);
+    expect(facts.guidance).toHaveLength(4);
     expect(facts.totals.calls).toBe(1);
     expect(facts.totals.inputTokens).toBe(1000);
     expect(facts.totals.cost).toBeCloseTo(0.015);

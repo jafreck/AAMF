@@ -44,8 +44,11 @@ export const pythonAdapter = defineAdapter({
       if (file.endsWith('pyproject.toml')) return parsePyproject(text);
       const dependencies = text.split('\n')
         .map(line => line.trim())
-        .filter(line => line && !line.startsWith('#'))
-        .map(item => ({ name: nonEmpty.parse(/^[\w][\w.-]*/.exec(item)?.[0]) }));
+        .filter(line => line && !line.startsWith('#') && !line.startsWith('-'))
+        .flatMap(item => {
+          const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(item);
+          return match ? [{ name: match[1] }] : [];
+        });
       return { dependencies };
     },
   },

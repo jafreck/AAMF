@@ -50,8 +50,21 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         const attempt = await attRes.json() as { id: number; summary: string };
         expect(attempt.id).toBe(1);
         expect(attempt.summary).toBe('Implemented alpha-a');
+
+        const missingRes = await fetch(`${baseUrl}/api/attempt/999`);
+        expect(missingRes.status).toBe(404);
       } finally {
         await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+
+      const emptyServer = await serve(join(root, 'missing.db'), 0);
+      try {
+        const addr = emptyServer.address();
+        if (!addr || typeof addr !== 'object') throw new Error('Expected TCP address');
+        const res = await fetch(`http://127.0.0.1:${addr.port}/api/attempt/1`);
+        expect(res.status).toBe(404);
+      } finally {
+        await new Promise<void>(resolve => emptyServer.close(() => resolve()));
       }
     } finally {
       await rm(root, { recursive: true, force: true });

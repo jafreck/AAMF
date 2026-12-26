@@ -1,5 +1,5 @@
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
-import { queryRun, readFacts, readLiveObservation, readMarker, runAvailability, type RunFacts } from '../state/read-model.ts';
+import { queryRun, readFacts, readHeadMarker, readLiveObservation, runAvailability, type RunFacts } from '../state/read-model.ts';
 import type { AttemptRecord } from '../state/store.ts';
 import type { DashboardSnapshot, RunInvalidation } from './model.ts';
 import { emptySnapshot, projectFacts } from './projection.ts';
@@ -48,25 +48,24 @@ export class RunObservations {
     if (availability !== 'ready') {
       return { revision: 0, runId: null, availability, liveActive: false, livePhase: null };
     }
-    const marker = queryRun(this.dbPath, readMarker);
+    const marker = queryRun(this.dbPath, readHeadMarker);
     if (!marker) {
       return { revision: 0, runId: null, availability: 'uninitialized', liveActive: false, livePhase: null };
     }
-    const facts = queryRun(this.dbPath, readFacts);
-    const live = facts
-      ? readLiveObservation(this.dbPath, { runId: facts.run.id, owner: facts.run.owner })
-      : undefined;
+    const live = readLiveObservation(this.dbPath, { runId: marker.runId, owner: marker.owner });
     return {
       revision: marker.revision,
       runId: marker.runId,
       availability: 'ready',
-      liveActive: live?.active === true,
-      livePhase: live?.status?.phase ?? null,
+      liveActive: live.active === true,
+      livePhase: live.status?.phase ?? null,
     };
   }
 
   attempt(id: number): AttemptRecord | undefined {
-    return this.read().attempts.find(item => item.id === id);
+    const availability = runAvailability(this.dbPath);
+    if (availability !== 'ready') return undefined;
+    return queryRun(this.dbPath, readFacts)?.attempts.find(item => item.id === id);
   }
 
   inspect(view: InspectView): unknown {

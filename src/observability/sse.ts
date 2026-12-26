@@ -16,7 +16,13 @@ export function attachEventStream(
   });
   let lastKey = '';
   const push = () => {
-    const inv = observations.invalidation();
+    let inv: RunInvalidation;
+    try {
+      inv = observations.invalidation();
+    } catch (error) {
+      process.emitWarning(`SSE poll failed: ${String(error)}`, { code: 'AAMF_SSE_POLL' });
+      return;
+    }
     const key = `${inv.availability}:${inv.runId ?? ''}:${inv.revision}:${inv.liveActive}:${inv.livePhase ?? ''}`;
     if (key === lastKey) return;
     lastKey = key;

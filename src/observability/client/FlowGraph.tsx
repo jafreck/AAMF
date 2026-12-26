@@ -33,8 +33,7 @@ const statusColors: Record<string, { bg: string; border: string; text: string }>
 };
 
 export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, onSelect }: FlowGraphProps) {
-  const [nodes, setNodes] = useState<Node[]>([]);
-  const [edges, setEdges] = useState<Edge[]>([]);
+  const [positions, setPositions] = useState<Map<string, { readonly x: number; readonly y: number }>>(new Map());
 
   const query = search.trim().toLowerCase();
 
@@ -79,10 +78,16 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
 
   useEffect(() => {
     let active = true;
-    void layoutGraph(rawGraph.layoutNodes, rawGraph.layoutEdges, 'RIGHT').then(positions => {
-      if (!active) return;
-      if (mode === 'unit') {
-        setNodes(rawGraph.visibleUnits.map(u => {
+    layoutGraph(rawGraph.layoutNodes, rawGraph.layoutEdges, 'RIGHT').then(
+      next => { if (active) setPositions(next); },
+      () => { if (active) setPositions(new Map()); },
+    );
+    return () => { active = false; };
+  }, [rawGraph, mode]);
+
+  const { nodes, edges } = useMemo(() => {
+    const computedNodes: Node[] = mode === 'unit'
+      ? rawGraph.visibleUnits.map(u => {
           const palette = statusColors[u.status] ?? statusColors.pending;
           const pos = positions.get(u.id) ?? { x: 0, y: 0 };
           return {
@@ -117,9 +122,8 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
               padding: 8,
             },
           };
-        }));
-      } else {
-        setNodes(rawGraph.visibleTasks.map(t => {
+        })
+      : rawGraph.visibleTasks.map(t => {
           const palette = statusColors[t.status] ?? statusColors.pending;
           const pos = positions.get(t.id) ?? { x: 0, y: 0 };
           return {
@@ -148,19 +152,17 @@ export function FlowGraph({ snapshot, mode, statusFilter, search, selectedId, on
               padding: 8,
             },
           };
-        }));
-      }
-      setEdges(rawGraph.layoutEdges.map(edge => ({
-        id: edge.id,
-        source: edge.source,
-        target: edge.target,
-        animated: false,
-        markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
-        style: { stroke: '#6e7681', strokeWidth: 1.6 },
-      })));
-    });
-    return () => { active = false; };
-  }, [rawGraph, mode, selectedId]);
+        });
+    const computedEdges: Edge[] = rawGraph.layoutEdges.map(edge => ({
+      id: edge.id,
+      source: edge.source,
+      target: edge.target,
+      animated: false,
+      markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
+      style: { stroke: '#6e7681', strokeWidth: 1.6 },
+    }));
+    return { nodes: computedNodes, edges: computedEdges };
+  }, [rawGraph, mode, positions, selectedId]);
 
   if (!rawGraph.layoutNodes.length) {
     return <div className="empty-pane">No {mode === 'unit' ? 'units' : 'tasks'} match the current view.</div>;

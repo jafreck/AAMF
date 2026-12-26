@@ -24,6 +24,7 @@ export interface DependencyEntry {
   readonly name: string;
   readonly alias?: string;
   readonly local?: string;
+  readonly workspace?: boolean;
 }
 
 export interface ParsedPackageManifest {

@@ -189,6 +189,13 @@ export async function main(argv: string[]): Promise<number> {
         console.log(url);
         if (opts.open) openBrowser(url);
       }
+      await new Promise<void>(resolveShutdown => {
+        const shutdown = () => {
+          server.close(() => resolveShutdown());
+        };
+        process.once('SIGINT', shutdown);
+        process.once('SIGTERM', shutdown);
+      });
     });
 
   try {
