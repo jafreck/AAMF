@@ -2,11 +2,11 @@ import type { Verification } from '../contracts.ts';
 import type { Spec } from '../spec.ts';
 import type { Job } from './sandbox.ts';
 
-export type RecordGate = (name: string, run: (waive: (id: string) => void) => Promise<string>) => Promise<boolean>;
+export type RecordGate = (name: string, run: () => Promise<string>) => Promise<boolean>;
 
 export function oracleCommands(spec: Spec, subject: Pick<Verification, 'scope'>) {
   const config = spec.oracle;
-  if (!config || (subject.scope !== 'workspace' && subject.scope !== 'cold')) return [];
+  if (!config || subject.scope !== 'workspace') return [];
   const commands = [
     ['verify', config.verifyCommand],
     ['differential', config.differentialCommand],

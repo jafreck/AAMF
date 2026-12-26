@@ -3,7 +3,6 @@ import type { Plan } from '../../../src/contracts.ts';
 import {
   activatePlan,
   activePlan,
-  checkpoint,
   listCheckpoints,
   recordCheckpoint,
   recordProposal,
@@ -22,7 +21,6 @@ import {
   matchingRun,
   previewRetry,
   previewRewind,
-  recordAdoption,
   recordRetrySession,
   requestExport,
   retryGuidance,
@@ -66,7 +64,7 @@ const dagPlan: Plan = {
     },
   ],
   obligations: [{ id: 'ob-1', description: 'parity' }],
-  finalization: { tests: ['tests/e2e.test.ts'], documentation: ['README.md'] },
+  finalization: { tests: ['tests/e2e.test.ts'] },
 };
 
 function seedRun(db: ReturnType<typeof open>) {
@@ -205,22 +203,6 @@ describe('operator transitions and exports', () => {
       ['t2', 'pending', null],
     ]);
   });
-
-  it('records operator adoption into a new generation', () => {
-    using db = open(':memory:');
-    const writer = seedRun(db);
-
-    const adopted = recordAdoption(writer, {
-      revision: { commit: 'c-adopt', tree: 't-adopt' },
-      message: 'hotfix',
-    });
-    expect(adopted.writer.generation).toBe(2);
-    expect(adopted.checkpoint.name).toBe('adopted');
-    expect(checkpoint(db, 'adopted')?.commit).toBe('c-adopt');
-    expect(listUnitStates(db)).toHaveLength(3);
-    expect(listExports(db, 'adopt')).toHaveLength(1);
-  });
-
   it('filters unit:<id>@vN exportSource lookups by generation', () => {
     using db = open(':memory:');
     const writer = seedRun(db);

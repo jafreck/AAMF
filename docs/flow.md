@@ -28,10 +28,10 @@ Every named boundary (`init`, `plan`, `skeleton`, `unit:<id>`, `oracle`, `verifi
 | 1 · Proposal | `plan` | Planner designs target architecture, Unit DAG, Task DAG, ownership (`fileMappings` / `symbolOwnership`), `retiredSources`, `seamBreaks`, contracts, and obligations. Runtime validates coverage, derives seam dependencies, and splits/coalesces tasks. | [Planning & Decomposition](planning-and-decomposition.md) |
 | 2 · Scaffold | `skeleton` | Copy deliverable assets, author compiling workspace skeleton and manifests, run deterministic scaffold build gates, and activate the plan. | [Planning & Decomposition](planning-and-decomposition.md) |
 | 3 · Units | `unit:<id>` | Continuous Unit DAG + Task DAG scheduling with exclusive file locks. Per task: edit-only code -> semantic audit -> bounded repair (default 3). Per unit: build/lint/test + repair -> semantic parity audit + cohesive parallel repair (default max 3) -> single merge with eager transitive blast-radius re-verification. | [Execution & Concurrency](execution-and-concurrency.md) |
-| 4 · Workspace Verify | `oracle` | Full workspace and cold deterministic verification (build, full tests, lint, format, public boundaries, oracle) via unified `runVerifyCycle` with cohesive parallel repairs and non-regression fallback. | [Verification & Repair](verification-and-repair.md) |
-| 5 · Workspace Parity | `verified` | Cross-unit seam, Stage 4 diff, workspace obligation, retired-source, and deferred-debt semantic parity via unified `runParityCycle`, followed by cold verification. | [Verification & Repair](verification-and-repair.md) |
-| 5 · Finalization | `final` | Author E2E tests (pinning defect reproducers) and documentation, then pass final cold verification and parity checks. | [Verification & Repair](verification-and-repair.md) |
-| State & Ops | `run.db` + Git | 14-table strict SQLite ledger, crash/pause recovery, generation transitions (`rewind`, `retry`, `adopt`), explicit compare-and-swap `export`, backup/restore, and live visualization. | [State & Recovery](state-and-recovery.md) |
+| 4 · Workspace Verify | `oracle` | Full workspace deterministic verification (build, full tests, lint, format, public boundaries, oracle) via unified `runVerifyCycle` with cohesive parallel repairs and non-regression fallback. | [Verification & Repair](verification-and-repair.md) |
+| 5 · Workspace Parity | `verified` | Cross-unit seam, Stage 4 diff, workspace obligation, retired-source, and deferred-debt semantic parity via unified `runParityCycle`. | [Verification & Repair](verification-and-repair.md) |
+| 5 · Finalization | `final` | Author E2E tests in planned finalization paths, then pass final workspace verification and parity checks. | [Verification & Repair](verification-and-repair.md) |
+| State & Ops | `run.db` + Git | 14-table strict SQLite ledger, crash/pause recovery, generation transitions (`rewind`, `retry`), explicit compare-and-swap `export`, and live visualization. | [State & Recovery](state-and-recovery.md) |
 
 ## Core Design Principles
 
@@ -55,7 +55,6 @@ Every named boundary (`init`, `plan`, `skeleton`, `unit:<id>`, `oracle`, `verifi
 | `resolver` | `parity` | `edit` | Yes | Fix a cohesive semantic parity finding cluster (post-merge Phase B verifies build/test). |
 | `auditor` | `task` | `read` | No | Compare a single task's target diff against reference source and review `outOfScopeEdits`. |
 | `auditor` | `parity` | `read` | No | Audit a complete unit or Stage 5 workspace scope for semantic parity and group findings via `repairGroup`. |
-| `finalizer` | `test` | `shell` | No | Author executable E2E tests in planned finalization paths; pin defect reproducers. |
-| `finalizer` | `docs` | `edit` | No | Author target documentation in planned documentation paths. |
+| `finalizer` | `test` | `shell` | No | Author executable E2E tests in planned finalization paths. |
 
-See [verification.md](../verification.md) for deterministic gate commands, findings envelopes, source checks, and oracle protocols.
+See [verification.md](../verification.md) for deterministic gate commands, findings envelopes, manifest policy, and oracle protocols.

@@ -50,7 +50,7 @@ const plan: Plan = {
     }],
   }],
   obligations: [{ id: 'ob-1', description: 'parity' }],
-  finalization: { tests: ['tests/e2e.test.ts'], documentation: ['README.md'] },
+  finalization: { tests: ['tests/e2e.test.ts'] },
 };
 
 function populate(db: DatabaseSync) {

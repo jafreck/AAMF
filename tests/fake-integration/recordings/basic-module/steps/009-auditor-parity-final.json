@@ -5,10 +5,7 @@
     "role": "auditor",
     "job": "parity",
     "stage": 5,
-    "scope": [
-      "README.md",
-      "app.test.js"
-    ],
+    "scope": ["app.test.js"],
     "promptHash": "0000000000000000000000000000000000000000000000000000000000000009"
   },
   "result": {

@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { join } from 'node:path';
+import { afterEach, expect, it } from 'vitest';
 import {
-  binding, bindVerificationEnvironment, canonical, compilerProfile, ConfigurationError, digest, explain, load, planProfile,
-  pinVerificationTools, sessionSettings, verificationProfile, type Spec,
+  binding, canonical, ConfigurationError, digest, explain, load, planProfile,
+  sessionSettings, verificationProfile, type Spec,
 } from '../../src/spec.ts';
 
 const directory = join(import.meta.dirname, `.config-${randomUUID()}`);
@@ -30,10 +30,6 @@ it('normalizes ordered input, canonicalizes roots and resolves frozen pack/host 
     source: {
       path: './alias', language: ['TS', 'python'], languages: ['typescript', 'js'],
       exclude: ['build', './lib/generated/', 'build', 'vendor/**'],
-      buildProfiles: [
-        { name: 'portable' }, { name: 'host', platform: `${process.platform}-${process.arch}` },
-        { name: 'other', platform: process.platform === 'linux' ? 'darwin' : 'linux' },
-      ],
       assets: [
         { path: 'fixture.bin', kind: 'fixture', targetPath: 'skip.bin' },
         { path: 'icon.png', targetPath: 'assets/icon.png' }, { path: 'reference.pdf' },
@@ -56,7 +52,6 @@ it('normalizes ordered input, canonicalizes roots and resolves frozen pack/host 
   expect(() => spec.source.assets.push({ path: 'new', kind: 'reference' })).toThrow();
   expect(() => { spec.pipeline.maxLinesPerTask = 1; }).toThrow();
   const report = explain(spec);
-  expect(report.profiles).toEqual(['portable', 'host']);
   const provenance = Object.fromEntries(report.settings.map(item => [item.path.join('.'), item.origin]));
   expect(provenance).toMatchObject({
     'target.commands.build': 'explicit', 'target.commands.test': 'pack override', 'target.commands.testRunner': 'pack',
@@ -68,7 +63,6 @@ it('normalizes ordered input, canonicalizes roots and resolves frozen pack/host 
 it('fails closed on invalid cross-field settings, ambiguous identities and production confinement bypasses', () => {
   for (const overrides of [
     { source: { ...source, language: [] } },
-    { source: { ...source, buildProfiles: [{ name: 'same' }, { name: 'same' }] } },
     { source: { ...source, assets: [{ path: 'missing', role: 'deliverable' }] } },
     { source: { ...source, assets: [{ path: 'a', targetPath: 'x' }, { path: 'b', targetPath: 'x' }] } },
     { target: { ...target, language: 'missing' } }, { languages: { other: { sourceExtension: 'xyz', aliases: ['ts'] } } },
@@ -90,17 +84,14 @@ it('separates immutable setup, proposal settings, verification, auditing and fut
   function changes(update: (spec: Spec) => void) {
     const modified = structuredClone(baseline);
     update(modified);
-    pinVerificationTools(modified);
-    const profiles = { source: binding, proposal: planProfile, compiler: compilerProfile, proof: verificationProfile };
+    const profiles = { source: binding, proposal: planProfile, proof: verificationProfile };
     return Object.entries(profiles).filter(([, profile]) => canonical(profile(modified)) !== canonical(profile(baseline)))
       .map(([name]) => name);
   }
   expect(changes(s => { s.source.branch = 'release'; })).toEqual(['source']);
-  expect(changes(s => { s.oracle!.verifyCommand = 'reverify'; })).toEqual(['compiler', 'proof']);
+  expect(changes(s => { s.oracle!.verifyCommand = 'reverify'; })).toEqual(['proof']);
   expect(changes(s => { s.pipeline.maxLinesPerTask++; })).toEqual(['proposal']);
-  expect(changes(s => { s.policy.apiCompatibility = 'strict'; })).toEqual(['proposal', 'compiler', 'proof']);
-  expect(changes(s => { s.policy.waivers.push({ id: 'W', scope: 'test', approvedBy: 'owner', reason: 'empty' }); }))
-    .toEqual(['compiler', 'proof']);
+  expect(changes(s => { s.policy.apiCompatibility = 'strict'; })).toEqual(['proposal', 'proof']);
   expect(changes(s => {
     s.source.assets[0].notes = 'display only';
     s.verification.maxTaskAuditFailures++;
@@ -111,70 +102,6 @@ it('separates immutable setup, proposal settings, verification, auditing and fut
   })).toEqual([]);
 });
 
-it('pins external verification scripts by bytes once per load', () => {
-  mkdirSync(directory);
-  const verifier = join(directory, 'external checker.mjs');
-  writeFileSync(verifier, 'process.exit(0)');
-  const input = {
-    target: { ...target, language: 'js' },
-    oracle: { verifyCommand: `node "${verifier}"` },
-  };
-  const original = config(input);
-  const before = verificationProfile(original);
-  writeFileSync(verifier, 'process.exit(1)');
-  expect(verificationProfile(original)).toBe(before);
-  const changed = load(file);
-  expect(binding(changed)).toEqual(binding(original));
-  expect(compilerProfile(changed)).not.toBe(compilerProfile(original));
-  expect(verificationProfile(changed)).not.toBe(before);
-  rmSync(verifier);
-  expect(() => load(file)).toThrow(/missing or unreadable/);
-});
-
-it('invalidates verification after replacing an installed module without changing its interpreter', async () => {
-  const env = join(directory, 'env');
-  execFileSync('python3', ['-m', 'venv', '--without-pip', env]);
-  const python = process.platform === 'win32' ? join(env, 'Scripts', 'python.exe') : join(env, 'bin', 'python3');
-  const packages = execFileSync(python, ['-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'],
-    { encoding: 'utf8' }).trim();
-  const checker = join(packages, 'example_verifier.py');
-  const spec = config({ target: { ...target, language: 'js', commands: { test: `"${python}" -m example_verifier` } } });
-  await expect(bindVerificationEnvironment(spec)).rejects.toThrow(/Cannot fingerprint/);
-  writeFileSync(checker, 'raise RuntimeError("the probe must not import me")\n');
-  await bindVerificationEnvironment(spec);
-  const profile = verificationProfile(spec);
-  const inputs = binding(spec);
-  writeFileSync(checker, 'raise RuntimeError("updated")\n');
-  const changed = load(file);
-  await bindVerificationEnvironment(changed);
-  expect(binding(changed)).toEqual(inputs);
-  expect(verificationProfile(changed)).not.toBe(profile);
-});
-
-it('pins PATH executables but does not inspect relative target files or credential arguments', () => {
-  mkdirSync(join(directory, 'target'), { recursive: true });
-  const isWin = process.platform === 'win32';
-  const tool = join(directory, isWin ? 'sample-compiler.cmd' : 'sample-compiler');
-  const local = join(directory, 'target', 'check.js');
-  const credential = join(directory, 'private.js');
-  writeFileSync(tool, isWin ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0', { mode: 0o755 });
-  writeFileSync(local, 'original');
-  writeFileSync(credential, 'first');
-  vi.stubEnv('PATH', `${directory}${delimiter}${process.env.PATH}`);
-  try {
-    const spec = config({
-      target: { ...target, language: 'js', commands: { build: `sample-compiler --token "${credential}" && node ./check.js` } },
-    });
-    writeFileSync(local, 'changed in operator checkout');
-    writeFileSync(credential, 'second');
-    expect(verificationProfile(load(file))).toBe(verificationProfile(spec));
-    writeFileSync(tool, isWin ? '@echo off\r\nexit /b 1\r\n' : '#!/bin/sh\nexit 1');
-    expect(verificationProfile(load(file))).not.toBe(verificationProfile(spec));
-  } finally {
-    vi.unstubAllEnvs();
-  }
-});
-
 it('binds effective pack settings and overrides without invalidating for unused declarations', () => {
   const baseline = config();
   const defaults = config({ target: { ...target, commands: baseline.target.commands } });
@@ -182,7 +109,7 @@ it('binds effective pack settings and overrides without invalidating for unused 
   const structure = config({ languages: { rust: { unitRootBarrels: ['api.rs'] } } });
   const compiler = config({ languages: { rust: { defaultCommands: { build: 'different' } } } });
   const selection = config({ languages: { typescript: { sourceExtensions: ['.custom'] } } });
-  for (const profile of [binding, planProfile, compilerProfile, verificationProfile]) {
+  for (const profile of [binding, planProfile, verificationProfile]) {
     expect(profile(defaults)).toEqual(profile(baseline));
     expect(profile(unused)).toEqual(profile(baseline));
   }

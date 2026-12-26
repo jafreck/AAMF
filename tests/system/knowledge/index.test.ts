@@ -128,14 +128,13 @@ it('does not accept a files-only baseline when SCIP is unavailable', async () =>
   }
 });
 
-it('indexes JavaScript, binds profiles and binary assets, and supplies only inclusive assigned lines', async () => {
+it('indexes JavaScript, binds binary assets, and supplies only inclusive assigned lines', async () => {
   const dir = resolve(`.fixture-${randomUUID()}`);
   const target = join(dir, 'output');
   const spec = schema.parse({
     projectName: 'test',
     source: {
       path: dir, language: 'js', entryPoints: ['api.js'],
-      buildProfiles: [{ name: 'base' }, { name: 'feature', defines: ['FEATURE'] }, { name: 'other', platform: 'unavailable' }],
       assets: [
         { path: 'verify.js', kind: 'oracle', role: 'reference' },
         { path: 'bytes.bin', role: 'deliverable', targetPath: 'assets/export.bin' },
@@ -157,7 +156,6 @@ it('indexes JavaScript, binds profiles and binary assets, and supplies only incl
     active.push(first);
     expect(await readdir(dir)).not.toContain('tsconfig.json');
     expect(JSON.parse(sourceManifest(first)!)).toMatchObject({
-      profiles: ['base', 'feature'],
       executable: preservesPosixMode() ? ['bytes.bin'] : [],
     });
     const range = { path: 'api.js', start: 2, end: 2 };

@@ -1,19 +1,15 @@
 import { z } from 'zod';
 import type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
 import { agentJob } from './agents/role-context.ts';
-import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInputs, SourceRange, Task, TestIdentity, Unit } from './contract-schema.ts';
+import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInputs, SourceRange, Task, Unit } from './contract-schema.ts';
 
 export { agentJob };
 export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
 export { agentCapability, citation, id, issue, outOfScopeEdit, path, planPatch, proposal, replanRequest, reportedIssue, result, retiredSource, role, scope,
-  sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, spilloverReview, task, testIdentity, unit } from './contract-schema.ts';
+  sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, spilloverReview, task, unit } from './contract-schema.ts';
 export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
-  SourceOverviewSeam, SourceRange, SymbolOwnershipEntry, Task, TestIdentity, Unit, WorkspacePermission } from './contract-schema.ts';
+  SourceOverviewSeam, SourceRange, SymbolOwnershipEntry, Task, Unit, WorkspacePermission } from './contract-schema.ts';
 export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
-export type Attribution =
-  | { kind: 'attributed'; tests: TestIdentity[] }
-  | { kind: 'unattributable'; reason: 'non-assertion' | 'no-identities' | 'invalid-report' }
-  | { kind: 'unattributable'; reason: 'duplicate-name'; test: TestIdentity };
 export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
 export const isDeferredFinding = (finding: Pick<Issue, 'severity' | 'deferredToStage'>, stage?: number) =>
   !blockingFinding(finding) && stage !== undefined && finding.deferredToStage !== undefined && stage < finding.deferredToStage;
@@ -42,7 +38,6 @@ export interface TreeEvidence {
 }
 export interface FinalizationEvidence {
   readonly files: ReadonlyMap<string, unknown>;
-  readonly checks?: readonly { name: string; waiver: string | null }[];
 }
 export interface SelectionDetails {
   readonly task?: { id: string; description: string; dependsOn: readonly string[] };
@@ -58,9 +53,6 @@ export interface SelectionDetails {
   readonly owners?: readonly { obligations: readonly string[]; paths: readonly string[] }[];
   readonly assets?: readonly { role?: string; kind: string; notes?: string; path: string; targetPath?: string }[];
   readonly oracle?: { verify: string; differential: string | null } | null;
-  readonly deliverables?: readonly { path: string; targetPath?: string; kind: string; notes?: string; role?: string }[];
-  readonly tests?: readonly string[];
-  readonly workspaceChecks?: readonly { name: string; waiver: string | null }[];
   readonly replan?: {
     triggerUnit: string; reason: string; revision: number;
     unitStates: readonly { id: string; root: string; contract: string; dependsOn: readonly string[]; state: string }[];
@@ -172,12 +164,9 @@ export interface Gate {
   durationMs: number;
   exitCode?: number;
   findings?: Issue[];
-  attribution?: Attribution;
-  waiver?: string;
 }
 export interface Verification extends Environment {
-  requiredTests?: readonly TestIdentity[];
-  scope: 'unit' | 'workspace' | 'cold' | 'scaffold';
+  scope: 'unit' | 'workspace' | 'scaffold';
   stage?: number;
   unit?: Unit;
   units?: readonly Unit[];

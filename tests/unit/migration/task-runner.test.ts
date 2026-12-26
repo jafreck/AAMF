@@ -41,7 +41,7 @@ const plan = proposal.parse({
     },
   ],
   obligations: [{ id: 'ob-parse', description: 'Parse valid and invalid inputs accurately' }],
-  finalization: { tests: ['tests/e2e.test.js'], documentation: ['README.md'] },
+  finalization: { tests: ['tests/e2e.test.js'] },
 });
 
 function createFakeGit(options: {
@@ -75,11 +75,8 @@ function createFakeGit(options: {
     async entries() { return new Map<string, Entry>(); },
     async readBlob() { return Buffer.alloc(0); },
     async diff(_base, _head, paths) { return `diff --git ${(paths ?? []).join(' ')}`; },
-    async adopt(_base) { return rev(++seq); },
     async observeRef() { return ''; },
     async exportRef() {},
-    async bundle() {},
-    async unbundle() {},
   };
 
   return { git, initialRev };

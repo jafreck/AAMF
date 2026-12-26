@@ -365,7 +365,6 @@ export class Inspector {
     const out = h('div', { class: 'pane' });
     const sections = this.sections(s, c);
     if (!sections.length) return this.note('No steps yet.');
-    if (!this.details().available) out.append(this.note('Live step detail is fetched on demand from "aamf visualize".'));
     let budget = limit;
     for (const section of sections) {
       if (budget <= 0) break;
@@ -456,7 +455,6 @@ export class Inspector {
 
   private privateNote() {
     const d = this.details();
-    if (!d.available) return this.note('Detailed step output is served on demand by the live "aamf visualize" server.');
     if (d.broken) return this.note('Could not load step detail from the server.');
     return null;
   }

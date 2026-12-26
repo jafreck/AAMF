@@ -8,7 +8,7 @@ import { result, type Dispatch } from '../../../src/contracts.ts';
 import { ParityBudgetPausedError } from '../../../src/migration/services.ts';
 import { readFacts } from '../../../src/state/read-model.ts';
 
-it('requires passing cold oracle, boundary gates and clean parity audit before reaching verified', async () => {
+it('requires passing workspace oracle, boundary gates and clean parity audit before reaching verified', async () => {
   const { database, migrate } = await import('../../../src/run.ts');
   const { open } = await import('../../../src/state/schema.ts');
   const { spec, env } = await fixture();
@@ -43,7 +43,7 @@ it('requires passing cold oracle, boundary gates and clean parity audit before r
         ...success,
         plan: {
           architecture: 'library',
-          finalization: { tests: ['e2e.test.js'], documentation: ['README.md'] },
+          finalization: { tests: ['e2e.test.js'] },
           obligations: [{ id: 'value', description: 'same value' }, { id: 'surface', description: 'package' }],
           units: [
             {
@@ -118,6 +118,6 @@ it('requires passing cold oracle, boundary gates and clean parity audit before r
   expect(accepted.name).toBe('verified');
   using db = open(database(spec), true);
   const facts = readFacts(db);
-  const coldGates = facts.gateRuns.filter(item => item.scope === 'cold' && item.passed).map(item => item.gateName);
-  expect(coldGates).toEqual(expect.arrayContaining(['oracle-verify', 'cold-boundary:api', 'cold-lint:math']));
+  const workspaceGates = facts.gateRuns.filter(item => item.scope === 'workspace' && item.passed).map(item => item.gateName);
+  expect(workspaceGates).toEqual(expect.arrayContaining(['oracle-verify', 'workspace-boundary:api', 'workspace-lint:math']));
 });

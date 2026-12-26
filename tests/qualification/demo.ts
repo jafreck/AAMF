@@ -76,13 +76,13 @@ const script: Record<string, string[]> = {
   'src/parser/ast.ts': ['workspace-build', 'ok'],
   'src/codec/varint.ts': ['task-lint', 'ok'],
   'src/codec/framing.ts': ['workspace-test', 'noedit', 'ok'],
-  'src/codec/base64.ts': ['audit', 'cold-test', 'ok'],
-  'src/core/result.ts': ['cold-test', 'ok'],
+  'src/codec/base64.ts': ['audit', 'ok'],
+  'src/core/result.ts': ['workspace-test', 'ok'],
   'src/io/reader.ts': ['unit-test', 'ok'],
   'src/io/writer.ts': ['workspace-test', 'workspace-test#regress', 'ok'],
   'src/cli/commands.ts': ['parity', 'ok'],
   'src/cli/main.ts': ['workspace-lint', 'workspace-lint', 'ok'],
-  'tests/support/matchers.ts': ['workspace-lint', 'cold-test', 'ok'],
+  'tests/support/matchers.ts': ['workspace-lint', 'ok'],
 };
 
 const defects: Record<string, string> = {
@@ -125,11 +125,10 @@ function render(path: string, state: string, edit: number) {
 const span: Record<string, [number, number]> = {
   'task-build': [180, 1400], 'task-test': [250, 2600], 'task-lint': [30, 320], 'unit-build': [900, 3200],
   'unit-test': [1400, 6800], 'workspace-build': [2400, 9000], 'workspace-test': [4200, 21000],
-  'workspace-lint': [350, 1900], 'cold-build': [9000, 26000], 'cold-test': [12000, 41000],
+  'workspace-lint': [350, 1900],
 };
 const exits = { build: 2, test: 1, lint: 1 };
-const kinds = { task: ['build', 'test', 'lint'], unit: ['build', 'test'], workspace: ['build', 'test', 'lint'],
-  cold: ['build', 'test'] } as const;
+const kinds = { task: ['build', 'test', 'lint'], unit: ['build', 'test'], workspace: ['build', 'test', 'lint'] } as const;
 const compilerErrors: Record<string, string[]> = {
   ast: ["error TS2339: Property 'children' does not exist on type 'Node'.",
     "error TS2532: Object is possibly 'undefined'."],
@@ -272,34 +271,6 @@ it('exits with 64 for an unknown subcommand and prints usage', () => {
 });
 `,
 };
-const docs: Record<string, string> = {
-  'README.md': `# textkit
-
-Typed port of the textkit toolkit: parse documents, frame them on the wire and stream them through a CLI.
-
-## Packages
-
-- \`core\`: results, option helpers and the error hierarchy.
-- \`parser\`: lexer, grammar and the syntax tree.
-- \`codec\`: varint, frame and base64 codecs.
-- \`io\`: chunked readers and buffered writers.
-- \`cli\`: the \`textkit\` command with stable exit codes.
-
-Run \`npm test\` for unit and end-to-end suites.
-`,
-  'docs/architecture.md': `# Architecture
-
-The dependency order is core, then parser and codec, then io, then cli. Test helpers live in tests/support and depend only on core.
-
-## Exit codes
-
-| Code | Meaning |
-| ---- | ------- |
-| 0 | success |
-| 2 | invalid arguments |
-| 64 | unknown subcommand |
-`,
-};
 
 function sourceText(file: string) {
   const stem = basename(file, '.js');
@@ -347,7 +318,7 @@ export async function demo(root: string, options: { scale?: number } = {}) {
       { id: 'cli-exit-codes', description: 'The command line exits with the documented status codes' },
       { id: 'matcher-api', description: 'Custom matchers report the same failure messages' },
     ],
-    finalization: { tests: Object.keys(e2eSuites), documentation: Object.keys(docs) },
+    finalization: { tests: Object.keys(e2eSuites) },
   });
   const sources = plan.units.flatMap(u => u.tasks.flatMap(t => t.sources));
   const home = new Map(plan.units.flatMap(u => u.tasks.flatMap(t => t.obligations.map(id => [id, t.paths[0]] as const))));
@@ -400,10 +371,9 @@ export async function demo(root: string, options: { scale?: number } = {}) {
   }
 
   async function finalize(a: Assignment, cwd: string): Promise<Result> {
-    for (const file of a.scope) await put(cwd, file, (a.job === 'test' ? e2eSuites : docs)[file]);
+    for (const file of a.scope) await put(cwd, file, e2eSuites[file]);
     return result.parse({ status: 'pass',
-      summary: a.job === 'test' ? `Authored ${a.scope.length} end-to-end suites that cross package boundaries.`
-        : `Documented the ${a.scope.length} entry points and the exit code table.` });
+      summary: `Authored ${a.scope.length} end-to-end suites that cross package boundaries.` });
   }
 
   async function review(a: Assignment, cwd: string): Promise<Result> {

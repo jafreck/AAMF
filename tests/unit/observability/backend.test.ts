@@ -1,11 +1,9 @@
 import { expect, expectTypeOf, it, vi } from 'vitest';
-import { AamfRuntime, createBackend, type CostSummary, type MigrationBackend } from '../../../src/backend.ts';
-import { formatInspectResult, main } from '../../../src/index.ts';
-import { offline } from '../../../src/observability/export.ts';
+import { createBackend, type CostSummary, type MigrationBackend } from '../../../src/backend.ts';
+import { formatInspectResult } from '../../../src/index.ts';
 import { RunObservations } from '../../../src/observability/observations.ts';
-import { offlineSnapshot, parseInvalidation, refetch, type RevisionSnapshot } from '../../../src/observability/client/revision.ts';
+import { parseInvalidation, refetch, type RevisionSnapshot } from '../../../src/observability/client/revision.ts';
 import { event, SseRevisions } from '../../../src/observability/sse.ts';
-import { restoreExportRecords } from '../../../src/policy/observations.ts';
 import { queryRun, type RunReader } from '../../../src/state/read-model.ts';
 import { claim, open, snapshot } from '../../../src/state/schema.ts';
 
@@ -46,63 +44,14 @@ it('exposes typed operational views and shares marker, liveness and report facts
   }
 });
 
-it('exposes bounded inspector availability separately from snapshots and offline export', async () => {
+it('exposes bounded inspector availability separately from snapshots', () => {
   const { db, service } = observations();
   try {
     expect(service.inspector([])).toEqual({ state: 'not-included', value: [] });
     expect(service.inspector([99])).toEqual({ state: 'absent', value: [], marker: service.marker() });
-    const output = service.exportOffline();
-    expect(output.marker).toEqual(service.marker());
-    expect(output.html).not.toContain('private.log');
-    expect(output.html).toContain('data-export-page="0"');
-    expect(output.pages.every(page => page.marker.revision === output.marker.revision)).toBe(true);
-    const manifest = JSON.parse(output.html.match(/id="snapshot">([^<]+)<\/script>/)![1]);
-    const pages = [...output.html.matchAll(/data-export-page="\d+">([^<]+)<\/script>/g)].map(match => JSON.parse(match[1]));
-    expect(offlineSnapshot(manifest, pages)).toEqual(JSON.parse(JSON.stringify(service.snapshot())));
   } finally {
     db.close();
   }
-});
-
-it('checks start, every offline page and completion without merging revisions', () => {
-  const marker = { runId: 'run', revision: 1 };
-  const items = Array.from({ length: 26 }, (_, index) => index);
-  const check = vi.fn(() => marker);
-  const output = offline({ start: () => ({ marker, value: { items } }), marker: check }, value => JSON.stringify(value));
-  expect(output.pages.map(page => page.records.length)).toEqual([25, 1]);
-  expect(restoreExportRecords(output.pages.flatMap(page => page.records), output.shape)).toEqual({ items });
-  expect(check).toHaveBeenCalledTimes(3);
-  let revision = 1;
-  expect(() => offline({
-    start: () => ({ marker, value: { items } }),
-    marker: () => ({ runId: 'run', revision }),
-  }, value => {
-    revision = 2;
-    return JSON.stringify(value);
-  })).toThrow(/Mixed export revisions/);
-  expect(() => offline({
-    start: () => ({ marker, value: { items } }),
-    marker: () => ({ runId: 'other', revision: 1 }),
-  }, value => JSON.stringify(value))).toThrow(/Mixed export revisions/);
-  let checks = 0;
-  expect(() => offline({
-    start: () => ({ marker, value: { items } }),
-    marker: () => ({ runId: 'run', revision: ++checks === 2 ? 2 : 1 }),
-  }, value => JSON.stringify(value))).toThrow(/Mixed export revisions/);
-  const mutable = { runId: 'run', revision: 1 };
-  expect(() => offline({
-    start: () => ({ marker: mutable, value: { items } }),
-    marker: () => { mutable.revision = 2; return mutable; },
-  }, value => JSON.stringify(value))).toThrow(/Mixed export revisions/);
-});
-
-it('preserves empty and nested array records across offline pages', () => {
-  const marker = { runId: 'run', revision: 1 };
-  const value = { items: [[1, 2]], empty: [], flow: { groups: [], nodes: Array.from({ length: 26 }, (_, index) => index), label: 'flow' } };
-  const output = offline({ start: () => ({ marker, value }), marker: () => marker }, (_marker, pages, shape) =>
-    JSON.stringify({ pages, shape }));
-  expect(output.pages.map(page => page.records.length)).toEqual([25, 3]);
-  expect(restoreExportRecords(output.pages.flatMap(page => page.records), output.shape)).toEqual(value);
 });
 
 it('emits only invalidations and refetches a newer snapshot without regressing', async () => {
@@ -156,26 +105,7 @@ it('projects active live status only when the lock probe reports running for the
     expect(service.snapshot()).toMatchObject({ liveness: 'running', live: null });
     current = { ...current, active: false, status: { ...current.status, session: overview.owner! } };
     expect(service.snapshot()).toMatchObject({ liveness: 'stopped', live: null });
-    expect(service.exportOffline().html).not.toContain('"phase":"indexing"');
   } finally {
     db.close();
-  }
-});
-
-it('keeps explicit CLI plan preview separate from lifecycle execution', async () => {
-  const preview = vi.spyOn(AamfRuntime.prototype, 'previewPlan').mockResolvedValue({
-    version: 1, mode: 'Plan', executed: false, path: 'plan.json',
-    plan: { architecture: 'preview', units: [{ id: 'unit', root: '.', contract: 'contract', dependsOn: [],
-      tasks: [{ id: 'task', description: 'task', sources: ['source'], paths: ['target'], dependsOn: [], obligations: [] }] }],
-      obligations: [{ id: 'rule', description: 'rule' }], finalization: { tests: ['test'], documentation: ['doc'] } },
-  });
-  const output = vi.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    expect(await main(['visualize', '--plan', 'plan.json', '--json'])).toBe(0);
-    expect(preview).toHaveBeenCalledWith('plan.json');
-    expect(output).toHaveBeenCalledWith(expect.stringContaining('"executed": false'));
-  } finally {
-    preview.mockRestore();
-    output.mockRestore();
   }
 });

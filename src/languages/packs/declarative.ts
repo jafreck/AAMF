@@ -62,7 +62,6 @@ export const rubyPack = definePack({
   lockfiles: ['Gemfile.lock'],
   testPatterns: ['**/*_spec.rb', '**/*_test.rb'],
   testReporters: [junitReporter],
-  toolchain: { interpreters: ['ruby', 'perl'], scriptExtensions: ['.rb', '.pl'] },
   indexing: { scip: 'scip-ruby', metadataFiles: ['Gemfile', 'Gemfile.lock'] },
   commands: {
     build: 'ruby -c lib/library.rb',
@@ -77,7 +76,6 @@ export const luaPack = definePack({
   moduleEntryNames: ['init.lua'],
   testPatterns: ['**/*_spec.lua'],
   testReporters: [junitReporter],
-  toolchain: { interpreters: ['lua'], scriptExtensions: ['.lua'] },
   commands: {
     build: 'luac -p init.lua',
     test: `busted -o junit > "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
@@ -93,7 +91,6 @@ export const rPack = definePack({
   gitignore: ['.Rproj.user/'],
   testPatterns: ['**/test-*.R'],
   testReporters: [junitReporter],
-  toolchain: { interpreters: ['Rscript'], scriptExtensions: ['.r'] },
   commands: {
     build: 'Rscript -e \'invisible(lapply(list.files("R", full.names=TRUE), parse))\'',
     test: 'Rscript -e \'testthat::test_dir("tests/testthat", reporter=testthat::JunitReporter$new(file=file.path(Sys.getenv("AAMF_TEST_REPORT_DIR"),"tests.xml")))\'',

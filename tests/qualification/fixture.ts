@@ -47,7 +47,7 @@ function answer(work: Assignment, port: Port) {
     ...pass, plan: {
       architecture: port.architecture, fileMappings: { 'twice.ts': port.entry },
       obligations: [{ id: 'signed', description: 'Double signed numbers' }],
-      finalization: { tests: Object.keys(port.tests), documentation: ['README.md'] },
+      finalization: { tests: Object.keys(port.tests) },
       units: [{
         id: 'math', root: '.', contract: 'Export twice',
         tasks: [{ id: 'multiply', description: 'Port twice', sources: ['twice.ts'],
@@ -74,7 +74,7 @@ function answer(work: Assignment, port: Port) {
   let files: Record<string, string>;
   switch (work.role) {
     case 'implementer': files = work.job === 'scaffold' ? port.scaffold : port.task; break;
-    case 'finalizer': files = work.job === 'docs' ? { 'README.md': port.docs } : port.tests; break;
+    case 'finalizer': files = port.tests; break;
     default: throw new Error(`Unexpected assignment: ${JSON.stringify(work.findings)}`);
   }
   for (const [path, content] of Object.entries(files)) {

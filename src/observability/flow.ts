@@ -365,7 +365,6 @@ export function flow(f: FlowFacts): Flow {
   if (plan) {
     const paritySteps = stage5.filter(s => s.kind === 'parity-audit' || s.kind === 'parity-repair');
     const e2eSteps = stage5.filter(s => s.kind === 'finalize-test');
-    const docsSteps = stage5.filter(s => s.kind === 'finalize-docs');
     const finalSteps = stage5.filter(s => s.kind === 'finalize-verify');
 
     node({
@@ -388,15 +387,6 @@ export function flow(f: FlowFacts): Flow {
       state: e2eSteps.some(s => s.outcome === 'completed') || finalCp ? 'done' : observe(e2eSteps),
     });
     node({
-      id: 'final:docs',
-      kind: 'docs',
-      stage: 5,
-      group: 'stage:5',
-      label: 'documentation',
-      steps: docsSteps,
-      state: docsSteps.some(s => s.outcome === 'completed') || finalCp ? 'done' : observe(docsSteps),
-    });
-    node({
       id: 'final',
       kind: 'final',
       stage: 5,
@@ -406,8 +396,7 @@ export function flow(f: FlowFacts): Flow {
       acceptance: finalCp?.id ?? null,
     });
     link('verified', 'final:test');
-    link('final:test', 'final:docs');
-    link('final:docs', 'final');
+    link('final:test', 'final');
   }
 
   const entry = new Map<string, boolean>(units.map(u => [`unit:${u.id}`, checkpointByName.has('skeleton') && u.dependsOn.every(unitDone)]));

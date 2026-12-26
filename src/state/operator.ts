@@ -1,11 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { id as idSchema, type Plan, type Revision } from '../contracts.ts';
+import { id as idSchema, type Plan } from '../contracts.ts';
 import {
   activePlan,
   checkpoint,
   currentGeneration,
-  ensureObject,
   latestCheckpoint,
   listCheckpoints,
   listPlans,
@@ -15,7 +14,7 @@ import { listTaskStates, listUnitStates } from './execution.ts';
 import { configDigest } from './schema.ts';
 import { atomic, write, type Statements, type Writer } from './transaction.ts';
 
-export type ExportKind = 'export' | 'rewind' | 'retry' | 'adopt';
+export type ExportKind = 'export' | 'rewind' | 'retry';
 
 export interface RunIdentity {
   id: string;
@@ -66,13 +65,6 @@ export interface RetryPreview {
   invalidatedTasks: string[];
 }
 
-export interface AdoptionInput {
-  revision: Revision;
-  boundary?: string;
-  message?: string;
-  stepId?: number | null;
-}
-
 const runRow = z.object({
   id: z.string(),
   config: z.string(),
@@ -87,7 +79,7 @@ const guidanceRow = z.object({ retry_guidance: z.string().nullable() });
 
 const exportRow = z.object({
   id: z.number(),
-  kind: z.enum(['export', 'rewind', 'retry', 'adopt']),
+  kind: z.enum(['export', 'rewind', 'retry']),
   generation: z.number(),
   session: z.string().nullable(),
   source: z.string().nullable(),
@@ -520,51 +512,4 @@ export function retryTarget(writer: Writer, target: string): Writer {
     return plan.nextGeneration;
   });
   return { ...writer, generation: nextGen };
-}
-
-export function recordAdoption(
-  writer: Writer,
-  input: AdoptionInput,
-): { writer: Writer; checkpoint: CheckpointRecord } {
-  const result = write(writer, db => {
-    ensureObject(db, input.revision);
-    const nextGen = writer.generation + 1;
-    copyLatestPlans(db, writer.generation, nextGen);
-    const existingCheckpoints = listCheckpoints(db, writer.generation);
-    const idMap = copyCheckpoints(db, nextGen, existingCheckpoints);
-    const existingUnits = listUnitStates(db, writer.generation).map(u => u.unitId);
-    copyUnitAndTasks(db, writer.generation, nextGen, existingUnits);
-    const prevHead = existingCheckpoints.at(-1);
-    const parentId = prevHead ? (idMap.get(prevHead.id) ?? null) : null;
-    const boundary = input.boundary ?? 'adopted';
-    const now = Date.now();
-    const cpId = Number(db.prepare(
-      'INSERT INTO checkpoints(generation,name,stage,oid,parent,step_id,created_at) VALUES(?,?,?,?,?,?,?)',
-    ).run(nextGen, boundary, 4, input.revision.commit, parentId, input.stepId ?? null, now).lastInsertRowid);
-    db.prepare('UPDATE runs SET generation=? WHERE id=?').run(nextGen, writer.runId);
-    db.prepare(
-      "INSERT INTO exports(kind,generation,session,oid,boundary,detail_json,started_at,ended_at) VALUES('adopt',?,?,?,?,?,?,?)",
-    ).run(
-      nextGen,
-      writer.session,
-      input.revision.commit,
-      boundary,
-      JSON.stringify({ fromGeneration: writer.generation, message: input.message ?? null }),
-      now,
-      now,
-    );
-    const adopted: CheckpointRecord = {
-      id: cpId,
-      generation: nextGen,
-      name: boundary,
-      stage: 4,
-      commit: input.revision.commit,
-      tree: input.revision.tree,
-      parent: parentId,
-      stepId: input.stepId ?? null,
-      createdAt: now,
-    };
-    return { nextGen, checkpoint: adopted };
-  });
-  return { writer: { ...writer, generation: result.nextGen }, checkpoint: result.checkpoint };
 }

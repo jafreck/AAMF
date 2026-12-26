@@ -23,11 +23,11 @@ Every cluster acquires exclusive locks on its `paths` via `FileLockManager` befo
 
 ## Unified Deterministic Verification Cycle (`runVerifyCycle`)
 
-Used in **Unit Phase B**, **merge blast-radius re-verification**, **Stage 4 (`oracle:workspace`, `oracle:cold`)**, and **Stage 5 (`verified:cold`, `final:cold`)**:
+Used in **Unit Phase B**, **merge blast-radius re-verification**, **Stage 4 (`oracle:workspace`)**, and **Stage 5 (`final:verify`)**:
 
 ```mermaid
 flowchart TD
-  Start["Subject revision"] --> Fmt["formatAndReconcile (skips protectedPaths during format)"]
+  Start["Subject revision"] --> Fmt["formatAndReconcile"]
   Fmt --> Gates["Run deterministic gates in Cadre sandbox (s.verify)"]
   Gates --> Triage["classifyGates: split failures into hard vs advisory"]
   Triage --> Record["Record gate_runs + deferred advisory findings"]
@@ -50,7 +50,6 @@ flowchart TD
 
 - **Informative gate triage**: `classifyGates` separates `hard` failures (compile errors, failing tests, prohibited dependencies, critical/major findings) from `advisory` failures (non-blocking `minor`/`info` or stage-deferred warnings). Advisory findings are persisted with `status = 'deferred'` so deterministic gates identify issues without blocking progress prematurely.
 - **Fallback routing**: When a hard gate fails without emitting a structured `AAMF_GATE_FINDINGS_V1` envelope, `classifyGates` routes a fallback finding scoped to the unit root (or `.` at workspace scope) so repair still proceeds.
-- **Protected-path enforcement**: During Stage 5 finalization, any repair branch that modifies a pinned E2E reproducer is rejected without touching the branch tree, and `formatAndReconcile` skips protected paths during formatting.
 
 ## Unified Semantic Parity Cycle (`runParityCycle`)
 
@@ -81,11 +80,10 @@ flowchart TD
 ```mermaid
 flowchart LR
   S3["Merged Stage 3 head"] --> WS["runVerifyCycle (scope: workspace, maxWorkspaceVerifyRounds=5)"]
-  WS --> Cold["runVerifyCycle (scope: cold, fresh cache-free environment + oracle)"]
-  Cold --> CP["Record oracle checkpoint"]
+  WS --> CP["Record oracle checkpoint"]
 ```
 
-Stage 4 runs the full workspace build, full test suite, workspace lint, format check, public boundary checks, and configured oracle comparisons (`oracle-verify`, optional `oracle-differential`), then repeats them in a cold environment without cache seeds.
+Stage 4 runs the full workspace build, full test suite, workspace lint, format check, public boundary checks, and configured oracle comparisons (`oracle-verify`, optional `oracle-differential`).
 
 ## Stage 5 — Workspace Parity (`verified`) & Finalization (`final`)
 
@@ -99,24 +97,20 @@ Because every task was semantically audited and every unit already passed full U
 - Workspace-scoped obligations not owned by individual unit tasks
 - Mapped targets of `retiredSources`
 
-After `runParityCycle` (`maxWorkspaceParityRounds`, default `3`) passes, Stage 5 runs a cold verification pass (`verified:cold`) and records `verified`.
+After `runParityCycle` (`maxWorkspaceParityRounds`, default `3`) passes, Stage 5 records `verified`.
 
 ### Finalization (`final`)
 
 ```mermaid
 flowchart TD
   Ver["verified checkpoint"] --> E2E["finalizer.test (shell, scoped to plan.finalization.tests)"]
-  E2E --> E2ERes{"Defects reproduced?"}
-  E2ERes -->|"Yes (findings with test identities)"| Pin["Pin reproducer test paths + requiredTests"]
-  Pin --> Rep["runVerifyCycle (repairs production code while protecting pinned tests)"]
-  Rep --> Docs["finalizer.docs (edit, scoped to plan.finalization.documentation)"]
-  E2ERes -->|"Pass"| Docs
-  Docs --> Missing["Verify all planned test & doc files exist"]
-  Missing --> Cold["runVerifyCycle (scope: cold, requiredTests + protectedPaths)"]
-  Cold --> Assert1["assertPinnedReproducers unchanged"]
-  Assert1 --> FinalParity["runParityCycle (tests + docs + Stage 5 diffs, verifyScope: cold)"]
-  FinalParity --> Assert2["assertPinnedReproducers unchanged"]
-  Assert2 --> CP["Record final checkpoint"]
+  E2E --> E2ERes{"Defects reported?"}
+  E2ERes -->|"Yes (findings)"| Rep["runVerifyCycle (scope: workspace)"]
+  Rep --> Missing["Verify all planned test files exist"]
+  E2ERes -->|"Pass"| Missing
+  Missing --> Verify["runVerifyCycle (scope: workspace)"]
+  Verify --> FinalParity["runParityCycle (tests + Stage 5 diffs, verifyScope: workspace)"]
+  FinalParity --> CP["Record final checkpoint"]
 ```
 
 If finalization fails, `verified` remains the active checkpoint until retried or resumed.

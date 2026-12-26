@@ -1,37 +1,32 @@
 import { basename, matchesGlob, relative } from 'node:path/posix';
 import type { Spec } from '../configuration.ts';
 import { path } from '../contracts.ts';
-import { cacheEnvironment, seedCache, sharedCacheEnvironment } from './cache.ts';
+import { cacheEnvironment, sharedCacheEnvironment } from './cache.ts';
 import type {
   IndexingAdapter,
   LanguagePack,
   ManifestAdapter,
-  ModuleRequest,
   Pack,
   PackCapabilities,
   TestReportCounts,
   TestReporter,
   ToolJob,
 } from './contract.ts';
-import { localDependency, manifestPath, manifests, MissingLockfileError, policy, type Manifest } from './dependencies.ts';
+import { localDependency, manifestPath, manifests, policy, type Manifest } from './dependencies.ts';
 import { builtins, manifestRegistry, reporterIds, reporterRegistry } from './packs/index.ts';
 import { runTestsWithReporter } from './reporters.ts';
-import { collectToolchain, type ToolchainPin } from './toolchain.ts';
 
 export {
   builtins,
   cacheEnvironment,
-  collectToolchain,
   localDependency,
   manifestPath,
   manifestRegistry,
   manifests,
-  MissingLockfileError,
   policy,
   reporterIds,
   reporterRegistry,
   runTestsWithReporter,
-  seedCache,
   sharedCacheEnvironment,
 };
 export type {
@@ -39,12 +34,10 @@ export type {
   LanguagePack,
   Manifest,
   ManifestAdapter,
-  ModuleRequest,
   Pack,
   PackCapabilities,
   TestReportCounts,
   TestReporter,
-  ToolchainPin,
   ToolJob,
 };
 
@@ -71,7 +64,6 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
     const manifest = custom.manifest ? manifestRegistry.get(custom.manifest) : base?.manifest;
     if (custom.manifest && !manifest) throw new Error(`Unsupported manifest parser: ${custom.manifest}`);
     const cacheEnv = { ...base?.environment.cacheEnv, ...custom.cacheEnv };
-    const cacheSeed = custom.cacheSeed ?? base?.environment.cacheSeed ?? [];
     const pack: LanguagePack = {
       id: key,
       aliases: [...(base?.aliases ?? []), ...custom.aliases],
@@ -87,7 +79,6 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
       environment: {
         cacheEnv,
         sharedCacheEnv: base?.environment.sharedCacheEnv ?? {},
-        cacheSeed,
         offlineEnv: base?.environment.offlineEnv ?? {},
         localBinDirs: base?.environment.localBinDirs ?? [],
         scopeGuardFiles: base?.environment.scopeGuardFiles ?? {},
@@ -97,13 +88,11 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
         reconcile: base?.environment.reconcile,
         toolReadableRoots: base?.environment.toolReadableRoots,
       },
-      toolchain: base?.toolchain,
       indexing: base?.indexing ?? {},
       testReporters: base?.testReporters,
     };
     for (const file of [
       ...pack.lockfiles,
-      ...pack.environment.cacheSeed,
       ...pack.unitRootBarrels,
       ...pack.moduleEntryNames,
       ...Object.values(pack.environment.cacheEnv),
@@ -195,7 +184,6 @@ export function packDigestInputs(pack: LanguagePack, spec: Spec) {
     lockfiles: pack.lockfiles,
     cacheEnv: pack.environment.cacheEnv,
     sharedCacheEnv: pack.environment.sharedCacheEnv,
-    cacheSeed: pack.environment.cacheSeed,
     offlineEnv: pack.environment.offlineEnv,
     localBinDirs: pack.environment.localBinDirs,
     scopeGuardFiles: pack.environment.scopeGuardFiles,
@@ -228,18 +216,4 @@ export function isMetadataFile(packs: readonly LanguagePack[], fileName: string)
   return packs.some(pack =>
     pack.indexing.metadataFiles?.includes(fileName) || pack.indexing.matchesMetadata?.(fileName) === true,
   );
-}
-
-export async function fingerprintModules(
-  pins: readonly { packId: string; request: ModuleRequest }[],
-  signal?: AbortSignal,
-): Promise<string[]> {
-  const results: string[] = [];
-  const byPack = new Map(builtins.map(pack => [pack.id, pack]));
-  for (const { packId, request } of pins) {
-    const adapter = byPack.get(packId)?.toolchain?.fingerprintModules;
-    if (!adapter) throw new Error(`Missing module fingerprinting support for ${packId}`);
-    results.push(...await adapter([request], signal));
-  }
-  return results;
 }

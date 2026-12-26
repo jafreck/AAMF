@@ -13,7 +13,7 @@ import { path, sourceOverview as sourceOverviewSchema, type Plan, type PlanPatch
   type SourceOverviewDeclaration, type SourceRetrieval } from '../contracts.ts';
 import { sourcePacks } from '../languages/index.ts';
 import { makeWritableRecursive, nullDevice, preservesPosixMode } from '../platform.ts';
-import { applicableProfiles, canonical, type Spec } from '../spec.ts';
+import { canonical, type Spec } from '../spec.ts';
 import { mergePlanPatch, seamId, symbolId, validate, type Evidence } from './plan.ts';
 import { indexerConfiguration } from './indexers.ts';
 import { nativeDatabase, projectInputs } from './project.ts';
@@ -366,25 +366,16 @@ const manifestSchema = z.strictObject({
     role: z.string().optional(),
     targetPath: z.string().optional(),
   })),
-  buildProfiles: z.array(z.strictObject({
-    name: z.string(),
-    platform: z.string().optional(),
-    defines: z.array(z.string()).optional(),
-  })),
-  profiles: z.array(z.string()),
   index: z.unknown(),
   project: z.record(z.string(), z.string()),
   structure: z.string(),
 });
 
 function specManifestFields(spec: Spec) {
-  const profiles = applicableProfiles(spec);
-  const { entryPoints, assets, buildProfiles } = spec.source;
+  const { entryPoints, assets } = spec.source;
   return {
     entryPoints,
     assets: assets.map(({ path, kind, role, targetPath }) => ({ path, kind, role, targetPath })),
-    buildProfiles: buildProfiles.map(({ name, platform, defines }) => ({ name, platform, defines })),
-    profiles: profiles.map(profile => profile.name),
   };
 }
 
@@ -454,7 +445,6 @@ function buildOverview(
 ) {
   const lineCounts = Object.fromEntries(lines);
   const { entryPoints, assets } = spec.source;
-  const profiles = applicableProfiles(spec);
   const graph = {
     files: lineCounts,
     entryPoints,
@@ -464,7 +454,7 @@ function buildOverview(
     ...dependencyOverview(evidence.edges),
   };
   sourceOverviewSchema.parse(graph);
-  return { lineCounts, overview: JSON.stringify({ ...graph, assets, profiles }) };
+  return { lineCounts, overview: JSON.stringify({ ...graph, assets }) };
 }
 
 function createSourceSnapshot(params: {
@@ -576,8 +566,6 @@ export async function reuseSource(
   if (canonical(specManifestFields(spec)) !== canonical({
     entryPoints: saved.entryPoints,
     assets: saved.assets,
-    buildProfiles: saved.buildProfiles,
-    profiles: saved.profiles,
   })) {
     throw new Error('Source identity changed');
   }

@@ -28,7 +28,6 @@ export async function fixture(units: unknown[], concurrency = 2, targetLanguage 
     obligations: [{ id: 'behavior', description: 'preserve behavior' }],
     finalization: {
       tests: [targetLanguage === 'rust' ? 'tests/end_test.rs' : 'tests/end.test.ts'],
-      documentation: ['README.md'],
     },
   });
   plan.units[0].tasks[0].obligations.push('behavior');

@@ -11,7 +11,6 @@ export function projectConstraints(spec: Spec, planning: boolean) {
     policy: { ...policy, allowedDependencies: policy.allowedDependencies.toSorted(), prohibitedDependencies: policy.prohibitedDependencies.toSorted() },
     source: {
       language: source.language, languages: source.languages.toSorted(),
-      buildProfiles: source.buildProfiles.map(profile => ({ ...profile, defines: profile.defines.toSorted() })),
     },
     target: { language: target.language, commands: target.commands },
     maxLinesPerTask: spec.pipeline.maxLinesPerTask,

@@ -112,7 +112,7 @@ test('ordinals and summarizeSteps count deterministic steps, agent steps, and re
         startedAt: 52_000, endedAt: 52_200,
       },
     ],
-  }), true);
+  }));
   expect(ordinals(ctx, [50, 51, 52, 53, 54])).toEqual([
     { kind: 'agent', label: 'Attempt 1', note: 'implement', retry: false },
     { kind: 'agent', label: 'Attempt 2', note: 'task-audit', retry: false },
