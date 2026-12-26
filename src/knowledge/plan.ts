@@ -99,9 +99,6 @@ function checkScopes(unit: Unit, problems: string[]) {
     problems.push(error instanceof Error ? error.message : String(error));
     return;
   }
-  for (const file of Object.keys(unit.wiring)) {
-    if (!contains(unit.root, file) && !file.startsWith('.aamf-wiring/')) problems.push(`Wiring outside unit ${unit.id}: ${file}`);
-  }
   for (const file of unit.tasks.flatMap(task => task.paths)) {
     if (!contains(unit.root, file)) problems.push(`Path outside unit ${unit.id}: ${file}`);
   }

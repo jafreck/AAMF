@@ -409,7 +409,7 @@ export class LoreGraph {
     const isSel = selected === unit.nodeId;
     const fade = selected !== null && !linked.has(unit.nodeId);
     const dim = this.look.dimUnit(unit.id);
-    const state = unit.published || unit.retained ? 'done' : 'ready';
+    const state = unit.published ? 'done' : 'ready';
     const cls = `f s-${state}${isSel ? ' sel' : ''}${dim || fade ? ' dim' : ''}`;
     const meta = `${unit.sources.length} src · ${unit.tasks.length} task${unit.tasks.length === 1 ? '' : 's'}`
       + (unit.brokenCount ? ` · ⚠${unit.brokenCount}` : '');
@@ -482,7 +482,7 @@ export class LoreGraph {
         c.fillRect(ox + src.x * s, oy + src.y * s, Math.max(1, src.w * s), Math.max(1, src.h * s));
       }
       for (const u of this.mappingScene.units) {
-        c.fillStyle = u.unit.published || u.unit.retained ? done : accent;
+        c.fillStyle = u.unit.published ? done : accent;
         c.fillRect(ox + u.x * s, oy + u.y * s, Math.max(1, u.w * s), Math.max(1, u.h * s));
       }
     }

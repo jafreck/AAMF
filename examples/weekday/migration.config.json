@@ -30,7 +30,6 @@
   },
   "verification": { "offlineVerify": true },
   "oracle": {
-    "captureCommand": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" capture",
     "verifyCommand": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
   },
   "agents": { "runtime": "copilot", "concurrency": 2 },

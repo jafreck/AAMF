@@ -7,7 +7,7 @@ import { previewPlan, type PlanPreview, type PlanPreviewOptions } from './plan-p
 import { preflight as runPreflight } from './preflight.ts';
 import { database, deliver, migrate, preview, type Action, type DryRunPreview } from './run.ts';
 import type { Spec } from './spec.ts';
-import type { Decision } from './state/identity.ts';
+import type { CheckpointRecord } from './state/checkpoints.ts';
 
 export { database } from './run.ts';
 export type { Action } from './run.ts';
@@ -15,7 +15,7 @@ export type { DryRunPreview } from './run.ts';
 export type { PlanPreview, PlanPreviewOptions } from './plan-preview.ts';
 export type { InspectResultByView, InspectView } from './observability/observations.ts';
 export { inspectViews, RunObservations } from './observability/observations.ts';
-export type { EvidenceLocator, EvidenceOptions, EvidenceReader, EvidenceResult, EvidenceState } from './observability/evidence.ts';
+export type { EvidenceResult, EvidenceState } from './observability/observations.ts';
 export type { RunInvalidation } from './observability/sse.ts';
 export type { ReportFacts, ReportJson } from './reporting/index.ts';
 export { ReportGenerator } from './reporting/index.ts';
@@ -23,10 +23,10 @@ export type { RunAvailability, RunCursor, RunMarker, RunQueries, RunReader, Cost
 
 export type MigrationSpec = Spec;
 export type PreflightReport = Awaited<ReturnType<typeof runPreflight>>;
-export type RuntimeRunResult = Decision;
+export type RuntimeRunResult = CheckpointRecord;
 export type RetryResult = RuntimeRunResult;
 export type AdoptResult = RuntimeRunResult;
-export type ExportOperationResult = Decision;
+export type ExportOperationResult = CheckpointRecord;
 
 export interface PreflightOptions { skipIndex?: boolean; signal?: AbortSignal }
 export interface RunOptions { until?: Stop; dryRun?: boolean; plan?: boolean; signal?: AbortSignal }

@@ -4,15 +4,14 @@ import { validateJobDispatch } from '../../../src/policy/agent-jobs.ts';
 import { assertExportRevision, exportPageBytes, exportPageRecords, exportPages, sessionLiveness } from '../../../src/policy/observations.ts';
 
 it('binds jobs to roles, stages and effective capabilities', () => {
-  expect(registeredJob('confirmation').role).toBe('auditor');
-  expect(registeredJob('discovery').stages).toEqual([5]);
-  expect(registeredJob('task').tools).toBe('edit');
-  expect(registeredJob('integrate').tools).toBe('edit');
-  expect(() => validateJobDispatch('integrate', 'auditor', 3, ['lib'], ['lib'], ['read']))
-    .toThrow(/implementer/);
+  expect(registeredJob('auditor', 'task').role).toBe('auditor');
+  expect(registeredJob('auditor', 'parity').stages).toEqual([3, 5]);
+  expect(registeredJob('implementer', 'task').tools).toBe('edit');
+  expect(registeredJob('resolver', 'parity').tools).toBe('edit');
+  expect(registeredJob('resolver', 'verify').tools).toBe('shell');
   expect(() => validateJobDispatch('task', 'implementer', 3, ['lib'], ['lib'], ['shell']))
     .toThrow(/Unauthorized/);
-  expect(() => validateJobDispatch('integrate', 'implementer', 3, ['lib'], ['lib'], ['shell']))
+  expect(() => validateJobDispatch('parity', 'resolver', 3, ['lib'], ['lib'], ['shell']))
     .toThrow(/Unauthorized/);
   expect(() => validateJobDispatch('task', 'implementer', 4, ['lib'], ['lib'], ['write'])).toThrow(/stage 4/);
   expect(() => validateJobDispatch('docs', 'finalizer', 5, ['README.md'], ['README.md'], ['shell']))
@@ -25,7 +24,7 @@ it('rejects paths outside the declared grant without rejecting contained paths',
   expect(() => validateJobDispatch('task', 'implementer', 3, ['library/a.ts'], ['lib'], ['write'])).toThrow(/ownership/);
   expect(() => validateJobDispatch('task', 'implementer', 3, ['lib/../private.ts'], ['lib'], ['write'])).toThrow(/noncanonical/);
   expect(() => validateJobDispatch('task', 'implementer', 3, ['lib'], ['.'], ['write'])).toThrow(/scoped ownership/);
-  expect(() => validateJobDispatch('workspace', 'resolver', 4, ['any/path'], ['.'], ['shell'])).not.toThrow();
+  expect(() => validateJobDispatch('verify', 'resolver', 4, ['any/path'], ['.'], ['shell'])).not.toThrow();
 });
 
 it('does not infer process liveness from a started session', () => {

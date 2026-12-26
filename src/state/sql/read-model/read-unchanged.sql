@@ -1,1 +1,1 @@
-SELECT 1 FROM run WHERE id=? AND revision=?;
+SELECT 1 FROM runs WHERE id=? AND revision=?

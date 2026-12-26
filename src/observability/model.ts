@@ -1,7 +1,8 @@
 import type { MigrationPhase, SessionLiveness, StageIndex } from '../policy/observations.ts';
-import type { Usage } from '../reporting/usage.ts';
+import type { Usage } from '../policy/usage.ts';
+import type { StepDetail } from '../state/read-model.ts';
 
-export type { Sum, Usage } from '../reporting/usage.ts';
+export type { Sum, Usage } from '../policy/usage.ts';
 
 export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting' | 'unknown';
 
@@ -18,8 +19,8 @@ export const detailHeaders = { runId: 'X-Run-Id', revision: 'X-Run-Revision' } a
 
 export type Stage = StageIndex;
 
-export type Kind = 'source' | 'proposal' | 'scaffold' | 'task' | 'integrate' | 'publish' | 'check' | 'resolve' | 'accept'
-  | 'round' | 'shard' | 'repair' | 'verified' | 'e2e' | 'docs' | 'final';
+export type Kind = 'source' | 'proposal' | 'scaffold' | 'task' | 'integrate' | 'publish' | 'check' | 'resolve'
+  | 'verified' | 'e2e' | 'docs' | 'final';
 
 export interface FlowNode {
   id: string;
@@ -80,4 +81,7 @@ export interface Flow {
 }
 
 export { maxAttempts } from '../policy/observations.ts';
-export type { AttemptDetail } from '../state/read-model.ts';
+export type { StepDetail } from '../state/read-model.ts';
+export interface BoundedStepDetail extends StepDetail {
+  truncated?: boolean;
+}

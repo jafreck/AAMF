@@ -137,14 +137,14 @@ it('replaces oversized source context with ranges and keeps remaining attachment
 it('uses range-only source context before attaching oversized evidence', () => {
   expect(contextBudget({ role: 'implementer', job: 'task', stage: 3 })).toBe(192 * 1024);
   expect(contextBudget({ role: 'implementer', job: 'task' })).toBe(192 * 1024);
-  expect(contextBudget({ role: 'resolver', job: 'repair', stage: 5 })).toBe(96 * 1024);
+  expect(contextBudget({ role: 'resolver', job: 'parity', stage: 5 })).toBe(96 * 1024);
   const output = assemblePrompt(request({ context: '例'.repeat(40_000) }));
   expect(JSON.parse(output.suffix).inputFiles.context.sha256).toBe(hash('例'.repeat(40_000)));
   expect(Buffer.byteLength(output.suffix)).toBeLessThan(96 * 1024);
   const ranges = [{ path: 'old.ts', start: 1, end: 2 }];
   const source = JSON.stringify([{ file: 'old.ts', ranges, text: '例'.repeat(40_000) }]);
   const retrieval = assemblePrompt(request({
-    role: 'auditor', job: 'audit', stage: 5, context: source, ranges,
+    role: 'auditor', job: 'parity', stage: 5, context: source, ranges,
   }));
   expect(JSON.parse(JSON.parse(retrieval.suffix).context)).toEqual([{ file: 'old.ts', ranges }]);
   expect(JSON.parse(retrieval.suffix).inputFiles?.context).toBeUndefined();
@@ -157,14 +157,13 @@ it('uses range-only source context before attaching oversized evidence', () => {
   expect(required.files.find(file => file.name === JSON.parse(required.suffix).inputFiles.evidence.name)?.content).toBe(evidence);
 });
 
-it('content-addresses stable rendered segments and explicitly invalidates the compiler cache', () => {
+it('content-addresses stable rendered segments across attempts', () => {
   const assembler = new PromptAssembler();
   const first = assembler.assemble(request());
   const second = assembler.assemble(request({ workId: 'other', attempt: 2 }));
   expect(second.segments.role).toEqual(first.segments.role);
   expect(second.segments.workspace).toEqual(first.segments.workspace);
   expect(second.segments.unit).toEqual(first.segments.unit);
-  assembler.invalidate();
   const refreshed = assembler.assemble(request());
   expect(refreshed.segments.role).toEqual(first.segments.role);
   expect(refreshed.segments.attempt.sha256).toBe(first.segments.attempt.sha256);
@@ -172,7 +171,7 @@ it('content-addresses stable rendered segments and explicitly invalidates the co
 
 it('preserves nested parity instructions in the attempt segment without moving stable task facts', () => {
   const parity = (sourceParity: Record<string, string>) => request({
-    role: 'auditor', job: 'discovery', stage: 5, contextScope: { kind: 'workspace' },
+    role: 'auditor', job: 'parity', stage: 5, contextScope: { kind: 'workspace' },
     instructions: canonical({ shard: 'workspace', sourceParity, contracts: [{ id: 'math' }] }),
     obligations: [], scope: ['lib/a.ts'],
   });
@@ -190,7 +189,7 @@ it('preserves nested parity instructions in the attempt segment without moving s
     shard: 'workspace', sourceParity: {},
   });
   const unit = (contract: string) => assemblePrompt(request({
-    role: 'auditor', job: 'discovery', stage: 5, contextScope: { kind: 'unit', unitId: 'math' },
+    role: 'auditor', job: 'parity', stage: 5, contextScope: { kind: 'unit', unitId: 'math' },
     instructions: canonical({ contracts: [{ id: 'math', contract }], requirements: [{ id: 'same' }], sourceParity: {} }),
   }));
   expect(unit('first').segments.unit).not.toEqual(unit('second').segments.unit);
@@ -199,12 +198,12 @@ it('preserves nested parity instructions in the attempt segment without moving s
 
   const retiredItem = { path: 'jvm/Platform.java', reason: 'JVM-only' };
   const withRetired = assemblePrompt(request({
-    role: 'auditor', job: 'verdict', stage: 5, contextScope: { kind: 'workspace' },
+    role: 'auditor', job: 'parity', stage: 5, contextScope: { kind: 'workspace' },
     instructions: canonical({ shard: 'workspace', sourceParity: {}, retiredSources: [retiredItem], contracts: [{ id: 'math' }] }),
     obligations: [], scope: ['src/index.js'],
   }));
   const sibling = assemblePrompt(request({
-    role: 'auditor', job: 'verdict', stage: 5, contextScope: { kind: 'workspace' },
+    role: 'auditor', job: 'parity', stage: 5, contextScope: { kind: 'workspace' },
     instructions: canonical({ shard: 'workspace:2', sourceParity: {}, contracts: [{ id: 'math' }] }),
     obligations: [], scope: ['src/other.js'],
   }));
@@ -217,7 +216,7 @@ it('preserves nested parity instructions in the attempt segment without moving s
 
   const retiredSym = { path: 'jvm/Mixed.java', symbolId: 'abc123def456', reason: 'JVM-only method' };
   const withRetiredSym = assemblePrompt(request({
-    role: 'auditor', job: 'verdict', stage: 5, contextScope: { kind: 'unit', unitId: 'math' },
+    role: 'auditor', job: 'parity', stage: 5, contextScope: { kind: 'unit', unitId: 'math' },
     instructions: canonical({ shard: 'unit:math', sourceParity: {}, retiredSources: [retiredSym], contracts: [{ id: 'math' }] }),
     obligations: [], scope: ['src/index.js'],
   }));

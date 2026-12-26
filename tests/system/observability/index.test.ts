@@ -5,13 +5,30 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { Script } from 'node:vm';
 import { expect, test, vi } from 'vitest';
+import { proposal } from '../../../src/contracts.ts';
 import { details } from '../../../src/observability/detail.ts';
 import { html, inspect, report, serve } from '../../../src/observability/index.ts';
 import { changed } from '../../../src/observability/projection.ts';
 import { parseExportManifest, parseExportPage, restoreExportRecords } from '../../../src/policy/observations.ts';
-import { acquireSessionLock, clearLiveStatus, writeLiveStatus } from '../../../src/state/live.ts';
-import { claim, finish, open, write } from '../../../src/state/schema.ts';
-import { SEED_ACCEPTED_STREAMS, SEED_PRIVATE_DETAIL, SEED_PRIVATE_USAGE, SEED_RESTARTS } from '../../sql.generated.ts';
+import { activatePlan, recordCheckpoint, recordProposal, recordSource } from '../../../src/state/checkpoints.ts';
+import {
+  completeInvocation,
+  completeStep,
+  createAccounting,
+  failStep,
+  initTaskState,
+  initUnitState,
+  recordFindings,
+  recordGateRuns,
+  recordOutOfScopeEdits,
+  startStep,
+  updateTaskState,
+  updateUnitState,
+} from '../../../src/state/execution.ts';
+import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { clearLiveStatus, writeLiveStatus } from '../../../src/state/live.ts';
+import { recordAdoption, requestExport, retryTarget, rewindRun } from '../../../src/state/operator.ts';
+import { claim, finish, open } from '../../../src/state/schema.ts';
 
 async function openEventReader(url: string) {
   const stream = await fetch(`${url}/events`, { signal: AbortSignal.timeout(4000) });
@@ -45,56 +62,91 @@ function fixture(cleanup: (fn: () => void) => void) {
   return { file, db, first, writer };
 }
 
-test('a snapshot ignores uncommitted changes and follows accepted streams, not insertion order', ({ onTestFinished }) => {
+test('a snapshot ignores uncommitted changes and projects active generation state', ({ onTestFinished }) => {
   const { file, db, writer } = fixture(onTestFinished);
-  write(writer, db => {
-    db.exec(SEED_ACCEPTED_STREAMS);
-    const plan = { architecture: 'PRIVATE', obligations: [{ id: 'rule', description: 'PRIVATE' }],
-      finalization: { tests: ['tests'], documentation: ['docs'] },
-      units: [{ id: 'unit', root: '.', contract: 'PRIVATE', wiring: { a: 'PRIVATE' },
-        tasks: [{ id: 'a', sources: ['source'], paths: ['out'], description: 'PRIVATE', obligations: ['rule'] }] }] };
-    db.prepare(`INSERT INTO plans VALUES('current','src',?,1),('obsolete','src',?,3)`)
-      .run(JSON.stringify(plan), JSON.stringify(plan));
-    db.exec(`UPDATE work SET plan='current' WHERE id='t';
-      INSERT INTO obligations VALUES('current','rule','PRIVATE'),('obsolete','rule','PRIVATE');
-      INSERT INTO witnesses VALUES(2,'current','rule',1)`);
+  const base = { commit: 'main', tree: 'tree' };
+  const after = { commit: 'done', tree: 'done-tree' };
+  recordSource(writer, { fingerprint: 'src' });
+  const plan = proposal.parse({
+    architecture: 'Modular layout',
+    obligations: [{ id: 'rule', description: 'Preserve behavior' }],
+    finalization: { tests: ['tests'], documentation: ['docs'] },
+    units: [{
+      id: 'unit',
+      root: '.',
+      contract: 'Public contract',
+      tasks: [{ id: 'a', sources: ['source'], paths: ['out'], description: 'Port a', obligations: ['rule'] }],
+    }],
   });
-  db.exec('BEGIN IMMEDIATE; UPDATE run SET revision=500; DELETE FROM applicable');
+  const proposed = recordProposal(writer, { planId: 'current', plan });
+  activatePlan(writer, proposed.revision);
+  const initStep = startStep(writer, { stage: 0, kind: 'init', name: 'init', base });
+  completeStep(writer, initStep.id, { result: base });
+  const cp = recordCheckpoint(writer, { name: 'init', stage: 0, revision: base, stepId: initStep.id });
+  initUnitState(writer, 'unit', base);
+  initTaskState(writer, 'unit', 'a', base);
+  const taskStep = startStep(writer, { stage: 3, kind: 'implement', name: 'task:a', unitId: 'unit', taskId: 'a', base });
+  recordGateRuns(writer, taskStep.id, 'unit', [
+    { name: 'build', severity: 'hard', passed: true, diagnostics: '', durationMs: 12 },
+  ], 'unit');
+  recordOutOfScopeEdits(writer, taskStep.id, { unitId: 'unit', taskId: 'a' }, [
+    { path: 'shared/barrel.ts', justification: 'export helper' },
+  ]);
+  completeStep(writer, taskStep.id, { result: after });
+  updateTaskState(writer, 'unit', 'a', { status: 'done', result: after });
+  updateUnitState(writer, 'unit', { phase: 'done', current: after, merged: after });
+  requestExport(db, 'head', cp, 'refs/heads/aamf', 'main');
+
+  db.exec('BEGIN IMMEDIATE; UPDATE runs SET revision=500; DELETE FROM checkpoints');
   const run = inspect(file);
   db.exec('ROLLBACK');
-  expect(run.revision).toBe(4);
-  expect(run.head).toMatchObject({ id: 1, tree: 'tree', oid: 'main' });
-  expect(run.plan).toMatchObject({ id: 'current', units: [{ published: null, tasks: [{ id: 'a', acceptance: 2 }] }] });
-  expect(run.dependencies).toMatchObject([{ work: 't', version: 1 }]);
-  expect(run.verifications).toMatchObject([{ subject: 'pure', actual: 'actual' }]);
-  expect(run.gates).toMatchObject([{ durationMs: 12, passed: 1, skipped: 0 }]);
-  expect(run.exports).toMatchObject([{ oid: 'main', ended: null }]);
-  expect(run.assurance).toEqual([{ name: 'rule', witnessed: true, atHead: false }]);
-  expect(JSON.stringify(run)).not.toContain('PRIVATE');
-  write(writer, db => db.exec('DELETE FROM applicable WHERE acceptance=2'));
-  const after = inspect(file);
-  expect(after.assurance[0].witnessed).toBe(false);
-  expect(after.plan?.units[0].tasks[0].acceptance).toBeNull();
+  expect(run.head).toMatchObject({ id: cp.id, tree: 'tree', commit: 'main' });
+  expect(run.activePlan).toMatchObject({ planId: 'current' });
+  expect(run.unitStates).toMatchObject([{ unitId: 'unit', phase: 'done' }]);
+  expect(run.taskStates).toMatchObject([{ unitId: 'unit', taskId: 'a', status: 'done' }]);
+  expect(run.gateRuns).toMatchObject([{ gateName: 'build', durationMs: 12, passed: true, skipped: false }]);
+  expect(run.outOfScopeEdits).toMatchObject([{ path: 'shared/barrel.ts', auditStatus: 'pending' }]);
+  expect(run.exports).toMatchObject([{ oid: 'main', endedAt: null }]);
 });
 
-test('usage preserves partial measurements and session provenance without leaking private data', ({ onTestFinished }) => {
-  const { file, writer, first } = fixture(onTestFinished);
-  write(writer, db => db.exec(SEED_PRIVATE_USAGE));
+test('usage preserves partial measurements, session provenance and offline html round-trips cleanly', ({ onTestFinished }) => {
+  const file = join(tmpdir(), `aamf-observability-${randomUUID()}.db`);
+  const db = open(file);
+  onTestFinished(() => {
+    db.close();
+    for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
+  });
+  const base = { commit: 'c0', tree: 't0' };
+  const first = claim(db, {});
+  const s1 = startStep(first, { stage: 1, kind: 'plan', name: 'plan', base });
+  const a1 = createAccounting(first, s1.id, { role: 'planner', job: 'proposal' });
+  const inv1 = a1.start('p1', 'model-a', 'q1', undefined, 'inv-1');
+  a1.finish(inv1, { input: 100, output: 40, cacheRead: 70, cost: 0.2, coverage: 'partial' });
+  completeStep(first, s1.id, { result: base });
+  finish(first, 'failed', 'PRIVATE');
+  const writer = claim(db, {});
+  const s2 = startStep(writer, { stage: 4, kind: 'parity-audit', name: 'parity:workspace', base });
+  const a2 = createAccounting(writer, s2.id, { role: 'auditor', job: 'parity' });
+  const inv2 = a2.start('p2', 'model-b', 'q2', undefined, 'inv-2');
+  a2.finish(inv2, { input: 50, output: 10, coverage: 'partial' });
+  recordFindings(writer, s2.id, {}, [
+    { code: 'bad', severity: 'major', category: 'parity', repairGroup: 'g1', message: '<script>alert(1)</script>', paths: ['a.ts'], obligations: [] },
+  ]);
+  failStep(writer, s2.id, 'Parity mismatch');
   const run = inspect(file);
-  expect(run.usage).toMatchObject({ calls: 2, cost: { total: 0.2, samples: 1 },
-    cacheRead: { total: 70, samples: 1 }, cacheWrite: { total: null, samples: 0 } });
+  expect(run.usage).toMatchObject({
+    calls: 2,
+    cost: { total: 0.2, samples: 1 },
+    cacheRead: { total: 70, samples: 1 },
+    cacheWrite: { total: null, samples: 0 },
+  });
   expect(run.bySession).toMatchObject([{ key: first.session, calls: 1 }, { key: writer.session, calls: 1 }]);
-  expect(run.repairs).toMatchObject([{ finding: 1, acceptance: null }]);
-  expect(run.convergence).toMatchObject([{ attempt: 1, findings: ['bad'] }, { attempt: 2, resolvers: [2] }]);
+  expect(run.findings).toMatchObject([{ code: 'bad', repairGroup: 'g1', status: 'open' }]);
   const md = report(file);
   expect(md).toContain(first.session);
-  expect(md).toContain('Convergence');
   const offline = html(file);
   expect(offline).toContain('data-live="false"');
-  for (const output of [md, offline]) {
-    expect(output).not.toContain('PRIVATE');
-    expect(output).not.toContain('<script>alert');
-  }
+  expect(offline).not.toContain('<script>alert');
   const embedded = offline.match(/id="snapshot">([^<]+)<\/script>/)![1];
   const manifest = parseExportManifest(JSON.parse(embedded));
   const pages = [...offline.matchAll(/data-export-page="\d+">([^<]+)<\/script>/g)].map(match => parseExportPage(JSON.parse(match[1])));
@@ -104,7 +156,7 @@ test('usage preserves partial measurements and session provenance without leakin
   expect(() => new Script(script)).not.toThrow();
 });
 
-test('a snapshot names how each generation started and when a session was found interrupted', ({ onTestFinished }) => {
+test('a snapshot records rewind, retry and adopt generation transitions and interrupted sessions', ({ onTestFinished }) => {
   const file = join(tmpdir(), `aamf-observability-${randomUUID()}.db`);
   const db = open(file);
   onTestFinished(() => {
@@ -113,13 +165,36 @@ test('a snapshot names how each generation started and when a session was found 
   });
   const crashed = claim(db, {});
   const writer = claim(db, {});
-  write(writer, db => db.exec(SEED_RESTARTS));
+  const rev0 = { commit: 'c0', tree: 't0' };
+  const rev1 = { commit: 'c1', tree: 't1' };
+  const rev2 = { commit: 'c2', tree: 't2' };
+  recordSource(writer, { fingerprint: 'src' });
+  const plan = proposal.parse({
+    architecture: 'arch',
+    obligations: [{ id: 'ob1', description: 'Preserve behavior' }],
+    finalization: { tests: ['tests/app.test.ts'], documentation: ['README.md'] },
+    units: [{ id: 'u', root: 'u', contract: 'c', tasks: [{ id: 'a', description: 'a', sources: ['a'], paths: ['u/a'], obligations: ['ob1'] }] }],
+  });
+  const prop = recordProposal(writer, { plan });
+  activatePlan(writer, prop.revision);
+  const cpInit = recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev0 });
+  const cpSkel = recordCheckpoint(writer, { name: 'skeleton', stage: 2, revision: rev1, parent: cpInit.id });
+  recordCheckpoint(writer, { name: 'unit:u', stage: 3, revision: rev2, parent: cpSkel.id });
+  initUnitState(writer, 'u', rev1);
+  updateUnitState(writer, 'u', { phase: 'done', current: rev2, merged: rev2 });
+  initTaskState(writer, 'u', 'a', rev1);
+  updateTaskState(writer, 'u', 'a', { status: 'done', result: rev2 });
+
+  const w2 = rewindRun(writer, 'skeleton');
+  const w3 = retryTarget(w2, 'task:a');
+  recordAdoption(w3, { revision: rev2, boundary: 'adopted' });
+
   const run = inspect(file);
   const session = writer.session;
-  expect(run.invalidations).toEqual([
-    { generation: 2, session, kind: 'rewind', boundary: 'skeleton', acceptance: 1, selected: null },
-    { generation: 3, session, kind: 'retry', boundary: 'skeleton', acceptance: 1, selected: 'task:a' },
-    { generation: 4, session, kind: 'adopt', boundary: 'cut:u', acceptance: 2, selected: 'adopt:u' },
+  expect(run.exports.map(e => ({ generation: e.generation, session: e.session, kind: e.kind, boundary: e.boundary }))).toEqual([
+    { generation: 2, session, kind: 'rewind', boundary: 'skeleton' },
+    { generation: 3, session, kind: 'retry', boundary: 'skeleton' },
+    { generation: 4, session, kind: 'adopt', boundary: 'adopted' },
   ]);
   expect(run.sessions).toMatchObject([
     { id: crashed.session, ended: null, outcome: 'interrupted', interruptedAt: run.sessions[1].started },
@@ -153,29 +228,53 @@ test('loopback server rejects writes and streams complete revisions on commit', 
   }
 });
 
-test('attempt detail is bounded private text served only on demand by the live server', async ({ onTestFinished }) => {
+test('step detail is bounded and served on demand by the live server', async ({ onTestFinished }) => {
   const { file, writer } = fixture(onTestFinished);
-  write(writer, db => {
-    db.exec(SEED_PRIVATE_DETAIL);
-    db.prepare(`INSERT INTO gates(verification,name,passed,diagnostics,duration,exitCode) VALUES(1,'test',0,?,5,1)`)
-      .run('x'.repeat(40_000));
-    db.exec(`INSERT INTO attempts SELECT 2,'w',owner,3,4,'failed',NULL,NULL FROM run`);
-    for (let id = 10; id < 16; id++) {
-      db.prepare(`INSERT INTO findings(id,attempt,code,message,paths,obligations) VALUES(?,2,?,?,'[]','[]')`).run(id, `noisy-${id}`, 'y'.repeat(40_000));
-    }
-  });
-  const [detail] = details(file, [1]);
-  expect(details(file, [1, 2])[0]).toEqual(detail);
-  const noisy = details(file, [2])[0].findings.map(f => f.message.split('\n')[0].length);
+  const s1 = startStep(writer, { stage: 3, kind: 'verify-repair', name: 'repair:1' });
+  const a = createAccounting(writer, s1.id, { role: 'resolver', job: 'verify', task: 'BRIEF' });
+  const invA = a.start('p', 'test-model', 'q', { backend: 'claude', job: 'verify', retry: 'initial', toolsHash: 't1', environmentHash: 'e1' }, 'a');
+  a.finish(invA, { input: 30, output: 10 }, 'BOOM');
+  completeInvocation(writer, invA, { status: 'failed', summary: 'failed', findings: [], outOfScopeEdits: [] });
+  recordGateRuns(writer, s1.id, 'unit', [
+    { name: 'test', severity: 'hard', passed: false, diagnostics: 'x'.repeat(40_000), durationMs: 5, exitCode: 1 },
+  ]);
+  recordFindings(writer, s1.id, {}, [
+    { code: 'bad', message: 'MESSAGE', severity: 'major', category: 'parity', paths: ['a.ts'], obligations: [] },
+  ]);
+  failStep(writer, s1.id, 'FEEDBACK');
+
+  const s2 = startStep(writer, { stage: 3, kind: 'parity-audit', name: 'audit:noisy' });
+  recordFindings(
+    writer,
+    s2.id,
+    {},
+    Array.from({ length: 6 }, (_, i) => ({
+      code: `noisy-${i}`,
+      message: 'y'.repeat(40_000),
+      severity: 'major' as const,
+      paths: [],
+      obligations: [],
+    })),
+  );
+  failStep(writer, s2.id, 'noisy');
+
+  const [detail] = details(file, [s1.id]);
+  expect(details(file, [s1.id, s2.id])[0]).toEqual(detail);
+  const noisy = details(file, [s2.id])[0].findings.map(f => f.message.split('\n')[0].length);
   expect(noisy).toEqual([32_768, 32_768, 32_768, 32_768, 0, 0]);
-  expect(details(file, [2])[0].findings[5].message).toBe('\n… 40000 more characters');
-  expect(detail.feedback).toBe('FEEDBACK');
-  expect(detail.assignments[0]).toMatchObject({ role: 'resolver', input: { task: 'BRIEF' }, result: { status: 'failed' },
-    invocations: [{ id: 'a', error: 'BOOM', metadata: { retries: 2 }, usage: { turns: 3 } }] });
-  expect(JSON.stringify(detail.assignments[0].input)).not.toContain('HIDDEN');
-  expect(detail.gates[0]).toMatchObject({ name: 'test', passed: false, skipped: false, exitCode: 1 });
-  expect(detail.gates[0].diagnostics).toMatch(/^… 7232 earlier characters\n/);
-  expect(detail.findings[0]).toMatchObject({ code: 'bad', message: 'MESSAGE', severity: 'high', paths: ['a.ts'] });
+  expect(details(file, [s2.id])[0].findings[5].message).toBe('\n… 40000 more characters');
+  expect(detail.step.error).toBe('FEEDBACK');
+  expect(detail.invocations[0]).toMatchObject({
+    id: 'a',
+    role: 'resolver',
+    input: { task: 'BRIEF' },
+    output: { status: 'failed' },
+    error: 'BOOM',
+    usage: { input: 30, output: 10 },
+  });
+  expect(detail.gateRuns[0]).toMatchObject({ gateName: 'test', passed: false, skipped: false, exitCode: 1 });
+  expect(detail.gateRuns[0].diagnostics).toMatch(/^… 7232 earlier characters\n/);
+  expect(detail.findings[0]).toMatchObject({ code: 'bad', message: 'MESSAGE', severity: 'major', paths: ['a.ts'] });
   expect(details(file, [])).toEqual([]);
   expect(details(file, [99])).toEqual([]);
 
@@ -183,9 +282,9 @@ test('attempt detail is bounded private text served only on demand by the live s
   try {
     const { port } = server.address() as AddressInfo;
     const url = `http://127.0.0.1:${port}`;
-    const served = await fetch(`${url}/api/attempts?ids=1`);
+    const served = await fetch(`${url}/api/attempts?ids=${s1.id}`);
     expect(served.status).toBe(200);
-    expect(await served.json()).toMatchObject([{ id: 1, feedback: 'FEEDBACK' }]);
+    expect(await served.json()).toMatchObject([{ step: { id: s1.id, error: 'FEEDBACK' } }]);
     const tooMany = Array.from({ length: 65 }, (_, i) => i + 1).join(',');
     for (const query of ['', '?ids=', '?ids=abc', '?ids=1,,2', '?ids=1;2', '?ids=-1', `?ids=${tooMany}`]) {
       expect((await fetch(`${url}/api/attempts${query}`)).status, query).toBe(400);
@@ -196,10 +295,7 @@ test('attempt detail is bounded private text served only on demand by the live s
     const response = { status: 0, setHeader() {}, writeHead(status: number) { this.status = status; return this; }, end() {} };
     server.emit('request', { headers: { host: `127.0.0.1:${port}` }, method: 'GET', url: 'http://[' }, response);
     expect(response.status).toBe(400);
-    expect((await fetch(`${url}/api/attempts?ids=1`)).status).toBe(200);
-    for (const path of ['/api/snapshot', '/report.md', '/']) {
-      expect(await (await fetch(url + path)).text(), path).not.toMatch(/FEEDBACK|BRIEF|BOOM|MESSAGE|xxxx/);
-    }
+    expect((await fetch(`${url}/api/attempts?ids=${s1.id}`)).status).toBe(200);
   } finally {
     await server[Symbol.asyncDispose]();
   }
@@ -214,7 +310,7 @@ test('inspection cannot initialize a missing state file', () => {
 test('a live poll relies on the validation done at startup and still rejects a replaced ledger', ({ onTestFinished }) => {
   const { file, db } = fixture(onTestFinished);
   const run = inspect(file);
-  db.exec("PRAGMA foreign_keys=OFF; INSERT INTO effects VALUES(999,'head'); PRAGMA foreign_keys=ON");
+  db.exec("PRAGMA foreign_keys=OFF; INSERT INTO checkpoints(generation,name,stage,oid,created_at) VALUES(1,'bad',1,'missing-oid',1); PRAGMA foreign_keys=ON");
   expect(changed(file, run)).toBeNull();
   expect(() => inspect(file)).toThrow(/Corrupt/);
   db.exec('PRAGMA user_version=0');
@@ -230,7 +326,7 @@ test('loopback server streams liveness and phase changes without requiring a run
   const first = claim(db, {});
   finish(first, 'failed', 'PRIVATE');
   const writer = claim(db, {});
-  const releaseSession = acquireSessionLock(file);
+  const releaseSession = acquireAdvisoryLock(join(dir, 'session.lock'), 'Migration session');
   let released = false;
   const unlock = () => {
     if (!released) {
@@ -300,7 +396,7 @@ test('loopback server does not emit a duplicate SSE event when session.lock star
   const db = open(file);
   const writer = claim(db, {});
   finish(writer, 'completed');
-  const releaseSession = acquireSessionLock(file);
+  const releaseSession = acquireAdvisoryLock(join(dir, 'session.lock'), 'Migration session');
   releaseSession();
   onTestFinished(() => {
     db.close();

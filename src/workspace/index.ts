@@ -1,5 +1,4 @@
 import { PrivateWorktreePool, type PrivateWorktree } from '@cadre-dev/framework/workspace';
-import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -9,19 +8,21 @@ import type { Spec } from '../spec.ts';
 import { retention } from './integrity.ts';
 import { workspaceDirectory } from './lock.ts';
 import { mergeFile, repository, runner } from './repository.ts';
-import { compose, differences, entries, entry, mergeTrees, snapshot, type Delta, type Entry, type MergeConflict, type Tree } from './trees.ts';
+import { captureSnapshot, differences, entries, entry, mergeTrees, type Entry, type MergeConflict, type Tree } from './trees.ts';
 
 export { lock } from './lock.ts';
 export { PreimageConflictError } from './trees.ts';
-export type { Entry, Delta, MergeConflict } from './trees.ts';
+export type { Entry, MergeConflict, SnapshotCapture } from './trees.ts';
 
 export interface MergeResult {
   readonly revision: Revision;
   readonly conflicts: readonly MergeConflict[];
 }
 
-export function blobId(format: Git['format'], data: string | Buffer): string {
-  return createHash(format).update(`blob ${Buffer.byteLength(data)}\0`).update(data).digest('hex');
+export interface CapturedEdits {
+  readonly revision: Revision;
+  readonly changed: readonly string[];
+  readonly extra: readonly string[];
 }
 
 type Adoption = { commit: string } | { patch: string } | { diff: string };
@@ -34,12 +35,11 @@ export interface Git extends AsyncDisposable {
   sweep(retained: readonly string[]): Promise<void>;
   checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>): Promise<T>;
   snapshot(cwd: string, parent: Revision, scope: readonly string[], message: string): Promise<Revision>;
-  compose(base: Revision, delta: Revision, onto: Revision, message: string): Promise<Revision>;
+  captureEdits(cwd: string, parent: Revision, declaredScope: readonly string[], message: string): Promise<CapturedEdits>;
   merge(base: Revision, delta: Revision, onto: Revision, message: string): Promise<MergeResult>;
   changed(base: Revision, head: Revision): Promise<string[]>;
   entries(rev: Revision): Promise<Map<string, Entry>>;
   readBlob(oid: string): Promise<Buffer>;
-  delta(base: Revision, head: Revision): Promise<Delta[]>;
   diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string>;
   adopt(base: Revision, source: Adoption, scope: readonly string[]): Promise<Revision>;
   observeRef(ref: string): Promise<string>;
@@ -121,8 +121,19 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
     }
     await subject.lease.validate();
     const base = subject.files;
-    const files = await snapshot(run, cwd, base, { scope, pack });
+    const { files } = await captureSnapshot(run, cwd, base, { scope, pack, enforceScope: true });
     return files === base ? parent : save(files, parent, message);
+  }
+  async function captureEdits(cwd: string, parent: Revision, declaredScope: readonly string[], message: string): Promise<CapturedEdits> {
+    const subject = preimages.get(cwd);
+    if (!subject || subject.base.commit !== parent.commit || subject.base.tree !== parent.tree) {
+      throw new Error('Workspace does not belong to the requested base revision');
+    }
+    await subject.lease.validate();
+    const base = subject.files;
+    const { files, changed, extra } = await captureSnapshot(run, cwd, base, { scope: declaredScope, pack, enforceScope: false });
+    const revision = files === base ? parent : await save(files, parent, message);
+    return { revision, changed, extra };
   }
   async function diff(base: Revision, head: Revision, paths?: readonly string[]) {
     await Promise.all([verify(base), verify(head)]);
@@ -135,7 +146,7 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
   const revision = async (hash: string) => ({ commit: oid(hash), tree: oid(await text('rev-parse', `${hash}^{tree}`)) });
   return {
     [Symbol.asyncDispose]: () => pool.dispose(),
-    format, ...refs, checkout, snapshot: capture, diff,
+    format, ...refs, checkout, snapshot: capture, captureEdits, diff,
     async initial() {
       let head: string;
       try {
@@ -148,12 +159,6 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
       const initial = await revision(head);
       await load(initial);
       return initial;
-    },
-    async compose(base, delta, onto, message) {
-      const start = load(base);
-      const [before, after, current] = await Promise.all([start, load(delta),
-        base.commit === onto.commit && base.tree === onto.tree ? start : load(onto)]);
-      return save(compose(before, after, current, pack), onto, message);
     },
     async merge(base, delta, onto, message) {
       const start = load(base);
@@ -182,13 +187,6 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
     },
     async entries(rev) {
       return new Map([...(await load(rev))].map(([name, value]) => [name, entry(value)]));
-    },
-    async delta(base, head) {
-      const [before, after] = await Promise.all([load(base), load(head)]);
-      return differences(before, after).map(name => ({
-        path: name, before: before.has(name) ? entry(before.get(name)!) : null,
-        after: after.has(name) ? entry(after.get(name)!) : null,
-      }));
     },
     async adopt(base, source, scope) {
       let patch: Buffer;

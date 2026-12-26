@@ -246,11 +246,11 @@ it('fails closed for missing shape fixtures and explicitly unimplemented categor
 
 it('replays the REST case under confined offline verification with inherited loopback listeners', async () => {
   const { spec, put, env } = await fixture();
+  const context = await captureCelebornShapeFixture();
   const assets = join(celeborn, 'oracle');
   spec.verification.offlineVerify = true;
   spec.oracle = {
-    captureCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" capture --bundle "$AAMF_ORACLE_ASSETS/baseline.tar" --baseline "$AAMF_ORACLE_DIR"',
-    verifyCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" differential --case worker-rest-endpoints --target "$AAMF_TARGET_PATH" --baseline "$AAMF_ORACLE_DIR"',
+    verifyCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" differential --case worker-rest-endpoints --target "$AAMF_TARGET_PATH" --bundle "$AAMF_ORACLE_ASSETS/baseline.tar"',
     assetsPath: assets,
     loopbackListeners: [
       { name: 'master-rpc', host: '127.0.0.1' },
@@ -264,11 +264,10 @@ it('replays the REST case under confined offline verification with inherited loo
   await put('target/debug/celeborn-worker', await readFile(join(assets, 'test', 'fixture-worker.py'), 'utf8'));
   await chmod(join(env.cwd, 'target', 'debug', 'celeborn-worker'), 0o755);
   await disposable(spec, { cwd: env.cwd, sourceRoot: env.sourceRoot, signal: env.signal }, async job => {
-    await job.run(spec.oracle!.captureCommand, {}, { oracle: true, capture: true });
     const result = await job.run(spec.oracle!.verifyCommand, {
-      CELEBORN_FIXTURE_BASELINE: job.oracle,
+      CELEBORN_FIXTURE_BASELINE: context.baseline,
       CELEBORN_FIXTURE_CASE: 'worker-rest-endpoints',
-    }, { oracle: true });
+    }, { oracle: true, readableRoots: [context.baseline] });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('5 HTTP exchanges matched');
   });
@@ -332,11 +331,11 @@ it('replays the graceful drain case and rejects an exit-code mutation', async ()
 
 it('replays the replication case under confined offline verification with inherited loopback listeners', async () => {
   const { spec, put, env } = await fixture();
+  const context = await captureCelebornShapeFixture();
   const assets = join(celeborn, 'oracle');
   spec.verification.offlineVerify = true;
   spec.oracle = {
-    captureCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" capture --bundle "$AAMF_ORACLE_ASSETS/baseline.tar" --baseline "$AAMF_ORACLE_DIR"',
-    verifyCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" differential --case worker-replication --target "$AAMF_TARGET_PATH" --baseline "$AAMF_ORACLE_DIR"',
+    verifyCommand: 'node "$AAMF_ORACLE_ASSETS/oracle.mjs" differential --case worker-replication --target "$AAMF_TARGET_PATH" --bundle "$AAMF_ORACLE_ASSETS/baseline.tar"',
     assetsPath: assets,
     loopbackListeners: [
       { name: 'master-rpc', host: '127.0.0.1' },
@@ -355,11 +354,10 @@ it('replays the replication case under confined offline verification with inheri
   await put('target/debug/celeborn-worker', await readFile(join(assets, 'test', 'fixture-worker.py'), 'utf8'));
   await chmod(join(env.cwd, 'target', 'debug', 'celeborn-worker'), 0o755);
   await disposable(spec, { cwd: env.cwd, sourceRoot: env.sourceRoot, signal: env.signal }, async job => {
-    await job.run(spec.oracle!.captureCommand, {}, { oracle: true, capture: true });
     const result = await job.run(spec.oracle!.verifyCommand, {
-      CELEBORN_FIXTURE_BASELINE: job.oracle,
+      CELEBORN_FIXTURE_BASELINE: context.baseline,
       CELEBORN_FIXTURE_CASE: 'worker-replication',
-    }, { oracle: true });
+    }, { oracle: true, readableRoots: [context.baseline] });
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('29 transcript events matched');
   });

@@ -102,7 +102,7 @@ it('validates retiredSources, tracks obligations for referenced and unreferenced
   const retiredSeamId = seamId(facts.edges[0]);
   const withRetiredSeamBreak = makeRetiredPlan();
   withRetiredSeamBreak.units.push({
-    id: 'other', root: 'other', contract: 'other api', dependsOn: [], wiring: {},
+    id: 'other', root: 'other', contract: 'other api', dependsOn: [],
     tasks: [{ id: 'other-t', description: 'other', sources: ['b.ts'], paths: ['other/b.go'], dependsOn: [], obligations: [] }],
   });
   withRetiredSeamBreak.units[0].tasks.pop();
@@ -114,7 +114,7 @@ it('validates retiredSources, tracks obligations for referenced and unreferenced
   const taskB = multiUnitPlan.units[0].tasks.pop()!;
   taskB.paths = ['api/b.go'];
   multiUnitPlan.units.push({
-    id: 'api', root: 'api', contract: 'api contract', dependsOn: [], wiring: {},
+    id: 'api', root: 'api', contract: 'api contract', dependsOn: [],
     tasks: [taskB],
   });
   const multiFacts: Evidence = {
@@ -252,17 +252,17 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
     ],
     units: [
       {
-        id: 'u1', root: 'u1', contract: 'u1 api', dependsOn: [], wiring: {},
+        id: 'u1', root: 'u1', contract: 'u1 api', dependsOn: [],
         symbolOwnership: { [mixed]: { symbols: [helperA.id] } },
         tasks: [{ id: 't1', description: 'keepA', sources: [mixed], paths: ['u1/a.go'], dependsOn: [], obligations: ['compute'] }],
       },
       {
-        id: 'u2', root: 'u2', contract: 'u2 api', dependsOn: [], wiring: {},
+        id: 'u2', root: 'u2', contract: 'u2 api', dependsOn: [],
         symbolOwnership: { [mixed]: { symbols: [helperB.id] } },
         tasks: [{ id: 't2', description: 'keepB', sources: [mixed], paths: ['u2/b.go'], dependsOn: [], obligations: [] }],
       },
       {
-        id: 'app', root: 'app', contract: 'app api', dependsOn: [], wiring: {},
+        id: 'app', root: 'app', contract: 'app api', dependsOn: [],
         tasks: [
           { id: 't-entry', description: 'entry', sources: [entry], paths: ['app/main.go'], dependsOn: [], obligations: [] },
           { id: 't-b', description: 'b', sources: ['b.ts'], paths: ['app/b.go'], dependsOn: [], obligations: [] },
@@ -301,7 +301,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook.' }],
     units: [{
-      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [], wiring: {},
+      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [],
       tasks: [
         { id: 't1', description: 'mixed', sources: [mixed], paths: ['pkg/mixed.go'], dependsOn: [], obligations: ['compute'] },
         { id: 't2', description: 'rest', sources: [entry, 'b.ts'], paths: ['pkg/rest.go'], dependsOn: [], obligations: [] },
@@ -347,7 +347,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [{ path: mixed, symbolId: sharedLineB.id, reason: 'JVM-only constant.' }],
     units: [{
-      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [], wiring: {},
+      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [],
       tasks: [{ id: 't1', description: 'shared', sources: [mixed], paths: ['pkg/mixed.go'], dependsOn: [], obligations: ['compute'] }],
     }],
   });
@@ -373,7 +373,7 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
     obligations: [{ id: 'compute', description: 'computes a result' }],
     retiredSources: [{ path: mixed, symbolId: jvmOnly.id, reason: 'JVM JMX hook.' }],
     units: [{
-      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [], wiring: {},
+      id: 'pkg', root: 'pkg', contract: 'pkg api', dependsOn: [],
       tasks: [{ id: 't1', description: 'both', sources: [mixed, 'b.ts'], paths: ['pkg/mixed.go', 'pkg/b.go'], dependsOn: [], obligations: ['compute'] }],
     }],
   });
@@ -414,12 +414,12 @@ it('validates symbol-level retiredSources with and without symbolOwnership, seam
     ],
     units: [
       {
-        id: 'u1', root: 'u1', contract: 'u1 api', dependsOn: [], wiring: {},
+        id: 'u1', root: 'u1', contract: 'u1 api', dependsOn: [],
         symbolOwnership: { [mixed]: { symbols: [helperA.id], includeRemainder: true } },
         tasks: [{ id: 't1', description: 'keepA', sources: [mixed], paths: ['u1/a.go'], dependsOn: [], obligations: ['compute'] }],
       },
       {
-        id: 'app', root: 'app', contract: 'app api', dependsOn: [], wiring: {},
+        id: 'app', root: 'app', contract: 'app api', dependsOn: [],
         tasks: [{ id: 't-b', description: 'b', sources: ['b.ts'], paths: ['app/b.go'], dependsOn: [], obligations: [] }],
       },
     ],

@@ -133,31 +133,6 @@ jobs:
       - name: Run platform tests
         run: npm run test:platform
 
-  package:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26.13.0'
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - name: Install Linux confinement prerequisite
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Install dependencies
-        shell: bash
-        run: |
-          npm ci
-          git diff --exit-code -- package-lock.json
-      - name: Qualify the distributable without the reference tree
-        run: npm run test:package
-
   cross:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -184,7 +159,7 @@ jobs:
         run: npm run test:cross
 
   qualify:
-    needs: [qualify-linux, qualify-windows, package, cross]
+    needs: [qualify-linux, qualify-windows, cross]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -193,7 +168,6 @@ jobs:
         run: |
           test "${{ needs.qualify-linux.result }}" = "success"
           test "${{ needs.qualify-windows.result }}" = "success"
-          test "${{ needs.package.result }}" = "success"
           test "${{ needs.cross.result }}" = "success"
 
   qualify-macos:

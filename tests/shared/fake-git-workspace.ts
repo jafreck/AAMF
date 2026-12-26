@@ -7,7 +7,7 @@ import { language } from '../../src/languages/index.ts';
 import type { Spec } from '../../src/spec.ts';
 import { files, snapshot } from '../../src/verification/tree.ts';
 import type { Git } from '../../src/workspace/index.ts';
-import { compose, differences, entry, mergeTrees, type Tree } from '../../src/workspace/trees.ts';
+import { differences, entry, mergeTrees, type Tree } from '../../src/workspace/trees.ts';
 
 function splitLines(text: string): string[] {
   if (!text) return [];
@@ -144,32 +144,39 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
     }
   }
 
-  async function save(cwd: string, message: string, parent?: Revision, scope: readonly string[] = []) {
+  async function save(
+    cwd: string,
+    message: string,
+    parent?: Revision,
+    scope: readonly string[] = [],
+    enforceScope = true,
+  ): Promise<{ revision: Revision; changed: string[]; extra: string[] }> {
     const { tree, fingerprints } = await snapshot(cwd, await files(cwd), 'sha1');
-    if (parent?.tree === tree) return parent;
+    if (parent?.tree === tree) return { revision: parent, changed: [], extra: [] };
     const next: Tree = new Map();
     for (const [name, fingerprint] of fingerprints) {
       const [mode, blob] = fingerprint.split(':');
       next.set(name, `${Number(mode) & 0o100 ? '100755' : '100644'} ${blob}`);
       if (!blobs.has(blob)) blobs.set(blob, await readFile(join(cwd, name)));
     }
+    let changed: string[] = [];
+    let extra: string[] = [];
     if (parent) {
       const base = load(parent);
-      for (const path of differences(base, next)) {
-        if (!inScope(scope, path)) throw new Error(`Changes outside scope: ${path}`);
-      }
-      compose(base, next, base, pack);
+      changed = differences(base, next);
+      extra = changed.filter(path => !inScope(scope, path));
+      if (enforceScope && extra.length) throw new Error(`Changes outside scope: ${extra.join(', ')}`);
     }
     const commit = createHash('sha1').update(JSON.stringify([tree, parent?.commit, message])).digest('hex');
     revisions.set(commit, { tree, files: next });
     persist();
-    return { tree, commit };
+    return { revision: { tree, commit }, changed, extra };
   }
 
   const git: Git = {
     format: 'sha1',
     async [Symbol.asyncDispose]() {},
-    initial: () => materialize(new Map(), cwd => save(cwd, 'Empty target')),
+    initial: () => materialize(new Map(), async cwd => (await save(cwd, 'Empty target')).revision),
     async pin(rev) {
       load(rev);
       pins.add(rev.commit);
@@ -193,11 +200,12 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
     async snapshot(cwd, parent, scope, message) {
       const base = leases.get(cwd);
       if (base?.commit !== parent.commit || base.tree !== parent.tree) throw new Error('Wrong checkout base');
-      return save(cwd, message, parent, scope);
+      return (await save(cwd, message, parent, scope, true)).revision;
     },
-    async compose(base, delta, onto, message) {
-      const merged = compose(load(base), load(delta), load(onto), pack);
-      return materialize(merged, cwd => save(cwd, message, onto, ['.']));
+    async captureEdits(cwd, parent, declaredScope, message) {
+      const base = leases.get(cwd);
+      if (base?.commit !== parent.commit || base.tree !== parent.tree) throw new Error('Wrong checkout base');
+      return save(cwd, message, parent, declaredScope, false);
     },
     async merge(base, delta, onto, message) {
       const result = await mergeTrees(load(base), load(delta), load(onto), pack, {
@@ -214,7 +222,7 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
             : { exitCode: 0, stdout: merged.merged };
         },
       });
-      const revision = await materialize(result.tree, cwd => save(cwd, message, onto, ['.']));
+      const revision = await materialize(result.tree, async cwd => (await save(cwd, message, onto, ['.'])).revision);
       return { revision, conflicts: result.conflicts };
     },
     async changed(base, head) {
@@ -226,15 +234,12 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
     async readBlob(oid) {
       return Buffer.from(blobs.get(oid)!);
     },
-    async delta(base, head) {
+    async diff(base, head, paths) {
       const before = await git.entries(base);
       const after = await git.entries(head);
-      return (await git.changed(base, head)).map(path => ({
+      const changes = (await git.changed(base, head)).map(path => ({
         path, before: before.get(path) ?? null, after: after.get(path) ?? null,
       }));
-    },
-    async diff(base, head, paths) {
-      const changes = await git.delta(base, head);
       return changes.filter(({ path }) => !paths || inScope(paths, path)).map(({ path, before, after }) => {
         const left = before && blobs.get(before.blob);
         const right = after && blobs.get(after.blob);

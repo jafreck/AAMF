@@ -30,63 +30,82 @@ function request(name: Role) {
 it.each(role.options)('accepts authorized %s result', name => {
   const job = request(name);
   const fields = name === 'planner' ? { plan } : name === 'auditor'
-    ? { checkedFiles: [path], witnessed: ['signed'], citations: [{ id: 'signed', path, line: 1, reason: 'No sign conversion' }] }
-    : { outputFiles: [path] };
-  const shell = ['implementer', 'resolver', 'finalizer'].includes(name);
-  expect(job.grants).toEqual({ read: true, write: 'outputFiles' in fields, shell, delegate: false });
+    ? { citations: [{ id: 'signed', path, line: 1, reason: 'No sign conversion' }] }
+    : {};
+  const shell = ['resolver', 'finalizer'].includes(name);
+  const write = !['planner', 'auditor'].includes(name);
+  expect(job.grants).toEqual({ read: true, write, shell, delegate: false });
   expect(materialize(spec, job.work, { digest: 'candidate', edits: [] }).grants).toMatchObject({ write: false, shell: false });
   expect(job.parse({ status: 'pass', summary: 'Signed addition', ...fields })).toMatchObject(fields);
 });
 
-it.each(role.options)('rejects unauthorized %s result', name => {
-  const job = request(name);
-  const claim = name === 'planner' ? { plan, outputFiles: [path] } : name === 'auditor'
-    ? { witnessed: ['overflow'], checkedFiles: [path], citations: [{ id: 'overflow', path, reason: 'not assigned' }] }
-    : { outputFiles: [`${path}.bak`] };
-  expect(() => job.parse({ status: 'pass', summary: 'Extra work', ...claim })).toThrow(
-    name === 'planner' ? /outputFiles/ : /outside assignment/i,
-  );
+it('rejects malformed or cross-role fields', () => {
+  expect(() => request('planner').parse({ status: 'pass', summary: 'Extra', plan, citations: [] })).toThrow(/citations/);
+  expect(() => request('auditor').parse({ status: 'pass', summary: 'Extra', plan })).toThrow(/plan/);
+  expect(() => request('auditor').parse({
+    status: 'pass', summary: 'Dup findings',
+    findings: [
+      { id: 'f1', message: 'a', paths: [path], obligations: [] },
+      { id: 'f1', message: 'b', paths: [path], obligations: [] },
+    ],
+  })).toThrow(/Duplicate finding/);
+  expect(() => request('auditor').parse({
+    status: 'pass', summary: 'Bad defer',
+    findings: [{ id: 'f1', message: 'a', paths: [path], obligations: [], severity: 'major', deferredToStage: 4 }],
+  })).toThrow(/deferredToStage/);
 });
 
-it('requires audit evidence tied to assigned ids and checked paths, not self-attestation', () => {
-  const request = materialize(spec, { ...work, scope: ['lib/main.rs'], role: 'auditor', job: 'confirmation',
-    findings: [{ id: 'defect', message: 'bad output', paths: ['lib/main.rs'], obligations: [] }] });
-  const witness = { id: 'roundtrip', path: 'lib/main.rs', reason: 'Inverse operations' };
-  const result = { status: 'pass', summary: 'checked', witnessed: ['roundtrip'], confirmed: ['defect'],
-    checkedFiles: [witness.path], citations: [witness, { ...witness, id: 'defect', reason: 'No longer loses bits' }] };
-  expect(request.parse(result)).toMatchObject(result);
-  expect(() => request.parse({ ...result, citations: [witness] })).toThrow('citation');
-  expect(() => request.parse({ ...result, confirmed: ['unrelated'] })).toThrow('outside assignment');
-  expect(() => request.parse({ ...result, checkedFiles: [] })).toThrow('citation');
-  expect(() => request.parse({ ...result, outputFiles: [] })).toThrow('outputFiles');
-  expect(() => request.parse({ ...result, checkedFiles: undefined })).toThrow('checkedFiles');
-  expect(() => request.parse({ ...result, confirmed: [], citations: [witness] })).toThrow('Missing finding confirmation');
-  const verdict = materialize(spec, { ...work, role: 'auditor', job: 'verdict', scope: [witness.path] });
-  expect(() => verdict.parse({ ...result, confirmed: [], witnessed: [], citations: [] })).toThrow('Missing obligation verdict');
+it('accepts structured audit findings with repairGroup, deferredToStage, and spilloverReview', () => {
+  const auditJob = materialize(spec, { ...work, scope: ['lib/main.rs'], role: 'auditor', job: 'parity' });
+  const parsed = auditJob.parse({
+    status: 'failed',
+    summary: 'found parity gap',
+    findings: [
+      { id: 'f1', message: 'missing branch', paths: ['lib/main.rs'], obligations: ['roundtrip'], severity: 'major', repairGroup: 'framing' },
+      { id: 'f2', message: 'unused pub fn', paths: ['lib/main.rs'], obligations: [], severity: 'minor', deferredToStage: 4 },
+    ],
+    spilloverReview: [{ path: 'lib/mod.rs', approved: true, note: 'registers module' }],
+  });
+  expect(parsed.findings).toHaveLength(2);
+  expect(parsed.findings[0].repairGroup).toBe('framing');
+  expect(parsed.findings[1].deferredToStage).toBe(4);
+  expect(parsed.spilloverReview).toEqual([{ path: 'lib/mod.rs', approved: true, note: 'registers module' }]);
 });
 
-it('keeps failed API and repair scope requests separate from edited or unrelated work', () => {
-  const failed = { status: 'failed', summary: 'more authority needed' };
-  const apiChangeRequest = { unit: 'core', reason: 'missing export' };
-  expect(materialize(spec, work).parse({ ...failed, apiChangeRequest })).toMatchObject({ apiChangeRequest });
-  const repair = materialize(spec, { ...work, role: 'resolver', job: 'repair',
-    findings: [{ id: 'missing', message: 'export', paths: ['lib'], obligations: [] }] });
-  const request = { id: 'missing', paths: ['helper.rs'], reason: 'must re-export' };
-  expect(repair.parse({ ...failed, scopeRequests: [request] })).toMatchObject({ scopeRequests: [request] });
-  const report = { id: 'gap', message: 'missing branch', paths: ['lib'], sourceRef: 'old.ts::branch' };
-  expect(repair.parse({ ...failed, findings: [report] }).findings).toMatchObject([report]);
-  expect(() => repair.parse({ ...failed, findings: [{ ...report, rawId: 'forged' }] })).toThrow('rawId');
-  expect(() => repair.parse({ ...failed, apiChangeRequest })).toThrow('apiChangeRequest');
-  expect(() => repair.parse({ ...failed, scopeRequests: [{ ...request, id: 'other' }] })).toThrow('outside assignment');
-  expect(() => repair.parse({ ...failed, scopeRequests: [request], outputFiles: ['lib/a.rs'] })).toThrow('edits');
+it('accepts justified outOfScopeEdits and replanRequest on implementer and resolver jobs', () => {
+  const taskJob = materialize(spec, { ...work, role: 'implementer', job: 'task' });
+  expect(taskJob.parse({
+    status: 'pass',
+    summary: 'implemented with barrel export',
+    outOfScopeEdits: [{ path: 'lib/mod.rs', reason: 'export new submodule' }],
+  })).toMatchObject({ outOfScopeEdits: [{ path: 'lib/mod.rs', reason: 'export new submodule' }] });
+
+  expect(() => taskJob.parse({
+    status: 'pass',
+    summary: 'dup spillover',
+    outOfScopeEdits: [
+      { path: 'lib/mod.rs', reason: 'one' },
+      { path: 'lib/mod.rs', reason: 'two' },
+    ],
+  })).toThrow(/Duplicate out-of-scope edit/);
+
   const replanRequest = { reason: 'unit should be split' };
-  expect(materialize(spec, work).parse({ ...failed, replanRequest })).toMatchObject({ replanRequest });
-  expect(() => materialize(spec, work).parse({ ...failed, replanRequest, outputFiles: ['lib/a.rs'] })).toThrow('edits');
-  expect(() => repair.parse({ ...failed, replanRequest })).toThrow('replanRequest');
+  expect(taskJob.parse({ status: 'failed', summary: 'need split', replanRequest })).toMatchObject({ replanRequest });
+
+  const repairJob = materialize(spec, {
+    ...work, role: 'resolver', job: 'parity',
+    findings: [{ id: 'missing', message: 'export', paths: ['lib'], obligations: [] }],
+  });
+  expect(repairJob.parse({
+    status: 'pass',
+    summary: 'repaired',
+    outOfScopeEdits: [{ path: 'helper.rs', reason: 'update shared signature' }],
+  })).toMatchObject({ outOfScopeEdits: [{ path: 'helper.rs', reason: 'update shared signature' }] });
+
   const replanJob = materialize(spec, { ...work, role: 'planner', job: 'replan', scope: [] });
   const planPatch = { units: plan.units };
   expect(replanJob.parse({ status: 'pass', summary: 'patched', planPatch })).toMatchObject({ planPatch });
   const proposalJob = materialize(spec, { ...work, role: 'planner', job: 'proposal', plan: null, scope: [] });
   expect(() => proposalJob.parse({ status: 'pass', summary: 'patched', plan, planPatch })).toThrow('planPatch');
-  expect(() => materialize(spec, work).parse({ status: 'pass', summary: 'patched', outputFiles: ['lib/a.rs'], planPatch })).toThrow('planPatch');
+  expect(() => taskJob.parse({ status: 'pass', summary: 'patched', planPatch })).toThrow('planPatch');
 });

@@ -10,7 +10,6 @@ import { disposable } from '../../../src/verification/sandbox.ts';
 it('offers configured network channels only to oracle commands', async () => {
   const { spec, env } = await fixture();
   spec.oracle = {
-    captureCommand: 'capture',
     verifyCommand: 'verify',
     network: 'unix-socket',
     loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
@@ -47,7 +46,6 @@ it('exposes configured oracle assets to verification commands', async () => {
   const assets = join(env.cwd, '..', 'oracle-assets');
   await mkdir(assets, { recursive: true });
   spec.oracle = {
-    captureCommand: 'capture',
     verifyCommand: 'verify',
     assetsPath: assets,
   };

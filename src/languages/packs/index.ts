@@ -44,5 +44,4 @@ export const reporterRegistry: ReadonlyMap<string, TestReporter> = new Map([
   ...builtins.flatMap(pack => (pack.testReporters ?? []).map(reporter => [reporter.id, reporter] as const)),
 ]);
 
-export const manifestIds = [...manifestRegistry.keys()];
 export const reporterIds = [...reporterRegistry.keys()];

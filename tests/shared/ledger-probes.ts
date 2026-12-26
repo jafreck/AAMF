@@ -1,43 +1,39 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 
-const pendingConfirmation = z.object({ finding: z.number(), oid: z.string() });
-const repairProbe = z.object({ id: z.number(), kind: z.string(), ended: z.number().nullable() });
-const slot = z.object({ name: z.string() });
-const unitRow = z.object({ unit: z.string() });
-const versionRow = z.object({ version: z.number() });
 const countRow = z.object({ n: z.number() });
-
-export function pendingConfirmations(db: DatabaseSync) {
-  return z.array(pendingConfirmation).parse(db.prepare('SELECT finding,oid FROM pending_confirmations').all());
-}
-
-export function repairProbes(db: DatabaseSync) {
-  return z.array(repairProbe).parse(db.prepare('SELECT id,kind,ended FROM repair_probes ORDER BY id').all());
-}
-
-export function repairExclusionCount(db: DatabaseSync): number {
-  return countRow.parse(db.prepare('SELECT count(*) n FROM repair_exclusions').get()).n;
-}
-
-export function activeSlots(db: DatabaseSync) {
-  return z.array(slot).parse(db.prepare('SELECT name FROM slots').all());
-}
+const nameRow = z.object({ name: z.string() });
+const phaseRow = z.object({ phase: z.string() });
+const statusRow = z.object({ status: z.string() });
 
 export function foreignKeyViolations(db: DatabaseSync) {
   return db.prepare('PRAGMA foreign_key_check').all();
 }
 
-export function unitVersionsFor(db: DatabaseSync, acceptance: number): string[] {
-  return z.array(unitRow).parse(db.prepare('SELECT unit FROM unit_versions WHERE acceptance=? ORDER BY unit').all(acceptance))
-    .map(row => row.unit);
+export function openFindingsCount(db: DatabaseSync): number {
+  return countRow.parse(db.prepare("SELECT count(*) n FROM findings WHERE status='open'").get()).n;
 }
 
-export function certificateVersion(db: DatabaseSync, acceptance: number, unit: string): number | undefined {
-  const row = db.prepare('SELECT version FROM certificates WHERE acceptance=? AND unit=?').get(acceptance, unit);
-  return row ? versionRow.parse(row).version : undefined;
+export function spilloverCount(db: DatabaseSync): number {
+  return countRow.parse(db.prepare('SELECT count(*) n FROM out_of_scope_edits').get()).n;
 }
 
-export function apiReservationCount(db: DatabaseSync): number {
-  return countRow.parse(db.prepare('SELECT count(*) n FROM api_reservations').get()).n;
+export function checkpointNames(db: DatabaseSync): string[] {
+  return z.array(nameRow).parse(
+    db.prepare('SELECT c.name FROM checkpoints c JOIN runs r ON r.generation=c.generation ORDER BY c.id').all(),
+  ).map(row => row.name);
+}
+
+export function unitPhaseOf(db: DatabaseSync, unitId: string): string | undefined {
+  const row = db.prepare(
+    'SELECT u.phase FROM unit_states u JOIN runs r ON r.generation=u.generation WHERE u.unit_id=?',
+  ).get(unitId);
+  return row ? phaseRow.parse(row).phase : undefined;
+}
+
+export function taskStatusOf(db: DatabaseSync, unitId: string, taskId: string): string | undefined {
+  const row = db.prepare(
+    'SELECT t.status FROM task_states t JOIN runs r ON r.generation=t.generation WHERE t.unit_id=? AND t.task_id=?',
+  ).get(unitId, taskId);
+  return row ? statusRow.parse(row).status : undefined;
 }

@@ -16,8 +16,6 @@ export function immutable<T>(value: T): T {
   return value;
 }
 
-// Typed sequences preserve order. Sets encode their sorted membership. Optional
-// object properties are absent when undefined; null is a distinct payload.
 export function canonical(value: unknown): string {
   if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
     (typeof value === 'number' && Number.isFinite(value))) return JSON.stringify(value);
@@ -52,8 +50,6 @@ const commands = {
 const model = { model: 'assignment', context: 'assignment', effort: 'assignment' } as const;
 const route = { ...model, tier: 'assignment' } as const;
 
-// The mapped type makes even optional, nested additions a compile-time error
-// until they have an applicability rule. Dynamic keys are not dotted paths.
 const rules = {
   version: 'immutable', projectName: 'immutable', guidance: 'assignment',
   requirements: { '*': { id: 'assignment', description: 'assignment', scope: 'assignment' } },
@@ -75,15 +71,21 @@ const rules = {
     waivers: { '*': { id: 'verification', scope: 'verification', reason: 'verification', approvedBy: 'verification' } },
   },
   verification: {
-    maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
-    maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
-    stage4ParallelWidth: 'assignment', maxParallelRepairs: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
-    maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
-    canaryFanOutThreshold: 'assignment', canaryCount: 'assignment',
-    offlineVerify: 'verification', commandTimeoutMs: 'verification',
+    maxTaskAuditFailures: 'assignment',
+    maxUnitVerifyRepairs: 'assignment',
+    maxUnitParityRounds: 'assignment',
+    maxParallelRepairs: 'assignment',
+    maxWorkspaceVerifyRounds: 'assignment',
+    maxWorkspaceParityRounds: 'assignment',
+    maxFinalRetries: 'assignment',
+    maxReplansPerUnit: 'assignment',
+    maxGlobalReplans: 'assignment',
+    escalationPolicy: 'assignment',
+    offlineVerify: 'verification',
+    commandTimeoutMs: 'verification',
   },
   oracle: {
-    captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
+    verifyCommand: 'verification', differentialCommand: 'verification',
     timeoutMs: 'verification', network: 'verification',
     assetsPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
@@ -101,7 +103,7 @@ const rules = {
       printTimeout: 'assignment', extraArgs: 'assignment' },
   },
   pipeline: {
-    stateDir: 'immutable', confinement: { enabled: 'immutable' }, maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
+    stateDir: 'immutable', maxLinesPerTask: 'plan', coalesceSmallTasks: 'plan',
   },
   languages: { '*': {
     aliases: 'immutable', sourceExtension: 'immutable', sourceExtensions: 'immutable', defaultCommands: commands,
@@ -132,19 +134,14 @@ function settings(value: unknown, tree: Tree = rules, path: string[] = []): Sett
 const host = Object.freeze({ platform: process.platform, arch: process.arch, node: process.versions.node });
 const resolved = new WeakMap<Spec, ReturnType<typeof evaluate>>();
 const tools = new WeakMap<Spec, ReturnType<typeof collectToolchain>>();
-const installed = new WeakMap<Spec, { capture?: string[]; verification: string[] }>();
+const installed = new WeakMap<Spec, string[]>();
 
 export async function bindVerificationEnvironment(spec: Spec, signal?: AbortSignal) {
   pinVerificationTools(spec);
   const pins = tools.get(spec)!;
-  const capture = pins.capture?.modules ?? [];
   const verification = pins.verification.modules;
-  if (!capture.length && !verification.length) return;
-  const identities = await fingerprintModules([...capture, ...verification], signal);
-  installed.set(spec, {
-    capture: capture.length ? identities.slice(0, capture.length) : undefined,
-    verification: identities.slice(capture.length),
-  });
+  if (!verification.length) return;
+  installed.set(spec, await fingerprintModules(verification, signal));
   resolved.set(spec, immutable(evaluate(spec, sourcePacks(spec), language(spec, spec.target.language))));
 }
 
@@ -175,24 +172,22 @@ export function applicableProfiles(spec: Spec): Spec['source']['buildProfiles'] 
 function evaluate(spec: Spec, sources: Pack[], target: Pack) {
   const profiles = hostProfiles(spec);
   const pinned = tools.get(spec);
-  // Bind pack inputs by their resolved values, not by unused overrides.
   const inputs = settings(spec).filter(({ path }) => path[0] !== 'languages' &&
     !(path[0] === 'target' && path[1] === 'commands'));
   const select = (rule: Rule) => Object.fromEntries(inputs.filter(item => item.rule === rule)
     .map(item => [JSON.stringify(item.path), item.value]));
   const source = {
     inputs: select('immutable'), profiles: profiles.map(item => item.name),
-    captureTools: pinned?.capture, captureModules: installed.get(spec)?.capture,
     indexing: sources.map(({ id, extensions, indexing }) => ({ id, extensions: [...extensions], scip: indexing.scip })),
   };
   const digestInputs = packDigestInputs(target, spec);
   const plan = digest('proposal', { inputs: select('plan'), ...digestInputs });
   const compiler = digest('compiler', {
     host, analyzerVersion: 1, reporterVersion: 1, inputs: select('verification'),
-    tools: pinned, modules: installed.get(spec)?.verification,
-    commands: { ...target.commands, ...spec.target.commands }, capture: spec.oracle?.captureCommand,
+    tools: pinned, modules: installed.get(spec),
+    commands: { ...target.commands, ...spec.target.commands },
     pack: digestInputs, policy: spec.policy,
-    confined: spec.pipeline.confinement.enabled,
+    confined: true,
     profiles: profiles.map(({ name, defines, platform }) => ({ name, defines, platform })),
   });
   const verification = digest('verification', { compiler });
@@ -282,9 +277,6 @@ export function load(file: string): Spec {
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw new ConfigurationError(parsed.error.issues);
   const spec = parsed.data;
-  if (!spec.pipeline.confinement.enabled) {
-    throw new ConfigurationError([{ path: ['pipeline', 'confinement', 'enabled'], message: 'Confinement is mandatory' }]);
-  }
   const root = dirname(resolve(file));
   spec.source.path = absolute(root, spec.source.path);
   spec.target.outputPath = absolute(root, spec.target.outputPath);

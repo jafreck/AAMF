@@ -40,7 +40,7 @@ export function revisionSnapshot(value: unknown): value is RevisionSnapshot {
 
 export function dashboardSnapshot(value: unknown): value is Snapshot {
   return revisionSnapshot(value) && 'flow' in value && !!value.flow && typeof value.flow === 'object' &&
-    'sessions' in value && Array.isArray(value.sessions) && 'attempts' in value && Array.isArray(value.attempts) &&
+    'sessions' in value && Array.isArray(value.sessions) && 'steps' in value && Array.isArray(value.steps) &&
     'usage' in value && !!value.usage && typeof value.usage === 'object';
 }
 

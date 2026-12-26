@@ -4,7 +4,7 @@ import type { FlowGroup, FlowNode, RunInvalidation, State, Sum, Usage } from '..
 import { count, coverage, duration, measured, money, plural } from '../scene/format.ts';
 import type { Engine } from '../scene/layout.ts';
 import {
-  buildLoreModel, loreIndexScene, loreIndexSignature, loreMappingScene, loreMappingSignature, rebindLoreIndex,
+  buildLoreModel, loreIndexScene, loreIndexSignature, loreMappingScene, loreMappingSignature, lorePlanFromFacts, rebindLoreIndex,
   type LoreIndexScene, type LoreMappingScene, type LoreMode, type LoreModel,
 } from '../scene/lore.ts';
 import { defaultOpen, rebind, scene, signature, type Scene } from '../scene/scene.ts';
@@ -40,7 +40,6 @@ const idle: Usage = { calls: 0, input: unmeasured, output: unmeasured, cacheRead
 const phaseDisplay: Record<NonExecutingPhase, { label: string; placement: 'leading' | 'trailing' }> = {
   starting: { label: 'starting session', placement: 'leading' },
   indexing: { label: 'indexing source', placement: 'leading' },
-  baseline: { label: 'capturing baseline', placement: 'leading' },
   recovery: { label: 'recovering state', placement: 'leading' },
   adopting: { label: 'adopting change', placement: 'trailing' },
   finishing: { label: 'finishing session', placement: 'trailing' },
@@ -104,7 +103,6 @@ function start() {
       loreStatus = 'ready';
     }
   }
-  const liveLore = live;
   const details = new Details(live);
   let ctx = context(run, live);
 
@@ -123,23 +121,24 @@ function start() {
   };
   let sc: Scene | null = null;
   let sceneKey = '';
-  let loreModelCache: { lore: SourceOverview | null; plan: typeof run.plan; model: LoreModel } | null = null;
+  let loreModelCache: { lore: SourceOverview | null; revision: number; model: LoreModel } | null = null;
   let loreIndexCache: { key: string; scene: LoreIndexScene } | null = null;
   let loreMappingCache: { model: LoreModel; showTasks: boolean; scene: LoreMappingScene } | null = null;
   let focus: { center?: string; fit?: string[]; all?: boolean } = { all: true };
 
   function currentLoreModel(): LoreModel | null {
     if (!loreData) return null;
-    if (loreModelCache && loreModelCache.lore === loreData && loreModelCache.plan === run.plan) {
+    if (loreModelCache && loreModelCache.lore === loreData && loreModelCache.revision === run.revision) {
       return loreModelCache.model;
     }
-    const model = buildLoreModel(loreData, run.plan);
-    loreModelCache = { lore: loreData, plan: run.plan, model };
+    const lorePlan = lorePlanFromFacts(run.activePlan, run.checkpoints, run.unitStates, run.taskStates);
+    const model = buildLoreModel(loreData, lorePlan);
+    loreModelCache = { lore: loreData, revision: run.revision, model };
     return model;
   }
 
   function ensureLore() {
-    if (!liveLore || loreStatus === 'loading' || loreStatus === 'ready') return;
+    if (!live || loreStatus === 'loading' || loreStatus === 'ready') return;
     loreStatus = 'loading';
     loreError = '';
     void fetch('/api/lore', { cache: 'no-store' }).then(async response => {
@@ -356,13 +355,13 @@ function start() {
     }
     if (type === 'session') {
       const s = ctx.sessions.get(id.slice(8))!;
-      const own = run.attempts.filter(a => a.session === s.id);
-      const began = run.invalidations.filter(i => i.session === s.id).map(i => i.generation);
+      const own = run.steps.filter(step => step.session === s.id);
+      const began = run.exports.filter(e => e.kind !== 'export' && e.session === s.id).map(e => e.generation);
       return { id, kind: 'session', title: `Session ${run.sessions.indexOf(s) + 1}`,
         subtitle: [s.id.slice(0, 8), began.length ? `started generation ${began.join(', ')}` : ''].filter(Boolean).join(' · '),
-        state: sessionState(ctx, s), outcome: s.outcome, attempts: own.map(a => a.id),
-        retries: summarizeSteps(ctx, own.map(a => a.id)).retries,
-        findings: own.reduce((sum, a) => sum + (ctx.findings.get(a.id)?.length ?? 0), 0),
+        state: sessionState(ctx, s), outcome: s.outcome, attempts: own.map(step => step.id),
+        retries: summarizeSteps(ctx, own.map(step => step.id)).retries,
+        findings: own.reduce((sum, step) => sum + (ctx.findings.get(step.id)?.length ?? 0), 0),
         usage: run.bySession.find(u => u.key === s.id) ?? idle, started: s.started, ended: s.ended };
     }
     if (type === 'lore-file' && loreData) {
@@ -460,7 +459,7 @@ function start() {
   }
 
   function header() {
-    const began = run.invalidations.find(i => i.generation === run.generation)?.session;
+    const began = run.exports.find(e => e.kind !== 'export' && e.generation === run.generation)?.session;
     identity.replaceChildren(`Run ${run.id.slice(0, 8)} · `,
       began ? h('button', { class: 'link', title: 'Show the session that started this generation', onclick: () => {
         state.view = 'timeline';
@@ -478,13 +477,13 @@ function start() {
     connection.textContent = live ? `${state.connection}${state.connection === 'Live' ? ` · ${liveness}` : ''}` : state.connection;
     const u = run.usage;
     let first = Infinity;
-    for (const a of run.attempts) first = Math.min(first, a.started);
+    for (const step of run.steps) first = Math.min(first, step.startedAt);
     const sessionStart = active.running ? run.sessions.at(-1)?.started ?? null : null;
     const startAt = Number.isFinite(first) ? first : sessionStart;
     runStart = startAt;
     const workRunning = active.running || run.flow.nodes.some(n => n.state === 'running');
     const elapsed = startAt !== null ? (workRunning ? ctx.now : ctx.latest) - startAt : null;
-    const stepTotals = summarizeSteps(ctx, run.attempts.map(a => a.id));
+    const stepTotals = summarizeSteps(ctx, run.steps.map(step => step.id));
     const attemptNote = [
       stepTotals.retries ? plural(stepTotals.retries, 'retry', 'retries') : '',
       stepTotals.deterministic ? `${stepTotals.deterministic} det.` : '',
@@ -497,13 +496,16 @@ function start() {
       stat(label, value, [note, run.generation > 1 ? 'all generations' : ''].filter(Boolean).join(' · '));
     const elapsedStat = total('Elapsed', duration(elapsed));
     elapsedValue = elapsedStat.value;
+    const openFindings = run.findings.filter(f => f.status === 'open').length;
+    const completedUnits = run.unitStates.filter(unit => unit.phase === 'done').length;
+    const totalUnits = run.activePlan?.plan.units.length ?? run.unitStates.length;
     totals.replaceChildren(
       elapsedStat.root,
       total('Cost', measured(u.cost, money), coverage(u.calls, u.cost)).root,
       total('Tokens in / out', `${measured(u.input, count)} / ${measured(u.output, count)}`, coverage(u.calls, u.input, u.output)).root,
       total('Agent calls', String(u.calls)).root,
-      total('Attempts', String(stepTotals.attempts), attemptNote).root,
-      stat('Obligations', `${run.assurance.filter(a => a.atHead).length}/${run.assurance.length}`, 'witnessed at head').root,
+      total('Steps', String(stepTotals.attempts), attemptNote).root,
+      stat('Units', `${completedUnits}/${totalUnits}`, openFindings ? `${openFindings} open findings` : `${run.outOfScopeEdits.length} spillovers`).root,
     );
     renderStrip(active);
   }

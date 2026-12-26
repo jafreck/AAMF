@@ -1,7 +1,7 @@
 export type SessionLiveness = 'running' | 'unknown' | 'stopped';
 export type StageIndex = 0 | 1 | 2 | 3 | 4 | 5;
 export type ExecutionStage = 'init' | 'plan' | 'skeleton' | 'units' | 'oracle' | 'verified' | 'final';
-export type NonExecutingPhase = 'starting' | 'indexing' | 'baseline' | 'recovery' | 'adopting' | 'finishing';
+export type NonExecutingPhase = 'starting' | 'indexing' | 'recovery' | 'adopting' | 'finishing';
 export type MigrationPhase = NonExecutingPhase | 'executing';
 export type LiveActivity =
   | { phase: NonExecutingPhase; stage: null }
@@ -44,7 +44,7 @@ export function validAttemptSelection(ids: readonly number[]) {
 }
 
 const nonExecutingPhases: ReadonlySet<string> = new Set<NonExecutingPhase>([
-  'starting', 'indexing', 'baseline', 'recovery', 'adopting', 'finishing',
+  'starting', 'indexing', 'recovery', 'adopting', 'finishing',
 ]);
 
 export function sessionLiveness(session: { outcome: string | null } | undefined, active?: boolean): SessionLiveness | undefined {
@@ -237,27 +237,21 @@ export interface StepInfo {
   readonly detail: string | null;
 }
 
-export function parseInputComposition(name: string): { task: string; anchor: string } | null {
-  const match = /^inputs:(.+):(\d+)$/.exec(name);
-  return match ? { task: match[1], anchor: match[2] } : null;
-}
-
 export function classifyStep(
-  attempt: { readonly name: string; readonly outcome: string | null },
+  attempt: { readonly name: string; readonly outcome: string | null; readonly kind?: string },
   hasAgent: boolean,
 ): StepInfo {
-  const input = parseInputComposition(attempt.name);
-  if (input) {
-    return hasAgent
-      ? { kind: 'agent', label: 'Attempt', detail: `input composition · anchor #${input.anchor}` }
-      : { kind: 'deterministic', label: 'Input composition', detail: `anchor #${input.anchor}` };
+  if (!hasAgent && (attempt.kind === 'init' || attempt.name === 'init')) {
+    return { kind: 'deterministic', label: 'Source index', detail: null };
   }
-  if (!hasAgent && attempt.name === 'init') return { kind: 'deterministic', label: 'Source index', detail: null };
-  if (!hasAgent && attempt.name.startsWith('publish:')) return { kind: 'deterministic', label: 'Publish', detail: null };
-  if (!hasAgent && attempt.name.startsWith('progress:')) return { kind: 'deterministic', label: 'Admission check', detail: null };
-  if (!hasAgent && attempt.name.startsWith('integrate:')) return { kind: 'deterministic', label: 'Integrate', detail: null };
-  if (!hasAgent && attempt.outcome === 'accepted' && attempt.name.startsWith('task:')) {
-    return { kind: 'deterministic', label: 'Retained replay', detail: null };
+  if (!hasAgent && (attempt.kind === 'merge' || attempt.name.startsWith('merge:'))) {
+    return { kind: 'deterministic', label: 'Merge', detail: null };
+  }
+  if (!hasAgent && (attempt.kind === 'verify' || attempt.kind === 'reverify' || attempt.name.endsWith(':verify'))) {
+    return { kind: 'deterministic', label: 'Verify', detail: null };
+  }
+  if (!hasAgent && attempt.kind === 'adopt') {
+    return { kind: 'deterministic', label: 'Adopt', detail: null };
   }
   return { kind: 'agent', label: 'Attempt', detail: null };
 }

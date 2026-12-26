@@ -1,6 +1,6 @@
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { acquireAdvisoryLock, probeAdvisoryLock } from '../advisory-lock.ts';
+import { probeAdvisoryLock } from '../advisory-lock.ts';
 import { matchingLiveStatus, parseLiveStatus, type LiveActivity, type LiveObservation, type LiveStatus } from '../policy/observations.ts';
 
 export const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
@@ -27,10 +27,6 @@ function unlinkIfExists(path: string): void {
   } catch (error) {
     if (errorCode(error) !== 'ENOENT') throw error;
   }
-}
-
-export function acquireSessionLock(runDbFile: string): () => void {
-  return acquireAdvisoryLock(sessionLockPath(runDbFile), 'Migration session');
 }
 
 export function probeSessionLock(runDbFile: string): boolean | undefined {

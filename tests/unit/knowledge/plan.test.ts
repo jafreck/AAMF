@@ -162,9 +162,6 @@ it('requires scoped writes and dependency-ordered conflicts in task DAGs', () =>
   a.dependsOn = [];
   expect(() => validatePlan(config(), source, input)).toThrow(/conflict/i);
   b.paths = ['pkg/b.go'];
-  unit.wiring = { 'outside/b.go': 'package pkg' };
-  expect(() => validatePlan(config(), source, input)).toThrow(/wiring/i);
-  unit.wiring = { '.aamf-wiring/stub.go': 'package pkg' };
   expect(validatePlan(config(), source, input)).toEqual(input);
 });
 

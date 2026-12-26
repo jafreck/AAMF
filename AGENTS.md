@@ -2,10 +2,10 @@
 
 - Keep changes scoped. Do not write documentation, source comments (including JSDoc), or slow tests. Use clear names, types, and structure.
 - Do not add compatibility shims, speculative abstractions, unchecked casts, silent catches, or lint suppressions. Fix the contract or shared mechanism, not the fixture.
-- Keep orchestration deterministic. Cadre owns scheduling, subprocesses, worktrees, and cancellation; Lore owns structural indexing and queries. Delegate model reasoning to registered agent roles.
+- Keep orchestration deterministic. Cadre owns scheduling, subprocesses, worktrees, and cancellation; Lore owns structural indexing and queries; `FileLockManager` and `CommitQueue` own exclusive file-write locking and serialized merges across concurrent DAG work. Delegate model reasoning to registered agent roles.
 - Use typed capabilities, Language Packs, or explicit configuration instead of branching on repository, fixture, language, toolchain, model, or provider identity. Keep all language-specific scaffolding, manifests, reporters, checks, offline/cache env, and indexing hooks inside `src/languages/packs/`.
 - Prefer live standard tools and compiler/linter config over regexes or hand-rolled syntax checks. Drop checks that cannot be made deterministically.
-- Use typed state operations and bind SQL values. Keep inline SQL to at most 240 characters and four lines. Put longer statements in separate `.sql` files under `src/state/sql/` or `tests/sql/`; do not split them to evade the limit. Keep all visualizer reads behind `src/state/read-model.ts` with queries in `src/state/sql/read-model/`. `npm run sql` generates named exports from unique kebab-case filenames.
+- Use typed state operations against the 14-table strict SQLite ledger (`src/state/sql/schema.sql`) and bind SQL values. Keep inline SQL to at most 240 characters and four lines. Put longer statements in separate `.sql` files under `src/state/sql/` or `tests/sql/`; do not split them to evade the limit. Keep all visualizer reads behind `src/state/read-model.ts` with queries in `src/state/sql/read-model/`. `npm run sql` generates named exports from unique kebab-case filenames.
 - Test suite boundaries are enforced by folder:
   - `tests/unit/` (`npm run test:unit`): single class/function/module tests with in-memory fakes only; no `child_process`, network, `src/run.ts`, or imports from other suites.
   - `tests/fake-integration/` (`npm run test:fake-integration`): end-to-end migrations with inline fake agents or recorded suites under `tests/fake-integration/recordings/`; `"matching": "semantic"` is the default, strict `promptHash` matching is opt-in per `suite.json`. No live providers or network.
@@ -14,7 +14,7 @@
   - `tests/live-agent/` (`npm run test:live-agent`): opt-in `FakeIntegration` scenarios with selected invocation(s) routed to a real agent launch; always guarded by `liveModeBlocked(process.env)` and never run in CI.
   - `tests/shared/`: shared test doubles and helpers.
 - Test assertion and design rules:
-  - Assert state through `readFacts`, `readAttemptDetails`, `readDiagnostics`, or `tests/shared/ledger-probes.ts`; reserve raw `db.prepare()` for `tests/unit/state/`, `tests/system/state/`, and `tests/shared/`.
+  - Assert state through `readFacts`, `queryRun`, `readReportFacts`, or `tests/shared/ledger-probes.ts`; reserve raw `db.prepare()` for `tests/unit/state/`, `tests/system/state/`, and `tests/shared/`.
   - Assert prompts structurally (parsed assignment JSON, segment hashes, size budgets, ID exclusion), never English prose, delimiter slicing, or `JSON.stringify(...).match(...)`. Test real-agent prompt effectiveness in `tests/live-agent/`.
   - Assert typed error classes/codes where available instead of full prose error messages.
   - Copy canonical patterns instead of inventing new harnesses: `tests/fake-integration/recorded-migration.test.ts`, `tests/fake-integration/harness/index.ts`, `tests/fake-integration/units-fixture.ts`, `tests/shared/lore.ts`, and `tests/shared/live-policy.ts`.

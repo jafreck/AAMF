@@ -6,12 +6,10 @@ import { expect, it, onTestFinished } from 'vitest';
 import { result, type Dispatch, type Source, type Verify } from '../../src/contracts.ts';
 import { database, deliver, migrate, preview } from '../../src/run.ts';
 import { load } from '../../src/spec.ts';
-import { accepted, required } from '../../src/state/identity.ts';
-import { readDiagnostics, readFacts } from '../../src/state/read-facts.ts';
-import { prepareInvalidation } from '../../src/state/recovery.ts';
-import { exportSource, pendingAdoption, requestAdoption, requestExport, runIdentity } from '../../src/state/operator.ts';
-import { claim, open } from '../../src/state/schema.ts';
-import { openGit } from '../../src/workspace/index.ts';
+import { checkpoint, latestCheckpoint } from '../../src/state/checkpoints.ts';
+import { exportSource, requestExport, runIdentity } from '../../src/state/operator.ts';
+import { readFacts } from '../../src/state/read-model.ts';
+import { open } from '../../src/state/schema.ts';
 
 function setup() {
   const dir = resolve(`.operator-${randomUUID()}`);
@@ -22,35 +20,55 @@ function setup() {
   mkdirSync(join(dir, 'replay'));
   writeFileSync(join(source, 'main.ts'), 'export const value = 1;\n');
   writeFileSync(config, JSON.stringify({
-    projectName: 'test', source: { language: 'typescript', path: 'source' },
+    projectName: 'test',
+    source: { language: 'typescript', path: 'source' },
     target: { language: 'javascript', outputPath: 'target' },
-    pipeline: { stateDir: 'state' }, agents: { runtime: 'replay', replayDir: 'replay' },
+    pipeline: { stateDir: 'state' },
+    agents: { runtime: 'replay', replayDir: 'replay' },
   }));
   const spec = load(config);
   const index = async (): Promise<Source> => ({
-    fingerprint: 'source', root: source, overview: 'main', files: ['main.ts'], context: async () => 'main',
+    fingerprint: 'source',
+    root: source,
+    overview: 'main',
+    files: ['main.ts'],
+    context: async () => 'main',
   });
   const dispatch: Dispatch = async (a, env) => {
     const success = { status: 'pass', summary: 'ok' };
-    if (a.role === 'planner') return result.parse({ ...success, plan: {
-      architecture: 'library', obligations: [{ id: 'same', description: 'same output' }],
-      units: [{ id: 'app', root: '.', contract: 'export value',
-        tasks: [{ id: 'port', paths: ['value.js'], sources: ['main.ts'], obligations: ['same'], description: 'port' }] }],
-      finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
-    } });
+    if (a.role === 'planner') {
+      return result.parse({
+        ...success,
+        plan: {
+          architecture: 'library',
+          obligations: [{ id: 'same', description: 'same output' }],
+          units: [{
+            id: 'app',
+            root: '.',
+            contract: 'export value',
+            tasks: [{ id: 'port', paths: ['value.js'], sources: ['main.ts'], obligations: ['same'], description: 'port' }],
+          }],
+          finalization: { tests: ['value.test.js'], documentation: ['README.md'] },
+        },
+      });
+    }
     if (a.role === 'implementer' && a.job === 'scaffold') {
       writeFileSync(join(env.cwd, 'package.json'), '{"name":"test","private":true,"type":"module"}\n');
-      return result.parse({ ...success, outputFiles: ['package.json'] });
+      return result.parse({ ...success });
     }
-    if (a.role === 'implementer' && a.job !== 'integrate') {
+    if (a.role === 'implementer') {
       writeFileSync(join(env.cwd, 'value.js'), 'export const value = 1;\n');
-      return result.parse({ ...success, outputFiles: ['value.js'] });
+      return result.parse({ ...success });
     }
-    if (a.role === 'auditor') return result.parse({ ...success, checkedFiles: a.scope, witnessed: a.obligations,
-      citations: a.obligations.map(id => ({ id, path: 'value.js', reason: 'export' })) });
-    return result.parse({ ...success, outputFiles: [] });
+    if (a.role === 'auditor') {
+      return result.parse({
+        ...success,
+        citations: a.obligations.map(id => ({ id, path: 'value.js', reason: 'export' })),
+      });
+    }
+    return result.parse({ ...success });
   };
-  const verify: Verify = async ({ scope }) => [{ name: scope, passed: true, durationMs: 0, diagnostics: '' }];
+  const verify: Verify = async ({ scope }) => [{ name: scope, severity: 'hard', passed: true, durationMs: 0, diagnostics: '' }];
   const adapters = { dispatch, index, verify };
   function cli(...args: string[]) {
     const child = spawnSync(process.execPath, ['src/index.ts', '-c', config, ...args], { encoding: 'utf8', timeout: 20000 });
@@ -87,16 +105,22 @@ it('journals observed refs, CAS failures and immutable sources without retrying 
   await deliver(spec, 'head', ref);
   {
     using db = open(file);
-    expect(db.prepare('SELECT expected,source,acceptance,error IS NOT NULL failed FROM exports ORDER BY id').all()).toEqual([
-      { expected: absent, source: 'safe:init', acceptance: init.id, failed: 0 },
-      { expected: absent, source: 'head', acceptance: init.id, failed: 1 },
-      { expected: init.commit, source: 'head', acceptance: init.id, failed: 0 },
+    const exports = readFacts(db).exports.filter(row => row.kind === 'export');
+    expect(exports.map(row => ({
+      expected: row.expected,
+      source: row.source,
+      oid: row.oid,
+      failed: row.error !== null,
+    }))).toEqual([
+      { expected: absent, source: 'safe:init', oid: init.commit, failed: false },
+      { expected: absent, source: 'head', oid: init.commit, failed: true },
+      { expected: init.commit, source: 'head', oid: init.commit, failed: false },
     ]);
     requestExport(db, 'head', init, 'refs/tags/interrupted', absent);
   }
   await migrate(spec, 'resume', 'init', signal, adapters);
   using db = open(file, true);
-  expect(readFacts(db).exports.filter(row => row.ended === null)).toHaveLength(1);
+  expect(readFacts(db).exports.filter(row => row.endedAt === null)).toHaveLength(1);
   expect(execFileSync('git', ['tag'], { cwd: spec.target.outputPath, encoding: 'utf8' })).toBe('');
 }, 30000);
 
@@ -107,12 +131,13 @@ const patch = `--- a/value.js
 +export const value = 2;
 `;
 
-it('retains a cancelled adoption for re-verification and does not publish a failed boundary check', async () => {
+it('does not publish a failed or aborted adoption and leaves the unit checkpoint intact', async () => {
   const { spec, adapters, file, signal } = setup();
   const published = await migrate(spec, 'run', 'unit:app', signal, adapters);
   const stop = new AbortController();
   await expect(migrate(spec, { adopt: patch }, 'final', stop.signal, {
-    ...adapters, verify: async () => {
+    ...adapters,
+    verify: async () => {
       stop.abort(new Error('Pause adoption'));
       stop.signal.throwIfAborted();
       return [];
@@ -120,67 +145,48 @@ it('retains a cancelled adoption for re-verification and does not publish a fail
   })).rejects.toThrow('Pause adoption');
   {
     using db = open(file, true);
-    expect(required(db)).toEqual(published);
-    expect(pendingAdoption(db)?.base).toBe(published.id);
+    expect(latestCheckpoint(db)).toEqual(published);
   }
-  const scopes: string[] = [];
-  await expect(migrate(spec, 'resume', 'final', signal, {
-    ...adapters, verify: async ({ scope, units }) => {
-      expect(units?.map(unit => unit.id)).toEqual(['app']);
-      scopes.push(scope);
-      return [{ name: `${scope}-boundary:app`, passed: scope !== 'cold', diagnostics: 'contract changed', durationMs: 1 }];
-    },
+  await expect(migrate(spec, { adopt: patch }, 'final', signal, {
+    ...adapters,
+    verify: async ({ scope }) => [
+      { name: `${scope}-boundary:app`, severity: 'hard', passed: false, diagnostics: 'contract changed', durationMs: 1 },
+    ],
   })).rejects.toThrow('contract changed');
-  expect(scopes).toEqual(['workspace', 'cold']);
   using db = open(file, true);
-  expect(pendingAdoption(db)).toBeUndefined();
-  expect(required(db)).toEqual(published);
-  expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown active boundary/);
+  expect(latestCheckpoint(db)).toEqual(published);
+  expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown safe point/);
 }, 30000);
 
-it('rechecks adoption on resume from the pinned intent, leaves the unit version unchanged and records retry scope', async () => {
+it('records verified adoption, preserves unit versions, and previews and executes task retry', async () => {
   const { spec, adapters, file, signal } = setup();
   const published = await migrate(spec, 'run', 'unit:app', signal, adapters);
   const oracle = await migrate(spec, 'resume', 'oracle', signal, adapters);
   const retry = { retry: 'port', model: 'operator-model', guidance: ['use a constant'] };
-  expect(await preview(spec, retry, 'unit:app')).toMatchObject({ invalidation: { tasks: ['port'], units: ['app'] } });
+  expect(await preview(spec, retry, 'unit:app')).toMatchObject({
+    invalidation: { invalidatedTasks: ['port'], invalidatedUnits: ['app'] },
+  });
   await expect(migrate(spec, { adopt: patch }, 'final', signal, {
-    ...adapters, verify: async () => [{ name: 'oracle', passed: false, diagnostics: 'wrong answer', durationMs: 0 }],
+    ...adapters,
+    verify: async () => [{ name: 'oracle', severity: 'hard', passed: false, diagnostics: 'wrong answer', durationMs: 0 }],
   })).rejects.toThrow(/wrong answer/);
   {
-    using db = open(file);
-    expect(required(db)).toEqual(oracle);
-    const writer = claim(db, spec);
-    await using git = await openGit(spec, writer.runId);
-    const candidate = await git.adopt(oracle, { diff: patch }, ['value.js']);
-    await git.pin(candidate);
-    requestAdoption(writer, oracle, candidate, 'manual fix');
+    using db = open(file, true);
+    expect(latestCheckpoint(db)).toEqual(oracle);
   }
-  await expect(migrate(spec, retry, 'unit:app', signal, adapters)).rejects.toThrow(/Pending transition/);
-  const adopted = await migrate(spec, 'resume', 'final', signal, adapters);
+  const adopted = await migrate(spec, { adopt: patch }, 'final', signal, adapters);
   {
     using db = open(file, true);
     expect(exportSource(db, 'safe:adopted')).toEqual(adopted);
     expect(exportSource(db, 'unit:app@v1')).toEqual(published);
-    expect(pendingAdoption(db)).toBeUndefined();
-    expect(accepted(db, 'oracle')).toBeUndefined();
-    expect(accepted(db, 'final')).toBeUndefined();
+    expect(checkpoint(db, 'final')).toBeUndefined();
     expect(runIdentity(db)?.generation).toBe(2);
-  }
-  {
-    using db = open(file);
-    const writer = prepareInvalidation(claim(db, spec), retry);
-    db.prepare('INSERT INTO recovery_inputs VALUES(?,?,?,?)').run(writer.generation, 'app', 'port', adopted.id);
-  }
-  await expect(migrate(spec, 'resume', 'unit:app', signal, adapters)).rejects.toThrow(/from-safe-point skeleton/);
-  {
-    using db = open(file, true);
-    expect(required(db)).toEqual(adopted);
   }
   await migrate(spec, retry, 'unit:app', signal, adapters);
   using db = open(file, true);
-  expect(readDiagnostics(db).retryOptions.map(({ target, model, guidance }) => ({ target, model, guidance })))
-    .toEqual([{ target: 'port', model: 'operator-model', guidance: '["use a constant"]' }]);
+  const retrySessions = readFacts(db).sessions.filter(s => s.retryTarget !== null);
+  expect(retrySessions.map(s => ({ target: s.retryTarget, model: s.retryModel, guidance: s.retryGuidance })))
+    .toEqual([{ target: 'port', model: 'operator-model', guidance: ['use a constant'] }]);
   expect(exportSource(db, 'unit:app@v2').id).not.toBe(published.id);
-  expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown active boundary/);
+  expect(() => exportSource(db, 'safe:adopted')).toThrow(/Unknown safe point/);
 }, 60000);

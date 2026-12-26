@@ -90,7 +90,6 @@ export function plan(): Plan {
     root: `src/${unit.directory}`,
     contract: unit.contract,
     dependsOn: [...unit.dependencies],
-    wiring: {},
     tasks: unit.tasks.map(spec => {
       const target = paths(unit.directory, spec.id)
       for (const [index, source] of target.sources.entries()) mappings[source] = target.paths[index]

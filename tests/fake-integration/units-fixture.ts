@@ -14,17 +14,12 @@ export const unit = (id: string, dependsOn: string[] = []) => ({
   id, root: id, tasks: [task(`make-${id}`, `${id}/module`)], dependsOn, contract: `${id} API`,
 });
 
-export const request = (unit: string) => result.parse({
-  status: 'failed', summary: 'missing upstream function', apiChangeRequest: { unit, reason: 'Add a typed entry point' },
-});
-
-export async function fixture(units: unknown[], budget = 1, concurrency = 2, targetLanguage = 'typescript') {
+export async function fixture(units: unknown[], concurrency = 2, targetLanguage = 'typescript') {
   const root = await mkdtemp(resolve('.unit-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const spec = schema.parse({
     projectName: 'units', source: { language: 'typescript', path: join(root, 'source') },
     target: { language: targetLanguage, outputPath: join(root, 'target') },
-    verification: { maxApiEvolutionsPerUnit: budget },
     pipeline: { stateDir: join(root, 'state') }, agents: { concurrency },
   });
   await mkdir(spec.source.path);
@@ -50,8 +45,10 @@ export async function fixture(units: unknown[], budget = 1, concurrency = 2, tar
   } = {};
   const execute = (action: Action, stop: Stop, signal = new AbortController().signal) =>
     migrate(spec, action, stop, signal, {
-      index: async () => ({ files, root: spec.source.path, fingerprint: 'source', overview: 'test',
-        context: async paths => paths.join(', ') }),
+      index: async () => ({
+        files, root: spec.source.path, fingerprint: 'source', overview: 'test',
+        context: async paths => paths.join(', '),
+      }),
       verify: intercept.verify ?? (async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }]),
       reconcile: intercept.reconcile,
       dispatch: spec.agents.runtime === 'replay' ? undefined : async (a, { cwd }) => {
@@ -66,11 +63,11 @@ export async function fixture(units: unknown[], budget = 1, concurrency = 2, tar
         if (a.role === 'auditor') {
           const custom = await intercept.auditor?.(a, cwd);
           if (custom) return custom;
-          return result.parse({ status: 'pass', summary: 'checked', checkedFiles: a.scope, witnessed: a.obligations,
-            confirmed: a.findings.map(f => f.id), citations: [
-              ...a.obligations.map(id => ({ id, path: a.scope[0], reason: 'checked against source' })),
-              ...a.findings.map(f => ({ id: f.id, path: f.paths[0], reason: 'checked repaired path' })),
-            ] });
+          return result.parse({
+            status: 'pass',
+            summary: 'checked',
+            citations: a.obligations.map(id => ({ id, path: a.scope[0] ?? 'package.json', reason: 'checked against source' })),
+          });
         }
         peak = Math.max(peak, ++active);
         try {
@@ -78,26 +75,24 @@ export async function fixture(units: unknown[], budget = 1, concurrency = 2, tar
             const custom = await intercept.writer?.(a, cwd);
             if (typeof custom === 'object') return custom;
             await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
-            return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json'] });
-          }
-          const instructions = a.instructions ? JSON.parse(a.instructions) as { requester?: string } : {};
-          const isApi = a.job === 'integrate' && Boolean(instructions.requester);
-          const isPublish = a.job === 'integrate' && a.scope.length === 1 && !a.scope[0].includes('/') && !isApi && edits.includes(`${a.scope[0]}/barrel`);
-          if (isPublish) {
-            return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });
+            return result.parse({ status: 'pass', summary: 'scaffolded' });
           }
           const custom = await intercept.writer?.(a, cwd);
           if (typeof custom === 'object') return custom;
-          const file = isApi ? `${a.scope[0]}/api` : a.scope[0];
+          const file = a.scope[0] ?? 'package.json';
           await mkdir(dirname(join(cwd, file)), { recursive: true });
           await writeFile(join(cwd, file), custom ?? file);
           edits.push(file);
-          return result.parse({ status: 'pass', summary: 'edit', outputFiles: [file] });
+          return result.parse({ status: 'pass', summary: 'edit' });
         } finally {
           active--;
         }
       },
     });
-  return { execute, calls, edits, spec, plan, files, intercept, peak: () => peak, read: () => open(database(spec), true),
-    show: repository(spec).show };
+  return {
+    execute, calls, edits, spec, plan, files, intercept,
+    peak: () => peak,
+    read: () => open(database(spec), true),
+    show: repository(spec).show,
+  };
 }

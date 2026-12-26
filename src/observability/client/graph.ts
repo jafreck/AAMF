@@ -338,7 +338,7 @@ export class Graph {
     const shown = n.attempts.slice(start);
     let dots = '';
     shown.forEach((id, i) => {
-      const a = this.ctx.attempts.get(id);
+      const a = this.ctx.steps.get(id);
       const t = a ? tone(a.outcome ?? (running(this.ctx, a) ? null : 'interrupted')) : 'warn';
       const det = counts.steps[start + i]?.kind === 'deterministic' ? ' det' : '';
       dots += `<circle class="d t-${t}${det}" cx="${16 + i * 10}" cy="${p.h - 10}" r="3.4"/>`;

@@ -23,7 +23,7 @@ function observations() {
     availability: () => 'ready',
   };
   const evidence = { read: vi.fn(async () => ({ state: 'not-included' as const })) };
-  return { db, reader, evidence, service: new RunObservations(reader, evidence) };
+  return { db, reader, evidence, service: new RunObservations(reader) };
 }
 
 it('exposes typed operational views and shares marker, liveness and report facts', () => {
@@ -39,21 +39,18 @@ it('exposes typed operational views and shares marker, liveness and report facts
     expect(() => service.inspect('cost', { ...cost, revision: cost.revision + 1 })).toThrow(/Stale cursor/);
     expect(() => service.inspect('status', cost)).toThrow(/cursor view/);
     expect(service.report('json')).toMatchObject({ marker: overview.marker, id: overview.runId, liveness: 'unknown' });
-    expect(service.report()).toContain('liveness');
+    expect(service.report()).toContain('Liveness');
     expect(formatInspectResult({ cost: 1 })).toBe('{\n  "cost": 1\n}');
   } finally {
     db.close();
   }
 });
 
-it('exposes bounded evidence availability separately from snapshots and offline export', async () => {
-  const { db, service, evidence } = observations();
+it('exposes bounded inspector availability separately from snapshots and offline export', async () => {
+  const { db, service } = observations();
   try {
     expect(service.inspector([])).toEqual({ state: 'not-included', value: [] });
     expect(service.inspector([99])).toEqual({ state: 'absent', value: [], marker: service.marker() });
-    await expect(service.evidence({ kind: 'transcript', path: 'private.log' }, { offline: true }))
-      .resolves.toEqual({ state: 'not-included' });
-    expect(evidence.read).toHaveBeenCalledOnce();
     const output = service.exportOffline();
     expect(output.marker).toEqual(service.marker());
     expect(output.html).not.toContain('private.log');
@@ -147,13 +144,13 @@ it('emits only invalidations and refetches a newer snapshot without regressing',
 });
 
 it('projects active live status only when the lock probe reports running for the owning session', () => {
-  const { db, reader, evidence } = observations();
+  const { db, reader } = observations();
   try {
-    const overview = new RunObservations(reader, evidence).snapshot();
+    const overview = new RunObservations(reader).snapshot();
     let current = { active: true as boolean | undefined, status: {
       runId: overview.id, session: overview.owner!, phase: 'indexing' as const, stage: null, started: 1, updated: 2, pid: 42,
     } };
-    const service = new RunObservations(reader, evidence, () => null, () => current);
+    const service = new RunObservations(reader, () => null, () => current);
     expect(service.snapshot()).toMatchObject({ liveness: 'running', live: current.status });
     current = { ...current, status: { ...current.status, session: 'other' } };
     expect(service.snapshot()).toMatchObject({ liveness: 'running', live: null });
@@ -168,7 +165,7 @@ it('projects active live status only when the lock probe reports running for the
 it('keeps explicit CLI plan preview separate from lifecycle execution', async () => {
   const preview = vi.spyOn(AamfRuntime.prototype, 'previewPlan').mockResolvedValue({
     version: 1, mode: 'Plan', executed: false, path: 'plan.json',
-    plan: { architecture: 'preview', units: [{ id: 'unit', root: '.', contract: 'contract', dependsOn: [], wiring: {},
+    plan: { architecture: 'preview', units: [{ id: 'unit', root: '.', contract: 'contract', dependsOn: [],
       tasks: [{ id: 'task', description: 'task', sources: ['source'], paths: ['target'], dependsOn: [], obligations: [] }] }],
       obligations: [{ id: 'rule', description: 'rule' }], finalization: { tests: ['test'], documentation: ['doc'] } },
   });

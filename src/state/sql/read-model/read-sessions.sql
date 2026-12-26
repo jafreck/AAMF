@@ -1,1 +1,3 @@
-SELECT id,started,ended,outcome,interruptedAt,error IS NOT NULL hasError FROM sessions ORDER BY rowid;
+SELECT id, started, ended, outcome, error, interrupted_at, settings, profile, planning, retry_target, retry_model, retry_guidance
+FROM sessions
+ORDER BY started, rowid

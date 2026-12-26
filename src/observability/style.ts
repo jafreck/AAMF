@@ -119,8 +119,6 @@ box-shadow:0 6px 18px rgba(0,0,0,.18);font-size:12px}.tip strong{display:block}
 .rail.det{background:var(--panel);border:2px solid var(--c)}
 .at-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.at-head .muted{font-size:12px;font-variant-numeric:tabular-nums}
 .meter{flex:1;min-width:36px;height:4px;border-radius:2px;background:var(--panel2);overflow:hidden}.meter i{display:block;height:100%;background:var(--c)}
-.fan{margin-top:7px;padding:6px 8px;border:1px dashed color-mix(in srgb,var(--accent) 55%,var(--line));border-radius:8px;background:color-mix(in srgb,var(--accent) 6%,var(--panel))}
-.fl{display:block;font-size:12px;font-weight:600;color:var(--accent)}
 .pre{margin-top:7px}.pre .pl{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
 .pre pre{margin:2px 0 0;max-height:300px;overflow:auto;padding:8px 10px;border-radius:6px;background:var(--panel2);font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .sec{margin:0 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}

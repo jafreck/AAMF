@@ -119,7 +119,7 @@ it('keeps production self-contained, acyclic and within ownership boundaries, in
   const files = readdirSync(source, { recursive: true, encoding: 'utf8' })
     .filter(file => file.endsWith('.ts'))
     .map(toPosixPath);
-  expect(files).toEqual(expect.arrayContaining(['index.ts', 'migration/operations.ts', 'migration/policy.ts']));
+  expect(files).toEqual(expect.arrayContaining(['index.ts', 'migration/stages.ts', 'migration/unit-runner.ts', 'migration/repair.ts']));
   expect(violations(Object.fromEntries(files.map(file => [file, readFileSync(join(source, file), 'utf8')])))).toEqual([]);
 });
 

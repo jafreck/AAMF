@@ -1,6 +1,5 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { z } from 'zod'
 import type { Stop } from '../../../src/migration/stages.ts'
 import type { CheckedDispatch, Revision } from '../../../src/contracts.ts'
 import { createDispatch } from '../../../src/agents/index.ts'
@@ -8,17 +7,16 @@ import { simulated } from '../../../src/agents/usage.ts'
 import { backup, restore } from '../../../src/backup.ts'
 import { database, migrate } from '../../../src/run.ts'
 import { schema, type Spec } from '../../../src/spec.ts'
+import { checkpoint, latestCheckpoint } from '../../../src/state/checkpoints.ts'
+import { readFacts } from '../../../src/state/read-model.ts'
 import { open } from '../../../src/state/schema.ts'
-import { readAttemptDetails, readFacts } from '../../../src/state/read-facts.ts'
-import { accepted, required } from '../../../src/state/identity.ts'
 import { openGit } from '../../../src/workspace/index.ts'
 import { plan } from './fixture.ts'
 import { installScriptedAgent, type ScriptedFailures } from './scripted.ts'
 
 const build = 'find src -name "*.js" -type f -exec node --check {} \\;'
 const unitBoundaryCheck = 'find "$AAMF_UNIT_PATH" -name "*.js" -type f -exec node --check {} \\;'
-const captureAllocation = 'printf "0.03,0.02\\n" > "$AAMF_ORACLE_DIR/allocation.txt"'
-const verifyAllocation = 'node --input-type=module -e "import { allocateMoney, money, formatMoney } from \'./src/analysis/index.js\'; import { readFileSync } from \'node:fs\'; const got=allocateMoney(money(\'0.05\',\'USD\'),[1,1]).parts.map(formatMoney).join(\',\'); const want=readFileSync(process.env.AAMF_ORACLE_DIR+\'/allocation.txt\',\'utf8\').trim(); if (got===want) process.exit(0); console.log(\'AAMF_ORACLE_FINDINGS_V1 \'+JSON.stringify({findings:[{id:\'two-way-allocation\',severity:\'major\',category:\'behavior\',message:\'Two-way allocation loses a cent\',repairPaths:[\'src/foundations/money.js\']}]})); process.exit(1)"'
+const verifyAllocation = 'node --input-type=module -e "import { allocateMoney, money, formatMoney } from \'./src/analysis/index.js\'; const got=allocateMoney(money(\'0.05\',\'USD\'),[1,1]).parts.map(formatMoney).join(\',\'); if (got===\'0.03,0.02\') process.exit(0); console.log(\'AAMF_ORACLE_FINDINGS_V1 \'+JSON.stringify({findings:[{id:\'two-way-allocation\',severity:\'major\',category:\'behavior\',message:\'Two-way allocation loses a cent\',repairPaths:[\'src/foundations/money.js\']}]})); process.exit(1)"'
 
 export interface WorldOptions {
   readonly responseCorrection?: boolean
@@ -27,7 +25,7 @@ export interface WorldOptions {
   readonly apiEvolution?: boolean
   readonly workspaceRepair?: boolean
   readonly parityFinding?: boolean
-  readonly maxConvergenceRounds?: number
+  readonly maxWorkspaceVerifyRounds?: number
 }
 
 export interface World {
@@ -70,20 +68,21 @@ export function createWorld(options: WorldOptions = {}): World {
     projectName: 'ledger-testbed',
     source: { path: source, language: 'typescript', include: ['src/**/*.ts'] },
     target: {
-      outputPath: target, language: 'javascript',
+      outputPath: target,
+      language: 'javascript',
       commands: { build, unitBoundaryCheck, test: 'node --test', testRunner: 'node' },
     },
     verification: {
       offlineVerify: true,
-      maxTaskRetries: 1,
-      maxUnitRetries: 1,
-      maxAuditRounds: 1,
-      maxConvergenceRounds: options.maxConvergenceRounds ?? 3,
+      maxTaskAuditFailures: 2,
+      maxUnitVerifyRepairs: 2,
+      maxUnitParityRounds: 2,
+      maxWorkspaceVerifyRounds: options.maxWorkspaceVerifyRounds ?? 3,
+      maxWorkspaceParityRounds: 2,
     },
     pipeline: {
       stateDir: state,
       maxLinesPerTask: 500,
-      confinement: { enabled: false },
       ...(options.wideDocuments ? { coalesceSmallTasks: false } : {}),
     },
     agents: {
@@ -93,7 +92,7 @@ export function createWorld(options: WorldOptions = {}): World {
       schemaRetries: 2,
       transportRetries: 0,
     },
-    ...(options.workspaceRepair ? { oracle: { captureCommand: captureAllocation, verifyCommand: verifyAllocation } } : {}),
+    ...(options.workspaceRepair ? { oracle: { verifyCommand: verifyAllocation } } : {}),
   }
   writeFileSync(config, JSON.stringify(settings, null, 2))
   return { root, source, target, state, config, agent, checkpoints, spec: schema.parse(settings), failures }
@@ -120,8 +119,7 @@ export async function rewind(world: World, to: Stop, until: Stop = to) {
 }
 
 export async function retry(world: World, target: string, until: Stop) {
-  return migrate(world.spec, { retry: target }, until, new AbortController().signal,
-    { checkedDispatch: scriptedDispatch(world) })
+  return migrate(world.spec, { retry: target }, until, new AbortController().signal, { checkedDispatch: scriptedDispatch(world) })
 }
 
 export async function saveCheckpoint(world: World, name: string): Promise<string> {
@@ -164,12 +162,14 @@ export async function observedRef(world: World, ref: string): Promise<string> {
 
 export function storedHead(world: World, name: string) {
   using db = open(database(world.spec), true)
-  return accepted(db, name)
+  return checkpoint(db, name)
 }
 
 export function currentHead(world: World) {
   using db = open(database(world.spec), true)
-  return required(db)
+  const head = latestCheckpoint(db)
+  if (!head) throw new Error('Missing head checkpoint')
+  return head
 }
 
 export function stateEntries(world: World): readonly string[] {
@@ -179,12 +179,10 @@ export function stateEntries(world: World): readonly string[] {
 export function promptJobs(world: World): readonly string[] {
   using db = open(database(world.spec), true)
   const facts = readFacts(db)
-  const details = readAttemptDetails(db, facts.attempts.map(item => item.id))
   const jobs = new Set<string>()
-  for (const call of details.invocations) {
-    if (!call.metadata) continue
-    const parsed = z.looseObject({ jobId: z.string().optional() }).safeParse(JSON.parse(call.metadata))
-    if (parsed.success && parsed.data.jobId) jobs.add(parsed.data.jobId)
+  for (const call of facts.invocations) {
+    if (call.metadata?.jobId) jobs.add(call.metadata.jobId)
+    else if (call.job) jobs.add(`${call.role}.${call.job}`)
   }
   return [...jobs].sort()
 }

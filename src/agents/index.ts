@@ -43,7 +43,7 @@ async function replay(spec: Spec, env: DispatchEnvironment, request: Request, fi
   if (request.readOnly && files.length) throw new UnauthorizedEdit('Read-only role cannot write replay files');
   const response = request.parse(fixture.result);
   await env.validateResponse?.(response);
-  await applyReplay(env, spec, request.work.scope, fixture.files);
+  await applyReplay(env, spec, request.work.scope, fixture.files, request.allowSpillover);
   return response;
 }
 
@@ -53,11 +53,11 @@ function receiptError(error: unknown, signal: AbortSignal) {
   return 'Agent dispatch rejected';
 }
 
-function invocationReceipts({ agents, pipeline }: Spec, work: Assignment, accounting: Accounting) {
+function invocationReceipts({ agents }: Spec, work: Assignment, accounting: Accounting) {
   const { runtime } = agents;
   const environmentHash = sha256(JSON.stringify({
     platform: process.platform, arch: process.arch, source: work.source, target: work.target,
-    confined: pipeline.confinement.enabled, cli: agents.cliCommand, runtime, timeout: agents.timeoutMs,
+    confined: true, cli: agents.cliCommand, runtime, timeout: agents.timeoutMs,
     inactivity: agents.inactivityTimeoutMs, progress: agents.progressTimeoutMs,
   }));
   let parent: string | undefined;

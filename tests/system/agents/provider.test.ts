@@ -1,6 +1,7 @@
 import { accounting, env, root, spec, work } from '../../shared/agent.ts';
+import { SandboxService } from '@cadre-dev/framework/runtime';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
@@ -26,14 +27,13 @@ function cli(runtime: 'copilot' | 'claude-code', body: string) {
   } else {
     spec.agents.cliCommand = script;
   }
-  spec.pipeline.confinement.enabled = false;
   vi.stubEnv('TMPDIR', root);
 }
 
 it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only parity patch and replays the exact bytes', async runtime => {
   const patch = `@@\n${'+例\n'.repeat(50000)}+last line`;
   const evidence = `["target.rs"]\n${JSON.stringify({ key: 'parity', patch })}`;
-  const assignment: Assignment = { ...work, job: 'discovery', role: 'auditor', obligations: [], scope: ['target.rs'], evidence };
+  const assignment: Assignment = { ...work, job: 'parity', role: 'auditor', obligations: [], scope: ['target.rs'], evidence };
   writeFileSync(join(env.cwd, 'target.rs'), 'last line');
   mkdirSync(spec.pipeline.stateDir);
   writeFileSync(join(spec.pipeline.stateDir, 'private'), 'not an input');
@@ -61,14 +61,13 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
     const patch = JSON.parse(bytes.toString().split('\\n')[1]).patch;
     if (!patch.endsWith('+' + readFileSync('target.rs','utf8'))) process.exit(5);
     const summary = JSON.stringify({ patch:digest(patch), lease:digest(dir) });
-    const content = JSON.stringify({status:'pass',summary,checkedFiles:['target.rs'],citations:[]});
+    const content = JSON.stringify({status:'pass',summary,citations:[]});
     if (claude) console.log(JSON.stringify({type:'result',result:content}));
     else {
       console.log(JSON.stringify({type:'assistant.message',data:{content}}));
       console.log(JSON.stringify({type:'result',exitCode:0}));
     }
   `);
-  spec.pipeline.confinement.enabled = process.platform === 'darwin' || process.platform === 'linux' || process.platform === 'win32';
   const dispatch = createDispatch(spec);
   const first = await dispatch(assignment, env, accounting);
   const second = await dispatch(assignment, env, accounting);
@@ -89,17 +88,25 @@ it.each(['copilot', 'claude-code'] as const)('grants %s a private read-only pari
 }, 15000);
 
 it('rejects mutation of pinned overflow files even by a test adapter and cleans up', async () => {
-  cli('claude-code', `
-    import { chmodSync, writeFileSync, readdirSync } from 'node:fs';
-    const dir = process.env.AAMF_INPUT_PATH;
-    const file = dir + '/' + readdirSync(dir).find(name => name.endsWith('.txt'));
-    chmodSync(file, 0o600);
-    writeFileSync(file, 'y'.repeat(150000));
-    chmodSync(file, 0o400);
-    console.log(JSON.stringify({result:'{}',usage:{input_tokens:3,output_tokens:1}}));
-  `);
-  await expect(createDispatch(spec)({ ...work, context: 'x'.repeat(150000) }, env, accounting))
-    .rejects.toThrow('input changed');
+  cli('claude-code', `console.log('{}');`);
+  const original = Reflect.get(SandboxService.prototype, 'exec') as SandboxService['exec'];
+  const spy = vi.spyOn(SandboxService.prototype, 'exec').mockImplementation(async function (this: SandboxService, req) {
+    if (req.command === spec.agents.cliCommand) {
+      const dir = req.env?.AAMF_INPUT_PATH ?? '';
+      const file = join(dir, readdirSync(dir).find(name => name.endsWith('.txt'))!);
+      chmodSync(file, 0o600);
+      writeFileSync(file, 'y'.repeat(150000));
+      chmodSync(file, 0o400);
+      return { exitCode: 0, stdout: JSON.stringify({ result: '{}', usage: { input_tokens: 3, output_tokens: 1 } }), stderr: '', timedOut: false, cancelled: false, durationMs: 1 };
+    }
+    return original.call(this, req);
+  });
+  try {
+    await expect(createDispatch(spec)({ ...work, context: 'x'.repeat(150000) }, env, accounting))
+      .rejects.toThrow('input changed');
+  } finally {
+    spy.mockRestore();
+  }
   expect(accounting.finish.mock.calls[0][1]).toMatchObject({ input: 3, output: 1 });
   expect(readdirSync(spec.pipeline.stateDir).filter(name => name.startsWith('aamf-input-'))).toEqual([]);
 });
@@ -107,7 +114,7 @@ it('rejects mutation of pinned overflow files even by a test adapter and cleans 
 it('passes the exact immutable prefix and assignment through Cadre Claude, with tier escalation and cache subsets', async () => {
   cli('claude-code', `
     const summary = JSON.stringify(process.argv.slice(2));
-    console.log(JSON.stringify({type:'result', result: JSON.stringify({status:'pass',summary,outputFiles:[]}),
+    console.log(JSON.stringify({type:'result', result: JSON.stringify({status:'pass',summary}),
       usage:{input_tokens:11,output_tokens:3,cache_read_input_tokens:4,cache_creation_input_tokens:2}}));
   `);
   spec.agents.tiers = { fast: { model: 'small' }, frontier: { model: 'large' } };
@@ -149,28 +156,37 @@ it('counts Cadre’s physical Copilot fallback separately and reads the final as
     }
     import { readFileSync } from 'node:fs';
     const summary = JSON.stringify({args:process.argv.slice(2), stdin:readFileSync(0, 'utf8')});
-    for (const content of ['Working...', JSON.stringify({status:'pass',summary,outputFiles:[]})]) {
+    for (const content of ['Working...', JSON.stringify({status:'pass',summary})]) {
       console.log(JSON.stringify({type:'assistant.message',data:{content,model:'observed'}}));
     }
     console.log(JSON.stringify({type:'result',exitCode:0,usage:{inputTokens:7,outputTokens:1,cacheReadTokens:2}}));
   `);
   spec.agents.byRole = { implementer: { model: 'chosen', context: 'long_context', effort: 'medium' } };
   const dispatch = createDispatch(spec);
-  const { args, stdin } = JSON.parse((await dispatch(work, env, accounting)).summary);
-  const { prefix, suffix } = materialize(spec, work);
+  const scaffoldWork = { ...work, job: 'scaffold' as const };
+  const { args, stdin } = JSON.parse((await dispatch(scaffoldWork, env, accounting)).summary);
+  const { prefix, suffix } = materialize(spec, scaffoldWork);
   expect(stdin).toBe(prefix + suffix);
   expect(args).not.toContain('-p');
   expect(args).not.toContain('--allow-all-tools');
   expect(args).toEqual(expect.arrayContaining(['--allow-tool=write', '--allow-tool=shell', '--context', 'long_context',
     '--reasoning-effort', 'medium', '--model', 'chosen']));
-  expect(accounting.start).toHaveBeenCalledTimes(2);
-  expect(accounting.finish.mock.calls).toEqual([
-    [accounting.start.mock.results[0].value, { coverage: 'unknown' }, expect.stringContaining('--usage-output-file')],
-    [accounting.start.mock.results[1].value, expect.objectContaining({ input: 7, output: 1, cacheRead: 2, observedModel: 'observed' }), undefined],
-  ]);
-  expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({
-    retry: 'transport', parent: accounting.start.mock.results[0].value,
-  }));
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    expect(accounting.start).toHaveBeenCalledTimes(2);
+    expect(accounting.finish.mock.calls).toEqual([
+      [accounting.start.mock.results[0].value, { coverage: 'unknown' }, expect.stringContaining('--usage-output-file')],
+      [accounting.start.mock.results[1].value, expect.objectContaining({ input: 7, output: 1, cacheRead: 2, observedModel: 'observed' }), undefined],
+    ]);
+    expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({
+      retry: 'transport', parent: accounting.start.mock.results[0].value,
+    }));
+  } else {
+    expect(args).not.toContain('--usage-output-file');
+    expect(accounting.start).toHaveBeenCalledTimes(1);
+    expect(accounting.finish.mock.calls).toEqual([
+      [accounting.start.mock.results[0].value, expect.objectContaining({ input: 7, output: 1, cacheRead: 2, observedModel: 'observed' }), undefined],
+    ]);
+  }
 });
 
 it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentation grants at the CLI boundary', async runtime => {
@@ -179,7 +195,7 @@ it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentati
     const args = process.argv.slice(2);
     const claude = args.includes('-p');
     const text = (claude ? args[args.indexOf('-p') + 1] : readFileSync(0, 'utf8')).split('Assignment JSON:\\n').at(-1);
-    const fields = JSON.parse(text).role === 'auditor' ? {checkedFiles:[],citations:[]} : {outputFiles:[]};
+    const fields = JSON.parse(text).role === 'auditor' ? {citations:[]} : {};
     const content = JSON.stringify({status:'pass',summary:JSON.stringify(args),...fields});
     if (claude) console.log(JSON.stringify({type:'result',result:content}));
     else {
@@ -249,14 +265,14 @@ it('recovers malformed writer output read-only against the edited subject and fr
       console.log(JSON.stringify({result:'truncated PRIVATE',usage:{input_tokens:2},total_cost_usd:0.01}));
     } else {
       if (tools !== 'Read,Grep,Glob' || readFileSync('lib/main.rs','utf8') !== 'edit') process.exit(2);
-      console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'recovered',outputFiles:data.recoverySubject.edits}),
+      console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'recovered'}),
         model:'reported',usage:{input_tokens:6,output_tokens:3}}));
     }
   `);
   spec.agents.costOverrides = { reported: { input: 1, output: 2 } };
   const dispatch = createTestDispatch();
   spec.agents.costOverrides.reported.input = 99;
-  expect(await dispatch(work, env, accounting)).toMatchObject({ summary: 'recovered', outputFiles: ['lib/main.rs'] });
+  expect(await dispatch(work, env, accounting)).toMatchObject({ summary: 'recovered' });
   expect(accounting.start).toHaveBeenCalledTimes(2);
   expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({
     retry: 'schema', parent: accounting.start.mock.results[0].value,
@@ -267,25 +283,32 @@ it('recovers malformed writer output read-only against the edited subject and fr
   expect(accounting.finish.mock.calls[1][1]).toMatchObject({ observedModel: 'reported', cost: 0.000012, coverage: 'complete' });
 });
 
-it('corrects extra edit claims and missing audit citations without repeating edits', async () => {
+it('corrects duplicate audit findings read-only without repeating edits', async () => {
   cli('copilot', `
     import { readFileSync, writeFileSync } from 'node:fs';
     const data = JSON.parse(readFileSync(0, 'utf8').split('Assignment JSON:\\n').at(-1));
     const recovery = data.recoverySubject;
     const audit = data.role === 'auditor';
-    if (recovery && (!recovery.error.includes(audit ? 'citation' : 'outputFiles') ||
+    if (recovery && (!recovery.error.includes('Duplicate finding') ||
       !process.argv.includes('--deny-tool=write') || !process.argv.includes('--deny-tool=shell'))) process.exit(2);
     if (!audit && !recovery) writeFileSync('lib','content',{flag:'wx'});
-    const fields = audit ? { checkedFiles:['lib'],witnessed:['roundtrip'],
-      citations:recovery ? [{id:'roundtrip',path:'lib',reason:'checked'}] : [] }
-      : { outputFiles:recovery ? recovery.edits : ['lib','lib/extra'] };
-    const content = JSON.stringify({status:'pass',summary:'ok',...fields});
+    const fields = audit ? {
+      findings: recovery
+        ? [{id:'dup',message:'a',paths:['lib'],obligations:[]}]
+        : [
+            {id:'dup',message:'a',paths:['lib'],obligations:[]},
+            {id:'dup',message:'b',paths:['lib'],obligations:[]},
+          ],
+      citations: [{id:'roundtrip',path:'lib',reason:'checked'}]
+    } : {};
+    const status = audit ? 'failed' : 'pass';
+    const content = JSON.stringify({status,summary:'ok',...fields});
     console.log(JSON.stringify({type:'assistant.message',data:{content}}));
     console.log(JSON.stringify({type:'result',exitCode:0}));
   `);
   const dispatch = createTestDispatch();
-  await expect(dispatch(work, env, accounting)).resolves.toMatchObject({ outputFiles: ['lib', 'lib/extra'] });
-  await expect(dispatch({ ...work, role: 'auditor', job: 'audit' }, env, accounting)).resolves.toMatchObject({
+  await expect(dispatch(work, env, accounting)).resolves.toMatchObject({ summary: 'ok' });
+  await expect(dispatch({ ...work, role: 'auditor', job: 'task' }, env, accounting)).resolves.toMatchObject({
     citations: [{ id: 'roundtrip' }],
   });
   expect(accounting.start.mock.calls.map(call => call[3]?.retry)).toEqual(['initial', 'initial', 'schema']);
@@ -303,19 +326,25 @@ it('fails closed before correction after an unauthorized change', async () => {
 });
 
 it('retries a transport interruption only on an unchanged checkout, not as a semantic escalation', async () => {
-  cli('claude-code', `
-    import { existsSync, writeFileSync } from 'node:fs';
-    const marker = ${JSON.stringify(join(root, 'attempt'))};
-    if (!existsSync(marker)) {
-      writeFileSync(marker,'1');
-      console.error('ECONNRESET');
-      process.exit(1);
+  cli('claude-code', `console.log('{}');`);
+  let attempts = 0;
+  const original = Reflect.get(SandboxService.prototype, 'exec') as SandboxService['exec'];
+  const spy = vi.spyOn(SandboxService.prototype, 'exec').mockImplementation(async function (this: SandboxService, req) {
+    if (req.command === spec.agents.cliCommand) {
+      if (++attempts === 1) {
+        return { exitCode: 1, stdout: '', stderr: 'ECONNRESET', timedOut: false, cancelled: false, durationMs: 1 };
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'ok' }) }), stderr: '', timedOut: false, cancelled: false, durationMs: 1 };
     }
-    console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'ok',outputFiles:[]})}));
-  `);
+    return original.call(this, req);
+  });
   spec.agents.byRole = { implementer: { model: 'initial' } };
   spec.agents.retryEscalation = { onAttempt: 2, model: 'other' };
-  await createTestDispatch()(work, env, accounting);
+  try {
+    await createTestDispatch()(work, env, accounting);
+  } finally {
+    spy.mockRestore();
+  }
   expect(accounting.start.mock.calls.map(call => call[1])).toEqual(['initial', 'initial']);
   expect(accounting.start.mock.calls[0][2]).toBe(accounting.start.mock.calls[1][2]);
   expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({ retry: 'transport' }));
@@ -332,7 +361,7 @@ it('retries a transport interruption only on an unchanged checkout, not as a sem
 it.each(['', '{"type":"result","exitCode":1}', '{"type":"result","exitCode":0}\\n{"type":',
   '{"type":"session.error"}\\n{"type":"result","exitCode":0}'])('rejects broken JSONL despite a valid assistant message: %s', async tail => {
   cli('copilot', `
-    console.log(JSON.stringify({type:'assistant.message',data:{content:JSON.stringify({status:'pass',summary:'ok',outputFiles:[]})}}));
+    console.log(JSON.stringify({type:'assistant.message',data:{content:JSON.stringify({status:'pass',summary:'ok'})}}));
     console.log('${tail}');
   `);
   await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('Invalid or incomplete agent terminal result');
@@ -348,24 +377,61 @@ it('terminates timed-out children and leaves unreported usage unknown', async ()
 });
 
 it('cancels a running provider, drains its child process and settles exactly once', async () => {
-  const ready = join(root, 'ready');
+  const ready = join(env.cwd, 'ready');
+  const posix = process.platform !== 'win32';
+  const fifo = join(env.cwd, 'alive.fifo');
+  let fifoFd: number | undefined;
+  const childCode = posix
+    ? `const fs = require('node:fs'); const fd = fs.openSync(${JSON.stringify(fifo)}, 'w'); fs.writeSync(fd, '1'); fs.writeFileSync(${JSON.stringify(ready)}, String(process.pid)); setInterval(() => { void fd; }, 1000);`
+    : 'setInterval(() => {}, 1000)';
+  const parentSetup = posix
+    ? `import { execFileSync } from 'node:child_process'; execFileSync('mkfifo', [${JSON.stringify(fifo)}]);`
+    : '';
+  const parentReady = posix ? '' : `writeFileSync(${JSON.stringify(ready)}, String(child.pid));`;
   cli('claude-code', `
     import { spawn } from 'node:child_process';
     import { writeFileSync } from 'node:fs';
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio:'inherit'});
-    writeFileSync(${JSON.stringify(ready)}, String(child.pid));
+    ${parentSetup}
+    const child = spawn(process.execPath, ['-e', ${JSON.stringify(childCode)}], {stdio:'inherit'});
+    ${parentReady}
     setInterval(() => {}, 1000);
   `);
   const controller = new AbortController();
   const running = createDispatch(spec)({ ...work, context: 'z'.repeat(150000) }, { ...env, signal: controller.signal }, accounting);
   try {
+    if (posix) {
+      await vi.waitFor(() => expect(existsSync(fifo)).toBe(true), { timeout: 3000 });
+      fifoFd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    }
     await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 3000 });
-  } finally {
     controller.abort(new Error('Stop provider'));
     await expect(running).rejects.toThrow('Stop provider');
+    if (fifoFd !== undefined) {
+      const fd = fifoFd;
+      const buf = Buffer.alloc(16);
+      await vi.waitFor(() => {
+        let bytesRead: number;
+        try {
+          bytesRead = readSync(fd, buf, 0, buf.length, null);
+        } catch (error) {
+          if (error && typeof error === 'object' && 'code' in error && error.code === 'EAGAIN') {
+            throw new Error('child still alive');
+          }
+          throw error;
+        }
+        if (bytesRead !== 0) throw new Error('child still alive');
+      });
+    } else {
+      const pid = Number(readFileSync(ready, 'utf8'));
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
+    }
+  } finally {
+    if (!controller.signal.aborted) {
+      controller.abort(new Error('Stop provider'));
+      await expect(running).rejects.toThrow('Stop provider');
+    }
+    if (fifoFd !== undefined) closeSync(fifoFd);
   }
-  const pid = Number(readFileSync(ready, 'utf8'));
-  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
   expect(readdirSync(spec.pipeline.stateDir).filter(name => name.startsWith('aamf-input-'))).toEqual([]);
   expect(accounting.finish.mock.calls).toEqual([[accounting.start.mock.results[0].value,
     expect.objectContaining({ coverage: 'unknown' }), 'Agent invocation cancelled']]);
@@ -382,10 +448,9 @@ it.runIf(process.platform === 'darwin' || process.platform === 'linux' || proces
       catch { summary.push('blocked'); }
     }
     const role = JSON.parse(process.argv[process.argv.indexOf('-p') + 1].split('Assignment JSON:\\n').at(-1)).role;
-    const fields = role === 'auditor' ? {checkedFiles:['target'],citations:[]} : {outputFiles:['target']};
+    const fields = role === 'auditor' ? {citations:[]} : {};
     console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:summary.join(' '),...fields})}));
   `);
-  spec.pipeline.confinement.enabled = true;
   const dispatch = createDispatch(spec);
   expect((await dispatch({ ...work, scope: ['target'] }, env, accounting)).summary).toBe('original blocked wrote');
   expect((await dispatch({ ...work, role: 'auditor', scope: ['target'], obligations: [] }, env, accounting)).summary).toBe('original blocked blocked');

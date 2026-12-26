@@ -288,5 +288,5 @@ test('measurements never present a missing value as zero', () => {
   expect(clock(0)).toBe('1970-01-01 00:00:00Z');
   expect([plural(1, 'task'), plural(2, 'task'), plural(1, 'retry', 'retries'), plural(2, 'retry', 'retries')])
     .toEqual(['1 task', '2 tasks', '1 retry', '2 retries']);
-  expect([tone('accepted'), tone('no-edit'), tone(null), tone('interrupted')]).toEqual(['ok', 'bad', 'run', 'warn']);
+  expect([tone('completed'), tone('failed'), tone(null), tone('interrupted')]).toEqual(['ok', 'bad', 'run', 'warn']);
 });

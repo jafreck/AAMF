@@ -1,35 +1,32 @@
 import { onTestFinished } from 'vitest';
-import { accept, type Effects } from '../../src/state/accept.ts';
-import { required } from '../../src/state/identity.ts';
+import { recordCheckpoint, recordSource } from '../../src/state/checkpoints.ts';
+import { completeStep, failStep, recordGateRuns, startStep } from '../../src/state/execution.ts';
 import { claim, open } from '../../src/state/schema.ts';
-import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
-import { begin, recordCandidate } from '../../src/state/work.ts';
 
 export function fixture(file = ':memory:', config: unknown = {}) {
   const db = open(file);
   onTestFinished(() => db.close());
   const writer = claim(db, config);
   const base = { commit: 'init', tree: 'original' };
-  const job = begin(writer, { name: 'init', stage: 0, stream: 'head', policy: 'init', scope: [], dependencies: [] });
-  recordCandidate(writer, job, base, base);
-  const init = accept(writer, job, {
-    disposition: 'administrative', boundary: 'init', source: { fingerprint: 'source', baseline: null },
-  });
-  const rev = () => db.prepare('SELECT revision FROM run').get()?.revision;
-  function candidate(name: string, wired = false, dependencies: string[] = []) {
-    const input = begin(writer, {
-      name, policy: 'workspace', stage: 4, stream: 'head', base: required(db), scope: ['.'], dependencies,
-    });
-    const pure = { commit: name, tree: `${name}-tree` };
-    const actual = wired ? { commit: 'wire', tree: 'temporary' } : pure;
-    recordCandidate(writer, input, pure, actual);
+  recordSource(writer, { fingerprint: 'source' });
+  const initStep = startStep(writer, { stage: 0, kind: 'init', name: 'init', base });
+  completeStep(writer, initStep.id, { result: base });
+  const init = recordCheckpoint(writer, { name: 'init', stage: 0, revision: base, stepId: initStep.id });
+  const rev = () => db.prepare('SELECT revision FROM runs').get()?.revision;
+  function candidate(name: string, pass = true) {
+    const revObj = { commit: name, tree: `${name}-tree` };
+    const step = startStep(writer, { stage: 4, kind: 'verify', name, base });
     return {
-      input, check(subject = pure, pass = true) {
-        const id = verifyStart(writer, input, 'workspace', subject, actual);
-        verifyEnd(writer, id, [{ name: 'test', passed: pass, diagnostics: '', durationMs: 1 }]);
+      step,
+      revision: revObj,
+      check(passed = pass) {
+        recordGateRuns(writer, step.id, 'workspace', [
+          { name: 'test', passed, severity: 'hard', diagnostics: '', durationMs: 1 },
+        ]);
+        if (passed) completeStep(writer, step.id, { result: revObj });
+        else failStep(writer, step.id, 'Gate failed', { result: revObj });
       },
     };
   }
   return { writer, db, rev, init, candidate };
 }
-export const publish: Effects = { disposition: 'publish', boundary: 'oracle' };

@@ -1,5 +1,5 @@
 import '../../shared/memory-workspace-fs.ts';
-import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { schema } from '../../../src/configuration.ts';
@@ -8,7 +8,6 @@ import {
   language, manifests, policy, seedCache, sourcePacks,
 } from '../../../src/languages/index.ts';
 import { quoteShellArg } from '../../../src/languages/packs/shared.ts';
-import { applyWiring } from '../../../src/languages/wiring.ts';
 
 function config(target = 'js', languages = {}) {
   return schema.parse({
@@ -102,17 +101,6 @@ it('rejects indexer overrides for unselected source languages', () => {
     target: { outputPath: 'target', language: 'javascript' },
   });
   expect(() => checkCapabilities(spec)).toThrow(/Unknown SCIP indexer language: python/);
-});
-
-it('guards temporary wiring paths against symlinks and traversal', async () => {
-  const cwd = await lease();
-  const external = await lease();
-  await symlink(external, join(cwd, 'src'));
-  await expect(applyWiring(cwd, { 'src/x': 'temporary' })).rejects.toThrow(/symlink/);
-  await expect(applyWiring(cwd, { '../bad': 'temporary' })).rejects.toThrow();
-  await unlink(join(cwd, 'src'));
-  await applyWiring(cwd, { 'src/index.js': 'export * from "./unit.js";' });
-  expect(await readFile(join(cwd, 'src/index.js'), 'utf8')).toContain('./unit.js');
 });
 
 it('validates Cargo workspace manifests and resolves selectors from package manifests', async () => {

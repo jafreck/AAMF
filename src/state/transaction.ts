@@ -16,7 +16,7 @@ export function atomic<T>(db: DatabaseSync, body: () => T): T {
     const before = db.prepare('SELECT total_changes() n').get()?.n;
     const value = body();
     if (value instanceof Promise) throw new Error('Asynchronous transaction');
-    if (before !== db.prepare('SELECT total_changes() n').get()?.n) db.exec('UPDATE run SET revision=revision+1');
+    if (before !== db.prepare('SELECT total_changes() n').get()?.n) db.exec('UPDATE runs SET revision=revision+1');
     db.exec('COMMIT');
     return value;
   } catch (error) {
@@ -28,7 +28,7 @@ export function atomic<T>(db: DatabaseSync, body: () => T): T {
 export function write<T>(writer: Writer, body: (db: DatabaseSync) => T): T {
   const { db, generation, session } = writer;
   return atomic(db, () => {
-    if (!db.prepare(`SELECT 1 FROM run r JOIN sessions s ON s.id=r.owner
+    if (!db.prepare(`SELECT 1 FROM runs r JOIN sessions s ON s.id=r.owner
       WHERE r.id=? AND r.owner=? AND r.generation=? AND s.profile=? AND s.outcome IS NULL`)
       .get(writer.runId, session, generation, writer.profile)) {
       throw new Error('Stale session or generation');

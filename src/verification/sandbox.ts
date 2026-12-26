@@ -17,11 +17,10 @@ export { files };
 export interface Job {
   cwd: string;
   root: string;
-  oracle: string;
   paths: string[];
   tree: string;
   run(command: string, vars?: Record<string, string>, options?: {
-    oracle?: boolean; capture?: boolean; reports?: string; alternateExit?: number;
+    oracle?: boolean; reports?: string; alternateExit?: number;
     stdin?: string; readOnly?: boolean; readableRoots?: readonly string[];
     failedTests?: (stdout: string, stderr?: string) => Attribution;
   }): Promise<SandboxExecResult>;
@@ -29,8 +28,6 @@ export interface Job {
 
 type Lease = Environment & Partial<Pick<Verification, 'scope' | 'tree'>>;
 
-// Clone the largest subtrees that contain no excluded path, so copy-on-write filesystems
-// share candidate data instead of duplicating it.
 async function clone(src: string, dest: string, exclude: readonly string[], signal: AbortSignal) {
   for (const entry of await readdir(src, { withFileTypes: true })) {
     signal.throwIfAborted();
@@ -149,7 +146,7 @@ async function withSandbox<T>(
     }
     const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
     const sandbox = new SandboxService({
-      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
+      confinementEnabled: true, scratchBaseDir: scratch,
       protectedRoots: { defaultDenyParentRoots: [state] },
     });
     return await fn({
@@ -276,7 +273,6 @@ export async function reconcileInSandbox(
 export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
   const oracleAssets = spec.oracle?.assetsPath;
   const oracleNetwork = spec.oracle?.network === 'unix-socket';
-  let oracle = '';
   let oracleSocketDir: string | undefined;
   let oracleNetworkDir: string | undefined;
   let paths: string[] = [];
@@ -285,8 +281,6 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
     seed: Boolean(env.scope && env.scope !== 'cold'),
     sharedCache: true,
     beforeClone: async root => {
-      oracle = join(root, 'oracle');
-      await mkdir(oracle);
       oracleNetworkDir = oracleNetwork ? join(root, 'oracle-network') : undefined;
       oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
       if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
@@ -317,18 +311,17 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
       }
     }
     return fn({
-      root, cwd, paths, oracle, tree: expected.tree,
+      root, cwd, paths, tree: expected.tree,
       async run(command, vars, options = {}) {
         env.signal.throwIfAborted();
         if (!command.trim()) throw new Error('Missing verification command');
         await integrity();
         const result = await ctx.exec(command, {
           stdin: options.stdin,
-          writableRoots: [...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
+          writableRoots: [...(options.readOnly ? [] : [cwd]),
             ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
           readableRoots: [
             env.sourceRoot,
-            oracle,
             ...(oracleAssets ? [oracleAssets] : []),
             ...(options.readableRoots ?? []),
           ],
@@ -337,7 +330,7 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
           loopbackListeners: options.oracle ? spec.oracle?.loopbackListeners : undefined,
           vars: {
             AAMF_SOURCE_PATH: env.sourceRoot, AAMF_TARGET_PATH: cwd,
-            AAMF_ORACLE_DIR: oracle, AAMF_TEST_REPORT_DIR: options.reports,
+            AAMF_TEST_REPORT_DIR: options.reports,
             AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
             ...vars,
