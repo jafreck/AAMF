@@ -1,7 +1,7 @@
 export type SessionLiveness = 'running' | 'unknown' | 'stopped';
 export type StageIndex = 0 | 1 | 2 | 3 | 4 | 5;
 export type ExecutionStage = 'init' | 'plan' | 'skeleton' | 'units' | 'oracle' | 'verified' | 'final';
-export type NonExecutingPhase = 'starting' | 'indexing' | 'baseline' | 'recovery' | 'adopting' | 'finishing';
+export type NonExecutingPhase = 'starting' | 'indexing' | 'recovery' | 'adopting' | 'finishing';
 export type MigrationPhase = NonExecutingPhase | 'executing';
 export type LiveActivity =
   | { phase: NonExecutingPhase; stage: null }
@@ -44,7 +44,7 @@ export function validAttemptSelection(ids: readonly number[]) {
 }
 
 const nonExecutingPhases: ReadonlySet<string> = new Set<NonExecutingPhase>([
-  'starting', 'indexing', 'baseline', 'recovery', 'adopting', 'finishing',
+  'starting', 'indexing', 'recovery', 'adopting', 'finishing',
 ]);
 
 export function sessionLiveness(session: { outcome: string | null } | undefined, active?: boolean): SessionLiveness | undefined {

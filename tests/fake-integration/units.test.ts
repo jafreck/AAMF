@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
 import { result } from '../../src/contracts.ts';
-import { TaskBudgetPausedError } from '../../src/migration/services.ts';
+import { ParityBudgetPausedError, TaskBudgetPausedError } from '../../src/migration/services.ts';
 import { checkpoint } from '../../src/state/checkpoints.ts';
 import { readFacts } from '../../src/state/read-model.ts';
 import { taskStatusOf, unitPhaseOf } from '../shared/ledger-probes.ts';
@@ -204,4 +204,41 @@ it('rejects a stop boundary behind the current head while keeping the exact boun
   await expect(f.execute('resume', 'plan'))
     .rejects.toThrow(/Requested boundary plan is behind the current head unit:lib/);
   expect((await f.execute('resume', 'unit:lib')).name).toBe('unit:lib');
+});
+
+it('marks unit escalated when unit verification fails under escalate policy and skips verify on parity pause resume', async () => {
+  const f = await fixture([unit('core')], 1);
+  f.spec.verification.maxUnitVerifyRepairs = 0;
+  f.spec.verification.escalationPolicy = 'escalate';
+  f.intercept.verify = async subject => [{ name: 'unit-build', passed: subject.scope !== 'unit', diagnostics: subject.scope === 'unit' ? 'broken' : 'ok', durationMs: 1 }];
+  await f.execute('run', 'unit:core');
+  {
+    using db = f.read();
+    expect(unitPhaseOf(db, 'core')).toBe('escalated');
+  }
+
+  const p = await fixture([unit('par')], 1);
+  p.spec.verification.maxUnitParityRounds = 0;
+  p.spec.verification.escalationPolicy = 'pause';
+  let verifyCalls = 0;
+  let allowParityPass = false;
+  p.intercept.verify = async subject => {
+    if (subject.scope === 'unit') verifyCalls++;
+    return [{ name: 'unit-build', passed: true, diagnostics: 'ok', durationMs: 1 }];
+  };
+  p.intercept.auditor = async a => {
+    if (a.job === 'parity' && !allowParityPass) {
+      return result.parse({
+        status: 'failed',
+        summary: 'parity bug',
+        findings: [{ id: 'p-bug', message: 'mismatch', paths: ['par/module'], obligations: ['behavior'], severity: 'major' }],
+      });
+    }
+    return undefined;
+  };
+  await expect(p.execute('run', 'unit:par')).rejects.toBeInstanceOf(ParityBudgetPausedError);
+  expect(verifyCalls).toBe(1);
+  allowParityPass = true;
+  await p.execute('resume', 'unit:par');
+  expect(verifyCalls).toBe(1);
 });

@@ -249,7 +249,7 @@ it('rejects stale or missing tree evidence and keeps workspace finalization fact
     ...input, brief: { ...input.brief, evidence: { kind: 'parity', tree: 'old', content: 'old excerpt' } },
   })).rejects.toThrow('Stale parity evidence');
   const finalization = await service.build('test', { kind: 'workspace' }, {
-    role: 'finalizer', brief: { design: plan, finalization: { files: new Map([['package-lock.json', true]]), scenarios: ['negative'] } },
+    role: 'finalizer', brief: { design: plan, finalization: { files: new Map([['package-lock.json', true]]) } },
     target, scope: ['test.js'],
   });
   expect(JSON.parse(finalization.instructions)).toMatchObject({

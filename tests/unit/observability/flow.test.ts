@@ -2,6 +2,7 @@ import { expect, test } from 'vitest';
 import type { Plan } from '../../../src/contracts.ts';
 import { flow, usage, type FlowFacts } from '../../../src/observability/flow.ts';
 import type { Flow, FlowNode } from '../../../src/observability/model.ts';
+import { tone } from '../../../src/observability/scene/format.ts';
 import type { StepKind, StepOutcome } from '../../../src/state/execution.ts';
 import type {
   CheckpointRecord,
@@ -159,6 +160,7 @@ test('stage 3 shows tasks in dependency order with retries, spillovers and prere
       step(1, 'task:a', 3, 'implement', 'completed', { unitId: 'u', taskId: 'a' }),
       step(2, 'task:a', 3, 'task-repair', 'completed', { unitId: 'u', taskId: 'a' }),
       step(3, 'task:b', 3, 'implement', null, { unitId: 'u', taskId: 'b' }),
+      step(4, 'wire:u', 3, 'implement', 'completed', { unitId: 'u', taskId: null }),
     ],
     invocations: [
       inv('i1', 1, { inputTokens: 100, outputTokens: 10, cost: 0.5 }),
@@ -183,7 +185,7 @@ test('stage 3 shows tasks in dependency order with retries, spillovers and prere
     calls: 2, input: { total: 100, samples: 1 }, cost: { total: 0.5, samples: 1 }, cacheRead: { total: null, samples: 0 },
   });
   expect(nodes.get('task:b')!.state).toBe('running');
-  expect(nodes.get('verify:u')!.state).toBe('waiting');
+  expect(nodes.get('verify:u')!.attempts).toContain(4);
   expect(nodes.get('task:c')!.state).toBe('waiting');
 
   expect(edge(f, 'task:a', 'task:b')).toBe(true);
@@ -191,8 +193,16 @@ test('stage 3 shows tasks in dependency order with retries, spillovers and prere
   expect(edge(f, 'task:a', 'verify:u')).toBe(false);
   expect(edge(f, 'verify:u', 'parity:u')).toBe(true);
   expect(f.deps).toContainEqual({ from: 'unit:u', to: 'unit:v' });
-  expect(group(f, 'unit:u')).toMatchObject({ state: 'running', done: 1, total: 4, retries: 1, attempts: [1, 2, 3] });
-  expect(f.stages[3]).toMatchObject({ state: 'running', attempts: [1, 2, 3], retries: 1 });
+  expect(group(f, 'unit:u')).toMatchObject({ state: 'running', done: 1, total: 4, retries: 1, attempts: [1, 2, 3, 4] });
+  expect(f.stages[3]).toMatchObject({ state: 'running', attempts: [1, 2, 3, 4], retries: 1 });
+});
+
+test('tone maps active 14-table ledger statuses accurately', () => {
+  expect(tone('repaired')).toBe('ok');
+  expect(tone('open')).toBe('bad');
+  expect(tone('pending')).toBe('run');
+  expect(tone('waived')).toBe('warn');
+  expect(tone('deferred')).toBe('warn');
 });
 
 test('paused or escalated tasks and units surface as interrupted with phase tags', () => {

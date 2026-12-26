@@ -145,24 +145,24 @@ it('separates configured test inputs from documentation evidence on the accepted
   expect(jobs).toEqual(['finalizer:test', 'finalizer:docs']);
 });
 
-it('uses locked workspace commands and keeps oracle scenarios out of documentation claims', async () => {
+it('uses locked workspace commands and keeps oracle commands out of documentation claims', async () => {
   const { spec, plan } = await fixture();
   spec.target.language = 'rust';
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff' };
+  spec.oracle = { verifyCommand: 'compare', differentialCommand: 'diff' };
   const finalization = {
-    files: new Map([['Cargo.lock', true]]), scenarios: ['cases/negative'],
+    files: new Map([['Cargo.lock', true]]),
     checks: [{ name: 'workspace-test', waiver: 'no-runner' }],
   };
   const brief = { design: plan, finalization };
   const tester = jobContext('test', 'test-owners', brief, { scope: plan.finalization.tests, findings: [] }, spec);
   expect(JSON.parse(tester.instructions)).toMatchObject({
     workspace: { build: 'cargo build --locked --workspace', test: expect.stringContaining('test --locked') },
-    oracle: { verify: 'compare', differential: 'diff', scenarios: ['cases/negative'] },
+    oracle: { verify: 'compare', differential: 'diff' },
   });
   expect(tester.instructions).not.toContain('mutate');
   const docs = jobContext('docs', 'verified-examples', brief, { scope: plan.finalization.documentation, findings: [] }, spec);
   expect(JSON.parse(docs.instructions)).toMatchObject({ tests: [], workspaceChecks: finalization.checks });
-  expect(docs.instructions).not.toContain('cases/negative');
+  expect(docs.instructions).not.toContain('compare');
 });
 
 it('repairs Stage 5 E2E reproducer failure while protecting the pinned test file', async () => {

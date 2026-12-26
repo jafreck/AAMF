@@ -46,9 +46,9 @@ export type Tone = 'ok' | 'bad' | 'warn' | 'run';
 
 export function tone(outcome: string | null): Tone {
   switch (outcome) {
-    case 'completed': case 'passed': case 'done': case 'confirmed': return 'ok';
-    case 'failed': case 'error': case 'blocked': case 'rejected': return 'bad';
-    case null: return 'run';
-    default: return 'warn';
+    case 'completed': case 'passed': case 'done': case 'confirmed': case 'repaired': return 'ok';
+    case 'failed': case 'error': case 'blocked': case 'rejected': case 'open': return 'bad';
+    case 'pending': case null: return 'run';
+    case 'waived': case 'deferred': default: return 'warn';
   }
 }

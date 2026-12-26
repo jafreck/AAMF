@@ -17,21 +17,21 @@ it('requires passing cold oracle, boundary gates and clean parity audit before r
   spec.verification.maxWorkspaceParityRounds = 0;
   const sources = ['expected.c', 'api.c'];
   for (const file of sources) await writeFile(join(env.sourceRoot, file), '42');
-  spec.oracle = { captureCommand: 'capture', verifyCommand: 'compare' };
+  spec.oracle = { verifyCommand: 'compare' };
   spec.requirements = [{ id: 'durability', description: 'Keep committed data durable.' }];
   scriptCommands(async ({ command, args, cwd, env }) => {
     const full = args?.length ? [command, ...args].join(' ') : command;
     if (full.includes('oxlint') && full.includes('--format json')) return { stdout: '{"diagnostics":[]}' };
-    if (!env?.AAMF_ORACLE_DIR) throw new Error('Missing oracle directory');
-    const baseline = join(env.AAMF_ORACLE_DIR, 'value');
     switch (full) {
-      case 'capture': await writeFile(baseline, await readFile(join(cwd, 'expected.c'))); break;
-      case 'compare': return { exitCode: (await readFile(join(cwd, 'src/index.js'), 'utf8')).includes(await readFile(baseline, 'utf8')) ? 0 : 1 };
+      case 'compare': {
+        const expected = await readFile(join(env!.AAMF_SOURCE_PATH!, 'expected.c'), 'utf8');
+        return { exitCode: (await readFile(join(cwd, 'src/index.js'), 'utf8')).includes(expected) ? 0 : 1 };
+      }
       case 'boundary api': expect(await readFile(join(cwd, 'api/export.js'), 'utf8')).toContain('answer'); break;
       case 'tests': return { stdout: JSON.stringify({ total: 1, passed: 1, skipped: 0, failed: 0 }) };
       case 'boundary math':
       case 'build': break;
-      default: expect(full).toBe(`lint ${env.AAMF_UNIT_ID}`);
+      default: expect(full).toBe(`lint ${env?.AAMF_UNIT_ID}`);
     }
     return {};
   });

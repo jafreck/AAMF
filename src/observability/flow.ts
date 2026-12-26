@@ -210,7 +210,7 @@ export function flow(f: FlowFacts): Flow {
     const groupId = `unit:${unit.id}`;
     const uState = unitStateById.get(unit.id);
     const unitSteps = stage3.filter(s => s.unitId === unit.id);
-    const verifySteps = unitSteps.filter(s => s.taskId === null && (s.kind === 'verify' || s.kind === 'verify-repair' || s.kind === 'reverify'));
+    const verifySteps = unitSteps.filter(s => s.taskId === null && (s.kind === 'implement' || s.kind === 'verify' || s.kind === 'verify-repair' || s.kind === 'reverify'));
     const paritySteps = unitSteps.filter(s => s.taskId === null && (s.kind === 'parity-audit' || s.kind === 'parity-repair' || s.kind === 'merge' || s.kind === 'replan'));
     const unitCp = checkpointByName.get(groupId);
 

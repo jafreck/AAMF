@@ -35,6 +35,7 @@ import {
 import { hash } from '../state/schema.ts';
 import { PreimageConflictError, type Entry } from '../workspace/index.ts';
 import { runGraph } from './graph.ts';
+import { validateCitationLines } from '../verification/citations.ts';
 import { launchStageAgent } from './invocation.ts';
 import { pathsOverlap } from './locks.ts';
 import {
@@ -495,7 +496,6 @@ async function runDeterministicGates(
     () => s.verify({
       cwd,
       sourceRoot: s.source.root,
-      baseline: s.baseline,
       stage: options.stage,
       signal,
       scope: options.scope,
@@ -519,6 +519,7 @@ export async function runVerifyCycle(
   const protectedPaths = options.protectedPaths ?? [];
   let current = options.subject;
   let prefetched: { tree: string; gates: Gate[] } | undefined;
+  let protectedViolation: string | undefined;
   const openFindingIds: number[] = [];
 
   for (let round = 0; round <= options.maxRounds; round++) {
@@ -629,6 +630,8 @@ export async function runVerifyCycle(
     const prevPassing = new Set(classified.gates.filter(g => g.passed).map(g => g.name));
     const clusters = partitionFindings(classified.hardFindings, maxAgents);
     const preMerge = current;
+    const priorViolation = protectedViolation;
+    protectedViolation = undefined;
 
     const branches: { cluster: RepairCluster; revision: Revision }[] = [];
     await runGraph(
@@ -659,6 +662,7 @@ export async function runVerifyCycle(
                   scope: cluster.paths,
                   ownedPaths: cluster.paths,
                   findings: cluster.findings,
+                  ...(priorViolation ? { previous: { error: priorViolation } } : {}),
                   brief: {
                     design: options.plan,
                     unit: options.unit,
@@ -671,7 +675,9 @@ export async function runVerifyCycle(
                 const captured = await s.git.captureEdits(cwd, preMerge, cluster.paths, `${options.name}:repair:${cluster.id}`);
                 const violated = touchesProtected(captured.changed, protectedPaths);
                 if (violated) {
-                  failStep(s.writer, repairStep.id, `Cannot modify protected path: ${violated}`);
+                  const message = `Cannot modify protected path: ${violated}`;
+                  protectedViolation = message;
+                  failStep(s.writer, repairStep.id, message, { result: preMerge });
                   return { cluster, revision: preMerge };
                 }
                 await s.git.pin(captured.revision);
@@ -849,6 +855,7 @@ export async function runParityCycle(
   const maxAgents = options.maxParallelRepairs ?? s.spec.verification.maxParallelRepairs;
   const protectedPaths = options.protectedPaths ?? [];
   let current = options.subject;
+  let protectedViolation: string | undefined;
   const recordedFindingIds: number[] = [];
 
   async function runAudit(rev: Revision, round: number) {
@@ -954,6 +961,7 @@ export async function runParityCycle(
                   selection,
                   evidence: parityEvidence(rev.tree, shard.entries, shard.changes),
                 },
+                validate: output => validateCitationLines(cwd, output),
               });
               const after = await s.git.snapshot(cwd, rev, [], `check read-only parity ${shard.key}`);
               if (after.tree !== rev.tree) {
@@ -1075,6 +1083,8 @@ export async function runParityCycle(
 
     const clusters = partitionFindings(audit.actionable, maxAgents);
     const preMerge = current;
+    const priorViolation = protectedViolation;
+    protectedViolation = undefined;
 
     const branches: { cluster: RepairCluster; revision: Revision }[] = [];
     await runGraph(
@@ -1104,6 +1114,7 @@ export async function runParityCycle(
                   scope: cluster.paths,
                   ownedPaths: cluster.paths,
                   findings: cluster.findings,
+                  ...(priorViolation ? { previous: { error: priorViolation } } : {}),
                   brief: {
                     design: options.plan,
                     unit: options.unit,
@@ -1121,7 +1132,9 @@ export async function runParityCycle(
                 const captured = await s.git.captureEdits(cwd, preMerge, cluster.paths, `${options.name}:parity-repair:${cluster.id}`);
                 const violated = touchesProtected(captured.changed, protectedPaths);
                 if (violated) {
-                  failStep(s.writer, repairStep.id, `Cannot modify protected path: ${violated}`);
+                  const message = `Cannot modify protected path: ${violated}`;
+                  protectedViolation = message;
+                  failStep(s.writer, repairStep.id, message, { result: preMerge });
                   return { cluster, revision: preMerge };
                 }
                 await s.git.pin(captured.revision);
@@ -1186,6 +1199,15 @@ export async function runParityCycle(
       signal,
     );
     current = verifyResult.revision;
+    if (!verifyResult.passed) {
+      return {
+        passed: false,
+        revision: current,
+        openFindings: [...audit.actionable, ...verifyResult.openFindings],
+        deferredFindings: audit.deferred,
+        rounds: round,
+      };
+    }
   }
   throw new Error(`Unreachable parity cycle exit for ${options.name}`);
 }

@@ -201,7 +201,7 @@ export const schema = z.strictObject({
     commandTimeoutMs: timeout.default(300_000),
   }).prefault({}),
   oracle: z.strictObject({
-    captureCommand: text, verifyCommand: text, differentialCommand: text.optional(),
+    verifyCommand: text, differentialCommand: text.optional(),
     timeoutMs: timeout.optional(), network: z.enum(['none', 'unix-socket']).optional(),
     assetsPath: path.optional(),
     loopbackListeners: z.array(z.strictObject({

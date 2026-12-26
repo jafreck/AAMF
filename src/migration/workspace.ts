@@ -16,7 +16,6 @@ import {
   startStep,
 } from '../state/execution.ts';
 import { hash } from '../state/schema.ts';
-import { baselineScenarios } from '../verification/oracle.ts';
 import { launchStageAgent, type RetryPrevious } from './invocation.ts';
 import { pathsOverlap } from './locks.ts';
 import { runParityCycle, runVerifyCycle } from './repair.ts';
@@ -54,6 +53,10 @@ export async function verifyWorkspace(s: Services, signal: AbortSignal): Promise
     signal,
   );
 
+  if (!workspaceResult.passed) {
+    throw new Error(`Workspace verification failed (${workspaceResult.openFindings.length} open findings)`);
+  }
+
   const coldResult = await runVerifyCycle(
     s,
     {
@@ -69,6 +72,9 @@ export async function verifyWorkspace(s: Services, signal: AbortSignal): Promise
     },
     signal,
   );
+  if (!coldResult.passed) {
+    throw new Error(`Cold workspace verification failed (${coldResult.openFindings.length} open findings)`);
+  }
 
   recordCheckpoint(s.writer, {
     name: 'oracle',
@@ -160,6 +166,10 @@ export async function verifyParity(s: Services, signal: AbortSignal): Promise<vo
     signal,
   );
 
+  if (!parityResult.passed) {
+    throw new Error(`Workspace parity failed (${parityResult.openFindings.length} open findings)`);
+  }
+
   const coldResult = await runVerifyCycle(
     s,
     {
@@ -175,6 +185,9 @@ export async function verifyParity(s: Services, signal: AbortSignal): Promise<vo
     },
     signal,
   );
+  if (!coldResult.passed) {
+    throw new Error(`Cold parity verification failed (${coldResult.openFindings.length} open findings)`);
+  }
 
   recordCheckpoint(s.writer, {
     name: 'verified',
@@ -217,7 +230,6 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   }
 
   const maxAttempts = 1 + s.spec.verification.maxFinalRetries;
-  const scenarios = s.baseline ? baselineScenarios(s.baseline) : [];
   let current = verifiedRev;
   const protectedSet = new Set<string>();
   const requiredTestMap = new Map<string, TestIdentity>();
@@ -250,7 +262,7 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
             job: 'test',
             contextScope: { kind: 'workspace' },
             selection: { paths: tests, obligations: [] },
-            finalization: { files, scenarios },
+            finalization: { files },
           },
         });
         const captured = await s.git.snapshot(cwd, current, tests, 'final:test');
@@ -399,6 +411,9 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
     signal,
   );
   await assertPinnedReproducers(s, testEntries, coldResult.revision, protectedPaths);
+  if (!coldResult.passed) {
+    throw new Error(`Final cold verification failed (${coldResult.openFindings.length} open findings)`);
+  }
 
   const parityResult = await runParityCycle(
     s,
@@ -420,6 +435,9 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
     signal,
   );
   await assertPinnedReproducers(s, testEntries, parityResult.revision, protectedPaths);
+  if (!parityResult.passed) {
+    throw new Error(`Final parity failed (${parityResult.openFindings.length} open findings)`);
+  }
 
   recordCheckpoint(s.writer, {
     name: 'final',
