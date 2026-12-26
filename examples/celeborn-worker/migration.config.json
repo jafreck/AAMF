@@ -159,14 +159,14 @@
     ]
   },
   "verification": {
-    "maxAuditRounds": 3,
+    "maxUnitParityRounds": 3,
+    "maxWorkspaceParityRounds": 3,
     "maxFinalRetries": 5,
     "offlineVerify": false,
     "commandTimeoutMs": 1800000
   },
   "oracle": {
-    "captureCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" capture --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\" --baseline \"$AAMF_ORACLE_DIR\"",
-    "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --baseline \"$AAMF_ORACLE_DIR\"",
+    "verifyCommand": "node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" differential --target \"$AAMF_TARGET_PATH\" --bundle \"$AAMF_ORACLE_ASSETS/baseline.tar\"",
     "timeoutMs": 3600000,
     "loopbackListeners": [
       {

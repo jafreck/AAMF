@@ -74,16 +74,17 @@ if (process.argv[2] === 'run') {
     value('units', "'math' unit_id,1 certificate_id,'certified' status");
     value('invocations', "'implementer' role,'ok' status,1 duration_ms,json_object('backend','replay') dispatch_json");
   } else {
-    value('current', "1 id,1 attempt,'final' name,'"+commit+"' oid,'"+tree+"' tree UNION ALL SELECT 2,2,'task:port',null,null");
+    value('runs', "1 generation");
     value('sessions', "'completed' outcome");
-    value('exports', "1 acceptance,1 ended,null error,'"+commit+"' oid,'"+ref+"' ref");
-    value('tips', "1 id,'head' stream UNION ALL SELECT 2,'unit:math'");
-    value('certificates', "2 acceptance,'math' unit");
-    value('verifications', "1 id,1 attempt,1 ended,'cold' kind,'"+tree+"' subject,'"+tree+"' actual");
-    value('gates', "1 verification,'cold-test' name,1 passed UNION ALL SELECT 1,'oracle-verify',1");
-    value('shard_settlements', "1 attempt,'satisfied' status");
-    value('assignments', "1 id,'implementer' role");
-    value('invocations', "1 assignment,1 ended,null error,json_object('backend','replay') metadata");
+    value('git_objects', "'"+commit+"' oid,'"+tree+"' tree");
+    value('steps', "1 id,1 ended_at");
+    value('checkpoints', "1 id,1 generation,'final' name,'"+commit+"' oid,1 step_id");
+    value('exports', "1 generation,'export' kind,1 ended_at,null error,'"+commit+"' oid,'"+ref+"' ref");
+    value('gate_runs', "1 step_id,'cold' scope,'cold-test' gate_name,'hard' severity,1 passed UNION ALL SELECT 1,'cold','oracle-verify','hard',1");
+    value('findings', "1 generation,'confirmed' status");
+    value('task_states', "1 generation,'port' task_id,'done' status");
+    value('unit_states', "1 generation,'math' unit_id,'done' phase");
+    value('invocations', "'implementer' role,1 ended_at,null error,json_object('backend','replay') metadata_json");
   }
   db.close();
 }`);

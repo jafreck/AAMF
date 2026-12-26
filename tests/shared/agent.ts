@@ -10,7 +10,7 @@ export const work: Assignment = {
   target: 'tree-id', scope: ['lib'], obligations: ['roundtrip'], contract: 'parse',
   architecture: 'library', instructions: 'translate', context: '例\n', findings: [],
 };
-export const pass = { status: 'pass', summary: 'ported', outputFiles: ['lib/main.rs'] };
+export const pass = { status: 'pass', summary: 'ported' };
 export let env: Environment;
 export let spec: Spec;
 export let root: string;

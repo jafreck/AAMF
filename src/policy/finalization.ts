@@ -1,12 +1,6 @@
 import type { Spec } from '../configuration.ts';
-import type { Plan, RoleInputs, Task } from '../contracts.ts';
+import type { FinalizationEvidence, Plan, RoleInputs, Task } from '../contracts.ts';
 import { isTestPath, language } from '../languages/index.ts';
-
-export interface FinalizationEvidence {
-  files: ReadonlyMap<string, unknown>;
-  scenarios?: readonly string[];
-  checks?: readonly { name: string; waiver: string | null }[];
-}
 
 function workspaceCommands(spec: Spec, files: FinalizationEvidence['files'] | undefined) {
   const pack = language(spec, spec.target.language);
@@ -29,7 +23,7 @@ export function finalizationFacts(source: Extract<RoleInputs['source'], 'test-ow
         role, kind, notes, path, targetPath: role === 'deliverable' ? targetPath : undefined,
       })),
       oracle: spec.oracle ? {
-        scenarios: evidence?.scenarios ?? [], verify: spec.oracle.verifyCommand,
+        verify: spec.oracle.verifyCommand,
         differential: spec.oracle.differentialCommand ?? null,
       } : null,
     };

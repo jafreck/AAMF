@@ -14,7 +14,6 @@ const fixture = z.strictObject({
   }).refine(u => u.input === undefined || (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) <= u.input).prefault({}),
 });
 
-// One work attempt can include multiple concurrent resolver assignments.
 export async function loadReplay(dir: string, promptHash: string) {
   return fixture.parse(JSON.parse(await readFile(join(dir, `${promptHash}.json`), 'utf8')));
 }
@@ -24,8 +23,13 @@ function contains(root: string, candidate: string) {
   return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
 
-// Replay runs in-process on an exclusive checkout, not in the OS sandbox.
-export async function applyReplay(env: Environment, spec: Spec, scope: readonly string[], files: Record<string, string | null>) {
+export async function applyReplay(
+  env: Environment,
+  spec: Spec,
+  scope: readonly string[],
+  files: Record<string, string | null>,
+  allowSpillover = false,
+) {
   if (!Object.keys(files).length) return;
   if (!lstatSync(env.cwd).isDirectory()) throw new Error('Invalid replay workspace root');
   const [root, source] = await Promise.all([realpath(env.cwd), realpath(env.sourceRoot)]);
@@ -37,7 +41,7 @@ export async function applyReplay(env: Environment, spec: Spec, scope: readonly 
   if (contains(root, resolve(spec.pipeline.stateDir))) throw new Error('Replay workspace contains run state');
   for (const name of Object.keys(files)) {
     env.signal.throwIfAborted();
-    if (!authorized(scope, name)) throw new Error(`Replay file outside assignment scope: ${name}`);
+    if (!allowSpillover && !authorized(scope, name)) throw new Error(`Replay file outside assignment scope: ${name}`);
     const parts = name.split('/');
     let parent = root;
     for (const part of parts.slice(0, -1)) {

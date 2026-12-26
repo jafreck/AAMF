@@ -30,17 +30,13 @@ async function location(input: string) {
   return { existing, path: join(existing, ...parts) };
 }
 
-function contains(parent: string, child: string) {
-  return containsPath(parent, child);
-}
-
 export async function checkPaths(spec: Spec) {
   const [source, target, state] = await Promise.all([
     location(spec.source.path), location(spec.target.outputPath), location(spec.pipeline.stateDir),
   ]);
   if (source.path !== source.existing) throw new Error(`Missing source directory: ${source.path}`);
-  if (contains(target.path, source.path) || contains(state.path, source.path) ||
-      contains(target.path, state.path) || contains(state.path, target.path)) {
+  if (containsPath(target.path, source.path) || containsPath(state.path, source.path) ||
+      containsPath(target.path, state.path) || containsPath(state.path, target.path)) {
     throw new Error('Source, target and run state must use distinct non-overlapping output roots');
   }
   const readMode = preservesPosixMode() ? constants.R_OK | constants.X_OK : constants.R_OK;

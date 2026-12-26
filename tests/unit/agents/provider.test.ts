@@ -2,6 +2,7 @@ import { scriptCommands } from '../../shared/sandbox.ts';
 import { accounting, env, root, spec, work } from '../../shared/agent.ts';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { SandboxService } from '@cadre-dev/framework/runtime';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
 import { materialize } from '../../../src/agents/roles.ts';
@@ -18,7 +19,9 @@ const createTestDispatch = (configuration = spec) => createDispatch(configuratio
 beforeEach(() => {
   spec.agents.runtime = 'copilot';
   delete spec.agents.replayDir;
-  spec.pipeline.confinement.enabled = false;
+  vi.spyOn(SandboxService.prototype, 'verifyConfinement').mockResolvedValue({
+    ok: true, confined: true, platform: process.platform, mechanism: 'sandbox-exec',
+  });
 });
 
 it('settles the fallback before reserving its replacement and never bills a refused launch', async () => {
@@ -47,7 +50,7 @@ it('preserves the transport error when its budget is exhausted without spending 
 it('records provider cost and measured models when the envelope has no top-level model', async () => {
   spec.agents.runtime = 'claude-code';
   scriptCommands(async () => ({ stdout: JSON.stringify({
-    result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }),
+    result: JSON.stringify({ status: 'pass', summary: 'done' }),
     modelUsage: { measured: { inputTokens: 7, outputTokens: 2 } }, total_cost_usd: 0.02,
   }) }));
   await createDispatch(spec)(work, env, accounting);
@@ -59,11 +62,11 @@ it('records provider cost and measured models when the envelope has no top-level
 it('keeps changing tree evidence in the Claude user message only', async () => {
   spec.agents.runtime = 'claude-code';
   const commands = scriptCommands(async () => ({
-    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   const dispatch = createDispatch(spec);
   for (const tree of ['initial-tree', 'revised-tree']) {
-    await dispatch({ ...work, role: 'resolver', job: 'repair', target: tree, evidence: `patch:${tree}` }, env, accounting);
+    await dispatch({ ...work, role: 'resolver', job: 'parity', target: tree, evidence: `patch:${tree}` }, env, accounting);
   }
   const [first, second] = commands.mock.calls.map(([{ args = [] }]) => ({
     system: args[args.indexOf('--append-system-prompt') + 1], prompt: args[args.indexOf('-p') + 1],
@@ -88,7 +91,7 @@ it('preserves rejected task evidence and adds the current schema failure on corr
   const prompts: string[] = [];
   scriptCommands(async ({ args = [] }) => {
     prompts.push(args[args.indexOf('-p') + 1]);
-    const response = prompts.length === 1 ? { status: 'pass' } : { status: 'pass', summary: 'fixed', outputFiles: [] };
+    const response = prompts.length === 1 ? { status: 'pass' } : { status: 'pass', summary: 'fixed' };
     return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
   });
   await createTestDispatch()({ ...work, previous }, env, accounting);
@@ -104,7 +107,7 @@ it('returns the rejected response in the correction prompt', async () => {
   const prompts: string[] = [];
   scriptCommands(async ({ args = [] }) => {
     prompts.push(args[args.indexOf('-p') + 1]);
-    return { stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }) };
+    return { stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }) };
   });
   let rejected: unknown;
   let calls = 0;
@@ -128,7 +131,7 @@ it('records qualified jobs, segment manifests and backend framing separately fro
   let calls = 0;
   scriptCommands(async () => {
     calls++;
-    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'fixed', outputFiles: [] }),
+    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'fixed' }),
       usage: { input_tokens: 4, output_tokens: 1 } }) };
   });
   await createTestDispatch()({ ...work, job: 'task', stage: 3 }, env, accounting);
@@ -150,16 +153,19 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
   const commands = scriptCommands(async ({ args = [] }) => {
     const prompt = args[args.indexOf('-p') + 1] ?? '';
     const audit = prompt.includes('"role":"auditor"');
-    const body = audit ? { status: 'pass', summary: 'done', checkedFiles: ['lib'], citations: [] }
-      : { status: 'pass', summary: 'done', outputFiles: [] };
+    const body = audit ? { status: 'pass', summary: 'done', citations: [] }
+      : { status: 'pass', summary: 'done' };
     return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
   });
   const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'task', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
-  await dispatch({ ...work, role: 'resolver', job: 'workspace', scope: ['.'] }, env, accounting);
-  await dispatch({ ...work, role: 'auditor', job: 'audit', scope: ['lib'], obligations: [] }, env, accounting);
+  await dispatch({ ...work, role: 'resolver', job: 'verify', scope: ['.'] }, env, accounting);
+  await dispatch({ ...work, role: 'auditor', job: 'parity', scope: ['lib'], obligations: [] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
-  expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
+  expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([
+    [env.cwd], [env.cwd], [], [join(env.cwd, 'lib')],
+  ]);
   const taskArgs = commands.mock.calls[0][0].args ?? [];
   expect(taskArgs[taskArgs.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,Write,Edit');
   expect(taskArgs[taskArgs.indexOf('--allowedTools') + 1]).toBe('Read,Grep,Glob,Write,Edit');
@@ -174,11 +180,11 @@ it('grants parent directories for file paths and does not grant redundant descen
   mkdirSync(join(env.cwd, 'existing'));
   writeFileSync(join(env.cwd, 'existing/edited.ts'), '');
   const commands = scriptCommands(async () => ({
-    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   const dispatch = createDispatch(spec);
-  await dispatch({ ...work, job: 'task', scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
-  await dispatch({ ...work, job: 'task', scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
   const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
   expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([
     [join(env.cwd, 'existing'), join(env.cwd, 'new/nested')], [env.cwd],
@@ -191,7 +197,7 @@ it('gives agents read-only access to Lore snippet retrieval', async () => {
   mkdirSync(directory);
   const retrieval = { command: process.execPath, args: ['lore-cli.js', 'mcp', '--db', 'lore.db'], readable: [directory] };
   const commands = scriptCommands(async () => ({
-    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+    stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   await createTestDispatch()(work, { ...env, retrieval }, accounting);
   const [{ args = [], readableRoots = [] }] = commands.mock.calls.at(-1)!;
@@ -207,7 +213,7 @@ it('allows the Lore retrieval server in Copilot invocations', async () => {
   const commands = scriptCommands(async () => ({
     stdout: [
       JSON.stringify({ type: 'assistant.message', data: { content: JSON.stringify({
-        status: 'pass', summary: 'done', outputFiles: [],
+        status: 'pass', summary: 'done',
       }) } }),
       JSON.stringify({ type: 'result', exitCode: 0 }),
     ].join('\n'),
@@ -225,7 +231,7 @@ it('keeps stable role and workspace segment hashes across assignments and schema
   let calls = 0;
   scriptCommands(async () => {
     calls++;
-    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done', outputFiles: [] }) }) };
+    return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? {} : { status: 'pass', summary: 'done' }) }) };
   });
   const dispatch = createTestDispatch();
   await dispatch(work, env, accounting);
@@ -278,12 +284,13 @@ it('selects the DSH provider, profile, home and extra arguments from agent confi
       stdout: [
         JSON.stringify({ type: 'session', sessionId: 'session-1', cwd: env.cwd }),
         JSON.stringify({ type: 'final', sessionId: 'session-1', reason: { kind: 'completed' },
-          text: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }) }),
+          text: JSON.stringify({ status: 'pass', summary: 'done' }) }),
       ].join('\n'),
     };
   });
 
-  await createDispatch(spec)(work, env, accounting);
+  const shellWork = { ...work, job: 'scaffold' as const, stage: 2, scope: ['.'], ownedPaths: ['.'] };
+  await createDispatch(spec)(shellWork, env, accounting);
 
   const request = commands.mock.calls[0][0];
   expect(request.args).toEqual(expect.arrayContaining([
@@ -317,7 +324,7 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
     frontier: { model: 'deepseek-flash', effort: 'high' },
   };
   spec.agents.byRole = { planner: { model: 'deepseek-v4-pro' } };
-  const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
+  const result = JSON.stringify({ status: 'pass', summary: 'done' });
   let patch: unknown;
   const commands = scriptCommands(async ({ args = [] }) => {
     const index = args.indexOf('--patch');
@@ -335,9 +342,10 @@ it('runs DeepSeek through the DSH headless JSON stream and reports measured usag
       ].join('\n'),
     };
   });
-  const request = materialize(spec, work);
+  const shellWork = { ...work, job: 'scaffold' as const, stage: 2, scope: ['.'], ownedPaths: ['.'] };
+  const request = materialize(spec, shellWork);
 
-  await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
+  await expect(createDispatch(spec)(shellWork, env, accounting)).resolves.toMatchObject(JSON.parse(result));
 
   const [{ args, stdin }] = commands.mock.calls[0];
   expect(args).toEqual(expect.arrayContaining([
@@ -374,7 +382,7 @@ it('writes raw DeepSeek output and metadata to the run agent log directory', asy
     JSON.stringify({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { inputTokens: 4, outputTokens: 1 } }),
     JSON.stringify({
       type: 'final', sessionId: 'session-1', reason: { kind: 'completed' },
-      text: JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] }),
+      text: JSON.stringify({ status: 'pass', summary: 'done' }),
     }),
   ].join('\n');
   scriptCommands(async () => ({ stdout }));
@@ -407,7 +415,7 @@ it('runs Antigravity through agy stream-json and reports measured usage', async 
     balanced: { model: 'gemini-helium-high', effort: 'high' },
     frontier: { model: 'gemini-helium-high', effort: 'high' },
   };
-  const result = JSON.stringify({ status: 'pass', summary: 'done', outputFiles: [] });
+  const result = JSON.stringify({ status: 'pass', summary: 'done' });
   const commands = scriptCommands(async () => ({
     stdout: [
       JSON.stringify({ event: 'init', conversation_id: 'conv-1', init: { model: 'gemini-helium-high' } }),
@@ -421,9 +429,10 @@ it('runs Antigravity through agy stream-json and reports measured usage', async 
       }),
     ].join('\n'),
   }));
-  const request = materialize(spec, work);
+  const shellWork = { ...work, job: 'scaffold' as const, stage: 2, scope: ['.'], ownedPaths: ['.'] };
+  const request = materialize(spec, shellWork);
 
-  await expect(createDispatch(spec)(work, env, accounting)).resolves.toMatchObject(JSON.parse(result));
+  await expect(createDispatch(spec)(shellWork, env, accounting)).resolves.toMatchObject(JSON.parse(result));
 
   const [{ args = [], env: launchEnv }] = commands.mock.calls[0];
   expect(args).toEqual(expect.arrayContaining([
@@ -471,13 +480,13 @@ it('grants pack toolReadableRoots in the sandbox only for shell-enabled jobs wit
   const commands = scriptCommands(async ({ args = [] }) => {
     const prompt = args[args.indexOf('-p') + 1] ?? '';
     const audit = prompt.includes('"role":"auditor"');
-    const body = audit ? { status: 'pass', summary: 'done', checkedFiles: ['lib'], citations: [] }
-      : { status: 'pass', summary: 'done', outputFiles: [] };
+    const body = audit ? { status: 'pass', summary: 'done', citations: [] }
+      : { status: 'pass', summary: 'done' };
     return { stdout: JSON.stringify({ result: JSON.stringify(body) }) };
   });
   const dispatch = createDispatch(spec);
   await dispatch({ ...work, job: 'scaffold', stage: 2, scope: ['.'], ownedPaths: ['.'] }, env, accounting);
-  await dispatch({ ...work, role: 'auditor', job: 'audit', scope: ['lib'], obligations: [] }, env, accounting);
+  await dispatch({ ...work, role: 'auditor', job: 'parity', scope: ['lib'], obligations: [] }, env, accounting);
   const [shellCall, readCall] = commands.mock.calls.map(([request]) => request);
   expect(shellCall.readableRoots).toContain(expectedToolRoot);
   expect(shellCall.args).not.toContain(expectedToolRoot);
@@ -505,16 +514,19 @@ it('allows a correction retry to return pass after an info or minor finding on a
           status: 'pass',
           summary: 'complete plan with advisory note',
           plan,
-          findings: [{ id: 'note', message: 'advisory', paths: ['.'], obligations: ['outside'], severity }],
+          findings: [
+            { id: 'note', message: 'advisory', paths: ['.'], obligations: [], severity },
+            { id: 'note', message: 'duplicate', paths: ['.'], obligations: [], severity },
+          ],
         }
-        : { status: 'pass', summary: 'removed invalid obligation claim', plan, findings: [] };
+        : { status: 'pass', summary: 'removed duplicate finding', plan, findings: [] };
       return { stdout: JSON.stringify({ result: JSON.stringify(response) }) };
     });
 
     const result = await createTestDispatch()(proposalWork, env, accounting);
     expect(result).toMatchObject({ status: 'pass', plan, findings: [] });
     const [, correction] = prompts.map(text => JSON.parse(text.split('Assignment JSON:\n').at(-1)!));
-    expect(correction.recoverySubject.error).toContain('Claim outside assignment');
+    expect(correction.recoverySubject.error).toContain('Duplicate finding');
     expect(correction.recoverySubject.error).not.toContain('Preserve status "failed"');
   }
 });
@@ -533,10 +545,10 @@ it('keeps status failed locked on correction retries for blocking, malformed, or
     { assignment: work, first: { status: 'pass', summary: 'non-object finding', findings: [null] } },
     { assignment: work, first: { status: 'failed', summary: 'failed upfront', findings: [] } },
     {
-      assignment: { ...work, role: 'auditor' as const, job: 'audit' as const, obligations: [] },
+      assignment: { ...work, role: 'auditor' as const, job: 'parity' as const, obligations: [] },
       first: {
-        status: 'pass', summary: 'audit note', checkedFiles: ['lib'], witnessed: [], citations: [],
-        findings: [{ id: 'note', message: 'advisory', paths: ['lib'], obligations: [], severity: 'info' }],
+        status: 'pass', summary: 'audit note', citations: [],
+        findings: [{ id: 'note', message: 'minor defect', paths: ['lib'], obligations: [], severity: 'minor' }],
       },
     },
   ];
@@ -547,8 +559,8 @@ it('keeps status failed locked on correction retries for blocking, malformed, or
       prompts.push(args[args.indexOf('-p') + 1]);
       calls++;
       const retry = assignment.role === 'auditor'
-        ? { status: 'pass', summary: 'tried to drop finding', checkedFiles: ['lib'], witnessed: [], citations: [], findings: [] }
-        : { status: 'pass', summary: 'tried to clear failure', outputFiles: [] };
+        ? { status: 'pass', summary: 'tried to drop finding', citations: [], findings: [] }
+        : { status: 'pass', summary: 'tried to clear failure' };
       return { stdout: JSON.stringify({ result: JSON.stringify(calls === 1 ? first : retry) }) };
     });
 

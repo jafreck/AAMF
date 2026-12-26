@@ -2,7 +2,6 @@ import { assertExportRevision, exportPageBytes, exportPageRecords, exportPages, 
   type ExportRecord, type ExportShape } from '../policy/observations.ts';
 import type { RunMarker } from '../state/read-model.ts';
 
-export { exportRecords } from '../policy/observations.ts';
 export type { ExportRecord } from '../policy/observations.ts';
 export interface OfflinePage { marker: RunMarker; records: ExportRecord[] }
 

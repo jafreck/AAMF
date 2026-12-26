@@ -44,9 +44,9 @@ function usage() {
   return [
     'oracle.mjs <capture|differential|unit|slice> [options]',
     '  capture --bundle <tar> --baseline <dir>',
-    '  differential --target <dir> --baseline <dir> [--case <id>]',
-    '  unit --unit <id> --package <name> --unit-path <path> --target <dir> --baseline <dir>',
-    '  slice --slice <id> --target <dir> --baseline <dir>',
+    '  differential --target <dir> (--baseline <dir> | --bundle <tar>) [--case <id>]',
+    '  unit --unit <id> --package <name> --unit-path <path> --target <dir> (--baseline <dir> | --bundle <tar>)',
+    '  slice --slice <id> --target <dir> (--baseline <dir> | --bundle <tar>)',
   ].join('\n');
 }
 
@@ -1796,14 +1796,44 @@ function implementCase(manifest, id) {
   return [item];
 }
 
+async function extractBundle(bundle, baseline) {
+  await mkdir(baseline, { recursive: true });
+  if (!await fileExists(bundle)) throw new SetupError(`Oracle bundle not found: ${bundle}`);
+  const digest = sha256(await readFile(bundle));
+  const result = spawnSync('/usr/bin/tar', ['-m', '-xf', bundle, '-C', baseline], { encoding: 'utf8' });
+  if (result.status !== 0) throw new SetupError(result.stderr.trim() || 'Cannot extract oracle bundle');
+  const manifest = await loadManifest(baseline);
+  if (manifest.provenance?.kind !== 'jvm-control' || manifest.provenance?.controlRuns !== 2 ||
+      manifest.provenance?.deterministic !== true) {
+    throw new SetupError('Oracle bundle does not carry verified two-run JVM control provenance');
+  }
+  await writeFile(join(baseline, 'bundle.sha256'), `${digest}\n`);
+  return { digest, manifest };
+}
+
+async function withBaseline(options, run) {
+  if (options.baseline) {
+    const baseline = resolve(optionString(options.baseline, 'baseline'));
+    return run(baseline, await loadManifest(baseline));
+  }
+  if (!options.bundle) throw new SetupError('Missing required option: baseline or bundle');
+  const temp = await mkdtemp(join(tmpdir(), 'celeborn-oracle-baseline-'));
+  try {
+    const { manifest } = await extractBundle(resolve(options.bundle), temp);
+    return await run(temp, manifest);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
 async function differential(options) {
   const target = resolve(optionString(options.target, 'target'));
-  const baseline = resolve(optionString(options.baseline, 'baseline'));
-  const manifest = await loadManifest(baseline);
-  const cases = implementCase(manifest, options.case);
-  const messages = [];
-  for (const item of cases) messages.push(await runCase(item, baseline, manifest, target, options));
-  console.log(messages.join('\n'));
+  await withBaseline(options, async (baseline, manifest) => {
+    const cases = implementCase(manifest, options.case);
+    const messages = [];
+    for (const item of cases) messages.push(await runCase(item, baseline, manifest, target, options));
+    console.log(messages.join('\n'));
+  });
 }
 
 function unitSelection(manifest, id) {
@@ -1823,32 +1853,22 @@ function unitSelection(manifest, id) {
 
 async function runUnit(options) {
   const target = resolve(optionString(options.target, 'target'));
-  const baseline = resolve(optionString(options.baseline, 'baseline'));
-  const manifest = await loadManifest(baseline);
-  const id = options.unit ?? options.slice;
-  if (!id) throw new SetupError('Missing required option: unit');
-  const { unit, caseItem } = unitSelection(manifest, id);
-  const message = await runCase(caseItem, baseline, manifest, target, options, {
-    id, events: unit.events, through: unit.through,
+  await withBaseline(options, async (baseline, manifest) => {
+    const id = options.unit ?? options.slice;
+    if (!id) throw new SetupError('Missing required option: unit');
+    const { unit, caseItem } = unitSelection(manifest, id);
+    const message = await runCase(caseItem, baseline, manifest, target, options, {
+      id, events: unit.events, through: unit.through,
+    });
+    console.log(message);
   });
-  console.log(message);
 }
 
 async function capture(options) {
   const baseline = resolve(optionString(options.baseline, 'baseline'));
   const assets = resolve(options.assets ?? process.env.AAMF_ORACLE_ASSETS ?? here);
   const bundle = resolve(options.bundle ?? join(assets, 'baseline.tar'));
-  await mkdir(baseline, { recursive: true });
-  if (!await fileExists(bundle)) throw new SetupError(`Oracle bundle not found: ${bundle}`);
-  const digest = sha256(await readFile(bundle));
-  const result = spawnSync('/usr/bin/tar', ['-m', '-xf', bundle, '-C', baseline], { encoding: 'utf8' });
-  if (result.status !== 0) throw new SetupError(result.stderr.trim() || 'Cannot extract oracle bundle');
-  const manifest = await loadManifest(baseline);
-  if (manifest.provenance?.kind !== 'jvm-control' || manifest.provenance?.controlRuns !== 2 ||
-      manifest.provenance?.deterministic !== true) {
-    throw new SetupError('Oracle bundle does not carry verified two-run JVM control provenance');
-  }
-  await writeFile(join(baseline, 'bundle.sha256'), `${digest}\n`);
+  const { digest } = await extractBundle(bundle, baseline);
   console.log(`Imported verified JVM control baseline ${digest}`);
 }
 

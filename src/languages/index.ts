@@ -14,7 +14,7 @@ import type {
   ToolJob,
 } from './contract.ts';
 import { localDependency, manifestPath, manifests, MissingLockfileError, policy, type Manifest } from './dependencies.ts';
-import { builtins, manifestIds, manifestRegistry, reporterIds, reporterRegistry } from './packs/index.ts';
+import { builtins, manifestRegistry, reporterIds, reporterRegistry } from './packs/index.ts';
 import { runTestsWithReporter } from './reporters.ts';
 import { collectToolchain, type ToolchainPin } from './toolchain.ts';
 
@@ -23,7 +23,6 @@ export {
   cacheEnvironment,
   collectToolchain,
   localDependency,
-  manifestIds,
   manifestPath,
   manifestRegistry,
   manifests,

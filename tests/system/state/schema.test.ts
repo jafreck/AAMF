@@ -34,10 +34,10 @@ it.each(['pending', 'settled'])('restarts after killing the WAL writer with a %s
     reader.exec('COMMIT');
     expect(reader.prepare('SELECT outcome FROM sessions ORDER BY rowid').all())
       .toEqual([{ outcome: 'interrupted' }, { outcome: 'paused' }]);
-    expect(reader.prepare('SELECT outcome FROM attempts').all()).toEqual([{ outcome: 'interrupted' }]);
-    expect(reader.prepare('SELECT input,output,cost,error FROM invocations').all()).toEqual([
-      phase === 'pending' ? { input: null, output: null, cost: null, error: 'interrupted' }
-        : { input: 12, output: 3, cost: null, error: null },
+    expect(reader.prepare('SELECT outcome FROM steps').all()).toEqual([{ outcome: 'interrupted' }]);
+    expect(reader.prepare('SELECT input_tokens,output_tokens,cost,error FROM invocations').all()).toEqual([
+      phase === 'pending' ? { input_tokens: null, output_tokens: null, cost: null, error: 'interrupted' }
+        : { input_tokens: 12, output_tokens: 3, cost: null, error: null },
     ]);
     expect(reader.prepare('PRAGMA integrity_check').get()?.integrity_check).toBe('ok');
   } finally {
@@ -51,14 +51,14 @@ it('recovers the last complete transaction on SQLITE_FULL without consuming a re
   {
     using db = open(file);
     const writer = claim(db, {});
-    const revision = db.prepare('SELECT revision FROM run').get();
+    const revision = db.prepare('SELECT revision FROM runs').get();
     const pages = Number(db.prepare('PRAGMA page_count').get()!.page_count);
     db.exec(`PRAGMA max_page_count=${pages}`);
     expect(() => write(writer, connection => {
       connection.exec("UPDATE sessions SET outcome='completed'; UPDATE sessions SET error=hex(zeroblob(1048576))");
     })).toThrow(/full/i);
     expect(db.isTransaction).toBe(false);
-    expect(db.prepare('SELECT revision FROM run').get()).toEqual(revision);
+    expect(db.prepare('SELECT revision FROM runs').get()).toEqual(revision);
   }
   using db = open(file);
   expect(db.prepare('SELECT outcome,error FROM sessions').all()).toEqual([{ outcome: null, error: null }]);

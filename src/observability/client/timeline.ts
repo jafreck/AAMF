@@ -79,10 +79,6 @@ export class Timeline {
     this.schedule();
   }
 
-  reset() {
-    this.fitted = false;
-  }
-
   fit() {
     const plot = Math.max(100, this.root.clientWidth - gutter - 16);
     this.k = plot / (this.tMax - this.tMin);
@@ -116,14 +112,20 @@ export class Timeline {
     const spans = (ids: readonly number[]): Span[] => {
       const labels = ordinals(c, ids);
       return ids.flatMap((id, i) => {
-        const a = c.attempts.get(id);
-        if (!a) return [];
-        const outcome = a.outcome ?? (running(c, a) ? 'open' : 'interrupted');
-        const to = end(c, a);
-        return [{ from: a.started, to: to === null ? a.started : Math.max(to, a.started), open: to === null,
-          tone: tone(a.outcome ?? (running(c, a) ? null : 'interrupted')), attempt: id, outcome,
+        const s = c.steps.get(id);
+        if (!s) return [];
+        const outcome = s.outcome ?? (running(c, s) ? 'open' : 'interrupted');
+        const to = end(c, s);
+        return [{
+          from: s.startedAt,
+          to: to === null ? s.startedAt : Math.max(to, s.startedAt),
+          open: to === null,
+          tone: tone(s.outcome ?? (running(c, s) ? null : 'interrupted')),
+          attempt: id,
+          outcome,
           ordinal: labels[i].note ? `${labels[i].label} (${labels[i].note})` : labels[i].label,
-          stepKind: labels[i].kind }];
+          stepKind: labels[i].kind,
+        }];
       });
     };
     const extent = (g: FlowGroup): Span[] => {
@@ -131,13 +133,13 @@ export class Timeline {
       let to = g.started;
       let open = false;
       for (const id of g.attempts) {
-        const a = c.attempts.get(id);
-        if (!a) continue;
-        const last = end(c, a);
+        const s = c.steps.get(id);
+        if (!s) continue;
+        const last = end(c, s);
         if (last === null) open = true;
-        to = Math.max(to, last ?? a.started);
+        to = Math.max(to, last ?? s.startedAt);
       }
-      const state = g.state === 'done' ? 'accepted' : g.state === 'failed' ? 'failed' : g.state === 'running' ? null : 'interrupted';
+      const state = g.state === 'done' ? 'completed' : g.state === 'failed' ? 'failed' : g.state === 'running' ? null : 'interrupted';
       return [{ from: g.started, to, open: open && g.state !== 'running', tone: tone(state), attempt: 0, outcome: g.state, ordinal: '', stepKind: 'agent' }];
     };
     const rows = this.sessions(c);
@@ -149,8 +151,10 @@ export class Timeline {
       const nodes = [...members.get(g.id) ?? []].filter(n => n.attempts.length)
         .sort((a, b) => (a.started ?? Infinity) - (b.started ?? Infinity));
       for (const n of nodes) {
-        rows.push({ id: n.id, kind: 'node', label: n.label, note: this.note(n.usage.cost.total, n.started, n.ended, c, n.state),
-          state: n.state, spans: spans(n.attempts), item: n });
+        rows.push({
+          id: n.id, kind: 'node', label: n.label, note: this.note(n.usage.cost.total, n.started, n.ended, c, n.state),
+          state: n.state, spans: spans(n.attempts), item: n,
+        });
       }
     }
     return rows;
@@ -159,32 +163,41 @@ export class Timeline {
   private sessions(c: Ctx): Row[] {
     const sessions = c.run.sessions;
     if (!sessions.length) return [];
-    const own = Map.groupBy(c.run.attempts, a => a.session);
+    const own = Map.groupBy(c.run.steps, s => s.session);
     const cost = new Map(c.run.bySession.map(u => [u.key, u.cost.total]));
-    const began = Map.groupBy(c.run.invalidations, i => i.session);
-    const kept = (generation: number) => {
-      const units = c.run.retained.filter(r => r.generation === generation).length;
-      const tasks = c.run.retainedTasks.filter(r => r.generation === generation).length;
-      return units || tasks ? ` · kept ${plural(units, 'unit')}, ${plural(tasks, 'task')}` : '';
-    };
+    const transitions = Map.groupBy(c.run.exports.filter(e => e.kind !== 'export' && e.session !== null), e => e.session!);
     const rows = sessions.map((s, i): Row => {
       const state = sessionState(c, s);
-      const attempts = own.get(s.id) ?? [];
+      const ownSteps = own.get(s.id) ?? [];
       let to = s.ended ?? s.started;
-      if (s.ended === null) for (const a of attempts) to = Math.max(to, end(c, a) ?? a.started);
-      const generations = began.get(s.id) ?? [];
+      if (s.ended === null) for (const step of ownSteps) to = Math.max(to, end(c, step) ?? step.startedAt);
+      const generations = transitions.get(s.id) ?? [];
       const span: Span = { from: s.started, to, open: s.ended === null, tone: tones[state], attempt: 0, outcome: s.outcome ?? state, ordinal: '', stepKind: 'agent' };
       return {
-        id: `session:${s.id}`, kind: 'session',
+        id: `session:${s.id}`,
+        kind: 'session',
         label: `session ${i + 1}${generations.length ? ` → gen ${generations.map(g => g.generation).join(', ')}` : ''}`,
-        note: this.note(cost.get(s.id) ?? null, s.started, s.ended, c, state), state, spans: [span], item: null, marked: generations.length > 0,
-        tip: [`${s.id.slice(0, 8)} · ${plural(attempts.length, 'attempt')}`,
-          ...generations.map(g => `generation ${g.generation}: ${g.kind} to ${g.boundary}${g.selected ? ` (${g.selected})` : ''}${kept(g.generation)}`)],
+        note: this.note(cost.get(s.id) ?? null, s.started, s.ended, c, state),
+        state,
+        spans: [span],
+        item: null,
+        marked: generations.length > 0,
+        tip: [
+          `${s.id.slice(0, 8)} · ${plural(ownSteps.length, 'step')}`,
+          ...generations.map(g => `generation ${g.generation}: ${g.kind} to ${g.boundary ?? g.source ?? 'head'}`),
+        ],
       };
     });
     const last = rows.at(-1)!;
-    const header: Row = { id: 'sessions', kind: 'header', label: 'Sessions', note: plural(sessions.length, 'session'), state: last.state,
-      spans: [{ ...last.spans[0], from: sessions[0].started, to: Math.max(...rows.map(r => r.spans[0].to)) }], item: null };
+    const header: Row = {
+      id: 'sessions',
+      kind: 'header',
+      label: 'Sessions',
+      note: plural(sessions.length, 'session'),
+      state: last.state,
+      spans: [{ ...last.spans[0], from: sessions[0].started, to: Math.max(...rows.map(r => r.spans[0].to)) }],
+      item: null,
+    };
     return this.collapsed.has(header.id) ? [header] : [header, ...rows];
   }
 
@@ -289,19 +302,12 @@ export class Timeline {
     if (!hit) { this.tip.hidden = true; return; }
     const lines = [hit.row.label, [hit.row.state, hit.row.note].filter(Boolean).join(' · '), ...hit.row.tip ?? []];
     if (hit.span && hit.span.attempt) {
-      const a = this.ctx.attempts.get(hit.span.attempt);
+      const s = this.ctx.steps.get(hit.span.attempt);
       lines.push(`${hit.span.ordinal} · ${hit.span.stepKind} · #${hit.span.attempt} · ${hit.span.outcome} · ${hit.span.open ? 'end not recorded' : duration(hit.span.to - hit.span.from)}`);
-      if (a) lines.push(`${a.name} · ${a.session.slice(0, 8)}`);
-      const gateList = this.ctx.gates.get(hit.span.attempt) ?? [];
+      if (s) lines.push(`${s.kind} · ${s.name} · ${s.session.slice(0, 8)}`);
+      const gateList = this.ctx.gateRuns.get(hit.span.attempt) ?? [];
       if (gateList.length) {
-        const verifications = new Set(gateList.map(g => g.verification));
-        if (verifications.size > 1) {
-          for (const [id, group] of Map.groupBy(gateList, g => g.verification)) {
-            lines.push(`v${id}: ${group.map(g => `${g.name}: ${gateStatus(g).label}`).join(' · ')}`);
-          }
-        } else {
-          lines.push(gateList.map(g => `${g.name}: ${gateStatus(g).label}`).join(' · '));
-        }
+        lines.push(gateList.map(g => `${g.gateName}: ${gateStatus(g).label}`).join(' · '));
       }
     }
     this.tip.replaceChildren(...lines.filter(Boolean).map((text, i) => h(i === 0 ? 'strong' : 'div', {}, text)));

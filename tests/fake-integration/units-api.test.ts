@@ -1,211 +1,356 @@
-import { fixture, request, unit } from './units-fixture.ts';
-import { apiReservationCount, certificateVersion, foreignKeyViolations, unitVersionsFor } from '../shared/ledger-probes.ts';
+import { fixture, task, unit } from './units-fixture.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { result } from '../../src/contracts.ts';
-import { accepted } from '../../src/state/identity.ts';
-import { latestPlanRevision } from '../../src/state/plan-revisions.ts';
-import { readFacts } from '../../src/state/read-facts.ts';
+import { checkpoint } from '../../src/state/checkpoints.ts';
+import { readFacts } from '../../src/state/read-model.ts';
+import { foreignKeyViolations, spilloverCount, unitPhaseOf } from '../shared/ledger-probes.ts';
 
-it('repairs a breaking API in an already published sibling and replays the coordinated versions together', async () => {
-  const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['lib']), unit('later')]);
-  await f.execute('run', 'unit:client');
-  f.intercept.verify = async ({ scope, unit, cwd }) => {
-    const broken = scope === 'unit' && unit?.id === 'client' && existsSync(join(cwd, 'lib/api')) &&
-      readFileSync(join(cwd, 'client/module'), 'utf8') !== 'compatible';
-    return [{ name: scope, passed: !broken, diagnostics: 'signature changed', durationMs: 1,
-      findings: broken ? [{ id: 'call', message: 'stale call', paths: ['client/module'], obligations: [] }] : [] }];
-  };
+it('captures justified outOfScopeEdits, confirms them in task audit, and merges them cleanly', async () => {
+  const f = await fixture([{
+    ...unit('lib'),
+    tasks: [task('make-a', 'lib/a.ts'), task('make-b', 'lib/b.ts')],
+  }], 2);
+  let auditorReviewedSpillover = false;
+
   f.intercept.writer = async (a, cwd) => {
-    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) return request('lib');
-    if (a.role !== 'resolver') return undefined;
-    expect(a.scope).toEqual(['client/module']);
-    return 'compatible';
-  };
-  const head = await f.execute('resume', 'unit:consumer');
-  expect(f.show(head.commit, 'client/module')).toBe('compatible');
-  {
-    using db = f.read();
-    expect(unitVersionsFor(db, head.id)).toEqual(['client', 'consumer', 'lib']);
-    expect(readFacts(db).confirmations.filter(row => row.acceptance === head.id)).toHaveLength(1);
-  }
-  const authored = [...f.edits];
-  const replay = await f.execute({ retry: 'later' }, 'unit:consumer');
-  expect(replay.tree).toBe(head.tree);
-  expect(f.edits).toEqual(authored);
-});
-
-it('orders retained replay by the publication chain after out-of-order unit checkpoints', async () => {
-  const f = await fixture([unit('later', ['a', 'b']), unit('lib'), unit('a', ['lib']), unit('b', ['lib'])], 2);
-  const requested = new Set<string>();
-  f.intercept.writer = async a => {
-    if (a.job === 'task' && (a.scope[0] === 'a/module' || a.scope[0] === 'b/module') && !requested.has(a.scope[0])) {
-      requested.add(a.scope[0]);
-      return request('lib');
+    if (a.job === 'scaffold') {
+      await mkdir(join(cwd, 'lib'), { recursive: true });
+      await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
+      await writeFile(join(cwd, 'lib/index.ts'), 'export const version = 1;\n');
+      return result.parse({ status: 'pass', summary: 'scaffolded' });
     }
-    return a.job === 'integrate' && JSON.parse(a.instructions).requester ? `api:${JSON.parse(a.instructions).requester}` : undefined;
+    if (a.job === 'task' && a.scope[0] === 'lib/a.ts') {
+      await writeFile(join(cwd, 'lib/a.ts'), 'export const a = 1;\n');
+      await writeFile(join(cwd, 'lib/index.ts'), 'export const version = 1;\nexport * from "./a.ts";\n');
+      return result.parse({
+        status: 'pass',
+        summary: 'implemented a and registered export',
+        outOfScopeEdits: [{ path: 'lib/index.ts', reason: 'export module a from unit barrel' }],
+      });
+    }
+    return undefined;
   };
-  await f.execute('run', 'unit:b');
-  await f.execute('resume', 'unit:a');
-  const before = f.calls.length;
-  const head = await f.execute({ retry: 'task:make-later' }, 'unit:later');
-  expect(f.show(head.commit, 'lib/api')).toBe('api:a');
-  expect(f.calls.slice(before).some(a => a.role === 'implementer' && a.scope[0] === 'later/module')).toBe(true);
-});
+  f.intercept.auditor = async a => {
+    if (a.job === 'task' && a.scope.includes('lib/a.ts')) {
+      auditorReviewedSpillover = a.instructions.includes('lib/index.ts') || (a.evidence ?? '').includes('lib/index.ts');
+      return result.parse({
+        status: 'pass',
+        summary: 'spillover approved',
+        spilloverReview: [{ path: 'lib/index.ts', approved: true, note: 'barrel export needed' }],
+      });
+    }
+    return undefined;
+  };
 
-it.each(['compatible', 'rewritten'])('retries a client task after a coordinated API revision with %s content', async content => {
-  const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['lib', 'client']),
-    unit('later')]);
-  await f.execute('run', 'unit:client');
-  let repaired = 'compatible';
-  f.intercept.verify = async ({ scope, unit, cwd }) => {
-    const broken = scope === 'unit' && unit?.id === 'client' && existsSync(join(cwd, 'lib/api')) &&
-      readFileSync(join(cwd, 'client/module'), 'utf8') !== repaired;
-    return [{ name: scope, passed: !broken, diagnostics: 'signature changed', durationMs: 1,
-      findings: broken ? [{ id: 'call', message: 'stale call', paths: ['client/module'], obligations: [] }] : [] }];
-  };
-  f.intercept.writer = async (a, cwd) => {
-    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) return request('lib');
-    if (a.role !== 'resolver') return undefined;
-    expect(a.scope).toEqual(['client/module']);
-    return repaired;
-  };
-  const head = await f.execute('resume', 'unit:consumer');
-  expect(f.show(head.commit, 'client/module')).toBe('compatible');
-  repaired = content;
-  const retried = await f.execute({ retry: 'task:make-client' }, 'unit:consumer');
-  expect(f.show(retried.commit, 'client/module')).toBe(content);
+  const head = await f.execute('run', 'unit:lib');
+  expect(auditorReviewedSpillover).toBe(true);
+  expect(f.show(head.commit, 'lib/index.ts')).toContain('export * from "./a.ts";');
   using db = f.read();
-  expect(unitVersionsFor(db, retried.id)).toEqual(['client', 'consumer', 'lib']);
-  expect(certificateVersion(db, retried.id, 'client')).toBe(retried.id);
+  expect(spilloverCount(db)).toBe(1);
+  const facts = readFacts(db);
+  expect(facts.outOfScopeEdits).toMatchObject([{
+    unitId: 'lib',
+    taskId: 'make-a',
+    path: 'lib/index.ts',
+    justification: 'export module a from unit barrel',
+    auditStatus: 'confirmed',
+    auditNote: 'barrel export needed',
+  }]);
   expect(foreignKeyViolations(db)).toEqual([]);
 });
 
-it('rejects a dynamic API request to a transitive ancestor', async () => {
-  const f = await fixture([unit('lib'), unit('mid', ['lib']), unit('consumer', ['mid'])]);
-  f.intercept.writer = async a => a.scope[0] === 'consumer/module' ? request('lib') : undefined;
-  await expect(f.execute('run', 'unit:consumer'))
-    .rejects.toThrow(/Unauthorized API request from consumer to lib.*direct dependency/);
-  using db = f.read();
-  expect(accepted(db, 'publish:consumer')).toBeUndefined();
-  expect(apiReservationCount(db)).toBe(0);
-});
+it('rejects harmful spillover via task audit findings and repairs it in the bounded task repair loop', async () => {
+  const f = await fixture([unit('lib')], 1);
+  let repaired = false;
 
-it('canaries high-fan-out dependents before releasing the remaining wave and persists plan revisions', async () => {
-  const f = await fixture([
-    unit('core'),
-    unit('d1', ['core']), unit('d2', ['core']), unit('d3', ['core']), unit('d4', ['core']),
-    unit('top', ['d1', 'd2', 'd3', 'd4']),
-  ], 1, 4);
-  f.spec.verification.canaryFanOutThreshold = 4;
-  f.spec.verification.canaryCount = 1;
-  const startedOrder: string[] = [];
-  f.intercept.writer = async a => {
-    const name = a.scope[0].split('/')[0];
-    if (name.startsWith('d')) {
-      using db = f.read();
-      startedOrder.push(`${name}:${accepted(db, 'publish:d1') ? 'after' : 'before'}`);
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'scaffold') {
+      await mkdir(join(cwd, 'lib'), { recursive: true });
+      await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
+      await writeFile(join(cwd, 'shared.ts'), 'export const safe = true;\n');
+      return result.parse({ status: 'pass', summary: 'scaffold' });
+    }
+    if (a.job === 'task') {
+      await mkdir(join(cwd, 'lib'), { recursive: true });
+      await writeFile(join(cwd, 'lib/module'), 'export const lib = 1;\n');
+      if (a.findings.length === 0) {
+        await writeFile(join(cwd, 'shared.ts'), 'export const safe = false;\n');
+        return result.parse({
+          status: 'pass',
+          summary: 'modified shared',
+          outOfScopeEdits: [{ path: 'shared.ts', reason: 'attempted shortcut' }],
+        });
+      }
+      repaired = true;
+      await writeFile(join(cwd, 'shared.ts'), 'export const safe = true;\n');
+      return result.parse({
+        status: 'pass',
+        summary: 'reverted harmful spillover',
+        outOfScopeEdits: [{ path: 'shared.ts', reason: 'reverted shortcut' }],
+      });
     }
     return undefined;
   };
-  await f.execute('run', 'unit:top');
-  expect(startedOrder[0]).toBe('d1:before');
-  expect(startedOrder.slice(1).every(entry => entry.endsWith(':after'))).toBe(true);
+  f.intercept.auditor = async (a, cwd) => {
+    if (a.job === 'task') {
+      const content = readFileSync(join(cwd, 'shared.ts'), 'utf8');
+      if (content.includes('false')) {
+        return result.parse({
+          status: 'failed',
+          summary: 'spillover breaks shared contract',
+          findings: [{ id: 'bad-spill', message: 'revert shared.ts change', paths: ['shared.ts'], obligations: [], severity: 'major' }],
+          spilloverReview: [{ path: 'shared.ts', approved: false, note: 'violates shared invariant' }],
+        });
+      }
+      return result.parse({
+        status: 'pass',
+        summary: 'clean after revert',
+        spilloverReview: [{ path: 'shared.ts', approved: true, note: 'reverted cleanly' }],
+      });
+    }
+    return undefined;
+  };
+
+  const head = await f.execute('run', 'unit:lib');
+  expect(repaired).toBe(true);
+  expect(f.show(head.commit, 'shared.ts')).toBe('export const safe = true;\n');
   using db = f.read();
-  expect(latestPlanRevision(db)?.revision).toBeGreaterThanOrEqual(1);
+  const facts = readFacts(db);
+  expect(facts.outOfScopeEdits.some(e => e.path === 'shared.ts' && e.auditStatus === 'rejected')).toBe(true);
+  expect(facts.steps.some(s => s.kind === 'task-repair')).toBe(true);
 });
 
-it('coalesces parallel apiChangeRequests from sibling dependents into a single upstream evolution', async () => {
+it('eagerly reverifies and repairs a completed upstream unit when downstream spillover touches it', async () => {
   const f = await fixture([
     unit('lib'),
-    unit('a', ['lib']),
-    unit('b', ['lib']),
-    unit('top', ['a', 'b']),
-  ], 1, 2);
-  const bothStarted = Promise.withResolvers<void>();
-  let waiting = 0;
-  const apiReasons: string[] = [];
+    unit('consumer', ['lib']),
+    unit('downstream', ['consumer']),
+  ], 1);
+  const reverifiedUnits: string[] = [];
+  let libRepaired = false;
+
   f.intercept.writer = async (a, cwd) => {
-    const [file] = a.scope;
-    if ((file === 'a/module' || file === 'b/module') && !existsSync(join(cwd, 'lib/api'))) {
-      if (++waiting === 2) bothStarted.resolve();
-      await bothStarted.promise;
+    if (a.job === 'task' && a.scope[0] === 'consumer/module') {
+      await mkdir(dirname(join(cwd, 'consumer/module')), { recursive: true });
+      await writeFile(join(cwd, 'consumer/module'), 'consumer-uses-new-api');
+      await writeFile(join(cwd, 'lib/module'), 'lib-broken-by-spillover');
       return result.parse({
-        status: 'failed', summary: `need api for ${file}`,
-        apiChangeRequest: { unit: 'lib', reason: `Add export for ${file}` },
+        status: 'pass',
+        summary: 'added helper in lib and implemented consumer',
+        outOfScopeEdits: [{ path: 'lib/module', reason: 'expose helper needed by consumer' }],
       });
     }
-    if (a.job === 'integrate' && JSON.parse(a.instructions).requester) {
-      apiReasons.push(JSON.parse(a.instructions).reason);
+    if (a.role === 'resolver' && a.job === 'verify') {
+      libRepaired = true;
+      await writeFile(join(cwd, 'lib/module'), 'lib-repaired-compatible');
+      return result.parse({ status: 'pass', summary: 'repaired upstream lib' });
     }
     return undefined;
   };
-  const head = await f.execute('run', 'unit:top');
-  expect(f.show(head.commit, 'lib/api')).toBe('lib/api');
-  expect(apiReasons).toHaveLength(1);
-  expect(apiReasons[0]).toContain('Add export for a/module');
-  expect(apiReasons[0]).toContain('Add export for b/module');
+
+  f.intercept.verify = async ({ scope, unit: targetUnit, cwd }) => {
+    if (scope === 'unit' && targetUnit?.id === 'lib') {
+      const content = existsSync(join(cwd, 'lib/module')) ? readFileSync(join(cwd, 'lib/module'), 'utf8') : '';
+      if (content === 'lib-broken-by-spillover') {
+        reverifiedUnits.push('lib:failed');
+        return [{
+          name: 'unit-test',
+          passed: false,
+          diagnostics: 'upstream lib test broke after spillover',
+          durationMs: 1,
+          findings: [{ id: 'lib-break', message: 'fix lib/module', paths: ['lib/module'], obligations: [] }],
+        }];
+      }
+      if (content === 'lib-repaired-compatible') reverifiedUnits.push('lib:repaired');
+    }
+    return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+
+  const head = await f.execute('run', 'unit:downstream');
+  expect(reverifiedUnits).toEqual(['lib:failed', 'lib:repaired']);
+  expect(libRepaired).toBe(true);
+  expect(f.show(head.commit, 'lib/module')).toBe('lib-repaired-compatible');
+  expect(f.show(head.commit, 'consumer/module')).toBe('consumer-uses-new-api');
   using db = f.read();
-  expect(apiReservationCount(db)).toBe(1);
+  expect(checkpoint(db, 'unit:lib')).toBeDefined();
+  expect(checkpoint(db, 'unit:consumer')).toBeDefined();
+  expect(checkpoint(db, 'unit:downstream')).toBeDefined();
+  expect(unitPhaseOf(db, 'lib')).toBe('done');
+  expect(readFacts(db).steps.some(s => s.name === 'reverify:lib:verify' && s.unitId === 'lib')).toBe(true);
+  expect(foreignKeyViolations(db)).toEqual([]);
 });
 
-it('does not skip later-wave apiChangeRequests on an upstream previously coalesced in an earlier wave', async () => {
+it('re-verifies already-completed sibling dependents in topological order and re-checks the merging unit after upstream repair', async () => {
   const f = await fixture([
     unit('lib'),
-    unit('a', ['lib']),
-    unit('b', ['lib']),
-    unit('c', ['lib', 'a', 'b']),
-  ], 2, 2);
-  const bothStarted = Promise.withResolvers<void>();
-  let waiting = 0;
-  const apiReasons: string[] = [];
-  let apiCount = 0;
+    { ...unit('sibling', ['lib']), tasks: [{ ...task('sibling-task', 'sibling/module'), estimatedLines: 100 }] },
+    unit('consumer', ['lib']),
+    unit('app', ['sibling', 'consumer']),
+  ], 1);
+  const events: string[] = [];
+
   f.intercept.writer = async (a, cwd) => {
-    if (a.job === 'scaffold') return undefined;
-    const [file] = a.scope;
-    if ((file === 'a/module' || file === 'b/module') && !existsSync(join(cwd, 'lib/api'))) {
-      if (++waiting === 2) bothStarted.resolve();
-      await bothStarted.promise;
+    if (a.job === 'task' && a.scope[0] === 'sibling/module') {
+      await mkdir(dirname(join(cwd, 'sibling/module')), { recursive: true });
+      await writeFile(join(cwd, 'sibling/module'), 'sibling-uses-v1');
+      return result.parse({ status: 'pass', summary: 'sibling v1' });
+    }
+    if (a.job === 'task' && a.scope[0] === 'consumer/module') {
+      await mkdir(dirname(join(cwd, 'consumer/module')), { recursive: true });
+      await writeFile(join(cwd, 'consumer/module'), 'consumer-uses-v2');
+      await writeFile(join(cwd, 'lib/module'), 'lib-v2-raw');
       return result.parse({
-        status: 'failed', summary: `need wave1 api for ${file}`,
-        apiChangeRequest: { unit: 'lib', reason: `Wave 1 export for ${file}` },
+        status: 'pass',
+        summary: 'updated lib to v2 for consumer',
+        outOfScopeEdits: [{ path: 'lib/module', reason: 'bump lib API to v2' }],
       });
     }
-    if (file === 'c/module' && apiCount < 2) {
-      return result.parse({
-        status: 'failed', summary: 'need wave2 api for c',
-        apiChangeRequest: { unit: 'lib', reason: 'Wave 2 export for c' },
-      });
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'lib/module') {
+      await writeFile(join(cwd, 'lib/module'), 'lib-v2-fixed');
+      return result.parse({ status: 'pass', summary: 'fixed lib v2' });
     }
-    if (a.job === 'integrate' && JSON.parse(a.instructions).requester) {
-      apiCount++;
-      apiReasons.push(JSON.parse(a.instructions).reason);
-      await mkdir(dirname(join(cwd, 'lib/api')), { recursive: true });
-      await writeFile(join(cwd, 'lib/api'), `v${apiCount}`);
-      return result.parse({ status: 'pass', summary: `api v${apiCount}`, outputFiles: ['lib/api'] });
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'sibling/module') {
+      await writeFile(join(cwd, 'sibling/module'), 'sibling-uses-v2');
+      return result.parse({ status: 'pass', summary: 'adapted sibling to lib v2' });
+    }
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'consumer/module') {
+      await writeFile(join(cwd, 'consumer/module'), 'consumer-uses-v2-fixed');
+      return result.parse({ status: 'pass', summary: 'adapted consumer to lib v2 fixed' });
     }
     return undefined;
   };
-  const head = await f.execute('run', 'unit:c');
-  expect(apiReasons).toHaveLength(2);
-  expect(apiReasons[0]).toContain('Wave 1 export for a/module');
-  expect(apiReasons[0]).toContain('Wave 1 export for b/module');
-  expect(apiReasons[1]).toContain('Wave 2 export for c');
-  expect(f.show(head.commit, 'lib/api')).toBe('v2');
+
+  f.intercept.verify = async ({ scope, unit: targetUnit, cwd }) => {
+    if (scope !== 'unit' || !targetUnit) return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+    const lib = existsSync(join(cwd, 'lib/module')) ? readFileSync(join(cwd, 'lib/module'), 'utf8') : '';
+    const sibling = existsSync(join(cwd, 'sibling/module')) ? readFileSync(join(cwd, 'sibling/module'), 'utf8') : '';
+    const consumer = existsSync(join(cwd, 'consumer/module')) ? readFileSync(join(cwd, 'consumer/module'), 'utf8') : '';
+    if (targetUnit.id === 'lib' && lib === 'lib-v2-raw') {
+      events.push('reverify:lib:fail');
+      return [{
+        name: 'unit-build',
+        passed: false,
+        diagnostics: 'lib v2 raw failed',
+        durationMs: 1,
+        findings: [{ id: 'lib-v2', message: 'fix lib', paths: ['lib/module'], obligations: [] }],
+      }];
+    }
+    if (targetUnit.id === 'lib' && lib === 'lib-v2-fixed') events.push('reverify:lib:pass');
+    if (targetUnit.id === 'sibling' && lib === 'lib-v2-fixed' && sibling === 'sibling-uses-v1') {
+      events.push('reverify:sibling:fail');
+      return [{
+        name: 'unit-build',
+        passed: false,
+        diagnostics: 'sibling incompatible with lib v2',
+        durationMs: 1,
+        findings: [{ id: 'sibling-v2', message: 'update sibling to v2', paths: ['sibling/module'], obligations: [] }],
+      }];
+    }
+    if (targetUnit.id === 'sibling' && lib === 'lib-v2-fixed' && sibling === 'sibling-uses-v2') {
+      events.push('reverify:sibling:pass');
+    }
+    if (targetUnit.id === 'consumer' && lib === 'lib-v2-fixed' && consumer === 'consumer-uses-v2') {
+      events.push('post-merge:consumer:fail');
+      return [{
+        name: 'unit-build',
+        passed: false,
+        diagnostics: 'consumer needs updated lib-v2-fixed signature',
+        durationMs: 1,
+        findings: [{ id: 'consumer-v2', message: 'update consumer', paths: ['consumer/module'], obligations: [] }],
+      }];
+    }
+    if (targetUnit.id === 'consumer' && lib === 'lib-v2-fixed' && consumer === 'consumer-uses-v2-fixed') {
+      events.push('post-merge:consumer:pass');
+    }
+    return [{ name: 'unit-build', passed: true, diagnostics: '', durationMs: 1 }];
+  };
+
+  const head = await f.execute('run', 'unit:app');
+  expect(events).toEqual([
+    'reverify:lib:fail',
+    'reverify:lib:pass',
+    'reverify:sibling:fail',
+    'reverify:sibling:pass',
+    'post-merge:consumer:fail',
+    'post-merge:consumer:pass',
+  ]);
+  expect(f.show(head.commit, 'lib/module')).toBe('lib-v2-fixed');
+  expect(f.show(head.commit, 'sibling/module')).toBe('sibling-uses-v2');
+  expect(f.show(head.commit, 'consumer/module')).toBe('consumer-uses-v2-fixed');
+  using db = f.read();
+  const stepNames = readFacts(db).steps.map(s => s.name);
+  expect(stepNames).toContain('reverify:lib:verify');
+  expect(stepNames).toContain('reverify:sibling:verify');
+  expect(stepNames).toContain('post-merge:consumer:verify');
 });
 
-it('schedules a targeted non-first dependent under high-fan-out canarying without deadlocking', async () => {
+it('runs post-merge verification on an in-flight sibling when its upstream dependency changed concurrently', async () => {
   const f = await fixture([
-    unit('core'),
-    unit('d1', ['core']), unit('d2', ['core']), unit('d3', ['core']), unit('d4', ['core']),
-  ], 1, 2);
-  f.spec.verification.canaryFanOutThreshold = 4;
-  f.spec.verification.canaryCount = 1;
-  const head = await f.execute('run', 'unit:d2');
-  expect(head.name).toBe('publish:d2');
+    unit('lib'),
+    unit('fast', ['lib']),
+    unit('slow', ['lib']),
+    unit('app', ['fast', 'slow']),
+  ], 2);
+  let releaseSlow!: () => void;
+  const slowWait = new Promise<void>(resolve => { releaseSlow = resolve; });
+  let slowForked!: () => void;
+  const slowStarted = new Promise<void>(resolve => { slowForked = resolve; });
+  let slowAdapted = false;
+
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'task' && a.scope[0] === 'slow/module') {
+      slowForked();
+      await slowWait;
+      await mkdir(dirname(join(cwd, 'slow/module')), { recursive: true });
+      await writeFile(join(cwd, 'slow/module'), 'slow-against-v1');
+      return result.parse({ status: 'pass', summary: 'slow against v1' });
+    }
+    if (a.job === 'task' && a.scope[0] === 'fast/module') {
+      await slowStarted;
+      await mkdir(dirname(join(cwd, 'fast/module')), { recursive: true });
+      await writeFile(join(cwd, 'fast/module'), 'fast-against-v2');
+      await writeFile(join(cwd, 'lib/module'), 'lib-v2');
+      return result.parse({
+        status: 'pass',
+        summary: 'fast bumped lib to v2',
+        outOfScopeEdits: [{ path: 'lib/module', reason: 'bump lib to v2' }],
+      });
+    }
+    if (a.role === 'resolver' && a.job === 'verify' && a.scope[0] === 'slow/module') {
+      slowAdapted = true;
+      await writeFile(join(cwd, 'slow/module'), 'slow-against-v2');
+      return result.parse({ status: 'pass', summary: 'adapted slow to v2' });
+    }
+    return undefined;
+  };
+
+  f.intercept.verify = async ({ scope, unit: targetUnit, cwd }) => {
+    const lib = existsSync(join(cwd, 'lib/module')) ? readFileSync(join(cwd, 'lib/module'), 'utf8') : '';
+    if (scope === 'unit' && targetUnit?.id === 'lib' && lib === 'lib-v2') {
+      releaseSlow();
+    }
+    if (scope === 'unit' && targetUnit?.id === 'slow') {
+      const slow = existsSync(join(cwd, 'slow/module')) ? readFileSync(join(cwd, 'slow/module'), 'utf8') : '';
+      if (lib === 'lib-v2' && slow === 'slow-against-v1') {
+        return [{
+          name: 'unit-build',
+          passed: false,
+          diagnostics: 'slow failed to compile against lib-v2',
+          durationMs: 1,
+          findings: [{ id: 'slow-drift', message: 'adapt slow to lib-v2', paths: ['slow/module'], obligations: [] }],
+        }];
+      }
+    }
+    return [{ name: scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+
+  const head = await f.execute('run', 'unit:app');
+  expect(slowAdapted).toBe(true);
+  expect(f.show(head.commit, 'lib/module')).toBe('lib-v2');
+  expect(f.show(head.commit, 'slow/module')).toBe('slow-against-v2');
   using db = f.read();
-  expect(accepted(db, 'publish:d2')).toBeDefined();
-  expect(accepted(db, 'publish:d1')).toBeUndefined();
+  expect(readFacts(db).steps.some(s => s.name === 'post-merge:slow:verify' && s.unitId === 'slow')).toBe(true);
 });

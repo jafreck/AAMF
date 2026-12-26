@@ -25,8 +25,7 @@ export function initialize(root: string, agents: object) {
     pipeline: { stateDir: './state' }, agents,
     verification: { offlineVerify: true },
     oracle: {
-      captureCommand: `node --input-type=module -e "import {writeFileSync} from 'node:fs'; import {join} from 'node:path'; import {twice} from './twice.ts'; writeFileSync(join(process.env.AAMF_ORACLE_DIR,'answer'), String(twice(-11))+'\\n')"`,
-      verifyCommand: `node --input-type=module -e "import {twice} from './src/index.js'; import {readFileSync} from 'node:fs'; import {join} from 'node:path'; if(String(twice(-11))!==readFileSync(join(process.env.AAMF_ORACLE_DIR,'answer'),'utf8').trim()) process.exit(1)"`,
+      verifyCommand: `node --input-type=module -e "import {readFileSync} from 'node:fs'; import {stripTypeScriptTypes} from 'node:module'; import {join} from 'node:path'; const code=stripTypeScriptTypes(readFileSync(join(process.env.AAMF_SOURCE_PATH,'twice.ts'),'utf8')); const {twice: src}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64')); const {twice}=await import('./src/index.js'); if(twice(-11)!==src(-11)) process.exit(1)"`,
     },
   };
   writeFileSync(join(root, 'migration.config.json'), JSON.stringify(config));
@@ -57,7 +56,7 @@ function answer(work: Assignment, port: Port) {
     },
   };
   if (work.role === 'auditor') {
-    const parity = work.job === 'discovery' || work.job === 'verdict' ? JSON.parse(work.instructions).sourceParity : {};
+    const parity = work.job === 'parity' ? (JSON.parse(work.instructions).sourceParity ?? {}) : {};
     const checkedFiles = readdirSync('.', { recursive: true, withFileTypes: true })
       .filter(entry => entry.isFile()).map(entry => relative('.', join(entry.parentPath, entry.name)))
       .filter(file => work.scope.some(path => path === '.' || path === file || file.startsWith(`${path}/`))).sort();
@@ -65,7 +64,7 @@ function answer(work: Assignment, port: Port) {
       throw new Error('Unexpected arithmetic');
     }
     return {
-      ...pass, checkedFiles, witnessed: work.obligations,
+      ...pass,
       citations: work.obligations.map(id => ({
         id, path: parity[id] ?? (checkedFiles.includes(port.entry) ? port.entry : checkedFiles[0]),
         reason: 'twice adds the input to itself, preserving sign',
@@ -82,7 +81,7 @@ function answer(work: Assignment, port: Port) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, content);
   }
-  return { ...pass, outputFiles: Object.keys(files) };
+  return { ...pass };
 }
 
 export function respond(port: Port) {

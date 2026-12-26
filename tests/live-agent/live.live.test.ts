@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { database } from '../../src/run.ts'
-import { readFacts } from '../../src/state/read-facts.ts'
+import { readFacts } from '../../src/state/read-model.ts'
 import { open } from '../../src/state/schema.ts'
 import { createLiveSession, liveSummary, migrateWithLive } from './harness.ts'
 import { createWorld, promptJobs, removeWorld, start } from '../system/testbed/world.ts'
@@ -17,7 +17,7 @@ it('routes one selected invocation through the guarded live dispatcher', async (
       selector: { role: 'implementer', job: 'task', scope: 'src/foundations/dates.js' },
     })
     const head = await migrateWithLive(world, 'resume', 'unit:foundations', session)
-    expect(head.name).toBe('publish:foundations')
+    expect(head.name).toBe('unit:foundations')
     expect(session.stats.routed).toBe(1)
     expect(session.stats.attempts).toBe(1)
     expect(session.guard.count()).toBe(1)
@@ -26,7 +26,7 @@ it('routes one selected invocation through the guarded live dispatcher', async (
     })
     expect(promptJobs(world)).toContain('implementer.task')
     using db = open(database(world.spec), true)
-    expect(readFacts(db).invocations.filter(invocation => !invocation.simulated)).toHaveLength(1)
+    expect(readFacts(db).invocations.filter(invocation => !invocation.usage?.simulated)).toHaveLength(1)
   } finally {
     removeWorld(world)
   }

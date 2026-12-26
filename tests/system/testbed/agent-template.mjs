@@ -61,7 +61,7 @@ function pass(extra = {}) {
 function contribution(work, cwd) {
   const files = Object.fromEntries(work.scope.filter(path => model.ports[path] !== undefined).map(path => [path, model.ports[path]]))
   write(cwd, files)
-  return pass({ outputFiles: Object.keys(files) })
+  return pass({})
 }
 
 function evidence(work) {
@@ -72,47 +72,56 @@ function evidence(work) {
     instructions = {}
   }
   const parity = instructions !== null && typeof instructions === 'object' ? instructions.sourceParity ?? {} : {}
-  const checkedFiles = [...work.scope]
-  const first = checkedFiles.find(path => path !== '.') ?? checkedFiles[0] ?? '.'
+  const scopeFiles = [...work.scope]
+  const first = scopeFiles.find(path => path !== '.') ?? scopeFiles[0] ?? '.'
   const obligations = work.obligations ?? []
   const findings = work.findings ?? []
   const citations = obligations.map(id => ({
     id,
-    path: checkedFiles.includes(parity[id]) ? parity[id] : first,
+    path: scopeFiles.includes(parity[id]) ? parity[id] : first,
     reason: 'Inspected the assigned target behavior and its source parity.',
   }))
-  const confirmed = findings.map(finding => finding.id)
   for (const finding of findings) {
     citations.push({
       id: finding.id,
-      path: finding.paths.find(path => checkedFiles.includes(path)) ?? first,
+      path: finding.paths.find(path => scopeFiles.includes(path)) ?? first,
       reason: 'Confirmed the causal change against the reported failure.',
     })
   }
+  let parsedEvidence = {}
+  if (typeof work.evidence === 'string') {
+    try {
+      parsedEvidence = JSON.parse(work.evidence)
+    } catch {
+      parsedEvidence = {}
+    }
+  }
+  const spillovers = Array.isArray(parsedEvidence?.outOfScopeEdits) ? parsedEvidence.outOfScopeEdits : []
+  const spilloverReview = spillovers.map(edit => ({
+    path: edit.path,
+    approved: true,
+    note: 'Reviewed and confirmed',
+  }))
   return pass({
     summary: 'Audited the assigned files',
-    checkedFiles,
-    witnessed: [...obligations],
-    confirmed,
     citations,
+    ...(spilloverReview.length ? { spilloverReview } : {}),
   })
 }
 
 function respond(work, cwd) {
   if (work.recoverySubject) {
     if (work.role === 'auditor') return evidence(work)
-    return pass({ summary: 'Corrected only the response trailer', outputFiles: [...work.recoverySubject.edits] })
+    return pass({ summary: 'Corrected only the response trailer' })
   }
   if (work.role === 'planner') return pass({ summary: 'Proposed the ledger modules', plan: model.plan })
   if (work.role === 'auditor') {
-    if (model.failures.parityFinding && work.job === 'discovery'
-      && work.scope.includes('src/analysis/reports.js')
+    if (model.failures.parityFinding && work.job === 'parity'
+      && existsSync(join(cwd, 'src/analysis/reports.js'))
       && readFileSync(join(cwd, 'src/analysis/reports.js'), 'utf8').includes('parity-repair-sentinel')) {
       return {
         status: 'failed',
         summary: 'Reports retain an unreviewed drift marker',
-        checkedFiles: [...work.scope],
-        witnessed: [],
         citations: [],
         findings: [{
           id: 'parity-report-gap',
@@ -128,11 +137,11 @@ function respond(work, cwd) {
   }
   if (work.role === 'finalizer' && work.job === 'test') {
     write(cwd, { 'tests/acceptance.test.js': model.acceptance })
-    return pass({ outputFiles: ['tests/acceptance.test.js'] })
+    return pass({})
   }
   if (work.role === 'finalizer' && work.job === 'docs') {
     write(cwd, { 'README.md': model.documentation })
-    return pass({ outputFiles: ['README.md'] })
+    return pass({})
   }
   if (work.role === 'implementer' && work.job === 'scaffold') {
     const pkg = { name: 'ledger_testbed', version: '0.1.0', private: true, type: 'module' }
@@ -149,40 +158,27 @@ function respond(work, cwd) {
       'src/index.js': 'export {};\n',
     }
     if (model.wideDocuments) {
-      files['src/documents/index.js'] = 'export {};\n'
+      Object.assign(files, model.entries)
     }
     write(cwd, files)
-    return pass({ outputFiles: Object.keys(files) })
-  }
-  if (work.role === 'implementer' && work.job === 'integrate') {
-    const files = Object.fromEntries(Object.entries(model.entries)
-      .filter(([path]) => work.scope.includes(path)))
-    if (Object.keys(files).length) {
-      write(cwd, files)
-      return pass({ outputFiles: Object.keys(files) })
-    }
-    if (work.instructions.includes('Expose accountByName')) {
-      const path = 'src/documents/accounts.js'
-      const contents = `${model.ports[path]}\nexport function accountByName(accounts, name) {\n    return accounts.find(item => item.name === name)\n}\n`
-      write(cwd, { [path]: contents })
-      return pass({ outputFiles: [path] })
-    }
-    return pass({ summary: 'Accepted the composed unit without edits', outputFiles: [] })
+    return pass({})
   }
   if (work.role === 'implementer') {
+    const result = contribution(work, cwd)
     const accountsPath = join(cwd, 'src/documents/accounts.js')
     if (model.failures.apiEvolution && work.scope.includes('src/analysis/rules.js')
       && !(existsSync(accountsPath) && readFileSync(accountsPath, 'utf8').includes('export function accountByName'))) {
-      return {
-        status: 'failed',
-        summary: 'Rules need an account lookup by name',
-        apiChangeRequest: { unit: 'documents', reason: 'Expose accountByName for classification.' },
-      }
+      const path = 'src/documents/accounts.js'
+      const contents = `${model.ports[path]}\nexport function accountByName(accounts, name) {\n    return accounts.find(item => item.name === name)\n}\n`
+      write(cwd, { [path]: contents })
+      return pass({
+        summary: 'Implemented rules and added accountByName helper',
+        outOfScopeEdits: [{ path, reason: 'Expose accountByName for classification.' }],
+      })
     }
-    const result = contribution(work, cwd)
     if (model.failures.responseCorrection && work.attempt === 1
       && work.scope.includes('src/foundations/decimal.js')) {
-      return pass({ summary: 'Wrote the decimal module', outputFiles: [] })
+      return pass({ summary: 'Wrote the decimal module' })
     }
     if (model.failures.gateFailure && work.attempt === 1
       && work.scope.includes('src/foundations/dates.js')) {
@@ -222,7 +218,7 @@ function respond(work, cwd) {
       work.scope.some(root => root === '.' || path === root || path.startsWith(`${root}/`))
       && (!existsSync(join(cwd, path)) || readFileSync(join(cwd, path), 'utf8') !== contents)))
     write(cwd, files)
-    return pass({ outputFiles: Object.keys(files) })
+    return pass({})
   }
   throw new Error(`No scripted response for ${work.role}`)
 }

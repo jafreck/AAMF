@@ -6,6 +6,8 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { baseline } from '../behavior-corpus.ts';
+import { foreignKeyViolations } from '../shared/ledger-probes.ts';
+import { probePairedBaseline, probePairedCandidate } from '../shared/paired-ledger.ts';
 
 const pairs = 16;
 const ref = 'refs/heads/qualification';
@@ -59,43 +61,34 @@ function git(cwd: string, ...args: string[]) {
 
 export function ledger(db: DatabaseSync, engine: Engine, commit: string, tree: string, output: string): Evidence {
   assert.equal(db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
-  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
-  const old = engine === 'baseline';
-  const names = (sql: string) => db.prepare(sql).all().map(row => row.name);
-  const delivery = old
-    ? `SELECT 1 FROM safe_points s JOIN exports e USING(commit_oid) JOIN run_meta r ON r.active_commit=s.commit_oid
-       WHERE r.status='completed' AND s.name='final' AND s.current_record=1 AND s.active_line=1
-       AND e.confirmed_at IS NOT NULL AND e.ref=? AND e.commit_oid=? AND s.tree_oid=?`
-    : `SELECT 1 FROM current d JOIN exports e ON e.acceptance=d.id AND e.oid=d.oid JOIN tips t ON t.id=d.id
-       WHERE d.name='final' AND t.stream='head' AND e.error IS NULL AND e.ended IS NOT NULL
-       AND EXISTS(SELECT 1 FROM sessions WHERE outcome='completed') AND e.ref=? AND e.oid=? AND d.tree=?`;
-  assert(db.prepare(delivery).get(ref, commit, tree), 'Delivery does not match the completed ledger head');
-  const cold = old
-    ? `SELECT 1 FROM verification_runs WHERE status='passed' AND cold=1 AND tree_oid=? AND verification_tree_oid=tree_oid`
-    : `SELECT 1 FROM verifications v JOIN current d USING(attempt) JOIN gates g ON g.verification=v.id
-       WHERE d.name='final' AND v.subject=? AND v.actual=v.subject AND v.kind='cold' AND v.ended IS NOT NULL
-       AND g.name='cold-test' AND g.passed=1 AND NOT EXISTS(SELECT 1 FROM gates WHERE verification=v.id AND passed<>1)`;
-  assert(db.prepare(cold).get(tree), 'Missing final cold verification');
-  const debt = db.prepare(old
-    ? `SELECT count(*) n,sum(status<>'discharged') unresolved FROM obligations`
-    : `SELECT count(*) n,sum(s.status<>'satisfied') unresolved FROM shard_settlements s JOIN current d USING(attempt)
-       WHERE d.name='final'`).get();
-  assert(debt?.n && debt.unresolved === 0, 'Missing, waived or unresolved obligations');
-  const assurance = old ? /Assurance level:\s*([\w-]+)/.exec(output)?.[1] :
-    db.prepare(`SELECT 1 FROM gates g JOIN verifications v ON g.verification=v.id JOIN current d USING(attempt)
-      WHERE d.name='final' AND v.kind='cold' AND v.subject=? AND g.name='oracle-verify' AND g.passed=1`).get(tree)
-      ? 'differentially-verified' : 'built-and-audited';
-  const tasks = names(old ? `SELECT task_id name FROM tasks WHERE status='integrated'`
-    : `SELECT substr(name,6) name FROM current WHERE name LIKE 'task:%'`);
-  const units = names(old ? `SELECT unit_id name FROM units WHERE status='certified' AND certificate_id IS NOT NULL`
-    : `SELECT c.unit name FROM certificates c JOIN tips t ON t.id=c.acceptance AND t.stream='unit:'||c.unit`);
-  const calls = db.prepare(old
-    ? `SELECT role,count(*) n,sum(status IS NOT 'ok' OR duration_ms IS NULL OR
-       dispatch_json->>'backend' IS NOT 'replay') failed FROM invocations GROUP BY role`
-    : `SELECT a.role,count(*) n,sum(i.error IS NOT NULL OR i.ended IS NULL OR i.metadata->>'backend' IS NOT 'replay') failed
-       FROM invocations i JOIN assignments a ON a.id=i.assignment GROUP BY a.role`).all();
-  assert(calls.every(row => row.failed === 0), 'Failed, incomplete or non-replay dispatch');
-  return expected.parse({ tree, tasks, units, assurance, dispatches: Object.fromEntries(calls.map(row => [row.role, row.n])) });
+  assert.deepEqual(foreignKeyViolations(db), []);
+  if (engine === 'candidate') {
+    const probed = probePairedCandidate(db, ref, commit, tree);
+    assert(probed.delivered, 'Delivery does not match the completed ledger head');
+    assert(probed.coldPassed, 'Missing final cold verification');
+    assert.equal(probed.openFindings, 0, 'Missing, waived or unresolved obligations');
+    assert(probed.calls.every(row => row.failed === 0), 'Failed, incomplete or non-replay dispatch');
+    return expected.parse({
+      tree,
+      tasks: probed.tasks,
+      units: probed.units,
+      assurance: probed.oracleVerified ? 'differentially-verified' : 'built-and-audited',
+      dispatches: Object.fromEntries(probed.calls.map(row => [row.role, row.n])),
+    });
+  }
+  const probed = probePairedBaseline(db, ref, commit, tree);
+  assert(probed.delivered, 'Delivery does not match the completed ledger head');
+  assert(probed.coldPassed, 'Missing final cold verification');
+  assert(probed.debt.n && probed.debt.unresolved === 0, 'Missing, waived or unresolved obligations');
+  const assurance = /Assurance level:\s*([\w-]+)/.exec(output)?.[1];
+  assert(probed.calls.every(row => row.failed === 0), 'Failed, incomplete or non-replay dispatch');
+  return expected.parse({
+    tree,
+    tasks: probed.tasks,
+    units: probed.units,
+    assurance,
+    dispatches: Object.fromEntries(probed.calls.map(row => [row.role, row.n])),
+  });
 }
 
 function size(path: string) {

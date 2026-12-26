@@ -20,7 +20,3 @@ export const esc = (value: string) => value.replace(/[&<>"']/g, c => entities[c]
 export function clip(text: string, max: number) {
   return text.length > max ? `${text.slice(0, Math.max(0, max - 1))}…` : text;
 }
-
-export function clear(element: Element) {
-  element.replaceChildren();
-}
