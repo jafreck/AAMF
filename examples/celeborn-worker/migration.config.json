@@ -99,23 +99,20 @@
     }
   },
   "guidance": [
-    "Replace the full Apache Celeborn 0.7.0 Worker from commit 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23. Unchanged JVM Masters, JVM Workers and shipped Spark, Flink, MapReduce, Tez and C++ clients must interoperate with the Rust Worker. Do not port or fork the Master, LifecycleManager or clients.",
-    "Cover reduce and map partitions, ordinary and merged push, replication, commit, chunk and credit-stream fetch, partition sorting, memory/HDD/SSD/HDFS/S3/OSS storage, tiering, multipart upload, same-directory crash recovery, HA Master registration, TLS/SASL, v1 REST, metrics and graceful drain. Do not omit, stub or silently downgrade any mode.",
-    "Use a Cargo workspace with a package per migration unit. Keep Cargo.lock committed and preserve the operator's offline oracle, fixtures and policy checks. Route replay through the same codecs and state handlers as the live Worker; do not create an adapter that can answer independently of production code.",
-    "Match JVM wire bytes, statuses, ordering and side effects; use actual JVM traces, not just protobuf declarations. Normalize only explicitly nondeterministic fields such as addresses, process IDs and timestamps. Bound all queues, buffers, file handles and connections, and reject malformed input without panicking.",
-    "If the safe-Rust policy or a required gate cannot be met, stop and report the blocker. Offline certification does not replace independent Linux live interoperability, crash/durability, storage, rollover, performance and soak qualification before release.",
-    "Expose the Worker as target/debug/celeborn-worker. It must accept --host and --properties-file, adopt inherited listeners from LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES and CADRE_LOOPBACK_PORTS without calling listen on them, and route those sockets through its production handlers. Use a pure-Rust fd-adoption crate (e.g., listenfd, which wraps FromRawFd internally so first-party crates keep #![forbid(unsafe_code)] without nix); map LISTEN_FDNAMES indices to take_tcp_listener(index) because listenfd does not parse LISTEN_FDNAMES or CADRE_LOOPBACK_PORTS. Passing the listener-handoff oracle is a prerequisite, not behavioral evidence.",
-    "Load TLS keystores and truststores from the configured .jks files (e.g., server.jks, truststore.jks) in pure Rust (JKS format with SHA-1 integrity verification, Java KeyProtector OID 1.3.6.1.4.1.42.2.17.1.1 private key decryption, PKCS#8 keys, and X.509 certificate chains); do not rely on openssl, native-tls, or oracle-only PEM sidecars.",
-    "Use pure-Rust TLS/crypto and compression crates so policy checks forbidding cc/cmake/openssl/native-tls pass (avoid ring, aws-lc-rs, and zstd/zstd-sys; prefer pure-Rust ruzstd or zstdr for zstd and lz4_flex for lz4). Note that experimental pure-Rust rustls crypto providers such as rustls-rustcrypto are not production-hardened and may affect throughput/latency; evaluate against the performance requirement and stop/report if safe-Rust TLS cannot satisfy both policy and performance gates. offlineVerify is false so online agent turns can fetch and lock dependencies, while verification still runs network-isolated with --locked against committed Cargo.lock."
+    "Replace the full Apache Celeborn 0.7.0 Worker (commit 90d79ff96ed26d3ce9ccac0b0d4f653601d73c23) so unchanged JVM Masters, JVM Workers, and shipped Spark, Flink, MapReduce, Tez, and C++ clients interoperate. Do not port or fork the Master, LifecycleManager, or clients.",
+    "Cover reduce and map partitions, ordinary and merged push, replication, commit, chunk and credit-stream fetch, partition sorting, memory/HDD/SSD/HDFS/S3/OSS storage, tiering, multipart upload, same-directory crash recovery, HA Master registration, TLS/SASL, v1 REST, metrics, and graceful drain without omitting, stubbing, or downgrading any mode. Use redb for the Worker's own recovery metadata under celeborn.worker.graceful.shutdown.recoverPath (never inside celeborn.worker.storage.dirs; JVM RocksDB/LevelDB compatibility is not required), and use production-ready client libraries/SDKs for HDFS, S3, and OSS.",
+    "Use a Cargo workspace with one package per migration unit, keep Cargo.lock committed, and route replay through production codecs and state handlers. Match JVM wire bytes, on-disk storage layout/hashes, statuses, ordering, and side effects from actual JVM traces (not just protobuf declarations), normalizing only explicitly nondeterministic fields (addresses, PIDs, timestamps). Bound queues, buffers, file handles, and connections, and reject malformed input without panicking.",
+    "Expose target/debug/celeborn-worker accepting --host and --properties-file, adopting inherited listeners from LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES, and CADRE_LOOPBACK_PORTS without calling listen. Use an fd-adoption crate (e.g., listenfd); read LISTEN_FDNAMES before ListenFd::from_env() consumes the env vars and map indices to take_tcp_listener(index).",
+    "Use production-ready dependencies for TLS/crypto, compression, and remote storage: rustls + tokio-rustls with aws-lc-rs, zstd, and lz4_flex matching lz4-java raw block framing. Load TLS keystores/truststores from modern PKCS#12 files (including .jks-named fixtures without keyStoreType/trustStoreType, supporting TLSv1.2) without oracle-only PEM sidecars; legacy JKS and legacy PKCS#12 ciphers (3DES/RC2) are not required. If a policy or required gate cannot be met, stop and report the blocker."
   ],
   "requirements": [
     {
       "id": "rust-native-architecture",
-      "description": "The Worker's externally observable contract, durability, safety, resource bounds and measured performance targets are the migration requirements. Design a Rust-native Worker rather than translating the JVM implementation's structure: internal JVM mechanisms are not requirements unless they are necessary to satisfy those properties. Keep a JVM-specific mechanism such as GC or off-heap memory management, object or byte-buffer pools, thread-pool layout, or allocation or synchronization patterns that exist only to avoid JVM costs only when its observable effects are required by the external contract or a configured measurable requirement; otherwise choose the simplest safe-Rust design and re-derive optimization choices against Rust's cost model. In the proposal architecture and affected unit contracts, identify consequential source-structure departures and the Rust mechanisms replacing them."
+      "description": "Design a Rust-native Worker that satisfies the external contract, durability, safety, resource bounds, and performance targets without mirroring JVM-specific internals (GC/off-heap buffers, pools, thread layouts, or JVM-only synchronization) unless their observable effects are required. Identify consequential source-structure departures and their Rust replacements in the proposal and affected unit contracts."
     },
     {
       "id": "safe-rust",
-      "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No FFI, mmap, sendfile, io_uring, JNI or native bindings."
+      "description": "Every first-party crate root uses #![forbid(unsafe_code)]. No first-party FFI, mmap, sendfile, io_uring, JNI or native bindings. Production-ready third-party dependencies (including native libraries for TLS/crypto, compression and remote storage) are governed by policy.prohibitedDependencies."
     },
     {
       "id": "durability",
@@ -125,11 +122,11 @@
     {
       "id": "performance",
       "scope": "workspace",
-      "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement."
+      "description": "Measure performance on --release builds (not target/debug/celeborn-worker): throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile, with a preregistered >= 20% CPU or RSS improvement. Revisit thresholds only with profiling evidence after enabling production native TLS/crypto and compression dependencies."
     },
     {
       "id": "settings-validation",
-      "description": "Reject unknown or unsupported Worker settings at startup."
+      "description": "Reject unknown or unsupported celeborn.worker.* settings (and explicitly unsupported modes) at startup, while ignoring non-worker namespaces (e.g., celeborn.master.*, celeborn.client.*) and supporting celeborn.metrics.conf.* wildcards so shared Celeborn configuration files load cleanly."
     }
   ],
   "policy": {
@@ -139,8 +136,6 @@
       "j4rs",
       "bindgen",
       "cxx",
-      "cc",
-      "cmake",
       "rocksdb",
       "librocksdb-sys",
       "leveldb",
@@ -150,9 +145,6 @@
       "tokio-uring",
       "glommio",
       "nix",
-      "hdfs-sys",
-      "libhdfs3-sys",
-      "fs-hdfs3",
       "openssl",
       "openssl-sys",
       "native-tls"
