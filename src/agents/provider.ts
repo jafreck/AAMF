@@ -134,7 +134,7 @@ export function provider(spec: Spec, rateLimitGate: RateLimitGate, logger: Logge
       ...(dshPatch ? [dirname(dshPatch)] : []),
       ...(grants.shell ? (pack.environment.toolReadableRoots?.() ?? []) : []),
     ];
-    const roots = readOnly ? [] : await writableRoots(cwd, work);
+    const roots = readOnly ? [] : input.allowSpillover ? [cwd] : await writableRoots(cwd, work);
     if (dshHome) roots.push(dshHome);
     const cacheRoot = grants.shell && hasCacheEnv ? join(pipeline.stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {

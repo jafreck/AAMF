@@ -52,6 +52,7 @@
     "test:celeborn": "vitest run --config vitest.celeborn.config.ts",
     "test:testbed": "vitest run --project system tests/system/testbed",
     "test:testbed:live": "node tests/live-agent/harness.ts",
+    "pretest:cross": "npm run sql",
     "test:cross": "node tests/qualification/cross.ts",
     "test:paired": "npm run build && node tests/qualification/paired.ts",
     "test:providers": "node tests/qualification/providers.ts",

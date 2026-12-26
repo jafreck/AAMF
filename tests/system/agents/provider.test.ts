@@ -1,7 +1,7 @@
 import { accounting, env, root, spec, work } from '../../shared/agent.ts';
 import { SandboxService } from '@cadre-dev/framework/runtime';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
@@ -171,14 +171,22 @@ it('counts Cadre’s physical Copilot fallback separately and reads the final as
   expect(args).not.toContain('--allow-all-tools');
   expect(args).toEqual(expect.arrayContaining(['--allow-tool=write', '--allow-tool=shell', '--context', 'long_context',
     '--reasoning-effort', 'medium', '--model', 'chosen']));
-  expect(accounting.start).toHaveBeenCalledTimes(2);
-  expect(accounting.finish.mock.calls).toEqual([
-    [accounting.start.mock.results[0].value, { coverage: 'unknown' }, expect.stringContaining('--usage-output-file')],
-    [accounting.start.mock.results[1].value, expect.objectContaining({ input: 7, output: 1, cacheRead: 2, observedModel: 'observed' }), undefined],
-  ]);
-  expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({
-    retry: 'transport', parent: accounting.start.mock.results[0].value,
-  }));
+  if (process.platform === 'darwin' || process.platform === 'linux') {
+    expect(accounting.start).toHaveBeenCalledTimes(2);
+    expect(accounting.finish.mock.calls).toEqual([
+      [accounting.start.mock.results[0].value, { coverage: 'unknown' }, expect.stringContaining('--usage-output-file')],
+      [accounting.start.mock.results[1].value, expect.objectContaining({ input: 7, output: 1, cacheRead: 2, observedModel: 'observed' }), undefined],
+    ]);
+    expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({
+      retry: 'transport', parent: accounting.start.mock.results[0].value,
+    }));
+  } else {
+    expect(args).not.toContain('--usage-output-file');
+    expect(accounting.start).toHaveBeenCalledTimes(1);
+    expect(accounting.finish.mock.calls).toEqual([
+      [accounting.start.mock.results[0].value, expect.objectContaining({ input: 7, output: 1, cacheRead: 2, observedModel: 'observed' }), undefined],
+    ]);
+  }
 });
 
 it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentation grants at the CLI boundary', async runtime => {
@@ -370,23 +378,60 @@ it('terminates timed-out children and leaves unreported usage unknown', async ()
 
 it('cancels a running provider, drains its child process and settles exactly once', async () => {
   const ready = join(env.cwd, 'ready');
+  const posix = process.platform !== 'win32';
+  const fifo = join(env.cwd, 'alive.fifo');
+  let fifoFd: number | undefined;
+  const childCode = posix
+    ? `const fs = require('node:fs'); const fd = fs.openSync(${JSON.stringify(fifo)}, 'w'); fs.writeSync(fd, '1'); fs.writeFileSync(${JSON.stringify(ready)}, String(process.pid)); setInterval(() => { void fd; }, 1000);`
+    : 'setInterval(() => {}, 1000)';
+  const parentSetup = posix
+    ? `import { execFileSync } from 'node:child_process'; execFileSync('mkfifo', [${JSON.stringify(fifo)}]);`
+    : '';
+  const parentReady = posix ? '' : `writeFileSync(${JSON.stringify(ready)}, String(child.pid));`;
   cli('claude-code', `
     import { spawn } from 'node:child_process';
     import { writeFileSync } from 'node:fs';
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio:'inherit'});
-    writeFileSync(${JSON.stringify(ready)}, String(child.pid));
+    ${parentSetup}
+    const child = spawn(process.execPath, ['-e', ${JSON.stringify(childCode)}], {stdio:'inherit'});
+    ${parentReady}
     setInterval(() => {}, 1000);
   `);
   const controller = new AbortController();
   const running = createDispatch(spec)({ ...work, context: 'z'.repeat(150000) }, { ...env, signal: controller.signal }, accounting);
   try {
+    if (posix) {
+      await vi.waitFor(() => expect(existsSync(fifo)).toBe(true), { timeout: 3000 });
+      fifoFd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    }
     await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 3000 });
-  } finally {
     controller.abort(new Error('Stop provider'));
     await expect(running).rejects.toThrow('Stop provider');
+    if (fifoFd !== undefined) {
+      const fd = fifoFd;
+      const buf = Buffer.alloc(16);
+      await vi.waitFor(() => {
+        let bytesRead: number;
+        try {
+          bytesRead = readSync(fd, buf, 0, buf.length, null);
+        } catch (error) {
+          if (error && typeof error === 'object' && 'code' in error && error.code === 'EAGAIN') {
+            throw new Error('child still alive');
+          }
+          throw error;
+        }
+        if (bytesRead !== 0) throw new Error('child still alive');
+      });
+    } else {
+      const pid = Number(readFileSync(ready, 'utf8'));
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
+    }
+  } finally {
+    if (!controller.signal.aborted) {
+      controller.abort(new Error('Stop provider'));
+      await expect(running).rejects.toThrow('Stop provider');
+    }
+    if (fifoFd !== undefined) closeSync(fifoFd);
   }
-  const pid = Number(readFileSync(ready, 'utf8'));
-  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/));
   expect(readdirSync(spec.pipeline.stateDir).filter(name => name.startsWith('aamf-input-'))).toEqual([]);
   expect(accounting.finish.mock.calls).toEqual([[accounting.start.mock.results[0].value,
     expect.objectContaining({ coverage: 'unknown' }), 'Agent invocation cancelled']]);
