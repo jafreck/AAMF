@@ -19,8 +19,7 @@ export async function verifyMigrationFixture(inject: boolean) {
     source: { path: source, language: 'ts' },
     target: { outputPath: target, language: 'js' },
     oracle: {
-      captureCommand: `node --input-type=module -e "import { writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { double } from './original.ts'; writeFileSync(join(process.env.AAMF_ORACLE_DIR, 'answer'), String(double(4)) + '\\n')"`,
-      verifyCommand: `node --input-type=module -e "import { double } from './src/index.js'; import { readFileSync } from 'node:fs'; import { join } from 'node:path'; if (String(double(4)) !== readFileSync(join(process.env.AAMF_ORACLE_DIR, 'answer'),'utf8').trim()) process.exit(1)"`,
+      verifyCommand: `node --input-type=module -e "import { readFileSync } from 'node:fs'; import { stripTypeScriptTypes } from 'node:module'; import { join } from 'node:path'; const code = stripTypeScriptTypes(readFileSync(join(process.env.AAMF_SOURCE_PATH, 'original.ts'), 'utf8')); const { double: src } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64')); const { double } = await import('./src/index.js'); if (double(4) !== src(4)) process.exit(1)"`,
     },
     agents: { runtime: 'claude-code', cliCommand: cli },
     pipeline: { stateDir: join(dir, 'state'), confinement: { enabled: true } },

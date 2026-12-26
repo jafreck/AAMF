@@ -283,7 +283,7 @@ export class Inspector {
       const src = c.run.source;
       parts.push(h('section', {}, h('h3', {}, 'Indexed source'), src
         ? h('ul', { class: 'steps' }, h('li', {}, h('code', { title: src.fingerprint }, clip(src.fingerprint, 16)),
-          h('span', { class: 'muted', title: src.digest }, `digest ${clip(src.digest, 12)} · ${src.baseline ? 'oracle baseline captured' : 'no oracle baseline'}`)))
+          h('span', { class: 'muted', title: src.digest }, `digest ${clip(src.digest, 12)}`)))
         : h('p', { class: 'muted' }, 'No source is indexed yet.')));
     }
     const upstream = c.run.flow.links.filter(l => l.to === n.id).map(l => c.nodes.get(l.from)!).filter(Boolean);

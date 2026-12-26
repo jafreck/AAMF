@@ -15,7 +15,7 @@ function measure(count: number) {
   using db = open(file);
   const writer = claim(db, {});
   const initial = { commit: 'empty', tree: 'empty' };
-  recordSource(writer, { fingerprint: 'source', baseline: null });
+  recordSource(writer, { fingerprint: 'source' });
   const initStep = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: initial });
   completeStep(writer, initStep.id, { result: initial });
   let head = recordCheckpoint(writer, { name: 'init', stage: 0, revision: initial, stepId: initStep.id });

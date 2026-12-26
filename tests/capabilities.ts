@@ -84,8 +84,8 @@ for (const [scope, expected] of Object.entries(gates)) {
       `system/verification/index:${scope} runs the exact`, `system/verification/index:${scope} blocks missing or failed ${gate}`);
   }
 }
-add('oracle:capture', 'M6', 'Preserve binary evidence; detect behaviorally wrong mutations',
-  'system/verification/oracle:round-trips binary', 'system/qualification/oracle:rejects a compiling mutation');
+add('oracle:verify', 'M6', 'Verify oracle behavior without modifying candidates; detect behaviorally wrong mutations',
+  'system/verification/oracle:verifies oracle behavior', 'system/qualification/oracle:rejects a compiling mutation');
 add('knowledge', 'M7', 'Require indexed symbols, profiles, assets and exact selected source bytes',
   'system/knowledge/index:indexes real SCIP', 'system/knowledge/index:does not accept a files-only baseline');
 add('plan', 'M7', 'Freeze covered, attributed ranges on a validated DAG',

@@ -13,7 +13,6 @@ export interface Services {
   readonly writer: Writer;
   readonly git: Git;
   readonly source: Source;
-  readonly baseline?: string;
   readonly verify: Verify;
   readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly reconcile?: (cwd: string, changedPaths: readonly string[], signal: AbortSignal) => Promise<readonly string[]>;

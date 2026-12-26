@@ -496,7 +496,6 @@ async function runDeterministicGates(
     () => s.verify({
       cwd,
       sourceRoot: s.source.root,
-      baseline: s.baseline,
       stage: options.stage,
       signal,
       scope: options.scope,

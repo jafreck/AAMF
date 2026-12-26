@@ -6,14 +6,12 @@ import { write, type Statements, type Writer } from './transaction.ts';
 
 export interface SourceInput {
   fingerprint: string;
-  baseline?: string | null;
   manifest?: string | null;
   overview?: string | null;
 }
 
 export interface SourceRecord {
   fingerprint: string;
-  baseline: string | null;
   digest: string;
   manifest: string | null;
   overview: string | null;
@@ -67,7 +65,6 @@ const generationRow = z.object({ generation: z.number() });
 const objectRow = z.object({ commit: z.string(), tree: z.string() });
 const sourceRow = z.object({
   fingerprint: z.string(),
-  baseline: z.string().nullable(),
   digest: z.string(),
   manifest: z.string().nullable(),
   overview: z.string().nullable(),
@@ -126,7 +123,7 @@ export function allObjects(db: Statements): Revision[] {
 }
 
 function validateSourceRow(row: SourceRecord): SourceRecord {
-  if (row.digest !== hash({ fingerprint: row.fingerprint, baseline: row.baseline })) {
+  if (row.digest !== hash({ fingerprint: row.fingerprint })) {
     throw new Error('Invalid source binding digest');
   }
   if (row.manifest !== null && createHash('sha256').update(row.manifest).digest('hex') !== row.fingerprint) {
@@ -136,29 +133,27 @@ function validateSourceRow(row: SourceRecord): SourceRecord {
 }
 
 export function recordSource(writer: Writer, input: SourceInput): SourceRecord {
-  const baseline = input.baseline ?? null;
   const manifest = input.manifest ?? null;
   const overview = input.overview ?? null;
   if (manifest !== null && createHash('sha256').update(manifest).digest('hex') !== input.fingerprint) {
     throw new Error('Invalid source manifest');
   }
-  const sourceDigest = hash({ fingerprint: input.fingerprint, baseline });
+  const sourceDigest = hash({ fingerprint: input.fingerprint });
   return write(writer, db => {
-    const existing = db.prepare('SELECT fingerprint,baseline,digest,manifest,overview FROM sources LIMIT 1').get();
+    const existing = db.prepare('SELECT fingerprint,digest,manifest,overview FROM sources LIMIT 1').get();
     if (existing) {
       const parsed = validateSourceRow(sourceRow.parse(existing));
       if (parsed.fingerprint !== input.fingerprint) throw new Error('Source identity changed');
-      if (parsed.digest !== sourceDigest) throw new Error('Source baseline changed');
       return parsed;
     }
-    db.prepare('INSERT INTO sources(fingerprint,baseline,digest,manifest,overview) VALUES(?,?,?,?,?)')
-      .run(input.fingerprint, baseline, sourceDigest, manifest, overview);
-    return { fingerprint: input.fingerprint, baseline, digest: sourceDigest, manifest, overview };
+    db.prepare('INSERT INTO sources(fingerprint,digest,manifest,overview) VALUES(?,?,?,?)')
+      .run(input.fingerprint, sourceDigest, manifest, overview);
+    return { fingerprint: input.fingerprint, digest: sourceDigest, manifest, overview };
   });
 }
 
 export function boundSource(db: Statements): SourceRecord | undefined {
-  const row = db.prepare('SELECT fingerprint,baseline,digest,manifest,overview FROM sources LIMIT 1').get();
+  const row = db.prepare('SELECT fingerprint,digest,manifest,overview FROM sources LIMIT 1').get();
   if (!row) return undefined;
   return validateSourceRow(sourceRow.parse(row));
 }

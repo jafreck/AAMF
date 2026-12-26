@@ -198,7 +198,6 @@ const sessionRow = z.object({
 
 const sourceRow = z.object({
   fingerprint: z.string(),
-  baseline: z.string().nullable(),
   digest: z.string(),
   manifest: z.string().nullable(),
   overview: z.string().nullable(),

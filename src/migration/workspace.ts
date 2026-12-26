@@ -16,7 +16,6 @@ import {
   startStep,
 } from '../state/execution.ts';
 import { hash } from '../state/schema.ts';
-import { baselineScenarios } from '../verification/oracle.ts';
 import { launchStageAgent, type RetryPrevious } from './invocation.ts';
 import { pathsOverlap } from './locks.ts';
 import { runParityCycle, runVerifyCycle } from './repair.ts';
@@ -217,7 +216,6 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
   }
 
   const maxAttempts = 1 + s.spec.verification.maxFinalRetries;
-  const scenarios = s.baseline ? baselineScenarios(s.baseline) : [];
   let current = verifiedRev;
   const protectedSet = new Set<string>();
   const requiredTestMap = new Map<string, TestIdentity>();
@@ -250,7 +248,7 @@ export async function finalize(s: Services, signal: AbortSignal): Promise<void> 
             job: 'test',
             contextScope: { kind: 'workspace' },
             selection: { paths: tests, obligations: [] },
-            finalization: { files, scenarios },
+            finalization: { files },
           },
         });
         const captured = await s.git.snapshot(cwd, current, tests, 'final:test');

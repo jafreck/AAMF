@@ -98,7 +98,7 @@ it('reuses a bound source manifest on resume and rewind, and falls back to index
     const writer = claim(db, spec);
     const rev = await repository(spec).git.initial();
     await repository(spec).git.pin(rev);
-    recordSource(writer, { fingerprint, baseline: null, manifest });
+    recordSource(writer, { fingerprint, manifest });
     const step = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: rev });
     completeStep(writer, step.id, { result: rev });
     recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev, stepId: step.id });
@@ -150,7 +150,7 @@ it('falls back to indexing when a bound run has no stored manifest', async () =>
     const writer = claim(db, spec);
     const rev = await repository(spec).git.initial();
     await repository(spec).git.pin(rev);
-    recordSource(writer, { fingerprint: 'source', baseline: null });
+    recordSource(writer, { fingerprint: 'source' });
     const step = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: rev });
     completeStep(writer, step.id, { result: rev });
     recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev, stepId: step.id });

@@ -13,7 +13,7 @@ import { unit, type Gate, type Verification } from '../../../src/contracts.ts';
 import { language } from '../../../src/languages/index.ts';
 import { preservesPosixMode } from '../../../src/platform.ts';
 import { schema, verificationProfile, type Spec } from '../../../src/spec.ts';
-import { assess, captureBaseline, createFormat, createVerify, requiredGates } from '../../../src/verification/index.ts';
+import { assess, createFormat, createVerify, requiredGates } from '../../../src/verification/index.ts';
 import { files, snapshot } from '../../../src/verification/tree.ts';
 import { gates as scopeGates } from '../../behavior-corpus.ts';
 
@@ -112,7 +112,6 @@ it('uses custom packs, manifest package selectors and explicit unit boundaries',
   const member = unit.parse({ id: 'u', root: 'lib', packageName: 'declared', contract: 'api',
     publicBoundary: true, tasks: [{ id: 't', paths: ['lib/x.js'], sources: ['input'], description: 'port' }] });
   spec.oracle = {
-    captureCommand: node("const fs=require('fs'),p=require('path');fs.copyFileSync('input',p.join(process.env.AAMF_ORACLE_DIR,'data'));"),
     verifyCommand: node('process.exit(3);'),
   };
   const gates = await verify('unit', { unit: member });
@@ -172,19 +171,16 @@ it('rechecks public and external boundaries and scoped lint on workspace and col
   expect((await verify('workspace')).at(-1)).toMatchObject({ passed: false, diagnostics: expect.stringContaining('Scoped lint') });
 });
 
-it('binds exact proof to the tree, profile, baseline, stage, unit and complete suite', async () => {
+it('binds exact proof to the tree, profile, stage, unit and complete suite', async () => {
   const { spec, verify, env } = await fixture();
   spec.oracle = {
-    captureCommand: node("const fs=require('fs'),p=require('path');fs.copyFileSync('input',p.join(process.env.AAMF_ORACLE_DIR,'data'));"),
     verifyCommand: node("if(!require('fs').readFileSync('src/index.js','utf8').includes('42'))process.exit(1);"),
   };
   const tree = (await snapshot(env.cwd, await files(env.cwd), 'sha1')).tree;
-  const baseline = await captureBaseline(spec, env);
-  const subject = { ...env, scope: 'cold' as const, tree, baseline, stage: 5, profile: verificationProfile(spec) };
+  const subject = { ...env, scope: 'cold' as const, tree, stage: 5, profile: verificationProfile(spec) };
   const gates = await verify('cold', subject);
   expect(assess(spec, subject, gates)).toBe('differential');
   expect(assess(spec, { ...subject, stage: 4 }, gates)).toBe('blocked');
-  expect(assess(spec, { ...subject, baseline: 'other' }, gates)).toBe('blocked');
   expect(assess(spec, subject, [...gates, gates[0]])).toBe('blocked');
   expect(assess(spec, subject, gates.slice(0, -1))).toBe('blocked');
   for (const mismatch of [{ tree: '0'.repeat(40) }, { profile: 'other' }]) {
@@ -320,9 +316,8 @@ for (const scope of Object.keys(scopeGates) as Verification['scope'][]) describe
     const root = await mkdtemp(resolve('.gate-corpus-'));
     const commands = scriptCommands(async ({ command, args, cwd, env }) => {
       if (isOxlintCheck(command, args)) return { stdout: '{"diagnostics":[]}' };
-      const expected = join(env!.AAMF_ORACLE_DIR!, 'expected');
+      const expected = join(env!.AAMF_SOURCE_PATH!, 'expected');
       switch (command) {
-        case 'capture': await writeFile(expected, await readFile(join(cwd, 'expected'))); break;
         case 'compare':
         case 'differential':
           return { exitCode: await readFile(join(cwd, 'value.js'), 'utf8') === await readFile(expected, 'utf8') ? 0 : 1 };
@@ -354,14 +349,13 @@ for (const scope of Object.keys(scopeGates) as Verification['scope'][]) describe
         } },
         pipeline: { stateDir: join(root, 'state'), confinement: { enabled: true } },
         oracle: {
-          captureCommand: 'capture', verifyCommand: 'compare',
+          verifyCommand: 'compare',
           differentialCommand: 'differential',
         },
       });
       const env = { cwd, sourceRoot, signal: new AbortController().signal };
       subject = {
         ...env, scope, tree: (await snapshot(cwd, await files(cwd), 'sha1')).tree, profile: verificationProfile(spec),
-        baseline: await captureBaseline(spec, env),
         unit: scoped ? unit.parse({
           id: 'lib', root: '.', contract: 'value', publicBoundary: true,
           tasks: [{ id: 'answer', paths: ['value.js'], sources: ['expected'], description: 'Export answer' }],

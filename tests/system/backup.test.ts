@@ -24,7 +24,6 @@ test('backs up SQLite WAL facts and only their Git holders, restoring a checked 
   });
   const manifest = JSON.stringify({ files: ['src.c'] });
   const fingerprint = createHash('sha256').update(manifest).digest('hex');
-  const baseline = JSON.stringify([['expected', 'YWJj']]);
   const database = join(state, 'run.db');
   await mkdir(state);
   const db = open(database);
@@ -37,7 +36,7 @@ test('backs up SQLite WAL facts and only their Git holders, restoring a checked 
   });
   await git.pin(initial);
   await git.pin(rev);
-  recordSource(writer, { fingerprint, manifest, baseline });
+  recordSource(writer, { fingerprint, manifest });
   const step = startStep(writer, { stage: 0, kind: 'init', name: 'init', base: rev });
   completeStep(writer, step.id, { result: rev });
   recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev, stepId: step.id });
@@ -68,7 +67,7 @@ test('backs up SQLite WAL facts and only their Git holders, restoring a checked 
   const resumed = claim(restored, spec);
   expect(resumed.runId).toEqual(writer.runId);
   expect(latestCheckpoint(restored)).toMatchObject(rev);
-  expect(boundSource(restored)).toMatchObject({ manifest, fingerprint, baseline });
+  expect(boundSource(restored)).toMatchObject({ manifest, fingerprint });
   await using reopened = await openGit(spec, resumed.runId);
   await reopened.checkAll(allObjects(restored));
   await expect(reopened.check(initial)).rejects.toThrow(/pin/);

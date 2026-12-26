@@ -226,7 +226,7 @@ Do not modify production code.`, {
   }, owned, e2e, {
     test: defineJob('finalizer', 'test', 'shell', [5], owned, e2e, {
       criteria: `Edit only the exact tests in scope. Use workspace commands and the configured entry points and assets.
-Oracle scenarios describe independent verification, not files or commands available in the checkout.
+Oracle commands describe independent verification, not files or commands available in the checkout.
 Use unique test names per file. Each defect needs a failing assertion.
 Assert production crashes: unasserted crashes, hook and load failures cannot be attributed.
 For defects return failed and one finding per failing assertion with test:{path,name},

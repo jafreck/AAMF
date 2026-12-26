@@ -10,10 +10,7 @@ flowchart TD
   Select --> Snap["Copy immutable read-only source snapshot & compute SHA-256 digests"]
   Snap --> Lore["Build or reuse Lore SCIP database (lore.db)"]
   Lore --> Extract["Extract top-level declarations, call/type seams, modules, cycles & line counts"]
-  Extract --> Baseline{"Oracle configured?"}
-  Baseline -->|"Yes"| Capture["Capture immutable oracle baseline on disposable source copy"]
-  Baseline -->|"No"| Pin["Pin initial target Git revision"]
-  Capture --> Pin
+  Extract --> Pin["Pin initial target Git revision"]
   Pin --> Record["Record source binding + init checkpoint"]
 ```
 

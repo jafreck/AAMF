@@ -26,7 +26,7 @@ erDiagram
 | --- | --- |
 | `runs` | Single-row run identity: `id`, canonical `config` digest, active `owner` session, current `generation`, monotonic write `revision`, `profile`, and `planning` digests. |
 | `sessions` | Lifecycle log of every CLI invocation (`started`, `ended`, `outcome`, `error`, `settings`, retry overrides `retry_target`/`retry_model`/`retry_guidance`). |
-| `sources` | Bound source `fingerprint`, serialized oracle `baseline`, `digest`, canonical `manifest`, and Lore SCIP `overview`. |
+| `sources` | Bound source `fingerprint`, `digest`, canonical `manifest`, and Lore SCIP `overview`. |
 | `plans` | Proposed and active plan revisions per generation (`revision`, `parent_revision`, `status`, `plan_json`, `requirements_json`, `guidance_json`, `reason`, `trigger_unit`). |
 | `git_objects` | All pinned `(oid, tree)` pairs retained for GC safety, integrity validation, and backup bundling. |
 | `checkpoints` | Named boundaries per generation (`init`, `plan`, `skeleton`, `unit:<id>`, `sync:rN`, `oracle`, `verified`, `adopted`, `final`) chained via `parent`. |
