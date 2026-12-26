@@ -1,6 +1,6 @@
 # Migration flow
 
-This guide describes the migration pipeline. It is a six-stage migration, from source indexing through final assurance. Reaching `final` does not change the user's branch; delivery is an explicit `export`.
+This guide describes the end-to-end AAMF migration pipeline, from Lore SCIP structural indexing through final verification and export. Reaching `final` never modifies your working branch; delivery is always an explicit `export`.
 
 ## At a glance
 
@@ -8,34 +8,34 @@ This guide describes the migration pipeline. It is a six-stage migration, from s
 Preflight
    |
    v
-0 Source --> 1 Proposal --> 2 Scaffold --> 3 Units --> 4 Functional checks --> 5 Parity --> Finalization
-  init         plan          skeleton      unit:<id>      oracle             verified     final
-                                                                                             |
-                                                                                             v
-                                                                                     explicit export
+0 Source --> 1 Proposal --> 2 Scaffold --> 3 Units (DAG) --> 4 Workspace Verify --> 5 Parity & Finalization
+  init         plan          skeleton        unit:<id>             oracle             verified -> final
+                                                                                                   |
+                                                                                                   v
+                                                                                           explicit export
 ```
 
-Each named boundary can be used to pause a run with `--until <boundary>`. On resume, AAMF continues from accepted state rather than treating unfinished work as successful. A requested boundary that is already behind the current head is an error; rewind first.
+Each named checkpoint can be used to stop a run with `--until <boundary>`. On `resume`, AAMF continues from persisted checkpoints, unit phases, and task statuses rather than redoing completed work. Requesting a boundary already behind the current head is an error; rewind first.
 
-| Stage | Boundary | Result |
+| Stage | Checkpoint | Result |
 | --- | --- | --- |
-| 0 · Source | `init` | Bound source inputs, SCIP index and optional behavioral baseline. |
-| 1 · Proposal | `plan` | Validated architecture proposal: ownership, mappings, dependencies and obligations. |
-| 2 · Scaffold | `skeleton` | Generated target scaffold and frozen executable task plan. |
-| 3 · Units | `unit:<id>` | Implemented, integrated and published units and their prerequisites. |
-| 4 · Functional checks | `oracle` | Combined workspace passes workspace and cold checks, including configured behavioral comparisons. |
-| 5 · Parity | `verified` | Audit findings resolved and required evidence obligations settled. |
-| 5 · Finalization | `final` | E2E tests and documentation included, then final checks and audit pass. |
+| 0 · Source | `init` | Bound source snapshot, Lore SCIP index, and optional oracle baseline. |
+| 1 · Proposal | `plan` | Validated structural plan: Unit DAG, Task DAG, ownership, contracts, obligations, retired sources, and seam breaks. |
+| 2 · Scaffold | `skeleton` | Compiling target scaffold, copied deliverable assets, and active frozen DAG plan. |
+| 3 · Units | `unit:<id>` | Continuous DAG execution of units: Task DAG (edit-only + semantic audit) -> Unit build/lint/test & repair -> Unit semantic parity audit & cohesive parallel repair -> single merge. |
+| 4 · Workspace Verify | `oracle` | Combined workspace passes workspace, cold, and configured oracle verification. |
+| 5 · Parity | `verified` | Cross-unit seams, workspace obligations, retired sources, Stage 4 diffs, and deferred debt audited and repaired, then cold-verified. |
+| 5 · Finalization | `final` | End-to-end tests and documentation added, then final cold verification and parity pass. |
 
-## Stage 0 — Source
+## Stage 0 — Source (`init`)
 
 ```text
 Selected source + assets
           |
           v
-    Lore / SCIP index ------> Source identity and relationships
+    Lore / SCIP index ------> Declarations, call/type seams, cycles, line counts
           |
-          +---------------> Optional oracle baseline
+          +---------------> Optional oracle baseline capture
           |
           v
    Pin initial target revision
@@ -44,207 +44,185 @@ Selected source + assets
          init
 ```
 
-AAMF snapshots the selected source and assets, runs SCIP indexing through Lore, and binds the resulting source identity to the run. If an oracle is configured, its baseline is captured from the source. It also pins the initial target revision. This stage does not ask an agent to migrate code.
+AAMF snapshots the selected source files and deliverable assets, builds or reuses a Lore SCIP index, and binds the resulting source identity to the run. If an oracle is configured, its behavioral baseline is captured from the source. No migration code is authored in this stage.
 
-## Stage 1 — Proposal
+## Stage 1 — Proposal (`plan`)
 
 ```text
-Source knowledge + policy
+Source overview (SCIP declarations, seams, modules) + policy
           |
           v
-   Architect proposes
+   Planner proposes
   units, tasks, mappings,
-  contracts, obligations
+  symbol ownership, contracts,
+  obligations, seam breaks
           |
           v
  Runtime validates coverage,
- ownership, dependencies,
- scopes and contracts
+ ownership, acyclic DAGs,
+ scopes, contracts
        /       \
  invalid       valid
    |             |
  feedback       plan
- to architect
+ to planner
 ```
 
-The architect proposes how the target is organized. Runtime validation checks that every selected source file is owned, mappings stay within task scopes, dependencies are valid, and obligations and contracts are accounted for. The accepted proposal is not yet a runnable schedule; the runtime derives that in Stage 2.
+The planner designs the target architecture around the indexed source structure. Runtime validation checks that every source file (or top-level SCIP symbol) is either owned or explicitly retired, derives cross-unit dependency edges from unbroken SCIP seams, verifies acyclic Unit and Task DAGs, and splits oversized tasks along declaration boundaries (optionally coalescing small connected tasks).
 
-## Stage 2 — Scaffold and freeze
+## Stage 2 — Scaffold (`skeleton`)
 
 ```text
 Validated proposal
        |
-       +--> Split large tasks; optionally coalesce connected small tasks
-       +--> Derive task ranges, scopes and dependency graph
-       |
-       +--> Language pack generates scaffold and copies deliverable assets
+       +--> Copy deliverable assets
+       +--> Implementer generates compiling target skeleton & manifests
+       +--> Format/reconcile + deterministic scaffold build checks
        |
        v
- Scaffold checks pass --> frozen plan --> skeleton
+ Active plan recorded --> skeleton
 ```
 
-The language pack generates the target scaffold. The runtime decomposes work using indexed source ranges, then freezes the plan so later execution follows validated ownership and dependencies. Scaffold verification requires the configured build checks; full implementation tests come later.
+The implementer creates the compiling target skeleton and manifests for every planned unit root without modifying deliverable assets. Once deterministic scaffold checks pass, AAMF activates the plan revision and records the `skeleton` checkpoint.
 
-Every unit executes through a single task dependency DAG: independent tasks run in parallel, and dependent or overlapping tasks execute in topological order.
+## Stage 3 — Continuous DAG Unit Execution (`unit:<id>`)
 
-## Stage 3 — Units
-
-Units have dependencies. Independent units can prepare concurrently, but their publication is ordered. Each publication is composed onto the current integrated revision and rechecked.
+Units run continuously on the **Unit DAG** via Cadre's `PriorityWorkerPool` (prioritized by critical-path tail) with **no wave barriers**. As soon as a unit's `dependsOn` prerequisites have recorded `unit:<dep>` checkpoints, that unit starts immediately.
 
 ```text
-Unit dependency DAG:
+Unit DAG (continuous scheduling, no wave barriers):
 
        core
       /    \
-   parser  runtime       <- may prepare concurrently
+   parser  runtime       <- run concurrently as soon as core merges
       \    /
-   application
-
-Publication advances in a deterministic order after dependencies are ready.
+   application           <- starts as soon as both parser and runtime merge
 ```
 
-Within a unit, the frozen mode controls task execution:
+Every unit progresses through three phases, followed by a single serialized merge onto the main integration tree:
 
 ```text
-Serial unit                              Wide unit
-------------                             ----------
-Accepted prerequisites                  Accepted prerequisites
-          |                                        |
- Task A -> verify -> accept           Shared private base (if needed)
-          |                                   /     |     \
- Task B -> verify -> accept                Task A  Task B  Task C
-          |                                   \     |     /
- Integrate and audit complete unit         Compose contributions
-          |                                        |
- Recheck and publish                      Integrate and audit complete unit
-                                                   |
-                                           Recheck and publish
+Phase A: Task DAG (concurrent with FileLockManager exclusive locks)
+   For each task:
+     Acquire exclusive lock on task.paths
+       -> implementer.task (edit-only, NO build/lint/test; justified outOfScopeEdits allowed)
+       -> auditor.task (read-only semantic check + spilloverReview)
+       -> bounded edit-only repair loop (up to maxTaskAuditFailures, default 3)
+       -> serialized 3-way merge onto unit branch & release locks
+   (Optional shared unit barrel wiring if unowned entry files remain untouched)
+          |
+          v
+Phase B: Unit Build / Lint / Test (runVerifyCycle)
+   Auto-format + reconcile -> deterministic unit gates (build, lint, unit test, boundary)
+     -> Hard failures partitioned into <= maxParallelRepairs (default 3) cohesive file-disjoint sets
+     -> Parallel resolver.verify (shell + edit) under FileLockManager -> 3-way merge -> re-verify
+     -> Advisory / stage-deferred warnings recorded without blocking Phase C
+          |
+          v
+Phase C: Unit Semantic Parity Audit & Cohesive Repair (runParityCycle)
+   auditor.parity compares complete unit vs reference source + open debt + pending spillovers
+     -> Actionable findings partitioned by repairGroup + file overlap + locality (<= maxParallelRepairs, default 3)
+     -> Parallel resolver.parity (edit-only, NO shell) under FileLockManager -> 3-way merge
+     -> Single post-merge Phase B build/lint/test recheck (repairs any regression via resolver.verify)
+     -> Re-audit parity (up to maxUnitParityRounds, default 3)
+          |
+          v
+Single Unit Merge (mainQueue)
+   3-way merge onto main head + reconcile
+     -> If spillover touched any completed upstream unit: eagerly re-verify that upstream unit
+     -> If merge overlapped concurrent main changes: quick post-merge unit re-verify
+     -> Record unit:<id> checkpoint
 ```
 
-Serial tasks build on a private revision advanced one accepted task at a time. Wide tasks produce isolated contributions; task dependencies determine which contributions are inputs to later tasks. Their combined integration is verified before publication, so passing individual tasks alone is not enough.
+### Exclusive File Locking & Justified Out-of-Scope Spillover
 
-`wiring` is a temporary verification override, not deliverable content. Keep its text distinct from the intended final content: publication rejects a delivered file whose bytes equal its wiring value.
+- **Exclusive target file locks (`FileLockManager`)**: A concurrent task or repair cluster is only dispatched once it acquires exclusive prefix-overlap locks on all of its declared target paths. Overlapping tasks automatically wait in FIFO order and check out the updated branch tip once the lock releases.
+- **Non-blocking out-of-scope edits (`outOfScopeEdits`)**: `git.captureEdits` captures all deliverable edits (still blocking `.git`, escaping symlinks, hard links, and build artifacts). If an implementer or repair agent edits a file outside its assigned paths, it posts a `{ path, reason }` justification instead of being blocked. Every out-of-scope edit is persisted in `out_of_scope_edits`, reviewed by the auditor (`spilloverReview`), and 3-way merged on commit (with targeted single-file conflict resolution if concurrent spillovers collide).
+- **Eager upstream re-verification**: If a unit's confirmed spillover modified files inside an already-completed upstream unit, AAMF immediately re-runs deterministic build/lint/test on that upstream unit during the serialized merge so regressions never cascade downstream.
+- **On-demand replanning**: If Stage 3 reveals a genuine structural mismatch, an agent can return `replanRequest`, triggering `replanUnit` (bounded by `maxReplansPerUnit` and `maxGlobalReplans`), syncing changed workspace roots, resetting only affected unfinished units, and resuming the DAG.
+- **Flexible recovery on budget exhaustion**: By default (`escalationPolicy: "pause"`), exhausting `maxTaskAuditFailures`, `maxUnitVerifyRepairs`, or `maxUnitParityRounds` persists all completed work and open findings and pauses cleanly for `resume` or `retry` with guidance. Setting `escalationPolicy: "escalate"` carries unresolved findings forward as open debt.
 
-If implementation reveals a needed upstream API change, the integrator coordinates it within the declared dependency and evolution limits. Affected units are rechecked before the coordinated revision is published.
-
-## Stage 4 — Functional checks
+## Stage 4 — Workspace Verification (`oracle`)
 
 ```text
-Integrated workspace
+Merged Stage 3 head
         |
         v
- Workspace checks --> Cold checks
-        |                  |
-        +--------+---------+
-                 |
-           all pass?
-           /       \
-         no         yes
-         |           |
- authorized         oracle
- repairs             |
-         |           |
- sequential admission |
- and rechecks         |
-         +--> repeat -+
+ runVerifyCycle(scope: 'workspace')  -->  runVerifyCycle(scope: 'cold')
+   (build, full tests, lint, format,         (fresh cold environment +
+    public boundaries, oracle)                oracle verification)
+        |                                           |
+        +---- unified cohesive repair loop ---------+
+              (<= maxParallelRepairs, default 3,
+               non-regression multi-branch fallback)
+        |
+        v
+      oracle
 ```
 
-AAMF checks the combined workspace, then repeats required checks in a fresh cold environment. Depending on configuration, checks include dependency and source policy, build, public boundaries, structured tests, lint, formatting and oracle comparisons.
+Stage 4 reuses the exact same `runVerifyCycle` primitive from Unit Phase B across the full workspace (`maxWorkspaceVerifyRounds`, default `5`). If a multi-agent repair merge regresses a previously passing gate, AAMF evaluates branches individually and keeps only non-regressing fixes.
 
-When findings grant explicit repair paths, resolver work can run concurrently in disjoint path groups; repair paths cannot expand the frozen scope. A gate failure that reports no repair paths authorizes a local retry inside the frozen scope. AAMF admits repairs in order and rechecks each against the current baseline. A change that introduces a new regression is not admitted. If no repair authority exists, repairs stall, or the configured convergence limit is reached, the `oracle` boundary is not accepted.
+## Stage 5 — Workspace Parity (`verified`) & Finalization (`final`)
 
-## Stage 5 — Parity and finalization
+### Workspace Parity (`verified`)
 
-### Parity review: `verified`
+Because every task was semantically audited and every unit passed full unit parity in Stage 3, Stage 5 focuses its parity scope on cross-unit files, files changed during Stage 4, workspace-scoped obligations, retired sources, and any open or deferred findings. It runs the unified `runParityCycle` (`maxWorkspaceParityRounds`, default `3`, `<= maxParallelRepairs` parallel `edit`-only `resolver.parity` agents with post-merge verification), followed by a cold verification pass, and records `verified`.
 
-```text
-Passing functional revision
-            |
-            v
- Partition files and obligations into review shards
-            |
-            v
-       Independent auditors
-            |
-       blockers found?
-        /         \
-      yes          no
-       |            |
- Repair, verify   Cold evidence +
- and confirm      obligation settlement
-       |            |
-       +-- repeat   v
-                  verified
-```
-
-Auditors review assigned files and obligations, cite the relevant target evidence, and report findings. Blocking findings go through repair, verification and independent confirmation. A passing test suite is not by itself proof of behavioral equivalence: when no oracle is configured, assurance is tests-based. If unit evidence is provisional under a configured oracle, outstanding obligations require matching full behavioral evidence or an applicable explicit waiver. Settlement is per shard and obligation: when a requirement or other obligation is owned by tasks in several units, each owning unit's shard must witness it; a witness from one shard does not settle the rest.
-
-### Finalization: `final`
+### Finalization (`final`)
 
 ```text
-verified revision
+verified checkpoint
        |
        v
- E2E tester adds tests (private)
+ finalizer.test adds E2E tests (pinned reproducers protected)
        |
        v
- Doc writer adds documentation (private)
+ finalizer.docs adds documentation
        |
        v
- Cold checks + final parity audit
+ Cold verification + final parity audit (pinned reproducers verified unchanged)
       /                 \
  failure                pass
    |                      |
  keep verified head      final
 ```
 
-Finalization is private until its checks and audit pass. Every path declared in `plan.finalization.tests` and `plan.finalization.documentation` must exist in the final tree; a missing planned artifact, including a deleted plan-listed test, fails finalization. Only end-to-end tests actually retained as reproducers are pinned and protected from repair; other e2e-authored tests can be repaired. A repair that targets or replaces a pinned reproducer is a failed attempt, not an unrecoverable error. If finalization fails, the verified revision remains the accepted boundary.
+Every path declared in `plan.finalization.tests` and `plan.finalization.documentation` must exist in the final tree. End-to-end tests that reproduce a defect are pinned and protected from mutation during subsequent repair and formatting passes.
 
-## What persists, and what gets delivered
+## Durable 14-Table Ledger & Delivery
 
 ```text
-Disposable agent / verification workspaces
+Disposable Cadre worktrees & verification sandboxes
                     |
-            candidate content
+            pinned Git objects
                /          \
               v            v
-        Git revisions    SQLite ledger
-        stores trees     stores attempts,
-                         evidence, decisions
+        Git repository   SQLite ledger (14 strict tables)
+        stores trees     runs, sessions, sources, plans, git_objects,
+                         checkpoints, unit_states, task_states, steps,
+                         invocations, out_of_scope_edits, gate_runs,
+                         findings, exports
                \          /
-                acceptance checks
-                       |
-                       v
-              accepted boundary
-                       |
-                 explicit export
-                       |
-                 Git branch or tag
+                checkpoints
+                     |
+              explicit export
+                     |
+              Git branch or tag
 ```
 
-Git retains immutable content; the SQLite ledger records attempts, evidence, decisions and accepted boundaries. Acceptance checks bind work to its generation, base revision, dependencies and evidence. A candidate or private edit is not accepted merely because it exists in Git.
+Git stores immutable content-addressed trees; SQLite records every session, plan revision, checkpoint, unit phase, task status, step, invocation/usage, justified out-of-scope edit, gate run (hard vs advisory), finding (`repair_group`, status, deferral), and export/operator action.
 
-`resume`, `retry`, `rewind` and `adopt` operate on recorded migration state. Export is a separate operation: choose a source such as `head`, `safe:<name>` or `unit:<id>`, then explicitly name the destination Git ref.
-
-See the [operator guide](../README.md#operate-and-recover) for lifecycle commands and recovery procedures.
+`resume`, `retry`, `rewind`, and `adopt` operate on ledger state across generations. `export` is always explicit (`head`, `safe:<name>`, or `unit:<id>[@vN]`) to a named destination ref.
 
 ## Seeing the flow in the visualizer
 
-`aamf visualize` draws every stage of this flow from the ledger. The mapping is exact: nothing is inferred.
+`aamf visualize` projects the 14-table ledger through `src/state/read-model.ts` (`src/state/sql/read-model/*.sql`) with zero inferred state:
 
 | Stage | Graph groups | Nodes |
 | --- | --- | --- |
-| 0–2 Setup | One group, `setup`, which leads to every unit with no prerequisite unit | A `source`, `proposal` and `scaffold` node, one per decision (`init`, `plan`, `skeleton`), chained in that order. A rejected proposal that is tried again adds to the proposal's `↻` count. Indexing and baseline capture run before any attempt and record no time, so they have no node; the source node lists the indexed sources. |
-| 3 Units | One group per unit | A node per planned task, then the unit's `integrate` and `publish` steps. Edges follow the plan's task dependencies. |
-| 4 Functional checks | One group, `stage:4` | A `check` per oracle attempt, a `resolve` per repair package, and an `admit` per progress attempt, chained check → resolve → admit → next check |
-| 5 Parity and finalization | One group, `stage:5` | A `round` hub per audit round fanning out to a shard node per auditor, then `verified`, the final tests and docs, and `final`. Each parity pass shows its discovery round, which is pending until its shards are recorded, and the pass's `repair` once that round records a blocking finding. Steps are chained in their fixed order. |
+| 0–2 Setup | `setup` | `source` (`init`), `proposal` (`plan`), and `scaffold` (`skeleton`) checkpoints chained in order. |
+| 3 Units | One group per unit | Planned tasks (showing task status, audit retries, and `outOfScopeEdits`), followed by unit verification (`Phase B`), parity audit (`Phase C`), and merge (`unit:<id>`). Edges follow the plan's Task and Unit DAGs. |
+| 4 Workspace Verify | `stage:4` | Workspace and cold `verify` / `verify-repair` steps chained to `oracle`. |
+| 5 Parity & Finalization | `stage:5` | `parity-audit` / `parity-repair` steps chained to `verified`, then `final:test`, `final:docs`, cold verification, and `final`. |
 
-A failed attempt that is tried again adds a `↻` count to its node, and each repair package a `⑂` count. Edges come from the plan's dependencies and from the fixed order of the steps. Once the latest session exhausts a stage's convergence budget or a decision's attempts, the step it could not run is labelled `budget exhausted` and the stage shows `exhausted`. Stage 1 proposal attempts (`plan`), decision attempts (`skeleton`, Stage 3 `inputs`, `task`, `integrate`, `api`, `replan`, `sync` and `publish` decisions, and `final:e2e-tester` and `final:doc-writer`), and the convergence budgets (`oracle`, `parity`, `verified` and `final`) reset for a later session (including `maxAuditRounds` and blocker-stall counters) while preserving prior attempts and spend history. Cadre's concurrency width and which repair packages ran in parallel are not recorded, so the graph shows neither.
-
-The layout draws the transitive reduction: an edge that a longer path already implies is left out, because it adds a long route without adding reachability. An edge that closes a cycle is always drawn. Steps or groups with the same drawn prerequisites and dependents are siblings; a run of them wider than a fixed width is packed into a dashed **N siblings** grid block, which is laid out as one box joined by one edge to each prerequisite and each dependent. Being siblings says nothing about whether they ran at the same time.
-
-Groups and stages are laid out left to right, and the steps inside a group top to bottom. Below half scale, nodes show only their titles, enlarged in powers of two so they stay legible; at the farthest zoom, edges inside a group are drawn only when they are on the selected chain.
-
-Selecting a node or group highlights its dependency chain, followed transitively in both directions. Within the selection's own group, the chain follows that group's edges. A group edge makes every step of the later group wait for the whole earlier group, so beyond its own group, each unit or stage on the chain is highlighted as a whole rather than step by step. Everything off the chain fades.
-
-The timeline starts with a **Sessions** lane: one row per session of the run, from its start to its end, colored by how it ended. A session that a later session found open has no recorded end; its bar runs to its last attempt. A session that started a generation by a `rewind`, `retry` or adoption is marked, and its row names that generation, the boundary it returned to, and the units and tasks it kept. The header's generation links to that session.
+The inspector surfaces step invocations, token/cost attribution, hard vs advisory gate diagnostics, cohesive finding `repairGroup`s, and `outOfScopeEdits` justifications with their post-audit review status.

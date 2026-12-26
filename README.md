@@ -14,12 +14,11 @@
 
 AAMF is an agent orchestration framework for large-scale language migrations, such as C to Rust or Python to TypeScript. It gives teams a way to port projects too large for a single agent while keeping control over what gets accepted.
 
-**How a migration runs:** AAMF indexes the selected source, proposes a migration plan, and delegates bounded work to coding agents. It verifies integrated changes with configured builds, tests, audits, and (when supplied) behavioral comparisons. Inputs, decisions, and accepted revisions are recorded so you can inspect progress, guide repairs, and resume interrupted work.
+**How a migration runs:** AAMF structurally indexes the source with Lore (SCIP), builds Unit and Task DAGs in planning, scaffolds the target, and schedules tasks and units continuously with exclusive file-write locking. Each task writes code only (no build/lint/test) and undergoes semantic auditing; once all tasks in a unit finish, AAMF runs unit build/lint/test and repairs failures, then audits semantic parity and partitions findings across cohesive parallel repair agents. Every checkpoint, step, gate run, finding, and justified out-of-scope edit is recorded in a 14-table SQLite ledger so you can inspect progress, guide retries, and resume paused or interrupted runs.
 
-**Delivery is explicit:** AAMF retains accepted revisions in Git but does not check out a result on your branch. Use `export` to publish a selected revision to a branch you choose.
+**Delivery is explicit:** AAMF retains checkpoints in Git but does not check out a result on your branch. Use `export` to publish a selected checkpoint to a branch you choose.
 
-See the [flow guide](docs/flow.md) for the migration stages and the [verification guide](verification.md) for evidence requirements.
-For development, see [test commands and coverage](docs/configuration.md#tests-and-coverage).
+See the [flow guide](docs/flow.md) for the end-to-end migration pipeline and the [verification guide](verification.md) for gate and oracle contracts.
 
 ## Projects Ported Using AAMF
 
@@ -27,7 +26,7 @@ For development, see [test commands and coverage](docs/configuration.md#tests-an
 |---------|--------|--------|------------|
 | [SQLite](https://www.sqlite.org/) 3.55.0 | C | Rust | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
 | [zstd](https://github.com/facebook/zstd) 1.5.7 | C | Rust (100% safe) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
-| [lz4](https://github.com/lz4/lz4) | C | Rust | [jafreck/lz4r](https://github.com/jafreck/lz4r) |
+| [lz4](https://github.com/lz4/lz4) | C | Rust | [jafreck/lz4r](https://github.com/lz4/lz4) |
 
 <details>
 <summary>Migration stats &amp; highlights</summary>
@@ -73,7 +72,7 @@ For development, see [test commands and coverage](docs/configuration.md#tests-an
 - **Git 2.36+** and a local filesystem that supports SQLite WAL, file locking, and Git worktrees.
 - Working OS confinement: `/usr/bin/sandbox-exec` on macOS, `/usr/bin/bwrap` (bubblewrap with usable namespaces) on Linux, or Windows AppContainer + Job Object via `.NET Framework csc.exe` on Windows (native `cmd.exe` shell). AAMF requires confinement; do not disable it to bypass a failed probe.
 - A **SCIP indexer** for the source language and the target's compiler, build tools, and test runner. Lore bundles the TypeScript/JavaScript and Python indexers.
-- One provider CLI: **Copilot CLI** (`copilot`, the default) or **Claude Code CLI** (`claude`, configured with `agents.runtime: "claude-code"`). For deterministic offline runs, use `agents.runtime: "replay"` with fixtures instead.
+- One supported provider runtime: **Copilot CLI** (`copilot`, the default), **Claude Code CLI** (`claude-code`), **DeepSeek** (`deepseek`), or **Antigravity** (`antigravity`). For deterministic offline runs, use `agents.runtime: "replay"` with recorded fixtures instead.
 - Keep the source, target, and state in separate directories on one host. Use a new state directory for each run. When reusing a target, use a non-shallow Git repository with its starting content committed; AAMF starts from `HEAD`, not local edits.
 
 ### Installation
@@ -128,34 +127,34 @@ aamf adopt ./fix.patch -c migration.config.json --message "Preserve invalid-inpu
 # 6. Inspect progress, failures, or cost
 aamf inspect -c migration.config.json
 
-# 7. Export an accepted revision to a branch you choose
+# 7. Export a checkpoint to a branch you choose
 aamf export safe:final -c migration.config.json --ref refs/heads/my-migration
 
 # 8. Watch live or historical progress
 aamf visualize -c migration.config.json --port 4173
 ```
 
-Migration and resume commands use the configured provider unless `agents.runtime` is `replay`. A dry run is a projection, not evidence. `export` publishes a local ref; it does not push to a remote or check out the result on your branch. Start `visualize` before or during a run to follow live progress, or use it after the migration exits. For configuration fields, see the [configuration schema](src/configuration.ts); for verification and migration stages, see [verification.md](verification.md) and the [flow guide](docs/flow.md).
+Migration and resume commands use the configured provider unless `agents.runtime` is `replay`. A dry run is a projection, not evidence. `export` publishes a local ref; it does not push to a remote or check out the result on your branch. Start `visualize` before or during a run to follow live progress, or use it after the migration exits. For configuration fields and defaults, see [src/configuration.ts](src/configuration.ts); for verification and migration stages, see [verification.md](verification.md) and the [flow guide](docs/flow.md).
 
 ## Operate and recover
 
-Use the same `-c migration.config.json` for every command, and use a fresh state directory for each new run. Lifecycle commands write JSON to stdout and diagnostics to stderr; exit 0 includes a requested pause, while failures are nonzero. `aamf <command> --help` shows the installed syntax.
+Use the same `-c migration.config.json` for every command, and use a fresh state directory for each new run. Lifecycle commands write JSON to stdout and diagnostics to stderr; exit 0 includes a requested pause, while failures and budget pauses exit nonzero. `aamf <command> --help` shows the installed syntax.
 
 | Situation | Action |
 | --- | --- |
 | New run | `aamf preflight -c migration.config.json`, then `aamf run -c migration.config.json --until plan`. Do not reuse an existing state directory. |
-| Paused, cancelled or interrupted | After the previous writer is gone, `aamf resume -c migration.config.json` or `aamf resume -c migration.config.json --until unit:library`. Committed work remains; an unfinished attempt is not successful evidence. Send SIGINT (130) or SIGTERM (143) to cancel and let children drain. |
-| Return to a boundary | `aamf rewind skeleton -c migration.config.json --until skeleton`, or `aamf resume -c migration.config.json --from-safe-point skeleton --until skeleton`. To rewind to a unit publication, use `cut:<unit-id>` or the one-based `cut-N` in the active history, not `unit:<id>`. |
-| Redo a task or unit | Preview with `aamf retry task:parse -c migration.config.json --dry-run`, then `aamf retry task:parse -c migration.config.json` or `aamf retry unit:library -c migration.config.json`. Retry includes affected dependents; a conflict may need an earlier rewind. |
+| Paused, cancelled or interrupted | After the previous writer is gone, `aamf resume -c migration.config.json` or `aamf resume -c migration.config.json --until unit:library`. Completed tasks and unit phases remain persisted; unfinished work resumes cleanly from its saved checkpoint. Send SIGINT (130) or SIGTERM (143) to cancel and let children drain. |
+| Return to a checkpoint | `aamf rewind skeleton -c migration.config.json --until skeleton`, or `aamf resume -c migration.config.json --from-safe-point skeleton --until skeleton`. To rewind to a unit checkpoint, use `unit:<id>`. |
+| Redo a task or unit | Preview with `aamf retry task:parse -c migration.config.json --dry-run`, then `aamf retry task:parse -c migration.config.json` or `aamf retry unit:library -c migration.config.json`. Retry resets the target and its transitive dependents in a new generation while keeping unaffected completed units and tasks. |
 | Change retry instructions | `aamf retry task:parse -c migration.config.json --guidance "Preserve invalid-input errors"` (repeatable) and/or `--model <name>`. Previously spent attempts and usage are not refunded. |
-| Adopt an operator fix | After all units publish, `aamf adopt ./fix.patch -c migration.config.json --message "Preserve invalid-input errors"` or supply a commit. Only permitted task paths and shared unit entry files are eligible, excluding finalization paths, assets and build artifacts. Workspace and cold checks precede `adopted`; run `aamf resume` to regain final assurance. Local unstaged edits are not imported. |
-| Export an accepted revision | `aamf export safe:final -c migration.config.json --ref refs/heads/my-migration`. Sources are `head`, `safe:<name>` and `unit:<id>[@vN]`; use a fully qualified branch or tag, not a checked-out branch. By default the expected destination is the value observed when the request is created; `--expect <old-oid>` requires a reviewed old value. Export does not push or check out, and `resume` does not replay an interrupted export: inspect the destination, resolve any competing change, then retry `export` explicitly with the expected value. |
-| Inspect | `aamf inspect -c migration.config.json`, `aamf inspect failures -c migration.config.json`, or `--view` with `overview`, `units`, `tasks`, `obligations`, `safe-points`, `cost` or `failures`. |
+| Adopt an operator fix | After all units complete, `aamf adopt ./fix.patch -c migration.config.json --message "Preserve invalid-input errors"` or supply a commit. Only permitted task paths and shared unit entry files are eligible, excluding finalization paths, assets and build artifacts. Workspace and cold checks precede the `adopted` checkpoint; run `aamf resume` to regain final assurance. Local unstaged edits are not imported. |
+| Export a checkpoint | `aamf export safe:final -c migration.config.json --ref refs/heads/my-migration`. Sources are `head`, `safe:<name>` and `unit:<id>[@vN]`; use a fully qualified branch or tag, not a checked-out branch. By default the expected destination is the value observed when the request is created; `--expect <old-oid>` requires a reviewed old value. Export does not push or check out, and `resume` does not replay an interrupted export: inspect the destination, resolve any competing change, then retry `export` explicitly with the expected value. |
+| Inspect | `aamf inspect -c migration.config.json`, `aamf inspect failures -c migration.config.json`, or `--view` with `overview`, `units`, `tasks`, `obligations`, `safe-points`, `cost`, `failures`, `diagnostics`, or `invocation <id>`. |
 
-`run`, `resume`, `rewind` and `retry` accept `--until <boundary>` (`init`, `plan`, `skeleton`, `unit:<id>`, `oracle`, `verified` or `final`; default `final`) and `--dry-run` or `--plan` previews. A requested boundary that is already behind the current head is an error; rewind first to request it. If a transition or adoption was interrupted, use plain `resume` before requesting another transition.
+`run`, `resume`, `rewind` and `retry` accept `--until <boundary>` (`init`, `plan`, `skeleton`, `unit:<id>`, `oracle`, `verified` or `final`; default `final`) and `--dry-run` or `--plan` previews. A requested boundary that is already behind the current head is an error; rewind first to request it.
 
-Rewind and retry change which work is current, not your Git branches, and start a new generation. Plan proposals (`plan`), decision attempts (`skeleton`, Stage 3 `inputs`, `task`, `integrate`, `api`, `replan`, `sync` and `publish` decisions, `final:e2e-tester` and `final:doc-writer`), and convergence loops (`oracle`, `parity`, `verified`, `final`) get fresh attempt budgets (including `maxAuditRounds` and blocker-stall counters) in each session. Resume, rewind and retry preserve prior attempts and do not refund spend.
+Rewind and retry advance the run generation in the ledger without touching your Git branches. Task audit loops (`maxTaskAuditFailures`, default `3`), unit build/lint/test repair loops (`maxUnitVerifyRepairs`, default `3`), unit semantic parity loops (`maxUnitParityRounds`, default `3`), and workspace verification/parity loops (`maxWorkspaceVerifyRounds` default `5`, `maxWorkspaceParityRounds` default `3`) pause cleanly by default (`escalationPolicy: "pause"`) when a budget is exhausted so you can inspect findings and resume or retry with guidance (set `escalationPolicy: "escalate"` to carry open debt forward automatically). Resume, rewind and retry preserve prior step history and usage.
 
-Configuration is bound to the run: planning requirements or guidance changes need a rewind to `init`; verification-profile changes need a rewind to `init` or `plan`; source selection, assets and the state directory are immutable; structural plan settings are fixed once a proposal exists. Provider, routing and resource changes apply to future assignments, not existing evidence. Use the [findings protocol](verification.md#findings-and-repair-authority) for repair authority: explicit `repairPaths` cannot expand the frozen scope, and a gate failure that reports no repair paths authorizes only a local retry inside that scope for task and unit decisions and Stage 4 workspace convergence. Logs, stack traces and diagnostic locations never grant paths.
+Configuration is bound to the run: planning requirements or guidance changes need a rewind to `init`; verification-profile changes need a rewind to `init` or `plan`; source selection, assets and the state directory are immutable; structural plan settings are fixed once a proposal exists. Provider, routing, concurrency, and retry-budget changes apply to future invocations without invalidating existing checkpoints. Deterministic gates are designed to identify issues rather than block progress on minor warnings: hard compile/test/policy failures drive cohesive partitioned repairs (up to `maxParallelRepairs`, default `3`), while advisory/deferred findings are recorded for later stages. Implementers and repair agents may write outside their assigned task paths when necessary by posting structured `outOfScopeEdits` justifications, which are confirmed by post-audit rather than rejected upfront.
 
 Pause the writer, then run `aamf backup ./run-backup` to a new directory outside the source, target and state roots. Keep `run.db`, `git.bundle` and `manifest.json` together and private. The backup covers the ledger, baseline and pinned Git objects; preserve the target repository separately, since a branch clone alone omits AAMF's pins and copying only a live `run.db` can omit WAL data. To restore, use matching config, source, executable and toolchain with empty or absent target and state directories: `aamf restore ./run-backup`, then `aamf preflight` and `resume`.
