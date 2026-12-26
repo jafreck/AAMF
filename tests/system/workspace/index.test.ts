@@ -1,4 +1,5 @@
 import { checkWorkspace } from '../../shared/git-workspace-conformance.ts';
+import { createKeyedFakeWorkspace } from '../../shared/fake-git-workspace.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { access, chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -154,6 +155,7 @@ test('three-way merges non-overlapping text hunks and reports conflicts without 
   const base = await edit(empty, async cwd => {
     await writeFile(join(cwd, 'shared.txt'), 'line1\nline2\nline3\nline4\nline5\n');
     await writeFile(join(cwd, 'bin.dat'), Buffer.from([0, 1, 2]));
+    await writeFile(join(cwd, 'bad.txt'), 'valid\n');
   });
   const delta = await edit(base, cwd =>
     writeFile(join(cwd, 'shared.txt'), 'line1-delta\nline2\nline3\nline4\nline5\n'));
@@ -184,6 +186,54 @@ test('three-way merges non-overlapping text hunks and reports conflicts without 
   const binOnto = await edit(base, cwd => writeFile(join(cwd, 'bin.dat'), Buffer.from([0, 8, 2])));
   const binMerge = await git.merge(base, binDelta, binOnto, 'binary');
   expect(binMerge.conflicts).toEqual([{ path: 'bin.dat', reason: 'binary' }]);
+
+  const addDelta = await edit(base, cwd => writeFile(join(cwd, 'both.txt'), 'from-delta\n'));
+  const addOnto = await edit(base, cwd => writeFile(join(cwd, 'both.txt'), 'from-onto\n'));
+  const addAdd = await git.merge(base, addDelta, addOnto, 'add-add');
+  expect(addAdd.conflicts).toEqual([{ path: 'both.txt', reason: 'add-add' }]);
+
+  const utfDelta = await edit(base, cwd => writeFile(join(cwd, 'bad.txt'), Buffer.from([0xff, 0xfe, 0x0a])));
+  const utfOnto = await edit(base, cwd => writeFile(join(cwd, 'bad.txt'), Buffer.from([0xc0, 0xaf, 0x0a])));
+  const utfMerge = await git.merge(base, utfDelta, utfOnto, 'invalid-utf8');
+  expect(utfMerge.conflicts).toEqual([{ path: 'bad.txt', reason: 'binary' }]);
+
+  if (preservesPosixMode()) {
+    const modeDelta = await edit(base, async cwd => {
+      await chmod(join(cwd, 'shared.txt'), 0o755);
+      await writeFile(join(cwd, 'shared.txt'), 'line1-delta\nline2\nline3\nline4\nline5\n');
+    });
+    const modeOnto = await edit(base, async cwd => {
+      await chmod(join(cwd, 'shared.txt'), 0o755);
+      await writeFile(join(cwd, 'shared.txt'), 'line1\nline2\nline3\nline4\nline5-onto\n');
+    });
+    const modeMerge = await git.merge(base, modeDelta, modeOnto, 'same-mode');
+    expect(modeMerge.conflicts).toEqual([]);
+  }
+});
+
+test('insert at boundary of deletion conflicts identically in native Git and fake workspace', async () => {
+  const seed = 'a\nb\nc\nd\n';
+  const withInsert = 'a\ninserted\nb\nc\nd\n';
+  const withDelete = 'a\nd\n';
+  const base = await edit(empty, cwd => writeFile(join(cwd, 'file.txt'), seed));
+  const delta = await edit(base, cwd => writeFile(join(cwd, 'file.txt'), withInsert));
+  const onto = await edit(base, cwd => writeFile(join(cwd, 'file.txt'), withDelete));
+  const nativeResult = await git.merge(base, delta, onto, 'insert-delete');
+  expect(nativeResult.conflicts).toHaveLength(1);
+  expect(nativeResult.conflicts[0]).toMatchObject({ path: 'file.txt', reason: 'content' });
+
+  const fake = createKeyedFakeWorkspace(spec);
+  const fEmpty = await fake.git.initial();
+  const fEdit = (rev: Revision, text: string) => fake.git.checkout(rev, async cwd => {
+    await writeFile(join(cwd, 'file.txt'), text);
+    return fake.git.snapshot(cwd, rev, ['file.txt'], 'edit');
+  });
+  const fBase = await fEdit(fEmpty, seed);
+  const fDelta = await fEdit(fBase, withInsert);
+  const fOnto = await fEdit(fBase, withDelete);
+  const fakeResult = await fake.git.merge(fBase, fDelta, fOnto, 'insert-delete');
+  expect(fakeResult.conflicts).toHaveLength(1);
+  expect(fakeResult.conflicts[0]).toMatchObject({ path: 'file.txt', reason: 'content' });
 });
 
 test('validates named pins and trees, refusing moved refs and sweeping only this run', async () => {

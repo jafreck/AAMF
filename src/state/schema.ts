@@ -9,9 +9,9 @@ import type { Statements } from './transaction.ts';
 export { claim, configDigest, finish } from './session.ts';
 export { atomic, write, type Writer } from './transaction.ts';
 
-const version = 113;
+const version = 114;
 const immutable = ['sources', 'proposals', 'plans', 'plan_revisions', 'objects', 'dependencies', 'composition_inputs',
-  'candidates', 'gates', 'acceptances', 'effects', 'witnesses', 'confirmations', 'boundaries',
+  'candidates', 'reconciled_paths', 'gates', 'acceptances', 'effects', 'witnesses', 'confirmations', 'boundaries',
   'members', 'contributions', 'unit_versions', 'certificates', 'certificate_dependencies', 'retirements',
   'invalidations', 'recovery_inputs', 'retained', 'retained_tasks', 'unit_forks', 'api_requests', 'api_reservations',
   'api_coalesced', 'workspace_admissions', 'shard_reviews', 'shard_settlements', 'workspace_packages', 'convergence_rounds', 'fork_dependencies',

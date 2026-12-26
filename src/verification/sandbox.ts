@@ -1,8 +1,8 @@
 import { existsSync } from 'node:fs';
 import { constants } from 'node:fs';
-import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
-import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
+import { SandboxService, type SandboxExecRequest, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
 import { path as relPath, type Attribution, type Environment, type Verification } from '../contracts.ts';
 import { builtins, cacheEnvironment, isBuildArtifact, language, seedCache, sharedCacheEnvironment,
@@ -100,100 +100,49 @@ export function directCommand(command: string): { command: string; args: string[
   return { command: executable, args: tokens.slice(1) };
 }
 
-export async function formatInSandbox(
-  spec: Spec,
-  cwd: string,
-  paths: readonly string[],
-  signal: AbortSignal,
-  fn: (job: ToolJob, allowed: readonly string[]) => Promise<void>,
-): Promise<void> {
-  signal.throwIfAborted();
-  const state = resolve(spec.pipeline.stateDir);
-  const base = join(state, 'verification');
-  await mkdir(base, { recursive: true, mode: 0o700 });
-  const root = await mkdtemp(join(base, 'fmt-'));
-  let completed = true;
-  try {
-    const copy = join(root, 'tree');
-    const scratch = join(root, 'scratch');
-    await mkdir(copy);
-    await mkdir(scratch);
-    await clone(resolve(cwd), copy, [join(resolve(cwd), '.git'), state], signal);
-    const toolPaths = await files(copy);
-    const existing = new Set(toolPaths);
-    const allowed = paths.filter(file => existing.has(file));
-    if (!allowed.length) return;
-    const pack = language(spec, spec.target.language);
-    const sandbox = new SandboxService({
-      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
-      protectedRoots: { defaultDenyParentRoots: [state] },
-    });
-    await fn({
-      root, cwd: copy, paths: toolPaths,
-      async run(command, vars) {
-        signal.throwIfAborted();
-        const direct = directCommand(command);
-        const result = await sandbox.exec({
-          command: direct ? direct.command : command, args: direct?.args,
-          cwd: copy, shell: !direct, signal, profile: 'offline-verify',
-          writableRoots: [scratch, copy],
-          readableRoots: [root, ...(pack.environment.toolReadableRoots?.() ?? [])],
-          timeoutMs: spec.verification.commandTimeoutMs,
-          env: {
-            CI: '1', ...cacheEnvironment(pack, scratch),
-            PATH: [...pack.environment.localBinDirs.map(dir => join(copy, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
-            ...(!sandbox.confined && { TMPDIR: scratch, ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }) }),
-            ...(spec.verification.offlineVerify && pack.environment.offlineEnv),
-            ...vars,
-          },
-        });
-        signal.throwIfAborted();
-        if (result.timedOut || result.cancelled || result.signal) completed = false;
-        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
-      },
-    }, allowed);
-    signal.throwIfAborted();
-    if (!completed) return;
-    for (const file of allowed) {
-      const src = join(copy, file);
-      const stat = await lstat(src).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return undefined;
-        throw error;
-      });
-      if (!stat?.isFile()) continue;
-      const dst = join(cwd, file);
-      const next = await readFile(src);
-      if (!next.equals(await readFile(dst))) await writeFile(dst, next);
-    }
-  } finally {
-    await removeTree(root);
-  }
+interface SandboxContext {
+  readonly root: string;
+  readonly cwd: string;
+  readonly scratch: string;
+  readonly state: string;
+  readonly pack: ReturnType<typeof language>;
+  readonly offline: boolean;
+  exec(command: string, options?: {
+    vars?: Record<string, string | undefined>;
+    stdin?: string;
+    writableRoots?: readonly string[];
+    readableRoots?: readonly string[];
+    timeoutMs?: number;
+    unixSocketDir?: string;
+    loopbackListeners?: SandboxExecRequest['loopbackListeners'];
+  }): Promise<SandboxExecResult>;
 }
 
-export async function reconcileInSandbox(
+async function withSandbox<T>(
   spec: Spec,
-  cwd: string,
-  changedPaths: readonly string[],
+  prefix: string,
+  sourceCwd: string,
   signal: AbortSignal,
-  fn: (job: ToolJob, changed: readonly string[], options: { readonly offline: boolean }) => Promise<readonly string[]>,
-): Promise<readonly string[]> {
+  options: { seed?: boolean; sharedCache?: boolean; beforeClone?: (root: string, scratch: string) => Promise<void> },
+  fn: (ctx: SandboxContext) => Promise<T>,
+): Promise<T> {
   signal.throwIfAborted();
   const state = resolve(spec.pipeline.stateDir);
   const base = join(state, 'verification');
   await mkdir(base, { recursive: true, mode: 0o700 });
-  const root = await mkdtemp(join(base, 'rec-'));
-  let completed = true;
+  const root = await mkdtemp(join(base, prefix));
   try {
-    const copy = join(root, 'tree');
+    const cwd = join(root, 'tree');
     const scratch = join(root, 'scratch');
-    await mkdir(copy);
+    await mkdir(cwd);
     await mkdir(scratch);
-    await clone(resolve(cwd), copy, [join(resolve(cwd), '.git'), state], signal);
-    const toolPaths = await files(copy);
+    await options.beforeClone?.(root, scratch);
     const pack = language(spec, spec.target.language);
+    await clone(resolve(sourceCwd), cwd, [join(resolve(sourceCwd), '.git'), state], signal);
+    if (options.seed) await seedCache(pack, cwd, scratch);
     const offline = spec.verification.offlineVerify;
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
-    const sharedCacheRoot = !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
+    const sharedCacheRoot = options.sharedCache && !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
       ? join(scratch, 'shared-cache') : undefined;
     if (sharedCacheRoot && !await cloneDirCow(sharedCacheSource, sharedCacheRoot, { fallbackToCopy: true })) {
       throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
@@ -203,83 +152,153 @@ export async function reconcileInSandbox(
       confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
       protectedRoots: { defaultDenyParentRoots: [state] },
     });
-    const candidates = await fn({
-      root, cwd: copy, paths: toolPaths,
-      async run(command, vars) {
+    return await fn({
+      root, cwd, scratch, state, pack, offline,
+      async exec(command, execOptions = {}) {
         signal.throwIfAborted();
         const direct = directCommand(command);
-        const result = await sandbox.exec({
+        return sandbox.exec({
           command: direct ? direct.command : command, args: direct?.args,
-          cwd: copy, shell: !direct, signal, profile: 'offline-verify',
-          writableRoots: [scratch, copy],
-          readableRoots: [root, ...(pack.environment.toolReadableRoots?.() ?? [])],
-          timeoutMs: spec.verification.commandTimeoutMs,
+          cwd, shell: !direct, signal, profile: 'offline-verify', stdin: execOptions.stdin,
+          writableRoots: [scratch, ...(execOptions.writableRoots ?? [cwd])],
+          readableRoots: [root, ...(pack.environment.toolReadableRoots?.() ?? []), ...(execOptions.readableRoots ?? [])],
+          timeoutMs: execOptions.timeoutMs ?? spec.verification.commandTimeoutMs,
+          unixSocketDir: execOptions.unixSocketDir,
+          loopbackListeners: execOptions.loopbackListeners,
           env: {
             CI: '1', ...cacheEnvironment(pack, scratch),
             ...sharedCache,
-            PATH: [...pack.environment.localBinDirs.map(dir => join(copy, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
+            PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
             ...(!sandbox.confined && { TMPDIR: scratch, ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }) }),
             ...(offline && pack.environment.offlineEnv),
-            ...vars,
+            ...execOptions.vars,
           },
         });
-        signal.throwIfAborted();
-        if (result.timedOut || result.cancelled || result.signal) completed = false;
-        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
       },
-    }, changedPaths, { offline });
-    signal.throwIfAborted();
-    if (!completed) throw new Error('Reconciliation command timed out or was interrupted');
-    const updated: string[] = [];
-    for (const raw of new Set(candidates)) {
-      const file = relPath.parse(raw);
-      const src = join(copy, file);
-      const stat = await lstat(src).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return undefined;
-        throw error;
-      });
-      if (!stat?.isFile()) continue;
-      const dst = join(cwd, file);
-      const next = await readFile(src);
-      const prior = await readFile(dst).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return undefined;
-        throw error;
-      });
-      if (!prior || !next.equals(prior)) {
-        await mkdir(dirname(dst), { recursive: true });
-        await writeFile(dst, next);
-        updated.push(file);
-      }
-    }
-    return updated.sort();
+    });
   } finally {
     await removeTree(root);
   }
 }
 
-export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
-  env.signal.throwIfAborted();
-  const state = resolve(spec.pipeline.stateDir);
-  const base = join(state, 'verification');
-  await mkdir(base, { recursive: true, mode: 0o700 });
-  const root = await mkdtemp(join(base, 'run-'));
-  try {
-    const cwd = join(root, 'tree');
-    const oracle = join(root, 'oracle');
-    const scratch = join(root, 'scratch');
-    for (const dir of [cwd, oracle, scratch]) await mkdir(dir);
-    const oracleAssets = spec.oracle?.assetsPath;
-    const oracleNetworkDir = spec.oracle?.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
-    const oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
-    if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
-    const pack = language(spec, spec.target.language);
-    for (const item of builtins) {
-      for (const [file, content] of Object.entries(item.environment.scopeGuardFiles)) {
-        await writeFile(join(root, file), content);
+async function statIfPresent(target: string) {
+  return lstat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+}
+
+export async function formatInSandbox(
+  spec: Spec,
+  cwd: string,
+  paths: readonly string[],
+  signal: AbortSignal,
+  fn: (job: ToolJob, allowed: readonly string[]) => Promise<void>,
+): Promise<void> {
+  let completed = true;
+  await withSandbox(spec, 'fmt-', cwd, signal, {}, async ctx => {
+    const toolPaths = await files(ctx.cwd);
+    const existing = new Set(toolPaths);
+    const allowed = paths.filter(file => existing.has(file));
+    if (!allowed.length) return;
+    await fn({
+      root: ctx.root, cwd: ctx.cwd, paths: toolPaths,
+      async run(command, vars) {
+        const result = await ctx.exec(command, { vars });
+        signal.throwIfAborted();
+        if (result.timedOut || result.cancelled || result.signal) completed = false;
+        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+      },
+    }, allowed);
+    signal.throwIfAborted();
+    if (!completed) return;
+    for (const file of allowed) {
+      const src = join(ctx.cwd, file);
+      if (!(await statIfPresent(src))?.isFile()) continue;
+      const dst = join(cwd, file);
+      const next = await readFile(src);
+      if (!next.equals(await readFile(dst))) await writeFile(dst, next);
+    }
+  });
+}
+
+export async function reconcileInSandbox(
+  spec: Spec,
+  cwd: string,
+  changedPaths: readonly string[],
+  signal: AbortSignal,
+  fn: (job: ToolJob, changed: readonly string[], options: { readonly offline: boolean }) => Promise<readonly string[]>,
+): Promise<readonly string[]> {
+  let completed = true;
+  return withSandbox(spec, 'rec-', cwd, signal, { seed: true, sharedCache: true }, async ctx => {
+    const toolPaths = await files(ctx.cwd);
+    const candidates = await fn({
+      root: ctx.root, cwd: ctx.cwd, paths: toolPaths,
+      async run(command, vars) {
+        const result = await ctx.exec(command, { vars });
+        signal.throwIfAborted();
+        if (result.timedOut || result.cancelled || result.signal) completed = false;
+        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+      },
+    }, changedPaths, { offline: ctx.offline });
+    signal.throwIfAborted();
+    if (!completed) throw new Error('Reconciliation command timed out or was interrupted');
+    const updated: string[] = [];
+    for (const raw of new Set(candidates)) {
+      const file = relPath.parse(raw);
+      const src = join(ctx.cwd, file);
+      const dst = join(cwd, file);
+      const srcStat = await statIfPresent(src);
+      const dstStat = await statIfPresent(dst);
+      if (!srcStat) {
+        if (dstStat) {
+          await rm(dst, { force: true });
+          updated.push(file);
+        }
+        continue;
+      }
+      if (!srcStat.isFile()) continue;
+      const next = await readFile(src);
+      const prior = dstStat?.isFile() ? await readFile(dst) : undefined;
+      const srcMode = preservesPosixMode() ? (srcStat.mode & 0o100 ? 0o755 : 0o644) : undefined;
+      const dstMode = preservesPosixMode() && dstStat?.isFile() ? (dstStat.mode & 0o100 ? 0o755 : 0o644) : undefined;
+      if (!prior || !next.equals(prior) || srcMode !== dstMode) {
+        await mkdir(dirname(dst), { recursive: true });
+        await writeFile(dst, next);
+        if (srcMode !== undefined) await chmod(dst, srcMode);
+        updated.push(file);
       }
     }
-    const paths = await files(env.cwd, state);
-    await clone(resolve(env.cwd), cwd, [join(resolve(env.cwd), '.git'), state], env.signal);
+    return updated.sort();
+  });
+}
+
+export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
+  const oracleAssets = spec.oracle?.assetsPath;
+  const oracleNetwork = spec.oracle?.network === 'unix-socket';
+  let oracle = '';
+  let oracleSocketDir: string | undefined;
+  let oracleNetworkDir: string | undefined;
+  let paths: string[] = [];
+  const state = resolve(spec.pipeline.stateDir);
+  return withSandbox(spec, 'run-', env.cwd, env.signal, {
+    seed: Boolean(env.scope && env.scope !== 'cold'),
+    sharedCache: true,
+    beforeClone: async root => {
+      oracle = join(root, 'oracle');
+      await mkdir(oracle);
+      oracleNetworkDir = oracleNetwork ? join(root, 'oracle-network') : undefined;
+      oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
+      if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
+      for (const item of builtins) {
+        for (const [file, content] of Object.entries(item.environment.scopeGuardFiles)) {
+          await writeFile(join(root, file), content);
+        }
+      }
+      paths = await files(env.cwd, state);
+    },
+  }, async ctx => {
+    const { root, cwd, pack } = ctx;
     if ((await files(cwd)).join('\0') !== paths.join('\0')) throw new Error('Verification copy mismatch');
     const algorithm = env.tree?.length === 64 ? 'sha256' : 'sha1';
     const expected = await snapshot(cwd, paths, algorithm);
@@ -297,56 +316,30 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         throw new Error(`Command modified candidate files: ${changes.join(', ')}`);
       }
     }
-    if (env.scope && env.scope !== 'cold') await seedCache(pack, cwd, scratch);
-    const sandbox = new SandboxService({
-      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
-      protectedRoots: { defaultDenyParentRoots: [state] },
-    });
-    const offline = spec.verification.offlineVerify;
-    const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
-    const sharedCacheRoot = !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
-      ? join(scratch, 'shared-cache') : undefined;
-    if (sharedCacheRoot && !await cloneDirCow(sharedCacheSource, sharedCacheRoot, { fallbackToCopy: true })) {
-      throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
-    }
-    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
-    return await fn({
+    return fn({
       root, cwd, paths, oracle, tree: expected.tree,
       async run(command, vars, options = {}) {
         env.signal.throwIfAborted();
         if (!command.trim()) throw new Error('Missing verification command');
         await integrity();
-        const direct = directCommand(command);
-        const result = await sandbox.exec({
-          command: direct ? direct.command : command,
-          args: direct?.args,
-          cwd, shell: !direct, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
-          writableRoots: [scratch, ...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
+        const result = await ctx.exec(command, {
+          stdin: options.stdin,
+          writableRoots: [...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
             ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
           readableRoots: [
             env.sourceRoot,
             oracle,
-            root,
             ...(oracleAssets ? [oracleAssets] : []),
-            ...(pack.environment.toolReadableRoots?.() ?? []),
             ...(options.readableRoots ?? []),
           ],
           timeoutMs: (options.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           loopbackListeners: options.oracle ? spec.oracle?.loopbackListeners : undefined,
-          env: {
-            CI: '1', AAMF_SOURCE_PATH: env.sourceRoot, AAMF_TARGET_PATH: cwd,
+          vars: {
+            AAMF_SOURCE_PATH: env.sourceRoot, AAMF_TARGET_PATH: cwd,
             AAMF_ORACLE_DIR: oracle, AAMF_TEST_REPORT_DIR: options.reports,
             AAMF_ORACLE_ASSETS: oracleAssets,
             AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
-            ...cacheEnvironment(pack, scratch),
-            ...sharedCache,
-            PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
-            ...(!sandbox.confined && {
-              TMPDIR: scratch,
-              ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }),
-            }),
-            ...(offline && pack.environment.offlineEnv),
             ...vars,
           },
         });
@@ -372,7 +365,5 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
         return { ...result, stdout: output.stdout };
       },
     });
-  } finally {
-    await removeTree(root);
-  }
+  });
 }

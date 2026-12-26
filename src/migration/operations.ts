@@ -3,7 +3,7 @@ import { inScope, isDeferredFinding, issue, ResponseCorrection, type AgentJobFor
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
-import { isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
+import { isLockfile, isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
 import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { auditGateEvidence, causalEvidence, repairEvidence } from '../policy/context.ts';
@@ -15,7 +15,7 @@ import { accepted, frozen, object, type Decision } from '../state/identity.ts';
 import { resolveGateConfirmations, packageEnd, retainReproducer, unresolved, type GateCheckSet } from '../state/repair.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
 import { verifyEnd, verifyStart } from '../state/verification.ts';
-import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
+import { begin, fail, lastFailure, reconciledPaths as readReconciledPaths, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
 import { unitAssessment } from '../verification/index.ts';
 import { PreimageConflictError, type Git, type MergeConflict } from '../workspace/index.ts';
 import type { ExecutionStage } from '../policy/observations.ts';
@@ -48,6 +48,7 @@ export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & Optional
   unit?: Unit;
   effects: Effects;
   effectsFor?: (candidate: Revision, reconciledPaths: readonly string[]) => Promise<Effects>;
+  merge?: boolean;
   reconcile?: boolean;
   rejectMergeConflict?: (path: string) => boolean;
   wiring?: Record<string, string>;
@@ -287,7 +288,8 @@ function validateEdits(s: Services, { change, agent: { role }, paths, findings }
   if (findings.some(finding => finding.test) && changed.some(file => isTestPath(s.spec, file))) {
     throw new RejectedEdit('End-to-end repair must edit production files only');
   }
-  if (changed.length && findings.some(finding => !changed.some(file => inScope(finding.paths, file)))) {
+  if (changed.length && findings.some(finding =>
+    finding.category !== 'merge-conflict' && !changed.some(file => inScope(finding.paths, file)))) {
     throw new RejectedEdit('Missing causal edit for assigned finding');
   }
 }
@@ -322,7 +324,8 @@ async function author(s: Services, request: EditRequest): Promise<Authored> {
     if (role === 'resolver') {
       await s.git.pin(edited);
       signal.throwIfAborted();
-      packageEnd(s.writer, id, edited);
+      const acceptUnchanged = findings.length > 0 && findings.every(finding => finding.category === 'merge-conflict');
+      packageEnd(s.writer, id, edited, acceptUnchanged);
     }
     return { kind: 'edit', contribution: { assignment: id, revision: edited } };
   });
@@ -408,6 +411,15 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
     if (!finding) continue;
     const delta = deltas.get(assignment) ?? await s.git.delta(base, edited);
     deltas.set(assignment, delta);
+    if (finding.category === 'merge-conflict') {
+      for (const path of finding.paths) {
+        if (delta.some(item => item.path === path)) continue;
+        const id = `${key}:${path}`;
+        if (result.has(id)) continue;
+        const current = entry(entries.get(path));
+        result.set(id, { key, assignment, base, path, before: current, after: current });
+      }
+    }
     for (const { path, before } of delta) {
       const id = `${key}:${path}`;
       // Later repairs may refine the same file. Require a surviving diff from this occurrence's first preimage.
@@ -415,7 +427,7 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
       result.set(id, { key, assignment, base, path, before: entry(before), after: entry(entries.get(path)) });
     }
   }
-  return [...result.values()].filter(c => c.before !== c.after);
+  return [...result.values()].filter(c => c.before !== c.after || issues.find(row => row.key === c.key)?.finding.category === 'merge-conflict');
 }
 
 async function formatCandidate(s: Services, change: Change, pure: Revision,
@@ -438,34 +450,43 @@ async function formatCandidate(s: Services, change: Change, pure: Revision,
   });
 }
 
+type ReconcileOutcome =
+  | { ok: true; revision: Revision; paths: readonly string[] }
+  | { ok: false; error: string };
+
 async function reconcileCandidate(
   s: Services,
   change: Change,
   pure: Revision,
   signal: AbortSignal,
-): Promise<{ revision: Revision; paths: readonly string[] }> {
-  if (!change.reconcile || !s.reconcile) return { revision: pure, paths: [] };
+): Promise<ReconcileOutcome> {
+  if (!change.reconcile || !s.reconcile) return { ok: true, revision: pure, paths: [] };
   const changed = await s.git.changed(change.base, pure);
-  if (!changed.length) return { revision: pure, paths: [] };
-  return s.git.checkout(pure, async cwd => {
-    const updated = await s.reconcile!(cwd, changed, signal);
+  if (!changed.length) return { ok: true, revision: pure, paths: [] };
+  try {
+    return await s.git.checkout(pure, async cwd => {
+      const updated = await s.reconcile!(cwd, changed, signal);
+      signal.throwIfAborted();
+      if (!updated.length) return { ok: true as const, revision: pure, paths: [] };
+      return { ok: true as const, revision: await s.git.snapshot(cwd, pure, updated, `reconcile ${change.name}`), paths: updated };
+    });
+  } catch (error) {
     signal.throwIfAborted();
-    if (!updated.length) return { revision: pure, paths: [] };
-    return { revision: await s.git.snapshot(cwd, pure, updated, `reconcile ${change.name}`), paths: updated };
-  });
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 async function edit(s: Services, change: Change, signal: AbortSignal): Promise<Candidate | undefined> {
   const job = begin(s.writer, change);
   const { db } = s.writer;
   try {
-    if (change.findings?.length) seedFindings(s.writer, job, change.findings);
     const prior = repairs.priorCandidate(db, job.work);
     let pure: Revision = prior?.revision ?? change.base;
     if (!prior) {
+      const pack = language(s.spec, s.spec.target.language);
       const mergeConflicts: MergeConflict[] = [];
       for (const delta of change.deltas ?? []) {
-        if (change.reconcile) {
+        if (change.merge) {
           const merged = await s.git.merge(delta.from, delta.to, pure, change.name);
           pure = merged.revision;
           mergeConflicts.push(...merged.conflicts);
@@ -473,20 +494,28 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
           pure = await s.git.compose(delta.from, delta.to, pure, change.name);
         }
       }
-      if (mergeConflicts.length) {
-        const rejected = mergeConflicts
+      const actionableConflicts = mergeConflicts.filter(conflict =>
+        !(change.reconcile && s.reconcile && isLockfile(pack, conflict.path)));
+      const mergeFindings: RepairFinding[] = [];
+      if (actionableConflicts.length) {
+        const rejected = actionableConflicts
           .filter(conflict => !inScope(change.scope, conflict.path) || change.rejectMergeConflict?.(conflict.path))
           .map(conflict => conflict.path);
         if (rejected.length) throw new PreimageConflictError([...new Set(rejected)]);
-        seedFindings(s.writer, job, mergeConflicts.map((conflict, index) => ({
-          id: `merge-conflict-${index + 1}`,
-          rawId: `merge-conflict-${index + 1}`,
-          message: `Merge conflict in ${conflict.path}: ${conflict.reason}`,
-          paths: [conflict.path],
-          obligations: [],
-          evidence: { subject: pure.tree, diagnostics: conflict.markers ?? conflict.reason },
-        })));
+        for (const [index, conflict] of actionableConflicts.entries()) {
+          mergeFindings.push({
+            id: `merge-conflict-${index + 1}`,
+            rawId: `merge-conflict-${index + 1}`,
+            category: 'merge-conflict',
+            message: `Merge conflict in ${conflict.path}: ${conflict.reason}`,
+            paths: [conflict.path],
+            obligations: [],
+            evidence: { subject: pure.tree, diagnostics: conflict.markers ?? conflict.reason },
+          });
+        }
       }
+      const initialFindings = [...(change.findings ?? []), ...mergeFindings];
+      if (initialFindings.length) seedFindings(s.writer, job, initialFindings);
     }
     const before = pure;
     const covered = prior ? await causes(s, job, prior.attempt, pure) : [];
@@ -499,7 +528,8 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         return;
       }
       edits = await repair(s, job, change, pure, needed, signal);
-      if (edits.some(e => e.revision.tree === before.tree)) {
+      const mergeOnly = needed.every(finding => finding.category === 'merge-conflict');
+      if (!mergeOnly && edits.some(e => e.revision.tree === before.tree)) {
         fail(s.writer, job, 'No edit', [], 'no-edit');
         return;
       }
@@ -536,9 +566,14 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
       pure = await s.git.compose(change.base, pure, change.base, change.name);
     }
     const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
-    let reconciledPaths: readonly string[] = [];
+    let reconciledPaths: readonly string[] = reused !== undefined ? readReconciledPaths(db, reused) : [];
     if (reused === undefined) {
       const reconciled = await reconcileCandidate(s, change, pure, signal);
+      if (!reconciled.ok) {
+        fail(s.writer, job, `Reconciliation failed: ${reconciled.error}`,
+          [localFinding(job, change.scope, `Reconciliation failed: ${reconciled.error}`, pure.tree, reconciled.error)]);
+        return;
+      }
       pure = reconciled.revision;
       reconciledPaths = reconciled.paths;
       pure = await formatCandidate(s, change, pure, protectedFiles, edits.length > 0, signal);
@@ -548,7 +583,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     if (wired !== pure) await s.git.pin(wired);
     signal.throwIfAborted();
     write(s.writer, tx => repairs.attach(tx, job, prior?.attempt, edits));
-    recordCandidate(s.writer, job, pure, wired, [], reused);
+    recordCandidate(s.writer, job, pure, wired, [], reused, reconciledPaths);
     const batch = reused ? repairs.resumeBatch(db, reused) : undefined;
     return { job, pure, wired, reconciledPaths, ...(batch ?? { before, edits }) };
   } catch (error) {
@@ -677,8 +712,8 @@ async function confirmationEvidence(git: Git, pure: Revision, causal: CausalEdit
   const patches: string[] = [];
   for (const [commit, group] of Map.groupBy(causal, cause => cause.base.commit)) {
     const patch = await git.diff(group[0].base, pure, [...new Set(group.map(edit => edit.path))]);
-    if (!patch) throw new Error(`Missing causal patch from ${commit}`);
-    patches.push(patch);
+    if (!patch && group.some(cause => cause.before !== cause.after)) throw new Error(`Missing causal patch from ${commit}`);
+    if (patch) patches.push(patch);
   }
   return causalEvidence(pure.tree, deltas, patches, observations(remaining), checks);
 }

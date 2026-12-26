@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { lstat, realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { nullDevice } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import type { Run } from './trees.ts';
@@ -21,18 +21,20 @@ function gitEnv(spec: Spec) {
 
 export function mergeFile(spec: Spec, ours: string, base: string, theirs: string): Promise<{ exitCode: number; stdout: Buffer }> {
   const { env } = gitEnv(spec);
+  const cwd = dirname(ours);
   return new Promise((resolve, reject) => {
     execFile('git', [
-      '-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync',
+      '-c', 'core.autocrlf=false',
       'merge-file', '-p', '--diff3',
       '-L', 'current', '-L', 'base', '-L', 'incoming',
       ours, base, theirs,
-    ], { env, encoding: 'buffer', maxBuffer: 512 * 1024 * 1024 }, (error, stdout) => {
+    ], { cwd, env: { ...env, GIT_CEILING_DIRECTORIES: cwd }, encoding: 'buffer', maxBuffer: 512 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (!error) return resolve({ exitCode: 0, stdout });
       if (typeof error.code === 'number' && error.code >= 1 && error.code <= 127) {
         return resolve({ exitCode: error.code, stdout });
       }
-      reject(error);
+      const detail = stderr.toString('utf8').trim();
+      reject(new Error(`git merge-file failed (exit ${error.code ?? 'unknown'}): ${detail || error.message}`, { cause: error }));
     });
   });
 }

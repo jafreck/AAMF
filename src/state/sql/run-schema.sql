@@ -33,6 +33,8 @@ CREATE TABLE invocation_diagnostics(invocation TEXT PRIMARY KEY REFERENCES invoc
   exitCode INTEGER, failureKind TEXT, retryAfterMs INTEGER, reasoningTokens INTEGER, premiumRequests INTEGER) STRICT;
 CREATE TABLE candidates(attempt INTEGER PRIMARY KEY REFERENCES attempts, oid TEXT NOT NULL REFERENCES objects,
   wired TEXT NOT NULL REFERENCES objects, prior INTEGER REFERENCES candidates) STRICT;
+CREATE TABLE reconciled_paths(attempt INTEGER NOT NULL REFERENCES candidates, path TEXT NOT NULL,
+  PRIMARY KEY(attempt,path)) STRICT;
 CREATE TABLE verifications(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES candidates, kind TEXT NOT NULL,
   subject TEXT NOT NULL, actual TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, audit INTEGER REFERENCES assignments,
   profile TEXT NOT NULL, unit TEXT,

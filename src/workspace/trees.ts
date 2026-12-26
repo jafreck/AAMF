@@ -73,6 +73,79 @@ export function planMerge(base: Tree, delta: Tree, onto: Tree, pack: Pack): { me
   return { merged, conflicts };
 }
 
+export interface MergeConflict {
+  readonly path: string;
+  readonly reason: 'content' | 'add-add' | 'modify-delete' | 'mode' | 'binary' | 'symlink';
+  readonly markers?: string;
+}
+
+export interface MergeOps {
+  readBlob(oid: string): Promise<Buffer>;
+  writeBlob(data: Buffer): Promise<string>;
+  mergeText(name: string, base: Buffer, ours: Buffer, theirs: Buffer): Promise<{ exitCode: number; stdout: Buffer }>;
+}
+
+function decodeStrictUtf8(buf: Buffer): string | undefined {
+  if (buf.includes(0)) return undefined;
+  try {
+    return utf8.decode(buf);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function mergeTrees(
+  base: Tree,
+  delta: Tree,
+  onto: Tree,
+  pack: Pack,
+  ops: MergeOps,
+): Promise<{ tree: Tree; conflicts: MergeConflict[] }> {
+  const { merged, conflicts: conflictPaths } = planMerge(base, delta, onto, pack);
+  const conflicts: MergeConflict[] = [];
+  for (const name of conflictPaths) {
+    const bVal = base.get(name);
+    const dVal = delta.get(name);
+    const oVal = onto.get(name);
+    if (!bVal && dVal && oVal) {
+      conflicts.push({ path: name, reason: 'add-add' });
+      continue;
+    }
+    if (!bVal || !dVal || !oVal) {
+      conflicts.push({ path: name, reason: 'modify-delete' });
+      continue;
+    }
+    const bEntry = entry(bVal);
+    const dEntry = entry(dVal);
+    const oEntry = entry(oVal);
+    if (bEntry.mode === '120000' || dEntry.mode === '120000' || oEntry.mode === '120000') {
+      conflicts.push({ path: name, reason: 'symlink' });
+      continue;
+    }
+    if (dEntry.mode !== oEntry.mode) {
+      conflicts.push({ path: name, reason: 'mode' });
+      continue;
+    }
+    const [bBuf, dBuf, oBuf] = await Promise.all([
+      ops.readBlob(bEntry.blob), ops.readBlob(dEntry.blob), ops.readBlob(oEntry.blob),
+    ]);
+    if (decodeStrictUtf8(bBuf) === undefined || decodeStrictUtf8(dBuf) === undefined || decodeStrictUtf8(oBuf) === undefined) {
+      conflicts.push({ path: name, reason: 'binary' });
+      continue;
+    }
+    const result = await ops.mergeText(name, bBuf, oBuf, dBuf);
+    if (result.exitCode === 0) {
+      const oid = await ops.writeBlob(result.stdout);
+      merged.set(name, `${oEntry.mode} ${oid}`);
+    } else {
+      const markers = decodeStrictUtf8(result.stdout);
+      conflicts.push(markers !== undefined ? { path: name, reason: 'content', markers } : { path: name, reason: 'binary' });
+    }
+  }
+  assertNoDirectoryConflict(merged);
+  return { tree: merged, conflicts };
+}
+
 export function compose(base: Tree, delta: Tree, onto: Tree, pack: Pack): Tree {
   const { merged, conflicts } = planMerge(base, delta, onto, pack);
   if (conflicts.length) throw new PreimageConflictError(conflicts);

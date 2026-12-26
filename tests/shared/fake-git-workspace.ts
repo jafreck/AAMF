@@ -6,8 +6,8 @@ import { inScope, type Revision } from '../../src/contracts.ts';
 import { language } from '../../src/languages/index.ts';
 import type { Spec } from '../../src/spec.ts';
 import { files, snapshot } from '../../src/verification/tree.ts';
-import type { Git, MergeConflict } from '../../src/workspace/index.ts';
-import { assertNoDirectoryConflict, compose, differences, entry, planMerge, type Tree } from '../../src/workspace/trees.ts';
+import type { Git } from '../../src/workspace/index.ts';
+import { compose, differences, entry, mergeTrees, type Tree } from '../../src/workspace/trees.ts';
 
 function splitLines(text: string): string[] {
   if (!text) return [];
@@ -63,10 +63,7 @@ function threeWayMerge(baseBuf: Buffer, oursBuf: Buffer, theirsBuf: Buffer): { c
   const applied: Hunk[] = [];
   for (const l of left) applied.push(l);
   for (const r of right) {
-    const overlapping = left.filter(l => {
-      if (l.start === l.end && r.start === r.end) return l.start === r.start;
-      return l.start < r.end && r.start < l.end;
-    });
+    const overlapping = left.filter(l => l.start <= r.end && r.start <= l.end);
     if (overlapping.length) {
       if (overlapping.length === 1 && overlapping[0].start === r.start && overlapping[0].end === r.end
         && sameLines(overlapping[0].lines, r.lines)) continue;
@@ -203,49 +200,22 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
       return materialize(merged, cwd => save(cwd, message, onto, ['.']));
     },
     async merge(base, delta, onto, message) {
-      const before = load(base);
-      const after = load(delta);
-      const current = load(onto);
-      const { merged, conflicts: conflictPaths } = planMerge(before, after, current, pack);
-      const conflicts: MergeConflict[] = [];
-      for (const name of conflictPaths) {
-        const bVal = before.get(name);
-        const dVal = after.get(name);
-        const oVal = current.get(name);
-        if (!bVal || !dVal || !oVal) {
-          conflicts.push({ path: name, reason: 'modify-delete' });
-          continue;
-        }
-        const bEntry = entry(bVal);
-        const dEntry = entry(dVal);
-        const oEntry = entry(oVal);
-        if (bEntry.mode === '120000' || dEntry.mode === '120000' || oEntry.mode === '120000') {
-          conflicts.push({ path: name, reason: 'symlink' });
-          continue;
-        }
-        if (bEntry.mode !== dEntry.mode || bEntry.mode !== oEntry.mode) {
-          conflicts.push({ path: name, reason: 'mode' });
-          continue;
-        }
-        const bBuf = blobs.get(bEntry.blob)!;
-        const dBuf = blobs.get(dEntry.blob)!;
-        const oBuf = blobs.get(oEntry.blob)!;
-        if (bBuf.includes(0) || dBuf.includes(0) || oBuf.includes(0)) {
-          conflicts.push({ path: name, reason: 'binary' });
-          continue;
-        }
-        const result = threeWayMerge(bBuf, oBuf, dBuf);
-        if (result.conflict) {
-          conflicts.push({ path: name, reason: 'content', markers: result.markers });
-        } else {
-          const oid = createHash('sha1').update(`blob ${result.merged.length}\0`).update(result.merged).digest('hex');
-          blobs.set(oid, result.merged);
-          merged.set(name, `${oEntry.mode} ${oid}`);
-        }
-      }
-      assertNoDirectoryConflict(merged);
-      const revision = await materialize(merged, cwd => save(cwd, message, onto, ['.']));
-      return { revision, conflicts };
+      const result = await mergeTrees(load(base), load(delta), load(onto), pack, {
+        readBlob: async oid => Buffer.from(blobs.get(oid)!),
+        writeBlob: async data => {
+          const oid = createHash('sha1').update(`blob ${data.length}\0`).update(data).digest('hex');
+          blobs.set(oid, data);
+          return oid;
+        },
+        mergeText: async (_name, bBuf, oBuf, dBuf) => {
+          const merged = threeWayMerge(bBuf, oBuf, dBuf);
+          return merged.conflict
+            ? { exitCode: 1, stdout: Buffer.from(merged.markers, 'utf8') }
+            : { exitCode: 0, stdout: merged.merged };
+        },
+      });
+      const revision = await materialize(result.tree, cwd => save(cwd, message, onto, ['.']));
+      return { revision, conflicts: result.conflicts };
     },
     async changed(base, head) {
       return differences(load(base), load(head));
