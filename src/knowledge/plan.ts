@@ -611,6 +611,10 @@ function allRetiredEntries(owners: OwnershipMap): { file: string; symbolId?: str
   return entries;
 }
 
+function compatibilityDescription(contract: string) {
+  return `Preserve API exactly: ${contract}`;
+}
+
 function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evidence | undefined, problems: string[]) {
   const obligations = new Map(plan.obligations.map(o => [o.id, o.description]));
   function requireReview(unit: Unit, id: string, description: string) {
@@ -638,7 +642,7 @@ function contracts(spec: Spec, plan: Plan, owners: OwnershipMap, evidence: Evide
     problems.push('Contract-defined compatibility requires a publicBoundary unit');
   }
   if (spec.policy.apiCompatibility === 'strict') {
-    for (const unit of plan.units) requireReview(unit, `compatibility-${unit.id}`, `Preserve API exactly: ${unit.contract}`);
+    for (const unit of plan.units) requireReview(unit, `compatibility-${unit.id}`, compatibilityDescription(unit.contract));
   }
   for (const requirement of spec.requirements) {
     if (requirement.scope === 'workspace') continue;
@@ -939,6 +943,8 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
   for (const unitId of removed) {
     if (!next.units.some(unit => unit.id === unitId)) throw new Error(`Cannot remove unknown unit: ${unitId}`);
   }
+  const priorUnits = new Map(next.units.map(unit => [unit.id, unit]));
+  const currentObligations = new Map(next.obligations.map(item => [item.id, item.description]));
   const removedRoots = next.units.filter(unit => removed.has(unit.id)).map(unit => unit.root);
   next.units = next.units.filter(unit => !removed.has(unit.id));
   for (const replacement of patch.units) {
@@ -953,6 +959,20 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
       const index = next.obligations.findIndex(existing => existing.id === item.id);
       if (index >= 0) next.obligations[index] = item;
       else next.obligations.push(item);
+    }
+  }
+  const dropStaleObligations = new Set<string>();
+  const dropIfMatching = (id: string, expected: string) => {
+    if (!patchedObligations.has(id) && currentObligations.get(id) === expected) dropStaleObligations.add(id);
+  };
+  for (const replacement of patch.units) {
+    const prior = priorUnits.get(replacement.id);
+    if (!prior) continue;
+    if (prior.contract !== replacement.contract) {
+      dropIfMatching(`contract-${replacement.id}`, prior.contract);
+      dropIfMatching(`compatibility-${replacement.id}`, compatibilityDescription(prior.contract));
+    } else if (prior.publicBoundary && !replacement.publicBoundary) {
+      dropIfMatching(`contract-${replacement.id}`, prior.contract);
     }
   }
   const dropRetiredObligations = new Set<string>();
@@ -999,11 +1019,12 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
       item => referenced.has(item.id) || patchedObligations.has(item.id) || keptRetiredObligations.has(item.id),
     );
   }
-  if (dropRetiredObligations.size) {
-    next.obligations = next.obligations.filter(item => !dropRetiredObligations.has(item.id) || patchedObligations.has(item.id));
+  if (dropRetiredObligations.size || dropStaleObligations.size) {
+    const dropped = new Set([...dropRetiredObligations, ...dropStaleObligations]);
+    next.obligations = next.obligations.filter(item => !dropped.has(item.id) || patchedObligations.has(item.id));
     for (const unit of next.units) {
       for (const task of unit.tasks) {
-        task.obligations = task.obligations.filter(id => !dropRetiredObligations.has(id));
+        task.obligations = task.obligations.filter(id => !dropped.has(id));
       }
     }
   }

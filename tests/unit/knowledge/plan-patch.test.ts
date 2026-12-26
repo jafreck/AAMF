@@ -53,6 +53,89 @@ it('merges localized plan patches without disturbing unrelated units', () => {
   expect(splitPatched.fileMappings).toEqual({ 'b.c': 'b/b.go' });
 });
 
+it('refreshes runtime-managed contract and compatibility obligations when a patched unit changes', () => {
+  const spec = config();
+  spec.target.commands.unitBoundaryCheck = 'verify-api';
+  const input = plan();
+  const consumer = input.units[0];
+  const apiTask = consumer.tasks.pop()!;
+  apiTask.paths = ['api/b.go'];
+  consumer.tasks[0].obligations = [];
+  input.units.push({
+    id: 'api', root: 'api', contract: 'old api contract', dependsOn: [], publicBoundary: true,
+    tasks: [apiTask],
+  });
+  const facts = evidence(4, 1);
+  const base = validate(spec, source, input, facts);
+  expect(base.obligations.find(o => o.id === 'contract-api')?.description).toBe('old api contract');
+
+  const updatedBoundary = structuredClone(base.units[1]);
+  updatedBoundary.contract = 'new api contract';
+  updatedBoundary.tasks[0].obligations = ['compute'];
+  const mergedBoundary = mergePlanPatch(base, { units: [updatedBoundary] });
+  expect(mergedBoundary.obligations.some(o => o.id === 'contract-api')).toBe(false);
+  const revalidatedBoundary = validate(spec, source, mergedBoundary, facts);
+  expect(revalidatedBoundary.obligations.find(o => o.id === 'contract-api')?.description).toBe('new api contract');
+  expect(revalidatedBoundary.units.find(u => u.id === 'api')?.tasks[0].obligations).toContain('contract-api');
+
+  const keptTaskRef = structuredClone(base.units[1]);
+  keptTaskRef.contract = 'third api contract';
+  const mergedKeptRef = mergePlanPatch(base, { units: [keptTaskRef] });
+  expect(mergedKeptRef.units.find(u => u.id === 'api')?.tasks[0].obligations).not.toContain('contract-api');
+  const revalidatedKeptRef = validate(spec, source, mergedKeptRef, facts);
+  expect(revalidatedKeptRef.obligations.find(o => o.id === 'contract-api')?.description).toBe('third api contract');
+  expect(revalidatedKeptRef.units.find(u => u.id === 'api')?.tasks[0].obligations).toContain('contract-api');
+
+  const providerInput = structuredClone(input);
+  providerInput.units[1].publicBoundary = false;
+  const providerBase = validate(spec, source, providerInput, facts);
+  expect(providerBase.obligations.find(o => o.id === 'contract-api')?.description).toBe('old api contract');
+  const updatedProvider = structuredClone(providerBase.units[1]);
+  updatedProvider.contract = 'updated provider contract';
+  updatedProvider.tasks[0].obligations = ['compute'];
+  const revalidatedProvider = validate(spec, source, mergePlanPatch(providerBase, { units: [updatedProvider] }), facts);
+  expect(revalidatedProvider.obligations.find(o => o.id === 'contract-api')?.description).toBe('updated provider contract');
+  expect(revalidatedProvider.units.find(u => u.id === 'api')?.tasks[0].obligations).toContain('contract-api');
+
+  const strictSpec = config();
+  strictSpec.target.commands.unitBoundaryCheck = 'verify-api';
+  strictSpec.policy.apiCompatibility = 'strict';
+  const strictBase = validate(strictSpec, source, input, facts);
+  expect(strictBase.obligations.find(o => o.id === 'compatibility-api')?.description).toBe('Preserve API exactly: old api contract');
+  const updatedStrict = structuredClone(strictBase.units[1]);
+  updatedStrict.contract = 'new strict contract';
+  updatedStrict.tasks[0].obligations = ['compute'];
+  const revalidatedStrict = validate(strictSpec, source, mergePlanPatch(strictBase, { units: [updatedStrict] }), facts);
+  expect(revalidatedStrict.obligations.find(o => o.id === 'contract-api')?.description).toBe('new strict contract');
+  expect(revalidatedStrict.obligations.find(o => o.id === 'compatibility-api')?.description).toBe('Preserve API exactly: new strict contract');
+  expect(revalidatedStrict.units.find(u => u.id === 'api')?.tasks[0].obligations).toContain('contract-api');
+  expect(revalidatedStrict.units.find(u => u.id === 'api')?.tasks[0].obligations).toContain('compatibility-api');
+
+  const singleBoundaryInput = plan();
+  singleBoundaryInput.units[0].publicBoundary = true;
+  const singleBoundaryBase = validate(spec, source, singleBoundaryInput, facts);
+  expect(singleBoundaryBase.obligations.some(o => o.id === 'contract-pkg')).toBe(true);
+  const demoted = structuredClone(singleBoundaryBase.units[0]);
+  demoted.publicBoundary = false;
+  demoted.tasks[0].obligations = ['compute'];
+  const mergedDemoted = mergePlanPatch(singleBoundaryBase, { units: [demoted] });
+  expect(mergedDemoted.obligations.some(o => o.id === 'contract-pkg')).toBe(false);
+  expect(() => validate(spec, source, mergedDemoted, facts)).not.toThrow();
+
+  const replacedViaRemove = structuredClone(base.units[1]);
+  replacedViaRemove.contract = 're-added api contract';
+  replacedViaRemove.tasks[0].obligations = ['compute'];
+  const mergedReplace = mergePlanPatch(base, { removeUnits: ['api'], units: [replacedViaRemove] });
+  const revalidatedReplace = validate(spec, source, mergedReplace, facts);
+  expect(revalidatedReplace.obligations.find(o => o.id === 'contract-api')?.description).toBe('re-added api contract');
+
+  const conflicting = mergePlanPatch(base, {
+    units: [updatedBoundary],
+    obligations: [{ id: 'contract-api', description: 'unrelated conflicting description' }],
+  });
+  expect(() => validate(spec, source, conflicting, facts)).toThrow('Conflicting review obligation: contract-api');
+});
+
 it('validates retiredSources, tracks obligations for referenced and unreferenced files, and supports patching', () => {
   const spec = config();
   const unsafe = 'unsafe.java';
