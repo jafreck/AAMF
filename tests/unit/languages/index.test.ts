@@ -7,6 +7,7 @@ import {
   builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isManifestOrLockfile, isSharedPath, isTestPath,
   language, manifests, policy, seedCache, sourcePacks,
 } from '../../../src/languages/index.ts';
+import { quoteShellArg } from '../../../src/languages/packs/shared.ts';
 import { applyWiring } from '../../../src/languages/wiring.ts';
 
 function config(target = 'js', languages = {}) {
@@ -275,24 +276,24 @@ it('scopes Rust formatting to owning Cargo manifests and clears the hook when fo
   };
 
   expect(await runFormat(['Cargo.toml', 'src/lib.rs'], ['src/lib.rs']))
-    .toEqual(["cargo fmt --manifest-path 'Cargo.toml'"]);
+    .toEqual([`cargo fmt --manifest-path ${quoteShellArg('Cargo.toml')}`]);
   expect(await runFormat(
     ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],
     ['crates/a/src/lib.rs'],
-  )).toEqual(["cargo fmt --manifest-path 'crates/a/Cargo.toml'"]);
+  )).toEqual([`cargo fmt --manifest-path ${quoteShellArg('crates/a/Cargo.toml')}`]);
   expect(await runFormat(
     ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],
     ['crates/a/src/lib.rs', 'crates/b/src/lib.rs'],
   )).toEqual([
-    "cargo fmt --manifest-path 'crates/a/Cargo.toml'",
-    "cargo fmt --manifest-path 'crates/b/Cargo.toml'",
+    `cargo fmt --manifest-path ${quoteShellArg('crates/a/Cargo.toml')}`,
+    `cargo fmt --manifest-path ${quoteShellArg('crates/b/Cargo.toml')}`,
   ]);
   expect(await runFormat(
     ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'tools/gen/Cargo.toml', 'tools/gen/src/main.rs'],
     ['crates/a/src/lib.rs', 'tools/gen/src/main.rs'],
   )).toEqual([
-    "cargo fmt --manifest-path 'crates/a/Cargo.toml'",
-    "cargo fmt --manifest-path 'tools/gen/Cargo.toml'",
+    `cargo fmt --manifest-path ${quoteShellArg('crates/a/Cargo.toml')}`,
+    `cargo fmt --manifest-path ${quoteShellArg('tools/gen/Cargo.toml')}`,
   ]);
   expect(await runFormat(
     ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],

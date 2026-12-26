@@ -11,6 +11,7 @@ function scriptCommands(run: (request: SandboxExecRequest) => Promise<{ stdout?:
 }
 import { unit, type Gate, type Verification } from '../../../src/contracts.ts';
 import { language } from '../../../src/languages/index.ts';
+import { preservesPosixMode } from '../../../src/platform.ts';
 import { schema, verificationProfile, type Spec } from '../../../src/spec.ts';
 import { assess, captureBaseline, createFormat, createVerify, requiredGates, settle, unitAssessment } from '../../../src/verification/index.ts';
 import { files, snapshot } from '../../../src/verification/tree.ts';
@@ -442,7 +443,7 @@ it('creates a scoped formatter only when the pack provides one and format comman
     } finally {
       commands.mockRestore();
     }
-    expect(seen).toEqual(["cargo fmt --manifest-path 'crates/a/Cargo.toml'"]);
+    expect(seen).toEqual([`cargo fmt --manifest-path ${preservesPosixMode() ? "'crates/a/Cargo.toml'" : 'crates/a/Cargo.toml'}`]);
     expect(await readFile(join(cwd, 'crates/a/src/lib.rs'), 'utf8')).toBe('pub fn a() {}\n');
     expect(await readFile(join(cwd, 'crates/b/src/lib.rs'), 'utf8')).toBe('pub fn b( ) {}\n');
 
