@@ -164,3 +164,13 @@ it('repairs Stage 5 E2E defect findings and completes finalization', async () =>
   expect(repository(f.spec).show(final.commit, 'src/index.js')).toBe('resolver:fixed');
   expect(repository(f.spec).show(final.commit, 'app.test.js')).toBe('finalizer:app.test.js');
 });
+
+it('rejects finalization when planned E2E test files are missing', async () => {
+  const f = await fixture();
+  f.plan.finalization.tests.push('missing.test.js');
+  await f.run('verified');
+  f.hooks.writer = async () => result.parse({ status: 'pass', summary: 'skipped file' });
+  await expect(f.run('final', 'resume')).rejects.toThrow('missing.test.js');
+  using db = f.db();
+  expect(checkpoint(db, 'final')).toBeUndefined();
+});

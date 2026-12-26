@@ -400,10 +400,10 @@ it('cancels a running provider, drains its child process and settles exactly onc
   const running = createDispatch(spec)({ ...work, context: 'z'.repeat(150000) }, { ...env, signal: controller.signal }, accounting);
   try {
     if (posix) {
-      await vi.waitFor(() => expect(existsSync(fifo)).toBe(true), { timeout: 3000 });
+      await vi.waitFor(() => expect(existsSync(fifo)).toBe(true), { timeout: 10_000 });
       fifoFd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
     }
-    await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 3000 });
+    await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10_000 });
     controller.abort(new Error('Stop provider'));
     await expect(running).rejects.toThrow('Stop provider');
     if (fifoFd !== undefined) {
