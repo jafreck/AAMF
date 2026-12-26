@@ -10,6 +10,7 @@
   - `tests/unit/` (`npm run test:unit`): single class/function/module tests with in-memory fakes only; no `child_process`, network, `src/run.ts`, or imports from other suites.
   - `tests/fake-integration/` (`npm run test:fake-integration`): end-to-end migrations with inline fake agents and `FakeGit`. No live providers or network.
   - `tests/system/` (`npm run test:system`): non-migration tests that exercise real OS subprocesses, Git, on-disk SQLite, sandboxes, or sockets.
+  - `tests/live-agent/` (`npm run test:live`): opt-in tests that exercise real agent runtimes and live migration scenarios; never run in CI.
   - `tests/shared/`: shared test doubles and helpers.
 - Test assertion and design rules:
   - Assert state through `readFacts` or `queryRun`; reserve raw `db.prepare()` for `tests/unit/state/`, `tests/system/state/`, and `tests/shared/`.
