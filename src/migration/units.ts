@@ -307,7 +307,7 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
   const { maxApiEvolutionsPerUnit } = s.spec.verification;
   let base = fork;
   const proposals = requests(s.writer, unit.id);
-  const nested = proposals.find(request => request.origin?.startsWith('api:'));
+  const nested = proposals.find(request => request.origin.startsWith('api:'));
   if (nested) throw new Error(`Nested API request from ${unit.id} to ${nested.upstream}: ${nested.reason}`);
   for (const request of proposals) {
     if (request.done) {
@@ -515,7 +515,7 @@ export async function migrate(s: Services, signal: AbortSignal, stop: Stop) {
           const companions = (versions.get(key) ?? []).filter(dep => units.has(dep));
           const recipe = { id, plan: wavePlan, dag, unit, companions };
           const priority = -replay.nodes.get(key)!.criticalPathTail;
-          const needsWork = !accepted(db, `integrate:${key}`) && !unit.evolves?.length
+          const needsWork = !accepted(db, `integrate:${key}`)
             && !requests(s.writer, key).some(req => !req.done && !req.coalescedDone);
           if (needsWork) {
             prepareNodes.push(step<Services>({

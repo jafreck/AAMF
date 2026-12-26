@@ -31,12 +31,6 @@ export function forkUnit(writer: Writer, unit: Unit, plan: string, companions: r
       db.prepare('INSERT INTO fork_dependencies VALUES(?,?,?,?,?)')
         .run(generation, unit.id, planRevision, dependency, version.id);
     }
-    if (!db.prepare('SELECT 1 FROM retained WHERE generation=? AND unit=?').get(generation, unit.id)) {
-      for (const upstream of unit.evolves ?? []) {
-        db.prepare(`INSERT INTO api_requests(generation,requester,plan_revision,upstream,reason) VALUES(?,?,?,?,?)`)
-          .run(generation, unit.id, planRevision, upstream, `Frozen plan requires ${upstream} API evolution for ${unit.id}`);
-      }
-    }
     return head;
   });
 }
@@ -146,7 +140,7 @@ export function recordCoalescedApi(writer: Writer, requestId: number, primaryReq
 }
 
 const request = z.object({
-  id: z.number(), upstream: z.string(), reason: z.string(), origin: z.string().nullable(),
+  id: z.number(), upstream: z.string(), reason: z.string(), origin: z.string(),
   base: z.number().nullable(),
   coalesced_primary: z.number().nullable(),
   coalesced_requester: z.string().nullable(),

@@ -129,7 +129,7 @@ it('canaries high-fan-out upstreams and respects disjoint unit roots', () => {
   }).map(u => u.id)).toEqual(['d2']);
 });
 
-it('detects wiring, evolves, mode, packageName, and obligation changes in diffPlans and canLandUnit', () => {
+it('detects wiring, mode, packageName, and obligation changes in diffPlans and canLandUnit', () => {
   const base = makePlan([unitSpec('core', 'core.ts')]);
   const wiringChanged = structuredClone(base);
   wiringChanged.units[0].wiring = { '.aamf-wiring/stub.go': 'package core' };

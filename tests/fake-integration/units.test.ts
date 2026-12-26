@@ -261,10 +261,14 @@ it.each(['unrelated', 'exhausted'])('does not convert a blocked %s API request t
 });
 
 it('does not overwrite a newer upstream when resuming a conflicting retained proposal', async () => {
-  const f = await fixture([unit('lib'), { ...unit('a', ['lib']), evolves: ['lib'] },
-    { ...unit('b', ['lib']), evolves: ['lib'] }], 2);
+  const f = await fixture([unit('lib'), unit('a', ['lib']), unit('b', ['lib'])], 2);
   const abort = new AbortController();
+  const requested = new Set<string>();
   f.intercept.writer = async a => {
+    if (a.job === 'task' && (a.scope[0] === 'a/module' || a.scope[0] === 'b/module') && !requested.has(a.scope[0])) {
+      requested.add(a.scope[0]);
+      return request('lib');
+    }
     if (a.scope[0] === 'a/module' && !abort.signal.aborted) abort.abort();
     return a.job === 'integrate' && JSON.parse(a.instructions).requester ? (abort.signal.aborted ? 'new' : 'old') : undefined;
   };

@@ -191,6 +191,7 @@ it('parses the Celeborn Worker migration config with Antigravity Gemini Helium H
   expect(parsed.source.indexers.scala.timeoutMs).toBe(1_800_000);
   expect(parsed.source.indexers.java.timeoutMs).toBe(1_800_000);
   expect(parsed.verification.offlineVerify).toBe(false);
+  expect(parsed.verification.maxApiEvolutionsPerUnit).toBe(10);
   expect(parsed.requirements.filter(r => r.scope === 'workspace').map(r => r.id)).toEqual(['durability', 'performance']);
   expect(parsed.requirements.filter(r => r.scope !== 'workspace').map(r => r.id))
     .toEqual(['rust-native-architecture', 'safe-rust', 'settings-validation']);

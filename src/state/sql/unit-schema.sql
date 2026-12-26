@@ -8,9 +8,8 @@ CREATE TABLE fork_dependencies(generation INTEGER, unit TEXT, plan_revision INTE
   FOREIGN KEY(certificate,dependency) REFERENCES certificates) STRICT;
 CREATE TABLE api_requests(id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, requester TEXT NOT NULL,
   plan_revision INTEGER NOT NULL DEFAULT 1, upstream TEXT NOT NULL, reason TEXT NOT NULL,
-  origin INTEGER UNIQUE REFERENCES attempts,
+  origin INTEGER NOT NULL UNIQUE REFERENCES attempts,
   FOREIGN KEY(generation,requester,plan_revision) REFERENCES unit_forks) STRICT;
-CREATE UNIQUE INDEX planned_api ON api_requests(generation,requester,plan_revision,upstream) WHERE origin IS NULL;
 CREATE INDEX api_by_unit ON api_requests(generation,requester,id);
 CREATE INDEX api_by_upstream ON api_requests(generation,upstream);
 CREATE TABLE api_reservations(request INTEGER PRIMARY KEY REFERENCES api_requests,

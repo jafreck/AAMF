@@ -247,10 +247,10 @@ test('loreMappingScene links source files to units, expands tasks and marks spli
   }
 });
 
-test('run.db is v114 without lore payload while exposing plan mapping metadata and offline lore embedding', () => {
+test('run.db is v115 without lore payload while exposing plan mapping metadata and offline lore embedding', () => {
   const db = open(':memory:');
   try {
-    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(114);
+    expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(115);
     const writer = claim(db, {});
     const init = begin(writer, { stage: 0, name: 'init', policy: 'init', stream: 'head', scope: [], dependencies: [] });
     recordCandidate(writer, init, { commit: 'c0', tree: 't0' }, { commit: 'c0', tree: 't0' });

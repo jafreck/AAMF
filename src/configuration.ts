@@ -189,7 +189,7 @@ export const schema = z.strictObject({
   verification: z.strictObject({
     maxTaskRetries: retries.default(3), maxUnitRetries: retries.default(2), maxAuditRounds: positive.default(2),
     maxFinalRetries: retries.default(3), maxConvergenceRounds: positive.max(50).default(15),
-    stage4ParallelWidth: positive.max(8).default(3), maxParallelRepairs: positive.default(3), maxApiEvolutionsPerUnit: retries.default(2),
+    stage4ParallelWidth: positive.max(8).default(3), maxParallelRepairs: positive.default(3), maxApiEvolutionsPerUnit: retries.default(10),
     maxReplansPerUnit: retries.default(2), maxGlobalReplans: retries.default(10),
     canaryFanOutThreshold: positive.default(4), canaryCount: positive.default(1),
     offlineVerify: z.boolean().default(false), commandTimeoutMs: timeout.default(300_000),
