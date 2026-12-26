@@ -1,7 +1,7 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
 import { SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
 import { applyPlanPatch } from '../knowledge/index.ts';
-import { isLockfile, isSharedPath, language } from '../languages/index.ts';
+import { isAncestorLockfile, isSharedPath, language } from '../languages/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
 import { Conflict, type Effects } from '../state/accept.ts';
 import { accepted, frozen, required, revision, tip, type Decision } from '../state/identity.ts';
@@ -378,7 +378,8 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
     effectsFor: async candidate => {
       const changed = await s.git.changed(base, candidate);
       const pack = language(s.spec, s.spec.target.language);
-      const outside = changed.find(path => !certify.some(u => contains(u, path)) && !isLockfile(pack, path));
+      const roots = certify.map(u => u.root);
+      const outside = changed.find(path => !certify.some(u => contains(u, path)) && !isAncestorLockfile(pack, roots, path));
       if (outside) throw new Error(`Publication outside certified units: ${outside}`);
       const wiring = certify.flatMap(u => Object.keys(u.wiring).filter(file => file.startsWith('.aamf-wiring/')));
       if (wiring.length) {

@@ -3,7 +3,7 @@ import { inScope, isDeferredFinding, issue, ResponseCorrection, type AgentJobFor
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
-import { coupledLockfiles, isManifestOrLockfile, isTestPath, language, manifestPath } from '../languages/index.ts';
+import { coupledLockfiles, isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
 import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { auditGateEvidence, causalEvidence, repairEvidence } from '../policy/context.ts';
@@ -90,11 +90,16 @@ function parseScopedFindings(findings: readonly Issue[], scope: readonly string[
   });
 }
 
-export function packages(findings: readonly Issue[], scope: readonly string[]) {
+const STAGE3_REPAIR_FANOUT = 2;
+
+function groupFindings(
+  findings: readonly Issue[],
+  scope: readonly string[],
+  coupled?: (paths: readonly string[]) => string[],
+): repairs.Package[] {
   const groups: repairs.Package[] = [];
   for (const finding of parseScopedFindings(findings, scope)) {
-    const group = { paths: [...new Set(finding.paths)], findings: [finding] };
-    // Existing groups are pairwise disjoint. A multi-path finding may bridge several of them.
+    const group = { paths: [...new Set([...finding.paths, ...(coupled?.(finding.paths) ?? [])])], findings: [finding] };
     let position = groups.length;
     for (let i = groups.length - 1; i >= 0; i--) {
       const other = groups[i];
@@ -110,25 +115,30 @@ export function packages(findings: readonly Issue[], scope: readonly string[]) {
   return groups;
 }
 
+export function packages(findings: readonly Issue[], scope: readonly string[]) {
+  return groupFindings(findings, scope);
+}
+
 function repairPackages(
   findings: readonly Issue[],
   scope: readonly string[],
   parallel: boolean,
   maxPackages?: number,
+  coupled?: (paths: readonly string[]) => string[],
 ): repairs.Package[] {
-  if (!parallel || maxPackages === 1) {
+  if (!parallel || (maxPackages !== undefined && maxPackages <= 1)) {
     const validated = parseScopedFindings(findings, scope);
     if (!validated.length) return [];
-    return [{ paths: [...new Set(validated.flatMap(finding => finding.paths))], findings: validated }];
+    const paths = [...new Set(validated.flatMap(finding => finding.paths))];
+    return [{ paths: [...new Set([...paths, ...(coupled?.(paths) ?? [])])], findings: validated }];
   }
-  const groups = packages(findings, scope);
+  const groups = groupFindings(findings, scope, coupled);
   if (maxPackages === undefined || groups.length <= maxPackages) return groups;
-  const limit = Math.max(1, maxPackages);
-  while (groups.length > limit) {
-    const tail = groups.pop()!;
-    const target = groups.at(-1)!;
-    target.paths = [...new Set([...target.paths, ...tail.paths])];
-    target.findings.push(...tail.findings);
+  const overflow = groups.splice(maxPackages);
+  for (const extra of overflow) {
+    const target = groups.reduce((min, group) => group.findings.length < min.findings.length ? group : min);
+    target.paths = [...new Set([...target.paths, ...extra.paths])];
+    target.findings.push(...extra.findings);
   }
   return groups;
 }
@@ -332,16 +342,14 @@ async function compose(s: Services, change: Change, base: Revision, edits: repai
 
 async function repair(s: Services, job: Attempt, change: Change, base: Revision, findings: readonly Issue[], signal: AbortSignal) {
   const pack = language(s.spec, s.spec.target.language);
-  const needsLockfiles = pack.lockfiles.length > 0 && findings.some(f => f.paths.some(p => manifestPath(pack, p)));
-  const entries = needsLockfiles ? await s.git.entries(base) : undefined;
+  const entries = pack.lockfiles.length ? await s.git.entries(base) : undefined;
   const protectedPaths = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
-  const maxPackages = change.stage === 3 ? 2 : s.spec.verification.stage4ParallelWidth;
-  const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true, maxPackages).map(group => {
-    if (!entries) return group;
-    const lockfiles = coupledLockfiles(pack, group.paths, entries)
-      .filter(file => !protectedPaths.some(path => overlap(path, file)) && !Object.hasOwn(change.wiring ?? {}, file));
-    return lockfiles.length ? { ...group, paths: [...new Set([...group.paths, ...lockfiles])] } : group;
-  });
+  const coupled = entries
+    ? (paths: readonly string[]) => coupledLockfiles(pack, paths, entries)
+      .filter(file => !protectedPaths.some(path => overlap(path, file)) && !Object.hasOwn(change.wiring ?? {}, file))
+    : undefined;
+  const maxPackages = change.stage === 3 ? STAGE3_REPAIR_FANOUT : s.spec.verification.stage4ParallelWidth;
+  const groups = repairPackages(findings, change.scope, change.parallelRepairs ?? true, maxPackages, coupled);
   await s.git.pin(base);
   write(s.writer, db => {
     object(db, base);
@@ -350,7 +358,7 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
   const edits = groups.map((_, i) => repairs.recovered(s.writer.db, job, i));
   const pendingEvidence = unresolved(s.writer.db, job.work);
   const prior = change.stage === 5 ? accepted(s.writer.db, 'skeleton') : change.base;
-  const failures: RejectedResponse[] = [];
+  const failures: { label: string; error: RejectedResponse }[] = [];
   const nodes = groups.flatMap((group, i) => edits[i] ? [] : [step<Services>({
     id: `package-${i}`, run: async ctx => {
       try {
@@ -365,14 +373,14 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
         if (authored.kind === 'edit') edits[i] = authored.contribution;
       } catch (error) {
         if (!(error instanceof RejectedResponse)) throw error;
-        failures.push(error);
+        failures.push({ label: group.paths.join(', '), error });
       }
     },
   })]);
   await runGraph('repair', nodes, s, signal, true);
   if (failures.length) {
-    if (failures.length === 1) throw failures[0];
-    throw new RejectedResponse(failures.map(f => f.message).join('\n'));
+    if (failures.length === 1) throw failures[0].error;
+    throw new RejectedResponse(failures.map(f => `[${f.label}] ${f.error.message}`).join('\n'));
   }
   return edits.map(edit => {
     if (!edit) throw new Error('Missing repair contribution');

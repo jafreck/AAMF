@@ -137,7 +137,15 @@ export function isTestPath(spec: Spec, file: string): boolean {
 }
 
 export function isLockfile(pack: LanguagePack, file: string): boolean {
-  return pack.lockfiles.includes(basename(file)) || pack.lockfiles.includes(file);
+  return pack.lockfiles.some(lock => file === lock || file.endsWith(`/${lock}`));
+}
+
+export function isAncestorLockfile(pack: LanguagePack, roots: readonly string[], file: string): boolean {
+  const matched = pack.lockfiles.find(lock => file === lock || file.endsWith(`/${lock}`));
+  if (!matched) return false;
+  if (file === matched) return true;
+  const dir = file.slice(0, -(matched.length + 1));
+  return roots.some(root => root === dir || root.startsWith(`${dir}/`));
 }
 
 export function isManifestOrLockfile(pack: LanguagePack, file: string): boolean {
@@ -146,9 +154,20 @@ export function isManifestOrLockfile(pack: LanguagePack, file: string): boolean 
 
 export function coupledLockfiles(pack: LanguagePack, paths: readonly string[], entries: ReadonlyMap<string, unknown>): string[] {
   if (!pack.lockfiles.length) return [];
-  const found = new Set<string>();
+  const manifests = new Set<string>();
   for (const file of paths) {
-    if (!manifestPath(pack, file)) continue;
+    if (manifestPath(pack, file)) {
+      manifests.add(file);
+      continue;
+    }
+    if (file === '.') continue;
+    const prefix = `${file}/`;
+    for (const entry of entries.keys()) {
+      if (entry.startsWith(prefix) && manifestPath(pack, entry)) manifests.add(entry);
+    }
+  }
+  const found = new Set<string>();
+  for (const file of manifests) {
     let dir = dirname(file);
     while (true) {
       for (const lockfile of pack.lockfiles) {

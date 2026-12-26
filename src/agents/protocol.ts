@@ -9,9 +9,11 @@ function unique(items: readonly string[], label: string) {
 
 export function reportsFailure(work: Assignment, value: { status: Result['status']; findings: Pick<Issue, 'severity' | 'deferredToStage'>[] }) {
   if (value.status === 'failed') return true;
-  const active = value.findings.filter(finding => !isDeferredFinding(finding, work.stage));
-  return work.role === 'auditor' && work.job !== 'discovery' && work.job !== 'verdict'
-    ? active.length > 0 : active.some(blockingFinding);
+  if (work.role === 'auditor') {
+    const active = value.findings.filter(finding => !isDeferredFinding(finding, work.stage));
+    return work.job !== 'discovery' && work.job !== 'verdict' ? active.length > 0 : active.some(blockingFinding);
+  }
+  return value.findings.some(blockingFinding);
 }
 
 function validateOwnership(work: Assignment, value: Result, findings: string[]) {
@@ -47,6 +49,9 @@ function validateCitations({ witnessed, confirmed = [], citations = [], checkedF
 export function validateClaims(work: Assignment, value: Result): asserts value is CheckedResult {
   const findings = work.findings.map(finding => finding.id);
   unique(value.findings.map(finding => finding.id), 'finding');
+  if (value.findings.some(finding => finding.deferredToStage !== undefined && blockingFinding(finding))) {
+    throw new ResponseCorrection('Only minor or info findings may set deferredToStage');
+  }
   validateOwnership(work, value, findings);
   validateFiles(work, value);
   validateCitations(value);

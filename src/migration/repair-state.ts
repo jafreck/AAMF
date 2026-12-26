@@ -178,7 +178,7 @@ export function recordCoverage(db: DatabaseSync, verification: number, files: Ma
   for (const [path, entry] of files) db.prepare('INSERT INTO audit_files VALUES(?,?,?)').run(verification, path, entry);
 }
 
-export function assertRepairs(db: DatabaseSync, attempt: number, verification: number, stage?: number) {
+export function assertRepairs(db: DatabaseSync, attempt: number, verification: number, stage: number) {
   const row = db.prepare(`SELECT s.result,s.input FROM verifications v JOIN assignments s ON s.id=v.audit
     JOIN candidates c ON c.attempt=v.attempt JOIN objects o ON o.oid=c.oid
     WHERE v.id=? AND v.attempt=? AND v.subject=o.tree AND s.target=o.tree AND s.attempt=v.attempt AND s.role='auditor'

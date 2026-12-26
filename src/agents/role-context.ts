@@ -49,7 +49,7 @@ export interface JobDefinition<R extends Role, J extends string, O extends z.Zod
 }
 
 const base = result.pick({ status: true, summary: true }).extend({
-  findings: z.array(reportedIssue.omit({ test: true })).default([]),
+  findings: z.array(reportedIssue.omit({ test: true, deferredToStage: true })).default([]),
   witnessed: z.array(z.never()).default([]),
 });
 const design = z.discriminatedUnion('status', [
@@ -61,7 +61,7 @@ const replan = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('failed') }),
 ]);
 const audit = result.omit({ plan: true, planPatch: true, outputFiles: true, scopeRequests: true, apiChangeRequest: true, replanRequest: true })
-  .extend({ findings: base.shape.findings, checkedFiles: z.array(path), citations: z.array(citation) });
+  .extend({ findings: z.array(reportedIssue.omit({ test: true })).default([]), checkedFiles: z.array(path), citations: z.array(citation) });
 const review = audit.extend({ confirmed: z.array(z.never()).optional() });
 const confirmation = audit.extend({ confirmed: z.array(id) });
 const pass = base.extend({ status: z.literal('pass'), outputFiles: z.array(path).optional() });
@@ -193,9 +193,10 @@ witnessed and confirmed id: checked target path, relevant line if present, and a
 the evidence. Confirmations must cite the causal change. Report actionable gaps as findings with unique ids,
 severity, category, affected paths and obligation ids. Missing evidence is failed, not a waiver.
 Failed never certifies anything. Report every actionable defect at the current stage (including real minor source-parity
-defects) without deferredToStage so it is repaired. Set deferredToStage (4 or 5) only for findings that genuinely cannot be
-satisfied until workspace integration (4) or full-workspace parity (5), such as end-to-end benchmarks or workspace-wide unused
-dependencies before all crates are wired.`, {
+defects) without deferredToStage so it is repaired. Set deferredToStage (4 or 5) only on minor/info findings that genuinely
+cannot be satisfied until workspace integration (4) or full-workspace parity (5), such as end-to-end benchmarks or
+workspace-wide unused dependencies before all crates are wired; deferred findings are recorded in the audit result and
+re-evaluated during later stages (Stage 5 parity scans the full workspace).`, {
     source: 'assigned', tools: 'read',
     criteria: `checkedFiles must equal scope, including additions, manifests and deletions even if absent from a patch.
 Cite existing one-based lines or inclusive ranges only.`,
