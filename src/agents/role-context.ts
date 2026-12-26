@@ -129,11 +129,10 @@ that exceeds maxLinesPerTask. Use unique IDs (unit and task IDs share one global
 (do not create a "."-rooted unit alongside subdirectory units), acyclic unit dependencies and intra-unit task
 dependencies. Keep every task path inside its unit root; every task must map at least one source file. Root
 workspace-level manifests and configs are handled by Stage 2 scaffolding, not by a separate source-less root unit.
-Each unit's evolves may name only direct dependencies, and across the plan
-each dependency may be evolved by at most maxApiEvolutionsPerUnit units. Specify seamBreaks with obligations and
+Specify seamBreaks with obligations and
 explicit source seam ids for seams replaced by the target architecture; unbroken seams derive unit dependencies.
 Choose unit boundaries around the target architecture, not source structure.
-Describe public boundaries and external contracts. Declare direct upstream API dependencies in evolves.
+Describe public boundaries and external contracts.
 Order overlapping tasks by dependency. Include temporary verification
 wiring under .aamf-wiring/ scratch paths when needed. Reserve disjoint finalization test and documentation paths. Define observable obligations
 and assign them to tasks for policy, compatibility and build profiles beyond the runtime-managed ones. Configured requirement obligations are runtime-managed (unit-scoped requirements are added to every unit;

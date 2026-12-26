@@ -25,7 +25,7 @@ const plan = proposal.parse({
         { id: 'left', description: 'left', sources: ['left'], paths: ['lib/left'], obligations: ['behavior'] },
         { id: 'right', description: 'right', sources: ['right'], paths: ['lib/right'] },
       ] },
-    { id: 'app', root: 'app', contract: 'application', dependsOn: ['lib'], evolves: ['lib'], tasks: [
+    { id: 'app', root: 'app', contract: 'application', dependsOn: ['lib'], tasks: [
       { id: 'first', description: 'first', sources: ['first'], paths: ['app/a'] },
       { id: 'second', description: 'second', sources: ['second'], paths: ['app/b'], dependsOn: ['first'] },
     ] },
@@ -98,6 +98,11 @@ const dispatch: Dispatch = async (a, env, ledger) => {
     if (a.role === 'implementer' && a.job === 'scaffold') {
       await writeFile(join(env.cwd, 'package.json'), '{"name":"test","private":true}\n');
       return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json'] });
+    }
+    if (a.role === 'implementer' && a.job === 'task' && a.scope[0] === 'app/a' && !existsSync(join(env.cwd, 'lib/api'))) {
+      return result.parse({
+        status: 'failed', summary: 'need lib api', apiChangeRequest: { unit: 'lib', reason: 'Add lib/api for app' },
+      });
     }
     if (a.role === 'implementer' && a.job === 'integrate' && a.workId.includes('publish')) {
       return result.parse({ status: 'pass', summary: 'ready to publish', outputFiles: [] });

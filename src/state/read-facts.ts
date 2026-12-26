@@ -94,7 +94,7 @@ const sessionError = z.object({ id: text, outcome: nullable(text), error: nullab
 const limitDetail = z.object({ session: text, kind: z.enum(['convergence', 'repair']), name: text, reason: text, remaining: text });
 const repairScope = z.object({ assignment: number, finding: number, paths: text, reason: text, approved: flag });
 const repairDisposition = z.object({ attempt: number, assignment: number, base: text, authored: nullable(text), disposition: text });
-const apiRequest = z.object({ id: number, generation: number, requester: text, upstream: text, reason: text, origin: nullable(number) });
+const apiRequest = z.object({ id: number, generation: number, requester: text, upstream: text, reason: text, origin: number });
 const retryOption = z.object({ session: text, target: text, model: nullable(text), guidance: text });
 const adoptionRecord = z.object({ id: number, session: text, generation: number, name: text, base: number, oid: text,
   message: text, acceptance: nullable(number), error: nullable(text) });

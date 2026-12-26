@@ -75,7 +75,6 @@ export const unit = z.strictObject({
   id, root: scope, contract: z.string().min(1), dependsOn: z.array(id).default([]),
   tasks: z.array(task).min(1),
   wiring: z.record(path, z.string()).default({}),
-  evolves: z.array(id).optional(),
   symbolOwnership: z.record(path, symbolOwnershipEntry).optional(),
   packageName: z.string().min(1).optional(),
   publicBoundary: z.boolean().optional(), externalContract: z.string().min(1).optional(),

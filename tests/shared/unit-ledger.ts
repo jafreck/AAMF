@@ -5,7 +5,8 @@ import { accept, type Effects } from '../../src/state/accept.ts';
 import { assignmentBinding } from '../../src/state/assignment.ts';
 import { assign } from '../../src/state/dispatch.ts';
 import { frozen, proposed, required } from '../../src/state/identity.ts';
-import type { Writer } from '../../src/state/schema.ts';
+import { write, type Writer } from '../../src/state/schema.ts';
+import { storeApiRequest } from '../../src/state/unit-schema.ts';
 import { forkUnit, requests, reserveApi } from '../../src/state/unit-work.ts';
 import { verifyEnd, verifyStart } from '../../src/state/verification.ts';
 import { begin, fail, recordCandidate, type Attempt } from '../../src/state/work.ts';
@@ -23,7 +24,7 @@ export function unitFixture(architecture = 'modules', interrupted = false) {
     architecture, obligations: [{ id: 'same', description: 'same behavior' }],
     finalization: { tests: ['tests'], documentation: ['docs'] },
     units: ['a', 'b', 'c'].map(id => ({
-      id, root: id, contract: id, dependsOn: id === 'a' ? [] : ['a'], evolves: id === 'c' ? ['a'] : [],
+      id, root: id, contract: id, dependsOn: id === 'a' ? [] : ['a'],
       tasks: [{ id, description: id, sources: [id], paths: [id] }],
     })),
   });
@@ -62,6 +63,12 @@ export function unitFixture(architecture = 'modules', interrupted = false) {
   function publishUnit(id: string, upstream: string[] = [], rechecked: string[] = [], changedUnits = [id]) {
     const base = required(db);
     forkUnit(writer, plan.units.find(u => u.id === id)!, common.plan);
+    for (const dep of changedUnits.filter(u => u !== id)) {
+      const apiJob = begin(writer, { ...common, name: `task:${id}`, policy: 'task', base, dependencies: upstream,
+        stream: `leaf:${id}` });
+      write(writer, statementDb => storeApiRequest(statementDb, apiJob, { unit: dep, reason: 'api change' }));
+      fail(writer, apiJob, 'api change requested');
+    }
     for (const request of requests(writer, id)) reserveApi(writer, request, 1);
     const to = retain(id, upstream);
     const job = begin(writer, {

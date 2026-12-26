@@ -9,7 +9,7 @@ import type { Statements } from './transaction.ts';
 export { claim, configDigest, finish } from './session.ts';
 export { atomic, write, type Writer } from './transaction.ts';
 
-const version = 114;
+const version = 115;
 const immutable = ['sources', 'proposals', 'plans', 'plan_revisions', 'objects', 'dependencies', 'composition_inputs',
   'candidates', 'reconciled_paths', 'gates', 'acceptances', 'effects', 'witnesses', 'confirmations', 'boundaries',
   'members', 'contributions', 'unit_versions', 'certificates', 'certificate_dependencies', 'retirements',

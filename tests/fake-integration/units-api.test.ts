@@ -10,7 +10,7 @@ import { latestPlanRevision } from '../../src/state/plan-revisions.ts';
 import { readFacts } from '../../src/state/read-facts.ts';
 
 it('repairs a breaking API in an already published sibling and replays the coordinated versions together', async () => {
-  const f = await fixture([unit('lib'), unit('client', ['lib']), { ...unit('consumer', ['lib']), evolves: ['lib'] }, unit('later')]);
+  const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['lib']), unit('later')]);
   await f.execute('run', 'unit:client');
   f.intercept.verify = async ({ scope, unit, cwd }) => {
     const broken = scope === 'unit' && unit?.id === 'client' && existsSync(join(cwd, 'lib/api')) &&
@@ -18,7 +18,8 @@ it('repairs a breaking API in an already published sibling and replays the coord
     return [{ name: scope, passed: !broken, diagnostics: 'signature changed', durationMs: 1,
       findings: broken ? [{ id: 'call', message: 'stale call', paths: ['client/module'], obligations: [] }] : [] }];
   };
-  f.intercept.writer = async a => {
+  f.intercept.writer = async (a, cwd) => {
+    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) return request('lib');
     if (a.role !== 'resolver') return undefined;
     expect(a.scope).toEqual(['client/module']);
     return 'compatible';
@@ -37,9 +38,15 @@ it('repairs a breaking API in an already published sibling and replays the coord
 });
 
 it('orders retained replay by the publication chain after out-of-order unit checkpoints', async () => {
-  const f = await fixture([unit('later', ['a', 'b']), unit('lib'), { ...unit('a', ['lib']), evolves: ['lib'] },
-    { ...unit('b', ['lib']), evolves: ['lib'] }], 2);
-  f.intercept.writer = async a => a.job === 'integrate' && JSON.parse(a.instructions).requester ? `api:${JSON.parse(a.instructions).requester}` : undefined;
+  const f = await fixture([unit('later', ['a', 'b']), unit('lib'), unit('a', ['lib']), unit('b', ['lib'])], 2);
+  const requested = new Set<string>();
+  f.intercept.writer = async a => {
+    if (a.job === 'task' && (a.scope[0] === 'a/module' || a.scope[0] === 'b/module') && !requested.has(a.scope[0])) {
+      requested.add(a.scope[0]);
+      return request('lib');
+    }
+    return a.job === 'integrate' && JSON.parse(a.instructions).requester ? `api:${JSON.parse(a.instructions).requester}` : undefined;
+  };
   await f.execute('run', 'unit:b');
   await f.execute('resume', 'unit:a');
   const before = f.calls.length;
@@ -49,7 +56,7 @@ it('orders retained replay by the publication chain after out-of-order unit chec
 });
 
 it.each(['compatible', 'rewritten'])('retries a client task after a coordinated API revision with %s content', async content => {
-  const f = await fixture([unit('lib'), unit('client', ['lib']), { ...unit('consumer', ['lib', 'client']), evolves: ['lib'] },
+  const f = await fixture([unit('lib'), unit('client', ['lib']), unit('consumer', ['lib', 'client']),
     unit('later')]);
   await f.execute('run', 'unit:client');
   let repaired = 'compatible';
@@ -59,7 +66,8 @@ it.each(['compatible', 'rewritten'])('retries a client task after a coordinated 
     return [{ name: scope, passed: !broken, diagnostics: 'signature changed', durationMs: 1,
       findings: broken ? [{ id: 'call', message: 'stale call', paths: ['client/module'], obligations: [] }] : [] }];
   };
-  f.intercept.writer = async a => {
+  f.intercept.writer = async (a, cwd) => {
+    if (a.scope[0] === 'consumer/module' && !existsSync(join(cwd, 'lib/api'))) return request('lib');
     if (a.role !== 'resolver') return undefined;
     expect(a.scope).toEqual(['client/module']);
     return repaired;

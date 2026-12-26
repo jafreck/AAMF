@@ -34,7 +34,6 @@ function unitCodeSignature(unit: Unit, plan: Plan): string {
     externalContract: unit.externalContract ?? null,
     publicBoundary: unit.publicBoundary ?? false,
     wiring: unit.wiring,
-    evolves: unit.evolves ? [...unit.evolves].sort() : null,
     symbolOwnership: unit.symbolOwnership ?? null,
     obligations: referenced,
     tasks,
