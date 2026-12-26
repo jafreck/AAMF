@@ -766,6 +766,7 @@ function buildParityShards(
   files: readonly string[],
   entries: ReadonlyMap<string, Entry>,
   obligations: readonly string[],
+  spilloverChanges: ReadonlyMap<string, ParityChange> = new Map(),
 ): ParityShard[] {
   const sortedFiles = [...new Set(files)].sort();
   if (!sortedFiles.length) return [];
@@ -791,7 +792,10 @@ function buildParityShards(
     files: shard.files,
     obligations: index === 0 ? [...new Set(obligations)].sort() : [],
     entries: JSON.stringify(shard.files.map(file => [file, entries.get(file) ?? null])),
-    changes: [],
+    changes: shard.files.flatMap(file => {
+      const change = spilloverChanges.get(file);
+      return change ? [change] : [];
+    }),
   }));
 }
 
@@ -865,11 +869,30 @@ export async function runParityCycle(
       targetObligations = options.plan.obligations.map(o => o.id);
     }
 
+    const spilloverChanges = new Map<string, ParityChange>();
+    if (pendingSpillovers.length) {
+      const baseEntries = await s.git.entries(options.base);
+      const spilloverPaths = [...new Set(pendingSpillovers.map(e => e.path))];
+      for (const path of spilloverPaths) {
+        const patch = await s.git.diff(options.base, rev, [path]);
+        spilloverChanges.set(path, {
+          key: `spillover:${path}`,
+          delta: {
+            path,
+            before: baseEntries.get(path) ?? null,
+            after: entries.get(path) ?? null,
+          },
+          ...(patch ? { patch } : {}),
+        });
+      }
+    }
+
     const shards = buildParityShards(
       options.unit ? `unit:${options.unit.id}` : 'workspace',
       targetFiles.length ? targetFiles : ['.'],
       entries,
       targetObligations,
+      spilloverChanges,
     );
 
     const actionable: Issue[] = [];
@@ -903,11 +926,12 @@ export async function runParityCycle(
           stepIds.push(auditStep.id);
           try {
             await s.git.checkout(rev, async cwd => {
+              const shardSpillovers = pendingSpillovers.filter(e => shard.files.includes(e.path));
               const selection = options.unit
                 ? reviewSelection([options.unit], {
                     shard: shard.key,
-                    ...(pendingSpillovers.length
-                      ? { reason: `Pending out-of-scope edits: ${pendingSpillovers.map(e => `${e.path} (${e.justification ?? 'no justification'})`).join('; ')}` }
+                    ...(shardSpillovers.length
+                      ? { reason: `Pending out-of-scope edits: ${shardSpillovers.map(e => `${e.path} (${e.justification ?? 'no justification'})`).join('; ')}` }
                       : {}),
                   })
                 : {
