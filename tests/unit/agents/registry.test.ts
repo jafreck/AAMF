@@ -166,11 +166,22 @@ it('preserves generic auditor and resolver correction without borrowing another 
   expect(materialize(spec, { ...work, job: undefined, scope: ['.'], ownedPaths: undefined }, recovery).readOnly).toBe(true);
 });
 
-it('refuses edits outside the concrete grant and any recovery edit', () => {
-  const request = materialize(spec, work);
+it('allows spillover for mutable editing roles while keeping read-only, finalizer and recovery hard-blocked', () => {
   const before = { files: new Map([['lib/a.ts', 'same']]), digest: 'before' };
   const outside = { files: new Map([['lib/a.ts', 'same'], ['outside', 'new']]), digest: 'outside' };
-  expect(() => checkChanges(request, before, outside)).toThrow('outside assignment scope: outside');
+  const implementer = materialize(spec, work);
+  expect(checkChanges(implementer, before, outside)).toEqual(['outside']);
+  expect(implementer.parse({ status: 'pass', summary: 'fixed', outputFiles: ['outside'] }))
+    .toMatchObject({ status: 'pass', outputFiles: ['outside'] });
+  const resolver = materialize(spec, { ...work, role: 'resolver', job: 'repair' });
+  expect(checkChanges(resolver, before, outside)).toEqual(['outside']);
+  const finalizer = materialize(spec, { ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['README.md'], ownedPaths: ['README.md'] });
+  expect(() => checkChanges(finalizer, before, outside)).toThrow('outside assignment scope: outside');
+  expect(() => finalizer.parse({ status: 'pass', summary: 'docs', outputFiles: ['outside'] })).toThrow(/outside assignment/);
+  const auditor = materialize(spec, { ...work, role: 'auditor', job: 'audit' });
+  expect(() => checkChanges(auditor, before, outside)).toThrow('outside assignment scope: outside');
+  const planner = materialize(spec, { ...work, role: 'planner', job: 'proposal', stage: 1, plan: null });
+  expect(() => checkChanges(planner, before, outside)).toThrow('outside assignment scope: outside');
   const corrected = materialize(spec, work, { digest: 'edited', edits: [] });
   const changed = { files: new Map([['lib/a.ts', 'changed']]), digest: 'changed' };
   expect(() => checkChanges(corrected, before, changed)).toThrow('outside assignment scope: lib/a.ts');

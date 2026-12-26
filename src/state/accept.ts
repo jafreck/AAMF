@@ -233,7 +233,9 @@ export function accept(writer: Writer, job: Attempt, effects: Effects) {
     if (effects.boundary === 'adopted') adopt(writer, job, String(row.oid), effects);
     const id = Number(db.prepare('INSERT INTO acceptances(attempt,disposition,oid,decided,command,request) VALUES(?,?,?,?,?,?)')
       .run(job.attempt, effects.disposition, row.oid, Date.now(), command, request).lastInsertRowid);
-    if (effects.units?.length) certify(db, job, effects, id, certificates);
+    if (effects.units?.length) {
+      certify(db, job, effects, id, certificates, { tree: String(row.tree), actual: String(row.actual), profile: writer.profile });
+    }
     if (effects.units?.length || job.policy === 'final') consume(db, job, id);
     for (const stream of [job.stream, ...(effects.units ?? []).map(unit => `unit:${unit}`)]) {
       db.prepare('INSERT INTO effects VALUES(?,?)').run(id, stream);

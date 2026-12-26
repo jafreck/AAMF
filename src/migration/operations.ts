@@ -1,9 +1,9 @@
-import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { inScope, isDeferredFinding, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
+import { FlowExecutionError, loop, planDag, step } from '@cadre-dev/framework/flow';
+import { allowsSoftScope, inScope, isDeferredFinding, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
-import { isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
+import { isLockfile, isManifestOrLockfile, isTestPath, language } from '../languages/index.ts';
 import { applyWiring } from '../languages/wiring.ts';
 import { confirmationFindings } from '../policy/confirmation.ts';
 import { auditGateEvidence, causalEvidence, repairEvidence } from '../policy/context.ts';
@@ -11,9 +11,11 @@ import { verificationProfile } from '../spec.ts';
 import { combinedGateObservation, gateDiagnostics, gateObservation, gateRepairs } from '../policy/repair.ts';
 import { accept, type Effects } from '../state/accept.ts';
 import { bindAuditProof, bindShardAudit, gateFingerprint } from '../state/audits.ts';
-import { accepted, frozen, object, type Decision } from '../state/identity.ts';
+import { accepted, frozen, object, tip, type Decision } from '../state/identity.ts';
 import { resolveGateConfirmations, packageEnd, retainReproducer, unresolved, type GateCheckSet } from '../state/repair.ts';
 import { hash, write, type Writer } from '../state/schema.ts';
+import { readPriorSpillovers, recordSpillovers, type ScopeSpillover } from '../state/spillovers.ts';
+import type { Statements } from '../state/transaction.ts';
 import { verifyEnd, verifyStart } from '../state/verification.ts';
 import { begin, fail, lastFailure, recordCandidate, rejectEdit, type Attempt, type Work } from '../state/work.ts';
 import { unitAssessment } from '../verification/index.ts';
@@ -39,6 +41,67 @@ export interface Services extends InvocationServices {
 }
 
 export type { RetryBudget } from './repair-state.ts';
+export type { ScopeSpillover } from '../state/spillovers.ts';
+
+export const isWiringPath = (file: string) => file === '.aamf-wiring' || file.startsWith('.aamf-wiring/');
+
+export class SpilloverExpandedError extends Error {
+  readonly revision: Revision;
+  readonly units: readonly string[];
+  readonly spillovers: readonly ScopeSpillover[];
+  constructor(revision: Revision, units: readonly string[], spillovers: readonly ScopeSpillover[]) {
+    super(`Spillover expanded affected units: ${units.join(', ')}`);
+    this.name = 'SpilloverExpandedError';
+    this.revision = revision;
+    this.units = units;
+    this.spillovers = spillovers;
+  }
+}
+
+export function affectedSpilloverUnits(
+  db: Statements,
+  design: Plan | undefined,
+  paths: readonly string[],
+  excludeUnitId?: string,
+): Unit[] {
+  if (!design?.units.length || !paths.length) return [];
+  const dag = planDag({ nodes: design.units });
+  const affected = new Set<string>();
+  for (const unit of design.units) {
+    if (unit.root === '.' && design.units.length > 1) continue;
+    if (unit.id === excludeUnitId) continue;
+    if (!paths.some(file => inScope([unit.root], file))) continue;
+    if (!tip(db, `unit:${unit.id}`)) continue;
+    affected.add(unit.id);
+    for (const child of dag.nodes.get(unit.id)!.downstreamIds) {
+      if (child !== excludeUnitId && tip(db, `unit:${child}`)) affected.add(child);
+    }
+  }
+  return design.units.filter(unit => affected.has(unit.id));
+}
+
+function unitContainsPath(plan: Plan, unit: Unit, file: string) {
+  if (unit.root === '.' && plan.units.length > 1) return false;
+  return inScope([unit.root], file);
+}
+
+function recordSpillover(
+  role: Role,
+  assigned: readonly string[],
+  changed: readonly string[],
+): ScopeSpillover | undefined {
+  if (!allowsSoftScope(role, false)) return;
+  const paths = changed.filter(file => !inScope(assigned, file));
+  if (!paths.length) return;
+  return { role, assigned: [...assigned], paths };
+}
+
+function filterSpillovers(items: readonly ScopeSpillover[], excluded: ReadonlySet<string>): ScopeSpillover[] {
+  if (!excluded.size) return [...items];
+  return items
+    .map(item => ({ ...item, paths: item.paths.filter(file => !excluded.has(file)) }))
+    .filter(item => item.paths.length > 0);
+}
 
 export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & OptionalStageInput<R> & {
   base: Decision;
@@ -47,12 +110,18 @@ export type Change<R extends Role = Role> = Work & Omit<Brief, 'job'> & Optional
   authoredPaths?: readonly string[];
   unit?: Unit;
   effects: Effects;
-  effectsFor?: (candidate: Revision, reconciledPaths: readonly string[]) => Promise<Effects>;
+  effectsFor?: (
+    candidate: Revision,
+    reconciledPaths: readonly string[],
+    meta: { attempt: number; wired: Revision },
+  ) => Promise<Effects>;
   reconcile?: boolean;
   rejectMergeConflict?: (path: string) => boolean;
   wiring?: Record<string, string>;
   certify?: readonly Unit[];
   protectedPaths?: readonly string[];
+  initialSpillovers?: readonly ScopeSpillover[];
+  spilloverSeed?: Revision;
   findings?: readonly RepairFinding[];
   auditScope?: readonly string[];
   onAudit?: (candidate: Revision, signal: AbortSignal, gates: Gate[], job: Attempt) => Promise<void | readonly RepairFinding[]>;
@@ -67,6 +136,8 @@ interface Candidate {
   before: Revision;
   edits: repairs.Contribution[];
   reconciledPaths: readonly string[];
+  spillovers: ScopeSpillover[];
+  affectedUnits: Unit[];
 }
 interface Verified extends Candidate { checks: Gate[]; checkSets: GateCheckSet[] }
 class RejectedEdit extends Error {}
@@ -276,16 +347,24 @@ function reproducedFindings(s: Services, edit: { revision: Revision; protectedPa
   });
 }
 
-type Authored = { kind: 'edit'; contribution: repairs.Contribution } | { kind: 'reproducer' };
+type Authored = { kind: 'edit'; contribution: repairs.Contribution; spillover?: ScopeSpillover } | { kind: 'reproducer' };
 
-function validateEdits(s: Services, { change, agent: { role }, paths, findings }: EditRequest, _output: Result, changed: string[]) {
-  if (changed.some(file => !inScope(paths, file))) throw new RejectedEdit('Edit outside assigned scope');
+function validateEdits(s: Services, { job, change, agent: { role }, paths, findings }: EditRequest, _output: Result, changed: string[]) {
   if (role === 'finalizer' && changed.some(file => !paths.includes(file))) {
     throw new RejectedEdit('Finalization edit outside the assigned files');
   }
-  if (changed.some(file => Object.hasOwn(change.wiring ?? {}, file))) throw new RejectedEdit('Edit to temporary wiring');
+  const protectedFiles = repairs.protectedPaths(s.writer.db, job.work).concat(change.protectedPaths ?? []);
+  if (changed.some(file => protectedFiles.some(path => overlap(path, file)))) {
+    throw new RejectedEdit('Edit to protected path');
+  }
+  if (changed.some(file => isWiringPath(file) || Object.hasOwn(change.wiring ?? {}, file))) {
+    throw new RejectedEdit('Edit to temporary wiring');
+  }
   if (findings.some(finding => finding.test) && changed.some(file => isTestPath(s.spec, file))) {
     throw new RejectedEdit('End-to-end repair must edit production files only');
+  }
+  if (!allowsSoftScope(role, false) && changed.some(file => !inScope(paths, file))) {
+    throw new RejectedEdit('Edit outside assigned scope');
   }
   if (changed.length && findings.some(finding => !changed.some(file => inScope(finding.paths, file)))) {
     throw new RejectedEdit('Missing causal edit for assigned finding');
@@ -301,7 +380,8 @@ async function author(s: Services, request: EditRequest): Promise<Authored> {
       ownedPaths: role === 'resolver' ? paths : change.authoredPaths ?? paths, findings,
     });
     const reproducer = role === 'finalizer' && agent.job === 'test' && output.status === 'failed' && output.findings.length > 0;
-    const edited = await s.git.snapshot(cwd, base, paths, change.name);
+    const snapshotScope = allowsSoftScope(role, false) ? ['.'] : paths;
+    const edited = await s.git.snapshot(cwd, base, snapshotScope, change.name);
     const changed = await s.git.changed(base, edited);
     try {
       if (output.scopeRequests?.length) evaluateScopeRequests(s, request, id, output);
@@ -324,7 +404,11 @@ async function author(s: Services, request: EditRequest): Promise<Authored> {
       signal.throwIfAborted();
       packageEnd(s.writer, id, edited);
     }
-    return { kind: 'edit', contribution: { assignment: id, revision: edited } };
+    return {
+      kind: 'edit',
+      contribution: { assignment: id, revision: edited },
+      spillover: recordSpillover(role, paths, changed),
+    };
   });
 }
 
@@ -335,7 +419,21 @@ function observations(rows: ReturnType<typeof unresolved>): unknown[] {
 
 async function compose(s: Services, change: Change, base: Revision, edits: repairs.Contribution[]) {
   let combined = base;
-  for (const edit of edits) combined = await s.git.compose(base, edit.revision, combined, change.name);
+  for (const edit of edits) {
+    if (edits.length > 1) {
+      const merged = await s.git.merge(base, edit.revision, combined, change.name);
+      if (merged.conflicts.length) {
+        throw new RejectedResponse(
+          `Parallel repair conflict in ${merged.conflicts.map(conflict => conflict.path).join(', ')}`,
+          edit.assignment,
+          edit.revision,
+        );
+      }
+      combined = merged.revision;
+    } else {
+      combined = await s.git.compose(base, edit.revision, combined, change.name);
+    }
+  }
   return combined;
 }
 
@@ -348,6 +446,8 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
     repairs.manifest(db, job, base, groups);
   });
   const edits = groups.map((_, i) => repairs.recovered(s.writer.db, job, i));
+  const wasRecovered = edits.map(Boolean);
+  const spillovers: ScopeSpillover[] = [];
   const pendingEvidence = unresolved(s.writer.db, job.work);
   const prior = change.stage === 5 ? accepted(s.writer.db, 'skeleton') : change.base;
   const failures: { label: string; error: RejectedResponse }[] = [];
@@ -362,7 +462,10 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
           job, change: { ...change, evidence }, agent: { role: 'resolver', job: 'repair' }, base,
           paths: group.paths, findings: group.findings, signal: ctx.signal,
         });
-        if (authored.kind === 'edit') edits[i] = authored.contribution;
+        if (authored.kind === 'edit') {
+          edits[i] = authored.contribution;
+          if (authored.spillover) spillovers.push(authored.spillover);
+        }
       } catch (error) {
         if (!(error instanceof RejectedResponse)) throw error;
         failures.push({ label: group.paths.join(', '), error });
@@ -374,10 +477,17 @@ async function repair(s: Services, job: Attempt, change: Change, base: Revision,
     if (failures.length === 1) throw failures[0].error;
     throw new RejectedResponse(failures.map(f => `[${f.label}] ${f.error.message}`).join('\n'));
   }
-  return edits.map(edit => {
+  const contributions = edits.map(edit => {
     if (!edit) throw new Error('Missing repair contribution');
     return edit;
   });
+  for (const [i, group] of groups.entries()) {
+    if (!wasRecovered[i]) continue;
+    const changed = await s.git.changed(base, contributions[i].revision);
+    const spillover = recordSpillover('resolver', group.paths, changed);
+    if (spillover) spillovers.push(spillover);
+  }
+  return { edits: contributions, spillovers };
 }
 
 async function wire(s: Services, pure: Revision, wiring: Record<string, string>) {
@@ -419,7 +529,8 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
 }
 
 async function formatCandidate(s: Services, change: Change, pure: Revision,
-  protectedFiles: ReadonlySet<string>, repairing: boolean, signal: AbortSignal): Promise<Revision> {
+  protectedFiles: ReadonlySet<string>, repairing: boolean, spilloverPaths: ReadonlySet<string>,
+  signal: AbortSignal): Promise<Revision> {
   if (!s.format) return pure;
   const scope = requirements(change.policy, false)?.scope;
   if (scope !== 'unit' && scope !== 'workspace' && scope !== 'cold') return pure;
@@ -427,7 +538,7 @@ async function formatCandidate(s: Services, change: Change, pure: Revision,
   const baseScope = change.policy === 'unit' || repairing ? change.scope : change.authoredPaths ?? change.scope;
   const allowed = (await s.git.changed(change.base, pure)).filter(file =>
     pack.extensions.some(ext => file.endsWith(ext))
-    && inScope(baseScope, file)
+    && (inScope(baseScope, file) || spilloverPaths.has(file))
     && !Object.hasOwn(change.wiring ?? {}, file)
     && ![...protectedFiles].some(path => overlap(path, file)));
   if (!allowed.length) return pure;
@@ -463,29 +574,33 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     const prior = repairs.priorCandidate(db, job.work);
     let pure: Revision = prior?.revision ?? change.base;
     if (!prior) {
-      const mergeConflicts: MergeConflict[] = [];
-      for (const delta of change.deltas ?? []) {
-        if (change.reconcile) {
-          const merged = await s.git.merge(delta.from, delta.to, pure, change.name);
-          pure = merged.revision;
-          mergeConflicts.push(...merged.conflicts);
-        } else {
-          pure = await s.git.compose(delta.from, delta.to, pure, change.name);
+      if (change.spilloverSeed) {
+        pure = change.spilloverSeed;
+      } else {
+        const mergeConflicts: MergeConflict[] = [];
+        for (const delta of change.deltas ?? []) {
+          if (change.reconcile) {
+            const merged = await s.git.merge(delta.from, delta.to, pure, change.name);
+            pure = merged.revision;
+            mergeConflicts.push(...merged.conflicts);
+          } else {
+            pure = await s.git.compose(delta.from, delta.to, pure, change.name);
+          }
         }
-      }
-      if (mergeConflicts.length) {
-        const rejected = mergeConflicts
-          .filter(conflict => !inScope(change.scope, conflict.path) || change.rejectMergeConflict?.(conflict.path))
-          .map(conflict => conflict.path);
-        if (rejected.length) throw new PreimageConflictError([...new Set(rejected)]);
-        seedFindings(s.writer, job, mergeConflicts.map((conflict, index) => ({
-          id: `merge-conflict-${index + 1}`,
-          rawId: `merge-conflict-${index + 1}`,
-          message: `Merge conflict in ${conflict.path}: ${conflict.reason}`,
-          paths: [conflict.path],
-          obligations: [],
-          evidence: { subject: pure.tree, diagnostics: conflict.markers ?? conflict.reason },
-        })));
+        if (mergeConflicts.length) {
+          const rejected = mergeConflicts
+            .filter(conflict => !inScope(change.scope, conflict.path) || change.rejectMergeConflict?.(conflict.path))
+            .map(conflict => conflict.path);
+          if (rejected.length) throw new PreimageConflictError([...new Set(rejected)]);
+          seedFindings(s.writer, job, mergeConflicts.map((conflict, index) => ({
+            id: `merge-conflict-${index + 1}`,
+            rawId: `merge-conflict-${index + 1}`,
+            message: `Merge conflict in ${conflict.path}: ${conflict.reason}`,
+            paths: [conflict.path],
+            obligations: [],
+            evidence: { subject: pure.tree, diagnostics: conflict.markers ?? conflict.reason },
+          })));
+        }
       }
     }
     const before = pure;
@@ -493,12 +608,18 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     const needed = pending(s, job).filter(row => !covered.some(c => c.key === row.key)).map(row => row.finding);
     const protectedFiles = new Set([...(change.protectedPaths ?? []), ...repairs.protectedPaths(db, job.work)]);
     let edits: repairs.Contribution[] = [];
+    const spillovers: ScopeSpillover[] = [
+      ...(change.initialSpillovers ?? []),
+      ...(prior ? readPriorSpillovers(db, prior.attempt) : []),
+    ];
     if (needed.length) {
       if (needed.some(f => f.paths.some(path => [...protectedFiles].some(file => overlap(path, file))))) {
         fail(s.writer, job, 'Repair targets a protected end-to-end reproducer');
         return;
       }
-      edits = await repair(s, job, change, pure, needed, signal);
+      const repaired = await repair(s, job, change, pure, needed, signal);
+      edits = repaired.edits;
+      spillovers.push(...repaired.spillovers);
       if (edits.some(e => e.revision.tree === before.tree)) {
         fail(s.writer, job, 'No edit', [], 'no-edit');
         return;
@@ -518,6 +639,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         });
         if (authored.kind === 'reproducer') return;
         pure = authored.contribution.revision;
+        if (authored.spillover) spillovers.push(authored.spillover);
         if (protectedFiles.size && (await s.git.changed(seedBase, pure)).some(file => [...protectedFiles].some(path => overlap(path, file)))) {
           fail(s.writer, job, 'Cannot modify protected files');
           return;
@@ -528,6 +650,10 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
         }
       }
     }
+    if (prior && !edits.length && !spillovers.length && change.role && allowsSoftScope(change.role, false)) {
+      const spillover = recordSpillover(change.role, change.authoredPaths ?? change.scope, await s.git.changed(before, pure));
+      if (spillover) spillovers.push(spillover);
+    }
     if (protectedFiles.size && !change.author && (await s.git.changed(before, pure)).some(file => [...protectedFiles].some(path => overlap(path, file)))) {
       fail(s.writer, job, 'Cannot replace a pinned end-to-end reproducer');
       return;
@@ -537,20 +663,37 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     }
     const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
     let reconciledPaths: readonly string[] = [];
+    const pack = language(s.spec, s.spec.target.language);
     if (reused === undefined) {
       const reconciled = await reconcileCandidate(s, change, pure, signal);
       pure = reconciled.revision;
       reconciledPaths = reconciled.paths;
-      pure = await formatCandidate(s, change, pure, protectedFiles, edits.length > 0, signal);
+      const excluded = new Set(reconciledPaths);
+      const preliminarySpillovers = filterSpillovers(spillovers, excluded);
+      const preliminaryPaths = new Set(preliminarySpillovers.flatMap(entry => entry.paths));
+      pure = await formatCandidate(s, change, pure, protectedFiles, edits.length > 0, preliminaryPaths, signal);
     }
+    const excluded = new Set(reconciledPaths);
+    const filteredSpillovers = filterSpillovers(spillovers, excluded)
+      .map(item => ({
+        ...item,
+        paths: item.paths.filter(file => !(change.reconcile && s.reconcile && isLockfile(pack, file))),
+      }))
+      .filter(item => item.paths.length > 0);
+    const spilloverPaths = [...new Set(filteredSpillovers.flatMap(entry => entry.paths))];
+    const affectedUnits = affectedSpilloverUnits(db, change.design, spilloverPaths, change.unit?.id);
     const wired = change.wiring && Object.keys(change.wiring).length ? await wire(s, pure, change.wiring) : pure;
     await s.git.pin(pure);
     if (wired !== pure) await s.git.pin(wired);
     signal.throwIfAborted();
     write(s.writer, tx => repairs.attach(tx, job, prior?.attempt, edits));
     recordCandidate(s.writer, job, pure, wired, [], reused);
+    recordSpillovers(s.writer, job.attempt, filteredSpillovers, affectedUnits.map(unit => unit.id));
     const batch = reused ? repairs.resumeBatch(db, reused) : undefined;
-    return { job, pure, wired, reconciledPaths, ...(batch ?? { before, edits }) };
+    return {
+      job, pure, wired, reconciledPaths, spillovers: filteredSpillovers, affectedUnits,
+      ...(batch ?? { before, edits }),
+    };
   } catch (error) {
     signal.throwIfAborted();
     const reason = error instanceof FlowExecutionError ? error.cause : error;
@@ -605,19 +748,40 @@ async function shouldVerifyTask(s: Services, change: Change, pure: Revision, unr
 }
 
 async function verify(s: Services, change: Change, candidate: Candidate, signal: AbortSignal): Promise<Verified | undefined> {
-  const { job, pure, wired } = candidate;
+  const { job, pure, wired, spillovers, affectedUnits, reconciledPaths } = candidate;
   const unresolvedRows = pending(s, job);
   const kind = requirements(job.policy, unresolvedRows.length > 0)?.scope;
   if (!kind) throw new Error('Unexpected administrative verification');
-  if (kind === 'task' && !await shouldVerifyTask(s, change, pure, unresolvedRows)) {
+  const existingIds = new Set((change.certify ?? []).map(unit => unit.id));
+  const extraUnits = affectedUnits.filter(unit => unit.id !== change.unit?.id && !existingIds.has(unit.id));
+  const certify = [
+    ...(change.certify ?? []),
+    ...extraUnits,
+  ].filter(unit => unit.id !== change.unit?.id);
+  const pack = language(s.spec, s.spec.target.language);
+  const spilloverPaths = [...new Set(spillovers.flatMap(entry => entry.paths))];
+  const rootSpillovers = change.stream === 'head' && change.policy === 'unit'
+    ? spilloverPaths.filter(file =>
+      !change.design.units.some(unit => unitContainsPath(change.design, unit, file))
+      && !reconciledPaths.includes(file)
+      && !(change.reconcile && s.reconcile && isLockfile(pack, file)))
+    : [];
+  const needsWorkspace = rootSpillovers.length > 0 && kind !== 'workspace' && kind !== 'cold';
+  if (kind === 'task' && !certify.length && !needsWorkspace && !await shouldVerifyTask(s, change, pure, unresolvedRows)) {
     const execution = verifyStart(s.writer, job, kind, pure, wired, s.writer.profile, change.unit?.id);
-    const checks: Gate[] = [{ name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 0 }];
+    const checks: Gate[] = [
+      { name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 0 },
+    ];
     verifyEnd(s.writer, execution, checks);
     return { ...candidate, checks, checkSets: [{ id: execution, gates: new Set() }] };
   }
-  const certify = (change.certify ?? []).filter(unit => unit.id !== change.unit?.id);
   if (kind !== 'cold') {
-    const reused = write(s.writer, db => repairs.reuse(db, job, [kind, ...certify.map(unit => `unit:${unit.id}`)]));
+    const requiredKinds = [
+      kind,
+      ...certify.map(unit => `unit:${unit.id}`),
+      ...(needsWorkspace ? ['workspace'] : []),
+    ];
+    const reused = write(s.writer, db => repairs.reuse(db, job, requiredKinds));
     if (reused) return { ...candidate, checks: reused, checkSets: [{ id: 0, gates: new Set(reused.filter(gate => gate.passed && !gate.skipped).map(gate => gate.name)) }] };
   }
   const completedChecks: Gate[] = [];
@@ -648,6 +812,15 @@ async function verify(s: Services, change: Change, candidate: Candidate, signal:
     if (!await check(cwd, kind, kind, change.unit)) return;
     for (const unit of certify) {
       if (!await check(cwd, `unit:${unit.id}`, 'unit', unit)) return;
+    }
+    if (needsWorkspace && !await check(cwd, 'workspace', 'workspace')) return;
+    if (change.stream === 'head' && change.policy === 'unit') {
+      const unbound = extraUnits.filter(unit => !job.dependencies.includes(`unit:${unit.id}`));
+      if (unbound.length) {
+        const ids = unbound.map(unit => unit.id);
+        fail(s.writer, job, `Spillover expanded affected units: ${ids.join(', ')}`);
+        throw new SpilloverExpandedError(pure, ids, spillovers);
+      }
     }
     return { ...candidate, checks: completedChecks, checkSets };
   });
@@ -842,7 +1015,10 @@ export async function decide(s: Services, change: Change, budget: repairs.RetryB
         step({ id: 'accept', run: async ctx => {
           const candidate = ctx.getStepOutput<Candidate>('audit');
           if (!candidate) return;
-          const effects = await change.effectsFor?.(candidate.pure, candidate.reconciledPaths) ?? change.effects;
+          const effects = await change.effectsFor?.(candidate.pure, candidate.reconciledPaths, {
+            attempt: candidate.job.attempt,
+            wired: candidate.wired,
+          }) ?? change.effects;
           const certify = effects.disposition === 'publish' && !effects.units?.length && candidate.pure.tree === change.base.tree;
           ctx.signal.throwIfAborted();
           return accept(s.writer, candidate.job, certify ? { ...effects, disposition: 'certify' } : effects);

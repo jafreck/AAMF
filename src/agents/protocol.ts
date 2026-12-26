@@ -1,4 +1,4 @@
-import { blockingFinding, exactMembers, inScope, isDeferredFinding, ResponseCorrection, type Assignment, type CheckedDispatch, type CheckedResult,
+import { allowsSoftScope, blockingFinding, exactMembers, inScope, isDeferredFinding, ResponseCorrection, type Assignment, type CheckedDispatch, type CheckedResult,
   type Dispatch, type Issue, type Result } from '../contracts.ts';
 
 export { responseSchema } from './role-context.ts';
@@ -24,14 +24,20 @@ function validateOwnership(work: Assignment, value: Result, findings: string[]) 
   }
 }
 
-function validateFiles(work: Assignment, { apiChangeRequest, replanRequest, scopeRequests = [], outputFiles = [], checkedFiles = [] }: Result) {
+function validateFiles(
+  work: Assignment,
+  { apiChangeRequest, replanRequest, scopeRequests = [], outputFiles = [], checkedFiles = [] }: Result,
+  readOnly: boolean,
+) {
   unique(checkedFiles, 'checked file');
   unique(outputFiles, 'output file');
   unique(scopeRequests.map(request => request.id), 'scope request');
   if ((apiChangeRequest || replanRequest || scopeRequests.length) && outputFiles.length) {
     throw new ResponseCorrection('A request must not include edits');
   }
-  if (outputFiles.concat(checkedFiles).some(file => !inScope(work.scope, file))) {
+  const softScope = allowsSoftScope(work.role, readOnly);
+  if (checkedFiles.some(file => !inScope(work.scope, file))
+    || (!softScope && outputFiles.some(file => !inScope(work.scope, file)))) {
     throw new ResponseCorrection('File outside assignment scope');
   }
 }
@@ -46,14 +52,14 @@ function validateCitations({ witnessed, confirmed = [], citations = [], checkedF
   }
 }
 
-export function validateClaims(work: Assignment, value: Result): asserts value is CheckedResult {
+export function validateClaims(work: Assignment, value: Result, readOnly: boolean): asserts value is CheckedResult {
   const findings = work.findings.map(finding => finding.id);
   unique(value.findings.map(finding => finding.id), 'finding');
   if (value.findings.some(finding => finding.deferredToStage !== undefined && blockingFinding(finding))) {
     throw new ResponseCorrection('Only minor or info findings may set deferredToStage');
   }
   validateOwnership(work, value, findings);
-  validateFiles(work, value);
+  validateFiles(work, value, readOnly);
   validateCitations(value);
   if (work.role !== 'auditor') return;
   const failed = reportsFailure(work, value);
@@ -81,7 +87,7 @@ function validateVerdict(work: Assignment, value: Result, findings: string[]) {
 export function checked(dispatch: Dispatch): CheckedDispatch {
   return async (work, { validateResponse, ...env }, accounting) => {
     const output = await dispatch(work, env, accounting);
-    validateClaims(work, output);
+    validateClaims(work, output, work.role === 'auditor' || work.role === 'planner');
     await validateResponse?.(output);
     return output;
   };

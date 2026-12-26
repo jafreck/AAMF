@@ -7,7 +7,7 @@ import { expect, it, vi } from 'vitest';
 import { materialize } from '../../src/agents/roles.ts';
 import { result } from '../../src/contracts.ts';
 import { accepted, required, tip } from '../../src/state/identity.ts';
-import { readFacts } from '../../src/state/read-facts.ts';
+import { readAttemptDetails, readFacts } from '../../src/state/read-facts.ts';
 
 it('limits implementation context to the assigned task even when the unit has dependencies', async () => {
   const f = await fixture([unit('library'), unit('consumer', ['library'])]);
@@ -316,4 +316,50 @@ it('resets an exhausted Stage 3 task retry budget on resume without retry or rew
   const rows = readFacts(db).attempts.filter(row => row.name === 'task:make-core');
   expect(rows.map(row => row.outcome)).toEqual(['failed', 'failed', 'failed', 'failed', 'accepted']);
   expect(new Set(rows.map(row => row.session)).size).toBe(3);
+});
+
+it('warns and re-certifies a published unit when spillover touches its root', async () => {
+  const f = await fixture([unit('core'), unit('api', ['core'])], 1, 1);
+  let failedOnce = false;
+  const rechecked: string[] = [];
+  f.intercept.verify = async subject => {
+    if (subject.unit) rechecked.push(`${subject.unit.id}:${subject.tree?.slice(0, 8) ?? ''}`);
+    if (!failedOnce && subject.unit?.id === 'api' && subject.scope === 'unit') {
+      failedOnce = true;
+      return [{
+        name: 'unit-test', passed: false, durationMs: 1, exitCode: 1, diagnostics: 'api failed',
+        findings: [{ id: 'api-bug', message: 'fix api', paths: ['api/module'], obligations: [] }],
+      }];
+    }
+    return [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  f.intercept.writer = async (a, cwd) => {
+    if (a.role === 'resolver') {
+      await mkdir(join(cwd, 'api'), { recursive: true });
+      await mkdir(join(cwd, 'core'), { recursive: true });
+      await writeFile(join(cwd, 'api/module'), 'api-fixed');
+      await writeFile(join(cwd, 'core/module'), 'core-adjusted');
+      return result.parse({ status: 'pass', summary: 'fixed api and core', outputFiles: ['api/module', 'core/module'] });
+    }
+    return undefined;
+  };
+  await f.execute('run', 'unit:core');
+  let coreBefore: number;
+  {
+    using db = f.read();
+    coreBefore = tip(db, 'unit:core')!.id;
+  }
+  await f.execute('resume', 'unit:api');
+  using db = f.read();
+  const apiPub = accepted(db, 'publish:api')!;
+  expect(tip(db, 'unit:core')!.id).toBe(apiPub.id);
+  expect(tip(db, 'unit:core')!.id).not.toBe(coreBefore);
+  expect(rechecked.filter(entry => entry.startsWith('core:')).length).toBeGreaterThanOrEqual(2);
+  const warning = readAttemptDetails(db, [apiPub.attempt]).gates.find(gate => gate.name === 'scope-spillover');
+  expect(warning).toMatchObject({ passed: 1, skipped: 1, waiver: 'soft-scope-spillover' });
+  expect(JSON.parse(warning!.diagnostics!)).toMatchObject({
+    warning: 'scope-spillover',
+    affectedUnits: ['core'],
+  });
+  expect(f.show(apiPub.commit, 'core/module')).toBe('core-adjusted');
 });

@@ -1,5 +1,5 @@
 import { loop, planDag, step, type DagPlan, type FlowNode } from '@cadre-dev/framework/flow';
-import { SemanticCorrection, type Plan, type Stop, type Task, type Unit } from '../contracts.ts';
+import { SemanticCorrection, inScope, type Plan, type Revision, type Stop, type Task, type Unit } from '../contracts.ts';
 import { applyPlanPatch } from '../knowledge/index.ts';
 import { isLockfile, isSharedPath, language } from '../languages/index.ts';
 import { reviewSelection, taskSelection } from '../policy/context.ts';
@@ -8,13 +8,14 @@ import { accepted, frozen, required, revision, tip, type Decision } from '../sta
 import { latestPlanRevision, listPlanRevisions, recordPlanRevision } from '../state/plan-revisions.ts';
 import { recordLimit } from '../state/operator.ts';
 import { hash, write } from '../state/schema.ts';
+import { hasVerifiedRootSpillover, readStreamSpillovers, type ScopeSpillover } from '../state/spillovers.ts';
 import { ApiChangeRequested, ReplanRequested, completeReplanAttempt, contribution, forkUnit, inputAnchor,
   invalidateUnitWork, recordCoalescedApi, requests, reserveApi, retained,
   retainedUnit, retainedVersions } from '../state/unit-work.ts';
 import { existingUnitForkRevision } from '../state/unit-schema.ts';
 import { fail } from '../state/work.ts';
 import { runGraph } from './graph.ts';
-import { decide, propose, type RetryBudget, type Services } from './operations.ts';
+import { SpilloverExpandedError, affectedSpilloverUnits, decide, isWiringPath, propose, type RetryBudget, type Services } from './operations.ts';
 import { ReplanBudgetExhausted, canLandUnit, diffPlans, installPlanRevision, readyUnits, type ApiChangeItem } from './plan-coordinator.ts';
 import { contributions } from './repair-state.ts';
 
@@ -368,36 +369,83 @@ async function publish(s: Services, recipe: Recipe, fork: Decision, signal: Abor
       if (tip(db, unitStream(child))) affected.add(child);
     }
   }
-  const certify = plan.units.filter(u => affected.has(u.id));
-  const expected = unique(certify.flatMap(u => [u.id, ...u.dependsOn])).filter(key => key !== unit.id);
-  const evolvedUnits = plan.units.filter(u => evolvedUpstreams.includes(u.id));
+  const certifyBase = plan.units.filter(u => affected.has(u.id));
   const pack = language(s.spec, s.spec.target.language);
-  const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
-  return decide(s, {
-    ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'integrate', base, stream: 'head', policy: 'unit',
-    dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
-    deltas: [{ from: fork, to }], certify, effects,
-    reconcile: true,
-    rejectMergeConflict: path => evolvedUnits.some(u => contains(u, path)),
-    effectsFor: async (candidate, reconciledPaths) => {
-      const allowedReconciled = new Set(reconciledPaths);
-      const changed = await s.git.changed(base, candidate);
-      const outside = changed.find(path =>
-        !certify.some(u => contains(u, path))
-        && !allowedReconciled.has(path)
-        && !(s.reconcile && isLockfile(pack, path)));
-      if (outside) throw new Error(`Publication outside certified units: ${outside}`);
-      const wiring = certify.flatMap(u => Object.keys(u.wiring).filter(file => file.startsWith('.aamf-wiring/')));
-      if (wiring.length) {
-        const files = await s.git.entries(candidate);
-        for (const path of wiring) {
-          if (files.has(path)) throw new Error(`Temporary verification wiring in publication: ${path}`);
+  const changedFromFork = await s.git.changed(fork, to);
+  const outsideFork = changedFromFork.filter(path =>
+    !inScope(certifyBase.map(u => u.root), path)
+    && !(s.reconcile && isLockfile(pack, path)));
+  for (const extra of affectedSpilloverUnits(db, plan, outsideFork, unit.id)) {
+    affected.add(extra.id);
+  }
+  const streamSpillovers = readStreamSpillovers(db, s.writer.generation, unitWork.stream);
+  const coveredFork = new Set(streamSpillovers.flatMap(item => item.paths));
+  const uncoveredFork = outsideFork.filter(path => !coveredFork.has(path));
+  let currentSpillovers: ScopeSpillover[] = [
+    ...streamSpillovers.map(item => ({
+      ...item,
+      paths: item.paths.filter(file => outsideFork.includes(file)),
+    })).filter(item => item.paths.length > 0),
+    ...(uncoveredFork.length ? [{ role: 'implementer' as const, assigned: [unit.root], paths: uncoveredFork }] : []),
+  ];
+  let spilloverSeed: Revision | undefined;
+  const evolvedUnits = plan.units.filter(u => evolvedUpstreams.includes(u.id));
+  const maxExpansions = 1 + plan.units.length;
+  for (let pass = 0; pass < maxExpansions; pass++) {
+    const certify = plan.units.filter(u => affected.has(u.id));
+    const expected = unique(certify.flatMap(u => [u.id, ...u.dependsOn])).filter(key => key !== unit.id);
+    const effects: Effects = { disposition: 'publish', boundary: `cut:${unit.id}`, units: [...affected] };
+    try {
+      return await decide(s, {
+        ...unitWork, selection: reviewSelection(certify), name: publication(unit.id), job: 'integrate', base, stream: 'head', policy: 'unit',
+        dependencies: [unitWork.stream, ...expected.map(unitStream)], scope: certify.map(u => u.root),
+        deltas: [{ from: fork, to }], certify, effects,
+        reconcile: true,
+        rejectMergeConflict: path => evolvedUnits.some(u => contains(u, path)),
+        initialSpillovers: currentSpillovers.length ? currentSpillovers : undefined,
+        spilloverSeed,
+        effectsFor: async (candidate, reconciledPaths, meta) => {
+          const allowedReconciled = new Set(reconciledPaths);
+          const changed = await s.git.changed(base, candidate);
+          const outside = changed.find(path =>
+            !certify.some(u => contains(u, path))
+            && !allowedReconciled.has(path)
+            && !(s.reconcile && isLockfile(pack, path))
+            && !hasVerifiedRootSpillover(db, meta.attempt, path, candidate.tree, meta.wired.tree, s.writer.profile));
+          if (outside) throw new Error(`Publication outside certified units: ${outside}`);
+          const wiring = plan.units.flatMap(u => Object.keys(u.wiring).filter(isWiringPath));
+          const files = wiring.length || changed.some(isWiringPath)
+            ? await s.git.entries(candidate) : undefined;
+          if (files) {
+            for (const path of wiring) {
+              if (files.has(path)) throw new Error(`Temporary verification wiring in publication: ${path}`);
+            }
+            for (const path of changed) {
+              if (isWiringPath(path) && files.has(path)) {
+                throw new Error(`Temporary verification wiring in publication: ${path}`);
+              }
+            }
+          }
+          const changedUnits = certify.filter(u => u === unit || changed.some(path => contains(u, path))).map(u => u.id);
+          return { ...effects, changedUnits };
+        },
+      }, unitBudget(s), signal);
+    } catch (error) {
+      if (!(error instanceof SpilloverExpandedError)) throw error;
+      const beforeSize = affected.size;
+      for (const extraId of error.units) {
+        if (!tip(db, unitStream(extraId))) continue;
+        affected.add(extraId);
+        for (const child of dag.nodes.get(extraId)!.downstreamIds) {
+          if (tip(db, unitStream(child))) affected.add(child);
         }
       }
-      const changedUnits = certify.filter(u => u === unit || changed.some(path => contains(u, path))).map(u => u.id);
-      return { ...effects, changedUnits };
-    },
-  }, unitBudget(s), signal);
+      if (affected.size === beforeSize) throw error;
+      spilloverSeed = error.revision;
+      currentSpillovers = [...error.spillovers];
+    }
+  }
+  throw new Error(`Spillover expansion limit exceeded for ${unit.id}`);
 }
 
 function findError<T extends Error>(error: unknown, kind: abstract new (...args: never[]) => T): T | undefined {

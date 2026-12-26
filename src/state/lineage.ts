@@ -1,6 +1,7 @@
 import { planDag } from '@cadre-dev/framework/flow';
 import type { Plan } from '../contracts.ts';
 import { frozen, required, tip } from './identity.ts';
+import { verifiedSpilloverUnits } from './spillovers.ts';
 import * as sql from './sql.generated.ts';
 import type { Statements } from './transaction.ts';
 import type { Attempt } from './work.ts';
@@ -19,7 +20,7 @@ export interface Effects {
 }
 
 export function certify(db: Statements, job: Attempt, effects: Effects, acceptance: number,
-  checks: ReadonlyMap<string, number>) {
+  checks: ReadonlyMap<string, number>, proof: { tree: string; actual: string; profile: string }) {
   const units = new Set(effects.units);
   const primary = job.name.slice('publish:'.length);
   const changed = new Set(effects.changedUnits ?? [primary]);
@@ -32,6 +33,7 @@ export function certify(db: Statements, job: Attempt, effects: Effects, acceptan
   const byId = new Map(plan.units.map(u => [u.id, u]));
   const dependencies = new Set(job.dependencies);
   const allowed = new Set([primary]);
+  const spillover = verifiedSpilloverUnits(db, job.attempt, proof.tree, proof.actual, proof.profile);
   const upstream = db.prepare(sql.UNIT_API_RESERVATIONS).all(job.work, primary);
   for (const { upstream: key, base, certificate } of upstream) {
     const ancestor = dag.nodes.get(String(key));
@@ -45,14 +47,16 @@ export function certify(db: Statements, job: Attempt, effects: Effects, acceptan
   for (const row of retained) allowed.add(String(row.unit));
   for (const unit of changed) {
     const node = dag.nodes.get(unit);
-    if (!node || !allowed.has(unit)) throw new Error('Invalid changed unit');
+    if (!node || (!allowed.has(unit) && !spillover.has(unit))) throw new Error('Invalid changed unit');
     for (const dependent of node.downstreamIds) {
       if (!units.has(dependent) && tip(db, `unit:${dependent}`)) throw new Error(`Missing dependent assessment: ${dependent}`);
     }
     db.prepare('INSERT INTO unit_versions VALUES(?,?)').run(acceptance, unit);
   }
   for (const unit of units) {
-    if (!byId.has(unit) || unit !== primary && !dependencies.has(`unit:${unit}`)) throw new Error(`Missing unit binding: ${unit}`);
+    if (!byId.has(unit) || (unit !== primary && !dependencies.has(`unit:${unit}`))) {
+      throw new Error(`Missing unit binding: ${unit}`);
+    }
     const verification = checks.get(unit);
     if (!verification) throw new Error(`Missing certificate for ${unit}`);
     const prior = tip(db, `unit:${unit}`);
@@ -63,7 +67,9 @@ export function certify(db: Statements, job: Attempt, effects: Effects, acceptan
   }
   for (const unit of units) {
     for (const dependency of byId.get(unit)!.dependsOn) {
-      if (!dependencies.has(`unit:${dependency}`)) throw new Error(`Missing certificate dependency: ${dependency}`);
+      if (!dependencies.has(`unit:${dependency}`)) {
+        throw new Error(`Missing certificate dependency: ${dependency}`);
+      }
       const certificate = units.has(dependency) ? acceptance : required(db, `unit:${dependency}`).id;
       db.prepare('INSERT INTO certificate_dependencies VALUES(?,?,?,?)').run(acceptance, unit, dependency, certificate);
     }

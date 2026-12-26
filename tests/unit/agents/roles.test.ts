@@ -38,14 +38,20 @@ it.each(role.options)('accepts authorized %s result', name => {
   expect(job.parse({ status: 'pass', summary: 'Signed addition', ...fields })).toMatchObject(fields);
 });
 
-it.each(role.options)('rejects unauthorized %s result', name => {
+it.each(role.options)('enforces authorization on %s result claims', name => {
   const job = request(name);
   const claim = name === 'planner' ? { plan, outputFiles: [path] } : name === 'auditor'
     ? { witnessed: ['overflow'], checkedFiles: [path], citations: [{ id: 'overflow', path, reason: 'not assigned' }] }
     : { outputFiles: [`${path}.bak`] };
-  expect(() => job.parse({ status: 'pass', summary: 'Extra work', ...claim })).toThrow(
-    name === 'planner' ? /outputFiles/ : /outside assignment/i,
-  );
+  if (name === 'implementer' || name === 'resolver') {
+    expect(job.parse({ status: 'pass', summary: 'Spillover work', ...claim })).toMatchObject(claim);
+    const recovery = materialize(spec, job.work, { digest: 'candidate', edits: [] });
+    expect(() => recovery.parse({ status: 'pass', summary: 'Extra work', ...claim })).toThrow(/outside assignment/i);
+  } else {
+    expect(() => job.parse({ status: 'pass', summary: 'Extra work', ...claim })).toThrow(
+      name === 'planner' ? /outputFiles/ : /outside assignment/i,
+    );
+  }
 });
 
 it('requires audit evidence tied to assigned ids and checked paths, not self-attestation', () => {

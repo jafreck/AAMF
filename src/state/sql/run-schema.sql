@@ -33,6 +33,13 @@ CREATE TABLE invocation_diagnostics(invocation TEXT PRIMARY KEY REFERENCES invoc
   exitCode INTEGER, failureKind TEXT, retryAfterMs INTEGER, reasoningTokens INTEGER, premiumRequests INTEGER) STRICT;
 CREATE TABLE candidates(attempt INTEGER PRIMARY KEY REFERENCES attempts, oid TEXT NOT NULL REFERENCES objects,
   wired TEXT NOT NULL REFERENCES objects, prior INTEGER REFERENCES candidates) STRICT;
+CREATE TABLE attempt_spillovers(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES candidates,
+  role TEXT NOT NULL CHECK(role IN ('implementer','resolver')),
+  assigned TEXT NOT NULL CHECK(json_valid(assigned)),
+  paths TEXT NOT NULL CHECK(json_valid(paths))) STRICT;
+CREATE TABLE attempt_spillover_units(attempt INTEGER NOT NULL REFERENCES candidates,
+  unit TEXT NOT NULL, PRIMARY KEY(attempt,unit)) STRICT;
+CREATE INDEX spillovers_by_attempt ON attempt_spillovers(attempt);
 CREATE TABLE verifications(id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES candidates, kind TEXT NOT NULL,
   subject TEXT NOT NULL, actual TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, audit INTEGER REFERENCES assignments,
   profile TEXT NOT NULL, unit TEXT,

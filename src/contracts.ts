@@ -116,6 +116,10 @@ export function inScope(paths: readonly string[], file: string) {
   return paths.some(root => root === '.' || root === file || file.startsWith(`${root}/`));
 }
 
+export function allowsSoftScope(role: Role, readOnly: boolean): role is 'implementer' | 'resolver' {
+  return !readOnly && (role === 'implementer' || role === 'resolver');
+}
+
 export type Assignment = AgentAssignment<AgentJob>;
 export const usageCoverage = z.enum(['unknown', 'complete', 'partial', 'estimated']);
 export type UsageCoverage = z.infer<typeof usageCoverage>;
