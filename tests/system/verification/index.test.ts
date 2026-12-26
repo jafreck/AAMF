@@ -86,7 +86,7 @@ it('rechecks public and external boundaries and scoped lint on workspace heads',
   });
   const units = [
     { ...member('core', 'src'), publicBoundary: true, packageName: 'overridden' },
-    { ...member('api', 'facade'), externalContract: 'returns 42', packageName: 'external' },
+    { ...member('api', 'facade'), contract: 'returns 42', publicBoundary: true, packageName: 'external' },
     member('internal', 'private'),
   ];
   await put('src/package.json', '{"type":"module","name":"@org/core"}');

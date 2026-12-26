@@ -29,6 +29,13 @@ it('derives cross-unit dependencies, retains seam breaks and requires executable
   expect(() => validate(spec, source, input, facts)).toThrow(/unitBoundaryCheck/);
   spec.target.commands.unitBoundaryCheck = 'verify-api';
   expect(validate(spec, source, input, facts).units.find(unit => unit.id === 'pkg')?.dependsOn).toEqual(['api']);
+  const previousCompatibility = spec.policy.apiCompatibility;
+  spec.policy.apiCompatibility = 'contract-defined';
+  expect(validate(spec, source, input, facts).obligations.find(o => o.id === 'contract-api')?.description).toBe(unit.contract);
+  input.units[1].publicBoundary = false;
+  expect(() => validate(spec, source, input, facts)).toThrow(/publicBoundary/);
+  input.units[1].publicBoundary = true;
+  spec.policy.apiCompatibility = previousCompatibility;
   unit.dependsOn = ['api'];
   facts.edges.push({ kind: 'type', from: 'b.ts', to: 'lib/a.ts', name: 'Model', line: 1 });
   expect(() => validate(spec, source, input, facts)).toThrow(/inverted dependency/);
