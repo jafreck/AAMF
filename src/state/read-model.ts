@@ -49,12 +49,11 @@ export interface RunMarker {
   readonly revision: number;
 }
 
-export type RunReference = RunMarker | { id: string; revision: number };
+type RunReference = RunMarker | { id: string; revision: number };
 
 export interface RunCursor {
   readonly offset: number;
   readonly limit: number;
-  readonly token?: string;
 }
 
 export interface RunPage<T> {
@@ -143,13 +142,12 @@ export interface DashboardFacts {
   coverage: CostCoverage;
 }
 
-export type RunReportFacts = DashboardFacts;
-export type ReportFacts = RunReportFacts;
+export type ReportFacts = DashboardFacts;
 
 export interface RunQueries {
   readonly marker: RunMarker;
   facts(): DashboardFacts;
-  report(): RunReportFacts;
+  report(): ReportFacts;
   cost(): CostSummary;
   step(stepId: number): StepDetail | undefined;
   steps(stepIds: readonly number[]): StepDetail[];
@@ -159,7 +157,6 @@ export interface RunQueries {
   tasks(cursor?: RunCursor): RunPage<TaskStateRecord>;
   findings(cursor?: RunCursor): RunPage<FindingRecord>;
   spillovers(cursor?: RunCursor): RunPage<OutOfScopeEditRecord>;
-  gates(cursor?: RunCursor): RunPage<GateRunRecord>;
   checkpoints(cursor?: RunCursor): RunPage<CheckpointRecord>;
 }
 
@@ -445,7 +442,6 @@ function buildQueries(facts: DashboardFacts): RunQueries {
     tasks: cursor => pageItems(marker, facts.taskStates, cursor),
     findings: cursor => pageItems(marker, facts.findings, cursor),
     spillovers: cursor => pageItems(marker, facts.outOfScopeEdits, cursor),
-    gates: cursor => pageItems(marker, facts.gateRuns, cursor),
     checkpoints: cursor => pageItems(marker, facts.checkpoints, cursor),
   };
 }
@@ -458,7 +454,7 @@ export function queryRun(db: DatabaseSync): RunQueries {
   return inSnapshot(db, () => buildQueries(readFacts(db)));
 }
 
-export function readReportFacts(db: DatabaseSync): RunReportFacts {
+export function readReportFacts(db: DatabaseSync): ReportFacts {
   return queryRun(db).report();
 }
 

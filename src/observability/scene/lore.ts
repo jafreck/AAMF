@@ -13,7 +13,6 @@ export interface LorePlanView {
     root: string;
     dependsOn: string[];
     published: boolean;
-    retained: boolean;
     symbolOwnership?: Record<string, SymbolOwnershipEntry>;
     tasks: {
       id: string;
@@ -43,7 +42,6 @@ export function lorePlanFromFacts(
       root: unit.root,
       dependsOn: unit.dependsOn,
       published: doneCheckpoints.has(`unit:${unit.id}`) || unitById.get(unit.id)?.phase === 'done',
-      retained: false,
       symbolOwnership: unit.symbolOwnership,
       tasks: unit.tasks.map(task => ({
         id: task.id,
@@ -134,7 +132,6 @@ export interface LoreUnitSummary {
   root: string;
   dependsOn: string[];
   published: boolean;
-  retained: boolean;
   sources: string[];
   crossUnitIn: number;
   crossUnitOut: number;
@@ -386,7 +383,6 @@ export function buildLoreModel(lore: SourceOverview, plan: LorePlanView | null):
       root: unit.root,
       dependsOn: unit.dependsOn,
       published: unit.published,
-      retained: unit.retained,
       sources: [...sources].sort(),
       crossUnitIn: 0,
       crossUnitOut: 0,

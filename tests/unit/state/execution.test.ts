@@ -138,7 +138,7 @@ describe('execution state', () => {
       rawResponseBytes: 512,
       reasoningTokens: 20,
     });
-    completeInvocation(writer, invId, { status: 'pass', summary: 'implemented', findings: [], witnessed: [] });
+    completeInvocation(writer, invId, { status: 'pass', summary: 'implemented', findings: [] });
 
     expect(totalTokensUsed(db)).toBe(100);
     expect(() => accounting.start('pref-2', 'model-a', 'prompt-2')).toThrow('Token budget exhausted');
@@ -176,7 +176,7 @@ describe('execution state', () => {
 
     reviewOutOfScopeEdits(writer, [
       { path: 'src/index.ts', unitId: 'u1', taskId: 't1', status: 'confirmed', note: 'valid export' },
-      { id: edits[1]!.id, status: 'rejected', note: 'unnecessary edit' },
+      { path: 'src/shared.ts', unitId: 'u1', taskId: 't1', status: 'rejected', note: 'unnecessary edit' },
     ]);
 
     expect(listOutOfScopeEdits(db, { status: 'confirmed' })).toMatchObject([

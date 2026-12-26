@@ -72,7 +72,7 @@ const projectShape = z.looseObject({
 });
 const sourceContext = z.array(z.looseObject({ file: path, ranges: z.array(sourceRange).min(1) }));
 const instructionShape = z.looseObject({
-  contracts: z.unknown().optional(), units: z.unknown().optional(), task: z.unknown().optional(),
+  contracts: z.unknown().optional(), units: z.unknown().optional(),
   sourceParity: z.record(z.string(), z.string()).optional(), shard: z.string().optional(),
   retiredSources: z.array(retiredSource).optional(),
   mappings: z.record(z.string(), z.unknown()).optional(), workspace: z.unknown().optional(),
@@ -437,7 +437,6 @@ export class PromptAssembler {
   private readonly fingerprints = new Map<string, { sha256: string; bytes: number }>();
 
   assemble(request: PromptRequest): AssembledPrompt { return compilePrompt(request, this); }
-  static assemble(request: PromptRequest): AssembledPrompt { return assemblePrompt(request); }
 
   render(name: string, key: unknown, value: () => string): string {
     const id = sha256(canonical([name, cacheKey(key)]));
@@ -456,11 +455,6 @@ export class PromptAssembler {
     const value = Object.freeze({ sha256: digest, bytes: Buffer.byteLength(prefix) });
     this.fingerprints.set(digest, value);
     return value;
-  }
-
-  invalidate() {
-    this.rendered.clear();
-    this.fingerprints.clear();
   }
 }
 

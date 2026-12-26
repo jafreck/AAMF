@@ -36,7 +36,7 @@ it('reopens init and a corrected proposal, then freezes the verified scaffold at
       await writeFile(join(env.cwd, 'package.json'), '{"name":"freeze","private":true,"type":"module"}\n');
       await writeFile(join(env.cwd, 'src/index.js'), 'export {};\n');
       ledger.finish(receipt, { input: 1 });
-      return result.parse({ status: 'pass', summary: 'scaffold', outputFiles: ['package.json', 'src/index.js'] });
+      return result.parse({ status: 'pass', summary: 'scaffold' });
     }
     expect(assignment.role).toBe('planner');
     count++;

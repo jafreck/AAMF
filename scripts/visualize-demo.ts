@@ -370,7 +370,7 @@ function seedRunDb(runDbPath: string) {
         prefixHash: 'demo-prefix',
         promptHash: `prompt-${rec.taskId}`,
         input: { task: rec.taskId },
-        output: rec.status === 'running' ? null : { status: rec.status === 'done' ? 'pass' : 'failed', summary: rec.taskId, findings: [], witnessed: [], outOfScopeEdits: [] },
+        output: rec.status === 'running' ? null : { status: rec.status === 'done' ? 'pass' : 'failed', summary: rec.taskId, findings: [], outOfScopeEdits: [] },
         usage: { input: rec.inTok, output: rec.outTok, cacheRead: 6_000, cacheWrite: 1_200, cost: rec.cost, coverage: 'complete' },
       });
       if (rec.taskId === 't-parser-lexer') {

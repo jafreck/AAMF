@@ -24,7 +24,8 @@ import {
   updateTaskState,
   updateUnitState,
 } from '../../../src/state/execution.ts';
-import { acquireSessionLock, clearLiveStatus, writeLiveStatus } from '../../../src/state/live.ts';
+import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { clearLiveStatus, writeLiveStatus } from '../../../src/state/live.ts';
 import { recordAdoption, requestExport, retryTarget, rewindRun } from '../../../src/state/operator.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
 
@@ -252,7 +253,7 @@ test('step detail is bounded and served on demand by the live server', async ({ 
     prefixHash: 'p',
     promptHash: 'q',
     input: { task: 'BRIEF' },
-    output: { status: 'failed', summary: 'failed', findings: [], witnessed: [], outOfScopeEdits: [] },
+    output: { status: 'failed', summary: 'failed', findings: [], outOfScopeEdits: [] },
     usage: { input: 30, output: 10 },
     metadata: { backend: 'claude', job: 'verify', retry: 'initial', toolsHash: 't1', environmentHash: 'e1' },
     error: 'BOOM',
@@ -348,7 +349,7 @@ test('loopback server streams liveness and phase changes without requiring a run
   const first = claim(db, {});
   finish(first, 'failed', 'PRIVATE');
   const writer = claim(db, {});
-  const releaseSession = acquireSessionLock(file);
+  const releaseSession = acquireAdvisoryLock(join(dir, 'session.lock'), 'Migration session');
   let released = false;
   const unlock = () => {
     if (!released) {
@@ -418,7 +419,7 @@ test('loopback server does not emit a duplicate SSE event when session.lock star
   const db = open(file);
   const writer = claim(db, {});
   finish(writer, 'completed');
-  const releaseSession = acquireSessionLock(file);
+  const releaseSession = acquireAdvisoryLock(join(dir, 'session.lock'), 'Migration session');
   releaseSession();
   onTestFinished(() => {
     db.close();

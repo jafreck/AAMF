@@ -79,10 +79,6 @@ export class Timeline {
     this.schedule();
   }
 
-  reset() {
-    this.fitted = false;
-  }
-
   fit() {
     const plot = Math.max(100, this.root.clientWidth - gutter - 16);
     this.k = plot / (this.tMax - this.tMin);

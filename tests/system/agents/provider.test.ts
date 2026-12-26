@@ -107,7 +107,7 @@ it('rejects mutation of pinned overflow files even by a test adapter and cleans 
 it('passes the exact immutable prefix and assignment through Cadre Claude, with tier escalation and cache subsets', async () => {
   cli('claude-code', `
     const summary = JSON.stringify(process.argv.slice(2));
-    console.log(JSON.stringify({type:'result', result: JSON.stringify({status:'pass',summary,outputFiles:[]}),
+    console.log(JSON.stringify({type:'result', result: JSON.stringify({status:'pass',summary}),
       usage:{input_tokens:11,output_tokens:3,cache_read_input_tokens:4,cache_creation_input_tokens:2}}));
   `);
   spec.agents.tiers = { fast: { model: 'small' }, frontier: { model: 'large' } };
@@ -149,7 +149,7 @@ it('counts Cadre’s physical Copilot fallback separately and reads the final as
     }
     import { readFileSync } from 'node:fs';
     const summary = JSON.stringify({args:process.argv.slice(2), stdin:readFileSync(0, 'utf8')});
-    for (const content of ['Working...', JSON.stringify({status:'pass',summary,outputFiles:[]})]) {
+    for (const content of ['Working...', JSON.stringify({status:'pass',summary})]) {
       console.log(JSON.stringify({type:'assistant.message',data:{content,model:'observed'}}));
     }
     console.log(JSON.stringify({type:'result',exitCode:0,usage:{inputTokens:7,outputTokens:1,cacheReadTokens:2}}));
@@ -180,7 +180,7 @@ it.each(['copilot', 'claude-code'] as const)('restricts %s audit and documentati
     const args = process.argv.slice(2);
     const claude = args.includes('-p');
     const text = (claude ? args[args.indexOf('-p') + 1] : readFileSync(0, 'utf8')).split('Assignment JSON:\\n').at(-1);
-    const fields = JSON.parse(text).role === 'auditor' ? {citations:[]} : {outputFiles:[]};
+    const fields = JSON.parse(text).role === 'auditor' ? {citations:[]} : {};
     const content = JSON.stringify({status:'pass',summary:JSON.stringify(args),...fields});
     if (claude) console.log(JSON.stringify({type:'result',result:content}));
     else {
@@ -250,14 +250,14 @@ it('recovers malformed writer output read-only against the edited subject and fr
       console.log(JSON.stringify({result:'truncated PRIVATE',usage:{input_tokens:2},total_cost_usd:0.01}));
     } else {
       if (tools !== 'Read,Grep,Glob' || readFileSync('lib/main.rs','utf8') !== 'edit') process.exit(2);
-      console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'recovered',outputFiles:data.recoverySubject.edits}),
+      console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'recovered'}),
         model:'reported',usage:{input_tokens:6,output_tokens:3}}));
     }
   `);
   spec.agents.costOverrides = { reported: { input: 1, output: 2 } };
   const dispatch = createTestDispatch();
   spec.agents.costOverrides.reported.input = 99;
-  expect(await dispatch(work, env, accounting)).toMatchObject({ summary: 'recovered', outputFiles: ['lib/main.rs'] });
+  expect(await dispatch(work, env, accounting)).toMatchObject({ summary: 'recovered' });
   expect(accounting.start).toHaveBeenCalledTimes(2);
   expect(accounting.start.mock.calls[1]).toContainEqual(expect.objectContaining({
     retry: 'schema', parent: accounting.start.mock.results[0].value,
@@ -268,26 +268,32 @@ it('recovers malformed writer output read-only against the edited subject and fr
   expect(accounting.finish.mock.calls[1][1]).toMatchObject({ observedModel: 'reported', cost: 0.000012, coverage: 'complete' });
 });
 
-it('corrects duplicate audit witnesses read-only without repeating edits', async () => {
+it('corrects duplicate audit findings read-only without repeating edits', async () => {
   cli('copilot', `
     import { readFileSync, writeFileSync } from 'node:fs';
     const data = JSON.parse(readFileSync(0, 'utf8').split('Assignment JSON:\\n').at(-1));
     const recovery = data.recoverySubject;
     const audit = data.role === 'auditor';
-    if (recovery && (!recovery.error.includes(audit ? 'Duplicate witness' : 'outputFiles') ||
+    if (recovery && (!recovery.error.includes('Duplicate finding') ||
       !process.argv.includes('--deny-tool=write') || !process.argv.includes('--deny-tool=shell'))) process.exit(2);
     if (!audit && !recovery) writeFileSync('lib','content',{flag:'wx'});
-    const fields = audit ? { witnessed: recovery ? ['roundtrip'] : ['roundtrip', 'roundtrip'],
-      citations: [{id:'roundtrip',path:'lib',reason:'checked'}] }
-      : { outputFiles:recovery ? recovery.edits : ['lib','lib/extra'] };
-    const content = JSON.stringify({status:'pass',summary:'ok',...fields});
+    const fields = audit ? {
+      findings: recovery
+        ? [{id:'dup',message:'a',paths:['lib'],obligations:[]}]
+        : [
+            {id:'dup',message:'a',paths:['lib'],obligations:[]},
+            {id:'dup',message:'b',paths:['lib'],obligations:[]},
+          ],
+      citations: [{id:'roundtrip',path:'lib',reason:'checked'}]
+    } : {};
+    const status = audit ? 'failed' : 'pass';
+    const content = JSON.stringify({status,summary:'ok',...fields});
     console.log(JSON.stringify({type:'assistant.message',data:{content}}));
     console.log(JSON.stringify({type:'result',exitCode:0}));
   `);
   const dispatch = createTestDispatch();
-  await expect(dispatch(work, env, accounting)).resolves.toMatchObject({ outputFiles: ['lib', 'lib/extra'] });
+  await expect(dispatch(work, env, accounting)).resolves.toMatchObject({ summary: 'ok' });
   await expect(dispatch({ ...work, role: 'auditor', job: 'task' }, env, accounting)).resolves.toMatchObject({
-    witnessed: ['roundtrip'],
     citations: [{ id: 'roundtrip' }],
   });
   expect(accounting.start.mock.calls.map(call => call[3]?.retry)).toEqual(['initial', 'initial', 'schema']);
@@ -313,7 +319,7 @@ it('retries a transport interruption only on an unchanged checkout, not as a sem
       console.error('ECONNRESET');
       process.exit(1);
     }
-    console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'ok',outputFiles:[]})}));
+    console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:'ok'})}));
   `);
   spec.agents.byRole = { implementer: { model: 'initial' } };
   spec.agents.retryEscalation = { onAttempt: 2, model: 'other' };
@@ -334,7 +340,7 @@ it('retries a transport interruption only on an unchanged checkout, not as a sem
 it.each(['', '{"type":"result","exitCode":1}', '{"type":"result","exitCode":0}\\n{"type":',
   '{"type":"session.error"}\\n{"type":"result","exitCode":0}'])('rejects broken JSONL despite a valid assistant message: %s', async tail => {
   cli('copilot', `
-    console.log(JSON.stringify({type:'assistant.message',data:{content:JSON.stringify({status:'pass',summary:'ok',outputFiles:[]})}}));
+    console.log(JSON.stringify({type:'assistant.message',data:{content:JSON.stringify({status:'pass',summary:'ok'})}}));
     console.log('${tail}');
   `);
   await expect(createDispatch(spec)(work, env, accounting)).rejects.toThrow('Invalid or incomplete agent terminal result');
@@ -384,7 +390,7 @@ it.runIf(process.platform === 'darwin' || process.platform === 'linux' || proces
       catch { summary.push('blocked'); }
     }
     const role = JSON.parse(process.argv[process.argv.indexOf('-p') + 1].split('Assignment JSON:\\n').at(-1)).role;
-    const fields = role === 'auditor' ? {citations:[]} : {outputFiles:['target']};
+    const fields = role === 'auditor' ? {citations:[]} : {};
     console.log(JSON.stringify({result:JSON.stringify({status:'pass',summary:summary.join(' '),...fields})}));
   `);
   spec.pipeline.confinement.enabled = true;

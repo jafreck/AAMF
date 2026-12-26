@@ -65,7 +65,7 @@ function answer(work: Assignment, port: Port) {
       throw new Error('Unexpected arithmetic');
     }
     return {
-      ...pass, witnessed: work.obligations,
+      ...pass,
       citations: work.obligations.map(id => ({
         id, path: parity[id] ?? (checkedFiles.includes(port.entry) ? port.entry : checkedFiles[0]),
         reason: 'twice adds the input to itself, preserving sign',
@@ -82,7 +82,7 @@ function answer(work: Assignment, port: Port) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, content);
   }
-  return { ...pass, outputFiles: Object.keys(files) };
+  return { ...pass };
 }
 
 export function respond(port: Port) {

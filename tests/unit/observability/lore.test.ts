@@ -68,7 +68,7 @@ const samplePlan: LorePlanView = {
   ],
   units: [
     {
-      id: 'app', root: 'out', dependsOn: ['core'], retained: false, published: false,
+      id: 'app', root: 'out', dependsOn: ['core'], published: false,
       symbolOwnership: {
         'src/b.ts': { symbols: ['sym-b-gamma'] },
       },
@@ -78,7 +78,7 @@ const samplePlan: LorePlanView = {
       ],
     },
     {
-      id: 'core', root: 'out', dependsOn: [], retained: false, published: false,
+      id: 'core', root: 'out', dependsOn: [], published: false,
       symbolOwnership: {
         'src/b.ts': { symbols: ['sym-b-beta'], includeRemainder: true },
       },

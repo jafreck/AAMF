@@ -103,7 +103,7 @@ CREATE TABLE task_states (
   generation INTEGER NOT NULL CHECK (generation >= 1),
   unit_id TEXT NOT NULL,
   task_id TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'audited', 'done', 'paused', 'escalated')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'paused', 'escalated')),
   base_oid TEXT REFERENCES git_objects(oid),
   result_oid TEXT REFERENCES git_objects(oid),
   audit_failures INTEGER NOT NULL DEFAULT 0 CHECK (audit_failures >= 0),
@@ -120,7 +120,6 @@ CREATE TABLE invocations (
   model TEXT NOT NULL,
   prefix_hash TEXT NOT NULL,
   prompt_hash TEXT NOT NULL,
-  target_tree TEXT,
   input_json TEXT,
   output_json TEXT,
   usage_json TEXT,
@@ -182,7 +181,7 @@ CREATE TABLE findings (
   obligations_json TEXT NOT NULL DEFAULT '[]',
   evidence_json TEXT,
   test_json TEXT,
-  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'repaired', 'confirmed', 'deferred', 'waived')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'repaired', 'confirmed', 'deferred')),
   deferred_to_stage INTEGER CHECK (deferred_to_stage IS NULL OR deferred_to_stage IN (4, 5)),
   resolved_step_id INTEGER REFERENCES steps(id),
   created_at INTEGER NOT NULL,
@@ -207,7 +206,6 @@ CREATE TABLE exports (
 
 CREATE INDEX idx_plans_gen_status ON plans(generation, status);
 CREATE INDEX idx_checkpoints_gen_id ON checkpoints(generation, id);
-CREATE INDEX idx_task_states_gen_unit ON task_states(generation, unit_id);
 CREATE INDEX idx_steps_gen_stage ON steps(generation, stage, id);
 CREATE INDEX idx_steps_session ON steps(session, id);
 CREATE INDEX idx_steps_unit_task ON steps(generation, unit_id, task_id, kind);
@@ -217,4 +215,3 @@ CREATE INDEX idx_oos_edits_step ON out_of_scope_edits(step_id);
 CREATE INDEX idx_gate_runs_step ON gate_runs(step_id);
 CREATE INDEX idx_findings_gen_status ON findings(generation, status, unit_id);
 CREATE INDEX idx_findings_origin_step ON findings(origin_step_id);
-CREATE INDEX idx_exports_gen_kind ON exports(generation, kind);

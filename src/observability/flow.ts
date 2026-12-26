@@ -229,7 +229,7 @@ export function flow(f: FlowFacts): Flow {
       } else if (tState?.status === 'paused' || tState?.status === 'escalated') {
         taskNodeState = 'interrupted';
         taskOutcome = tState.status;
-      } else if (tState?.status === 'running' || tState?.status === 'audited') {
+      } else if (tState?.status === 'running') {
         taskNodeState = observe(taskSteps) ?? 'running';
       } else {
         taskNodeState = observe(taskSteps);

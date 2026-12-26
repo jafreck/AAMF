@@ -69,17 +69,17 @@ it('requires passing cold oracle, boundary gates and clean parity audit before r
         await mkdir(join(cwd, 'src'), { recursive: true });
         await writeFile(join(cwd, 'package.json'), '{"name":"settlement","private":true,"type":"module"}\n');
         await writeFile(join(cwd, 'src/index.js'), 'export {};\n');
-        return result.parse({ ...success, outputFiles: ['package.json', 'src/index.js'] });
+        return result.parse({ ...success });
       }
       if (a.scope.includes('api/export.js')) {
         await mkdir(join(cwd, 'api'), { recursive: true });
         await writeFile(join(cwd, 'api/export.js'), 'export { answer } from "../src/index.js";');
-        return result.parse({ ...success, outputFiles: ['api/export.js'] });
+        return result.parse({ ...success });
       }
       await writeFile(join(cwd, 'src/index.js'), 'export const answer = 42;');
       await writeFile(join(cwd, 'src/index.test.js'), `import { test } from 'node:test';
         import { answer } from './index.js'; test('even', () => { if (answer % 2 !== 0) throw Error(); });`);
-      return result.parse({ ...success, outputFiles: ['src/index.js', 'src/index.test.js'] });
+      return result.parse({ ...success });
     }
     if (a.role !== 'auditor') throw new Error(`Unexpected role: ${a.role}`);
     if (rejectWorkspaceParity && a.stage === 5 && a.job === 'parity') {
@@ -91,7 +91,6 @@ it('requires passing cold oracle, boundary gates and clean parity audit before r
     }
     return result.parse({
       ...success,
-      witnessed: a.obligations,
       citations: a.obligations.map(id => ({ id, path: a.scope[0] === '.' ? 'src/index.js' : a.scope[0], reason: 'Checked against the assigned behavior' })),
     });
   };

@@ -27,7 +27,7 @@ import { write, type Statements, type Writer } from './transaction.ts';
 
 export type ObjectRef = Revision | string;
 export type UnitPhase = 'pending' | 'tasks' | 'verifying' | 'auditing' | 'done' | 'paused' | 'escalated';
-export type TaskStatus = 'pending' | 'running' | 'audited' | 'done' | 'paused' | 'escalated';
+export type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'escalated';
 export type StepKind =
   | 'init'
   | 'plan'
@@ -48,7 +48,7 @@ export type StepKind =
   | 'adopt';
 export type StepOutcome = 'completed' | 'failed' | 'paused' | 'cancelled' | 'interrupted' | 'escalated';
 export type AuditStatus = 'pending' | 'confirmed' | 'rejected';
-export type FindingStatus = 'open' | 'repaired' | 'confirmed' | 'deferred' | 'waived';
+export type FindingStatus = 'open' | 'repaired' | 'confirmed' | 'deferred';
 
 export interface UnitStateRecord {
   generation: number;
@@ -138,7 +138,6 @@ export interface InvocationRecord {
   model: string;
   prefixHash: string;
   promptHash: string;
-  targetTree: string | null;
   input: unknown;
   output: Result | null;
   usage: Record<string, unknown> | null;
@@ -162,7 +161,6 @@ export interface RecordInvocationInput {
   model: string;
   prefixHash: string;
   promptHash: string;
-  targetTree?: string | null;
   input?: unknown;
   output?: Result | null;
   usage?: Usage | null;
@@ -183,8 +181,7 @@ export interface OutOfScopeEditInput {
 }
 
 export interface OutOfScopeEditReview {
-  id?: number;
-  path?: string;
+  path: string;
   unitId?: string | null;
   taskId?: string | null;
   status: 'confirmed' | 'rejected';
@@ -259,7 +256,7 @@ export interface FindingRecord {
 }
 
 const unitPhaseSchema = z.enum(['pending', 'tasks', 'verifying', 'auditing', 'done', 'paused', 'escalated']);
-const taskStatusSchema = z.enum(['pending', 'running', 'audited', 'done', 'paused', 'escalated']);
+const taskStatusSchema = z.enum(['pending', 'running', 'done', 'paused', 'escalated']);
 const stepKindSchema = z.enum([
   'init', 'plan', 'scaffold', 'implement', 'task-audit', 'task-repair',
   'verify', 'verify-repair', 'parity-audit', 'parity-repair', 'merge',
@@ -267,7 +264,7 @@ const stepKindSchema = z.enum([
 ]);
 const stepOutcomeSchema = z.enum(['completed', 'failed', 'paused', 'cancelled', 'interrupted', 'escalated']);
 const auditStatusSchema = z.enum(['pending', 'confirmed', 'rejected']);
-const findingStatusSchema = z.enum(['open', 'repaired', 'confirmed', 'deferred', 'waived']);
+const findingStatusSchema = z.enum(['open', 'repaired', 'confirmed', 'deferred']);
 const severitySchema = z.enum(['critical', 'major', 'minor', 'info']);
 const gateSeveritySchema = z.enum(['hard', 'advisory']);
 
@@ -400,7 +397,6 @@ const invocationRow = z.object({
   model: z.string(),
   prefix_hash: z.string(),
   prompt_hash: z.string(),
-  target_tree: z.string().nullable(),
   input_json: z.string().nullable(),
   output_json: z.string().nullable(),
   usage_json: z.string().nullable(),
@@ -546,7 +542,6 @@ export function mapInvocation(raw: unknown): InvocationRecord {
     model: row.model,
     prefixHash: row.prefix_hash,
     promptHash: row.prompt_hash,
-    targetTree: row.target_tree,
     input: row.input_json === null ? null : JSON.parse(row.input_json),
     output: row.output_json === null ? null : result.parse(JSON.parse(row.output_json)),
     usage: row.usage_json === null ? null : z.record(z.string(), z.unknown()).parse(JSON.parse(row.usage_json)),
@@ -944,7 +939,6 @@ export function createAccounting(
           model,
           prefixHash,
           promptHash,
-          assignment.target ?? null,
           JSON.stringify(assignment),
           null,
           null,
@@ -1016,7 +1010,6 @@ export function recordInvocation(writer: Writer, input: RecordInvocationInput): 
       input.model,
       input.prefixHash,
       input.promptHash,
-      input.targetTree ?? null,
       input.input === undefined ? null : JSON.stringify(input.input),
       parsedOutput === null ? null : JSON.stringify(parsedOutput),
       parsedUsage === null ? null : JSON.stringify(parsedUsage),
@@ -1101,13 +1094,7 @@ export function recordOutOfScopeEdits(
 export function reviewOutOfScopeEdits(writer: Writer, reviews: readonly OutOfScopeEditReview[]): void {
   if (!reviews.length) return;
   write(writer, db => {
-    const byId = db.prepare('UPDATE out_of_scope_edits SET audit_status=?,audit_note=? WHERE id=? AND generation=?');
     for (const review of reviews) {
-      if (review.id !== undefined) {
-        byId.run(review.status, review.note ?? null, review.id, writer.generation);
-        continue;
-      }
-      if (review.path === undefined) throw new Error('Out-of-scope edit review requires id or path');
       const clauses = ['generation=?', 'path=?', "audit_status='pending'"];
       const params: SQLInputValue[] = [review.status, review.note ?? null, writer.generation, review.path];
       if (review.unitId !== undefined && review.unitId !== null) {

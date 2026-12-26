@@ -72,7 +72,7 @@ it('runs edit-only implementer -> semantic auditor -> bounded repair loop, pause
       taskWrites++;
       await mkdir(join(cwd, 'core'), { recursive: true });
       await writeFile(join(cwd, 'core/module'), allowPass ? 'fixed-v4' : `draft-${taskWrites}`);
-      return result.parse({ status: 'pass', summary: `write ${taskWrites}`, outputFiles: ['core/module'] });
+      return result.parse({ status: 'pass', summary: `write ${taskWrites}` });
     }
     return undefined;
   };
@@ -128,7 +128,7 @@ it('supports opt-in escalate policy when task audit budget exhausts and carries 
     }
     if (a.job === 'parity') {
       paritySawOpenDebt = a.findings.some(item => item.message.includes('needs unit-level fix'));
-      return result.parse({ status: 'pass', summary: 'parity clean', witnessed: a.obligations });
+      return result.parse({ status: 'pass', summary: 'parity clean' });
     }
     return undefined;
   };

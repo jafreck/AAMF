@@ -163,9 +163,9 @@ describe('runTask', () => {
     const harness = createTestHarness({
       dispatch(assignment) {
         if (assignment.role === 'implementer') {
-          return { status: 'pass', summary: 'Implemented parser', findings: [], witnessed: [] };
+          return { status: 'pass', summary: 'Implemented parser', findings: [] };
         }
-        return { status: 'pass', summary: 'Semantic parity verified', findings: [], witnessed: ['ob-parse'] };
+        return { status: 'pass', summary: 'Semantic parity verified', findings: [] };
       },
     });
     using _db = harness.db;
@@ -200,7 +200,6 @@ describe('runTask', () => {
             status: 'pass',
             summary: 'Implemented parser and exported symbol',
             findings: [],
-            witnessed: [],
             outOfScopeEdits: [{ path: 'src/core/index.ts', reason: 'Re-export parse from barrel' }],
           };
         }
@@ -208,7 +207,6 @@ describe('runTask', () => {
           status: 'pass',
           summary: 'Approved barrel export and shared type tweak',
           findings: [],
-          witnessed: ['ob-parse'],
           spilloverReview: [
             { path: 'src/core/index.ts', approved: true, note: 'Needed for module export' },
             { path: 'src/core/types.ts', approved: true, note: 'Shared type alignment' },
@@ -249,7 +247,7 @@ describe('runTask', () => {
     const harness = createTestHarness({
       dispatch(assignment) {
         if (assignment.role === 'implementer') {
-          return { status: 'pass', summary: 'Applied edits', findings: [], witnessed: [] };
+          return { status: 'pass', summary: 'Applied edits', findings: [] };
         }
         auditCall++;
         if (auditCall <= 2) {
@@ -263,10 +261,9 @@ describe('runTask', () => {
               obligations: ['ob-parse'],
               severity: 'major',
             }],
-            witnessed: [],
           };
         }
-        return { status: 'pass', summary: 'All edge cases handled', findings: [], witnessed: ['ob-parse'] };
+        return { status: 'pass', summary: 'All edge cases handled', findings: [] };
       },
     });
     using _db = harness.db;
@@ -310,7 +307,7 @@ describe('runTask', () => {
       escalationPolicy: 'pause',
       dispatch(assignment) {
         if (assignment.role === 'implementer') {
-          return { status: 'pass', summary: 'Attempted fix', findings: [], witnessed: [] };
+          return { status: 'pass', summary: 'Attempted fix', findings: [] };
         }
         return {
           status: 'failed',
@@ -322,7 +319,6 @@ describe('runTask', () => {
             obligations: ['ob-parse'],
             severity: 'critical',
           }],
-          witnessed: [],
         };
       },
     });
@@ -351,7 +347,7 @@ describe('runTask', () => {
       escalationPolicy: 'escalate',
       dispatch(assignment) {
         if (assignment.role === 'implementer') {
-          return { status: 'pass', summary: 'Best effort', findings: [], witnessed: [] };
+          return { status: 'pass', summary: 'Best effort', findings: [] };
         }
         return {
           status: 'failed',
@@ -363,7 +359,6 @@ describe('runTask', () => {
             obligations: ['ob-parse'],
             severity: 'major',
           }],
-          witnessed: [],
         };
       },
     });

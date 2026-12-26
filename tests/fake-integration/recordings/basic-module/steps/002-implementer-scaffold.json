@@ -5,17 +5,21 @@
     "role": "implementer",
     "job": "scaffold",
     "stage": 2,
-    "scope": ["."],
+    "scope": [
+      "."
+    ],
     "promptHash": "0000000000000000000000000000000000000000000000000000000000000002"
   },
   "result": {
     "status": "pass",
-    "summary": "scaffolded",
-    "outputFiles": ["package.json", "src/index.js"]
+    "summary": "scaffolded"
   },
   "files": {
     "package.json": "{\"name\":\"convergence\",\"private\":true,\"type\":\"module\"}\n",
     "src/index.js": "export {};\n"
   },
-  "usage": { "input": 80, "output": 30 }
+  "usage": {
+    "input": 80,
+    "output": 30
+  }
 }

@@ -8,8 +8,7 @@ import { assemblePrompt, sha256, type PromptAssembler } from './prompt-assembler
 import { responseSchema, validateClaims } from './protocol.ts';
 import { agentContext, jobContext, registeredJob, ROLE_REGISTRY, type Recovery } from './role-context.ts';
 
-export { ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools, type JobWorkspace,
-  type JobContextRequest, type Recovery, type RegisteredJob, type RegistryCoverage } from './role-context.ts';
+export { ROLE_REGISTRY, type JobContextRequest, type Recovery, type RegisteredJob } from './role-context.ts';
 export type { AgentJobFor, AgentJobId, AgentJobRole, QualifiedAgentJob, StageInput } from '../contracts.ts';
 export { sha256 };
 

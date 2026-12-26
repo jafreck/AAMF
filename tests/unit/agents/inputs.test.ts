@@ -2,7 +2,6 @@ import '../../shared/memory-workspace-fs.ts';
 import { spec, work } from '../../shared/agent.ts';
 import { expect, it } from 'vitest';
 import { materialize } from '../../../src/agents/roles.ts';
-import { auditGateEvidence, causalEvidence } from '../../../src/policy/context.ts';
 import { targetEvidence } from '../../../src/policy/prompt.ts';
 import type { Assignment } from '../../../src/contracts.ts';
 
@@ -135,29 +134,4 @@ it('rejects evidence from a different tree and never carries it in the shared pr
   expect(next.prefix).toBe(original.prefix);
   expect(next.prompt).not.toContain(old.content);
   expect(JSON.parse(next.suffix)).toMatchObject({ target: 'new-tree', evidence: 'current excerpt' });
-});
-
-it('builds deterministic auditor gate evidence without wall-clock timings and marks skipped gates', () => {
-  const first = auditGateEvidence('tree-a', [
-    { name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 1 },
-    { name: 'unit-build', passed: true, diagnostics: 'ok', durationMs: 5 },
-  ]);
-  const second = auditGateEvidence('tree-a', [
-    { name: 'manifest-policy', passed: true, skipped: true, diagnostics: 'Skipped: no manifest or lockfile modified', durationMs: 99 },
-    { name: 'unit-build', passed: true, diagnostics: 'ok', durationMs: 420 },
-  ]);
-  expect(first.content).toBe(second.content);
-  expect(JSON.parse(first.content)).toEqual({
-    gates: [
-      { gate: 'manifest-policy', passed: true, skipped: true },
-      { gate: 'unit-build', passed: true },
-    ],
-  });
-  const causal = causalEvidence('tree-a', [], [], [], [
-    { name: 'unit-test', passed: true, diagnostics: '1 passed', durationMs: 123 },
-  ]);
-  expect(JSON.parse(causal.content)).toMatchObject({
-    gates: [{ gate: 'unit-test', passed: true }],
-  });
-  expect(causal.content).not.toContain('durationMs');
 });

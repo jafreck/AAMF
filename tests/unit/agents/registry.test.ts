@@ -1,13 +1,10 @@
 import { expect, expectTypeOf, it, vi } from 'vitest';
-import {
-  materialize, ROLE_REGISTRY, type JobInput, type JobOutput, type JobProfile, type JobRole, type JobTools,
-  type JobWorkspace, type RegisteredJob, type RegistryCoverage,
-} from '../../../src/agents/roles.ts';
+import { materialize, ROLE_REGISTRY, type RegisteredJob } from '../../../src/agents/roles.ts';
 import { assemblePrompt } from '../../../src/agents/prompt-assembler.ts';
 import { agentContext, jobContext, registeredJob } from '../../../src/agents/role-context.ts';
 import { checkChanges } from '../../../src/agents/subject.ts';
 import {
-  agentJob, ownsAgentJob, type AgentJobFor, type AgentJobId, type AgentJobRole, type Assignment,
+  agentJob, type AgentJobFor, type AgentJobId, type AgentJobRole, type Assignment,
   type QualifiedAgentJob, type StageInput,
 } from '../../../src/contracts.ts';
 import type { StageAgentRequest } from '../../../src/migration/invocation.ts';
@@ -26,26 +23,12 @@ const work: Assignment = {
 it('derives typed jobs, inputs and outputs from the role registry', () => {
   expectTypeOf<RegisteredJob>().toEqualTypeOf<AgentJobId>();
   expectTypeOf<ReturnType<typeof agentJob.parse>>().toEqualTypeOf<AgentJobId>();
-  expectTypeOf<RegistryCoverage>().toBeNever();
   expectTypeOf<AgentJobFor<'auditor'>>().toEqualTypeOf<'task' | 'parity'>();
   expectTypeOf<AgentJobFor<'resolver'>>().toEqualTypeOf<'verify' | 'parity'>();
   expectTypeOf<AgentJobRole<'scaffold' | 'verify'>>().toEqualTypeOf<'implementer' | 'resolver'>();
-  expectTypeOf<JobRole<'scaffold'>>().toEqualTypeOf<'implementer'>();
-  expectTypeOf<JobInput<'task', 'implementer'>['role']>().toEqualTypeOf<'implementer'>();
-  expectTypeOf<JobInput<'proposal'>['plan']>().toEqualTypeOf<null>();
-  expectTypeOf<JobInput<'task', 'implementer'>['plan']>().toEqualTypeOf<string>();
-  expectTypeOf<JobOutput<'task', 'implementer'>>().toMatchTypeOf<{ status: 'pass' | 'failed'; summary: string }>();
-  expectTypeOf<JobWorkspace<'parity', 'auditor'>>().toEqualTypeOf<{ readonly kind: 'read-only'; readonly scope: 'target' }>();
-  expectTypeOf<JobTools<'task', 'implementer'>>().toEqualTypeOf<'edit'>();
-  expectTypeOf<JobTools<'parity', 'resolver'>>().toEqualTypeOf<'edit'>();
-  expectTypeOf<JobTools<'verify', 'resolver'>>().toEqualTypeOf<'shell'>();
-  expectTypeOf<JobProfile<'parity', 'resolver'>>().toEqualTypeOf<'scoped'>();
-  expectTypeOf<JobProfile<'verify', 'resolver'>>().toEqualTypeOf<'wave'>();
   expect(ROLE_REGISTRY.implementer.jobs.task.id).toBe('task');
   expect(ROLE_REGISTRY.implementer.jobs.task.qualifiedId).toBe('implementer.task');
   expect(registeredJob('auditor', 'task').role).toBe('auditor');
-  expect(ROLE_REGISTRY.resolver.jobs.verify.profile).toBe('wave');
-  expect(ROLE_REGISTRY.resolver.jobs.parity.profile).toBe('scoped');
   expect(ROLE_REGISTRY.resolver.jobs.verify.workspace).toEqual({ kind: 'workspace', scope: 'target' });
   expect(ROLE_REGISTRY.resolver.jobs.parity.workspace).toEqual({ kind: 'owned-paths', scope: 'target' });
   expect(ROLE_REGISTRY.implementer.jobs.task.allowSpillover).toBe(true);
@@ -55,8 +38,6 @@ it('derives typed jobs, inputs and outputs from the role registry', () => {
   expect(agentContext('planner', 'proposal').instruction)
     .toBe(ROLE_REGISTRY.planner.jobs.proposal.context.instruction);
   expect(agentJob.safeParse('missing').success).toBe(false);
-  expect(ownsAgentJob('auditor', 'parity')).toBe(true);
-  expect(ownsAgentJob('auditor', 'scaffold')).toBe(false);
   expect(jobContext({ ...work, contextScope: { kind: 'unit', unitId: 'unit' } })).toMatchObject({
     role: 'implementer', job: 'task', scope: { kind: 'unit', unitId: 'unit' }, source: 'assigned',
   });

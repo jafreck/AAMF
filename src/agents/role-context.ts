@@ -1,9 +1,8 @@
 import { z } from 'zod';
-import { citation, id, path, planPatch, proposal, reportedIssue, result, spilloverReview, testIdentity, type AgentAssignment, type AgentCapability,
-  type AssignmentFields, type ContextScope, type Role, type RoleInputs, type WorkspacePermission } from '../contract-schema.ts';
+import { citation, id, planPatch, proposal, reportedIssue, result, spilloverReview, testIdentity, type AgentAssignment, type AgentCapability,
+  type ContextScope, type Role, type RoleInputs, type WorkspacePermission } from '../contract-schema.ts';
 
 type Tools = 'read' | 'edit' | 'shell';
-type ProfileId = 'scoped' | 'wave';
 type Tier = 'fast' | 'balanced' | 'frontier';
 export type Recovery = { digest: string; edits: string[]; error?: string; response?: unknown };
 
@@ -20,9 +19,6 @@ export interface JobContextRequest<J extends string = AgentJobId> extends RoleCo
 }
 
 type JobContext = Pick<RoleContext, 'instruction' | 'evidence'> & Partial<Pick<RoleContext, 'criteria'>>;
-type PlanFor<J extends string> = string extends J ? { plan: string | null } : [J] extends ['proposal'] ? { plan: null }
-  : [Extract<J, 'proposal'>] extends [never] ? { plan: string } : { plan: string | null };
-type JobFacts<R extends Role, J extends string> = AssignmentFields & { role: R; job: J } & PlanFor<J>;
 
 type WorkspaceFor<R extends Role> = R extends 'planner' ? { kind: 'read-only'; scope: 'source' | 'target' }
   : R extends 'auditor' ? { kind: 'read-only'; scope: 'target' }
@@ -32,13 +28,11 @@ type WorkspaceFor<R extends Role> = R extends 'planner' ? { kind: 'read-only'; s
 type ToolsFor<R extends Role> = R extends 'planner' | 'auditor' ? 'read' : Tools;
 
 export interface JobDefinition<R extends Role, J extends string, O extends z.ZodType = z.ZodType,
-  W extends WorkspacePermission = WorkspacePermission, T extends Tools = Tools, P extends ProfileId | undefined = ProfileId | undefined> {
+  W extends WorkspacePermission = WorkspacePermission, T extends Tools = Tools> {
   role: R;
   id: J;
   qualifiedId: `${R}.${J}`;
-  profile?: P;
   tier?: Tier;
-  input(facts: JobFacts<R, J>): JobContextRequest<J>;
   output: O;
   workspace: W;
   allowWorkspaceRoot?: boolean;
@@ -51,7 +45,6 @@ export interface JobDefinition<R extends Role, J extends string, O extends z.Zod
 
 const base = result.pick({ status: true, summary: true }).extend({
   findings: z.array(reportedIssue.omit({ test: true, deferredToStage: true, repairGroup: true })).default([]),
-  witnessed: z.array(z.never()).default([]),
 });
 const design = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('pass'), plan: proposal }),
@@ -61,13 +54,13 @@ const replan = z.discriminatedUnion('status', [
   base.extend({ status: z.literal('pass'), planPatch }),
   base.extend({ status: z.literal('failed') }),
 ]);
-const audit = result.omit({ plan: true, planPatch: true, outputFiles: true, replanRequest: true, outOfScopeEdits: true }).extend({
+const audit = result.omit({ plan: true, planPatch: true, replanRequest: true, outOfScopeEdits: true }).extend({
   findings: z.array(reportedIssue.omit({ test: true })).default([]),
   citations: z.array(citation).optional(),
   spilloverReview: z.array(spilloverReview).optional(),
 });
-const pass = base.extend({ status: z.literal('pass'), outputFiles: z.array(path).optional() });
-const failed = base.extend({ status: z.literal('failed'), outputFiles: z.array(path).optional() });
+const pass = base.extend({ status: z.literal('pass') });
+const failed = base.extend({ status: z.literal('failed') });
 const edit = z.discriminatedUnion('status', [pass, failed.extend({ replanRequest: result.shape.replanRequest })]);
 const e2e = z.discriminatedUnion('status', [pass, failed.extend({
   findings: z.array(reportedIssue.extend({ test: testIdentity, obligations: z.array(id).min(1) })).default([]),
@@ -99,28 +92,23 @@ function contextFor(role: Role, tools: Tools, context: JobContext = {}): RoleCon
   return { ...ROLE_REGISTRY[role].context, tools, ...context };
 }
 
-interface DefineJobOptions<P extends ProfileId | undefined> {
-  profile?: P;
+interface DefineJobOptions {
   allowWorkspaceRoot?: boolean;
   allowSpillover?: boolean;
   tier?: Tier;
 }
 
 function defineJob<R extends Role, J extends string, O extends z.ZodType, W extends WorkspaceFor<R>,
-  T extends ToolsFor<R>, P extends ProfileId | undefined = undefined>(
+  T extends ToolsFor<R>>(
   role: R, id: J, tools: T, stages: readonly number[], workspace: W, output: O,
-  context: JobContext = {}, options: DefineJobOptions<P> = {},
-): JobDefinition<R, J, O, W, T, P> {
-  const { profile, allowWorkspaceRoot, allowSpillover, tier } = options;
+  context: JobContext = {}, options: DefineJobOptions = {},
+): JobDefinition<R, J, O, W, T> {
+  const { allowWorkspaceRoot, allowSpillover, tier } = options;
   return {
-    role, id, qualifiedId: `${role}.${id}`, tools, stages, workspace, output, context, profile, capabilities: capabilitiesFor(tools),
+    role, id, qualifiedId: `${role}.${id}`, tools, stages, workspace, output, context, capabilities: capabilitiesFor(tools),
     ...(allowWorkspaceRoot === undefined ? {} : { allowWorkspaceRoot }),
     ...(allowSpillover === undefined ? {} : { allowSpillover }),
     ...(tier === undefined ? {} : { tier }),
-    input(facts) {
-      if (facts.role !== role || facts.job !== id) throw new Error(`Agent job ${id} belongs to ${role}, not ${facts.role}`);
-      return { ...contextFor(facts.role, tools, context), role: facts.role, job: facts.job, scope: facts.contextScope };
-    },
   };
 }
 
@@ -129,7 +117,7 @@ function defineRole<R extends Role, O extends z.ZodType, W extends WorkspaceFor<
   role: R, duties: string, context: RoleContext, workspace: W, output: O,
   jobs: J & { [K in keyof J]: { id: K; role: R } },
 ) {
-  return { role, duties, context, workspace, output, jobs, capabilities: capabilitiesFor(context.tools) };
+  return { role, duties, context, workspace, output, jobs };
 }
 
 const source = { kind: 'read-only', scope: 'source' } as const;
@@ -177,7 +165,7 @@ splitting, new dependencies, or restructuring, return failed with replanRequest 
     scaffold: defineJob('implementer', 'scaffold', 'shell', [2, 3], workspace, edit, {
       criteria: 'Create or synchronize workspace manifests, lockfiles (when scaffold.lockfiles is nonempty), and minimal compiling unit roots matching the plan, instructions, policy, and target commands. On scaffold.mode "initial" when scaffold.workspaceDependencies is true, declare (and lock when scaffold.lockfiles is nonempty) the external dependencies required by the plan using the latest compatible versions that satisfy configured requirements, policy, and local cache constraints (verification runs offline). On scaffold.mode "replan", keep existing locked dependency versions for scaffold.preservedUnits and only add or remove entries required for scaffold.addedUnits and scaffold.removedUnits. Run the configured build command via shell before returning pass (and commands.lint when present); if required build commands cannot run or required dependencies cannot be resolved or verified offline, return failed with the blocker.',
       instruction: 'Create or update the target project skeleton and workspace manifests for every planned unit root without modifying completed units or deliverable assets. When scaffold.workspaceDependencies is true: for scaffold.mode "initial", declare shared/workspace and unit external dependencies named by the architecture and unit contracts respecting policy.prohibitedDependencies, policy.allowedDependencies, policy.allowExternalDependencies, and configured requirements (never fetch uncached packages when scaffold.offlineVerify is true); for scaffold.mode "replan", preserve locked dependency versions for preserved units. Confirm the scaffold with the configured build command (and commands.lint when present) rather than static inspection.',
-    }, { allowWorkspaceRoot: true }),
+    }),
     task: defineJob('implementer', 'task', 'edit', [3], owned, implement, {
       criteria: 'Deliver a nonempty implementation matching the mapped ranges, upstream APIs, tests and requirements; do not run builds, lints, tests, or scratch harnesses. Document any justified edits outside ownedPaths in outOfScopeEdits.',
       instruction: 'Preserve already committed predecessor work. Verification is run deterministically after unit tasks complete.',
@@ -193,12 +181,12 @@ Use id for responses; rawId and sourceRef identify the original report. A log id
     verify: defineJob('resolver', 'verify', 'shell', [3, 4, 5], workspace, repair, {
       evidence: 'repair',
       instruction: 'Fix the reported build, lint, test, boundary, or oracle failures and verify with the relevant target commands before returning pass. Document any edits outside assigned scope in outOfScopeEdits.',
-    }, { profile: 'wave', allowWorkspaceRoot: true, allowSpillover: true, tier: 'balanced' }),
+    }, { allowSpillover: true, tier: 'balanced' }),
     parity: defineJob('resolver', 'parity', 'edit', [3, 5], owned, repair, {
       evidence: 'repair',
       criteria: 'Fix every assigned semantic parity finding in the cohesive repair group without running builds, lints, or tests. Document any justified edits outside assigned scope in outOfScopeEdits.',
       instruction: 'Apply cohesive semantic parity fixes across the assigned findings; deterministic build, lint, and test verification runs once after merging all parity repair branches.',
-    }, { profile: 'scoped', allowWorkspaceRoot: true, allowSpillover: true, tier: 'frontier' }),
+    }, { allowWorkspaceRoot: true, allowSpillover: true, tier: 'frontier' }),
   }),
   auditor: defineRole('auditor', `Independently inspect source, target, contract, policy and obligations. Do not rely on writer claims.
 Focus on semantic correctness: logic parity, edge cases, error handling, invariants, data types, omissions, and stubs.
@@ -206,8 +194,7 @@ Report actionable gaps as findings with unique ids, severity, category, affected
 Optionally set repairGroup (short id) on non-deferred findings to group tightly coupled fixes into one cohesive repair batch.
 Set deferredToStage (4 or 5) only on minor/info findings that genuinely cannot be satisfied until workspace integration (4)
 or full-workspace parity (5). When out-of-scope spillover edits are present, review each path in spilloverReview with
-approved and an optional note; if a spillover edit is harmful or breaks a contract, emit a finding to revert or fix it.
-List directly verified obligation ids in witnessed and include citations where helpful.`, {
+approved and an optional note; if a spillover edit is harmful or breaks a contract, emit a finding to revert or fix it.`, {
     source: 'assigned', tools: 'read',
     criteria: 'Judge semantic parity independently from source and target code. Cite existing one-based lines when providing citations.',
   }, target, audit, {
@@ -244,29 +231,17 @@ Do not claim waived checks, missing tests or unconfigured usage as verified.`,
 };
 
 type RegistryJobs = { [R in Role]: keyof (typeof ROLE_REGISTRY)[R]['jobs'] }[Role];
-type Complete<T extends readonly never[]> = T;
 export type RegisteredJob = RegistryJobs;
 export type AgentJobId = RegisteredJob;
 export type AgentJobFor<R extends Role = Role> = R extends Role ? keyof (typeof ROLE_REGISTRY)[R]['jobs'] : never;
 type Entries = { [R in Role]: (typeof ROLE_REGISTRY)[R]['jobs'][keyof (typeof ROLE_REGISTRY)[R]['jobs']] }[Role];
-export type RegistryCoverage = Complete<[Exclude<RegistryJobs, Entries['id']>, Exclude<Entries['id'], RegistryJobs>]>[number];
 type Entry<J extends RegisteredJob, R extends Role = Role> = Extract<Entries, { role: R; id: J }>;
-export type JobRole<J extends RegisteredJob> = Entry<J>['role'];
-export type JobInput<J extends RegisteredJob, R extends Role = Role> = Entry<J, R> extends { input(facts: infer I): JobContextRequest } ? I : never;
-export type JobOutput<J extends RegisteredJob, R extends Role = Role> = Entry<J, R> extends { output: z.ZodType<infer O> } ? O : never;
-export type JobWorkspace<J extends RegisteredJob, R extends Role = Role> = Entry<J, R>['workspace'];
-export type JobTools<J extends RegisteredJob, R extends Role = Role> = Entry<J, R>['tools'];
-export type JobProfile<J extends RegisteredJob | undefined = undefined, R extends Role = Role> = J extends RegisteredJob ? NonNullable<Entry<J, R>['profile']> : ProfileId;
 
 type Values<T> = T extends object ? T[keyof T] : never;
 function values<T extends object>(object: T): Values<T>[];
 function values(object: object): unknown[] { return Object.values(object); }
 
 export const agentJob = z.enum([...new Set(values(ROLE_REGISTRY).flatMap(entry => values(entry.jobs).map(job => job.id)))]);
-
-export function ownsAgentJob(role: Role, job: AgentJobId) {
-  return Object.hasOwn(ROLE_REGISTRY[role].jobs, job);
-}
 
 export function registeredJob<R extends Role, J extends AgentJobFor<R>>(role: R, job: J): Entry<J, R>;
 export function registeredJob(role: Role, job: AgentJobId): Entries;

@@ -5,15 +5,25 @@
     "role": "auditor",
     "job": "parity",
     "stage": 3,
-    "scope": ["src/index.js"],
+    "scope": [
+      "src/index.js"
+    ],
     "promptHash": "0000000000000000000000000000000000000000000000000000000000000005"
   },
   "result": {
     "status": "pass",
     "summary": "unit parity passed",
-    "witnessed": ["behavior"],
-    "citations": [{ "id": "behavior", "path": "src/index.js", "reason": "Matches source parity" }]
+    "citations": [
+      {
+        "id": "behavior",
+        "path": "src/index.js",
+        "reason": "Matches source parity"
+      }
+    ]
   },
   "files": {},
-  "usage": { "input": 60, "output": 15 }
+  "usage": {
+    "input": 60,
+    "output": 15
+  }
 }

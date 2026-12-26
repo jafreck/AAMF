@@ -38,8 +38,6 @@ import { pathsOverlap } from './locks.ts';
 import { classifyGates, formatAndReconcile } from './repair.ts';
 import { ReplanBudgetExhaustedError, type Services } from './services.ts';
 
-export type PlanDiffDisposition = 'unchanged' | 'reverify' | 'rebuild';
-
 function unitCodeSignature(unit: Unit, plan: Plan): string {
   const obligations = new Map(plan.obligations.map(item => [item.id, item.description]));
   const referenced = [...new Set(unit.tasks.flatMap(task => task.obligations))].sort()
@@ -70,40 +68,33 @@ function sortedDeps(unit: Unit): string[] {
   return [...unit.dependsOn].sort();
 }
 
-export function diffPlans(prev: Plan, next: Plan): Map<string, PlanDiffDisposition> {
+function changedUnits(prev: Plan, next: Plan): Set<string> {
   const prevById = new Map(prev.units.map(unit => [unit.id, unit]));
   const nextById = new Map(next.units.map(unit => [unit.id, unit]));
-  const memo = new Map<string, PlanDiffDisposition>();
+  const changed = new Set<string>();
   const visiting = new Set<string>();
 
-  function resolve(id: string): PlanDiffDisposition {
-    const cached = memo.get(id);
-    if (cached) return cached;
-    if (visiting.has(id)) return 'rebuild';
+  function isChanged(id: string): boolean {
+    if (changed.has(id)) return true;
+    if (visiting.has(id)) return true;
     visiting.add(id);
     const nextUnit = nextById.get(id)!;
     const prevUnit = prevById.get(id);
-    let disposition: PlanDiffDisposition;
-    if (!prevUnit || unitCodeSignature(prevUnit, prev) !== unitCodeSignature(nextUnit, next)) {
-      disposition = 'rebuild';
-    } else if (canonical(sortedDeps(prevUnit)) !== canonical(sortedDeps(nextUnit))) {
-      disposition = 'reverify';
-    } else {
-      disposition = nextUnit.dependsOn.some(dep => resolve(dep) !== 'unchanged') ? 'reverify' : 'unchanged';
-    }
+    const dirty = !prevUnit
+      || unitCodeSignature(prevUnit, prev) !== unitCodeSignature(nextUnit, next)
+      || canonical(sortedDeps(prevUnit)) !== canonical(sortedDeps(nextUnit))
+      || nextUnit.dependsOn.some(dep => isChanged(dep));
     visiting.delete(id);
-    memo.set(id, disposition);
-    return disposition;
+    if (dirty) changed.add(id);
+    return dirty;
   }
 
-  for (const unit of next.units) resolve(unit.id);
-  return memo;
+  for (const unit of next.units) isChanged(unit.id);
+  return changed;
 }
 
-function prepare(s: Services, input: Plan) {
-  const validated = (s.validatePlan ?? validatePlan)(s.spec, s.source, input);
-  const assets = deliverables(s.spec);
-  return { plan: validated, assets };
+function prepare(s: Services, input: Plan): Plan {
+  return (s.validatePlan ?? validatePlan)(s.spec, s.source, input);
 }
 
 function validateProposalOutput(s: Services, output: Result) {
@@ -171,7 +162,7 @@ export async function plan(s: Services, signal: AbortSignal): Promise<void> {
         failStep(s.writer, planStep.id, lastError, { result: base, summary: output.summary });
         continue;
       }
-      const { plan: validated } = prepare(s, output.plan);
+      const validated = prepare(s, output.plan);
       recordProposal(s.writer, {
         plan: validated,
         requirements: s.spec.requirements,
@@ -357,7 +348,8 @@ export async function scaffold(s: Services, signal: AbortSignal): Promise<void> 
   if (!planRecord) throw new Error('Scaffolding requires a proposed plan');
   const planCp = checkpoint(s.writer.db, 'plan', s.writer.generation) ?? latestCheckpoint(s.writer.db, s.writer.generation);
   if (!planCp) throw new Error('Scaffolding requires plan checkpoint');
-  const { plan: validated, assets } = prepare(s, planRecord.plan);
+  const validated = prepare(s, planRecord.plan);
+  const assets = deliverables(s.spec);
   const deliverablePaths = assets.map(asset => asset.target);
   let base: Revision = { commit: planCp.commit, tree: planCp.tree };
 
@@ -451,7 +443,6 @@ export async function syncWorkspace(
 export interface ReplanOutcome {
   readonly planRecord: PlanRecord;
   readonly patch: PlanPatch;
-  readonly dispositions: ReadonlyMap<string, PlanDiffDisposition>;
 }
 
 export async function replanUnit(
@@ -505,10 +496,10 @@ export async function replanUnit(
 
   const validatePatch = (patch: PlanPatch): Plan => {
     const candidate = applyPlanPatch(s.spec, s.source, currentPlan, patch);
-    const dispositions = diffPlans(currentPlan, candidate);
+    const dirty = changedUnits(currentPlan, candidate);
     for (const existing of currentPlan.units) {
       if (!doneUnits.has(existing.id)) continue;
-      if (dispositions.get(existing.id) !== 'unchanged') {
+      if (dirty.has(existing.id) || !candidate.units.some(u => u.id === existing.id)) {
         throw new Error(`Cannot remove or modify completed unit ${existing.id}`);
       }
     }
@@ -570,7 +561,7 @@ export async function replanUnit(
       }
 
       const nextPlan = validatePatch(output.planPatch);
-      const dispositions = diffPlans(currentPlan, nextPlan);
+      const dirty = changedUnits(currentPlan, nextPlan);
       const proposed = recordProposal(s.writer, {
         plan: nextPlan,
         requirements: s.spec.requirements,
@@ -585,7 +576,7 @@ export async function replanUnit(
 
       for (const existing of currentPlan.units) {
         if (doneUnits.has(existing.id)) continue;
-        if (dispositions.get(existing.id) !== 'unchanged') {
+        if (dirty.has(existing.id) || !nextPlan.units.some(u => u.id === existing.id)) {
           resetUnitForReplan(s.writer, existing.id, resetBase);
         }
       }
@@ -596,7 +587,7 @@ export async function replanUnit(
       }
 
       completeStep(s.writer, replanStep.id, { result: resetBase, summary: output.summary });
-      return { planRecord: active, patch: output.planPatch, dispositions };
+      return { planRecord: active, patch: output.planPatch };
     } catch (error) {
       if (error instanceof SemanticCorrection) {
         lastError = error.message;

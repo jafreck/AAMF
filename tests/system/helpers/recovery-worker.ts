@@ -95,7 +95,7 @@ const dispatch: Dispatch = async (a, env, ledger) => {
           ],
         });
       }
-      return result.parse({ status: 'pass', summary: 'witness', witnessed: a.obligations });
+      return result.parse({ status: 'pass', summary: 'witness' });
     }
     if (fault === 'overlap' && a.role === 'implementer' && a.job === 'task' && a.scope[0]?.startsWith('lib/')) {
       leaves.add(a.scope[0]);
@@ -107,7 +107,7 @@ const dispatch: Dispatch = async (a, env, ledger) => {
     }
     if (a.role === 'implementer' && a.job === 'scaffold') {
       await writeFile(join(env.cwd, 'package.json'), '{"name":"test","private":true}\n');
-      return result.parse({ status: 'pass', summary: 'scaffolded', outputFiles: ['package.json'] });
+      return result.parse({ status: 'pass', summary: 'scaffolded' });
     }
     const file = a.role === 'resolver'
       ? (a.scope[0] === '.' || !a.scope[0] ? 'fixed' : a.scope[0])
@@ -120,7 +120,7 @@ const dispatch: Dispatch = async (a, env, ledger) => {
     await mkdir(dirname(dest), { recursive: true });
     await writeFile(dest, file);
     if (a.role === 'resolver' && a.job === 'verify') crash('edit');
-    return result.parse({ status: 'pass', summary: 'edited', outputFiles: [file] });
+    return result.parse({ status: 'pass', summary: 'edited' });
   } finally {
     ledger.finish(key, { input: 7, output: 3, cost: 0.01 });
   }

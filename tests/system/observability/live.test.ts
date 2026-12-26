@@ -1,9 +1,10 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
-import { acquireSessionLock, clearLiveStatus, liveStatusPath, openLiveSession, probeSessionLock, readLiveObservation, writeLiveStatus } from '../../../src/state/live.ts';
+import { acquireAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { clearLiveStatus, liveStatusPath, openLiveSession, probeSessionLock, readLiveObservation, writeLiveStatus } from '../../../src/state/live.ts';
 import type { LiveActivity, LiveStatus } from '../../../src/policy/observations.ts';
 
 function withTempDir(cleanup: (fn: () => void) => void) {
@@ -38,7 +39,7 @@ it('probes session.lock non-blockingly and ignores run.lock and stale live.json 
     runLockDb.close();
   }
 
-  const release = acquireSessionLock(runDb);
+  const release = acquireAdvisoryLock(join(dirname(runDb), 'session.lock'), 'Migration session');
   const session = openLiveSession(runDb, { runId: 'run-1', session: 'session-1', started: 100, pid: 1234 });
   try {
     expect(probeSessionLock(runDb)).toBe(true);
@@ -55,7 +56,7 @@ it('probes session.lock non-blockingly and ignores run.lock and stale live.json 
       active: true,
       status: null,
     });
-    expect(() => acquireSessionLock(runDb)).toThrow(/Migration session locked/);
+    expect(() => acquireAdvisoryLock(join(dirname(runDb), 'session.lock'), 'Migration session')).toThrow(/Migration session locked/);
   } finally {
     session.close();
     release();
@@ -70,7 +71,7 @@ it('probes session.lock non-blockingly and ignores run.lock and stale live.json 
 
 it('warns and returns null status for malformed live.json payloads while keeping lock liveness intact', ({ onTestFinished }) => {
   const runDb = withTempDir(onTestFinished);
-  const release = acquireSessionLock(runDb);
+  const release = acquireAdvisoryLock(join(dirname(runDb), 'session.lock'), 'Migration session');
   const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
   try {
     writeFileSync(liveStatusPath(runDb), '{not json');
