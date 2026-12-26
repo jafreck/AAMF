@@ -1,4 +1,4 @@
-import { blockingFinding, exactMembers, inScope, ResponseCorrection, type Assignment, type CheckedDispatch, type CheckedResult,
+import { blockingFinding, exactMembers, inScope, isDeferredFinding, ResponseCorrection, type Assignment, type CheckedDispatch, type CheckedResult,
   type Dispatch, type Issue, type Result } from '../contracts.ts';
 
 export { responseSchema } from './role-context.ts';
@@ -7,10 +7,13 @@ function unique(items: readonly string[], label: string) {
   if (new Set(items).size !== items.length) throw new ResponseCorrection(`Duplicate ${label}`);
 }
 
-export function reportsFailure(work: Assignment, value: { status: Result['status']; findings: Pick<Issue, 'severity'>[] }) {
+export function reportsFailure(work: Assignment, value: { status: Result['status']; findings: Pick<Issue, 'severity' | 'deferredToStage'>[] }) {
   if (value.status === 'failed') return true;
-  return work.role === 'auditor' && work.job !== 'discovery' && work.job !== 'verdict'
-    ? value.findings.length > 0 : value.findings.some(blockingFinding);
+  if (work.role === 'auditor') {
+    const active = value.findings.filter(finding => !isDeferredFinding(finding, work.stage));
+    return work.job !== 'discovery' && work.job !== 'verdict' ? active.length > 0 : active.some(blockingFinding);
+  }
+  return value.findings.some(blockingFinding);
 }
 
 function validateOwnership(work: Assignment, value: Result, findings: string[]) {
@@ -46,6 +49,9 @@ function validateCitations({ witnessed, confirmed = [], citations = [], checkedF
 export function validateClaims(work: Assignment, value: Result): asserts value is CheckedResult {
   const findings = work.findings.map(finding => finding.id);
   unique(value.findings.map(finding => finding.id), 'finding');
+  if (value.findings.some(finding => finding.deferredToStage !== undefined && blockingFinding(finding))) {
+    throw new ResponseCorrection('Only minor or info findings may set deferredToStage');
+  }
   validateOwnership(work, value, findings);
   validateFiles(work, value);
   validateCitations(value);

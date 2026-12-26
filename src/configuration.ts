@@ -171,7 +171,11 @@ const agents = z.strictObject({
 export const schema = z.strictObject({
   version: z.literal(2).default(2), projectName: id,
   guidance: z.union([text, z.array(text)]).default([]).transform(value => Array.isArray(value) ? value : [value]),
-  requirements: z.array(z.strictObject({ id, description: text })).default([])
+  requirements: z.array(z.strictObject({
+    id,
+    description: text,
+    scope: z.enum(['unit', 'workspace']).optional(),
+  })).default([])
     .superRefine((value, ctx) => unique(value.map(item => item.id), 'requirement id', ctx)),
   source,
   target: z.strictObject({
@@ -185,7 +189,7 @@ export const schema = z.strictObject({
   verification: z.strictObject({
     maxTaskRetries: retries.default(3), maxUnitRetries: retries.default(2), maxAuditRounds: positive.default(2),
     maxFinalRetries: retries.default(3), maxConvergenceRounds: positive.max(50).default(15),
-    stage4ParallelWidth: positive.max(8).default(3), maxApiEvolutionsPerUnit: retries.default(2),
+    stage4ParallelWidth: positive.max(8).default(3), maxParallelRepairs: positive.default(3), maxApiEvolutionsPerUnit: retries.default(2),
     maxReplansPerUnit: retries.default(2), maxGlobalReplans: retries.default(10),
     canaryFanOutThreshold: positive.default(4), canaryCount: positive.default(1),
     offlineVerify: z.boolean().default(false), commandTimeoutMs: timeout.default(300_000),

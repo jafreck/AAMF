@@ -131,7 +131,7 @@ function proposalBrief({ proposal }: Brief) {
       'A unit may own multiple source files. seams lists each indexed cross-file call or type seam as {id, from, to, kind, name, lines}; from and to are source files.',
       'For seamBreaks use consuming unit id (from), provider id (to), an obligation assigned to the consumer that describes the target-native replacement, and the replaced seam ids in seams.',
       'Every seam not named by a seamBreak becomes a consumer-to-provider unit dependency; the validator adds missing dependsOn edges, so declare only dependencies not implied by seams. Seam breaks may coexist with a dependency for other seams between the same units.',
-      'Configured requirements are runtime-managed: the validator adds their canonical obligations to every unit; do not declare or paraphrase them.',
+      'Configured requirements are runtime-managed: unit-scoped requirements are added to every unit and workspace-scoped requirements are audited at parity; do not declare or paraphrase them.',
       'unresolved lists [file,count]. Use fileMappings for whole-file mappings or unit.symbolOwnership (disjoint SCIP symbol ids + single includeRemainder owner) when splitting one source across units.',
       'Target write paths must be strictly disjoint across units. Leave decomposition and estimates to the runtime.',
       `Reserve test files matching the target patterns: ${proposal.testPatterns.join(', ')}.`,

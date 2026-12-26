@@ -103,6 +103,19 @@ it('makes configured requirements runtime obligations instead of planner-authore
   });
 });
 
+it('keeps workspace-scoped requirements in plan obligations without attaching them to units', () => {
+  const spec = config();
+  spec.requirements = [
+    { id: 'unit-rule', description: 'Applies to every unit.', scope: 'unit' },
+    { id: 'workspace-perf', description: 'Meets end-to-end latency targets.', scope: 'workspace' },
+  ];
+  const validated = validatePlan(spec, source, plan());
+  expect(validated.obligations).toContainEqual({ id: 'unit-rule', description: 'Applies to every unit.' });
+  expect(validated.obligations).toContainEqual({ id: 'workspace-perf', description: 'Meets end-to-end latency targets.' });
+  expect(validated.units.every(unit => unit.tasks.some(task => task.obligations.includes('unit-rule')))).toBe(true);
+  expect(validated.units.every(unit => unit.tasks.every(task => !task.obligations.includes('workspace-perf')))).toBe(true);
+});
+
 it('rejects ambiguous IDs, cycles, and missing dependencies at both DAG levels', () => {
   const input = plan();
   const unit = input.units[0];

@@ -56,7 +56,7 @@ const route = { ...model, tier: 'assignment' } as const;
 // until they have an applicability rule. Dynamic keys are not dotted paths.
 const rules = {
   version: 'immutable', projectName: 'immutable', guidance: 'assignment',
-  requirements: { '*': { id: 'assignment', description: 'assignment' } },
+  requirements: { '*': { id: 'assignment', description: 'assignment', scope: 'assignment' } },
   source: {
     path: 'immutable', language: 'immutable', languages: 'immutable', branch: 'immutable', include: 'immutable',
     exclude: 'immutable', entryPoints: 'immutable',
@@ -77,7 +77,7 @@ const rules = {
   verification: {
     maxTaskRetries: 'assignment', maxUnitRetries: 'assignment',
     maxAuditRounds: 'assignment', maxFinalRetries: 'assignment', maxConvergenceRounds: 'assignment',
-    stage4ParallelWidth: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
+    stage4ParallelWidth: 'assignment', maxParallelRepairs: 'assignment', maxApiEvolutionsPerUnit: 'assignment',
     maxReplansPerUnit: 'assignment', maxGlobalReplans: 'assignment',
     canaryFanOutThreshold: 'assignment', canaryCount: 'assignment',
     offlineVerify: 'verification', commandTimeoutMs: 'verification',

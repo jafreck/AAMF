@@ -13,7 +13,7 @@ export interface Effects {
   source?: { fingerprint: string; baseline: string | null; manifest?: string; overview?: string };
   proposal?: Plan;
   plan?: Plan;
-  requirements?: readonly { readonly id: string; readonly description: string }[];
+  requirements?: readonly { readonly id: string; readonly description: string; readonly scope?: 'unit' | 'workspace' }[];
   guidance?: readonly string[];
   commandId?: string;
 }

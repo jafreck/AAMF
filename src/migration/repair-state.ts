@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
+import { blockingFinding, isDeferredFinding, issue, result, testIdentity, type Gate, type Issue, type RepairFinding, type Revision } from '../contracts.ts';
 import { recordLimit } from '../state/operator.ts';
 import * as sql from '../state/sql.generated.ts';
 import type { Statements } from '../state/transaction.ts';
@@ -23,8 +23,9 @@ export function seed(db: Statements, job: Job, issues: readonly RepairFinding[],
 
 export function recordFindings(db: Statements, job: Job, issues: readonly RepairFinding[], aliases?: readonly string[]) {
   for (const [index, finding] of issues.entries()) {
-    const { rawId, sourceRef, filePath, line, evidence } = finding;
-    const origin = rawId || sourceRef || filePath || line ? { rawId, sourceRef, filePath, line } : undefined;
+    const { rawId, sourceRef, filePath, line, repairGroup, evidence } = finding;
+    const origin = rawId || sourceRef || filePath || line || repairGroup
+      ? { rawId, sourceRef, filePath, line, repairGroup } : undefined;
     const inserted = db.prepare(`INSERT INTO findings(attempt,code,message,paths,obligations,severity,category,evidence,test)
       VALUES(?,?,?,?,?,?,?,?,?)`).run(job.attempt, finding.id, finding.message, JSON.stringify(finding.paths),
       JSON.stringify(finding.obligations), finding.severity ?? null, finding.category ?? null,
@@ -178,7 +179,7 @@ export function recordCoverage(db: DatabaseSync, verification: number, files: Ma
   for (const [path, entry] of files) db.prepare('INSERT INTO audit_files VALUES(?,?,?)').run(verification, path, entry);
 }
 
-export function assertRepairs(db: DatabaseSync, attempt: number, verification: number) {
+export function assertRepairs(db: DatabaseSync, attempt: number, verification: number, stage: number) {
   const row = db.prepare(`SELECT s.result,s.input FROM verifications v JOIN assignments s ON s.id=v.audit
     JOIN candidates c ON c.attempt=v.attempt JOIN objects o ON o.oid=c.oid
     WHERE v.id=? AND v.attempt=? AND v.subject=o.tree AND s.target=o.tree AND s.attempt=v.attempt AND s.role='auditor'
@@ -188,7 +189,7 @@ export function assertRepairs(db: DatabaseSync, attempt: number, verification: n
   const assignment = z.object({ scope: strings, findings: z.array(issue) }).parse(parsed(row.input));
   const checked = new Set(verdict.checkedFiles);
   const measured = db.prepare('SELECT path FROM audit_files WHERE verification=?').all(verification);
-  if (verdict.status !== 'pass' || verdict.findings.length || checked.size !== verdict.checkedFiles?.length ||
+  if (verdict.status !== 'pass' || verdict.findings.some(f => !isDeferredFinding(f, stage)) || checked.size !== verdict.checkedFiles?.length ||
     checked.size !== assignment.scope.length || checked.size !== measured.length ||
     assignment.scope.some(path => !checked.has(path)) || measured.some(row => !checked.has(String(row.path)))) {
     throw new Error('Incomplete confirmation coverage');
@@ -217,7 +218,7 @@ export function limitReason(db: DatabaseSync, name: string, generation: number, 
   if (budget.maxAudits && rows.filter(r => r.audited).length >= budget.maxAudits) return 'audit limit';
   if (!budget.stallAfter) return;
   const baseline = initial ?? [];
-  let best = baseline.filter(f => f.severity !== 'minor' && f.severity !== 'info').length || Infinity;
+  let best = baseline.filter(blockingFinding).length || Infinity;
   let critical = baseline.filter(f => f.severity === 'critical').length, stalled = 0;
   for (const row of rows) {
     const n = Number(row.blockers), severe = Number(row.critical);

@@ -150,7 +150,7 @@ async function prepare(s: Services, recipe: Recipe, fork: Decision, signal: Abor
     ...unitWork, name, job: 'integrate', policy: 'unit', base: current(), scope: [unit.root], deltas,
     dependencies: [...unitWork.dependencies, ...(!saved ? unit.tasks.map(t => leaf(t.id)) : [])],
     role: shared.length ? 'implementer' : undefined, authoredPaths: shared.length ? shared : undefined,
-    effects: retain,
+    effects: retain, parallelRepairs: false,
   }, unitBudget(s), signal);
 }
 
@@ -339,7 +339,7 @@ async function evolve(s: Services, recipe: Recipe, fork: Decision, signal: Abort
       dependencies: unique([...unitWork.dependencies, unitStream(upstream.id), ...upstream.dependsOn.map(unitStream)]),
       base: privateTip ?? head, role: 'implementer', scope: [upstream.root],
       deltas: privateTip && base.id !== head.id ? [{ from: base, to: head }] : [],
-      effects: retain,
+      effects: retain, parallelRepairs: false,
     }, unitBudget(s), signal);
     if (batch && batch.length > 1) {
       for (const item of batch) {

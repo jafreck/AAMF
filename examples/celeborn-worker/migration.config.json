@@ -119,10 +119,12 @@
     },
     {
       "id": "durability",
+      "scope": "workspace",
       "description": "With recovery enabled, never acknowledge CommitFiles before persisting recovery metadata. No acknowledged commit is lost after a process crash; with both commit fsync and recovery metadata sync enabled, none is lost after power loss. Never publish partial, stale or expired data."
     },
     {
       "id": "performance",
+      "scope": "workspace",
       "description": "Throughput lower bound >= 0.90x and p99 push, commit and fetch latency upper bounds <= 1.15x the tuned JVM Worker in every required profile. Require a preregistered >= 20% CPU or RSS improvement."
     },
     {
