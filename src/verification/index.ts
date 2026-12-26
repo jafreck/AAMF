@@ -1,5 +1,4 @@
-import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { dirname } from 'node:path/posix';
 import type { Formatter, Gate, Unit, Verification, Verify } from '../contracts.ts';
@@ -214,7 +213,8 @@ export function createFormat(spec: Spec): Formatter | undefined {
   if (spec.target.commands.format !== undefined && spec.target.commands.format !== pack.commands.format) {
     return undefined;
   }
-  const canFormat = (paths: readonly string[]) => paths.some(file => pack.extensions.some(ext => file.endsWith(ext)));
+  const isFormattable = (file: string) => pack.extensions.some(ext => file.endsWith(ext));
+  const canFormat = (paths: readonly string[]) => paths.some(isFormattable);
   return {
     canFormat,
     async run(request) {
@@ -222,15 +222,21 @@ export function createFormat(spec: Spec): Formatter | undefined {
       if (!canFormat(request.paths)) return;
       const state = resolve(spec.pipeline.stateDir);
       const sourcePaths = await files(request.cwd, state);
-      const allowed = request.paths.filter(file => sourcePaths.includes(file));
+      const sourceSet = new Set(sourcePaths);
+      const allowed = request.paths.filter(file => sourceSet.has(file) && isFormattable(file));
       if (!allowed.length) return;
-      await formatCopy(spec, request, sourcePaths, async job => {
+      await formatCopy(spec, request, sourcePaths, async (job, completed) => {
         await format(job, allowed);
         request.signal.throwIfAborted();
+        if (!completed()) return;
         for (const file of allowed) {
           const src = join(job.cwd, file);
+          const stat = await lstat(src).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return undefined;
+            throw error;
+          });
+          if (!stat?.isFile()) continue;
           const dst = join(request.cwd, file);
-          if (!existsSync(src) || !existsSync(dst)) continue;
           const next = await readFile(src);
           if (!next.equals(await readFile(dst))) await writeFile(dst, next);
         }

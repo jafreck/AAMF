@@ -745,7 +745,7 @@ it('runs deterministic formatting before verification with scoped, non-protected
   };
   const custom: Dispatch = async (a, env) => {
     if (a.role === 'auditor') return verdict(a);
-    const file = a.scope[0];
+    const file = a.job === 'task' ? 'crates/api/task.js' : a.scope[0];
     await mkdir(join(env.cwd, file, '..'), { recursive: true });
     await writeFile(join(env.cwd, file), 'authored');
     return result.parse({ status: 'pass', summary: 'done', outputFiles: [file] });
@@ -758,7 +758,11 @@ it('runs deterministic formatting before verification with scoped, non-protected
 
   const taskTip = await decide(services, {
     ...change, stage: 3, name: 'task:skip', stream: 'leaf:skip', policy: 'task',
-    role: 'implementer', job: 'task', scope: ['crates/api/task.js'], authoredPaths: ['crates/api/task.js'],
+    role: 'implementer', job: 'task', scope: ['crates/api'], authoredPaths: ['crates/api'],
+    author: async cwd => {
+      await mkdir(join(cwd, 'crates/api'), { recursive: true });
+      await writeFile(join(cwd, 'crates/api/protected.js'), 'unformatted-protected');
+    },
     findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' },
   }, { maxAttempts: 1 }, signal);
   expect(formatted).toEqual([]);
@@ -782,6 +786,7 @@ it('runs deterministic formatting before verification with scoped, non-protected
   await s.git.checkout(unitTip, async cwd => {
     expect(await readFile(join(cwd, 'crates/api/task.js'), 'utf8')).toBe('formatted');
     expect(await readFile(join(cwd, 'crates/api/entry.js'), 'utf8')).toBe('formatted');
+    expect(await readFile(join(cwd, 'crates/api/protected.js'), 'utf8')).toBe('unformatted-protected');
   });
 });
 
@@ -807,6 +812,20 @@ it('formats only non-protected files in finalization and workspace scopes', asyn
     protectedPaths: ['a'], findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' },
   }, { maxAttempts: 1 }, signal);
   expect(formatted).toEqual([['tests/e2e.js']]);
+
+  formatted.length = 0;
+  const repairProd: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    await writeFile(join(env.cwd, 'prod.js'), 'repaired');
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: ['prod.js'] });
+  };
+  await decide({ ...s, format, verify, dispatch: checked(repairProd) }, {
+    ...change, stage: 5, name: 'final:repair-prod', stream: 'private:repair', policy: 'parity',
+    role: 'finalizer', job: 'test', scope: ['.'], authoredPaths: ['tests/e2e.js'],
+    protectedPaths: ['tests/e2e.js'], findings: [gap('prod-bug', 'prod.js')],
+    selection: { obligations: [] }, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(formatted).toEqual([['prod.js']]);
 
   formatted.length = 0;
   await decide({ ...s, format, verify }, {

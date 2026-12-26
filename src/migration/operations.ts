@@ -383,11 +383,12 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
   return [...result.values()].filter(c => c.before !== c.after);
 }
 
-async function formattablePaths(s: Services, change: Change, pure: Revision, protectedFiles: ReadonlySet<string>) {
+async function formattablePaths(s: Services, change: Change, pure: Revision,
+  protectedFiles: ReadonlySet<string>, repairing: boolean) {
   const excluded = (file: string) => Object.hasOwn(change.wiring ?? {}, file)
     || [...protectedFiles].some(path => overlap(path, file));
   if (change.policy === 'unit' || change.authoredPaths) {
-    const baseScope = change.policy === 'unit' ? change.scope : (change.authoredPaths ?? change.scope);
+    const baseScope = change.policy === 'unit' || repairing ? change.scope : change.authoredPaths!;
     const changed = await s.git.changed(change.base, pure);
     return changed.filter(file => inScope(baseScope, file) && !excluded(file));
   }
@@ -396,11 +397,11 @@ async function formattablePaths(s: Services, change: Change, pure: Revision, pro
 }
 
 async function formatCandidate(s: Services, change: Change, pure: Revision,
-  protectedFiles: ReadonlySet<string>, signal: AbortSignal): Promise<Revision> {
+  protectedFiles: ReadonlySet<string>, repairing: boolean, signal: AbortSignal): Promise<Revision> {
   if (!s.format) return pure;
   const scope = requirements(change.policy, false)?.scope;
   if (scope !== 'unit' && scope !== 'workspace' && scope !== 'cold') return pure;
-  const allowed = await formattablePaths(s, change, pure, protectedFiles);
+  const allowed = await formattablePaths(s, change, pure, protectedFiles, repairing);
   if (!allowed.length || !s.format.canFormat(allowed)) return pure;
   return s.git.checkout(pure, async cwd => {
     await s.format!.run({ cwd, paths: allowed, signal });
@@ -468,7 +469,7 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     }
     const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
     if (reused === undefined) {
-      pure = await formatCandidate(s, change, pure, protectedFiles, signal);
+      pure = await formatCandidate(s, change, pure, protectedFiles, edits.length > 0, signal);
     }
     const wired = change.wiring && Object.keys(change.wiring).length ? await wire(s, pure, change.wiring) : pure;
     await s.git.pin(pure);

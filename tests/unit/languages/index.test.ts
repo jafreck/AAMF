@@ -283,7 +283,17 @@ it('scopes Rust formatting to owning Cargo manifests and clears the hook when fo
   expect(await runFormat(
     ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],
     ['crates/a/src/lib.rs', 'crates/b/src/lib.rs'],
-  )).toEqual(['cargo fmt --all']);
+  )).toEqual([
+    "cargo fmt --manifest-path 'crates/a/Cargo.toml'",
+    "cargo fmt --manifest-path 'crates/b/Cargo.toml'",
+  ]);
+  expect(await runFormat(
+    ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'tools/gen/Cargo.toml', 'tools/gen/src/main.rs'],
+    ['crates/a/src/lib.rs', 'tools/gen/src/main.rs'],
+  )).toEqual([
+    "cargo fmt --manifest-path 'crates/a/Cargo.toml'",
+    "cargo fmt --manifest-path 'tools/gen/Cargo.toml'",
+  ]);
   expect(await runFormat(
     ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],
     ['README.md'],

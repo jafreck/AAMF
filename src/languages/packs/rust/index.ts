@@ -25,14 +25,7 @@ function owningManifests(manifests: ReadonlySet<string>, targets: readonly strin
 async function formatRust(job: ToolJob, targets: readonly string[]): Promise<void> {
   const manifests = new Set(job.paths.filter(file => cargoManifest.matches(file)));
   if (!manifests.size) return;
-  const codeManifests = owningManifests(manifests, job.paths);
-  const selected = owningManifests(manifests, targets);
-  if (!selected.length) return;
-  if (selected.length === codeManifests.length && codeManifests.length > 1) {
-    await job.run('cargo fmt --all');
-    return;
-  }
-  for (const manifest of selected) {
+  for (const manifest of owningManifests(manifests, targets)) {
     await job.run(`cargo fmt --manifest-path ${quoteShellArg(manifest)}`);
   }
 }
