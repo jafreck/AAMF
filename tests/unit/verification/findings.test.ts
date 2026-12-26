@@ -1,3 +1,4 @@
+import { SandboxService } from '@cadre-dev/framework/runtime';
 import { scriptCommands } from '../../shared/sandbox.ts';
 import { fixture } from '../../shared/verification.ts';
 import { createVerify } from '../../../src/verification/index.ts';
@@ -86,5 +87,44 @@ it('applies pack diagnostic filtering to intermediate scopes only and preserves 
   fallback = () => ({ stderr: warning, exitCode: 1 });
   await disposable(spec, { ...env, scope: 'unit' }, async job => {
     await expect(job.run('check-oracle', {}, { oracle: true })).rejects.toThrow('cargo::unused_dependencies');
+  });
+
+  fallback = () => ({ stderr: `\n${warning}\n` });
+  const unitPass = await verify('unit');
+  expect(unitPass.find(gate => gate.name === 'unit-build')).toMatchObject({ passed: true, diagnostics: 'Exit 0' });
+
+  const withEnvelope = JSON.stringify({
+    findings: [{ id: 'real', severity: 'major', category: 'behavior', message: 'real failure', repairPaths: ['Cargo.toml'] }],
+  });
+  fallback = () => ({ stdout: `AAMF_GATE_FINDINGS_V1 ${withEnvelope}`, stderr: `\n${warning}\n`, exitCode: 0 });
+  const envelopeFailed = await verify('unit');
+  const envelopeGate = envelopeFailed.find(gate => gate.name === 'unit-build');
+  expect(envelopeGate).toMatchObject({ passed: false, findings: [{ id: 'real', paths: ['Cargo.toml'] }] });
+  expect(envelopeGate?.diagnostics).toBe('Error: Command reported findings\nreal: real failure');
+
+  let receivedRawStderr = '';
+  const exec = vi.spyOn(SandboxService.prototype, 'exec');
+  exec.mockResolvedValueOnce({ stdout: '', stderr: warning, exitCode: 1, timedOut: false, durationMs: 0 });
+  await disposable(spec, { ...env, scope: 'unit' }, async job => {
+    await expect(job.run('check', {}, {
+      failedTests: (_stdout, stderr = '') => {
+        receivedRawStderr = stderr;
+        return { kind: 'unattributable', reason: 'no-identities' };
+      },
+    })).rejects.toThrow('Exit 1');
+  });
+  expect(receivedRawStderr).toContain('cargo::unused_dependencies');
+
+  exec.mockResolvedValueOnce({ stdout: '', stderr: warning, exitCode: -1, timedOut: true, cancelled: false, durationMs: 0 });
+  await disposable(spec, { ...env, scope: 'unit' }, async job => {
+    await expect(job.run('check')).rejects.toThrow(/^Timed out$/);
+  });
+  exec.mockResolvedValueOnce({ stdout: '', stderr: warning, exitCode: 137, signal: 'SIGKILL', timedOut: false, cancelled: false, durationMs: 0 });
+  await disposable(spec, { ...env, scope: 'unit' }, async job => {
+    await expect(job.run('check')).rejects.toThrow(/^Signal SIGKILL$/);
+  });
+  exec.mockResolvedValueOnce({ stdout: '', stderr: warning, exitCode: 1, timedOut: false, cancelled: false, durationMs: 0 });
+  await disposable(spec, { ...env, scope: 'task' }, async job => {
+    await expect(job.run('check')).rejects.toThrow('cargo::unused_dependencies');
   });
 });

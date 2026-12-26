@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { language } from '../../../src/languages/index.ts';
 import { filterRustDiagnostics } from '../../../src/languages/packs/rust/diagnostics.ts';
 
 const multipleUnused = [
@@ -131,4 +132,68 @@ it('preserves CRLF line endings on kept lines', () => {
     'warning: other manifest lint',
     'warning: `member_a` (manifest) generated 1 warning',
   ].join('\r\n'));
+});
+
+it('handles workspace lint notes, secondary spans, suggestion diffs, and separator blank lines', () => {
+  const output = [
+    'warning: unused dependency `dep_a`',
+    ' --> member_a/Cargo.toml:7:1',
+    '  |',
+    '7 | dep_a = { path = "../dep_a" }',
+    '  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+    '  |',
+    '  = note: `cargo::unused_dependencies` is set to `warn` in `[lints]`',
+    'note: the lint level is defined here',
+    ' ::: Cargo.toml:5:1',
+    '7 - dep_a = { path = "../dep_a" }',
+    '7 +',
+    'help: consider removing the dependency on `dep_a`',
+    '',
+    'warning: unused dependency `dep_b`',
+    ' --> member_a/Cargo.toml:8:1',
+    '  |',
+    '8 | dep_b = { path = "../dep_b" }',
+    '  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+    'help: consider removing the dependency on `dep_b`',
+    '',
+    'warning: `member_a` (manifest) generated 2 warnings',
+    '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s',
+  ].join('\n');
+  expect(filterRustDiagnostics(output, 'unit')).toBe(
+    '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s',
+  );
+});
+
+it('resets removed counts on crate boundaries and strips stale summary suffixes when decrementing', () => {
+  const output = [
+    'warning: unused dependency `dep_a`',
+    ' --> member_a/Cargo.toml:7:1',
+    '  |',
+    '7 | dep_a = "1.0"',
+    '  | ^^^^^^^^^^^^^',
+    '   Compiling member_b v0.1.0 (/work/member_b)',
+    'warning: other manifest lint',
+    'warning: `member_b` (manifest) generated 1 warning',
+    'warning: unused dependency `dep_c`',
+    ' --> member_c/Cargo.toml:7:1',
+    '  |',
+    '7 | dep_c = "1.0"',
+    '  | ^^^^^^^^^^^^^',
+    'warning: other lint 1',
+    'warning: other lint 2',
+    'warning: `member_c` (manifest) generated 3 warnings (1 duplicate)',
+  ].join('\n');
+  expect(filterRustDiagnostics(output, 'unit')).toBe([
+    '   Compiling member_b v0.1.0 (/work/member_b)',
+    'warning: other manifest lint',
+    'warning: `member_b` (manifest) generated 1 warning',
+    'warning: other lint 1',
+    'warning: other lint 2',
+    'warning: `member_c` (manifest) generated 2 warnings',
+  ].join('\n'));
+});
+
+it('preserves filterDiagnostics through language overrides', () => {
+  const pack = language({ languages: { rust: { aliases: ['rust-custom'], sourceExtensions: [], defaultCommands: {} } } }, 'rust');
+  expect(pack.environment.filterDiagnostics).toBe(filterRustDiagnostics);
 });

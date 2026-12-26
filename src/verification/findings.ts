@@ -57,9 +57,10 @@ export function formatDiagnostics(
   suffix: readonly string[] = [],
 ): string {
   const filter = scope && pack.environment.filterDiagnostics;
-  const body = parts
-    .filter((part): part is string => Boolean(part))
-    .map(part => (filter ? filter(part, scope) : part))
-    .filter(Boolean);
+  const body = parts.flatMap(part => {
+    if (!part) return [];
+    const next = filter ? filter(part, scope) : part;
+    return next.trim() ? [next] : [];
+  });
   return [...(prefix ? [prefix] : []), ...body, ...suffix].join('\n').trim();
 }
