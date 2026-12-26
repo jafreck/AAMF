@@ -1,6 +1,34 @@
-import { definePack } from '../shared.ts';
+import { dirname } from 'node:path/posix';
+import type { ToolJob } from '../../contract.ts';
+import { definePack, quoteShellArg } from '../shared.ts';
 import { cargoManifest } from './manifest.ts';
 import { cargoReporter } from './reporter.ts';
+
+function owningManifests(manifests: ReadonlySet<string>, targets: readonly string[]): string[] {
+  const selected = new Set<string>();
+  for (const file of targets) {
+    if (!file.endsWith('.rs')) continue;
+    let dir = dirname(file);
+    while (true) {
+      const candidate = dir === '.' ? 'Cargo.toml' : `${dir}/Cargo.toml`;
+      if (manifests.has(candidate)) {
+        selected.add(candidate);
+        break;
+      }
+      if (dir === '.') break;
+      dir = dirname(dir);
+    }
+  }
+  return [...selected].sort();
+}
+
+async function formatRust(job: ToolJob, targets: readonly string[]): Promise<void> {
+  const manifests = new Set(job.paths.filter(file => cargoManifest.matches(file)));
+  if (!manifests.size) return;
+  for (const manifest of owningManifests(manifests, targets)) {
+    await job.run(`cargo fmt --manifest-path ${quoteShellArg(manifest)}`);
+  }
+}
 
 export const rustPack = definePack({
   id: 'rust',
@@ -26,6 +54,7 @@ export const rustPack = definePack({
     lockCommand: (value, paths) => paths.includes('Cargo.lock') && !/\s--(?:locked|frozen)\b/.test(value)
       ? value.replace(/^cargo (?:\+\S+ )?(?:build|test|clippy|check)\b/, '$& --locked')
       : value,
+    format: formatRust,
   },
   commands: {
     build: 'cargo build --workspace',

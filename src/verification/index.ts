@@ -4,7 +4,7 @@ import { language, manifests, policy, resolveReporter, runTestsWithReporter } fr
 import { applicableProfiles, digest, verificationProfile, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
-import { disposable, type Job } from './sandbox.ts';
+import { disposable, formatInSandbox, type Job } from './sandbox.ts';
 
 export { captureBaseline, validateBaseline } from './oracle.ts';
 
@@ -202,6 +202,17 @@ export function settle(spec: Spec, subject: Subject, gates: readonly Gate[], deb
     if (waiver && passed) return { ...item, status: 'waived', waiver: waiver.id } as const;
     return { ...item, status: 'open' } as const;
   });
+}
+
+export function createFormat(spec: Spec) {
+  const pack = language(spec, spec.target.language);
+  const format = pack.environment.format;
+  if (!format || (spec.target.commands.format !== undefined && spec.target.commands.format !== pack.commands.format)) {
+    return undefined;
+  }
+  return async (cwd: string, paths: readonly string[], signal: AbortSignal) => {
+    await formatInSandbox(spec, cwd, paths, signal, (job, allowed) => format(job, allowed));
+  };
 }
 
 export function createVerify(spec: Spec): Verify {

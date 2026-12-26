@@ -31,6 +31,7 @@ import { validateCitationLines } from '../verification/citations.ts';
 export interface Services extends InvocationServices {
   readonly git: Git;
   readonly verify: Verify;
+  readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly validatePlan?: (spec: Spec, source: Source, plan: Plan) => Plan;
   readonly baseline?: string;
   readonly onStage?: (stage: ExecutionStage) => void;
@@ -382,6 +383,26 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
   return [...result.values()].filter(c => c.before !== c.after);
 }
 
+async function formatCandidate(s: Services, change: Change, pure: Revision,
+  protectedFiles: ReadonlySet<string>, repairing: boolean, signal: AbortSignal): Promise<Revision> {
+  if (!s.format) return pure;
+  const scope = requirements(change.policy, false)?.scope;
+  if (scope !== 'unit' && scope !== 'workspace' && scope !== 'cold') return pure;
+  const pack = language(s.spec, s.spec.target.language);
+  const baseScope = change.policy === 'unit' || repairing ? change.scope : change.authoredPaths ?? change.scope;
+  const allowed = (await s.git.changed(change.base, pure)).filter(file =>
+    pack.extensions.some(ext => file.endsWith(ext))
+    && inScope(baseScope, file)
+    && !Object.hasOwn(change.wiring ?? {}, file)
+    && ![...protectedFiles].some(path => overlap(path, file)));
+  if (!allowed.length) return pure;
+  return s.git.checkout(pure, async cwd => {
+    await s.format!(cwd, allowed, signal);
+    signal.throwIfAborted();
+    return s.git.snapshot(cwd, pure, allowed, `format ${change.name}`);
+  });
+}
+
 async function edit(s: Services, change: Change, signal: AbortSignal): Promise<Candidate | undefined> {
   const job = begin(s.writer, change);
   const { db } = s.writer;
@@ -439,12 +460,15 @@ async function edit(s: Services, change: Change, signal: AbortSignal): Promise<C
     if (change.stream === 'head' && pure.commit !== change.base.commit && !prior?.resume) {
       pure = await s.git.compose(change.base, pure, change.base, change.name);
     }
+    const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
+    if (reused === undefined) {
+      pure = await formatCandidate(s, change, pure, protectedFiles, edits.length > 0, signal);
+    }
     const wired = change.wiring && Object.keys(change.wiring).length ? await wire(s, pure, change.wiring) : pure;
     await s.git.pin(pure);
     if (wired !== pure) await s.git.pin(wired);
     signal.throwIfAborted();
     write(s.writer, tx => repairs.attach(tx, job, prior?.attempt, edits));
-    const reused = prior?.resume && !edits.length ? prior.attempt : undefined;
     recordCandidate(s.writer, job, pure, wired, [], reused);
     const batch = reused ? repairs.resumeBatch(db, reused) : undefined;
     return { job, pure, wired, ...(batch ?? { before, edits }) };

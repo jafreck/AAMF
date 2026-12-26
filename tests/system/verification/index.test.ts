@@ -11,8 +11,9 @@ function scriptCommands(run: (request: SandboxExecRequest) => Promise<{ stdout?:
 }
 import { unit, type Gate, type Verification } from '../../../src/contracts.ts';
 import { language } from '../../../src/languages/index.ts';
+import { preservesPosixMode } from '../../../src/platform.ts';
 import { schema, verificationProfile, type Spec } from '../../../src/spec.ts';
-import { assess, captureBaseline, createVerify, requiredGates, settle, unitAssessment } from '../../../src/verification/index.ts';
+import { assess, captureBaseline, createFormat, createVerify, requiredGates, settle, unitAssessment } from '../../../src/verification/index.ts';
 import { files, snapshot } from '../../../src/verification/tree.ts';
 import { gates as scopeGates } from '../../behavior-corpus.ts';
 
@@ -404,4 +405,54 @@ it('requires per-unit build gates at scaffold scope when unitBuild and units are
       { id: 'app', root: 'crates/app', contract: 'app', dependsOn: ['core'], wiring: {}, tasks: [{ id: 't2', description: 'd', sources: ['b.ts'], paths: ['crates/app/src/lib.rs'], dependsOn: [], obligations: [] }] },
     ],
   })).toEqual(['manifest-policy', 'scaffold-build', 'scaffold-unit-build:core', 'scaffold-unit-build:app']);
+});
+
+it('runs pack formatting inside a sandbox copy and copies back only allowed files', async () => {
+  const root = await mkdtemp(resolve('.format-'));
+  try {
+    const cwd = join(root, 'target');
+    await mkdir(join(cwd, 'crates/a/src'), { recursive: true });
+    await mkdir(join(cwd, 'crates/b/src'), { recursive: true });
+    await writeFile(join(cwd, 'Cargo.toml'), '[workspace]\nmembers = ["crates/a", "crates/b"]\n');
+    await writeFile(join(cwd, 'crates/a/Cargo.toml'), '[package]\nname = "a"\nversion = "0.1.0"\n');
+    await writeFile(join(cwd, 'crates/b/Cargo.toml'), '[package]\nname = "b"\nversion = "0.1.0"\n');
+    await writeFile(join(cwd, 'crates/a/src/lib.rs'), 'pub fn a( ) {}\n');
+    await writeFile(join(cwd, 'crates/b/src/lib.rs'), 'pub fn b( ) {}\n');
+    const makeSpec = (lang: string, commands: Record<string, string> = {}) => schema.parse({
+      projectName: 'fmt', source: { path: join(root, 'source'), language: 'typescript' },
+      target: { outputPath: cwd, language: lang, commands },
+      pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
+    });
+    expect(createFormat(makeSpec('javascript'))).toBeUndefined();
+    expect(createFormat(makeSpec('rust', { format: 'custom-fmt --check' }))).toBeUndefined();
+    const format = createFormat(makeSpec('rust'))!;
+    const seen: string[] = [];
+    const commands = scriptCommands(async request => {
+      seen.push(request.args?.length ? [request.command, ...request.args].join(' ') : request.command);
+      await writeFile(join(request.cwd, 'crates/a/src/lib.rs'), 'pub fn a() {}\n');
+      await writeFile(join(request.cwd, 'crates/b/src/lib.rs'), 'should not copy back\n');
+      return {};
+    });
+    try {
+      await format(cwd, ['crates/a/src/lib.rs'], new AbortController().signal);
+    } finally {
+      commands.mockRestore();
+    }
+    expect(seen).toEqual([`cargo fmt --manifest-path ${preservesPosixMode() ? "'crates/a/Cargo.toml'" : 'crates/a/Cargo.toml'}`]);
+    expect(await readFile(join(cwd, 'crates/a/src/lib.rs'), 'utf8')).toBe('pub fn a() {}\n');
+    expect(await readFile(join(cwd, 'crates/b/src/lib.rs'), 'utf8')).toBe('pub fn b( ) {}\n');
+
+    const timedOut = vi.spyOn(SandboxService.prototype, 'exec').mockImplementation(async request => {
+      await writeFile(join(request.cwd, 'crates/a/src/lib.rs'), 'partial write\n');
+      return { durationMs: 10, timedOut: true, cancelled: false, exitCode: -1, signal: 'SIGTERM', stdout: '', stderr: '' };
+    });
+    try {
+      await expect(format(cwd, ['crates/a/src/lib.rs'], new AbortController().signal)).resolves.toBeUndefined();
+      expect(await readFile(join(cwd, 'crates/a/src/lib.rs'), 'utf8')).toBe('pub fn a() {}\n');
+    } finally {
+      timedOut.mockRestore();
+    }
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
 });

@@ -26,7 +26,7 @@ import { ReportGenerator } from './reporting/index.ts';
 import { recoveryInputs } from './state/recovery.ts';
 import { claim, finish, open, snapshot, type Writer } from './state/schema.ts';
 import { contribution } from './state/unit-work.ts';
-import { captureBaseline, createVerify, validateBaseline } from './verification/index.ts';
+import { captureBaseline, createFormat, createVerify, validateBaseline } from './verification/index.ts';
 import { lock, openGit, type Git } from './workspace/index.ts';
 
 interface Retry { retry: string; model?: string; guidance?: string[] }
@@ -198,6 +198,7 @@ export async function migrate(input: Spec, action: Action, until: Stop, signal: 
         writer = await recover(writer, git, signal);
         const services = {
           spec, writer, git, source, baseline, verify: adapters.verify ?? createVerify(spec),
+          format: adapters.verify ? undefined : createFormat(spec),
           validatePlan: adapters.validatePlan,
           contextService: new AgentContextService({ source, git, role: agentContext }),
           dispatch: adapters.checkedDispatch ?? (adapters.dispatch ? checked(adapters.dispatch) : createDispatch(spec)),

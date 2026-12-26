@@ -7,6 +7,7 @@ import {
   builtins, cacheEnvironment, capabilities, checkCapabilities, isBuildArtifact, isManifestOrLockfile, isSharedPath, isTestPath,
   language, manifests, policy, seedCache, sourcePacks,
 } from '../../../src/languages/index.ts';
+import { quoteShellArg } from '../../../src/languages/packs/shared.ts';
 import { applyWiring } from '../../../src/languages/wiring.ts';
 
 function config(target = 'js', languages = {}) {
@@ -251,4 +252,24 @@ it.each([
   await expect(policy(spec, pack, job)).rejects.toThrow(/Disallowed dependency/);
   await writeFile(join(cwd, file), invalid);
   await expect(policy(spec, pack, job)).rejects.toThrow(/Invalid manifest/);
+});
+
+it('scopes Rust formatting to owning Cargo manifests', async () => {
+  const rust = language(config('rust'), 'rust');
+  const run = async (paths: string[], targets: string[]) => {
+    const commands: string[] = [];
+    await rust.environment.format!({
+      root: '/work', cwd: '/work', paths,
+      run: async command => { commands.push(command); return { stdout: '', exitCode: 0 }; },
+    }, targets);
+    return commands;
+  };
+  expect(await run(
+    ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs', 'tools/gen/Cargo.toml', 'tools/gen/src/main.rs'],
+    ['crates/a/src/lib.rs', 'tools/gen/src/main.rs', 'README.md'],
+  )).toEqual([
+    `cargo fmt --manifest-path ${quoteShellArg('crates/a/Cargo.toml')}`,
+    `cargo fmt --manifest-path ${quoteShellArg('tools/gen/Cargo.toml')}`,
+  ]);
+  expect(await run(['src/lib.rs'], ['src/lib.rs'])).toEqual([]);
 });

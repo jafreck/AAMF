@@ -2,7 +2,7 @@ import '../../shared/migration.ts';
 import { activeSlots, foreignKeyViolations, pendingConfirmations, repairExclusionCount, repairProbes } from '../../shared/ledger-probes.ts';
 import { dispatch, fixture, gap, planned, propose, verdict } from '../../shared/operations.ts';
 import { existsSync, readFileSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checked } from '../../../src/agents/protocol.ts';
@@ -727,4 +727,71 @@ it('detects stalls via stallAfter even when initial findings are omitted, skippi
   recordFail([gap('b4', 'a')]);
   expect(limitReason(db, 'verified', s.writer.generation, s.writer.session, { maxAttempts: 10, stallAfter: 3 }))
     .toBe('no improvement in blockers');
+});
+
+it('formats only changed, non-protected files before verification', async () => {
+  const { s, change, plan, signal } = await planned();
+  const formatted: string[][] = [];
+  const events: string[] = [];
+  const format = async (cwd: string, paths: readonly string[]) => {
+    events.push('format');
+    formatted.push([...paths].sort());
+    for (const file of paths) await writeFile(join(cwd, file), 'formatted');
+  };
+  const custom: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    const file = a.job === 'task' ? 'crates/api/task.js' : a.scope[0];
+    await mkdir(join(env.cwd, file, '..'), { recursive: true });
+    await writeFile(join(env.cwd, file), 'raw');
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: [file] });
+  };
+  const verify: Verify = async subject => {
+    events.push('verify');
+    return [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }];
+  };
+  const services = { ...s, format, verify, dispatch: checked(custom) };
+
+  const taskTip = await decide(services, {
+    ...change, stage: 3, name: 'task:skip', stream: 'leaf:skip', policy: 'task',
+    role: 'implementer', job: 'task', scope: ['crates/api'], authoredPaths: ['crates/api'],
+    author: async cwd => {
+      await mkdir(join(cwd, 'crates/api'), { recursive: true });
+      await writeFile(join(cwd, 'crates/api/protected.js'), 'unformatted-protected');
+    },
+    findings: undefined, selection: { obligations: [] }, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(formatted).toEqual([]);
+
+  events.length = 0;
+  const unitTip = await decide(services, {
+    ...change, stage: 3, name: 'integrate:api', base: change.base, stream: 'private:unit:api', policy: 'unit',
+    role: 'implementer', job: 'integrate', unit: plan.units[0], scope: ['crates/api'],
+    authoredPaths: ['crates/api/entry.js'], protectedPaths: ['crates/api/protected.js'],
+    findings: undefined, deltas: [{ from: change.base, to: taskTip }], dependencies: ['leaf:skip'],
+    author: async cwd => {
+      await mkdir(join(cwd, 'crates/api'), { recursive: true });
+      await writeFile(join(cwd, 'crates/api/entry.js'), 'raw');
+    },
+    selection: { obligations: [] }, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(events.slice(0, 2)).toEqual(['format', 'verify']);
+  expect(formatted).toEqual([['crates/api/entry.js', 'crates/api/task.js']]);
+  await s.git.checkout(unitTip, async cwd => {
+    expect(await readFile(join(cwd, 'crates/api/task.js'), 'utf8')).toBe('formatted');
+    expect(await readFile(join(cwd, 'crates/api/protected.js'), 'utf8')).toBe('unformatted-protected');
+  });
+
+  formatted.length = 0;
+  const repairProd: Dispatch = async (a, env) => {
+    if (a.role === 'auditor') return verdict(a);
+    await writeFile(join(env.cwd, 'prod.js'), 'repaired');
+    return result.parse({ status: 'pass', summary: 'done', outputFiles: ['prod.js'] });
+  };
+  await decide({ ...s, format, verify, dispatch: checked(repairProd) }, {
+    ...change, stage: 5, name: 'final:repair-prod', stream: 'private:repair', policy: 'parity',
+    role: 'finalizer', job: 'test', scope: ['.'], authoredPaths: ['tests/e2e.js'],
+    protectedPaths: ['tests/e2e.js'], findings: [gap('prod-bug', 'prod.js')],
+    selection: { obligations: [] }, effects: { disposition: 'retain' },
+  }, { maxAttempts: 1 }, signal);
+  expect(formatted).toEqual([['prod.js']]);
 });

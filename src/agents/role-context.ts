@@ -142,7 +142,9 @@ configured requirement in the design.`, {
     source: 'overview', tools: 'read',
     criteria: 'Cover every source, seam and obligation. Revise the rejected proposal in previous when present.',
   }, source, design, {
-    proposal: defineJob('planner', 'proposal', 'read', [1], source, design),
+    proposal: defineJob('planner', 'proposal', 'read', [1], source, design, {
+      instruction: 'Prefer smaller natural, idiomatic units when a subsystem cleanly decomposes (for example, types/errors, runtime helpers, and higher-level entries as separate units) without forcing artificial fragmentation. Full-unit audit cost scales roughly with files × turns, and smaller coherent units improve Stage 3 parallelism.',
+    }),
     replan: defineJob('planner', 'replan', 'read', [3], target, replan, {
       instruction: 'Inspect the live target checkout and return a minimal planPatch updating only affected units, dependencies, obligations, retiredSources, removeRetiredSources, or seamBreaks without altering unrelated done units.',
     }),
