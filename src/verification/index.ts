@@ -1,12 +1,10 @@
-import { lstat, readFile, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
 import { dirname } from 'node:path/posix';
-import type { Formatter, Gate, Unit, Verification, Verify } from '../contracts.ts';
+import type { Gate, Unit, Verification, Verify } from '../contracts.ts';
 import { language, manifests, policy, resolveReporter, runTestsWithReporter } from '../languages/index.ts';
 import { applicableProfiles, digest, verificationProfile, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
-import { disposable, files, formatCopy, type Job } from './sandbox.ts';
+import { disposable, formatInSandbox, type Job } from './sandbox.ts';
 
 export { captureBaseline, validateBaseline } from './oracle.ts';
 
@@ -206,42 +204,14 @@ export function settle(spec: Spec, subject: Subject, gates: readonly Gate[], deb
   });
 }
 
-export function createFormat(spec: Spec): Formatter | undefined {
+export function createFormat(spec: Spec) {
   const pack = language(spec, spec.target.language);
   const format = pack.environment.format;
-  if (!format) return undefined;
-  if (spec.target.commands.format !== undefined && spec.target.commands.format !== pack.commands.format) {
+  if (!format || (spec.target.commands.format !== undefined && spec.target.commands.format !== pack.commands.format)) {
     return undefined;
   }
-  const isFormattable = (file: string) => pack.extensions.some(ext => file.endsWith(ext));
-  const canFormat = (paths: readonly string[]) => paths.some(isFormattable);
-  return {
-    canFormat,
-    async run(request) {
-      request.signal.throwIfAborted();
-      if (!canFormat(request.paths)) return;
-      const state = resolve(spec.pipeline.stateDir);
-      const sourcePaths = await files(request.cwd, state);
-      const sourceSet = new Set(sourcePaths);
-      const allowed = request.paths.filter(file => sourceSet.has(file) && isFormattable(file));
-      if (!allowed.length) return;
-      await formatCopy(spec, request, sourcePaths, async (job, completed) => {
-        await format(job, allowed);
-        request.signal.throwIfAborted();
-        if (!completed()) return;
-        for (const file of allowed) {
-          const src = join(job.cwd, file);
-          const stat = await lstat(src).catch((error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOENT') return undefined;
-            throw error;
-          });
-          if (!stat?.isFile()) continue;
-          const dst = join(request.cwd, file);
-          const next = await readFile(src);
-          if (!next.equals(await readFile(dst))) await writeFile(dst, next);
-        }
-      });
-    },
+  return async (cwd: string, paths: readonly string[], signal: AbortSignal) => {
+    await formatInSandbox(spec, cwd, paths, signal, (job, allowed) => format(job, allowed));
   };
 }
 

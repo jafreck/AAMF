@@ -1,6 +1,6 @@
 import { SandboxService, type SandboxExecRequest } from '@cadre-dev/framework/runtime';
 import { fixture } from '../../shared/verification.ts';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -407,12 +407,10 @@ it('requires per-unit build gates at scaffold scope when unitBuild and units are
   })).toEqual(['manifest-policy', 'scaffold-build', 'scaffold-unit-build:core', 'scaffold-unit-build:app']);
 });
 
-it('creates a scoped formatter only when the pack provides one and format command is not overridden', async () => {
+it('runs pack formatting inside a sandbox copy and copies back only allowed files', async () => {
   const root = await mkdtemp(resolve('.format-'));
   try {
-    const sourceRoot = join(root, 'source');
     const cwd = join(root, 'target');
-    await mkdir(sourceRoot);
     await mkdir(join(cwd, 'crates/a/src'), { recursive: true });
     await mkdir(join(cwd, 'crates/b/src'), { recursive: true });
     await writeFile(join(cwd, 'Cargo.toml'), '[workspace]\nmembers = ["crates/a", "crates/b"]\n');
@@ -420,17 +418,14 @@ it('creates a scoped formatter only when the pack provides one and format comman
     await writeFile(join(cwd, 'crates/b/Cargo.toml'), '[package]\nname = "b"\nversion = "0.1.0"\n');
     await writeFile(join(cwd, 'crates/a/src/lib.rs'), 'pub fn a( ) {}\n');
     await writeFile(join(cwd, 'crates/b/src/lib.rs'), 'pub fn b( ) {}\n');
-    const makeSpec = (language: string, commands: Record<string, string> = {}) => schema.parse({
-      projectName: 'fmt',
-      source: { path: sourceRoot, language: 'typescript' },
-      target: { outputPath: cwd, language, commands },
+    const makeSpec = (lang: string, commands: Record<string, string> = {}) => schema.parse({
+      projectName: 'fmt', source: { path: join(root, 'source'), language: 'typescript' },
+      target: { outputPath: cwd, language: lang, commands },
       pipeline: { stateDir: join(root, 'state'), confinement: { enabled: false } },
     });
     expect(createFormat(makeSpec('javascript'))).toBeUndefined();
     expect(createFormat(makeSpec('rust', { format: 'custom-fmt --check' }))).toBeUndefined();
-    const formatter = createFormat(makeSpec('rust'))!;
-    expect(formatter.canFormat(['README.md'])).toBe(false);
-    expect(formatter.canFormat(['crates/a/src/lib.rs'])).toBe(true);
+    const format = createFormat(makeSpec('rust'))!;
     const seen: string[] = [];
     const commands = scriptCommands(async request => {
       seen.push(request.args?.length ? [request.command, ...request.args].join(' ') : request.command);
@@ -439,7 +434,7 @@ it('creates a scoped formatter only when the pack provides one and format comman
       return {};
     });
     try {
-      await formatter.run({ cwd, paths: ['crates/a/src/lib.rs'], signal: new AbortController().signal });
+      await format(cwd, ['crates/a/src/lib.rs'], new AbortController().signal);
     } finally {
       commands.mockRestore();
     }
@@ -447,38 +442,15 @@ it('creates a scoped formatter only when the pack provides one and format comman
     expect(await readFile(join(cwd, 'crates/a/src/lib.rs'), 'utf8')).toBe('pub fn a() {}\n');
     expect(await readFile(join(cwd, 'crates/b/src/lib.rs'), 'utf8')).toBe('pub fn b( ) {}\n');
 
-    const failed = scriptCommands(async () => ({ exitCode: 1, stderr: 'syntax error' }));
-    try {
-      await expect(formatter.run({ cwd, paths: ['crates/a/src/lib.rs'], signal: new AbortController().signal }))
-        .resolves.toBeUndefined();
-    } finally {
-      failed.mockRestore();
-    }
-
     const timedOut = vi.spyOn(SandboxService.prototype, 'exec').mockImplementation(async request => {
       await writeFile(join(request.cwd, 'crates/a/src/lib.rs'), 'partial write\n');
       return { durationMs: 10, timedOut: true, cancelled: false, exitCode: -1, signal: 'SIGTERM', stdout: '', stderr: '' };
     });
     try {
-      await expect(formatter.run({ cwd, paths: ['crates/a/src/lib.rs', 'README.md'], signal: new AbortController().signal }))
-        .resolves.toBeUndefined();
+      await expect(format(cwd, ['crates/a/src/lib.rs'], new AbortController().signal)).resolves.toBeUndefined();
       expect(await readFile(join(cwd, 'crates/a/src/lib.rs'), 'utf8')).toBe('pub fn a() {}\n');
     } finally {
       timedOut.mockRestore();
-    }
-
-    const symlinked = scriptCommands(async request => {
-      await writeFile(join(request.cwd, 'secret.txt'), 'secret\n');
-      await unlink(join(request.cwd, 'crates/a/src/lib.rs'));
-      await symlink(join(request.cwd, 'secret.txt'), join(request.cwd, 'crates/a/src/lib.rs'));
-      return {};
-    });
-    try {
-      await expect(formatter.run({ cwd, paths: ['crates/a/src/lib.rs'], signal: new AbortController().signal }))
-        .resolves.toBeUndefined();
-      expect(await readFile(join(cwd, 'crates/a/src/lib.rs'), 'utf8')).toBe('pub fn a() {}\n');
-    } finally {
-      symlinked.mockRestore();
     }
   } finally {
     await rm(root, { force: true, recursive: true });

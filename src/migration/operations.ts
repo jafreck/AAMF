@@ -1,5 +1,5 @@
 import { FlowExecutionError, loop, step } from '@cadre-dev/framework/flow';
-import { inScope, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Formatter, type Gate, type Issue, type Plan, type RepairFinding,
+import { inScope, issue, ResponseCorrection, type AgentJobFor, type Attribution, type Gate, type Issue, type Plan, type RepairFinding,
   type OptionalStageInput, type Result, type Revision, type Role, type StageInput, type TestIdentity, type Unit, type Verification,
   type Verify } from '../contracts.ts';
 import { overlap } from '../knowledge/plan.ts';
@@ -31,7 +31,7 @@ import { validateCitationLines } from '../verification/citations.ts';
 export interface Services extends InvocationServices {
   readonly git: Git;
   readonly verify: Verify;
-  readonly format?: Formatter;
+  readonly format?: (cwd: string, paths: readonly string[], signal: AbortSignal) => Promise<void>;
   readonly validatePlan?: (spec: Spec, source: Source, plan: Plan) => Plan;
   readonly baseline?: string;
   readonly onStage?: (stage: ExecutionStage) => void;
@@ -383,28 +383,21 @@ async function causes(s: Services, job: Attempt, attempt: number, subject: Revis
   return [...result.values()].filter(c => c.before !== c.after);
 }
 
-async function formattablePaths(s: Services, change: Change, pure: Revision,
-  protectedFiles: ReadonlySet<string>, repairing: boolean) {
-  const excluded = (file: string) => Object.hasOwn(change.wiring ?? {}, file)
-    || [...protectedFiles].some(path => overlap(path, file));
-  if (change.policy === 'unit' || change.authoredPaths) {
-    const baseScope = change.policy === 'unit' || repairing ? change.scope : change.authoredPaths!;
-    const changed = await s.git.changed(change.base, pure);
-    return changed.filter(file => inScope(baseScope, file) && !excluded(file));
-  }
-  const entries = await s.git.entries(pure);
-  return [...entries.keys()].filter(file => inScope(change.scope, file) && !excluded(file));
-}
-
 async function formatCandidate(s: Services, change: Change, pure: Revision,
   protectedFiles: ReadonlySet<string>, repairing: boolean, signal: AbortSignal): Promise<Revision> {
   if (!s.format) return pure;
   const scope = requirements(change.policy, false)?.scope;
   if (scope !== 'unit' && scope !== 'workspace' && scope !== 'cold') return pure;
-  const allowed = await formattablePaths(s, change, pure, protectedFiles, repairing);
-  if (!allowed.length || !s.format.canFormat(allowed)) return pure;
+  const pack = language(s.spec, s.spec.target.language);
+  const baseScope = change.policy === 'unit' || repairing ? change.scope : change.authoredPaths ?? change.scope;
+  const allowed = (await s.git.changed(change.base, pure)).filter(file =>
+    pack.extensions.some(ext => file.endsWith(ext))
+    && inScope(baseScope, file)
+    && !Object.hasOwn(change.wiring ?? {}, file)
+    && ![...protectedFiles].some(path => overlap(path, file)));
+  if (!allowed.length) return pure;
   return s.git.checkout(pure, async cwd => {
-    await s.format!.run({ cwd, paths: allowed, signal });
+    await s.format!(cwd, allowed, signal);
     signal.throwIfAborted();
     return s.git.snapshot(cwd, pure, allowed, `format ${change.name}`);
   });

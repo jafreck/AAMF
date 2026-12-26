@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { constants } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { SandboxService, type SandboxExecResult } from '@cadre-dev/framework/runtime';
 import { cloneDirCow } from '@cadre-dev/framework/workspace';
@@ -100,20 +100,79 @@ export function directCommand(command: string): { command: string; args: string[
   return { command: executable, args: tokens.slice(1) };
 }
 
-function failureDiagnostics(result: SandboxExecResult) {
-  if (result.timedOut) return ['Timed out', result.stderr, result.stdout].filter(Boolean).join('\n').trim();
-  if (result.cancelled) return 'Cancelled';
-  if (result.signal) return [`Signal ${result.signal}`, result.stderr, result.stdout].filter(Boolean).join('\n').trim();
-  return undefined;
+export async function formatInSandbox(
+  spec: Spec,
+  cwd: string,
+  paths: readonly string[],
+  signal: AbortSignal,
+  fn: (job: ToolJob, allowed: readonly string[]) => Promise<void>,
+): Promise<void> {
+  signal.throwIfAborted();
+  const state = resolve(spec.pipeline.stateDir);
+  const base = join(state, 'verification');
+  await mkdir(base, { recursive: true, mode: 0o700 });
+  const root = await mkdtemp(join(base, 'fmt-'));
+  let completed = true;
+  try {
+    const copy = join(root, 'tree');
+    const scratch = join(root, 'scratch');
+    await mkdir(copy);
+    await mkdir(scratch);
+    await clone(resolve(cwd), copy, [join(resolve(cwd), '.git'), state], signal);
+    const toolPaths = await files(copy);
+    const existing = new Set(toolPaths);
+    const allowed = paths.filter(file => existing.has(file));
+    if (!allowed.length) return;
+    const pack = language(spec, spec.target.language);
+    const sandbox = new SandboxService({
+      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
+      protectedRoots: { defaultDenyParentRoots: [state] },
+    });
+    await fn({
+      root, cwd: copy, paths: toolPaths,
+      async run(command, vars) {
+        signal.throwIfAborted();
+        const direct = directCommand(command);
+        const result = await sandbox.exec({
+          command: direct ? direct.command : command, args: direct?.args,
+          cwd: copy, shell: !direct, signal, profile: 'offline-verify',
+          writableRoots: [scratch, copy],
+          readableRoots: [root, ...(pack.environment.toolReadableRoots?.() ?? [])],
+          timeoutMs: spec.verification.commandTimeoutMs,
+          env: {
+            CI: '1', ...cacheEnvironment(pack, scratch),
+            PATH: [...pack.environment.localBinDirs.map(dir => join(copy, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
+            ...(!sandbox.confined && { TMPDIR: scratch, ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }) }),
+            ...(spec.verification.offlineVerify && pack.environment.offlineEnv),
+            ...vars,
+          },
+        });
+        signal.throwIfAborted();
+        if (result.timedOut || result.cancelled || result.signal) completed = false;
+        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
+      },
+    }, allowed);
+    signal.throwIfAborted();
+    if (!completed) return;
+    for (const file of allowed) {
+      const src = join(copy, file);
+      const stat = await lstat(src).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return undefined;
+        throw error;
+      });
+      if (!stat?.isFile()) continue;
+      const dst = join(cwd, file);
+      const next = await readFile(src);
+      if (!next.equals(await readFile(dst))) await writeFile(dst, next);
+    }
+  } finally {
+    await removeTree(root);
+  }
 }
 
-async function openSandbox(
-  spec: Spec,
-  signal: AbortSignal,
-  state: string,
-  options: { sourceRoot?: string; oracleAssets?: string; oracleNetwork?: boolean; oracle?: boolean; sharedCache?: boolean } = {},
-) {
-  signal.throwIfAborted();
+export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
+  env.signal.throwIfAborted();
+  const state = resolve(spec.pipeline.stateDir);
   const base = join(state, 'verification');
   await mkdir(base, { recursive: true, mode: 0o700 });
   const root = await mkdtemp(join(base, 'run-'));
@@ -121,107 +180,12 @@ async function openSandbox(
     const cwd = join(root, 'tree');
     const oracle = join(root, 'oracle');
     const scratch = join(root, 'scratch');
-    const useOracle = options.oracle !== false;
-    for (const dir of useOracle ? [cwd, oracle, scratch] : [cwd, scratch]) await mkdir(dir);
-    const oracleNetworkDir = options.oracleNetwork ? join(root, 'oracle-network') : undefined;
+    for (const dir of [cwd, oracle, scratch]) await mkdir(dir);
+    const oracleAssets = spec.oracle?.assetsPath;
+    const oracleNetworkDir = spec.oracle?.network === 'unix-socket' ? join(root, 'oracle-network') : undefined;
     const oracleSocketDir = oracleNetworkDir && join(oracleNetworkDir, 'sockets');
     if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
     const pack = language(spec, spec.target.language);
-    const sandbox = new SandboxService({
-      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
-      protectedRoots: { defaultDenyParentRoots: [state] },
-    });
-    const offline = spec.verification.offlineVerify;
-    const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
-    const useSharedCache = options.sharedCache !== false;
-    const sharedCacheRoot = useSharedCache && !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
-      ? join(scratch, 'shared-cache') : undefined;
-    if (sharedCacheRoot && !await cloneDirCow(sharedCacheSource, sharedCacheRoot, { fallbackToCopy: true })) {
-      throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
-    }
-    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
-    const exec = async (command: string, vars: Record<string, string> | undefined, execOptions: {
-      oracle?: boolean; capture?: boolean; reports?: string; stdin?: string; readOnly?: boolean;
-      readableRoots?: readonly string[];
-    } = {}) => {
-      const direct = directCommand(command);
-      return sandbox.exec({
-        command: direct ? direct.command : command,
-        args: direct?.args,
-        cwd, shell: !direct, signal, profile: 'offline-verify', stdin: execOptions.stdin,
-        writableRoots: [scratch, ...(execOptions.readOnly ? [] : [cwd]), ...(execOptions.capture ? [oracle] : []),
-          ...(execOptions.reports ? [execOptions.reports] : []), ...(execOptions.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
-        readableRoots: [
-          ...(options.sourceRoot ? [options.sourceRoot] : []),
-          ...(useOracle ? [oracle] : []),
-          root,
-          ...(options.oracleAssets ? [options.oracleAssets] : []),
-          ...(pack.environment.toolReadableRoots?.() ?? []),
-          ...(execOptions.readableRoots ?? []),
-        ],
-        timeoutMs: (execOptions.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
-        unixSocketDir: execOptions.oracle ? oracleSocketDir : undefined,
-        loopbackListeners: execOptions.oracle ? spec.oracle?.loopbackListeners : undefined,
-        env: {
-          CI: '1', AAMF_SOURCE_PATH: options.sourceRoot, AAMF_TARGET_PATH: cwd,
-          ...(useOracle ? { AAMF_ORACLE_DIR: oracle } : {}), AAMF_TEST_REPORT_DIR: execOptions.reports,
-          AAMF_ORACLE_ASSETS: options.oracleAssets,
-          AAMF_ORACLE_SOCKET_DIR: execOptions.oracle ? oracleSocketDir : undefined,
-          ...cacheEnvironment(pack, scratch),
-          ...sharedCache,
-          PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
-          ...(!sandbox.confined && {
-            TMPDIR: scratch,
-            ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }),
-          }),
-          ...(offline && pack.environment.offlineEnv),
-          ...vars,
-        },
-      });
-    };
-    return { root, cwd, oracle, scratch, pack, exec, dispose: () => removeTree(root) };
-  } catch (error) {
-    await removeTree(root);
-    throw error;
-  }
-}
-
-export async function formatCopy(
-  spec: Spec,
-  request: { cwd: string; signal: AbortSignal },
-  sourcePaths: readonly string[],
-  fn: (job: ToolJob, completed: () => boolean) => Promise<void>,
-): Promise<void> {
-  const state = resolve(spec.pipeline.stateDir);
-  const sandbox = await openSandbox(spec, request.signal, state, { oracle: false, sharedCache: false });
-  let aborted = false;
-  try {
-    await clone(resolve(request.cwd), sandbox.cwd, [join(resolve(request.cwd), '.git'), state], request.signal);
-    await fn({
-      root: sandbox.root, cwd: sandbox.cwd, paths: sourcePaths,
-      async run(command, vars, options = {}) {
-        request.signal.throwIfAborted();
-        if (!command.trim()) throw new Error('Missing format command');
-        const result = await sandbox.exec(command, vars, options);
-        request.signal.throwIfAborted();
-        if (result.timedOut || result.cancelled || result.signal) aborted = true;
-        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode };
-      },
-    }, () => !aborted);
-  } finally {
-    await sandbox.dispose();
-  }
-}
-
-export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Promise<T>): Promise<T> {
-  const state = resolve(spec.pipeline.stateDir);
-  const sandbox = await openSandbox(spec, env.signal, state, {
-    sourceRoot: env.sourceRoot,
-    oracleAssets: spec.oracle?.assetsPath,
-    oracleNetwork: spec.oracle?.network === 'unix-socket',
-  });
-  try {
-    const { root, cwd, oracle, scratch, pack } = sandbox;
     for (const item of builtins) {
       for (const [file, content] of Object.entries(item.environment.scopeGuardFiles)) {
         await writeFile(join(root, file), content);
@@ -247,20 +211,68 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
       }
     }
     if (env.scope && env.scope !== 'cold') await seedCache(pack, cwd, scratch);
+    const sandbox = new SandboxService({
+      confinementEnabled: spec.pipeline.confinement.enabled, scratchBaseDir: scratch,
+      protectedRoots: { defaultDenyParentRoots: [state] },
+    });
+    const offline = spec.verification.offlineVerify;
+    const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
+    const sharedCacheRoot = !offline && Object.keys(pack.environment.sharedCacheEnv).length > 0 && existsSync(sharedCacheSource)
+      ? join(scratch, 'shared-cache') : undefined;
+    if (sharedCacheRoot && !await cloneDirCow(sharedCacheSource, sharedCacheRoot, { fallbackToCopy: true })) {
+      throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
+    }
+    const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(pack, sharedCacheRoot) : undefined;
     return await fn({
       root, cwd, paths, oracle, tree: expected.tree,
       async run(command, vars, options = {}) {
         env.signal.throwIfAborted();
         if (!command.trim()) throw new Error('Missing verification command');
         await integrity();
-        const result = await sandbox.exec(command, vars, options);
+        const direct = directCommand(command);
+        const result = await sandbox.exec({
+          command: direct ? direct.command : command,
+          args: direct?.args,
+          cwd, shell: !direct, signal: env.signal, profile: 'offline-verify', stdin: options.stdin,
+          writableRoots: [scratch, ...(options.readOnly ? [] : [cwd]), ...(options.capture ? [oracle] : []),
+            ...(options.reports ? [options.reports] : []), ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : [])],
+          readableRoots: [
+            env.sourceRoot,
+            oracle,
+            root,
+            ...(oracleAssets ? [oracleAssets] : []),
+            ...(pack.environment.toolReadableRoots?.() ?? []),
+            ...(options.readableRoots ?? []),
+          ],
+          timeoutMs: (options.oracle && spec.oracle?.timeoutMs) || spec.verification.commandTimeoutMs,
+          unixSocketDir: options.oracle ? oracleSocketDir : undefined,
+          loopbackListeners: options.oracle ? spec.oracle?.loopbackListeners : undefined,
+          env: {
+            CI: '1', AAMF_SOURCE_PATH: env.sourceRoot, AAMF_TARGET_PATH: cwd,
+            AAMF_ORACLE_DIR: oracle, AAMF_TEST_REPORT_DIR: options.reports,
+            AAMF_ORACLE_ASSETS: oracleAssets,
+            AAMF_ORACLE_SOCKET_DIR: options.oracle ? oracleSocketDir : undefined,
+            ...cacheEnvironment(pack, scratch),
+            ...sharedCache,
+            PATH: [...pack.environment.localBinDirs.map(dir => join(cwd, dir)), dirname(process.execPath), process.env.PATH ?? ''].join(delimiter),
+            ...(!sandbox.confined && {
+              TMPDIR: scratch,
+              ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }),
+            }),
+            ...(offline && pack.environment.offlineEnv),
+            ...vars,
+          },
+        });
         env.signal.throwIfAborted();
         await integrity();
-        const failure = failureDiagnostics(result);
-        if (failure) {
-          const attribution = !result.timedOut && !result.cancelled && result.signal
-            ? { kind: 'unattributable' as const, reason: 'non-assertion' as const } : undefined;
-          throw new GateFailure(failure, [], undefined, attribution);
+        if (result.timedOut) {
+          const diagnostics = ['Timed out', result.stderr, result.stdout].filter(Boolean).join('\n').trim();
+          throw new GateFailure(diagnostics);
+        }
+        if (result.cancelled) throw new GateFailure('Cancelled');
+        if (result.signal) {
+          const diagnostics = [`Signal ${result.signal}`, result.stderr, result.stdout].filter(Boolean).join('\n').trim();
+          throw new GateFailure(diagnostics, [], undefined, { kind: 'unattributable', reason: 'non-assertion' });
         }
         const failed = result.exitCode !== 0 && options.alternateExit !== result.exitCode;
         const output = commandOutput(result.stdout, !!options.oracle);
@@ -274,6 +286,6 @@ export async function disposable<T>(spec: Spec, env: Lease, fn: (job: Job) => Pr
       },
     });
   } finally {
-    await sandbox.dispose();
+    await removeTree(root);
   }
 }

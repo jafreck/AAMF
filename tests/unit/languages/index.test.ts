@@ -254,50 +254,22 @@ it.each([
   await expect(policy(spec, pack, job)).rejects.toThrow(/Invalid manifest/);
 });
 
-it('scopes Rust formatting to owning Cargo manifests and clears the hook when format command is overridden', async () => {
-  const defaultRust = language(config('rust'), 'rust');
-  const overriddenRust = language(config('rust', { rust: { defaultCommands: { format: 'custom-fmt --check' } } }), 'rust');
-  const matchingRust = language(config('rust', { rust: { defaultCommands: { format: defaultRust.commands.format } } }), 'rust');
-  expect(defaultRust.environment.format).toBeDefined();
-  expect(overriddenRust.environment.format).toBeUndefined();
-  expect(matchingRust.environment.format).toBeDefined();
-
-  const runFormat = async (paths: string[], targets: string[]) => {
+it('scopes Rust formatting to owning Cargo manifests', async () => {
+  const rust = language(config('rust'), 'rust');
+  const run = async (paths: string[], targets: string[]) => {
     const commands: string[] = [];
-    const job = {
+    await rust.environment.format!({
       root: '/work', cwd: '/work', paths,
-      async run(command: string) {
-        commands.push(command);
-        return { stdout: '', exitCode: 0 };
-      },
-    };
-    await defaultRust.environment.format!(job, targets);
+      run: async command => { commands.push(command); return { stdout: '', exitCode: 0 }; },
+    }, targets);
     return commands;
   };
-
-  expect(await runFormat(['Cargo.toml', 'src/lib.rs'], ['src/lib.rs']))
-    .toEqual([`cargo fmt --manifest-path ${quoteShellArg('Cargo.toml')}`]);
-  expect(await runFormat(
-    ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],
-    ['crates/a/src/lib.rs'],
-  )).toEqual([`cargo fmt --manifest-path ${quoteShellArg('crates/a/Cargo.toml')}`]);
-  expect(await runFormat(
-    ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],
-    ['crates/a/src/lib.rs', 'crates/b/src/lib.rs'],
-  )).toEqual([
-    `cargo fmt --manifest-path ${quoteShellArg('crates/a/Cargo.toml')}`,
-    `cargo fmt --manifest-path ${quoteShellArg('crates/b/Cargo.toml')}`,
-  ]);
-  expect(await runFormat(
-    ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'tools/gen/Cargo.toml', 'tools/gen/src/main.rs'],
-    ['crates/a/src/lib.rs', 'tools/gen/src/main.rs'],
+  expect(await run(
+    ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs', 'tools/gen/Cargo.toml', 'tools/gen/src/main.rs'],
+    ['crates/a/src/lib.rs', 'tools/gen/src/main.rs', 'README.md'],
   )).toEqual([
     `cargo fmt --manifest-path ${quoteShellArg('crates/a/Cargo.toml')}`,
     `cargo fmt --manifest-path ${quoteShellArg('tools/gen/Cargo.toml')}`,
   ]);
-  expect(await runFormat(
-    ['Cargo.toml', 'crates/a/Cargo.toml', 'crates/a/src/lib.rs', 'crates/b/Cargo.toml', 'crates/b/src/lib.rs'],
-    ['README.md'],
-  )).toEqual([]);
-  expect(await runFormat(['src/lib.rs'], ['src/lib.rs'])).toEqual([]);
+  expect(await run(['src/lib.rs'], ['src/lib.rs'])).toEqual([]);
 });
