@@ -61,12 +61,29 @@ export async function runTask(
     initTaskState(s.writer, unit.id, task.id, taskBase);
     updateTaskState(s.writer, unit.id, task.id, { status: 'running', base: taskBase });
 
+    const shouldAudit = unit.tasks.length > 1;
     const maxFailures = s.spec.verification.maxTaskAuditFailures;
     let candidate = taskBase;
     let activeFindings: Issue[] = [];
     const recordedFindingIds: number[] = [];
     const pendingSpillovers: OutOfScopeEditRecord[] = [];
     let auditFailures = 0;
+
+    async function commitAndFinish(): Promise<TaskRunResult> {
+      const committed = await unitBranch.commit(
+        taskBase,
+        candidate,
+        { unitId: unit.id, taskId: task.id, message: `task:${unit.id}:${task.id}` },
+        signal,
+      );
+      updateTaskState(s.writer, unit.id, task.id, { status: 'done', result: committed, auditFailures });
+      return {
+        status: 'done',
+        revision: committed,
+        auditFailures,
+        openFindings: [],
+      };
+    }
 
     for (let round = 0; ; round++) {
       signal.throwIfAborted();
@@ -118,6 +135,8 @@ export async function runTask(
         failStep(s.writer, implStep.id, String(error), { result: candidate });
         throw error;
       }
+
+      if (!shouldAudit) return commitAndFinish();
 
       signal.throwIfAborted();
       const auditStep = startStep(s.writer, {
@@ -220,19 +239,7 @@ export async function runTask(
           updateFindingsStatus(s.writer, recordedFindingIds, 'confirmed', { resolvedStepId: auditStep.id });
         }
         completeStep(s.writer, auditStep.id, { result: candidate, summary: auditOutput.summary });
-        const committed = await unitBranch.commit(
-          taskBase,
-          candidate,
-          { unitId: unit.id, taskId: task.id, message: `task:${unit.id}:${task.id}` },
-          signal,
-        );
-        updateTaskState(s.writer, unit.id, task.id, { status: 'done', result: committed, auditFailures });
-        return {
-          status: 'done',
-          revision: committed,
-          auditFailures,
-          openFindings: [],
-        };
+        return commitAndFinish();
       }
 
       auditFailures++;

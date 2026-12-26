@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
+import { z } from 'zod';
 import { result } from '../../src/contracts.ts';
 import { checkpoint } from '../../src/state/checkpoints.ts';
 import { readFacts } from '../../src/state/read-model.ts';
@@ -62,8 +63,88 @@ it('captures justified outOfScopeEdits, confirms them in task audit, and merges 
   expect(foreignKeyViolations(db)).toEqual([]);
 });
 
-it('rejects harmful spillover via task audit findings and repairs it in the bounded task repair loop', async () => {
+const parityChangeSchema = z.object({
+  key: z.string(),
+  delta: z.object({
+    path: z.string(),
+    before: z.object({ blob: z.string(), mode: z.string() }).nullable(),
+    after: z.object({ blob: z.string(), mode: z.string() }).nullable(),
+  }).optional(),
+  patch: z.string().optional(),
+});
+
+it('reviews single-task outOfScopeEdits with diff evidence in unit parity without task audit', async () => {
   const f = await fixture([unit('lib')], 1);
+  let sawTaskAudit = false;
+  let paritySpilloverChange: z.infer<typeof parityChangeSchema> | undefined;
+
+  f.intercept.writer = async (a, cwd) => {
+    if (a.job === 'scaffold') {
+      await mkdir(join(cwd, 'lib'), { recursive: true });
+      await writeFile(join(cwd, 'package.json'), '{"name":"units","private":true,"type":"module"}\n');
+      await writeFile(join(cwd, 'shared.ts'), 'export const value = 1;\n');
+      return result.parse({ status: 'pass', summary: 'scaffold' });
+    }
+    if (a.job === 'task') {
+      await mkdir(join(cwd, 'lib'), { recursive: true });
+      await writeFile(join(cwd, 'lib/module'), 'export const lib = 1;\n');
+      await writeFile(join(cwd, 'shared.ts'), 'export const value = 2;\n');
+      return result.parse({
+        status: 'pass',
+        summary: 'updated shared value',
+        outOfScopeEdits: [{ path: 'shared.ts', reason: 'bump shared constant' }],
+      });
+    }
+    return undefined;
+  };
+  f.intercept.auditor = async a => {
+    if (a.job === 'task') {
+      sawTaskAudit = true;
+      return undefined;
+    }
+    if (a.job === 'parity') {
+      const lines = (a.evidence ?? '').split('\n').slice(1).filter(Boolean);
+      const changes = lines.map(line => parityChangeSchema.parse(JSON.parse(line)));
+      paritySpilloverChange = changes.find(change => change.key === 'spillover:shared.ts');
+      return result.parse({
+        status: 'pass',
+        summary: 'parity approved spillover',
+        spilloverReview: [{ path: 'shared.ts', approved: true, note: 'reviewed in parity' }],
+      });
+    }
+    return undefined;
+  };
+
+  const head = await f.execute('run', 'unit:lib');
+  expect(sawTaskAudit).toBe(false);
+  expect(paritySpilloverChange).toMatchObject({
+    key: 'spillover:shared.ts',
+    delta: { path: 'shared.ts' },
+  });
+  expect(paritySpilloverChange?.delta?.before).not.toBeNull();
+  expect(paritySpilloverChange?.delta?.after).not.toBeNull();
+  expect(paritySpilloverChange?.patch).toContain('shared.ts');
+  expect(f.show(head.commit, 'shared.ts')).toBe('export const value = 2;\n');
+
+  using db = f.read();
+  const facts = readFacts(db);
+  expect(facts.steps.some(s => s.kind === 'task-audit')).toBe(false);
+  expect(facts.outOfScopeEdits).toMatchObject([{
+    unitId: 'lib',
+    taskId: 'make-lib',
+    path: 'shared.ts',
+    justification: 'bump shared constant',
+    auditStatus: 'confirmed',
+    auditNote: 'reviewed in parity',
+  }]);
+  expect(foreignKeyViolations(db)).toEqual([]);
+});
+
+it('rejects harmful spillover via task audit findings and repairs it in the bounded task repair loop', async () => {
+  const f = await fixture([{
+    ...unit('lib'),
+    tasks: [task('make-lib', 'lib/module'), task('make-helper', 'lib/helper.ts')],
+  }], 1);
   let repaired = false;
 
   f.intercept.writer = async (a, cwd) => {
@@ -73,7 +154,7 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
       await writeFile(join(cwd, 'shared.ts'), 'export const safe = true;\n');
       return result.parse({ status: 'pass', summary: 'scaffold' });
     }
-    if (a.job === 'task') {
+    if (a.job === 'task' && a.scope.includes('lib/module')) {
       await mkdir(join(cwd, 'lib'), { recursive: true });
       await writeFile(join(cwd, 'lib/module'), 'export const lib = 1;\n');
       if (a.findings.length === 0) {
@@ -95,7 +176,7 @@ it('rejects harmful spillover via task audit findings and repairs it in the boun
     return undefined;
   };
   f.intercept.auditor = async (a, cwd) => {
-    if (a.job === 'task') {
+    if (a.job === 'task' && a.scope.includes('lib/module')) {
       const content = readFileSync(join(cwd, 'shared.ts'), 'utf8');
       if (content.includes('false')) {
         return result.parse({

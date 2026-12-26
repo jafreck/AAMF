@@ -37,11 +37,23 @@ const plan = proposal.parse({
           paths: ['src/core/parse.ts'],
           obligations: ['ob-parse'],
         },
+        {
+          id: 'format',
+          description: 'Implement formatter',
+          sources: ['old/format.ts'],
+          paths: ['src/core/format.ts'],
+          obligations: [],
+        },
       ],
     },
   ],
   obligations: [{ id: 'ob-parse', description: 'Parse valid and invalid inputs accurately' }],
   finalization: { tests: ['tests/e2e.test.js'] },
+});
+
+const singleTaskPlan = proposal.parse({
+  ...plan,
+  units: [{ ...plan.units[0], tasks: [plan.units[0].tasks[0]] }],
 });
 
 function createFakeGit(options: {
@@ -410,5 +422,48 @@ describe('runTask', () => {
     );
     expect(skipped.status).toBe('done');
     expect(harness.calls).toHaveLength(1);
+  });
+
+  it('skips task-audit for single-task units, records pending spillovers, and commits directly', async () => {
+    const harness = createTestHarness({
+      nextCapture: () => ({
+        changed: ['src/core/parse.ts', 'src/core/index.ts'],
+        extra: ['src/core/index.ts'],
+      }),
+      dispatch() {
+        return {
+          status: 'pass',
+          summary: 'Implemented sole task',
+          findings: [],
+          outOfScopeEdits: [{ path: 'src/core/index.ts', reason: 'Re-export parse' }],
+        };
+      },
+    });
+    using _db = harness.db;
+
+    const result = await runTask(
+      harness.services,
+      singleTaskPlan.units[0],
+      singleTaskPlan.units[0].tasks[0],
+      singleTaskPlan,
+      harness.branch,
+      0,
+      new AbortController().signal,
+    );
+
+    expect(result.status).toBe('done');
+    expect(result.auditFailures).toBe(0);
+    expect(harness.commits).toHaveLength(1);
+    expect(harness.calls.map(c => `${c.role}.${c.job}`)).toEqual(['implementer.task']);
+    expect(listSteps(harness.db, { unitId: 'core', taskId: 'parse' }).map(s => s.kind)).toEqual(['implement']);
+    expect(listOutOfScopeEdits(harness.db, { unitId: 'core', taskId: 'parse' })).toEqual([
+      expect.objectContaining({
+        path: 'src/core/index.ts',
+        justification: 'Re-export parse',
+        auditStatus: 'pending',
+      }),
+    ]);
+    expect(getTaskState(harness.db, 'core', 'parse')?.status).toBe('done');
+    expect(harness.locks.activeLocks().size).toBe(0);
   });
 });
