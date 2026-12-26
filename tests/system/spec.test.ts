@@ -84,7 +84,7 @@ it('fails closed on invalid cross-field settings, ambiguous identities and produ
 
 it('separates immutable setup, proposal settings, verification, auditing and future work', () => {
   const baseline = config({
-    oracle: { captureCommand: 'capture', verifyCommand: 'verify' },
+    oracle: { verifyCommand: 'verify' },
     source: { ...source, assets: [{ path: 'sample', notes: 'original' }] },
   });
   function changes(update: (spec: Spec) => void) {
@@ -96,7 +96,7 @@ it('separates immutable setup, proposal settings, verification, auditing and fut
       .map(([name]) => name);
   }
   expect(changes(s => { s.source.branch = 'release'; })).toEqual(['source']);
-  expect(changes(s => { s.oracle!.captureCommand = 'recapture'; })).toEqual(['source', 'compiler', 'proof']);
+  expect(changes(s => { s.oracle!.verifyCommand = 'reverify'; })).toEqual(['compiler', 'proof']);
   expect(changes(s => { s.pipeline.maxLinesPerTask++; })).toEqual(['proposal']);
   expect(changes(s => { s.policy.apiCompatibility = 'strict'; })).toEqual(['proposal', 'compiler', 'proof']);
   expect(changes(s => { s.policy.waivers.push({ id: 'W', scope: 'test', approvedBy: 'owner', reason: 'empty' }); }))
@@ -111,15 +111,13 @@ it('separates immutable setup, proposal settings, verification, auditing and fut
   })).toEqual([]);
 });
 
-it('pins external scripts by bytes once per load and separates capture from verification', () => {
+it('pins external verification scripts by bytes once per load', () => {
   mkdirSync(directory);
   const verifier = join(directory, 'external checker.mjs');
-  const capture = join(directory, 'capture.mjs');
   writeFileSync(verifier, 'process.exit(0)');
-  writeFileSync(capture, 'process.exit(0)');
   const input = {
     target: { ...target, language: 'js' },
-    oracle: { captureCommand: `node "${capture}"`, verifyCommand: `node "${verifier}"` },
+    oracle: { verifyCommand: `node "${verifier}"` },
   };
   const original = config(input);
   const before = verificationProfile(original);
@@ -129,8 +127,6 @@ it('pins external scripts by bytes once per load and separates capture from veri
   expect(binding(changed)).toEqual(binding(original));
   expect(compilerProfile(changed)).not.toBe(compilerProfile(original));
   expect(verificationProfile(changed)).not.toBe(before);
-  writeFileSync(capture, 'process.exit(1)');
-  expect(binding(load(file))).not.toEqual(binding(changed));
   rmSync(verifier);
   expect(() => load(file)).toThrow(/missing or unreadable/);
 });

@@ -8,7 +8,7 @@ export function fixture(file = ':memory:', config: unknown = {}) {
   onTestFinished(() => db.close());
   const writer = claim(db, config);
   const base = { commit: 'init', tree: 'original' };
-  recordSource(writer, { fingerprint: 'source', baseline: null });
+  recordSource(writer, { fingerprint: 'source' });
   const initStep = startStep(writer, { stage: 0, kind: 'init', name: 'init', base });
   completeStep(writer, initStep.id, { result: base });
   const init = recordCheckpoint(writer, { name: 'init', stage: 0, revision: base, stepId: initStep.id });

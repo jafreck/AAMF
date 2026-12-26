@@ -68,14 +68,14 @@ describe('checkpoints, sources, objects, and plans', () => {
     const manifest = JSON.stringify({ files: ['a.c'] });
     const fp = createHash('sha256').update(manifest).digest('hex');
 
-    const stored = recordSource(writer, { fingerprint: fp, manifest, baseline: '{"ok":true}', overview: '{}' });
+    const stored = recordSource(writer, { fingerprint: fp, manifest, overview: '{}' });
     expect(stored.fingerprint).toBe(fp);
     expect(boundSource(db)).toEqual(stored);
     expect(sourceBinding(db, fp)).toEqual(stored);
 
-    expect(recordSource(writer, { fingerprint: fp, manifest, baseline: '{"ok":true}' })).toEqual(stored);
+    expect(recordSource(writer, { fingerprint: fp, manifest })).toEqual(stored);
     expect(() => sourceBinding(db, 'other')).toThrow('Source identity changed');
-    expect(() => recordSource(writer, { fingerprint: fp, manifest, baseline: '{"ok":false}' })).toThrow('Source baseline changed');
+    expect(() => recordSource(writer, { fingerprint: 'other' })).toThrow('Source identity changed');
     expect(() => recordSource(writer, { fingerprint: 'bad', manifest })).toThrow('Invalid source manifest');
   });
 

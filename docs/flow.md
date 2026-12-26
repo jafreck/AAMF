@@ -24,7 +24,7 @@ Every named boundary (`init`, `plan`, `skeleton`, `unit:<id>`, `oracle`, `verifi
 
 | Stage | Checkpoint | What Happens | Deep Dive |
 | --- | --- | --- | --- |
-| 0 · Source | `init` | Snapshot selected source & deliverable assets, build/reuse Lore SCIP index, capture optional oracle baseline, pin initial target Git tree. | [Planning & Decomposition](planning-and-decomposition.md) |
+| 0 · Source | `init` | Snapshot selected source & deliverable assets, build/reuse Lore SCIP index, pin initial target Git tree. | [Planning & Decomposition](planning-and-decomposition.md) |
 | 1 · Proposal | `plan` | Planner designs target architecture, Unit DAG, Task DAG, ownership (`fileMappings` / `symbolOwnership`), `retiredSources`, `seamBreaks`, contracts, and obligations. Runtime validates coverage, derives seam dependencies, and splits/coalesces tasks. | [Planning & Decomposition](planning-and-decomposition.md) |
 | 2 · Scaffold | `skeleton` | Copy deliverable assets, author compiling workspace skeleton and manifests, run deterministic scaffold build gates, and activate the plan. | [Planning & Decomposition](planning-and-decomposition.md) |
 | 3 · Units | `unit:<id>` | Continuous Unit DAG + Task DAG scheduling with exclusive file locks. Per task: edit-only code -> semantic audit -> bounded repair (default 3). Per unit: build/lint/test + repair -> semantic parity audit + cohesive parallel repair (default max 3) -> single merge with eager transitive blast-radius re-verification. | [Execution & Concurrency](execution-and-concurrency.md) |

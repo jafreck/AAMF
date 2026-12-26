@@ -25,7 +25,6 @@ CREATE TABLE sessions (
 
 CREATE TABLE sources (
   fingerprint TEXT NOT NULL PRIMARY KEY,
-  baseline TEXT,
   digest TEXT NOT NULL,
   manifest TEXT,
   overview TEXT

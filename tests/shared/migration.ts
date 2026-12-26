@@ -19,7 +19,7 @@ export function repository(spec: Spec) {
 
 beforeEach(() => {
   vi.spyOn(tools, 'collectToolchain').mockReturnValue({
-    capture: undefined, verification: { executables: {}, modules: [] },
+    verification: { executables: {}, modules: [] },
   });
   vi.spyOn(workspace, 'openGit').mockImplementation(async spec => repository(spec).git);
   vi.spyOn(workspace, 'lock').mockImplementation(async () => async () => {});

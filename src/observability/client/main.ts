@@ -40,7 +40,6 @@ const idle: Usage = { calls: 0, input: unmeasured, output: unmeasured, cacheRead
 const phaseDisplay: Record<NonExecutingPhase, { label: string; placement: 'leading' | 'trailing' }> = {
   starting: { label: 'starting session', placement: 'leading' },
   indexing: { label: 'indexing source', placement: 'leading' },
-  baseline: { label: 'capturing baseline', placement: 'leading' },
   recovery: { label: 'recovering state', placement: 'leading' },
   adopting: { label: 'adopting change', placement: 'trailing' },
   finishing: { label: 'finishing session', placement: 'trailing' },

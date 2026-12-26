@@ -122,7 +122,6 @@ export async function initialize(s: Services): Promise<void> {
   const initStep = startStep(s.writer, { stage: 0, kind: 'init', name: 'init', base: first });
   recordSource(s.writer, {
     fingerprint: s.source.fingerprint,
-    baseline: s.baseline ?? null,
     manifest: sourceManifest(s.source) ?? null,
     overview: s.source.overview,
   });
@@ -316,7 +315,6 @@ async function runScaffoldAttempt(
         () => s.verify({
           cwd,
           sourceRoot: s.source.root,
-          baseline: s.baseline,
           stage: options.stage,
           signal,
           scope: 'scaffold',

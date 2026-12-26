@@ -85,7 +85,7 @@ const rules = {
     commandTimeoutMs: 'verification',
   },
   oracle: {
-    captureCommand: 'immutable', verifyCommand: 'verification', differentialCommand: 'verification',
+    verifyCommand: 'verification', differentialCommand: 'verification',
     timeoutMs: 'verification', network: 'verification',
     assetsPath: 'verification',
     loopbackListeners: { '*': { name: 'verification', host: 'verification' } },
@@ -134,19 +134,14 @@ function settings(value: unknown, tree: Tree = rules, path: string[] = []): Sett
 const host = Object.freeze({ platform: process.platform, arch: process.arch, node: process.versions.node });
 const resolved = new WeakMap<Spec, ReturnType<typeof evaluate>>();
 const tools = new WeakMap<Spec, ReturnType<typeof collectToolchain>>();
-const installed = new WeakMap<Spec, { capture?: string[]; verification: string[] }>();
+const installed = new WeakMap<Spec, string[]>();
 
 export async function bindVerificationEnvironment(spec: Spec, signal?: AbortSignal) {
   pinVerificationTools(spec);
   const pins = tools.get(spec)!;
-  const capture = pins.capture?.modules ?? [];
   const verification = pins.verification.modules;
-  if (!capture.length && !verification.length) return;
-  const identities = await fingerprintModules([...capture, ...verification], signal);
-  installed.set(spec, {
-    capture: capture.length ? identities.slice(0, capture.length) : undefined,
-    verification: identities.slice(capture.length),
-  });
+  if (!verification.length) return;
+  installed.set(spec, await fingerprintModules(verification, signal));
   resolved.set(spec, immutable(evaluate(spec, sourcePacks(spec), language(spec, spec.target.language))));
 }
 
@@ -183,15 +178,14 @@ function evaluate(spec: Spec, sources: Pack[], target: Pack) {
     .map(item => [JSON.stringify(item.path), item.value]));
   const source = {
     inputs: select('immutable'), profiles: profiles.map(item => item.name),
-    captureTools: pinned?.capture, captureModules: installed.get(spec)?.capture,
     indexing: sources.map(({ id, extensions, indexing }) => ({ id, extensions: [...extensions], scip: indexing.scip })),
   };
   const digestInputs = packDigestInputs(target, spec);
   const plan = digest('proposal', { inputs: select('plan'), ...digestInputs });
   const compiler = digest('compiler', {
     host, analyzerVersion: 1, reporterVersion: 1, inputs: select('verification'),
-    tools: pinned, modules: installed.get(spec)?.verification,
-    commands: { ...target.commands, ...spec.target.commands }, capture: spec.oracle?.captureCommand,
+    tools: pinned, modules: installed.get(spec),
+    commands: { ...target.commands, ...spec.target.commands },
     pack: digestInputs, policy: spec.policy,
     confined: spec.pipeline.confinement.enabled,
     profiles: profiles.map(({ name, defines, platform }) => ({ name, defines, platform })),

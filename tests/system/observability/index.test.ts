@@ -64,7 +64,7 @@ test('a snapshot ignores uncommitted changes and projects active generation stat
   const { file, db, writer } = fixture(onTestFinished);
   const base = { commit: 'main', tree: 'tree' };
   const after = { commit: 'done', tree: 'done-tree' };
-  recordSource(writer, { fingerprint: 'src', baseline: null });
+  recordSource(writer, { fingerprint: 'src' });
   const plan = proposal.parse({
     architecture: 'Modular layout',
     obligations: [{ id: 'rule', description: 'Preserve behavior' }],
@@ -180,7 +180,7 @@ test('a snapshot records rewind, retry and adopt generation transitions and inte
   const rev0 = { commit: 'c0', tree: 't0' };
   const rev1 = { commit: 'c1', tree: 't1' };
   const rev2 = { commit: 'c2', tree: 't2' };
-  recordSource(writer, { fingerprint: 'src', baseline: null });
+  recordSource(writer, { fingerprint: 'src' });
   const plan = proposal.parse({
     architecture: 'arch',
     obligations: [{ id: 'ob1', description: 'Preserve behavior' }],

@@ -57,7 +57,7 @@ const config = {
     offlineVerify: true, commandTimeoutMs: 1000,
   },
   oracle: {
-    captureCommand: 'capture', verifyCommand: 'compare', differentialCommand: 'diff',
+    verifyCommand: 'compare', differentialCommand: 'diff',
     timeoutMs: 2000,
     network: 'unix-socket', assetsPath: 'oracle-assets',
     loopbackListeners: [{ name: 'worker-rpc', host: '127.0.0.1' }],
