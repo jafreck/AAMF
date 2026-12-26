@@ -150,6 +150,42 @@ test('composes exact preimages, rejecting same-file changes and directory/file c
   expect(cli('show', `${result.commit}:b`)).toBe('independent');
 });
 
+test('three-way merges non-overlapping text hunks and reports conflicts without committing markers', async () => {
+  const base = await edit(empty, async cwd => {
+    await writeFile(join(cwd, 'shared.txt'), 'line1\nline2\nline3\nline4\nline5\n');
+    await writeFile(join(cwd, 'bin.dat'), Buffer.from([0, 1, 2]));
+  });
+  const delta = await edit(base, cwd =>
+    writeFile(join(cwd, 'shared.txt'), 'line1-delta\nline2\nline3\nline4\nline5\n'));
+  const onto = await edit(base, cwd =>
+    writeFile(join(cwd, 'shared.txt'), 'line1\nline2\nline3\nline4\nline5-onto\n'));
+
+  const clean = await git.merge(base, delta, onto, 'clean 3-way');
+  expect(clean.conflicts).toEqual([]);
+  expect(cli('show', `${clean.revision.commit}:shared.txt`))
+    .toBe('line1-delta\nline2\nline3\nline4\nline5-onto');
+
+  const conflicting = await edit(base, cwd =>
+    writeFile(join(cwd, 'shared.txt'), 'line1-onto\nline2\nline3\nline4\nline5\n'));
+  const conflicted = await git.merge(base, delta, conflicting, 'conflicting 3-way');
+  expect(conflicted.conflicts).toHaveLength(1);
+  expect(conflicted.conflicts[0]).toMatchObject({ path: 'shared.txt', reason: 'content' });
+  expect(conflicted.conflicts[0].markers).toContain('<<<<<<< current');
+  expect(conflicted.conflicts[0].markers).toContain('||||||| base');
+  expect(conflicted.conflicts[0].markers).toContain('>>>>>>> incoming');
+  expect(cli('show', `${conflicted.revision.commit}:shared.txt`))
+    .toBe('line1-onto\nline2\nline3\nline4\nline5');
+
+  const delDelta = await edit(base, cwd => rm(join(cwd, 'shared.txt')));
+  const modDel = await git.merge(base, delDelta, onto, 'modify-delete');
+  expect(modDel.conflicts).toEqual([{ path: 'shared.txt', reason: 'modify-delete' }]);
+
+  const binDelta = await edit(base, cwd => writeFile(join(cwd, 'bin.dat'), Buffer.from([0, 9, 2])));
+  const binOnto = await edit(base, cwd => writeFile(join(cwd, 'bin.dat'), Buffer.from([0, 8, 2])));
+  const binMerge = await git.merge(base, binDelta, binOnto, 'binary');
+  expect(binMerge.conflicts).toEqual([{ path: 'bin.dat', reason: 'binary' }]);
+});
+
 test('validates named pins and trees, refusing moved refs and sweeping only this run', async () => {
   const rev = await edit(empty, cwd => writeFile(join(cwd, 'a'), 'x'));
   await using other = await openGit(spec, 'other');

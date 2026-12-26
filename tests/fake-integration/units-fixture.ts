@@ -46,12 +46,14 @@ export async function fixture(units: unknown[], budget = 1, concurrency = 2, tar
     writer?: (assignment: Assignment, cwd: string) => Promise<Result | string | undefined>;
     auditor?: (assignment: Assignment, cwd: string) => Promise<Result | undefined>;
     verify?: Verify;
+    reconcile?: (cwd: string, changedPaths: readonly string[], signal: AbortSignal) => Promise<readonly string[]>;
   } = {};
   const execute = (action: Action, stop: Stop, signal = new AbortController().signal) =>
     migrate(spec, action, stop, signal, {
       index: async () => ({ files, root: spec.source.path, fingerprint: 'source', overview: 'test',
         context: async paths => paths.join(', ') }),
       verify: intercept.verify ?? (async subject => [{ name: subject.scope, passed: true, diagnostics: '', durationMs: 1 }]),
+      reconcile: intercept.reconcile,
       dispatch: spec.agents.runtime === 'replay' ? undefined : async (a, { cwd }) => {
         calls.push(a);
         if (a.role === 'planner') {

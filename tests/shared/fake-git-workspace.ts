@@ -6,8 +6,88 @@ import { inScope, type Revision } from '../../src/contracts.ts';
 import { language } from '../../src/languages/index.ts';
 import type { Spec } from '../../src/spec.ts';
 import { files, snapshot } from '../../src/verification/tree.ts';
-import type { Git } from '../../src/workspace/index.ts';
-import { compose, differences, entry, type Tree } from '../../src/workspace/trees.ts';
+import type { Git, MergeConflict } from '../../src/workspace/index.ts';
+import { assertNoDirectoryConflict, compose, differences, entry, planMerge, type Tree } from '../../src/workspace/trees.ts';
+
+function splitLines(text: string): string[] {
+  if (!text) return [];
+  const parts = text.match(/[^\n]*\n|[^\n]+/g);
+  return parts ?? [];
+}
+
+interface Hunk {
+  start: number;
+  end: number;
+  lines: string[];
+}
+
+function diffHunks(base: readonly string[], target: readonly string[]): Hunk[] {
+  const n = base.length;
+  const m = target.length;
+  const dp: number[][] = Array.from({ length: n + 1 }, () => Array.from({ length: m + 1 }, () => 0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = base[i] === target[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const hunks: Hunk[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && base[i] === target[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    const start = i;
+    const lines: string[] = [];
+    while ((i < n || j < m) && !(i < n && j < m && base[i] === target[j])) {
+      if (i < n && (j === m || dp[i + 1][j] >= dp[i][j + 1])) i++;
+      else lines.push(target[j++]);
+    }
+    hunks.push({ start, end: i, lines });
+  }
+  return hunks;
+}
+
+function sameLines(a: readonly string[], b: readonly string[]) {
+  return a.length === b.length && a.every((line, idx) => line === b[idx]);
+}
+
+function threeWayMerge(baseBuf: Buffer, oursBuf: Buffer, theirsBuf: Buffer): { conflict: false; merged: Buffer } | { conflict: true; markers: string } {
+  const base = splitLines(baseBuf.toString('utf8'));
+  const ours = splitLines(oursBuf.toString('utf8'));
+  const theirs = splitLines(theirsBuf.toString('utf8'));
+  const left = diffHunks(base, ours);
+  const right = diffHunks(base, theirs);
+  const applied: Hunk[] = [];
+  for (const l of left) applied.push(l);
+  for (const r of right) {
+    const overlapping = left.filter(l => {
+      if (l.start === l.end && r.start === r.end) return l.start === r.start;
+      return l.start < r.end && r.start < l.end;
+    });
+    if (overlapping.length) {
+      if (overlapping.length === 1 && overlapping[0].start === r.start && overlapping[0].end === r.end
+        && sameLines(overlapping[0].lines, r.lines)) continue;
+      return {
+        conflict: true,
+        markers: [
+          '<<<<<<< current', oursBuf.toString('utf8').replace(/\n$/, ''),
+          '||||||| base', baseBuf.toString('utf8').replace(/\n$/, ''),
+          '=======', theirsBuf.toString('utf8').replace(/\n$/, ''),
+          '>>>>>>> incoming',
+        ].join('\n') + '\n',
+      };
+    }
+    applied.push(r);
+  }
+  const merged = [...base];
+  for (const hunk of applied.sort((a, b) => b.start - a.start)) {
+    merged.splice(hunk.start, hunk.end - hunk.start, ...hunk.lines);
+  }
+  return { conflict: false, merged: Buffer.from(merged.join(''), 'utf8') };
+}
 
 function nativeOnly(): never {
   throw new Error('Use the native Git suite for adoption, bundles and export');
@@ -121,6 +201,51 @@ export function createKeyedFakeWorkspace(spec: Spec, store?: string) {
     async compose(base, delta, onto, message) {
       const merged = compose(load(base), load(delta), load(onto), pack);
       return materialize(merged, cwd => save(cwd, message, onto, ['.']));
+    },
+    async merge(base, delta, onto, message) {
+      const before = load(base);
+      const after = load(delta);
+      const current = load(onto);
+      const { merged, conflicts: conflictPaths } = planMerge(before, after, current, pack);
+      const conflicts: MergeConflict[] = [];
+      for (const name of conflictPaths) {
+        const bVal = before.get(name);
+        const dVal = after.get(name);
+        const oVal = current.get(name);
+        if (!bVal || !dVal || !oVal) {
+          conflicts.push({ path: name, reason: 'modify-delete' });
+          continue;
+        }
+        const bEntry = entry(bVal);
+        const dEntry = entry(dVal);
+        const oEntry = entry(oVal);
+        if (bEntry.mode === '120000' || dEntry.mode === '120000' || oEntry.mode === '120000') {
+          conflicts.push({ path: name, reason: 'symlink' });
+          continue;
+        }
+        if (bEntry.mode !== dEntry.mode || bEntry.mode !== oEntry.mode) {
+          conflicts.push({ path: name, reason: 'mode' });
+          continue;
+        }
+        const bBuf = blobs.get(bEntry.blob)!;
+        const dBuf = blobs.get(dEntry.blob)!;
+        const oBuf = blobs.get(oEntry.blob)!;
+        if (bBuf.includes(0) || dBuf.includes(0) || oBuf.includes(0)) {
+          conflicts.push({ path: name, reason: 'binary' });
+          continue;
+        }
+        const result = threeWayMerge(bBuf, oBuf, dBuf);
+        if (result.conflict) {
+          conflicts.push({ path: name, reason: 'content', markers: result.markers });
+        } else {
+          const oid = createHash('sha1').update(`blob ${result.merged.length}\0`).update(result.merged).digest('hex');
+          blobs.set(oid, result.merged);
+          merged.set(name, `${oEntry.mode} ${oid}`);
+        }
+      }
+      assertNoDirectoryConflict(merged);
+      const revision = await materialize(merged, cwd => save(cwd, message, onto, ['.']));
+      return { revision, conflicts };
     },
     async changed(base, head) {
       return differences(load(base), load(head));

@@ -30,6 +30,23 @@ async function formatRust(job: ToolJob, targets: readonly string[]): Promise<voi
   }
 }
 
+async function reconcileRust(
+  job: ToolJob,
+  changedPaths: readonly string[],
+  options: { readonly offline: boolean },
+): Promise<readonly string[]> {
+  if (!changedPaths.some(file => cargoManifest.matches(file))) return [];
+  if (!job.paths.includes('Cargo.lock')) return [];
+  const flag = options.offline ? ' --offline' : '';
+  const result = await job.run(`cargo metadata --format-version 1${flag}`);
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `Failed to reconcile Cargo.lock (exit ${result.exitCode}): ${[result.stderr, result.stdout].filter(Boolean).join('\n').trim()}`,
+    );
+  }
+  return ['Cargo.lock'];
+}
+
 export const rustPack = definePack({
   id: 'rust',
   extensions: 'rs',
@@ -55,6 +72,7 @@ export const rustPack = definePack({
       ? value.replace(/^cargo (?:\+\S+ )?(?:build|test|clippy|check)\b/, '$& --locked')
       : value,
     format: formatRust,
+    reconcile: reconcileRust,
   },
   commands: {
     build: 'cargo build --workspace',

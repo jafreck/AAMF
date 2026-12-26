@@ -4,7 +4,7 @@ import { language, manifests, policy, resolveReporter, runTestsWithReporter } fr
 import { applicableProfiles, digest, verificationProfile, type Spec } from '../spec.ts';
 import { GateFailure } from './findings.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
-import { disposable, formatInSandbox, type Job } from './sandbox.ts';
+import { disposable, formatInSandbox, reconcileInSandbox, type Job } from './sandbox.ts';
 
 export { captureBaseline, validateBaseline } from './oracle.ts';
 
@@ -213,6 +213,14 @@ export function createFormat(spec: Spec) {
   return async (cwd: string, paths: readonly string[], signal: AbortSignal) => {
     await formatInSandbox(spec, cwd, paths, signal, (job, allowed) => format(job, allowed));
   };
+}
+
+export function createReconcile(spec: Spec) {
+  const pack = language(spec, spec.target.language);
+  const reconcile = pack.environment.reconcile;
+  if (!reconcile) return undefined;
+  return (cwd: string, changedPaths: readonly string[], signal: AbortSignal) =>
+    reconcileInSandbox(spec, cwd, changedPaths, signal, (job, changed, options) => reconcile(job, changed, options));
 }
 
 export function createVerify(spec: Spec): Verify {

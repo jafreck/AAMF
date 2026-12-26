@@ -273,3 +273,35 @@ it('scopes Rust formatting to owning Cargo manifests', async () => {
   ]);
   expect(await run(['src/lib.rs'], ['src/lib.rs'])).toEqual([]);
 });
+
+it('reconciles Cargo.lock via Cargo metadata and preserves offline policy', async () => {
+  const rust = language(config('rust'), 'rust');
+  const run = async (paths: string[], changed: string[], offline: boolean, exitCode = 0) => {
+    const commands: string[] = [];
+    const updated = await rust.environment.reconcile!({
+      root: '/work', cwd: '/work', paths,
+      run: async command => {
+        commands.push(command);
+        return { stdout: '', stderr: exitCode ? 'network disabled' : '', exitCode };
+      },
+    }, changed, { offline });
+    return { commands, updated };
+  };
+  expect(await run(['Cargo.toml', 'Cargo.lock', 'crates/a/Cargo.toml'], ['crates/a/Cargo.toml'], true)).toEqual({
+    commands: ['cargo metadata --format-version 1 --offline'],
+    updated: ['Cargo.lock'],
+  });
+  expect(await run(['Cargo.toml', 'Cargo.lock', 'crates/a/Cargo.toml'], ['crates/a/Cargo.toml'], false)).toEqual({
+    commands: ['cargo metadata --format-version 1'],
+    updated: ['Cargo.lock'],
+  });
+  expect(await run(['Cargo.toml', 'Cargo.lock'], ['crates/a/src/lib.rs'], true)).toEqual({
+    commands: [],
+    updated: [],
+  });
+  expect(await run(['Cargo.toml', 'crates/a/Cargo.toml'], ['crates/a/Cargo.toml'], true)).toEqual({
+    commands: [],
+    updated: [],
+  });
+  await expect(run(['Cargo.toml', 'Cargo.lock'], ['Cargo.toml'], true, 101)).rejects.toThrow(/network disabled/);
+});

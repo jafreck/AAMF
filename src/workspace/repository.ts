@@ -5,15 +5,40 @@ import { nullDevice } from '../platform.ts';
 import type { Spec } from '../spec.ts';
 import type { Run } from './trees.ts';
 
-export function runner(spec: Spec, cwd = spec.target.outputPath): Run {
+function gitEnv(spec: Spec) {
   const { authorName, authorEmail } = spec.target.git;
   const sink = nullDevice();
-  const env = {
-    PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: sink,
-    GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
-    GIT_AUTHOR_NAME: authorName, GIT_AUTHOR_EMAIL: authorEmail, GIT_AUTHOR_DATE: '@946684800 +0000',
-    GIT_COMMITTER_NAME: authorName, GIT_COMMITTER_EMAIL: authorEmail, GIT_COMMITTER_DATE: '@946684800 +0000',
+  return {
+    sink,
+    env: {
+      PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: sink,
+      GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
+      GIT_AUTHOR_NAME: authorName, GIT_AUTHOR_EMAIL: authorEmail, GIT_AUTHOR_DATE: '@946684800 +0000',
+      GIT_COMMITTER_NAME: authorName, GIT_COMMITTER_EMAIL: authorEmail, GIT_COMMITTER_DATE: '@946684800 +0000',
+    },
   };
+}
+
+export function mergeFile(spec: Spec, ours: string, base: string, theirs: string): Promise<{ exitCode: number; stdout: Buffer }> {
+  const { env } = gitEnv(spec);
+  return new Promise((resolve, reject) => {
+    execFile('git', [
+      '-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync',
+      'merge-file', '-p', '--diff3',
+      '-L', 'current', '-L', 'base', '-L', 'incoming',
+      ours, base, theirs,
+    ], { env, encoding: 'buffer', maxBuffer: 512 * 1024 * 1024 }, (error, stdout) => {
+      if (!error) return resolve({ exitCode: 0, stdout });
+      if (typeof error.code === 'number' && error.code >= 1 && error.code <= 127) {
+        return resolve({ exitCode: error.code, stdout });
+      }
+      reject(error);
+    });
+  });
+}
+
+export function runner(spec: Spec, cwd = spec.target.outputPath): Run {
+  const { sink, env } = gitEnv(spec);
   const options = ['-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync', '-c', `core.hooksPath=${sink}`,
     '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'core.splitIndex=false', '-c', 'core.fsmonitor=false',
     '-c', 'core.ignoreCase=false', '-c', 'core.sparseCheckout=false', '-c', 'core.commitGraph=false',

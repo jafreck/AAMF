@@ -1,6 +1,6 @@
 import { PrivateWorktreePool, type PrivateWorktree } from '@cadre-dev/framework/workspace';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { id, path, type Revision } from '../contracts.ts';
@@ -8,11 +8,23 @@ import { language } from '../languages/index.ts';
 import type { Spec } from '../spec.ts';
 import { retention } from './integrity.ts';
 import { workspaceDirectory } from './lock.ts';
-import { repository, runner } from './repository.ts';
-import { compose, differences, entries, entry, snapshot, type Delta, type Entry, type Tree } from './trees.ts';
+import { mergeFile, repository, runner } from './repository.ts';
+import { assertNoDirectoryConflict, compose, differences, entries, entry, planMerge, snapshot, type Delta, type Entry, type Tree } from './trees.ts';
 
 export { lock } from './lock.ts';
+export { PreimageConflictError } from './trees.ts';
 export type { Entry, Delta } from './trees.ts';
+
+export interface MergeConflict {
+  readonly path: string;
+  readonly reason: 'content' | 'modify-delete' | 'mode' | 'binary' | 'symlink';
+  readonly markers?: string;
+}
+
+export interface MergeResult {
+  readonly revision: Revision;
+  readonly conflicts: readonly MergeConflict[];
+}
 
 export function blobId(format: Git['format'], data: string | Buffer): string {
   return createHash(format).update(`blob ${Buffer.byteLength(data)}\0`).update(data).digest('hex');
@@ -29,6 +41,7 @@ export interface Git extends AsyncDisposable {
   checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>): Promise<T>;
   snapshot(cwd: string, parent: Revision, scope: readonly string[], message: string): Promise<Revision>;
   compose(base: Revision, delta: Revision, onto: Revision, message: string): Promise<Revision>;
+  merge(base: Revision, delta: Revision, onto: Revision, message: string): Promise<MergeResult>;
   changed(base: Revision, head: Revision): Promise<string[]>;
   entries(rev: Revision): Promise<Map<string, Entry>>;
   readBlob(oid: string): Promise<Buffer>;
@@ -147,6 +160,60 @@ export async function openGit(spec: Spec, runId: string, restoreFormat?: Git['fo
       const [before, after, current] = await Promise.all([start, load(delta),
         base.commit === onto.commit && base.tree === onto.tree ? start : load(onto)]);
       return save(compose(before, after, current, pack), onto, message);
+    },
+    async merge(base, delta, onto, message) {
+      const start = load(base);
+      const [before, after, current] = await Promise.all([start, load(delta),
+        base.commit === onto.commit && base.tree === onto.tree ? start : load(onto)]);
+      const { merged, conflicts: conflictPaths } = planMerge(before, after, current, pack);
+      const conflicts: MergeConflict[] = [];
+      if (conflictPaths.length) {
+        const dir = await mkdtemp(join(tmpdir(), 'aamf-merge-'));
+        try {
+          for (const name of conflictPaths) {
+            const bVal = before.get(name);
+            const dVal = after.get(name);
+            const oVal = current.get(name);
+            if (!bVal || !dVal || !oVal) {
+              conflicts.push({ path: name, reason: 'modify-delete' });
+              continue;
+            }
+            const bEntry = entry(bVal);
+            const dEntry = entry(dVal);
+            const oEntry = entry(oVal);
+            if (bEntry.mode === '120000' || dEntry.mode === '120000' || oEntry.mode === '120000') {
+              conflicts.push({ path: name, reason: 'symlink' });
+              continue;
+            }
+            if (bEntry.mode !== dEntry.mode || bEntry.mode !== oEntry.mode) {
+              conflicts.push({ path: name, reason: 'mode' });
+              continue;
+            }
+            const [bBuf, dBuf, oBuf] = await Promise.all([
+              refs.readBlob(bEntry.blob), refs.readBlob(dEntry.blob), refs.readBlob(oEntry.blob),
+            ]);
+            if (bBuf.includes(0) || dBuf.includes(0) || oBuf.includes(0)) {
+              conflicts.push({ path: name, reason: 'binary' });
+              continue;
+            }
+            const oFile = join(dir, 'current');
+            const bFile = join(dir, 'base');
+            const dFile = join(dir, 'incoming');
+            await Promise.all([writeFile(oFile, oBuf), writeFile(bFile, bBuf), writeFile(dFile, dBuf)]);
+            const result = await mergeFile(spec, oFile, bFile, dFile);
+            if (result.exitCode === 0) {
+              const oid = (await run(['hash-object', '-w', '--stdin'], result.stdout)).toString().trim();
+              merged.set(name, `${oEntry.mode} ${oid}`);
+            } else {
+              conflicts.push({ path: name, reason: 'content', markers: result.stdout.toString('utf8') });
+            }
+          }
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      }
+      assertNoDirectoryConflict(merged);
+      return { revision: await save(merged, onto, message), conflicts };
     },
     async changed(base, head) {
       return differences(await load(base), await load(head));

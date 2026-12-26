@@ -95,6 +95,7 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
         unitEnv: base?.environment.unitEnv,
         lockCommand: base?.environment.lockCommand,
         format: base?.environment.format,
+        reconcile: base?.environment.reconcile,
         toolReadableRoots: base?.environment.toolReadableRoots,
       },
       toolchain: base?.toolchain,
@@ -136,8 +137,12 @@ export function isTestPath(spec: Spec, file: string): boolean {
   return Boolean(pack.testFilename?.test(basename(file))) || pack.testPatterns.some(pattern => matchesGlob(file, pattern));
 }
 
+export function isLockfile(pack: LanguagePack, file: string): boolean {
+  return pack.lockfiles.includes(basename(file)) || pack.lockfiles.includes(file);
+}
+
 export function isManifestOrLockfile(pack: LanguagePack, file: string): boolean {
-  return manifestPath(pack, file) || pack.lockfiles.includes(basename(file)) || pack.lockfiles.includes(file);
+  return manifestPath(pack, file) || isLockfile(pack, file);
 }
 
 export function isSharedPath(pack: LanguagePack, root: string, file: string): boolean {
