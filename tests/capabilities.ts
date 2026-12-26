@@ -29,16 +29,19 @@ add('bindings', 'M1', 'Stable IDs and separate immutable, plan, verification and
   'system/spec:produces versioned', 'system/spec:separates immutable');
 add('configuration', 'M1', 'Resolve style, delegation, paths and host defaults without disabling confinement',
   'system/spec:normalizes ordered', 'system/spec:fails closed');
-add('acceptance', 'M2', 'Apply a fenced command once, including receipt, evidence, pins and tip',
-  'unit/state/accept:compares the expected head', 'unit/state/accept:rolls back the entire acceptance');
+add('acceptance', 'M2', 'Record ordered checkpoints atomically inside synchronous ledger transactions',
+  'unit/state/checkpoints:checkpoints, sources, objects, and plans records and queries ordered checkpoints',
+  'unit/state/schema:schema enforces synchronous atomic');
 add('recovery:layout', 'M2', 'Reopen exactly the supported WAL layout; never migrate another schema',
   'system/state/schema:restarts after killing the WAL writer with a settled', 'system/state/accept:rejects incompatible');
 add('recovery:interruption', 'M2', 'Preserve unknown dispatch usage and the last complete transaction',
   'system/state/schema:restarts after killing the WAL writer with a pending', 'system/state/schema:recovers the last complete');
-add('recovery:rewind', 'M2', 'Finish a fenced rewind without exposing a partially selected generation',
-  'unit/state/recovery:restores cut membership', 'system/state/accept:recovers a fenced');
-add('recovery:metering', 'M2', 'Account for settled dispatches and keep capped work open after interrupted metering without inventing zero spend',
-  'system/state/schema:restarts after killing the WAL writer with a settled', 'unit/state/assignment:keeps capped admissions open');
+add('recovery:rewind', 'M2', 'Rewind to a checkpoint in a new generation while preserving prior generation history',
+  'unit/state/operator:operator transitions and exports rewinds to a target checkpoint',
+  'system/state/accept:advances generation atomically on rewind');
+add('recovery:metering', 'M2', 'Account for settled dispatches, invocations, and token budgets cleanly',
+  'system/state/schema:restarts after killing the WAL writer with a settled',
+  'unit/state/execution:execution state tracks invocations, accounting, and token budgets');
 add('recovery:writer', 'M3', 'Exclude competing run and repository owners, recover leases after exit',
   'system/workspace/index:a hard process exit', 'system/workspace/index:excludes both run');
 add('recovery:objects', 'M3', 'Restore pinned bytes and modes after GC, refusing corrupt objects',
@@ -55,8 +58,8 @@ for (const { id, ...support } of packs) {
   add(`pack:${id}`, 'M4', `Resolve only declared capabilities; reject unsupported defaults: ${JSON.stringify(support)}`,
     `unit/languages/index:resolves and validates ${id} pack metadata`, `unit/languages/index:rejects invalid ${id} overrides`);
 }
-add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source selection while guarding temporary wiring paths',
-  'unit/languages/index:selects mixed', 'unit/languages/index:guards temporary wiring');
+add('pack:overrides', 'M4', 'Accept declarative extensions and mixed source selection while rejecting invalid indexer overrides',
+  'unit/languages/index:selects mixed', 'unit/languages/index:rejects indexer overrides for unselected');
 for (const reporter of reporterIds) {
   const proof = `unit/languages/reporters:validates ${reporter} test evidence`;
   add(`reporter:${reporter}`, 'M4', 'Require fresh, consistent, nonempty structured cases or a scoped empty waiver', proof, proof);
@@ -66,7 +69,7 @@ const duties: Record<Role, string> = {
   auditor: 'Cite only checked paths and assigned obligations', finalizer: 'Write assigned E2E tests and documentation',
 };
 for (const name of role.options) {
-  add(`role:${name}`, 'M5', duties[name], `unit/agents/roles:accepts authorized ${name}`, `unit/agents/roles:rejects unauthorized ${name}`);
+  add(`role:${name}`, 'M5', duties[name], `unit/agents/roles:accepts authorized ${name}`, 'unit/agents/roles:rejects malformed or cross-role fields');
 }
 add('backend:replay', 'M5', 'Bind edits and simulated usage to exact prompt hashes',
   'unit/agents/replay:replays exact keyed', 'unit/agents/replay:refuses an entire replay');
@@ -90,27 +93,30 @@ add('knowledge', 'M7', 'Require indexed symbols, profiles, assets and exact sele
   'system/knowledge/index:indexes real SCIP', 'system/knowledge/index:does not accept a files-only baseline');
 add('plan', 'M7', 'Freeze covered, attributed ranges on a validated DAG',
   'unit/knowledge/plan:validates explicit task range partitions', 'unit/knowledge/plan:rejects ambiguous IDs');
-add('recovery:freeze', 'M7', 'Reopen init and proposal; promote only the verified scaffold',
-  'system/migration/planning:reopens init', 'unit/state/accept:rejects temporary wiring');
-add('recovery:repair', 'M8', 'Retain the edit, then independently confirm only causal findings',
-  'unit/migration/operations:resumes a retained edit', 'unit/migration/operations:rejects a noncausal');
-add('repair:scope', 'M8', 'Separate scope decisions, isolate failed packages and recheck the retained subset',
-  'unit/migration/operations:records requested scope', 'unit/migration/operations:isolates failing packages');
-add('units', 'M9', 'Join serial and wide units deterministically without overwriting conflicting work',
-  'fake-integration/units:overlaps independent units', 'fake-integration/units:does not overwrite');
-add('recovery:api', 'M9', 'Recheck affected certificates and respect the evolution allowance',
-  'fake-integration/units:recovers an interrupted API', 'fake-integration/units:does not convert a blocked exhausted');
-add('recovery:private', 'M9', 'Resume from retained edits after checkout and process loss',
-  'system/state/retry:resumes retained serial', 'system/state/recovery:can lose the entire process');
-add('convergence', 'M10', 'Keep red-baseline progress distinct from a passing workspace',
-  'fake-integration/convergence:retains admitted', 'fake-integration/convergence:rejects combined-only');
-add('finalization', 'M10', 'Require complete shard verdicts and preserve verified state on protected test failure',
-  'fake-integration/convergence:requires every shard', 'fake-integration/convergence:rejects a resolver');
+add('recovery:freeze', 'M7', 'Reopen init and proposal; bind source manifests and reject drift',
+  'system/migration/planning:reopens init',
+  'unit/state/checkpoints:checkpoints, sources, objects, and plans binds and validates source manifests and rejects drift');
+add('recovery:repair', 'M8', 'Run bounded edit-only repair loops and pause cleanly on budget exhaustion',
+  'unit/migration/task-runner:runTask runs bounded edit-only repair loop',
+  'unit/migration/task-runner:runTask pauses cleanly with TaskBudgetPausedError');
+add('repair:scope', 'M8', 'Cluster related findings by repairGroup and cap parallel repair batches',
+  'unit/migration/repair:partitionFindings groups findings sharing the same repairGroup',
+  'unit/migration/repair:partitionFindings caps clusters to maxAgents');
+add('units', 'M9', 'Join serial and wide units deterministically with exclusive file locking and safe boundaries',
+  'fake-integration/units:overlaps independent units', 'fake-integration/units:rejects a stop boundary behind the current head');
+add('recovery:api', 'M9', 'Reverify affected upstream units on spillover and reject harmful out-of-scope edits',
+  'fake-integration/units-api:eagerly reverifies and repairs a completed upstream unit', 'fake-integration/units-api:rejects harmful spillover via task audit findings');
+add('recovery:private', 'M9', 'Resume across crashes and process loss after every checkpoint',
+  'system/state/retry:resumes across crashes', 'system/state/recovery:can lose the entire process');
+add('convergence', 'M10', 'Repair workspace failures in cohesive clusters and isolate regressing branches',
+  'fake-integration/convergence:repairs Stage 4 workspace failures in parallel cohesive clusters', 'fake-integration/convergence:falls back to non-regressing individual branches');
+add('finalization', 'M10', 'Repair Stage 5 E2E reproducer failures while protecting pinned test files',
+  'fake-integration/convergence:repairs Stage 5 E2E reproducer failure', 'fake-integration/convergence:rejects a resolver modifying the pinned end-to-end reproducer test');
 const lifecycle = {
   preflight: ['Check prerequisites without creating a target', 'system/comparison:CLI: ready', 'system/comparison:CLI: absent source'],
   run: ['Execute only through the requested boundary', 'system/e2e/migration:ports a real indexed', 'system/comparison:CLI: invalid stop'],
   resume: ['Continue interrupted work or rewind to an immutable safe point', 'fake-integration/run:cancels before', 'system/comparison:CLI: resume without'],
-  retry: ['Record affected work and scoped overrides', 'system/run:rechecks adoption', 'system/comparison:CLI: retry without'],
+  retry: ['Record affected work and scoped overrides', 'system/run:records verified adoption', 'system/comparison:CLI: retry without'],
   adopt: ['Verify the selected patch or commit exactly once', 'system/workspace/index:isolates patch', 'system/comparison:CLI: adopt without'],
   export: ['Journal CAS delivery and do not repeat ambiguous requests', 'system/run:journals observed', 'system/comparison:CLI: export without'],
 } as const;
@@ -125,8 +131,8 @@ add('cli:global', 'M11', 'Parse -c/--config, --json and --log-level; --dry-run n
   'system/comparison:CLI: project only', 'system/comparison:CLI: invalid level');
 add('cli:help', 'M11', 'Report --version and --help, rejecting unknown options',
   'system/comparison:CLI: version', 'system/comparison:CLI: unknown option');
-add('recovery:adoption', 'M11', 'Finish a pending adoption before ordinary work',
-  'system/run:rechecks adoption', 'system/comparison:CLI: adopt without');
+add('recovery:adoption', 'M11', 'Finish a pending adoption before ordinary work and reject failed adoptions',
+  'system/run:records verified adoption', 'system/run:does not publish a failed or aborted adoption');
 add('scale', 'M13', 'Retain indexed lookups under growth and drain under saturation',
   'scale/accept.scale:keeps indexed lookups', 'unit/migration/graph:drains concurrent');
 

@@ -78,6 +78,7 @@ switch (assignment.role) {
     }
     answer.citations = assignment.obligations.map(id => ({ id, path: 'src/index.js', line: 1, reason: 'double returns n * 2' }));
     if (!inject && assignment.job === 'task' && assignment.scope.includes('src/index.js') && !correction) {
+      answer.spilloverReview = [{ path: 'src/index.js', approved: true }, { path: 'src/index.js', approved: true }];
     }
     break;
   }

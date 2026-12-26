@@ -5,6 +5,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import { readFacts } from '../../src/state/read-model.ts';
 import { binary, initialize, source } from './fixture.ts';
 import { deliver, install } from './install.ts';
 
@@ -44,16 +45,53 @@ function prepare({ runtime, version, model }: typeof providers[number]) {
   return createHash('sha256').update(source).update(binary).update(JSON.stringify(config)).digest('hex');
 }
 
-function receipts() {
+interface Receipt {
+  step: number;
+  role: string | null;
+  stage: number;
+  name: string;
+  dispatch: string | null;
+  model: string | null;
+  prefix_hash: string | null;
+  prompt_hash: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read: number | null;
+  cache_write: number | null;
+  cost: number | null;
+  elapsedMs: number | null;
+  outcome: string;
+}
+
+function receipts(): Receipt[] {
   const file = join(cwd, 'state/run.db');
   if (!existsSync(file)) return [];
   using db = new DatabaseSync(file, { readOnly: true });
-  return db.prepare(`SELECT a.id assignment, a.role, w.stage, w.name, i.id dispatch, i.model, i.prefix, i.prompt,
-    i.input, i.output, i.cacheRead, i.cacheWrite, i.cost, i.ended-i.started elapsedMs,
-    CASE WHEN i.id IS NULL THEN 'not launched' WHEN i.error IS NOT NULL THEN 'failed'
-      WHEN i.ended IS NULL THEN 'unknown' ELSE 'returned' END outcome
-    FROM assignments a JOIN attempts t ON t.id=a.attempt JOIN work w ON w.id=t.work
-    LEFT JOIN invocations i ON i.assignment=a.id ORDER BY a.id,i.started`).all();
+  const facts = readFacts(db);
+  const byStep = new Map<number, typeof facts.invocations>();
+  for (const inv of facts.invocations) {
+    const list = byStep.get(inv.stepId) ?? [];
+    list.push(inv);
+    byStep.set(inv.stepId, list);
+  }
+  return facts.steps.flatMap<Receipt>(step => {
+    const calls = (byStep.get(step.id) ?? []).toSorted((a, b) => a.startedAt - b.startedAt);
+    if (!calls.length) {
+      return [{
+        step: step.id, role: null, stage: step.stage, name: step.name, dispatch: null,
+        model: null, prefix_hash: null, prompt_hash: null, input_tokens: null, output_tokens: null,
+        cache_read: null, cache_write: null, cost: null, elapsedMs: null, outcome: 'not launched',
+      }];
+    }
+    return calls.map(i => ({
+      step: step.id, role: i.role, stage: step.stage, name: step.name, dispatch: i.id,
+      model: i.model, prefix_hash: i.prefixHash, prompt_hash: i.promptHash,
+      input_tokens: i.inputTokens, output_tokens: i.outputTokens,
+      cache_read: i.cacheRead, cache_write: i.cacheWrite, cost: i.cost,
+      elapsedMs: i.endedAt !== null ? i.endedAt - i.startedAt : null,
+      outcome: i.error !== null ? 'failed' : i.endedAt === null ? 'unknown' : 'returned',
+    }));
+  });
 }
 
 // Probe both installations before charging either one. Recheck versions for each trial.
@@ -78,7 +116,7 @@ for (const provider of providers) {
     console.log(JSON.stringify({
       ...provider, trial, budget, inputs, artifact: product.integrity, elapsedMs, commit,
       outcome: commit ? 'passed' : `failed: ${phase}`, invocations,
-      unknownUsage: invocations.filter(i => i.dispatch && (i.input === null || i.output === null)).length,
+      unknownUsage: invocations.filter(i => i.dispatch && (i.input_tokens === null || i.output_tokens === null)).length,
     }));
   }
   const mean = elapsed.reduce((sum, sample) => sum + sample, 0) / runs;

@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { readFacts } from '../../src/state/read-model.ts';
 import { binary, initialize } from './fixture.ts';
 import { install } from './install.ts';
 
@@ -45,7 +46,7 @@ assert.equal(check(), 0);
 writeFileSync(join(checkout, 'src/library.c'), 'double twice(double n) { return n < -1 ? 0 : n + n; }\n');
 assert.equal(check(), 1);
 using db = new DatabaseSync(join(cwd, 'state/run.db'), { readOnly: true });
-const proof = db.prepare(`SELECT name,passed,waiver FROM gates WHERE name IN ('cold-test','oracle-verify')`).all();
-assert(proof.some(g => g.name === 'cold-test' && g.passed === 1));
-assert(proof.some(g => g.name === 'oracle-verify' && g.passed === 1));
+const proof = readFacts(db).gateRuns.filter(g => g.gateName === 'cold-test' || g.gateName === 'oracle-verify');
+assert(proof.some(g => g.gateName === 'cold-test' && g.passed));
+assert(proof.some(g => g.gateName === 'oracle-verify' && g.passed));
 console.log(JSON.stringify({ port: 'TypeScript to C', integrity: product.integrity }));
