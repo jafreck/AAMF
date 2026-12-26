@@ -75,8 +75,8 @@ export function contextBudget(assignment: Pick<Assignment, 'job' | 'stage' | 'ro
   return assignment.role === 'implementer' || assignment.job === 'scaffold' ? 192 * 1024 : 96 * 1024;
 }
 
-function unitContract({ id, root, contract, externalContract, publicBoundary }: Unit) {
-  return { id, root, contract, externalContract, publicBoundary };
+function unitContract({ id, root, contract, publicBoundary }: Unit) {
+  return { id, root, contract, publicBoundary };
 }
 
 function selectTasks(plan: Plan, selection: Selection) {
@@ -211,7 +211,7 @@ export function jobContext(job: AgentJob, source: RoleInputs['source'], brief: B
 
 export function finalizationTasks(plan: Plan, spec: Spec) {
   return plan.units.flatMap(unit => unit.tasks.filter(task =>
-    unit.publicBoundary || unit.externalContract || task.obligations.length || task.sources.some(s => spec.source.entryPoints.includes(s))));
+    unit.publicBoundary || task.obligations.length || task.sources.some(s => spec.source.entryPoints.includes(s))));
 }
 
 export function taskSelection(task: Task): Selection {
