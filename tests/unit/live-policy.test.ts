@@ -1,60 +1,62 @@
-import { expect, it } from 'vitest';
-import { liveMatches, liveModeBlocked } from '../shared/live-policy.ts';
+import { describe, expect, it } from 'vitest';
+import {
+  LiveBudgetExceededError,
+  liveMatches,
+  liveModeBlocked,
+  PRIMARY_LIVE_RUNTIME,
+  resolveLiveEnv,
+  resolveLiveRuntime,
+} from '../shared/live-policy.ts';
 
-it('blocks live mode when CI is set to a truthy value', () => {
-  expect(liveModeBlocked({ CI: 'true' })).toBe(true);
-  expect(liveModeBlocked({ CI: '1' })).toBe(true);
-  expect(liveModeBlocked({ CI: '' })).toBe(false);
-  expect(liveModeBlocked({ CI: undefined })).toBe(false);
-  expect(liveModeBlocked({})).toBe(false);
-});
+describe('live-agent policy and runtime selection', () => {
+  it('blocks live execution in CI and defaults local runtime to antigravity', () => {
+    expect(PRIMARY_LIVE_RUNTIME).toBe('antigravity');
+    expect(liveModeBlocked({ CI: 'true' })).toBe(true);
+    expect(liveModeBlocked({})).toBe(false);
+    expect(resolveLiveRuntime(undefined)).toBe('antigravity');
+    expect(resolveLiveRuntime('claude-code')).toBe('claude-code');
+    expect(resolveLiveRuntime('copilot')).toBe('copilot');
+    expect(resolveLiveRuntime('deepseek')).toBe('deepseek');
+    expect(() => resolveLiveRuntime('unknown')).toThrow();
+  });
 
-it('matches any work when the selector is undefined or empty', () => {
-  const work = { role: 'implementer' as const, scope: [] };
-  expect(liveMatches(undefined, work)).toBe(true);
-  expect(liveMatches({}, work)).toBe(true);
-});
+  it('resolves environment overrides and requires explicit non-CI authorization', () => {
+    expect(resolveLiveEnv({ CI: 'true', AAMF_LIVE_AUTHORIZE: '1' })).toEqual({
+      blocked: true,
+      authorized: false,
+      runtime: 'antigravity',
+      model: undefined,
+      cliCommand: undefined,
+    });
 
-it('filters by role, job, and stage', () => {
-  const work = { role: 'implementer' as const, job: 'task' as const, stage: 3, scope: ['src/a.ts'] };
-  expect(liveMatches({ role: 'implementer' }, work)).toBe(true);
-  expect(liveMatches({ role: 'planner' }, work)).toBe(false);
-  expect(liveMatches({ job: 'task' }, work)).toBe(true);
-  expect(liveMatches({ job: 'scaffold' }, work)).toBe(false);
-  expect(liveMatches({ job: 'task' }, { role: 'implementer', scope: ['src/a.ts'] })).toBe(false);
-  expect(liveMatches({ stage: 3 }, work)).toBe(true);
-  expect(liveMatches({ stage: 4 }, work)).toBe(false);
-  expect(liveMatches({ stage: 3 }, { role: 'implementer', scope: ['src/a.ts'] })).toBe(false);
-  expect(liveMatches({ role: 'implementer', job: 'task', stage: 3 }, work)).toBe(true);
-  expect(liveMatches({ role: 'implementer', job: 'task', stage: 4 }, work)).toBe(false);
-});
+    expect(resolveLiveEnv({
+      AAMF_LIVE_AUTHORIZE: '1',
+      AAMF_LIVE_RUNTIME: 'claude-code',
+      AAMF_LIVE_MODEL: 'sonnet',
+      AAMF_LIVE_CLI: '/custom/claude',
+    })).toEqual({
+      blocked: false,
+      authorized: true,
+      runtime: 'claude-code',
+      model: 'sonnet',
+      cliCommand: '/custom/claude',
+    });
 
-it('matches scope containment in either direction without prefix false positives', () => {
-  expect(liveMatches({ scope: 'src/foundations/dates.js' }, {
-    role: 'implementer', scope: ['src/foundations/dates.js'],
-  })).toBe(true);
-  expect(liveMatches({ scope: 'src/foundations/dates.js' }, {
-    role: 'implementer', scope: ['src/foundations'],
-  })).toBe(true);
-  expect(liveMatches({ scope: 'src/foundations' }, {
-    role: 'implementer', scope: ['src/foundations/dates.js'],
-  })).toBe(true);
-  expect(liveMatches({ scope: 'src/foundations/dates.js' }, {
-    role: 'implementer', scope: ['.'],
-  })).toBe(true);
-  expect(liveMatches({ scope: '.' }, {
-    role: 'implementer', scope: ['src/foundations/dates.js'],
-  })).toBe(true);
-  expect(liveMatches({ scope: 'src/foundations' }, {
-    role: 'implementer', scope: ['src/other.js', 'src/foundations/dates.js'],
-  })).toBe(true);
-  expect(liveMatches({ scope: 'src/foundations' }, {
-    role: 'implementer', scope: ['src/foundations-extra/dates.js'],
-  })).toBe(false);
-  expect(liveMatches({ scope: 'src/foundations' }, {
-    role: 'implementer', scope: ['src/other'],
-  })).toBe(false);
-  expect(liveMatches({ scope: 'src/foundations' }, {
-    role: 'implementer', scope: [],
-  })).toBe(false);
+    expect(resolveLiveEnv({}).authorized).toBe(false);
+    expect(new LiveBudgetExceededError(3).maxCalls).toBe(3);
+  });
+
+  it('matches live selectors by role, job, unit, and path scope', () => {
+    const assignment = {
+      role: 'worker' as const,
+      job: 'task' as const,
+      unit: { id: 'math', root: 'src/math', contract: 'Exports add', dependsOn: [] },
+      scope: ['src/math/math.js'],
+    };
+    expect(liveMatches(undefined, assignment)).toBe(true);
+    expect(liveMatches({ role: 'worker', job: 'task', unitId: 'math', scope: 'src/math' }, assignment)).toBe(true);
+    expect(liveMatches({ role: 'reviewer' }, assignment)).toBe(false);
+    expect(liveMatches({ unitId: 'app' }, assignment)).toBe(false);
+    expect(liveMatches({ scope: 'src/other' }, assignment)).toBe(false);
+  });
 });

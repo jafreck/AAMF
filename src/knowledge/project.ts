@@ -4,14 +4,16 @@ import { dirname, join, relative, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
 import { discoverCompilationDatabase, resolveEffectiveScipSettings } from '@jafreck/lore';
 import { path } from '../contracts.ts';
-import { builtins, isMetadataFile, type LanguagePack } from '../languages/index.ts';
+import { builtins, isMetadataFile, type LanguageAdapter } from '../languages/index.ts';
 import { normalizeComparablePath, preservesPosixMode, toPosixPath } from '../platform.ts';
 
 const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
-function selectPacks(languages: readonly string[]): LanguagePack[] {
+function selectAdapters(languages: readonly string[]): LanguageAdapter[] {
   const wanted = new Set(languages.map(item => item.toLowerCase()));
-  return builtins.filter(pack => wanted.has(pack.id) || pack.aliases.some(alias => wanted.has(alias.toLowerCase())));
+  return builtins.filter(
+    adapter => wanted.has(adapter.id) || adapter.aliases.some(alias => wanted.has(alias.toLowerCase())),
+  );
 }
 
 export function nativeDatabase(
@@ -21,25 +23,30 @@ export function nativeDatabase(
   indexerArgs: Record<string, readonly string[]> = {},
 ) {
   const { indexers } = resolveEffectiveScipSettings();
-  const packs = selectPacks(languages);
-  const compDbPack = packs.find(pack =>
-    pack.indexing.compilationDbFile
-    && pack.indexing.requiresCompilationDb?.(indexerArgs[pack.id] ?? indexers[pack.id]?.args ?? []) === true,
+  const adapters = selectAdapters(languages);
+  const compDbAdapter = adapters.find(adapter =>
+    adapter.scip?.compilationDbFile
+    && adapter.scip.requiresCompilationDb?.(indexerArgs[adapter.id] ?? indexers[adapter.id]?.args ?? []) === true,
   );
-  if (!compDbPack?.indexing.compilationDbFile) return;
+  if (!compDbAdapter?.scip?.compilationDbFile) return;
   const selectedFiles = files.map(file => join(root, file));
   const { database } = discoverCompilationDatabase(root, undefined, { selectedFiles });
-  if (!database?.validation.viableEntries) throw new Error(`SCIP requires a usable ${compDbPack.indexing.compilationDbFile}`);
+  if (!database?.validation.viableEntries) {
+    throw new Error(`SCIP requires a usable ${compDbAdapter.scip.compilationDbFile}`);
+  }
   const selected = new Set(selectedFiles.map(file => normalizeComparablePath(file)));
   const entries = database.entries.filter(entry => selected.has(normalizeComparablePath(entry.filePath)));
-  if (!entries.length || database.validation.viableEntries !== database.validation.totalEntries
-    || entries.some(entry => entry.responseFiles.status !== 'complete')) {
+  if (
+    !entries.length
+    || database.validation.viableEntries !== database.validation.totalEntries
+    || entries.some(entry => entry.responseFiles.status !== 'complete')
+  ) {
     throw new Error('Incomplete SCIP compilation database for selected files');
   }
-  return { file: compDbPack.indexing.compilationDbFile, entries, sha256: database.sha256 };
+  return { file: compDbAdapter.scip.compilationDbFile, entries, sha256: database.sha256 };
 }
 
-function relocate(arg: string, root: string, target: string) {
+function relocate(arg: string, root: string, target: string): string {
   const start = arg.search(/(?:[A-Za-z]:)?[/\\]/);
   if (start === -1) return arg;
   const file = toPosixPath(arg.slice(start));
@@ -51,7 +58,7 @@ function relocate(arg: string, root: string, target: string) {
   return arg.slice(0, start) + target + (sep === '/' ? suffix : suffix.replaceAll('/', sep));
 }
 
-async function projectFiles(root: string, exclude: readonly string[], signal: AbortSignal) {
+async function projectFiles(root: string, exclude: readonly string[], signal: AbortSignal): Promise<string[]> {
   const files: string[] = [];
   async function walk(dir: string) {
     signal.throwIfAborted();
@@ -75,8 +82,8 @@ export async function projectInputs(
   mirror?: { root: string; snapshot: string },
   exclude: readonly string[] = [],
   options: { indexerArgs?: Record<string, readonly string[]>; explicitIndexing?: boolean } = {},
-) {
-  const packs = selectPacks(languages);
+): Promise<Record<string, string>> {
+  const adapters = selectAdapters(languages);
   const dirs = new Set(['.']);
   for (const file of files) {
     signal.throwIfAborted();
@@ -103,7 +110,9 @@ export async function projectInputs(
     }
   }
   const native = nativeDatabase(root, languages, files, options.indexerArgs);
-  const compDbFiles = new Set(builtins.flatMap(pack => pack.indexing.compilationDbFile ? [pack.indexing.compilationDbFile] : []));
+  const compDbFiles = new Set(
+    builtins.flatMap(adapter => (adapter.scip?.compilationDbFile ? [adapter.scip.compilationDbFile] : [])),
+  );
   if (native) {
     inputs.set(native.file, hash(JSON.stringify({ entries: native.entries, sha256: native.sha256 })));
     if (mirror) {
@@ -123,7 +132,7 @@ export async function projectInputs(
   }
   const extraExclude = options.explicitIndexing
     ? []
-    : (await Promise.all(packs.map(pack => Promise.resolve(pack.indexing.conflictExclusions?.(root) ?? [])))).flat();
+    : (await Promise.all(adapters.map(adapter => Promise.resolve(adapter.scip?.conflictExclusions?.(root) ?? [])))).flat();
   const contextExclude = [...exclude, ...extraExclude];
   for (const file of await projectFiles(root, contextExclude, signal)) {
     if (code.has(file) || inputs.has(file)) continue;
@@ -139,8 +148,8 @@ export async function projectInputs(
     await writeFile(dest, bytes, { flag: 'wx', signal, mode: executable ? 0o500 : 0o400 });
   }
   if (mirror && !options.explicitIndexing) {
-    for (const pack of packs) {
-      await pack.indexing.prepareMirror?.(root, mirror.root, files, signal);
+    for (const adapter of adapters) {
+      await adapter.scip?.prepareMirror?.(root, mirror.root, files, signal);
     }
   }
   return Object.fromEntries(inputs);

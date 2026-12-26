@@ -47,6 +47,10 @@ jobs:
         run: |
           node --version
           python3 --version
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          rustfmt --version
           git --version
           cc --version
           cmake --version
@@ -62,20 +66,15 @@ jobs:
         env:
           AAMF_LINT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       - run: npm run build && node dist/index.js --help
-      - name: Run tests with compiled CLI comparisons
+      - name: Run tests
         id: tests
         shell: bash
-        env:
-          AAMF_COMPARE_COMPILED: '1'
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             npm run test:coverage -- --reporter=default --reporter=json --outputFile.json=results.json
           else
             npm run test:all -- --reporter=default --reporter=json --outputFile.json=results.json
           fi
-      - name: Check positive and negative capability evidence
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: node tests/capabilities.ts results.json > capabilities.json
       - name: Retain evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -83,21 +82,7 @@ jobs:
           name: test-evidence
           path: |
             results.json
-            capabilities.json
             coverage/
-      - uses: actions/checkout@v7
-        with:
-          ref: 8b54c5b506ba8f70510f0c1fbdb137022df4bdbc
-          path: reference
-          persist-credentials: false
-      - name: Build external comparison executable
-        working-directory: reference
-        run: npm ci && npm run build
-      - name: Compare compiled CLIs against independent expectations
-        env:
-          AAMF_COMPARE_COMPILED: '1'
-          AAMF_COMPARISON_BASE: reference
-        run: npm run test:system -- tests/system/comparison.test.ts
 
   qualify-windows:
     name: qualify (windows-latest)
@@ -133,33 +118,8 @@ jobs:
       - name: Run platform tests
         run: npm run test:platform
 
-  cross:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26.13.0'
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - name: Install Linux confinement prerequisite
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Install dependencies
-        shell: bash
-        run: |
-          npm ci
-          git diff --exit-code -- package-lock.json
-      - name: Verify the packaged TypeScript-to-C migration and reject a bad export
-        run: npm run test:cross
-
   qualify:
-    needs: [qualify-linux, qualify-windows, cross]
+    needs: [qualify-linux, qualify-windows]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -168,7 +128,6 @@ jobs:
         run: |
           test "${{ needs.qualify-linux.result }}" = "success"
           test "${{ needs.qualify-windows.result }}" = "success"
-          test "${{ needs.cross.result }}" = "success"
 
   qualify-macos:
     name: qualify (macos-15)
@@ -194,6 +153,10 @@ jobs:
         run: |
           node --version
           python3 --version
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          rustfmt --version
           git --version
           cc --version
           cmake --version

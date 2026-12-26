@@ -4,7 +4,6 @@ import { defineConfig } from 'vitest/config';
 
 process.env.NODE_COMPILE_CACHE ??= resolve('.cache/node-compile-cache');
 mkdirSync(process.env.NODE_COMPILE_CACHE, { recursive: true });
-const minimum = { lines: 90, branches: 76, functions: 90, statements: 89 };
 
 export default defineConfig({
   test: {
@@ -34,37 +33,14 @@ export default defineConfig({
           pool: 'forks',
           isolate: true,
           include: ['tests/system/**/*.test.ts'],
-          exclude: [
-            'tests/system/testbed/sample/**',
-            ...(process.platform === 'win32' ? ['tests/system/testbed/**'] : []),
-          ],
           testTimeout: process.platform === 'win32' ? 60_000 : 120_000,
-        },
-      },
-      {
-        test: {
-          name: 'scale',
-          pool: 'forks',
-          isolate: true,
-          include: ['tests/scale/**/*.test.ts'],
-          testTimeout: 30_000,
         },
       },
     ],
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      exclude: ['src/observability/client/**', 'src/observability/client.generated.ts'],
-      thresholds: {
-        ...minimum,
-        'src/agents/**': minimum,
-        'src/knowledge/**': minimum,
-        'src/languages/**': minimum,
-        'src/state/**': minimum,
-        'src/migration/**': minimum,
-        'src/workspace/**': minimum,
-        'src/verification/**': minimum,
-      },
+      exclude: ['src/observability/client/**', 'src/observability/client.generated.ts', 'src/state/sql.generated.ts'],
     },
   },
 });

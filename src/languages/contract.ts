@@ -1,117 +1,93 @@
-import type { Spec } from '../configuration.ts';
-
-export interface ToolRunOptions {
-  readonly reports?: string;
-  readonly alternateExit?: number;
-  readonly readOnly?: boolean;
-  readonly readableRoots?: readonly string[];
+export interface ScopedCommand {
+  readonly workspace: string;
+  readonly unit?: string;
 }
 
-export interface ToolJob {
-  readonly cwd: string;
-  readonly root: string;
-  readonly paths: readonly string[];
-  run(command: string, vars?: Record<string, string>, options?: ToolRunOptions): Promise<{
-    stdout: string;
-    stderr?: string;
-    exitCode: number | null;
-  }>;
+export interface FormatCapability {
+  readonly fix?: string;
+  readonly check?: string;
 }
 
-export interface ManifestDeclaration {
+export interface CommandOutput {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | null;
+}
+
+export type SandboxCommandRunner = (
+  command: string,
+  vars?: Record<string, string>,
+  options?: { readonly readOnly?: boolean },
+) => Promise<CommandOutput>;
+
+export interface DependencyEntry {
   readonly name: string;
   readonly alias?: string;
   readonly local?: string;
+  readonly workspace?: boolean;
 }
 
-export interface ParsedManifest {
+export interface ParsedPackageManifest {
   readonly name?: string;
-  readonly dependencies: readonly ManifestDeclaration[];
+  readonly dependencies: readonly DependencyEntry[];
 }
 
-export interface ManifestAdapter {
-  readonly id: string;
-  readonly supportsWorkspaceDependencies?: boolean;
+export interface DependencyCapability {
   readonly matches: (file: string) => boolean;
-  readonly parse: (text: string, file: string) => ParsedManifest;
-  readonly parseWithTool?: (job: ToolJob, file: string) => Promise<ParsedManifest>;
   readonly normalizeName?: (name: string) => string;
+  readonly parse: (text: string, file: string) => ParsedPackageManifest;
 }
 
-export interface TestReportCounts {
-  readonly total: number;
-  readonly passed: number;
-  readonly skipped: number;
-  readonly failed: number;
-}
-
-export interface TestReporter {
-  readonly id: string;
-  readonly alternateExit?: number;
-  setup?(reportsDir: string): Promise<Record<string, string>>;
-  prepareCommand?(command: string): string;
-  priorPaths?(job: ToolJob, command: string): Promise<Set<string> | undefined>;
-  parse(job: ToolJob, stdout: string, stderr: string, reportsDir: string, prior?: Set<string>): Promise<TestReportCounts>;
-}
-
-export interface EnvironmentAdapter {
-  readonly cacheEnv: Readonly<Record<string, string>>;
-  readonly sharedCacheEnv: Readonly<Record<string, string>>;
-  readonly offlineEnv: Readonly<Record<string, string>>;
-  readonly localBinDirs: readonly string[];
-  readonly scopeGuardFiles: Readonly<Record<string, string>>;
-  readonly unitEnv?: (spec: Spec) => Record<string, string>;
-  readonly lockCommand?: (command: string, paths: readonly string[]) => string;
-  readonly format?: (job: ToolJob, targets: readonly string[]) => Promise<void>;
+export interface LockfileCapability {
+  readonly files: readonly string[];
   readonly reconcile?: (
-    job: ToolJob,
-    changedPaths: readonly string[],
-    options: { readonly offline: boolean },
+    cwd: string,
+    files: readonly string[],
+    run: SandboxCommandRunner,
+    offline: boolean,
   ) => Promise<readonly string[]>;
-  readonly toolReadableRoots?: () => readonly string[];
 }
 
-export interface IndexingAdapter {
-  readonly scip?: string;
+export interface ScipCapability {
+  readonly command: string;
   readonly metadataFiles?: readonly string[];
-  matchesMetadata?(fileName: string): boolean;
+  readonly matchesMetadata?: (fileName: string) => boolean;
   readonly requiresCompilationDb?: (args: readonly string[]) => boolean;
   readonly compilationDbFile?: string;
-  conflictExclusions?(root: string): Promise<readonly string[]>;
-  prepareMirror?(root: string, mirrorRoot: string, files: readonly string[], signal: AbortSignal): Promise<void>;
+  readonly conflictExclusions?: (root: string) => Promise<readonly string[]>;
+  readonly prepareMirror?: (
+    root: string,
+    mirrorRoot: string,
+    files: readonly string[],
+    signal: AbortSignal,
+  ) => Promise<void>;
 }
 
-export interface PackCapabilities {
-  readonly id: string;
-  readonly scip: string | null;
-  readonly commands: {
-    readonly build: boolean;
-    readonly lint: boolean;
-    readonly test: boolean;
-    readonly format: boolean;
-  };
-  readonly manifest: string | null;
-  readonly lockfiles: readonly string[];
-  readonly workspaceDependencies: boolean;
-  readonly reporter: string | null;
-  readonly cache: readonly string[];
+export interface LanguageEnv {
+  readonly cache: Readonly<Record<string, string>>;
+  readonly sharedCache: Readonly<Record<string, string>>;
+  readonly offline: Readonly<Record<string, string>>;
+  readonly localBinDirs: readonly string[];
 }
 
-export interface LanguagePack {
+export interface LanguageAdapter {
   readonly id: string;
   readonly aliases: readonly string[];
   readonly extensions: readonly string[];
-  readonly commands: Spec['target']['commands'];
-  readonly lockfiles: readonly string[];
-  readonly gitignore: readonly string[];
-  readonly testPatterns: readonly string[];
-  readonly testFilename?: RegExp;
-  readonly unitRootBarrels: readonly string[];
-  readonly moduleEntryNames: readonly string[];
-  readonly manifest?: ManifestAdapter;
-  readonly environment: EnvironmentAdapter;
-  readonly indexing: IndexingAdapter;
-  readonly testReporters?: readonly TestReporter[];
+  readonly ignorePatterns: readonly string[];
+  readonly build?: ScopedCommand;
+  readonly test?: ScopedCommand;
+  readonly lint?: ScopedCommand;
+  readonly format?: FormatCapability;
+  readonly scip?: ScipCapability;
+  readonly lockfile?: LockfileCapability;
+  readonly dependencies?: DependencyCapability;
+  readonly env: LanguageEnv;
 }
 
-export type Pack = LanguagePack;
+export interface ResolvedCommands {
+  readonly build?: ScopedCommand;
+  readonly test?: ScopedCommand;
+  readonly lint?: ScopedCommand;
+  readonly format?: FormatCapability;
+}

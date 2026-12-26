@@ -1,87 +1,76 @@
-import type { MigrationPhase, SessionLiveness, StageIndex } from '../policy/observations.ts';
-import type { Usage } from '../policy/usage.ts';
-import type { StepDetail } from '../state/read-model.ts';
+import type { GuidanceRecord } from '../contracts.ts';
+import type { LiveStatus } from '../state/live.ts';
+import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
+import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord, UnitRecord } from '../state/store.ts';
 
-export type { Sum, Usage } from '../policy/usage.ts';
+export type NodeState = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
 
-export type State = 'done' | 'running' | 'failed' | 'interrupted' | 'ready' | 'waiting' | 'unknown';
+export interface DashboardUnit {
+  readonly id: string;
+  readonly root: string;
+  readonly packageName: string | null;
+  readonly contract: string;
+  readonly status: NodeState;
+  readonly dependsOn: readonly string[];
+  readonly baseCommit: string | null;
+  readonly branchCommit: string | null;
+  readonly mergedCommit: string | null;
+  readonly needsReverify: boolean;
+  readonly repairAttempts: number;
+  readonly reviewRounds: number;
+  readonly taskTotal: number;
+  readonly taskDone: number;
+  readonly attemptCount: number;
+  readonly cost: number;
+}
+
+export interface DashboardTask {
+  readonly id: string;
+  readonly unitId: string;
+  readonly description: string;
+  readonly sources: readonly string[];
+  readonly paths: readonly string[];
+  readonly status: TaskRecord['status'];
+  readonly dependsOn: readonly string[];
+  readonly baseCommit: string | null;
+  readonly commitSha: string | null;
+  readonly attempts: number;
+}
+
+export interface DashboardSnapshot {
+  readonly availability: RunAvailability;
+  readonly marker: RunMarker | null;
+  readonly run: {
+    readonly id: string;
+    readonly name: string;
+    readonly status: string;
+    readonly headCommit: string | null;
+    readonly architecture: string | null;
+    readonly error: string | null;
+    readonly createdAt: number;
+    readonly updatedAt: number;
+  } | null;
+  readonly live: {
+    readonly active: boolean;
+    readonly phase: LiveStatus['phase'] | null;
+    readonly detail: string | null;
+  };
+  readonly units: readonly DashboardUnit[];
+  readonly tasks: readonly DashboardTask[];
+  readonly guidance: readonly GuidanceRecord[];
+  readonly attempts: readonly AttemptRecord[];
+  readonly checkpoints: readonly CheckpointRecord[];
+  readonly events: readonly EventRecord[];
+  readonly totals: CostTotals;
+}
 
 export interface RunInvalidation {
-  availability: string;
-  runId: string | null;
-  revision: number | null;
-  liveness?: SessionLiveness;
-  phase?: MigrationPhase | null;
-  stage?: StageIndex | null;
-}
-export interface DetailMarker { runId: string; revision: number }
-export const detailHeaders = { runId: 'X-Run-Id', revision: 'X-Run-Revision' } as const;
-
-export type Stage = StageIndex;
-
-export type Kind = 'source' | 'proposal' | 'scaffold' | 'task' | 'integrate' | 'publish' | 'check' | 'resolve'
-  | 'verified' | 'e2e' | 'final';
-
-export interface FlowNode {
-  id: string;
-  kind: Kind;
-  stage: Stage;
-  group: string;
-  label: string;
-  caption: string;
-  state: State;
-  outcome: string | null;
-  attempts: number[];
-  retries: number;
-  fanout: number;
-  findings: number;
-  usage: Usage;
-  started: number | null;
-  ended: number | null;
-  acceptance: number | null;
+  readonly revision: number;
+  readonly runId: string | null;
+  readonly availability: RunAvailability;
+  readonly liveActive: boolean;
+  readonly livePhase: string | null;
 }
 
-export interface FlowGroup {
-  id: string;
-  kind: 'setup' | 'unit' | 'stage';
-  stage: Stage;
-  label: string;
-  caption: string;
-  state: State;
-  done: number;
-  total: number;
-  attempts: number[];
-  retries: number;
-  findings: number;
-  usage: Usage;
-  started: number | null;
-  ended: number | null;
-}
-
-export interface FlowEdge { from: string; to: string }
-
-export interface StageSummary {
-  stage: Stage;
-  label: string;
-  target: string | null;
-  state: State;
-  attempts: number[];
-  retries: number;
-  usage: Usage;
-  started: number | null;
-  ended: number | null;
-}
-
-export interface Flow {
-  groups: FlowGroup[];
-  nodes: FlowNode[];
-  links: FlowEdge[];
-  deps: FlowEdge[];
-  stages: StageSummary[];
-}
-
-export { maxAttempts } from '../policy/observations.ts';
-export type { StepDetail } from '../state/read-model.ts';
-export interface BoundedStepDetail extends StepDetail {
-  truncated?: boolean;
-}
+export type UnitRowView = UnitRecord;
+export type TaskRowView = TaskRecord;

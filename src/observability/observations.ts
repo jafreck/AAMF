@@ -1,340 +1,105 @@
-import { statSync } from 'node:fs';
-import type { SourceOverview } from '../contracts.ts';
-import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
-import { liveKey, resolveLiveState, sameLiveState, sessionLiveness, validAttemptSelection, type SessionLiveness } from '../policy/observations.ts';
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
-import {
-  CursorError,
-  openRunReader,
-  readLiveObservation,
-  validateCursor as validatePageCursor,
-  type CheckpointRecord,
-  type CostSummary,
-  type FindingRecord,
-  type GateRunRecord,
-  type OutOfScopeEditRecord,
-  type RunCursor,
-  type RunMarker,
-  type RunPage,
-  type RunQueries,
-  type RunReader,
-  type StepRecord,
-  type TaskStateRecord,
-  type UnitStateRecord,
-  type Usage,
-} from '../state/read-model.ts';
-import { boundStepDetail } from './detail.ts';
-export type EvidenceState = 'available' | 'absent' | 'unavailable' | 'unreadable' | 'not-included';
-export type EvidenceResult<T = string> = { state: EvidenceState; value?: T; reason?: string };
-import type { BoundedStepDetail } from './model.ts';
-import { observeQueries, type LiveReader, type Snapshot } from './projection.ts';
+import { queryRun, readFacts, readHeadMarker, readLiveObservation, runAvailability, type RunFacts } from '../state/read-model.ts';
+import type { AttemptRecord } from '../state/store.ts';
+import type { DashboardSnapshot, RunInvalidation } from './model.ts';
+import { emptySnapshot, projectFacts } from './projection.ts';
 
-export interface ScopedCursor extends RunCursor {
-  readonly runId: string;
-  readonly revision: number;
-  readonly view: string;
-  readonly scope: string;
-  readonly ordering: string;
-}
-
-export interface OverviewView {
-  marker: RunMarker;
-  runId: string;
-  generation: number;
-  revision: number;
-  owner: string | null;
-  liveness: SessionLiveness | undefined;
-  head: CheckpointRecord | null;
-  activePlanId: string | null;
-  counts: {
-    sessions: number;
-    units: number;
-    completedUnits: number;
-    tasks: number;
-    completedTasks: number;
-    steps: number;
-    invocations: number;
-    openFindings: number;
-    deferredFindings: number;
-    spillovers: number;
-  };
-  usage: Usage;
-}
-
-export interface ObligationView {
-  id: string;
-  description: string;
-  openFindings: number;
-  deferredFindings: number;
-}
-
-export interface DiagnosticsView {
-  marker: RunMarker;
-  failedSteps: StepRecord[];
-  failedGates: GateRunRecord[];
-  openFindings: FindingRecord[];
-  spillovers: OutOfScopeEditRecord[];
-  errorInvocations: { id: string; stepId: number; role: string; job: string | null; model: string; error: string }[];
-}
-
-export interface InspectResultByView {
-  overview: OverviewView;
-  status: OverviewView;
-  units: RunPage<UnitStateRecord>;
-  tasks: RunPage<TaskStateRecord>;
-  obligations: RunPage<ObligationView>;
-  'safe-points': RunPage<CheckpointRecord>;
-  cost: CostSummary;
-  failures: RunPage<FindingRecord>;
-  diagnostics: DiagnosticsView;
-}
-
-export type InspectView = keyof InspectResultByView;
 export const inspectViews = [
-  'overview', 'status', 'units', 'tasks', 'obligations',
-  'safe-points', 'cost', 'failures', 'diagnostics',
+  'overview',
+  'units',
+  'tasks',
+  'guidance',
+  'checkpoints',
+  'cost',
+  'failures',
+  'events',
+  'attempts',
 ] as const;
 
-const queryView = (view: string) => view === 'safe-points' ? 'safePoints' : view;
-
-function isScopedCursor(cursor: unknown): cursor is ScopedCursor {
-  return !!cursor && typeof cursor === 'object'
-    && 'runId' in cursor && typeof cursor.runId === 'string'
-    && 'revision' in cursor && typeof cursor.revision === 'number'
-    && 'view' in cursor && typeof cursor.view === 'string'
-    && 'scope' in cursor && typeof cursor.scope === 'string'
-    && 'ordering' in cursor && typeof cursor.ordering === 'string'
-    && 'offset' in cursor && typeof cursor.offset === 'number';
-}
-
-function assertScopedCursor(
-  cursor: unknown,
-  marker: RunMarker,
-  view: string,
-  scope = '',
-  ordering = 'id',
-): RunCursor {
-  if (!isScopedCursor(cursor)) {
-    if (cursor && typeof cursor === 'object' && 'offset' in cursor && typeof cursor.offset === 'number') {
-      const limit = 'limit' in cursor && typeof cursor.limit === 'number' ? cursor.limit : 1000;
-      return validatePageCursor({ offset: cursor.offset, limit });
-    }
-    throw new CursorError('Invalid cursor', marker);
-  }
-  if (cursor.runId !== marker.runId || cursor.revision !== marker.revision) {
-    throw new CursorError('Stale cursor: run or revision changed', marker);
-  }
-  if (cursor.view !== queryView(view)) {
-    throw new CursorError(`Invalid cursor view: expected ${queryView(view)}`, marker);
-  }
-  if (cursor.scope !== scope || cursor.ordering !== ordering) {
-    throw new CursorError('Invalid cursor scope or ordering', marker);
-  }
-  return validatePageCursor({ offset: cursor.offset, limit: cursor.limit ?? 1000 });
-}
-
-function buildOverview(queries: RunQueries): OverviewView {
-  const facts = queries.facts();
-  const planUnits = facts.activePlan?.plan.units ?? [];
-  const totalTasks = planUnits.reduce((sum, u) => sum + u.tasks.length, 0);
-  return {
-    marker: facts.marker,
-    runId: facts.id,
-    generation: facts.generation,
-    revision: facts.revision,
-    owner: facts.owner,
-    liveness: sessionLiveness((facts.owner ? facts.sessions.find(s => s.id === facts.owner) : undefined) ?? facts.sessions.at(-1)),
-    head: facts.head,
-    activePlanId: facts.activePlan?.planId ?? null,
-    counts: {
-      sessions: facts.sessions.length,
-      units: planUnits.length || facts.unitStates.length,
-      completedUnits: facts.unitStates.filter(u => u.phase === 'done').length,
-      tasks: totalTasks || facts.taskStates.length,
-      completedTasks: facts.taskStates.filter(t => t.status === 'done').length,
-      steps: facts.steps.length,
-      invocations: facts.invocations.length,
-      openFindings: facts.findings.filter(f => f.status === 'open').length,
-      deferredFindings: facts.findings.filter(f => f.status === 'deferred').length,
-      spillovers: facts.outOfScopeEdits.length,
-    },
-    usage: facts.usage,
-  };
-}
-
-function buildObligations(queries: RunQueries, cursor?: RunCursor): RunPage<ObligationView> {
-  const facts = queries.facts();
-  const items: ObligationView[] = (facts.activePlan?.plan.obligations ?? []).map(ob => ({
-    id: ob.id,
-    description: ob.description,
-    openFindings: facts.findings.filter(f => f.status === 'open' && f.obligations.includes(ob.id)).length,
-    deferredFindings: facts.findings.filter(f => f.status === 'deferred' && f.obligations.includes(ob.id)).length,
-  }));
-  const { offset, limit } = validatePageCursor(cursor);
-  const sliced = items.slice(offset, offset + limit);
-  const nextOffset = offset + sliced.length < items.length ? offset + sliced.length : null;
-  return { marker: facts.marker, items: sliced, total: items.length, offset, nextOffset };
-}
-
-function buildDiagnostics(queries: RunQueries): DiagnosticsView {
-  const facts = queries.facts();
-  return {
-    marker: facts.marker,
-    failedSteps: facts.steps.filter(s => s.outcome === 'failed' || s.outcome === 'paused' || s.outcome === 'escalated'),
-    failedGates: facts.gateRuns.filter(g => !g.skipped && !g.passed),
-    openFindings: facts.findings.filter(f => f.status === 'open'),
-    spillovers: facts.outOfScopeEdits,
-    errorInvocations: facts.invocations
-      .filter((i): i is typeof i & { error: string } => i.error !== null)
-      .map(i => ({ id: i.id, stepId: i.stepId, role: i.role, job: i.job, model: i.model, error: i.error })),
-  };
-}
-
-function inspection<V extends InspectView>(queries: RunQueries, view: V, cursor?: RunCursor | ScopedCursor): InspectResultByView[V] {
-  const pageCursor = cursor !== undefined ? assertScopedCursor(cursor, queries.marker, view) : undefined;
-  const result: { [K in InspectView]: () => InspectResultByView[K] } = {
-    overview: () => buildOverview(queries),
-    status: () => buildOverview(queries),
-    units: () => queries.units(pageCursor),
-    tasks: () => queries.tasks(pageCursor),
-    obligations: () => buildObligations(queries, pageCursor),
-    'safe-points': () => queries.checkpoints(pageCursor),
-    cost: () => queries.cost(),
-    failures: () => queries.findings(pageCursor),
-    diagnostics: () => buildDiagnostics(queries),
-  };
-  return result[view]();
-}
+export type InspectView = (typeof inspectViews)[number];
 
 export class RunObservations {
-  private readonly reader: RunReader;
-  private readonly loreReader: () => SourceOverview | null;
-  private readonly liveReader: LiveReader;
+  readonly dbPath: string;
+  private readonly reporter = new ReportGenerator();
 
-  constructor(
-    reader: RunReader,
-    loreReader: () => SourceOverview | null = () => null,
-    liveReader: LiveReader = () => ({}),
-  ) {
-    this.reader = reader;
-    this.loreReader = loreReader;
-    this.liveReader = liveReader;
+  constructor(dbPath: string) {
+    this.dbPath = dbPath;
   }
 
-  refreshLive(current: Snapshot) {
-    const observation = this.liveReader({ runId: current.id, owner: current.owner });
-    const next = resolveLiveState({ runId: current.id, owner: current.owner }, current.sessions.at(-1), observation);
+  private read(): RunFacts {
+    const availability = runAvailability(this.dbPath);
+    if (availability !== 'ready') throw new Error(`Run ledger is ${availability}: ${this.dbPath}`);
+    const facts = queryRun(this.dbPath, readFacts);
+    if (!facts) throw new Error(`Run ledger is empty: ${this.dbPath}`);
+    return facts;
+  }
+
+  snapshot(): DashboardSnapshot {
+    const availability = runAvailability(this.dbPath);
+    if (availability !== 'ready') return emptySnapshot(availability);
+    const facts = queryRun(this.dbPath, readFacts);
+    if (!facts) return emptySnapshot('uninitialized');
+    const live = readLiveObservation(this.dbPath, { runId: facts.run.id, owner: facts.run.owner });
+    return projectFacts(facts, live);
+  }
+
+  invalidation(): RunInvalidation {
+    const availability = runAvailability(this.dbPath);
+    if (availability !== 'ready') {
+      return { revision: 0, runId: null, availability, liveActive: false, livePhase: null };
+    }
+    const marker = queryRun(this.dbPath, readHeadMarker);
+    if (!marker) {
+      return { revision: 0, runId: null, availability: 'uninitialized', liveActive: false, livePhase: null };
+    }
+    const live = readLiveObservation(this.dbPath, { runId: marker.runId, owner: marker.owner });
     return {
-      observedLive: observation.active !== undefined || observation.status !== null,
-      changed: !sameLiveState(liveKey(current), liveKey(next)),
-      snapshot: { ...current, ...next },
+      revision: marker.revision,
+      runId: marker.runId,
+      availability: 'ready',
+      liveActive: live.active === true,
+      livePhase: live.status?.phase ?? null,
     };
   }
 
-  lore(): SourceOverview | null {
-    return this.loreReader();
+  attempt(id: number): AttemptRecord | undefined {
+    const availability = runAvailability(this.dbPath);
+    if (availability !== 'ready') return undefined;
+    return queryRun(this.dbPath, readFacts)?.attempts.find(item => item.id === id);
   }
 
-  availability() {
-    return this.reader.availability();
-  }
-
-  marker(): RunMarker {
-    return this.reader.marker();
-  }
-
-  inspect(): InspectResultByView['overview'];
-  inspect<V extends InspectView>(view: V, cursor?: RunCursor | ScopedCursor): InspectResultByView[V];
-  inspect(view: InspectView = 'overview', cursor?: RunCursor | ScopedCursor) {
-    return this.reader.snapshot(queries => inspection(queries, view, cursor));
-  }
-
-  observeInitial() {
-    return this.reader.snapshot(queries => observeQueries(queries, this.liveReader));
-  }
-
-  observeChanged(previous: { id: string; revision: number } | RunMarker) {
-    const queries = this.reader.changed(previous);
-    return queries ? observeQueries(queries, this.liveReader) : null;
-  }
-
-  snapshot() {
-    return this.observeInitial().snapshot;
-  }
-
-  changed(previous: { id: string; revision: number } | RunMarker) {
-    return this.observeChanged(previous)?.snapshot ?? null;
-  }
-
-  inspector(ids: readonly number[], cursor?: unknown): EvidenceResult<BoundedStepDetail[]> & { marker?: RunMarker } {
-    if (!ids.length) return { state: 'not-included', value: [] };
-    if (!validAttemptSelection(ids)) throw new Error('Invalid attempt selection');
-    try {
-      return this.reader.snapshot(queries => {
-        if (cursor !== undefined) assertScopedCursor(cursor, queries.marker, 'inspector', ids.join(','), 'id');
-        const value = queries.steps(ids).map(boundStepDetail);
-        return { state: value.length ? 'available' : 'absent', value, marker: queries.marker };
-      });
-    } catch (error) {
-      if (error instanceof CursorError) throw error;
-      const availability = this.reader.availability();
-      return {
-        state: availability === 'absent' ? 'absent' : availability === 'uninitialized' ? 'unavailable' : 'unreadable',
-        reason: error instanceof Error ? error.message : String(error),
-      };
+  inspect(view: InspectView): unknown {
+    const facts = this.read();
+    switch (view) {
+      case 'overview':
+        return this.reporter.generate(facts, 'json');
+      case 'units':
+        return facts.units;
+      case 'tasks':
+        return facts.tasks;
+      case 'guidance':
+        return facts.guidance;
+      case 'checkpoints':
+        return facts.checkpoints;
+      case 'cost':
+        return facts.totals;
+      case 'failures':
+        return facts.attempts.filter(a => a.status === 'failed' || a.status === 'paused');
+      case 'events':
+        return facts.events;
+      case 'attempts':
+        return facts.attempts;
     }
   }
 
-  invocation(id: string) {
-    return this.reader.snapshot(queries => queries.invocation(id));
-  }
-
-  cursor(view: string, scope = '', ordering = 'id', offset = 0, limit = 100): ScopedCursor {
-    return this.reader.snapshot(queries => ({
-      ...queries.marker,
-      view: queryView(view),
-      scope,
-      ordering,
-      offset,
-      limit,
-    }));
-  }
-
-  report(): string;
-  report(format: 'markdown'): string;
   report(format: 'json'): ReportJson;
-  report(format: 'markdown' | 'json'): string | ReportJson;
-  report(format: 'markdown' | 'json' = 'markdown') {
-    return this.reader.snapshot(queries => new ReportGenerator().generate(queries.report(), format));
+  report(format?: 'markdown'): string;
+  report(format: 'json' | 'markdown' = 'markdown'): ReportJson | string {
+    const facts = this.read();
+    return format === 'json' ? this.reporter.generate(facts, 'json') : this.reporter.generate(facts, 'markdown');
   }
 }
 
-function cachedLoreReader(file: string): () => SourceOverview | null {
-  const path = lorePathForRun(file);
-  let cached: { stamp: string; value: SourceOverview | null } | null = null;
-  return () => {
-    let stamp = 'absent';
-    try {
-      const info = statSync(path);
-      stamp = `${info.ino}:${info.size}:${info.mtimeMs}`;
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-        cached = { stamp: 'absent', value: null };
-        return null;
-      }
-      throw error;
-    }
-    if (cached?.stamp === stamp) return cached.value;
-    const value = readLoreOverview(path);
-    cached = { stamp, value };
-    return value;
-  };
-}
-
-export function createObservations(file: string) {
-  return new RunObservations(
-    openRunReader(file),
-    cachedLoreReader(file),
-    expected => readLiveObservation(file, expected),
-  );
+export function createObservations(dbPath: string): RunObservations {
+  return new RunObservations(dbPath);
 }

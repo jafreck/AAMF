@@ -1,188 +1,422 @@
-import { PrivateWorktreePool, type PrivateWorktree } from '@cadre-dev/framework/workspace';
+import { PrivateWorktreePool } from '@cadre-dev/framework/workspace';
 import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Spec } from '../config.ts';
 import { id, path, type Revision } from '../contracts.ts';
-import { language } from '../languages/index.ts';
-import type { Spec } from '../spec.ts';
-import { retention } from './integrity.ts';
+import { isIgnoredPath, language } from '../languages/index.ts';
 import { workspaceDirectory } from './lock.ts';
-import { mergeFile, repository, runner } from './repository.ts';
-import { captureSnapshot, differences, entries, entry, mergeTrees, type Entry, type MergeConflict, type Tree } from './trees.ts';
+import { repository, runner } from './repository.ts';
 
 export { lock } from './lock.ts';
-export { PreimageConflictError } from './trees.ts';
-export type { Entry, MergeConflict, SnapshotCapture } from './trees.ts';
 
-export interface MergeResult {
-  readonly revision: Revision;
-  readonly conflicts: readonly MergeConflict[];
+export interface CommitTrailers {
+  readonly runId?: string;
+  readonly unitId?: string;
+  readonly taskId?: string;
+  readonly attemptId?: number;
+  readonly kind?: string;
 }
 
-export interface CapturedEdits {
+export interface MergeOutcome {
   readonly revision: Revision;
-  readonly changed: readonly string[];
-  readonly extra: readonly string[];
+  readonly conflicts: readonly string[];
+}
+
+export interface CommitRecord {
+  readonly commit: string;
+  readonly tree: string;
+  readonly parent: string | null;
+  readonly message: string;
+  readonly trailers: CommitTrailers;
+}
+
+export interface ReplayConflictContext {
+  readonly base: Revision;
+  readonly ours: Revision;
+  readonly theirs: Revision;
+  readonly conflictRevision: Revision;
+  readonly conflicts: readonly string[];
+  readonly commit: CommitRecord;
+}
+
+export interface ReplayOutcome {
+  readonly revision: Revision;
+  readonly replayed: readonly { readonly original: CommitRecord; readonly replayed: Revision }[];
+  readonly conflictResolved: readonly CommitRecord[];
 }
 
 export interface Git extends AsyncDisposable {
-  format: 'sha1' | 'sha256';
+  readonly format: 'sha1' | 'sha256';
+  readonly runPrefix: string;
   initial(): Promise<Revision>;
-  pin(rev: Revision): Promise<void>;
-  check(rev: Revision): Promise<void>;
-  checkAll(revs: readonly Revision[]): Promise<void>;
-  sweep(retained: readonly string[]): Promise<void>;
+  resolveCommit(commit: string): Promise<Revision>;
+  getRef(ref: string): Promise<Revision | null>;
+  setRef(ref: string, rev: Revision): Promise<void>;
+  deleteRef(ref: string): Promise<void>;
+  archiveRef(sourceRef: string, archiveRef: string): Promise<string | null>;
   checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>): Promise<T>;
-  snapshot(cwd: string, parent: Revision, scope: readonly string[], message: string): Promise<Revision>;
-  captureEdits(cwd: string, parent: Revision, declaredScope: readonly string[], message: string): Promise<CapturedEdits>;
-  merge(base: Revision, delta: Revision, onto: Revision, message: string): Promise<MergeResult>;
+  commitWorktree(
+    cwd: string,
+    parent: Revision,
+    message: string,
+    trailers?: CommitTrailers,
+  ): Promise<{ readonly revision: Revision; readonly changed: readonly string[] }>;
+  merge(
+    base: Revision,
+    ours: Revision,
+    theirs: Revision,
+    message: string,
+    trailers?: CommitTrailers,
+  ): Promise<MergeOutcome>;
+  replayExcluding(
+    base: Revision,
+    tip: Revision,
+    excludedCommits: ReadonlySet<string>,
+    resolveConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
+  ): Promise<ReplayOutcome>;
+  listCommits(base: string, tip: string): Promise<CommitRecord[]>;
   changed(base: Revision, head: Revision): Promise<string[]>;
-  entries(rev: Revision): Promise<Map<string, Entry>>;
-  readBlob(oid: string): Promise<Buffer>;
+  listFiles(rev: Revision): Promise<string[]>;
   diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string>;
   observeRef(ref: string): Promise<string>;
   exportRef(rev: Revision, ref: string, expected?: string): Promise<void>;
 }
 
+function formatCommitMessage(subject: string, trailers?: CommitTrailers): string {
+  const lines: string[] = [];
+  if (trailers?.runId) lines.push(`AAMF-Run: ${trailers.runId}`);
+  if (trailers?.unitId) lines.push(`AAMF-Unit: ${trailers.unitId}`);
+  if (trailers?.taskId) lines.push(`AAMF-Task: ${trailers.taskId}`);
+  if (trailers?.attemptId !== undefined) lines.push(`AAMF-Attempt: ${trailers.attemptId}`);
+  if (trailers?.kind) lines.push(`AAMF-Kind: ${trailers.kind}`);
+  return lines.length ? `${subject}\n\n${lines.join('\n')}\n` : `${subject}\n`;
+}
+
+function parseTrailers(body: string): CommitTrailers {
+  const result: {
+    runId?: string;
+    unitId?: string;
+    taskId?: string;
+    attemptId?: number;
+    kind?: string;
+  } = {};
+  for (const line of body.split('\n')) {
+    const match = /^AAMF-(Run|Unit|Task|Attempt|Kind):\s*(.+)$/.exec(line.trim());
+    if (!match) continue;
+    const [, key, value] = match;
+    if (key === 'Run') result.runId = value;
+    else if (key === 'Unit') result.unitId = value;
+    else if (key === 'Task') result.taskId = value;
+    else if (key === 'Attempt') {
+      const parsed = Number(value);
+      if (Number.isInteger(parsed)) result.attemptId = parsed;
+    } else if (key === 'Kind') result.kind = value;
+  }
+  return result;
+}
+
+function parseMergeTreeOutput(stdout: Buffer, exitCode: number): { tree: string; conflicts: string[] } {
+  const parts = stdout.toString('utf8').split('\0');
+  const tree = parts[0]?.trim() ?? '';
+  if (!tree) throw new Error('git merge-tree returned empty tree');
+  if (exitCode === 0) return { tree, conflicts: [] };
+  const conflicts: string[] = [];
+  for (let i = 1; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry) break;
+    conflicts.push(entry);
+  }
+  return { tree, conflicts };
+}
+
 export async function openGit(spec: Spec, runId: string): Promise<Git> {
-  const pack = language(spec, spec.target.language);
+  const adapter = language(spec, spec.target.language);
   const run = runner(spec);
-  const text = async (...args: string[]) => (await run(args)).toString().trimEnd();
-  const prefix = `refs/aamf/runs/${id.parse(runId)}/pins/`;
-  await mkdir(spec.target.outputPath, { recursive: true });
+  const text = async (...args: string[]) => (await run(args)).stdout.toString('utf8').trimEnd();
+  const runPrefix = `refs/aamf/${id.parse(runId)}`;
+
+  await mkdir(spec.target.path, { recursive: true });
   const { common, exists } = await repository(spec);
   if (!exists) {
     if (!spec.target.git.autoInit) {
-      throw new Error(`No Git repository at ${spec.target.outputPath} and autoInit is disabled`);
+      throw new Error(`No Git repository at ${spec.target.path} and autoInit is disabled`);
     }
     await run(['init', '--quiet', '--template=', '--initial-branch=main', '--object-format=sha1']);
   }
-  for (const name of ['objects/info/alternates', 'info/grafts']) {
-    const marker = await lstat(join(common, name)).catch((error: NodeJS.ErrnoException) => {
+
+  for (const marker of ['objects/info/alternates', 'info/grafts']) {
+    const found = await lstat(join(common, marker)).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error;
     });
-    if (marker) throw new Error(`Target Git history must be self-contained: ${name}`);
+    if (found) throw new Error(`Target Git history must be self-contained: ${marker}`);
   }
   const packs = await readdir(join(common, 'objects/pack')).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
     return [];
   });
   if (packs.some(name => name.endsWith('.promisor'))) throw new Error('Partial target Git repository');
-  await run(['check-ref-format', prefix + 'pin']);
+  if (await text('rev-parse', '--is-shallow-repository') !== 'false') {
+    throw new Error('Shallow target Git repository');
+  }
+
   const format = await text('rev-parse', '--show-object-format');
   if (format !== 'sha1' && format !== 'sha256') throw new Error(`Unsupported Git format: ${format}`);
-  if (await text('rev-parse', '--is-shallow-repository') !== 'false') throw new Error('Shallow target Git repository');
-  const { oid, verify, ...refs } = retention(run, prefix, format);
+  const zero = '0'.repeat(format === 'sha256' ? 64 : 40);
+  const oidPattern = new RegExp(`^[a-f0-9]{${zero.length}}$`);
+  const assertOid = (value: string) => {
+    if (!oidPattern.test(value)) throw new Error(`Invalid Git OID: ${value}`);
+    return value;
+  };
+
   const pool = await PrivateWorktreePool.open({
-    gitDir: common, stateDir: join(workspaceDirectory(spec), id.parse(runId)), checkoutStrategy: 'auto',
+    gitDir: common,
+    stateDir: join(workspaceDirectory(spec), id.parse(runId)),
+    checkoutStrategy: 'auto',
   });
-  const preimages = new Map<string, { base: Revision; files: Tree; lease: PrivateWorktree }>();
-  async function commit(tree: string, message: string, parent?: Revision): Promise<Revision> {
-    if (parent?.tree === tree) return parent;
-    const args = ['commit-tree', oid(tree), ...(parent ? ['-p', oid(parent.commit)] : [])];
-    const hash = await run(args, message + '\n');
-    return { commit: oid(hash.toString().trim()), tree };
+
+  async function commitTree(
+    tree: string,
+    message: string,
+    parent?: Revision,
+    trailers?: CommitTrailers,
+  ): Promise<Revision> {
+    if (parent && parent.tree === tree) return parent;
+    const args = ['commit-tree', assertOid(tree), ...(parent ? ['-p', assertOid(parent.commit)] : [])];
+    const hash = (await run(args, { input: formatCommitMessage(message, trailers) })).stdout.toString('utf8').trim();
+    return { commit: assertOid(hash), tree: assertOid(tree) };
   }
-  async function save(files: Tree, parent: Revision, message: string) {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-index-'));
-    try {
-      const index = join(root, 'index');
-      const data = [...files].map(([name, value]) => `${value}\t${name}\0`).join('');
-      await run(['update-index', '-z', '--index-info'], data, index);
-      const tree = await run(['write-tree'], undefined, index);
-      return commit(tree.toString().trim(), message, parent);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+
+  async function resolveCommit(commit: string): Promise<Revision> {
+    const oid = assertOid(commit);
+    const tree = assertOid(await text('rev-parse', `${oid}^{tree}`));
+    return { commit: oid, tree };
   }
-  async function load(rev: Revision) {
-    await verify(rev);
-    return entries(run, rev.tree);
+
+  async function getRef(ref: string): Promise<Revision | null> {
+    const result = await run(['rev-parse', '--verify', '--quiet', ref], { allowExitCodes: [1] });
+    if (result.exitCode !== 0) return null;
+    const commit = result.stdout.toString('utf8').trim();
+    if (!commit) return null;
+    return resolveCommit(commit);
   }
-  async function checkout<T>(rev: Revision, fn: (cwd: string) => Promise<T>) {
-    const files = await load(rev);
-    return pool.checkout(rev, async lease => {
-      preimages.set(lease.path, { base: { ...rev }, files, lease });
-      try {
-        return await fn(lease.path);
-      } finally {
-        preimages.delete(lease.path);
-      }
-    });
+
+  async function setRef(ref: string, rev: Revision): Promise<void> {
+    await run(['update-ref', '--no-deref', ref, assertOid(rev.commit)]);
   }
-  async function capture(cwd: string, parent: Revision, scope: readonly string[], message: string) {
-    const subject = preimages.get(cwd);
-    if (!subject || subject.base.commit !== parent.commit || subject.base.tree !== parent.tree) {
-      throw new Error('Workspace does not belong to the requested base revision');
-    }
-    await subject.lease.validate();
-    const base = subject.files;
-    const { files } = await captureSnapshot(run, cwd, base, { scope, pack, enforceScope: true });
-    return files === base ? parent : save(files, parent, message);
+
+  async function deleteRef(ref: string): Promise<void> {
+    await run(['update-ref', '-d', '--no-deref', ref], { allowExitCodes: [1] });
   }
-  async function captureEdits(cwd: string, parent: Revision, declaredScope: readonly string[], message: string): Promise<CapturedEdits> {
-    const subject = preimages.get(cwd);
-    if (!subject || subject.base.commit !== parent.commit || subject.base.tree !== parent.tree) {
-      throw new Error('Workspace does not belong to the requested base revision');
-    }
-    await subject.lease.validate();
-    const base = subject.files;
-    const { files, changed, extra } = await captureSnapshot(run, cwd, base, { scope: declaredScope, pack, enforceScope: false });
-    const revision = files === base ? parent : await save(files, parent, message);
-    return { revision, changed, extra };
+
+  async function archiveRef(sourceRef: string, targetArchiveRef: string): Promise<string | null> {
+    const current = await getRef(sourceRef);
+    if (!current) return null;
+    await setRef(targetArchiveRef, current);
+    return current.commit;
   }
-  async function diff(base: Revision, head: Revision, paths?: readonly string[]) {
-    await Promise.all([verify(base), verify(head)]);
-    if (paths?.length === 0) return '';
-    const scoped = paths?.includes('.') ? [] : (paths ?? []).map(name => path.parse(name));
-    return (await run(['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
+
+  async function changed(base: Revision, head: Revision): Promise<string[]> {
+    if (base.tree === head.tree) return [];
+    const out = (await run(['diff-tree', '-r', '-z', '--name-only', '--no-renames', base.tree, head.tree])).stdout
+      .toString('utf8');
+    return out.split('\0').filter(Boolean).sort();
+  }
+
+  async function listFiles(rev: Revision): Promise<string[]> {
+    const out = (await run(['ls-tree', '-r', '-z', '--name-only', rev.tree])).stdout.toString('utf8');
+    return out.split('\0').filter(Boolean).sort();
+  }
+
+  async function diff(base: Revision, head: Revision, paths?: readonly string[]): Promise<string> {
+    if (base.tree === head.tree || paths?.length === 0) return '';
+    const scoped = paths?.includes('.') ? [] : (paths ?? []).map(item => path.parse(item));
+    return (await run([
+      'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
       '--no-color', '--src-prefix=a/', '--dst-prefix=b/', base.tree, head.tree,
-      ...(scoped.length ? ['--', ...scoped] : [])])).toString();
+      ...(scoped.length ? ['--', ...scoped] : []),
+    ])).stdout.toString('utf8');
   }
-  const revision = async (hash: string) => ({ commit: oid(hash), tree: oid(await text('rev-parse', `${hash}^{tree}`)) });
+
+  async function assertRegularTree(tree: string): Promise<void> {
+    const out = (await run(['ls-tree', '-r', '-z', assertOid(tree)])).stdout.toString('utf8');
+    for (const record of out.split('\0')) {
+      if (!record) continue;
+      const space = record.indexOf(' ');
+      const tab = record.indexOf('\t');
+      const mode = space >= 0 ? record.slice(0, space) : '';
+      const entryPath = tab >= 0 ? record.slice(tab + 1) : record;
+      if (mode === '120000') throw new Error(`Refusing to commit symlink: ${entryPath}`);
+      if (mode === '160000') throw new Error(`Refusing to commit gitlink: ${entryPath}`);
+    }
+  }
+
+  async function commitWorktree(
+    cwd: string,
+    parent: Revision,
+    message: string,
+    trailers?: CommitTrailers,
+  ): Promise<{ readonly revision: Revision; readonly changed: readonly string[] }> {
+    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-stage-'));
+    try {
+      const indexFile = join(tempDir, 'index');
+      const excludeFile = join(tempDir, 'exclude');
+      await writeFile(excludeFile, `${adapter.ignorePatterns.join('\n')}\n`, 'utf8');
+      const wtArgs = [`--git-dir=${common}`, `--work-tree=${cwd}`];
+      await run([...wtArgs, 'read-tree', parent.tree], { cwd, indexFile });
+      await run(
+        [...wtArgs, '-c', `core.excludesFile=${excludeFile}`, 'add', '-A'],
+        { cwd, indexFile },
+      );
+      let tree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
+      if (tree === parent.tree) return { revision: parent, changed: [] };
+      let diffPaths = await changed(parent, { commit: parent.commit, tree });
+      const ignored = diffPaths.filter(file => isIgnoredPath(adapter, file));
+      if (ignored.length) {
+        await run([...wtArgs, 'rm', '--cached', '--ignore-unmatch', '-q', '--', ...ignored], { cwd, indexFile });
+        tree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
+        if (tree === parent.tree) return { revision: parent, changed: [] };
+        diffPaths = await changed(parent, { commit: parent.commit, tree });
+      }
+      await assertRegularTree(tree);
+      const revision = await commitTree(tree, message, parent, { runId, ...trailers });
+      return { revision, changed: diffPaths };
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  async function merge(
+    base: Revision,
+    ours: Revision,
+    theirs: Revision,
+    message: string,
+    trailers?: CommitTrailers,
+  ): Promise<MergeOutcome> {
+    if (theirs.tree === base.tree) return { revision: ours, conflicts: [] };
+    if (ours.tree === base.tree) {
+      const revision = await commitTree(theirs.tree, message, ours, { runId, ...trailers });
+      return { revision, conflicts: [] };
+    }
+    const result = await run(
+      ['merge-tree', '--write-tree', `--merge-base=${base.commit}`, '--name-only', '-z', ours.commit, theirs.commit],
+      { allowExitCodes: [1] },
+    );
+    const { tree, conflicts } = parseMergeTreeOutput(result.stdout, result.exitCode);
+    const revision = await commitTree(tree, message, ours, { runId, ...trailers });
+    return { revision, conflicts };
+  }
+
+  async function listCommits(base: string, tip: string): Promise<CommitRecord[]> {
+    if (base === tip) return [];
+    const formatStr = '%H%x1f%T%x1f%P%x1f%B%x1e';
+    const raw = (await run(['rev-list', '--first-parent', '--reverse', `--format=${formatStr}`, `${base}..${tip}`]))
+      .stdout.toString('utf8');
+    const records: CommitRecord[] = [];
+    for (const chunk of raw.split('\x1e')) {
+      const trimmed = chunk.trim();
+      if (!trimmed) continue;
+      const lines = trimmed.split('\n');
+      const payload = lines[0]?.startsWith('commit ') ? lines.slice(1).join('\n') : trimmed;
+      const [commit, tree, parents, body = ''] = payload.split('\x1f');
+      if (!commit || !tree) continue;
+      const firstParent = parents?.trim().split(' ')[0] || null;
+      const subject = body.split('\n')[0]?.trim() ?? '';
+      records.push({
+        commit: assertOid(commit.trim()),
+        tree: assertOid(tree.trim()),
+        parent: firstParent ? assertOid(firstParent) : null,
+        message: subject,
+        trailers: parseTrailers(body),
+      });
+    }
+    return records;
+  }
+
+  async function replayExcluding(
+    base: Revision,
+    tip: Revision,
+    excludedCommits: ReadonlySet<string>,
+    resolveConflict: (ctx: ReplayConflictContext) => Promise<Revision>,
+  ): Promise<ReplayOutcome> {
+    const history = await listCommits(base.commit, tip.commit);
+    let current = base;
+    const replayed: { original: CommitRecord; replayed: Revision }[] = [];
+    const conflictResolved: CommitRecord[] = [];
+    for (const entry of history) {
+      if (excludedCommits.has(entry.commit)) continue;
+      const parentRev = entry.parent ? await resolveCommit(entry.parent) : base;
+      const theirsRev: Revision = { commit: entry.commit, tree: entry.tree };
+      const merged = await merge(parentRev, current, theirsRev, entry.message, entry.trailers);
+      if (!merged.conflicts.length) {
+        current = merged.revision;
+      } else {
+        current = await resolveConflict({
+          base: parentRev,
+          ours: current,
+          theirs: theirsRev,
+          conflictRevision: merged.revision,
+          conflicts: merged.conflicts,
+          commit: entry,
+        });
+        conflictResolved.push(entry);
+      }
+      replayed.push({ original: entry, replayed: current });
+    }
+    return { revision: current, replayed, conflictResolved };
+  }
+
+  async function observeRef(ref: string): Promise<string> {
+    if (!/^refs\/(heads|tags)\//.test(ref)) throw new Error(`Invalid export ref: ${ref}`);
+    await run(['check-ref-format', ref]);
+    const sym = await run(['symbolic-ref', '--no-recurse', '--quiet', ref], { allowExitCodes: [1] });
+    if (sym.exitCode === 0) throw new Error(`Refusing symbolic Git ref: ${ref}`);
+    const worktrees = await text('worktree', 'list', '--porcelain', '-z');
+    if (worktrees.split('\0').some(line => line.toLowerCase() === `branch ${ref}`.toLowerCase())) {
+      throw new Error(`Cannot export to checked-out branch ${ref}`);
+    }
+    const found = await run(['for-each-ref', '--format=%(refname) %(objectname)', ref]);
+    const record = found.stdout.toString('utf8').split('\n').find(line => line.startsWith(`${ref} `));
+    return record ? assertOid(record.slice(ref.length + 1).trim()) : zero;
+  }
+
+  async function exportRef(rev: Revision, ref: string, expected?: string): Promise<void> {
+    await resolveCommit(rev.commit);
+    const old = await observeRef(ref);
+    if (expected !== undefined && assertOid(expected) !== old) {
+      throw new Error(`Export compare-and-swap failed for ${ref}`);
+    }
+    await run(['update-ref', '--no-deref', ref, assertOid(rev.commit), old]);
+  }
+
   return {
     [Symbol.asyncDispose]: () => pool.dispose(),
-    format, ...refs, checkout, snapshot: capture, captureEdits, diff,
+    format,
+    runPrefix,
     async initial() {
-      let head: string;
-      try {
-        head = await text('rev-parse', '--verify', '--quiet', 'HEAD');
-      } catch (error) {
-        if ((error as { code?: number }).code !== 1) throw error;
-        await run(['symbolic-ref', 'HEAD']);
-        return commit(await text('mktree'), 'Empty target');
+      const head = await run(['rev-parse', '--verify', '--quiet', 'HEAD'], { allowExitCodes: [1] });
+      if (head.exitCode !== 0) {
+        const emptyTree = assertOid((await run(['mktree'], { input: '' })).stdout.toString('utf8').trim());
+        return commitTree(emptyTree, 'Empty target', undefined, { runId, kind: 'init' });
       }
-      const initial = await revision(head);
-      await load(initial);
-      return initial;
+      return resolveCommit(head.stdout.toString('utf8').trim());
     },
-    async merge(base, delta, onto, message) {
-      const start = load(base);
-      const [before, after, current] = await Promise.all([start, load(delta),
-        base.commit === onto.commit && base.tree === onto.tree ? start : load(onto)]);
-      const dir = await mkdtemp(join(tmpdir(), 'aamf-merge-'));
-      try {
-        const result = await mergeTrees(before, after, current, pack, {
-          readBlob: refs.readBlob,
-          writeBlob: async data => (await run(['hash-object', '-w', '--stdin'], data)).toString().trim(),
-          mergeText: async (_name, bBuf, oBuf, dBuf) => {
-            const oFile = join(dir, 'current');
-            const bFile = join(dir, 'base');
-            const dFile = join(dir, 'incoming');
-            await Promise.all([writeFile(oFile, oBuf), writeFile(bFile, bBuf), writeFile(dFile, dBuf)]);
-            return mergeFile(spec, oFile, bFile, dFile);
-          },
-        });
-        return { revision: await save(result.tree, onto, message), conflicts: result.conflicts };
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
+    resolveCommit,
+    getRef,
+    setRef,
+    deleteRef,
+    archiveRef,
+    checkout(rev, fn) {
+      return pool.checkout(rev, lease => fn(lease.path));
     },
-    async changed(base, head) {
-      return differences(await load(base), await load(head));
-    },
-    async entries(rev) {
-      return new Map([...(await load(rev))].map(([name, value]) => [name, entry(value)]));
-    },
+    commitWorktree,
+    merge,
+    replayExcluding,
+    listCommits,
+    changed,
+    listFiles,
+    diff,
+    observeRef,
+    exportRef,
   };
 }

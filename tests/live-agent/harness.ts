@@ -1,249 +1,178 @@
 #!/usr/bin/env node
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
-import { parseArgs } from 'node:util'
-import { z } from 'zod'
-import { agentJob, role, type CheckedDispatch, type Usage } from '../../src/contracts.ts'
-import { createDispatch } from '../../src/agents/index.ts'
-import { database, migrate, type Action } from '../../src/run.ts'
-import { readFacts } from '../../src/state/read-model.ts'
-import { open } from '../../src/state/schema.ts'
-import { schema, type Spec } from '../../src/spec.ts'
-import type { Stop } from '../../src/migration/stages.ts'
-import { liveMatches, liveModeBlocked, type LiveRuntime, type LiveSelector } from '../shared/live-policy.ts'
-import { createWorld, removeWorld, scriptedDispatch, start, type World } from '../system/testbed/world.ts'
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { z } from 'zod';
+import { createDispatch } from '../../src/agents/index.ts';
+import { parseConfig } from '../../src/config.ts';
+import { agentJobSchema, roleSchema, type Stop } from '../../src/contracts.ts';
+import { database, deliver } from '../../src/run.ts';
+import { queryRun, readFacts } from '../../src/state/read-model.ts';
+import {
+  LiveBudgetExceededError,
+  liveMatches,
+  liveModeBlocked,
+  resolveLiveRuntime,
+  type LiveRuntime,
+  type LiveSelector,
+  type LiveStats,
+} from '../shared/live-policy.ts';
+import {
+  createLiveSession,
+  createLiveWorkspace,
+  runLiveMigration,
+  type LiveOptions,
+  type LiveSession,
+  type LiveTargetLanguage,
+} from '../shared/live-session.ts';
 
-export { liveMatches, liveModeBlocked, type LiveRuntime, type LiveSelector }
+export {
+  createLiveSession,
+  createLiveWorkspace,
+  LiveBudgetExceededError,
+  liveMatches,
+  liveModeBlocked,
+  runLiveMigration,
+  type LiveOptions,
+  type LiveRuntime,
+  type LiveSelector,
+  type LiveSession,
+  type LiveStats,
+  type LiveTargetLanguage,
+};
 
-export interface LiveOptions {
-  readonly runtime: LiveRuntime
-  readonly model: string
-  readonly cliCommand?: string
-  readonly maxCalls: number
-  readonly selector?: LiveSelector
-  readonly extraArgs?: readonly string[]
-  readonly env?: Readonly<Record<string, string>>
-}
-
-export interface LiveGuard {
-  readonly command: string
-  readonly counter: string
-  readonly maxCalls: number
-  count(): number
-}
-
-export interface LiveStats {
-  routed: number
-  attempts: number
-  readonly usage: Usage[]
-}
-
-export interface LiveSession {
-  readonly dispatch: CheckedDispatch
-  readonly guard: LiveGuard
-  readonly stats: LiveStats
-}
-
-const commands: Readonly<Record<LiveRuntime, string>> = {
-  copilot: 'copilot', 'claude-code': 'claude', deepseek: 'dsh', antigravity: 'agy',
-}
-
-export function createLiveGuard(directory: string, command: string, maxCalls: number): LiveGuard {
-  if (!Number.isSafeInteger(maxCalls) || maxCalls < 1) throw new Error('Live call budget must be a positive integer')
-  const area = join(directory, `live-${randomUUID()}`)
-  const counter = join(area, 'count.txt')
-  const guard = join(area, 'cli.mjs')
-  mkdirSync(area, { recursive: true })
-  writeFileSync(counter, '0')
-  const config = JSON.stringify({ command, counter, maxCalls })
-  writeFileSync(guard, [
-    '#!/usr/bin/env node',
-    "import { readFileSync, writeFileSync } from 'node:fs'",
-    "import { spawnSync } from 'node:child_process'",
-    `const config = ${config}`,
-    "const used = Number(readFileSync(config.counter, 'utf8'))",
-    'if (used >= config.maxCalls) {',
-    "  console.error('AAMF live call budget exhausted: ' + config.maxCalls)",
-    '  process.exit(78)',
-    '}',
-    "writeFileSync(config.counter, String(used + 1))",
-    'const result = spawnSync(config.command, process.argv.slice(2), { stdio: "inherit", env: process.env })',
-    'if (result.error) {',
-    '  console.error(result.error.message)',
-    '  process.exit(127)',
-    '}',
-    'process.exit(result.status ?? 1)',
-    '',
-  ].join('\n'))
-  chmodSync(guard, 0o755)
-  return {
-    command: guard,
-    counter,
-    maxCalls,
-    count: () => Number(readFileSync(counter, 'utf8')),
-  }
-}
-
-function liveSpec(world: World, guard: LiveGuard, options: LiveOptions): Spec {
-  const spec = structuredClone(world.spec)
-  spec.agents.runtime = options.runtime
-  spec.agents.cliCommand = guard.command
-  spec.agents.concurrency = 1
-  if (options.extraArgs !== undefined) spec.agents.extraArgs = [...options.extraArgs]
-  if (options.env !== undefined) spec.agents.env = { ...options.env }
-  for (const tier of ['fast', 'balanced', 'frontier'] as const) {
-    spec.agents.tiers[tier] = { ...spec.agents.tiers[tier], model: options.model }
-  }
-  return schema.parse(spec)
-}
-
-export function createLiveSession(world: World, options: LiveOptions): LiveSession {
-  const command = options.cliCommand ?? process.env.AAMF_LIVE_CLI ?? commands[options.runtime]
-  if (!command) throw new Error(`No CLI is configured for ${options.runtime}`)
-  const guard = createLiveGuard(world.root, command, options.maxCalls)
-  const live = createDispatch(liveSpec(world, guard, options))
-  const scripted = scriptedDispatch(world)
-  const stats: LiveStats = { routed: 0, attempts: 0, usage: [] }
-  const accounting = (base: Parameters<CheckedDispatch>[2]) => ({
-    start: (prefix: string, model: string, prompt: string, metadata?: Parameters<typeof base.start>[3]) => {
-      stats.attempts += 1
-      return base.start(prefix, model, prompt, metadata)
-    },
-    finish: (id: string, usage: Usage, error?: string) => {
-      stats.usage.push({ ...usage })
-      return base.finish(id, usage, error)
-    },
-  })
-  const dispatch: CheckedDispatch = (work, env, base) => {
-    if (!liveMatches(options.selector, work)) return scripted(work, env, base)
-    stats.routed += 1
-    return live(work, env, accounting(base))
-  }
-  return { dispatch, guard, stats }
-}
-
-export interface LiveSummary {
-  readonly assignments: number
-  readonly attempts: number
-  readonly physicalCalls: number
-  readonly input: number
-  readonly output: number
-  readonly cacheRead: number
-  readonly cacheWrite: number
-  readonly cost: number | null
-}
-
-export function liveSummary(session: LiveSession): LiveSummary {
-  const sum = (field: 'input' | 'output' | 'cacheRead' | 'cacheWrite') =>
-    session.stats.usage.reduce((total, usage) => total + (usage[field] ?? 0), 0)
-  const costs = session.stats.usage.flatMap(usage => usage.cost === undefined ? [] : [usage.cost])
-  return {
-    assignments: session.stats.routed,
-    attempts: session.stats.attempts,
-    physicalCalls: session.guard.count(),
-    input: sum('input'), output: sum('output'), cacheRead: sum('cacheRead'), cacheWrite: sum('cacheWrite'),
-    cost: costs.length ? costs.reduce((total, cost) => total + cost, 0) : null,
-  }
-}
-
-export async function migrateWithLive(world: World, action: Action, until: Stop, session: LiveSession) {
-  return migrate(world.spec, action, until, new AbortController().signal, { checkedDispatch: session.dispatch })
-}
-
-const runtime = z.enum(['copilot', 'claude-code', 'deepseek', 'antigravity'])
+const targetSchema = z.enum(['javascript', 'rust', 'python']);
 
 function parseStop(value: string): Stop {
-  switch (value) {
-    case 'init':
-    case 'plan':
-    case 'skeleton':
-    case 'oracle':
-    case 'verified':
-    case 'final':
-      return value
-  }
-  if (value.startsWith('unit:')) return `unit:${value.slice(5)}`
-  throw new Error(`Invalid boundary: ${value}`)
+  if (value === 'init' || value === 'plan' || value === 'skeleton' || value === 'final') return value;
+  if (value.startsWith('unit:')) return value as Stop;
+  throw new Error(`Invalid stop checkpoint: ${value}`);
 }
 
-function usage(): string {
+function usageText(): string {
   return [
-    'Usage: npm run test:testbed:live -- --authorize --runtime <copilot|claude-code|deepseek|antigravity>',
-    '  --model <model> --max-calls <n> [--cli <executable>] [--from <boundary>] [--until <boundary>]',
-    '  [--all | --role <role> --job <job> [--stage <n>] [--scope <path>]] [--keep]',
-    '',
-    'With --all every agent invocation uses the real provider from the starting boundary.',
-    'Otherwise only matching invocations use it; the rest remain scripted.',
-  ].join('\n')
+    'Usage: node tests/live-agent/harness.ts --authorize --max-calls <N> (--all | --role <r> | --job <j> | --unit <u> | --scope <s>) [options]',
+    'Options:',
+    '  --runtime <name>       Runtime: antigravity | copilot | claude-code | deepseek (default: AAMF_LIVE_RUNTIME or antigravity)',
+    '  --model <name>         Model override for all roles (default: AAMF_LIVE_MODEL)',
+    '  --cli <command>        Override agent CLI executable path (default: AAMF_LIVE_CLI)',
+    '  --target <lang>        Target language: javascript | rust | python (default: javascript)',
+    '  --until <stop>         Stop checkpoint: init | plan | skeleton | unit:<id> | final (default: final)',
+    '  --replay-dir <dir>     Fallback recorded replay directory for selective live runs',
+    '  --record-replay <dir>  Record live prompt-hash responses to a replay directory',
+    '  --export-ref <ref>     Export final commit to a Git ref (default: refs/heads/live-migrated)',
+    '  --keep                 Keep the temporary workspace after completion',
+  ].join('\n');
 }
 
-async function main(): Promise<void> {
+async function main() {
   const { values } = parseArgs({
     options: {
-      authorize: { type: 'boolean', default: false }, runtime: { type: 'string' }, model: { type: 'string' },
-      cli: { type: 'string' }, 'max-calls': { type: 'string' }, from: { type: 'string', default: 'init' },
-      until: { type: 'string', default: 'final' }, all: { type: 'boolean', default: false },
-      role: { type: 'string' }, job: { type: 'string' }, stage: { type: 'string' }, scope: { type: 'string' },
-      keep: { type: 'boolean', default: false }, help: { type: 'boolean', default: false },
+      authorize: { type: 'boolean', default: false },
+      runtime: { type: 'string' },
+      model: { type: 'string' },
+      cli: { type: 'string' },
+      'max-calls': { type: 'string' },
+      target: { type: 'string', default: 'javascript' },
+      until: { type: 'string', default: 'final' },
+      all: { type: 'boolean', default: false },
+      role: { type: 'string' },
+      job: { type: 'string' },
+      unit: { type: 'string' },
+      scope: { type: 'string' },
+      'replay-dir': { type: 'string' },
+      'record-replay': { type: 'string' },
+      'export-ref': { type: 'string', default: 'refs/heads/live-migrated' },
+      keep: { type: 'boolean', default: false },
+      help: { type: 'boolean', default: false },
     },
     allowPositionals: false,
-  })
+  });
+
   if (values.help) {
-    console.log(usage())
-    return
+    console.log(usageText());
+    return;
   }
-  if (liveModeBlocked(process.env)) throw new Error('Live agent mode is disabled in CI')
-  if (!values.authorize) throw new Error(`Live calls require explicit authorization.\\n${usage()}`)
-  if (typeof values.runtime !== 'string' || typeof values.model !== 'string' || typeof values['max-calls'] !== 'string') {
-    throw new Error(`Missing live provider arguments.\\n${usage()}`)
+  if (liveModeBlocked(process.env)) throw new Error('Live agent mode is disabled in CI');
+  if (!values.authorize) throw new Error(`Live calls require --authorize.\n${usageText()}`);
+  if (!values['max-calls']) {
+    throw new Error(`Missing required --max-calls.\n${usageText()}`);
   }
-  const liveRuntime = runtime.parse(values.runtime)
-  const selected = {
-    ...(values.role === undefined ? {} : { role: role.parse(values.role) }),
-    ...(values.job === undefined ? {} : { job: agentJob.parse(values.job) }),
-    ...(values.stage === undefined ? {} : { stage: z.int().positive().parse(Number(values.stage)) }),
-    ...(values.scope === undefined ? {} : { scope: z.string().min(1).parse(values.scope) }),
-  }
-  if (values.all && Object.keys(selected).length) throw new Error('--all cannot be combined with a selector')
-  if (!values.all && !Object.keys(selected).length) throw new Error('Choose --all or at least one selector')
-  const maxCalls = z.int().positive().parse(Number(values['max-calls']))
-  const world = createWorld({ responseCorrection: false })
-  let session: LiveSession | undefined
-  let head: Awaited<ReturnType<typeof start>> | undefined
-  let failure: unknown
+
+  const runtime = resolveLiveRuntime(values.runtime ?? process.env.AAMF_LIVE_RUNTIME);
+  const model = values.model ?? process.env.AAMF_LIVE_MODEL?.trim() ?? undefined;
+  const cliCommand = values.cli ?? process.env.AAMF_LIVE_CLI?.trim() ?? undefined;
+  const target = targetSchema.parse(values.target);
+  const maxCalls = z.int().positive().parse(Number(values['max-calls']));
+  const until = parseStop(values.until);
+  const selector: LiveSelector = {
+    ...(values.role ? { role: roleSchema.parse(values.role) } : {}),
+    ...(values.job ? { job: agentJobSchema.parse(values.job) } : {}),
+    ...(values.unit ? { unitId: values.unit } : {}),
+    ...(values.scope ? { scope: values.scope } : {}),
+  };
+  if (values.all && Object.keys(selector).length > 0) throw new Error('--all cannot be combined with a selector');
+  if (!values.all && Object.keys(selector).length === 0) throw new Error('Pass --all or at least one selector');
+
+  const root = await mkdtemp(join(tmpdir(), `aamf-live-${target}-`));
+  const workspace = await createLiveWorkspace(root, target, runtime);
+  const fallback = values['replay-dir']
+    ? createDispatch(parseConfig({
+        ...structuredClone(workspace.spec),
+        agents: { runtime: 'replay', replayDir: resolve(values['replay-dir']), concurrency: 1 },
+      }, workspace.stateDir))
+    : undefined;
+
+  const session = createLiveSession(workspace.spec, {
+    runtime,
+    model,
+    cliCommand,
+    maxCalls,
+    selector: values.all ? undefined : selector,
+    fallback,
+    recordReplayDir: values['record-replay'] ? resolve(values['record-replay']) : undefined,
+  });
+
+  let failure: unknown;
+  let exportedCommit: string | undefined;
   try {
-    await start(world, parseStop(values.from))
-    session = createLiveSession(world, {
-      runtime: liveRuntime, model: values.model, maxCalls,
-      ...(values.cli === undefined ? {} : { cliCommand: values.cli }),
-      ...(values.all ? {} : { selector: selected }),
-    })
-    head = await migrateWithLive(world, 'resume', parseStop(values.until), session)
-    if (!session.stats.routed) throw new Error('The live selector matched no agent invocation')
-  } catch (error) {
-    failure = error
-    process.exitCode = 1
-  } finally {
-    const keep = values.keep || failure !== undefined
-    const facts = head && (() => {
-      using db = open(database(world.spec), true)
-      return readFacts(db)
-    })()
+    const signal = new AbortController().signal;
+    const head = await runLiveMigration(session, 'run', until, signal);
+    if (!session.stats.routed) throw new Error('Live selector matched no agent invocation');
+    if (until === 'final' && values['export-ref']) {
+      const delivered = await deliver(session.spec, 'head', values['export-ref'], undefined, signal);
+      exportedCommit = delivered.commit;
+    }
+    const facts = queryRun(database(session.spec), readFacts);
     console.log(JSON.stringify({
       mode: values.all ? 'full' : 'selected',
-      runtime: liveRuntime,
-      model: values.model,
-      from: values.from,
-      until: values.until,
-      selection: values.all ? 'all' : selected,
-      head: facts?.head?.name,
-      ...(session ? { live: liveSummary(session) } : {}),
-      ...(failure ? { error: failure instanceof Error ? failure.message : JSON.stringify(failure) ?? 'unknown error' } : {}),
-      ...(keep ? { world: world.root } : {}),
-    }, null, 2))
-    if (!keep) removeWorld(world)
+      target,
+      runtime,
+      model: model ?? null,
+      head: head.name,
+      status: facts?.run.status ?? null,
+      exportedRef: exportedCommit ? values['export-ref'] : null,
+      exportedCommit: exportedCommit ?? null,
+      live: session.stats,
+      ...(values.keep ? { workspace: root } : {}),
+    }, null, 2));
+  } catch (error) {
+    failure = error;
+    process.exitCode = 1;
+    console.error(JSON.stringify({
+      mode: values.all ? 'full' : 'selected',
+      target,
+      runtime,
+      error: error instanceof Error ? error.message : String(error),
+      live: session.stats,
+      workspace: root,
+    }, null, 2));
+  } finally {
+    if (!values.keep && failure === undefined) {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 }
 
-if (import.meta.main) await main()
+if (import.meta.main) await main();

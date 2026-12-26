@@ -1,1 +1,1 @@
-SELECT 1 FROM runs WHERE id=? AND revision=?
+SELECT id, revision, owner FROM runs LIMIT 1

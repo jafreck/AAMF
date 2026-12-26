@@ -1,154 +1,184 @@
-<h1 align="center">AAMF</h1>
+# AAMF — Autonomous Agent Migration Framework
 
-<p align="center"><strong>Autonomous Agent Migration Framework</strong></p>
+AAMF migrates codebases between programming languages with deterministic orchestration, Git-native state management, and autonomous coding agents.
 
-<p align="center">
-  <a href="https://github.com/jafreck/AAMF/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jafreck/AAMF/actions/workflows/ci.yml/badge.svg"></a>
-  <img alt="Node.js 26+" src="https://img.shields.io/badge/node-26%2B-5FA04E?logo=node.js&logoColor=white">
-  <img alt="TypeScript 7" src="https://img.shields.io/badge/TypeScript-7-3178C6?logo=typescript&logoColor=white">
-  <a href="vitest.config.ts"><img alt="Coverage thresholds" src="https://img.shields.io/badge/coverage-L%2FB%2FF%2FS%2090%2F76%2F90%2F89-0A7F5A"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-</p>
+**Core design**
+- **Deterministic orchestration:** [Cadre](https://github.com/jafreck/cadre) weighted DAG scheduling, `FileLockManager` exclusive write locks, and `CommitQueue` serialized merges coordinate concurrent work.
+- **Git-native state & surgical undo:** Every task, repair, conflict resolution, and unit merge is a native Git commit with structured trailers (`AAMF-*`) under `refs/aamf/<runId>/`. Undoing a task or unit replays unrelated sibling commits via `git merge-tree --write-tree`.
+- **Relational SQLite ledger:** A 9-table `STRICT` SQLite database (`run.db`) stores the migration plan, DAG edges, persistent scoped guidance, attempt telemetry, checkpoints, and recovery events.
+- **3-role agents:** Only `planner`, `worker`, and `reviewer` roles exist, driven by one prompt builder (`buildPrompt`) and backed by [Lore](https://github.com/jafreck/lore) SCIP source indexing and MCP symbol retrieval.
+- **Opt-in language adapters & invariant checks:** 21 built-in `LanguageAdapter` packs (plus custom config packs) run standard toolchains inside an OS-confined sandbox and verify exit codes directly—no brittle test-output parsers.
+- **Live React Flow dashboard:** Local HTTP + SSE dashboard (`aamf visualize`) powered by React 19, `@xyflow/react`, ELK, and a Canvas 2D attempt timeline.
 
-**Migrate large codebases to another language with coordinated coding agents and checks you can review.**
+## End-to-End Architecture
 
-AAMF is an agent orchestration framework for large-scale language migrations, such as C to Rust or Python to TypeScript. It gives teams a way to port projects too large for a single agent while keeping control over what gets accepted.
+```mermaid
+flowchart LR
+  Source["Source Repo"] --> Lore["Lore SCIP Indexer\n(lore.db + MCP)"]
+  Config["migration.config.json"] --> Runner["AAMF Runner\n(Cadre DAG + Pool)"]
+  Lore --> Runner
 
-**How a migration runs:** AAMF structurally indexes the source with Lore (SCIP), builds Unit and Task DAGs in planning, scaffolds the target, and schedules tasks and units continuously with exclusive file-write locking. Each task writes code only (no build/lint/test) and undergoes semantic auditing; once all tasks in a unit finish, AAMF runs unit build/lint/test and repairs failures, then audits semantic parity and partitions findings across cohesive parallel repair agents. Every checkpoint, step, gate run, finding, and justified out-of-scope edit is recorded in a 14-table SQLite ledger so you can inspect progress, guide retries, and resume paused or interrupted runs.
+  subgraph Pipeline["4-Phase Pipeline"]
+    direction LR
+    P0["init\nCapture base tree"] --> P1["plan\nplanner -> SQLite DAG"]
+    P1 --> P2["scaffold\nworker -> compiling skeleton"]
+    P2 --> P3["units\nConcurrent tasks, checks, review & merge"]
+    P3 --> P4["finalize\nWorkspace checks, oracle & review"]
+  end
 
-**Delivery is explicit:** AAMF retains checkpoints in Git but does not check out a result on your branch. Use `export` to publish a selected checkpoint to a branch you choose.
+  Runner --> Pipeline
+  Pipeline --> Agents["Agent Runtimes\ncopilot | claude-code | deepseek | antigravity | replay"]
+  Pipeline --> Sandbox["Confined Sandbox\nbuild / test / lint / format / oracle / deps"]
+  Pipeline <--> Git["Target Git Repo\nrefs/aamf/{runId}/*"]
+  Pipeline <--> DB["SQLite Ledger\nrun.db (9 STRICT tables)"]
 
-See the [migration flow guide](docs/flow.md) for the end-to-end pipeline ([planning & decomposition](docs/planning-and-decomposition.md), [execution & concurrency](docs/execution-and-concurrency.md), [verification & repair](docs/verification-and-repair.md), [state & recovery](docs/state-and-recovery.md)) and the [verification guide](verification.md) for gate and oracle contracts.
+  DB --> UI["Observability\nReact Flow UI · CLI inspect · report"]
+  Lore --> UI
+  Git --> Export["aamf export\nCAS update to refs/heads/* or refs/tags/*"]
+```
 
-## Projects Ported Using AAMF
+## Requirements
 
-| Project | Source | Target | Repository |
-|---------|--------|--------|------------|
-| [SQLite](https://www.sqlite.org/) 3.55.0 | C | Rust | [jafreck/sqlite-rs](https://github.com/jafreck/sqlite-rs) |
-| [zstd](https://github.com/facebook/zstd) 1.5.7 | C | Rust (100% safe) | [jafreck/zstdr](https://github.com/jafreck/zstdr) |
-| [lz4](https://github.com/lz4/lz4) | C | Rust | [jafreck/lz4r](https://github.com/lz4/lz4) |
-
-<details>
-<summary>Migration stats &amp; highlights</summary>
-
-**SQLite**
-
-- **Scale:** 13 crates, 259 Rust files (~348k lines), and zero external dependencies.
-- **Safety:** 12 crates forbid `unsafe`; the `capi` crate isolates it.
-- **Compatibility:** 343 exported `sqlite3_*` symbols; bidirectional on-disk compatibility (B-tree, WAL, `WITHOUT ROWID`, `VACUUM`); FTS3/4/5, R-tree, JSON/JSONB, and session support.
-- **Verification:** 2,070 tests. [SQLite port architecture](https://github.com/jafreck/sqlite-rs/blob/main/docs/architecture.md)
-
-**zstd**
-
-- **Scale:** 114 C files ported to 5 crates and 91 Rust files (75.5k lines), with no `unsafe` code.
-- **Verification:** 734 tests and bit-for-bit output parity for levels `-1` through `-19`, multithreading (`-T4`), long-distance matching (`--long`), and dictionaries (`--train`/`-D`). [Benchmarks](https://github.com/jafreck/zstdr/blob/main/docs/benchmarks.md)
-
-**lz4**
-
-- **Verification:** Bit-for-bit compressed-output parity across block, high-compression (HC), and frame modes.
-
-</details>
-
-## Demo
-
-<p align="center">
-  <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">
-    <img src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.webp" alt="AAMF migration dashboard showing planning, parallel agent work, and verification" width="100%">
-  </a>
-  <br>
-  <sub>
-    Watch AAMF plan a migration, coordinate parallel agent work, and verify the integrated result.
-    <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-migration-demo.mp4">Download full-resolution MP4 (1536×864)</a>.
-  </sub>
-</p>
-
----
+- **Node.js** `>= 26`
+- **Git** `>= 2.38` (required for `git merge-tree --write-tree`)
+- **OS sandbox confinement** (verified during `preflight` and agent/check execution via Cadre `SandboxService`)
+- **Source SCIP indexer** installed for each language in `source.languages` (e.g., `scip-typescript`, `scip-python`, `scip-java`, `scip-go`, `rust-analyzer`, `scip-clang`, `scip-dotnet`, `scip-php`, `scip-ruby`, `scip-dart`)
+- **Target toolchain** matching `target.language` or `target.commands`
+- **Agent runtime CLI** (`copilot`, `claude`, `dsh`, or `agy`), or `"runtime": "replay"` for deterministic offline replay
 
 ## Quick Start
 
-### Prerequisites
-
-- **Node.js 26+** and npm.
-- **Git 2.36+** and a local filesystem that supports SQLite WAL, file locking, and Git worktrees.
-- Working OS confinement: `/usr/bin/sandbox-exec` on macOS, `/usr/bin/bwrap` (bubblewrap with usable namespaces) on Linux, or Windows AppContainer + Job Object via `.NET Framework csc.exe` on Windows (native `cmd.exe` shell). AAMF requires confinement; do not disable it to bypass a failed probe.
-- A **SCIP indexer** for the source language and the target's compiler, build tools, and test runner. Lore bundles the TypeScript/JavaScript and Python indexers.
-- One supported provider runtime: **Copilot CLI** (`copilot`, the default), **Claude Code CLI** (`claude-code`), **DeepSeek** (`deepseek`), or **Antigravity** (`antigravity`). For deterministic offline runs, use `agents.runtime: "replay"` with recorded fixtures instead.
-- Keep the source, target, and state in separate directories on one host. Use a new state directory for each run. When reusing a target, use a non-shallow Git repository with its starting content committed; AAMF starts from `HEAD`, not local edits.
-
-### Installation
-
-Install the CLI globally from npm:
+Install and build:
 
 ```bash
-npm install --global @jafreck/aamf
+npm install
+npm run build
 ```
 
-### Minimal Planning Configuration
+Create a `migration.config.json` (see [examples/weekday/migration.config.json](examples/weekday/migration.config.json) for a minimal TypeScript-to-JavaScript example and [examples/celeborn-worker/migration.config.json](examples/celeborn-worker/migration.config.json) for a multi-language Scala/Java-to-Rust example):
 
 ```json
 {
-  "projectName": "my-migration",
+  "name": "weekday",
+  "stateDir": "./state",
   "source": {
-    "path": "../legacy-app",
-    "language": "python"
+    "path": "./source",
+    "languages": ["typescript"],
+    "entryPoints": ["weekday.ts"]
   },
   "target": {
-    "outputPath": "./migrated",
-    "language": "typescript"
+    "path": "./target",
+    "language": "javascript",
+    "commands": {
+      "build": "node --check src/index.js",
+      "test": "node --test"
+    },
+    "oracle": {
+      "command": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
+    }
+  },
+  "guidance": [
+    "Export weekday as a named ESM function using node:test and no external packages."
+  ],
+  "policy": {
+    "apiCompatibility": "strict",
+    "allowExternalDependencies": false
+  },
+  "checks": {
+    "offline": true
+  },
+  "agents": {
+    "runtime": "copilot",
+    "concurrency": 2
   }
 }
 ```
 
-Language packs provide available target defaults and manifest policy checks, but they do not guarantee that a particular project builds or has all required verification evidence. See [verification.md](verification.md) for gate and oracle contracts.
-
-### CLI Commands
+Run the migration workflow:
 
 ```bash
-aamf --help
-
-# 1. Check the configuration and required local tools
+# 1. Verify paths, Git >= 2.38, OS confinement, SCIP indexers, toolchain, and agent runtime
 aamf preflight -c migration.config.json
 
-# 2. Preview the work plan without dispatching model work
+# 2. Preview without invoking agents
 aamf run -c migration.config.json --dry-run
 
-# 3. Start a migration and resume it at later boundaries
-aamf run -c migration.config.json --until plan
-aamf resume -c migration.config.json --until skeleton
-aamf resume -c migration.config.json --until verified
-aamf resume -c migration.config.json
+# 3. Execute the migration (or stop early with --until plan | skeleton | unit:<id>)
+aamf run -c migration.config.json
 
-# 4. Retry a task with new guidance
-aamf retry task:parse -c migration.config.json --guidance "Preserve invalid-input errors"
+# 4. Monitor live in a browser
+aamf visualize -c migration.config.json --open
 
-# 5. Inspect progress, failures, or cost
-aamf inspect -c migration.config.json
-
-# 6. Export a checkpoint to a branch you choose
-aamf export safe:final -c migration.config.json --ref refs/heads/my-migration
-
-# 7. Watch live or historical progress
-aamf visualize -c migration.config.json --port 4173
+# 5. Export the verified result to a target branch or tag
+aamf export head --ref refs/heads/migrated -c migration.config.json
 ```
 
-Migration and resume commands use the configured provider unless `agents.runtime` is `replay`. A dry run is a projection, not evidence. `export` publishes a local ref; it does not push to a remote or check out the result on your branch. Start `visualize` before or during a run to follow live progress, or use it after the migration exits. For configuration fields and defaults, see [src/configuration.ts](src/configuration.ts); for verification and migration stages, see [verification.md](verification.md) and the [flow guide](docs/flow.md).
+## CLI Reference
 
-## Operate and recover
+All commands accept `-c, --config <path>` (default `migration.config.json`) and `--json`.
 
-Use the same `-c migration.config.json` for every command, and use a fresh state directory for each new run. Lifecycle commands write JSON to stdout and diagnostics to stderr; exit 0 includes a requested pause, while failures and budget pauses exit nonzero. `aamf <command> --help` shows the installed syntax.
+| Command | Purpose | Key Options |
+|---|---|---|
+| `aamf preflight` | Validate source, Git, sandbox confinement, indexers, toolchain, and runtime | `--skip-index` |
+| `aamf run` | Start a fresh migration (runs preflight unless `--dry-run`) | `--until <boundary>`, `--dry-run` |
+| `aamf resume` | Continue a paused, failed, or interrupted migration | `--until <boundary>`, `--dry-run` |
+| `aamf undo <target>` | Selectively undo a task or unit and its dependents while preserving siblings | `<unit\|task\|unit:id\|task:id>` |
+| `aamf rewind <checkpoint>` | Reset migration head to `init`, `plan`, `skeleton`, or `unit:<id>` | — |
+| `aamf retry <target>` | Undo target if committed, persist optional guidance, and re-run | `--until`, `--model`, `--guidance` (repeatable), `--dry-run` |
+| `aamf replan <unitId>` | Ask `planner` to patch an unfinished unit in SQLite | `--reason`, `--guidance` (repeatable) |
+| `aamf guidance add <text>` | Add persistent active guidance to `run.db` | `--unit <id>` or `--task <id>` (omit for global) |
+| `aamf guidance list` | List stored guidance entries | `--active` |
+| `aamf guidance enable\|disable <id>` | Toggle a guidance entry without deleting it | — |
+| `aamf export [source]` | Compare-and-swap export `head`, `safe:<name>`, or `<checkpoint>` to a Git ref | `--ref <refs/heads/...\|refs/tags/...>`, `--expect <oid>` |
+| `aamf inspect [view] [id]` (`status`) | Print dashboard snapshot, named view, or single `attempt <id>` | `--view overview\|units\|tasks\|guidance\|checkpoints\|cost\|failures\|events\|attempts` |
+| `aamf report` | Render run summary as Markdown or JSON | `--json` |
+| `aamf visualize` | Serve the live React Flow dashboard on `127.0.0.1` | `--port <port>`, `--open` |
 
-| Situation | Action |
-| --- | --- |
-| New run | `aamf preflight -c migration.config.json`, then `aamf run -c migration.config.json --until plan`. Do not reuse an existing state directory. |
-| Paused, cancelled or interrupted | After the previous writer is gone, `aamf resume -c migration.config.json` or `aamf resume -c migration.config.json --until unit:library`. Completed tasks and unit phases remain persisted; unfinished work resumes cleanly from its saved checkpoint. Send SIGINT (130) or SIGTERM (143) to cancel and let children drain. |
-| Return to a checkpoint | `aamf rewind skeleton -c migration.config.json --until skeleton`, or `aamf resume -c migration.config.json --from-safe-point skeleton --until skeleton`. To rewind to a unit checkpoint, use `unit:<id>`. |
-| Redo a task or unit | Preview with `aamf retry task:parse -c migration.config.json --dry-run`, then `aamf retry task:parse -c migration.config.json` or `aamf retry unit:library -c migration.config.json`. Retry resets the target and its transitive dependents in a new generation while keeping unaffected completed units and tasks. |
-| Change retry instructions | `aamf retry task:parse -c migration.config.json --guidance "Preserve invalid-input errors"` (repeatable) and/or `--model <name>`. Previously spent attempts and usage are not refunded. |
-| Export a checkpoint | `aamf export safe:final -c migration.config.json --ref refs/heads/my-migration`. Sources are `head`, `safe:<name>` and `unit:<id>[@vN]`; use a fully qualified branch or tag, not a checked-out branch. By default the expected destination is the value observed when the request is created; `--expect <old-oid>` requires a reviewed old value. Export does not push or check out, and `resume` does not replay an interrupted export: inspect the destination, resolve any competing change, then retry `export` explicitly with the expected value. |
-| Inspect | `aamf inspect -c migration.config.json`, `aamf inspect failures -c migration.config.json`, or `--view` with `overview`, `units`, `tasks`, `obligations`, `safe-points`, `cost`, `failures`, `diagnostics`, or `invocation <id>`. |
+`--until <boundary>` accepts `init`, `plan`, `skeleton`, `unit:<id>`, or `final` (default).
 
-`run`, `resume`, `rewind` and `retry` accept `--until <boundary>` (`init`, `plan`, `skeleton`, `unit:<id>`, `oracle`, `verified` or `final`; default `final`) and `--dry-run` or `--plan` previews. A requested boundary that is already behind the current head is an error; rewind first to request it.
+## Configuration Overview
 
-Rewind and retry advance the run generation in the ledger without touching your Git branches. Task audit loops (`maxTaskAuditFailures`, default `3`), unit build/lint/test repair loops (`maxUnitVerifyRepairs`, default `3`), unit semantic parity loops (`maxUnitParityRounds`, default `3`), and workspace verification/parity loops (`maxWorkspaceVerifyRounds` default `5`, `maxWorkspaceParityRounds` default `3`) pause cleanly by default (`escalationPolicy: "pause"`) when a budget is exhausted so you can inspect findings and resume or retry with guidance (set `escalationPolicy: "escalate"` to carry open debt forward automatically). Resume, rewind and retry preserve prior step history and usage.
+Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run identity—**guidance, commands, checks, budgets, and agent models can be freely edited between resumes** without rewinding to `init`.
 
-Configuration is bound to the run: planning requirements or guidance changes need a rewind to `init`; verification-profile changes need a rewind to `init` or `plan`; source selection, assets and the state directory are immutable; structural plan settings are fixed once a proposal exists. Provider, routing, concurrency, and retry-budget changes apply to future invocations without invalidating existing checkpoints. Deterministic gates are designed to identify issues rather than block progress on minor warnings: hard compile/test/policy failures drive cohesive partitioned repairs (up to `maxParallelRepairs`, default `3`), while advisory/deferred findings are recorded for later stages. Implementers and repair agents may write outside their assigned task paths when necessary by posting structured `outOfScopeEdits` justifications, which are confirmed by post-audit rather than rejected upfront.
+| Section | Key Fields & Defaults |
+|---|---|
+| Top-level | `name` (required ID), `stateDir` (`".aamf"`), `guidance` (`string \| string[]`) |
+| `source` | `path`, `languages` (`string \| string[]`), `branch` (`"main"`), `include` (`["**/*"]`), `exclude` (`[".git"]`), `entryPoints`, `assets` (`role: "deliverable" \| "reference"`), `indexers` (per-language SCIP overrides) |
+| `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format` — string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `differentialCommand`, `timeoutMs`, `assetsPath`, `network: "none" \| "unix-socket"`, `loopbackListeners`), `git` (`authorName`, `authorEmail`, `autoInit: true`) |
+| `policy` | `apiCompatibility` (`"idiomatic"` \| `"strict"`), `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
+| `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
+| `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
+| `agents` | `runtime` (`"copilot"` \| `"claude-code"` \| `"deepseek"` \| `"antigravity"` \| `"replay"`), `cliCommand`, `replayDir`, `extraArgs`, `env`, `concurrency` (`4`), `timeoutMs` (`600000`), `inactivityTimeoutMs`, `progressTimeoutMs`, `transportRetries` (`1`), `schemaRetries` (`1`), `models` (`default`, `planner`, `worker`, `reviewer`, `escalate: { onAttempt, ... }`), `costOverrides` |
+| `languages` | Custom or overridden `LanguageAdapter` definitions (`aliases`, `extensions`, `ignorePatterns`, `build`, `test`, `lint`, `format`, `scipCommand`, `lockfiles`, `cacheEnv`) |
+
+## Programmatic API
+
+`@jafreck/aamf` exports the runtime backend and read-model types from [src/backend.ts](src/backend.ts):
+
+```ts
+import { createBackend, database } from '@jafreck/aamf';
+
+const backend = createBackend();
+await backend.preflight(spec);
+const run = backend.open(spec);
+const checkpoint = await run.run({ until: 'final' });
+const report = backend.inspect(database(spec)).report('json');
+```
+
+## Architecture & Flow Documentation
+
+- [Pipeline, DAG Execution & Agents](docs/pipeline-and-execution.md) — End-to-end 4-phase pipeline, Lore SCIP indexing & plan validation, Cadre critical-path scheduling, concurrency locking, dynamic replanning, and the 3-role agent contract.
+- [Git-Native State, SQLite Ledger & Recovery](docs/git-state-and-recovery.md) — Git refs and commit trailers, the 9-table SQLite schema, persistent scoped guidance, selective sibling-preserving `undo` replay, `rewind`, `retry`, and compare-and-swap `export`.
+- [Language Adapters, Sandboxing & Verification](docs/languages-and-verification.md) — Opt-in `LanguageAdapter` contract, all 21 built-in adapters, confined CoW sandboxes, oracle networking, and cohesive check/repair/review loops.
+- [Observability, React Flow Dashboard & Reporting](docs/observability.md) — Read-model architecture, HTTP/SSE endpoints, React Flow / Lore / Timeline / Ledger views, CLI inspection views, and per-session reports.
+
+## Development & Testing
+
+```bash
+npm run build            # Generate SQL exports, bundle React Flow client, compile TypeScript
+npm run lint             # Typecheck (app, tests, client) + oxlint + AST change-lint
+npm test                 # Unit + fake-integration tests (fast, in-memory, no network)
+npm run test:system      # Real Git undo replay, OS sandbox, HTTP/SSE server, CLI tests
+npm run test:live        # Opt-in live-agent tests (requires live runtime credentials)
+npm run visualize:demo   # Launch the React Flow dashboard against sample run data
+```

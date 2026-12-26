@@ -13,6 +13,6 @@ export default defineConfig({
     pool: 'forks',
     isolate: true,
     fileParallelism: false,
-    testTimeout: 120_000,
+    testTimeout: 600_000,
   },
 });

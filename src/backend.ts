@@ -1,35 +1,79 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Stop } from './contracts.ts';
+import type { Spec } from './config.ts';
+import type { GuidanceRecord, GuidanceScope, Plan, Stop } from './contracts.ts';
+import type { RewindResult, UndoResult } from './migration/recovery.ts';
 import { createObservations, type RunObservations } from './observability/observations.ts';
 import { preflight as runPreflight } from './preflight.ts';
-import { database, deliver, migrate, preview, type Action, type DryRunPreview } from './run.ts';
-import type { Spec } from './spec.ts';
-import type { CheckpointRecord } from './state/checkpoints.ts';
+import {
+  addRunGuidance,
+  database,
+  deliver,
+  listRunGuidance,
+  migrate,
+  preview,
+  replan,
+  rewind,
+  toggleRunGuidance,
+  undo,
+  type Action,
+  type DryRunPreview,
+} from './run.ts';
+import type { CheckpointRecord } from './state/store.ts';
 
 export { database } from './run.ts';
-export type { Action } from './run.ts';
-export type { DryRunPreview } from './run.ts';
-export type { InspectResultByView, InspectView } from './observability/observations.ts';
-export { inspectViews, RunObservations } from './observability/observations.ts';
-export type { EvidenceResult, EvidenceState } from './observability/observations.ts';
-export type { RunInvalidation } from './observability/sse.ts';
-export type { ReportFacts, ReportJson } from './reporting/index.ts';
-export { ReportGenerator } from './reporting/index.ts';
-export type { RunAvailability, RunCursor, RunMarker, RunQueries, RunReader, CostSummary } from './state/read-model.ts';
+export type { Action, DryRunPreview } from './run.ts';
+export { inspectViews, RunObservations, type InspectView } from './observability/observations.ts';
+export type { DashboardSnapshot, RunInvalidation } from './observability/model.ts';
+export { ReportGenerator, type ReportJson } from './reporting/index.ts';
+export type { CostTotals, RunAvailability, RunFacts, RunMarker } from './state/read-model.ts';
+export type { RewindResult, UndoResult } from './migration/recovery.ts';
 
 export type MigrationSpec = Spec;
 export type PreflightReport = Awaited<ReturnType<typeof runPreflight>>;
-export type RuntimeRunResult = CheckpointRecord;
-export type RetryResult = RuntimeRunResult;
-export type ExportOperationResult = CheckpointRecord;
 
-export interface PreflightOptions { skipIndex?: boolean; signal?: AbortSignal }
-export interface RunOptions { until?: Stop; dryRun?: boolean; plan?: boolean; signal?: AbortSignal }
-export interface ResumeOptions extends RunOptions { fromSafePoint?: string }
-export interface RetryOptions extends RunOptions { model?: string; guidance?: readonly string[] }
-export interface ExportOptions { ref: string; expected?: string; signal?: AbortSignal }
-export type MigrationRun = Pick<RuntimeRun, 'observations' | 'run' | 'resume' | 'retry' | 'previewRetry' | 'export'>;
+export interface PreflightOptions {
+  readonly skipIndex?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface RunOptions {
+  readonly until?: Stop;
+  readonly dryRun?: boolean;
+  readonly plan?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface RetryOptions extends RunOptions {
+  readonly model?: string;
+  readonly guidance?: readonly string[];
+}
+
+export interface ReplanOptions {
+  readonly reason?: string;
+  readonly guidance?: readonly string[];
+  readonly signal?: AbortSignal;
+}
+
+export interface ExportOptions {
+  readonly ref: string;
+  readonly expected?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface MigrationRun {
+  readonly observations: RunObservations;
+  run(options?: RunOptions): Promise<CheckpointRecord | DryRunPreview>;
+  resume(options?: RunOptions): Promise<CheckpointRecord | DryRunPreview>;
+  retry(target: string, options?: RetryOptions): Promise<CheckpointRecord | DryRunPreview>;
+  undo(target: string, signal?: AbortSignal): Promise<UndoResult>;
+  rewind(checkpoint: string, signal?: AbortSignal): Promise<RewindResult>;
+  replan(unitId: string, options?: ReplanOptions): Promise<Plan>;
+  addGuidance(input: { readonly scope: GuidanceScope; readonly targetId?: string | null; readonly body: string }): Promise<GuidanceRecord>;
+  setGuidanceActive(id: number, active: boolean): Promise<GuidanceRecord>;
+  listGuidance(activeOnly?: boolean): GuidanceRecord[];
+  export(source: string, options: ExportOptions): Promise<CheckpointRecord>;
+}
 
 export interface MigrationBackend {
   preflight(spec: MigrationSpec, options?: PreflightOptions): Promise<PreflightReport>;
@@ -37,19 +81,19 @@ export interface MigrationBackend {
   inspect(path: string): RunObservations;
 }
 
-const stop = (options?: RunOptions) => options?.until ?? 'final';
-const signal = (options?: { signal?: AbortSignal }) => options?.signal ?? new AbortController().signal;
+const stopOf = (options?: RunOptions): Stop => options?.until ?? 'final';
+const signalOf = (options?: { readonly signal?: AbortSignal }) => options?.signal ?? new AbortController().signal;
 
-function observationPath(path: string) {
+function observationPath(target: string): string {
   try {
-    return statSync(path).isDirectory() ? join(path, 'run.db') : path;
+    return statSync(target).isDirectory() ? join(target, 'run.db') : target;
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return path;
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return target;
     throw error;
   }
 }
 
-class RuntimeRun {
+class RuntimeRun implements MigrationRun {
   readonly observations: RunObservations;
   private readonly spec: MigrationSpec;
 
@@ -59,40 +103,49 @@ class RuntimeRun {
   }
 
   private execute(action: Action, options: RunOptions = {}) {
-    if (options.dryRun || options.plan) return preview(this.spec, action, stop(options), { explicit: options.plan, signal: options.signal });
-    return migrate(this.spec, action, stop(options), signal(options));
+    if (options.dryRun || options.plan) {
+      return preview(this.spec, action, stopOf(options), { explicit: options.plan, signal: options.signal });
+    }
+    return migrate(this.spec, action, stopOf(options), signalOf(options));
   }
 
-  run(options: RunOptions & { dryRun: true }): Promise<DryRunPreview>;
-  run(options: RunOptions & { plan: true }): Promise<DryRunPreview>;
-  run(options?: RunOptions & { dryRun?: false; plan?: false }): Promise<RuntimeRunResult>;
-  run(options: RunOptions): Promise<RuntimeRunResult | DryRunPreview>;
   run(options: RunOptions = {}) {
     return this.execute('run', options);
   }
 
-  resume(options: ResumeOptions & { dryRun: true }): Promise<DryRunPreview>;
-  resume(options: ResumeOptions & { plan: true }): Promise<DryRunPreview>;
-  resume(options?: ResumeOptions & { dryRun?: false; plan?: false }): Promise<RuntimeRunResult>;
-  resume(options: ResumeOptions): Promise<RuntimeRunResult | DryRunPreview>;
-  resume(options: ResumeOptions = {}) {
-    return this.execute(options.fromSafePoint ? { rewind: options.fromSafePoint } : 'resume', options);
+  resume(options: RunOptions = {}) {
+    return this.execute('resume', options);
   }
 
-  retry(target: string, options: RetryOptions & { dryRun: true }): Promise<DryRunPreview>;
-  retry(target: string, options: RetryOptions & { plan: true }): Promise<DryRunPreview>;
-  retry(target: string, options?: RetryOptions & { dryRun?: false; plan?: false }): Promise<RetryResult>;
-  retry(target: string, options: RetryOptions): Promise<RetryResult | DryRunPreview>;
   retry(target: string, options: RetryOptions = {}) {
-    return this.execute({ retry: target, model: options.model, guidance: options.guidance && [...options.guidance] }, options);
+    return this.execute({ retry: target, model: options.model, guidance: options.guidance }, options);
   }
 
-  previewRetry(target: string, options: RetryOptions = {}) {
-    return preview(this.spec, { retry: target, model: options.model, guidance: options.guidance && [...options.guidance] },
-      stop(options), { explicit: true, signal: options.signal });
+  undo(target: string, signal?: AbortSignal) {
+    return undo(this.spec, target, signal ?? new AbortController().signal);
   }
 
-  export(source: string, options: ExportOptions): Promise<ExportOperationResult> {
+  rewind(checkpoint: string, signal?: AbortSignal) {
+    return rewind(this.spec, checkpoint, signal ?? new AbortController().signal);
+  }
+
+  replan(unitId: string, options: ReplanOptions = {}) {
+    return replan(this.spec, unitId, options, signalOf(options));
+  }
+
+  addGuidance(input: { readonly scope: GuidanceScope; readonly targetId?: string | null; readonly body: string }) {
+    return addRunGuidance(this.spec, input);
+  }
+
+  setGuidanceActive(id: number, active: boolean) {
+    return toggleRunGuidance(this.spec, id, active);
+  }
+
+  listGuidance(activeOnly = false) {
+    return listRunGuidance(this.spec, activeOnly);
+  }
+
+  export(source: string, options: ExportOptions) {
     if (!options.ref.startsWith('refs/')) throw new Error('Expected a full destination Git ref');
     return deliver(this.spec, source, options.ref, options.expected, options.signal);
   }
@@ -100,15 +153,15 @@ class RuntimeRun {
 
 export class AamfRuntime implements MigrationBackend {
   preflight(spec: MigrationSpec, options: PreflightOptions = {}): Promise<PreflightReport> {
-    return runPreflight(spec, options.skipIndex ?? false, signal(options));
+    return runPreflight(spec, options.skipIndex ?? false, signalOf(options));
   }
 
   open(spec: MigrationSpec): MigrationRun {
     return new RuntimeRun(spec);
   }
 
-  inspect(path: string): RunObservations {
-    return createObservations(observationPath(path));
+  inspect(target: string): RunObservations {
+    return createObservations(observationPath(target));
   }
 }
 

@@ -14,8 +14,7 @@
   "files": [
     "dist",
     "examples/weekday/migration.config.json",
-    "examples/weekday/source",
-    "verification.md"
+    "examples/weekday/source"
   ],
   "bin": {
     "aamf": "dist/index.js"
@@ -37,25 +36,21 @@
     "prebuild": "npm run sql && npm run client",
     "prepack": "npm run build",
     "pretypecheck": "npm run sql && npm run client",
-    "typecheck": "tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.client.json",
     "lint:changes": "node scripts/lint-changes.ts",
     "lint": "npm run typecheck && oxlint --type-aware src scripts tests examples/celeborn-worker/oracle/test vitest.config.ts vitest.live.config.ts vitest.celeborn.config.ts && npm run lint:changes",
     "test": "vitest run --project unit --project fake-integration",
     "test:unit": "vitest run --project unit",
     "test:fake-integration": "vitest run --project fake-integration",
     "test:system": "vitest run --project system",
-    "test:scale": "vitest run --project scale",
-    "test:live-agent": "vitest run --config vitest.live.config.ts",
+    "test:live": "vitest run --config vitest.live.config.ts tests/live-agent/scenarios.live.test.ts",
+    "test:live:e2e": "vitest run --config vitest.live.config.ts tests/live-agent/e2e.live.test.ts",
+    "test:live:all": "vitest run --config vitest.live.config.ts",
+    "live:migrate": "node tests/live-agent/harness.ts",
     "test:all": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "test:platform": "vitest run tests/system/platform.test.ts tests/system/spec.test.ts tests/system/workspace/index.test.ts tests/system/workspace/integrity.test.ts tests/unit/verification/sandbox.test.ts tests/system/verification/sandbox.test.ts tests/system/verification/oracle.test.ts tests/system/verification/index.test.ts tests/system/agents/provider.test.ts tests/system/knowledge/index.test.ts tests/system/knowledge/project.test.ts tests/system/cli.test.ts",
+    "test:platform": "vitest run tests/unit/verification/sandbox.test.ts tests/system/workspace/git-undo.test.ts tests/system/verification/checker.test.ts tests/system/observability/server.test.ts tests/system/cli.test.ts",
     "test:celeborn": "vitest run --config vitest.celeborn.config.ts",
-    "test:testbed": "vitest run --project system tests/system/testbed",
-    "test:testbed:live": "node tests/live-agent/harness.ts",
-    "pretest:cross": "npm run sql",
-    "test:cross": "node tests/qualification/cross.ts",
-    "test:paired": "npm run build && node tests/qualification/paired.ts",
-    "test:providers": "node tests/qualification/providers.ts",
     "predev": "npm run sql && npm run client",
     "dev": "node src/index.ts",
     "previsualize:demo": "npm run sql && npm run client",
@@ -65,7 +60,6 @@
     "@cadre-dev/framework": "0.19.11",
     "@jafreck/lore": "0.8.4",
     "commander": "^15.1.0",
-    "oxlint": "^1.98.0",
     "saxes": "^6.0.0",
     "smol-toml": "^1.9.1",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
@@ -74,11 +68,17 @@
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@vitest/coverage-v8": "5.1.2",
+    "@xyflow/react": "^13.1.0",
     "elkjs": "^0.12.2",
     "esbuild": "^0.28.2",
     "memfs": "^4.80.1",
+    "oxlint": "^1.98.0",
     "oxlint-tsgolint": "^7.1.2000",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "vitest": "5.1.2"
   }
 }

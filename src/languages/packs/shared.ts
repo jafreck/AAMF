@@ -1,86 +1,71 @@
-import { readFile } from 'node:fs/promises';
-import { basename, join, relative } from 'node:path';
 import { SaxesParser } from 'saxes';
 import { z } from 'zod';
-import type { Spec } from '../../configuration.ts';
 import { preservesPosixMode } from '../../platform.ts';
-import { files } from '../../verification/tree.ts';
 import type {
-  EnvironmentAdapter,
-  IndexingAdapter,
-  LanguagePack,
-  ManifestAdapter,
-  ManifestDeclaration,
-  ParsedManifest,
-  TestReportCounts,
-  TestReporter,
-  ToolJob,
+  DependencyCapability,
+  DependencyEntry,
+  FormatCapability,
+  LanguageAdapter,
+  LanguageEnv,
+  LockfileCapability,
+  ParsedPackageManifest,
+  ScipCapability,
+  ScopedCommand,
 } from '../contract.ts';
-import { assertReport, passingTotals } from '../reporters.ts';
 
-export const count = z.int().nonnegative();
 export const nonEmpty = z.string().min(1);
 export const attributes = z.record(z.string(), z.unknown());
 
 export const envReference = (name: string) => (preservesPosixMode() ? `$${name}` : `%${name}%`);
-export const quoteShellArg = (value: string) => (
-  preservesPosixMode()
-    ? `'${value.replaceAll("'", "'\\''")}'`
-    : `"${value.replaceAll('"', '""')}"`
-);
 
-export const zeroCounts = () => ({ total: 0, passed: 0, skipped: 0, failed: 0 });
-
-export const defaultEnvironment = (overrides: Partial<EnvironmentAdapter> = {}): EnvironmentAdapter => ({
-  cacheEnv: { XDG_CACHE_HOME: 'cache' },
-  sharedCacheEnv: {},
-  offlineEnv: {},
+export const defaultEnv = (overrides: Partial<LanguageEnv> = {}): LanguageEnv => ({
+  cache: { XDG_CACHE_HOME: 'cache' },
+  sharedCache: {},
+  offline: {},
   localBinDirs: [],
-  scopeGuardFiles: {},
   ...overrides,
 });
 
-export interface DeclarativePackOptions {
+export interface AdapterOptions {
   readonly id: string;
   readonly extensions: string;
   readonly aliases?: string;
-  readonly commands: Spec['target']['commands'];
-  readonly lockfiles?: readonly string[];
-  readonly gitignore?: readonly string[];
-  readonly testPatterns?: readonly string[];
-  readonly testFilename?: RegExp;
-  readonly unitRootBarrels?: readonly string[];
-  readonly moduleEntryNames?: readonly string[];
-  readonly manifest?: ManifestAdapter;
-  readonly environment?: Partial<EnvironmentAdapter>;
-  readonly indexing?: IndexingAdapter;
-  readonly testReporters?: readonly TestReporter[];
+  readonly ignorePatterns?: readonly string[];
+  readonly build?: ScopedCommand | string;
+  readonly test?: ScopedCommand | string;
+  readonly lint?: ScopedCommand | string;
+  readonly format?: FormatCapability;
+  readonly scip?: ScipCapability;
+  readonly lockfile?: LockfileCapability;
+  readonly dependencies?: DependencyCapability;
+  readonly env?: Partial<LanguageEnv>;
 }
 
-export function definePack(options: DeclarativePackOptions): LanguagePack {
-  const extensions = options.extensions.split(' ').map(value => `.${value}`);
-  const defaultTests = extensions.flatMap(ext => [`**/*.{test,spec}${ext}`, `**/{test,tests,__tests__,spec}/**/*${ext}`]);
+function normalizeScoped(value: ScopedCommand | string | undefined): ScopedCommand | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === 'string' ? { workspace: value } : value;
+}
+
+export function defineAdapter(options: AdapterOptions): LanguageAdapter {
   return {
     id: options.id,
     aliases: (options.aliases ?? '').split(' ').filter(Boolean),
-    extensions,
-    commands: options.commands,
-    lockfiles: options.lockfiles ?? [],
-    gitignore: options.gitignore ?? [],
-    testPatterns: [...defaultTests, ...(options.testPatterns ?? [])],
-    testFilename: options.testFilename,
-    unitRootBarrels: options.unitRootBarrels ?? [],
-    moduleEntryNames: options.moduleEntryNames ?? [],
-    manifest: options.manifest,
-    environment: defaultEnvironment(options.environment),
-    indexing: options.indexing ?? {},
-    testReporters: options.testReporters,
+    extensions: options.extensions.split(' ').filter(Boolean).map(ext => (ext.startsWith('.') ? ext : `.${ext}`)),
+    ignorePatterns: options.ignorePatterns ?? [],
+    build: normalizeScoped(options.build),
+    test: normalizeScoped(options.test),
+    lint: normalizeScoped(options.lint),
+    format: options.format,
+    scip: options.scip,
+    lockfile: options.lockfile,
+    dependencies: options.dependencies,
+    env: defaultEnv(options.env),
   };
 }
 
-export function parseProjectXml(text: string, dotnet: boolean): ParsedManifest {
+export function parseProjectXml(text: string, dotnet: boolean): ParsedPackageManifest {
   const parser = new SaxesParser({ xmlns: false });
-  const dependencies: ManifestDeclaration[] = [];
+  const dependencies: DependencyEntry[] = [];
   const stack: string[] = [];
   let project: string | undefined;
   let content = '';
@@ -89,148 +74,23 @@ export function parseProjectXml(text: string, dotnet: boolean): ParsedManifest {
     if (!stack.length && element !== (dotnet ? 'Project' : 'project')) throw new Error('Invalid project root');
     stack.push(element);
     content = '';
-    if (element === 'PackageReference') dependencies.push({ name: nonEmpty.parse(attrs.Include ?? attrs.Update) });
+    if (element === 'PackageReference') {
+      const target = attrs.Include ?? attrs.Update;
+      if (typeof target === 'string' && target.trim()) dependencies.push({ name: target.trim() });
+    }
   });
   parser.on('text', value => { content += value; });
   parser.on('cdata', value => { content += value; });
   parser.on('closetag', () => {
     const element = stack.pop();
-    if (element === 'artifactId' && stack.at(-1) === 'dependency') dependencies.push({ name: nonEmpty.parse(content.trim()) });
-    if ((dotnet && element === 'AssemblyName') || (!dotnet && element === 'artifactId' && stack.length === 1)) {
-      project = nonEmpty.parse(content.trim());
+    if (element === 'artifactId' && stack.at(-1) === 'dependency' && content.trim()) {
+      dependencies.push({ name: content.trim() });
+    }
+    if (((dotnet && element === 'AssemblyName') || (!dotnet && element === 'artifactId' && stack.length === 1)) && content.trim()) {
+      project = content.trim();
     }
     content = '';
   });
   parser.write(text).close();
   return { name: project, dependencies };
 }
-
-export function parseXmlTestReport(text: string, trx: boolean): TestReportCounts {
-  const result = zeroCounts();
-  const parser = new SaxesParser({ xmlns: false });
-  const suites: { start: { total: number; passed: number; skipped: number; failed: number }; counts: Record<string, string> }[] = [];
-  const ids = new Set<string>();
-  const number = (value: string) => {
-    assertReport(/^\d+$/.test(value));
-    return count.parse(Number(value));
-  };
-  let expected: Record<string, string> | undefined;
-  let root = '';
-  let inTest = false;
-  let skipped = false;
-  let completed = 0;
-  parser.on('doctype', () => { throw new Error('Unsupported test report doctype'); });
-  parser.on('opentag', ({ name, attributes: attrs }) => {
-    if (!root) {
-      assertReport(trx ? name === 'TestRun' : ['testsuite', 'testsuites'].includes(name));
-      root = name;
-    }
-    if (trx) {
-      if (name === 'Counters') {
-        assertReport(!expected);
-        expected = attrs;
-      } else if (name === 'ResultSummary') {
-        assertReport(!attrs.outcome || ['Completed', 'Passed', 'NotExecuted'].includes(attrs.outcome));
-      } else if (name === 'UnitTestResult') {
-        assertReport(attrs.outcome === 'Passed' || attrs.outcome === 'NotExecuted');
-        if (attrs.executionId) {
-          assertReport(!ids.has(attrs.executionId));
-          ids.add(attrs.executionId);
-        }
-        result.total++;
-        if (attrs.outcome === 'NotExecuted') result.skipped++;
-        else result.passed++;
-      }
-    } else {
-      assertReport(name !== 'error' && name !== 'failure');
-      if (name === 'testsuite' || name === 'testsuites') {
-        assertReport(!inTest && number(attrs.failures ?? '0') === 0 && number(attrs.errors ?? '0') === 0);
-        suites.push({ start: { ...result }, counts: attrs });
-      } else if (name === 'testcase') {
-        assertReport(attrs.name && !inTest && suites.length);
-        inTest = true;
-        skipped = false;
-        result.total++;
-        result.passed++;
-      } else if (name === 'skipped') {
-        assertReport(inTest && !skipped);
-        skipped = true;
-        result.passed--;
-        result.skipped++;
-      }
-    }
-  });
-  parser.on('closetag', ({ name }) => {
-    if (name === 'testcase') inTest = false;
-    if (!trx && (name === 'testsuite' || name === 'testsuites')) {
-      const { start, counts } = suites.pop()!;
-      if (name === 'testsuite' || counts.tests !== undefined) {
-        assertReport(number(counts.tests) === result.total - start.total);
-        completed++;
-      }
-      if (counts.skipped !== undefined) assertReport(number(counts.skipped) === result.skipped - start.skipped);
-    }
-  });
-  parser.write(text).close();
-  if (trx) {
-    assertReport(expected && number(expected.total) === result.total && number(expected.passed) === result.passed
-      && number(expected.failed) === 0);
-    for (const key of ['error', 'timeout', 'aborted', 'notRunnable', 'disconnected', 'inconclusive']) {
-      if (expected[key] !== undefined) assertReport(number(expected[key]) === 0);
-    }
-    if (expected.notExecuted !== undefined) assertReport(number(expected.notExecuted) === result.skipped);
-    if (expected.executed !== undefined) assertReport(number(expected.executed) === result.passed);
-  } else assertReport(completed > 0);
-  return result;
-}
-
-export async function xmlSuiteTotals(job: ToolJob, dotnet: boolean, reports: string, prior?: Set<string>): Promise<TestReportCounts> {
-  const ext = dotnet ? '.trx' : '.xml';
-  const paths = (await files(reports)).filter(file => file.endsWith(ext)).map(file => join(reports, file));
-  if (prior) for (const file of await files(job.cwd)) {
-    if (/(^|\/)target\/surefire-reports\/[^/]+\.xml$/.test(file) && basename(file).startsWith('TEST-') && !prior.has(file)) {
-      paths.push(join(job.cwd, file));
-    }
-  }
-  assertReport(paths.length, `Missing ${ext} test report in ${relative(job.root, reports)}`);
-  const result = zeroCounts();
-  for (const file of paths) {
-    const suite = parseXmlTestReport(await readFile(file, 'utf8'), dotnet);
-    result.total += suite.total;
-    result.passed += suite.passed;
-    result.skipped += suite.skipped;
-  }
-  return result;
-}
-
-export const assertionReportSchema = passingTotals.extend({
-  failed: count,
-});
-
-export function parseJsonTestReport(output: string): TestReportCounts {
-  return assertionReportSchema.parse(JSON.parse(output));
-}
-
-export const jsonReporter: TestReporter = {
-  id: 'json',
-  async parse(_job, stdout) {
-    return parseJsonTestReport(stdout);
-  },
-};
-
-export const junitReporter: TestReporter = {
-  id: 'junit',
-  prepareCommand(command) {
-    if (/[;&|`$<>\n]/.test(command)) return command;
-    const prefix = command.trim().replace(/^npx\s+/, '');
-    if (/^ctest\b/.test(prefix)) return `${command} --output-junit "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`;
-    return command;
-  },
-  async priorPaths(job, command) {
-    if (/^mvn\b/.test(command) && !/[;&|`$<>\n]/.test(command)) return new Set(await files(job.cwd));
-    return undefined;
-  },
-  async parse(job, _stdout, _stderr, reportsDir, prior) {
-    return xmlSuiteTotals(job, false, reportsDir, prior);
-  },
-};

@@ -1,6 +1,6 @@
 import type { AgentResult, TokenUsageDetail } from '@cadre-dev/framework/runtime';
+import type { Spec } from '../config.ts';
 import type { Usage, UsageCoverage } from '../contracts.ts';
-import type { Spec } from '../spec.ts';
 
 export interface Receipt extends Usage {
   coverage: UsageCoverage;
@@ -12,23 +12,32 @@ export interface Receipt extends Usage {
 
 export function simulated(usage: Usage): Receipt {
   return {
-    ...usage, simulated: true,
-    coverage: usage.input !== undefined && usage.output !== undefined ? 'complete'
-      : usage.input !== undefined || usage.output !== undefined ? 'partial' : 'unknown',
+    ...usage,
+    simulated: true,
+    coverage: usage.input !== undefined && usage.output !== undefined
+      ? 'complete'
+      : usage.input !== undefined || usage.output !== undefined
+        ? 'partial'
+        : 'unknown',
     ...(usage.cost !== undefined && { costSource: 'simulated' }),
   };
 }
 
-function unpriced(tokens: { cachedInput?: number; cacheWriteInput?: number }, model: string, overrides: NonNullable<Receipt['pricing']>) {
-  if (!Object.hasOwn(overrides, model)) return true;
-  const price = overrides[model];
-  return (tokens.cachedInput === undefined && (price.cacheRead ?? price.input) !== price.input) ||
-    (tokens.cacheWriteInput === undefined && (price.cacheWrite ?? price.input) !== price.input);
+function unpriced(
+  tokens: { cachedInput?: number; cacheWriteInput?: number },
+  modelName: string,
+  overrides: NonNullable<Receipt['pricing']>,
+): boolean {
+  if (!Object.hasOwn(overrides, modelName)) return true;
+  const price = overrides[modelName];
+  return (tokens.cachedInput === undefined && (price.cacheRead ?? price.input) !== price.input)
+    || (tokens.cacheWriteInput === undefined && (price.cacheWrite ?? price.input) !== price.input);
 }
 
 function modelUsage(rows: NonNullable<TokenUsageDetail['byModel']>): NonNullable<Receipt['byModel']> {
-  return Object.fromEntries(Object.entries(rows).map(([model, row]) => [model, {
-    input: row.input, output: row.output,
+  return Object.fromEntries(Object.entries(rows).map(([name, row]) => [name, {
+    input: row.input,
+    output: row.output,
     ...(row.cachedInput !== undefined && { cacheRead: row.cachedInput }),
     ...(row.cacheWriteInput !== undefined && { cacheWrite: row.cacheWriteInput }),
   }]));
@@ -36,7 +45,9 @@ function modelUsage(rows: NonNullable<TokenUsageDetail['byModel']>): NonNullable
 
 export function measured(response: AgentResult, overrides: Spec['agents']['costOverrides']): Receipt {
   const usage: Receipt = {
-    durationMs: Math.max(0, response.duration), queueMs: Math.max(0, response.queueDelayMs ?? 0), coverage: 'unknown',
+    durationMs: Math.max(0, response.duration),
+    queueMs: Math.max(0, response.queueDelayMs ?? 0),
+    coverage: 'unknown',
   };
   const tokens = response.tokenUsage;
   if (response.observedModel) usage.observedModel = response.observedModel;
@@ -47,7 +58,6 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
   if (tokens && typeof tokens === 'object') {
     usage.coverage = tokens.status ?? 'partial';
     if (tokens.byModel) usage.byModel = modelUsage(tokens.byModel);
-    // Cadre normalizes absent primary counters to zero on partial receipts.
     if (usage.coverage !== 'estimated') {
       if (tokens.status === 'complete' || tokens.input > 0) usage.input = tokens.input;
       if (tokens.status === 'complete' || tokens.output > 0) usage.output = tokens.output;
@@ -58,14 +68,20 @@ export function measured(response: AgentResult, overrides: Spec['agents']['costO
       let total = 0;
       const prices: NonNullable<typeof overrides> = {};
       const fallbackModel = !Object.hasOwn(overrides, tokens.model) && response.observedModel
-        ? response.observedModel : tokens.model;
-      for (const [model, row] of Object.entries(tokens.byModel ?? { [fallbackModel]: tokens })) {
-        if (unpriced(row, model, overrides)) { total = NaN; break; }
-        const price = overrides[model];
-        prices[model] = price;
+        ? response.observedModel
+        : tokens.model;
+      for (const [name, row] of Object.entries(tokens.byModel ?? { [fallbackModel]: tokens })) {
+        if (unpriced(row, name, overrides)) {
+          total = NaN;
+          break;
+        }
+        const price = overrides[name];
+        prices[name] = price;
         const { cachedInput: read = 0, cacheWriteInput: write = 0 } = row;
-        total += Math.max(0, row.input - read - write) * price.input + row.output * price.output
-          + read * (price.cacheRead ?? price.input) + write * (price.cacheWrite ?? price.input);
+        total += Math.max(0, row.input - read - write) * price.input
+          + row.output * price.output
+          + read * (price.cacheRead ?? price.input)
+          + write * (price.cacheWrite ?? price.input);
       }
       if (Number.isFinite(total)) {
         usage.cost = total / 1_000_000;
