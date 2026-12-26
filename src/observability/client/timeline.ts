@@ -74,7 +74,14 @@ export class Timeline {
     this.scroller = h('div', { class: 'tl-scroll' }, this.sizer, this.canvas);
     this.root = h('div', { class: 'timeline-view' }, this.scroller, this.tip);
     this.listen();
-    new ResizeObserver(() => { this.schedule(); }).observe(this.root);
+    new ResizeObserver(() => {
+      if (this.fitted && this.root.clientWidth) {
+        const fit = this.fitScale();
+        if (this.k < fit) this.k = fit;
+        this.t0 = this.clampT0(this.t0);
+      }
+      this.schedule();
+    }).observe(this.root);
   }
 
   show(ctx: Ctx, look: Look) {
@@ -99,9 +106,18 @@ export class Timeline {
     this.fitted = false;
   }
 
+  private fitScale() {
+    return Math.max(100, this.root.clientWidth - gutter - 16) / (this.tMax - this.tMin);
+  }
+
+  private clampT0(value: number) {
+    const span = Math.max(100, this.root.clientWidth - gutter - 16) / this.k;
+    const maxT0 = Math.max(this.tMin, this.tMax - span);
+    return Math.min(maxT0, Math.max(this.tMin, value));
+  }
+
   fit() {
-    const plot = Math.max(100, this.root.clientWidth - gutter - 16);
-    this.k = plot / (this.tMax - this.tMin);
+    this.k = this.fitScale();
     this.t0 = this.tMin;
     this.fitted = true;
     this.schedule();
@@ -123,7 +139,7 @@ export class Timeline {
     const row = this.visible[index];
     const span = row.spans.at(0);
     if (span && this.xOf(span.to) < gutter || span && this.xOf(span.from) > this.root.clientWidth) {
-      this.t0 = span.from - 0.1 * (this.root.clientWidth - gutter) / this.k;
+      this.t0 = this.clampT0(span.from - 0.1 * (this.root.clientWidth - gutter) / this.k);
     }
     this.schedule();
   }
@@ -225,9 +241,9 @@ export class Timeline {
 
   private zoomAt(x: number, factor: number) {
     const t = this.t0 + (x - gutter) / this.k;
-    const fit = Math.max(100, this.root.clientWidth - gutter - 16) / (this.tMax - this.tMin);
-    this.k = Math.min(fit * 20000, Math.max(fit / 4, this.k * factor));
-    this.t0 = t - (x - gutter) / this.k;
+    const fit = this.fitScale();
+    this.k = Math.min(fit * 20000, Math.max(fit, this.k * factor));
+    this.t0 = this.clampT0(t - (x - gutter) / this.k);
     this.schedule();
   }
 
@@ -239,7 +255,7 @@ export class Timeline {
         this.zoomAt(event.offsetX, Math.exp(-event.deltaY * 0.01));
       } else if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
         event.preventDefault();
-        this.t0 += (event.shiftKey ? event.deltaY : event.deltaX) / this.k;
+        this.t0 = this.clampT0(this.t0 + (event.shiftKey ? event.deltaY : event.deltaX) / this.k);
         this.schedule();
       }
     }, { passive: false });
@@ -254,7 +270,7 @@ export class Timeline {
         const dx = event.clientX - drag.x;
         if (Math.abs(dx) > 3) drag.moved = true;
         if (drag.moved) {
-          this.t0 = drag.t0 - dx / this.k;
+          this.t0 = this.clampT0(drag.t0 - dx / this.k);
           this.canvas.classList.add('panning');
           this.tip.hidden = true;
           this.schedule();
@@ -450,7 +466,7 @@ export class Timeline {
     const target = 90 / this.k;
     const step = steps.find(s => s >= target) ?? steps.at(-1)!;
     const result: number[] = [];
-    const from = Math.floor((this.t0 - this.tMin) / step) * step + this.tMin;
+    const from = Math.max(this.tMin, Math.floor((this.t0 - this.tMin) / step) * step + this.tMin);
     const to = this.t0 + (this.scroller.clientWidth - gutter) / this.k;
     for (let t = from; t <= to; t += step) if (this.xOf(t) >= gutter) result.push(t);
     return result;

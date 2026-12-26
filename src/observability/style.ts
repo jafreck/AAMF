@@ -53,6 +53,8 @@ border:1px solid color-mix(in srgb,var(--c,var(--waiting)) 45%,var(--line));back
 --xy-controls-button-background-color-default:var(--panel);--xy-controls-button-background-color-hover-default:var(--panel2);
 --xy-controls-button-color-default:var(--fg);--xy-controls-button-border-color-default:var(--line);
 --xy-attribution-background-color:color-mix(in srgb,var(--panel) 80%,transparent)}
+.rf-wrap .react-flow__edges{position:absolute;top:0;left:0;width:100%;height:100%;overflow:visible}
+.rf-wrap .react-flow__edges svg{overflow:visible;width:1px;height:1px}
 .rf-wrap .react-flow__node{background:none;border:0;padding:0;box-shadow:none;cursor:pointer}
 .rf-wrap .react-flow__minimap{border:1px solid var(--line);border-radius:8px;overflow:hidden;right:12px;bottom:12px;margin:0}
 .rf-wrap .react-flow__controls{border:1px solid var(--line);border-radius:8px;overflow:hidden;box-shadow:none;left:12px;bottom:auto;top:12px}
@@ -109,7 +111,7 @@ border-radius:8px;background:color-mix(in srgb,var(--panel) 90%,transparent);fon
 .legend span{display:inline-flex;align-items:center}.legend b{margin-right:5px}.legend .hint{flex-basis:100%}
 .graph{overflow:hidden;cursor:grab;user-select:none;outline:none;touch-action:none;
 background-image:radial-gradient(color-mix(in srgb,var(--muted) 28%,transparent) 1px,transparent 1px);background-size:24px 24px}
-.graph.panning{cursor:grabbing}.graph svg{width:100%;height:100%;display:block}
+.graph.panning{cursor:grabbing}
 .minimap{position:absolute;right:12px;bottom:12px;width:200px;height:130px;border:1px solid var(--line);border-radius:8px;background:var(--panel);opacity:.96;cursor:pointer}
 .f,.n{cursor:pointer}.f .fr{fill:color-mix(in srgb,var(--c) 5%,var(--panel));stroke:color-mix(in srgb,var(--c) 42%,var(--line));stroke-width:1.3}
 .f.open .fr{fill:color-mix(in srgb,var(--c) 3%,var(--bg))}.f .fh{fill:color-mix(in srgb,var(--c) 11%,var(--panel))}
