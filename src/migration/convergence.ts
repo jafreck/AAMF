@@ -4,6 +4,7 @@ import { validateCitationLines } from '../verification/citations.ts';
 import { blockingFinding, inScope, ResponseCorrection, type Gate, type Issue, type ParityChange, type Plan,
   type RepairFinding, type Result, type Revision, type Unit } from '../contracts.ts';
 import { readBoundFile } from '../knowledge/index.ts';
+import { overlap } from '../knowledge/plan.ts';
 import { isTestPath } from '../languages/index.ts';
 import { gateRepairs } from '../policy/repair.ts';
 import { parityEvidence, workspaceEvidence } from '../policy/context.ts';
@@ -14,6 +15,7 @@ import { accepted, frozen, required, type Decision } from '../state/identity.ts'
 import { packageEnd } from '../state/repair.ts';
 import { hash } from '../state/schema.ts';
 import { verifyEnd, verifyStart } from '../state/verification.ts';
+import { recordSpillovers } from '../state/spillovers.ts';
 import { begin, fail, failures as sessionFailures, recordCandidate, rejectEdit, type Attempt } from '../state/work.ts';
 import { blobId, type Entry } from '../workspace/index.ts';
 import { admission, blocked, conclude, currentChecks, exhausted, expandedRepairs, outcomes, pending,
@@ -24,8 +26,8 @@ import { settle, type Debt, type Verdict } from '../verification/index.ts';
 import { baselineScenarios } from '../verification/oracle.ts';
 import { launchStageAgent } from './invocation.ts';
 import { runGraph } from './graph.ts';
-import { decide, packages, seedFindings, type RetryBudget, type Services } from './operations.ts';
-import { protectedPaths as storedProtectedPaths, protectedTests } from './repair-state.ts';
+import { affectedSpilloverUnits, decide, isWiringPath, packages, seedFindings, type RetryBudget, type Services } from './operations.ts';
+import { activeProtectedPaths, protectedPaths as storedProtectedPaths, protectedTests } from './repair-state.ts';
 
 function failures(gates: readonly Gate[]) {
   return gates.filter(g => !g.passed).map(g => ({
@@ -34,7 +36,14 @@ function failures(gates: readonly Gate[]) {
   })).sort((a, b) => a.gate.localeCompare(b.gate));
 }
 
-async function check(s: Services, job: Attempt, subject: Revision, cwd: string, scope: 'workspace' | 'cold', signal: AbortSignal) {
+async function check(
+  s: Services,
+  job: Attempt,
+  subject: Revision,
+  cwd: string,
+  scope: 'workspace' | 'cold',
+  signal: AbortSignal,
+) {
   const verification = verifyStart(s.writer, job, scope, subject, subject);
   const { units } = frozen(s.writer.db).plan;
   const gates = await s.pool.run(0, () => s.verify({
@@ -108,14 +117,16 @@ async function resolvePackage(s: Services, batch: Batch, group: ReturnType<typeo
     });
     const { output, id: assignment } = response;
     if (output.scopeRequests?.length) recordGrants(s.writer, assignment, paths, repairs.findings, output.scopeRequests);
-    const edited = await s.git.snapshot(cwd, base, paths, name);
+    const edited = await s.git.snapshot(cwd, base, ['.'], name);
     const files = await s.git.changed(base, edited);
+    const protectedFiles = activeProtectedPaths(db, job.work);
+    const blocked = files.some(file =>
+      isWiringPath(file) || protectedFiles.some(path => overlap(path, file)));
     const rejected = output.status !== 'pass' || output.findings.length || output.apiChangeRequest
       || output.replanRequest || output.scopeRequests?.length;
-    const outside = files.some(file => !inScope(paths, file));
     await s.git.pin(edited);
-    if (rejected || outside) {
-      const reason = rejected ? `Rejected resolver: ${output.summary}` : 'Resolver edit outside assigned scope';
+    if (rejected || blocked) {
+      const reason = rejected ? `Rejected resolver: ${output.summary}` : 'Resolver edit to protected or temporary wiring path';
       rejectEdit(s.writer, job, assignment, reason, files.length ? edited : undefined);
     } else packageEnd(s.writer, assignment, edited);
     recordResolution(s.writer, batch, index, assignment, job.attempt);
@@ -148,7 +159,13 @@ async function admitPackage(s: Services, batch: Batch, index: number, scope: str
     stage: 4, name, base, scope, stream: 'head', dependencies: [], plan: frozen(db).id, policy: 'progress',
   });
   recordCandidate(s.writer, job, candidate, candidate);
-  const { gates, verification } = await s.git.checkout(candidate, cwd => check(s, job, candidate, cwd, batch.scope, signal));
+  const outside = (await s.git.changed(batch.base, edited)).filter(file => !inScope(scope, file));
+  if (outside.length) {
+    const affected = affectedSpilloverUnits(db, frozen(db).plan, outside);
+    recordSpillovers(s.writer, job.attempt, [{ role: 'resolver', assigned: [...scope], paths: outside }], affected.map(u => u.id));
+  }
+  const { gates, verification } = await s.git.checkout(candidate, cwd =>
+    check(s, job, candidate, cwd, batch.scope, signal));
   const passed = admits(currentChecks(s.writer, batch, base), gates);
   admission(s.writer, batch, index, job.attempt, verification, passed);
   if (!passed) return fail(s.writer, job, 'Package regressed the workspace baseline');

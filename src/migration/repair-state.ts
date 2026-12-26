@@ -43,6 +43,11 @@ export function protectedPaths(db: DatabaseSync, work: string) {
   return db.prepare('SELECT path FROM protected_paths WHERE work=?').all(work).map(row => z.string().parse(row.path));
 }
 
+export function activeProtectedPaths(db: DatabaseSync, work: string) {
+  return db.prepare('SELECT DISTINCT path FROM protected_paths WHERE work=? OR work IN (SELECT work FROM current)')
+    .all(work).map(row => z.string().parse(row.path));
+}
+
 export function protectedTests(db: DatabaseSync, job: Job) {
   const tests = db.prepare(`SELECT DISTINCT f.test FROM repairs r JOIN findings f ON f.id=r.finding
     JOIN protected_paths p ON p.work=r.work AND p.path=f.test->>'path'

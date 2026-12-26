@@ -10,6 +10,7 @@ import { retiredSourceObligationId, symbolId, validate } from '../../src/knowled
 import { jobContext } from '../../src/policy/context.ts';
 import { accepted, required } from '../../src/state/identity.ts';
 import { readDiagnostics, readFacts } from '../../src/state/read-facts.ts';
+import { readSpillovers } from '../../src/state/spillovers.ts';
 import * as roundsState from '../../src/state/rounds.ts';
 
 it('bounds large parity shards without losing a deletion, splitting a patch, or repeating completed discovery', async () => {
@@ -588,4 +589,24 @@ it('audits symbol-level retiredSources on the owning unit parity shard and settl
   } finally {
     spy.mockRestore();
   }
+});
+
+it('records Stage 4 resolver spillover and affected units on admission', async () => {
+  const f = await fixture();
+  let fixed = false;
+  f.hooks.workspace = async () => fixed
+    ? [{ name: 'behavior', passed: true, diagnostics: '', durationMs: 1 }]
+    : [{ name: 'behavior', passed: false, diagnostics: 'broken', durationMs: 1, findings: [{ ...finding('src'), paths: ['src/index.js'] }] }];
+  f.hooks.resolver = async (a, env) => {
+    fixed = true;
+    await writeFile(join(env.cwd, 'src/index.js'), 'fixed');
+    await writeFile(join(env.cwd, 'stage4-spillover.cfg'), 'ok');
+    return result.parse({ status: 'pass', summary: 'fixed with spillover', outputFiles: ['src/index.js', 'stage4-spillover.cfg'] });
+  };
+  await f.run('oracle');
+  using db = f.db();
+  const progress = readFacts(db).attempts.find(row => row.name.startsWith('progress:') && row.outcome === 'accepted')!;
+  expect(readSpillovers(db, progress.id)).toMatchObject({
+    spillovers: [{ role: 'resolver', paths: ['stage4-spillover.cfg'] }],
+  });
 });
