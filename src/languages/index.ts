@@ -95,6 +95,7 @@ export function language(spec: Pick<Spec, 'languages'>, id: string): LanguagePac
         unitEnv: base?.environment.unitEnv,
         lockCommand: base?.environment.lockCommand,
         toolReadableRoots: base?.environment.toolReadableRoots,
+        filterDiagnostics: base?.environment.filterDiagnostics,
       },
       toolchain: base?.toolchain,
       indexing: base?.indexing ?? {},

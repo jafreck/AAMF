@@ -2,7 +2,7 @@ import { dirname } from 'node:path/posix';
 import type { Gate, Unit, Verification, Verify } from '../contracts.ts';
 import { language, manifests, policy, resolveReporter, runTestsWithReporter } from '../languages/index.ts';
 import { applicableProfiles, digest, verificationProfile, type Spec } from '../spec.ts';
-import { GateFailure } from './findings.ts';
+import { formatDiagnostics, GateFailure } from './findings.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
 import { disposable, type Job } from './sandbox.ts';
 
@@ -76,7 +76,7 @@ function suite(spec: Spec, subject: Subject) {
       const result = await job.run(expand(job, value, selected), {
         ...vars, ...(options.member && pack.environment.unitEnv?.(spec)), ...selected, ...options.extra,
       });
-      return [result.stdout, result.stderr].join('\n').trim() || 'Exit 0';
+      return formatDiagnostics([result.stdout, result.stderr], pack, scope) || 'Exit 0';
     };
     step(name, run);
     return run;

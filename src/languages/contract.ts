@@ -1,5 +1,5 @@
 import type { Spec } from '../configuration.ts';
-import type { Attribution, TestIdentity } from '../contracts.ts';
+import type { Attribution, TestIdentity, Verification } from '../contracts.ts';
 
 export interface ToolRunOptions {
   readonly reports?: string;
@@ -73,6 +73,7 @@ export interface EnvironmentAdapter {
   readonly unitEnv?: (spec: Spec) => Record<string, string>;
   readonly lockCommand?: (command: string, paths: readonly string[]) => string;
   readonly toolReadableRoots?: () => readonly string[];
+  readonly filterDiagnostics?: (output: string, scope: Verification['scope']) => string;
 }
 
 export interface ModuleRequest {

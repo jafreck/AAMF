@@ -1,4 +1,5 @@
 import { definePack } from '../shared.ts';
+import { filterRustDiagnostics } from './diagnostics.ts';
 import { cargoManifest } from './manifest.ts';
 import { cargoReporter } from './reporter.ts';
 
@@ -26,6 +27,7 @@ export const rustPack = definePack({
     lockCommand: (value, paths) => paths.includes('Cargo.lock') && !/\s--(?:locked|frozen)\b/.test(value)
       ? value.replace(/^cargo (?:\+\S+ )?(?:build|test|clippy|check)\b/, '$& --locked')
       : value,
+    filterDiagnostics: filterRustDiagnostics,
   },
   commands: {
     build: 'cargo build --workspace',

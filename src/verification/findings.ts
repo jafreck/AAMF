@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { id, issue, path, type Attribution, type Issue } from '../contracts.ts';
+import { id, issue, path, type Attribution, type Issue, type Verification } from '../contracts.ts';
+import type { LanguagePack } from '../languages/contract.ts';
 
 const text = z.string().trim().min(1);
 const envelope = z.strictObject({
@@ -46,4 +47,19 @@ export function commandOutput(stdout: string, oracle: boolean) {
     messages: findings.map(({ id, message, filePath, line }) =>
       `${id}: ${message}${filePath ? ` (${filePath}${line ? `:${line}` : ''})` : ''}`),
   };
+}
+
+export function formatDiagnostics(
+  parts: readonly (string | undefined)[],
+  pack: LanguagePack,
+  scope: Verification['scope'] | undefined,
+  prefix?: string,
+  suffix: readonly string[] = [],
+): string {
+  const filter = scope && pack.environment.filterDiagnostics;
+  const body = parts
+    .filter((part): part is string => Boolean(part))
+    .map(part => (filter ? filter(part, scope) : part))
+    .filter(Boolean);
+  return [...(prefix ? [prefix] : []), ...body, ...suffix].join('\n').trim();
 }
