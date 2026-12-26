@@ -21,10 +21,10 @@ writeFileSync(join(cwd, 'migration.config.json'), JSON.stringify({
   ...config, target: { ...config.target, language: 'c' },
   guidance: 'Provide the signed double twice(double) API in src/library.c.',
   oracle: {
-    captureCommand: config.oracle.captureCommand,
     verifyCommand: `mkdir -p build && printf '%s' '${compare}' | cc -x c - src/library.c -o build/check || exit 2
+node --input-type=module -e "import {readFileSync} from 'node:fs'; import {stripTypeScriptTypes} from 'node:module'; import {join} from 'node:path'; const code=stripTypeScriptTypes(readFileSync(join(process.env.AAMF_SOURCE_PATH,'twice.ts'),'utf8')); const {twice}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64')); process.stdout.write(String(twice(-11))+'\\n')" > build/expected || exit 2
 build/check > build/result || exit 2
-cmp -s build/result "$AAMF_ORACLE_DIR/answer"`,
+cmp -s build/result build/expected`,
   },
 }));
 const cli = (...args: string[]) => execFileSync(executable, args, { cwd, env, encoding: 'utf8', timeout: 360_000 });

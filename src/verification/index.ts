@@ -6,9 +6,7 @@ import { GateFailure } from './findings.ts';
 import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
 import { disposable, formatInSandbox, reconcileInSandbox, type Job } from './sandbox.ts';
 
-export { captureBaseline, validateBaseline } from './oracle.ts';
-
-type Subject = Pick<Verification, 'scope' | 'stage' | 'unit' | 'units' | 'baseline' | 'tree' | 'profile' | 'requiredTests'>;
+type Subject = Pick<Verification, 'scope' | 'stage' | 'unit' | 'units' | 'tree' | 'profile' | 'requiredTests'>;
 type Selector = { AAMF_UNIT_ID: string; AAMF_UNIT_PATH: string; AAMF_UNIT_PACKAGE: string };
 
 function selector(unit: Unit, manifestName?: string): Selector {
@@ -130,9 +128,9 @@ export function requiredGates(spec: Spec, subject: Subject): string[] {
 }
 
 function binding(subject: Subject) {
-  const { scope, stage, unit, baseline, tree, profile, requiredTests } = subject;
+  const { scope, stage, unit, tree, profile, requiredTests } = subject;
   const units = scope === 'workspace' || scope === 'cold' || scope === 'scaffold' ? subject.units : undefined;
-  const key = digest('verification-subject', { scope, stage, unit, units, baseline, tree, profile, requiredTests });
+  const key = digest('verification-subject', { scope, stage, unit, units, tree, profile, requiredTests });
   return (name: string) => digest('verification-gate', { key, name });
 }
 

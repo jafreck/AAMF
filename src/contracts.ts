@@ -48,7 +48,6 @@ export interface TreeEvidence {
 }
 export interface FinalizationEvidence {
   readonly files: ReadonlyMap<string, unknown>;
-  readonly scenarios?: readonly string[];
   readonly checks?: readonly { name: string; waiver: string | null }[];
 }
 export interface SelectionDetails {
@@ -67,7 +66,7 @@ export interface SelectionDetails {
   readonly workspace?: { build: string | null; test: string | null; testRunner: string | null };
   readonly owners?: readonly { obligations: readonly string[]; paths: readonly string[] }[];
   readonly assets?: readonly { role?: string; kind: string; notes?: string; path: string; targetPath?: string }[];
-  readonly oracle?: { scenarios: readonly string[]; verify: string; differential: string | null } | null;
+  readonly oracle?: { verify: string; differential: string | null } | null;
   readonly deliverables?: readonly { path: string; targetPath?: string; kind: string; notes?: string; role?: string }[];
   readonly tests?: readonly string[];
   readonly workspaceChecks?: readonly { name: string; waiver: string | null }[];
@@ -195,7 +194,6 @@ export interface Verification extends Environment {
   stage?: number;
   unit?: Unit;
   units?: readonly Unit[];
-  baseline?: string;
   tree?: string;
   profile?: string;
 }

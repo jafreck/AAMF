@@ -42,7 +42,7 @@ import {
 } from './state/operator.ts';
 import { readReportFacts, runAvailability } from './state/read-model.ts';
 import { claim, finish, open, snapshot } from './state/schema.ts';
-import { captureBaseline, createFormat, createReconcile, createVerify, validateBaseline } from './verification/index.ts';
+import { createFormat, createReconcile, createVerify } from './verification/index.ts';
 import { lock, openGit, type Git } from './workspace/index.ts';
 
 interface Retry { retry: string; model?: string; guidance?: string[] }
@@ -182,14 +182,6 @@ export async function migrate(
       try {
         const row = sourceBinding(db, source.fingerprint);
         if (row && row.manifest !== (sourceManifest(source) ?? null)) throw new Error('Invalid source manifest binding');
-        let baseline = row?.baseline ?? undefined;
-        if (spec.oracle && row) {
-          if (!baseline) throw new Error('Missing oracle baseline');
-          validateBaseline(baseline);
-        } else if (spec.oracle) {
-          liveSession.report({ phase: 'baseline', stage: null });
-          baseline = await captureBaseline(spec, { cwd: source.root, sourceRoot: source.root, signal });
-        }
         signal.throwIfAborted();
         if (retry) {
           liveSession.report({ phase: 'recovery', stage: null });
@@ -204,7 +196,6 @@ export async function migrate(
           writer,
           git,
           source,
-          baseline,
           verify: adapters.verify ?? createVerify(spec),
           format: adapters.verify ? undefined : createFormat(spec),
           reconcile: adapters.reconcile ?? (adapters.verify ? undefined : createReconcile(spec)),

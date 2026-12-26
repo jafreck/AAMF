@@ -81,7 +81,7 @@ function fingerprint(file: string) {
 }
 
 const shellInterpreters = /^(?:(?:ba|z|da)?sh|pwsh)$/;
-const local = /^(?:\$\{?AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_DIR|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)\}?|%AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_DIR|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)%)(?:[\\/]|$)/;
+const local = /^(?:\$\{?AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)\}?|%AAMF_(?:SOURCE_PATH|TARGET_PATH|ORACLE_ASSETS|ORACLE_POLICY_CONFIG|TEST_REPORT_DIR|UNIT_PATH)%)(?:[\\/]|$)/;
 
 export interface ToolchainPin {
   readonly executables: Record<string, { path: string; hash: string } | null>;
@@ -192,7 +192,6 @@ export function collectToolchain(packs: readonly LanguagePack[], spec: Spec, com
   }
   const oracle = spec.oracle;
   return {
-    capture: oracle && identify([oracle.captureCommand]),
     verification: identify([
       ...Object.entries(commands).filter(([key]) => !key.endsWith('Runner')).map(([, value]) => value),
       oracle?.verifyCommand, oracle?.differentialCommand,

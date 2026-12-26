@@ -68,7 +68,6 @@ export async function adopt(s: Services, action: Adoption, signal: AbortSignal):
         const gates = await s.pool.run(0, () => s.verify({
           cwd,
           sourceRoot: s.source.root,
-          baseline: s.baseline,
           stage: 4,
           signal,
           scope: kind,

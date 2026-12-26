@@ -12,7 +12,7 @@ it.each(process.platform === 'win32' ? (['win32'] as const) : (['darwin', 'linux
   await writeFile(file, JSON.stringify({
     version: 2, projectName: 'loopback',
     source: { path: 'source', language: 'typescript' }, target: { outputPath: 'target', language: 'javascript' },
-    oracle: { captureCommand: 'capture', verifyCommand: 'verify', loopbackListeners: [{ name: 'worker-rpc' }] },
+    oracle: { verifyCommand: 'verify', loopbackListeners: [{ name: 'worker-rpc' }] },
   }));
   const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue(target);
   if (target === 'win32') vi.stubEnv('PATH', 'C:\\Windows\\System32');

@@ -9,7 +9,6 @@ import { bindVerificationEnvironment, type Spec } from './spec.ts';
 import { allObjects, boundSource, sourceBinding } from './state/checkpoints.ts';
 import { matchingRun } from './state/operator.ts';
 import { hash, open } from './state/schema.ts';
-import { validateBaseline } from './verification/oracle.ts';
 import { lock, openGit } from './workspace/index.ts';
 
 const checksum = z.string().regex(/^[a-f0-9]{64}$/);
@@ -19,7 +18,6 @@ const manifest = z.strictObject({
   logs: z.record(z.string(), checksum).optional(),
   retained: z.strictObject({
     id: z.string(), config: checksum, revision: z.int().nonnegative(), source: checksum,
-    baseline: checksum.nullable(),
     pins: z.array(z.strictObject({ commit: z.string(), tree: z.string() })).nonempty(),
   }),
 });
@@ -43,11 +41,8 @@ function retained(db: DatabaseSync, spec: Spec) {
   const source = boundSource(db);
   if (!source?.manifest) throw new Error('Missing source manifest');
   sourceBinding(db, source.fingerprint);
-  if (spec.oracle && !source.baseline) throw new Error('Missing oracle baseline');
-  if (source.baseline !== null) validateBaseline(source.baseline);
   return {
     id, config, revision, source: source.fingerprint,
-    baseline: source.baseline === null ? null : hash(source.baseline),
     pins: allObjects(db).sort((a, b) => a.commit.localeCompare(b.commit)),
   };
 }

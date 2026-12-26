@@ -227,7 +227,7 @@ test('run.db exposes plan mapping metadata and offline lore embedding', () => {
   try {
     expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(SCHEMA_VERSION);
     const writer = claim(db, {});
-    recordSource(writer, { fingerprint: 'src-fp', baseline: null });
+    recordSource(writer, { fingerprint: 'src-fp' });
     const planDef = {
       architecture: 'modular',
       obligations: [{ id: 'ob1', description: 'parity' }],
@@ -256,7 +256,7 @@ test('run.db exposes plan mapping metadata and offline lore embedding', () => {
 
     const facts = queryRun(db).facts();
     expect('lore' in facts).toBe(false);
-    expect(facts.source).toMatchObject({ fingerprint: 'src-fp', baseline: null });
+    expect(facts.source).toMatchObject({ fingerprint: 'src-fp' });
     const lorePlan = lorePlanFromFacts(facts.activePlan, facts.checkpoints, facts.unitStates, facts.taskStates);
     expect(lorePlan?.fileMappings).toEqual(samplePlan.fileMappings);
     expect(lorePlan?.units[0].symbolOwnership).toEqual({ 'src/b.ts': { symbols: ['sym-b-gamma'] } });

@@ -1,3 +1,3 @@
-SELECT fingerprint, baseline, digest, manifest, overview
+SELECT fingerprint, digest, manifest, overview
 FROM sources
 ORDER BY fingerprint
