@@ -21,6 +21,7 @@ describe('full-chain live agent E2E smoke', () => {
         runtime: env.runtime,
         model: env.model,
         cliCommand: env.cliCommand,
+        concurrency: 2,
         maxCalls: 16,
       });
 

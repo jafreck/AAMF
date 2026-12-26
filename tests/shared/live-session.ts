@@ -22,6 +22,7 @@ export interface LiveOptions {
   readonly model?: string;
   readonly cliCommand?: string;
   readonly maxCalls: number;
+  readonly concurrency?: number;
   readonly selector?: LiveSelector;
   readonly fallback?: Dispatch;
   readonly recordReplayDir?: string;
@@ -179,7 +180,7 @@ export function buildLiveSpec(base: Spec, options: LiveOptions): Spec {
   const raw = structuredClone(base) as Record<string, unknown>;
   const agents = structuredClone(base.agents) as Record<string, unknown>;
   agents.runtime = options.runtime;
-  agents.concurrency = 1;
+  agents.concurrency = options.concurrency ?? 1;
   delete agents.replayDir;
   if (options.cliCommand !== undefined) agents.cliCommand = options.cliCommand;
   if (options.extraArgs !== undefined) agents.extraArgs = [...options.extraArgs];
