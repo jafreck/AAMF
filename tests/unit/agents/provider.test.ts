@@ -161,8 +161,11 @@ it('grants only concrete stage paths and no writable roots for read-only jobs', 
   await dispatch({ ...work, job: 'task', scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   await dispatch({ ...work, role: 'resolver', job: 'verify', scope: ['.'] }, env, accounting);
   await dispatch({ ...work, role: 'auditor', job: 'parity', scope: ['lib'], obligations: [] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['lib/a.ts'], ownedPaths: ['lib'] }, env, accounting);
   const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
-  expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([[join(env.cwd, 'lib')], [env.cwd], []]);
+  expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([
+    [env.cwd], [env.cwd], [], [join(env.cwd, 'lib')],
+  ]);
   const taskArgs = commands.mock.calls[0][0].args ?? [];
   expect(taskArgs[taskArgs.indexOf('--tools') + 1]).toBe('Read,Grep,Glob,Write,Edit');
   expect(taskArgs[taskArgs.indexOf('--allowedTools') + 1]).toBe('Read,Grep,Glob,Write,Edit');
@@ -180,8 +183,8 @@ it('grants parent directories for file paths and does not grant redundant descen
     stdout: JSON.stringify({ result: JSON.stringify({ status: 'pass', summary: 'done' }) }),
   }));
   const dispatch = createDispatch(spec);
-  await dispatch({ ...work, job: 'task', scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
-  await dispatch({ ...work, job: 'task', scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['existing/edited.ts', 'new/nested/created.ts'] }, env, accounting);
+  await dispatch({ ...work, role: 'finalizer', job: 'docs', stage: 5, scope: ['new/nested/created.ts', 'new/other.ts', 'root.ts'] }, env, accounting);
   const checkoutRoots = (roots: readonly string[] = []) => roots.filter(dir => !dir.startsWith(join(spec.pipeline.stateDir, 'sandbox')));
   expect(commands.mock.calls.map(([request]) => checkoutRoots(request.writableRoots))).toEqual([
     [join(env.cwd, 'existing'), join(env.cwd, 'new/nested')], [env.cwd],
