@@ -1,18 +1,19 @@
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { path, type Source } from '../contracts.ts';
+import type { Spec } from '../config.ts';
+import { path, pathsOverlap, type Source } from '../contracts.ts';
 import { preservesPosixMode } from '../platform.ts';
-import type { Spec } from '../spec.ts';
 import { readBoundFile } from './index.ts';
-import { overlap } from './plan.ts';
 
 export function deliverables(spec: Spec) {
   const targets: string[] = [];
-  const result = [];
+  const result: { source: string; target: string }[] = [];
   for (const asset of spec.source.assets) {
-    if (asset.role !== 'deliverable') continue;
+    if (asset.role !== 'deliverable' || !asset.targetPath) continue;
     const target = path.parse(asset.targetPath);
-    if (targets.some(other => overlap(target, other))) throw new Error(`Asset conflicts with generated path: ${target}`);
+    if (targets.some(other => pathsOverlap(target, other))) {
+      throw new Error(`Asset conflicts with generated path: ${target}`);
+    }
     targets.push(target);
     result.push({ source: asset.path, target });
   }
@@ -20,8 +21,11 @@ export function deliverables(spec: Spec) {
 }
 
 export async function copyAssets(
-  source: Source, assets: ReturnType<typeof deliverables>, cwd: string, signal: AbortSignal,
-) {
+  source: Source,
+  assets: ReturnType<typeof deliverables>,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<void> {
   nextAsset: for (const asset of assets) {
     signal.throwIfAborted();
     const { bytes, executable } = await readBoundFile(source, asset.source, signal);

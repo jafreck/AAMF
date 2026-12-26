@@ -1,15 +1,21 @@
-import client from './client.generated.ts';
-import type { Snapshot } from './projection.ts';
+import type { SourceOverview } from '../contracts.ts';
+import client, { css as vendorStyle } from './client.generated.ts';
+import type { DashboardSnapshot } from './model.ts';
 import { style } from './style.ts';
 
 const encoded = (value: unknown) => JSON.stringify(value).replaceAll('<', '\\u003c');
 
-export function page(snapshot: Snapshot) {
+export function renderDashboardPage(
+  snapshot: DashboardSnapshot,
+  lore: SourceOverview | null,
+  live = true,
+): string {
+  const loreTag = lore ? `\n<script type="application/json" id="lore">${encoded(lore)}</script>` : '';
   return `<!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AAMF · Migration</title>
-<style>${style}</style>
-<body><div id="app"><noscript>This page needs JavaScript to draw the migration.</noscript></div>
-<script type="application/json" id="snapshot">${encoded(snapshot)}</script>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AAMF · ${snapshot.run?.name ?? 'Migration'}</title>
+<style>${vendorStyle}${style}</style></head>
+<body data-live="${live}"><div id="app"><noscript>Enable JavaScript to view the AAMF dashboard.</noscript></div>
+<script type="application/json" id="snapshot">${encoded(snapshot)}</script>${loreTag}
 <script>${client}</script></body></html>`;
 }

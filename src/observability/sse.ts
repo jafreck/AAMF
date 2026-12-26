@@ -1,36 +1,32 @@
-import { sameLiveState, type LiveKey } from '../policy/observations.ts';
-import type { RunAvailability, RunMarker } from '../state/read-model.ts';
+import type { ServerResponse } from 'node:http';
 import type { RunInvalidation } from './model.ts';
+import type { RunObservations } from './observations.ts';
 
-export type { RunInvalidation } from './model.ts';
+export type { RunInvalidation };
 
-function normalize(value: RunInvalidation): RunInvalidation {
-  const base: RunInvalidation = { availability: value.availability, runId: value.runId, revision: value.revision };
-  if (value.liveness === undefined) return base;
-  return { ...base, liveness: value.liveness, phase: value.phase ?? null, stage: value.stage ?? null };
-}
-
-export function invalidation(availability: RunAvailability, marker?: RunMarker, live?: LiveKey): RunInvalidation {
-  return normalize({ availability, runId: marker?.runId ?? null, revision: marker?.revision ?? null, ...live });
-}
-
-export function event(value: RunInvalidation): string {
-  return `id: ${value.revision ?? value.availability}\ndata: ${JSON.stringify(normalize(value))}\n\n`;
-}
-
-export class SseRevisions {
-  private current: RunInvalidation | undefined;
-
-  next(value: RunInvalidation): string | null {
-    if (this.current?.availability === value.availability
-      && this.current.runId === value.runId
-      && this.current.revision === value.revision
-      && sameLiveState(this.current, value)) return null;
-    this.current = normalize(value);
-    return event(this.current);
-  }
-
-  currentEvent(): string | null {
-    return this.current ? event(this.current) : null;
-  }
+export function attachEventStream(
+  res: ServerResponse,
+  observations: RunObservations,
+  pollMs = 500,
+): () => void {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+  });
+  let lastKey = '';
+  const push = () => {
+    const inv = observations.invalidation();
+    const key = `${inv.availability}:${inv.runId ?? ''}:${inv.revision}:${inv.liveActive}:${inv.livePhase ?? ''}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    res.write(`event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`);
+  };
+  push();
+  const timer = setInterval(push, pollMs);
+  const cleanup = () => {
+    clearInterval(timer);
+  };
+  res.once('close', cleanup);
+  return cleanup;
 }

@@ -1,128 +1,203 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
-import { agentJob } from './agents/role-context.ts';
-import type { AgentAssignment, ContextScope, Issue, Plan, Result, Role, RoleInputs, SourceRange, Task, Unit } from './contract-schema.ts';
 
-export { agentJob };
-export type { AgentJobFor, AgentJobId } from './agents/role-context.ts';
-export { agentCapability, citation, id, issue, outOfScopeEdit, path, planPatch, proposal, replanRequest, reportedIssue, result, retiredSource, role, scope,
-  sourceOverview, sourceOverviewDeclaration, sourceOverviewModule, sourceOverviewSeam, sourceRange, spilloverReview, task, unit } from './contract-schema.ts';
-export type { AgentCapability, ContextScope, Issue, Plan, PlanPatch, Result, Role, RoleInputs, SourceOverview, SourceOverviewDeclaration,
-  SourceOverviewSeam, SourceRange, SymbolOwnershipEntry, Task, Unit, WorkspacePermission } from './contract-schema.ts';
-export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'oracle' | 'verified' | 'final';
-export const blockingFinding = ({ severity }: Pick<Issue, 'severity'>) => severity !== 'minor' && severity !== 'info';
-export const isDeferredFinding = (finding: Pick<Issue, 'severity' | 'deferredToStage'>, stage?: number) =>
-  !blockingFinding(finding) && stage !== undefined && finding.deferredToStage !== undefined && stage < finding.deferredToStage;
-type FileEntry = { blob: string; mode: string };
-export type ParityChange = { key: string; opaque?: FileEntry & { path: string; digest: string } } & (
-  | { delta: { path: string; before: FileEntry | null; after: FileEntry | null }; patch?: string }
-  | { file: string });
-export interface Source {
-  fingerprint: string;
-  root: string;
-  files: readonly string[];
-  context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
-  overview: string;
-}
+export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/);
+export const path = z.string().min(1).refine(
+  value => !/[\0\\:\r\n]/.test(value)
+    && value.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
+  'Expected a relative POSIX path',
+);
+export const scope = z.union([path, z.literal('.')]);
+const line = z.int().positive();
 
-export type AgentJob = AgentJobId;
-export type AgentJobRole<J extends AgentJob = AgentJob> = { [R in Role]: Extract<J, AgentJobFor<R>> extends never ? never : R }[Role];
-export type QualifiedAgentJob = { [R in Role]: `${R}.${AgentJobFor<R>}` }[Role];
-export type StageInput<R extends Role = Role> = { [K in R]: { role: K; job: AgentJobFor<K> } }[R];
-type PromptSegment = { sha256: string; bytes: number };
-export type PromptSegments = Record<'role' | 'workspace' | 'unit' | 'task' | 'attempt', PromptSegment>;
-export interface TreeEvidence {
+export const sourceRange = z.strictObject({
+  path,
+  start: line,
+  end: line,
+}).refine(range => range.end >= range.start, 'Source range ends before its first line');
+export type SourceRange = z.infer<typeof sourceRange>;
+
+export const sourceOverviewDeclaration = z.strictObject({
+  id: z.string(),
+  name: z.string(),
+  kind: z.string(),
+  signature: z.string().nullable(),
+  startLine: line,
+  endLine: line,
+});
+export type SourceOverviewDeclaration = z.infer<typeof sourceOverviewDeclaration>;
+
+export const sourceOverviewModule = z.strictObject({
+  id: z.int().nonnegative(),
+  files: z.array(z.string()),
+  symbolCount: z.int().nonnegative(),
+  symbols: z.array(z.string()),
+  totalLines: z.int().nonnegative(),
+  dependsOn: z.array(z.int().nonnegative()),
+  dependedOnBy: z.array(z.int().nonnegative()),
+});
+export type SourceOverviewModule = z.infer<typeof sourceOverviewModule>;
+
+export const sourceOverviewSeam = z.strictObject({
+  id: z.string(),
+  from: z.string(),
+  to: z.string(),
+  kind: z.string(),
+  name: z.string(),
+  lines: z.array(line),
+});
+export type SourceOverviewSeam = z.infer<typeof sourceOverviewSeam>;
+
+export const sourceOverview = z.strictObject({
+  files: z.record(z.string(), z.int().nonnegative()),
+  entryPoints: z.array(z.string()),
+  declarations: z.record(z.string(), z.array(sourceOverviewDeclaration)),
+  modules: z.array(sourceOverviewModule),
+  cycles: z.array(z.array(z.int().nonnegative())),
+  seams: z.array(sourceOverviewSeam),
+  unresolved: z.array(z.tuple([z.string(), z.int().nonnegative()])),
+});
+export type SourceOverview = z.infer<typeof sourceOverview>;
+
+export const issue = z.strictObject({
+  id,
+  message: z.string().min(1),
+  paths: z.array(scope).min(1),
+  severity: z.enum(['critical', 'major', 'minor', 'info']).default('major'),
+  category: z.string().min(1).optional(),
+  sourceRef: z.string().min(1).optional(),
+});
+export type Issue = z.infer<typeof issue>;
+
+export const taskSchema = z.strictObject({
+  id,
+  description: z.string().min(1),
+  sources: z.array(path).min(1),
+  paths: z.array(path).min(1),
+  dependsOn: z.array(id).default([]),
+  ranges: z.array(sourceRange).min(1).optional(),
+  estimatedLines: line.optional(),
+});
+export type Task = z.infer<typeof taskSchema>;
+
+export const unitSchema = z.strictObject({
+  id,
+  root: scope,
+  contract: z.string().min(1),
+  dependsOn: z.array(id).default([]),
+  tasks: z.array(taskSchema).min(1),
+  packageName: z.string().min(1).optional(),
+});
+export type Unit = z.infer<typeof unitSchema>;
+
+export const skippedSourceSchema = z.strictObject({
+  path,
+  reason: z.string().trim().min(1),
+});
+export type SkippedSource = z.infer<typeof skippedSourceSchema>;
+
+export const planSchema = z.strictObject({
+  architecture: z.string().min(1),
+  units: z.array(unitSchema).min(1),
+  skippedSources: z.array(skippedSourceSchema).default([]),
+});
+export type Plan = z.infer<typeof planSchema>;
+
+export const planPatchSchema = z.strictObject({
+  architecture: z.string().min(1).optional(),
+  units: z.array(unitSchema).default([]),
+  removeUnits: z.array(id).default([]),
+  skippedSources: z.array(skippedSourceSchema).default([]),
+  removeSkippedSources: z.array(path).default([]),
+});
+export type PlanPatch = z.infer<typeof planPatchSchema>;
+
+export const roleSchema = z.enum(['planner', 'worker', 'reviewer']);
+export type Role = z.infer<typeof roleSchema>;
+
+export const agentJobSchema = z.enum([
+  'plan',
+  'replan',
+  'scaffold',
+  'task',
+  'repair',
+  'conflict',
+  'review',
+  'finalize',
+]);
+export type AgentJob = z.infer<typeof agentJobSchema>;
+
+export const agentResultSchema = z.strictObject({
+  status: z.enum(['pass', 'failed']),
+  summary: z.string(),
+  findings: z.array(issue).default([]),
+  plan: planSchema.optional(),
+  planPatch: planPatchSchema.optional(),
+  replanReason: z.string().trim().min(1).optional(),
+});
+export type AgentResult = z.infer<typeof agentResultSchema>;
+
+export type Stop = 'init' | 'plan' | 'skeleton' | `unit:${string}` | 'final';
+
+export interface Revision {
+  readonly commit: string;
   readonly tree: string;
-  readonly kind: NonNullable<RoleInputs['evidence']>;
-  readonly content: string;
-}
-export interface FinalizationEvidence {
-  readonly files: ReadonlyMap<string, unknown>;
-}
-export interface SelectionDetails {
-  readonly task?: { id: string; description: string; dependsOn: readonly string[] };
-  readonly units?: readonly {
-    id: string;
-    tasks: readonly { id: string; description: string; paths: readonly string[]; dependsOn: readonly string[]; obligations: readonly string[] }[];
-  }[];
-  readonly reason?: string;
-  readonly shard?: string;
-  readonly sourceParity?: Readonly<Record<string, string>>;
-  readonly entryPoints?: readonly string[];
-  readonly workspace?: { build: string | null; test: string | null; testRunner: string | null };
-  readonly owners?: readonly { obligations: readonly string[]; paths: readonly string[] }[];
-  readonly assets?: readonly { role?: string; kind: string; notes?: string; path: string; targetPath?: string }[];
-  readonly oracle?: { verify: string; differential: string | null } | null;
-  readonly replan?: {
-    triggerUnit: string; reason: string; revision: number;
-    unitStates: readonly { id: string; root: string; contract: string; dependsOn: readonly string[]; state: string }[];
-    upstreamFiles: readonly string[];
-  };
-  readonly scaffold?: {
-    mode: 'initial' | 'replan';
-    deliverables?: readonly string[];
-    addedUnits?: readonly string[];
-    removedUnits?: readonly string[];
-    preservedUnits?: readonly string[];
-  };
-}
-export interface Selection {
-  readonly tasks?: readonly Task[];
-  readonly paths?: readonly string[];
-  readonly obligations?: readonly string[];
-  readonly affected?: readonly string[];
-  readonly details?: SelectionDetails;
-}
-export interface Brief<J extends AgentJob = AgentJob> {
-  readonly design?: Plan;
-  readonly job?: J;
-  readonly unit?: Unit;
-  readonly evidence?: TreeEvidence;
-  readonly priority?: number;
-  readonly selection?: Selection;
-  readonly finalization?: FinalizationEvidence;
-  readonly contextScope?: ContextScope;
-  readonly proposal?: { testPatterns: readonly string[] };
-}
-export class ResponseCorrection extends Error {
-  readonly response?: unknown;
-  constructor(message: string, response?: unknown) {
-    super(message);
-    this.response = response;
-  }
-}
-export class SemanticCorrection extends ResponseCorrection {}
-export class UnauthorizedEdit extends Error {}
-
-export function inScope(paths: readonly string[], file: string) {
-  return paths.some(root => root === '.' || root === file || file.startsWith(`${root}/`));
 }
 
-export type Assignment = AgentAssignment<AgentJob>;
+export type CheckName = 'build' | 'test' | 'lint' | 'format' | 'oracle' | 'dependencies';
+
+export interface CheckResult {
+  readonly name: CheckName;
+  readonly passed: boolean;
+  readonly severity: 'hard' | 'advisory';
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly output: string;
+  readonly skipped?: boolean;
+}
+
+export type GuidanceScope = 'global' | 'unit' | 'task';
+export type GuidanceOrigin = 'config' | 'operator' | 'replan';
+
+export interface GuidanceRecord {
+  readonly id: number;
+  readonly scope: GuidanceScope;
+  readonly targetId: string | null;
+  readonly body: string;
+  readonly active: boolean;
+  readonly origin: GuidanceOrigin;
+  readonly createdAt: number;
+}
+
+export interface Source {
+  readonly fingerprint: string;
+  readonly root: string;
+  readonly files: readonly string[];
+  readonly overview: string;
+  context(files: readonly string[], ranges?: readonly SourceRange[]): Promise<string>;
+}
+
+export interface SourceRetrieval {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly readable: readonly string[];
+}
+
 export const usageCoverage = z.enum(['unknown', 'complete', 'partial', 'estimated']);
 export type UsageCoverage = z.infer<typeof usageCoverage>;
+
 export interface Usage {
-  input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: number;
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  cost?: number;
   byModel?: Record<string, { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }>;
-  coverage?: UsageCoverage; observedModel?: string; costSource?: 'provider' | 'estimated' | 'simulated';
+  coverage?: UsageCoverage;
+  observedModel?: string;
+  costSource?: 'provider' | 'estimated' | 'simulated';
 }
-export interface DispatchMetadata {
-  backend: string;
-  job?: AgentJob;
-  jobId?: QualifiedAgentJob;
-  effort?: string;
-  context?: string | null;
-  toolsHash: string;
-  environmentHash: string;
-  retry: 'initial' | 'transport' | 'schema';
-  parent?: string;
-  sharedPrefix?: string;
-  transportHash?: string;
-  segments?: PromptSegments;
-  selected?: readonly string[];
-  omitted?: readonly string[];
-  locators?: readonly string[];
-}
+
 export interface InvocationDiagnostics {
   rawResponseBytes?: number;
   exitCode?: number | null;
@@ -131,46 +206,133 @@ export interface InvocationDiagnostics {
   reasoningTokens?: number;
   premiumRequests?: number;
 }
+
 export interface Accounting {
-  start(prefixHash: string, model: string, promptHash: string, metadata?: DispatchMetadata, id?: string): string;
+  start(model: string, promptHash: string, id?: string): string;
   finish(id: string, usage: Usage, error?: string, diagnostics?: InvocationDiagnostics): void;
 }
-export interface Environment {
-  cwd: string;
-  sourceRoot: string;
-  signal: AbortSignal;
-}
-export interface SourceRetrieval {
-  command: string;
-  args: readonly string[];
-  readable: readonly string[];
-}
-export interface DispatchEnvironment extends Environment {
-  validateResponse?: (response: Result) => Promise<void>;
-  retrieval?: SourceRetrieval;
-}
-export type Dispatch = (assignment: Assignment, env: Environment, accounting: Accounting) => Promise<Result>;
-export type CheckedResult = Result & z.$brand<'checked'>;
-export type CheckedDispatch = (assignment: Assignment, env: DispatchEnvironment, accounting: Accounting) => Promise<CheckedResult>;
 
-export interface Revision { commit: string; tree: string }
-export type GateSeverity = 'hard' | 'advisory';
-export interface Gate {
-  name: string;
-  passed: boolean;
-  severity?: GateSeverity;
-  skipped?: boolean;
-  diagnostics: string;
-  durationMs: number;
-  exitCode?: number;
-  findings?: Issue[];
+export interface Environment {
+  readonly cwd: string;
+  readonly sourceRoot: string;
+  readonly signal: AbortSignal;
 }
-export interface Verification extends Environment {
-  scope: 'unit' | 'workspace' | 'scaffold';
-  stage?: number;
-  unit?: Unit;
-  units?: readonly Unit[];
-  tree?: string;
-  profile?: string;
+
+export interface DispatchEnvironment extends Environment {
+  readonly validateResponse?: (response: AgentResult) => Promise<void> | void;
+  readonly retrieval?: SourceRetrieval;
 }
-export type Verify = (subject: Verification) => Promise<Gate[]>;
+
+export interface AgentAssignment {
+  readonly role: Role;
+  readonly job: AgentJob;
+  readonly workId: string;
+  readonly attempt: number;
+  readonly architecture: string;
+  readonly unit?: {
+    readonly id: string;
+    readonly root: string;
+    readonly contract: string;
+    readonly packageName?: string;
+    readonly dependsOn: readonly string[];
+  };
+  readonly upstreamContracts?: readonly { readonly id: string; readonly root: string; readonly contract: string }[];
+  readonly task?: {
+    readonly id: string;
+    readonly description: string;
+    readonly sources: readonly string[];
+    readonly paths: readonly string[];
+    readonly dependsOn: readonly string[];
+    readonly ranges?: readonly SourceRange[];
+  };
+  readonly scope: readonly string[];
+  readonly guidance: readonly string[];
+  readonly sourceContext?: string;
+  readonly targetDiff?: string;
+  readonly diagnostics?: string;
+  readonly findings?: readonly Issue[];
+  readonly details?: Record<string, unknown>;
+  readonly previousError?: string;
+}
+
+export type Dispatch = (
+  assignment: AgentAssignment,
+  env: DispatchEnvironment,
+  accounting: Accounting,
+) => Promise<AgentResult>;
+
+export interface CheckRequest extends Environment {
+  readonly scope: 'scaffold' | 'unit' | 'workspace';
+  readonly unit?: Pick<Unit, 'id' | 'root' | 'packageName'>;
+  readonly includeLint?: boolean;
+  readonly includeFormatCheck?: boolean;
+  readonly includeOracle?: boolean;
+}
+
+export type CheckRunner = (request: CheckRequest) => Promise<CheckResult[]>;
+
+export class ResponseCorrection extends Error {
+  readonly response?: unknown;
+  constructor(message: string, response?: unknown) {
+    super(message);
+    this.name = 'ResponseCorrection';
+    this.response = response;
+  }
+}
+
+export class SemanticCorrection extends ResponseCorrection {
+  constructor(message: string, response?: unknown) {
+    super(message, response);
+    this.name = 'SemanticCorrection';
+  }
+}
+
+export function inScope(roots: readonly string[], file: string): boolean {
+  return roots.some(root => root === '.' || root === file || file.startsWith(`${root}/`));
+}
+
+export function pathsOverlap(a: string, b: string): boolean {
+  return a === '.' || b === '.' || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export function blockingFinding(finding: Pick<Issue, 'severity'>): boolean {
+  return finding.severity !== 'minor' && finding.severity !== 'info';
+}
+
+export function immutable<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const entry of Object.values(value)) immutable(entry);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export function canonical(value: unknown): string {
+  if (
+    value === null
+    || typeof value === 'string'
+    || typeof value === 'boolean'
+    || (typeof value === 'number' && Number.isFinite(value))
+  ) {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return `[${Array.from(value, canonical).join(',')}]`;
+  if (value instanceof Set) return `[${Array.from(value, canonical).sort().join(',')}]`;
+  if (
+    typeof value !== 'object'
+    || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+  ) {
+    throw new TypeError('Expected a canonical payload');
+  }
+  const fields = value as Record<string, unknown>;
+  return `{${Object.keys(fields)
+    .sort()
+    .filter(key => fields[key] !== undefined)
+    .map(key => `${JSON.stringify(key)}:${canonical(fields[key])}`)
+    .join(',')}}`;
+}
+
+export function digest(domain: string, value: unknown): string {
+  if (!domain.trim()) throw new TypeError('A digest domain is required');
+  return createHash('sha256').update(canonical(['aamf', 2, domain, value]), 'utf8').digest('hex');
+}

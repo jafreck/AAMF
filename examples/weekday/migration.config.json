@@ -1,37 +1,40 @@
 {
-  "version": 2,
-  "projectName": "weekday",
+  "name": "weekday",
+  "stateDir": "./state",
   "source": {
     "path": "./source",
-    "language": "typescript",
+    "languages": ["typescript"],
     "entryPoints": ["weekday.ts"],
     "assets": [
-      { "path": "oracle.mjs", "kind": "oracle", "role": "fixture" },
+      { "path": "oracle.mjs", "role": "reference" },
       { "path": "package.json", "role": "reference" },
       { "path": "tsconfig.json", "role": "reference" }
     ]
   },
   "target": {
-    "outputPath": "./target",
+    "path": "./target",
     "language": "javascript",
     "commands": {
       "build": "node --check src/index.js",
-      "test": "node --test",
-      "testRunner": "node",
-      "unitBoundaryCheck": "node --input-type=module -e \"import { weekday } from './src/index.js'; import assert from 'node:assert/strict'; assert.equal(weekday(-1), 6); assert.equal(weekday(7), 0)\""
+      "test": "node --test"
+    },
+    "oracle": {
+      "command": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
     }
   },
   "guidance": [
     "Use one unit rooted at . and one task owning src/index.js and weekday.test.js. Export weekday as a named ESM function. Use node:test and no external packages.",
-    "Reserve weekday.e2e.test.js for finalization. The oracle is a source-only fixture."
+    "The oracle is a source-only fixture."
   ],
   "policy": {
-    "apiCompatibility": "strict"
+    "apiCompatibility": "strict",
+    "allowExternalDependencies": false
   },
-  "verification": { "offlineVerify": true },
-  "oracle": {
-    "verifyCommand": "node \"$AAMF_SOURCE_PATH/oracle.mjs\" verify"
+  "checks": {
+    "offline": true
   },
-  "agents": { "runtime": "copilot", "concurrency": 2 },
-  "pipeline": { "stateDir": "./state" }
+  "agents": {
+    "runtime": "copilot",
+    "concurrency": 2
+  }
 }

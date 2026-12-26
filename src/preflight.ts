@@ -5,10 +5,10 @@ import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promis
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { SandboxService } from '@cadre-dev/framework/runtime';
+import { explain, type Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
-import { checkCapabilities, language } from './languages/index.ts';
+import { checkCapabilities, resolveCommands } from './languages/index.ts';
 import { containsPath, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
-import { explain, type Spec } from './spec.ts';
 
 const exec = promisify(execFile);
 
@@ -32,12 +32,18 @@ async function location(input: string) {
 
 export async function checkPaths(spec: Spec) {
   const [source, target, state] = await Promise.all([
-    location(spec.source.path), location(spec.target.outputPath), location(spec.pipeline.stateDir),
+    location(spec.source.path),
+    location(spec.target.path),
+    location(spec.stateDir),
   ]);
   if (source.path !== source.existing) throw new Error(`Missing source directory: ${source.path}`);
-  if (containsPath(target.path, source.path) || containsPath(state.path, source.path) ||
-      containsPath(target.path, state.path) || containsPath(state.path, target.path)) {
-    throw new Error('Source, target and run state must use distinct non-overlapping output roots');
+  if (
+    containsPath(target.path, source.path)
+    || containsPath(state.path, source.path)
+    || containsPath(target.path, state.path)
+    || containsPath(state.path, target.path)
+  ) {
+    throw new Error('Source, target and run state must use distinct non-overlapping roots');
   }
   const readMode = preservesPosixMode() ? constants.R_OK | constants.X_OK : constants.R_OK;
   const writeMode = preservesPosixMode() ? constants.W_OK | constants.X_OK : constants.W_OK;
@@ -55,12 +61,21 @@ export async function checkPaths(spec: Spec) {
 }
 
 async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal) {
-  const options = { timeout: 10000, signal, env: { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: nullDevice(), GIT_OPTIONAL_LOCKS: '0' } };
+  const options = {
+    timeout: 10000,
+    signal,
+    env: {
+      PATH: process.env.PATH,
+      LC_ALL: 'C',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: nullDevice(),
+      GIT_OPTIONAL_LOCKS: '0',
+    },
+  };
   const version = (await exec('git', ['--version'], options)).stdout.trim();
   const match = /^git version (\d+)\.(\d+)/.exec(version);
-  if (!match || Number(match[1]) < 2 || (match[1] === '2' && Number(match[2]) < 36)) {
-    throw new Error(`Git 2.36 or newer is required: ${version}`);
+  if (!match || Number(match[1]) < 2 || (match[1] === '2' && Number(match[2]) < 38)) {
+    throw new Error(`Git 2.38 or newer is required for git merge-tree --write-tree: ${version}`);
   }
   const directory = join(target, '.git');
   try {
@@ -74,59 +89,58 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
   return { version, format: format.stdout.trim(), initializationRequired: false };
 }
 
-async function tools(spec: Spec) {
-  const commands = { ...language(spec, spec.target.language).commands, ...spec.target.commands };
+function targetTools(spec: Spec): string[] {
+  const commands = resolveCommands(spec);
+  const raw = [
+    commands.build?.workspace,
+    commands.build?.unit,
+    commands.test?.workspace,
+    commands.test?.unit,
+    commands.lint?.workspace,
+    commands.lint?.unit,
+    commands.format?.fix,
+    commands.format?.check,
+  ].filter((cmd): cmd is string => Boolean(cmd));
   const executables = new Set<string>();
-  for (const [key, command] of Object.entries(commands)) {
-    if (!command || key.endsWith('Runner')) continue;
+  for (const command of raw) {
     const name = /^([a-zA-Z0-9_+.-]+)(?:\s|$)/.exec(command.trim())?.[1];
     if (!name || executables.has(name)) continue;
-    const found = resolveExecutable(name);
-    if (!found) throw new Error(`Missing target ${key} tool: ${name}; install it or configure target.commands.${key}`);
+    if (!resolveExecutable(name)) {
+      throw new Error(`Missing target tool executable: ${name}`);
+    }
     executables.add(name);
   }
   return [...executables];
 }
 
-async function backend(spec: Spec, sandbox: SandboxService, cwd: string, signal: AbortSignal) {
-  const { runtime, cliCommand, tiers, byRole } = spec.agents;
+const defaultCliByRuntime: Record<Exclude<Spec['agents']['runtime'], 'replay'>, string> = {
+  copilot: 'copilot',
+  'claude-code': 'claude',
+  deepseek: 'dsh',
+  antigravity: 'agy',
+};
+
+async function probeRuntime(spec: Spec, sandbox: SandboxService, cwd: string, signal: AbortSignal) {
+  const { runtime, cliCommand } = spec.agents;
   if (runtime === 'replay') return { runtime };
-  const command = cliCommand ?? (runtime === 'copilot' ? 'copilot' : runtime === 'deepseek' ? 'dsh'
-    : runtime === 'antigravity' ? 'agy' : 'claude');
+  const command = cliCommand ?? defaultCliByRuntime[runtime];
   const resolved = resolveExecutable(command);
   const readableRoots = [dirname(resolve(resolved ?? command))];
-  const request = async (args: string[]) => {
-    const result = await sandbox.exec({ command: resolved ?? command, args, cwd, profile: 'offline-verify',
-      writableRoots: [], readableRoots, timeoutMs: 10000, signal });
-    signal.throwIfAborted();
-    if (result.exitCode !== 0 || result.timedOut) {
-      throw new Error(`Cannot probe ${runtime}; check ${command} ${args.join(' ')}`);
-    }
-    return `${result.stdout}\n${result.stderr}`.trim();
-  };
-  const deepseek = runtime === 'deepseek';
-  const help = await request(deepseek ? ['--profile', 'headless', '--help'] : ['--help']);
-  const flags = deepseek
-    ? ['--json', '--permission-mode', '--approval-policy', '--add-dir']
-    : runtime === 'antigravity'
-      ? ['--print', '--output-format', '--add-dir', '--model', '--dangerously-skip-permissions', '--no-server']
-      : ['--output-format', '--add-dir', '--model', ...(runtime === 'copilot'
-        ? ['--allow-tool', '--available-tools', '--excluded-tools', '--no-ask-user']
-        : ['--append-system-prompt', '--strict-mcp-config', '--tools'])];
-  if (!deepseek && [...Object.values(tiers), ...Object.values(byRole)].some(route => route?.effort)) {
-    flags.push(runtime === 'copilot' ? '--reasoning-effort' : '--effort');
+  const result = await sandbox.exec({
+    command: resolved ?? command,
+    args: ['--version'],
+    cwd,
+    profile: 'offline-verify',
+    writableRoots: [],
+    readableRoots,
+    timeoutMs: 10000,
+    signal,
+  });
+  signal.throwIfAborted();
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error(`Cannot probe agent runtime ${runtime} (${command})`);
   }
-  const missing = flags.filter(flag => !help.includes(flag));
-  if (missing.length) throw new Error(`Upgrade ${runtime}; missing CLI capabilities: ${missing.join(', ')}`);
-  return { runtime, version: (await request(['--version'])).split('\n')[0] };
-}
-
-interface ConfinementReport {
-  ok: boolean;
-  confined: boolean;
-  platform: NodeJS.Platform;
-  mechanism: string;
-  reason?: string;
+  return { runtime, version: `${result.stdout}\n${result.stderr}`.trim().split('\n')[0] };
 }
 
 export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSignal) {
@@ -135,19 +149,26 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   const { target, state } = await checkPaths(spec);
   const git = await gitHealth(target.path, spec.target.git.autoInit, signal);
   const source = await probeSource(spec, skipIndex);
-  const commands = await tools(spec);
+  const commands = targetTools(spec);
   const scratch = join(state.existing, `.aamf-probe-${randomUUID()}`);
   await mkdir(scratch, { mode: 0o700 });
   try {
     const sandbox = new SandboxService({ scratchBaseDir: scratch });
-    const { ok, confined, platform, mechanism, reason } = await sandbox.verifyConfinement();
-    if (!confined || !ok) throw new Error('OS confinement is required');
-    const confinement: ConfinementReport = { ok, confined, platform, mechanism, reason };
-    const provider = await backend(spec, sandbox, scratch, signal);
+    const confinement = await sandbox.verifyConfinement();
+    if (!confinement.confined || !confinement.ok) throw new Error('OS confinement is required');
+    const agent = await probeRuntime(spec, sandbox, scratch, signal);
     signal.throwIfAborted();
-    const checks = ['paths', 'git', 'source', 'toolchain', 'confinement', 'backend'].map(name => ({ name, ok: true }));
-    return { version: 1, ok: true, checks, node: process.version, git, commands, confinement, provider,
-      files: source.files.length, indexers: source.indexers, indexerProbeSkipped: skipIndex, settings: explain(spec) };
+    return {
+      ok: true,
+      node: process.version,
+      git,
+      commands,
+      confinement,
+      agent,
+      files: source.files.length,
+      indexers: source.indexers,
+      settings: explain(spec),
+    };
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

@@ -1,47 +1,43 @@
-import type { LanguagePack, ManifestAdapter, TestReporter } from '../contract.ts';
-import { cPack, cppPack, objectiveCPack } from './native/index.ts';
-import { rustPack } from './rust/index.ts';
-import { csharpPack } from './dotnet.ts';
-import { javaPack, kotlinPack, scalaPack } from './jvm/index.ts';
-import { dartPack, elixirPack, haskellPack, luaPack, rPack, rubyPack, swiftPack, zigPack } from './declarative.ts';
-import { goPack } from './go/index.ts';
-import { javascriptPack, typescriptPack } from './node/index.ts';
-import { pythonPack } from './python/index.ts';
-import { phpPack } from './php.ts';
-import { jsonReporter, junitReporter } from './shared.ts';
+import type { LanguageAdapter } from '../contract.ts';
+import {
+  dartAdapter,
+  elixirAdapter,
+  haskellAdapter,
+  luaAdapter,
+  rAdapter,
+  rubyAdapter,
+  swiftAdapter,
+  zigAdapter,
+} from './declarative.ts';
+import { csharpAdapter } from './dotnet.ts';
+import { goAdapter } from './go.ts';
+import { javaAdapter, kotlinAdapter, scalaAdapter } from './jvm/index.ts';
+import { cAdapter, cppAdapter, objectiveCAdapter } from './native.ts';
+import { javascriptAdapter, typescriptAdapter } from './node.ts';
+import { phpAdapter } from './php.ts';
+import { pythonAdapter } from './python.ts';
+import { rustAdapter } from './rust.ts';
 
-export const builtins: readonly LanguagePack[] = [
-  cPack,
-  cppPack,
-  objectiveCPack,
-  rustPack,
-  zigPack,
-  csharpPack,
-  javaPack,
-  kotlinPack,
-  scalaPack,
-  elixirPack,
-  haskellPack,
-  dartPack,
-  goPack,
-  typescriptPack,
-  javascriptPack,
-  pythonPack,
-  swiftPack,
-  rubyPack,
-  phpPack,
-  luaPack,
-  rPack,
+export const builtins: readonly LanguageAdapter[] = [
+  cAdapter,
+  cppAdapter,
+  objectiveCAdapter,
+  rustAdapter,
+  zigAdapter,
+  csharpAdapter,
+  javaAdapter,
+  kotlinAdapter,
+  scalaAdapter,
+  elixirAdapter,
+  haskellAdapter,
+  dartAdapter,
+  goAdapter,
+  typescriptAdapter,
+  javascriptAdapter,
+  pythonAdapter,
+  swiftAdapter,
+  rubyAdapter,
+  phpAdapter,
+  luaAdapter,
+  rAdapter,
 ];
-
-export const manifestRegistry: ReadonlyMap<string, ManifestAdapter> = new Map(
-  builtins.flatMap(pack => pack.manifest ? [[pack.manifest.id, pack.manifest] as const] : []),
-);
-
-export const reporterRegistry: ReadonlyMap<string, TestReporter> = new Map([
-  [jsonReporter.id, jsonReporter],
-  [junitReporter.id, junitReporter],
-  ...builtins.flatMap(pack => (pack.testReporters ?? []).map(reporter => [reporter.id, reporter] as const)),
-]);
-
-export const reporterIds = [...reporterRegistry.keys()];

@@ -1,213 +1,126 @@
 CREATE TABLE runs (
   id TEXT NOT NULL PRIMARY KEY,
-  config TEXT NOT NULL,
+  name TEXT NOT NULL,
+  identity TEXT NOT NULL,
   owner TEXT,
-  generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
   revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-  profile TEXT NOT NULL,
-  planning TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE sessions (
-  id TEXT NOT NULL PRIMARY KEY,
-  started INTEGER NOT NULL,
-  ended INTEGER,
-  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed', 'paused', 'failed', 'cancelled', 'blocked', 'interrupted')),
+  status TEXT NOT NULL DEFAULT 'init' CHECK (status IN ('init', 'planned', 'scaffolded', 'running', 'paused', 'completed', 'failed', 'cancelled')),
+  head_commit TEXT,
+  head_tree TEXT,
+  source_fingerprint TEXT,
+  source_manifest TEXT,
+  source_overview TEXT,
+  architecture TEXT,
+  skipped_sources_json TEXT NOT NULL DEFAULT '[]',
   error TEXT,
-  interrupted_at INTEGER,
-  settings TEXT NOT NULL,
-  profile TEXT NOT NULL,
-  planning TEXT NOT NULL,
-  retry_target TEXT,
-  retry_model TEXT,
-  retry_guidance TEXT
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE sources (
-  fingerprint TEXT NOT NULL PRIMARY KEY,
-  digest TEXT NOT NULL,
-  manifest TEXT,
-  overview TEXT
+CREATE TABLE units (
+  id TEXT NOT NULL PRIMARY KEY,
+  root TEXT NOT NULL,
+  package_name TEXT,
+  contract TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'verifying', 'reviewing', 'done', 'paused', 'failed')),
+  base_commit TEXT,
+  branch_commit TEXT,
+  branch_tree TEXT,
+  merged_commit TEXT,
+  needs_reverify INTEGER NOT NULL DEFAULT 0 CHECK (needs_reverify IN (0, 1)),
+  repair_attempts INTEGER NOT NULL DEFAULT 0 CHECK (repair_attempts >= 0),
+  review_rounds INTEGER NOT NULL DEFAULT 0 CHECK (review_rounds >= 0),
+  order_index INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE plans (
-  revision INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  plan_id TEXT NOT NULL,
-  parent_revision INTEGER REFERENCES plans(revision),
-  status TEXT NOT NULL CHECK (status IN ('proposed', 'active')),
-  plan_json TEXT NOT NULL,
-  requirements_json TEXT NOT NULL,
-  guidance_json TEXT NOT NULL,
-  reason TEXT,
-  trigger_unit TEXT,
+CREATE TABLE unit_deps (
+  unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+  depends_on TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+  PRIMARY KEY (unit_id, depends_on)
+) STRICT;
+
+CREATE TABLE tasks (
+  id TEXT NOT NULL PRIMARY KEY,
+  unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+  description TEXT NOT NULL,
+  sources_json TEXT NOT NULL,
+  paths_json TEXT NOT NULL,
+  ranges_json TEXT,
+  estimated_lines INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done', 'paused', 'failed')),
+  base_commit TEXT,
+  commit_sha TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  order_index INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE task_deps (
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  depends_on TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  PRIMARY KEY (task_id, depends_on)
+) STRICT;
+
+CREATE TABLE guidance (
+  id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+  scope TEXT NOT NULL CHECK (scope IN ('global', 'unit', 'task')),
+  target_id TEXT,
+  body TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+  origin TEXT NOT NULL DEFAULT 'operator' CHECK (origin IN ('config', 'operator', 'replan')),
   created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE git_objects (
-  oid TEXT NOT NULL PRIMARY KEY,
-  tree TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE steps (
+CREATE TABLE attempts (
   id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  session TEXT NOT NULL REFERENCES sessions(id),
-  stage INTEGER NOT NULL CHECK (stage >= 0 AND stage <= 5),
+  session_id TEXT NOT NULL,
   unit_id TEXT,
   task_id TEXT,
-  kind TEXT NOT NULL CHECK (kind IN (
-    'init', 'plan', 'scaffold', 'implement', 'task-audit', 'task-repair',
-    'verify', 'verify-repair', 'parity-audit', 'parity-repair', 'merge',
-    'reverify', 'replan', 'finalize-test', 'finalize-verify'
-  )),
-  name TEXT NOT NULL,
-  attempt_no INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no >= 1),
-  base_oid TEXT REFERENCES git_objects(oid),
-  result_oid TEXT REFERENCES git_objects(oid),
-  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('completed', 'failed', 'paused', 'cancelled', 'interrupted', 'escalated')),
+  kind TEXT NOT NULL CHECK (kind IN ('plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge', 'finalize')),
+  role TEXT,
+  model TEXT,
+  prompt_hash TEXT,
+  base_commit TEXT,
+  result_commit TEXT,
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'passed', 'failed', 'paused', 'cancelled', 'interrupted')),
   summary TEXT,
-  error TEXT,
-  started_at INTEGER NOT NULL,
-  ended_at INTEGER
-) STRICT;
-
-CREATE TABLE checkpoints (
-  id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  name TEXT NOT NULL,
-  stage INTEGER NOT NULL CHECK (stage >= 0 AND stage <= 5),
-  oid TEXT NOT NULL REFERENCES git_objects(oid),
-  parent INTEGER REFERENCES checkpoints(id),
-  step_id INTEGER REFERENCES steps(id),
-  created_at INTEGER NOT NULL,
-  UNIQUE (generation, name)
-) STRICT;
-
-CREATE TABLE unit_states (
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  unit_id TEXT NOT NULL,
-  phase TEXT NOT NULL CHECK (phase IN ('pending', 'tasks', 'verifying', 'auditing', 'done', 'paused', 'escalated')),
-  base_oid TEXT REFERENCES git_objects(oid),
-  current_oid TEXT REFERENCES git_objects(oid),
-  merged_oid TEXT REFERENCES git_objects(oid),
-  needs_reverify INTEGER NOT NULL DEFAULT 0 CHECK (needs_reverify IN (0, 1)),
-  verify_repairs INTEGER NOT NULL DEFAULT 0 CHECK (verify_repairs >= 0),
-  parity_rounds INTEGER NOT NULL DEFAULT 0 CHECK (parity_rounds >= 0),
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (generation, unit_id)
-) STRICT;
-
-CREATE TABLE task_states (
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  unit_id TEXT NOT NULL,
-  task_id TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'paused', 'escalated')),
-  base_oid TEXT REFERENCES git_objects(oid),
-  result_oid TEXT REFERENCES git_objects(oid),
-  audit_failures INTEGER NOT NULL DEFAULT 0 CHECK (audit_failures >= 0),
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (generation, unit_id, task_id),
-  FOREIGN KEY (generation, unit_id) REFERENCES unit_states(generation, unit_id)
-) STRICT;
-
-CREATE TABLE invocations (
-  id TEXT NOT NULL PRIMARY KEY,
-  step_id INTEGER NOT NULL REFERENCES steps(id),
-  role TEXT NOT NULL,
-  job TEXT,
-  model TEXT NOT NULL,
-  prefix_hash TEXT NOT NULL,
-  prompt_hash TEXT NOT NULL,
-  input_json TEXT,
-  output_json TEXT,
-  usage_json TEXT,
-  diagnostics_json TEXT,
-  metadata_json TEXT,
+  diagnostics TEXT,
+  findings_json TEXT,
+  checks_json TEXT,
   input_tokens INTEGER,
   output_tokens INTEGER,
   cache_read INTEGER,
   cache_write INTEGER,
   cost REAL,
-  error TEXT,
+  duration_ms INTEGER,
   started_at INTEGER NOT NULL,
   ended_at INTEGER
 ) STRICT;
 
-CREATE TABLE out_of_scope_edits (
-  id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  step_id INTEGER NOT NULL REFERENCES steps(id),
-  generation INTEGER NOT NULL CHECK (generation >= 1),
+CREATE TABLE checkpoints (
+  name TEXT NOT NULL PRIMARY KEY,
+  stage INTEGER NOT NULL CHECK (stage >= 0 AND stage <= 4),
+  commit_sha TEXT NOT NULL,
+  tree_sha TEXT NOT NULL,
   unit_id TEXT,
-  task_id TEXT,
-  path TEXT NOT NULL,
-  justification TEXT,
-  audit_status TEXT NOT NULL DEFAULT 'pending' CHECK (audit_status IN ('pending', 'confirmed', 'rejected')),
-  audit_note TEXT,
   created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE gate_runs (
+CREATE TABLE events (
   id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  step_id INTEGER NOT NULL REFERENCES steps(id),
-  scope TEXT NOT NULL,
-  unit_id TEXT,
-  gate_name TEXT NOT NULL,
-  severity TEXT NOT NULL DEFAULT 'hard' CHECK (severity IN ('hard', 'advisory')),
-  passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
-  skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
-  exit_code INTEGER,
-  duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
-  diagnostics TEXT NOT NULL DEFAULT '',
-  findings_json TEXT,
-  created_at INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE findings (
-  id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  unit_id TEXT,
-  task_id TEXT,
-  origin_step_id INTEGER NOT NULL REFERENCES steps(id),
-  code TEXT NOT NULL,
-  severity TEXT,
-  category TEXT,
-  repair_group TEXT,
-  message TEXT NOT NULL,
-  paths_json TEXT NOT NULL,
-  obligations_json TEXT NOT NULL DEFAULT '[]',
-  evidence_json TEXT,
-  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'repaired', 'confirmed', 'deferred')),
-  deferred_to_stage INTEGER CHECK (deferred_to_stage IS NULL OR deferred_to_stage IN (4, 5)),
-  resolved_step_id INTEGER REFERENCES steps(id),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE exports (
-  id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-  kind TEXT NOT NULL CHECK (kind IN ('export', 'rewind', 'retry')),
-  generation INTEGER NOT NULL CHECK (generation >= 1),
-  session TEXT REFERENCES sessions(id),
-  source TEXT,
-  ref TEXT,
-  expected TEXT,
-  oid TEXT REFERENCES git_objects(oid),
-  boundary TEXT,
+  session_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('session', 'checkpoint', 'undo', 'rewind', 'retry', 'replan', 'guidance', 'export')),
+  target TEXT,
+  from_commit TEXT,
+  to_commit TEXT,
+  archive_ref TEXT,
   detail_json TEXT,
-  started_at INTEGER NOT NULL,
-  ended_at INTEGER,
-  error TEXT
+  created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX idx_plans_gen_status ON plans(generation, status);
-CREATE INDEX idx_checkpoints_gen_id ON checkpoints(generation, id);
-CREATE INDEX idx_steps_gen_stage ON steps(generation, stage, id);
-CREATE INDEX idx_steps_session ON steps(session, id);
-CREATE INDEX idx_steps_unit_task ON steps(generation, unit_id, task_id, kind);
-CREATE INDEX idx_invocations_step ON invocations(step_id);
-CREATE INDEX idx_oos_edits_gen_unit ON out_of_scope_edits(generation, unit_id, task_id);
-CREATE INDEX idx_oos_edits_step ON out_of_scope_edits(step_id);
-CREATE INDEX idx_gate_runs_step ON gate_runs(step_id);
-CREATE INDEX idx_findings_gen_status ON findings(generation, status, unit_id);
-CREATE INDEX idx_findings_origin_step ON findings(origin_step_id);
+CREATE INDEX idx_tasks_unit ON tasks(unit_id, order_index);
+CREATE INDEX idx_guidance_scope ON guidance(scope, target_id, active);
+CREATE INDEX idx_attempts_unit_task ON attempts(unit_id, task_id, id);
+CREATE INDEX idx_attempts_session ON attempts(session_id, id);
+CREATE INDEX idx_events_kind ON events(kind, id);

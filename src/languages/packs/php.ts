@@ -1,32 +1,25 @@
 import { z } from 'zod';
-import type { ManifestAdapter } from '../contract.ts';
-import { attributes, definePack, envReference, junitReporter, nonEmpty } from './shared.ts';
+import { attributes, defineAdapter, nonEmpty } from './shared.ts';
 
-export const composerManifest: ManifestAdapter = {
-  id: 'composer',
-  supportsWorkspaceDependencies: true,
-  matches: file => /(^|\/)composer\.json$/.test(file),
-  parse(text) {
-    const json = attributes.parse(JSON.parse(text));
-    const dependencies = ['require', 'require-dev'].flatMap(key =>
-      Object.keys(z.record(nonEmpty, nonEmpty).parse(json[key] ?? {})).filter(dep => dep.includes('/')).map(dep => ({ name: dep })));
-    return { name: nonEmpty.optional().parse(json.name), dependencies };
-  },
-};
-
-export const phpPack = definePack({
+export const phpAdapter = defineAdapter({
   id: 'php',
   extensions: 'php phtml',
-  lockfiles: ['composer.lock'],
-  gitignore: ['vendor/'],
-  testFilename: /Test\.php$/,
-  manifest: composerManifest,
-  testReporters: [junitReporter],
-  indexing: { scip: 'scip-php', metadataFiles: ['composer.json'] },
-  environment: { cacheEnv: { COMPOSER_CACHE_DIR: 'composer' } },
-  commands: {
-    build: 'php -l src/Library.php',
-    test: `phpunit --log-junit "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
-    testRunner: 'junit',
+  ignorePatterns: ['vendor/'],
+  build: { workspace: 'php -l src/Library.php' },
+  test: { workspace: 'phpunit' },
+  lockfile: { files: ['composer.lock'] },
+  scip: { command: 'scip-php', metadataFiles: ['composer.json'] },
+  dependencies: {
+    matches: file => /(^|\/)composer\.json$/.test(file),
+    parse(text) {
+      const json = attributes.parse(JSON.parse(text));
+      const dependencies = ['require', 'require-dev'].flatMap(key =>
+        Object.keys(z.record(nonEmpty, nonEmpty).parse(json[key] ?? {}))
+          .filter(dep => dep.includes('/'))
+          .map(dep => ({ name: dep })),
+      );
+      return { name: nonEmpty.optional().parse(json.name), dependencies };
+    },
   },
+  env: { cache: { COMPOSER_CACHE_DIR: 'composer' } },
 });

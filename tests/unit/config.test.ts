@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { ConfigurationError, parseConfig, runIdentityDigest } from '../../src/config.ts';
+
+describe('config schema', () => {
+  it('parses minimal config with clean defaults', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: 'python' },
+      target: { path: './out', language: 'typescript' },
+    }, '/workspace');
+
+    expect(spec.source.languages).toEqual(['python']);
+    expect(spec.target.language).toBe('typescript');
+    expect(spec.checks.review).toBe('unit');
+    expect(spec.checks.lint).toBe('advisory');
+    expect(spec.checks.autoFormat).toBe(true);
+    expect(spec.budgets.maxRepairAttempts).toBe(3);
+    expect(spec.budgets.onExhausted).toBe('pause');
+  });
+
+  it('accepts string, scoped object, or false opt-out for commands', () => {
+    const spec = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['c'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        commands: {
+          build: { workspace: 'cargo build --workspace', unit: 'cargo build -p {unit}' },
+          test: 'cargo test',
+          lint: false,
+          format: { fix: 'cargo fmt --all', check: 'cargo fmt --all --check' },
+        },
+      },
+    }, '/workspace');
+
+    expect(spec.target.commands.build).toEqual({ workspace: 'cargo build --workspace', unit: 'cargo build -p {unit}' });
+    expect(spec.target.commands.test).toEqual({ workspace: 'cargo test', unit: undefined });
+    expect(spec.target.commands.lint).toBe(false);
+    expect(spec.target.commands.format).toEqual({ fix: 'cargo fmt --all', check: 'cargo fmt --all --check' });
+  });
+
+  it('keeps run identity stable when guidance, commands, budgets, or models change', () => {
+    const first = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['c'] },
+      target: { path: './out', language: 'rust' },
+      guidance: ['First guidance'],
+      budgets: { maxRepairAttempts: 2 },
+    }, '/workspace');
+
+    const second = parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['c'] },
+      target: { path: './out', language: 'rust', commands: { lint: false } },
+      guidance: ['Updated guidance', 'Extra note'],
+      budgets: { maxRepairAttempts: 5, onExhausted: 'continue' },
+      agents: { concurrency: 8, models: { worker: { model: 'custom-model' } } },
+    }, '/workspace');
+
+    expect(runIdentityDigest(first)).toBe(runIdentityDigest(second));
+  });
+
+  it('rejects conflicting allowed and prohibited dependencies', () => {
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['c'] },
+      target: { path: './out', language: 'rust' },
+      policy: { allowedDependencies: ['serde'], prohibitedDependencies: ['serde'] },
+    }, '/workspace')).toThrow(ConfigurationError);
+  });
+});

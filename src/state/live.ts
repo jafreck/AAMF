@@ -1,29 +1,55 @@
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { z } from 'zod';
 import { probeAdvisoryLock } from '../advisory-lock.ts';
-import { matchingLiveStatus, parseLiveStatus, type LiveActivity, type LiveObservation, type LiveStatus } from '../policy/observations.ts';
 
 export const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
 export const liveStatusPath = (runDbFile: string) => join(dirname(runDbFile), 'live.json');
+
+export type LivePhase = 'starting' | 'indexing' | 'planning' | 'scaffolding' | 'executing' | 'finalizing' | 'recovery' | 'finishing';
+
+export interface LiveActivity {
+  readonly phase: LivePhase;
+  readonly detail?: string;
+}
+
+export interface LiveStatus extends LiveActivity {
+  readonly runId: string;
+  readonly session: string;
+  readonly started: number;
+  readonly updated: number;
+  readonly pid: number;
+}
+
+export interface LiveObservation {
+  readonly active: boolean | undefined;
+  readonly status: LiveStatus | null;
+}
 
 export interface LiveSession {
   report(activity: LiveActivity): void;
   close(): void;
 }
 
+const liveStatusSchema = z.strictObject({
+  runId: z.string().min(1),
+  session: z.string().min(1),
+  phase: z.enum(['starting', 'indexing', 'planning', 'scaffolding', 'executing', 'finalizing', 'recovery', 'finishing']),
+  detail: z.string().optional(),
+  started: z.number(),
+  updated: z.number(),
+  pid: z.number(),
+});
+
 function errorCode(error: unknown): string | undefined {
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-    ? error.code : undefined;
+    ? error.code
+    : undefined;
 }
 
-function warnLive(message: string, error: unknown): void {
-  const detail = error instanceof Error ? error.message : String(error);
-  process.emitWarning(`${message}: ${detail}`, { code: 'AAMF_LIVE_STATUS' });
-}
-
-function unlinkIfExists(path: string): void {
+function unlinkIfExists(filePath: string): void {
   try {
-    unlinkSync(path);
+    unlinkSync(filePath);
   } catch (error) {
     if (errorCode(error) !== 'ENOENT') throw error;
   }
@@ -33,87 +59,60 @@ export function probeSessionLock(runDbFile: string): boolean | undefined {
   return probeAdvisoryLock(sessionLockPath(runDbFile));
 }
 
-export function writeLiveStatus(runDbFile: string, status: LiveStatus): void {
-  const target = liveStatusPath(runDbFile);
-  const staged = `${target}.${status.pid}.tmp`;
-  writeFileSync(staged, JSON.stringify(status), { mode: 0o600 });
-  try {
-    renameSync(staged, target);
-  } catch (error) {
-    try {
-      unlinkIfExists(staged);
-    } catch (cleanupError) {
-      warnLive(`Failed to remove staged live status file ${staged}`, cleanupError);
-    }
-    throw error;
-  }
-}
-
-export function clearLiveStatus(runDbFile: string, pid?: number): void {
-  const target = liveStatusPath(runDbFile);
-  unlinkIfExists(target);
-  if (pid !== undefined) unlinkIfExists(`${target}.${pid}.tmp`);
-}
-
 export function openLiveSession(
   runDbFile: string,
-  identity: { runId: string; session: string; started?: number; pid?: number },
+  identity: { readonly runId: string; readonly session: string; readonly started?: number; readonly pid?: number },
 ): LiveSession {
   const started = identity.started ?? Date.now();
   const pid = identity.pid ?? process.pid;
+  const target = liveStatusPath(runDbFile);
   return {
     report(activity) {
+      const staged = `${target}.${pid}.tmp`;
+      const payload: LiveStatus = {
+        ...activity,
+        runId: identity.runId,
+        session: identity.session,
+        started,
+        updated: Date.now(),
+        pid,
+      };
       try {
-        writeLiveStatus(runDbFile, {
-          ...activity,
-          runId: identity.runId,
-          session: identity.session,
-          started,
-          updated: Date.now(),
-          pid,
-        });
+        writeFileSync(staged, JSON.stringify(payload), { mode: 0o600 });
+        renameSync(staged, target);
       } catch (error) {
-        warnLive(`Failed to update live status (${activity.phase})`, error);
+        unlinkIfExists(staged);
+        process.emitWarning(`Failed to update live status: ${String(error)}`, { code: 'AAMF_LIVE_STATUS' });
       }
     },
     close() {
-      try {
-        clearLiveStatus(runDbFile, pid);
-      } catch (error) {
-        warnLive('Failed to clear live status', error);
-      }
+      unlinkIfExists(target);
+      unlinkIfExists(`${target}.${pid}.tmp`);
     },
   };
 }
 
-export function readLiveStatus(
-  runDbFile: string,
-  expected: { runId: string; owner: string | null },
-  active: boolean | undefined,
-): LiveStatus | null {
-  if (active !== true || expected.owner === null) return null;
-  const path = liveStatusPath(runDbFile);
-  let raw: string;
-  try {
-    raw = readFileSync(path, 'utf8');
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return null;
-    throw error;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error) {
-    warnLive(`Ignoring malformed live status file ${path}`, error);
-    return null;
-  }
-  return matchingLiveStatus(expected, parseLiveStatus(parsed));
-}
-
 export function readLiveObservation(
   runDbFile: string,
-  expected: { runId: string; owner: string | null },
+  expected: { readonly runId: string; readonly owner: string | null },
 ): LiveObservation {
   const active = probeSessionLock(runDbFile);
-  return { active, status: readLiveStatus(runDbFile, expected, active) };
+  if (active !== true || expected.owner === null) return { active, status: null };
+  let raw: string;
+  try {
+    raw = readFileSync(liveStatusPath(runDbFile), 'utf8');
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return { active, status: null };
+    throw error;
+  }
+  try {
+    const parsed = liveStatusSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) return { active, status: null };
+    if (parsed.data.runId !== expected.runId || parsed.data.session !== expected.owner) {
+      return { active, status: null };
+    }
+    return { active, status: parsed.data };
+  } catch {
+    return { active, status: null };
+  }
 }

@@ -1,204 +1,200 @@
 import { dirname } from 'node:path/posix';
-import type { Gate, Unit, Verification, Verify } from '../contracts.ts';
-import { language, manifests, policy, resolveReporter, runTestsWithReporter } from '../languages/index.ts';
-import { digest, verificationProfile, type Spec } from '../spec.ts';
-import { GateFailure } from './findings.ts';
-import { oracleCommands, oracleGates, type RecordGate } from './oracle.ts';
-import { disposable, formatInSandbox, reconcileInSandbox, type Job } from './sandbox.ts';
+import type { Spec } from '../config.ts';
+import type { CheckName, CheckRequest, CheckResult, CheckRunner, Unit } from '../contracts.ts';
+import {
+  checkDependencyPolicy,
+  language,
+  readManifests,
+  resolveCommands,
+  type LanguageAdapter,
+} from '../languages/index.ts';
+import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
-type Subject = Pick<Verification, 'scope' | 'stage' | 'unit' | 'units' | 'tree' | 'profile'>;
-type Selector = { AAMF_UNIT_ID: string; AAMF_UNIT_PATH: string; AAMF_UNIT_PACKAGE: string };
+const MAX_OUTPUT_BYTES = 32 * 1024;
 
-function selector(unit: Unit, manifestName?: string): Selector {
-  const name = manifestName ?? unit.packageName ?? unit.id;
-  if (!/^@?[a-zA-Z0-9_][a-zA-Z0-9_./-]*$/.test(name)) throw new Error(`Invalid unit package: ${name}`);
-  return { AAMF_UNIT_ID: unit.id, AAMF_UNIT_PATH: unit.root, AAMF_UNIT_PACKAGE: name };
+function trimOutput(stdout: string, stderr: string, prefix?: string): string {
+  const combined = [prefix, stderr.trim(), stdout.trim()].filter(Boolean).join('\n').trim();
+  if (!combined) return 'Exit 0';
+  if (Buffer.byteLength(combined, 'utf8') <= MAX_OUTPUT_BYTES) return combined;
+  const half = Math.floor(MAX_OUTPUT_BYTES / 2) - 64;
+  return `${combined.slice(0, half)}\n... [truncated] ...\n${combined.slice(-half)}`;
 }
 
-function suite(spec: Spec, subject: Subject) {
-  const { scope, unit } = subject;
-  const scoped = scope === 'unit';
-  const workspace = scope === 'workspace';
-  const pack = language(spec, spec.target.language);
-  const commands = { ...pack.commands, ...spec.target.commands };
-  const units = workspace || scope === 'scaffold' ? subject.units ?? [] : [];
-  const boundaries = workspace ? units.filter(member => member.publicBoundary) : [];
-  const scopedLint = commands.lint?.includes('{unit}');
-  const scaffoldUnitBuilds = scope === 'scaffold' && Boolean(commands.unitBuild) && units.length > 0;
-  const selectedUnits = scopedLint || scaffoldUnitBuilds ? units : boundaries;
-  const selectors = new Map<string, Selector>();
-  const vars: Record<string, string> = { AAMF_SCOPE: scope };
-  type Run = (job: Job) => Promise<string>;
-  const steps: { name: string; run: Run }[] = [];
-  function step(name: string, run: Run) {
-    steps.push({ name, run });
-  }
-  step('manifest-policy', async job => {
-    if (!job.paths.length) throw new Error('Cannot verify an empty candidate');
-    if (scoped !== !!unit) throw new Error(`Invalid ${scope} unit scope`);
-    if (workspace && scopedLint && !units.length) throw new Error('Scoped lint requires the workspace units');
-    if (new Set(units.map(member => member.id)).size !== units.length) throw new Error('Duplicate workspace unit');
-    const result = await policy(spec, pack, job, unit?.root);
-    if (unit) {
-      const selected = selector(unit, result.packageName);
-      selectors.set(unit.id, selected);
-      Object.assign(vars, pack.environment.unitEnv?.(spec), selected);
-    } else if (selectedUnits.length) {
-      const roots = new Set(selectedUnits.map(member => member.root));
-      const names = new Map<string, string>();
-      for (const [path, manifest] of await manifests(pack, job.cwd, job.paths)) {
-        const root = dirname(path);
-        if (!manifest.name || !roots.has(root)) continue;
-        if (names.has(root)) throw new Error(`Ambiguous package selector in ${root}`);
-        names.set(root, manifest.name);
-      }
-      for (const member of selectedUnits) {
-        selectors.set(member.id, selector(member, names.get(member.root)));
-      }
+async function resolveUnitPackage(
+  adapter: LanguageAdapter,
+  cwd: string,
+  files: readonly string[],
+  unit: Pick<Unit, 'id' | 'root' | 'packageName'>,
+): Promise<string> {
+  if (unit.packageName) return unit.packageName;
+  if (adapter.dependencies) {
+    const parsed = await readManifests(adapter, cwd, files);
+    for (const [manifestFile, manifest] of parsed) {
+      if (dirname(manifestFile) === unit.root && manifest.name) return manifest.name;
     }
-    return result.diagnostics;
-  });
-  function expand(job: Job, value: string, selected?: Selector) {
-    if (!selected && value.includes('{unit}')) throw new Error(`Unit selector in ${scope} command`);
-    if (pack.environment.lockCommand) value = pack.environment.lockCommand(value, job.paths);
-    return value.replaceAll('{unit}', selected?.AAMF_UNIT_PACKAGE ?? '');
   }
-  function command(name: string, value?: string, options: { member?: Unit } = {}) {
-    const run = async (job: Job) => {
-      if (!value) throw new Error(`Missing ${name} command`);
-      const member = options.member ?? unit;
-      const selected = member && selectors.get(member.id);
-      if (member && !selected) throw new Error(`Missing package selector for ${member.id}`);
-      const result = await job.run(expand(job, value, selected), {
-        ...vars, ...(options.member && pack.environment.unitEnv?.(spec)), ...selected,
-      });
-      return [result.stdout, result.stderr].join('\n').trim() || 'Exit 0';
+  return unit.id;
+}
+
+function expandCommand(command: string, unitPkg: string | undefined, unitPath: string | undefined): string {
+  return command
+    .replaceAll('{unit}', unitPkg ?? '')
+    .replaceAll('{unitPath}', unitPath ?? '.');
+}
+
+async function runCommandCheck(
+  job: SandboxJob,
+  name: CheckName,
+  command: string,
+  severity: 'hard' | 'advisory',
+  vars: Record<string, string>,
+  oracle = false,
+): Promise<CheckResult> {
+  const start = performance.now();
+  const result = await job.exec(command, vars, { oracle });
+  const durationMs = Math.round(performance.now() - start);
+  if (result.timedOut) {
+    return {
+      name,
+      passed: false,
+      severity,
+      exitCode: result.exitCode,
+      durationMs,
+      output: trimOutput(result.stdout, result.stderr, 'Timed out'),
     };
-    step(name, run);
-    return run;
   }
-  const build = scoped ? commands.unitBuild ?? commands.build : commands.build;
-  command(`${scope}-build`, build);
-  if (scope === 'scaffold') {
-    if (scaffoldUnitBuilds) {
-      for (const member of units) command(`scaffold-unit-build:${member.id}`, commands.unitBuild, { member });
-    }
-  } else {
-    if (scope === 'unit' && (commands.unitBoundaryCheck || unit?.publicBoundary)) {
-      command('unit-boundary', commands.unitBoundaryCheck);
-    }
-    for (const member of boundaries) {
-      command(`${scope}-boundary:${member.id}`, commands.unitBoundaryCheck, { member });
-    }
-    const test = scoped ? commands.unitTest ?? commands.test : commands.test;
-    const runner = scoped ? commands.unitTestRunner ?? commands.testRunner : commands.testRunner;
-    step(`${scope}-test`, async job => {
-      if (!test) throw new Error(`Missing ${scope}-test command`);
-      const adapter = resolveReporter(runner);
-      if (!adapter) throw new Error('A structured testRunner is required');
-      return runTestsWithReporter(
-        job,
-        expand(job, test, unit && selectors.get(unit.id)),
-        adapter,
-        vars,
-      );
-    });
-    if (workspace && scopedLint) {
-      for (const member of units) command(`${scope}-lint:${member.id}`, commands.lint, { member });
-    } else if (commands.lint && (workspace || scopedLint)) command(`${scope}-lint`, commands.lint);
-    if (workspace && commands.format) command(`${scope}-format`, commands.format);
+  if (result.cancelled) {
+    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: 'Cancelled' };
   }
-  return { steps, vars };
-}
-
-export function requiredGates(spec: Spec, subject: Subject): string[] {
-  return [
-    ...suite(spec, subject).steps.map(step => step.name),
-    ...oracleCommands(spec, subject).map(([name]) => `oracle-${name}`),
-  ];
-}
-
-function binding(subject: Subject) {
-  const { scope, stage, unit, tree, profile } = subject;
-  const units = scope === 'workspace' || scope === 'scaffold' ? subject.units : undefined;
-  const key = digest('verification-subject', { scope, stage, unit, units, tree, profile });
-  return (name: string) => digest('verification-gate', { key, name });
-}
-
-export function assess(spec: Spec, subject: Subject, gates: readonly Gate[]) {
-  if (!subject.tree || subject.profile !== verificationProfile(spec)
-    || (subject.scope === 'unit') !== !!subject.unit) return 'blocked';
-  const expected = requiredGates(spec, subject);
-  const key = binding(subject);
-  if (gates.length !== expected.length || gates.some((gate, i) => !gate.passed || gate.name !== expected[i]
-    || gate.findings?.length || !('binding' in gate) || gate.binding !== key(gate.name))) return 'blocked';
-  if (expected.includes('oracle-verify')) {
-    return 'differential';
+  if (result.signal) {
+    return {
+      name,
+      passed: false,
+      severity,
+      exitCode: result.exitCode,
+      durationMs,
+      output: trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
+    };
   }
-  if (subject.scope === 'scaffold') return 'build-only';
-  return 'tests-only';
-}
-
-export function createFormat(spec: Spec) {
-  const pack = language(spec, spec.target.language);
-  const format = pack.environment.format;
-  if (!format || (spec.target.commands.format !== undefined && spec.target.commands.format !== pack.commands.format)) {
-    return undefined;
-  }
-  return async (cwd: string, paths: readonly string[], signal: AbortSignal) => {
-    await formatInSandbox(spec, cwd, paths, signal, (job, allowed) => format(job, allowed));
+  const passed = result.exitCode === 0;
+  return {
+    name,
+    passed,
+    severity,
+    exitCode: result.exitCode,
+    durationMs,
+    output: trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
   };
 }
 
-export function createReconcile(spec: Spec) {
-  const pack = language(spec, spec.target.language);
-  const reconcile = pack.environment.reconcile;
-  if (!reconcile) return undefined;
-  return (cwd: string, changedPaths: readonly string[], signal: AbortSignal) =>
-    reconcileInSandbox(spec, cwd, changedPaths, signal, (job, changed, options) => reconcile(job, changed, options));
+export function createFormatter(spec: Spec) {
+  if (!spec.checks.autoFormat) return undefined;
+  const commands = resolveCommands(spec);
+  const fix = commands.format?.fix;
+  if (!fix) return undefined;
+  return (cwd: string, paths: readonly string[], signal: AbortSignal) =>
+    formatInSandbox(spec, cwd, paths, fix, signal);
 }
 
-export function createVerify(spec: Spec): Verify {
-  return async request => {
-    const gates: Gate[] = [];
-    const started = performance.now();
-    try {
-      const profile = verificationProfile(spec);
-      if (request.profile !== undefined && request.profile !== profile) throw new Error('Verification profile mismatch');
-      await disposable(spec, request, async job => {
-        const subject = { ...request, profile, tree: job.tree };
-        const key = binding(subject);
-        const record: RecordGate = async (name, run) => {
-          const start = performance.now();
-          const gate: Gate & { binding: string } = { name, passed: false, diagnostics: '', durationMs: 0, binding: key(name) };
-          try {
-            const diagnostics = await run();
-            subject.signal.throwIfAborted();
-            gate.diagnostics = diagnostics;
-            gate.passed = true;
-          } catch (error) {
-            subject.signal.throwIfAborted();
-            gate.diagnostics = String(error);
-            if (error instanceof GateFailure) {
-              if (error.findings.length) gate.findings = error.findings;
-              gate.exitCode = error.exitCode;
+export function createReconciler(spec: Spec) {
+  const adapter = language(spec, spec.target.language);
+  const reconcile = adapter.lockfile?.reconcile;
+  if (!reconcile) return undefined;
+  return (cwd: string, signal: AbortSignal) => reconcileInSandbox(spec, cwd, signal, reconcile);
+}
+
+export function createChecker(spec: Spec): CheckRunner {
+  const commands = resolveCommands(spec);
+  return async (request: CheckRequest): Promise<CheckResult[]> => {
+    const results: CheckResult[] = [];
+    await runInSandbox(spec, request, async job => {
+      const scoped = request.scope === 'unit';
+      const unitPkg = request.unit
+        ? await resolveUnitPackage(job.adapter, job.cwd, job.files, request.unit)
+        : undefined;
+      const vars: Record<string, string> = {
+        AAMF_SCOPE: request.scope,
+        ...(request.unit
+          ? {
+              AAMF_UNIT_ID: request.unit.id,
+              AAMF_UNIT_PATH: request.unit.root,
+              AAMF_UNIT_PACKAGE: unitPkg ?? request.unit.id,
             }
-          }
-          gate.durationMs = Math.round(performance.now() - start);
-          gates.push(gate);
-          return gate.passed;
-        };
-        const { steps, vars } = suite(spec, subject);
-        for (const step of steps) if (!await record(step.name, () => step.run(job))) return;
-        await oracleGates(spec, subject, job, vars, record);
-        if (gates.every(gate => gate.passed) && assess(spec, subject, gates) === 'blocked') {
-          throw new Error('Verification coverage or identity mismatch');
+          : {}),
+      };
+
+      const hasDepPolicy = !spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length > 0;
+      if (hasDepPolicy && job.adapter.dependencies) {
+        const start = performance.now();
+        const depResult = await checkDependencyPolicy(spec, job.adapter, job.cwd, job.files);
+        results.push({
+          name: 'dependencies',
+          passed: depResult.ok,
+          severity: 'hard',
+          exitCode: depResult.ok ? 0 : 1,
+          durationMs: Math.round(performance.now() - start),
+          output: depResult.output,
+        });
+      }
+
+      const buildCmd = scoped ? (commands.build?.unit ?? commands.build?.workspace) : commands.build?.workspace;
+      if (buildCmd) {
+        const buildResult = await runCommandCheck(
+          job,
+          'build',
+          expandCommand(buildCmd, unitPkg, request.unit?.root),
+          'hard',
+          vars,
+        );
+        results.push(buildResult);
+        if (!buildResult.passed) return;
+      }
+
+      if (request.scope === 'scaffold') return;
+
+      const testCmd = scoped ? (commands.test?.unit ?? commands.test?.workspace) : commands.test?.workspace;
+      if (testCmd) {
+        results.push(await runCommandCheck(
+          job,
+          'test',
+          expandCommand(testCmd, unitPkg, request.unit?.root),
+          'hard',
+          vars,
+        ));
+      }
+
+      const lintEnabled = spec.checks.lint !== 'off' && request.includeLint !== false;
+      const lintCmd = scoped ? commands.lint?.unit : commands.lint?.workspace;
+      if (lintEnabled && lintCmd) {
+        const lintSeverity = spec.checks.lint === 'hard' || request.scope === 'workspace' ? 'hard' : 'advisory';
+        results.push(await runCommandCheck(
+          job,
+          'lint',
+          expandCommand(lintCmd, unitPkg, request.unit?.root),
+          lintSeverity,
+          vars,
+        ));
+      }
+
+      if (request.includeFormatCheck && commands.format?.check) {
+        results.push(await runCommandCheck(
+          job,
+          'format',
+          expandCommand(commands.format.check, unitPkg, request.unit?.root),
+          'advisory',
+          vars,
+        ));
+      }
+
+      if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
+        const oracle = spec.target.oracle;
+        const primary = await runCommandCheck(job, 'oracle', oracle.command, 'hard', vars, true);
+        results.push(primary);
+        if (primary.passed && oracle.differentialCommand) {
+          results.push(await runCommandCheck(job, 'oracle', oracle.differentialCommand, 'hard', vars, true));
         }
-      });
-    } catch (error) {
-      request.signal.throwIfAborted();
-      gates.push({ name: 'verification', passed: false, diagnostics: String(error), durationMs: Math.round(performance.now() - started) });
-    }
-    return gates;
+      }
+    });
+    return results;
   };
 }

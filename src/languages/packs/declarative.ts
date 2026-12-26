@@ -1,99 +1,81 @@
-import { definePack, envReference, junitReporter } from './shared.ts';
+import { defineAdapter } from './shared.ts';
 
-export const zigPack = definePack({
+export const zigAdapter = defineAdapter({
   id: 'zig',
   extensions: 'zig',
-  unitRootBarrels: ['src/root.zig'],
-  gitignore: ['zig-out/', '.zig-cache/'],
-  environment: { cacheEnv: { ZIG_GLOBAL_CACHE_DIR: 'zig' } },
-  commands: { build: 'zig build-lib src/root.zig -fno-emit-bin', test: 'zig test src/root.zig' },
+  ignorePatterns: ['zig-out/', '.zig-cache/'],
+  build: { workspace: 'zig build' },
+  test: { workspace: 'zig build test' },
+  format: { fix: 'zig fmt .', check: 'zig fmt --check .' },
+  env: { cache: { ZIG_GLOBAL_CACHE_DIR: 'zig' } },
 });
 
-export const elixirPack = definePack({
+export const elixirAdapter = defineAdapter({
   id: 'elixir',
   extensions: 'ex exs',
   aliases: 'ex',
-  lockfiles: ['mix.lock'],
-  gitignore: ['_build/', 'deps/'],
-  testPatterns: ['**/*_test.exs'],
-  environment: { cacheEnv: { MIX_HOME: 'mix', HEX_HOME: 'hex' } },
-  commands: { build: 'mix compile', test: 'mix test' },
+  ignorePatterns: ['_build/', 'deps/'],
+  build: { workspace: 'mix compile' },
+  test: { workspace: 'mix test' },
+  format: { fix: 'mix format', check: 'mix format --check-formatted' },
+  lockfile: { files: ['mix.lock'] },
+  env: { cache: { MIX_HOME: 'mix', HEX_HOME: 'hex' } },
 });
 
-export const haskellPack = definePack({
+export const haskellAdapter = defineAdapter({
   id: 'haskell',
   extensions: 'hs lhs',
   aliases: 'hs',
-  lockfiles: ['cabal.project.freeze'],
-  gitignore: ['dist-newstyle/'],
-  testPatterns: ['**/*Spec.hs'],
-  commands: { build: 'cabal build all', test: 'cabal test all' },
+  ignorePatterns: ['dist-newstyle/'],
+  build: { workspace: 'cabal build all' },
+  test: { workspace: 'cabal test all' },
+  lockfile: { files: ['cabal.project.freeze'] },
 });
 
-export const dartPack = definePack({
+export const dartAdapter = defineAdapter({
   id: 'dart',
   extensions: 'dart',
-  lockfiles: ['pubspec.lock'],
-  gitignore: ['.dart_tool/'],
-  testPatterns: ['**/*_test.dart'],
-  indexing: { scip: 'scip-dart', metadataFiles: ['pubspec.yaml'] },
-  environment: { cacheEnv: { PUB_CACHE: 'pub' } },
-  commands: { build: 'dart analyze', test: 'dart test' },
+  ignorePatterns: ['.dart_tool/'],
+  build: { workspace: 'dart analyze' },
+  test: { workspace: 'dart test' },
+  format: { fix: 'dart format .', check: 'dart format --output=none --set-exit-if-changed .' },
+  lockfile: { files: ['pubspec.lock'] },
+  scip: { command: 'scip-dart', metadataFiles: ['pubspec.yaml'] },
+  env: { cache: { PUB_CACHE: 'pub' } },
 });
 
-export const swiftPack = definePack({
+export const swiftAdapter = defineAdapter({
   id: 'swift',
   extensions: 'swift',
-  lockfiles: ['Package.resolved'],
-  gitignore: ['.build/', '.swiftpm/'],
-  testPatterns: ['**/Tests/**'],
-  testReporters: [junitReporter],
-  commands: {
-    build: 'swift build',
-    test: `swift test --xunit-output "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
-    testRunner: 'junit',
-  },
+  ignorePatterns: ['.build/', '.swiftpm/'],
+  build: { workspace: 'swift build' },
+  test: { workspace: 'swift test' },
+  lockfile: { files: ['Package.resolved'] },
 });
 
-export const rubyPack = definePack({
+export const rubyAdapter = defineAdapter({
   id: 'ruby',
   extensions: 'rb rake',
   aliases: 'rb',
-  lockfiles: ['Gemfile.lock'],
-  testPatterns: ['**/*_spec.rb', '**/*_test.rb'],
-  testReporters: [junitReporter],
-  indexing: { scip: 'scip-ruby', metadataFiles: ['Gemfile', 'Gemfile.lock'] },
-  commands: {
-    build: 'ruby -c lib/library.rb',
-    test: `rspec --format RspecJunitFormatter --out "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
-    testRunner: 'junit',
-  },
+  build: { workspace: 'ruby -c lib/library.rb' },
+  test: { workspace: 'rspec' },
+  lockfile: { files: ['Gemfile.lock'] },
+  scip: { command: 'scip-ruby', metadataFiles: ['Gemfile', 'Gemfile.lock'] },
 });
 
-export const luaPack = definePack({
+export const luaAdapter = defineAdapter({
   id: 'lua',
   extensions: 'lua',
-  moduleEntryNames: ['init.lua'],
-  testPatterns: ['**/*_spec.lua'],
-  testReporters: [junitReporter],
-  commands: {
-    build: 'luac -p init.lua',
-    test: `busted -o junit > "${envReference('AAMF_TEST_REPORT_DIR')}/tests.xml"`,
-    testRunner: 'junit',
-  },
+  build: { workspace: 'luac -p init.lua' },
+  test: { workspace: 'busted' },
 });
 
-export const rPack = definePack({
+export const rAdapter = defineAdapter({
   id: 'r',
   extensions: 'R r',
   aliases: 'rscript',
-  lockfiles: ['renv.lock'],
-  gitignore: ['.Rproj.user/'],
-  testPatterns: ['**/test-*.R'],
-  testReporters: [junitReporter],
-  commands: {
-    build: 'Rscript -e \'invisible(lapply(list.files("R", full.names=TRUE), parse))\'',
-    test: 'Rscript -e \'testthat::test_dir("tests/testthat", reporter=testthat::JunitReporter$new(file=file.path(Sys.getenv("AAMF_TEST_REPORT_DIR"),"tests.xml")))\'',
-    testRunner: 'junit',
-  },
+  ignorePatterns: ['.Rproj.user/'],
+  build: { workspace: 'Rscript -e \'invisible(lapply(list.files("R", full.names=TRUE), parse))\'' },
+  test: { workspace: 'Rscript -e \'testthat::test_dir("tests/testthat")\'' },
+  lockfile: { files: ['renv.lock'] },
 });

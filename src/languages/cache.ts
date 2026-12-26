@@ -1,15 +1,15 @@
 import { join } from 'node:path';
 import { path } from '../contracts.ts';
-import type { LanguagePack } from './contract.ts';
+import type { LanguageAdapter } from './contract.ts';
 
-export function cacheEnvironment(pack: LanguagePack, scratch: string): Record<string, string> {
+export function cacheEnvironment(adapter: LanguageAdapter, scratch: string): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(pack.environment.cacheEnv).map(([name, dir]) => [name, join(scratch, path.parse(dir))]),
+    Object.entries(adapter.env.cache).map(([name, dir]) => [name, join(scratch, path.parse(dir))]),
   );
 }
 
-export function sharedCacheEnvironment(pack: LanguagePack, root: string): Record<string, string> {
+export function sharedCacheEnvironment(adapter: LanguageAdapter, root: string): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(pack.environment.sharedCacheEnv).map(([name, dir]) => [name, join(root, path.parse(dir))]),
+    Object.entries(adapter.env.sharedCache).map(([name, dir]) => [name, join(root, path.parse(dir))]),
   );
 }

@@ -1,205 +1,164 @@
 import { randomUUID } from 'node:crypto';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RateLimitGate, RetryExecutor, type PhysicalInvocationEvent } from '@cadre-dev/framework/runtime';
 import { z } from 'zod';
-import { reportedIssue, ResponseCorrection, SemanticCorrection, UnauthorizedEdit, type Accounting, type Assignment,
-  type CheckedDispatch, type DispatchEnvironment, type DispatchMetadata, type InvocationDiagnostics } from '../contracts.ts';
-import { immutable, type Spec } from '../spec.ts';
-import { withInputs } from './inputs.ts';
-import { PromptAssembler } from './prompt-assembler.ts';
-import { reportsFailure } from './protocol.ts';
-import { createEventLogger, provider, ProviderFailure, terminal, transportHash, TransportFailure } from './provider.ts';
+import type { Spec } from '../config.ts';
+import {
+  immutable,
+  ResponseCorrection,
+  SemanticCorrection,
+  type Accounting,
+  type AgentAssignment,
+  type AgentResult,
+  type Dispatch,
+  type DispatchEnvironment,
+  type InvocationDiagnostics,
+} from '../contracts.ts';
+import { buildPrompt, type PromptAttachment } from './prompt.ts';
+import {
+  createEventLogger,
+  createRuntimeLauncher,
+  extractTerminalContent,
+  TransportFailure,
+} from './provider.ts';
 import { applyReplay, loadReplay } from './replay.ts';
-import { materialize, sha256, type Recovery, type Request } from './roles.ts';
-import { capture, checkChanges } from './subject.ts';
+import { resolveModelRoute, ROLES } from './roles.ts';
 import { measured, simulated, type Receipt } from './usage.ts';
 
-function decode(text: string): unknown {
-  try { return JSON.parse(text); }
-  catch { throw new ResponseCorrection('Invalid agent response JSON'); }
+export interface DispatchOptions {
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-function correction(error: unknown) {
+async function withAttachments<T>(
+  stateDir: string,
+  attachments: readonly PromptAttachment[],
+  fn: (dir?: string) => Promise<T>,
+): Promise<T> {
+  if (!attachments.length) return fn(undefined);
+  const dir = join(stateDir, `aamf-input-${randomUUID()}`);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  try {
+    for (const file of attachments) {
+      await writeFile(join(dir, file.name), file.content, { mode: 0o400 });
+    }
+    return await fn(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function parseJsonResponse(text: string): unknown {
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  const payload = fenced ? fenced[1] : trimmed;
+  try {
+    return JSON.parse(payload);
+  } catch {
+    throw new ResponseCorrection('Invalid agent response JSON');
+  }
+}
+
+function asCorrection(error: unknown): ResponseCorrection {
   if (error instanceof ResponseCorrection) return error;
   if (error instanceof z.ZodError) {
-    const fields = error.issues.map(issue => `${issue.path.join('.') || 'response'}: ${issue.code}`);
-    return new ResponseCorrection(`Invalid agent response schema: ${fields.join(', ')}`);
+    const fields = error.issues.map(item => `${item.path.join('.') || 'response'}: ${item.message}`);
+    return new ResponseCorrection(`Invalid agent response schema: ${fields.join('; ')}`);
   }
   throw error;
 }
 
-const reported = z.object({ status: z.unknown().optional(), findings: z.unknown().optional() });
-function preserveFailure(request: Request, value: unknown) {
-  const prior = reported.safeParse(value).data;
-  if (prior?.status === 'failed') return true;
-  return Array.isArray(prior?.findings) && prior.findings.some((finding: unknown) => {
-    const parsed = reportedIssue.safeParse(finding);
-    return !parsed.success || reportsFailure(request.work, { status: 'pass', findings: [parsed.data] });
-  });
-}
-
-async function replay(spec: Spec, env: DispatchEnvironment, request: Request, fixture: Awaited<ReturnType<typeof loadReplay>>) {
-  const files = Object.keys(fixture.files);
-  if (request.readOnly && files.length) throw new UnauthorizedEdit('Read-only role cannot write replay files');
-  const response = request.parse(fixture.result);
-  await env.validateResponse?.(response);
-  await applyReplay(env, spec, request.work.scope, fixture.files, request.allowSpillover);
-  return response;
-}
-
-function receiptError(error: unknown, signal: AbortSignal) {
-  if (signal.aborted) return 'Agent invocation cancelled';
-  if (error instanceof UnauthorizedEdit || error instanceof ResponseCorrection || error instanceof ProviderFailure) return error.message;
-  return 'Agent dispatch rejected';
-}
-
-function invocationReceipts({ agents }: Spec, work: Assignment, accounting: Accounting) {
-  const { runtime } = agents;
-  const environmentHash = sha256(JSON.stringify({
-    platform: process.platform, arch: process.arch, source: work.source, target: work.target,
-    confined: true, cli: agents.cliCommand, runtime, timeout: agents.timeoutMs,
-    inactivity: agents.inactivityTimeoutMs, progress: agents.progressTimeoutMs,
-  }));
-  let parent: string | undefined;
-  let active: string | undefined;
-  return {
-    start({ prefixHash, promptHash, route, grants, job, jobId, system, prompt, segments, selected, omitted, locators }: Request,
-      retry: DispatchMetadata['retry'], invocationId?: string) {
-      active = accounting.start(prefixHash, route.model ?? `${runtime}:default`, promptHash, {
-        backend: runtime, job, jobId, effort: route.effort, context: route.context, toolsHash: sha256(JSON.stringify(grants)),
-        environmentHash, retry, parent, sharedPrefix: sha256(system), transportHash: transportHash(runtime, system, prompt),
-        segments, selected, omitted, locators,
-      }, invocationId);
-    },
-    finish(usage: Receipt, error?: string, diagnostics?: InvocationDiagnostics) {
-      if (!active) return;
-      parent = active;
-      active = undefined;
-      if (diagnostics && Object.values(diagnostics).some(value => value !== undefined)) {
-        accounting.finish(parent, usage, error, diagnostics);
-      } else {
-        accounting.finish(parent, usage, error);
-      }
-    },
-  };
-}
-
-export interface DispatchOptions {
-  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-}
-
-export function createDispatch(configuration: Spec, options?: DispatchOptions): CheckedDispatch {
+export function createDispatch(configuration: Spec, options?: DispatchOptions): Dispatch {
   const spec = immutable(structuredClone(configuration));
   const { agents } = spec;
-  const { runtime, replayDir } = agents;
-  if (runtime === 'replay' && !replayDir) throw new Error('agents.replayDir is required for replay');
   const gate = new RateLimitGate();
-  const eventLogger = createEventLogger(join(spec.pipeline.stateDir, '.aamf-agent-logs'));
+  const eventLogger = createEventLogger(join(spec.stateDir, '.aamf-agent-logs'));
   const executor = new RetryExecutor(eventLogger);
-  const assembler = new PromptAssembler();
-  const launch = runtime === 'replay' ? undefined : provider(spec, gate, eventLogger);
-  return async (work, environment, accounting) => {
-    const env = Object.freeze({ ...environment });
+  const launch = agents.runtime === 'replay' ? undefined : createRuntimeLauncher(spec, gate, eventLogger);
+
+  return async (
+    assignment: AgentAssignment,
+    env: DispatchEnvironment,
+    accounting: Accounting,
+  ): Promise<AgentResult> => {
     env.signal.throwIfAborted();
-    const receipts = invocationReceipts(spec, work, accounting);
-    let request = materialize(spec, work, undefined, assembler);
-    let subject = launch && await capture(env);
-    let recovery: Recovery | undefined;
-    let failed = false;
-    let retry: DispatchMetadata['retry'] = 'initial';
-    let pendingLogId: string | undefined;
+    const route = resolveModelRoute(agents, assignment);
+    let schemaError: string | undefined;
+    let built = buildPrompt(spec, assignment);
 
-    async function onInvocation(event: PhysicalInvocationEvent) {
-      if (event.phase === 'before') {
-        if (retry !== 'initial' && subject && checkChanges(request, subject, await capture(env)).length) {
-          throw new UnauthorizedEdit('Agent retry refused: subject changed');
-        }
-        env.signal.throwIfAborted();
-        const invocationId = pendingLogId;
-        pendingLogId = undefined;
-        receipts.start(request, retry, invocationId);
-      } else if (event.phase === 'after' && event.fallback) {
-        receipts.finish({ coverage: 'unknown' }, event.fallback.message);
-        retry = 'transport';
-      }
-    }
-
-    async function interpret(text: string, digest: string, edits: string[]) {
-      let value: unknown;
-      try {
-        value = decode(text);
-        const parsed = request.parse(value);
-        if (failed && parsed.status !== 'failed') throw new ResponseCorrection('A correction cannot reverse a reported failure');
-        await env.validateResponse?.(parsed);
-        return parsed;
-      } catch (error) {
-        const cause = correction(error);
-        failed ||= preserveFailure(request, value);
-        recovery = {
-          digest, edits, error: failed ? `${cause.message}. Preserve status "failed".` : cause.message,
-          ...(cause.response === undefined ? {} : { response: cause.response }),
-        };
-        throw cause;
-      }
-    }
-
-    async function execute() {
+    const runAttempt = async (): Promise<AgentResult> => {
+      let activeId: string | undefined;
       let usage: Receipt = { coverage: 'unknown' };
       let failure: string | undefined;
       let diagnostics: InvocationDiagnostics | undefined;
-      try {
-        if (!launch || !subject) {
-          receipts.start(request, 'initial');
-          const fixture = await loadReplay(replayDir!, request.promptHash);
-          usage = simulated(fixture.usage);
-          return await replay(spec, env, request, fixture);
+      const modelLabel = route.model ?? `${agents.runtime}:default`;
+
+      const onInvocation = (event: PhysicalInvocationEvent) => {
+        if (event.phase === 'before') {
+          env.signal.throwIfAborted();
+          activeId = accounting.start(modelLabel, built.promptHash);
+        } else if (event.phase === 'after' && event.fallback && activeId) {
+          accounting.finish(activeId, { coverage: 'unknown' }, event.fallback.message);
+          activeId = undefined;
         }
-        const response = await withInputs(spec, env, request.files, async root => {
-          pendingLogId = randomUUID();
-          const result = await launch(request, env, onInvocation, root, pendingLogId);
-          usage = measured(result, agents.costOverrides);
-          const reasoningTokens = result.tokenUsage && typeof result.tokenUsage === 'object'
-            ? result.tokenUsage.reasoning : undefined;
-          diagnostics = {
-            ...(result.exitCode !== null && result.exitCode !== 0 && !result.cancelled ? { exitCode: result.exitCode } : {}),
-            ...(result.failureKind !== undefined ? { failureKind: result.failureKind } : {}),
-            ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
-            ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
-            ...(result.premiumRequests !== undefined ? { premiumRequests: result.premiumRequests } : {}),
-          };
-          return result;
-        });
-        env.signal.throwIfAborted();
-        const after = await capture(env);
-        const changed = checkChanges(request, subject, after);
-        subject = after;
-        const content = terminal(response, changed.length > 0);
-        try {
-          return await interpret(content, after.digest, recovery?.edits ?? changed);
-        } catch (error) {
-          if (error instanceof ResponseCorrection) {
-            diagnostics = { ...diagnostics, rawResponseBytes: Buffer.byteLength(content, 'utf8') };
+      };
+
+      try {
+        if (!launch) {
+          activeId = accounting.start(modelLabel, built.promptHash);
+          const fixture = await loadReplay(agents.replayDir!, built.promptHash);
+          usage = simulated(fixture.usage);
+          if (!ROLES[assignment.role].grants.write && Object.keys(fixture.files).length > 0) {
+            throw new Error(`Read-only role ${assignment.role} cannot write replay files`);
           }
-          throw error;
+          const parsed = built.schema.parse(fixture.result);
+          await env.validateResponse?.(parsed);
+          await applyReplay(env, spec, fixture.files);
+          return parsed;
+        }
+
+        const result = await withAttachments(spec.stateDir, built.attachments, inputDir =>
+          launch(assignment, built, route, env, onInvocation, inputDir, randomUUID()),
+        );
+        usage = measured(result, agents.costOverrides);
+        diagnostics = {
+          ...(result.exitCode !== null && result.exitCode !== 0 && !result.cancelled ? { exitCode: result.exitCode } : {}),
+          ...(result.failureKind !== undefined ? { failureKind: result.failureKind } : {}),
+          ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
+          ...(result.premiumRequests !== undefined ? { premiumRequests: result.premiumRequests } : {}),
+        };
+        env.signal.throwIfAborted();
+        const raw = extractTerminalContent(result);
+        try {
+          const decoded = parseJsonResponse(raw);
+          const parsed = built.schema.parse(decoded);
+          await env.validateResponse?.(parsed);
+          return parsed;
+        } catch (error) {
+          const corr = asCorrection(error);
+          schemaError = corr.message;
+          diagnostics = { ...diagnostics, rawResponseBytes: Buffer.byteLength(raw, 'utf8') };
+          throw corr;
         }
       } catch (error) {
-        failure = receiptError(error, env.signal);
+        failure = error instanceof Error ? error.message : String(error);
         throw error;
       } finally {
-        receipts.finish(usage, failure, diagnostics);
+        if (activeId) accounting.finish(activeId, usage, failure, diagnostics);
       }
-    }
+    };
 
     const outcome = await executor.execute({
-      signal: env.signal, rateLimitGate: gate, maxAttempts: 1 + agents.schemaRetries, maxInfraRetries: agents.transportRetries,
+      signal: env.signal,
+      rateLimitGate: gate,
+      maxAttempts: 1 + agents.schemaRetries,
+      maxInfraRetries: agents.transportRetries,
       sleep: options?.sleep,
-      fn: execute,
-      isInfraFailure: cause => !!launch && cause instanceof TransportFailure,
-      onInfraRetry() { retry = 'transport'; },
-      shouldRetry: cause => !!recovery && cause instanceof ResponseCorrection && !(cause instanceof SemanticCorrection),
+      fn: runAttempt,
+      isInfraFailure: cause => Boolean(launch) && cause instanceof TransportFailure,
+      shouldRetry: cause => cause instanceof ResponseCorrection && !(cause instanceof SemanticCorrection),
       onRetry() {
-        request = materialize(spec, request.work, recovery, assembler);
-        retry = 'schema';
+        built = buildPrompt(spec, assignment, schemaError);
       },
     });
     env.signal.throwIfAborted();
