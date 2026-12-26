@@ -22,7 +22,13 @@ describe('sandboxed invariant checks', () => {
       );
       await writeFile(
         join(sourceDir, 'oracle.mjs'),
-        "import assert from 'node:assert/strict';\nconst { add } = await import(process.env.AAMF_TARGET_PATH + '/src/index.js');\nassert.equal(add(10, 20), 30);\n",
+        [
+          "import assert from 'node:assert/strict';",
+          "import { join } from 'node:path';",
+          "import { pathToFileURL } from 'node:url';",
+          "const { add } = await import(pathToFileURL(join(process.env.AAMF_TARGET_PATH, 'src', 'index.js')).href);",
+          'assert.equal(add(10, 20), 30);',
+        ].join('\n') + '\n',
         'utf8',
       );
 
@@ -39,7 +45,9 @@ describe('sandboxed invariant checks', () => {
             lint: 'node -e "process.exit(1)"',
           },
           oracle: {
-            command: 'node "$AAMF_SOURCE_PATH/oracle.mjs"',
+            command: process.platform === 'win32'
+              ? 'node "%AAMF_SOURCE_PATH%\\oracle.mjs"'
+              : 'node "$AAMF_SOURCE_PATH/oracle.mjs"',
           },
         },
         checks: { lint: 'advisory' },
