@@ -118,7 +118,6 @@ const sourceSchema = z.strictObject({
 
 const oracleSchema = z.strictObject({
   command: text,
-  differentialCommand: text.optional(),
   timeoutMs: timeout.optional(),
   assetsPath: text.optional(),
   network: z.enum(['none', 'unix-socket']).optional(),

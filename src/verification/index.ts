@@ -111,12 +111,10 @@ async function runCommandCheck(
   severity: 'hard' | 'advisory',
   vars: Record<string, string>,
   oracle = false,
-  label?: string,
 ): Promise<CheckResult> {
   const start = performance.now();
   const result = await job.exec(command, vars, { oracle });
   const durationMs = Math.round(performance.now() - start);
-  const tag = (status: string) => (label ? `${label}: ${status}` : status);
   if (result.timedOut) {
     return {
       name,
@@ -124,11 +122,11 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, tag('Timed out')),
+      output: trimOutput(result.stdout, result.stderr, 'Timed out'),
     };
   }
   if (result.cancelled) {
-    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: tag('Cancelled') };
+    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: 'Cancelled' };
   }
   if (result.signal) {
     return {
@@ -137,7 +135,7 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, tag(`Signal ${result.signal}`)),
+      output: trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
     };
   }
   const passed = result.exitCode === 0;
@@ -147,7 +145,7 @@ async function runCommandCheck(
     severity,
     exitCode: result.exitCode,
     durationMs,
-    output: trimOutput(result.stdout, result.stderr, passed ? label : tag(`Exit ${result.exitCode}`)),
+    output: trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
   };
 }
 
@@ -267,20 +265,7 @@ export function createChecker(spec: Spec): CheckRunner {
       }
 
       if (request.scope === 'workspace' && request.includeOracle !== false && spec.target.oracle) {
-        const oracle = spec.target.oracle;
-        const primary = await runCommandCheck(job, 'oracle', oracle.command, 'hard', vars, true);
-        results.push(primary);
-        if (primary.passed && oracle.differentialCommand) {
-          results.push(await runCommandCheck(
-            job,
-            'oracle',
-            oracle.differentialCommand,
-            'hard',
-            vars,
-            true,
-            'Differential oracle',
-          ));
-        }
+        results.push(await runCommandCheck(job, 'oracle', spec.target.oracle.command, 'hard', vars, true));
       }
     });
     return results;

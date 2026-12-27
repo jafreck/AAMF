@@ -59,7 +59,6 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     const raw = JSON.parse(await readFile(join(celebornRoot, 'migration.config.json'), 'utf8')) as unknown;
     const spec = parseConfig(raw, celebornRoot);
     expect(spec.name).toBe('celeborn-worker-rs');
-    expect(spec.target.oracle?.differentialCommand).toBeUndefined();
     expect(spec.target.oracle?.loopbackListeners?.length).toBeGreaterThanOrEqual(21);
   });
 
