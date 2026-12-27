@@ -32,26 +32,26 @@ export interface GraphLayoutOptions {
   readonly edgeEdgeGap?: number;
 }
 
-export interface CompoundPadding {
+export interface ContainerPadding {
   readonly top: number;
   readonly right: number;
   readonly bottom: number;
   readonly left: number;
 }
 
-export interface CompoundContainerInput {
+export interface ContainerNodeInput {
   readonly id: string;
   readonly children: readonly LayoutNodeInput[];
   readonly edges: readonly LayoutEdgeInput[];
-  readonly padding: CompoundPadding;
+  readonly padding: ContainerPadding;
   readonly minWidth: number;
   readonly minHeight: number;
   readonly layoutOptions?: GraphLayoutOptions;
 }
 
-export type CompoundNodeInput = LayoutNodeInput | CompoundContainerInput;
+export type GraphNodeInput = LayoutNodeInput | ContainerNodeInput;
 
-export interface CompoundNodeLayout {
+export interface NodeLayout {
   readonly id: string;
   readonly x: number;
   readonly y: number;
@@ -61,16 +61,16 @@ export interface CompoundNodeLayout {
 }
 
 export interface GraphLayout {
-  readonly positions: ReadonlyMap<string, Point>;
+  readonly nodes: ReadonlyMap<string, NodeLayout>;
   readonly routes: ReadonlyMap<string, readonly Point[]>;
   readonly bounds: Bounds | null;
 }
 
-export interface CompoundGraphLayout {
-  readonly nodes: ReadonlyMap<string, CompoundNodeLayout>;
-  readonly routes: ReadonlyMap<string, readonly Point[]>;
-  readonly bounds: Bounds | null;
-}
+export const EMPTY_GRAPH_LAYOUT: GraphLayout = {
+  nodes: new Map(),
+  routes: new Map(),
+  bounds: null,
+};
 
 function createElk(): ElkInstance {
   const Ctor = (typeof elkModule === 'function' ? elkModule : elkModule.default) as new () => ElkInstance;
@@ -79,7 +79,7 @@ function createElk(): ElkInstance {
 
 const elk = createElk();
 
-function isContainer(node: CompoundNodeInput): node is CompoundContainerInput {
+function isContainer(node: GraphNodeInput): node is ContainerNodeInput {
   return 'children' in node;
 }
 
@@ -163,39 +163,14 @@ function computeBounds(
   };
 }
 
-export async function layoutGraphWithRoutes(
-  nodes: readonly LayoutNodeInput[],
+export async function layoutGraph(
+  nodes: readonly GraphNodeInput[],
   edges: readonly LayoutEdgeInput[],
   direction: 'RIGHT' | 'DOWN' = 'RIGHT',
   options: GraphLayoutOptions = {},
 ): Promise<GraphLayout> {
-  if (!nodes.length) return { positions: new Map(), routes: new Map(), bounds: null };
-  const graph = await elk.layout({
-    id: 'root',
-    layoutOptions: buildElkOptions(direction, options),
-    children: nodes.map(node => ({ id: node.id, width: node.width, height: node.height })),
-    edges: toElkEdges(edges),
-  });
-  const positions = new Map<string, Point>();
-  const boxes: Bounds[] = [];
-  for (const child of graph.children ?? []) {
-    const x = child.x ?? 0;
-    const y = child.y ?? 0;
-    positions.set(child.id, { x, y });
-    boxes.push({ x, y, width: child.width ?? 0, height: child.height ?? 0 });
-  }
-  const routes = new Map<string, readonly Point[]>();
-  collectRoutes(graph.edges, routes);
-  return { positions, routes, bounds: computeBounds(boxes, routes) };
-}
-
-export async function layoutCompoundGraph(
-  nodes: readonly CompoundNodeInput[],
-  edges: readonly LayoutEdgeInput[],
-  direction: 'RIGHT' | 'DOWN' = 'RIGHT',
-  options: GraphLayoutOptions = {},
-): Promise<CompoundGraphLayout> {
-  if (!nodes.length) return { nodes: new Map(), routes: new Map(), bounds: null };
+  if (!nodes.length) return EMPTY_GRAPH_LAYOUT;
+  const hasContainers = nodes.some(isContainer);
   const children: ElkNode[] = nodes.map(node => {
     if (!isContainer(node)) {
       return { id: node.id, width: node.width, height: node.height };
@@ -214,13 +189,15 @@ export async function layoutCompoundGraph(
   });
   const graph = await elk.layout({
     id: 'root',
-    layoutOptions: buildElkOptions(direction, options, {
-      'elk.hierarchyHandling': 'INCLUDE_CHILDREN',
-    }),
+    layoutOptions: buildElkOptions(
+      direction,
+      options,
+      hasContainers ? { 'elk.hierarchyHandling': 'INCLUDE_CHILDREN' } : undefined,
+    ),
     children,
     edges: toElkEdges(edges),
   });
-  const nodeLayouts = new Map<string, CompoundNodeLayout>();
+  const nodeLayouts = new Map<string, NodeLayout>();
   const routes = new Map<string, readonly Point[]>();
   const boxes: Bounds[] = [];
   for (const child of graph.children ?? []) {

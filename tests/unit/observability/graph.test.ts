@@ -7,7 +7,7 @@ import {
   taskNodeId,
   unitNodeId,
 } from '../../../src/observability/client/graph-model.ts';
-import { layoutCompoundGraph } from '../../../src/observability/client/layout.ts';
+import { layoutGraph } from '../../../src/observability/client/layout.ts';
 import type { DashboardTask, DashboardUnit } from '../../../src/observability/model.ts';
 
 function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): DashboardUnit {
@@ -86,7 +86,7 @@ describe('observability graph model', () => {
     expect(expanded.unitEdges).toEqual([
       { id: 'unit:money->invoice', source: unitNodeId('money'), target: unitNodeId('invoice') },
     ]);
-    expect(expanded.intraTaskEdges).toEqual([
+    expect(expanded.entries.flatMap(entry => entry.intraTaskEdges)).toEqual([
       { id: 'task:money-types->money-ops', source: taskNodeId('money-types'), target: taskNodeId('money-ops') },
       { id: 'task:invoice-core->invoice-cli', source: taskNodeId('invoice-core'), target: taskNodeId('invoice-cli') },
     ]);
@@ -96,7 +96,7 @@ describe('observability graph model', () => {
 
     const collapsed = buildGraphModel({ units, tasks }, new Set(), new Set(), '');
     expect(collapsed.entries.every(entry => !entry.expanded && entry.toggleable)).toBe(true);
-    expect(collapsed.intraTaskEdges).toEqual([]);
+    expect(collapsed.entries.flatMap(entry => entry.intraTaskEdges)).toEqual([]);
     expect(collapsed.crossTaskEdges).toEqual([]);
   });
 
@@ -136,9 +136,25 @@ describe('observability graph model', () => {
   });
 });
 
-describe('observability compound ELK layout', () => {
+describe('observability ELK layout', () => {
+  it('lays out flat graphs with orthogonal edge routes and bounds', async () => {
+    const layout = await layoutGraph(
+      [
+        { id: 'mod:0', width: 240, height: 74 },
+        { id: 'mod:1', width: 240, height: 74 },
+      ],
+      [{ id: 'mod:0->mod:1', source: 'mod:0', target: 'mod:1' }],
+      'RIGHT',
+    );
+    const left = layout.nodes.get('mod:0')!;
+    const right = layout.nodes.get('mod:1')!;
+    expect(left.x).toBeLessThan(right.x);
+    expect(layout.routes.get('mod:0->mod:1')!.length).toBeGreaterThanOrEqual(2);
+    expect(layout.bounds).not.toBeNull();
+  });
+
   it('lays out nested containers, translates intra-unit routes, and routes cross-unit edges', async () => {
-    const layout = await layoutCompoundGraph(
+    const layout = await layoutGraph(
       [
         {
           id: 'group:money',

@@ -42,7 +42,6 @@ export interface GraphUnitEntry {
 export interface GraphModel {
   readonly entries: readonly GraphUnitEntry[];
   readonly unitEdges: readonly LayoutEdgeInput[];
-  readonly intraTaskEdges: readonly LayoutEdgeInput[];
   readonly crossTaskEdges: readonly LayoutEdgeInput[];
   readonly topologyKey: string;
 }
@@ -61,12 +60,14 @@ export function buildGraphModel(
     else tasksByUnit.set(task.unitId, [task]);
   }
 
-  const draftEntries: {
+  const entries: {
     readonly unit: DashboardUnit;
     readonly tasks: readonly DashboardTask[];
     readonly expanded: boolean;
     readonly toggleable: boolean;
+    readonly intraTaskEdges: LayoutEdgeInput[];
   }[] = [];
+  const entryByUnitId = new Map<string, (typeof entries)[number]>();
   const visibleTaskById = new Map<string, DashboardTask>();
 
   for (const unit of snapshot.units) {
@@ -95,13 +96,14 @@ export function buildGraphModel(
     const toggleable = candidateTasks.length > 0 && !forcedExpanded;
 
     for (const task of shownTasks) visibleTaskById.set(task.id, task);
-    draftEntries.push({ unit, tasks: shownTasks, expanded, toggleable });
+    const entry = { unit, tasks: shownTasks, expanded, toggleable, intraTaskEdges: [] };
+    entries.push(entry);
+    entryByUnitId.set(unit.id, entry);
   }
 
-  const visibleUnitIds = new Set(draftEntries.map(entry => entry.unit.id));
-  const unitEdges: LayoutEdgeInput[] = draftEntries.flatMap(({ unit }) =>
+  const unitEdges: LayoutEdgeInput[] = entries.flatMap(({ unit }) =>
     unit.dependsOn
-      .filter(dep => visibleUnitIds.has(dep))
+      .filter(dep => entryByUnitId.has(dep))
       .map(dep => ({
         id: `unit:${dep}->${unit.id}`,
         source: unitNodeId(dep),
@@ -109,8 +111,6 @@ export function buildGraphModel(
       })),
   );
 
-  const intraByUnit = new Map<string, LayoutEdgeInput[]>();
-  const intraTaskEdges: LayoutEdgeInput[] = [];
   const crossTaskEdges: LayoutEdgeInput[] = [];
   for (const task of visibleTaskById.values()) {
     for (const dep of task.dependsOn) {
@@ -122,20 +122,12 @@ export function buildGraphModel(
         target: taskNodeId(task.id),
       };
       if (source.unitId === task.unitId) {
-        intraTaskEdges.push(edge);
-        const bucket = intraByUnit.get(task.unitId);
-        if (bucket) bucket.push(edge);
-        else intraByUnit.set(task.unitId, [edge]);
+        entryByUnitId.get(task.unitId)?.intraTaskEdges.push(edge);
       } else {
         crossTaskEdges.push(edge);
       }
     }
   }
-
-  const entries: GraphUnitEntry[] = draftEntries.map(entry => ({
-    ...entry,
-    intraTaskEdges: intraByUnit.get(entry.unit.id) ?? [],
-  }));
 
   const topologyKey = [
     entries.map(entry => {
@@ -143,9 +135,9 @@ export function buildGraphModel(
       return `${entry.unit.id}:${entry.expanded ? 'E' : 'C'}${flags}:${entry.tasks.map(t => t.id).join('/')}`;
     }).join(','),
     unitEdges.map(edge => edge.id).join(','),
-    intraTaskEdges.map(edge => edge.id).join(','),
+    entries.flatMap(entry => entry.intraTaskEdges.map(edge => edge.id)).join(','),
     crossTaskEdges.map(edge => edge.id).join(','),
   ].join('|');
 
-  return { entries, unitEdges, intraTaskEdges, crossTaskEdges, topologyKey };
+  return { entries, unitEdges, crossTaskEdges, topologyKey };
 }

@@ -1,14 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Background,
-  Controls,
-  MarkerType,
-  MiniMap,
-  Position,
-  ReactFlow,
-  type Edge,
-  type Node,
-} from '@xyflow/react';
+import { useMemo, type CSSProperties, type ReactNode } from 'react';
+import { MarkerType, Position, type Edge, type Node } from '@xyflow/react';
 import type { DashboardSnapshot, DashboardTask, DashboardUnit } from '../model.ts';
 import {
   buildGraphModel,
@@ -16,12 +7,13 @@ import {
   unitNodeId,
   type GraphModel,
 } from './graph-model.ts';
-import { edgeTypes, FitViewOnLayout } from './graph-shared.tsx';
+import { GraphCanvas, useAsyncLayout } from './graph-shared.tsx';
 import {
-  layoutCompoundGraph,
-  type CompoundGraphLayout,
-  type CompoundNodeInput,
+  layoutGraph,
+  type GraphNodeInput,
   type LayoutEdgeInput,
+  type NodeLayout,
+  type Point,
 } from './layout.ts';
 
 const COLLAPSED_W = 240;
@@ -51,7 +43,13 @@ export interface FlowGraphProps {
   readonly onSelect: (kind: 'unit' | 'task', id: string) => void;
 }
 
-const statusColors: Record<string, { readonly bg: string; readonly border: string; readonly text: string }> = {
+interface Palette {
+  readonly bg: string;
+  readonly border: string;
+  readonly text: string;
+}
+
+const statusColors: Record<string, Palette> = {
   done: { bg: '#0f2d1f', border: '#2ea043', text: '#7ee787' },
   running: { bg: '#0c2640', border: '#388bfd', text: '#79c0ff' },
   verifying: { bg: '#2c2008', border: '#d29922', text: '#e3b341' },
@@ -69,30 +67,39 @@ const edgeStyles = {
 
 type EdgeKind = keyof typeof edgeStyles;
 
-interface CommittedLayout {
-  readonly key: string;
-  readonly layout: CompoundGraphLayout;
-  readonly units: readonly {
-    readonly unitId: string;
-    readonly taskIds: readonly string[];
-    readonly expanded: boolean;
-    readonly toggleable: boolean;
-  }[];
-  readonly unitEdges: readonly LayoutEdgeInput[];
-  readonly intraTaskEdges: readonly LayoutEdgeInput[];
-  readonly crossTaskEdges: readonly LayoutEdgeInput[];
+interface NodeEntityData extends Record<string, unknown> {
+  readonly kind: 'unit' | 'task';
+  readonly entityId: string;
 }
 
-const EMPTY_COMMITTED: CommittedLayout = {
-  key: '',
-  layout: { nodes: new Map(), routes: new Map(), bounds: null },
-  units: [],
-  unitEdges: [],
-  intraTaskEdges: [],
-  crossTaskEdges: [],
-};
+function isEntityData(data: Record<string, unknown>): data is NodeEntityData {
+  return (data.kind === 'unit' || data.kind === 'task') && typeof data.entityId === 'string';
+}
 
-function toCompoundInputs(model: GraphModel): CompoundNodeInput[] {
+function paletteFor(status: string): Palette {
+  return statusColors[status] ?? statusColors.pending;
+}
+
+function cardStyle(
+  width: number,
+  height: number,
+  background: string,
+  borderColor: string,
+  selected: boolean,
+  options?: { readonly borderWidth?: number; readonly borderRadius?: number; readonly padding?: number },
+): CSSProperties {
+  return {
+    width,
+    height,
+    background,
+    border: `${options?.borderWidth ?? 2}px solid ${selected ? '#ffffff' : borderColor}`,
+    borderRadius: options?.borderRadius ?? 8,
+    color: '#e6edf3',
+    padding: options?.padding ?? 8,
+  };
+}
+
+function toLayoutInputs(model: GraphModel): GraphNodeInput[] {
   return model.entries.map(({ unit, tasks, expanded, intraTaskEdges }) => {
     const id = unitNodeId(unit.id);
     if (!expanded || !tasks.length) {
@@ -111,10 +118,124 @@ function toCompoundInputs(model: GraphModel): CompoundNodeInput[] {
   });
 }
 
+function buildCollapsedUnitNode(
+  unit: DashboardUnit,
+  box: NodeLayout,
+  toggleButton: ReactNode,
+  isSelected: boolean,
+): Node {
+  const palette = paletteFor(unit.status);
+  return {
+    id: box.id,
+    position: { x: box.x, y: box.y },
+    width: box.width,
+    height: box.height,
+    sourcePosition: Position.Right,
+    targetPosition: Position.Left,
+    data: {
+      kind: 'unit',
+      entityId: unit.id,
+      label: (
+        <div className="rf-node-body">
+          <div className="rf-node-head">
+            <div className="rf-unit-group-title">
+              {toggleButton}
+              <strong>{unit.id}</strong>
+            </div>
+            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{unit.status}</span>
+          </div>
+          <div className="rf-node-meta">
+            <span>{unit.root}</span>
+            <span>{unit.taskDone}/{unit.taskTotal} tasks</span>
+          </div>
+          {(unit.repairAttempts > 0 || unit.needsReverify) ? (
+            <div className="rf-node-flags">
+              {unit.repairAttempts > 0 ? <span>repairs: {unit.repairAttempts}</span> : null}
+              {unit.needsReverify ? <span>reverify</span> : null}
+            </div>
+          ) : null}
+        </div>
+      ),
+    },
+    style: cardStyle(box.width, box.height, palette.bg, palette.border, isSelected),
+  };
+}
+
+function buildExpandedUnitNode(
+  unit: DashboardUnit,
+  box: NodeLayout,
+  toggleButton: ReactNode,
+  isSelected: boolean,
+): Node {
+  const palette = paletteFor(unit.status);
+  return {
+    id: box.id,
+    position: { x: box.x, y: box.y },
+    width: box.width,
+    height: box.height,
+    sourcePosition: Position.Right,
+    targetPosition: Position.Left,
+    className: 'rf-unit-group',
+    data: {
+      kind: 'unit',
+      entityId: unit.id,
+      label: (
+        <div className="rf-unit-group-head">
+          <div className="rf-unit-group-title">
+            {toggleButton}
+            <strong>{unit.id}</strong>
+            <span className="rf-unit-group-root">{unit.root}</span>
+          </div>
+          <div className="rf-unit-group-meta">
+            <span>{unit.taskDone}/{unit.taskTotal}</span>
+            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{unit.status}</span>
+          </div>
+        </div>
+      ),
+    },
+    style: cardStyle(box.width, box.height, 'rgba(22, 27, 34, 0.72)', palette.border, isSelected, {
+      borderWidth: 1.5,
+      borderRadius: 10,
+      padding: 0,
+    }),
+  };
+}
+
+function buildTaskNode(task: DashboardTask, parentId: string, position: Point, isSelected: boolean): Node {
+  const palette = paletteFor(task.status);
+  return {
+    id: taskNodeId(task.id),
+    parentId,
+    extent: 'parent',
+    position,
+    width: TASK_W,
+    height: TASK_H,
+    sourcePosition: Position.Right,
+    targetPosition: Position.Left,
+    data: {
+      kind: 'task',
+      entityId: task.id,
+      label: (
+        <div className="rf-node-body">
+          <div className="rf-node-head">
+            <strong>{task.id}</strong>
+            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{task.status}</span>
+          </div>
+          <div className="rf-node-meta">
+            <span>{task.commitSha ? task.commitSha.slice(0, 7) : `att ${task.attempts}`}</span>
+            <span>{task.sources.length} src</span>
+          </div>
+        </div>
+      ),
+    },
+    style: cardStyle(TASK_W, TASK_H, palette.bg, palette.border, isSelected),
+  };
+}
+
 function makeEdges(
   edges: readonly LayoutEdgeInput[],
   kind: EdgeKind,
-  routes: ReadonlyMap<string, readonly { readonly x: number; readonly y: number }[]>,
+  routes: ReadonlyMap<string, readonly Point[]>,
 ): Edge[] {
   const cfg = edgeStyles[kind];
   return edges.map(edge => ({
@@ -133,15 +254,6 @@ function makeEdges(
   }));
 }
 
-interface NodeEntityData extends Record<string, unknown> {
-  readonly kind: 'unit' | 'task';
-  readonly entityId: string;
-}
-
-function isEntityData(data: Record<string, unknown>): data is NodeEntityData {
-  return (data.kind === 'unit' || data.kind === 'task') && typeof data.entityId === 'string';
-}
-
 export function FlowGraph({
   snapshot,
   statusFilter,
@@ -151,8 +263,6 @@ export function FlowGraph({
   onToggleUnit,
   onSelect,
 }: FlowGraphProps) {
-  const [committed, setCommitted] = useState<CommittedLayout>(EMPTY_COMMITTED);
-
   const unitById = useMemo(
     () => new Map<string, DashboardUnit>(snapshot.units.map(u => [u.id, u])),
     [snapshot.units],
@@ -167,58 +277,21 @@ export function FlowGraph({
     [snapshot, expandedUnits, statusFilter, search],
   );
 
-  const modelRef = useRef(model);
-  modelRef.current = model;
-
-  useEffect(() => {
-    let active = true;
-    const current = modelRef.current;
-
-    if (!current.entries.length) {
-      setCommitted({ ...EMPTY_COMMITTED, key: current.topologyKey });
-      return () => { active = false; };
-    }
-
-    const inputs = toCompoundInputs(current);
-    const rootEdges = [...current.unitEdges, ...current.crossTaskEdges];
-
-    layoutCompoundGraph(inputs, rootEdges, 'RIGHT', OUTER_LAYOUT).then(
-      layout => {
-        if (!active) return;
-        setCommitted({
-          key: current.topologyKey,
-          layout,
-          units: current.entries.map(entry => ({
-            unitId: entry.unit.id,
-            taskIds: entry.tasks.map(t => t.id),
-            expanded: entry.expanded,
-            toggleable: entry.toggleable,
-          })),
-          unitEdges: current.unitEdges,
-          intraTaskEdges: current.intraTaskEdges,
-          crossTaskEdges: current.crossTaskEdges,
-        });
-      },
-      () => {
-        if (active) setCommitted({ ...EMPTY_COMMITTED, key: current.topologyKey });
-      },
-    );
-
-    return () => { active = false; };
-  }, [model.topologyKey]);
+  const committed = useAsyncLayout(model.topologyKey, model, current =>
+    layoutGraph(toLayoutInputs(current), [...current.unitEdges, ...current.crossTaskEdges], 'RIGHT', OUTER_LAYOUT),
+  );
 
   const { nodes, edges } = useMemo(() => {
-    const computedNodes: Node[] = [];
+    const activeModel = committed.model;
+    if (!activeModel) return { nodes: [], edges: [] };
 
-    for (const entry of committed.units) {
-      const unit = unitById.get(entry.unitId);
+    const computedNodes: Node[] = [];
+    for (const entry of activeModel.entries) {
+      const unit = unitById.get(entry.unit.id);
       if (!unit) continue;
-      const palette = statusColors[unit.status] ?? statusColors.pending;
-      const gid = unitNodeId(unit.id);
-      const box = committed.layout.nodes.get(gid);
+      const box = committed.layout.nodes.get(unitNodeId(unit.id));
       if (!box) continue;
       const isSelectedUnit = selected?.kind === 'unit' && selected.id === unit.id;
-
       const toggleButton = entry.toggleable ? (
         <button
           type="button"
@@ -235,136 +308,25 @@ export function FlowGraph({
       ) : null;
 
       if (!entry.expanded) {
-        computedNodes.push({
-          id: gid,
-          position: { x: box.x, y: box.y },
-          width: box.width,
-          height: box.height,
-          sourcePosition: Position.Right,
-          targetPosition: Position.Left,
-          data: {
-            kind: 'unit',
-            entityId: unit.id,
-            label: (
-              <div className="rf-node-body">
-                <div className="rf-node-head">
-                  <div className="rf-unit-group-title">
-                    {toggleButton}
-                    <strong>{unit.id}</strong>
-                  </div>
-                  <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{unit.status}</span>
-                </div>
-                <div className="rf-node-meta">
-                  <span>{unit.root}</span>
-                  <span>{unit.taskDone}/{unit.taskTotal} tasks</span>
-                </div>
-                {(unit.repairAttempts > 0 || unit.needsReverify) ? (
-                  <div className="rf-node-flags">
-                    {unit.repairAttempts > 0 ? <span>repairs: {unit.repairAttempts}</span> : null}
-                    {unit.needsReverify ? <span>reverify</span> : null}
-                  </div>
-                ) : null}
-              </div>
-            ),
-          },
-          style: {
-            width: box.width,
-            height: box.height,
-            background: palette.bg,
-            border: `2px solid ${isSelectedUnit ? '#ffffff' : palette.border}`,
-            borderRadius: 8,
-            color: '#e6edf3',
-            padding: 8,
-          },
-        });
+        computedNodes.push(buildCollapsedUnitNode(unit, box, toggleButton, isSelectedUnit));
         continue;
       }
 
-      computedNodes.push({
-        id: gid,
-        position: { x: box.x, y: box.y },
-        width: box.width,
-        height: box.height,
-        sourcePosition: Position.Right,
-        targetPosition: Position.Left,
-        className: 'rf-unit-group',
-        data: {
-          kind: 'unit',
-          entityId: unit.id,
-          label: (
-            <div className="rf-unit-group-head">
-              <div className="rf-unit-group-title">
-                {toggleButton}
-                <strong>{unit.id}</strong>
-                <span className="rf-unit-group-root">{unit.root}</span>
-              </div>
-              <div className="rf-unit-group-meta">
-                <span>{unit.taskDone}/{unit.taskTotal}</span>
-                <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{unit.status}</span>
-              </div>
-            </div>
-          ),
-        },
-        style: {
-          width: box.width,
-          height: box.height,
-          background: 'rgba(22, 27, 34, 0.72)',
-          border: `1.5px solid ${isSelectedUnit ? '#ffffff' : palette.border}`,
-          borderRadius: 10,
-          color: '#e6edf3',
-          padding: 0,
-        },
-      });
-
-      for (const taskId of entry.taskIds) {
-        const task = taskById.get(taskId);
+      computedNodes.push(buildExpandedUnitNode(unit, box, toggleButton, isSelectedUnit));
+      for (const entryTask of entry.tasks) {
+        const task = taskById.get(entryTask.id);
         if (!task) continue;
-        const tid = taskNodeId(task.id);
-        const taskPalette = statusColors[task.status] ?? statusColors.pending;
-        const localPos = box.children.get(tid) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
+        const pos = box.children.get(taskNodeId(task.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
         const isSelectedTask = selected?.kind === 'task' && selected.id === task.id;
-        computedNodes.push({
-          id: tid,
-          parentId: gid,
-          extent: 'parent',
-          position: localPos,
-          width: TASK_W,
-          height: TASK_H,
-          sourcePosition: Position.Right,
-          targetPosition: Position.Left,
-          data: {
-            kind: 'task',
-            entityId: task.id,
-            label: (
-              <div className="rf-node-body">
-                <div className="rf-node-head">
-                  <strong>{task.id}</strong>
-                  <span className="badge" style={{ color: taskPalette.text, borderColor: taskPalette.border }}>{task.status}</span>
-                </div>
-                <div className="rf-node-meta">
-                  <span>{task.commitSha ? task.commitSha.slice(0, 7) : `att ${task.attempts}`}</span>
-                  <span>{task.sources.length} src</span>
-                </div>
-              </div>
-            ),
-          },
-          style: {
-            width: TASK_W,
-            height: TASK_H,
-            background: taskPalette.bg,
-            border: `2px solid ${isSelectedTask ? '#ffffff' : taskPalette.border}`,
-            borderRadius: 8,
-            color: '#e6edf3',
-            padding: 8,
-          },
-        });
+        computedNodes.push(buildTaskNode(task, box.id, pos, isSelectedTask));
       }
     }
 
+    const intraTaskEdges = activeModel.entries.flatMap(entry => entry.intraTaskEdges);
     const computedEdges: Edge[] = [
-      ...makeEdges(committed.unitEdges, 'unit', committed.layout.routes),
-      ...makeEdges(committed.intraTaskEdges, 'intra', committed.layout.routes),
-      ...makeEdges(committed.crossTaskEdges, 'cross', committed.layout.routes),
+      ...makeEdges(activeModel.unitEdges, 'unit', committed.layout.routes),
+      ...makeEdges(intraTaskEdges, 'intra', committed.layout.routes),
+      ...makeEdges(activeModel.crossTaskEdges, 'cross', committed.layout.routes),
     ];
     return { nodes: computedNodes, edges: computedEdges };
   }, [committed, unitById, taskById, selected, onToggleUnit]);
@@ -374,27 +336,14 @@ export function FlowGraph({
   }
 
   return (
-    <div className="flow-pane">
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        edgeTypes={edgeTypes}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        edgesReconnectable={false}
-        elementsSelectable={false}
-        minZoom={0.1}
-        fitViewOptions={{ padding: 0.12 }}
-        onNodeClick={(_event, node) => {
-          if (isEntityData(node.data)) onSelect(node.data.kind, node.data.entityId);
-        }}
-        proOptions={{ hideAttribution: true }}
-      >
-        <FitViewOnLayout layoutKey={committed.key} bounds={committed.layout.bounds} />
-        <Background color="#30363d" gap={20} />
-        <Controls />
-        <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />
-      </ReactFlow>
-    </div>
+    <GraphCanvas
+      nodes={nodes}
+      edges={edges}
+      layoutKey={committed.key}
+      bounds={committed.layout.bounds}
+      onNodeClick={node => {
+        if (isEntityData(node.data)) onSelect(node.data.kind, node.data.entityId);
+      }}
+    />
   );
 }

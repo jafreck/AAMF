@@ -1,18 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Background,
-  Controls,
-  MarkerType,
-  MiniMap,
-  Position,
-  ReactFlow,
-  type Edge,
-  type Node,
-} from '@xyflow/react';
+import { useMemo } from 'react';
+import { MarkerType, Position, type Edge, type Node } from '@xyflow/react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
-import { edgeTypes, FitViewOnLayout } from './graph-shared.tsx';
-import { layoutGraphWithRoutes, type GraphLayout } from './layout.ts';
+import { GraphCanvas, useAsyncLayout } from './graph-shared.tsx';
+import { layoutGraph } from './layout.ts';
 
 export type LoreViewMode = 'modules' | 'mapping';
 
@@ -27,17 +18,7 @@ export interface LoreGraphProps {
 const LORE_NODE_W = 240;
 const LORE_NODE_H = 74;
 
-const EMPTY_LAYOUT: GraphLayout = {
-  positions: new Map(),
-  routes: new Map(),
-  bounds: null,
-};
-
 export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGraphProps) {
-  const [layoutState, setLayoutState] = useState<{
-    readonly key: string;
-    readonly layout: GraphLayout;
-  }>({ key: '', layout: EMPTY_LAYOUT });
   const query = search.trim().toLowerCase();
 
   const model = useMemo(() => {
@@ -114,90 +95,73 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
   }, [lore, snapshot.units, snapshot.tasks, mode, query]);
 
   const topologyKey = `${mode}|${model.items.map(item => item.id).join(',')}|${model.links.map(link => link.id).join(',')}`;
-  const layoutNodesRef = useRef(model.items.map(item => ({ id: item.id, width: LORE_NODE_W, height: LORE_NODE_H })));
-  const layoutEdgesRef = useRef(model.links);
-  layoutNodesRef.current = model.items.map(item => ({ id: item.id, width: LORE_NODE_W, height: LORE_NODE_H }));
-  layoutEdgesRef.current = model.links;
-
-  useEffect(() => {
-    let active = true;
-    layoutGraphWithRoutes(layoutNodesRef.current, layoutEdgesRef.current, 'RIGHT').then(
-      layout => {
-        if (active) setLayoutState({ key: topologyKey, layout });
-      },
-      () => {
-        if (active) setLayoutState({ key: topologyKey, layout: EMPTY_LAYOUT });
-      },
-    );
-    return () => { active = false; };
-  }, [topologyKey]);
+  const committed = useAsyncLayout(topologyKey, model, current =>
+    layoutGraph(
+      current.items.map(item => ({ id: item.id, width: LORE_NODE_W, height: LORE_NODE_H })),
+      current.links,
+      'RIGHT',
+    ),
+  );
 
   const { nodes, edges } = useMemo(() => {
-    const computedNodes: Node[] = model.items.map(item => ({
-      id: item.id,
-      position: layoutState.layout.positions.get(item.id) ?? { x: 0, y: 0 },
-      width: LORE_NODE_W,
-      height: LORE_NODE_H,
-      sourcePosition: Position.Right,
-      targetPosition: Position.Left,
-      data: {
-        unitId: item.unitId,
-        label: (
-          <div className="rf-node-body">
-            <div className="rf-node-head"><strong>{item.title}</strong></div>
-            <div className="rf-node-meta"><span>{item.subtitle}</span></div>
-            <div className="rf-node-flags"><span>{item.detail}</span></div>
-          </div>
-        ),
-      },
-      style: {
+    const activeModel = committed.model;
+    if (!activeModel) return { nodes: [], edges: [] };
+
+    const computedNodes: Node[] = activeModel.items.map(item => {
+      const box = committed.layout.nodes.get(item.id);
+      return {
+        id: item.id,
+        position: box ? { x: box.x, y: box.y } : { x: 0, y: 0 },
         width: LORE_NODE_W,
         height: LORE_NODE_H,
-        background: item.bg,
-        border: `2px solid ${item.border}`,
-        borderRadius: 8,
-        color: '#e6edf3',
-        padding: 8,
-      },
-    }));
-    const computedEdges: Edge[] = model.links.map(link => ({
+        sourcePosition: Position.Right,
+        targetPosition: Position.Left,
+        data: {
+          unitId: item.unitId,
+          label: (
+            <div className="rf-node-body">
+              <div className="rf-node-head"><strong>{item.title}</strong></div>
+              <div className="rf-node-meta"><span>{item.subtitle}</span></div>
+              <div className="rf-node-flags"><span>{item.detail}</span></div>
+            </div>
+          ),
+        },
+        style: {
+          width: LORE_NODE_W,
+          height: LORE_NODE_H,
+          background: item.bg,
+          border: `2px solid ${item.border}`,
+          borderRadius: 8,
+          color: '#e6edf3',
+          padding: 8,
+        },
+      };
+    });
+    const computedEdges: Edge[] = activeModel.links.map(link => ({
       id: link.id,
       source: link.source,
       target: link.target,
       type: 'orthogonal',
-      data: { points: layoutState.layout.routes.get(link.id) },
+      data: { points: committed.layout.routes.get(link.id) },
       markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681', width: 14, height: 14 },
       style: { stroke: '#6e7681', strokeWidth: 1.5 },
     }));
     return { nodes: computedNodes, edges: computedEdges };
-  }, [model, layoutState.layout]);
+  }, [committed]);
 
   if (!lore) return <div className="empty-pane">No Lore SCIP index available for this run yet.</div>;
   if (!model.items.length) return <div className="empty-pane">No Lore nodes match the filter.</div>;
 
   return (
-    <div className="flow-pane">
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        edgeTypes={edgeTypes}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        edgesReconnectable={false}
-        elementsSelectable={false}
-        minZoom={0.1}
-        fitViewOptions={{ padding: 0.12 }}
-        onNodeClick={(_event, node) => {
-          const unitId = node.data.unitId;
-          if (typeof unitId === 'string') onSelectUnit(unitId);
-        }}
-        proOptions={{ hideAttribution: true }}
-      >
-        <FitViewOnLayout layoutKey={layoutState.key} bounds={layoutState.layout.bounds} />
-        <Background color="#30363d" gap={20} />
-        <Controls />
-        <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />
-      </ReactFlow>
-    </div>
+    <GraphCanvas
+      nodes={nodes}
+      edges={edges}
+      layoutKey={committed.key}
+      bounds={committed.layout.bounds}
+      onNodeClick={node => {
+        const unitId = node.data.unitId;
+        if (typeof unitId === 'string') onSelectUnit(unitId);
+      }}
+    />
   );
 }
