@@ -255,7 +255,7 @@ function isMissingEntry(target: string): boolean {
   }
 }
 
-function absolute(root: string, value: string): string {
+export function absolute(root: string, value: string): string {
   const target = resolve(root, value);
   try {
     return realpathSync(target);

@@ -1,24 +1,39 @@
 import { execFile } from 'node:child_process';
 import { lstat, realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Spec } from '../config.ts';
 import { nullDevice } from '../platform.ts';
 
-export interface GitExecResult {
+interface GitExecResult {
   readonly exitCode: number;
   readonly stdout: Buffer;
   readonly stderr: Buffer;
 }
 
-export type GitRun = (
+type GitRun = (
   args: readonly string[],
   options?: {
     readonly input?: string | Buffer;
     readonly cwd?: string;
+    readonly gitDir?: string;
+    readonly workTree?: string;
     readonly indexFile?: string;
     readonly allowExitCodes?: readonly number[];
   },
 ) => Promise<GitExecResult>;
+
+function gitSubcommand(args: readonly string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '-c' || arg === '-C' || arg === '--git-dir' || arg === '--work-tree') {
+      i++;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    return arg;
+  }
+  return args[0] ?? 'command';
+}
 
 function gitEnv(spec: Spec) {
   const { authorName, authorEmail } = spec.target.git;
@@ -43,7 +58,7 @@ function gitEnv(spec: Spec) {
   };
 }
 
-export function runner(spec: Spec, defaultCwd = spec.target.path): GitRun {
+export function runner(spec: Spec, defaultGitDir?: string, defaultCwd = spec.target.path): GitRun {
   const { sink, env } = gitEnv(spec);
   const baseOptions = [
     '-c', 'core.fsync=all',
@@ -62,8 +77,18 @@ export function runner(spec: Spec, defaultCwd = spec.target.path): GitRun {
   ];
   return (args, options = {}) => new Promise((resolvePromise, rejectPromise) => {
     const cwd = options.cwd ?? defaultCwd;
-    const isInit = args[0] === 'init';
-    const gitDirArgs = isInit || options.cwd ? [] : ['--git-dir=.git'];
+    const subcommand = gitSubcommand(args);
+    const isInit = subcommand === 'init';
+    const effectiveGitDir = options.gitDir ?? defaultGitDir;
+    const gitDirArgs: string[] = [];
+    if (!isInit) {
+      if (effectiveGitDir && (!options.cwd || options.workTree || options.gitDir)) {
+        gitDirArgs.push(`--git-dir=${effectiveGitDir}`);
+      }
+      if (options.workTree) {
+        gitDirArgs.push(`--work-tree=${options.workTree}`);
+      }
+    }
     const child = execFile(
       'git',
       [...baseOptions, ...gitDirArgs, ...args],
@@ -87,7 +112,7 @@ export function runner(spec: Spec, defaultCwd = spec.target.path): GitRun {
           return;
         }
         const detail = stderr.toString('utf8').trim();
-        rejectPromise(new Error(`git ${args[0]} failed (exit ${code}): ${detail || error.message}`, { cause: error }));
+        rejectPromise(new Error(`git ${subcommand} failed (exit ${code}): ${detail || error.message}`, { cause: error }));
       },
     );
     child.stdin!.on('error', err => {
@@ -97,14 +122,23 @@ export function runner(spec: Spec, defaultCwd = spec.target.path): GitRun {
 }
 
 export async function repository(spec: Spec) {
-  const directory = join(await realpath(spec.target.path), '.git');
+  const targetPath = await realpath(spec.target.path);
+  const directory = join(targetPath, '.git');
   const stat = await lstat(directory).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
   });
-  if (!stat) return { common: directory, exists: false };
+  if (!stat) return { gitDir: directory, common: directory, exists: false };
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(`Invalid Git directory: ${directory}`);
-  const common = (await runner(spec)(['rev-parse', '--path-format=absolute', '--git-common-dir'])).stdout
+  const lines = (await runner(spec, directory)(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']))
+    .stdout
     .toString('utf8')
-    .trim();
-  return { common: await realpath(common), exists: true };
+    .trim()
+    .split(/\r?\n/);
+  const [rawGitDir, rawCommon] = lines;
+  if (!rawGitDir || !rawCommon) throw new Error(`Unable to resolve Git directory: ${directory}`);
+  return {
+    gitDir: await realpath(resolve(targetPath, rawGitDir)),
+    common: await realpath(resolve(targetPath, rawCommon)),
+    exists: true,
+  };
 }

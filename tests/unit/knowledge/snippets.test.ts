@@ -47,3 +47,25 @@ it('refuses invalid assignments instead of falling back to a wider source select
   await expect(assignedSnippets(['a'], [{ ...range, end: 3 }], lines, read)).rejects.toThrow('outside assigned source');
   await expect(assignedSnippets(['a', 'b'], [range], lines, read)).rejects.toThrow('Missing assigned range');
 });
+
+it('handles 0-line empty files without emitting invalid ranges', async () => {
+  const lines = new Map([['empty.ts', 0], ['nonempty.ts', 2]]);
+  const read = async (file: string) => (file === 'empty.ts' ? '' : 'line1\nline2\n');
+
+  const emptyOnly = JSON.parse(await assignedSnippets(['empty.ts'], undefined, lines, read));
+  expect(emptyOnly).toEqual([
+    { file: 'empty.ts', lines: 0, ranges: [], text: '' },
+  ]);
+
+  const mixed = JSON.parse(
+    await assignedSnippets(['empty.ts', 'nonempty.ts'], [{ path: 'nonempty.ts', start: 1, end: 1 }], lines, read),
+  );
+  expect(mixed).toEqual([
+    { file: 'empty.ts', lines: 0, ranges: [], text: '' },
+    { file: 'nonempty.ts', lines: 2, ranges: [{ path: 'nonempty.ts', start: 1, end: 1 }], text: 'line1\n' },
+  ]);
+
+  await expect(
+    assignedSnippets(['empty.ts'], [{ path: 'empty.ts', start: 1, end: 1 }], lines, read),
+  ).rejects.toThrow('outside assigned source');
+});

@@ -1,7 +1,6 @@
 import { WorktreeManager } from '@cadre-dev/workspace';
 import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Spec } from '../config.ts';
 import { id, path, type Revision } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
@@ -132,18 +131,20 @@ function parseMergeTreeOutput(stdout: Buffer, exitCode: number): { tree: string;
 
 export async function openGit(spec: Spec, runId: string): Promise<Git> {
   const adapter = language(spec, spec.target.language);
-  const run = runner(spec);
-  const text = async (...args: string[]) => (await run(args)).stdout.toString('utf8').trimEnd();
   const runPrefix = `refs/aamf/${id.parse(runId)}`;
+  const stateDir = resolve(spec.stateDir);
 
   await mkdir(spec.target.path, { recursive: true });
-  const { common, exists } = await repository(spec);
+  const { gitDir, common, exists } = await repository(spec);
   if (!exists) {
     if (!spec.target.git.autoInit) {
       throw new Error(`No Git repository at ${spec.target.path} and autoInit is disabled`);
     }
-    await run(['init', '--quiet', '--template=', '--initial-branch=main', '--object-format=sha1']);
+    await runner(spec)(['init', '--quiet', '--template=', '--initial-branch=main', '--object-format=sha1']);
   }
+
+  const run = runner(spec, gitDir);
+  const text = async (...args: string[]) => (await run(args)).stdout.toString('utf8').trimEnd();
 
   for (const marker of ['objects/info/alternates', 'info/grafts']) {
     const found = await lstat(join(common, marker)).catch((error: NodeJS.ErrnoException) => {
@@ -169,21 +170,36 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     return value;
   };
 
-  const worktrees = new WorktreeManager({
-    gitDir: common,
-    stateDir: workspaceDirectory(spec),
-    runId: id.parse(runId),
-    checkoutStrategy: 'auto',
-  });
-  await worktrees.pruneOrphans();
+  let worktreesPromise: Promise<WorktreeManager> | null = null;
+  function getWorktrees(): Promise<WorktreeManager> {
+    if (!worktreesPromise) {
+      worktreesPromise = (async () => {
+        try {
+          const manager = new WorktreeManager({
+            gitDir: common,
+            stateDir: workspaceDirectory(spec),
+            runId: id.parse(runId),
+            checkoutStrategy: 'auto',
+          });
+          await manager.pruneOrphans();
+          return manager;
+        } catch (error) {
+          worktreesPromise = null;
+          throw error;
+        }
+      })();
+    }
+    return worktreesPromise;
+  }
 
   async function commitTree(
     tree: string,
     message: string,
     parent?: Revision,
     trailers?: CommitTrailers,
+    allowEmpty = false,
   ): Promise<Revision> {
-    if (parent && parent.tree === tree) return parent;
+    if (!allowEmpty && parent && parent.tree === tree) return parent;
     const args = ['commit-tree', assertOid(tree), ...(parent ? ['-p', assertOid(parent.commit)] : [])];
     const hash = (await run(args, { input: formatCommitMessage(message, trailers) })).stdout.toString('utf8').trim();
     return { commit: assertOid(hash), tree: assertOid(tree) };
@@ -208,7 +224,7 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
   }
 
   async function deleteRef(ref: string): Promise<void> {
-    await run(['update-ref', '-d', '--no-deref', ref], { allowExitCodes: [1] });
+    await run(['update-ref', '-d', '--no-deref', ref]);
   }
 
   async function archiveRef(sourceRef: string, targetArchiveRef: string): Promise<string | null> {
@@ -253,30 +269,32 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     }
   }
 
+  async function createStageDir(): Promise<string> {
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    return mkdtemp(join(stateDir, 'aamf-stage-'));
+  }
+
   async function commitWorktree(
     cwd: string,
     parent: Revision,
     message: string,
     trailers?: CommitTrailers,
   ): Promise<{ readonly revision: Revision; readonly changed: readonly string[] }> {
-    const tempDir = await mkdtemp(join(tmpdir(), 'aamf-stage-'));
+    const tempDir = await createStageDir();
     try {
       const indexFile = join(tempDir, 'index');
       const excludeFile = join(tempDir, 'exclude');
       await writeFile(excludeFile, `${adapter.ignorePatterns.join('\n')}\n`, 'utf8');
-      const wtArgs = [`--git-dir=${common}`, `--work-tree=${cwd}`];
-      await run([...wtArgs, 'read-tree', parent.tree], { cwd, indexFile });
-      await run(
-        [...wtArgs, '-c', `core.excludesFile=${excludeFile}`, 'add', '-A'],
-        { cwd, indexFile },
-      );
-      let tree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
+      const wtOptions = { cwd, workTree: cwd, indexFile };
+      await run(['read-tree', parent.tree], wtOptions);
+      await run(['-c', `core.excludesFile=${excludeFile}`, 'add', '-A'], wtOptions);
+      let tree = assertOid((await run(['write-tree'], wtOptions)).stdout.toString('utf8').trim());
       if (tree === parent.tree) return { revision: parent, changed: [] };
       let diffPaths = await changed(parent, { commit: parent.commit, tree });
       const ignored = diffPaths.filter(file => isIgnoredPath(adapter, file));
       if (ignored.length) {
-        await run([...wtArgs, 'rm', '--cached', '--ignore-unmatch', '-q', '--', ...ignored], { cwd, indexFile });
-        tree = assertOid((await run([...wtArgs, 'write-tree'], { cwd, indexFile })).stdout.toString('utf8').trim());
+        await run(['reset', '-q', parent.tree, '--', ...ignored], wtOptions);
+        tree = assertOid((await run(['write-tree'], wtOptions)).stdout.toString('utf8').trim());
         if (tree === parent.tree) return { revision: parent, changed: [] };
         diffPaths = await changed(parent, { commit: parent.commit, tree });
       }
@@ -351,7 +369,9 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
       const theirsRev: Revision = { commit: entry.commit, tree: entry.tree };
       const merged = await merge(parentRev, current, theirsRev, entry.message, entry.trailers);
       if (!merged.conflicts.length) {
-        current = merged.revision;
+        current = merged.revision.commit === current.commit
+          ? await commitTree(current.tree, entry.message, current, { runId, ...entry.trailers }, true)
+          : merged.revision;
       } else {
         current = await resolveConflict({
           base: parentRev,
@@ -373,8 +393,10 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     await run(['check-ref-format', ref]);
     const sym = await run(['symbolic-ref', '--no-recurse', '--quiet', ref], { allowExitCodes: [1] });
     if (sym.exitCode === 0) throw new Error(`Refusing symbolic Git ref: ${ref}`);
-    const worktrees = await text('worktree', 'list', '--porcelain', '-z');
-    if (worktrees.split('\0').some(line => line.toLowerCase() === `branch ${ref}`.toLowerCase())) {
+    const checkedOut = await text('worktree', 'list', '--porcelain', '-z');
+    const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
+    const expectedBranch = caseInsensitive ? `branch ${ref}`.toLowerCase() : `branch ${ref}`;
+    if (checkedOut.split('\0').some(line => (caseInsensitive ? line.toLowerCase() : line) === expectedBranch)) {
       throw new Error(`Cannot export to checked-out branch ${ref}`);
     }
     const found = await run(['for-each-ref', '--format=%(refname) %(objectname)', ref]);
@@ -392,7 +414,10 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
   }
 
   return {
-    [Symbol.asyncDispose]: () => worktrees.dispose({ removeSeeds: true }),
+    async [Symbol.asyncDispose]() {
+      const manager = await worktreesPromise?.catch(() => null);
+      if (manager) await manager.dispose({ removeSeeds: true });
+    },
     format,
     runPrefix,
     async initial() {
@@ -408,8 +433,9 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     setRef,
     deleteRef,
     archiveRef,
-    checkout(rev, fn) {
-      return worktrees.withPrivate(rev.commit, lease => fn(lease.path));
+    async checkout(rev, fn) {
+      const manager = await getWorktrees();
+      return manager.withPrivate(rev.commit, lease => fn(lease.path));
     },
     commitWorktree,
     merge,
