@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { lintChanges } from '../../../scripts/lint-changes.js';
+import { lintChanges } from '../../../scripts/lint-changes.ts';
 
 describe('change lint', () => {
   it('distinguishes new comments from existing comments, regexes and embedded text', () => {
@@ -9,7 +9,7 @@ describe('change lint', () => {
   });
 
   it('checks the combined size of SQL strings, not just physical lines', () => {
-    const path = 'src/state/example.ts';
+    const path = 'src/state/store.ts';
     const query = "db.prepare('SELECT id FROM tasks WHERE id = ?')";
     expect(lintChanges(path, '', query)).toEqual([]);
     const long = `db.prepare("SELECT id FROM tasks " + "WHERE id IN (${'?,'.repeat(120)}?)")`;
@@ -18,23 +18,24 @@ describe('change lint', () => {
     expect(lintChanges(path, '', 'db.prepare(`SELECT id\nFROM tasks\nWHERE id = ?\nORDER BY id\nLIMIT 1`)')).toHaveLength(1);
   });
 
-  it('requires separate SQL files even for exported long statements and fixtures', () => {
+  it('requires separate SQL files even for exported long statements', () => {
     const source = 'export const tasks = `SELECT id\nFROM tasks\nWHERE id = ?\nORDER BY id\nLIMIT 1`;';
-    expect(lintChanges('src/state/queries.ts', '', source)[0].message).toContain('src/state/sql/');
-    expect(lintChanges('tests/observability/ledgers.ts', '', source)[0].message).toContain('tests/sql/');
+    expect(lintChanges('src/state/store.ts', '', source)[0].message).toContain('src/state/sql/');
+    expect(lintChanges('tests/unit/observability/projection.test.ts', '', source)[0].message).toContain('src/state/sql/');
   });
 
-  it('keeps visualizer SQL behind the state read-model API', () => {
-    expect(lintChanges('src/observability/projection.ts', '', "db.prepare('SELECT id FROM run')")).toHaveLength(1);
-    expect(lintChanges('src/state/read-model.ts', '', "db.prepare('SELECT id FROM run')")).toHaveLength(1);
-    expect(lintChanges('src/state/read-model-queries.ts', '', "export const run = 'SELECT id FROM run';")).toHaveLength(1);
-    expect(lintChanges('src/state/read-model.ts', '', "import * as sql from '../../meta/sql.generated.ts'; db.prepare(sql.READ_RUN)")).toEqual([]);
+  it('keeps visualizer and reporting SQL behind the state read-model API', () => {
+    expect(lintChanges('src/observability/projection.ts', '', "db.prepare('SELECT id FROM runs')")).toHaveLength(1);
+    expect(lintChanges('src/reporting/index.ts', '', "db.prepare('SELECT id FROM runs')")).toHaveLength(1);
+    expect(lintChanges('src/state/read-model.ts', '', "db.prepare('SELECT id FROM runs')")).toHaveLength(1);
+    expect(lintChanges('src/state/read-model.ts', '', "import * as sql from './sql.generated.ts'; db.prepare(sql.READ_RUN)")).toEqual([]);
   });
 
-  it('rejects literal identity dispatch, not ordinary capability checks', () => {
+  it('rejects literal identity dispatch outside language packs, not ordinary capability checks', () => {
     const source = 'if ("sample" === spec.projectName) run(); switch (pack.id) {} if (pack.canBuild) build();';
-    expect(lintChanges('src/migration/example.ts', '', source)).toHaveLength(2);
-    expect(lintChanges('src/languages/example.ts', '', source)).toEqual([]);
+    expect(lintChanges('src/migration/runner.ts', '', source)).toHaveLength(2);
+    expect(lintChanges('src/languages/index.ts', '', source)).toHaveLength(2);
+    expect(lintChanges('src/languages/packs/node.ts', '', source)).toEqual([]);
   });
 
   it('rejects real waits, external tools, focused tests and timeout overrides', () => {
@@ -50,18 +51,19 @@ describe('change lint', () => {
     expect(lintChanges('tests/example.test.ts', '', source).map(item => item.line)).toEqual([1, 2, 3, 4, 5, 6]);
   });
 
-  it('redirects raw db.prepare, internal module spies, sandbox imports, and dynamic node imports via AST', () => {
+  it('redirects raw db.prepare on bare and member receivers, internal module spies, and dynamic node imports via AST', () => {
     const fakeIntegration = [
-      'import { scriptCommands } from "../shared/sandbox.ts";',
-      'import * as state from "../../src/state/rounds.ts";',
+      'import * as state from "../../src/state/store.ts";',
       'const mod = await import("node:fs/promises");',
-      'db.prepare("SELECT id FROM run").all();',
-      'vi.spyOn(state, "recordResolution");',
-      'void scriptCommands; void mod;',
+      'db.prepare("SELECT id FROM runs").all();',
+      'this.db.prepare("SELECT id FROM runs").all();',
+      'ctx.ledger.prepare("SELECT id FROM runs").all();',
+      'vi.spyOn(state, "openRun");',
+      'void mod;',
     ].join('\n');
-    expect(lintChanges('tests/fake-integration/example.test.ts', '', fakeIntegration).map(item => item.line))
-      .toEqual([1, 3, 4, 5]);
-    expect(lintChanges('tests/unit/state/example.test.ts', '', 'db.prepare("SELECT id FROM run").all();')).toEqual([]);
-    expect(lintChanges('tests/shared/ledger-probes.ts', '', 'db.prepare("SELECT id FROM run").all();')).toEqual([]);
+    expect(lintChanges('tests/fake-integration/migration.test.ts', '', fakeIntegration).map(item => item.line))
+      .toEqual([2, 3, 4, 5, 6]);
+    expect(lintChanges('tests/unit/state/store.test.ts', '', 'this.db.prepare("SELECT id FROM runs").all();')).toEqual([]);
+    expect(lintChanges('tests/shared/fakes.ts', '', 'db.prepare("SELECT id FROM runs").all();')).toEqual([]);
   });
 });

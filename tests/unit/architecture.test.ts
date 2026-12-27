@@ -76,12 +76,15 @@ const forbiddenLocalTargets: Partial<Readonly<Record<Layer, ReadonlySet<string>>
   client: new Set(['state/sql.generated.ts']),
 };
 
+const allowedCrossLayerTargets: Partial<Readonly<Record<Layer, ReadonlySet<string>>>> = {
+  client: new Set(['contracts.ts', 'observability/model.ts']),
+};
+
 const serverPackages = new Set([
   'zod',
   'commander',
   'saxes',
   'smol-toml',
-  'typescript',
   '@jafreck/lore',
   '@cadre-dev/workspace',
   '@cadre-dev/framework/agent',
@@ -215,6 +218,29 @@ function collectEdges(file: string, text: string): ModuleEdge[] {
   return edges;
 }
 
+function isSingleJsonStringLiteral(value: string): boolean {
+  if (value.length < 2 || value[0] !== '"' || value.at(-1) !== '"') return false;
+  for (let i = 1; i < value.length - 1; i++) {
+    const ch = value[i];
+    if (ch === '\\') {
+      if (++i >= value.length - 1) return false;
+    } else if (ch === '"') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isPlainClientBundle(text: string): boolean {
+  const lines = text.split('\n');
+  if (lines.length !== 3 || lines[2] !== '') return false;
+  const [cssLine, codeLine] = lines;
+  if (!cssLine.startsWith('export const css = ') || !cssLine.endsWith(';')) return false;
+  if (!codeLine.startsWith('export default ') || !codeLine.endsWith(';')) return false;
+  return isSingleJsonStringLiteral(cssLine.slice('export const css = '.length, -1))
+    && isSingleJsonStringLiteral(codeLine.slice('export default '.length, -1));
+}
+
 function sourceViolations(files: Record<string, string>): string[] {
   const errors: string[] = [];
 
@@ -224,11 +250,18 @@ function sourceViolations(files: Record<string, string>): string[] {
       errors.push(`${file}: unclassified source file`);
       continue;
     }
+    if (fromLayer === 'client-bundle') {
+      if (!isPlainClientBundle(text)) {
+        errors.push(`${file}: unexpected client bundle shape`);
+      }
+      continue;
+    }
 
     const allowed = new Set<Layer>([fromLayer, ...allowedLayers[fromLayer]]);
     const allowedTypeOnly = new Set<Layer>(allowedTypeOnlyLayers[fromLayer] ?? []);
     const blockedExternals = forbiddenExternals[fromLayer];
     const blockedTargets = forbiddenLocalTargets[fromLayer];
+    const allowedTargets = allowedCrossLayerTargets[fromLayer];
 
     for (const edge of collectEdges(file, text)) {
       const name = edge.specifier;
@@ -269,8 +302,17 @@ function sourceViolations(files: Record<string, string>): string[] {
         errors.push(`${file}: imports unclassified target ${target}`);
         continue;
       }
-      if (!allowed.has(toLayer) && !(edge.typeOnly && allowedTypeOnly.has(toLayer))) {
-        errors.push(`${file}: layer ${fromLayer} may not import ${toLayer} (${target})`);
+      if (toLayer !== fromLayer) {
+        if (edge.typeOnly && allowedTypeOnly.has(toLayer)) {
+          continue;
+        }
+        if (!allowed.has(toLayer)) {
+          errors.push(`${file}: layer ${fromLayer} may not import ${toLayer} (${target})`);
+          continue;
+        }
+        if (allowedTargets && !allowedTargets.has(target)) {
+          errors.push(`${file}: layer ${fromLayer} may not import non-browser target ${target}`);
+        }
       }
     }
   }
@@ -315,7 +357,13 @@ function readTree(dir: string, prefix = ''): Record<string, string> {
 
 it('keeps production files within the declared layer and dependency allowlists', () => {
   const files = readTree(source);
-  expect(Object.keys(files)).toEqual(expect.arrayContaining(['index.ts', 'backend.ts', 'migration/runner.ts', 'state/read-model.ts']));
+  expect(Object.keys(files)).toEqual(expect.arrayContaining([
+    'index.ts',
+    'backend.ts',
+    'migration/runner.ts',
+    'state/read-model.ts',
+    'observability/client.generated.ts',
+  ]));
   expect(sourceViolations(files)).toEqual([]);
 });
 
@@ -350,7 +398,21 @@ it('enforces the layer matrix and allowlists directly', () => {
       import type { AttemptRecord } from '../state/store.ts';
       export type { AttemptRecord };
     `,
-    'observability/client/main.tsx': `import { readFileSync } from 'node:fs'; export { readFileSync };`,
+    'observability/client/main.tsx': `
+      import { readFileSync } from 'node:fs';
+      import { loadSpec } from '../../config.ts';
+      import { serve } from '../server.ts';
+      import type { SourceOverview } from '../../contracts.ts';
+      import type { DashboardSnapshot } from '../model.ts';
+      import type { AttemptRecord } from '../../state/store.ts';
+      export { readFileSync, loadSpec, serve };
+      export type { SourceOverview, DashboardSnapshot, AttemptRecord };
+    `,
+    'observability/client.generated.ts': 'export const css = "body{}";\nexport default "console.log(1);";\n',
+    'config.ts': '',
+    'contracts.ts': '',
+    'observability/model.ts': '',
+    'observability/server.ts': '',
     'state/sql.generated.ts': '',
     'backend.ts': `import { Command } from 'commander'; export { Command };`,
     'reporting/index.ts': `import { x } from '../observability/view.ts'; export { x };`,
@@ -368,9 +430,17 @@ it('enforces the layer matrix and allowlists directly', () => {
     'observability/view.ts: layer observability may not import state (state/store.ts)',
     'observability/view.ts: forbidden target state/sql.generated.ts in observability',
     'observability/client/main.tsx: undeclared browser dependency node:fs',
+    'observability/client/main.tsx: layer client may not import non-browser target config.ts',
+    'observability/client/main.tsx: layer client may not import non-browser target observability/server.ts',
     'backend.ts: forbidden external commander in backend',
     'reporting/index.ts: layer reporting may not import observability (observability/view.ts)',
     'languages/pack.ts: layer languages may not import state (state/store.ts)',
+  ]);
+
+  expect(sourceViolations({
+    'observability/client.generated.ts': `import { readFileSync } from 'node:fs'; export { readFileSync };`,
+  })).toEqual([
+    'observability/client.generated.ts: unexpected client bundle shape',
   ]);
 
   const unitFindings = testSuiteViolations({

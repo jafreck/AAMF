@@ -40,7 +40,13 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      exclude: ['src/observability/client/**', 'src/observability/client.generated.ts', 'src/state/sql.generated.ts'],
+      exclude: ['src/**/*.d.ts', 'src/observability/client.generated.ts', 'src/state/sql.generated.ts'],
+      thresholds: {
+        statements: 45,
+        branches: 35,
+        functions: 45,
+        lines: 45,
+      },
     },
   },
 });

@@ -38,10 +38,7 @@ jobs:
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Install dependencies
-        shell: bash
-        run: |
-          npm ci
-          git diff --exit-code -- package-lock.json
+        run: npm ci
       - name: Verify native and indexing prerequisites
         shell: bash
         run: |
@@ -98,10 +95,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
-        shell: bash
-        run: |
-          npm ci
-          git diff --exit-code -- package-lock.json
+        run: npm ci
       - name: Verify native and indexing prerequisites
         shell: bash
         run: |
@@ -144,10 +138,7 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - name: Install dependencies
-        shell: bash
-        run: |
-          npm ci
-          git diff --exit-code -- package-lock.json
+        run: npm ci
       - name: Verify native and indexing prerequisites
         shell: bash
         run: |

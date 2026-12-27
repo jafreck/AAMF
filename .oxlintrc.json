@@ -15,5 +15,26 @@
     "no-useless-catch": "error",
     "no-var": "error",
     "eqeqeq": ["error", "always", { "null": "ignore" }]
-  }
+  },
+  "overrides": [
+    {
+      "files": ["src/observability/client/**/*.ts", "src/observability/client/**/*.tsx"],
+      "rules": {
+        "import/no-nodejs-modules": "error",
+        "no-restricted-globals": [
+          "error",
+          "process",
+          "Buffer",
+          "global",
+          "__dirname",
+          "__filename",
+          "require",
+          "module",
+          "exports",
+          "setImmediate",
+          "clearImmediate"
+        ]
+      }
+    }
+  ]
 }
