@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { z } from 'zod';
-import { digest, id, immutable, path, scope } from './contracts.ts';
+import { digest, id, immutable, path } from './contracts.ts';
 
 const positive = z.int().positive();
 const timeout = positive.max(2_147_483_647);
@@ -71,7 +71,6 @@ const indexerSchema = z.strictObject({
     value => value === undefined || value.some(arg => arg.includes('{output}')),
     'Indexer args require {output}',
   ),
-  cwd: scope.optional(),
   timeoutMs: timeout.optional(),
   env: envMap,
 });
@@ -100,7 +99,6 @@ const sourceSchema = z.strictObject({
   languages: z.union([langName, z.array(langName).min(1)]).transform(
     value => [...new Set(Array.isArray(value) ? value : [value])],
   ),
-  branch: text.default('main'),
   include: z.array(glob).min(1).default(['**/*']),
   exclude: excludeSchema,
   entryPoints: z.array(path).default([]),

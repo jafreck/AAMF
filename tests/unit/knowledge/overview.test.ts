@@ -78,7 +78,7 @@ describe('module graph clustering and cycle detection', () => {
 });
 
 describe('indexer configuration', () => {
-  it('builds ScipIndexerSpec overrides only when command or args are overridden and rejects non-root cwd', () => {
+  it('builds ScipIndexerSpec overrides only when command or args are overridden', () => {
     const envOnlySpec = parseConfig({
       name: 'idx-env',
       source: {
@@ -110,18 +110,5 @@ describe('indexer configuration', () => {
     expect(overridden.overrides).toEqual([
       { id: 'aamf:scala', languages: ['scala'], command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
     ]);
-
-    const cwdSpec = parseConfig({
-      name: 'idx-cwd',
-      source: {
-        path: 'source',
-        languages: ['typescript'],
-        indexers: {
-          typescript: { cwd: 'sub' },
-        },
-      },
-      target: { path: 'target', language: 'javascript' },
-    }, '/tmp/idx-unit');
-    expect(() => indexerConfiguration(cwdSpec)).toThrow(/Unsupported SCIP indexer cwd override/);
   });
 });

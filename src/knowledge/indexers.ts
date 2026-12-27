@@ -49,9 +49,6 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
   for (const [lang, setting] of Object.entries(spec.source.indexers)) {
     const prior = effective[lang];
     if (!prior) throw new Error(`Unknown SCIP indexer language: ${lang}`);
-    if (setting.cwd !== undefined && setting.cwd !== '.') {
-      throw new Error(`Unsupported SCIP indexer cwd override for ${lang}: ${setting.cwd}`);
-    }
     const command = setting.command ?? prior.command;
     const args = setting.args ? [...setting.args] : [...prior.args];
     const requiresCompdb = setting.args

@@ -114,4 +114,22 @@ describe('config schema', () => {
       },
     }, '/workspace/project')).toThrow();
   });
+
+  it('rejects removed Lore v0.8 config keys (source.branch and indexer cwd)', () => {
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['typescript'], branch: 'main' },
+      target: { path: './out', language: 'javascript' },
+    }, '/workspace')).toThrow(ConfigurationError);
+
+    expect(() => parseConfig({
+      name: 'demo',
+      source: {
+        path: './src',
+        languages: ['typescript'],
+        indexers: { typescript: { cwd: 'sub' } },
+      },
+      target: { path: './out', language: 'javascript' },
+    }, '/workspace')).toThrow(ConfigurationError);
+  });
 });
