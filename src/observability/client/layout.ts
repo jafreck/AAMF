@@ -1,4 +1,9 @@
-import elkModule, { type ELK as ElkInstance } from 'elkjs/lib/elk.bundled.js';
+import elkModule, { type ELK as ElkInstance, type ElkExtendedEdge } from 'elkjs/lib/elk.bundled.js';
+
+export interface Point {
+  readonly x: number;
+  readonly y: number;
+}
 
 export interface LayoutNodeInput {
   readonly id: string;
@@ -12,6 +17,11 @@ export interface LayoutEdgeInput {
   readonly target: string;
 }
 
+export interface GraphLayout {
+  readonly positions: Map<string, Point>;
+  readonly routes: Map<string, readonly Point[]>;
+}
+
 function createElk(): ElkInstance {
   const Ctor = (typeof elkModule === 'function' ? elkModule : elkModule.default) as new () => ElkInstance;
   return new Ctor();
@@ -19,26 +29,54 @@ function createElk(): ElkInstance {
 
 const elk = createElk();
 
-export async function layoutGraph(
+export async function layoutGraphWithRoutes(
   nodes: readonly LayoutNodeInput[],
   edges: readonly LayoutEdgeInput[],
   direction: 'RIGHT' | 'DOWN' = 'RIGHT',
-): Promise<Map<string, { readonly x: number; readonly y: number }>> {
-  if (!nodes.length) return new Map();
+): Promise<GraphLayout> {
+  if (!nodes.length) return { positions: new Map(), routes: new Map() };
+  const elkEdges: ElkExtendedEdge[] = edges.map(edge => ({
+    id: edge.id,
+    sources: [edge.source],
+    targets: [edge.target],
+  }));
   const graph = await elk.layout({
     id: 'root',
     layoutOptions: {
       'elk.algorithm': 'layered',
       'elk.direction': direction,
+      'elk.edgeRouting': 'ORTHOGONAL',
+      'elk.layered.nodePlacement.bk.fixedAlignment': 'BALANCED',
       'elk.spacing.nodeNode': '28',
       'elk.layered.spacing.nodeNodeBetweenLayers': '64',
     },
     children: nodes.map(node => ({ id: node.id, width: node.width, height: node.height })),
-    edges: edges.map(edge => ({ id: edge.id, sources: [edge.source], targets: [edge.target] })),
+    edges: elkEdges,
   });
-  const positions = new Map<string, { readonly x: number; readonly y: number }>();
+  const positions = new Map<string, Point>();
   for (const child of graph.children ?? []) {
     positions.set(child.id, { x: child.x ?? 0, y: child.y ?? 0 });
   }
-  return positions;
+  const routes = new Map<string, readonly Point[]>();
+  for (const edge of graph.edges ?? []) {
+    const points: Point[] = [];
+    for (const section of edge.sections ?? []) {
+      for (const pt of [section.startPoint, ...(section.bendPoints ?? []), section.endPoint]) {
+        const last = points.at(-1);
+        if (!last || last.x !== pt.x || last.y !== pt.y) {
+          points.push({ x: pt.x, y: pt.y });
+        }
+      }
+    }
+    if (points.length >= 2) routes.set(edge.id, points);
+  }
+  return { positions, routes };
+}
+
+export async function layoutGraph(
+  nodes: readonly LayoutNodeInput[],
+  edges: readonly LayoutEdgeInput[],
+  direction: 'RIGHT' | 'DOWN' = 'RIGHT',
+): Promise<Map<string, Point>> {
+  return (await layoutGraphWithRoutes(nodes, edges, direction)).positions;
 }
