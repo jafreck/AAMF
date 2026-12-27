@@ -60,6 +60,8 @@ export async function startMockMasters(specs) {
       expiredShuffleKeys: new Set(),
       deliveredExpired: new Map(),
       applicationMetas: new Map(),
+      workerEventType: 0,
+      decommissionReports: [],
       waiters: [],
     };
   }
@@ -154,7 +156,7 @@ export async function startMockMasters(specs) {
       const reply = encodePbHeartbeatFromWorkerResponse({
         expiredShuffleKeys: expired,
         registered: isRegistered,
-        workerEventType: 0,
+        workerEventType: state.workerEventType,
       });
       socket.write(
         encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.HEARTBEAT_FROM_WORKER_RESPONSE, reply)),
@@ -180,6 +182,9 @@ export async function startMockMasters(specs) {
       messageType === MESSAGE_TYPE.REPORT_WORKER_FAILURE ||
       messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION
     ) {
+      if (messageType === MESSAGE_TYPE.REPORT_WORKER_DECOMMISSION) {
+        state.decommissionReports.push({ masterId, at: Date.now() });
+      }
       socket.write(
         encodeRpcResponseFrame(requestId, wrapReply(serdeVersion, MESSAGE_TYPE.ONE_WAY_MESSAGE_RESPONSE, Buffer.alloc(0))),
       );
@@ -239,6 +244,12 @@ export async function startMockMasters(specs) {
     },
     addExpiredShuffle(shuffleKey) {
       state.expiredShuffleKeys.add(shuffleKey);
+    },
+    setWorkerEvent(workerEventType) {
+      state.workerEventType = workerEventType;
+    },
+    decommissionReports() {
+      return [...state.decommissionReports];
     },
     registrationsFor(masterId) {
       return [...(state.registered.get(masterId)?.values() ?? [])];

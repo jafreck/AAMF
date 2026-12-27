@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
-import { MismatchError, SetupError, commitFiles, openConnection, openStream, pushData, reserveSlots, fetchChunk } from './client.mjs';
+import { MismatchError, SetupError, commitFiles, openConnection, openStream, pushData, pushMergedData, reserveSlots, fetchChunk } from './client.mjs';
 import { startMockMasters } from './mock-master.mjs';
 import { startMockS3 } from './mock-s3.mjs';
-import { STATUS_CODE, buildBatch, deterministicPayload } from './protocol.mjs';
+import { STATUS_CODE, buildBatch, deterministicPayload, parseBatches } from './protocol.mjs';
 import { SCENARIOS, SCENARIO_IDS } from './scenarios.mjs';
 
 const PINNED_COMMIT = '90d79ff96ed26d3ce9ccac0b0d4f653601d73c23';
@@ -18,6 +18,7 @@ const FLAGS = {
   target: { type: 'string' },
   source: { type: 'string' },
   binary: { type: 'string' },
+  profile: { type: 'string', default: 'debug' },
   case: { type: 'string' },
   timeout: { type: 'string', default: '30000' },
   'skip-build': { type: 'boolean', default: false },
@@ -27,7 +28,7 @@ const FLAGS = {
 function usage() {
   return [
     'oracle.mjs <verify|certify-jvm|qualify-live|list> [options]',
-    '  verify --target <dir> [--case <id>] [--binary <path>] [--timeout <ms>]',
+    '  verify --target <dir> [--case <id>] [--binary <path>] [--profile <debug|release>] [--timeout <ms>]',
     '  certify-jvm --source <celeborn-0.7.0-dir> [--case <id>] [--skip-build] [--timeout <ms>]',
     '  qualify-live --source <celeborn-0.7.0-dir> --target <rust-dir> [--binary <path>] [--timeout <ms>]',
     '  list',
@@ -145,8 +146,12 @@ async function runVerify(options) {
   const target = resolve(requireOption(options.target, 'target'));
   const timeoutMs = Number(options.timeout);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new SetupError(`Invalid --timeout: ${options.timeout}`);
+  const profile = options.profile ?? 'debug';
+  if (profile !== 'debug' && profile !== 'release') {
+    throw new SetupError(`Invalid --profile: ${profile} (expected debug or release)`);
+  }
   const listeners = readInheritedListeners();
-  const binary = await resolveCandidateBinary(target, options.binary, 'debug');
+  const binary = await resolveCandidateBinary(target, options.binary, profile);
   const selected = selectScenarios(options.case);
 
   let masters = null;
@@ -466,18 +471,29 @@ async function runQualifyLive(options) {
       if (r1.status !== STATUS_CODE.SUCCESS || r2.status !== STATUS_CODE.SUCCESS) {
         throw new MismatchError(`${label}: ReserveSlots failed (${r1.status}/${r2.status})`);
       }
-      const batch = buildBatch(0, 0, 0, deterministicPayload(label, 65536));
+      const batchA = buildBatch(2, 0, 0, deterministicPayload(`${label}-m2`, 32768));
+      const batchB = buildBatch(0, 0, 0, deterministicPayload(`${label}-m0`, 16384));
+      const batchC = buildBatch(1, 0, 0, deterministicPayload(`${label}-m1`, 16384));
       const pc = await openConnection(primary.push, { timeoutMs });
       try {
-        const pushRes = await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batch }, timeoutMs);
+        const pushRes = await pushData(pc, { shuffleKey, partitionUniqueId: '0-0', body: batchA }, timeoutMs);
         if (pushRes.status !== STATUS_CODE.SUCCESS) {
           throw new MismatchError(`${label}: PushData failed with ${pushRes.statusName}`);
+        }
+        const merged = Buffer.concat([batchB, batchC]);
+        const mergeRes = await pushMergedData(
+          pc,
+          { shuffleKey, partitionUniqueIds: ['0-0', '0-0'], batchOffsets: [0, batchB.length], body: merged },
+          timeoutMs,
+        );
+        if (mergeRes.status !== STATUS_CODE.SUCCESS) {
+          throw new MismatchError(`${label}: PushMergedData failed with ${mergeRes.statusName}`);
         }
       } finally {
         pc.close();
       }
-      const c1 = await commitFiles(primary.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0], epoch: 1 });
-      const c2 = await commitFiles(replica.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0], epoch: 1 });
+      const c1 = await commitFiles(primary.rpc, { applicationId: appId, shuffleId, primaryIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 });
+      const c2 = await commitFiles(replica.rpc, { applicationId: appId, shuffleId, replicaIds: ['0-0'], mapAttempts: [0, 0, 0], epoch: 1 });
       if (c1.status !== STATUS_CODE.SUCCESS || c2.status !== STATUS_CODE.SUCCESS) {
         throw new MismatchError(`${label}: CommitFiles failed (${c1.status}/${c2.status})`);
       }
@@ -487,8 +503,16 @@ async function runQualifyLive(options) {
         const opened = await openStream(fc, { shuffleKey, fileName: replicaFileName }, timeoutMs);
         if (!opened.ok) throw new MismatchError(`${label}: replica OpenStream failed: ${opened.error}`);
         const chunk = await fetchChunk(fc, { streamId: opened.handler.streamId, chunkIndex: 0 }, timeoutMs);
-        if (!chunk.ok || !chunk.chunk.body.equals(batch)) {
-          throw new MismatchError(`${label}: replica fetched bytes differed from pushed batch`);
+        const expected = Buffer.concat([batchA, batchB, batchC]);
+        if (!chunk.ok || !chunk.chunk.body.equals(expected)) {
+          throw new MismatchError(`${label}: replica fetched bytes differed from pushed batches`);
+        }
+        const subOpen = await openStream(fc, { shuffleKey, fileName: replicaFileName, startIndex: 1, endIndex: 2 }, timeoutMs);
+        if (!subOpen.ok) throw new MismatchError(`${label}: replica sub-range OpenStream failed: ${subOpen.error}`);
+        const subChunk = await fetchChunk(fc, { streamId: subOpen.handler.streamId, chunkIndex: 0 }, timeoutMs);
+        const subBatches = subChunk.ok ? parseBatches(subChunk.chunk.body) : [];
+        if (!subChunk.ok || subBatches.length !== 1 || subBatches[0].mapId !== 1) {
+          throw new MismatchError(`${label}: replica sub-range [1,2) sort verification failed`);
         }
       } finally {
         fc.close();

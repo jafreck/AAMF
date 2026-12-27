@@ -113,7 +113,7 @@ export async function generateTlsFixtures(baseDir) {
     [
       'basicConstraints=CA:FALSE',
       'keyUsage=digitalSignature,keyEncipherment',
-      'extendedKeyUsage=serverAuth',
+      'extendedKeyUsage=serverAuth,clientAuth',
       'subjectAltName=DNS:localhost,DNS:MyServer,IP:127.0.0.1',
     ].join('\n') + '\n',
     'utf8',
