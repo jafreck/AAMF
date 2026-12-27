@@ -13,29 +13,23 @@ import {
 } from '../contracts.ts';
 import { isIgnoredPath, language } from '../languages/index.ts';
 
-export interface IndexedSymbol {
-  readonly id: string;
-  readonly name: string;
-  readonly kind: string;
-  readonly signature: string | null;
-  readonly startLine: number;
-  readonly endLine: number;
-}
-
 export interface Evidence {
-  readonly lines: Map<string, number>;
-  readonly declarations: Map<string, IndexedSymbol[]>;
-  readonly edges: { readonly from: string; readonly to: string | null; readonly kind: string; readonly name: string; readonly line: number }[];
+  readonly lines: ReadonlyMap<string, number>;
 }
 
-export function symbolId(file: string, symbol: Pick<IndexedSymbol, 'kind' | 'name' | 'signature' | 'startLine'>): string {
+export function symbolId(
+  file: string,
+  symbol: { readonly kind: string; readonly name: string; readonly signature: string | null; readonly startLine: number },
+): string {
   return createHash('sha256')
     .update(JSON.stringify([file, symbol.kind, symbol.name, symbol.signature ?? '', symbol.startLine]))
     .digest('hex')
     .slice(0, 12);
 }
 
-export function seamId(edge: Pick<Evidence['edges'][number], 'from' | 'to' | 'kind' | 'name'>): string {
+export function seamId(
+  edge: { readonly from: string; readonly to: string | null; readonly kind: string; readonly name: string },
+): string {
   return createHash('sha256')
     .update(JSON.stringify([edge.from, edge.to, edge.kind, edge.name]))
     .digest('hex')
@@ -187,6 +181,11 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
       throw new Error(`Cannot remove unknown unit: ${unitId}`);
     }
   }
+  for (const replacement of patch.units) {
+    if (removed.has(replacement.id)) {
+      throw new Error(`Unit cannot be both removed and updated: ${replacement.id}`);
+    }
+  }
   next.units = next.units.filter(unit => !removed.has(unit.id));
   for (const replacement of patch.units) {
     const index = next.units.findIndex(unit => unit.id === replacement.id);
@@ -194,7 +193,18 @@ export function mergePlanPatch(current: Plan, patch: PlanPatch): Plan {
     else next.units.push(structuredClone(replacement));
   }
   const skippedByPath = new Map(next.skippedSources.map(item => [item.path, item]));
-  for (const removedPath of patch.removeSkippedSources) {
+  const removedSkipped = new Set(patch.removeSkippedSources);
+  for (const removedPath of removedSkipped) {
+    if (!skippedByPath.has(removedPath)) {
+      throw new Error(`Cannot remove unknown skipped source: ${removedPath}`);
+    }
+  }
+  for (const item of patch.skippedSources) {
+    if (removedSkipped.has(item.path)) {
+      throw new Error(`Skipped source cannot be both removed and updated: ${item.path}`);
+    }
+  }
+  for (const removedPath of removedSkipped) {
     skippedByPath.delete(removedPath);
   }
   for (const item of patch.skippedSources) {

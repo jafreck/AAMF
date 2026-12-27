@@ -1,13 +1,13 @@
 import { resolveEffectiveScipSettings } from '@jafreck/lore';
 import type { Spec } from '../config.ts';
 
-export interface Indexer {
+interface Indexer {
   readonly command: string;
   readonly args: string[];
   readonly cwd?: string;
 }
 
-export interface IndexerConfiguration {
+interface IndexerConfiguration {
   readonly effective: Record<string, Indexer>;
   readonly overrides: Record<string, Indexer>;
   readonly environment: Record<string, string>;

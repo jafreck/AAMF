@@ -62,9 +62,10 @@ export class FakeGit implements Git {
     parent: string | null,
     message: string,
     trailers: CommitTrailers = {},
+    allowEmpty = false,
   ): Revision {
     const tree = treeHash(files);
-    if (parent) {
+    if (!allowEmpty && parent) {
       const parentRec = this.commits.get(parent);
       if (parentRec && parentRec.tree === tree) return { commit: parentRec.commit, tree };
     }
@@ -208,7 +209,15 @@ export class FakeGit implements Git {
       const theirsRev: Revision = { commit: entry.commit, tree: entry.tree };
       const merged = await this.merge(parentRev, current, theirsRev, entry.message, entry.trailers);
       if (!merged.conflicts.length) {
-        current = merged.revision;
+        current = merged.revision.commit === current.commit
+          ? this.createCommit(
+            this.commits.get(current.commit)!.files,
+            current.commit,
+            entry.message,
+            entry.trailers,
+            true,
+          )
+          : merged.revision;
       } else {
         current = await resolveConflict({
           base: parentRev,

@@ -56,4 +56,35 @@ describe('simplified plan validator', () => {
     expect(patched.units.find(u => u.id === 'beta')?.tasks[0].id).toBe('beta-v2');
     expect(validate(spec, source, patched).units).toHaveLength(3);
   });
+
+  it('rejects a unit present in both removeUnits and units', () => {
+    const current = makeMultiUnitPlan();
+    expect(() => mergePlanPatch(current, {
+      units: [structuredClone(current.units[1])],
+      removeUnits: ['beta'],
+      skippedSources: [],
+      removeSkippedSources: [],
+    })).toThrow(/both removed and updated: beta/);
+  });
+
+  it('rejects unknown or conflicting removeSkippedSources paths', () => {
+    const current = makeMultiUnitPlan();
+    expect(() => mergePlanPatch(current, {
+      units: [],
+      removeUnits: [],
+      skippedSources: [],
+      removeSkippedSources: ['missing.ts'],
+    })).toThrow(/unknown skipped source: missing\.ts/i);
+
+    const withSkipped = {
+      ...current,
+      skippedSources: [{ path: 'c.ts', reason: 'Unused' }],
+    };
+    expect(() => mergePlanPatch(withSkipped, {
+      units: [],
+      removeUnits: [],
+      skippedSources: [{ path: 'c.ts', reason: 'Updated reason' }],
+      removeSkippedSources: ['c.ts'],
+    })).toThrow(/both removed and updated: c\.ts/);
+  });
 });
