@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { createFdBridge } from './fd-bridge.mjs';
 
 function md5Hex(buffer) {
   return createHash('md5').update(buffer).digest('hex');
@@ -424,19 +423,15 @@ export async function startMockS3(spec) {
     }
   });
 
-  let bridge = null;
-  let port;
-  if (spec.fd !== undefined) {
-    bridge = await createFdBridge([spec.fd]);
-    bridge.onConnection(0, socket => server.emit('connection', socket));
-    port = spec.port;
-  } else {
-    await new Promise((resolveListen, rejectListen) => {
-      server.once('error', rejectListen);
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    if (spec.fd !== undefined) {
+      server.listen({ fd: spec.fd }, resolveListen);
+    } else {
       server.listen(spec.port ?? 0, '127.0.0.1', resolveListen);
-    });
-    port = spec.port ?? server.address().port;
-  }
+    }
+  });
+  const port = spec.port ?? server.address().port;
 
   return {
     port,
@@ -457,10 +452,6 @@ export async function startMockS3(spec) {
       };
     },
     async close() {
-      if (bridge) {
-        await bridge.close();
-        return;
-      }
       await new Promise(resolveClose => server.close(() => resolveClose()));
     },
   };
