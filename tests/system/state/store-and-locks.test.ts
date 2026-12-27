@@ -1,0 +1,153 @@
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, it } from 'vitest';
+import { acquireAdvisoryLock, isSqliteBusyError, probeAdvisoryLock } from '../../../src/advisory-lock.ts';
+import { readHeadMarker, runAvailability } from '../../../src/state/read-model.ts';
+import { claim, finish, open, SCHEMA_VERSION } from '../../../src/state/schema.ts';
+import { getRun } from '../../../src/state/store.ts';
+import { makeSpec } from '../../shared/fixtures.ts';
+
+function withTempDir(body: (dir: string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), 'aamf-system-state-'));
+  try {
+    body(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('on-disk SQLite state ledger availability and read-only open', () => {
+  it('classifies run availability states, opens read-only ledgers, and propagates SQLITE_BUSY', () => {
+    withTempDir(dir => {
+      const missing = join(dir, 'missing.db');
+      expect(runAvailability(missing)).toBe('absent');
+
+      const garbage = join(dir, 'garbage.db');
+      writeFileSync(garbage, 'not a sqlite database');
+      expect(runAvailability(garbage)).toBe('unreadable');
+
+      const wrongVersion = join(dir, 'wrong-version.db');
+      {
+        using raw = new DatabaseSync(wrongVersion);
+        raw.exec('PRAGMA user_version=999');
+      }
+      expect(runAvailability(wrongVersion)).toBe('unsupported');
+
+      const missingRuns = join(dir, 'missing-runs.db');
+      {
+        using raw = new DatabaseSync(missingRuns);
+        raw.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+      }
+      expect(() => open(missingRuns, true)).toThrow('Incompatible run.db schema: missing runs table');
+
+      const dbFile = join(dir, 'run.db');
+      const spec = makeSpec(dir);
+      let expectedRunId: string;
+      let expectedRevision: number;
+      {
+        using db = open(dbFile);
+        const writer = claim(db, spec);
+        expectedRunId = writer.runId;
+        finish(writer, 'paused');
+        expectedRevision = getRun(db)!.revision;
+      }
+
+      expect(runAvailability(dbFile)).toBe('ready');
+
+      {
+        using ro = open(dbFile, true);
+        expect(getRun(ro)?.id).toBe(expectedRunId);
+        expect(readHeadMarker(ro)).toEqual({
+          runId: expectedRunId,
+          revision: expectedRevision,
+          owner: null,
+        });
+      }
+
+      using blocker = new DatabaseSync(dbFile);
+      blocker.exec('PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE');
+      try {
+        try {
+          runAvailability(dbFile, 0);
+          expect.unreachable();
+        } catch (error) {
+          expect(isSqliteBusyError(error)).toBe(true);
+        }
+      } finally {
+        blocker.exec('ROLLBACK');
+      }
+    });
+  });
+});
+
+describe('advisory locks', () => {
+  it('supports acquire, probe, contention wrapping, and idempotent release', () => {
+    withTempDir(dir => {
+      const lockFile = join(dir, 'session.lock');
+      expect(probeAdvisoryLock(lockFile)).toBeUndefined();
+
+      const release = acquireAdvisoryLock(lockFile, 'Session');
+      try {
+        expect(probeAdvisoryLock(lockFile)).toBe(true);
+        expect(() => acquireAdvisoryLock(lockFile, 'Session')).toThrow(`Session locked: ${lockFile}`);
+      } finally {
+        release();
+      }
+
+      expect(() => release()).not.toThrow();
+      expect(probeAdvisoryLock(lockFile)).toBe(false);
+
+      const reacquired = acquireAdvisoryLock(lockFile, 'Session');
+      reacquired();
+      reacquired();
+    });
+  });
+
+  it('rejects symlinks and non-empty files in both acquire and probe', () => {
+    withTempDir(dir => {
+      const target = join(dir, 'real.lock');
+      writeFileSync(target, '');
+      const link = join(dir, 'sym.lock');
+      symlinkSync(target, link);
+      const dangling = join(dir, 'dangling.lock');
+      symlinkSync(join(dir, 'missing-target'), dangling);
+      const nonEmpty = join(dir, 'non-empty.lock');
+      writeFileSync(nonEmpty, 'x');
+
+      expect(() => acquireAdvisoryLock(link, 'Workspace')).toThrow(`Invalid workspace lock: ${link}`);
+      expect(() => probeAdvisoryLock(link)).toThrow(`Invalid advisory lock: ${link}`);
+      expect(() => probeAdvisoryLock(dangling)).toThrow(`Invalid advisory lock: ${dangling}`);
+      expect(() => probeAdvisoryLock(nonEmpty)).toThrow(`Invalid advisory lock: ${nonEmpty}`);
+    });
+  });
+
+  it('rethrows non-busy errors directly instead of wrapping them as locked', () => {
+    withTempDir(dir => {
+      const missingParent = join(dir, 'no-such-dir', 'run.lock');
+      try {
+        acquireAdvisoryLock(missingParent, 'Workspace');
+        expect.unreachable();
+      } catch (error) {
+        expect(error instanceof Error ? error.message : String(error)).not.toContain('Workspace locked:');
+      }
+
+      if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+        const tempSub = mkdtempSync(join(dir, 'ro-'));
+        chmodSync(tempSub, 0o555);
+        const deniedLock = join(tempSub, 'run.lock');
+        try {
+          try {
+            acquireAdvisoryLock(deniedLock, 'Workspace');
+            expect.unreachable();
+          } catch (error) {
+            expect(error instanceof Error ? error.message : String(error)).not.toContain('Workspace locked:');
+          }
+        } finally {
+          chmodSync(tempSub, 0o755);
+        }
+      }
+    });
+  });
+});

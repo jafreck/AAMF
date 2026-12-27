@@ -23,9 +23,9 @@ import { atomic, write, type Statements, type Writer } from './transaction.ts';
 import type { RunStatus } from './schema.ts';
 import * as sql from './sql.generated.ts';
 
-export type UnitStatus = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
-export type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'failed';
-export type AttemptKind =
+type UnitStatus = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
+type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'failed';
+type AttemptKind =
   | 'plan'
   | 'replan'
   | 'scaffold'
@@ -36,8 +36,8 @@ export type AttemptKind =
   | 'conflict'
   | 'merge'
   | 'finalize';
-export type AttemptStatus = 'running' | 'passed' | 'failed' | 'paused' | 'cancelled' | 'interrupted';
-export type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export';
+type AttemptStatus = 'running' | 'passed' | 'failed' | 'paused' | 'cancelled' | 'interrupted';
+type EventKind = 'session' | 'checkpoint' | 'undo' | 'rewind' | 'retry' | 'replan' | 'guidance' | 'export';
 
 export interface RunRecord {
   readonly id: string;
@@ -50,7 +50,6 @@ export interface RunRecord {
   readonly headTree: string | null;
   readonly sourceFingerprint: string | null;
   readonly sourceManifest: string | null;
-  readonly sourceOverview: string | null;
   readonly architecture: string | null;
   readonly skippedSources: readonly SkippedSource[];
   readonly error: string | null;
@@ -151,7 +150,6 @@ const runRowSchema = z.object({
   head_tree: z.string().nullable(),
   source_fingerprint: z.string().nullable(),
   source_manifest: z.string().nullable(),
-  source_overview: z.string().nullable(),
   architecture: z.string().nullable(),
   skipped_sources_json: z.string(),
   error: z.string().nullable(),
@@ -249,7 +247,11 @@ const eventRowSchema = z.object({
   created_at: z.number(),
 });
 
-const depRowSchema = z.object({ left: z.string(), right: z.string() });
+const unitDepRowSchema = z.object({ unit_id: z.string(), depends_on: z.string() });
+const taskDepRowSchema = z.object({ task_id: z.string(), depends_on: z.string() });
+const dependsOnRowSchema = z.object({ depends_on: z.string() });
+const startedAtRowSchema = z.object({ started_at: z.number() });
+const totalRowSchema = z.object({ total: z.number() });
 
 export function mapRun(raw: unknown): RunRecord {
   const row = runRowSchema.parse(raw);
@@ -264,7 +266,6 @@ export function mapRun(raw: unknown): RunRecord {
     headTree: row.head_tree,
     sourceFingerprint: row.source_fingerprint,
     sourceManifest: row.source_manifest,
-    sourceOverview: row.source_overview,
     architecture: row.architecture,
     skippedSources: z.array(skippedSourceSchema).parse(JSON.parse(row.skipped_sources_json)),
     error: row.error,
@@ -390,15 +391,15 @@ export function getRun(db: Statements): RunRecord | undefined {
 
 export function setSourceBinding(
   writer: Writer,
-  input: { readonly fingerprint: string; readonly manifest: string | null; readonly overview: string },
+  input: { readonly fingerprint: string; readonly manifest: string | null },
 ): void {
   write(writer, db => {
     const existing = getRun(db);
     if (existing?.sourceFingerprint && existing.sourceFingerprint !== input.fingerprint) {
       throw new Error('Source identity changed');
     }
-    db.prepare('UPDATE runs SET source_fingerprint = ?, source_manifest = ?, source_overview = ?, updated_at = ? WHERE id = ?')
-      .run(input.fingerprint, input.manifest, input.overview, Date.now(), writer.runId);
+    db.prepare('UPDATE runs SET source_fingerprint = ?, source_manifest = ?, updated_at = ? WHERE id = ?')
+      .run(input.fingerprint, input.manifest, Date.now(), writer.runId);
   });
 }
 
@@ -414,33 +415,44 @@ export function setRunHead(writer: Writer, rev: Revision, status?: RunStatus): v
   });
 }
 
-function readDepsMap(db: Statements, table: 'unit_deps' | 'task_deps'): Map<string, string[]> {
-  const col = table === 'unit_deps' ? 'unit_id' : 'task_id';
-  const rows = db.prepare(`SELECT ${col} AS left, depends_on AS right FROM ${table} ORDER BY ${col}, depends_on`).all();
+export function readUnitDepsMap(db: Statements): Map<string, string[]> {
   const map = new Map<string, string[]>();
-  for (const raw of rows) {
-    const { left, right } = depRowSchema.parse(raw);
-    const list = map.get(left);
-    if (list) list.push(right);
-    else map.set(left, [right]);
+  for (const raw of db.prepare(sql.READ_UNIT_DEPS).all()) {
+    const { unit_id, depends_on } = unitDepRowSchema.parse(raw);
+    const list = map.get(unit_id);
+    if (list) list.push(depends_on);
+    else map.set(unit_id, [depends_on]);
+  }
+  return map;
+}
+
+export function readTaskDepsMap(db: Statements): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (const raw of db.prepare(sql.READ_TASK_DEPS).all()) {
+    const { task_id, depends_on } = taskDepRowSchema.parse(raw);
+    const list = map.get(task_id);
+    if (list) list.push(depends_on);
+    else map.set(task_id, [depends_on]);
   }
   return map;
 }
 
 export function listUnits(db: Statements): UnitRecord[] {
-  const deps = readDepsMap(db, 'unit_deps');
+  const deps = readUnitDepsMap(db);
   return db.prepare(sql.READ_UNITS).all().map(row => mapUnit(row, deps));
 }
 
 export function getUnit(db: Statements, unitId: string): UnitRecord | undefined {
   const row = db.prepare('SELECT * FROM units WHERE id = ?').get(unitId);
   if (!row) return undefined;
-  const deps = readDepsMap(db, 'unit_deps');
-  return mapUnit(row, deps);
+  const deps = db.prepare('SELECT depends_on FROM unit_deps WHERE unit_id = ? ORDER BY depends_on')
+    .all(unitId)
+    .map(raw => dependsOnRowSchema.parse(raw).depends_on);
+  return mapUnit(row, new Map([[unitId, deps]]));
 }
 
 export function listTasks(db: Statements, unitId?: string): TaskRecord[] {
-  const deps = readDepsMap(db, 'task_deps');
+  const deps = readTaskDepsMap(db);
   const rows = unitId === undefined
     ? db.prepare(sql.READ_TASKS).all()
     : db.prepare('SELECT * FROM tasks WHERE unit_id = ? ORDER BY order_index, id').all(unitId);
@@ -450,8 +462,10 @@ export function listTasks(db: Statements, unitId?: string): TaskRecord[] {
 export function getTask(db: Statements, taskId: string): TaskRecord | undefined {
   const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
   if (!row) return undefined;
-  const deps = readDepsMap(db, 'task_deps');
-  return mapTask(row, deps);
+  const deps = db.prepare('SELECT depends_on FROM task_deps WHERE task_id = ? ORDER BY depends_on')
+    .all(taskId)
+    .map(raw => dependsOnRowSchema.parse(raw).depends_on);
+  return mapTask(row, new Map([[taskId, deps]]));
 }
 
 export function loadPlan(db: Statements): Plan | undefined {
@@ -489,60 +503,30 @@ export function loadPlan(db: Statements): Plan | undefined {
   };
 }
 
-export function savePlan(writer: Writer, plan: Plan): void {
+function writePlan(
+  writer: Writer,
+  plan: Plan,
+  options: { readonly status?: RunStatus; readonly preservedUnitIds?: ReadonlySet<string> },
+): void {
   write(writer, db => {
     const now = Date.now();
-    db.prepare('DELETE FROM task_deps').run();
-    db.prepare('DELETE FROM tasks').run();
-    db.prepare('DELETE FROM unit_deps').run();
+    const preserved = options.preservedUnitIds;
+    const existingUnits = preserved?.size ? new Map(listUnits(db).map(u => [u.id, u])) : undefined;
+    const existingTasks = preserved?.size ? new Map(listTasks(db).map(t => [t.id, t])) : undefined;
     db.prepare('DELETE FROM units').run();
-    db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, status = ?, updated_at = ? WHERE id = ?')
-      .run(plan.architecture, JSON.stringify(plan.skippedSources), 'planned', now, writer.runId);
+    if (options.status) {
+      db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, status = ?, updated_at = ? WHERE id = ?')
+        .run(plan.architecture, JSON.stringify(plan.skippedSources), options.status, now, writer.runId);
+    } else {
+      db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, updated_at = ? WHERE id = ?')
+        .run(plan.architecture, JSON.stringify(plan.skippedSources), now, writer.runId);
+    }
     const insertUnit = db.prepare(sql.INSERT_UNIT);
     const insertUnitDep = db.prepare('INSERT INTO unit_deps(unit_id, depends_on) VALUES(?, ?)');
     const insertTask = db.prepare(sql.INSERT_TASK);
     const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
     plan.units.forEach((unit, unitIndex) => {
-      insertUnit.run(
-        unit.id, unit.root, unit.packageName ?? null, unit.contract, 'pending',
-        null, null, null, null, 0, 0, 0, unitIndex, now,
-      );
-    });
-    for (const unit of plan.units) {
-      for (const dep of unit.dependsOn) insertUnitDep.run(unit.id, dep);
-      unit.tasks.forEach((task, taskIndex) => {
-        insertTask.run(
-          task.id, unit.id, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
-          task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
-          'pending', null, null, 0, taskIndex, now,
-        );
-      });
-      for (const task of unit.tasks) {
-        for (const dep of task.dependsOn) insertTaskDep.run(task.id, dep);
-      }
-    }
-    db.prepare("DELETE FROM guidance WHERE scope = 'unit' AND target_id NOT IN (SELECT id FROM units)").run();
-    db.prepare("DELETE FROM guidance WHERE scope = 'task' AND target_id NOT IN (SELECT id FROM tasks)").run();
-  });
-}
-
-export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds: ReadonlySet<string>): void {
-  write(writer, db => {
-    const now = Date.now();
-    const existingUnits = new Map(listUnits(db).map(u => [u.id, u]));
-    const existingTasks = new Map(listTasks(db).map(t => [t.id, t]));
-    db.prepare('DELETE FROM task_deps').run();
-    db.prepare('DELETE FROM tasks').run();
-    db.prepare('DELETE FROM unit_deps').run();
-    db.prepare('DELETE FROM units').run();
-    db.prepare('UPDATE runs SET architecture = ?, skipped_sources_json = ?, updated_at = ? WHERE id = ?')
-      .run(nextPlan.architecture, JSON.stringify(nextPlan.skippedSources), now, writer.runId);
-    const insertUnit = db.prepare(sql.INSERT_UNIT);
-    const insertUnitDep = db.prepare('INSERT INTO unit_deps(unit_id, depends_on) VALUES(?, ?)');
-    const insertTask = db.prepare(sql.INSERT_TASK);
-    const insertTaskDep = db.prepare('INSERT INTO task_deps(task_id, depends_on) VALUES(?, ?)');
-    nextPlan.units.forEach((unit, unitIndex) => {
-      const prior = preservedUnitIds.has(unit.id) ? existingUnits.get(unit.id) : undefined;
+      const prior = preserved?.has(unit.id) ? existingUnits?.get(unit.id) : undefined;
       insertUnit.run(
         unit.id, unit.root, unit.packageName ?? null, unit.contract,
         prior?.status ?? 'pending',
@@ -557,10 +541,10 @@ export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds
         now,
       );
     });
-    for (const unit of nextPlan.units) {
+    for (const unit of plan.units) {
       for (const dep of unit.dependsOn) insertUnitDep.run(unit.id, dep);
       unit.tasks.forEach((task, taskIndex) => {
-        const prior = preservedUnitIds.has(unit.id) ? existingTasks.get(task.id) : undefined;
+        const prior = preserved?.has(unit.id) ? existingTasks?.get(task.id) : undefined;
         insertTask.run(
           task.id, unit.id, task.description, JSON.stringify(task.sources), JSON.stringify(task.paths),
           task.ranges ? JSON.stringify(task.ranges) : null, task.estimatedLines ?? null,
@@ -581,17 +565,27 @@ export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds
   });
 }
 
-export interface UnitPatch {
-  readonly status?: UnitStatus;
-  readonly baseCommit?: string | null;
-  readonly branch?: Revision | null;
-  readonly mergedCommit?: string | null;
-  readonly needsReverify?: boolean;
-  readonly repairAttempts?: number;
-  readonly reviewRounds?: number;
+export function savePlan(writer: Writer, plan: Plan): void {
+  writePlan(writer, plan, { status: 'planned' });
 }
 
-export function updateUnit(writer: Writer, unitId: string, patch: UnitPatch): void {
+export function applyPlanUpdate(writer: Writer, nextPlan: Plan, preservedUnitIds: ReadonlySet<string>): void {
+  writePlan(writer, nextPlan, { preservedUnitIds });
+}
+
+export function updateUnit(
+  writer: Writer,
+  unitId: string,
+  patch: {
+    readonly status?: UnitStatus;
+    readonly baseCommit?: string | null;
+    readonly branch?: Revision | null;
+    readonly mergedCommit?: string | null;
+    readonly needsReverify?: boolean;
+    readonly repairAttempts?: number;
+    readonly reviewRounds?: number;
+  },
+): void {
   write(writer, db => {
     const current = getUnit(db, unitId);
     if (!current) throw new Error(`Unknown unit: ${unitId}`);
@@ -616,14 +610,16 @@ export function updateUnit(writer: Writer, unitId: string, patch: UnitPatch): vo
   });
 }
 
-export interface TaskPatch {
-  readonly status?: TaskStatus;
-  readonly baseCommit?: string | null;
-  readonly commitSha?: string | null;
-  readonly attempts?: number;
-}
-
-export function updateTask(writer: Writer, taskId: string, patch: TaskPatch): void {
+export function updateTask(
+  writer: Writer,
+  taskId: string,
+  patch: {
+    readonly status?: TaskStatus;
+    readonly baseCommit?: string | null;
+    readonly commitSha?: string | null;
+    readonly attempts?: number;
+  },
+): void {
   write(writer, db => {
     const current = getTask(db, taskId);
     if (!current) throw new Error(`Unknown task: ${taskId}`);
@@ -771,7 +767,8 @@ export function finishAttempt(
 ): void {
   write(writer, db => {
     const now = Date.now();
-    const started = db.prepare('SELECT started_at FROM attempts WHERE id = ?').get(attemptId) as { started_at: number } | undefined;
+    const rawStarted = db.prepare('SELECT started_at FROM attempts WHERE id = ?').get(attemptId);
+    const started = rawStarted === undefined ? undefined : startedAtRowSchema.parse(rawStarted);
     const duration = input.durationMs ?? (started ? Math.max(0, now - started.started_at) : 0);
     db.prepare(sql.FINISH_ATTEMPT).run(
       input.status,
@@ -793,10 +790,15 @@ export function finishAttempt(
 }
 
 export function listAttempts(db: Statements, filter?: { readonly unitId?: string; readonly taskId?: string }): AttemptRecord[] {
-  if (filter?.taskId) {
+  if (filter?.unitId !== undefined && filter?.taskId !== undefined) {
+    return db.prepare('SELECT * FROM attempts WHERE unit_id = ? AND task_id = ? ORDER BY id')
+      .all(filter.unitId, filter.taskId)
+      .map(mapAttempt);
+  }
+  if (filter?.taskId !== undefined) {
     return db.prepare('SELECT * FROM attempts WHERE task_id = ? ORDER BY id').all(filter.taskId).map(mapAttempt);
   }
-  if (filter?.unitId) {
+  if (filter?.unitId !== undefined) {
     return db.prepare('SELECT * FROM attempts WHERE unit_id = ? ORDER BY id').all(filter.unitId).map(mapAttempt);
   }
   return db.prepare(sql.READ_ATTEMPTS).all().map(mapAttempt);
@@ -805,8 +807,8 @@ export function listAttempts(db: Statements, filter?: { readonly unitId?: string
 export function totalTokensUsed(db: Statements): number {
   const row = db.prepare(
     'SELECT COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0) AS total FROM attempts',
-  ).get() as { total: number };
-  return row.total;
+  ).get();
+  return totalRowSchema.parse(row).total;
 }
 
 export function recordCheckpoint(
