@@ -361,10 +361,12 @@ function probeRawFrameRejection(port, payload, timeoutMs) {
       resolveProbe(value);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.resume();
     socket.once('connect', () => {
       connected = true;
       socket.write(payload);
     });
+    socket.once('end', () => finish(connected));
     socket.once('close', () => finish(connected));
     socket.once('error', () => finish(connected));
   });

@@ -66,6 +66,15 @@ def close_conn(conn_id, rst=False):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
         except OSError:
             pass
+        try:
+            sock.shutdown(socket.SHUT_RD)
+        except OSError:
+            pass
+    else:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
     try:
         sock.close()
     except OSError:
