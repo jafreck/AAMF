@@ -147,7 +147,6 @@
     "Ensure cargo build --release compiles cleanly and design hot paths (push, replicate, sort, fetch) for zero unnecessary copies and bounded allocations. Live mixed-cluster interoperability between a pinned Celeborn 0.7.0 JVM Master/Worker and the Rust --release Worker (registration and bidirectional primary/replica replication) is verified externally via oracle.mjs qualify-live after offline migration completes."
   ],
   "policy": {
-    "apiCompatibility": "idiomatic",
     "prohibitedDependencies": [
       "jni",
       "j4rs",
