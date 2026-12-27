@@ -45,8 +45,6 @@ html, body, #app { margin: 0; height: 100%; background: #0d1117; color: #e6edf3;
 .diag-box pre { background: #0d1117; border: 1px solid #30363d; padding: 8px; border-radius: 6px; overflow-x: auto; max-height: 260px; font-size: 11px; white-space: pre-wrap; }
 .timeline-pane { display: flex; flex-direction: column; height: 100%; }
 .timeline-toolbar { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-bottom: 1px solid #21262d; font-size: 12px; color: #8b949e; }
-.timeline-zoom { display: flex; gap: 4px; }
-.timeline-zoom button { background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 4px; padding: 2px 8px; cursor: pointer; font-variant-numeric: tabular-nums; min-width: 28px; }
 .timeline-scroll { flex: 1; overflow: auto; background: #0d1117; }
 .timeline-grid { display: flex; flex-direction: column; min-width: 100%; }
 .timeline-header { position: sticky; top: 0; z-index: 3; display: flex; background: #0d1117; border-bottom: 1px solid #21262d; }

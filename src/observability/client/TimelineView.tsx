@@ -204,12 +204,7 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
   return (
     <div className="timeline-pane">
       <div className="timeline-toolbar">
-        <span>{attempts.length} attempts across {model.lanes.length} lanes · Ctrl/⌘ + scroll to zoom</span>
-        <div className="timeline-zoom">
-          <button type="button" onClick={() => applyZoom(zoom / 1.4)} aria-label="Zoom out">-</button>
-          <button type="button" onClick={() => applyZoom(1)}>{zoom.toFixed(1)}x</button>
-          <button type="button" onClick={() => applyZoom(zoom * 1.4)} aria-label="Zoom in">+</button>
-        </div>
+        <span>{attempts.length} attempts across {model.lanes.length} lanes</span>
       </div>
       <div className="timeline-scroll" ref={scrollRef}>
         <div className="timeline-grid" style={{ width: LABEL_WIDTH + canvasWidth }}>
