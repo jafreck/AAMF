@@ -3,17 +3,14 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { probeAdvisoryLock } from '../advisory-lock.ts';
 
-export const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
-export const liveStatusPath = (runDbFile: string) => join(dirname(runDbFile), 'live.json');
+const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
+const liveStatusPath = (runDbFile: string) => join(dirname(runDbFile), 'live.json');
 
 export type LivePhase = 'starting' | 'indexing' | 'planning' | 'scaffolding' | 'executing' | 'finalizing' | 'recovery' | 'finishing';
 
-export interface LiveActivity {
+export interface LiveStatus {
   readonly phase: LivePhase;
   readonly detail?: string;
-}
-
-export interface LiveStatus extends LiveActivity {
   readonly runId: string;
   readonly session: string;
   readonly started: number;
@@ -27,7 +24,7 @@ export interface LiveObservation {
 }
 
 export interface LiveSession {
-  report(activity: LiveActivity): void;
+  report(activity: { readonly phase: LivePhase; readonly detail?: string }): void;
   close(): void;
 }
 
@@ -55,7 +52,7 @@ function unlinkIfExists(filePath: string): void {
   }
 }
 
-export function probeSessionLock(runDbFile: string): boolean | undefined {
+function probeSessionLock(runDbFile: string): boolean | undefined {
   return probeAdvisoryLock(sessionLockPath(runDbFile));
 }
 

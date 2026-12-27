@@ -15,7 +15,7 @@ export function atomic<T>(db: DatabaseSync, body: () => T): T {
     const value = body();
     if (value instanceof Promise) throw new Error('Asynchronous transaction');
     if (before !== db.prepare('SELECT total_changes() n').get()?.n) {
-      db.exec('UPDATE runs SET revision = revision + 1, updated_at = updated_at');
+      db.prepare('UPDATE runs SET revision = revision + 1, updated_at = ?').run(Date.now());
     }
     db.exec('COMMIT');
     return value;

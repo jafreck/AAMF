@@ -9,7 +9,6 @@ CREATE TABLE runs (
   head_tree TEXT,
   source_fingerprint TEXT,
   source_manifest TEXT,
-  source_overview TEXT,
   architecture TEXT,
   skipped_sources_json TEXT NOT NULL DEFAULT '[]',
   error TEXT,
@@ -69,7 +68,8 @@ CREATE TABLE guidance (
   body TEXT NOT NULL,
   active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
   origin TEXT NOT NULL DEFAULT 'operator' CHECK (origin IN ('config', 'operator', 'replan')),
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  CHECK ((scope = 'global' AND target_id IS NULL) OR (scope != 'global' AND target_id IS NOT NULL))
 ) STRICT;
 
 CREATE TABLE attempts (
@@ -78,7 +78,7 @@ CREATE TABLE attempts (
   unit_id TEXT,
   task_id TEXT,
   kind TEXT NOT NULL CHECK (kind IN ('plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge', 'finalize')),
-  role TEXT,
+  role TEXT CHECK (role IS NULL OR role IN ('planner', 'worker', 'reviewer')),
   model TEXT,
   prompt_hash TEXT,
   base_commit TEXT,

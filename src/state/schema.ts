@@ -17,14 +17,17 @@ const runOwnerRow = z.object({
   identity: z.string(),
 });
 
-export function validateSchema(db: DatabaseSync): void {
+function validateSchema(db: DatabaseSync): void {
   const actual = db.prepare('PRAGMA user_version').get()?.user_version;
   if (actual !== SCHEMA_VERSION) {
     throw new Error(`Incompatible run.db schema version (${String(actual)}); expected ${SCHEMA_VERSION}`);
   }
+  if (!db.prepare(sql.READ_SCHEMA_PRESENT).get()) {
+    throw new Error('Incompatible run.db schema: missing runs table');
+  }
 }
 
-export function validateIntegrity(db: DatabaseSync): void {
+function validateIntegrity(db: DatabaseSync): void {
   if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) {
     throw new Error('Corrupt run.db; restore a known good backup');
   }
@@ -39,8 +42,10 @@ export function open(file: string, readOnly = false): DatabaseSync {
       db.exec(`BEGIN IMMEDIATE;\n${layout}COMMIT;`);
     }
     validateSchema(db);
-    validateIntegrity(db);
-    if (!readOnly) db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+    if (!readOnly) {
+      validateIntegrity(db);
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+    }
     return db;
   } catch (error) {
     db.close();
@@ -91,7 +96,9 @@ export function claim(db: DatabaseSync, spec: Spec): Writer {
       db.prepare("UPDATE attempts SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
       db.prepare("UPDATE units SET status = 'paused', updated_at = ? WHERE status IN ('running', 'verifying', 'reviewing')").run(now);
       db.prepare("UPDATE tasks SET status = 'paused', updated_at = ? WHERE status = 'running'").run(now);
-      db.prepare('UPDATE runs SET owner = ?, updated_at = ? WHERE id = ?').run(session, now, runId);
+      db.prepare(
+        "UPDATE runs SET owner = ?, error = NULL, status = CASE WHEN status IN ('failed', 'cancelled', 'running') THEN 'paused' ELSE status END, updated_at = ? WHERE id = ?",
+      ).run(session, now, runId);
     }
     db.prepare("INSERT INTO events(session_id, kind, target, detail_json, created_at) VALUES(?, 'session', ?, ?, ?)")
       .run(session, spec.name, JSON.stringify({ runtime: spec.agents.runtime, concurrency: spec.agents.concurrency }), now);

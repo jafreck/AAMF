@@ -381,7 +381,6 @@ export async function initialize(s: Services): Promise<void> {
   setSourceBinding(s.writer, {
     fingerprint: s.source.fingerprint,
     manifest: sourceManifest(s.source) ?? null,
-    overview: s.source.overview,
   });
   setRunHead(s.writer, first, 'init');
   recordCheckpoint(s.writer, { name: 'init', stage: 0, revision: first });

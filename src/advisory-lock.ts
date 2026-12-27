@@ -1,4 +1,4 @@
-import { lstatSync, statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 function errnoCode(error: unknown): string | undefined {
@@ -6,9 +6,14 @@ function errnoCode(error: unknown): string | undefined {
     ? error.code : undefined;
 }
 
-function sqliteErrorCode(error: unknown): number | undefined {
+export function sqliteErrorCode(error: unknown): number | undefined {
   return error && typeof error === 'object' && 'errcode' in error && typeof error.errcode === 'number'
     ? error.errcode : undefined;
+}
+
+export function isSqliteBusyError(error: unknown): boolean {
+  const code = sqliteErrorCode(error);
+  return code !== undefined && ((code & 0xff) === 5 || (code & 0xff) === 6);
 }
 
 export function acquireAdvisoryLock(file: string, label: string): () => void {
@@ -24,21 +29,31 @@ export function acquireAdvisoryLock(file: string, label: string): () => void {
   const db = new DatabaseSync(file);
   try {
     db.exec('PRAGMA busy_timeout=250; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       db.close();
     };
   } catch (error) {
     db.close();
-    throw new Error(`${label} locked: ${file}`, { cause: error });
+    if (isSqliteBusyError(error)) {
+      throw new Error(`${label} locked: ${file}`, { cause: error });
+    }
+    throw error;
   }
 }
 
 export function probeAdvisoryLock(file: string): boolean | undefined {
+  let info;
   try {
-    statSync(file);
+    info = lstatSync(file);
   } catch (error) {
     if (errnoCode(error) === 'ENOENT') return undefined;
     throw error;
+  }
+  if (!info.isFile() || info.nlink !== 1 || info.size !== 0) {
+    throw new Error(`Invalid advisory lock: ${file}`);
   }
   const db = new DatabaseSync(file, { readOnly: true });
   try {
@@ -46,7 +61,7 @@ export function probeAdvisoryLock(file: string): boolean | undefined {
     db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').all();
     return false;
   } catch (error) {
-    if (sqliteErrorCode(error) === 5) return true;
+    if (isSqliteBusyError(error)) return true;
     throw error;
   } finally {
     db.close();

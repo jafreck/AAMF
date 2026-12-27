@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { isSqliteBusyError, sqliteErrorCode } from '../advisory-lock.ts';
 import type { GuidanceRecord } from '../contracts.ts';
 import { readLiveObservation, type LiveObservation } from './live.ts';
 import { reopen, SCHEMA_VERSION, snapshot } from './schema.ts';
@@ -13,6 +14,8 @@ import {
   mapRun,
   mapTask,
   mapUnit,
+  readTaskDepsMap,
+  readUnitDepsMap,
   type AttemptRecord,
   type CheckpointRecord,
   type EventRecord,
@@ -29,10 +32,6 @@ export type RunAvailability = 'absent' | 'uninitialized' | 'ready' | 'unreadable
 export interface RunMarker {
   readonly runId: string;
   readonly revision: number;
-}
-
-export interface RunHeadMarker extends RunMarker {
-  readonly owner: string | null;
 }
 
 export interface CostTotals {
@@ -58,39 +57,41 @@ export interface RunFacts {
 
 const versionRow = z.object({ user_version: z.number() });
 const unchangedRow = z.object({ id: z.string(), revision: z.number(), owner: z.string().nullable() });
-const unitDepRow = z.object({ unit_id: z.string(), depends_on: z.string() });
-const taskDepRow = z.object({ task_id: z.string(), depends_on: z.string() });
+const unreadableSqliteCodes = new Set([1, 3, 10, 11, 14, 26]);
 
-export function runAvailability(file: string): RunAvailability {
-  if (!existsSync(file)) return 'absent';
-  try {
-    using db = new DatabaseSync(file, { readOnly: true });
-    const version = versionRow.parse(db.prepare(sql.READ_VERSION).get()).user_version;
-    if (version === 0) {
-      const present = db.prepare(sql.READ_SCHEMA_PRESENT).get();
-      return present ? 'unsupported' : 'uninitialized';
-    }
-    if (version !== SCHEMA_VERSION) return 'unsupported';
-    const run = db.prepare(sql.READ_UNCHANGED).get();
-    return run ? 'ready' : 'uninitialized';
-  } catch {
-    return 'unreadable';
-  }
-}
-
-export function readHeadMarker(db: Statements): RunHeadMarker | null {
+export function readHeadMarker(db: Statements): (RunMarker & { readonly owner: string | null }) | null {
   const row = db.prepare(sql.READ_UNCHANGED).get();
   if (!row) return null;
   const parsed = unchangedRow.parse(row);
   return { runId: parsed.id, revision: parsed.revision, owner: parsed.owner };
 }
 
-export function readMarker(db: Statements): RunMarker | null {
-  const marker = readHeadMarker(db);
-  return marker ? { runId: marker.runId, revision: marker.revision } : null;
+export function runAvailability(file: string, busyTimeoutMs = 5000): RunAvailability {
+  if (!existsSync(file)) return 'absent';
+  try {
+    using db = new DatabaseSync(file, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
+    const version = versionRow.parse(db.prepare(sql.READ_VERSION).get()).user_version;
+    if (version === 0) {
+      const present = db.prepare(sql.READ_SCHEMA_PRESENT).get();
+      return present ? 'unsupported' : 'uninitialized';
+    }
+    if (version !== SCHEMA_VERSION) return 'unsupported';
+    return readHeadMarker(db) ? 'ready' : 'uninitialized';
+  } catch (error) {
+    if (isSqliteBusyError(error)) throw error;
+    const code = sqliteErrorCode(error);
+    if (code !== undefined && (code & 0xff) === 14 && !existsSync(file)) {
+      return 'absent';
+    }
+    if (error instanceof z.ZodError || (code !== undefined && unreadableSqliteCodes.has(code & 0xff))) {
+      return 'unreadable';
+    }
+    throw error;
+  }
 }
 
-export function summarizeCost(attempts: readonly AttemptRecord[]): CostTotals {
+function summarizeCost(attempts: readonly AttemptRecord[]): CostTotals {
   let calls = 0;
   let inputTokens = 0;
   let outputTokens = 0;
@@ -112,20 +113,8 @@ export function readFacts(db: Statements): RunFacts | null {
   const rawRun = db.prepare(sql.READ_RUN).get();
   if (!rawRun) return null;
   const run = mapRun(rawRun);
-  const unitDeps = new Map<string, string[]>();
-  for (const raw of db.prepare(sql.READ_UNIT_DEPS).all()) {
-    const { unit_id, depends_on } = unitDepRow.parse(raw);
-    const list = unitDeps.get(unit_id);
-    if (list) list.push(depends_on);
-    else unitDeps.set(unit_id, [depends_on]);
-  }
-  const taskDeps = new Map<string, string[]>();
-  for (const raw of db.prepare(sql.READ_TASK_DEPS).all()) {
-    const { task_id, depends_on } = taskDepRow.parse(raw);
-    const list = taskDeps.get(task_id);
-    if (list) list.push(depends_on);
-    else taskDeps.set(task_id, [depends_on]);
-  }
+  const unitDeps = readUnitDepsMap(db);
+  const taskDeps = readTaskDepsMap(db);
   const units = db.prepare(sql.READ_UNITS).all().map(row => mapUnit(row, unitDeps));
   const tasks = db.prepare(sql.READ_TASKS).all().map(row => mapTask(row, taskDeps));
   const guidance = db.prepare(sql.READ_GUIDANCE).all().map(mapGuidance);

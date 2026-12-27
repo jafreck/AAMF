@@ -208,7 +208,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
   try {
     const writer = claim(db, spec);
     const rev0 = { commit: '0'.repeat(40), tree: '1'.repeat(40) };
-    setSourceBinding(writer, { fingerprint: 'demo-fp', manifest: null, overview: '{}' });
+    setSourceBinding(writer, { fingerprint: 'demo-fp', manifest: null });
     setRunHead(writer, rev0, 'running');
     recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev0 });
     savePlan(writer, planDef);

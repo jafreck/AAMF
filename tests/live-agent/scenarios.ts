@@ -231,7 +231,6 @@ export async function openSeededScenario(
   setSourceBinding(writer, {
     fingerprint: source.fingerprint,
     manifest: sourceManifest(source) ?? null,
-    overview: source.overview,
   });
   setRunHead(writer, initRev, 'init');
   recordCheckpoint(writer, { name: 'init', stage: 0, revision: initRev });
