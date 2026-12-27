@@ -1,20 +1,33 @@
-import { constants, existsSync } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
-import { posix } from 'node:path';
+import { constants } from 'node:fs';
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Sandbox, type LoopbackListener, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
 import { cloneDirCow } from '@cadre-dev/workspace';
 import type { Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
   cacheEnvironment,
+  isIgnoredPath,
   language,
   sharedCacheEnvironment,
   type CommandOutput,
   type LanguageAdapter,
   type SandboxCommandRunner,
 } from '../languages/index.ts';
-import { makeWritableRecursive, preservesPosixMode } from '../platform.ts';
+import { containsPath, errorCode, makeWritableRecursive, preservesPosixMode, verifyConfinement } from '../platform.ts';
 
 const SHELL_BUILTINS = new Set([
   'assoc', 'break', 'call', 'cd', 'chdir', 'cls', 'color', 'copy', 'date', 'del', 'dir',
@@ -29,7 +42,7 @@ export function isShellBuiltin(name: string): boolean {
 }
 
 export function directCommand(command: string): { command: string; args: string[] } | undefined {
-  if (!command.trim() || /[&|<>^%$`\r\n]/.test(command) || /![A-Za-z_]\w*!/.test(command)) return undefined;
+  if (!command.trim() || /[&|<>^%$`\r\n\\]/.test(command) || /![A-Za-z_]\w*!/.test(command)) return undefined;
   const tokens: string[] = [];
   let i = 0;
   while (i < command.length) {
@@ -41,7 +54,6 @@ export function directCommand(command: string): { command: string; args: string[
       let closed = false;
       while (i < command.length) {
         if (command[i] === '"') {
-          if (token.endsWith('\\')) return undefined;
           i++;
           closed = true;
           break;
@@ -53,77 +65,178 @@ export function directCommand(command: string): { command: string; args: string[
     } else {
       let token = '';
       while (i < command.length && command[i] !== ' ' && command[i] !== '\t') {
-        if (command[i] === '"' || command[i] === "'" || command[i] === ';') return undefined;
+        if (/["';*?[\]~#(){}]/.test(command[i])) return undefined;
         token += command[i++];
       }
       tokens.push(token);
     }
   }
   const executable = tokens[0];
-  if (!executable || SHELL_BUILTINS.has(executable.toLowerCase()) || /\.(?:cmd|bat)$/i.test(executable)) {
+  if (
+    !executable
+    || /^[A-Za-z_][A-Za-z0-9_]*=/.test(executable)
+    || SHELL_BUILTINS.has(executable.toLowerCase())
+    || /\.(?:cmd|bat)$/i.test(executable)
+  ) {
     return undefined;
   }
   return { command: executable, args: tokens.slice(1) };
 }
 
-async function assertNoSymlinks(src: string, exclude: readonly string[], signal: AbortSignal): Promise<void> {
-  for (const entry of await readdir(src, { withFileTypes: true })) {
-    signal.throwIfAborted();
-    const from = join(src, entry.name);
-    if (exclude.includes(from)) continue;
-    if (entry.isSymbolicLink()) throw new Error(`Refusing to copy symlink into sandbox: ${from}`);
-    if (entry.isDirectory()) await assertNoSymlinks(from, exclude, signal);
+async function assertSafeSymlink(
+  entryPath: string,
+  srcRoot: string,
+): Promise<{ readonly target: string; readonly isDirectory: boolean }> {
+  const linkTarget = await readlink(entryPath);
+  if (isAbsolute(linkTarget) || (process.platform === 'win32' && /^[A-Za-z]:/.test(linkTarget))) {
+    throw new Error(`Refusing to copy absolute symlink into sandbox: ${entryPath}`);
+  }
+  const relDir = relative(srcRoot, dirname(entryPath));
+  const sepPattern = process.platform === 'win32' ? /[/\\]/ : /\//;
+  let depth = relDir ? relDir.split(sepPattern).filter(Boolean).length : 0;
+  for (const segment of linkTarget.split(sepPattern)) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      depth -= 1;
+      if (depth < 0) {
+        throw new Error(`Refusing to copy escaping symlink into sandbox: ${entryPath}`);
+      }
+    } else {
+      depth += 1;
+    }
+  }
+  const lexicalTarget = resolve(dirname(entryPath), linkTarget);
+  if (!containsPath(srcRoot, lexicalTarget)) {
+    throw new Error(`Refusing to copy escaping symlink into sandbox: ${entryPath}`);
+  }
+  let resolvedTarget: string;
+  try {
+    resolvedTarget = await realpath(entryPath);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      throw new Error(`Refusing to copy broken symlink into sandbox: ${entryPath}`, { cause: error });
+    }
+    throw error;
+  }
+  if (!containsPath(srcRoot, resolvedTarget)) {
+    throw new Error(`Refusing to copy escaping symlink into sandbox: ${entryPath}`);
+  }
+  const targetStat = await lstat(resolvedTarget);
+  return { target: linkTarget, isDirectory: targetStat.isDirectory() };
+}
+
+async function canonicalizeExcludePath(item: string): Promise<string> {
+  const resolved = resolve(item);
+  const parent = dirname(resolved);
+  if (parent === resolved) return resolved;
+  const tail: string[] = [basename(resolved)];
+  let ancestor = parent;
+  for (;;) {
+    try {
+      const canonicalAncestor = await realpath(ancestor);
+      return join(canonicalAncestor, ...tail);
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+      const next = dirname(ancestor);
+      if (next === ancestor) return join(ancestor, ...tail);
+      tail.unshift(basename(ancestor));
+      ancestor = next;
+    }
   }
 }
 
-export async function cloneDirectory(src: string, dest: string, exclude: readonly string[], signal: AbortSignal) {
+async function assertSafeSymlinks(
+  src: string,
+  srcRoot: string,
+  exclude: readonly string[],
+  signal: AbortSignal,
+): Promise<void> {
   for (const entry of await readdir(src, { withFileTypes: true })) {
     signal.throwIfAborted();
     const from = join(src, entry.name);
-    const to = join(dest, entry.name);
     if (exclude.includes(from)) continue;
-    if (entry.isSymbolicLink()) throw new Error(`Refusing to copy symlink into sandbox: ${from}`);
-    if (!entry.isDirectory()) {
-      await copyFile(from, to, constants.COPYFILE_FICLONE);
-    } else if (exclude.some(item => item.startsWith(from + sep))) {
-      await mkdir(to);
-      await cloneDirectory(from, to, exclude, signal);
-    } else {
-      await assertNoSymlinks(from, exclude, signal);
-      if (!await cloneDirCow(from, to, { fallbackToCopy: true })) {
-        throw new Error(`Cannot copy ${from}`);
+    if (entry.isSymbolicLink()) await assertSafeSymlink(from, srcRoot);
+    else if (entry.isDirectory()) await assertSafeSymlinks(from, srcRoot, exclude, signal);
+  }
+}
+
+export async function cloneDirectory(
+  src: string,
+  dest: string,
+  exclude: readonly string[],
+  signal: AbortSignal,
+): Promise<void> {
+  const canonicalSrc = await realpath(src);
+  const canonicalExclude = await Promise.all(exclude.map(canonicalizeExcludePath));
+
+  async function walk(currentSrc: string, currentDest: string): Promise<void> {
+    for (const entry of await readdir(currentSrc, { withFileTypes: true })) {
+      signal.throwIfAborted();
+      const from = join(currentSrc, entry.name);
+      const to = join(currentDest, entry.name);
+      if (canonicalExclude.includes(from)) continue;
+      if (entry.isSymbolicLink()) {
+        const link = await assertSafeSymlink(from, canonicalSrc);
+        if (process.platform === 'win32') {
+          await symlink(link.target, to, link.isDirectory ? 'dir' : 'file');
+        } else {
+          await symlink(link.target, to);
+        }
+      } else if (!entry.isDirectory()) {
+        await copyFile(from, to, constants.COPYFILE_FICLONE);
+      } else if (canonicalExclude.some(item => item.startsWith(from + sep))) {
+        await mkdir(to);
+        await walk(from, to);
+      } else {
+        await assertSafeSymlinks(from, canonicalSrc, canonicalExclude, signal);
+        if (!await cloneDirCow(from, to, { fallbackToCopy: true })) {
+          throw new Error(`Cannot copy ${from}`);
+        }
       }
     }
   }
+
+  await walk(canonicalSrc, dest);
 }
 
 async function removeTree(root: string) {
   try {
     await rm(root, { recursive: true, force: true });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'EACCES' && code !== 'EPERM') throw error;
-    await makeWritableRecursive(root);
-    await rm(root, { recursive: true, force: true });
+    const code = errorCode(error);
+    if (code !== 'EACCES' && code !== 'EPERM') {
+      process.emitWarning(`Failed to remove sandbox directory ${root}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    try {
+      await makeWritableRecursive(root);
+    } catch (chmodError) {
+      process.emitWarning(`Failed to relax permissions in ${root}: ${chmodError instanceof Error ? chmodError.message : String(chmodError)}`);
+    }
+    try {
+      await rm(root, { recursive: true, force: true });
+    } catch (retryError) {
+      process.emitWarning(`Failed to remove sandbox directory ${root}: ${retryError instanceof Error ? retryError.message : String(retryError)}`);
+    }
   }
 }
 
 async function statIfPresent(target: string) {
-  return lstat(target).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined;
+  try {
+    return await lstat(target);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return undefined;
     throw error;
-  });
+  }
 }
 
-export async function listFiles(root: string, excludeAbs?: string): Promise<string[]> {
+async function listFiles(root: string, adapter?: LanguageAdapter): Promise<string[]> {
   const result: string[] = [];
-  const skip = excludeAbs ? resolve(excludeAbs) : undefined;
   async function walk(dir: string) {
     for (const entry of await readdir(join(root, dir), { withFileTypes: true })) {
       if (!dir && entry.name === '.git') continue;
       const rel = dir ? posix.join(dir, entry.name) : entry.name;
-      const abs = join(root, rel);
-      if (skip && abs === skip) continue;
+      if (adapter && isIgnoredPath(adapter, rel, entry.isDirectory())) continue;
       if (entry.isDirectory()) await walk(rel);
       else if (entry.isFile() || entry.isSymbolicLink()) result.push(rel);
     }
@@ -134,7 +247,6 @@ export async function listFiles(root: string, excludeAbs?: string): Promise<stri
 
 export interface SandboxJob {
   readonly cwd: string;
-  readonly root: string;
   readonly files: readonly string[];
   readonly adapter: LanguageAdapter;
   exec(
@@ -142,8 +254,6 @@ export interface SandboxJob {
     vars?: Record<string, string | undefined>,
     options?: {
       readonly oracle?: boolean;
-      readonly readOnly?: boolean;
-      readonly timeoutMs?: number;
       readonly readableRoots?: readonly string[];
     },
   ): Promise<SandboxExecResult>;
@@ -188,24 +298,41 @@ async function withSandbox<T>(
     await mkdir(scratch);
     await options.beforeClone?.(root);
     const adapter = language(spec, spec.target.language);
-    await cloneDirectory(resolve(sourceCwd), cwd, [join(resolve(sourceCwd), '.git'), state], signal);
+    await cloneDirectory(
+      resolve(sourceCwd),
+      cwd,
+      [join(resolve(sourceCwd), '.git'), state],
+      signal,
+    );
     const offline = spec.checks.offline;
     const sharedCacheSource = join(state, 'sandbox', 'shared-cache');
-    const sharedCacheRoot = options.sharedCache
+    const sharedCacheStat = options.sharedCache
       && !offline
       && Object.keys(adapter.env.sharedCache).length > 0
-      && existsSync(sharedCacheSource)
-      ? join(scratch, 'shared-cache')
+      ? await statIfPresent(sharedCacheSource)
       : undefined;
-    if (sharedCacheRoot && !await cloneDirCow(sharedCacheSource, sharedCacheRoot, { fallbackToCopy: true })) {
-      throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
+    if (sharedCacheStat?.isSymbolicLink()) {
+      throw new Error(`Refusing to clone symlinked shared cache: ${sharedCacheSource}`);
+    }
+    const sharedCacheRoot = sharedCacheStat?.isDirectory()
+      ? join(root, 'shared-cache')
+      : undefined;
+    if (sharedCacheRoot) {
+      const canonicalShared = await realpath(sharedCacheSource);
+      if (!await cloneDirCow(canonicalShared, sharedCacheRoot, { fallbackToCopy: true })) {
+        throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
+      }
     }
     const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(adapter, sharedCacheRoot) : undefined;
     const sandbox = new Sandbox({
       mode: 'auto',
       scratchBaseDir: scratch,
-      protectedRoots: { defaultDenyParentRoots: [state] },
+      protectedRoots: {
+        defaultDenyParentRoots: [state],
+        deniedWriteRoots: [spec.target.path, spec.source.path],
+      },
     });
+    await verifyConfinement(sandbox, state);
     return await fn({
       root,
       cwd,
@@ -222,7 +349,11 @@ async function withSandbox<T>(
           shell: !direct,
           signal,
           network: { mode: 'none', listeners: execOptions.loopbackListeners },
-          writableRoots: [scratch, ...(execOptions.writableRoots ?? [cwd])],
+          writableRoots: [
+            scratch,
+            ...(sharedCacheRoot ? [sharedCacheRoot] : []),
+            ...(execOptions.writableRoots ?? [cwd]),
+          ],
           readableRoots: [root, ...(execOptions.readableRoots ?? [])],
           timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },
           unixSocketDir: execOptions.unixSocketDir,
@@ -235,7 +366,6 @@ async function withSandbox<T>(
               dirname(process.execPath),
               process.env.PATH ?? '',
             ].join(delimiter),
-            ...(!sandbox.confined && { TMPDIR: scratch, ...(!preservesPosixMode() && { TEMP: scratch, TMP: scratch }) }),
             ...(offline && adapter.env.offline),
             ...execOptions.vars,
           },
@@ -264,16 +394,15 @@ export async function runInSandbox<T>(
       if (oracleSocketDir) await mkdir(oracleSocketDir, { recursive: true, mode: 0o700 });
     },
   }, async ctx => {
-    const files = await listFiles(ctx.cwd);
+    const files = await listFiles(ctx.cwd, ctx.adapter);
     return fn({
       cwd: ctx.cwd,
-      root: ctx.root,
       files,
       adapter: ctx.adapter,
       exec(command, vars, options = {}) {
         return ctx.exec(command, {
           writableRoots: [
-            ...(options.readOnly ? [] : [ctx.cwd]),
+            ctx.cwd,
             ...(options.oracle && oracleNetworkDir ? [oracleNetworkDir] : []),
           ],
           readableRoots: [
@@ -281,7 +410,7 @@ export async function runInSandbox<T>(
             ...(oracleAssets ? [oracleAssets] : []),
             ...(options.readableRoots ?? []),
           ],
-          timeoutMs: options.timeoutMs ?? (options.oracle ? spec.target.oracle?.timeoutMs : undefined),
+          timeoutMs: options.oracle ? spec.target.oracle?.timeoutMs : undefined,
           unixSocketDir: options.oracle ? oracleSocketDir : undefined,
           loopbackListeners: options.oracle ? spec.target.oracle?.loopbackListeners : undefined,
           vars: {
@@ -304,8 +433,9 @@ export async function formatInSandbox(
   command: string,
   signal: AbortSignal,
 ): Promise<void> {
+  if (!targetPaths.length) return;
   await withSandbox(spec, 'fmt-', cwd, signal, {}, async ctx => {
-    const existing = new Set(await listFiles(ctx.cwd));
+    const existing = new Set(await listFiles(ctx.cwd, ctx.adapter));
     const allowed = targetPaths.includes('.') ? [...existing] : targetPaths.filter(file => existing.has(file));
     if (!allowed.length) return;
     const result = await ctx.exec(command);
@@ -315,8 +445,12 @@ export async function formatInSandbox(
       const src = join(ctx.cwd, file);
       if (!(await statIfPresent(src))?.isFile()) continue;
       const dst = join(cwd, file);
+      const dstStat = await statIfPresent(dst);
+      if (dstStat && !dstStat.isFile()) {
+        throw new Error(`Refusing to overwrite non-file path during formatting: ${file}`);
+      }
       const next = await readFile(src);
-      const prior = await readFile(dst).catch(() => undefined);
+      const prior = dstStat ? await readFile(dst) : undefined;
       if (!prior || !next.equals(prior)) await writeFile(dst, next);
     }
   });
@@ -334,7 +468,7 @@ export async function reconcileInSandbox(
   ) => Promise<readonly string[]>,
 ): Promise<readonly string[]> {
   return withSandbox(spec, 'rec-', cwd, signal, { sharedCache: true }, async ctx => {
-    const files = await listFiles(ctx.cwd);
+    const files = await listFiles(ctx.cwd, ctx.adapter);
     const runner: SandboxCommandRunner = async (command, vars, options) => {
       const result = await ctx.exec(command, {
         vars,
@@ -355,6 +489,9 @@ export async function reconcileInSandbox(
       const dst = join(cwd, file);
       const srcStat = await statIfPresent(src);
       const dstStat = await statIfPresent(dst);
+      if (dstStat && !dstStat.isFile()) {
+        throw new Error(`Refusing to modify non-file path during lockfile reconciliation: ${file}`);
+      }
       if (!srcStat) {
         if (dstStat) {
           await rm(dst, { force: true });
@@ -364,9 +501,9 @@ export async function reconcileInSandbox(
       }
       if (!srcStat.isFile()) continue;
       const next = await readFile(src);
-      const prior = dstStat?.isFile() ? await readFile(dst) : undefined;
+      const prior = dstStat ? await readFile(dst) : undefined;
       const srcMode = preservesPosixMode() ? (srcStat.mode & 0o100 ? 0o755 : 0o644) : undefined;
-      const dstMode = preservesPosixMode() && dstStat?.isFile() ? (dstStat.mode & 0o100 ? 0o755 : 0o644) : undefined;
+      const dstMode = preservesPosixMode() && dstStat ? (dstStat.mode & 0o100 ? 0o755 : 0o644) : undefined;
       if (!prior || !next.equals(prior) || srcMode !== dstMode) {
         await mkdir(dirname(dst), { recursive: true });
         await writeFile(dst, next);

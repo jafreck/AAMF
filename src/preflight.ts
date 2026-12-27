@@ -5,10 +5,11 @@ import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promis
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Sandbox } from '@cadre-dev/framework/sandbox';
+import { defaultCliForRuntime } from './agents/provider.ts';
 import { explain, type Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
-import { containsPath, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
+import { containsPath, errorCode, nullDevice, preservesPosixMode, resolveExecutable } from './platform.ts';
 import { isShellBuiltin } from './verification/sandbox.ts';
 
 const exec = promisify(execFile);
@@ -21,7 +22,7 @@ async function location(input: string) {
       await lstat(root);
       break;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || root === dirname(root)) throw error;
+      if (errorCode(error) !== 'ENOENT' || root === dirname(root)) throw error;
       parts.unshift(basename(root));
       root = dirname(root);
     }
@@ -87,7 +88,7 @@ async function gitHealth(target: string, autoInit: boolean, signal: AbortSignal)
   try {
     await lstat(directory);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (errorCode(error) !== 'ENOENT') throw error;
     if (!autoInit) throw new Error(`No Git repository at ${target} and autoInit is disabled`);
     return { version, initializationRequired: true };
   }
@@ -130,21 +131,17 @@ export function targetTools(spec: Spec): string[] {
   return [...executables];
 }
 
-const defaultCliByRuntime: Record<Exclude<Spec['agents']['runtime'], 'replay'>, string> = {
-  copilot: 'copilot',
-  'claude-code': 'claude',
-  deepseek: 'dsh',
-  antigravity: 'agy',
-};
-
 async function probeRuntime(spec: Spec, sandbox: Sandbox, cwd: string, signal: AbortSignal) {
   const { runtime, cliCommand } = spec.agents;
   if (runtime === 'replay') return { runtime };
-  const command = cliCommand ?? defaultCliByRuntime[runtime];
+  const command = cliCommand ?? defaultCliForRuntime(runtime);
   const resolved = resolveExecutable(command);
-  const readableRoots = [dirname(resolve(resolved ?? command))];
+  if (!resolved) {
+    throw new Error(`Missing agent runtime executable for ${runtime}: ${command}`);
+  }
+  const readableRoots = [dirname(resolve(resolved))];
   const result = await sandbox.exec({
-    command: resolved ?? command,
+    command: resolved,
     args: ['--version'],
     cwd,
     network: { mode: 'none' },

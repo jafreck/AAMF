@@ -19,9 +19,19 @@ export interface BuiltPrompt {
 }
 
 const INLINE_LIMIT = 64 * 1024;
+const schemaJsonCache = new WeakMap<z.ZodType, string>();
 
-export function sha256(value: string | Buffer): string {
+function sha256(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+function serializedSchema(schema: z.ZodType): string {
+  let json = schemaJsonCache.get(schema);
+  if (!json) {
+    json = canonical(z.toJSONSchema(schema, { io: 'input', reused: 'ref' }));
+    schemaJsonCache.set(schema, json);
+  }
+  return json;
 }
 
 function maybeAttach(
@@ -43,7 +53,7 @@ export function buildPrompt(
 ): BuiltPrompt {
   const roleDef = ROLES[assignment.role];
   const schema = outputSchemaFor(assignment.job);
-  const jsonSchema = canonical(z.toJSONSchema(schema, { io: 'input', reused: 'ref' }));
+  const jsonSchema = serializedSchema(schema);
   const commands = resolveCommands(spec);
   const attachments: PromptAttachment[] = [];
 

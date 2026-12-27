@@ -1,10 +1,36 @@
-import { isProgressAgentEvent } from '@cadre-dev/framework/agent';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isProgressAgentEvent, type AgentResponse } from '@cadre-dev/framework/agent';
 import { describe, expect, it } from 'vitest';
-import { parseJsonResponse } from '../../../src/agents/index.ts';
+import { createDispatch, parseJsonResponse } from '../../../src/agents/index.ts';
 import { buildPrompt } from '../../../src/agents/prompt.ts';
+import {
+  defaultCliForRuntime,
+  extractTerminalContent,
+  ProviderFailure,
+  TransportFailure,
+} from '../../../src/agents/provider.ts';
 import { resolveModelRoute, ROLES } from '../../../src/agents/roles.ts';
-import { ResponseCorrection } from '../../../src/contracts.ts';
+import { measured } from '../../../src/agents/usage.ts';
+import { parseConfig } from '../../../src/config.ts';
+import { ResponseCorrection, type Accounting } from '../../../src/contracts.ts';
 import { makeSpec } from '../../shared/fixtures.ts';
+
+function fakeResponse(overrides: Partial<AgentResponse> = {}): AgentResponse {
+  return {
+    adapter: 'claude',
+    ok: true,
+    status: 'completed',
+    exitCode: 0,
+    text: '{"status":"pass","summary":"ok"}',
+    stderr: '',
+    durationMs: 100,
+    usage: null,
+    toolCalls: [],
+    ...overrides,
+  };
+}
 
 describe('3-role agents and prompt builder', () => {
   const spec = makeSpec('/tmp/prompt-test', {
@@ -18,15 +44,22 @@ describe('3-role agents and prompt builder', () => {
   });
 
   it('grants write+shell only to worker and read-only to planner and reviewer', () => {
-    expect(ROLES.planner.grants).toEqual({ read: true, write: false, shell: false });
-    expect(ROLES.reviewer.grants).toEqual({ read: true, write: false, shell: false });
-    expect(ROLES.worker.grants).toEqual({ read: true, write: true, shell: true });
+    expect(ROLES.planner.grants).toEqual({ write: false, shell: false });
+    expect(ROLES.reviewer.grants).toEqual({ write: false, shell: false });
+    expect(ROLES.worker.grants).toEqual({ write: true, shell: true });
   });
 
   it('routes models by role and escalates on retry attempt threshold', () => {
     expect(resolveModelRoute(spec.agents, { role: 'planner', attempt: 1 }).model).toBe('opus');
     expect(resolveModelRoute(spec.agents, { role: 'worker', attempt: 1 }).model).toBe('sonnet');
     expect(resolveModelRoute(spec.agents, { role: 'worker', attempt: 2 }).model).toBe('opus');
+  });
+
+  it('centralizes default CLI executables per runtime', () => {
+    expect(defaultCliForRuntime('copilot')).toBe('copilot');
+    expect(defaultCliForRuntime('claude-code')).toBe('claude');
+    expect(defaultCliForRuntime('deepseek')).toBe('dsh');
+    expect(defaultCliForRuntime('antigravity')).toBe('agy');
   });
 
   it('includes scoped guidance and spills oversized diagnostics to attachments', () => {
@@ -48,7 +81,7 @@ describe('3-role agents and prompt builder', () => {
     expect(built.attachments[0].content).toBe(bigDiagnostics);
   });
 
-  it('parses bare JSON, fenced JSON, and prose-wrapped JSON while rejecting invalid text', () => {
+  it('parses bare JSON, fenced JSON, prose with unmatched braces, and backticks inside JSON strings', () => {
     expect(parseJsonResponse('{"status":"pass","summary":"ok"}')).toEqual({ status: 'pass', summary: 'ok' });
     expect(parseJsonResponse('```json\n{"status":"pass","summary":"fenced"}\n```')).toEqual({
       status: 'pass',
@@ -63,10 +96,163 @@ describe('3-role agents and prompt builder', () => {
     expect(parseJsonResponse(
       'Finished checks. {"status":"pass","summary":"braces } inside string"}',
     )).toEqual({ status: 'pass', summary: 'braces } inside string' });
+    expect(parseJsonResponse(
+      'Prose mentions { unmatched opening brace and "stray quote.\n{"status":"pass","summary":"recovered","nested":{"a":1}}',
+    )).toEqual({ status: 'pass', summary: 'recovered', nested: { a: 1 } });
+    expect(parseJsonResponse(
+      '```json\n{"status":"pass","summary":"handled ```code``` fence inside string"}\n```',
+    )).toEqual({ status: 'pass', summary: 'handled ```code``` fence inside string' });
 
     expect(() => parseJsonResponse('')).toThrow(ResponseCorrection);
+    expect(() => parseJsonResponse('   \n\t  ')).toThrow(ResponseCorrection);
     expect(() => parseJsonResponse('no json object here')).toThrow(ResponseCorrection);
     expect(() => parseJsonResponse('```json\n{ broken\n```')).toThrow(ResponseCorrection);
+  });
+
+  it('includes provider error details and rejects whitespace-only terminal content consistently', () => {
+    expect(() => extractTerminalContent(fakeResponse({ text: '' }))).toThrow(ProviderFailure);
+    expect(() => extractTerminalContent(fakeResponse({ text: '   \n\t  ' }))).toThrow(ProviderFailure);
+    expect(() => extractTerminalContent(fakeResponse({
+      ok: false,
+      exitCode: 1,
+      error: { kind: 'unknown', message: 'authentication expired' },
+    }))).toThrow(/authentication expired/);
+    expect(() => extractTerminalContent(fakeResponse({
+      ok: false,
+      exitCode: 1,
+      error: { kind: 'rate-limit', message: 'quota exhausted', retryAfterMs: 5000 },
+    }))).toThrow(TransportFailure);
+    expect(() => extractTerminalContent(fakeResponse({
+      ok: false,
+      exitCode: 1,
+      error: { kind: 'rate-limit', message: 'quota exhausted', retryAfterMs: 5000 },
+    }))).toThrow(/quota exhausted/);
+    expect(() => extractTerminalContent(fakeResponse({
+      ok: false,
+      status: 'timed-out',
+      timeoutAxis: 'inactivity',
+      error: { kind: 'unknown', message: 'no output for 30s' },
+    }))).toThrow(/no output for 30s/);
+  });
+
+  it('applies costOverrides when cache fields are omitted or byModel includes zero-token unknown rows', () => {
+    const overrides = {
+      sonnet: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+    };
+    const withoutCacheFields = measured(fakeResponse({
+      model: 'sonnet',
+      usage: {
+        status: 'complete',
+        model: 'sonnet',
+        input: 1_000_000,
+        output: 100_000,
+      },
+    }), overrides);
+    expect(withoutCacheFields.costSource).toBe('estimated');
+    expect(withoutCacheFields.cost).toBeCloseTo(4.5);
+
+    const withZeroUnknown = measured(fakeResponse({
+      model: 'sonnet',
+      usage: {
+        status: 'complete',
+        model: 'sonnet',
+        input: 1_000_000,
+        output: 100_000,
+        byModel: {
+          unknown: { input: 0, output: 0 },
+          sonnet: { input: 1_000_000, output: 100_000 },
+        },
+      },
+    }), overrides);
+    expect(withZeroUnknown.costSource).toBe('estimated');
+    expect(withZeroUnknown.cost).toBeCloseTo(4.5);
+
+    const withNonZeroUnknown = measured(fakeResponse({
+      model: 'sonnet',
+      usage: {
+        status: 'complete',
+        model: 'sonnet',
+        input: 1_000_000,
+        output: 100_000,
+        byModel: {
+          unknown: { input: 500, output: 100 },
+          sonnet: { input: 1_000_000, output: 100_000 },
+        },
+      },
+    }), overrides);
+    expect(withNonZeroUnknown.cost).toBeUndefined();
+  });
+
+  it('updates promptHash with schemaError when retrying ResponseCorrection in replay mode', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-replay-retry-'));
+    try {
+      const replayDir = join(root, 'replay');
+      const sourceDir = join(root, 'source');
+      const targetDir = join(root, 'target');
+      const workDir = join(root, 'work');
+      await Promise.all([
+        mkdir(replayDir, { recursive: true }),
+        mkdir(sourceDir, { recursive: true }),
+        mkdir(targetDir, { recursive: true }),
+        mkdir(workDir, { recursive: true }),
+      ]);
+      const replaySpec = parseConfig({
+        name: 'replay-retry',
+        stateDir: join(root, 'state'),
+        source: { path: sourceDir, languages: ['typescript'] },
+        target: { path: targetDir, language: 'javascript' },
+        agents: { runtime: 'replay', replayDir, schemaRetries: 1 },
+      }, root);
+      const assignment = {
+        role: 'worker' as const,
+        job: 'task' as const,
+        workId: 'task:alpha',
+        attempt: 1,
+        architecture: 'Simple',
+        scope: ['src/a.js'],
+        guidance: [],
+      };
+      const firstPrompt = buildPrompt(replaySpec, assignment);
+      const retryPrompt = buildPrompt(replaySpec, assignment, 'Missing required file');
+      expect(retryPrompt.promptHash).not.toBe(firstPrompt.promptHash);
+
+      await writeFile(
+        join(replayDir, `${firstPrompt.promptHash}.json`),
+        JSON.stringify({ result: { status: 'pass', summary: 'first' }, files: {} }),
+        'utf8',
+      );
+      await writeFile(
+        join(replayDir, `${retryPrompt.promptHash}.json`),
+        JSON.stringify({ result: { status: 'pass', summary: 'second' }, files: { 'src/a.js': 'export const a = 1;\n' } }),
+        'utf8',
+      );
+
+      const seenHashes: string[] = [];
+      const accounting: Accounting = {
+        start(_model, promptHash) {
+          seenHashes.push(promptHash);
+          return `inv-${seenHashes.length}`;
+        },
+        finish() {},
+      };
+      const dispatch = createDispatch(replaySpec, { sleep: async () => {} });
+      let calls = 0;
+      const result = await dispatch(assignment, {
+        cwd: workDir,
+        sourceRoot: sourceDir,
+        signal: new AbortController().signal,
+        validateResponse() {
+          calls += 1;
+          if (calls === 1) throw new ResponseCorrection('Missing required file');
+        },
+      }, accounting);
+
+      expect(result.summary).toBe('second');
+      expect(seenHashes).toEqual([firstPrompt.promptHash, retryPrompt.promptHash]);
+      expect(await readFile(join(workDir, 'src/a.js'), 'utf8')).toBe('export const a = 1;\n');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('classifies unified AgentEvents for progress timeout tracking', () => {

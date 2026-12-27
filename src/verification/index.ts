@@ -6,19 +6,58 @@ import {
   language,
   readManifests,
   resolveCommands,
-  type LanguageAdapter,
   type ParsedPackageManifest,
 } from '../languages/index.ts';
 import { formatInSandbox, reconcileInSandbox, runInSandbox, type SandboxJob } from './sandbox.ts';
 
 const MAX_OUTPUT_BYTES = 32 * 1024;
+const TRUNCATION_MARKER = '\n... [truncated] ...\n';
+const MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, 'utf8');
+const SAFE_UNIT_PATH = /^[a-zA-Z0-9_./-]+$/;
 
-function trimOutput(stdout: string, stderr: string, prefix?: string): string {
+function sliceHeadUtf8(text: string, maxBytes: number): string {
+  let bytes = 0;
+  let index = 0;
+  while (index < text.length) {
+    const cp = text.codePointAt(index)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    index += step;
+  }
+  return text.slice(0, index);
+}
+
+function sliceTailUtf8(text: string, maxBytes: number): string {
+  let bytes = 0;
+  let index = text.length;
+  while (index > 0) {
+    let step = 1;
+    let cp = text.charCodeAt(index - 1);
+    if (cp >= 0xdc00 && cp <= 0xdfff && index >= 2) {
+      const prev = text.charCodeAt(index - 2);
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        step = 2;
+        cp = text.codePointAt(index - 2)!;
+      }
+    }
+    const charBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    index -= step;
+  }
+  return text.slice(index);
+}
+
+export function trimOutput(stdout: string, stderr: string, prefix?: string): string {
   const combined = [prefix, stderr.trim(), stdout.trim()].filter(Boolean).join('\n').trim();
   if (!combined) return 'Exit 0';
   if (Buffer.byteLength(combined, 'utf8') <= MAX_OUTPUT_BYTES) return combined;
-  const half = Math.floor(MAX_OUTPUT_BYTES / 2) - 64;
-  return `${combined.slice(0, half)}\n... [truncated] ...\n${combined.slice(-half)}`;
+  const budget = MAX_OUTPUT_BYTES - MARKER_BYTES;
+  const headBudget = Math.floor(budget / 2);
+  const tailBudget = budget - headBudget;
+  return `${sliceHeadUtf8(combined, headBudget)}${TRUNCATION_MARKER}${sliceTailUtf8(combined, tailBudget)}`;
 }
 
 function assertSafePackageName(value: string): string {
@@ -27,28 +66,30 @@ function assertSafePackageName(value: string): string {
   return parsed.data;
 }
 
-async function resolveUnitPackage(
-  adapter: LanguageAdapter,
-  cwd: string,
-  files: readonly string[],
+function assertSafeUnitPath(value: string): string {
+  if (
+    !SAFE_UNIT_PATH.test(value)
+    || value.startsWith('/')
+    || value.startsWith('-')
+    || (value !== '.' && value.split('/').some(part => part === '' || part === '.' || part === '..'))
+  ) {
+    throw new Error(`Unsafe unit path: ${value}`);
+  }
+  return value;
+}
+
+function resolveUnitPackage(
   unit: Pick<Unit, 'id' | 'root' | 'packageName'>,
-): Promise<string> {
+  manifests?: Map<string, ParsedPackageManifest>,
+  manifestError?: string,
+): string {
   if (unit.packageName) return assertSafePackageName(unit.packageName);
-  if (adapter.dependencies) {
-    let parsed: Map<string, ParsedPackageManifest> | undefined;
-    try {
-      parsed = await readManifests(adapter, cwd, files);
-    } catch (error) {
-      process.emitWarning(
-        `Falling back to unit id ${unit.id}: ${error instanceof Error ? error.message : String(error)}`,
-        { code: 'AAMF_MANIFEST_PARSE' },
-      );
-    }
-    if (parsed) {
-      for (const [manifestFile, manifest] of parsed) {
-        if (dirname(manifestFile) === unit.root && manifest.name) {
-          return assertSafePackageName(manifest.name);
-        }
+  if (manifestError) {
+    process.emitWarning(`Falling back to unit id ${unit.id}: ${manifestError}`, { code: 'AAMF_MANIFEST_PARSE' });
+  } else if (manifests) {
+    for (const [manifestFile, manifest] of manifests) {
+      if (dirname(manifestFile) === unit.root && manifest.name) {
+        return assertSafePackageName(manifest.name);
       }
     }
   }
@@ -57,9 +98,10 @@ async function resolveUnitPackage(
 
 function expandCommand(command: string, unitPkg: string | undefined, unitPath: string | undefined): string {
   const safePkg = unitPkg !== undefined ? assertSafePackageName(unitPkg) : '';
+  const safePath = unitPath !== undefined ? assertSafeUnitPath(unitPath) : '.';
   return command
     .replaceAll('{unit}', safePkg)
-    .replaceAll('{unitPath}', unitPath ?? '.');
+    .replaceAll('{unitPath}', safePath);
 }
 
 async function runCommandCheck(
@@ -69,10 +111,12 @@ async function runCommandCheck(
   severity: 'hard' | 'advisory',
   vars: Record<string, string>,
   oracle = false,
+  label?: string,
 ): Promise<CheckResult> {
   const start = performance.now();
   const result = await job.exec(command, vars, { oracle });
   const durationMs = Math.round(performance.now() - start);
+  const tag = (status: string) => (label ? `${label}: ${status}` : status);
   if (result.timedOut) {
     return {
       name,
@@ -80,11 +124,11 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, 'Timed out'),
+      output: trimOutput(result.stdout, result.stderr, tag('Timed out')),
     };
   }
   if (result.cancelled) {
-    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: 'Cancelled' };
+    return { name, passed: false, severity, exitCode: result.exitCode, durationMs, output: tag('Cancelled') };
   }
   if (result.signal) {
     return {
@@ -93,7 +137,7 @@ async function runCommandCheck(
       severity,
       exitCode: result.exitCode,
       durationMs,
-      output: trimOutput(result.stdout, result.stderr, `Signal ${result.signal}`),
+      output: trimOutput(result.stdout, result.stderr, tag(`Signal ${result.signal}`)),
     };
   }
   const passed = result.exitCode === 0;
@@ -103,7 +147,7 @@ async function runCommandCheck(
     severity,
     exitCode: result.exitCode,
     durationMs,
-    output: trimOutput(result.stdout, result.stderr, passed ? undefined : `Exit ${result.exitCode}`),
+    output: trimOutput(result.stdout, result.stderr, passed ? label : tag(`Exit ${result.exitCode}`)),
   };
 }
 
@@ -129,32 +173,48 @@ export function createChecker(spec: Spec): CheckRunner {
     const results: CheckResult[] = [];
     await runInSandbox(spec, request, async job => {
       const scoped = request.scope === 'unit';
+      const hasDepPolicy = !spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length > 0;
+
+      let parsedManifests: Map<string, ParsedPackageManifest> | undefined;
+      let manifestError: string | undefined;
+      const manifestStart = performance.now();
+      if (job.adapter.dependencies && (hasDepPolicy || (request.unit && !request.unit.packageName))) {
+        try {
+          parsedManifests = await readManifests(job.adapter, job.cwd, job.files);
+        } catch (error) {
+          manifestError = error instanceof Error ? error.message : String(error);
+        }
+      }
+
       const unitPkg = request.unit
-        ? await resolveUnitPackage(job.adapter, job.cwd, job.files, request.unit)
+        ? resolveUnitPackage(request.unit, parsedManifests, manifestError)
         : undefined;
+      const unitPath = request.unit ? assertSafeUnitPath(request.unit.root) : undefined;
       const vars: Record<string, string> = {
         AAMF_SCOPE: request.scope,
         ...(request.unit
           ? {
               AAMF_UNIT_ID: request.unit.id,
-              AAMF_UNIT_PATH: request.unit.root,
+              AAMF_UNIT_PATH: unitPath!,
               AAMF_UNIT_PACKAGE: unitPkg ?? request.unit.id,
             }
           : {}),
       };
 
-      const hasDepPolicy = !spec.policy.allowExternalDependencies || spec.policy.prohibitedDependencies.length > 0;
-      if (hasDepPolicy && job.adapter.dependencies) {
-        const start = performance.now();
-        const depResult = await checkDependencyPolicy(spec, job.adapter, job.cwd, job.files);
-        results.push({
+      if (hasDepPolicy) {
+        const depResult = manifestError
+          ? { ok: false, output: manifestError }
+          : await checkDependencyPolicy(spec, job.adapter, job.cwd, job.files, parsedManifests);
+        const depCheck: CheckResult = {
           name: 'dependencies',
           passed: depResult.ok,
           severity: 'hard',
           exitCode: depResult.ok ? 0 : 1,
-          durationMs: Math.round(performance.now() - start),
+          durationMs: Math.round(performance.now() - manifestStart),
           output: depResult.output,
-        });
+        };
+        results.push(depCheck);
+        if (!depCheck.passed) return;
       }
 
       const buildCmd = scoped ? (commands.build?.unit ?? commands.build?.workspace) : commands.build?.workspace;
@@ -162,7 +222,7 @@ export function createChecker(spec: Spec): CheckRunner {
         const buildResult = await runCommandCheck(
           job,
           'build',
-          expandCommand(buildCmd, unitPkg, request.unit?.root),
+          expandCommand(buildCmd, unitPkg, unitPath),
           'hard',
           vars,
         );
@@ -177,20 +237,20 @@ export function createChecker(spec: Spec): CheckRunner {
         results.push(await runCommandCheck(
           job,
           'test',
-          expandCommand(testCmd, unitPkg, request.unit?.root),
+          expandCommand(testCmd, unitPkg, unitPath),
           'hard',
           vars,
         ));
       }
 
       const lintEnabled = spec.checks.lint !== 'off' && request.includeLint !== false;
-      const lintCmd = scoped ? commands.lint?.unit : commands.lint?.workspace;
+      const lintCmd = scoped ? (commands.lint?.unit ?? commands.lint?.workspace) : commands.lint?.workspace;
       if (lintEnabled && lintCmd) {
         const lintSeverity = spec.checks.lint === 'hard' ? 'hard' : 'advisory';
         results.push(await runCommandCheck(
           job,
           'lint',
-          expandCommand(lintCmd, unitPkg, request.unit?.root),
+          expandCommand(lintCmd, unitPkg, unitPath),
           lintSeverity,
           vars,
         ));
@@ -200,7 +260,7 @@ export function createChecker(spec: Spec): CheckRunner {
         results.push(await runCommandCheck(
           job,
           'format',
-          expandCommand(commands.format.check, unitPkg, request.unit?.root),
+          expandCommand(commands.format.check, unitPkg, unitPath),
           'advisory',
           vars,
         ));
@@ -211,7 +271,15 @@ export function createChecker(spec: Spec): CheckRunner {
         const primary = await runCommandCheck(job, 'oracle', oracle.command, 'hard', vars, true);
         results.push(primary);
         if (primary.passed && oracle.differentialCommand) {
-          results.push(await runCommandCheck(job, 'oracle', oracle.differentialCommand, 'hard', vars, true));
+          results.push(await runCommandCheck(
+            job,
+            'oracle',
+            oracle.differentialCommand,
+            'hard',
+            vars,
+            true,
+            'Differential oracle',
+          ));
         }
       }
     });

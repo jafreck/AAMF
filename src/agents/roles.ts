@@ -11,7 +11,6 @@ import {
 } from '../contracts.ts';
 
 export interface RoleGrants {
-  readonly read: true;
   readonly write: boolean;
   readonly shell: boolean;
 }
@@ -49,7 +48,7 @@ const reviewOutput = baseResult;
 export const ROLES: Record<Role, RoleDefinition> = {
   planner: {
     role: 'planner',
-    grants: { read: true, write: false, shell: false },
+    grants: { write: false, shell: false },
     duties: [
       'Design a clear, modular migration plan with acyclic unit and task DAGs.',
       'Choose natural target architecture boundaries with strictly disjoint unit roots.',
@@ -60,7 +59,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
   },
   worker: {
     role: 'worker',
-    grants: { read: true, write: true, shell: true },
+    grants: { write: true, shell: true },
     duties: [
       'Implement, scaffold, repair, or resolve conflicts cleanly in the target working directory.',
       'Honor the unit contract, architecture, and all active guidance.',
@@ -71,7 +70,7 @@ export const ROLES: Record<Role, RoleDefinition> = {
   },
   reviewer: {
     role: 'reviewer',
-    grants: { read: true, write: false, shell: false },
+    grants: { write: false, shell: false },
     duties: [
       'Independently inspect source and target code for semantic parity, edge cases, error handling, and missing behavior.',
       'Do not modify files or run mutating commands.',

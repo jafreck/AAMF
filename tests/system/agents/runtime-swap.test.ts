@@ -1,10 +1,11 @@
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createDispatch } from '../../../src/agents/index.ts';
 import { parseConfig } from '../../../src/config.ts';
-import type { Plan } from '../../../src/contracts.ts';
+import type { Accounting, Plan } from '../../../src/contracts.ts';
+import { preservesPosixMode } from '../../../src/platform.ts';
 import { database, deliver, migrate } from '../../../src/run.ts';
 import { queryRun, readFacts } from '../../../src/state/read-model.ts';
 import { createFakeCliAgent, type FakeCliRuntime, type FakeCliScenario } from '../../shared/fake-cli-agent.ts';
@@ -216,6 +217,98 @@ describe('runtime-swappable guarded dispatch and replay', () => {
 
       expect(session.stats.physicalCalls).toBe(2);
       expect(session.stats.routed).toBe(3);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('denies sandboxed agent reads of unfiltered host source.path and uses read-only permissionMode for DeepSeek planner/reviewer', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-confinement-'));
+    try {
+      const hostSource = join(root, 'host-source');
+      const snapshotSource = join(root, 'snapshot-source');
+      const targetDir = join(root, 'target');
+      const workDir = join(root, 'work');
+      const cliDir = join(root, 'cli');
+      await Promise.all([
+        mkdir(join(hostSource, '.git'), { recursive: true }),
+        mkdir(snapshotSource, { recursive: true }),
+        mkdir(targetDir, { recursive: true }),
+        mkdir(workDir, { recursive: true }),
+        mkdir(cliDir, { recursive: true }),
+      ]);
+      const hostSecret = join(hostSource, '.git', 'host-secret.txt');
+      await writeFile(hostSecret, 'TOP_SECRET_HOST_ONLY', 'utf8');
+      await writeFile(join(snapshotSource, 'allowed.ts'), 'export const x = 1;\n', 'utf8');
+
+      const probeCli = join(cliDir, 'probe-dsh.mjs');
+      const script = [
+        `#!${process.execPath}`,
+        "import { readFileSync } from 'node:fs';",
+        "import { join } from 'node:path';",
+        'const args = process.argv.slice(2);',
+        "const permIndex = args.indexOf('--permission-mode');",
+        'const permMode = permIndex >= 0 ? args[permIndex + 1] : null;',
+        'const snapshotOk = readFileSync(join(process.env.AAMF_SOURCE_PATH, "allowed.ts"), "utf8").includes("export const x");',
+        'let leakedHost = false;',
+        `try { leakedHost = readFileSync(${JSON.stringify(hostSecret)}, "utf8").includes("TOP_SECRET"); } catch { leakedHost = false; }`,
+        'const payload = JSON.stringify({ status: "pass", summary: JSON.stringify({ permMode, snapshotOk, leakedHost }), findings: [] });',
+        'process.stdout.write(JSON.stringify({ type: "final", text: payload, reason: { kind: "completed" } }) + "\\n");',
+      ].join('\n') + '\n';
+      await writeFile(probeCli, script, 'utf8');
+      if (preservesPosixMode()) await chmod(probeCli, 0o755);
+
+      const cliCommand = preservesPosixMode()
+        ? probeCli
+        : join(cliDir, 'probe-dsh.cmd');
+      if (!preservesPosixMode()) {
+        await writeFile(cliCommand, `@echo off\r\n"${process.execPath}" "${probeCli}" %*\r\n`, 'utf8');
+      }
+
+      const spec = parseConfig({
+        name: 'dsh-confinement',
+        stateDir: join(root, 'state'),
+        source: { path: hostSource, languages: ['typescript'] },
+        target: { path: targetDir, language: 'javascript' },
+        agents: { runtime: 'deepseek', cliCommand },
+      }, root);
+
+      const accounting: Accounting = {
+        start: () => 'inv-1',
+        finish: () => {},
+      };
+      const dispatch = createDispatch(spec);
+      const env = { cwd: workDir, sourceRoot: snapshotSource, signal: new AbortController().signal };
+
+      const reviewerRes = await dispatch({
+        role: 'reviewer',
+        job: 'review',
+        workId: 'rev-1',
+        attempt: 1,
+        architecture: 'arch',
+        scope: ['.'],
+        guidance: [],
+      }, env, accounting);
+      expect(JSON.parse(reviewerRes.summary)).toEqual({
+        permMode: 'read-only',
+        snapshotOk: true,
+        leakedHost: false,
+      });
+
+      const workerRes = await dispatch({
+        role: 'worker',
+        job: 'task',
+        workId: 'task-1',
+        attempt: 1,
+        architecture: 'arch',
+        scope: ['.'],
+        guidance: [],
+      }, env, accounting);
+      expect(JSON.parse(workerRes.summary)).toEqual({
+        permMode: 'workspace-write',
+        snapshotOk: true,
+        leakedHost: false,
+      });
     } finally {
       await rm(root, { recursive: true, force: true });
     }

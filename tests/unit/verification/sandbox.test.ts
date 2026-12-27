@@ -1,9 +1,15 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
+import {
+  containsPath,
+  makeWritableRecursive,
+  resolveExecutable,
+} from '../../../src/platform.ts';
 import { targetTools } from '../../../src/preflight.ts';
+import { trimOutput } from '../../../src/verification/index.ts';
 import { cloneDirectory, directCommand } from '../../../src/verification/sandbox.ts';
 
 describe('sandbox directCommand parser', () => {
@@ -18,10 +24,34 @@ describe('sandbox directCommand parser', () => {
     });
   });
 
-  it('falls back to shell for pipelines, env vars, or shell builtins', () => {
+  it('falls back to shell for pipelines, env vars, globs, expansions, comments, escapes, or builtins', () => {
     expect(directCommand('cmake -S . -B build && cmake --build build')).toBeUndefined();
     expect(directCommand('echo hello')).toBeUndefined();
     expect(directCommand('node $AAMF_SOURCE_PATH/oracle.mjs')).toBeUndefined();
+    expect(directCommand('NODE_ENV=test npm test')).toBeUndefined();
+    expect(directCommand('ls *.ts')).toBeUndefined();
+    expect(directCommand('ls file?.ts')).toBeUndefined();
+    expect(directCommand('ls [a-z].ts')).toBeUndefined();
+    expect(directCommand('ls ~/docs')).toBeUndefined();
+    expect(directCommand('cargo test # comment')).toBeUndefined();
+    expect(directCommand('(cargo test)')).toBeUndefined();
+    expect(directCommand('cp {a,b} dest')).toBeUndefined();
+    expect(directCommand('cat path\\ with\\ space')).toBeUndefined();
+    expect(directCommand('echo "escaped\\nchar"')).toBeUndefined();
+  });
+
+  it('trims multi-byte UTF-8 output cleanly within byte bounds without splitting surrogate pairs', () => {
+    const emoji = '🚀';
+    const largeEmoji = emoji.repeat(12_000);
+    const trimmedEmoji = trimOutput(largeEmoji, '');
+    expect(Buffer.byteLength(trimmedEmoji, 'utf8')).toBeLessThanOrEqual(32 * 1024);
+    expect(trimmedEmoji).toContain('... [truncated] ...');
+    expect(trimmedEmoji.isWellFormed()).toBe(true);
+
+    const largeCjk = '漢'.repeat(20_000);
+    const trimmedCjk = trimOutput(largeCjk, '');
+    expect(Buffer.byteLength(trimmedCjk, 'utf8')).toBeLessThanOrEqual(32 * 1024);
+    expect(trimmedCjk.isWellFormed()).toBe(true);
   });
 
   it('skips shell builtins in preflight targetTools validation', () => {
@@ -91,7 +121,27 @@ describe('sandbox directCommand parser', () => {
     expect(() => targetTools(formatEnabledSpec)).toThrow(/definitely-missing-formatter-bin/);
   });
 
-  it('rejects top-level and nested symlinks when cloning into a sandbox', async () => {
+  it('handles Windows mixed-case Path, platform-specific containsPath, and ENOENT in makeWritableRecursive', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-platform-unit-'));
+    try {
+      await mkdir(join(root, 'bin'), { recursive: true });
+      const cmdBin = join(root, 'bin', 'demo.CMD');
+      await writeFile(cmdBin, '@echo off\r\n', 'utf8');
+      const winResolved = resolveExecutable('demo', { Path: join(root, 'bin'), PathExt: '.CMD' }, 'win32');
+      expect(winResolved).toBe(cmdBin);
+
+      expect(containsPath('C:\\Repo', 'C:\\repo\\src\\a.ts', 'win32')).toBe(true);
+      expect(containsPath('C:\\Repo', 'C:\\RepoOther\\a.ts', 'win32')).toBe(false);
+      expect(containsPath('/repo', '/repo/src/a.ts', 'linux')).toBe(true);
+      expect(containsPath('/repo', '/repo-other/a.ts', 'linux')).toBe(false);
+
+      await expect(makeWritableRecursive(join(root, 'does-not-exist'))).resolves.toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('allows safe internal relative symlinks, rejects escaping or climb-out symlinks, and excludes symlinked paths cleanly', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aamf-unit-clone-'));
     try {
       const hostSecret = join(root, 'secret.txt');
@@ -117,6 +167,66 @@ describe('sandbox directCommand parser', () => {
       await expect(
         cloneDirectory(srcNested, destNested, [], new AbortController().signal),
       ).rejects.toThrow(/symlink/i);
+
+      const srcRelEscape = join(root, 'src-rel-escape');
+      const destRelEscape = join(root, 'dest-rel-escape');
+      await mkdir(join(srcRelEscape, 'sub'), { recursive: true });
+      await mkdir(destRelEscape, { recursive: true });
+      await symlink('../../secret.txt', join(srcRelEscape, 'sub', 'rel-leak.txt'));
+
+      await expect(
+        cloneDirectory(srcRelEscape, destRelEscape, [], new AbortController().signal),
+      ).rejects.toThrow(/symlink/i);
+
+      const srcClimbReenter = join(root, 'src-climb');
+      const destClimbReenter = join(root, 'dest-climb');
+      await mkdir(join(srcClimbReenter, 'sub'), { recursive: true });
+      await mkdir(destClimbReenter, { recursive: true });
+      await writeFile(join(srcClimbReenter, 'file.txt'), 'inside', 'utf8');
+      await symlink('../../src-climb/file.txt', join(srcClimbReenter, 'sub', 'link'));
+
+      await expect(
+        cloneDirectory(srcClimbReenter, destClimbReenter, [], new AbortController().signal),
+      ).rejects.toThrow(/symlink/i);
+
+      const srcSafe = join(root, 'src-safe');
+      const destSafe = join(root, 'dest-safe');
+      await mkdir(join(srcSafe, 'node_modules/.bin'), { recursive: true });
+      await mkdir(join(srcSafe, 'node_modules/pkg'), { recursive: true });
+      await mkdir(destSafe, { recursive: true });
+      await writeFile(join(srcSafe, 'node_modules/pkg/cli.js'), 'console.log("ok");\n', 'utf8');
+      await symlink('../pkg/cli.js', join(srcSafe, 'node_modules/.bin/cli'));
+
+      await cloneDirectory(srcSafe, destSafe, [], new AbortController().signal);
+      expect((await lstat(join(destSafe, 'node_modules/.bin/cli'))).isSymbolicLink()).toBe(true);
+      expect(await readFile(join(destSafe, 'node_modules/.bin/cli'), 'utf8')).toBe('console.log("ok");\n');
+
+      const symlinkAlias = join(root, 'src-safe-link');
+      const destExcluded = join(root, 'dest-excluded');
+      await mkdir(destExcluded, { recursive: true });
+      await symlink(srcSafe, symlinkAlias);
+      await cloneDirectory(
+        symlinkAlias,
+        destExcluded,
+        [join(symlinkAlias, 'node_modules'), join(symlinkAlias, 'missing-dir')],
+        new AbortController().signal,
+      );
+      await expect(lstat(join(destExcluded, 'node_modules'))).rejects.toThrow();
+
+      const srcExcludedLink = join(root, 'src-excluded-link');
+      const destExcludedLink = join(root, 'dest-excluded-link');
+      await mkdir(srcExcludedLink, { recursive: true });
+      await mkdir(destExcludedLink, { recursive: true });
+      await writeFile(join(srcExcludedLink, 'keep.txt'), 'keep', 'utf8');
+      await symlink(hostSecret, join(srcExcludedLink, 'excluded-secret-link'));
+      await cloneDirectory(
+        srcExcludedLink,
+        destExcludedLink,
+        [join(srcExcludedLink, 'excluded-secret-link')],
+        new AbortController().signal,
+      );
+      expect(await readFile(join(destExcludedLink, 'keep.txt'), 'utf8')).toBe('keep');
+      await expect(lstat(join(destExcludedLink, 'excluded-secret-link'))).rejects.toThrow();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

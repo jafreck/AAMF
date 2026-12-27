@@ -1,7 +1,13 @@
+import { readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { basename, dirname } from 'node:path/posix';
 import { parse } from 'smol-toml';
 import { z } from 'zod';
 import type { DependencyEntry } from '../contract.ts';
 import { attributes, defineAdapter, nonEmpty } from './shared.ts';
+
+const CONFLICT_MARKER = /^(?:<{7}|={7}|>{7})(?:\s|$)/m;
+const SAFE_MANIFEST_PATH = /^[a-zA-Z0-9_./-]+$/;
 
 function parseCargoToml(text: string) {
   const toml = parse(text);
@@ -55,14 +61,35 @@ export const rustAdapter = defineAdapter({
   },
   lockfile: {
     files: ['Cargo.lock'],
-    async reconcile(_cwd, files, run, offline) {
-      if (!files.includes('Cargo.lock')) return [];
+    async reconcile(cwd, files, run, offline) {
+      const lockfiles = files.filter(file => basename(file) === 'Cargo.lock');
+      if (!lockfiles.length) return [];
       const flag = offline ? ' --offline' : '';
-      const result = await run(`cargo metadata --format-version 1${flag}`);
-      if (result.exitCode !== 0) {
-        throw new Error(`Failed to reconcile Cargo.lock (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+      const updated: string[] = [];
+      for (const lockfile of lockfiles) {
+        const dir = dirname(lockfile);
+        const manifestPath = dir === '.' ? 'Cargo.toml' : `${dir}/Cargo.toml`;
+        if (!files.includes(manifestPath)) continue;
+        if (
+          !SAFE_MANIFEST_PATH.test(manifestPath)
+          || manifestPath.startsWith('/')
+          || manifestPath.split('/').some(part => part === '' || part === '.' || part === '..')
+        ) {
+          throw new Error(`Unsafe Cargo manifest path: ${manifestPath}`);
+        }
+        const lockAbs = join(cwd, lockfile);
+        const content = await readFile(lockAbs, 'utf8');
+        if (CONFLICT_MARKER.test(content)) {
+          await rm(lockAbs, { force: true });
+        }
+        const manifestFlag = dir === '.' ? '' : ` --manifest-path "${manifestPath}"`;
+        const result = await run(`cargo metadata --format-version 1${manifestFlag}${flag}`);
+        if (result.exitCode !== 0) {
+          throw new Error(`Failed to reconcile ${lockfile} (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+        }
+        updated.push(lockfile);
       }
-      return ['Cargo.lock'];
+      return updated;
     },
   },
   dependencies: {
