@@ -32,7 +32,7 @@ function runOracle(args: string[], env: NodeJS.ProcessEnv = {}) {
 }
 
 async function createWorkerTarget(profile: 'debug' | 'release' = 'debug') {
-  const root = await mkdtemp(join(tmpdir(), 'aamf-celeborn-target-'));
+  const root = await mkdtemp(join(tmpdir(), 'raa-celeborn-target-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const target = join(root, 'target');
   const binDir = join(target, 'target', profile);
@@ -277,15 +277,15 @@ describe('protocol-native Celeborn 0.7.0 oracle', () => {
     expect(() => lz4DecompressRawBlock(Buffer.from([0x30, 0x41, 0x42, 0x43]), 2)).toThrow(/overflow/i);
   });
 
-  it('runs inside AAMF confined offline sandbox with inherited loopback listeners', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-celeborn-sandbox-'));
+  it('runs inside RAA confined offline sandbox with inherited loopback listeners', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'raa-celeborn-sandbox-'));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const cwd = join(root, 'target');
     const sourceRoot = join(root, 'source');
     await mkdir(join(cwd, 'target', 'debug'), { recursive: true });
     await mkdir(sourceRoot, { recursive: true });
     const command =
-      'node "$AAMF_ORACLE_ASSETS/oracle.mjs" verify --target "$AAMF_TARGET_PATH" --case remote-storage-s3-multipart --timeout 10000';
+      'node "$RAA_ORACLE_ASSETS/oracle.mjs" verify --target "$RAA_TARGET_PATH" --case remote-storage-s3-multipart --timeout 10000';
     const spec = parseConfig(
       {
         name: 'celeborn-sandbox-test',

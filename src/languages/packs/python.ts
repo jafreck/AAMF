@@ -24,11 +24,11 @@ export const pythonAdapter = defineAdapter({
   ignorePatterns: ['__pycache__/', '.pytest_cache/', '*.pyc', '.mypy_cache/', '.ruff_cache/'],
   build: {
     workspace: `${pythonBin} -m compileall -q .`,
-    unit: `${pythonBin} -m compileall -q "${envReference('AAMF_UNIT_PATH')}"`,
+    unit: `${pythonBin} -m compileall -q "${envReference('RAA_UNIT_PATH')}"`,
   },
   test: {
     workspace: `${pythonBin} -m pytest`,
-    unit: `${pythonBin} -m pytest "${envReference('AAMF_UNIT_PATH')}"`,
+    unit: `${pythonBin} -m pytest "${envReference('RAA_UNIT_PATH')}"`,
   },
   scip: {
     command: 'scip-python',

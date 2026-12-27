@@ -87,7 +87,7 @@ function buildRegistry(customLanguages: Spec['languages']): Map<string, Language
     for (const variable of Object.keys(cache)) {
       if (
         !/^(?:[a-z_][a-z_0-9]*)?(?:CACHE|CACHE_DIR|_HOME|_TARGET_DIR|_PACKAGES)$/i.test(variable)
-        || /^(?:HOME|LD_|DYLD_|AAMF_)/i.test(variable)
+        || /^(?:HOME|LD_|DYLD_|RAA_)/i.test(variable)
       ) {
         throw new Error(`Invalid cache variable: ${variable}`);
       }

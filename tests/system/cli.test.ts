@@ -11,7 +11,7 @@ import { makeMultiUnitPlan } from '../shared/fixtures.ts';
 
 describe('CLI guidance, inspect, and report commands', () => {
   it('manages persistent scoped guidance and inspects run state via CLI', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-cli-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-cli-'));
     try {
       await mkdir(join(root, 'source'), { recursive: true });
       await mkdir(join(root, 'target'), { recursive: true });

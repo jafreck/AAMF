@@ -54,9 +54,9 @@ function usageText(): string {
   return [
     'Usage: node tests/live-agent/harness.ts --authorize --max-calls <N> (--all | --role <r> | --job <j> | --unit <u> | --scope <s>) [options]',
     'Options:',
-    '  --runtime <name>       Runtime: antigravity | copilot | claude-code | deepseek (default: AAMF_LIVE_RUNTIME or antigravity)',
-    '  --model <name>         Model override for all roles (default: AAMF_LIVE_MODEL)',
-    '  --cli <command>        Override agent CLI executable path (default: AAMF_LIVE_CLI)',
+    '  --runtime <name>       Runtime: antigravity | copilot | claude-code | deepseek (default: RAA_LIVE_RUNTIME or antigravity)',
+    '  --model <name>         Model override for all roles (default: RAA_LIVE_MODEL)',
+    '  --cli <command>        Override agent CLI executable path (default: RAA_LIVE_CLI)',
     '  --target <lang>        Target language: javascript | rust | python (default: javascript)',
     '  --until <stop>         Stop checkpoint: init | plan | skeleton | unit:<id> | final (default: final)',
     '  --replay-dir <dir>     Fallback recorded replay directory for selective live runs',
@@ -100,9 +100,9 @@ async function main() {
     throw new Error(`Missing required --max-calls.\n${usageText()}`);
   }
 
-  const runtime = resolveLiveRuntime(values.runtime ?? process.env.AAMF_LIVE_RUNTIME);
-  const model = values.model ?? process.env.AAMF_LIVE_MODEL?.trim() ?? undefined;
-  const cliCommand = values.cli ?? process.env.AAMF_LIVE_CLI?.trim() ?? undefined;
+  const runtime = resolveLiveRuntime(values.runtime ?? process.env.RAA_LIVE_RUNTIME);
+  const model = values.model ?? process.env.RAA_LIVE_MODEL?.trim() ?? undefined;
+  const cliCommand = values.cli ?? process.env.RAA_LIVE_CLI?.trim() ?? undefined;
   const target = targetSchema.parse(values.target);
   const maxCalls = z.int().positive().parse(Number(values['max-calls']));
   const until = parseStop(values.until);
@@ -115,7 +115,7 @@ async function main() {
   if (values.all && Object.keys(selector).length > 0) throw new Error('--all cannot be combined with a selector');
   if (!values.all && Object.keys(selector).length === 0) throw new Error('Pass --all or at least one selector');
 
-  const root = await mkdtemp(join(tmpdir(), `aamf-live-${target}-`));
+  const root = await mkdtemp(join(tmpdir(), `raa-live-${target}-`));
   const workspace = await createLiveWorkspace(root, target, runtime);
   const fallback = values['replay-dir']
     ? createDispatch(parseConfig({

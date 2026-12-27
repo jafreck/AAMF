@@ -33,7 +33,7 @@ export function createEventStreamHub(
       const inv = observations.invalidation();
       return { inv, key: invalidationKey(inv) };
     } catch (error) {
-      process.emitWarning(`SSE poll failed: ${String(error)}`, { code: 'AAMF_SSE_POLL' });
+      process.emitWarning(`SSE poll failed: ${String(error)}`, { code: 'RAA_SSE_POLL' });
       return null;
     }
   };

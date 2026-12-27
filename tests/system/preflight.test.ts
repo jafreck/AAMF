@@ -8,7 +8,7 @@ import { checkPaths } from '../../src/preflight.ts';
 
 describe('preflight checkPaths oracle assetsPath validation', () => {
   it('accepts a readable oracle assets directory and rejects missing or non-directory paths', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-preflight-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-preflight-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
@@ -63,7 +63,7 @@ describe('preflight checkPaths oracle assetsPath validation', () => {
 
   it('rejects an unreadable oracle assets directory when POSIX modes are enforced', async () => {
     if (!preservesPosixMode() || process.getuid?.() === 0) return;
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-preflight-perm-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-preflight-perm-'));
     const assetsDir = join(root, 'oracle-assets');
     let locked = false;
     try {

@@ -6,7 +6,7 @@ import { parseConfig } from '../../src/config.ts';
 
 describe('config filesystem resolution', () => {
   it('rejects broken symlinks instead of masking them as missing paths', () => {
-    const root = mkdtempSync(join(tmpdir(), 'aamf-cfg-symlink-'));
+    const root = mkdtempSync(join(tmpdir(), 'raa-cfg-symlink-'));
     try {
       const broken = join(root, 'broken-source');
       symlinkSync(join(root, 'does-not-exist'), broken);

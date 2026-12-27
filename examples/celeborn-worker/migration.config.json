@@ -112,7 +112,7 @@
       }
     },
     "oracle": {
-      "command": "cargo build --bin celeborn-worker --release --locked && node \"$AAMF_ORACLE_ASSETS/oracle.mjs\" verify --target \"$AAMF_TARGET_PATH\" --profile release",
+      "command": "cargo build --bin celeborn-worker --release --locked && node \"$RAA_ORACLE_ASSETS/oracle.mjs\" verify --target \"$RAA_TARGET_PATH\" --profile release",
       "timeoutMs": 3600000,
       "assetsPath": "oracle",
       "loopbackListeners": [

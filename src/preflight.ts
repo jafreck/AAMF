@@ -163,7 +163,7 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   const git = await gitHealth(target.path, spec.target.git.autoInit, signal);
   const source = await probeSource(spec, skipIndex);
   const commands = targetTools(spec);
-  const scratch = join(state.existing, `.aamf-probe-${randomUUID()}`);
+  const scratch = join(state.existing, `.raa-probe-${randomUUID()}`);
   await mkdir(scratch, { mode: 0o700 });
   try {
     const sandbox = new Sandbox({ scratchBaseDir: scratch });

@@ -27,7 +27,7 @@ const baseSkeleton: Record<string, string> = {
 describe('tight single-invocation live agent scenarios', () => {
   it('verifies preflight, OS confinement, Lore MCP lookup, and read-only enforcement', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s1-mcp-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s1-mcp-'));
     const signal = new AbortController().signal;
     const ctx = await openSeededScenario(root, env, {
       maxCalls: 1,
@@ -74,7 +74,7 @@ describe('tight single-invocation live agent scenarios', () => {
 
   it('produces a valid initial migration plan with complete source accounting', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s2-plan-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s2-plan-'));
     const signal = new AbortController().signal;
     const ctx = await openSeededScenario(root, env, { maxCalls: 2 }, signal);
     try {
@@ -93,7 +93,7 @@ describe('tight single-invocation live agent scenarios', () => {
 
   it('implements a single task inside scope and passes real build and test checks', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s3-task-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s3-task-'));
     const signal = new AbortController().signal;
     const plan = makeSeededJsPlan();
     const ctx = await openSeededScenario(root, env, {
@@ -155,7 +155,7 @@ describe('tight single-invocation live agent scenarios', () => {
 
   it('repairs a real failing unit test without weakening the assertion', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s4-repair-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s4-repair-'));
     const signal = new AbortController().signal;
     const plan = makeSeededJsPlan();
     const brokenFiles: Record<string, string> = {
@@ -241,7 +241,7 @@ describe('tight single-invocation live agent scenarios', () => {
 
   it('resolves a real 3-way Git merge conflict while preserving both branches', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s5-conflict-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s5-conflict-'));
     const signal = new AbortController().signal;
     const plan = makeSeededJsPlan();
     const baseFiles: Record<string, string> = {
@@ -305,7 +305,7 @@ describe('tight single-invocation live agent scenarios', () => {
 
   it('detects a planted semantic parity bug in review without editing files', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s6-review-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s6-review-'));
     const signal = new AbortController().signal;
     const plan = makeSeededJsPlan();
     const ctx = await openSeededScenario(root, env, {
@@ -367,7 +367,7 @@ describe('tight single-invocation live agent scenarios', () => {
 
   it('replans an unfinished unit while preserving completed units byte-for-byte', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s7-replan-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s7-replan-'));
     const signal = new AbortController().signal;
     const initialPlan: Plan = makeSeededJsPlan();
     const ctx = await openSeededScenario(root, env, {
@@ -403,9 +403,9 @@ describe('tight single-invocation live agent scenarios', () => {
     }
   });
 
-  it('reads >64 KiB diagnostics spilled to $AAMF_INPUT_PATH inside confinement and repairs the bug', async () => {
+  it('reads >64 KiB diagnostics spilled to $RAA_INPUT_PATH inside confinement and repairs the bug', async () => {
     const env = requireLiveEnv();
-    const root = await mkdtemp(join(tmpdir(), 'aamf-live-s8-attachment-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-live-s8-attachment-'));
     const signal = new AbortController().signal;
     const plan = makeSeededJsPlan();
     const brokenFiles: Record<string, string> = {
@@ -451,7 +451,7 @@ describe('tight single-invocation live agent scenarios', () => {
             architecture: plan.architecture,
             unit: { id: unit.id, root: unit.root, contract: unit.contract, dependsOn: [] },
             scope: [unit.root],
-            guidance: [...ctx.spec.guidance, 'Read the full diagnostics file referenced in $AAMF_INPUT_PATH to find the assertion error at the end.'],
+            guidance: [...ctx.spec.guidance, 'Read the full diagnostics file referenced in $RAA_INPUT_PATH to find the assertion error at the end.'],
             sourceContext: await ctx.source.context(['format.ts']),
             diagnostics: oversizedDiagnostics,
           },

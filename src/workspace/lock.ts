@@ -22,7 +22,7 @@ export async function lock(spec: Spec, options: { session?: boolean } = {}): Pro
     const { common } = await repository(spec);
     const key = createHash('sha256').update(common).digest('hex');
     releases.push(acquireAdvisoryLock(
-      join(basename(common) === '.git' ? dirname(dirname(common)) : dirname(common), `.aamf-${key}.lock`),
+      join(basename(common) === '.git' ? dirname(dirname(common)) : dirname(common), `.raa-${key}.lock`),
       'Workspace',
     ));
     return release;

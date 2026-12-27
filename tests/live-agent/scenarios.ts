@@ -21,7 +21,7 @@ export function requireLiveEnv(env: NodeJS.ProcessEnv = process.env): ResolvedLi
     throw new Error('Live agent tests are disabled in CI');
   }
   if (!resolved.authorized) {
-    throw new Error('Set AAMF_LIVE_AUTHORIZE=1 to run live agent tests (optional: AAMF_LIVE_RUNTIME, AAMF_LIVE_MODEL, AAMF_LIVE_CLI)');
+    throw new Error('Set RAA_LIVE_AUTHORIZE=1 to run live agent tests (optional: RAA_LIVE_RUNTIME, RAA_LIVE_MODEL, RAA_LIVE_CLI)');
   }
   return resolved;
 }

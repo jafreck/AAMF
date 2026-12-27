@@ -31,7 +31,7 @@ async function readOptionalFile(path: string): Promise<string> {
 
 describe('end-to-end vNext migration engine', () => {
   it('completes plan -> scaffold -> parallel units -> default unit review -> finalize', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-e2e-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-e2e-'));
     try {
       const spec = makeSpec(root, { guidance: ['Use strict ESM exports'] });
       const source = makeSource(root, {
@@ -103,7 +103,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('pauses on exhausted repair budget, accepts persistent DB guidance, and succeeds on resume', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-pause-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-pause-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -188,7 +188,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('selectively undoes a unit while preserving independent sibling units and auto-resolving conflicts', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-undo-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-undo-'));
     try {
       const spec = makeSpec(root, { checks: { review: 'none' }, agents: { concurrency: 1 } });
       const source = makeSource(root, {
@@ -275,7 +275,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('undoes a single task inside an already-merged unit while preserving sibling tasks and units', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-task-undo-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-task-undo-'));
     try {
       const spec = makeSpec(root, { checks: { review: 'none' }, agents: { concurrency: 1 } });
       const source = makeSource(root, {
@@ -366,7 +366,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('preserves resting statuses, syncs updated config guidance, rejects source drift, and supports rewind and replan', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-lifecycle-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-lifecycle-'));
     try {
       const specV1 = makeSpec(root, { guidance: ['Rule v1'], checks: { review: 'none' }, agents: { concurrency: 1 } });
       const source = makeSource(root, {
@@ -487,7 +487,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('handles task-level review failure without findings and accumulates retry usage', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-task-review-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-task-review-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'task' },
@@ -550,7 +550,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('resolves merge conflicts with a worker, triggers reverify on resume, and preserves branchCommit on reverify pause', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-conflict-reverify-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-conflict-reverify-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -670,7 +670,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('re-anchors preserved sibling unit branches after undo so later task undo does not leak undone sibling files', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-reanchor-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-reanchor-'));
     try {
       const spec = makeSpec(root, { checks: { review: 'none' }, agents: { concurrency: 1 } });
       const source = makeSource(root, {
@@ -771,7 +771,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('retries failed task workers with previousError, pauses when exhausted, and marks failed status on terminal error', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-task-retry-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-task-retry-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -851,7 +851,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('routes malformed target manifest errors through the repair loop and succeeds after repair', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-manifest-repair-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-manifest-repair-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -916,7 +916,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('resolves concurrent unit merge conflicts with a worker without corrupting branchCommit during post-merge repair', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-concurrent-merge-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-concurrent-merge-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1010,7 +1010,7 @@ describe('end-to-end vNext migration engine', () => {
 
   it('marks unit failed without merging under onExhausted continue for task, check, and review failures', async () => {
     for (const mode of ['task', 'verify', 'review'] as const) {
-      const root = await mkdtemp(join(tmpdir(), `aamf-fi-continue-${mode}-`));
+      const root = await mkdtemp(join(tmpdir(), `raa-fi-continue-${mode}-`));
       try {
         const spec = makeSpec(root, {
           checks: { review: mode === 'review' ? 'unit' : 'none' },
@@ -1081,7 +1081,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('propagates concurrent fatal errors instead of swallowing them when another unit requests replan', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-fatal-replan-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-fatal-replan-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1151,7 +1151,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('passes assignment.task to task review-fix and preserves initial task attempt resultCommit', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-task-review-fix-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-task-review-fix-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'task' },
@@ -1227,7 +1227,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('rejects rewinding to final, discards post-rewind zero-diff checkpoints, and runs undo/rewind without source indexing', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-rewind-edge-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-rewind-edge-'));
     try {
       const spec = makeSpec(root, { checks: { review: 'none' }, agents: { concurrency: 1 } });
       const source = makeSource(root, {
@@ -1304,7 +1304,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('invalidates unfinished transitive dependents on replan and honors injected validatePlan', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-replan-deps-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-replan-deps-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1405,7 +1405,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('accumulates repairAttempts across resumes, provides round-0 finalize diff, preserves post-merge pause commits, and catches shared root overlap', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-polish-invariants-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-polish-invariants-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1527,7 +1527,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('retries merge conflict resolution when unresolved conflict markers remain and allows markdown setext headings', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-conflict-retry-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-conflict-retry-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1604,7 +1604,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('lets independent siblings complete under onExhausted continue while skipping failed dependents', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-continue-parallel-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-continue-parallel-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1678,7 +1678,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('clamps running status on pre-mutation error, records mid-mutation failures, and clears stale error on recovery', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-preserve-run-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-preserve-run-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1772,7 +1772,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('ignores aborted sibling check failure during concurrent replan and syncs unit branch refs mid-loop', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-replan-check-abort-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-replan-check-abort-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'unit' },
@@ -1886,7 +1886,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('preserves paused status for aborted sibling under onExhausted continue when another unit hits TokenBudgetExceededError', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-continue-budget-abort-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-continue-budget-abort-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },
@@ -1969,7 +1969,7 @@ describe('end-to-end vNext migration engine', () => {
   });
 
   it('records aborted sibling dispatch resolving as failed during concurrent replan as cancelled without killing replan', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-fi-replan-dispatch-abort-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-fi-replan-dispatch-abort-'));
     try {
       const spec = makeSpec(root, {
         checks: { review: 'none' },

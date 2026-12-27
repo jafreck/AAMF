@@ -79,7 +79,7 @@ export function openLiveSession(
         renameSync(staged, target);
       } catch (error) {
         unlinkIfExists(staged);
-        process.emitWarning(`Failed to update live status: ${String(error)}`, { code: 'AAMF_LIVE_STATUS' });
+        process.emitWarning(`Failed to update live status: ${String(error)}`, { code: 'RAA_LIVE_STATUS' });
       }
     },
     close() {

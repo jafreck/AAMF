@@ -84,11 +84,11 @@ export interface Git extends AsyncDisposable {
 
 function formatCommitMessage(subject: string, trailers?: CommitTrailers): string {
   const lines: string[] = [];
-  if (trailers?.runId) lines.push(`AAMF-Run: ${trailers.runId}`);
-  if (trailers?.unitId) lines.push(`AAMF-Unit: ${trailers.unitId}`);
-  if (trailers?.taskId) lines.push(`AAMF-Task: ${trailers.taskId}`);
-  if (trailers?.attemptId !== undefined) lines.push(`AAMF-Attempt: ${trailers.attemptId}`);
-  if (trailers?.kind) lines.push(`AAMF-Kind: ${trailers.kind}`);
+  if (trailers?.runId) lines.push(`RAA-Run: ${trailers.runId}`);
+  if (trailers?.unitId) lines.push(`RAA-Unit: ${trailers.unitId}`);
+  if (trailers?.taskId) lines.push(`RAA-Task: ${trailers.taskId}`);
+  if (trailers?.attemptId !== undefined) lines.push(`RAA-Attempt: ${trailers.attemptId}`);
+  if (trailers?.kind) lines.push(`RAA-Kind: ${trailers.kind}`);
   return lines.length ? `${subject}\n\n${lines.join('\n')}\n` : `${subject}\n`;
 }
 
@@ -101,7 +101,7 @@ function parseTrailers(body: string): CommitTrailers {
     kind?: string;
   } = {};
   for (const line of body.split('\n')) {
-    const match = /^AAMF-(Run|Unit|Task|Attempt|Kind):\s*(.+)$/.exec(line.trim());
+    const match = /^RAA-(Run|Unit|Task|Attempt|Kind):\s*(.+)$/.exec(line.trim());
     if (!match) continue;
     const [, key, value] = match;
     if (key === 'Run') result.runId = value;
@@ -131,7 +131,7 @@ function parseMergeTreeOutput(stdout: Buffer, exitCode: number): { tree: string;
 
 export async function openGit(spec: Spec, runId: string): Promise<Git> {
   const adapter = language(spec, spec.target.language);
-  const runPrefix = `refs/aamf/${id.parse(runId)}`;
+  const runPrefix = `refs/raa/${id.parse(runId)}`;
   const stateDir = resolve(spec.stateDir);
 
   await mkdir(spec.target.path, { recursive: true });
@@ -271,7 +271,7 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
 
   async function createStageDir(): Promise<string> {
     await mkdir(stateDir, { recursive: true, mode: 0o700 });
-    return mkdtemp(join(stateDir, 'aamf-stage-'));
+    return mkdtemp(join(stateDir, 'raa-stage-'));
   }
 
   async function commitWorktree(

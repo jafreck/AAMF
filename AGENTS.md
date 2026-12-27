@@ -1,4 +1,4 @@
-# AAMF contributor rules
+# RAA contributor rules
 
 - Keep changes scoped. Do not write documentation, source comments (including JSDoc), or slow tests. Use clear names, types, and structure.
 - Do not add compatibility shims, speculative abstractions, unchecked casts, silent catches, or lint suppressions. Fix the contract or shared mechanism, not the fixture.
@@ -18,4 +18,4 @@
   - Assert typed error classes/codes where available instead of full prose error messages.
   - Write lint and architecture rules using TypeScript AST, compiler, or linter checks rather than regexes hunting for anti-patterns in source text.
 - Do not add sleeps, network calls, browser launches, or focused or disabled tests.
-- Run `npm run lint` and targeted tests. `npm run lint:changes` scans the whole repository by default; set `AAMF_LINT_BASE` to a base commit to check only changes against that base.
+- Run `npm run lint` and targeted tests. `npm run lint:changes` scans the whole repository by default; set `RAA_LINT_BASE` to a base commit to check only changes against that base.

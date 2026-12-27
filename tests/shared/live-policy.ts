@@ -52,10 +52,10 @@ export function resolveLiveRuntime(raw?: string): LiveRuntime {
 
 export function resolveLiveEnv(env: NodeJS.ProcessEnv): ResolvedLiveEnv {
   const blocked = liveModeBlocked(env);
-  const authorized = !blocked && (env.AAMF_LIVE_AUTHORIZE === '1' || env.AAMF_LIVE_AUTHORIZE === 'true');
-  const runtime = resolveLiveRuntime(env.AAMF_LIVE_RUNTIME);
-  const model = env.AAMF_LIVE_MODEL?.trim() || undefined;
-  const cliCommand = env.AAMF_LIVE_CLI?.trim() || undefined;
+  const authorized = !blocked && (env.RAA_LIVE_AUTHORIZE === '1' || env.RAA_LIVE_AUTHORIZE === 'true');
+  const runtime = resolveLiveRuntime(env.RAA_LIVE_RUNTIME);
+  const model = env.RAA_LIVE_MODEL?.trim() || undefined;
+  const cliCommand = env.RAA_LIVE_CLI?.trim() || undefined;
   return { blocked, authorized, runtime, model, cliCommand };
 }
 

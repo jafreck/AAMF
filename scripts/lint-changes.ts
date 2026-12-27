@@ -145,7 +145,7 @@ function git(...args: string[]): string {
 }
 
 function main() {
-  const base = process.env.AAMF_LINT_BASE?.trim();
+  const base = process.env.RAA_LINT_BASE?.trim();
   const paths = new Map<string, string | undefined>();
   let revision: string | undefined;
   if (base) {

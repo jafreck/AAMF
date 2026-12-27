@@ -34,12 +34,12 @@ npm-debug.log*
 coverage/
 
 # Runtime artifacts
-.aamf/
-**/.aamf/**
+.raa/
+**/.raa/**
 tmp/
 
 # Qualification scratch directories
-.aamf-install-*/
+.raa-install-*/
 .comparison-*/
 /reference/
 

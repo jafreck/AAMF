@@ -10,6 +10,9 @@ jobs:
     name: Build and Release
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.npm_tarball.outputs.sha256 }}
 
     permissions:
       contents: write
@@ -31,8 +34,9 @@ jobs:
         run: npm install --global npm@11.20.0
 
       - name: Verify release version
+        id: version
         run: |
-          node --input-type=module -e "import assert from 'node:assert/strict'; import { readFileSync } from 'node:fs'; const { version } = JSON.parse(readFileSync('package.json', 'utf8')); assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'Release tag must match package.json version');"
+          node --input-type=module -e "import assert from 'node:assert/strict'; import { appendFileSync, readFileSync } from 'node:fs'; const { version } = JSON.parse(readFileSync('package.json', 'utf8')); assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'Release tag must match package.json version'); appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + '\n');"
 
       - name: Install Linux confinement prerequisite
         run: |
@@ -50,10 +54,28 @@ jobs:
         run: npm run test:all
 
       - name: Package
-        run: mv "$(npm pack --silent)" aamf.tgz
+        run: mv "$(npm pack --silent)" raa.tgz
 
       - name: Publish to npm
-        run: npm publish ./aamf.tgz --access public --provenance
+        run: npm publish ./raa.tgz --access public --provenance
+
+      - name: Wait for npm tarball and compute SHA256
+        id: npm_tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          url="https://registry.npmjs.org/@rewrite-almost-anything/raa/-/raa-${VERSION}.tgz"
+          for attempt in 1 2 3 4 5 6; do
+            echo "Attempt ${attempt}/6: fetching ${url}"
+            if curl -fsSL "$url" -o npm-raa.tgz; then
+              sha="$(sha256sum npm-raa.tgz | awk '{print $1}')"
+              echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Failed to fetch published npm tarball: $url" >&2
+          exit 1
 
       - name: Create GitHub Release and upload asset
         uses: actions/github-script@v9
@@ -71,6 +93,96 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               release_id: release.data.id,
-              name: 'aamf.tgz',
-              data: fs.readFileSync('aamf.tgz'),
+              name: 'raa.tgz',
+              data: fs.readFileSync('raa.tgz'),
+            });
+
+  homebrew:
+    name: Publish Homebrew formula (GitHub App)
+    needs: release
+    runs-on: ubuntu-latest
+    environment: homebrew
+    permissions: {}
+    steps:
+      - name: Create tap-scoped installation token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.HOMEBREW_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: jafreck
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Update Formula/raa.rb
+        uses: actions/github-script@v9
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          TARBALL_SHA256: ${{ needs.release.outputs.sha256 }}
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const version = process.env.RELEASE_VERSION;
+            const sha256 = process.env.TARBALL_SHA256;
+            if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {
+              throw new Error(`Invalid release version: ${version}`);
+            }
+            if (!sha256 || !/^[0-9a-f]{64}$/.test(sha256)) {
+              throw new Error(`Invalid tarball SHA256: ${sha256}`);
+            }
+            const formula = [
+              'class Raa < Formula',
+              '  desc "Rewrite Almost Anything"',
+              '  homepage "https://github.com/jafreck/AAMF"',
+              `  url "https://registry.npmjs.org/@rewrite-almost-anything/raa/-/raa-${version}.tgz"`,
+              `  sha256 "${sha256}"`,
+              '  license "MIT"',
+              '',
+              '  depends_on "node"',
+              '',
+              '  def install',
+              '    system "npm", "install", *std_npm_args',
+              '    bin.install_symlink libexec.glob("bin/*")',
+              '  end',
+              '',
+              '  test do',
+              '    assert_match version.to_s, shell_output("#{bin}/raa --version")',
+              '  end',
+              'end',
+              '',
+            ].join('\n');
+            const encoded = Buffer.from(formula, 'utf8').toString('base64');
+            const target = { owner: 'jafreck', repo: 'homebrew-tap', path: 'Formula/raa.rb' };
+            let sha;
+            try {
+              const { data } = await github.rest.repos.getContent(target);
+              if (data.type !== 'file') throw new Error('Formula path is not a file');
+              if (data.content.replace(/\s/g, '') === encoded) {
+                core.info('Formula is already current');
+                return;
+              }
+              const text = Buffer.from(data.content, 'base64').toString('utf8');
+              const current = text.match(/\/raa-(\d+\.\d+\.\d+)\.tgz/)?.[1]
+                ?? text.match(/^  version "(\d+\.\d+\.\d+)"$/m)?.[1];
+              if (!current) throw new Error('Cannot determine current tap version');
+              const compare = (a, b) => {
+                const pa = a.split('.').map(Number);
+                const pb = b.split('.').map(Number);
+                for (let i = 0; i < 3; i += 1) {
+                  if (pa[i] !== pb[i]) return pa[i] - pb[i];
+                }
+                return 0;
+              };
+              if (compare(current, version) > 0) {
+                throw new Error(`Refusing to downgrade the tap from ${current} to ${version}`);
+              }
+              sha = data.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            await github.rest.repos.createOrUpdateFileContents({
+              ...target,
+              sha,
+              message: `raa ${version}`,
+              content: encoded,
             });

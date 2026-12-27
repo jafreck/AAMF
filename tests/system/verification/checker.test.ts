@@ -8,7 +8,7 @@ import { formatInSandbox, reconcileInSandbox } from '../../../src/verification/s
 
 describe('sandboxed invariant checks', () => {
   it('runs build, test, and oracle exit-code invariants without test-output parsing', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-check-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-check-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
@@ -27,7 +27,7 @@ describe('sandboxed invariant checks', () => {
           "import assert from 'node:assert/strict';",
           "import { join } from 'node:path';",
           "import { pathToFileURL } from 'node:url';",
-          "const { add } = await import(pathToFileURL(join(process.env.AAMF_TARGET_PATH, 'src', 'index.js')).href);",
+          "const { add } = await import(pathToFileURL(join(process.env.RAA_TARGET_PATH, 'src', 'index.js')).href);",
           'assert.equal(add(10, 20), 30);',
         ].join('\n') + '\n',
         'utf8',
@@ -47,8 +47,8 @@ describe('sandboxed invariant checks', () => {
           },
           oracle: {
             command: process.platform === 'win32'
-              ? 'node "%AAMF_SOURCE_PATH%\\oracle.mjs"'
-              : 'node "$AAMF_SOURCE_PATH/oracle.mjs"',
+              ? 'node "%RAA_SOURCE_PATH%\\oracle.mjs"'
+              : 'node "$RAA_SOURCE_PATH/oracle.mjs"',
           },
         },
         checks: { lint: 'advisory' },
@@ -89,7 +89,7 @@ describe('sandboxed invariant checks', () => {
   });
 
   it('reports malformed target manifests as a failed dependencies check and rejects unsafe package names and unit paths', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-manifest-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-manifest-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');
@@ -186,7 +186,7 @@ describe('sandboxed invariant checks', () => {
   });
 
   it('supports JS/TS node_modules/.bin symlinks, unit lint fallback, non-throwing format failure, and non-file reconcile rejection', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-hardening-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-hardening-'));
     try {
       const sourceDir = join(root, 'source');
       const targetDir = join(root, 'target');

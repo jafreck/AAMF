@@ -75,7 +75,7 @@ async function seedReusableSource(root: string) {
 
 describe('knowledge source management', () => {
   it('handles out-of-tree compile_commands.json and sweeps orphan dirs', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-knowledge-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-knowledge-'));
     try {
       const stateDir = join(root, 'state');
       const cSource = join(root, 'c-src');
@@ -137,8 +137,8 @@ describe('knowledge source management', () => {
       }]);
 
       await mkdir(join(stateDir, 'source-orphan'), { recursive: true });
-      await mkdir(join(stateDir, 'aamf-input-orphan'), { recursive: true });
-      await mkdir(join(stateDir, 'aamf-stage-orphan'), { recursive: true });
+      await mkdir(join(stateDir, 'raa-input-orphan'), { recursive: true });
+      await mkdir(join(stateDir, 'raa-stage-orphan'), { recursive: true });
       await mkdir(join(stateDir, 'sandbox', 'agent-cache-orphan'), { recursive: true });
       await mkdir(join(stateDir, 'sandbox', 'shared-cache'), { recursive: true });
       await mkdir(join(stateDir, 'checks', 'check-orphan'), { recursive: true });
@@ -146,8 +146,8 @@ describe('knowledge source management', () => {
       await cleanupOrphans(stateDir);
 
       expect(existsSync(join(stateDir, 'source-orphan'))).toBe(false);
-      expect(existsSync(join(stateDir, 'aamf-input-orphan'))).toBe(false);
-      expect(existsSync(join(stateDir, 'aamf-stage-orphan'))).toBe(false);
+      expect(existsSync(join(stateDir, 'raa-input-orphan'))).toBe(false);
+      expect(existsSync(join(stateDir, 'raa-stage-orphan'))).toBe(false);
       expect(existsSync(join(stateDir, 'sandbox', 'agent-cache-orphan'))).toBe(false);
       expect(existsSync(join(stateDir, 'sandbox', 'shared-cache'))).toBe(true);
       expect(existsSync(join(stateDir, 'checks', 'check-orphan'))).toBe(false);
@@ -157,7 +157,7 @@ describe('knowledge source management', () => {
   });
 
   it('reuses Source.overview and bound assets on reuseSource without duplicating assets in overview', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-reuse-assets-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-reuse-assets-'));
     try {
       const { spec, binding } = await seedReusableSource(root);
       const signal = new AbortController().signal;
@@ -184,7 +184,7 @@ describe('knowledge source management', () => {
   });
 
   it('falls back cleanly to null in reuseSource when lore.db is corrupt or unreadable', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-corrupt-lore-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-corrupt-lore-'));
     try {
       const { spec, dbPath, binding } = await seedReusableSource(root);
       const signal = new AbortController().signal;
@@ -203,7 +203,7 @@ describe('knowledge source management', () => {
   });
 
   it('parses command-string compdb entries and rejects missing response files', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-compdb-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-compdb-'));
     try {
       const cSource = join(root, 'c-src');
       const snapshotDir = join(root, 'snapshot');

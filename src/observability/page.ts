@@ -22,9 +22,9 @@ export function renderDashboardPage(
   const loreTag = lore ? `\n<script type="application/json" id="lore">${encoded(lore)}</script>` : '';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AAMF · ${escapeHtml(snapshot.run?.name ?? 'Migration')}</title>
+<title>RAA · ${escapeHtml(snapshot.run?.name ?? 'Migration')}</title>
 <style>${clientCss}${dashboardCss}</style></head>
-<body data-live="${live}"><div id="app"><noscript>Enable JavaScript to view the AAMF dashboard.</noscript></div>
+<body data-live="${live}"><div id="app"><noscript>Enable JavaScript to view the RAA dashboard.</noscript></div>
 <script type="application/json" id="snapshot">${encoded(snapshot)}</script>${loreTag}
 <script>${client}</script></body></html>`;
 }

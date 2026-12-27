@@ -10,7 +10,7 @@ import { getRun } from '../../../src/state/store.ts';
 import { makeSpec } from '../../shared/fixtures.ts';
 
 function withTempDir(body: (dir: string) => void): void {
-  const dir = mkdtempSync(join(tmpdir(), 'aamf-system-state-'));
+  const dir = mkdtempSync(join(tmpdir(), 'raa-system-state-'));
   try {
     body(dir);
   } finally {

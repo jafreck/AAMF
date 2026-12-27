@@ -199,7 +199,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
     setAttemptWindow.run(baseTime + 57_000, baseTime + 57_620, 620, a4);
     updateTask(writer, 't-parser-parse', { status: 'paused', baseCommit: 'b'.repeat(40), attempts: 2 });
     updateUnit(writer, 'parser', { status: 'paused', repairAttempts: 2 });
-    recordEvent(db, { kind: 'undo', target: 'task:t-parser-parse', fromCommit: 'c'.repeat(40), toCommit: 'b'.repeat(40), archiveRef: 'refs/aamf/demo/archive/undo-1' });
+    recordEvent(db, { kind: 'undo', target: 'task:t-parser-parse', fromCommit: 'c'.repeat(40), toCommit: 'b'.repeat(40), archiveRef: 'refs/raa/demo/archive/undo-1' });
     finish(writer, 'paused');
   } finally {
     db.close();

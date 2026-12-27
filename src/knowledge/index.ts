@@ -549,7 +549,7 @@ export async function cleanupOrphans(stateDir: string): Promise<void> {
   if (!root) return;
   await sweepEntries(
     root,
-    name => name.startsWith('source-') || name.startsWith('aamf-input-') || name.startsWith('aamf-stage-'),
+    name => name.startsWith('source-') || name.startsWith('raa-input-') || name.startsWith('raa-stage-'),
   );
   await sweepEntries(join(root, 'sandbox'), name => name.startsWith('agent-cache-'));
   await sweepEntries(join(root, 'checks'), () => true);

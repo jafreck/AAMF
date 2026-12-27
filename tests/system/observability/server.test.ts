@@ -39,7 +39,7 @@ async function readNextSseFrame(
 
 describe('React Flow dashboard HTTP and SSE server', () => {
   it('serves bundled React HTML, JSON snapshot, attempt detail, strict validation, and SSE invalidation', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-obs-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-obs-'));
     const dbPath = join(root, 'run.db');
     const spec = makeSpec(root);
     try {
@@ -67,7 +67,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
         expect(htmlRes.headers.get('cache-control')).toBe('no-store');
         const html = await htmlRes.text();
         expect(html).toContain('id="snapshot"');
-        expect(html).toContain('<title>AAMF · sample</title>');
+        expect(html).toContain('<title>RAA · sample</title>');
         expect(html).toContain('.pill-verifying');
 
         const snapRes = await fetch(`${baseUrl}/api/snapshot`);
@@ -134,7 +134,7 @@ describe('React Flow dashboard HTTP and SSE server', () => {
   });
 
   it('broadcasts live.detail changes across multiple SSE clients via shared poller', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-obs-live-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-sys-obs-live-'));
     const dbPath = join(root, 'run.db');
     const spec = makeSpec(root);
     let releaseLock: (() => void) | null = null;

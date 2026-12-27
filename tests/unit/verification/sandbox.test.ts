@@ -27,7 +27,7 @@ describe('sandbox directCommand parser', () => {
   it('falls back to shell for pipelines, env vars, globs, expansions, comments, escapes, or builtins', () => {
     expect(directCommand('cmake -S . -B build && cmake --build build')).toBeUndefined();
     expect(directCommand('echo hello')).toBeUndefined();
-    expect(directCommand('node $AAMF_SOURCE_PATH/oracle.mjs')).toBeUndefined();
+    expect(directCommand('node $RAA_SOURCE_PATH/oracle.mjs')).toBeUndefined();
     expect(directCommand('NODE_ENV=test npm test')).toBeUndefined();
     expect(directCommand('ls *.ts')).toBeUndefined();
     expect(directCommand('ls file?.ts')).toBeUndefined();
@@ -122,7 +122,7 @@ describe('sandbox directCommand parser', () => {
   });
 
   it('handles Windows mixed-case Path, platform-specific containsPath, and ENOENT in makeWritableRecursive', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-platform-unit-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-platform-unit-'));
     try {
       await mkdir(join(root, 'bin'), { recursive: true });
       const cmdBin = join(root, 'bin', 'demo.CMD');
@@ -142,7 +142,7 @@ describe('sandbox directCommand parser', () => {
   });
 
   it('allows safe internal relative symlinks, rejects escaping or climb-out symlinks, and excludes symlinked paths cleanly', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'aamf-unit-clone-'));
+    const root = await mkdtemp(join(tmpdir(), 'raa-unit-clone-'));
     try {
       const hostSecret = join(root, 'secret.txt');
       await writeFile(hostSecret, 'top-secret', 'utf8');
