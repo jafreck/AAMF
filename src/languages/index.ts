@@ -186,7 +186,6 @@ export function isLockfile(adapter: LanguageAdapter, file: string): boolean {
 }
 
 export function isMetadataFile(adapters: readonly LanguageAdapter[], fileName: string): boolean {
-  if (fileName === '.lore.config') return true;
   return adapters.some(
     adapter => adapter.scip?.metadataFiles?.includes(fileName) || adapter.scip?.matchesMetadata?.(fileName) === true,
   );

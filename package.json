@@ -59,13 +59,14 @@
   "dependencies": {
     "@cadre-dev/framework": "0.21.0",
     "@cadre-dev/workspace": "0.2.0",
-    "@jafreck/lore": "0.8.4",
+    "@jafreck/lore": "0.9.0",
     "commander": "^15.1.0",
     "saxes": "^6.0.0",
     "smol-toml": "^1.9.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@sourcegraph/scip-typescript": "^0.6.2",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",

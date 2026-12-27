@@ -56,7 +56,7 @@ describe('tight single-invocation live agent scenarios', () => {
             architecture: 'ESM JS migration',
             unit: { id: 'math', root: 'src/math', contract: 'Exports add(a, b) and clamp(value, min, max)', dependsOn: [] },
             scope: ['src/math'],
-            guidance: ['Use the Lore MCP tool lore_lookup to inspect math.ts symbols. Do not modify any files.'],
+            guidance: ['Use the Lore MCP tool lore_search to inspect math.ts symbols. Do not modify any files.'],
           },
         });
         const after = await ctx.git.commitWorktree(cwd, skelRev, 'readonly-check');

@@ -1,40 +1,72 @@
-import { resolveEffectiveScipSettings } from '@jafreck/lore';
+import { DEFAULT_SCIP_INDEXERS, type ScipIndexerSpec } from '@jafreck/lore';
 import type { Spec } from '../config.ts';
+import { sourceAdapters } from '../languages/index.ts';
 
-interface Indexer {
+export interface Indexer {
+  readonly id: string;
   readonly command: string;
   readonly args: string[];
-  readonly cwd?: string;
+  readonly requiresCompdb: boolean;
 }
 
-interface IndexerConfiguration {
+export interface IndexerConfiguration {
   readonly effective: Record<string, Indexer>;
-  readonly overrides: Record<string, Indexer>;
+  readonly overrides: ScipIndexerSpec[];
   readonly environment: Record<string, string>;
   readonly timeoutMs?: number;
 }
 
-export function indexerConfiguration(spec: Spec): IndexerConfiguration {
-  const base = resolveEffectiveScipSettings().indexers;
-  const effective: Record<string, Indexer> = {};
-  for (const [lang, indexer] of Object.entries(base)) {
-    effective[lang] = {
-      command: indexer.command,
-      args: [...indexer.args],
-      ...(indexer.cwd !== undefined ? { cwd: indexer.cwd } : {}),
-    };
+export function defaultIndexers(): Record<string, Indexer> {
+  const map: Record<string, Indexer> = {};
+  for (const spec of DEFAULT_SCIP_INDEXERS) {
+    for (const lang of spec.languages) {
+      map[lang] = {
+        id: spec.id,
+        command: spec.command,
+        args: [...spec.args],
+        requiresCompdb: Boolean(spec.requiresCompdb),
+      };
+    }
   }
-  const overrides: Record<string, Indexer> = {};
+  return map;
+}
+
+export function indexerConfiguration(spec: Spec): IndexerConfiguration {
+  const effective = defaultIndexers();
+  for (const adapter of sourceAdapters(spec)) {
+    if (!effective[adapter.id] && adapter.scip?.command) {
+      effective[adapter.id] = {
+        id: `aamf:${adapter.id}`,
+        command: adapter.scip.command,
+        args: [],
+        requiresCompdb: false,
+      };
+    }
+  }
+  const overrides: ScipIndexerSpec[] = [];
   const environment: Record<string, string> = {};
   let timeoutMs: number | undefined;
   for (const [lang, setting] of Object.entries(spec.source.indexers)) {
     const prior = effective[lang];
     if (!prior) throw new Error(`Unknown SCIP indexer language: ${lang}`);
+    if (setting.cwd !== undefined && setting.cwd !== '.') {
+      throw new Error(`Unsupported SCIP indexer cwd override for ${lang}: ${setting.cwd}`);
+    }
     const command = setting.command ?? prior.command;
-    const args = setting.args ? [...setting.args] : prior.args;
-    const cwd = setting.cwd ?? prior.cwd ?? '.';
-    effective[lang] = { command, args, ...(cwd !== undefined ? { cwd } : {}) };
-    overrides[lang] = { command, args: [...args], ...(cwd !== undefined ? { cwd } : {}) };
+    const args = setting.args ? [...setting.args] : [...prior.args];
+    const requiresCompdb = setting.args
+      ? args.some(arg => arg.includes('{compdb}'))
+      : prior.requiresCompdb;
+    effective[lang] = { id: prior.id, command, args, requiresCompdb };
+    if (setting.command !== undefined || setting.args !== undefined) {
+      overrides.push({
+        id: `aamf:${lang}`,
+        languages: [lang],
+        command,
+        args: [...args],
+        ...(requiresCompdb ? { requiresCompdb: true } : {}),
+      });
+    }
     if (setting.timeoutMs !== undefined) {
       timeoutMs = timeoutMs === undefined ? setting.timeoutMs : Math.max(timeoutMs, setting.timeoutMs);
     }
