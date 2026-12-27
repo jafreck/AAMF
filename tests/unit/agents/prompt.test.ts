@@ -81,6 +81,35 @@ describe('3-role agents and prompt builder', () => {
     expect(built.attachments[0].content).toBe(bigDiagnostics);
   });
 
+  it('exposes configured deliverable and reference assets in worker prompts', () => {
+    const withAssets = makeSpec('/tmp/prompt-assets', {
+      source: {
+        path: '/tmp/prompt-assets/src',
+        languages: ['typescript'],
+        assets: [
+          { path: 'proto/spec.proto', targetPath: 'proto/spec.proto', role: 'deliverable' },
+          { path: 'docs/config.md', role: 'reference' },
+        ],
+      },
+    });
+    const built = buildPrompt(withAssets, {
+      role: 'worker',
+      job: 'task',
+      workId: 'task:alpha',
+      attempt: 1,
+      architecture: 'Modular',
+      scope: ['src/alpha.rs'],
+      guidance: [],
+    });
+    const projectMatch = /## Project\n([^\n]+)/.exec(built.prompt);
+    expect(projectMatch).not.toBeNull();
+    const project = JSON.parse(projectMatch![1]) as { assets?: Array<{ path: string; role: string; targetPath?: string }> };
+    expect(project.assets).toEqual([
+      { path: 'proto/spec.proto', role: 'deliverable', targetPath: 'proto/spec.proto' },
+      { path: 'docs/config.md', role: 'reference' },
+    ]);
+  });
+
   it('parses bare JSON, fenced JSON, prose with unmatched braces, and backticks inside JSON strings', () => {
     expect(parseJsonResponse('{"status":"pass","summary":"ok"}')).toEqual({ status: 'pass', summary: 'ok' });
     expect(parseJsonResponse('```json\n{"status":"pass","summary":"fenced"}\n```')).toEqual({
