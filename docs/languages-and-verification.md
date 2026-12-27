@@ -66,7 +66,7 @@ flowchart LR
 ```
 
 - **Environment variables exposed to checks:** `AAMF_SCOPE` (`scaffold` | `unit` | `workspace`), `AAMF_SOURCE_PATH`, `AAMF_TARGET_PATH`, and when unit-scoped: `AAMF_UNIT_ID`, `AAMF_UNIT_PATH`, `AAMF_UNIT_PACKAGE`.
-- **Oracle configuration (`target.oracle`):** Runs only at `workspace` scope during `finalize`. Supports `command`, optional `differentialCommand` (runs only if `command` passes), custom `timeoutMs`, read-only `assetsPath` (`$AAMF_ORACLE_ASSETS`), `network: "unix-socket"` (`$AAMF_ORACLE_SOCKET_DIR`), and `loopbackListeners` (inherited loopback FDs managed by Cadre).
+- **Oracle configuration (`target.oracle`):** Runs only at `workspace` scope during `finalize`. Supports `command`, custom `timeoutMs`, read-only `assetsPath` (`$AAMF_ORACLE_ASSETS`), `network: "unix-socket"` (`$AAMF_ORACLE_SOCKET_DIR`), and `loopbackListeners` (inherited loopback FDs managed by Cadre).
 - **Formatting & reconciliation write-back:** `formatInSandbox` and `reconcileInSandbox` execute in an isolated clone and copy back only changed regular files within the allowed target paths before committing.
 
 ## Cohesive Check, Repair & Review Loops
@@ -86,7 +86,7 @@ flowchart TD
     Scaf -- No --> C3["3. test\n(hard)"]
     C3 --> C4["4. lint\n(hard or advisory)"]
     C4 --> C5["5. format check\n(advisory, finalize)"]
-    C5 --> C6["6. oracle + differential\n(hard, finalize)"]
+    C5 --> C6["6. oracle\n(hard, finalize)"]
   end
 
   Checks --> HardFail{"Any hard check\nfailed?"}

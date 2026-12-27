@@ -99,4 +99,19 @@ describe('config schema', () => {
     const roundTripped = parseConfig(first, '/workspace/project');
     expect(roundTripped).toEqual(first);
   });
+
+  it('rejects removed target.oracle.differentialCommand', () => {
+    expect(() => parseConfig({
+      name: 'demo',
+      source: { path: './src', languages: ['python'] },
+      target: {
+        path: './out',
+        language: 'rust',
+        oracle: {
+          command: 'run-oracle',
+          differentialCommand: 'run-diff',
+        },
+      },
+    }, '/workspace/project')).toThrow();
+  });
 });

@@ -108,7 +108,6 @@ export function targetTools(spec: Spec): string[] {
     ...(spec.checks.autoFormat ? [commands.format?.fix] : []),
     commands.format?.check,
     spec.target.oracle?.command,
-    spec.target.oracle?.differentialCommand,
   ].filter((cmd): cmd is string => Boolean(cmd));
   const env = adapter.env.localBinDirs.length
     ? {

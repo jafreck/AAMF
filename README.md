@@ -144,7 +144,7 @@ Only `name`, `source.path`, `target.path`, and `stateDir` are bound to run ident
 |---|---|
 | Top-level | `name` (required ID), `stateDir` (`".aamf"`), `guidance` (`string \| string[]`) |
 | `source` | `path`, `languages` (`string \| string[]`), `branch` (`"main"`), `include` (`["**/*"]`), `exclude` (`[".git"]`), `entryPoints`, `assets` (`role: "deliverable" \| "reference"`), `indexers` (per-language SCIP overrides) |
-| `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format` — string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `differentialCommand`, `timeoutMs`, `assetsPath`, `network: "none" \| "unix-socket"`, `loopbackListeners`), `git` (`authorName`, `authorEmail`, `autoInit: true`) |
+| `target` | `path`, `language`, `commands` (`build`, `test`, `lint`, `format` — string, `{ workspace, unit? }`, or `false` to disable), `oracle` (`command`, `timeoutMs`, `assetsPath`, `network: "none" \| "unix-socket"`, `loopbackListeners`), `git` (`authorName`, `authorEmail`, `autoInit: true`) |
 | `policy` | `apiCompatibility` (`"idiomatic"` \| `"strict"`), `allowExternalDependencies` (`true`), `allowedDependencies`, `prohibitedDependencies` |
 | `checks` | `lint` (`"advisory"` \| `"hard"` \| `"off"`), `autoFormat` (`true`), `review` (`"unit"` \| `"task"` \| `"none"`), `offline` (`false`), `timeoutMs` (`300000`) |
 | `budgets` | `maxRepairAttempts` (`3`), `maxReviewRounds` (`2`), `maxReplans` (`5`), `onExhausted` (`"pause"` \| `"continue"`), `tokenBudget` (optional) |
