@@ -53,6 +53,11 @@ export async function checkPaths(spec: Spec) {
     await access(dir, writeMode);
     if (!(await statfs(dir)).bavail) throw new Error(`No disk space at ${dir}`);
   }
+  if (spec.target.oracle?.assetsPath) {
+    const dir = spec.target.oracle.assetsPath;
+    if (!(await stat(dir)).isDirectory()) throw new Error(`Missing oracle assets directory: ${dir}`);
+    await access(dir, readMode);
+  }
   if (spec.agents.runtime === 'replay') {
     const dir = spec.agents.replayDir;
     if (!dir || !(await stat(dir)).isDirectory()) throw new Error('Missing replay directory');
@@ -101,6 +106,8 @@ export function targetTools(spec: Spec): string[] {
     ...(spec.checks.lint !== 'off' ? [commands.lint?.workspace, commands.lint?.unit] : []),
     ...(spec.checks.autoFormat ? [commands.format?.fix] : []),
     commands.format?.check,
+    spec.target.oracle?.command,
+    spec.target.oracle?.differentialCommand,
   ].filter((cmd): cmd is string => Boolean(cmd));
   const env = adapter.env.localBinDirs.length
     ? {
