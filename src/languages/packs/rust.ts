@@ -34,6 +34,21 @@ function parseCargoToml(text: string) {
   return { name: pkg && nonEmpty.parse(pkg.name), dependencies };
 }
 
+function parseCargoLock(text: string): DependencyEntry[] {
+  const toml = parse(text);
+  const packages = z.array(attributes).parse(toml.package ?? []);
+  const dependencies: DependencyEntry[] = [];
+  for (const pkg of packages) {
+    const name = nonEmpty.parse(pkg.name);
+    const hasSource = typeof pkg.source === 'string' && pkg.source.trim().length > 0;
+    dependencies.push({
+      name,
+      workspace: hasSource ? undefined : true,
+    });
+  }
+  return dependencies;
+}
+
 export const rustAdapter = defineAdapter({
   id: 'rust',
   extensions: 'rs',
@@ -62,7 +77,12 @@ export const rustAdapter = defineAdapter({
   lockfile: {
     files: ['Cargo.lock'],
     async reconcile(cwd, files, run, offline) {
-      const lockfiles = files.filter(file => basename(file) === 'Cargo.lock');
+      const existingLockfiles = files.filter(file => basename(file) === 'Cargo.lock');
+      const lockfiles = existingLockfiles.length
+        ? existingLockfiles
+        : files.includes('Cargo.toml')
+          ? ['Cargo.lock']
+          : [];
       if (!lockfiles.length) return [];
       const flag = offline ? ' --offline' : '';
       const updated: string[] = [];
@@ -78,9 +98,11 @@ export const rustAdapter = defineAdapter({
           throw new Error(`Unsafe Cargo manifest path: ${manifestPath}`);
         }
         const lockAbs = join(cwd, lockfile);
-        const content = await readFile(lockAbs, 'utf8');
-        if (CONFLICT_MARKER.test(content)) {
-          await rm(lockAbs, { force: true });
+        if (existingLockfiles.includes(lockfile)) {
+          const content = await readFile(lockAbs, 'utf8');
+          if (CONFLICT_MARKER.test(content)) {
+            await rm(lockAbs, { force: true });
+          }
         }
         const manifestFlag = dir === '.' ? '' : ` --manifest-path "${manifestPath}"`;
         const result = await run(`cargo metadata --format-version 1${manifestFlag}${flag}`);
@@ -96,6 +118,8 @@ export const rustAdapter = defineAdapter({
     matches: file => /(^|\/)Cargo\.toml$/.test(file),
     normalizeName: name => name.toLowerCase().replaceAll('_', '-'),
     parse: parseCargoToml,
+    matchesLockfile: file => /(^|\/)Cargo\.lock$/.test(file),
+    parseLockfile: parseCargoLock,
   },
   env: {
     cache: { CARGO_TARGET_DIR: 'target' },
