@@ -1,4 +1,5 @@
 import type { DashboardSnapshot } from '../model.ts';
+import { formatAttemptKind, formatAttemptLabel, formatAttemptTarget, formatDuration } from './format.ts';
 
 export type Selection =
   | { readonly kind: 'unit'; readonly id: string }
@@ -96,7 +97,7 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
           {unitAttempts.map(a => (
             <li key={a.id}>
               <button type="button" className="link-btn" onClick={() => onSelect({ kind: 'attempt', id: a.id })}>
-                #{a.id} {a.kind}
+                {a.taskId ? `${a.taskId} · ${formatAttemptKind(a.kind)}` : formatAttemptKind(a.kind)} (#{a.id})
               </button>{' '}
               <span className={`pill pill-${a.status}`}>{a.status}</span>
             </li>
@@ -134,7 +135,7 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
           {taskAttempts.map(a => (
             <li key={a.id}>
               <button type="button" className="link-btn" onClick={() => onSelect({ kind: 'attempt', id: a.id })}>
-                #{a.id} {a.kind}
+                {formatAttemptKind(a.kind)} (#{a.id})
               </button>{' '}
               <span className={`pill pill-${a.status}`}>{a.status}</span>
             </li>
@@ -146,16 +147,25 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
 
   const attempt = snapshot.attempts.find(a => a.id === selection.id);
   if (!attempt) return <aside className="inspector">Attempt not found.</aside>;
+  const attemptTarget = formatAttemptTarget(attempt);
+  const backTarget: Selection = attempt.taskId
+    ? { kind: 'task', id: attempt.taskId }
+    : attempt.unitId
+      ? { kind: 'unit', id: attempt.unitId }
+      : null;
   return (
     <aside className="inspector">
       <div className="inspector-head">
-        <h3>Attempt #{attempt.id}</h3>
-        <button type="button" onClick={() => onSelect(attempt.unitId ? { kind: 'unit', id: attempt.unitId } : null)}>Back</button>
+        <h3>{formatAttemptLabel(attempt)}</h3>
+        <button type="button" onClick={() => onSelect(backTarget)}>Back</button>
       </div>
       <div className="kv">
-        <span>Kind</span><strong>{attempt.kind}</strong>
+        <span>Target</span><strong>{attemptTarget}</strong>
+        <span>Step</span><strong>{formatAttemptKind(attempt.kind)}</strong>
+        <span>Attempt</span><span>#{attempt.id}</span>
         <span>Role</span><span>{attempt.role ?? '-'}</span>
         <span>Status</span><strong>{attempt.status}</strong>
+        <span>Duration</span><span>{formatDuration(attempt.durationMs)}</span>
         <span>Model</span><span>{attempt.model ?? '-'}</span>
         <span>Tokens</span><span>{attempt.inputTokens ?? 0} in / {attempt.outputTokens ?? 0} out</span>
         <span>Cost</span><span>${(attempt.cost ?? 0).toFixed(4)}</span>

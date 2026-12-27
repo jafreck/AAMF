@@ -1,0 +1,93 @@
+import type { AttemptRecord } from '../../state/store.ts';
+import { attemptDurationMs, formatAttemptLane } from './format.ts';
+
+export const MIN_ZOOM = 0.5;
+export const MAX_ZOOM = 12;
+export const MIN_BAR_WIDTH = 8;
+
+export function clampZoom(value: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
+}
+
+export interface AnchoredScrollParams {
+  readonly currentScrollLeft: number;
+  readonly anchorOffsetX: number;
+  readonly currentChartWidth: number;
+  readonly nextChartWidth: number;
+}
+
+export function computeAnchoredScrollLeft({
+  currentScrollLeft,
+  anchorOffsetX,
+  currentChartWidth,
+  nextChartWidth,
+}: AnchoredScrollParams): number {
+  const ratio = (currentScrollLeft + anchorOffsetX) / Math.max(1, currentChartWidth);
+  return Math.max(0, ratio * nextChartWidth - anchorOffsetX);
+}
+
+export interface TimelineModel {
+  readonly lanes: readonly string[];
+  readonly minT: number;
+  readonly maxT: number;
+  readonly span: number;
+  readonly byLane: ReadonlyMap<string, readonly AttemptRecord[]>;
+}
+
+export function buildTimelineModel(attempts: readonly AttemptRecord[]): TimelineModel {
+  if (!attempts.length) {
+    return { lanes: [], minT: 0, maxT: 1, span: 1, byLane: new Map() };
+  }
+  const lanes: string[] = [];
+  const byLane = new Map<string, AttemptRecord[]>();
+  let minT = Number.POSITIVE_INFINITY;
+  let maxT = Number.NEGATIVE_INFINITY;
+  for (const attempt of attempts) {
+    const lane = formatAttemptLane(attempt);
+    const bucket = byLane.get(lane);
+    if (bucket) bucket.push(attempt);
+    else {
+      lanes.push(lane);
+      byLane.set(lane, [attempt]);
+    }
+    if (attempt.startedAt < minT) minT = attempt.startedAt;
+    const end = attempt.startedAt + attemptDurationMs(attempt);
+    if (end > maxT) maxT = end;
+  }
+  const clampedMaxT = Math.max(maxT, minT + 1000);
+  return { lanes, minT, maxT: clampedMaxT, span: Math.max(1, clampedMaxT - minT), byLane };
+}
+
+export interface TimelineTick {
+  readonly x: number;
+  readonly label: string;
+}
+
+export function buildTimelineTicks(chartWidth: number, span: number): readonly TimelineTick[] {
+  const count = Math.max(4, Math.min(12, Math.round(chartWidth / 140)));
+  return Array.from({ length: count + 1 }, (_, index) => {
+    const ratio = index / count;
+    return {
+      x: ratio * chartWidth,
+      label: `${((span * ratio) / 1000).toFixed(1)}s`,
+    };
+  });
+}
+
+export interface AttemptBarMetrics {
+  readonly left: number;
+  readonly width: number;
+  readonly durationMs: number;
+}
+
+export function attemptBarMetrics(
+  attempt: Pick<AttemptRecord, 'startedAt' | 'endedAt' | 'durationMs'>,
+  minT: number,
+  span: number,
+  chartWidth: number,
+): AttemptBarMetrics {
+  const durationMs = attemptDurationMs(attempt);
+  const left = ((attempt.startedAt - minT) / span) * chartWidth;
+  const rawWidth = (durationMs / span) * chartWidth;
+  return { left, width: Math.max(MIN_BAR_WIDTH, rawWidth), durationMs };
+}
