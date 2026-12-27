@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
 import { FlowGraph, type GraphSelection } from './FlowGraph.tsx';
+import { formatOracleStatus } from './format.ts';
 import {
   defaultExpandedContainers,
   expandableContainerIds,
   FINALIZATION_NODE_ID,
+  SETUP_NODE_ID,
 } from './graph-model.ts';
 import { Inspector, type Selection } from './Inspector.tsx';
 import { Ledger } from './Ledger.tsx';
@@ -20,7 +22,17 @@ export interface AppProps {
   readonly live: boolean;
 }
 
-const statusOptions = ['running', 'verifying', 'reviewing', 'done', 'paused', 'failed', 'pending'] as const;
+const statusOptions = [
+  'running',
+  'verifying',
+  'reviewing',
+  'done',
+  'paused',
+  'failed',
+  'pending',
+  'cancelled',
+  'interrupted',
+] as const;
 
 function toggleSetItem<T>(prev: ReadonlySet<T>, item: T): ReadonlySet<T> {
   const next = new Set(prev);
@@ -38,6 +50,7 @@ export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot 
     && typeof value.availability === 'string'
     && isRecord(value.live)
     && typeof value.live.active === 'boolean'
+    && (value.live.check === undefined || value.live.check === null || typeof value.live.check === 'string')
     && isRecord(value.setup)
     && Array.isArray(value.setup.steps)
     && isRecord(value.finalization)
@@ -79,6 +92,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
     () => defaultExpandedContainers(initialRun),
   );
   const expandedInitRef = useRef(initialRun.tasks.length > 0);
+  const setupWasActiveRef = useRef(initialRun.setup.status !== 'done');
   const finAutoExpandedRef = useRef(initialRun.finalization.status !== 'pending');
 
   useEffect(() => {
@@ -95,7 +109,27 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   }, [snapshot]);
 
   useEffect(() => {
-    if (snapshot.finalization.status !== 'pending' && !finAutoExpandedRef.current) {
+    if (snapshot.setup.status !== 'done') {
+      setupWasActiveRef.current = true;
+      return;
+    }
+    if (setupWasActiveRef.current && snapshot.units.length > 0) {
+      setupWasActiveRef.current = false;
+      setExpandedContainers(prev => {
+        if (!prev.has(SETUP_NODE_ID)) return prev;
+        const next = new Set(prev);
+        next.delete(SETUP_NODE_ID);
+        return next;
+      });
+    }
+  }, [snapshot.setup.status, snapshot.units.length]);
+
+  useEffect(() => {
+    if (snapshot.finalization.status === 'pending') {
+      finAutoExpandedRef.current = false;
+      return;
+    }
+    if (!finAutoExpandedRef.current) {
       finAutoExpandedRef.current = true;
       setExpandedContainers(prev => {
         if (prev.has(FINALIZATION_NODE_ID)) return prev;
@@ -214,7 +248,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
             <span>
               <button type="button" className="link-btn" onClick={() => setSelection({ kind: 'finalization' })}>
                 <span className={`pill pill-${snapshot.finalization.oracleStatus}`}>
-                  ◆ oracle {snapshot.finalization.oracleStatus === 'done' ? 'pass' : snapshot.finalization.oracleStatus}
+                  ◆ oracle {formatOracleStatus(snapshot.finalization.oracleStatus)}
                 </span>
               </button>
             </span>

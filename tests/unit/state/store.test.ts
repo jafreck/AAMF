@@ -22,6 +22,7 @@ import {
   syncConfigGuidance,
   totalTokensUsed,
   transitiveDependents,
+  updateAttemptChecks,
   updateTask,
   updateUnit,
 } from '../../../src/state/store.ts';
@@ -213,6 +214,40 @@ describe('relational SQLite plan and guidance store', () => {
     expect(() =>
       db.prepare("INSERT INTO guidance(scope, target_id, body, created_at) VALUES('unit', NULL, 'bad', 1)")
         .run(),
+    ).toThrow(/CHECK constraint failed/);
+  });
+
+  it('persists attempt scope, run capabilities, and incremental updateAttemptChecks with revision bumps', () => {
+    const spec = makeSpec('/tmp/store-checks-live', {
+      target: {
+        path: '/tmp/store-checks-live/target',
+        language: 'rust',
+        oracle: { command: 'echo oracle' },
+      },
+      checks: { review: 'task' },
+    });
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+
+    const run = getRun(db)!;
+    expect(run.hasOracle).toBe(true);
+    expect(run.reviewMode).toBe('task');
+
+    const checkId = startAttempt(writer, { scope: 'finalization', kind: 'check' });
+    const revBefore = getRun(db)!.revision;
+    updateAttemptChecks(writer, checkId, [
+      { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 120, output: 'ok' },
+    ]);
+    expect(getRun(db)!.revision).toBe(revBefore + 1);
+    expect(listAttempts(db)[0]?.scope).toBe('finalization');
+    expect(listAttempts(db)[0]?.checks).toHaveLength(1);
+
+    updateAttemptChecks(writer, checkId, []);
+    expect(listAttempts(db)[0]?.checks).toEqual([]);
+
+    expect(() =>
+      db.prepare("INSERT INTO attempts(session_id, scope, kind, started_at) VALUES(?, 'bogus', 'check', 1)")
+        .run(writer.session),
     ).toThrow(/CHECK constraint failed/);
   });
 

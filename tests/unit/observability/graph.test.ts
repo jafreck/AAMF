@@ -107,7 +107,7 @@ function makeFinalization(overrides: Partial<DashboardFinalization> = {}): Dashb
     steps: [
       makeStep({ id: 'fin:check:1', stage: 'finalization', kind: 'check', label: 'Checks #1', status: 'done' }),
       makeStep({ id: 'fin:oracle:1', stage: 'finalization', kind: 'oracle', label: 'Oracle #1', status: 'failed' }),
-      makeStep({ id: 'fin:repair:2', stage: 'finalization', kind: 'repair', label: 'Repair #1', status: 'running', trigger: 'oracle' }),
+      makeStep({ id: 'fin:repair:1', stage: 'finalization', kind: 'repair', label: 'Repair #1', status: 'running', trigger: 'oracle' }),
     ],
     attemptIds: [1, 2],
     ...overrides,
@@ -235,7 +235,7 @@ describe('observability graph model', () => {
     expect(model.finalizationEntry?.expanded).toBe(true);
     expect(model.finalizationEntry?.intraStepEdges).toEqual([
       { id: 'finalization:fin:check:1->fin:oracle:1', source: stageStepNodeId('fin:check:1'), target: stageStepNodeId('fin:oracle:1') },
-      { id: 'finalization:fin:oracle:1->fin:repair:2', source: stageStepNodeId('fin:oracle:1'), target: stageStepNodeId('fin:repair:2') },
+      { id: 'finalization:fin:oracle:1->fin:repair:1', source: stageStepNodeId('fin:oracle:1'), target: stageStepNodeId('fin:repair:1') },
     ]);
     expect(model.stageEdges).toEqual([
       { id: 'stage:setup->money', source: SETUP_NODE_ID, target: unitNodeId('money') },
@@ -246,9 +246,52 @@ describe('observability graph model', () => {
     const failedOnly = buildGraphModel(snapshot, new Set(), new Set(['failed']), '');
     expect(failedOnly.setupEntry).toBeNull();
     expect(failedOnly.entries).toEqual([]);
-    expect(failedOnly.finalizationEntry?.expanded).toBe(false);
-    const failedExpanded = buildGraphModel(snapshot, new Set([FINALIZATION_NODE_ID]), new Set(['failed']), '');
-    expect(failedExpanded.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1']);
+    expect(failedOnly.finalizationEntry?.expanded).toBe(true);
+    expect(failedOnly.finalizationEntry?.toggleable).toBe(false);
+    expect(failedOnly.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1']);
+
+    const oracleSearch = buildGraphModel(snapshot, new Set(), new Set(), 'oracle');
+    expect(oracleSearch.setupEntry).toBeNull();
+    expect(oracleSearch.finalizationEntry?.expanded).toBe(true);
+    expect(oracleSearch.finalizationEntry?.steps.map(s => s.label)).toEqual(['Oracle #1', 'Repair #1']);
+
+    const multiRoundFin = makeFinalization({
+      steps: [
+        makeStep({ id: 'fin:check:1', stage: 'finalization', kind: 'check', label: 'Checks #1', status: 'done' }),
+        makeStep({ id: 'fin:oracle:1', stage: 'finalization', kind: 'oracle', label: 'Oracle #1', status: 'failed' }),
+        makeStep({ id: 'fin:repair:1', stage: 'finalization', kind: 'repair', label: 'Repair #1', status: 'failed', trigger: 'oracle' }),
+        makeStep({ id: 'fin:check:2', stage: 'finalization', kind: 'check', label: 'Checks #2', status: 'done' }),
+        makeStep({ id: 'fin:review:1', stage: 'finalization', kind: 'review', label: 'Review #1', status: 'failed' }),
+      ],
+    });
+    const nonAdjacentFailed = buildGraphModel(
+      { units, tasks, setup, finalization: multiRoundFin },
+      new Set(),
+      new Set(['failed']),
+      '',
+    );
+    expect(nonAdjacentFailed.finalizationEntry?.steps.map(s => s.id)).toEqual([
+      'fin:oracle:1',
+      'fin:repair:1',
+      'fin:review:1',
+    ]);
+    expect(nonAdjacentFailed.finalizationEntry?.intraStepEdges).toEqual([
+      {
+        id: 'finalization:fin:oracle:1->fin:repair:1',
+        source: stageStepNodeId('fin:oracle:1'),
+        target: stageStepNodeId('fin:repair:1'),
+      },
+    ]);
+
+    const grownFin = makeFinalization({
+      steps: [
+        ...finalization.steps,
+        makeStep({ id: 'fin:check:2', stage: 'finalization', kind: 'check', label: 'Checks #2', status: 'verifying' }),
+      ],
+    });
+    const grownModel = buildGraphModel({ units, tasks, setup, finalization: grownFin }, defaults, new Set(), '');
+    expect(grownModel.topologyKey).not.toBe(model.topologyKey);
+    expect(grownModel.fitKey).toBe(model.fitKey);
   });
 });
 

@@ -6,7 +6,11 @@ import {
   formatAttemptLabel,
   formatAttemptTarget,
   formatDuration,
+  formatOracleStatus,
   formatScopedAttemptTarget,
+  formatStepStatus,
+  isBlockingFinding,
+  latestReviewFindings,
   shortCommit,
 } from '../../../src/observability/client/format.ts';
 import {
@@ -27,6 +31,7 @@ function makeAttempt(overrides: Partial<AttemptRecord> & { readonly id: number }
     sessionId: 'sess-1',
     unitId: null,
     taskId: null,
+    scope: null,
     kind: 'task',
     role: 'worker',
     status: 'passed',
@@ -75,6 +80,27 @@ describe('observability attempt formatting', () => {
     expect(shortCommit('0123456789abcdef', 12)).toBe('0123456789ab');
     expect(shortCommit(null)).toBe('-');
     expect(shortCommit(undefined)).toBe('-');
+
+    expect(formatOracleStatus('done')).toBe('pass');
+    expect(formatOracleStatus('failed')).toBe('fail');
+    expect(formatOracleStatus('running')).toBe('running');
+    expect(formatOracleStatus(null)).toBe('pending');
+    expect(formatStepStatus('failed')).toBe('fail');
+    expect(formatStepStatus('done')).toBe('done');
+
+    expect(isBlockingFinding({ severity: 'major' })).toBe(true);
+    expect(isBlockingFinding({ severity: 'minor' })).toBe(false);
+    expect(isBlockingFinding({ severity: 'info' })).toBe(false);
+
+    const review1 = makeAttempt({
+      id: 10,
+      kind: 'review',
+      findings: [{ id: 'f1', severity: 'major', paths: ['src/a.ts'], message: 'Fix me' }],
+    });
+    const fix1 = makeAttempt({ id: 11, kind: 'repair' });
+    const review2Clean = makeAttempt({ id: 12, kind: 'review', findings: [] });
+    expect(latestReviewFindings([review1, fix1])).toEqual(review1.findings);
+    expect(latestReviewFindings([review1, fix1, review2Clean])).toEqual([]);
   });
 });
 

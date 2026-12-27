@@ -25,6 +25,8 @@ import * as sql from './sql.generated.ts';
 
 type UnitStatus = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
 type TaskStatus = 'pending' | 'running' | 'done' | 'paused' | 'failed';
+export type AttemptScope = 'setup' | 'unit' | 'finalization';
+export type ReviewMode = 'none' | 'unit' | 'task';
 type AttemptKind =
   | 'plan'
   | 'replan'
@@ -52,6 +54,8 @@ export interface RunRecord {
   readonly sourceManifest: string | null;
   readonly architecture: string | null;
   readonly skippedSources: readonly SkippedSource[];
+  readonly hasOracle: boolean;
+  readonly reviewMode: ReviewMode;
   readonly error: string | null;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -97,6 +101,7 @@ export interface AttemptRecord {
   readonly sessionId: string;
   readonly unitId: string | null;
   readonly taskId: string | null;
+  readonly scope: AttemptScope | null;
   readonly kind: AttemptKind;
   readonly role: Role | null;
   readonly model: string | null;
@@ -152,6 +157,8 @@ const runRowSchema = z.object({
   source_manifest: z.string().nullable(),
   architecture: z.string().nullable(),
   skipped_sources_json: z.string(),
+  has_oracle: z.number(),
+  review_mode: z.enum(['none', 'unit', 'task']),
   error: z.string().nullable(),
   created_at: z.number(),
   updated_at: z.number(),
@@ -205,6 +212,7 @@ const attemptRowSchema = z.object({
   session_id: z.string(),
   unit_id: z.string().nullable(),
   task_id: z.string().nullable(),
+  scope: z.enum(['setup', 'unit', 'finalization']).nullable(),
   kind: z.enum(['plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge', 'finalize']),
   role: z.enum(['planner', 'worker', 'reviewer']).nullable(),
   model: z.string().nullable(),
@@ -268,6 +276,8 @@ export function mapRun(raw: unknown): RunRecord {
     sourceManifest: row.source_manifest,
     architecture: row.architecture,
     skippedSources: z.array(skippedSourceSchema).parse(JSON.parse(row.skipped_sources_json)),
+    hasOracle: row.has_oracle === 1,
+    reviewMode: row.review_mode,
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -335,6 +345,7 @@ export function mapAttempt(raw: unknown): AttemptRecord {
     sessionId: row.session_id,
     unitId: row.unit_id,
     taskId: row.task_id,
+    scope: row.scope,
     kind: row.kind,
     role: row.role,
     model: row.model,
@@ -717,6 +728,7 @@ export function startAttempt(
   input: {
     readonly unitId?: string | null;
     readonly taskId?: string | null;
+    readonly scope?: AttemptScope | null;
     readonly kind: AttemptKind;
     readonly role?: Role | null;
     readonly model?: string | null;
@@ -724,11 +736,21 @@ export function startAttempt(
     readonly baseCommit?: string | null;
   },
 ): number {
+  const scope: AttemptScope | null = input.scope !== undefined
+    ? input.scope
+    : input.unitId
+      ? 'unit'
+      : input.kind === 'plan' || input.kind === 'scaffold'
+        ? 'setup'
+        : input.kind === 'review' || input.kind === 'finalize'
+          ? 'finalization'
+          : null;
   return write(writer, db => Number(
     db.prepare(sql.INSERT_ATTEMPT).run(
       writer.session,
       input.unitId ?? null,
       input.taskId ?? null,
+      scope,
       input.kind,
       input.role ?? null,
       input.model ?? null,

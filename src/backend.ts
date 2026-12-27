@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { Spec } from './config.ts';
 import type { GuidanceRecord, GuidanceScope, Plan, Stop } from './contracts.ts';
 import type { RewindResult, UndoResult } from './migration/recovery.ts';
+import type { DashboardCapabilities } from './observability/model.ts';
 import { createObservations, type RunObservations } from './observability/observations.ts';
 import { preflight as runPreflight } from './preflight.ts';
 import {
@@ -24,7 +25,7 @@ import type { CheckpointRecord } from './state/store.ts';
 export { database } from './run.ts';
 export type { Action, DryRunPreview } from './run.ts';
 export { inspectViews, RunObservations, type InspectView } from './observability/observations.ts';
-export type { DashboardSnapshot, RunInvalidation } from './observability/model.ts';
+export type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './observability/model.ts';
 export { ReportGenerator, type ReportJson } from './reporting/index.ts';
 export { runAvailability, type CostTotals, type RunAvailability, type RunFacts, type RunMarker } from './state/read-model.ts';
 export type { RewindResult, UndoResult } from './migration/recovery.ts';
@@ -77,7 +78,7 @@ export interface MigrationRun {
 export interface MigrationBackend {
   preflight(spec: MigrationSpec, options?: PreflightOptions): Promise<PreflightReport>;
   open(spec: MigrationSpec): MigrationRun;
-  inspect(path: string): RunObservations;
+  inspect(path: string, capabilities?: DashboardCapabilities): RunObservations;
 }
 
 const stopOf = (options?: RunOptions): Stop => options?.until ?? 'final';
@@ -162,8 +163,8 @@ export class AamfRuntime implements MigrationBackend {
     return new RuntimeRun(spec);
   }
 
-  inspect(target: string): RunObservations {
-    return createObservations(observationPath(target));
+  inspect(target: string, capabilities?: DashboardCapabilities): RunObservations {
+    return createObservations(observationPath(target), capabilities);
   }
 }
 

@@ -70,6 +70,7 @@ describe('observability projection and reporting', () => {
       active: true,
       phase: 'executing',
       detail: 'verifying beta',
+      check: null,
     });
     expect(invalidationKey({
       availability: 'ready',
@@ -78,6 +79,7 @@ describe('observability projection and reporting', () => {
       liveActive: true,
       livePhase: 'executing',
       liveDetail: 'verifying beta',
+      liveCheck: null,
     })).not.toBe(
       invalidationKey({
         availability: 'ready',
@@ -86,6 +88,26 @@ describe('observability projection and reporting', () => {
         liveActive: true,
         livePhase: 'executing',
         liveDetail: 'verifying gamma',
+        liveCheck: null,
+      }),
+    );
+    expect(invalidationKey({
+      availability: 'ready',
+      runId: activeFacts.run.id,
+      revision: activeFacts.marker.revision,
+      liveActive: true,
+      livePhase: 'finalizing',
+      liveDetail: 'Running workspace check',
+      liveCheck: 'test',
+    })).not.toBe(
+      invalidationKey({
+        availability: 'ready',
+        runId: activeFacts.run.id,
+        revision: activeFacts.marker.revision,
+        liveActive: true,
+        livePhase: 'finalizing',
+        liveDetail: 'Running workspace check',
+        liveCheck: 'oracle',
       }),
     );
 
@@ -146,42 +168,50 @@ describe('observability projection and reporting', () => {
   });
 
   it('projects setup, growing oracle/repair/review finalization chain, and live oracle status', () => {
-    const spec = makeSpec('/tmp/obs-finalization');
+    const spec = makeSpec('/tmp/obs-finalization', {
+      target: {
+        path: '/tmp/obs-finalization/target',
+        language: 'rust',
+        oracle: { command: 'echo oracle' },
+      },
+      checks: { review: 'unit' },
+    });
     using db = open(':memory:');
     const writer = claim(db, spec);
     const rev = { commit: '1'.repeat(40), tree: '2'.repeat(40) };
     setRunHead(writer, rev, 'running');
     recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
-    const planId = startAttempt(writer, { kind: 'plan', role: 'planner', baseCommit: rev.commit });
+    const planId = startAttempt(writer, { scope: 'setup', kind: 'plan', role: 'planner', baseCommit: rev.commit });
     finishAttempt(writer, planId, { status: 'passed', summary: 'Planned' });
     savePlan(writer, makeMultiUnitPlan());
     recordCheckpoint(writer, { name: 'plan', stage: 1, revision: rev });
 
-    const scafId = startAttempt(writer, { kind: 'scaffold', role: 'worker', baseCommit: rev.commit });
+    const scafId = startAttempt(writer, { scope: 'setup', kind: 'scaffold', role: 'worker', baseCommit: rev.commit });
     finishAttempt(writer, scafId, { status: 'passed', resultCommit: rev.commit });
-    const scafCheckId = startAttempt(writer, { kind: 'check', baseCommit: rev.commit });
+    const scafCheckId = startAttempt(writer, { scope: 'setup', kind: 'check', baseCommit: rev.commit });
     finishAttempt(writer, scafCheckId, {
       status: 'passed',
       checks: [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 300, output: 'ok' }],
     });
     recordCheckpoint(writer, { name: 'skeleton', stage: 2, revision: rev });
 
-    const pendingSnap = projectFacts(
-      readFacts(db)!,
-      { active: false, status: null },
-      { hasOracle: true, reviewMode: 'unit' },
-    );
+    const pendingSnap = projectFacts(readFacts(db)!, { active: false, status: null });
     expect(pendingSnap.setup.status).toBe('done');
     expect(pendingSnap.setup.attemptIds).toEqual([planId, scafId, scafCheckId]);
     expect(pendingSnap.finalization.status).toBe('pending');
     expect(pendingSnap.finalization.oracleConfigured).toBe(true);
+    expect(pendingSnap.finalization.reviewConfigured).toBe(true);
     expect(pendingSnap.finalization.oracleStatus).toBe('pending');
-    expect(pendingSnap.finalization.steps.map(s => s.kind)).toEqual(['check', 'oracle', 'review']);
+    expect(pendingSnap.finalization.steps.map(s => [s.id, s.kind])).toEqual([
+      ['fin:check:1', 'check'],
+      ['fin:oracle:1', 'oracle'],
+      ['fin:review:1', 'review'],
+    ]);
 
     const unitTaskId = startAttempt(writer, { unitId: 'alpha', taskId: 'alpha-a', kind: 'task', role: 'worker', baseCommit: rev.commit });
     finishAttempt(writer, unitTaskId, { status: 'passed', resultCommit: rev.commit });
 
-    const liveCheckId = startAttempt(writer, { kind: 'check', baseCommit: rev.commit });
+    const liveCheckId = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: rev.commit });
     updateAttemptChecks(writer, liveCheckId, [
       { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 500, output: 'ok' },
       { name: 'test', passed: true, severity: 'hard', exitCode: 0, durationMs: 600, output: 'ok' },
@@ -195,34 +225,59 @@ describe('observability projection and reporting', () => {
           session: writer.session,
           phase: 'finalizing',
           detail: 'Running workspace oracle',
+          check: 'oracle',
           started: 1,
           updated: 2,
           pid: 99,
         },
       },
-      { hasOracle: true, reviewMode: 'unit' },
     );
     expect(liveSnap.finalization.status).toBe('verifying');
     expect(liveSnap.finalization.oracleStatus).toBe('running');
-    expect(liveSnap.finalization.steps.map(s => [s.label, s.status])).toEqual([
-      ['Checks #1', 'done'],
-      ['Oracle #1', 'running'],
-      ['Workspace Review', 'pending'],
+    expect(liveSnap.finalization.steps.map(s => [s.id, s.label, s.status])).toEqual([
+      ['fin:check:1', 'Checks #1', 'done'],
+      ['fin:oracle:1', 'Oracle #1', 'running'],
+      ['fin:review:1', 'Workspace Review', 'pending'],
+    ]);
+
+    const staleDetailSnap = projectFacts(
+      readFacts(db)!,
+      {
+        active: true,
+        status: {
+          runId: writer.runId,
+          session: writer.session,
+          phase: 'finalizing',
+          detail: 'Running workspace oracle',
+          started: 1,
+          updated: 2,
+          pid: 99,
+        },
+      },
+    );
+    expect(staleDetailSnap.finalization.oracleStatus).toBe('pending');
+    expect(staleDetailSnap.finalization.steps.map(s => [s.id, s.status])).toEqual([
+      ['fin:check:1', 'verifying'],
+      ['fin:oracle:1', 'pending'],
+      ['fin:review:1', 'pending'],
     ]);
 
     finishAttempt(writer, liveCheckId, {
       status: 'failed',
       checks: [
         { name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 500, output: 'ok' },
-        { name: 'test', passed: true, severity: 'hard', exitCode: 0, durationMs: 600, output: 'ok' },
+        { name: 'test', passed: false, severity: 'hard', exitCode: 1, durationMs: 600, output: 'unit fail' },
         { name: 'oracle', passed: false, severity: 'hard', exitCode: 1, durationMs: 2400, output: 'scenario 4 failed' },
       ],
     });
-    const repair1 = startAttempt(writer, { kind: 'repair', role: 'worker', baseCommit: rev.commit });
+    const repair1 = startAttempt(writer, { scope: 'finalization', kind: 'repair', role: 'worker', baseCommit: rev.commit });
+    const midRepairSnap = projectFacts(readFacts(db)!, { active: true, status: null });
+    expect(midRepairSnap.finalization.steps.some(s => s.kind === 'review')).toBe(false);
+
     finishAttempt(writer, repair1, { status: 'failed', summary: 'Repair attempt 1 failed', usage: { cost: 0.05 } });
-    const repair2 = startAttempt(writer, { kind: 'repair', role: 'worker', baseCommit: rev.commit });
+    const repair2 = startAttempt(writer, { scope: 'finalization', kind: 'repair', role: 'worker', baseCommit: rev.commit });
     finishAttempt(writer, repair2, { status: 'passed', resultCommit: '3'.repeat(40), summary: 'Fixed oracle mismatch', usage: { cost: 0.08 } });
-    const check2 = startAttempt(writer, { kind: 'check', baseCommit: '3'.repeat(40) });
+    const check2 = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: '3'.repeat(40) });
     finishAttempt(writer, check2, {
       status: 'passed',
       checks: [
@@ -231,7 +286,7 @@ describe('observability projection and reporting', () => {
         { name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 2100, output: 'all scenarios passed' },
       ],
     });
-    const review1 = startAttempt(writer, { kind: 'review', role: 'reviewer', baseCommit: '3'.repeat(40) });
+    const review1 = startAttempt(writer, { scope: 'finalization', kind: 'review', role: 'reviewer', baseCommit: '3'.repeat(40) });
     finishAttempt(writer, review1, {
       status: 'passed',
       findings: [
@@ -239,9 +294,9 @@ describe('observability projection and reporting', () => {
         { id: 'f-2', severity: 'minor', paths: ['src/b.rs'], message: 'Style nit' },
       ],
     });
-    const fix1 = startAttempt(writer, { kind: 'repair', role: 'worker', baseCommit: '3'.repeat(40) });
+    const fix1 = startAttempt(writer, { scope: 'finalization', kind: 'repair', role: 'worker', baseCommit: '3'.repeat(40) });
     finishAttempt(writer, fix1, { status: 'passed', resultCommit: '4'.repeat(40), summary: 'Added fsync' });
-    const check3 = startAttempt(writer, { kind: 'check', baseCommit: '4'.repeat(40) });
+    const check3 = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: '4'.repeat(40) });
     finishAttempt(writer, check3, {
       status: 'passed',
       checks: [
@@ -249,7 +304,7 @@ describe('observability projection and reporting', () => {
         { name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 2000, output: 'all scenarios passed' },
       ],
     });
-    const review2 = startAttempt(writer, { kind: 'review', role: 'reviewer', baseCommit: '4'.repeat(40) });
+    const review2 = startAttempt(writer, { scope: 'finalization', kind: 'review', role: 'reviewer', baseCommit: '4'.repeat(40) });
     finishAttempt(writer, review2, { status: 'passed', summary: 'Looks good' });
     recordCheckpoint(writer, { name: 'final', stage: 4, revision: { commit: '4'.repeat(40), tree: '2'.repeat(40) } });
 
@@ -266,18 +321,93 @@ describe('observability projection and reporting', () => {
     expect(finalSnap.finalization.oracleStatus).toBe('done');
     expect(finalSnap.finalization.repairCount).toBe(3);
     expect(finalSnap.finalization.reviewCount).toBe(2);
-    expect(finalSnap.finalization.steps.map(s => [s.label, s.status, s.trigger])).toEqual([
-      ['Checks #1', 'done', null],
-      ['Oracle #1', 'failed', null],
-      ['Repair #1', 'failed', 'oracle'],
-      ['Repair #2', 'done', null],
-      ['Checks #2', 'done', null],
-      ['Oracle #2', 'done', null],
-      ['Review #1', 'failed', null],
-      ['Fix #3', 'done', '1 finding'],
-      ['Checks #3', 'done', null],
-      ['Oracle #3', 'done', null],
-      ['Review #2', 'done', null],
+    expect(finalSnap.finalization.steps.map(s => [s.id, s.label, s.status, s.trigger])).toEqual([
+      ['fin:check:1', 'Checks #1', 'failed', null],
+      ['fin:oracle:1', 'Oracle #1', 'failed', null],
+      ['fin:repair:1', 'Repair #1', 'failed', 'test, oracle'],
+      ['fin:repair:2', 'Repair #2', 'done', 'test, oracle'],
+      ['fin:check:2', 'Checks #2', 'done', null],
+      ['fin:oracle:2', 'Oracle #2', 'done', null],
+      ['fin:review:1', 'Review #1', 'failed', null],
+      ['fin:fix:1', 'Fix #1', 'done', '1 finding'],
+      ['fin:check:3', 'Checks #3', 'done', null],
+      ['fin:oracle:3', 'Oracle #3', 'done', null],
+      ['fin:review:2', 'Review #2', 'done', null],
+    ]);
+  });
+
+  it('keeps Setup running during active scaffold repair and handles oracle-only finalization and workspace conflicts', () => {
+    const spec = makeSpec('/tmp/obs-setup-repair', {
+      target: {
+        path: '/tmp/obs-setup-repair/target',
+        language: 'rust',
+        oracle: { command: 'echo oracle' },
+      },
+      checks: { review: 'none' },
+    });
+    using db = open(':memory:');
+    const writer = claim(db, spec);
+    const rev = { commit: '1'.repeat(40), tree: '2'.repeat(40) };
+    setRunHead(writer, rev, 'running');
+    recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev });
+    const planId = startAttempt(writer, { scope: 'setup', kind: 'plan', role: 'planner', baseCommit: rev.commit });
+    finishAttempt(writer, planId, { status: 'passed' });
+    savePlan(writer, makeMultiUnitPlan());
+    recordCheckpoint(writer, { name: 'plan', stage: 1, revision: rev });
+
+    const scafId = startAttempt(writer, { scope: 'setup', kind: 'scaffold', role: 'worker', baseCommit: rev.commit });
+    finishAttempt(writer, scafId, { status: 'passed', resultCommit: rev.commit });
+
+    const preCheckSnap = projectFacts(readFacts(db)!, { active: true, status: null });
+    expect(preCheckSnap.setup.steps.at(-1)?.id).toBe('setup:check:1');
+
+    const failCheck = startAttempt(writer, { scope: 'setup', kind: 'check', baseCommit: rev.commit });
+    finishAttempt(writer, failCheck, {
+      status: 'failed',
+      checks: [{ name: 'build', passed: false, severity: 'hard', exitCode: 1, durationMs: 200, output: 'err' }],
+    });
+    const repairId = startAttempt(writer, { scope: 'setup', kind: 'repair', role: 'worker', baseCommit: rev.commit });
+
+    const repairingSnap = projectFacts(readFacts(db)!, { active: true, status: null });
+    expect(repairingSnap.setup.status).toBe('running');
+    expect(repairingSnap.setup.steps.map(s => [s.id, s.status])).toEqual([
+      ['setup:init', 'done'],
+      ['setup:plan', 'done'],
+      ['setup:scaffold', 'done'],
+      ['setup:check:1', 'failed'],
+      ['setup:repair:1', 'running'],
+    ]);
+
+    finishAttempt(writer, repairId, { status: 'passed', resultCommit: '2'.repeat(40) });
+    const passCheck = startAttempt(writer, { scope: 'setup', kind: 'check', baseCommit: '2'.repeat(40) });
+    finishAttempt(writer, passCheck, {
+      status: 'passed',
+      checks: [{ name: 'build', passed: true, severity: 'hard', exitCode: 0, durationMs: 150, output: 'ok' }],
+    });
+    recordCheckpoint(writer, { name: 'skeleton', stage: 2, revision: { commit: '2'.repeat(40), tree: '2'.repeat(40) } });
+
+    const conflictId = startAttempt(writer, { kind: 'conflict', role: 'worker', baseCommit: '2'.repeat(40) });
+    finishAttempt(writer, conflictId, { status: 'passed', resultCommit: '3'.repeat(40) });
+    const oracleOnlyCheck = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: '3'.repeat(40) });
+    finishAttempt(writer, oracleOnlyCheck, {
+      status: 'passed',
+      checks: [{ name: 'oracle', passed: true, severity: 'hard', exitCode: 0, durationMs: 900, output: 'pass' }],
+    });
+    const failedReview = startAttempt(writer, { scope: 'finalization', kind: 'review', role: 'reviewer', baseCommit: '3'.repeat(40) });
+    finishAttempt(writer, failedReview, { status: 'failed', summary: 'Reviewer errored' });
+    const reviewFix = startAttempt(writer, { scope: 'finalization', kind: 'repair', role: 'worker', baseCommit: '3'.repeat(40) });
+    finishAttempt(writer, reviewFix, { status: 'passed', resultCommit: '4'.repeat(40) });
+
+    const facts = readFacts(db)!;
+    const scopes = classifyAttemptScopes(facts.attempts, facts.checkpoints);
+    expect(scopes[conflictId]).toBe('finalization');
+
+    const snap = projectFacts(facts, { active: false, status: null });
+    expect(snap.finalization.steps.map(s => [s.id, s.kind, s.label, s.trigger])).toEqual([
+      ['fin:repair:1', 'repair', 'Repair #1', null],
+      ['fin:oracle:1', 'oracle', 'Oracle #1', null],
+      ['fin:review:1', 'review', 'Review #1', null],
+      ['fin:fix:1', 'repair', 'Fix #1', 'review'],
     ]);
   });
 });

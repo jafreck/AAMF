@@ -1,5 +1,6 @@
+import type { Issue } from '../../contracts.ts';
 import type { AttemptRecord } from '../../state/store.ts';
-import type { AttemptScope } from '../model.ts';
+import type { AttemptScope, StageStepStatus } from '../model.ts';
 
 const kindLabels: Record<string, string> = {
   plan: 'Plan',
@@ -13,6 +14,30 @@ const kindLabels: Record<string, string> = {
   merge: 'Merge',
   finalize: 'Finalize',
 };
+
+export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {
+  return finding.severity !== 'minor' && finding.severity !== 'info';
+}
+
+export function formatOracleStatus(status: StageStepStatus | null): string {
+  if (status === 'done') return 'pass';
+  if (status === 'failed') return 'fail';
+  return status ?? 'pending';
+}
+
+export function formatStepStatus(status: StageStepStatus): string {
+  return status === 'failed' ? 'fail' : status;
+}
+
+export function latestReviewFindings(
+  attempts: readonly Pick<AttemptRecord, 'kind' | 'findings'>[],
+): readonly Issue[] {
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const attempt = attempts[i]!;
+    if (attempt.kind === 'review') return attempt.findings;
+  }
+  return [];
+}
 
 export function formatAttemptKind(kind: string): string {
   return kindLabels[kind] ?? kind;
@@ -62,7 +87,7 @@ export function formatAttemptHighlights(
     });
   }
   if (attempt.findings.length) {
-    const blocking = attempt.findings.filter(f => f.severity !== 'minor' && f.severity !== 'info').length;
+    const blocking = attempt.findings.filter(isBlockingFinding).length;
     if (blocking > 0) {
       tags.push({ label: `${blocking} blocking`, status: 'failed' });
     } else {

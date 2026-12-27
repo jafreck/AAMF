@@ -16,6 +16,7 @@ import {
   updateAttemptChecks,
   updateTask,
   updateUnit,
+  type AttemptScope,
 } from '../state/store.ts';
 import { dispatchAttempt, toTaskRef, toUnitRef, upstreamContractsFor } from './dispatch.ts';
 import { MigrationPausedError, type Services } from './services.ts';
@@ -66,6 +67,11 @@ export async function runCheckAndRepair(
   const pauseMode = params.pauseMode ?? 'branch';
   const formatKind = params.scope === 'workspace' ? 'finalize' : 'check';
   const repairKind = params.scope === 'workspace' ? 'finalize' : 'repair';
+  const attemptScope: AttemptScope = params.scope === 'scaffold'
+    ? 'setup'
+    : params.scope === 'workspace'
+      ? 'finalization'
+      : 'unit';
   const priorRepairs = params.unit ? (getUnit(s.writer.db, params.unit.id)?.repairAttempts ?? 0) : 0;
   let current = params.subject;
   let lastFormatted = params.scope === 'workspace' || pauseMode !== 'branch' ? params.subject : params.base;
@@ -86,8 +92,12 @@ export async function runCheckAndRepair(
       lastFormatted = current;
     }
 
+    if (params.scope === 'workspace') {
+      s.onPhase?.('finalizing', 'Running workspace checks');
+    }
     const checkAttemptId = startAttempt(s.writer, {
       unitId: params.unit?.id ?? null,
+      scope: attemptScope,
       kind: 'check',
       baseCommit: current.commit,
     });
@@ -106,9 +116,10 @@ export async function runCheckAndRepair(
           onCheck: params.scope === 'workspace'
             ? event => {
                 if (event.phase === 'start') {
-                  s.onPhase?.('finalizing', `Running workspace ${event.name}`);
+                  s.onPhase?.('finalizing', `Running workspace ${event.name}`, event.name);
                 } else {
                   updateAttemptChecks(s.writer, checkAttemptId, event.results);
+                  s.onPhase?.('finalizing', `Finished workspace ${event.name}`);
                 }
               }
             : undefined,
@@ -117,6 +128,9 @@ export async function runCheckAndRepair(
       ));
       signal.throwIfAborted();
     } catch (error) {
+      if (params.scope === 'workspace') {
+        s.onPhase?.('finalizing', 'Workspace verification stopped');
+      }
       finishAttempt(s.writer, checkAttemptId, {
         status: signal.aborted ? 'cancelled' : 'failed',
         diagnostics: error instanceof Error ? error.message : String(error),
@@ -183,9 +197,13 @@ export async function runCheckAndRepair(
       : [];
     const sourceContext = sourceFiles.length ? await s.source.context(sourceFiles) : undefined;
 
+    if (params.scope === 'workspace') {
+      s.onPhase?.('finalizing', `Repairing workspace (attempt ${round + 1})`);
+    }
     current = await s.git.checkout(current, async cwd => {
       const { attemptId } = await dispatchAttempt(s, {
         kind: 'repair',
+        scope: attemptScope,
         unitId: params.unit?.id ?? null,
         base: current,
         cwd,
@@ -233,6 +251,7 @@ export async function runReviewLoop(
   signal: AbortSignal,
 ): Promise<{ readonly passed: boolean; readonly revision: Revision; readonly openFindings: readonly Issue[] }> {
   const maxRounds = s.spec.budgets.maxReviewRounds;
+  const attemptScope: AttemptScope = params.scope === 'workspace' ? 'finalization' : 'unit';
   const priorReviews = params.unit && params.scope === 'unit'
     ? (getUnit(s.writer.db, params.unit.id)?.reviewRounds ?? 0)
     : 0;
@@ -264,8 +283,12 @@ export async function runReviewLoop(
     const taskRef = params.task ? toTaskRef(params.task) : undefined;
     const upstreamContracts = params.unit ? upstreamContractsFor(params.plan, params.unit) : undefined;
 
+    if (params.scope === 'workspace') {
+      s.onPhase?.('finalizing', `Reviewing workspace (round ${round + 1})`);
+    }
     const { output } = await s.git.checkout(current, cwd => dispatchAttempt(s, {
       kind: 'review',
+      scope: attemptScope,
       unitId: params.unit?.id ?? null,
       taskId: params.task?.id ?? null,
       base: current,
@@ -340,9 +363,13 @@ export async function runReviewLoop(
         ? 'task'
         : 'repair';
 
+    if (params.scope === 'workspace') {
+      s.onPhase?.('finalizing', `Fixing workspace review findings (round ${round + 1})`);
+    }
     current = await s.git.checkout(current, async cwd => {
       const { attemptId } = await dispatchAttempt(s, {
         kind: 'repair',
+        scope: attemptScope,
         unitId: params.unit?.id ?? null,
         taskId: params.task?.id ?? null,
         base: current,
