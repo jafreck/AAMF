@@ -117,17 +117,12 @@ function asCorrection(error: unknown): ResponseCorrection {
 }
 
 function invocationDiagnostics(result: AgentResponse): InvocationDiagnostics {
-  const failureKind = result.error?.kind === 'rate-limit' || result.error?.kind === 'transport'
-    ? result.error.kind
-    : undefined;
-  const retryAfterMs = result.error?.retryAfterMs;
-  const premiumRequests = typeof result.providerMeta?.premiumRequests === 'number'
-    ? result.providerMeta.premiumRequests
-    : undefined;
+  const failureKind = result.error?.kind === 'rate-limit' || result.error?.kind === 'transport' ? result.error.kind : undefined;
+  const premiumRequests = typeof result.providerMeta?.premiumRequests === 'number' ? result.providerMeta.premiumRequests : undefined;
   return {
-    ...(result.exitCode !== null && result.exitCode !== 0 && result.status !== 'cancelled' ? { exitCode: result.exitCode } : {}),
-    ...(failureKind !== undefined ? { failureKind } : {}),
-    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(result.exitCode && result.status !== 'cancelled' ? { exitCode: result.exitCode } : {}),
+    ...(failureKind ? { failureKind } : {}),
+    ...(result.error?.retryAfterMs !== undefined ? { retryAfterMs: result.error.retryAfterMs } : {}),
     ...(premiumRequests !== undefined ? { premiumRequests } : {}),
   };
 }
@@ -163,16 +158,15 @@ export function createDispatch(configuration: Spec, options?: DispatchOptions): 
             activeId,
             lastResponse ? measured(lastResponse, agents.costOverrides) : { coverage: 'unknown' },
             lastResponse?.error?.message ?? 'Agent fallback retry',
-            lastResponse ? invocationDiagnostics(lastResponse) : undefined,
+            lastResponse && invocationDiagnostics(lastResponse),
           );
           activeId = undefined;
           lastResponse = undefined;
         }
         env.signal.throwIfAborted();
         activeId = accounting.start(modelLabel, built.promptHash);
-        const response = await next();
-        lastResponse = response;
-        return response;
+        lastResponse = await next();
+        return lastResponse;
       };
 
       try {

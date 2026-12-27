@@ -221,10 +221,7 @@ async function withSandbox<T>(
           cwd,
           shell: !direct,
           signal,
-          network: {
-            mode: 'none',
-            ...(execOptions.loopbackListeners ? { listeners: execOptions.loopbackListeners } : {}),
-          },
+          network: { mode: 'none', listeners: execOptions.loopbackListeners },
           writableRoots: [scratch, ...(execOptions.writableRoots ?? [cwd])],
           readableRoots: [root, ...(execOptions.readableRoots ?? [])],
           timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },

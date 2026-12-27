@@ -16,7 +16,7 @@ import {
   type RateLimitGate,
   type ToolPolicy,
 } from '@cadre-dev/framework/agent';
-import { Sandbox, type TimeoutPolicy } from '@cadre-dev/framework/sandbox';
+import { Sandbox } from '@cadre-dev/framework/sandbox';
 import type { ModelRoute, Spec } from '../config.ts';
 import type { AgentAssignment, DispatchEnvironment } from '../contracts.ts';
 import { cacheEnvironment, language, sharedCacheEnvironment } from '../languages/index.ts';
@@ -74,41 +74,20 @@ function ensureConfinement(sandbox: Sandbox, stateDir: string): Promise<void> {
 
 function createAdapter(spec: Spec): AgentAdapter {
   const { runtime, cliCommand, extraArgs, timeoutMs } = spec.agents;
-  if (runtime === 'claude-code') {
-    return claude({ cliCommand, strictMcpConfig: true, structuredUsageOnly: true, timeoutMs, extraArgs });
-  }
+  const common = { cliCommand, structuredUsageOnly: true, timeoutMs, extraArgs };
+  if (runtime === 'claude-code') return claude({ ...common, strictMcpConfig: true });
   if (runtime === 'copilot') {
-    return copilot({
-      cliCommand,
-      noCustomInstructions: true,
-      disableBuiltinMcps: true,
-      structuredUsageOnly: true,
-      promptTransport: 'stdin',
-      extraArgs,
-      timeoutMs,
-    });
+    return copilot({ ...common, noCustomInstructions: true, disableBuiltinMcps: true, promptTransport: 'stdin' });
   }
-  if (runtime === 'deepseek') {
-    return deepseek({
-      cliCommand,
-      approvalPolicy: 'never',
-      permissionMode: 'workspace-write',
-      structuredUsageOnly: true,
-      extraArgs,
-      timeoutMs,
-    });
-  }
+  if (runtime === 'deepseek') return deepseek({ ...common, approvalPolicy: 'never', permissionMode: 'workspace-write' });
   if (runtime === 'antigravity') {
     return antigravity({
-      cliCommand,
+      ...common,
       outputFormat: 'stream-json',
       useCliSandbox: false,
       dangerouslySkipPermissions: true,
       disableSlashCommands: true,
       noServer: true,
-      extraArgs,
-      structuredUsageOnly: true,
-      timeoutMs,
     });
   }
   throw new Error('Cannot create CLI launcher for replay runtime');
@@ -130,11 +109,8 @@ function buildRuntimeOptions(
   }
   if (runtime === 'copilot') {
     return {
-      tools: {
-        ...base,
-        allow: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(hasRetrieval ? ['lore'] : [])],
-      },
-      ...(contextTier ? { providerOptions: { contextTier } } : {}),
+      tools: { ...base, allow: ['read', ...(grants.write ? ['write'] : []), ...(grants.shell ? ['shell'] : []), ...(hasRetrieval ? ['lore'] : [])] },
+      providerOptions: contextTier ? { contextTier } : undefined,
     };
   }
   return { tools: base };
@@ -148,7 +124,6 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
   const adapterPack = language(spec, spec.target.language);
   const hasCache = Object.keys(adapterPack.env.cache).length > 0;
   const hasSharedCache = Object.keys(adapterPack.env.sharedCache).length > 0;
-  const inlineSystem = runtime !== 'claude-code';
   const logSink = new FileAgentLogSink(join(stateDir, '.aamf-agent-logs'));
   const sandbox = new Sandbox({
     mode: 'auto',
@@ -179,8 +154,6 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
   ): Promise<AgentResponse> => {
     const { cwd, sourceRoot, signal, retrieval } = env;
     const grants = ROLES[assignment.role].grants;
-    const addDirs = [sourceRoot, ...(inputRoot ? [inputRoot] : [])];
-    const readableRoots = retrieval?.readable;
     const writableRoots = grants.write ? [cwd] : [];
     const cacheRoot = grants.shell && hasCache ? join(stateDir, 'sandbox', `agent-cache-${randomUUID()}`) : undefined;
     if (cacheRoot) {
@@ -199,10 +172,6 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
       await ensureReady();
       signal.throwIfAborted();
 
-      const mcpServers = retrieval
-        ? { lore: { transport: 'stdio' as const, command: retrieval.command, args: [...retrieval.args] } }
-        : undefined;
-      const { tools, providerOptions } = buildRuntimeOptions(runtime, grants, Boolean(retrieval), route.context);
       const runner = new AgentRunner({
         adapters: { [adapter.name]: adapter },
         sandbox,
@@ -211,29 +180,23 @@ export function createRuntimeLauncher(spec: Spec, rateLimitGate: RateLimitGate, 
         wrapExec,
         logger,
       });
-
-      const promptText = inlineSystem ? `${built.system}\n\n${built.prompt}` : built.prompt;
-      const timeout: TimeoutPolicy = {
-        totalMs: timeoutMs,
-        ...(inactivityTimeoutMs !== undefined ? { inactivityMs: inactivityTimeoutMs } : {}),
-        ...(progressTimeoutMs !== undefined ? { progressMs: progressTimeoutMs } : {}),
-      };
       return await runner.run({
-        ...(invocationId ? { invocationId } : {}),
-        prompt: promptText,
-        ...(inlineSystem ? {} : { systemPrompt: built.system }),
+        invocationId,
+        prompt: built.prompt,
+        systemPrompt: built.system,
         cwd,
-        ...(route.model ? { model: route.model } : {}),
-        ...(route.effort ? { effort: route.effort } : {}),
-        tools,
-        ...(providerOptions ? { providerOptions } : {}),
-        ...(mcpServers ? { mcpServers } : {}),
+        model: route.model,
+        effort: route.effort,
+        ...buildRuntimeOptions(runtime, grants, Boolean(retrieval), route.context),
+        mcpServers: retrieval
+          ? { lore: { transport: 'stdio', command: retrieval.command, args: [...retrieval.args] } }
+          : undefined,
         filesystem: {
           writableRoots,
-          addDirs,
-          ...(readableRoots?.length ? { readableRoots } : {}),
+          addDirs: [sourceRoot, ...(inputRoot ? [inputRoot] : [])],
+          readableRoots: retrieval?.readable,
         },
-        timeout,
+        timeout: { totalMs: timeoutMs, inactivityMs: inactivityTimeoutMs, progressMs: progressTimeoutMs },
         signal,
         tags: {
           stage: assignment.job,
