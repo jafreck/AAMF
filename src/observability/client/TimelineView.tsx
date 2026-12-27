@@ -1,5 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { AttemptRecord } from '../../state/store.ts';
+import { formatAttemptLabel, formatDuration } from './format.ts';
+import {
+  attemptBarMetrics,
+  buildTimelineModel,
+  buildTimelineTicks,
+  clampZoom,
+  computeAnchoredScrollLeft,
+} from './timeline-model.ts';
 
 export interface TimelineViewProps {
   readonly attempts: readonly AttemptRecord[];
@@ -8,8 +16,8 @@ export interface TimelineViewProps {
 }
 
 const ROW_HEIGHT = 28;
-const LABEL_WIDTH = 170;
-const HEADER_HEIGHT = 28;
+const LABEL_WIDTH = 210;
+const CHART_RIGHT_PAD = 24;
 
 const kindColors: Record<string, string> = {
   plan: '#a371f7',
@@ -25,87 +33,69 @@ const kindColors: Record<string, string> = {
 };
 
 export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingScrollRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
-
-  const model = useMemo(() => {
-    if (!attempts.length) return { lanes: [] as string[], minT: 0, maxT: 1, byLane: new Map<string, AttemptRecord[]>() };
-    const lanes: string[] = [];
-    const byLane = new Map<string, AttemptRecord[]>();
-    let minT = Number.POSITIVE_INFINITY;
-    let maxT = 0;
-    for (const a of attempts) {
-      const lane = a.taskId ? `${a.unitId ?? ''}/${a.taskId}` : (a.unitId ?? a.kind);
-      if (!byLane.has(lane)) {
-        lanes.push(lane);
-        byLane.set(lane, []);
-      }
-      byLane.get(lane)!.push(a);
-      if (a.startedAt < minT) minT = a.startedAt;
-      const end = a.endedAt ?? (a.startedAt + Math.max(a.durationMs ?? 500, 500));
-      if (end > maxT) maxT = end;
-    }
-    return { lanes, minT, maxT: Math.max(maxT, minT + 1000), byLane };
-  }, [attempts]);
+  const [paneWidth, setPaneWidth] = useState(900);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const width = Math.max(820, Math.round(900 * zoom));
-    const height = Math.max(220, HEADER_HEIGHT + model.lanes.length * ROW_HEIGHT + 24);
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientWidth > 0) setPaneWidth(el.clientWidth);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-    ctx.fillStyle = '#0d1117';
-    ctx.fillRect(0, 0, width, height);
+  const model = useMemo(() => buildTimelineModel(attempts), [attempts]);
 
-    const span = Math.max(1, model.maxT - model.minT);
-    const chartW = width - LABEL_WIDTH - 24;
-    const xOf = (t: number) => LABEL_WIDTH + ((t - model.minT) / span) * chartW;
+  const baseChartWidth = Math.max(360, paneWidth - LABEL_WIDTH - CHART_RIGHT_PAD);
+  const chartWidth = Math.round(baseChartWidth * zoom);
+  const trackWidth = chartWidth + CHART_RIGHT_PAD;
+  const bodyHeight = Math.max(180, model.lanes.length * ROW_HEIGHT + 16);
 
-    ctx.strokeStyle = '#21262d';
-    ctx.fillStyle = '#8b949e';
-    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
-    for (let i = 0; i <= 5; i++) {
-      const t = model.minT + (span * i) / 5;
-      const x = xOf(t);
-      ctx.beginPath();
-      ctx.moveTo(x, HEADER_HEIGHT);
-      ctx.lineTo(x, height);
-      ctx.stroke();
-      ctx.fillText(`${((t - model.minT) / 1000).toFixed(1)}s`, x + 3, 18);
+  const ticks = useMemo(() => buildTimelineTicks(chartWidth, model.span), [chartWidth, model.span]);
+
+  const zoomStateRef = useRef({ zoom, baseChartWidth });
+  zoomStateRef.current = { zoom, baseChartWidth };
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && pendingScrollRef.current !== null) {
+      el.scrollLeft = pendingScrollRef.current;
+      pendingScrollRef.current = null;
     }
+  }, [trackWidth]);
 
-    model.lanes.forEach((lane, rowIndex) => {
-      const y = HEADER_HEIGHT + rowIndex * ROW_HEIGHT;
-      if (rowIndex % 2 === 1) {
-        ctx.fillStyle = '#121821';
-        ctx.fillRect(0, y, width, ROW_HEIGHT);
-      }
-      ctx.fillStyle = '#c9d1d9';
-      ctx.fillText(lane.slice(0, 22), 8, y + 18);
-
-      for (const a of model.byLane.get(lane) ?? []) {
-        const end = a.endedAt ?? (a.startedAt + Math.max(a.durationMs ?? 500, 500));
-        const x1 = xOf(a.startedAt);
-        const w = Math.max(8, xOf(end) - x1);
-        ctx.fillStyle = a.status === 'failed' ? '#f85149' : (kindColors[a.kind] ?? '#58a6ff');
-        ctx.fillRect(x1, y + 5, w, ROW_HEIGHT - 10);
-        if (a.id === selectedAttemptId) {
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineWidth = 2;
-          ctx.strokeRect(x1, y + 5, w, ROW_HEIGHT - 10);
-          ctx.lineWidth = 1;
-        }
-      }
-    });
-  }, [model, zoom, selectedAttemptId]);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const { zoom: currentZoom, baseChartWidth: baseWidth } = zoomStateRef.current;
+      const nextZoom = clampZoom(currentZoom * Math.exp(-event.deltaY * 0.004));
+      if (nextZoom === currentZoom) return;
+      const rect = el.getBoundingClientRect();
+      const anchorOffsetX = Math.max(0, event.clientX - rect.left - LABEL_WIDTH);
+      const currentScrollLeft = pendingScrollRef.current ?? el.scrollLeft;
+      const currentChartWidth = Math.round(baseWidth * currentZoom);
+      const nextChartWidth = Math.round(baseWidth * nextZoom);
+      pendingScrollRef.current = computeAnchoredScrollLeft({
+        currentScrollLeft,
+        anchorOffsetX,
+        currentChartWidth,
+        nextChartWidth,
+      });
+      zoomStateRef.current = { zoom: nextZoom, baseChartWidth: baseWidth };
+      setZoom(nextZoom);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   if (!attempts.length) {
     return <div className="empty-pane">No attempts recorded yet.</div>;
@@ -115,35 +105,69 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
     <div className="timeline-pane">
       <div className="timeline-toolbar">
         <span>{attempts.length} attempts across {model.lanes.length} lanes</span>
-        <div className="timeline-zoom">
-          <button type="button" onClick={() => setZoom(z => Math.max(0.5, z / 1.4))}>-</button>
-          <button type="button" onClick={() => setZoom(1)}>1x</button>
-          <button type="button" onClick={() => setZoom(z => Math.min(8, z * 1.4))}>+</button>
-        </div>
       </div>
-      <div className="timeline-scroll">
-        <canvas
-          ref={canvasRef}
-          onClick={event => {
-            const rect = event.currentTarget.getBoundingClientRect();
-            const mx = event.clientX - rect.left;
-            const my = event.clientY - rect.top;
-            const rowIndex = Math.floor((my - HEADER_HEIGHT) / ROW_HEIGHT);
-            const lane = model.lanes[rowIndex];
-            if (!lane) return;
-            const span = Math.max(1, model.maxT - model.minT);
-            const chartW = rect.width - LABEL_WIDTH - 24;
-            for (const a of model.byLane.get(lane) ?? []) {
-              const end = a.endedAt ?? (a.startedAt + Math.max(a.durationMs ?? 500, 500));
-              const x1 = LABEL_WIDTH + ((a.startedAt - model.minT) / span) * chartW;
-              const w = Math.max(8, LABEL_WIDTH + ((end - model.minT) / span) * chartW - x1);
-              if (mx >= x1 && mx <= x1 + w) {
-                onSelectAttempt(a.id);
-                return;
-              }
-            }
-          }}
-        />
+      <div className="timeline-scroll" ref={scrollRef}>
+        <div className="timeline-grid" style={{ width: LABEL_WIDTH + trackWidth }}>
+          <div className="timeline-header">
+            <div className="timeline-corner" style={{ width: LABEL_WIDTH }}>Lane</div>
+            <div className="timeline-axis" style={{ width: trackWidth }}>
+              {ticks.map((tick, index) => (
+                <span
+                  key={index}
+                  className={index === ticks.length - 1 ? 'timeline-tick last' : 'timeline-tick'}
+                  style={{ left: tick.x }}
+                >
+                  {tick.label}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="timeline-body">
+            <div className="timeline-labels" style={{ width: LABEL_WIDTH, height: bodyHeight }}>
+              {model.lanes.map((lane, rowIndex) => (
+                <div
+                  key={lane}
+                  className={rowIndex % 2 === 1 ? 'timeline-label alt' : 'timeline-label'}
+                  title={lane}
+                >
+                  {lane}
+                </div>
+              ))}
+            </div>
+            <div className="timeline-tracks" style={{ width: trackWidth, height: bodyHeight }}>
+              {ticks.map((tick, index) => (
+                <div key={index} className="timeline-gridline" style={{ left: tick.x }} />
+              ))}
+              {model.lanes.map((lane, rowIndex) => (
+                <div
+                  key={lane}
+                  className={rowIndex % 2 === 1 ? 'timeline-row alt' : 'timeline-row'}
+                >
+                  {(model.byLane.get(lane) ?? []).map(attempt => {
+                    const { left, width, durationMs } = attemptBarMetrics(attempt, model, chartWidth);
+                    const bg = attempt.status === 'failed' ? '#f85149' : (kindColors[attempt.kind] ?? '#58a6ff');
+                    const label = formatAttemptLabel(attempt);
+                    const elapsed = attempt.durationMs ?? durationMs;
+                    const tooltip = elapsed !== null
+                      ? `${label} (${formatDuration(elapsed)}, ${attempt.status})`
+                      : `${label} (${attempt.status})`;
+                    return (
+                      <button
+                        key={attempt.id}
+                        type="button"
+                        className={attempt.id === selectedAttemptId ? 'timeline-bar selected' : 'timeline-bar'}
+                        style={{ left, width, backgroundColor: bg }}
+                        title={tooltip}
+                        aria-label={tooltip}
+                        onClick={() => onSelectAttempt(attempt.id)}
+                      />
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { DashboardSnapshot } from '../model.ts';
+import { formatAttemptKind, formatAttemptTarget, formatDuration } from './format.ts';
 
 export interface LedgerProps {
   readonly snapshot: DashboardSnapshot;
@@ -16,9 +17,9 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
 
   const attempts = snapshot.attempts.filter(a =>
     !query
-    || a.kind.includes(query)
-    || (a.unitId ?? '').toLowerCase().includes(query)
-    || (a.taskId ?? '').toLowerCase().includes(query)
+    || a.kind.toLowerCase().includes(query)
+    || formatAttemptKind(a.kind).toLowerCase().includes(query)
+    || formatAttemptTarget(a).toLowerCase().includes(query)
     || (a.summary ?? '').toLowerCase().includes(query),
   );
 
@@ -66,11 +67,11 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                 onClick={() => onSelectAttempt(a.id)}
               >
                 <td>{a.id}</td>
-                <td>{a.kind}</td>
-                <td>{a.taskId ? `${a.unitId}/${a.taskId}` : (a.unitId ?? 'workspace')}</td>
+                <td>{formatAttemptKind(a.kind)}</td>
+                <td>{formatAttemptTarget(a)}</td>
                 <td><span className={`pill pill-${a.status}`}>{a.status}</span></td>
                 <td>{a.model ?? '-'}</td>
-                <td>{a.durationMs !== null ? `${(a.durationMs / 1000).toFixed(1)}s` : '-'}</td>
+                <td>{formatDuration(a.durationMs)}</td>
                 <td><code>{a.resultCommit ? a.resultCommit.slice(0, 8) : '-'}</code></td>
                 <td className="truncate">{a.summary ?? a.diagnostics ?? ''}</td>
               </tr>
