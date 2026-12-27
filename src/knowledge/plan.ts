@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { planDag } from '@cadre-dev/framework/flow';
+import { planDag } from '@cadre-dev/framework/graph';
 import type { Spec } from '../config.ts';
 import {
   inScope,

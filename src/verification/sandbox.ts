@@ -2,8 +2,8 @@ import { constants, existsSync } from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { posix } from 'node:path';
-import { SandboxService, type SandboxExecRequest, type SandboxExecResult } from '@cadre-dev/framework/runtime';
-import { cloneDirCow } from '@cadre-dev/framework/workspace';
+import { Sandbox, type LoopbackListener, type SandboxExecResult } from '@cadre-dev/framework/sandbox';
+import { cloneDirCow } from '@cadre-dev/workspace';
 import type { Spec } from '../config.ts';
 import { path as relPath, type Environment } from '../contracts.ts';
 import {
@@ -163,7 +163,7 @@ interface SandboxContext {
       readonly readableRoots?: readonly string[];
       readonly timeoutMs?: number;
       readonly unixSocketDir?: string;
-      readonly loopbackListeners?: SandboxExecRequest['loopbackListeners'];
+      readonly loopbackListeners?: readonly LoopbackListener[];
     },
   ): Promise<SandboxExecResult>;
 }
@@ -201,8 +201,8 @@ async function withSandbox<T>(
       throw new Error(`Cannot clone shared cache ${sharedCacheSource}`);
     }
     const sharedCache = sharedCacheRoot ? sharedCacheEnvironment(adapter, sharedCacheRoot) : undefined;
-    const sandbox = new SandboxService({
-      confinementEnabled: true,
+    const sandbox = new Sandbox({
+      mode: 'auto',
       scratchBaseDir: scratch,
       protectedRoots: { defaultDenyParentRoots: [state] },
     });
@@ -221,12 +221,14 @@ async function withSandbox<T>(
           cwd,
           shell: !direct,
           signal,
-          profile: 'offline-verify',
+          network: {
+            mode: 'none',
+            ...(execOptions.loopbackListeners ? { listeners: execOptions.loopbackListeners } : {}),
+          },
           writableRoots: [scratch, ...(execOptions.writableRoots ?? [cwd])],
           readableRoots: [root, ...(execOptions.readableRoots ?? [])],
-          timeoutMs: execOptions.timeoutMs ?? spec.checks.timeoutMs,
+          timeout: { totalMs: execOptions.timeoutMs ?? spec.checks.timeoutMs },
           unixSocketDir: execOptions.unixSocketDir,
-          loopbackListeners: execOptions.loopbackListeners,
           env: {
             CI: '1',
             ...cacheEnvironment(adapter, scratch),

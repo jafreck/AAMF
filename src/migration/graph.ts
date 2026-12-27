@@ -1,32 +1,36 @@
-import { defineFlow, FlowRunner, type FlowNode, type PriorityWorkerPool } from '@cadre-dev/framework/flow';
+import { chain, defineGraph, GraphError, type GraphNode, type Scheduler, type SchedulerOptions } from '@cadre-dev/framework/graph';
 
-interface GraphContext {
-  readonly pool: PriorityWorkerPool;
-  readonly spec: { agents: { concurrency: number } };
+export function migrationLanes(concurrency: number): SchedulerOptions {
+  return {
+    concurrency,
+    lanes: { unit: concurrency, task: concurrency, work: concurrency },
+  };
 }
 
-function unwrapFlowError(error: unknown): unknown {
+interface GraphContext {
+  readonly scheduler: Scheduler;
+}
+
+function unwrapGraphError(error: unknown): unknown {
   let current = error;
-  while (current instanceof Error && current.name === 'FlowExecutionError' && current.cause !== undefined) {
+  while (current instanceof GraphError && current.cause !== undefined) {
     current = current.cause;
   }
   return current;
 }
 
 export async function runGraph<T extends GraphContext>(
-  name: string, nodes: FlowNode<T>[], services: T, signal: AbortSignal, concurrent = false,
+  name: string, nodes: GraphNode<T>[], services: T, signal: AbortSignal, concurrent = false,
 ) {
   signal.throwIfAborted();
   if (!nodes.length) return;
+  const wired = concurrent ? nodes : chain(nodes);
   let result;
   try {
-    result = await new FlowRunner<T>().run(defineFlow(name, nodes), services, {
-      signal, concurrentNodes: concurrent, concurrency: services.spec.agents.concurrency,
-      workerPool: services.pool, serializeContext: false,
-    });
+    result = await services.scheduler.run(defineGraph(name, wired), services, { signal });
   } catch (error) {
-    throw unwrapFlowError(error);
+    throw unwrapGraphError(error);
   }
   signal.throwIfAborted();
-  if (result.status !== 'completed') throw unwrapFlowError(result.error) ?? new Error(`${name}: ${result.status}`);
+  if (result.status !== 'completed') throw unwrapGraphError(result.error) ?? new Error(`${name}: ${result.status}`);
 }

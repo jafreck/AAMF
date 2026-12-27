@@ -1,7 +1,7 @@
+import { isProgressAgentEvent } from '@cadre-dev/framework/agent';
 import { describe, expect, it } from 'vitest';
 import { parseJsonResponse } from '../../../src/agents/index.ts';
 import { buildPrompt } from '../../../src/agents/prompt.ts';
-import { progressTrackerFor } from '../../../src/agents/provider.ts';
 import { resolveModelRoute, ROLES } from '../../../src/agents/roles.ts';
 import { ResponseCorrection } from '../../../src/contracts.ts';
 import { makeSpec } from '../../shared/fixtures.ts';
@@ -69,16 +69,9 @@ describe('3-role agents and prompt builder', () => {
     expect(() => parseJsonResponse('```json\n{ broken\n```')).toThrow(ResponseCorrection);
   });
 
-  it('wires JSONL progress trackers generically for antigravity and copilot descriptors', () => {
-    expect(progressTrackerFor('antigravity', undefined)).toBeUndefined();
-    const agyTracker = progressTrackerFor('antigravity', 30_000);
-    expect(agyTracker).toBeDefined();
-    expect(agyTracker!('{"event":"init"}\n', 'stdout')).toBe(false);
-    expect(agyTracker!('{"event":"step_update","step_update":{"step_type":"tool"}}\n', 'stdout')).toBe(true);
-    expect(agyTracker!('{"event":"step_update","step_update":{"step_type":"agent_response"}}\n', 'stderr')).toBe(false);
-
-    const copilotTracker = progressTrackerFor('copilot', 30_000);
-    expect(copilotTracker).toBeDefined();
-    expect(copilotTracker!('{"type":"assistant.message"}\n', 'stdout')).toBe(true);
+  it('classifies unified AgentEvents for progress timeout tracking', () => {
+    expect(isProgressAgentEvent({ type: 'tool_start', name: 'Read' })).toBe(true);
+    expect(isProgressAgentEvent({ type: 'text', text: 'working' })).toBe(true);
+    expect(isProgressAgentEvent({ type: 'raw', stream: 'stderr', text: 'debug' })).toBe(false);
   });
 });

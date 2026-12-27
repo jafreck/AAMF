@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { access, lstat, mkdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { SandboxService } from '@cadre-dev/framework/runtime';
+import { Sandbox } from '@cadre-dev/framework/sandbox';
 import { explain, type Spec } from './config.ts';
 import { probeSource } from './knowledge/index.ts';
 import { checkCapabilities, language, resolveCommands } from './languages/index.ts';
@@ -130,7 +130,7 @@ const defaultCliByRuntime: Record<Exclude<Spec['agents']['runtime'], 'replay'>, 
   antigravity: 'agy',
 };
 
-async function probeRuntime(spec: Spec, sandbox: SandboxService, cwd: string, signal: AbortSignal) {
+async function probeRuntime(spec: Spec, sandbox: Sandbox, cwd: string, signal: AbortSignal) {
   const { runtime, cliCommand } = spec.agents;
   if (runtime === 'replay') return { runtime };
   const command = cliCommand ?? defaultCliByRuntime[runtime];
@@ -140,10 +140,10 @@ async function probeRuntime(spec: Spec, sandbox: SandboxService, cwd: string, si
     command: resolved ?? command,
     args: ['--version'],
     cwd,
-    profile: 'offline-verify',
+    network: { mode: 'none' },
     writableRoots: [],
     readableRoots,
-    timeoutMs: 10000,
+    timeout: { totalMs: 10000 },
     signal,
   });
   signal.throwIfAborted();
@@ -163,8 +163,8 @@ export async function preflight(spec: Spec, skipIndex: boolean, signal: AbortSig
   const scratch = join(state.existing, `.aamf-probe-${randomUUID()}`);
   await mkdir(scratch, { mode: 0o700 });
   try {
-    const sandbox = new SandboxService({ scratchBaseDir: scratch });
-    const confinement = await sandbox.verifyConfinement();
+    const sandbox = new Sandbox({ scratchBaseDir: scratch });
+    const confinement = await sandbox.verify();
     if (!confinement.confined || !confinement.ok) throw new Error('OS confinement is required');
     const agent = await probeRuntime(spec, sandbox, scratch, signal);
     signal.throwIfAborted();

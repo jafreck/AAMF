@@ -1,4 +1,4 @@
-import { PrivateWorktreePool } from '@cadre-dev/framework/workspace';
+import { WorktreeManager } from '@cadre-dev/workspace';
 import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -169,9 +169,12 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     return value;
   };
 
-  const pool = await PrivateWorktreePool.open({
+  const worktreeStateDir = join(workspaceDirectory(spec), id.parse(runId));
+  await rm(worktreeStateDir, { recursive: true, force: true });
+  const worktrees = new WorktreeManager({
     gitDir: common,
-    stateDir: join(workspaceDirectory(spec), id.parse(runId)),
+    stateDir: worktreeStateDir,
+    runId: id.parse(runId),
     checkoutStrategy: 'auto',
   });
 
@@ -390,7 +393,10 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
   }
 
   return {
-    [Symbol.asyncDispose]: () => pool.dispose(),
+    [Symbol.asyncDispose]: async () => {
+      await worktrees.dispose();
+      await rm(worktreeStateDir, { recursive: true, force: true });
+    },
     format,
     runPrefix,
     async initial() {
@@ -407,7 +413,11 @@ export async function openGit(spec: Spec, runId: string): Promise<Git> {
     deleteRef,
     archiveRef,
     checkout(rev, fn) {
-      return pool.checkout(rev, lease => fn(lease.path));
+      return worktrees.withPrivate(rev.commit, async lease => {
+        const result = await fn(lease.path);
+        await lease.validate();
+        return result;
+      });
     },
     commitWorktree,
     merge,
