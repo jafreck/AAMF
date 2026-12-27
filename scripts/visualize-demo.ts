@@ -166,17 +166,17 @@ function seedRunDb(runDbPath: string, outDir: string) {
     setRunHead(writer, rev0, 'running');
     recordCheckpoint(writer, { name: 'init', stage: 0, revision: rev0 });
 
-    const aPlan = startAttempt(writer, { kind: 'plan', role: 'planner', model: 'claude-sonnet-4', baseCommit: rev0.commit });
+    const aPlan = startAttempt(writer, { scope: 'setup', kind: 'plan', role: 'planner', model: 'claude-sonnet-4', baseCommit: rev0.commit });
     finishAttempt(writer, aPlan, { status: 'passed', summary: 'Planned 4 units and 7 tasks', usage: { input: 14200, output: 1900, cost: 0.068 }, durationMs: 9_400 });
     setAttemptWindow.run(baseTime, baseTime + 9_400, 9_400, aPlan);
     savePlan(writer, planDef);
     recordCheckpoint(writer, { name: 'plan', stage: 1, revision: rev0 });
 
-    const aScaf = startAttempt(writer, { kind: 'scaffold', role: 'worker', model: 'claude-sonnet-4', baseCommit: rev0.commit });
+    const aScaf = startAttempt(writer, { scope: 'setup', kind: 'scaffold', role: 'worker', model: 'claude-sonnet-4', baseCommit: rev0.commit });
     finishAttempt(writer, aScaf, { status: 'passed', resultCommit: '2'.repeat(40), summary: 'Created compiling target skeleton', usage: { input: 11800, output: 1400, cost: 0.052 }, durationMs: 11_200 });
     setAttemptWindow.run(baseTime + 10_000, baseTime + 21_200, 11_200, aScaf);
 
-    const aScafCheck = startAttempt(writer, { kind: 'check', baseCommit: '2'.repeat(40) });
+    const aScafCheck = startAttempt(writer, { scope: 'setup', kind: 'check', baseCommit: '2'.repeat(40) });
     finishAttempt(writer, aScafCheck, {
       status: 'passed',
       resultCommit: '2'.repeat(40),
@@ -263,7 +263,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
       recordCheckpoint(writer, { name: `unit:${unitId}`, stage: 3, revision: { commit: commitChar.repeat(40), tree: '1'.repeat(40) }, unitId });
     }
 
-    const finCheck1 = startAttempt(writer, { kind: 'check', baseCommit: '9'.repeat(40) });
+    const finCheck1 = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: '9'.repeat(40) });
     finishAttempt(writer, finCheck1, {
       status: 'failed',
       resultCommit: '9'.repeat(40),
@@ -279,7 +279,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
     });
     setAttemptWindow.run(baseTime + 150_000, baseTime + 171_500, 21_500, finCheck1);
 
-    const finRepair1 = startAttempt(writer, { kind: 'repair', role: 'worker', model: 'claude-sonnet-4', baseCommit: '9'.repeat(40) });
+    const finRepair1 = startAttempt(writer, { scope: 'finalization', kind: 'repair', role: 'worker', model: 'claude-sonnet-4', baseCommit: '9'.repeat(40) });
     finishAttempt(writer, finRepair1, {
       status: 'passed',
       resultCommit: '8'.repeat(40),
@@ -289,7 +289,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
     });
     setAttemptWindow.run(baseTime + 172_500, baseTime + 188_700, 16_200, finRepair1);
 
-    const finCheck2 = startAttempt(writer, { kind: 'check', baseCommit: '8'.repeat(40) });
+    const finCheck2 = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: '8'.repeat(40) });
     finishAttempt(writer, finCheck2, {
       status: 'passed',
       resultCommit: '8'.repeat(40),
@@ -304,7 +304,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
     });
     setAttemptWindow.run(baseTime + 189_500, baseTime + 209_800, 20_300, finCheck2);
 
-    const finReview1 = startAttempt(writer, { kind: 'review', role: 'reviewer', model: 'claude-sonnet-4', baseCommit: '8'.repeat(40) });
+    const finReview1 = startAttempt(writer, { scope: 'finalization', kind: 'review', role: 'reviewer', model: 'claude-sonnet-4', baseCommit: '8'.repeat(40) });
     finishAttempt(writer, finReview1, {
       status: 'passed',
       summary: 'Found 1 blocking issue in storage persistence',
@@ -317,7 +317,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
     });
     setAttemptWindow.run(baseTime + 210_500, baseTime + 222_100, 11_600, finReview1);
 
-    const finFix1 = startAttempt(writer, { kind: 'repair', role: 'worker', model: 'claude-sonnet-4', baseCommit: '8'.repeat(40) });
+    const finFix1 = startAttempt(writer, { scope: 'finalization', kind: 'repair', role: 'worker', model: 'claude-sonnet-4', baseCommit: '8'.repeat(40) });
     finishAttempt(writer, finFix1, {
       status: 'passed',
       resultCommit: '7'.repeat(40),
@@ -327,7 +327,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
     });
     setAttemptWindow.run(baseTime + 223_000, baseTime + 233_400, 10_400, finFix1);
 
-    const finCheck3 = startAttempt(writer, { kind: 'check', baseCommit: '7'.repeat(40) });
+    const finCheck3 = startAttempt(writer, { scope: 'finalization', kind: 'check', baseCommit: '7'.repeat(40) });
     finishAttempt(writer, finCheck3, {
       status: 'passed',
       resultCommit: '7'.repeat(40),
@@ -341,7 +341,7 @@ function seedRunDb(runDbPath: string, outDir: string) {
     });
     setAttemptWindow.run(baseTime + 234_000, baseTime + 252_700, 18_700, finCheck3);
 
-    const finReview2 = startAttempt(writer, { kind: 'review', role: 'reviewer', model: 'claude-sonnet-4', baseCommit: '7'.repeat(40) });
+    const finReview2 = startAttempt(writer, { scope: 'finalization', kind: 'review', role: 'reviewer', model: 'claude-sonnet-4', baseCommit: '7'.repeat(40) });
     finishAttempt(writer, finReview2, {
       status: 'passed',
       summary: 'Workspace review passed with 0 blocking findings',

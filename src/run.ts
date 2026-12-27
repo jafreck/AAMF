@@ -177,7 +177,11 @@ async function withRunSession<T>(
         spec,
         writer,
         git,
-        onPhase: (phase, detail) => liveSession.report({ phase, detail }),
+        onPhase: (phase, detail, check) => liveSession.report({
+          phase,
+          ...(detail !== undefined ? { detail } : {}),
+          ...(check !== undefined ? { check } : {}),
+        }),
         markMutated: () => { mutated = true; },
       };
       const result = await body(session, db);

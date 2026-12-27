@@ -10,6 +10,9 @@ import type { LayoutEdgeInput } from './layout.ts';
 
 const ACTIVE_UNIT_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
 const ACTIVE_STAGE_STATES = new Set(['running', 'verifying', 'reviewing', 'paused', 'failed']);
+const SETUP_STAGE_KEYWORDS = ['setup', 'stages 0-2', 'stage 0', 'stage 1', 'stage 2', 'skeleton'] as const;
+const FINALIZATION_STAGE_KEYWORDS = ['finalization', 'finalize', 'final', 'stage 4', 'workspace'] as const;
+
 export const AUTO_EXPAND_TASK_LIMIT = 20;
 export const SETUP_NODE_ID = 'stage:setup';
 export const FINALIZATION_NODE_ID = 'stage:finalization';
@@ -34,11 +37,14 @@ export function expandableUnitIds(snapshot: Pick<DashboardSnapshot, 'units' | 't
 }
 
 export function defaultExpandedUnits(snapshot: Pick<DashboardSnapshot, 'units' | 'tasks'>): ReadonlySet<string> {
-  const unitsWithTasks = new Set(snapshot.tasks.map(task => task.unitId));
-  const expandAll = snapshot.tasks.length <= AUTO_EXPAND_TASK_LIMIT;
+  const expandable = expandableUnitIds(snapshot);
+  if (snapshot.tasks.length <= AUTO_EXPAND_TASK_LIMIT) {
+    return new Set(expandable);
+  }
   const initial = new Set<string>();
+  const expandableSet = new Set(expandable);
   for (const unit of snapshot.units) {
-    if (unitsWithTasks.has(unit.id) && (expandAll || ACTIVE_UNIT_STATES.has(unit.status))) {
+    if (expandableSet.has(unit.id) && ACTIVE_UNIT_STATES.has(unit.status)) {
       initial.add(unit.id);
     }
   }
@@ -106,6 +112,7 @@ export interface GraphModel {
   readonly unitEdges: readonly LayoutEdgeInput[];
   readonly crossTaskEdges: readonly LayoutEdgeInput[];
   readonly topologyKey: string;
+  readonly fitKey: string;
 }
 
 function stepMatchesQuery(step: DashboardStageStep, query: string): boolean {
@@ -118,19 +125,25 @@ function stepMatchesQuery(step: DashboardStageStep, query: string): boolean {
     || step.checks.some(c => c.name.toLowerCase().includes(query));
 }
 
-function sequentialStepEdges(
+function adjacentStepEdges(
   prefix: string,
-  steps: readonly DashboardStageStep[],
+  allSteps: readonly DashboardStageStep[],
+  shownSteps: readonly DashboardStageStep[],
 ): LayoutEdgeInput[] {
+  const indexById = new Map(allSteps.map((step, index) => [step.id, index]));
   const edges: LayoutEdgeInput[] = [];
-  for (let i = 1; i < steps.length; i++) {
-    const prev = steps[i - 1]!;
-    const curr = steps[i]!;
-    edges.push({
-      id: `${prefix}:${prev.id}->${curr.id}`,
-      source: stageStepNodeId(prev.id),
-      target: stageStepNodeId(curr.id),
-    });
+  for (let i = 1; i < shownSteps.length; i++) {
+    const prev = shownSteps[i - 1]!;
+    const curr = shownSteps[i]!;
+    const prevIndex = indexById.get(prev.id);
+    const currIndex = indexById.get(curr.id);
+    if (prevIndex !== undefined && currIndex === prevIndex + 1) {
+      edges.push({
+        id: `${prefix}:${prev.id}->${curr.id}`,
+        source: stageStepNodeId(prev.id),
+        target: stageStepNodeId(curr.id),
+      });
+    }
   }
   return edges;
 }
@@ -139,7 +152,6 @@ function buildStageEntry(
   id: typeof SETUP_NODE_ID | typeof FINALIZATION_NODE_ID,
   stage: 'setup' | 'finalization',
   data: Pick<DashboardSetup | DashboardFinalization, 'status' | 'steps'>,
-  extraStatus: string | null,
   stageKeywords: readonly string[],
   expandedContainers: ReadonlySet<string>,
   statusFilter: ReadonlySet<string>,
@@ -147,9 +159,7 @@ function buildStageEntry(
 ): GraphStageEntry | null {
   if (!data.steps.length) return null;
   const stageTextMatch = !query || stageKeywords.some(k => k.includes(query));
-  const stageStatusMatch = statusFilter.size === 0
-    || statusFilter.has(data.status)
-    || (extraStatus !== null && statusFilter.has(extraStatus));
+  const stageStatusMatch = statusFilter.size === 0 || statusFilter.has(data.status);
   const stageMatch = stageTextMatch && stageStatusMatch;
 
   const matchingSteps = data.steps.filter(step => {
@@ -171,8 +181,17 @@ function buildStageEntry(
     steps: shownSteps,
     expanded,
     toggleable,
-    intraStepEdges: expanded ? sequentialStepEdges(stage, shownSteps) : [],
+    intraStepEdges: expanded ? adjacentStepEdges(stage, data.steps, shownSteps) : [],
   };
+}
+
+function finalizationFlagTier(fin: DashboardFinalization | undefined): number {
+  if (!fin) return 0;
+  let count = 0;
+  if (fin.oracleConfigured && fin.oracleStatus) count++;
+  if (fin.repairCount > 0) count++;
+  if (fin.reviewCount > 0) count++;
+  return count;
 }
 
 export function buildGraphModel(
@@ -189,33 +208,27 @@ export function buildGraphModel(
     else tasksByUnit.set(task.unitId, [task]);
   }
 
-  const entries: {
-    readonly unit: DashboardUnit;
-    readonly tasks: readonly DashboardTask[];
-    readonly expanded: boolean;
-    readonly toggleable: boolean;
-    readonly intraTaskEdges: LayoutEdgeInput[];
-  }[] = [];
-  const entryByUnitId = new Map<string, (typeof entries)[number]>();
+  const entries: GraphUnitEntry[] = [];
+  const entryByUnitId = new Map<string, GraphUnitEntry>();
   const visibleTaskById = new Map<string, DashboardTask>();
 
   for (const unit of snapshot.units) {
     const allTasks = tasksByUnit.get(unit.id) ?? [];
-    const unitTextMatch = !query || unit.id.toLowerCase().includes(query) || unit.root.toLowerCase().includes(query);
+    const unitTextMatch = !query
+      || unit.id.toLowerCase().includes(query)
+      || unit.root.toLowerCase().includes(query)
+      || unit.contract.toLowerCase().includes(query);
     const unitStatusMatch = statusFilter.size === 0 || statusFilter.has(unit.status);
     const unitMatch = unitTextMatch && unitStatusMatch;
+
     const matchingTasks = allTasks.filter(task => {
       if (statusFilter.size > 0 && !statusFilter.has(task.status)) return false;
-      if (
-        query
-        && !task.id.toLowerCase().includes(query)
-        && !task.unitId.toLowerCase().includes(query)
-        && !task.description.toLowerCase().includes(query)
-      ) {
-        return false;
-      }
-      return true;
+      if (!query) return true;
+      return task.id.toLowerCase().includes(query)
+        || task.description.toLowerCase().includes(query)
+        || task.paths.some(p => p.toLowerCase().includes(query));
     });
+
     if (!unitMatch && matchingTasks.length === 0) continue;
 
     const candidateTasks = statusFilter.size > 0 || (query && !unitTextMatch) ? matchingTasks : allTasks;
@@ -224,8 +237,20 @@ export function buildGraphModel(
     const shownTasks = expanded ? candidateTasks : [];
     const toggleable = candidateTasks.length > 0 && !forcedExpanded;
 
+    const shownTaskIds = new Set(shownTasks.map(task => task.id));
     for (const task of shownTasks) visibleTaskById.set(task.id, task);
-    const entry = { unit, tasks: shownTasks, expanded, toggleable, intraTaskEdges: [] };
+
+    const intraTaskEdges: LayoutEdgeInput[] = shownTasks.flatMap(task =>
+      task.dependsOn
+        .filter(dep => shownTaskIds.has(dep))
+        .map(dep => ({
+          id: `task:${dep}->${task.id}`,
+          source: taskNodeId(dep),
+          target: taskNodeId(task.id),
+        })),
+    );
+
+    const entry: GraphUnitEntry = { unit, tasks: shownTasks, expanded, toggleable, intraTaskEdges };
     entries.push(entry);
     entryByUnitId.set(unit.id, entry);
   }
@@ -235,8 +260,7 @@ export function buildGraphModel(
         SETUP_NODE_ID,
         'setup',
         snapshot.setup,
-        null,
-        ['setup', 'init', 'plan', 'scaffold', 'skeleton'],
+        SETUP_STAGE_KEYWORDS,
         expandedContainers,
         statusFilter,
         query,
@@ -248,8 +272,7 @@ export function buildGraphModel(
         FINALIZATION_NODE_ID,
         'finalization',
         snapshot.finalization,
-        snapshot.finalization.oracleStatus,
-        ['finalization', 'finalize', 'final', 'oracle', 'workspace', 'review', 'checks'],
+        FINALIZATION_STAGE_KEYWORDS,
         expandedContainers,
         statusFilter,
         query,
@@ -293,26 +316,23 @@ export function buildGraphModel(
   const crossTaskEdges: LayoutEdgeInput[] = [];
   for (const task of visibleTaskById.values()) {
     for (const dep of task.dependsOn) {
-      const source = visibleTaskById.get(dep);
-      if (!source) continue;
-      const edge: LayoutEdgeInput = {
+      const sourceTask = visibleTaskById.get(dep);
+      if (!sourceTask || sourceTask.unitId === task.unitId) continue;
+      crossTaskEdges.push({
         id: `task:${dep}->${task.id}`,
         source: taskNodeId(dep),
         target: taskNodeId(task.id),
-      };
-      if (source.unitId === task.unitId) {
-        entryByUnitId.get(task.unitId)?.intraTaskEdges.push(edge);
-      } else {
-        crossTaskEdges.push(edge);
-      }
+      });
     }
   }
 
   const setupKey = setupEntry
     ? `S:${setupEntry.expanded ? 'E' : 'C'}${snapshot.setup?.repairCount ? 'F' : ''}:${setupEntry.steps.map(s => s.id).join('/')}`
     : '';
+  const finTier = finalizationFlagTier(snapshot.finalization);
+  const finCommitFlag = snapshot.finalization?.checkpointCommit ? 'H' : '';
   const finKey = finalizationEntry
-    ? `F:${finalizationEntry.expanded ? 'E' : 'C'}${snapshot.finalization?.oracleConfigured ? 'O' : ''}${(snapshot.finalization?.repairCount || snapshot.finalization?.reviewCount) ? 'R' : ''}:${finalizationEntry.steps.map(s => s.id).join('/')}`
+    ? `F:${finalizationEntry.expanded ? 'E' : 'C'}${finTier}${finCommitFlag}:${finalizationEntry.steps.map(s => s.id).join('/')}`
     : '';
 
   const topologyKey = [
@@ -330,5 +350,13 @@ export function buildGraphModel(
     crossTaskEdges.map(edge => edge.id).join(','),
   ].join('|');
 
-  return { setupEntry, finalizationEntry, entries, stageEdges, unitEdges, crossTaskEdges, topologyKey };
+  const fitKey = [
+    setupEntry ? `S:${setupEntry.expanded ? 'E' : 'C'}` : '',
+    entries.map(entry => `${entry.unit.id}:${entry.expanded ? 'E' : 'C'}:${entry.tasks.length}`).join(','),
+    finalizationEntry ? `F:${finalizationEntry.expanded ? 'E' : 'C'}` : '',
+    [...statusFilter].sort().join(','),
+    query,
+  ].join('|');
+
+  return { setupEntry, finalizationEntry, entries, stageEdges, unitEdges, crossTaskEdges, topologyKey, fitKey };
 }

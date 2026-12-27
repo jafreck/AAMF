@@ -2,6 +2,7 @@ import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { probeAdvisoryLock } from '../advisory-lock.ts';
+import { checkNameSchema, type CheckName } from '../contracts.ts';
 
 const sessionLockPath = (runDbFile: string) => join(dirname(runDbFile), 'session.lock');
 const liveStatusPath = (runDbFile: string) => join(dirname(runDbFile), 'live.json');
@@ -11,6 +12,7 @@ export type LivePhase = 'starting' | 'indexing' | 'planning' | 'scaffolding' | '
 export interface LiveStatus {
   readonly phase: LivePhase;
   readonly detail?: string;
+  readonly check?: CheckName;
   readonly runId: string;
   readonly session: string;
   readonly started: number;
@@ -24,7 +26,7 @@ export interface LiveObservation {
 }
 
 export interface LiveSession {
-  report(activity: { readonly phase: LivePhase; readonly detail?: string }): void;
+  report(activity: { readonly phase: LivePhase; readonly detail?: string; readonly check?: CheckName }): void;
   close(): void;
 }
 
@@ -33,6 +35,7 @@ const liveStatusSchema = z.strictObject({
   session: z.string().min(1),
   phase: z.enum(['starting', 'indexing', 'planning', 'scaffolding', 'executing', 'finalizing', 'recovery', 'finishing']),
   detail: z.string().optional(),
+  check: checkNameSchema.optional(),
   started: z.number(),
   updated: z.number(),
   pid: z.number(),

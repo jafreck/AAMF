@@ -8,7 +8,7 @@ import type {
   DashboardTask,
   DashboardUnit,
 } from '../model.ts';
-import { shortCommit } from './format.ts';
+import { formatOracleStatus, formatStepStatus, shortCommit } from './format.ts';
 import {
   buildGraphModel,
   FINALIZATION_NODE_ID,
@@ -29,22 +29,26 @@ import {
 import {
   layoutGraph,
   type GraphNodeInput,
+  type LayoutEdgeInput,
   type NodeLayout,
   type Point,
 } from './layout.ts';
 
-const COLLAPSED_W = 240;
+const COLLAPSED_W = 256;
 const COLLAPSED_H = 84;
-const COLLAPSED_FLAGS_H = 98;
-const STAGE_COLLAPSED_W = 248;
+const COLLAPSED_FLAGS_H = 104;
+const STAGE_COLLAPSED_W = 264;
 const STAGE_COLLAPSED_H = 86;
-const STAGE_COLLAPSED_TALL_H = 104;
+const STAGE_COLLAPSED_TALL_H = 110;
+const STAGE_COLLAPSED_XTALL_H = 128;
 const TASK_W = 216;
 const TASK_H = 68;
 const STEP_W = 196;
 const STEP_H = 68;
 const UNIT_PADDING = { top: 48, right: 20, bottom: 20, left: 20 } as const;
 const UNIT_MIN_W = 256;
+const UNIT_FLAGS_MIN_W = 340;
+const FIN_HEADER_MIN_W = 380;
 const UNIT_MIN_H = 136;
 
 const OUTER_LAYOUT = { layerGap: 96, nodeGap: 48, edgeNodeGap: 24, edgeLayerGap: 28, edgeEdgeGap: 16 };
@@ -93,6 +97,35 @@ const stepKindTags: Record<DashboardStageStep['kind'], string> = {
   review: 'reviewer',
 };
 
+function finalizationCollapsedHeight(fin: DashboardFinalization): number {
+  let flags = 0;
+  if (fin.oracleConfigured && fin.oracleStatus) flags++;
+  if (fin.repairCount > 0) flags++;
+  if (fin.reviewCount > 0) flags++;
+  if (flags >= 3) return STAGE_COLLAPSED_XTALL_H;
+  if (flags > 0) return STAGE_COLLAPSED_TALL_H;
+  return STAGE_COLLAPSED_H;
+}
+
+function toContainerLayoutInput(
+  id: string,
+  childIds: readonly string[],
+  childWidth: number,
+  childHeight: number,
+  edges: readonly LayoutEdgeInput[],
+  minWidth: number,
+): GraphNodeInput {
+  return {
+    id,
+    children: childIds.map(childId => ({ id: childId, width: childWidth, height: childHeight })),
+    edges,
+    padding: UNIT_PADDING,
+    minWidth,
+    minHeight: UNIT_MIN_H,
+    layoutOptions: INNER_LAYOUT,
+  };
+}
+
 function toLayoutInputs(
   model: GraphModel,
   setup: DashboardSetup,
@@ -108,65 +141,67 @@ function toLayoutInputs(
         height: setup.repairCount > 0 ? STAGE_COLLAPSED_TALL_H : STAGE_COLLAPSED_H,
       });
     } else {
-      inputs.push({
-        id: SETUP_NODE_ID,
-        children: model.setupEntry.steps.map(step => ({ id: stageStepNodeId(step.id), width: STEP_W, height: STEP_H })),
-        edges: model.setupEntry.intraStepEdges,
-        padding: UNIT_PADDING,
-        minWidth: UNIT_MIN_W,
-        minHeight: UNIT_MIN_H,
-        layoutOptions: INNER_LAYOUT,
-      });
+      inputs.push(
+        toContainerLayoutInput(
+          SETUP_NODE_ID,
+          model.setupEntry.steps.map(step => stageStepNodeId(step.id)),
+          STEP_W,
+          STEP_H,
+          model.setupEntry.intraStepEdges,
+          setup.repairCount > 0 ? UNIT_FLAGS_MIN_W : UNIT_MIN_W,
+        ),
+      );
     }
   }
 
   for (const { unit, tasks, expanded, intraTaskEdges } of model.entries) {
     const id = unitNodeId(unit.id);
+    const hasFlags = unit.repairAttempts > 0 || unit.reviewRounds > 0 || unit.needsReverify;
     if (!expanded || !tasks.length) {
-      const hasFlags = unit.repairAttempts > 0 || unit.reviewRounds > 0 || unit.needsReverify;
       inputs.push({ id, width: COLLAPSED_W, height: hasFlags ? COLLAPSED_FLAGS_H : COLLAPSED_H });
     } else {
-      inputs.push({
-        id,
-        children: tasks.map(task => ({ id: taskNodeId(task.id), width: TASK_W, height: TASK_H })),
-        edges: intraTaskEdges,
-        padding: UNIT_PADDING,
-        minWidth: UNIT_MIN_W,
-        minHeight: UNIT_MIN_H,
-        layoutOptions: INNER_LAYOUT,
-      });
+      inputs.push(
+        toContainerLayoutInput(
+          id,
+          tasks.map(task => taskNodeId(task.id)),
+          TASK_W,
+          TASK_H,
+          intraTaskEdges,
+          hasFlags ? UNIT_FLAGS_MIN_W : UNIT_MIN_W,
+        ),
+      );
     }
   }
 
   if (model.finalizationEntry) {
     if (!model.finalizationEntry.expanded || !model.finalizationEntry.steps.length) {
-      const tall = finalization.oracleConfigured || finalization.repairCount > 0 || finalization.reviewCount > 0;
       inputs.push({
         id: FINALIZATION_NODE_ID,
         width: STAGE_COLLAPSED_W,
-        height: tall ? STAGE_COLLAPSED_TALL_H : STAGE_COLLAPSED_H,
+        height: finalizationCollapsedHeight(finalization),
       });
     } else {
-      inputs.push({
-        id: FINALIZATION_NODE_ID,
-        children: model.finalizationEntry.steps.map(step => ({ id: stageStepNodeId(step.id), width: STEP_W, height: STEP_H })),
-        edges: model.finalizationEntry.intraStepEdges,
-        padding: UNIT_PADDING,
-        minWidth: UNIT_MIN_W,
-        minHeight: UNIT_MIN_H,
-        layoutOptions: INNER_LAYOUT,
-      });
+      const hasRichHeader = finalization.oracleConfigured
+        || finalization.repairCount > 0
+        || finalization.reviewCount > 0
+        || finalization.checkpointCommit !== null;
+      inputs.push(
+        toContainerLayoutInput(
+          FINALIZATION_NODE_ID,
+          model.finalizationEntry.steps.map(step => stageStepNodeId(step.id)),
+          STEP_W,
+          STEP_H,
+          model.finalizationEntry.intraStepEdges,
+          hasRichHeader ? FIN_HEADER_MIN_W : UNIT_MIN_W,
+        ),
+      );
     }
   }
 
   return inputs;
 }
 
-function makeToggleButton(
-  expanded: boolean,
-  label: string,
-  onToggle: () => void,
-): ReactNode {
+function makeToggleButton(expanded: boolean, label: string, onToggle: () => void): ReactNode {
   return (
     <button
       type="button"
@@ -183,196 +218,115 @@ function makeToggleButton(
   );
 }
 
-function oracleBadgeText(status: DashboardFinalization['oracleStatus']): string {
-  if (status === 'done') return '◆ oracle: pass';
-  if (status === 'failed') return '◆ oracle: fail';
-  return `◆ oracle: ${status ?? 'pending'}`;
+function oracleBadge(status: DashboardFinalization['oracleStatus']): ReactNode {
+  if (!status) return null;
+  const palette = paletteFor(status);
+  return (
+    <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
+      ◆ oracle: {formatOracleStatus(status)}
+    </span>
+  );
 }
 
-function buildCollapsedSetupNode(
-  setup: DashboardSetup,
-  box: NodeLayout,
-  toggleButton: ReactNode,
-  isSelected: boolean,
-): Node {
-  const palette = paletteFor(setup.status);
+interface CollapsedContainerSpec {
+  readonly box: NodeLayout;
+  readonly selection: GraphSelection;
+  readonly status: string;
+  readonly title: string;
+  readonly toggleButton: ReactNode;
+  readonly metaLeft: string;
+  readonly metaRight: string;
+  readonly flags?: ReactNode;
+  readonly dashed?: boolean;
+  readonly isSelected: boolean;
+}
+
+function buildCollapsedContainerNode(spec: CollapsedContainerSpec): Node {
+  const palette = paletteFor(spec.status);
   return {
-    id: box.id,
-    position: { x: box.x, y: box.y },
-    width: box.width,
-    height: box.height,
+    id: spec.box.id,
+    position: { x: spec.box.x, y: spec.box.y },
+    width: spec.box.width,
+    height: spec.box.height,
     sourcePosition: Position.Right,
     targetPosition: Position.Left,
     data: {
-      selection: { kind: 'setup' } satisfies GraphSelection,
+      selection: spec.selection,
       label: (
         <div className="rf-node-body">
           <div className="rf-node-head">
             <div className="rf-unit-group-title">
-              {toggleButton}
-              <strong>Setup</strong>
+              {spec.toggleButton}
+              <strong>{spec.title}</strong>
             </div>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{setup.status}</span>
+            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
+              {spec.status}
+            </span>
           </div>
           <div className="rf-node-meta">
-            <span>Stages 0–2</span>
-            <span>{setup.doneCount}/{setup.totalCount} steps</span>
+            <span>{spec.metaLeft}</span>
+            <span>{spec.metaRight}</span>
           </div>
-          {setup.repairCount > 0 ? (
-            <div className="rf-node-flags">
-              <span>repairs: {setup.repairCount}</span>
-            </div>
-          ) : null}
+          {spec.flags ? <div className="rf-node-flags">{spec.flags}</div> : null}
         </div>
       ),
     },
     style: {
-      ...cardStyle(box.width, box.height, palette.bg, palette.border, isSelected),
-      borderStyle: 'dashed',
+      ...cardStyle(spec.box.width, spec.box.height, palette.bg, palette.border, spec.isSelected),
+      ...(spec.dashed ? { borderStyle: 'dashed' as const } : {}),
     },
   };
 }
 
-function buildExpandedSetupNode(
-  setup: DashboardSetup,
-  box: NodeLayout,
-  toggleButton: ReactNode,
-  isSelected: boolean,
-): Node {
-  const palette = paletteFor(setup.status);
+interface ExpandedContainerSpec {
+  readonly box: NodeLayout;
+  readonly selection: GraphSelection;
+  readonly status: string;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly toggleButton: ReactNode;
+  readonly titleExtra?: ReactNode;
+  readonly meta: ReactNode;
+  readonly dashed?: boolean;
+  readonly isSelected: boolean;
+}
+
+function buildExpandedContainerNode(spec: ExpandedContainerSpec): Node {
+  const palette = paletteFor(spec.status);
   return {
-    id: box.id,
-    position: { x: box.x, y: box.y },
-    width: box.width,
-    height: box.height,
+    id: spec.box.id,
+    position: { x: spec.box.x, y: spec.box.y },
+    width: spec.box.width,
+    height: spec.box.height,
     sourcePosition: Position.Right,
     targetPosition: Position.Left,
     className: 'rf-unit-group',
     data: {
-      selection: { kind: 'setup' } satisfies GraphSelection,
+      selection: spec.selection,
       label: (
         <div className="rf-unit-group-head">
           <div className="rf-unit-group-title">
-            {toggleButton}
-            <strong>Setup</strong>
-            <span className="rf-unit-group-root">Stages 0–2</span>
+            {spec.toggleButton}
+            <strong>{spec.title}</strong>
+            <span className="rf-unit-group-root">{spec.subtitle}</span>
+            {spec.titleExtra}
           </div>
           <div className="rf-unit-group-meta">
-            {setup.repairCount > 0 ? <span className="rf-flag-warn">repairs: {setup.repairCount}</span> : null}
-            <span>{setup.doneCount}/{setup.totalCount}</span>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{setup.status}</span>
+            {spec.meta}
+            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
+              {spec.status}
+            </span>
           </div>
         </div>
       ),
     },
     style: {
-      ...cardStyle(box.width, box.height, 'rgba(22, 27, 34, 0.72)', palette.border, isSelected, {
+      ...cardStyle(spec.box.width, spec.box.height, 'rgba(22, 27, 34, 0.72)', palette.border, spec.isSelected, {
         borderWidth: 1.5,
         borderRadius: 10,
         padding: 0,
       }),
-      borderStyle: 'dashed',
-    },
-  };
-}
-
-function buildCollapsedFinalizationNode(
-  fin: DashboardFinalization,
-  box: NodeLayout,
-  toggleButton: ReactNode,
-  isSelected: boolean,
-): Node {
-  const palette = paletteFor(fin.status);
-  const oraclePalette = fin.oracleStatus ? paletteFor(fin.oracleStatus) : null;
-  return {
-    id: box.id,
-    position: { x: box.x, y: box.y },
-    width: box.width,
-    height: box.height,
-    sourcePosition: Position.Right,
-    targetPosition: Position.Left,
-    data: {
-      selection: { kind: 'finalization' } satisfies GraphSelection,
-      label: (
-        <div className="rf-node-body">
-          <div className="rf-node-head">
-            <div className="rf-unit-group-title">
-              {toggleButton}
-              <strong>Finalization</strong>
-            </div>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{fin.status}</span>
-          </div>
-          <div className="rf-node-meta">
-            <span>Stage 4</span>
-            <span>{fin.checkpointCommit ? shortCommit(fin.checkpointCommit, 7) : `${fin.steps.length} steps`}</span>
-          </div>
-          {(oraclePalette || fin.repairCount > 0 || fin.reviewCount > 0) ? (
-            <div className="rf-node-flags">
-              {oraclePalette ? (
-                <span className="badge" style={{ color: oraclePalette.text, borderColor: oraclePalette.border }}>
-                  {oracleBadgeText(fin.oracleStatus)}
-                </span>
-              ) : null}
-              {fin.repairCount > 0 ? <span>repairs: {fin.repairCount}</span> : null}
-              {fin.reviewCount > 0 ? <span className="rf-flag-review">reviews: {fin.reviewCount}</span> : null}
-            </div>
-          ) : null}
-        </div>
-      ),
-    },
-    style: {
-      ...cardStyle(box.width, box.height, palette.bg, palette.border, isSelected),
-      borderStyle: 'dashed',
-    },
-  };
-}
-
-function buildExpandedFinalizationNode(
-  fin: DashboardFinalization,
-  box: NodeLayout,
-  toggleButton: ReactNode,
-  isSelected: boolean,
-): Node {
-  const palette = paletteFor(fin.status);
-  const oraclePalette = fin.oracleStatus ? paletteFor(fin.oracleStatus) : null;
-  return {
-    id: box.id,
-    position: { x: box.x, y: box.y },
-    width: box.width,
-    height: box.height,
-    sourcePosition: Position.Right,
-    targetPosition: Position.Left,
-    className: 'rf-unit-group',
-    data: {
-      selection: { kind: 'finalization' } satisfies GraphSelection,
-      label: (
-        <div className="rf-unit-group-head">
-          <div className="rf-unit-group-title">
-            {toggleButton}
-            <strong>Finalization</strong>
-            <span className="rf-unit-group-root">Stage 4</span>
-            {oraclePalette ? (
-              <span className="badge" style={{ color: oraclePalette.text, borderColor: oraclePalette.border }}>
-                {oracleBadgeText(fin.oracleStatus)}
-              </span>
-            ) : null}
-          </div>
-          <div className="rf-unit-group-meta">
-            {fin.repairCount > 0 ? <span className="rf-flag-warn">repairs: {fin.repairCount}</span> : null}
-            {fin.reviewCount > 0 ? <span className="rf-flag-review">reviews: {fin.reviewCount}</span> : null}
-            {fin.checkpointCommit ? <code>{shortCommit(fin.checkpointCommit, 7)}</code> : null}
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{fin.status}</span>
-          </div>
-        </div>
-      ),
-    },
-    style: {
-      ...cardStyle(box.width, box.height, 'rgba(22, 27, 34, 0.72)', palette.border, isSelected, {
-        borderWidth: 1.5,
-        borderRadius: 10,
-        padding: 0,
-      }),
-      borderStyle: 'dashed',
+      ...(spec.dashed ? { borderStyle: 'dashed' as const } : {}),
     },
   };
 }
@@ -384,7 +338,6 @@ function buildStageStepNode(
   isSelected: boolean,
 ): Node {
   const palette = paletteFor(step.status);
-  const badgeText = step.status === 'failed' ? 'fail' : step.status;
   return {
     id: stageStepNodeId(step.id),
     parentId,
@@ -402,7 +355,9 @@ function buildStageStepNode(
             <strong className="rf-step-title">
               {step.kind === 'oracle' ? '◆ ' : ''}{step.label}
             </strong>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{badgeText}</span>
+            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>
+              {formatStepStatus(step.status)}
+            </span>
           </div>
           <div className="rf-node-meta">
             <span className="rf-step-meta">{step.meta}</span>
@@ -412,91 +367,6 @@ function buildStageStepNode(
       ),
     },
     style: cardStyle(STEP_W, STEP_H, palette.bg, palette.border, isSelected),
-  };
-}
-
-function buildCollapsedUnitNode(
-  unit: DashboardUnit,
-  box: NodeLayout,
-  toggleButton: ReactNode,
-  isSelected: boolean,
-): Node {
-  const palette = paletteFor(unit.status);
-  return {
-    id: box.id,
-    position: { x: box.x, y: box.y },
-    width: box.width,
-    height: box.height,
-    sourcePosition: Position.Right,
-    targetPosition: Position.Left,
-    data: {
-      selection: { kind: 'unit', id: unit.id } satisfies GraphSelection,
-      label: (
-        <div className="rf-node-body">
-          <div className="rf-node-head">
-            <div className="rf-unit-group-title">
-              {toggleButton}
-              <strong>{unit.id}</strong>
-            </div>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{unit.status}</span>
-          </div>
-          <div className="rf-node-meta">
-            <span>{unit.root}</span>
-            <span>{unit.taskDone}/{unit.taskTotal} tasks</span>
-          </div>
-          {(unit.repairAttempts > 0 || unit.reviewRounds > 0 || unit.needsReverify) ? (
-            <div className="rf-node-flags">
-              {unit.repairAttempts > 0 ? <span>repairs: {unit.repairAttempts}</span> : null}
-              {unit.reviewRounds > 0 ? <span className="rf-flag-review">reviews: {unit.reviewRounds}</span> : null}
-              {unit.needsReverify ? <span>reverify</span> : null}
-            </div>
-          ) : null}
-        </div>
-      ),
-    },
-    style: cardStyle(box.width, box.height, palette.bg, palette.border, isSelected),
-  };
-}
-
-function buildExpandedUnitNode(
-  unit: DashboardUnit,
-  box: NodeLayout,
-  toggleButton: ReactNode,
-  isSelected: boolean,
-): Node {
-  const palette = paletteFor(unit.status);
-  return {
-    id: box.id,
-    position: { x: box.x, y: box.y },
-    width: box.width,
-    height: box.height,
-    sourcePosition: Position.Right,
-    targetPosition: Position.Left,
-    className: 'rf-unit-group',
-    data: {
-      selection: { kind: 'unit', id: unit.id } satisfies GraphSelection,
-      label: (
-        <div className="rf-unit-group-head">
-          <div className="rf-unit-group-title">
-            {toggleButton}
-            <strong>{unit.id}</strong>
-            <span className="rf-unit-group-root">{unit.root}</span>
-          </div>
-          <div className="rf-unit-group-meta">
-            {unit.repairAttempts > 0 ? <span className="rf-flag-warn">repairs: {unit.repairAttempts}</span> : null}
-            {unit.reviewRounds > 0 ? <span className="rf-flag-review">reviews: {unit.reviewRounds}</span> : null}
-            {unit.needsReverify ? <span className="rf-flag-warn">reverify</span> : null}
-            <span>{unit.taskDone}/{unit.taskTotal}</span>
-            <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{unit.status}</span>
-          </div>
-        </div>
-      ),
-    },
-    style: cardStyle(box.width, box.height, 'rgba(22, 27, 34, 0.72)', palette.border, isSelected, {
-      borderWidth: 1.5,
-      borderRadius: 10,
-      padding: 0,
-    }),
   };
 }
 
@@ -520,8 +390,8 @@ function buildTaskNode(task: DashboardTask, parentId: string, position: Point, i
             <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{task.status}</span>
           </div>
           <div className="rf-node-meta">
-            <span>{task.commitSha ? shortCommit(task.commitSha, 7) : `att ${task.attempts}`}</span>
-            <span>{task.sources.length} src</span>
+            <span>{task.paths[0] ?? 'no files'}</span>
+            <span>{shortCommit(task.commitSha, 7)}</span>
           </div>
         </div>
       ),
@@ -578,14 +448,45 @@ export function FlowGraph({
     if (activeModel.setupEntry) {
       const box = committed.layout.nodes.get(SETUP_NODE_ID);
       if (box) {
+        const setup = snapshot.setup;
         const isSelected = selected?.kind === 'setup';
         const toggleButton = activeModel.setupEntry.toggleable
           ? makeToggleButton(activeModel.setupEntry.expanded, 'Setup', () => onToggleContainer(SETUP_NODE_ID))
           : null;
         if (!activeModel.setupEntry.expanded) {
-          computedNodes.push(buildCollapsedSetupNode(snapshot.setup, box, toggleButton, isSelected));
+          computedNodes.push(
+            buildCollapsedContainerNode({
+              box,
+              selection: { kind: 'setup' },
+              status: setup.status,
+              title: 'Setup',
+              toggleButton,
+              metaLeft: 'Stages 0–2',
+              metaRight: `${setup.doneCount}/${setup.totalCount} steps`,
+              flags: setup.repairCount > 0 ? <span>repairs: {setup.repairCount}</span> : null,
+              dashed: true,
+              isSelected,
+            }),
+          );
         } else {
-          computedNodes.push(buildExpandedSetupNode(snapshot.setup, box, toggleButton, isSelected));
+          computedNodes.push(
+            buildExpandedContainerNode({
+              box,
+              selection: { kind: 'setup' },
+              status: setup.status,
+              title: 'Setup',
+              subtitle: 'Stages 0–2',
+              toggleButton,
+              meta: (
+                <>
+                  {setup.repairCount > 0 ? <span className="rf-flag-warn">repairs: {setup.repairCount}</span> : null}
+                  <span>{setup.doneCount}/{setup.totalCount}</span>
+                </>
+              ),
+              dashed: true,
+              isSelected,
+            }),
+          );
           for (const entryStep of activeModel.setupEntry.steps) {
             const freshStep = setupStepById.get(entryStep.id) ?? entryStep;
             const pos = box.children.get(stageStepNodeId(freshStep.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
@@ -605,33 +506,110 @@ export function FlowGraph({
       const toggleButton = entry.toggleable
         ? makeToggleButton(entry.expanded, `unit ${unit.id}`, () => onToggleContainer(unit.id))
         : null;
+      const hasUnitFlags = unit.repairAttempts > 0 || unit.reviewRounds > 0 || unit.needsReverify;
 
       if (!entry.expanded) {
-        computedNodes.push(buildCollapsedUnitNode(unit, box, toggleButton, isSelectedUnit));
-        continue;
-      }
-
-      computedNodes.push(buildExpandedUnitNode(unit, box, toggleButton, isSelectedUnit));
-      for (const entryTask of entry.tasks) {
-        const task = taskById.get(entryTask.id);
-        if (!task) continue;
-        const pos = box.children.get(taskNodeId(task.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
-        const isSelectedTask = selected?.kind === 'task' && selected.id === task.id;
-        computedNodes.push(buildTaskNode(task, box.id, pos, isSelectedTask));
+        computedNodes.push(
+          buildCollapsedContainerNode({
+            box,
+            selection: { kind: 'unit', id: unit.id },
+            status: unit.status,
+            title: unit.id,
+            toggleButton,
+            metaLeft: unit.root,
+            metaRight: `${unit.taskDone}/${unit.taskTotal} tasks`,
+            flags: hasUnitFlags ? (
+              <>
+                {unit.repairAttempts > 0 ? <span>repairs: {unit.repairAttempts}</span> : null}
+                {unit.reviewRounds > 0 ? <span className="rf-flag-review">reviews: {unit.reviewRounds}</span> : null}
+                {unit.needsReverify ? <span>reverify</span> : null}
+              </>
+            ) : null,
+            isSelected: isSelectedUnit,
+          }),
+        );
+      } else {
+        computedNodes.push(
+          buildExpandedContainerNode({
+            box,
+            selection: { kind: 'unit', id: unit.id },
+            status: unit.status,
+            title: unit.id,
+            subtitle: unit.root,
+            toggleButton,
+            meta: (
+              <>
+                {unit.repairAttempts > 0 ? <span className="rf-flag-warn">repairs: {unit.repairAttempts}</span> : null}
+                {unit.reviewRounds > 0 ? <span className="rf-flag-review">reviews: {unit.reviewRounds}</span> : null}
+                {unit.needsReverify ? <span className="rf-flag-warn">reverify</span> : null}
+                <span>{unit.taskDone}/{unit.taskTotal}</span>
+              </>
+            ),
+            isSelected: isSelectedUnit,
+          }),
+        );
+        for (const entryTask of entry.tasks) {
+          const freshTask = taskById.get(entryTask.id);
+          if (!freshTask) continue;
+          const pos = box.children.get(taskNodeId(freshTask.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
+          const isSelectedTask = selected?.kind === 'task' && selected.id === freshTask.id;
+          computedNodes.push(buildTaskNode(freshTask, box.id, pos, isSelectedTask));
+        }
       }
     }
 
     if (activeModel.finalizationEntry) {
       const box = committed.layout.nodes.get(FINALIZATION_NODE_ID);
       if (box) {
+        const fin = snapshot.finalization;
         const isSelected = selected?.kind === 'finalization';
         const toggleButton = activeModel.finalizationEntry.toggleable
           ? makeToggleButton(activeModel.finalizationEntry.expanded, 'Finalization', () => onToggleContainer(FINALIZATION_NODE_ID))
           : null;
+        const oraclePill = fin.oracleConfigured ? oracleBadge(fin.oracleStatus) : null;
+        const hasFinFlags = Boolean(oraclePill) || fin.repairCount > 0 || fin.reviewCount > 0;
         if (!activeModel.finalizationEntry.expanded) {
-          computedNodes.push(buildCollapsedFinalizationNode(snapshot.finalization, box, toggleButton, isSelected));
+          computedNodes.push(
+            buildCollapsedContainerNode({
+              box,
+              selection: { kind: 'finalization' },
+              status: fin.status,
+              title: 'Finalization',
+              toggleButton,
+              metaLeft: 'Stage 4',
+              metaRight: fin.checkpointCommit ? shortCommit(fin.checkpointCommit, 7) : `${fin.steps.length} steps`,
+              flags: hasFinFlags ? (
+                <>
+                  {oraclePill}
+                  {fin.repairCount > 0 ? <span>repairs: {fin.repairCount}</span> : null}
+                  {fin.reviewCount > 0 ? <span className="rf-flag-review">reviews: {fin.reviewCount}</span> : null}
+                </>
+              ) : null,
+              dashed: true,
+              isSelected,
+            }),
+          );
         } else {
-          computedNodes.push(buildExpandedFinalizationNode(snapshot.finalization, box, toggleButton, isSelected));
+          computedNodes.push(
+            buildExpandedContainerNode({
+              box,
+              selection: { kind: 'finalization' },
+              status: fin.status,
+              title: 'Finalization',
+              subtitle: 'Stage 4',
+              toggleButton,
+              titleExtra: oraclePill,
+              meta: (
+                <>
+                  {fin.repairCount > 0 ? <span className="rf-flag-warn">repairs: {fin.repairCount}</span> : null}
+                  {fin.reviewCount > 0 ? <span className="rf-flag-review">reviews: {fin.reviewCount}</span> : null}
+                  {fin.checkpointCommit ? <code>{shortCommit(fin.checkpointCommit, 7)}</code> : null}
+                </>
+              ),
+              dashed: true,
+              isSelected,
+            }),
+          );
           for (const entryStep of activeModel.finalizationEntry.steps) {
             const freshStep = finStepById.get(entryStep.id) ?? entryStep;
             const pos = box.children.get(stageStepNodeId(freshStep.id)) ?? { x: UNIT_PADDING.left, y: UNIT_PADDING.top };
@@ -666,6 +644,7 @@ export function FlowGraph({
       nodes={nodes}
       edges={edges}
       layoutKey={committed.key}
+      fitKey={committed.model?.fitKey ?? ''}
       bounds={committed.layout.bounds}
       layoutError={committed.error}
       onNodeClick={node => {

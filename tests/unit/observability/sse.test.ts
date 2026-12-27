@@ -46,6 +46,7 @@ describe('createEventStreamHub', () => {
       liveActive: true,
       livePhase: 'executing',
       liveDetail: 'unit alpha',
+      liveCheck: null,
     };
     const hub = createEventStreamHub({ invalidation: () => current }, 100);
     const broken = new FakeStream();
