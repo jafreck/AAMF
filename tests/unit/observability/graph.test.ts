@@ -144,7 +144,6 @@ describe('observability ELK layout', () => {
         { id: 'mod:1', width: 240, height: 74 },
       ],
       [{ id: 'mod:0->mod:1', source: 'mod:0', target: 'mod:1' }],
-      'RIGHT',
     );
     const left = layout.nodes.get('mod:0')!;
     const right = layout.nodes.get('mod:1')!;
@@ -187,7 +186,6 @@ describe('observability ELK layout', () => {
         { id: 'unit:tax->invoice', source: 'group:tax', target: 'group:invoice' },
         { id: 'task:c->inv', source: 'task:c', target: 'task:inv' },
       ],
-      'RIGHT',
     );
 
     const money = layout.nodes.get('group:money')!;

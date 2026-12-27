@@ -46,11 +46,11 @@ export class RunObservations {
   invalidation(): RunInvalidation {
     const availability = runAvailability(this.dbPath);
     if (availability !== 'ready') {
-      return { revision: 0, runId: null, availability, liveActive: false, livePhase: null };
+      return { revision: 0, runId: null, availability, liveActive: false, livePhase: null, liveDetail: null };
     }
     const marker = queryRun(this.dbPath, readHeadMarker);
     if (!marker) {
-      return { revision: 0, runId: null, availability: 'uninitialized', liveActive: false, livePhase: null };
+      return { revision: 0, runId: null, availability: 'uninitialized', liveActive: false, livePhase: null, liveDetail: null };
     }
     const live = readLiveObservation(this.dbPath, { runId: marker.runId, owner: marker.owner });
     return {
@@ -59,6 +59,7 @@ export class RunObservations {
       availability: 'ready',
       liveActive: live.active === true,
       livePhase: live.status?.phase ?? null,
+      liveDetail: live.status?.detail ?? null,
     };
   }
 

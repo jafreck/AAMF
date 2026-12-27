@@ -5,6 +5,7 @@ import {
   formatAttemptLabel,
   formatAttemptTarget,
   formatDuration,
+  shortCommit,
 } from '../../../src/observability/client/format.ts';
 import {
   attemptBarMetrics,
@@ -67,6 +68,10 @@ describe('observability attempt formatting', () => {
     expect(attemptDurationMs({ startedAt: 1000, endedAt: null, durationMs: null })).toBeNull();
     expect(formatDuration(120)).toBe('0.1s');
     expect(formatDuration(null)).toBe('-');
+    expect(shortCommit('0123456789abcdef')).toBe('01234567');
+    expect(shortCommit('0123456789abcdef', 12)).toBe('0123456789ab');
+    expect(shortCommit(null)).toBe('-');
+    expect(shortCommit(undefined)).toBe('-');
   });
 });
 

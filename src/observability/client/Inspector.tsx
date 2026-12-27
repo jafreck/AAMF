@@ -1,5 +1,11 @@
 import type { DashboardSnapshot } from '../model.ts';
-import { formatAttemptKind, formatAttemptLabel, formatAttemptTarget, formatDuration } from './format.ts';
+import {
+  formatAttemptKind,
+  formatAttemptLabel,
+  formatAttemptTarget,
+  formatDuration,
+  shortCommit,
+} from './format.ts';
 
 export type Selection =
   | { readonly kind: 'unit'; readonly id: string }
@@ -13,6 +19,26 @@ export interface InspectorProps {
   readonly onSelect: (next: Selection) => void;
 }
 
+function MissingEntity({
+  title,
+  message,
+  onClose,
+}: {
+  readonly title: string;
+  readonly message: string;
+  readonly onClose: () => void;
+}) {
+  return (
+    <aside className="inspector">
+      <div className="inspector-head">
+        <h3>{title}</h3>
+        <button type="button" onClick={onClose}>Close</button>
+      </div>
+      <p className="prose">{message}</p>
+    </aside>
+  );
+}
+
 export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
   if (!selection) {
     return (
@@ -21,10 +47,21 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
         <div className="kv">
           <span>Project</span><strong>{snapshot.run?.name ?? '-'}</strong>
           <span>Status</span><strong>{snapshot.run?.status ?? snapshot.availability}</strong>
-          <span>Head</span><code>{snapshot.run?.headCommit ? snapshot.run.headCommit.slice(0, 12) : '-'}</code>
+          {snapshot.live.detail ? (
+            <>
+              <span>Activity</span><span>{snapshot.live.detail}</span>
+            </>
+          ) : null}
+          <span>Head</span><code>{shortCommit(snapshot.run?.headCommit, 12)}</code>
           <span>Checkpoints</span><strong>{snapshot.checkpoints.length}</strong>
           <span>Active Guidance</span><strong>{snapshot.guidance.filter(g => g.active).length}</strong>
         </div>
+        {snapshot.run?.architecture ? (
+          <>
+            <h4>Architecture</h4>
+            <p className="prose">{snapshot.run.architecture}</p>
+          </>
+        ) : null}
         {snapshot.run?.error ? (
           <div className="diag-box">
             <h4>Last Error</h4>
@@ -35,7 +72,7 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
         <ul className="compact-list">
           {snapshot.checkpoints.map(cp => (
             <li key={cp.name}>
-              <strong>{cp.name}</strong> <code>{cp.commit.slice(0, 8)}</code>
+              <strong>{cp.name}</strong> <code>{shortCommit(cp.commit)}</code>
             </li>
           ))}
         </ul>
@@ -53,7 +90,15 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
 
   if (selection.kind === 'unit') {
     const unit = snapshot.units.find(u => u.id === selection.id);
-    if (!unit) return <aside className="inspector">Unit not found.</aside>;
+    if (!unit) {
+      return (
+        <MissingEntity
+          title="Unit Not Found"
+          message={`Unit ${selection.id} is no longer in this run.`}
+          onClose={() => onSelect(null)}
+        />
+      );
+    }
     const tasks = snapshot.tasks.filter(t => t.unitId === unit.id);
     const unitGuidance = snapshot.guidance.filter(g => g.active && (g.scope === 'global' || (g.scope === 'unit' && g.targetId === unit.id)));
     const unitAttempts = snapshot.attempts.filter(a => a.unitId === unit.id).slice(-12).reverse();
@@ -67,8 +112,8 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
           <span>Status</span><strong>{unit.status}</strong>
           <span>Root</span><code>{unit.root}</code>
           <span>Depends On</span><span>{unit.dependsOn.join(', ') || 'none'}</span>
-          <span>Merged Commit</span><code>{unit.mergedCommit ? unit.mergedCommit.slice(0, 12) : '-'}</code>
-          <span>Branch Commit</span><code>{unit.branchCommit ? unit.branchCommit.slice(0, 12) : '-'}</code>
+          <span>Merged Commit</span><code>{shortCommit(unit.mergedCommit, 12)}</code>
+          <span>Branch Commit</span><code>{shortCommit(unit.branchCommit, 12)}</code>
           <span>Repairs / Reviews</span><span>{unit.repairAttempts} / {unit.reviewRounds}</span>
         </div>
         <h4>Contract</h4>
@@ -109,7 +154,22 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
 
   if (selection.kind === 'task') {
     const task = snapshot.tasks.find(t => t.id === selection.id);
-    if (!task) return <aside className="inspector">Task not found.</aside>;
+    if (!task) {
+      return (
+        <MissingEntity
+          title="Task Not Found"
+          message={`Task ${selection.id} is no longer in this run.`}
+          onClose={() => onSelect(null)}
+        />
+      );
+    }
+    const taskGuidance = snapshot.guidance.filter(g =>
+      g.active && (
+        g.scope === 'global'
+        || (g.scope === 'unit' && g.targetId === task.unitId)
+        || (g.scope === 'task' && g.targetId === task.id)
+      ),
+    );
     const taskAttempts = snapshot.attempts.filter(a => a.taskId === task.id).reverse();
     return (
       <aside className="inspector">
@@ -120,8 +180,8 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
         <div className="kv">
           <span>Unit</span><strong>{task.unitId}</strong>
           <span>Status</span><strong>{task.status}</strong>
-          <span>Commit</span><code>{task.commitSha ? task.commitSha.slice(0, 12) : '-'}</code>
-          <span>Base</span><code>{task.baseCommit ? task.baseCommit.slice(0, 12) : '-'}</code>
+          <span>Commit</span><code>{shortCommit(task.commitSha, 12)}</code>
+          <span>Base</span><code>{shortCommit(task.baseCommit, 12)}</code>
           <span>Depends On</span><span>{task.dependsOn.join(', ') || 'none'}</span>
         </div>
         <h4>Description</h4>
@@ -130,6 +190,14 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
         <ul className="compact-list">{task.sources.map(s => <li key={s}><code>{s}</code></li>)}</ul>
         <h4>Target Paths</h4>
         <ul className="compact-list">{task.paths.map(p => <li key={p}><code>{p}</code></li>)}</ul>
+        {taskGuidance.length ? (
+          <>
+            <h4>Active Guidance</h4>
+            <ul className="compact-list">
+              {taskGuidance.map(g => <li key={g.id}><strong>[{g.scope}]</strong> {g.body}</li>)}
+            </ul>
+          </>
+        ) : null}
         <h4>Attempts</h4>
         <ul className="compact-list">
           {taskAttempts.map(a => (
@@ -146,7 +214,15 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
   }
 
   const attempt = snapshot.attempts.find(a => a.id === selection.id);
-  if (!attempt) return <aside className="inspector">Attempt not found.</aside>;
+  if (!attempt) {
+    return (
+      <MissingEntity
+        title="Attempt Not Found"
+        message={`Attempt #${selection.id} is no longer in this run.`}
+        onClose={() => onSelect(null)}
+      />
+    );
+  }
   const attemptTarget = formatAttemptTarget(attempt);
   const backTarget: Selection = attempt.taskId
     ? { kind: 'task', id: attempt.taskId }
@@ -169,7 +245,7 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
         <span>Model</span><span>{attempt.model ?? '-'}</span>
         <span>Tokens</span><span>{attempt.inputTokens ?? 0} in / {attempt.outputTokens ?? 0} out</span>
         <span>Cost</span><span>${(attempt.cost ?? 0).toFixed(4)}</span>
-        <span>Result Commit</span><code>{attempt.resultCommit ? attempt.resultCommit.slice(0, 12) : '-'}</code>
+        <span>Result Commit</span><code>{shortCommit(attempt.resultCommit, 12)}</code>
       </div>
       {attempt.summary ? (
         <>

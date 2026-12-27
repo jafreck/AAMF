@@ -1,53 +1,84 @@
 import type { RunFacts } from '../state/read-model.ts';
 
+export interface StatusCounts {
+  readonly total: number;
+  readonly done: number;
+  readonly inProgress: number;
+  readonly paused: number;
+  readonly failed: number;
+  readonly pending: number;
+}
+
 export interface ReportJson {
   readonly runId: string;
   readonly name: string;
   readonly status: string;
   readonly headCommit: string | null;
-  readonly units: {
-    readonly total: number;
-    readonly done: number;
-    readonly paused: number;
-    readonly failed: number;
-    readonly pending: number;
-  };
-  readonly tasks: {
-    readonly total: number;
-    readonly done: number;
-    readonly paused: number;
-    readonly failed: number;
-    readonly pending: number;
-  };
+  readonly error: string | null;
+  readonly units: StatusCounts;
+  readonly tasks: StatusCounts;
   readonly totals: RunFacts['totals'];
   readonly checkpoints: readonly { readonly name: string; readonly stage: number; readonly commit: string }[];
   readonly activeGuidance: readonly { readonly id: number; readonly scope: string; readonly targetId: string | null; readonly body: string }[];
   readonly recentEvents: readonly { readonly id: number; readonly kind: string; readonly target: string | null; readonly createdAt: number }[];
 }
 
+function countStatuses(items: readonly { readonly status: string }[]): StatusCounts {
+  let done = 0;
+  let inProgress = 0;
+  let paused = 0;
+  let failed = 0;
+  let pending = 0;
+  for (const item of items) {
+    switch (item.status) {
+      case 'done':
+        done++;
+        break;
+      case 'running':
+      case 'verifying':
+      case 'reviewing':
+        inProgress++;
+        break;
+      case 'paused':
+        paused++;
+        break;
+      case 'failed':
+        failed++;
+        break;
+      default:
+        pending++;
+        break;
+    }
+  }
+  return { total: items.length, done, inProgress, paused, failed, pending };
+}
+
+function markdownFence(content: string): string {
+  let maxRun = 0;
+  let current = 0;
+  for (const ch of content) {
+    if (ch === '`') {
+      current++;
+      if (current > maxRun) maxRun = current;
+    } else {
+      current = 0;
+    }
+  }
+  return '`'.repeat(Math.max(3, maxRun + 1));
+}
+
 export class ReportGenerator {
   generate(facts: RunFacts, format: 'json'): ReportJson;
   generate(facts: RunFacts, format?: 'markdown'): string;
   generate(facts: RunFacts, format: 'json' | 'markdown' = 'markdown'): ReportJson | string {
-    const unitCounts = {
-      total: facts.units.length,
-      done: facts.units.filter(u => u.status === 'done').length,
-      paused: facts.units.filter(u => u.status === 'paused').length,
-      failed: facts.units.filter(u => u.status === 'failed').length,
-      pending: facts.units.filter(u => u.status === 'pending' || u.status === 'running' || u.status === 'verifying' || u.status === 'reviewing').length,
-    };
-    const taskCounts = {
-      total: facts.tasks.length,
-      done: facts.tasks.filter(t => t.status === 'done').length,
-      paused: facts.tasks.filter(t => t.status === 'paused').length,
-      failed: facts.tasks.filter(t => t.status === 'failed').length,
-      pending: facts.tasks.filter(t => t.status === 'pending' || t.status === 'running').length,
-    };
+    const unitCounts = countStatuses(facts.units);
+    const taskCounts = countStatuses(facts.tasks);
     const json: ReportJson = {
       runId: facts.run.id,
       name: facts.run.name,
       status: facts.run.status,
       headCommit: facts.run.headCommit,
+      error: facts.run.error,
       units: unitCounts,
       tasks: taskCounts,
       totals: facts.totals,
@@ -70,18 +101,32 @@ export class ReportGenerator {
       `- **Run ID:** \`${json.runId}\``,
       `- **Status:** \`${json.status}\``,
       `- **Head Commit:** \`${json.headCommit ?? 'none'}\``,
-      `- **Units:** ${unitCounts.done}/${unitCounts.total} done (${unitCounts.paused} paused, ${unitCounts.failed} failed)`,
-      `- **Tasks:** ${taskCounts.done}/${taskCounts.total} done (${taskCounts.paused} paused, ${taskCounts.failed} failed)`,
+      `- **Units:** ${unitCounts.done}/${unitCounts.total} done (${unitCounts.inProgress} in progress, ${unitCounts.paused} paused, ${unitCounts.failed} failed, ${unitCounts.pending} pending)`,
+      `- **Tasks:** ${taskCounts.done}/${taskCounts.total} done (${taskCounts.inProgress} in progress, ${taskCounts.paused} paused, ${taskCounts.failed} failed, ${taskCounts.pending} pending)`,
       `- **Agent Calls:** ${facts.totals.calls} (${facts.totals.inputTokens} in / ${facts.totals.outputTokens} out, $${facts.totals.cost.toFixed(4)})`,
-      '',
-      '## Checkpoints',
-      ...json.checkpoints.map(cp => `- \`${cp.name}\` (stage ${cp.stage}): \`${cp.commit.slice(0, 12)}\``),
     ];
+    if (json.error) {
+      const fence = markdownFence(json.error);
+      lines.push('', '## Error', '', fence, json.error, fence);
+    }
+    if (json.checkpoints.length) {
+      lines.push('', '## Checkpoints');
+      for (const cp of json.checkpoints) {
+        lines.push(`- \`${cp.name}\` (stage ${cp.stage}): \`${cp.commit.slice(0, 12)}\``);
+      }
+    }
     if (json.activeGuidance.length) {
       lines.push('', '## Active Guidance');
       for (const item of json.activeGuidance) {
         const label = item.targetId ? `${item.scope}:${item.targetId}` : item.scope;
         lines.push(`- [#${item.id} ${label}] ${item.body}`);
+      }
+    }
+    if (json.recentEvents.length) {
+      lines.push('', '## Recent Events');
+      for (const event of json.recentEvents) {
+        const target = event.target ? ` (${event.target})` : '';
+        lines.push(`- [#${event.id}] \`${event.kind}\`${target} at ${new Date(event.createdAt).toISOString()}`);
       }
     }
     return `${lines.join('\n')}\n`;

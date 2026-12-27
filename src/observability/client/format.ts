@@ -38,3 +38,7 @@ export function attemptDurationMs(attempt: Pick<AttemptRecord, 'startedAt' | 'en
 export function formatDuration(durationMs: number | null): string {
   return durationMs !== null ? `${(durationMs / 1000).toFixed(1)}s` : '-';
 }
+
+export function shortCommit(sha: string | null | undefined, length = 8): string {
+  return sha ? sha.slice(0, length) : '-';
+}
