@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
-import { FlowGraph, type GraphMode } from './FlowGraph.tsx';
+import { FlowGraph } from './FlowGraph.tsx';
+import { defaultExpandedUnits, expandableUnitIds } from './graph-model.ts';
 import { Inspector, type Selection } from './Inspector.tsx';
 import { Ledger } from './Ledger.tsx';
 import { LoreGraph, type LoreViewMode } from './LoreGraph.tsx';
@@ -24,11 +25,18 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   hasLore.current = Boolean(lore);
   const [connected, setConnected] = useState(false);
   const [view, setView] = useState<View>('graph');
-  const [graphMode, setGraphMode] = useState<GraphMode>('unit');
   const [loreMode, setLoreMode] = useState<LoreViewMode>('modules');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ReadonlySet<string>>(new Set());
   const [selection, setSelection] = useState<Selection>(null);
+  const [expandedUnits, setExpandedUnits] = useState<ReadonlySet<string>>(() => defaultExpandedUnits(initialRun));
+  const expandedInitRef = useRef(initialRun.tasks.length > 0);
+
+  useEffect(() => {
+    if (expandedInitRef.current || !snapshot.tasks.length) return;
+    expandedInitRef.current = true;
+    setExpandedUnits(defaultExpandedUnits(snapshot));
+  }, [snapshot]);
 
   useEffect(() => {
     if (!live) return;
@@ -79,6 +87,21 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const unitsDone = snapshot.units.filter(u => u.status === 'done').length;
   const tasksDone = snapshot.tasks.filter(t => t.status === 'done').length;
   const activeGuidanceCount = snapshot.guidance.filter(g => g.active).length;
+  const expandableIds = useMemo(() => expandableUnitIds(snapshot), [snapshot]);
+  const expandedCount = expandableIds.filter(id => expandedUnits.has(id)).length;
+  const allUnitsCollapsed = expandableIds.length === 0 || expandedCount === 0;
+  const allUnitsExpanded = expandableIds.length > 0 && expandedCount === expandableIds.length;
+  const toggleUnitExpanded = useCallback((unitId: string) => {
+    setExpandedUnits(prev => {
+      const next = new Set(prev);
+      if (next.has(unitId)) next.delete(unitId);
+      else next.add(unitId);
+      return next;
+    });
+  }, []);
+  const handleGraphSelect = useCallback((kind: 'unit' | 'task', id: string) => {
+    setSelection({ kind, id });
+  }, []);
 
   return (
     <div className="shell">
@@ -111,8 +134,20 @@ export function App({ initialRun, initialLore, live }: AppProps) {
 
         {view === 'graph' ? (
           <div className="seg">
-            <button type="button" className={graphMode === 'unit' ? 'on' : ''} onClick={() => setGraphMode('unit')}>Units</button>
-            <button type="button" className={graphMode === 'task' ? 'on' : ''} onClick={() => setGraphMode('task')}>Tasks</button>
+            <button
+              type="button"
+              className={allUnitsCollapsed ? 'on' : ''}
+              onClick={() => setExpandedUnits(new Set())}
+            >
+              Units
+            </button>
+            <button
+              type="button"
+              className={allUnitsExpanded ? 'on' : ''}
+              onClick={() => setExpandedUnits(new Set(expandableIds))}
+            >
+              Tasks
+            </button>
           </div>
         ) : null}
 
@@ -152,11 +187,12 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           {view === 'graph' ? (
             <FlowGraph
               snapshot={snapshot}
-              mode={graphMode}
               statusFilter={statusFilter}
               search={search}
-              selectedId={selection && selection.kind !== 'attempt' ? selection.id : null}
-              onSelect={(kind, id) => setSelection({ kind, id })}
+              selected={selection && selection.kind !== 'attempt' ? selection : null}
+              expandedUnits={expandedUnits}
+              onToggleUnit={toggleUnitExpanded}
+              onSelect={handleGraphSelect}
             />
           ) : null}
           {view === 'lore' ? (

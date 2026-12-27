@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AUTO_EXPAND_TASK_LIMIT,
+  buildGraphModel,
+  defaultExpandedUnits,
+  expandableUnitIds,
+  taskNodeId,
+  unitNodeId,
+} from '../../../src/observability/client/graph-model.ts';
+import { layoutCompoundGraph } from '../../../src/observability/client/layout.ts';
+import type { DashboardTask, DashboardUnit } from '../../../src/observability/model.ts';
+
+function makeUnit(overrides: Partial<DashboardUnit> & { readonly id: string }): DashboardUnit {
+  return {
+    root: `crates/${overrides.id}`,
+    packageName: overrides.id,
+    contract: '',
+    status: 'done',
+    dependsOn: [],
+    baseCommit: null,
+    branchCommit: null,
+    mergedCommit: null,
+    needsReverify: false,
+    repairAttempts: 0,
+    reviewRounds: 0,
+    taskTotal: 0,
+    taskDone: 0,
+    attemptCount: 0,
+    cost: 0,
+    ...overrides,
+  };
+}
+
+function makeTask(overrides: Partial<DashboardTask> & { readonly id: string; readonly unitId: string }): DashboardTask {
+  return {
+    description: `Implement ${overrides.id}`,
+    sources: ['src/lib.rs'],
+    paths: ['src/lib.rs'],
+    status: 'done',
+    dependsOn: [],
+    baseCommit: null,
+    commitSha: null,
+    attempts: 1,
+    ...overrides,
+  };
+}
+
+describe('observability graph model', () => {
+  it('auto-expands all units with tasks for small runs and only active units for large runs', () => {
+    const smallUnits = [
+      makeUnit({ id: 'money', status: 'done', taskTotal: 1 }),
+      makeUnit({ id: 'empty', status: 'pending', taskTotal: 0 }),
+    ];
+    const smallTasks = [makeTask({ id: 'money-core', unitId: 'money' })];
+
+    expect([...defaultExpandedUnits({ units: smallUnits, tasks: smallTasks })]).toEqual(['money']);
+    expect(expandableUnitIds({ units: smallUnits, tasks: smallTasks })).toEqual(['money']);
+
+    const largeUnits = [
+      makeUnit({ id: 'done-unit', status: 'done', taskTotal: AUTO_EXPAND_TASK_LIMIT }),
+      makeUnit({ id: 'active-unit', status: 'running', taskTotal: 2 }),
+      makeUnit({ id: 'pending-unit', status: 'pending', taskTotal: 1 }),
+    ];
+    const largeTasks = [
+      ...Array.from({ length: AUTO_EXPAND_TASK_LIMIT }, (_, i) => makeTask({ id: `d-${i}`, unitId: 'done-unit' })),
+      makeTask({ id: 'a-1', unitId: 'active-unit', status: 'running' }),
+      makeTask({ id: 'p-1', unitId: 'pending-unit', status: 'pending' }),
+    ];
+
+    expect([...defaultExpandedUnits({ units: largeUnits, tasks: largeTasks })]).toEqual(['active-unit']);
+  });
+
+  it('classifies unit, intra-unit task, and cross-unit task edges cleanly', () => {
+    const units = [
+      makeUnit({ id: 'money', taskTotal: 2 }),
+      makeUnit({ id: 'invoice', dependsOn: ['money'], taskTotal: 2 }),
+    ];
+    const tasks = [
+      makeTask({ id: 'money-types', unitId: 'money' }),
+      makeTask({ id: 'money-ops', unitId: 'money', dependsOn: ['money-types'] }),
+      makeTask({ id: 'invoice-core', unitId: 'invoice', dependsOn: ['money-ops'] }),
+      makeTask({ id: 'invoice-cli', unitId: 'invoice', dependsOn: ['invoice-core'] }),
+    ];
+
+    const expanded = buildGraphModel({ units, tasks }, new Set(['money', 'invoice']), new Set(), '');
+    expect(expanded.unitEdges).toEqual([
+      { id: 'unit:money->invoice', source: unitNodeId('money'), target: unitNodeId('invoice') },
+    ]);
+    expect(expanded.intraTaskEdges).toEqual([
+      { id: 'task:money-types->money-ops', source: taskNodeId('money-types'), target: taskNodeId('money-ops') },
+      { id: 'task:invoice-core->invoice-cli', source: taskNodeId('invoice-core'), target: taskNodeId('invoice-cli') },
+    ]);
+    expect(expanded.crossTaskEdges).toEqual([
+      { id: 'task:money-ops->invoice-core', source: taskNodeId('money-ops'), target: taskNodeId('invoice-core') },
+    ]);
+
+    const collapsed = buildGraphModel({ units, tasks }, new Set(), new Set(), '');
+    expect(collapsed.entries.every(entry => !entry.expanded && entry.toggleable)).toBe(true);
+    expect(collapsed.intraTaskEdges).toEqual([]);
+    expect(collapsed.crossTaskEdges).toEqual([]);
+  });
+
+  it('does not leak non-matching tasks under statusFilter and marks search-forced units non-toggleable', () => {
+    const units = [
+      makeUnit({ id: 'invoice', status: 'failed', taskTotal: 2 }),
+      makeUnit({ id: 'money', status: 'done', taskTotal: 1 }),
+    ];
+    const tasks = [
+      makeTask({ id: 'invoice-core', unitId: 'invoice', status: 'done' }),
+      makeTask({ id: 'invoice-cli', unitId: 'invoice', status: 'failed' }),
+      makeTask({ id: 'money-types', unitId: 'money', status: 'done' }),
+    ];
+
+    const failedOnly = buildGraphModel({ units, tasks }, new Set(['invoice', 'money']), new Set(['failed']), '');
+    expect(failedOnly.entries).toHaveLength(1);
+    expect(failedOnly.entries[0]?.unit.id).toBe('invoice');
+    expect(failedOnly.entries[0]?.tasks.map(t => t.id)).toEqual(['invoice-cli']);
+    expect(failedOnly.entries[0]?.toggleable).toBe(true);
+
+    const searchTaskOnly = buildGraphModel({ units, tasks }, new Set(), new Set(), 'invoice-cli');
+    expect(searchTaskOnly.entries).toHaveLength(1);
+    expect(searchTaskOnly.entries[0]?.expanded).toBe(true);
+    expect(searchTaskOnly.entries[0]?.toggleable).toBe(false);
+    expect(searchTaskOnly.entries[0]?.tasks.map(t => t.id)).toEqual(['invoice-cli']);
+  });
+
+  it('collapses a matching unit with no status-matching tasks instead of rendering an empty container', () => {
+    const units = [makeUnit({ id: 'invoice', status: 'failed', taskTotal: 1 })];
+    const tasks = [makeTask({ id: 'invoice-core', unitId: 'invoice', status: 'done' })];
+
+    const model = buildGraphModel({ units, tasks }, new Set(['invoice']), new Set(['failed']), '');
+    expect(model.entries).toHaveLength(1);
+    expect(model.entries[0]?.expanded).toBe(false);
+    expect(model.entries[0]?.tasks).toEqual([]);
+    expect(model.entries[0]?.toggleable).toBe(false);
+  });
+});
+
+describe('observability compound ELK layout', () => {
+  it('lays out nested containers, translates intra-unit routes, and routes cross-unit edges', async () => {
+    const layout = await layoutCompoundGraph(
+      [
+        {
+          id: 'group:money',
+          children: [
+            { id: 'task:a', width: 216, height: 68 },
+            { id: 'task:b', width: 216, height: 68 },
+            { id: 'task:c', width: 216, height: 68 },
+          ],
+          edges: [
+            { id: 'task:a->b', source: 'task:a', target: 'task:b' },
+            { id: 'task:b->c', source: 'task:b', target: 'task:c' },
+            { id: 'task:a->c', source: 'task:a', target: 'task:c' },
+          ],
+          padding: { top: 48, right: 20, bottom: 20, left: 20 },
+          minWidth: 256,
+          minHeight: 136,
+        },
+        { id: 'group:tax', width: 240, height: 84 },
+        {
+          id: 'group:invoice',
+          children: [{ id: 'task:inv', width: 216, height: 68 }],
+          edges: [],
+          padding: { top: 48, right: 20, bottom: 20, left: 20 },
+          minWidth: 256,
+          minHeight: 136,
+        },
+      ],
+      [
+        { id: 'unit:money->tax', source: 'group:money', target: 'group:tax' },
+        { id: 'unit:tax->invoice', source: 'group:tax', target: 'group:invoice' },
+        { id: 'task:c->inv', source: 'task:c', target: 'task:inv' },
+      ],
+      'RIGHT',
+    );
+
+    const money = layout.nodes.get('group:money')!;
+    const tax = layout.nodes.get('group:tax')!;
+    const invoice = layout.nodes.get('group:invoice')!;
+    expect(money.x).toBeLessThan(tax.x);
+    expect(tax.x).toBeLessThan(invoice.x);
+    expect(invoice.width).toBeGreaterThanOrEqual(256);
+    expect(invoice.height).toBeGreaterThanOrEqual(136);
+
+    const taskA = money.children.get('task:a')!;
+    const taskC = money.children.get('task:c')!;
+    expect(taskA.x).toBeGreaterThanOrEqual(20);
+    expect(taskA.y).toBeGreaterThanOrEqual(48);
+    expect(taskA.x).toBeLessThan(taskC.x);
+
+    const skipRoute = layout.routes.get('task:a->c')!;
+    expect(skipRoute.length).toBeGreaterThanOrEqual(2);
+    for (const pt of skipRoute) {
+      expect(pt.x).toBeGreaterThanOrEqual(money.x);
+      expect(pt.x).toBeLessThanOrEqual(money.x + money.width);
+      expect(pt.y).toBeGreaterThanOrEqual(money.y + 48);
+      expect(pt.y).toBeLessThanOrEqual(money.y + money.height);
+    }
+
+    const crossRoute = layout.routes.get('task:c->inv')!;
+    expect(crossRoute.length).toBeGreaterThanOrEqual(2);
+    expect(crossRoute[0]!.x).toBeCloseTo(money.x + taskC.x + 216, 1);
+    expect(crossRoute.at(-1)!.x).toBeCloseTo(invoice.x + invoice.children.get('task:inv')!.x, 1);
+
+    expect(layout.bounds).not.toBeNull();
+    expect(layout.bounds!.width).toBeGreaterThan(0);
+    expect(layout.bounds!.height).toBeGreaterThan(0);
+  });
+});

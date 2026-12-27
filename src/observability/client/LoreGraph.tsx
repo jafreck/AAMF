@@ -4,26 +4,15 @@ import {
   Controls,
   MarkerType,
   MiniMap,
+  Position,
   ReactFlow,
-  useReactFlow,
   type Edge,
   type Node,
 } from '@xyflow/react';
 import type { SourceOverview } from '../../contracts.ts';
 import type { DashboardSnapshot } from '../model.ts';
-import { layoutGraph } from './layout.ts';
-
-function FitViewOnLayout({ layoutKey }: { readonly layoutKey: string }) {
-  const { fitView } = useReactFlow();
-  useEffect(() => {
-    if (!layoutKey) return;
-    const frame = requestAnimationFrame(() => {
-      void fitView({ padding: 0.15 });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [fitView, layoutKey]);
-  return null;
-}
+import { edgeTypes, FitViewOnLayout } from './graph-shared.tsx';
+import { layoutGraphWithRoutes, type GraphLayout } from './layout.ts';
 
 export type LoreViewMode = 'modules' | 'mapping';
 
@@ -35,11 +24,20 @@ export interface LoreGraphProps {
   readonly onSelectUnit: (unitId: string) => void;
 }
 
+const LORE_NODE_W = 240;
+const LORE_NODE_H = 74;
+
+const EMPTY_LAYOUT: GraphLayout = {
+  positions: new Map(),
+  routes: new Map(),
+  bounds: null,
+};
+
 export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGraphProps) {
   const [layoutState, setLayoutState] = useState<{
     readonly key: string;
-    readonly positions: Map<string, { readonly x: number; readonly y: number }>;
-  }>({ key: '', positions: new Map() });
+    readonly layout: GraphLayout;
+  }>({ key: '', layout: EMPTY_LAYOUT });
   const query = search.trim().toLowerCase();
 
   const model = useMemo(() => {
@@ -116,19 +114,19 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
   }, [lore, snapshot.units, snapshot.tasks, mode, query]);
 
   const topologyKey = `${mode}|${model.items.map(item => item.id).join(',')}|${model.links.map(link => link.id).join(',')}`;
-  const layoutNodesRef = useRef(model.items.map(item => ({ id: item.id, width: 240, height: 74 })));
+  const layoutNodesRef = useRef(model.items.map(item => ({ id: item.id, width: LORE_NODE_W, height: LORE_NODE_H })));
   const layoutEdgesRef = useRef(model.links);
-  layoutNodesRef.current = model.items.map(item => ({ id: item.id, width: 240, height: 74 }));
+  layoutNodesRef.current = model.items.map(item => ({ id: item.id, width: LORE_NODE_W, height: LORE_NODE_H }));
   layoutEdgesRef.current = model.links;
 
   useEffect(() => {
     let active = true;
-    layoutGraph(layoutNodesRef.current, layoutEdgesRef.current, 'RIGHT').then(
-      positions => {
-        if (active) setLayoutState({ key: topologyKey, positions });
+    layoutGraphWithRoutes(layoutNodesRef.current, layoutEdgesRef.current, 'RIGHT').then(
+      layout => {
+        if (active) setLayoutState({ key: topologyKey, layout });
       },
       () => {
-        if (active) setLayoutState({ key: topologyKey, positions: new Map() });
+        if (active) setLayoutState({ key: topologyKey, layout: EMPTY_LAYOUT });
       },
     );
     return () => { active = false; };
@@ -137,7 +135,11 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
   const { nodes, edges } = useMemo(() => {
     const computedNodes: Node[] = model.items.map(item => ({
       id: item.id,
-      position: layoutState.positions.get(item.id) ?? { x: 0, y: 0 },
+      position: layoutState.layout.positions.get(item.id) ?? { x: 0, y: 0 },
+      width: LORE_NODE_W,
+      height: LORE_NODE_H,
+      sourcePosition: Position.Right,
+      targetPosition: Position.Left,
       data: {
         unitId: item.unitId,
         label: (
@@ -149,7 +151,8 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
         ),
       },
       style: {
-        width: 240,
+        width: LORE_NODE_W,
+        height: LORE_NODE_H,
         background: item.bg,
         border: `2px solid ${item.border}`,
         borderRadius: 8,
@@ -161,11 +164,13 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
       id: link.id,
       source: link.source,
       target: link.target,
-      markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681' },
+      type: 'orthogonal',
+      data: { points: layoutState.layout.routes.get(link.id) },
+      markerEnd: { type: MarkerType.ArrowClosed, color: '#6e7681', width: 14, height: 14 },
       style: { stroke: '#6e7681', strokeWidth: 1.5 },
     }));
     return { nodes: computedNodes, edges: computedEdges };
-  }, [model, layoutState.positions]);
+  }, [model, layoutState.layout]);
 
   if (!lore) return <div className="empty-pane">No Lore SCIP index available for this run yet.</div>;
   if (!model.items.length) return <div className="empty-pane">No Lore nodes match the filter.</div>;
@@ -175,14 +180,20 @@ export function LoreGraph({ lore, snapshot, mode, search, onSelectUnit }: LoreGr
       <ReactFlow
         nodes={nodes}
         edges={edges}
-        fitView
+        edgeTypes={edgeTypes}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        edgesReconnectable={false}
+        elementsSelectable={false}
+        minZoom={0.1}
+        fitViewOptions={{ padding: 0.12 }}
         onNodeClick={(_event, node) => {
-          const unitId = (node.data as { unitId?: string | null }).unitId;
-          if (unitId) onSelectUnit(unitId);
+          const unitId = node.data.unitId;
+          if (typeof unitId === 'string') onSelectUnit(unitId);
         }}
         proOptions={{ hideAttribution: true }}
       >
-        <FitViewOnLayout layoutKey={layoutState.key} />
+        <FitViewOnLayout layoutKey={layoutState.key} bounds={layoutState.layout.bounds} />
         <Background color="#30363d" gap={20} />
         <Controls />
         <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />
