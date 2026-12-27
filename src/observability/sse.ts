@@ -1,45 +1,107 @@
-import type { ServerResponse } from 'node:http';
-import type { RunInvalidation } from './model.ts';
+import { invalidationKey, type RunInvalidation } from './model.ts';
 import type { RunObservations } from './observations.ts';
 
-export type { RunInvalidation };
+export interface EventStreamTarget {
+  readonly destroyed: boolean;
+  readonly writableEnded: boolean;
+  writeHead(statusCode: number, headers: Record<string, string>): unknown;
+  write(chunk: string): unknown;
+  end(): unknown;
+  once(event: 'close', listener: () => void): unknown;
+}
 
-export function attachEventStream(
-  res: ServerResponse,
-  observations: RunObservations,
+interface StreamClient {
+  readonly res: EventStreamTarget;
+  lastKey: string;
+  readonly close: () => void;
+}
+
+export interface EventStreamHub {
+  attach(res: EventStreamTarget): () => void;
+  closeAll(): void;
+}
+
+export function createEventStreamHub(
+  observations: Pick<RunObservations, 'invalidation'>,
   pollMs = 500,
-  onClose?: () => void,
-): () => void {
-  res.writeHead(200, {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-cache, no-transform',
-    connection: 'keep-alive',
-  });
-  let lastKey = '';
-  let closed = false;
-  const push = () => {
-    if (closed || res.writableEnded) return;
-    let inv: RunInvalidation;
+): EventStreamHub {
+  const clients = new Set<StreamClient>();
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const readCurrent = (): { readonly inv: RunInvalidation; readonly key: string } | null => {
     try {
-      inv = observations.invalidation();
+      const inv = observations.invalidation();
+      return { inv, key: invalidationKey(inv) };
     } catch (error) {
       process.emitWarning(`SSE poll failed: ${String(error)}`, { code: 'AAMF_SSE_POLL' });
+      return null;
+    }
+  };
+
+  const pushTo = (client: StreamClient, inv: RunInvalidation, key: string) => {
+    if (client.res.destroyed || client.res.writableEnded) {
+      client.close();
       return;
     }
-    const key = `${inv.availability}:${inv.runId ?? ''}:${inv.revision}:${inv.liveActive}:${inv.livePhase ?? ''}`;
-    if (key === lastKey) return;
-    lastKey = key;
-    res.write(`event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`);
+    if (client.lastKey === key) return;
+    client.lastKey = key;
+    try {
+      client.res.write(`event: invalidation\ndata: ${JSON.stringify(inv)}\n\n`);
+    } catch {
+      client.close();
+    }
   };
-  push();
-  const timer = setInterval(push, pollMs);
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    clearInterval(timer);
-    if (!res.writableEnded) res.end();
-    onClose?.();
+
+  const stopTimer = () => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
   };
-  res.once('close', cleanup);
-  return cleanup;
+
+  const poll = () => {
+    if (!clients.size) {
+      stopTimer();
+      return;
+    }
+    const current = readCurrent();
+    if (!current) return;
+    for (const client of clients) {
+      pushTo(client, current.inv, current.key);
+    }
+  };
+
+  return {
+    attach(res) {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+      });
+      let closed = false;
+      const client: StreamClient = {
+        res,
+        lastKey: '',
+        close: () => {
+          if (closed) return;
+          closed = true;
+          clients.delete(client);
+          if (!clients.size) stopTimer();
+          if (!res.destroyed && !res.writableEnded) res.end();
+        },
+      };
+      clients.add(client);
+      res.once('close', client.close);
+      const initial = readCurrent();
+      if (initial) pushTo(client, initial.inv, initial.key);
+      if (timer === null && clients.size > 0) {
+        timer = setInterval(poll, pollMs);
+      }
+      return client.close;
+    },
+    closeAll() {
+      stopTimer();
+      for (const client of clients) client.close();
+    },
+  };
 }

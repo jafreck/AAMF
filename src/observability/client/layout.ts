@@ -84,13 +84,12 @@ function isContainer(node: GraphNodeInput): node is ContainerNodeInput {
 }
 
 function buildElkOptions(
-  direction: 'RIGHT' | 'DOWN',
   options: GraphLayoutOptions,
   extra?: Record<string, string>,
 ): Record<string, string> {
   return {
     'elk.algorithm': 'layered',
-    'elk.direction': direction,
+    'elk.direction': 'RIGHT',
     'elk.edgeRouting': 'ORTHOGONAL',
     'elk.layered.nodePlacement.bk.fixedAlignment': 'BALANCED',
     'elk.spacing.nodeNode': String(options.nodeGap ?? 40),
@@ -166,7 +165,6 @@ function computeBounds(
 export async function layoutGraph(
   nodes: readonly GraphNodeInput[],
   edges: readonly LayoutEdgeInput[],
-  direction: 'RIGHT' | 'DOWN' = 'RIGHT',
   options: GraphLayoutOptions = {},
 ): Promise<GraphLayout> {
   if (!nodes.length) return EMPTY_GRAPH_LAYOUT;
@@ -178,7 +176,7 @@ export async function layoutGraph(
     const { top, right, bottom, left } = node.padding;
     return {
       id: node.id,
-      layoutOptions: buildElkOptions(direction, node.layoutOptions ?? {}, {
+      layoutOptions: buildElkOptions(node.layoutOptions ?? {}, {
         'elk.padding': `[top=${top},left=${left},bottom=${bottom},right=${right}]`,
         'elk.nodeSize.constraints': 'MINIMUM_SIZE',
         'elk.nodeSize.minimum': `(${node.minWidth}, ${node.minHeight})`,
@@ -190,7 +188,6 @@ export async function layoutGraph(
   const graph = await elk.layout({
     id: 'root',
     layoutOptions: buildElkOptions(
-      direction,
       options,
       hasContainers ? { 'elk.hierarchyHandling': 'INCLUDE_CHILDREN' } : undefined,
     ),

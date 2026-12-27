@@ -1,7 +1,7 @@
 import type { GuidanceRecord } from '../contracts.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
-import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord, UnitRecord } from '../state/store.ts';
+import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord } from '../state/store.ts';
 
 export type NodeState = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
 
@@ -70,7 +70,16 @@ export interface RunInvalidation {
   readonly availability: RunAvailability;
   readonly liveActive: boolean;
   readonly livePhase: string | null;
+  readonly liveDetail: string | null;
 }
 
-export type UnitRowView = UnitRecord;
-export type TaskRowView = TaskRecord;
+export function invalidationKey(inv: RunInvalidation): string {
+  return JSON.stringify([
+    inv.availability,
+    inv.runId,
+    inv.revision,
+    inv.liveActive,
+    inv.livePhase,
+    inv.liveDetail,
+  ]);
+}

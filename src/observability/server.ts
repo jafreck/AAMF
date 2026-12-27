@@ -1,8 +1,22 @@
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import { lorePathForRun, readLoreOverview } from '../knowledge/index.ts';
 import { createObservations } from './observations.ts';
 import { renderDashboardPage } from './page.ts';
-import { attachEventStream } from './sse.ts';
+import { createEventStreamHub } from './sse.ts';
+
+const POSITIVE_INT = /^[1-9]\d*$/;
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (!res.headersSent) {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    });
+  }
+  if (!res.writableEnded) {
+    res.end(JSON.stringify(body));
+  }
+}
 
 function safeLore(lorePath: string) {
   try {
@@ -16,75 +30,70 @@ function safeLore(lorePath: string) {
 export async function serve(dbPath: string, port = 0): Promise<Server> {
   const observations = createObservations(dbPath);
   const lorePath = lorePathForRun(dbPath);
-  const activeStreams = new Set<() => void>();
+  const eventStreams = createEventStreamHub(observations, 500);
   const server = createServer((req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (url.pathname === '/') {
         const snapshot = observations.snapshot();
         const lore = safeLore(lorePath);
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+        });
         res.end(renderDashboardPage(snapshot, lore, true));
         return;
       }
       if (url.pathname === '/api/snapshot') {
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(observations.snapshot()));
+        sendJson(res, 200, observations.snapshot());
         return;
       }
       if (url.pathname === '/api/lore') {
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(safeLore(lorePath)));
+        sendJson(res, 200, safeLore(lorePath));
         return;
       }
       if (url.pathname === '/api/events') {
-        const closeStream = attachEventStream(res, observations, 500, () => {
-          activeStreams.delete(closeStream);
-        });
-        activeStreams.add(closeStream);
+        eventStreams.attach(res);
         return;
       }
       if (url.pathname.startsWith('/api/attempt/')) {
-        const id = Number(url.pathname.slice('/api/attempt/'.length));
-        if (!Number.isInteger(id)) {
-          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Invalid attempt id' }));
+        const rawId = url.pathname.slice('/api/attempt/'.length);
+        const id = POSITIVE_INT.test(rawId) ? Number(rawId) : Number.NaN;
+        if (!Number.isSafeInteger(id)) {
+          sendJson(res, 400, { error: 'Invalid attempt id' });
           return;
         }
         const attempt = observations.attempt(id);
         if (!attempt) {
-          res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Attempt not found' }));
+          sendJson(res, 404, { error: 'Attempt not found' });
           return;
         }
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(attempt));
+        sendJson(res, 200, attempt);
         return;
       }
-      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Not found' }));
+      sendJson(res, 404, { error: 'Not found' });
     } catch (error) {
-      if (!res.headersSent) {
-        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-      }
-      if (!res.writableEnded) {
-        res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
-      }
+      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
     }
   });
 
   const originalClose = server.close.bind(server);
   server.close = function close(callback?: (err?: Error) => void) {
-    for (const cleanup of activeStreams) cleanup();
-    activeStreams.clear();
+    eventStreams.closeAll();
     const result = originalClose(callback);
     server.closeAllConnections();
     return result;
   };
 
   await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(port, '127.0.0.1', () => resolveListen());
+    const onError = (error: Error) => {
+      rejectListen(error);
+    };
+    server.once('error', onError);
+    server.listen(port, '127.0.0.1', () => {
+      server.off('error', onError);
+      resolveListen();
+    });
   });
   return server;
 }

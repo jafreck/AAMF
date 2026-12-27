@@ -18,12 +18,49 @@ export interface AppProps {
 
 const statusOptions = ['running', 'verifying', 'reviewing', 'done', 'paused', 'failed', 'pending'] as const;
 
+function toggleSetItem<T>(prev: ReadonlySet<T>, item: T): ReadonlySet<T> {
+  const next = new Set(prev);
+  if (next.has(item)) next.delete(item);
+  else next.add(item);
+  return next;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot {
+  return isRecord(value)
+    && typeof value.availability === 'string'
+    && isRecord(value.live)
+    && typeof value.live.active === 'boolean'
+    && Array.isArray(value.units)
+    && Array.isArray(value.tasks)
+    && Array.isArray(value.guidance)
+    && Array.isArray(value.attempts)
+    && Array.isArray(value.checkpoints)
+    && Array.isArray(value.events)
+    && isRecord(value.totals);
+}
+
+export function isSourceOverview(value: unknown): value is SourceOverview {
+  return isRecord(value)
+    && isRecord(value.files)
+    && Array.isArray(value.entryPoints)
+    && isRecord(value.declarations)
+    && Array.isArray(value.modules)
+    && Array.isArray(value.cycles)
+    && Array.isArray(value.seams)
+    && Array.isArray(value.unresolved);
+}
+
 export function App({ initialRun, initialLore, live }: AppProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(initialRun);
   const [lore, setLore] = useState<SourceOverview | null>(initialLore);
-  const hasLore = useRef(Boolean(initialLore));
-  hasLore.current = Boolean(lore);
-  const [connected, setConnected] = useState(false);
+  const hasLoreRef = useRef(Boolean(initialLore));
+  const refreshSeqRef = useRef(0);
+  const [sseError, setSseError] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [view, setView] = useState<View>('graph');
   const [loreMode, setLoreMode] = useState<LoreViewMode>('modules');
   const [search, setSearch] = useState('');
@@ -33,7 +70,14 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const expandedInitRef = useRef(initialRun.tasks.length > 0);
 
   useEffect(() => {
-    if (expandedInitRef.current || !snapshot.tasks.length) return;
+    if (!snapshot.tasks.length) {
+      if (expandedInitRef.current) {
+        expandedInitRef.current = false;
+        setExpandedUnits(new Set());
+      }
+      return;
+    }
+    if (expandedInitRef.current) return;
     expandedInitRef.current = true;
     setExpandedUnits(defaultExpandedUnits(snapshot));
   }, [snapshot]);
@@ -42,32 +86,61 @@ export function App({ initialRun, initialLore, live }: AppProps) {
     if (!live) return;
     let cancelled = false;
     const refresh = async () => {
+      const seq = ++refreshSeqRef.current;
       try {
         const res = await fetch('/api/snapshot');
-        if (!res.ok || cancelled) return;
-        const next = await res.json() as DashboardSnapshot;
-        if (!cancelled) setSnapshot(next);
-      } catch {
-        return;
+        if (cancelled || seq !== refreshSeqRef.current) return;
+        if (!res.ok) {
+          setFetchError(`Failed to refresh snapshot (HTTP ${res.status})`);
+          return;
+        }
+        const parsed: unknown = await res.json();
+        if (cancelled || seq !== refreshSeqRef.current) return;
+        if (!isDashboardSnapshot(parsed)) {
+          setFetchError('Failed to refresh snapshot: invalid payload');
+          return;
+        }
+        setSnapshot(parsed);
+        setFetchError(null);
+      } catch (error) {
+        if (!cancelled && seq === refreshSeqRef.current) {
+          setFetchError(`Failed to refresh snapshot: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
     };
     const loadLore = async () => {
       try {
         const res = await fetch('/api/lore');
-        if (!res.ok || cancelled) return;
-        const data = await res.json() as SourceOverview | null;
-        if (!cancelled && data) setLore(data);
-      } catch {
-        return;
+        if (cancelled) return;
+        if (!res.ok) {
+          setFetchError(`Failed to load Lore overview (HTTP ${res.status})`);
+          return;
+        }
+        const parsed: unknown = await res.json();
+        if (cancelled || parsed === null) return;
+        if (!isSourceOverview(parsed)) {
+          setFetchError('Failed to load Lore overview: invalid payload');
+          return;
+        }
+        hasLoreRef.current = true;
+        setLore(parsed);
+      } catch (error) {
+        if (!cancelled) {
+          setFetchError(`Failed to load Lore overview: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
     };
-    if (!hasLore.current) void loadLore();
+    if (!hasLoreRef.current) void loadLore();
     const events = new EventSource('/api/events');
-    events.onopen = () => { if (!cancelled) setConnected(true); };
-    events.onerror = () => { if (!cancelled) setConnected(false); };
+    events.onopen = () => {
+      if (!cancelled) setSseError(null);
+    };
+    events.onerror = () => {
+      if (!cancelled) setSseError('Live updates disconnected; retrying...');
+    };
     events.addEventListener('invalidation', () => {
       void refresh();
-      if (!hasLore.current) void loadLore();
+      if (!hasLoreRef.current) void loadLore();
     });
     return () => {
       cancelled = true;
@@ -76,12 +149,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   }, [live]);
 
   const toggleStatus = (status: string) => {
-    setStatusFilter(prev => {
-      const next = new Set(prev);
-      if (next.has(status)) next.delete(status);
-      else next.add(status);
-      return next;
-    });
+    setStatusFilter(prev => toggleSetItem(prev, status));
   };
 
   const unitsDone = snapshot.units.filter(u => u.status === 'done').length;
@@ -92,16 +160,12 @@ export function App({ initialRun, initialLore, live }: AppProps) {
   const allUnitsCollapsed = expandableIds.length === 0 || expandedCount === 0;
   const allUnitsExpanded = expandableIds.length > 0 && expandedCount === expandableIds.length;
   const toggleUnitExpanded = useCallback((unitId: string) => {
-    setExpandedUnits(prev => {
-      const next = new Set(prev);
-      if (next.has(unitId)) next.delete(unitId);
-      else next.add(unitId);
-      return next;
-    });
+    setExpandedUnits(prev => toggleSetItem(prev, unitId));
   }, []);
   const handleGraphSelect = useCallback((kind: 'unit' | 'task', id: string) => {
     setSelection({ kind, id });
   }, []);
+  const bannerError = fetchError ?? sseError;
 
   return (
     <div className="shell">
@@ -109,7 +173,7 @@ export function App({ initialRun, initialLore, live }: AppProps) {
         <div className="brand">
           <strong>AAMF</strong>
           <span>{snapshot.run?.name ?? 'Waiting for run'}</span>
-          <span className={`live-dot ${live && connected ? 'on' : ''}`}>
+          <span className={`live-dot ${snapshot.live.active ? 'on' : ''}`}>
             {snapshot.live.active ? (snapshot.live.phase ?? 'running') : (snapshot.run?.status ?? snapshot.availability)}
           </span>
         </div>
@@ -122,6 +186,21 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           <span>${snapshot.totals.cost.toFixed(4)}</span>
         </div>
       </header>
+
+      {bannerError ? (
+        <div className="error-banner" role="alert">
+          <span>{bannerError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              if (fetchError) setFetchError(null);
+              else setSseError(null);
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       <nav className="toolbar">
         <div className="seg">
@@ -173,13 +252,15 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           </div>
         ) : null}
 
-        <input
-          className="search"
-          type="search"
-          placeholder="Filter units, tasks, files..."
-          value={search}
-          onChange={e => setSearch(e.target.value)}
-        />
+        {view !== 'timeline' ? (
+          <input
+            className="search"
+            type="search"
+            placeholder="Filter units, tasks, files..."
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+          />
+        ) : null}
       </nav>
 
       <div className="workspace">

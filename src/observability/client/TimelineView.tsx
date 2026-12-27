@@ -20,16 +20,16 @@ const LABEL_WIDTH = 210;
 const CHART_RIGHT_PAD = 24;
 
 const kindColors: Record<string, string> = {
-  plan: '#a371f7',
-  replan: '#d2a8ff',
+  plan: 'var(--status-reviewing-border)',
+  replan: 'var(--status-reviewing-text)',
   scaffold: '#58a6ff',
-  task: '#2ea043',
-  check: '#d29922',
-  repair: '#db6d28',
+  task: 'var(--status-done-border)',
+  check: 'var(--status-verifying-border)',
+  repair: 'var(--status-paused-border)',
   review: '#8957e5',
-  conflict: '#f85149',
+  conflict: 'var(--status-failed-border)',
   merge: '#3fb950',
-  finalize: '#388bfd',
+  finalize: 'var(--status-running-border)',
 };
 
 export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
@@ -37,8 +37,10 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
   const pendingScrollRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [paneWidth, setPaneWidth] = useState(900);
+  const hasAttempts = attempts.length > 0;
 
   useEffect(() => {
+    if (!hasAttempts) return;
     const el = scrollRef.current;
     if (!el) return;
     const update = () => {
@@ -48,7 +50,7 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
     const observer = new ResizeObserver(update);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [hasAttempts]);
 
   const model = useMemo(() => buildTimelineModel(attempts), [attempts]);
 
@@ -60,7 +62,9 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
   const ticks = useMemo(() => buildTimelineTicks(chartWidth, model.span), [chartWidth, model.span]);
 
   const zoomStateRef = useRef({ zoom, baseChartWidth });
-  zoomStateRef.current = { zoom, baseChartWidth };
+  useLayoutEffect(() => {
+    zoomStateRef.current = { zoom, baseChartWidth };
+  }, [zoom, baseChartWidth]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -71,6 +75,7 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
   }, [trackWidth]);
 
   useEffect(() => {
+    if (!hasAttempts) return;
     const el = scrollRef.current;
     if (!el) return;
     const onWheel = (event: WheelEvent) => {
@@ -95,9 +100,9 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [hasAttempts]);
 
-  if (!attempts.length) {
+  if (!hasAttempts) {
     return <div className="empty-pane">No attempts recorded yet.</div>;
   }
 
@@ -145,7 +150,9 @@ export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: T
                 >
                   {(model.byLane.get(lane) ?? []).map(attempt => {
                     const { left, width, durationMs } = attemptBarMetrics(attempt, model, chartWidth);
-                    const bg = attempt.status === 'failed' ? '#f85149' : (kindColors[attempt.kind] ?? '#58a6ff');
+                    const bg = attempt.status === 'failed'
+                      ? 'var(--status-failed-border)'
+                      : (kindColors[attempt.kind] ?? '#58a6ff');
                     const label = formatAttemptLabel(attempt);
                     const elapsed = attempt.durationMs ?? durationMs;
                     const tooltip = elapsed !== null

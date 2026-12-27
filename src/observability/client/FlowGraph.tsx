@@ -1,17 +1,24 @@
-import { useMemo, type CSSProperties, type ReactNode } from 'react';
-import { MarkerType, Position, type Edge, type Node } from '@xyflow/react';
+import { useMemo, type ReactNode } from 'react';
+import { Position, type Edge, type Node } from '@xyflow/react';
 import type { DashboardSnapshot, DashboardTask, DashboardUnit } from '../model.ts';
+import { shortCommit } from './format.ts';
 import {
   buildGraphModel,
   taskNodeId,
   unitNodeId,
   type GraphModel,
 } from './graph-model.ts';
-import { GraphCanvas, useAsyncLayout } from './graph-shared.tsx';
+import {
+  buildOrthogonalEdges,
+  cardStyle,
+  GraphCanvas,
+  paletteFor,
+  useAsyncLayout,
+  type EdgeStyleConfig,
+} from './graph-shared.tsx';
 import {
   layoutGraph,
   type GraphNodeInput,
-  type LayoutEdgeInput,
   type NodeLayout,
   type Point,
 } from './layout.ts';
@@ -43,29 +50,11 @@ export interface FlowGraphProps {
   readonly onSelect: (kind: 'unit' | 'task', id: string) => void;
 }
 
-interface Palette {
-  readonly bg: string;
-  readonly border: string;
-  readonly text: string;
-}
-
-const statusColors: Record<string, Palette> = {
-  done: { bg: '#0f2d1f', border: '#2ea043', text: '#7ee787' },
-  running: { bg: '#0c2640', border: '#388bfd', text: '#79c0ff' },
-  verifying: { bg: '#2c2008', border: '#d29922', text: '#e3b341' },
-  reviewing: { bg: '#22143a', border: '#a371f7', text: '#d2a8ff' },
-  paused: { bg: '#331d0c', border: '#db6d28', text: '#ffa657' },
-  failed: { bg: '#3a1114', border: '#f85149', text: '#ff7b72' },
-  pending: { bg: '#1c2128', border: '#444c56', text: '#adbac7' },
-};
-
 const edgeStyles = {
   unit: { color: '#6e7681', marker: '#8b949e', strokeWidth: 1.75, zIndex: 1 },
   intra: { color: '#58a6ff', marker: '#58a6ff', strokeWidth: 1.6, zIndex: 10 },
   cross: { color: '#d29922', marker: '#d29922', strokeWidth: 1.4, zIndex: 10, dash: '4 3' },
-} as const;
-
-type EdgeKind = keyof typeof edgeStyles;
+} satisfies Record<string, EdgeStyleConfig>;
 
 interface NodeEntityData extends Record<string, unknown> {
   readonly kind: 'unit' | 'task';
@@ -74,29 +63,6 @@ interface NodeEntityData extends Record<string, unknown> {
 
 function isEntityData(data: Record<string, unknown>): data is NodeEntityData {
   return (data.kind === 'unit' || data.kind === 'task') && typeof data.entityId === 'string';
-}
-
-function paletteFor(status: string): Palette {
-  return statusColors[status] ?? statusColors.pending;
-}
-
-function cardStyle(
-  width: number,
-  height: number,
-  background: string,
-  borderColor: string,
-  selected: boolean,
-  options?: { readonly borderWidth?: number; readonly borderRadius?: number; readonly padding?: number },
-): CSSProperties {
-  return {
-    width,
-    height,
-    background,
-    border: `${options?.borderWidth ?? 2}px solid ${selected ? '#ffffff' : borderColor}`,
-    borderRadius: options?.borderRadius ?? 8,
-    color: '#e6edf3',
-    padding: options?.padding ?? 8,
-  };
 }
 
 function toLayoutInputs(model: GraphModel): GraphNodeInput[] {
@@ -222,7 +188,7 @@ function buildTaskNode(task: DashboardTask, parentId: string, position: Point, i
             <span className="badge" style={{ color: palette.text, borderColor: palette.border }}>{task.status}</span>
           </div>
           <div className="rf-node-meta">
-            <span>{task.commitSha ? task.commitSha.slice(0, 7) : `att ${task.attempts}`}</span>
+            <span>{task.commitSha ? shortCommit(task.commitSha, 7) : `att ${task.attempts}`}</span>
             <span>{task.sources.length} src</span>
           </div>
         </div>
@@ -230,28 +196,6 @@ function buildTaskNode(task: DashboardTask, parentId: string, position: Point, i
     },
     style: cardStyle(TASK_W, TASK_H, palette.bg, palette.border, isSelected),
   };
-}
-
-function makeEdges(
-  edges: readonly LayoutEdgeInput[],
-  kind: EdgeKind,
-  routes: ReadonlyMap<string, readonly Point[]>,
-): Edge[] {
-  const cfg = edgeStyles[kind];
-  return edges.map(edge => ({
-    id: edge.id,
-    source: edge.source,
-    target: edge.target,
-    type: 'orthogonal',
-    data: { points: routes.get(edge.id) },
-    zIndex: cfg.zIndex,
-    markerEnd: { type: MarkerType.ArrowClosed, color: cfg.marker, width: 14, height: 14 },
-    style: {
-      stroke: cfg.color,
-      strokeWidth: cfg.strokeWidth,
-      ...('dash' in cfg ? { strokeDasharray: cfg.dash } : {}),
-    },
-  }));
 }
 
 export function FlowGraph({
@@ -278,7 +222,7 @@ export function FlowGraph({
   );
 
   const committed = useAsyncLayout(model.topologyKey, model, current =>
-    layoutGraph(toLayoutInputs(current), [...current.unitEdges, ...current.crossTaskEdges], 'RIGHT', OUTER_LAYOUT),
+    layoutGraph(toLayoutInputs(current), [...current.unitEdges, ...current.crossTaskEdges], OUTER_LAYOUT),
   );
 
   const { nodes, edges } = useMemo(() => {
@@ -324,9 +268,9 @@ export function FlowGraph({
 
     const intraTaskEdges = activeModel.entries.flatMap(entry => entry.intraTaskEdges);
     const computedEdges: Edge[] = [
-      ...makeEdges(activeModel.unitEdges, 'unit', committed.layout.routes),
-      ...makeEdges(intraTaskEdges, 'intra', committed.layout.routes),
-      ...makeEdges(activeModel.crossTaskEdges, 'cross', committed.layout.routes),
+      ...buildOrthogonalEdges(activeModel.unitEdges, committed.layout.routes, edgeStyles.unit),
+      ...buildOrthogonalEdges(intraTaskEdges, committed.layout.routes, edgeStyles.intra),
+      ...buildOrthogonalEdges(activeModel.crossTaskEdges, committed.layout.routes, edgeStyles.cross),
     ];
     return { nodes: computedNodes, edges: computedEdges };
   }, [committed, unitById, taskById, selected, onToggleUnit]);
@@ -341,6 +285,7 @@ export function FlowGraph({
       edges={edges}
       layoutKey={committed.key}
       bounds={committed.layout.bounds}
+      layoutError={committed.error}
       onNodeClick={node => {
         if (isEntityData(node.data)) onSelect(node.data.kind, node.data.entityId);
       }}

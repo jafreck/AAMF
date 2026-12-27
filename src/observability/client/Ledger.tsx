@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { DashboardSnapshot } from '../model.ts';
-import { formatAttemptKind, formatAttemptTarget, formatDuration } from './format.ts';
+import { formatAttemptKind, formatAttemptTarget, formatDuration, shortCommit } from './format.ts';
 
 export interface LedgerProps {
   readonly snapshot: DashboardSnapshot;
@@ -72,7 +72,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                 <td><span className={`pill pill-${a.status}`}>{a.status}</span></td>
                 <td>{a.model ?? '-'}</td>
                 <td>{formatDuration(a.durationMs)}</td>
-                <td><code>{a.resultCommit ? a.resultCommit.slice(0, 8) : '-'}</code></td>
+                <td><code>{shortCommit(a.resultCommit)}</code></td>
                 <td className="truncate">{a.summary ?? a.diagnostics ?? ''}</td>
               </tr>
             ))}
@@ -98,8 +98,8 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                 <td>{e.id}</td>
                 <td><span className="pill">{e.kind}</span></td>
                 <td>{e.target ?? '-'}</td>
-                <td><code>{e.fromCommit ? e.fromCommit.slice(0, 8) : '-'}</code></td>
-                <td><code>{e.toCommit ? e.toCommit.slice(0, 8) : '-'}</code></td>
+                <td><code>{shortCommit(e.fromCommit)}</code></td>
+                <td><code>{shortCommit(e.toCommit)}</code></td>
                 <td><code>{e.archiveRef ?? '-'}</code></td>
               </tr>
             ))}
