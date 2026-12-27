@@ -1,5 +1,6 @@
 import { DEFAULT_SCIP_INDEXERS, type ScipIndexerSpec } from '@jafreck/lore';
 import type { Spec } from '../config.ts';
+import { canonical } from '../contracts.ts';
 import { sourceAdapters } from '../languages/index.ts';
 
 export interface Indexer {
@@ -7,12 +8,14 @@ export interface Indexer {
   readonly command: string;
   readonly args: string[];
   readonly requiresCompdb: boolean;
+  readonly inferTsconfig: boolean;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 export interface IndexerConfiguration {
   readonly effective: Record<string, Indexer>;
   readonly overrides: ScipIndexerSpec[];
-  readonly environment: Record<string, string>;
   readonly timeoutMs?: number;
 }
 
@@ -25,6 +28,7 @@ export function defaultIndexers(): Record<string, Indexer> {
         command: spec.command,
         args: [...spec.args],
         requiresCompdb: Boolean(spec.requiresCompdb),
+        inferTsconfig: Boolean(spec.inferTsconfig),
       };
     }
   }
@@ -40,12 +44,21 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
         command: adapter.scip.command,
         args: [],
         requiresCompdb: false,
+        inferTsconfig: false,
       };
     }
   }
-  const overrides: ScipIndexerSpec[] = [];
-  const environment: Record<string, string> = {};
+  const grouped = new Map<string, {
+    readonly languages: string[];
+    readonly command: string;
+    readonly args: string[];
+    readonly requiresCompdb: boolean;
+    readonly inferTsconfig: boolean;
+    readonly cwd?: string;
+    readonly env?: Readonly<Record<string, string>>;
+  }>();
   let timeoutMs: number | undefined;
+
   for (const [lang, setting] of Object.entries(spec.source.indexers)) {
     const prior = effective[lang];
     if (!prior) throw new Error(`Unknown SCIP indexer language: ${lang}`);
@@ -54,25 +67,64 @@ export function indexerConfiguration(spec: Spec): IndexerConfiguration {
     const requiresCompdb = setting.args
       ? args.some(arg => arg.includes('{compdb}'))
       : prior.requiresCompdb;
-    effective[lang] = { id: prior.id, command, args, requiresCompdb };
-    if (setting.command !== undefined || setting.args !== undefined) {
-      overrides.push({
-        id: `aamf:${lang}`,
-        languages: [lang],
+    const inferTsconfig = prior.inferTsconfig && command === prior.command;
+    const hasEnv = Object.keys(setting.env).length > 0;
+    const env = hasEnv ? { ...setting.env } : undefined;
+    const cwd = setting.cwd;
+
+    effective[lang] = {
+      id: prior.id,
+      command,
+      args,
+      requiresCompdb,
+      inferTsconfig,
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(env !== undefined ? { env } : {}),
+    };
+
+    if (setting.command !== undefined || setting.args !== undefined || cwd !== undefined || hasEnv) {
+      const key = canonical({
         command,
-        args: [...args],
-        ...(requiresCompdb ? { requiresCompdb: true } : {}),
+        args,
+        requiresCompdb,
+        inferTsconfig,
+        cwd: cwd ?? null,
+        env: env ?? null,
       });
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.languages.push(lang);
+      } else {
+        grouped.set(key, {
+          languages: [lang],
+          command,
+          args: [...args],
+          requiresCompdb,
+          inferTsconfig,
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(env !== undefined ? { env } : {}),
+        });
+      }
     }
+
     if (setting.timeoutMs !== undefined) {
       timeoutMs = timeoutMs === undefined ? setting.timeoutMs : Math.max(timeoutMs, setting.timeoutMs);
     }
-    for (const [name, value] of Object.entries(setting.env)) {
-      if (environment[name] !== undefined && environment[name] !== value) {
-        throw new Error(`Conflicting indexer environment for ${name}`);
-      }
-      environment[name] = value;
-    }
   }
-  return { effective, overrides, environment, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+
+  const overrides: ScipIndexerSpec[] = [...grouped.values()].map(entry => {
+    const langs = entry.languages.toSorted();
+    return {
+      id: `aamf:${langs.join('+')}`,
+      languages: langs,
+      command: entry.command,
+      args: entry.args,
+      ...(entry.requiresCompdb ? { requiresCompdb: true } : {}),
+      ...(entry.inferTsconfig ? { inferTsconfig: true } : {}),
+      ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
+      ...(entry.env !== undefined ? { env: entry.env } : {}),
+    };
+  });
+
+  return { effective, overrides, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
 }

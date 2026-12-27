@@ -78,37 +78,56 @@ describe('module graph clustering and cycle detection', () => {
 });
 
 describe('indexer configuration', () => {
-  it('builds ScipIndexerSpec overrides only when command or args are overridden', () => {
-    const envOnlySpec = parseConfig({
+  it('passes per-indexer env, cwd, and inferTsconfig and deduplicates identical multi-language overrides', () => {
+    const envAndCwdSpec = parseConfig({
       name: 'idx-env',
       source: {
         path: 'source',
         languages: ['typescript'],
         indexers: {
-          typescript: { timeoutMs: 90_000, env: { NODE_OPTIONS: '--max-old-space-size=4096' } },
+          typescript: {
+            cwd: 'packages/app',
+            timeoutMs: 90_000,
+            env: { NODE_OPTIONS: '--max-old-space-size=4096' },
+          },
         },
       },
       target: { path: 'target', language: 'javascript' },
     }, '/tmp/idx-unit');
-    const envOnly = indexerConfiguration(envOnlySpec);
-    expect(envOnly.overrides).toEqual([]);
-    expect(envOnly.timeoutMs).toBe(90_000);
-    expect(envOnly.environment).toEqual({ NODE_OPTIONS: '--max-old-space-size=4096' });
+    const envAndCwd = indexerConfiguration(envAndCwdSpec);
+    expect(envAndCwd.timeoutMs).toBe(90_000);
+    expect(envAndCwd.overrides).toEqual([
+      {
+        id: 'aamf:typescript',
+        languages: ['typescript'],
+        command: 'scip-typescript',
+        args: ['index', '--output', '{output}'],
+        inferTsconfig: true,
+        cwd: 'packages/app',
+        env: { NODE_OPTIONS: '--max-old-space-size=4096' },
+      },
+    ]);
 
-    const overrideSpec = parseConfig({
-      name: 'idx-override',
+    const sharedJvmSpec = parseConfig({
+      name: 'idx-jvm',
       source: {
         path: 'source',
-        languages: ['scala'],
+        languages: ['scala', 'java'],
         indexers: {
           scala: { command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
+          java: { command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
         },
       },
       target: { path: 'target', language: 'rust' },
     }, '/tmp/idx-unit');
-    const overridden = indexerConfiguration(overrideSpec);
-    expect(overridden.overrides).toEqual([
-      { id: 'aamf:scala', languages: ['scala'], command: '/bin/sh', args: ['-c', 'echo ok', 'sh', '{output}'] },
+    const sharedJvm = indexerConfiguration(sharedJvmSpec);
+    expect(sharedJvm.overrides).toEqual([
+      {
+        id: 'aamf:java+scala',
+        languages: ['java', 'scala'],
+        command: '/bin/sh',
+        args: ['-c', 'echo ok', 'sh', '{output}'],
+      },
     ]);
   });
 });

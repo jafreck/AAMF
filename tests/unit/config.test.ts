@@ -115,14 +115,14 @@ describe('config schema', () => {
     }, '/workspace/project')).toThrow();
   });
 
-  it('rejects removed Lore v0.8 config keys (source.branch and indexer cwd)', () => {
+  it('rejects removed source.branch key while supporting per-indexer cwd overrides', () => {
     expect(() => parseConfig({
       name: 'demo',
       source: { path: './src', languages: ['typescript'], branch: 'main' },
       target: { path: './out', language: 'javascript' },
     }, '/workspace')).toThrow(ConfigurationError);
 
-    expect(() => parseConfig({
+    const withCwd = parseConfig({
       name: 'demo',
       source: {
         path: './src',
@@ -130,6 +130,7 @@ describe('config schema', () => {
         indexers: { typescript: { cwd: 'sub' } },
       },
       target: { path: './out', language: 'javascript' },
-    }, '/workspace')).toThrow(ConfigurationError);
+    }, '/workspace');
+    expect(withCwd.source.indexers.typescript?.cwd).toBe('sub');
   });
 });

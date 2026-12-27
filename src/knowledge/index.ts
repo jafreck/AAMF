@@ -11,7 +11,6 @@ import {
   openLore,
   resolveExecutable,
   type EdgeKind,
-  type EdgeRecord,
   type LoreIndex,
 } from '@jafreck/lore';
 import { z } from 'zod';
@@ -129,58 +128,6 @@ async function promoteLoreDatabase(staging: string, target: string) {
 
 function local(root: string, file: string): string {
   return path.parse(relative(root, file).split(sep).join('/'));
-}
-
-function collectFileList(lore: LoreIndex): string[] {
-  const total = lore.status().files;
-  if (total === 0) return [];
-  const found = new Set(lore.search({ query: '', target: 'files', limit: 200 }).files.map(file => file.path));
-  if (found.size < total) {
-    const dirs = lore.overview({ maxDirectories: 200, directoryDepth: 5 }).directories;
-    for (const entry of dirs) {
-      if (entry.directory === '.') continue;
-      for (const file of lore.search({ query: '', target: 'files', pathPrefix: entry.directory, limit: 200 }).files) {
-        found.add(file.path);
-      }
-    }
-  }
-  return [...found].sort();
-}
-
-function collectFileEdges(
-  lore: LoreIndex,
-  file: string,
-  symbols: readonly { readonly id: string }[],
-): EdgeRecord[] {
-  const result = lore.relations({
-    file,
-    direction: 'outgoing',
-    kinds: relationKinds,
-    depth: 1,
-    includeExternal: true,
-    limit: 1000,
-  });
-  if (!result.truncated || symbols.length === 0) return result.edges;
-  const deduped = new Map<string, EdgeRecord>();
-  const add = (edge: EdgeRecord) => {
-    const key = `${edge.kind}\0${edge.sourceId ?? ''}\0${edge.targetId}\0${edge.line ?? ''}\0${edge.col ?? ''}`;
-    if (!deduped.has(key)) deduped.set(key, edge);
-  };
-  for (const edge of result.edges) add(edge);
-  for (const sym of symbols) {
-    const symEdges = lore.relations({
-      symbol: { id: sym.id },
-      direction: 'outgoing',
-      kinds: relationKinds,
-      depth: 1,
-      includeExternal: true,
-      limit: 1000,
-    });
-    for (const edge of symEdges.edges) {
-      if (edge.sourceFile === file) add(edge);
-    }
-  }
-  return [...deduped.values()];
 }
 
 function dependencyOverview(edges: readonly LoreEdge[]) {
@@ -319,16 +266,14 @@ function extractLoreGraph(
 ): {
   readonly overview: SourceOverview;
   readonly structure: string;
-  readonly unitIds: Set<string>;
   readonly totalSymbols: number;
 } {
   const rootDir = lore.status().rootDir;
-  const targetFiles = options.files ? [...options.files] : collectFileList(lore);
+  const targetFiles = options.files ? [...options.files] : lore.listFiles().map(file => file.path);
   const targetFileSet = new Set(targetFiles);
   const files: Record<string, number> = {};
   const declarations: Record<string, SourceOverviewDeclaration[]> = {};
   const edges: LoreEdge[] = [];
-  const unitIds = new Set<string>();
   const structure = createHash('sha256');
   let totalSymbols = 0;
 
@@ -346,7 +291,6 @@ function extractLoreGraph(
     if (options.digests && inspection.file.hash !== options.digests.get(file)) {
       throw new LoreSnapshotMismatchError(file);
     }
-    if (inspection.file.unitId) unitIds.add(inspection.file.unitId);
 
     const symbols = inspection.symbols
       .map(s => ({
@@ -370,7 +314,14 @@ function extractLoreGraph(
       };
     });
 
-    const rawEdges = collectFileEdges(lore, file, symbols);
+    const rawEdges = lore.relations({
+      file,
+      direction: 'outgoing',
+      kinds: relationKinds,
+      depth: 1,
+      includeExternal: true,
+      limit: null,
+    }).edges;
     const mappedEdges = rawEdges.map(edge => ({
       kind: edge.kind,
       line: edge.line !== null && edge.line >= 1 ? edge.line : 1,
@@ -398,7 +349,7 @@ function extractLoreGraph(
     cycles,
     ...dependencyOverview(edges),
   });
-  return { overview, structure: structure.digest('hex'), unitIds, totalSymbols };
+  return { overview, structure: structure.digest('hex'), totalSymbols };
 }
 
 export function readLoreOverview(dbPath: string, entryPoints: readonly string[] = []): SourceOverview | null {
@@ -508,9 +459,13 @@ async function selection(spec: Spec, skipIndex: boolean) {
   const languages = [...new Set(entries.map(entry => entry.language))].sort();
   const commands = new Set<string>();
   for (const lang of languages) {
-    const command = indexer.effective[lang]?.command;
+    const entry = indexer.effective[lang];
+    const command = entry?.command;
     if (!command) throw new Error(`No SCIP indexer for ${lang}`);
-    if (!skipIndex && !resolveExecutable(command)) {
+    if (!skipIndex && !resolveExecutable(command, {
+      ...(entry.cwd ? { cwd: resolve(rootDir, entry.cwd) } : {}),
+      ...(entry.env ? { env: { ...process.env, ...entry.env } } : {}),
+    })) {
       throw new Error(`Missing SCIP indexer for ${lang}: ${command}`);
     }
     commands.add(command);
@@ -575,55 +530,6 @@ export async function readBoundFile(source: Source, file: string, signal: AbortS
     throw new Error(`Source snapshot changed: ${file}`);
   }
   return { bytes, executable };
-}
-
-let environmentLock = Promise.resolve();
-
-async function waitForLock(priorLock: Promise<void>, signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted();
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    await Promise.race([priorLock, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
-
-async function withIndexerEnvironment<T>(
-  environment: Record<string, string>,
-  signal: AbortSignal,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (!Object.keys(environment).length) {
-    signal.throwIfAborted();
-    return run();
-  }
-  const priorLock = environmentLock;
-  let release = () => {};
-  environmentLock = new Promise<void>(resolveLock => { release = resolveLock; });
-  let acquired = false;
-  try {
-    await waitForLock(priorLock, signal);
-    acquired = true;
-    signal.throwIfAborted();
-    const previous = Object.entries(environment).map(([name]) => [name, process.env[name]] as const);
-    for (const [name, value] of Object.entries(environment)) process.env[name] = value;
-    try {
-      return await run();
-    } finally {
-      for (const [name, value] of previous) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-    }
-  } finally {
-    if (acquired) release();
-    else void priorLock.finally(release);
-  }
 }
 
 async function sweepEntries(dir: string, match: (name: string) => boolean): Promise<void> {
@@ -827,16 +733,19 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
       selected.projectExclude,
       { indexerArgs: selected.indexerArgs, explicitIndexing: selected.explicitIndexing },
     );
-    const indexResult = await withIndexerEnvironment(indexer.environment, signal, () => indexCodebase({
+    await indexCodebase({
       rootDir,
       dbPath: staging,
       runIndexers: true,
-      indexers: indexer.overrides.length ? indexer.overrides : undefined,
+      strict: true,
+      include: spec.source.include,
       exclude: selected.excludeGlobs,
+      languages,
+      indexers: indexer.overrides.length ? indexer.overrides : undefined,
       respectGitignore: false,
       ...(indexer.timeoutMs !== undefined ? { timeoutMs: indexer.timeoutMs } : {}),
       signal,
-    }));
+    });
     signal.throwIfAborted();
     const lore = openLore(staging);
     let graph: ReturnType<typeof extractLoreGraph>;
@@ -849,13 +758,6 @@ export async function indexSource(spec: Spec, signal: AbortSignal, expectedFinge
       });
     } finally {
       lore.close();
-    }
-    const failedUnits = indexResult.units.filter(unit => graph.unitIds.has(unit.id) && unit.status !== 'indexed');
-    if (failedUnits.length) {
-      const detail = failedUnits
-        .map(unit => `${unit.id} (${unit.status}${unit.error ? `: ${unit.error}` : ''})`)
-        .join('; ');
-      throw new Error(`Lore SCIP indexing failed for units: ${detail}`);
     }
     if (graph.totalSymbols < 1) {
       throw new Error('Lore SCIP indexing produced zero symbols for selected source files');
