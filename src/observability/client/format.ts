@@ -1,5 +1,6 @@
+import type { Issue } from '../../contracts.ts';
 import type { AttemptRecord } from '../../state/store.ts';
-import type { AttemptScope } from '../model.ts';
+import type { StageStepStatus } from '../model.ts';
 
 const kindLabels: Record<string, string> = {
   plan: 'Plan',
@@ -11,43 +12,52 @@ const kindLabels: Record<string, string> = {
   review: 'Review',
   conflict: 'Conflict Resolution',
   merge: 'Merge',
-  finalize: 'Finalize',
 };
+
+export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {
+  return finding.severity !== 'minor' && finding.severity !== 'info';
+}
+
+export function formatOracleStatus(status: StageStepStatus | null): string {
+  if (status === 'done') return 'pass';
+  if (status === 'failed') return 'fail';
+  return status ?? 'pending';
+}
+
+export function formatStepStatus(status: StageStepStatus): string {
+  return status === 'failed' ? 'fail' : status;
+}
+
+export function latestReviewFindings(
+  attempts: readonly Pick<AttemptRecord, 'kind' | 'findings'>[],
+): readonly Issue[] {
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const attempt = attempts[i]!;
+    if (attempt.kind === 'review') return attempt.findings;
+  }
+  return [];
+}
 
 export function formatAttemptKind(kind: string): string {
   return kindLabels[kind] ?? kind;
 }
 
 export function formatAttemptTarget(
-  attempt: Pick<AttemptRecord, 'unitId' | 'taskId'>,
-  fallback = 'workspace',
-): string {
-  if (attempt.taskId && attempt.unitId) return `${attempt.unitId}/${attempt.taskId}`;
-  return attempt.taskId ?? attempt.unitId ?? fallback;
-}
-
-export function formatScopedAttemptTarget(
-  attempt: Pick<AttemptRecord, 'id' | 'unitId' | 'taskId'>,
-  scopes?: Readonly<Record<number, AttemptScope>>,
+  attempt: Pick<AttemptRecord, 'unitId' | 'taskId'> & Partial<Pick<AttemptRecord, 'scope'>>,
   fallback = 'workspace',
 ): string {
   if (attempt.taskId && attempt.unitId) return `${attempt.unitId}/${attempt.taskId}`;
   if (attempt.taskId) return attempt.taskId;
   if (attempt.unitId) return attempt.unitId;
-  const scope = scopes?.[attempt.id];
-  if (scope === 'setup') return 'setup';
-  if (scope === 'finalization') return 'finalization';
+  if (attempt.scope === 'setup') return 'setup';
+  if (attempt.scope === 'finalization') return 'finalization';
   return fallback;
 }
 
 export function formatAttemptLabel(
-  attempt: Pick<AttemptRecord, 'id' | 'kind' | 'unitId' | 'taskId'> | Pick<AttemptRecord, 'kind' | 'unitId' | 'taskId'>,
-  scopes?: Readonly<Record<number, AttemptScope>>,
+  attempt: Pick<AttemptRecord, 'kind' | 'unitId' | 'taskId'> & Partial<Pick<AttemptRecord, 'scope'>>,
 ): string {
-  const target = 'id' in attempt && scopes
-    ? formatScopedAttemptTarget(attempt, scopes)
-    : formatAttemptTarget(attempt);
-  return `${target} · ${formatAttemptKind(attempt.kind)}`;
+  return `${formatAttemptTarget(attempt)} · ${formatAttemptKind(attempt.kind)}`;
 }
 
 export function formatAttemptHighlights(
@@ -62,7 +72,7 @@ export function formatAttemptHighlights(
     });
   }
   if (attempt.findings.length) {
-    const blocking = attempt.findings.filter(f => f.severity !== 'minor' && f.severity !== 'info').length;
+    const blocking = attempt.findings.filter(isBlockingFinding).length;
     if (blocking > 0) {
       tags.push({ label: `${blocking} blocking`, status: 'failed' });
     } else {

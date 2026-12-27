@@ -172,12 +172,13 @@ export interface GraphCanvasProps {
   readonly nodes: Node[];
   readonly edges: Edge[];
   readonly layoutKey: string;
+  readonly fitKey?: string;
   readonly bounds: Bounds | null;
   readonly layoutError?: string | null;
   readonly onNodeClick: (node: Node) => void;
 }
 
-export function GraphCanvas({ nodes, edges, layoutKey, bounds, layoutError, onNodeClick }: GraphCanvasProps) {
+export function GraphCanvas({ nodes, edges, layoutKey, fitKey, bounds, layoutError, onNodeClick }: GraphCanvasProps) {
   return (
     <div className="flow-pane">
       {layoutError ? (
@@ -197,7 +198,7 @@ export function GraphCanvas({ nodes, edges, layoutKey, bounds, layoutError, onNo
         onNodeClick={(_event, node) => onNodeClick(node)}
         proOptions={{ hideAttribution: true }}
       >
-        <FitViewOnLayout layoutKey={layoutKey} bounds={bounds} />
+        <FitViewOnLayout layoutKey={fitKey ?? layoutKey} bounds={bounds} />
         <Background color="#30363d" gap={20} />
         <Controls />
         <MiniMap nodeStrokeWidth={2} maskColor="rgba(13, 17, 23, 0.7)" />

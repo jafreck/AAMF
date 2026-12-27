@@ -7,7 +7,7 @@ import { atomic, write, type Writer } from './transaction.ts';
 
 export { atomic, write, type Statements, type Writer } from './transaction.ts';
 
-export const SCHEMA_VERSION = 300;
+export const SCHEMA_VERSION = 301;
 export type RunStatus = 'init' | 'planned' | 'scaffolded' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 const layout = `${sql.SCHEMA}\nPRAGMA user_version=${SCHEMA_VERSION};\n`;
@@ -101,7 +101,17 @@ export function claim(db: DatabaseSync, spec: Spec): Writer {
       ).run(session, now, runId);
     }
     db.prepare("INSERT INTO events(session_id, kind, target, detail_json, created_at) VALUES(?, 'session', ?, ?, ?)")
-      .run(session, spec.name, JSON.stringify({ runtime: spec.agents.runtime, concurrency: spec.agents.concurrency }), now);
+      .run(
+        session,
+        spec.name,
+        JSON.stringify({
+          runtime: spec.agents.runtime,
+          concurrency: spec.agents.concurrency,
+          hasOracle: Boolean(spec.target.oracle),
+          reviewMode: spec.checks.review,
+        }),
+        now,
+      );
     return { db, session, runId };
   });
 }

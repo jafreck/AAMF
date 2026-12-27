@@ -1,13 +1,20 @@
-import type { CheckResult, GuidanceRecord, Issue, SkippedSource } from '../contracts.ts';
+import type { CheckName, CheckResult, GuidanceRecord, Issue, SkippedSource } from '../contracts.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
-import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord } from '../state/store.ts';
+import type {
+  AttemptRecord,
+  AttemptScope,
+  CheckpointRecord,
+  EventRecord,
+  ReviewMode,
+  TaskRecord,
+} from '../state/store.ts';
+
+export type { AttemptScope, ReviewMode };
 
 export type NodeState = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
 export type StageStepStatus = NodeState | 'cancelled' | 'interrupted';
 export type StageStepKind = 'checkpoint' | 'plan' | 'scaffold' | 'check' | 'oracle' | 'repair' | 'review';
-export type AttemptScope = 'setup' | 'unit' | 'finalization';
-export type ReviewMode = 'none' | 'unit' | 'task';
 
 export interface DashboardCapabilities {
   readonly hasOracle?: boolean;
@@ -107,10 +114,10 @@ export interface DashboardSnapshot {
     readonly active: boolean;
     readonly phase: LiveStatus['phase'] | null;
     readonly detail: string | null;
+    readonly check: CheckName | null;
   };
   readonly setup: DashboardSetup;
   readonly finalization: DashboardFinalization;
-  readonly attemptScopes: Readonly<Record<number, AttemptScope>>;
   readonly units: readonly DashboardUnit[];
   readonly tasks: readonly DashboardTask[];
   readonly guidance: readonly GuidanceRecord[];
@@ -127,6 +134,7 @@ export interface RunInvalidation {
   readonly liveActive: boolean;
   readonly livePhase: string | null;
   readonly liveDetail: string | null;
+  readonly liveCheck: CheckName | null;
 }
 
 export function invalidationKey(inv: RunInvalidation): string {
@@ -137,5 +145,6 @@ export function invalidationKey(inv: RunInvalidation): string {
     inv.liveActive,
     inv.livePhase,
     inv.liveDetail,
+    inv.liveCheck,
   ]);
 }
