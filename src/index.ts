@@ -188,7 +188,11 @@ export async function main(argv: string[]): Promise<number> {
       const server = await serve(
         database(spec),
         z.coerce.number().int().min(0).max(65535).parse(opts.port),
-        { entryPoints: spec.source.entryPoints },
+        {
+          entryPoints: spec.source.entryPoints,
+          hasOracle: Boolean(spec.target.oracle),
+          reviewMode: spec.checks.review,
+        },
       );
       const address = server.address();
       if (address && typeof address === 'object') {

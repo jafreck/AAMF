@@ -751,6 +751,19 @@ export function setAttemptCommit(writer: Writer, attemptId: number, commit: stri
   });
 }
 
+export function updateAttemptChecks(
+  writer: Writer,
+  attemptId: number,
+  checks: readonly CheckResult[],
+): void {
+  write(writer, db => {
+    db.prepare('UPDATE attempts SET checks_json = ? WHERE id = ?').run(
+      checks.length ? JSON.stringify(checks) : null,
+      attemptId,
+    );
+  });
+}
+
 export function finishAttempt(
   writer: Writer,
   attemptId: number,

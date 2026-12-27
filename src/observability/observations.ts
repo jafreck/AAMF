@@ -1,7 +1,7 @@
 import { ReportGenerator, type ReportJson } from '../reporting/index.ts';
 import { queryRun, readFacts, readHeadMarker, readLiveObservation, runAvailability, type RunFacts } from '../state/read-model.ts';
 import type { AttemptRecord } from '../state/store.ts';
-import type { DashboardSnapshot, RunInvalidation } from './model.ts';
+import type { DashboardCapabilities, DashboardSnapshot, RunInvalidation } from './model.ts';
 import { emptySnapshot, projectFacts } from './projection.ts';
 
 export const inspectViews = [
@@ -20,10 +20,12 @@ export type InspectView = (typeof inspectViews)[number];
 
 export class RunObservations {
   readonly dbPath: string;
+  private readonly capabilities?: DashboardCapabilities;
   private readonly reporter = new ReportGenerator();
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, capabilities?: DashboardCapabilities) {
     this.dbPath = dbPath;
+    this.capabilities = capabilities;
   }
 
   private read(): RunFacts {
@@ -36,11 +38,11 @@ export class RunObservations {
 
   snapshot(): DashboardSnapshot {
     const availability = runAvailability(this.dbPath);
-    if (availability !== 'ready') return emptySnapshot(availability);
+    if (availability !== 'ready') return emptySnapshot(availability, this.capabilities);
     const facts = queryRun(this.dbPath, readFacts);
-    if (!facts) return emptySnapshot('uninitialized');
+    if (!facts) return emptySnapshot('uninitialized', this.capabilities);
     const live = readLiveObservation(this.dbPath, { runId: facts.run.id, owner: facts.run.owner });
-    return projectFacts(facts, live);
+    return projectFacts(facts, live, this.capabilities);
   }
 
   invalidation(): RunInvalidation {
@@ -101,6 +103,6 @@ export class RunObservations {
   }
 }
 
-export function createObservations(dbPath: string): RunObservations {
-  return new RunObservations(dbPath);
+export function createObservations(dbPath: string, capabilities?: DashboardCapabilities): RunObservations {
+  return new RunObservations(dbPath, capabilities);
 }

@@ -98,7 +98,10 @@ class RuntimeRun implements MigrationRun {
 
   constructor(spec: MigrationSpec) {
     this.spec = spec;
-    this.observations = createObservations(database(spec));
+    this.observations = createObservations(database(spec), {
+      hasOracle: Boolean(spec.target.oracle),
+      reviewMode: spec.checks.review,
+    });
   }
 
   private execute(action: Action, options: RunOptions = {}) {

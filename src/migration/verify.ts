@@ -13,6 +13,7 @@ import {
   getUnit,
   setAttemptCommit,
   startAttempt,
+  updateAttemptChecks,
   updateTask,
   updateUnit,
 } from '../state/store.ts';
@@ -102,6 +103,15 @@ export async function runCheckAndRepair(
           includeLint: params.includeLint,
           includeFormatCheck: params.includeFormatCheck,
           includeOracle: params.includeOracle,
+          onCheck: params.scope === 'workspace'
+            ? event => {
+                if (event.phase === 'start') {
+                  s.onPhase?.('finalizing', `Running workspace ${event.name}`);
+                } else {
+                  updateAttemptChecks(s.writer, checkAttemptId, event.results);
+                }
+              }
+            : undefined,
         }),
         { lane: 'work', weight: params.priority ?? 1, signal },
       ));

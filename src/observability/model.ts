@@ -1,9 +1,61 @@
-import type { GuidanceRecord } from '../contracts.ts';
+import type { CheckResult, GuidanceRecord, Issue, SkippedSource } from '../contracts.ts';
 import type { LiveStatus } from '../state/live.ts';
 import type { CostTotals, RunAvailability, RunMarker } from '../state/read-model.ts';
 import type { AttemptRecord, CheckpointRecord, EventRecord, TaskRecord } from '../state/store.ts';
 
 export type NodeState = 'pending' | 'running' | 'verifying' | 'reviewing' | 'done' | 'paused' | 'failed';
+export type StageStepStatus = NodeState | 'cancelled' | 'interrupted';
+export type StageStepKind = 'checkpoint' | 'plan' | 'scaffold' | 'check' | 'oracle' | 'repair' | 'review';
+export type AttemptScope = 'setup' | 'unit' | 'finalization';
+export type ReviewMode = 'none' | 'unit' | 'task';
+
+export interface DashboardCapabilities {
+  readonly hasOracle?: boolean;
+  readonly reviewMode?: ReviewMode;
+}
+
+export interface DashboardStageStep {
+  readonly id: string;
+  readonly stage: 'setup' | 'finalization';
+  readonly kind: StageStepKind;
+  readonly label: string;
+  readonly meta: string;
+  readonly status: StageStepStatus;
+  readonly attemptId: number | null;
+  readonly trigger: string | null;
+  readonly checks: readonly CheckResult[];
+  readonly findings: readonly Issue[];
+  readonly summary: string | null;
+  readonly diagnostics: string | null;
+  readonly commit: string | null;
+  readonly durationMs: number | null;
+  readonly cost: number;
+}
+
+export interface DashboardSetup {
+  readonly status: StageStepStatus;
+  readonly doneCount: number;
+  readonly totalCount: number;
+  readonly repairCount: number;
+  readonly cost: number;
+  readonly steps: readonly DashboardStageStep[];
+  readonly attemptIds: readonly number[];
+}
+
+export interface DashboardFinalization {
+  readonly status: StageStepStatus;
+  readonly oracleConfigured: boolean;
+  readonly reviewConfigured: boolean;
+  readonly oracleStatus: StageStepStatus | null;
+  readonly latestChecks: readonly CheckResult[];
+  readonly latestOracle: CheckResult | null;
+  readonly repairCount: number;
+  readonly reviewCount: number;
+  readonly cost: number;
+  readonly checkpointCommit: string | null;
+  readonly steps: readonly DashboardStageStep[];
+  readonly attemptIds: readonly number[];
+}
 
 export interface DashboardUnit {
   readonly id: string;
@@ -46,6 +98,7 @@ export interface DashboardSnapshot {
     readonly status: string;
     readonly headCommit: string | null;
     readonly architecture: string | null;
+    readonly skippedSources: readonly SkippedSource[];
     readonly error: string | null;
     readonly createdAt: number;
     readonly updatedAt: number;
@@ -55,6 +108,9 @@ export interface DashboardSnapshot {
     readonly phase: LiveStatus['phase'] | null;
     readonly detail: string | null;
   };
+  readonly setup: DashboardSetup;
+  readonly finalization: DashboardFinalization;
+  readonly attemptScopes: Readonly<Record<number, AttemptScope>>;
   readonly units: readonly DashboardUnit[];
   readonly tasks: readonly DashboardTask[];
   readonly guidance: readonly GuidanceRecord[];

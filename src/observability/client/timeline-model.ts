@@ -1,5 +1,6 @@
 import type { AttemptRecord } from '../../state/store.ts';
-import { attemptDurationMs, formatAttemptTarget } from './format.ts';
+import type { AttemptScope } from '../model.ts';
+import { attemptDurationMs, formatAttemptTarget, formatScopedAttemptTarget } from './format.ts';
 
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 12;
@@ -26,6 +27,40 @@ export function computeAnchoredScrollLeft({
   return Math.max(0, ratio * nextChartWidth - anchorOffsetX);
 }
 
+export interface TimelineBarSegment {
+  readonly label: string;
+  readonly ratio: number;
+  readonly color: string;
+}
+
+export function attemptBarSegments(attempt: Pick<AttemptRecord, 'checks'>): readonly TimelineBarSegment[] {
+  const oracle = attempt.checks.find(c => c.name === 'oracle');
+  if (!oracle) return [];
+  const otherChecks = attempt.checks.filter(c => c.name !== 'oracle');
+  const otherMs = otherChecks.reduce((sum, c) => sum + Math.max(0, c.durationMs), 0);
+  const oracleMs = Math.max(0, oracle.durationMs);
+  const total = otherMs + oracleMs;
+  const oracleColor = oracle.passed ? '#2ea043' : 'var(--status-failed-border)';
+  if (total <= 0) {
+    return [{ label: oracle.passed ? 'oracle pass' : 'oracle fail', ratio: 1, color: oracleColor }];
+  }
+  const segments: TimelineBarSegment[] = [];
+  if (otherMs > 0) {
+    const otherFailed = otherChecks.some(c => !c.passed && c.severity === 'hard');
+    segments.push({
+      label: 'checks',
+      ratio: otherMs / total,
+      color: otherFailed ? 'var(--status-failed-border)' : 'var(--status-verifying-border)',
+    });
+  }
+  segments.push({
+    label: oracle.passed ? 'oracle pass' : 'oracle fail',
+    ratio: oracleMs / total,
+    color: oracleColor,
+  });
+  return segments;
+}
+
 export interface TimelineModel {
   readonly lanes: readonly string[];
   readonly minT: number;
@@ -34,7 +69,10 @@ export interface TimelineModel {
   readonly byLane: ReadonlyMap<string, readonly AttemptRecord[]>;
 }
 
-export function buildTimelineModel(attempts: readonly AttemptRecord[]): TimelineModel {
+export function buildTimelineModel(
+  attempts: readonly AttemptRecord[],
+  attemptScopes?: Readonly<Record<number, AttemptScope>>,
+): TimelineModel {
   if (!attempts.length) {
     return { lanes: [], minT: 0, maxT: 1, span: 1, byLane: new Map() };
   }
@@ -43,7 +81,9 @@ export function buildTimelineModel(attempts: readonly AttemptRecord[]): Timeline
   let minT = Number.POSITIVE_INFINITY;
   let maxT = Number.NEGATIVE_INFINITY;
   for (const attempt of attempts) {
-    const lane = formatAttemptTarget(attempt, attempt.kind);
+    const lane = attemptScopes
+      ? formatScopedAttemptTarget(attempt, attemptScopes, attempt.kind)
+      : formatAttemptTarget(attempt, attempt.kind);
     const bucket = byLane.get(lane);
     if (bucket) bucket.push(attempt);
     else {

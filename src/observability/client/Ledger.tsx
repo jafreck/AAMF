@@ -1,6 +1,12 @@
 import { useState } from 'react';
 import type { DashboardSnapshot } from '../model.ts';
-import { formatAttemptKind, formatAttemptTarget, formatDuration, shortCommit } from './format.ts';
+import {
+  formatAttemptHighlights,
+  formatAttemptKind,
+  formatDuration,
+  formatScopedAttemptTarget,
+  shortCommit,
+} from './format.ts';
 
 export interface LedgerProps {
   readonly snapshot: DashboardSnapshot;
@@ -15,13 +21,16 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
   const [tab, setTab] = useState<LedgerTab>('attempts');
   const query = search.trim().toLowerCase();
 
-  const attempts = snapshot.attempts.filter(a =>
-    !query
-    || a.kind.toLowerCase().includes(query)
-    || formatAttemptKind(a.kind).toLowerCase().includes(query)
-    || formatAttemptTarget(a).toLowerCase().includes(query)
-    || (a.summary ?? '').toLowerCase().includes(query),
-  );
+  const attempts = snapshot.attempts.filter(a => {
+    if (!query) return true;
+    const target = formatScopedAttemptTarget(a, snapshot.attemptScopes).toLowerCase();
+    const checkNames = a.checks.map(c => c.name).join(' ').toLowerCase();
+    return a.kind.toLowerCase().includes(query)
+      || formatAttemptKind(a.kind).toLowerCase().includes(query)
+      || target.includes(query)
+      || checkNames.includes(query)
+      || (a.summary ?? '').toLowerCase().includes(query);
+  });
 
   const events = snapshot.events.filter(e =>
     !query || e.kind.includes(query) || (e.target ?? '').toLowerCase().includes(query),
@@ -60,22 +69,33 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
             </tr>
           </thead>
           <tbody>
-            {attempts.map(a => (
-              <tr
-                key={a.id}
-                className={selectedAttemptId === a.id ? 'selected' : ''}
-                onClick={() => onSelectAttempt(a.id)}
-              >
-                <td>{a.id}</td>
-                <td>{formatAttemptKind(a.kind)}</td>
-                <td>{formatAttemptTarget(a)}</td>
-                <td><span className={`pill pill-${a.status}`}>{a.status}</span></td>
-                <td>{a.model ?? '-'}</td>
-                <td>{formatDuration(a.durationMs)}</td>
-                <td><code>{shortCommit(a.resultCommit)}</code></td>
-                <td className="truncate">{a.summary ?? a.diagnostics ?? ''}</td>
-              </tr>
-            ))}
+            {attempts.map(a => {
+              const highlights = formatAttemptHighlights(a);
+              return (
+                <tr
+                  key={a.id}
+                  className={selectedAttemptId === a.id ? 'selected' : ''}
+                  onClick={() => onSelectAttempt(a.id)}
+                >
+                  <td>{a.id}</td>
+                  <td>{formatAttemptKind(a.kind)}</td>
+                  <td>{formatScopedAttemptTarget(a, snapshot.attemptScopes)}</td>
+                  <td><span className={`pill pill-${a.status}`}>{a.status}</span></td>
+                  <td>{a.model ?? '-'}</td>
+                  <td>{formatDuration(a.durationMs)}</td>
+                  <td><code>{shortCommit(a.resultCommit)}</code></td>
+                  <td className="truncate">
+                    {highlights.map((tag, idx) => (
+                      <span key={`${tag.label}-${idx}`} className={`pill pill-${tag.status}`}>
+                        {tag.label}
+                      </span>
+                    ))}
+                    {highlights.length ? ' ' : ''}
+                    {a.summary ?? a.diagnostics ?? ''}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       ) : null}
