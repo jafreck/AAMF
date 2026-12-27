@@ -18,16 +18,20 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   }
 }
 
-function safeLore(lorePath: string) {
+function safeLore(lorePath: string, entryPoints?: readonly string[]) {
   try {
-    return readLoreOverview(lorePath);
+    return readLoreOverview(lorePath, entryPoints);
   } catch (error) {
     process.emitWarning(`Failed to read Lore overview: ${String(error)}`, { code: 'AAMF_LORE_OVERVIEW' });
     return null;
   }
 }
 
-export async function serve(dbPath: string, port = 0): Promise<Server> {
+export async function serve(
+  dbPath: string,
+  port = 0,
+  options: { readonly entryPoints?: readonly string[] } = {},
+): Promise<Server> {
   const observations = createObservations(dbPath);
   const lorePath = lorePathForRun(dbPath);
   const eventStreams = createEventStreamHub(observations, 500);
@@ -36,7 +40,7 @@ export async function serve(dbPath: string, port = 0): Promise<Server> {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (url.pathname === '/') {
         const snapshot = observations.snapshot();
-        const lore = safeLore(lorePath);
+        const lore = safeLore(lorePath, options.entryPoints);
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -49,7 +53,7 @@ export async function serve(dbPath: string, port = 0): Promise<Server> {
         return;
       }
       if (url.pathname === '/api/lore') {
-        sendJson(res, 200, safeLore(lorePath));
+        sendJson(res, 200, safeLore(lorePath, options.entryPoints));
         return;
       }
       if (url.pathname === '/api/events') {

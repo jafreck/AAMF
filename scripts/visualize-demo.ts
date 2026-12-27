@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { openDb, setLoreMeta } from '@jafreck/lore';
+import { indexCodebase } from '@jafreck/lore';
 import { parseConfig } from '../src/config.ts';
 import { planSchema } from '../src/contracts.ts';
 import { readLoreOverview } from '../src/knowledge/index.ts';
@@ -21,140 +21,93 @@ import {
   updateUnit,
 } from '../src/state/store.ts';
 
-interface DemoSymbol {
-  name: string;
-  kind: string;
-  startLine: number;
-  endLine: number;
-  signature?: string;
-}
-
-interface DemoFile {
-  path: string;
-  lines: number;
-  language: string;
-  symbols: DemoSymbol[];
-}
-
-const FILES: DemoFile[] = [
-  {
-    path: 'src/cli/main.ts',
-    lines: 64,
-    language: 'typescript',
-    symbols: [
-      { name: 'main', kind: 'function', startLine: 8, endLine: 44, signature: 'function main(argv: string[]): Promise<number>' },
-      { name: 'printHelp', kind: 'function', startLine: 46, endLine: 62, signature: 'function printHelp(): void' },
-    ],
-  },
-  {
-    path: 'src/core/runtime.ts',
-    lines: 120,
-    language: 'typescript',
-    symbols: [
-      { name: 'createRuntime', kind: 'function', startLine: 10, endLine: 68, signature: 'function createRuntime(cfg: RuntimeConfig): Runtime' },
-      { name: 'RuntimeConfig', kind: 'interface', startLine: 70, endLine: 92, signature: 'interface RuntimeConfig' },
-      { name: 'runPipeline', kind: 'function', startLine: 94, endLine: 118, signature: 'function runPipeline(rt: Runtime): Result' },
-    ],
-  },
-  {
-    path: 'src/core/codec.ts',
-    lines: 96,
-    language: 'typescript',
-    symbols: [
-      { name: 'encode', kind: 'function', startLine: 6, endLine: 46, signature: 'function encode(value: AstNode): Uint8Array' },
-      { name: 'decode', kind: 'function', startLine: 48, endLine: 90, signature: 'function decode(bytes: Uint8Array): AstNode' },
-    ],
-  },
-  {
-    path: 'src/parser/lexer.ts',
-    lines: 120,
-    language: 'typescript',
-    symbols: [
-      { name: 'tokenize', kind: 'function', startLine: 5, endLine: 84, signature: 'function tokenize(input: string): Token[]' },
-      { name: 'Token', kind: 'interface', startLine: 86, endLine: 118, signature: 'interface Token' },
-    ],
-  },
-  {
-    path: 'src/parser/ast.ts',
-    lines: 115,
-    language: 'typescript',
-    symbols: [
-      { name: 'AstNode', kind: 'interface', startLine: 3, endLine: 38, signature: 'interface AstNode' },
-      { name: 'buildNode', kind: 'function', startLine: 40, endLine: 113, signature: 'function buildNode(tok: Token): AstNode' },
-    ],
-  },
-  {
-    path: 'src/parser/parse.ts',
-    lines: 104,
-    language: 'typescript',
-    symbols: [
-      { name: 'parseSource', kind: 'function', startLine: 8, endLine: 100, signature: 'function parseSource(text: string): AstNode' },
-    ],
-  },
-  {
-    path: 'src/storage/engine.ts',
-    lines: 132,
-    language: 'typescript',
-    symbols: [
-      { name: 'openStore', kind: 'function', startLine: 12, endLine: 76, signature: 'function openStore(path: string): Store' },
-      { name: 'persistSnapshot', kind: 'function', startLine: 78, endLine: 128, signature: 'function persistSnapshot(store: Store, node: AstNode): void' },
-    ],
-  },
-];
+const DEMO_SOURCES: Readonly<Record<string, string>> = {
+  'src/parser/ast.ts': [
+    'export interface Token { kind: string; value: string; }',
+    'export interface AstNode { kind: string; children: AstNode[]; }',
+    'export function buildNode(tok: Token): AstNode {',
+    '  return { kind: tok.kind, children: [] };',
+    '}',
+  ].join('\n') + '\n',
+  'src/parser/lexer.ts': [
+    "import type { Token } from './ast.ts';",
+    'export function tokenize(input: string): Token[] {',
+    "  return input.split(' ').map(value => ({ kind: 'word', value }));",
+    '}',
+  ].join('\n') + '\n',
+  'src/parser/parse.ts': [
+    "import { buildNode, type AstNode } from './ast.ts';",
+    "import { tokenize } from './lexer.ts';",
+    'export function parseSource(text: string): AstNode {',
+    '  const tokens = tokenize(text);',
+    "  return buildNode(tokens[0] ?? { kind: 'empty', value: '' });",
+    '}',
+  ].join('\n') + '\n',
+  'src/core/codec.ts': [
+    "import type { AstNode } from '../parser/ast.ts';",
+    'export function encode(value: AstNode): Uint8Array {',
+    '  return new TextEncoder().encode(JSON.stringify(value));',
+    '}',
+    'export function decode(bytes: Uint8Array): AstNode {',
+    '  return JSON.parse(new TextDecoder().decode(bytes)) as AstNode;',
+    '}',
+  ].join('\n') + '\n',
+  'src/storage/engine.ts': [
+    "import type { AstNode } from '../parser/ast.ts';",
+    'export interface Store { path: string; last?: AstNode; }',
+    'export function openStore(path: string): Store {',
+    '  return { path };',
+    '}',
+    'export function persistSnapshot(store: Store, node: AstNode): void {',
+    '  store.last = node;',
+    '}',
+  ].join('\n') + '\n',
+  'src/core/runtime.ts': [
+    "import { parseSource } from '../parser/parse.ts';",
+    "import { openStore, persistSnapshot } from '../storage/engine.ts';",
+    "import { encode } from './codec.ts';",
+    'export interface RuntimeConfig { storePath: string; }',
+    'export interface Runtime { config: RuntimeConfig; }',
+    'export function createRuntime(cfg: RuntimeConfig): Runtime {',
+    '  return { config: cfg };',
+    '}',
+    'export function runPipeline(rt: Runtime): Uint8Array {',
+    "  const node = parseSource('demo');",
+    '  persistSnapshot(openStore(rt.config.storePath), node);',
+    '  return encode(node);',
+    '}',
+  ].join('\n') + '\n',
+  'src/cli/main.ts': [
+    "import { createRuntime, runPipeline } from '../core/runtime.ts';",
+    'export function printHelp(): void {}',
+    'export function main(argv: string[]): number {',
+    '  if (!argv.length) { printHelp(); return 0; }',
+    '  const rt = createRuntime({ storePath: argv[0]! });',
+    '  return runPipeline(rt).length;',
+    '}',
+  ].join('\n') + '\n',
+};
 
 const ENTRY_POINTS = ['src/cli/main.ts'];
 
-const CALLS: { from: string; caller: string; to: string; callee: string; line: number }[] = [
-  { from: 'src/cli/main.ts', caller: 'main', to: 'src/core/runtime.ts', callee: 'createRuntime', line: 18 },
-  { from: 'src/cli/main.ts', caller: 'main', to: 'src/core/runtime.ts', callee: 'runPipeline', line: 24 },
-  { from: 'src/core/runtime.ts', caller: 'runPipeline', to: 'src/parser/parse.ts', callee: 'parseSource', line: 98 },
-  { from: 'src/core/runtime.ts', caller: 'runPipeline', to: 'src/core/codec.ts', callee: 'encode', line: 104 },
-  { from: 'src/core/runtime.ts', caller: 'runPipeline', to: 'src/storage/engine.ts', callee: 'persistSnapshot', line: 112 },
-  { from: 'src/parser/parse.ts', caller: 'parseSource', to: 'src/parser/lexer.ts', callee: 'tokenize', line: 22 },
-  { from: 'src/parser/parse.ts', caller: 'parseSource', to: 'src/parser/ast.ts', callee: 'buildNode', line: 45 },
-];
-
-function seedLoreDb(dbPath: string, demoRoot: string) {
-  const loreDb = openDb(dbPath);
-  try {
-    loreDb.prepare("INSERT INTO baseline_generations(branch, generation) VALUES('main', 1)").run();
-    loreDb.prepare("INSERT INTO index_runs(mode, root_dir, branch, layer, generation, started_at, status, config_json) VALUES('full', ?, 'main', 'baseline', 1, 1, 'completed', '{}')").run(demoRoot);
-    const fileIds = new Map<string, number>();
-    const symbolIds = new Map<string, number>();
-    const insertFile = loreDb.prepare("INSERT INTO files(path, branch, layer, generation, language, size_bytes, last_hash, source, indexed_at) VALUES(?, 'main', 'baseline', 1, ?, ?, ?, 'scip', 1)");
-    const insertSymbol = loreDb.prepare("INSERT INTO symbols(file_id, name, kind, start_line, end_line, signature, is_exported, layer, generation) VALUES(?, ?, ?, ?, ?, ?, 1, 'baseline', 1)");
-    for (const [index, file] of FILES.entries()) {
-      const fId = Number(insertFile.run(join(demoRoot, file.path), file.language, file.lines * 36, `hash-${index}`).lastInsertRowid);
-      fileIds.set(file.path, fId);
-      for (const sym of file.symbols) {
-        const sId = Number(insertSymbol.run(fId, sym.name, sym.kind, sym.startLine - 1, sym.endLine - 1, sym.signature ?? null).lastInsertRowid);
-        symbolIds.set(`${file.path}#${sym.name}`, sId);
-      }
-    }
-    const insertCall = loreDb.prepare("INSERT INTO symbol_refs(file_id, caller_id, callee_name, callee_id, call_line, call_kind, resolution_method, layer, generation) VALUES(?, ?, ?, ?, ?, 'call', 'scip_definition', 'baseline', 1)");
-    for (const call of CALLS) {
-      insertCall.run(
-        fileIds.get(call.from)!,
-        symbolIds.get(`${call.from}#${call.caller}`)!,
-        call.callee,
-        symbolIds.get(`${call.to}#${call.callee}`)!,
-        call.line - 1,
-      );
-    }
-    setLoreMeta(loreDb, 'aamf:entryPoints', JSON.stringify(ENTRY_POINTS));
-    setLoreMeta(loreDb, 'aamf:lines', JSON.stringify(Object.fromEntries(FILES.map(file => [file.path, file.lines]))));
-    loreDb.pragma('wal_checkpoint(TRUNCATE)');
-    loreDb.pragma('journal_mode = DELETE');
-  } finally {
-    loreDb.close();
+async function seedLoreDb(dbPath: string, sourceDir: string) {
+  for (const [relPath, contents] of Object.entries(DEMO_SOURCES)) {
+    const dest = join(sourceDir, relPath);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, contents, 'utf8');
   }
+  await indexCodebase({
+    rootDir: sourceDir,
+    dbPath,
+    respectGitignore: false,
+  });
 }
 
 function seedRunDb(runDbPath: string, outDir: string) {
   const spec = parseConfig({
     name: 'visualize-demo',
     stateDir: outDir,
-    source: { path: outDir, languages: ['typescript'] },
+    source: { path: join(outDir, 'source'), languages: ['typescript'] },
     target: { path: join(outDir, 'out'), language: 'javascript' },
   }, outDir);
   const planDef = planSchema.parse({
@@ -286,20 +239,21 @@ async function main() {
   mkdirSync(outDir, { recursive: true });
   const runDbPath = join(outDir, 'run.db');
   const loreDbPath = join(outDir, 'lore.db');
-  seedLoreDb(loreDbPath, outDir);
+  const demoSourceDir = join(outDir, 'source');
+  await seedLoreDb(loreDbPath, demoSourceDir);
   seedRunDb(runDbPath, outDir);
-  const overview = readLoreOverview(loreDbPath);
+  const overview = readLoreOverview(loreDbPath, ENTRY_POINTS);
   if (!overview) throw new Error(`Failed to read seeded lore.db at ${loreDbPath}`);
 
   writeFileSync(join(outDir, 'migration.config.json'), JSON.stringify({
     name: 'visualize-demo',
     stateDir: '.',
-    source: { path: '.', languages: ['typescript'] },
+    source: { path: './source', languages: ['typescript'], entryPoints: ENTRY_POINTS },
     target: { path: './out', language: 'javascript' },
   }, null, 2));
 
   if (values['seed-only']) return;
-  const server = await serve(runDbPath, port);
+  const server = await serve(runDbPath, port, { entryPoints: ENTRY_POINTS });
   const address = server.address();
   const url = address && typeof address === 'object' ? `http://127.0.0.1:${address.port}` : `http://127.0.0.1:${port}`;
   console.log(`Visualizer live at ${url}`);

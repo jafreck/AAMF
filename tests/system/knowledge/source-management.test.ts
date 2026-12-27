@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createLore } from '@jafreck/lore';
+import { indexCodebase } from '@jafreck/lore';
 import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/config.ts';
 import { canonical } from '../../../src/contracts.ts';
@@ -50,26 +50,15 @@ async function seedReusableSource(root: string) {
 
   const dbPath = join(stateDir, 'lore.db');
   const canonicalSource = await realpath(sourceDir);
-  const lore = createLore({
+  await indexCodebase({
+    rootDir: canonicalSource,
     dbPath,
-    workspace: {
-      rootDir: canonicalSource,
-      branch: 'main',
-      includeGlobs: ['**/*'],
-      excludeGlobs: ['data.json', 'schema.sql'],
-      extensions: ['.ts'],
-    },
-    indexing: {
-      lsp: false,
-      embeddings: false,
-      history: false,
-      scip: { enabled: false },
-    },
+    exclude: ['data.json', 'schema.sql'],
+    respectGitignore: false,
+    runIndexers: false,
   });
-  await lore.index.build();
-  await lore.close();
 
-  const structure = sha256(JSON.stringify(['index.ts', [], [], []]));
+  const structure = sha256(JSON.stringify(['index.ts', [], []]));
   const manifest = canonical({
     files: ['index.ts'],
     inputs: {
@@ -208,6 +197,74 @@ describe('knowledge source management', () => {
 
       await writeFile(dbPath, 'not a sqlite database', 'utf8');
       expect(await reuseSource(spec, binding, signal)).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('parses command-string compdb entries and rejects missing response files', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aamf-sys-compdb-'));
+    try {
+      const cSource = join(root, 'c-src');
+      const snapshotDir = join(root, 'snapshot');
+      const mirrorDir = join(root, 'mirror');
+      await mkdir(cSource, { recursive: true });
+      await mkdir(snapshotDir, { recursive: true });
+      await mkdir(mirrorDir, { recursive: true });
+      const canonicalCSrc = await realpath(cSource);
+      const mainC = join(canonicalCSrc, 'main.c');
+      await writeFile(mainC, 'int main(void) { return 0; }\n', 'utf8');
+      await writeFile(join(snapshotDir, 'main.c'), 'int main(void) { return 0; }\n', 'utf8');
+      await writeFile(join(canonicalCSrc, 'flags.rsp'), '-Wall\n', 'utf8');
+      await writeFile(
+        join(canonicalCSrc, 'compile_commands.json'),
+        JSON.stringify([{
+          directory: canonicalCSrc,
+          file: mainC,
+          command: `clang -DMSG="hello world" @flags.rsp -c ${mainC}`,
+        }]),
+        'utf8',
+      );
+
+      const cSpec = parseConfig({
+        name: 'cmd-compdb',
+        stateDir: join(root, 'state'),
+        source: { path: cSource, languages: ['c'] },
+        target: { path: join(root, 'target'), language: 'rust' },
+      }, root);
+      await projectInputs(
+        cSpec,
+        canonicalCSrc,
+        ['main.c'],
+        ['c'],
+        new AbortController().signal,
+        { root: mirrorDir, snapshot: snapshotDir },
+      );
+
+      const mirrored = JSON.parse(await readFile(join(mirrorDir, 'compile_commands.json'), 'utf8'));
+      expect(mirrored).toEqual([{
+        directory: mirrorDir,
+        file: join(mirrorDir, 'main.c'),
+        arguments: ['clang', '-DMSG=hello world', '@flags.rsp', '-c', join(mirrorDir, 'main.c')],
+      }]);
+
+      await writeFile(
+        join(canonicalCSrc, 'compile_commands.json'),
+        JSON.stringify([{
+          directory: canonicalCSrc,
+          file: mainC,
+          arguments: ['clang', '@missing.rsp', '-c', mainC],
+        }]),
+        'utf8',
+      );
+      await expect(projectInputs(
+        cSpec,
+        canonicalCSrc,
+        ['main.c'],
+        ['c'],
+        new AbortController().signal,
+        { root: join(root, 'mirror-bad'), snapshot: snapshotDir },
+      )).rejects.toThrow(/Incomplete SCIP compilation database/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

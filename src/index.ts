@@ -184,7 +184,12 @@ export async function main(argv: string[]): Promise<number> {
     .option('--port <port>', 'localhost HTTP port', '0')
     .option('--open', 'open dashboard in the default browser')
     .action(async opts => {
-      const server = await serve(database(config()), z.coerce.number().int().min(0).max(65535).parse(opts.port));
+      const spec = config();
+      const server = await serve(
+        database(spec),
+        z.coerce.number().int().min(0).max(65535).parse(opts.port),
+        { entryPoints: spec.source.entryPoints },
+      );
       const address = server.address();
       if (address && typeof address === 'object') {
         const url = `http://127.0.0.1:${address.port}`;

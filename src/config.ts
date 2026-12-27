@@ -100,7 +100,6 @@ const sourceSchema = z.strictObject({
   languages: z.union([langName, z.array(langName).min(1)]).transform(
     value => [...new Set(Array.isArray(value) ? value : [value])],
   ),
-  branch: text.default('main'),
   include: z.array(glob).min(1).default(['**/*']),
   exclude: excludeSchema,
   entryPoints: z.array(path).default([]),

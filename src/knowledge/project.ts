@@ -1,12 +1,21 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { matchesGlob } from 'node:path/posix';
-import { discoverCompilationDatabase, resolveEffectiveScipSettings } from '@jafreck/lore';
 import type { Spec } from '../config.ts';
 import { path } from '../contracts.ts';
 import { isMetadataFile, language, sourceAdapters, type LanguageAdapter } from '../languages/index.ts';
 import { normalizeComparablePath, preservesPosixMode, toPosixPath } from '../platform.ts';
+import { defaultIndexers } from './indexers.ts';
+
+interface CompilationEntry {
+  readonly filePath: string;
+  readonly workingDirectory: string;
+  readonly arguments: readonly string[];
+  readonly responseFilesComplete: boolean;
+}
+
+const COMPDB_CANDIDATE_DIRS = ['', 'build', 'builddir'] as const;
 
 function resolveAdapters(spec: Pick<Spec, 'languages'>, languages: readonly string[]): LanguageAdapter[] {
   return [...new Map(languages.map(id => {
@@ -15,38 +24,131 @@ function resolveAdapters(spec: Pick<Spec, 'languages'>, languages: readonly stri
   })).values()];
 }
 
+function isMissingFsError(error: unknown): boolean {
+  const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : undefined;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 function canonicalFilePath(filePath: string): string {
   try {
     return realpathSync(filePath);
   } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
-      return filePath;
-    }
+    if (isMissingFsError(error)) return filePath;
     throw error;
   }
 }
 
-function outOfTreeWorkingDirs(compdbPath: string, selected: ReadonlySet<string>): string[] {
+function isExistingDir(dirPath: string): boolean {
+  try {
+    return statSync(dirPath).isDirectory();
+  } catch (error) {
+    if (isMissingFsError(error)) return false;
+    throw error;
+  }
+}
+
+function isExistingFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch (error) {
+    if (isMissingFsError(error)) return false;
+    throw error;
+  }
+}
+
+function splitCommandLine(command: string): string[] {
+  const args: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let tokenStarted = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        current += command[++i]!;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      tokenStarted = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      current += command[++i]!;
+      tokenStarted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (tokenStarted) {
+        args.push(current);
+        current = '';
+        tokenStarted = false;
+      }
+      continue;
+    }
+    current += ch;
+    tokenStarted = true;
+  }
+  if (tokenStarted) args.push(current);
+  return args;
+}
+
+function hasCompleteResponseFiles(args: readonly string[], workingDirectory: string): boolean {
+  for (const arg of args) {
+    if (!arg.startsWith('@') || arg.length === 1) continue;
+    if (!isExistingFile(resolve(workingDirectory, arg.slice(1)))) return false;
+  }
+  return true;
+}
+
+function inspectCompilationDatabase(compdbPath: string): {
+  readonly totalEntries: number;
+  readonly viableEntries: number;
+  readonly entries: readonly CompilationEntry[];
+} | null {
+  if (!isExistingFile(compdbPath)) return null;
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(compdbPath, 'utf8'));
   } catch (error) {
-    if (error instanceof SyntaxError) return [];
+    if (error instanceof SyntaxError) return null;
     throw error;
   }
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) return null;
   const baseDir = dirname(compdbPath);
-  const dirs = new Set<string>();
+  const entries: CompilationEntry[] = [];
+  let viableEntries = 0;
   for (const item of raw) {
-    if (!item || typeof item !== 'object' || !('directory' in item) || !('file' in item)) continue;
-    if (typeof item.directory !== 'string' || typeof item.file !== 'string') continue;
-    const workingDir = resolve(baseDir, item.directory);
-    const filePath = canonicalFilePath(resolve(workingDir, item.file));
-    if (selected.has(normalizeComparablePath(filePath))) {
-      dirs.add(workingDir);
+    if (!item || typeof item !== 'object') continue;
+    const directory = 'directory' in item && typeof item.directory === 'string' ? item.directory : undefined;
+    const file = 'file' in item && typeof item.file === 'string' ? item.file : undefined;
+    let args: string[] | undefined;
+    if ('arguments' in item && Array.isArray(item.arguments) && item.arguments.every((a: unknown): a is string => typeof a === 'string')) {
+      args = item.arguments;
+    } else if ('command' in item && typeof item.command === 'string') {
+      args = splitCommandLine(item.command);
     }
+    if (!directory || !file || !args?.length) continue;
+    const workingDirectory = resolve(baseDir, directory);
+    if (!isExistingDir(workingDirectory)) continue;
+    const resolvedFile = canonicalFilePath(resolve(workingDirectory, file));
+    if (!isExistingFile(resolvedFile)) continue;
+    viableEntries++;
+    entries.push({
+      filePath: resolvedFile,
+      workingDirectory,
+      arguments: args,
+      responseFilesComplete: hasCompleteResponseFiles(args, workingDirectory),
+    });
   }
-  return [...dirs];
+  return { totalEntries: raw.length, viableEntries, entries };
 }
 
 export function nativeDatabase(
@@ -56,40 +158,38 @@ export function nativeDatabase(
   files: string[],
   indexerArgs: Record<string, readonly string[]> = {},
 ) {
-  const { indexers } = resolveEffectiveScipSettings();
+  const indexers = defaultIndexers();
   const adapters = resolveAdapters(spec, languages);
   const compDbAdapter = adapters.find(adapter =>
     adapter.scip?.compilationDbFile
     && adapter.scip.requiresCompilationDb?.(indexerArgs[adapter.id] ?? indexers[adapter.id]?.args ?? []) === true,
   );
   if (!compDbAdapter?.scip?.compilationDbFile) return;
-  const selectedFiles = files.map(file => join(root, file));
-  const selected = new Set(selectedFiles.map(file => normalizeComparablePath(canonicalFilePath(file))));
-  let { database, candidates } = discoverCompilationDatabase(root, undefined, { selectedFiles });
-  if (!database?.validation.viableEntries) {
-    const approvedExternalRoots = [...new Set(
-      candidates
-        .filter(candidate => candidate.validation.status === 'relocated')
-        .flatMap(candidate => outOfTreeWorkingDirs(candidate.path, selected)),
-    )];
-    if (approvedExternalRoots.length) {
-      ({ database } = discoverCompilationDatabase(root, undefined, { selectedFiles, approvedExternalRoots }));
+  const compDbFile = compDbAdapter.scip.compilationDbFile;
+  const selected = new Set(files.map(file => normalizeComparablePath(canonicalFilePath(join(root, file)))));
+
+  let selectedCandidate: ReturnType<typeof inspectCompilationDatabase> = null;
+  for (const dir of COMPDB_CANDIDATE_DIRS) {
+    const candidatePath = dir ? join(root, dir, compDbFile) : join(root, compDbFile);
+    const inspected = inspectCompilationDatabase(candidatePath);
+    if (!inspected || inspected.viableEntries === 0) continue;
+    const matching = inspected.entries.filter(entry =>
+      selected.has(normalizeComparablePath(entry.filePath)),
+    );
+    if (
+      matching.length > 0
+      && inspected.viableEntries === inspected.totalEntries
+      && matching.every(entry => entry.responseFilesComplete)
+    ) {
+      return { file: compDbFile, entries: matching };
     }
+    selectedCandidate ??= inspected;
   }
-  if (!database?.validation.viableEntries) {
-    throw new Error(`SCIP requires a usable ${compDbAdapter.scip.compilationDbFile}`);
+
+  if (!selectedCandidate) {
+    throw new Error(`SCIP requires a usable ${compDbFile}`);
   }
-  const entries = database.entries.filter(entry =>
-    selected.has(normalizeComparablePath(canonicalFilePath(entry.filePath))),
-  );
-  if (
-    !entries.length
-    || database.validation.viableEntries !== database.validation.totalEntries
-    || entries.some(entry => entry.responseFiles.status !== 'complete')
-  ) {
-    throw new Error('Incomplete SCIP compilation database for selected files');
-  }
-  return { file: compDbAdapter.scip.compilationDbFile, entries };
+  throw new Error('Incomplete SCIP compilation database for selected files');
 }
 
 function relocate(arg: string, root: string, target: string): string {
