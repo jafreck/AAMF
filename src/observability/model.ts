@@ -118,7 +118,6 @@ export interface DashboardSnapshot {
   };
   readonly setup: DashboardSetup;
   readonly finalization: DashboardFinalization;
-  readonly attemptScopes: Readonly<Record<number, AttemptScope>>;
   readonly units: readonly DashboardUnit[];
   readonly tasks: readonly DashboardTask[];
   readonly guidance: readonly GuidanceRecord[];

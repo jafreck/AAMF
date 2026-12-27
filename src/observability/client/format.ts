@@ -1,6 +1,6 @@
 import type { Issue } from '../../contracts.ts';
 import type { AttemptRecord } from '../../state/store.ts';
-import type { AttemptScope, StageStepStatus } from '../model.ts';
+import type { StageStepStatus } from '../model.ts';
 
 const kindLabels: Record<string, string> = {
   plan: 'Plan',
@@ -12,7 +12,6 @@ const kindLabels: Record<string, string> = {
   review: 'Review',
   conflict: 'Conflict Resolution',
   merge: 'Merge',
-  finalize: 'Finalize',
 };
 
 export function isBlockingFinding(finding: Pick<Issue, 'severity'>): boolean {
@@ -44,35 +43,21 @@ export function formatAttemptKind(kind: string): string {
 }
 
 export function formatAttemptTarget(
-  attempt: Pick<AttemptRecord, 'unitId' | 'taskId'>,
-  fallback = 'workspace',
-): string {
-  if (attempt.taskId && attempt.unitId) return `${attempt.unitId}/${attempt.taskId}`;
-  return attempt.taskId ?? attempt.unitId ?? fallback;
-}
-
-export function formatScopedAttemptTarget(
-  attempt: Pick<AttemptRecord, 'id' | 'unitId' | 'taskId'>,
-  scopes?: Readonly<Record<number, AttemptScope>>,
+  attempt: Pick<AttemptRecord, 'unitId' | 'taskId'> & Partial<Pick<AttemptRecord, 'scope'>>,
   fallback = 'workspace',
 ): string {
   if (attempt.taskId && attempt.unitId) return `${attempt.unitId}/${attempt.taskId}`;
   if (attempt.taskId) return attempt.taskId;
   if (attempt.unitId) return attempt.unitId;
-  const scope = scopes?.[attempt.id];
-  if (scope === 'setup') return 'setup';
-  if (scope === 'finalization') return 'finalization';
+  if (attempt.scope === 'setup') return 'setup';
+  if (attempt.scope === 'finalization') return 'finalization';
   return fallback;
 }
 
 export function formatAttemptLabel(
-  attempt: Pick<AttemptRecord, 'id' | 'kind' | 'unitId' | 'taskId'> | Pick<AttemptRecord, 'kind' | 'unitId' | 'taskId'>,
-  scopes?: Readonly<Record<number, AttemptScope>>,
+  attempt: Pick<AttemptRecord, 'kind' | 'unitId' | 'taskId'> & Partial<Pick<AttemptRecord, 'scope'>>,
 ): string {
-  const target = 'id' in attempt && scopes
-    ? formatScopedAttemptTarget(attempt, scopes)
-    : formatAttemptTarget(attempt);
-  return `${target} · ${formatAttemptKind(attempt.kind)}`;
+  return `${formatAttemptTarget(attempt)} · ${formatAttemptKind(attempt.kind)}`;
 }
 
 export function formatAttemptHighlights(

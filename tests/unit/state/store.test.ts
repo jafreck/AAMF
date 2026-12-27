@@ -197,14 +197,24 @@ describe('relational SQLite plan and guidance store', () => {
     const writer = claim(db, spec);
 
     expect(() =>
-      db.prepare("INSERT INTO attempts(session_id, kind, role, started_at) VALUES(?, 'task', 'invalid', 1)")
+      db.prepare("INSERT INTO attempts(session_id, unit_id, scope, kind, role, started_at) VALUES(?, 'alpha', 'unit', 'task', 'invalid', 1)")
         .run(writer.session),
     ).toThrow(/CHECK constraint failed/);
 
     expect(() =>
-      db.prepare("INSERT INTO attempts(session_id, kind, role, started_at) VALUES(?, 'check', NULL, 1)")
+      db.prepare("INSERT INTO attempts(session_id, scope, kind, role, started_at) VALUES(?, 'finalization', 'check', NULL, 1)")
         .run(writer.session),
     ).not.toThrow();
+
+    expect(() =>
+      db.prepare("INSERT INTO attempts(session_id, unit_id, scope, kind, started_at) VALUES(?, NULL, 'unit', 'check', 1)")
+        .run(writer.session),
+    ).toThrow(/CHECK constraint failed/);
+
+    expect(() =>
+      db.prepare("INSERT INTO attempts(session_id, unit_id, scope, kind, started_at) VALUES(?, 'alpha', 'setup', 'check', 1)")
+        .run(writer.session),
+    ).toThrow(/CHECK constraint failed/);
 
     expect(() =>
       db.prepare("INSERT INTO guidance(scope, target_id, body, created_at) VALUES('global', 'alpha', 'bad', 1)")
@@ -217,7 +227,7 @@ describe('relational SQLite plan and guidance store', () => {
     ).toThrow(/CHECK constraint failed/);
   });
 
-  it('persists attempt scope, run capabilities, and incremental updateAttemptChecks with revision bumps', () => {
+  it('persists attempt scope, session capability events, and incremental updateAttemptChecks with revision bumps', () => {
     const spec = makeSpec('/tmp/store-checks-live', {
       target: {
         path: '/tmp/store-checks-live/target',
@@ -229,9 +239,8 @@ describe('relational SQLite plan and guidance store', () => {
     using db = open(':memory:');
     const writer = claim(db, spec);
 
-    const run = getRun(db)!;
-    expect(run.hasOracle).toBe(true);
-    expect(run.reviewMode).toBe('task');
+    const sessionEvent = listEvents(db).find(e => e.kind === 'session');
+    expect(sessionEvent?.detail).toMatchObject({ hasOracle: true, reviewMode: 'task' });
 
     const checkId = startAttempt(writer, { scope: 'finalization', kind: 'check' });
     const revBefore = getRun(db)!.revision;

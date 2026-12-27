@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { AttemptRecord } from '../../state/store.ts';
-import type { AttemptScope } from '../model.ts';
 import { formatAttemptHighlights, formatAttemptLabel, formatDuration } from './format.ts';
 import {
   attemptBarMetrics,
@@ -13,7 +12,6 @@ import {
 
 export interface TimelineViewProps {
   readonly attempts: readonly AttemptRecord[];
-  readonly attemptScopes?: Readonly<Record<number, AttemptScope>>;
   readonly selectedAttemptId: number | null;
   readonly onSelectAttempt: (id: number) => void;
 }
@@ -32,7 +30,6 @@ const kindColors: Record<string, string> = {
   review: '#8957e5',
   conflict: 'var(--status-failed-border)',
   merge: '#3fb950',
-  finalize: 'var(--status-running-border)',
 };
 
 const legendItems = [
@@ -44,7 +41,7 @@ const legendItems = [
   { label: 'failed', color: 'var(--status-failed-border)' },
 ] as const;
 
-export function TimelineView({ attempts, attemptScopes, selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
+export function TimelineView({ attempts, selectedAttemptId, onSelectAttempt }: TimelineViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<number | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -64,7 +61,7 @@ export function TimelineView({ attempts, attemptScopes, selectedAttemptId, onSel
     return () => observer.disconnect();
   }, [hasAttempts]);
 
-  const model = useMemo(() => buildTimelineModel(attempts, attemptScopes), [attempts, attemptScopes]);
+  const model = useMemo(() => buildTimelineModel(attempts), [attempts]);
 
   const baseChartWidth = Math.max(360, paneWidth - LABEL_WIDTH - CHART_RIGHT_PAD);
   const chartWidth = Math.round(baseChartWidth * zoom);
@@ -174,7 +171,7 @@ export function TimelineView({ attempts, attemptScopes, selectedAttemptId, onSel
                     const bg = attempt.status === 'failed'
                       ? 'var(--status-failed-border)'
                       : (kindColors[attempt.kind] ?? '#58a6ff');
-                    const label = formatAttemptLabel(attempt, attemptScopes);
+                    const label = formatAttemptLabel(attempt);
                     const highlights = formatAttemptHighlights(attempt).map(tag => tag.label).join(', ');
                     const elapsed = attempt.durationMs ?? durationMs;
                     const suffix = highlights ? ` · ${highlights}` : '';

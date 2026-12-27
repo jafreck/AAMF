@@ -74,7 +74,7 @@ export async function dispatchAttempt(
   s: UndoServices,
   params: {
     readonly kind: AgentJob;
-    readonly scope?: AttemptScope | null;
+    readonly scope?: AttemptScope;
     readonly unitId?: string | null;
     readonly taskId?: string | null;
     readonly base: Revision;

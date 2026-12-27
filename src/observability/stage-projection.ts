@@ -1,7 +1,8 @@
+import { z } from 'zod';
 import { blockingFinding, type CheckResult } from '../contracts.ts';
 import type { LiveObservation } from '../state/live.ts';
 import type { RunFacts } from '../state/read-model.ts';
-import type { AttemptRecord } from '../state/store.ts';
+import type { AttemptRecord, EventRecord } from '../state/store.ts';
 import type {
   DashboardCapabilities,
   DashboardFinalization,
@@ -9,6 +10,21 @@ import type {
   DashboardStageStep,
   StageStepStatus,
 } from './model.ts';
+
+const sessionDetailSchema = z.object({
+  hasOracle: z.boolean().optional(),
+  reviewMode: z.enum(['none', 'unit', 'task']).optional(),
+});
+
+function latestSessionCapabilities(events: readonly EventRecord[]): DashboardCapabilities {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!;
+    if (event.kind !== 'session') continue;
+    const parsed = sessionDetailSchema.safeParse(event.detail);
+    if (parsed.success) return parsed.data;
+  }
+  return {};
+}
 
 interface StepTrigger {
   readonly kind: 'check' | 'oracle' | 'review';
@@ -384,11 +400,12 @@ export function buildFinalization(
   const liveCheck = live?.status?.check ?? null;
   const liveOracleRunning = liveActive && livePhase === 'finalizing' && liveCheck === 'oracle';
 
+  const sessionCaps = latestSessionCapabilities(facts.events);
   const observedOracle = finalAttempts.some(a => a.checks.some(c => c.name === 'oracle')) || liveOracleRunning;
   const observedReview = finalAttempts.some(a => a.kind === 'review');
-  const oracleConfigured = capabilities?.hasOracle ?? (facts.run.hasOracle || observedOracle);
-  const reviewMode = capabilities?.reviewMode ?? facts.run.reviewMode;
-  const reviewConfigured = reviewMode !== 'none' || observedReview;
+  const oracleConfigured = capabilities?.hasOracle ?? (sessionCaps.hasOracle === true || observedOracle);
+  const reviewMode = capabilities?.reviewMode ?? sessionCaps.reviewMode;
+  const reviewConfigured = (reviewMode !== undefined && reviewMode !== 'none') || observedReview;
 
   const steps: DashboardStageStep[] = [];
   let checkIdx = 0;
@@ -507,7 +524,7 @@ export function buildFinalization(
         } else if (attempt.status === 'passed') {
           lastTrigger = null;
         }
-      } else if (attempt.kind === 'repair' || attempt.kind === 'finalize' || attempt.kind === 'conflict') {
+      } else if (attempt.kind === 'repair' || attempt.kind === 'conflict') {
         const status = mapAttemptStatus(attempt.status);
         const isReviewFix = lastTrigger?.kind === 'review';
         const stepId = isReviewFix ? `fin:fix:${++fixIdx}` : `fin:repair:${++repairIdx}`;

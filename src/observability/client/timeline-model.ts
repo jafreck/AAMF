@@ -1,6 +1,5 @@
 import type { AttemptRecord } from '../../state/store.ts';
-import type { AttemptScope } from '../model.ts';
-import { attemptDurationMs, formatAttemptTarget, formatScopedAttemptTarget } from './format.ts';
+import { attemptDurationMs, formatAttemptTarget } from './format.ts';
 
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 12;
@@ -69,10 +68,7 @@ export interface TimelineModel {
   readonly byLane: ReadonlyMap<string, readonly AttemptRecord[]>;
 }
 
-export function buildTimelineModel(
-  attempts: readonly AttemptRecord[],
-  attemptScopes?: Readonly<Record<number, AttemptScope>>,
-): TimelineModel {
+export function buildTimelineModel(attempts: readonly AttemptRecord[]): TimelineModel {
   if (!attempts.length) {
     return { lanes: [], minT: 0, maxT: 1, span: 1, byLane: new Map() };
   }
@@ -81,9 +77,7 @@ export function buildTimelineModel(
   let minT = Number.POSITIVE_INFINITY;
   let maxT = Number.NEGATIVE_INFINITY;
   for (const attempt of attempts) {
-    const lane = attemptScopes
-      ? formatScopedAttemptTarget(attempt, attemptScopes, attempt.kind)
-      : formatAttemptTarget(attempt, attempt.kind);
+    const lane = formatAttemptTarget(attempt, attempt.kind);
     const bucket = byLane.get(lane);
     if (bucket) bucket.push(attempt);
     else {

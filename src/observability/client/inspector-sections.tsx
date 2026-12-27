@@ -231,7 +231,7 @@ export function SetupInspector({
   readonly snapshot: DashboardSnapshot;
   readonly onSelect: (selection: Selection) => void;
 }) {
-  const setupAttempts = snapshot.attempts.filter(a => snapshot.attemptScopes[a.id] === 'setup').reverse();
+  const setupAttempts = snapshot.attempts.filter(a => a.scope === 'setup').reverse();
   return (
     <aside className="inspector">
       <div className="inspector-head">
@@ -272,7 +272,7 @@ export function FinalizationInspector({
   readonly onSelect: (selection: Selection) => void;
 }) {
   const fin = snapshot.finalization;
-  const finAttemptsAsc = snapshot.attempts.filter(a => snapshot.attemptScopes[a.id] === 'finalization');
+  const finAttemptsAsc = snapshot.attempts.filter(a => a.scope === 'finalization');
   const finAttempts = [...finAttemptsAsc].reverse();
   const reviewFindings = latestReviewFindings(finAttemptsAsc);
   return (

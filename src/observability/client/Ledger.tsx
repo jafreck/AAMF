@@ -3,8 +3,8 @@ import type { DashboardSnapshot } from '../model.ts';
 import {
   formatAttemptHighlights,
   formatAttemptKind,
+  formatAttemptTarget,
   formatDuration,
-  formatScopedAttemptTarget,
   shortCommit,
 } from './format.ts';
 
@@ -23,7 +23,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
 
   const attempts = snapshot.attempts.filter(a => {
     if (!query) return true;
-    const target = formatScopedAttemptTarget(a, snapshot.attemptScopes).toLowerCase();
+    const target = formatAttemptTarget(a).toLowerCase();
     const checkNames = a.checks.map(c => c.name).join(' ').toLowerCase();
     return a.kind.toLowerCase().includes(query)
       || formatAttemptKind(a.kind).toLowerCase().includes(query)
@@ -79,7 +79,7 @@ export function Ledger({ snapshot, search, selectedAttemptId, onSelectAttempt }:
                 >
                   <td>{a.id}</td>
                   <td>{formatAttemptKind(a.kind)}</td>
-                  <td>{formatScopedAttemptTarget(a, snapshot.attemptScopes)}</td>
+                  <td>{formatAttemptTarget(a)}</td>
                   <td><span className={`pill pill-${a.status}`}>{a.status}</span></td>
                   <td>{a.model ?? '-'}</td>
                   <td>{formatDuration(a.durationMs)}</td>

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { invalidationKey } from '../../../src/observability/model.ts';
 import { renderDashboardPage } from '../../../src/observability/page.ts';
-import { classifyAttemptScopes, projectFacts } from '../../../src/observability/projection.ts';
+import { projectFacts } from '../../../src/observability/projection.ts';
 import { ReportGenerator } from '../../../src/reporting/index.ts';
 import { readFacts } from '../../../src/state/read-model.ts';
 import { claim, finish, open } from '../../../src/state/schema.ts';
@@ -309,12 +309,12 @@ describe('observability projection and reporting', () => {
     recordCheckpoint(writer, { name: 'final', stage: 4, revision: { commit: '4'.repeat(40), tree: '2'.repeat(40) } });
 
     const finalFacts = readFacts(db)!;
-    const scopes = classifyAttemptScopes(finalFacts.attempts, finalFacts.checkpoints);
-    expect(scopes[scafCheckId]).toBe('setup');
-    expect(scopes[unitTaskId]).toBe('unit');
-    expect(scopes[liveCheckId]).toBe('finalization');
-    expect(scopes[repair1]).toBe('finalization');
-    expect(scopes[review2]).toBe('finalization');
+    const scopeById = Object.fromEntries(finalFacts.attempts.map(a => [a.id, a.scope]));
+    expect(scopeById[scafCheckId]).toBe('setup');
+    expect(scopeById[unitTaskId]).toBe('unit');
+    expect(scopeById[liveCheckId]).toBe('finalization');
+    expect(scopeById[repair1]).toBe('finalization');
+    expect(scopeById[review2]).toBe('finalization');
 
     const finalSnap = projectFacts(finalFacts, { active: false, status: null });
     expect(finalSnap.finalization.status).toBe('done');
@@ -399,8 +399,7 @@ describe('observability projection and reporting', () => {
     finishAttempt(writer, reviewFix, { status: 'passed', resultCommit: '4'.repeat(40) });
 
     const facts = readFacts(db)!;
-    const scopes = classifyAttemptScopes(facts.attempts, facts.checkpoints);
-    expect(scopes[conflictId]).toBe('finalization');
+    expect(facts.attempts.find(a => a.id === conflictId)?.scope).toBe('finalization');
 
     const snap = projectFacts(facts, { active: false, status: null });
     expect(snap.finalization.steps.map(s => [s.id, s.kind, s.label, s.trigger])).toEqual([

@@ -55,7 +55,6 @@ export function isDashboardSnapshot(value: unknown): value is DashboardSnapshot 
     && Array.isArray(value.setup.steps)
     && isRecord(value.finalization)
     && Array.isArray(value.finalization.steps)
-    && isRecord(value.attemptScopes)
     && Array.isArray(value.units)
     && Array.isArray(value.tasks)
     && Array.isArray(value.guidance)
@@ -361,7 +360,6 @@ export function App({ initialRun, initialLore, live }: AppProps) {
           {view === 'timeline' ? (
             <TimelineView
               attempts={snapshot.attempts}
-              attemptScopes={snapshot.attemptScopes}
               selectedAttemptId={selection?.kind === 'attempt' ? selection.id : null}
               onSelectAttempt={id => setSelection({ kind: 'attempt', id })}
             />

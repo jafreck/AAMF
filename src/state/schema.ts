@@ -82,14 +82,11 @@ export function claim(db: DatabaseSync, spec: Spec): Writer {
     const session = randomUUID();
     const now = Date.now();
     const existing = db.prepare('SELECT id, identity FROM runs LIMIT 1').get();
-    const hasOracle = spec.target.oracle ? 1 : 0;
-    const reviewMode = spec.checks.review;
     let runId: string;
     if (!existing) {
       runId = randomUUID();
-      db.prepare(
-        'INSERT INTO runs(id, name, identity, owner, status, has_oracle, review_mode, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(runId, spec.name, identity, session, 'init', hasOracle, reviewMode, now, now);
+      db.prepare('INSERT INTO runs(id, name, identity, owner, status, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)')
+        .run(runId, spec.name, identity, session, 'init', now, now);
     } else {
       const row = runOwnerRow.parse(existing);
       if (row.identity !== identity) {
@@ -100,11 +97,21 @@ export function claim(db: DatabaseSync, spec: Spec): Writer {
       db.prepare("UPDATE units SET status = 'paused', updated_at = ? WHERE status IN ('running', 'verifying', 'reviewing')").run(now);
       db.prepare("UPDATE tasks SET status = 'paused', updated_at = ? WHERE status = 'running'").run(now);
       db.prepare(
-        "UPDATE runs SET owner = ?, has_oracle = ?, review_mode = ?, error = NULL, status = CASE WHEN status IN ('failed', 'cancelled', 'running') THEN 'paused' ELSE status END, updated_at = ? WHERE id = ?",
-      ).run(session, hasOracle, reviewMode, now, runId);
+        "UPDATE runs SET owner = ?, error = NULL, status = CASE WHEN status IN ('failed', 'cancelled', 'running') THEN 'paused' ELSE status END, updated_at = ? WHERE id = ?",
+      ).run(session, now, runId);
     }
     db.prepare("INSERT INTO events(session_id, kind, target, detail_json, created_at) VALUES(?, 'session', ?, ?, ?)")
-      .run(session, spec.name, JSON.stringify({ runtime: spec.agents.runtime, concurrency: spec.agents.concurrency }), now);
+      .run(
+        session,
+        spec.name,
+        JSON.stringify({
+          runtime: spec.agents.runtime,
+          concurrency: spec.agents.concurrency,
+          hasOracle: Boolean(spec.target.oracle),
+          reviewMode: spec.checks.review,
+        }),
+        now,
+      );
     return { db, session, runId };
   });
 }

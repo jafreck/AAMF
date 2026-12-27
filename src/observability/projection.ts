@@ -1,6 +1,5 @@
 import type { LiveObservation } from '../state/live.ts';
 import type { RunAvailability, RunFacts } from '../state/read-model.ts';
-import { classifyAttemptScopes } from './attempt-scope.ts';
 import type {
   DashboardCapabilities,
   DashboardSnapshot,
@@ -8,8 +7,6 @@ import type {
   DashboardUnit,
 } from './model.ts';
 import { buildFinalization, buildSetup, emptyFinalization, emptySetup } from './stage-projection.ts';
-
-export { classifyAttemptScopes };
 
 export function emptySnapshot(
   availability: RunAvailability,
@@ -22,7 +19,6 @@ export function emptySnapshot(
     live: { active: false, phase: null, detail: null, check: null },
     setup: emptySetup(),
     finalization: emptyFinalization(capabilities),
-    attemptScopes: {},
     units: [],
     tasks: [],
     guidance: [],
@@ -90,9 +86,8 @@ export function projectFacts(
     };
   });
 
-  const attemptScopes = classifyAttemptScopes(facts.attempts, facts.checkpoints);
-  const setupAttempts = facts.attempts.filter(a => attemptScopes[a.id] === 'setup');
-  const finalizationAttempts = facts.attempts.filter(a => attemptScopes[a.id] === 'finalization');
+  const setupAttempts = facts.attempts.filter(a => a.scope === 'setup');
+  const finalizationAttempts = facts.attempts.filter(a => a.scope === 'finalization');
 
   return {
     availability: 'ready',
@@ -116,7 +111,6 @@ export function projectFacts(
     },
     setup: buildSetup(facts, live, setupAttempts),
     finalization: buildFinalization(facts, live, capabilities, finalizationAttempts),
-    attemptScopes,
     units,
     tasks,
     guidance: facts.guidance,

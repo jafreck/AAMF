@@ -11,8 +11,6 @@ CREATE TABLE runs (
   source_manifest TEXT,
   architecture TEXT,
   skipped_sources_json TEXT NOT NULL DEFAULT '[]',
-  has_oracle INTEGER NOT NULL DEFAULT 0 CHECK (has_oracle IN (0, 1)),
-  review_mode TEXT NOT NULL DEFAULT 'none' CHECK (review_mode IN ('none', 'unit', 'task')),
   error TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
@@ -79,8 +77,8 @@ CREATE TABLE attempts (
   session_id TEXT NOT NULL,
   unit_id TEXT,
   task_id TEXT,
-  scope TEXT CHECK (scope IS NULL OR scope IN ('setup', 'unit', 'finalization')),
-  kind TEXT NOT NULL CHECK (kind IN ('plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge', 'finalize')),
+  scope TEXT NOT NULL CHECK (scope IN ('setup', 'unit', 'finalization')),
+  kind TEXT NOT NULL CHECK (kind IN ('plan', 'replan', 'scaffold', 'task', 'check', 'repair', 'review', 'conflict', 'merge')),
   role TEXT CHECK (role IS NULL OR role IN ('planner', 'worker', 'reviewer')),
   model TEXT,
   prompt_hash TEXT,
@@ -98,7 +96,11 @@ CREATE TABLE attempts (
   cost REAL,
   duration_ms INTEGER,
   started_at INTEGER NOT NULL,
-  ended_at INTEGER
+  ended_at INTEGER,
+  CHECK (
+    (scope = 'unit' AND unit_id IS NOT NULL)
+    OR (scope != 'unit' AND unit_id IS NULL AND task_id IS NULL)
+  )
 ) STRICT;
 
 CREATE TABLE checkpoints (

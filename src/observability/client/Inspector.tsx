@@ -2,8 +2,8 @@ import type { DashboardSnapshot } from '../model.ts';
 import {
   formatAttemptKind,
   formatAttemptLabel,
+  formatAttemptTarget,
   formatDuration,
-  formatScopedAttemptTarget,
   latestReviewFindings,
   shortCommit,
 } from './format.ts';
@@ -194,22 +194,21 @@ export function Inspector({ snapshot, selection, onSelect }: InspectorProps) {
       />
     );
   }
-  const attemptTarget = formatScopedAttemptTarget(attempt, snapshot.attemptScopes);
-  const scope = snapshot.attemptScopes[attempt.id];
+  const attemptTarget = formatAttemptTarget(attempt);
   const backTarget: Selection = attempt.taskId
     ? { kind: 'task', id: attempt.taskId }
     : attempt.unitId
       ? { kind: 'unit', id: attempt.unitId }
-      : scope === 'setup'
+      : attempt.scope === 'setup'
         ? { kind: 'setup' }
-        : scope === 'finalization'
+        : attempt.scope === 'finalization'
           ? { kind: 'finalization' }
           : null;
   const hasFailedCheck = attempt.checks.some(c => !c.passed);
   return (
     <aside className="inspector">
       <div className="inspector-head">
-        <h3>{formatAttemptLabel(attempt, snapshot.attemptScopes)}</h3>
+        <h3>{formatAttemptLabel(attempt)}</h3>
         <button type="button" onClick={() => onSelect(backTarget)}>Back</button>
       </div>
       <div className="kv">
