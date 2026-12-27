@@ -1,5 +1,8 @@
 *.blend
 *.blend1
 *.mp4
+*.gif
 .frames/
+.frames_*/
 .stills/
+.stills_*/

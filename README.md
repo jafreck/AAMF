@@ -2,6 +2,21 @@
 
 AAMF migrates codebases between programming languages with deterministic orchestration, Git-native state management, and autonomous coding agents.
 
+<p align="center">
+  <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.mp4">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.gif">
+      <source media="(prefers-color-scheme: light)" srcset="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-light.gif">
+      <img alt="AAMF migration pipeline animation: source indexing, target architecture projection, unit DAG construction, parallel agent rewrite, and oracle verification with repair loop" src="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.gif" width="100%">
+    </picture>
+  </a>
+  <br>
+  <sub>
+    Index source code → project target architecture → construct unit DAG → iteratively rewrite with parallel agents → verify &amp; repair with the oracle.
+    Full 1080p MP4: <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-dark.mp4">Dark</a> · <a href="https://github.com/jafreck/AAMF/releases/download/demo-assets/aamf-demo-light.mp4">Light</a>.
+  </sub>
+</p>
+
 **Core design**
 - **Deterministic orchestration:** [Cadre](https://github.com/jafreck/cadre) weighted DAG scheduling, `FileLockManager` exclusive write locks, and `CommitQueue` serialized merges coordinate concurrent work.
 - **Git-native state & surgical undo:** Every task, repair, conflict resolution, and unit merge is a native Git commit with structured trailers (`AAMF-*`) under `refs/aamf/<runId>/`. Undoing a task or unit replays unrelated sibling commits via `git merge-tree --write-tree`.
